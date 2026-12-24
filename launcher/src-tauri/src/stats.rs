@@ -121,7 +121,7 @@ impl Card {
 }
 
 /// Whether the pipelines on record fit the exe, card, driver and cache folder of now.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PrepareState {
     Prepared,

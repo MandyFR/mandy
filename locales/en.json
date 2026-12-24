@@ -496,7 +496,7 @@
         "notice.prepare.try_again": "Update the graphics driver or clear the shader cache in the launcher, then restart.",
         "notice.rt.not_started": "Ray tracing did not start: light and reflections will look wrong.",
         "notice.rt.nothing_built": "Ray tracing runs but has no scene: light and reflections will look wrong.",
-        "notice.rt.send_logs": "If it comes back, send us the logs (launcher, Console, logs folder).",
+        "notice.rt.send_logs": "If it comes back, send us the logs (launcher, Log, logs folder).",
         "notice.rt.what_to_do": "Close other programs, update the graphics driver and restart the game.",
         "online.tab": "Online",
         "online.do.host": "Host",

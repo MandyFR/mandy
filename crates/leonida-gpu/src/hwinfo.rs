@@ -187,18 +187,21 @@ fn asks_for_upload_heaps(build: u32, wine: bool, system_runtime: bool) -> bool {
     build < 26_100 && !wine && !system_runtime
 }
 
-/// The primary display's mode: width, height and refresh rate (0 when not
-/// known; Windows gives 1 for "the hardware's default").
+/// A display's mode, by its GDI name (`\\.\DISPLAY2`), the primary one's
+/// without: width, height and refresh rate (0 when not known; Windows gives
+/// 1 for "the hardware's default").
 #[cfg(windows)]
-fn display_mode() -> Option<(u32, u32, u32)> {
+fn display_mode(device: Option<&str>) -> Option<(u32, u32, u32)> {
     use windows_sys::Win32::Graphics::Gdi::{
         DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW,
     };
     // SAFETY: a zeroed DEVMODEW with its size set, filled by the call.
     let mut mode: DEVMODEW = unsafe { std::mem::zeroed() };
     mode.dmSize = size_of::<DEVMODEW>() as u16;
-    // SAFETY: the primary display (a null name); `mode` outlives the call.
-    if unsafe { EnumDisplaySettingsW(std::ptr::null(), ENUM_CURRENT_SETTINGS, &mut mode) } == 0 {
+    let name: Option<Vec<u16>> = device.map(|name| name.encode_utf16().chain([0]).collect());
+    let name = name.as_ref().map_or(std::ptr::null(), |name| name.as_ptr());
+    // SAFETY: a name that ends with its zero, or null for the primary display; it and `mode` outlive the call.
+    if unsafe { EnumDisplaySettingsW(name, ENUM_CURRENT_SETTINGS, &mut mode) } == 0 {
         return None;
     }
     let hz = if mode.dmDisplayFrequency > 1 {
@@ -214,11 +217,18 @@ fn display_mode() -> Option<(u32, u32, u32)> {
 }
 
 /// The primary display's mode, width and height in its own pixels (a mode
-/// is not scaled by the desktop's DPI): the monitor the layer's window opens
-/// on (`CW_USEDEFAULT`). `None` where it cannot be read.
+/// is not scaled by the desktop's DPI): the monitor a window opens on where
+/// nothing says another (`crate::windowplace::opening_size`). `None` where it
+/// cannot be read.
 #[cfg(windows)]
 pub fn primary_display_size() -> Option<(u32, u32)> {
-    display_mode().map(|(w, h, _)| (w, h))
+    display_mode(None).map(|(w, h, _)| (w, h))
+}
+
+/// The same of the display with the GDI name `device`.
+#[cfg(windows)]
+pub(crate) fn display_size(device: &str) -> Option<(u32, u32)> {
+    display_mode(Some(device)).map(|(w, h, _)| (w, h))
 }
 
 #[cfg(not(windows))]
@@ -290,7 +300,7 @@ fn card() -> Option<(String, Vendor, u64, Option<Display>)> {
         let r = d.DesktopCoordinates;
         // The mode's own size where it can be read: DXGI's is scaled by the
         // desktop's text size for a process that is not DPI-aware.
-        let (width, height, refresh_hz) = display_mode().unwrap_or((
+        let (width, height, refresh_hz) = display_mode(None).unwrap_or((
             (r.right - r.left).unsigned_abs(),
             (r.bottom - r.top).unsigned_abs(),
             0,

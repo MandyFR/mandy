@@ -1,7 +1,8 @@
 import { describe, expect, test, vi } from 'vitest'
 import { BackendError } from '../backend/commands'
 import type { Commands } from '../backend/commands'
-import type { SaveSource } from '../backend/types'
+import type { SaveSource, SavesAnswer } from '../backend/types'
+import { i18n } from '../i18n/index.svelte'
 import { SavesStore } from './saves.svelte'
 
 const SOURCE: SaveSource = {
@@ -14,7 +15,15 @@ const SOURCE: SaveSource = {
   title: null,
   auto: false,
   current: false,
+  dataDir: 'D:/other/data',
 }
+
+const answer = (code: SavesAnswer['code'], folder: string | null = null): SavesAnswer => ({
+  code,
+  folder,
+  listed: true,
+  detail: null,
+})
 
 function setup(
   over: {
@@ -25,7 +34,7 @@ function setup(
   } = {},
 ) {
   const findSaves = vi.fn(over.findSaves ?? (() => Promise.resolve([SOURCE])))
-  const importSaves = vi.fn(over.importSaves ?? (() => Promise.resolve('Imported 3 slots.')))
+  const importSaves = vi.fn(over.importSaves ?? (() => Promise.resolve(answer('imported', 'C:/kept'))))
   const dataDir = over.dataDir ?? 'C:/data'
   const gameDir = over.gameDir ?? ''
   const store = new SavesStore({ commands: { findSaves, importSaves }, dataDir: () => dataDir, gameDir: () => gameDir })
@@ -131,11 +140,11 @@ describe('SavesStore.find: stale answers and no data folder', () => {
 })
 
 describe('SavesStore.import', () => {
-  test('imports into the data folder and returns Rust’s text', async () => {
+  test('imports into the data folder and says where the old saves are', async () => {
     const { store, importSaves } = setup()
-    expect(await store.import('D:/other/data')).toBe('Imported 3 slots.')
+    expect(await store.import('D:/other/data')).toMatch(/^Saves imported\. The ones you had are kept in C:\/kept;/)
     expect(importSaves).toHaveBeenCalledWith('D:/other/data', 'C:/data')
-    expect(store.results['D:/other/data']).toEqual({ text: 'Imported 3 slots.', failed: false })
+    expect(store.results['D:/other/data']).toMatchObject({ failed: false })
     expect(store.busy).toBeNull()
   })
 
@@ -146,14 +155,69 @@ describe('SavesStore.import', () => {
     expect(store.busy).toBeNull()
   })
 
+  test('a refusal is an answer: it is marked failed, and said in the window’s language', async () => {
+    i18n.setLang('fr')
+    for (const [code, said] of [
+      ['gameRuns', /^Ferme d’abord le jeu/],
+      ['held', /antivirus/],
+      ['noStory', /D:\/empty/],
+    ] as const) {
+      const { store } = setup({ importSaves: () => Promise.resolve(answer(code, 'D:/empty')) })
+      expect(await store.import('D:/other/data')).toMatch(said)
+      expect(store.results['D:/other/data']!.failed).toBe(true)
+      expect(store.busy).toBeNull()
+    }
+    i18n.setLang('en')
+  })
+
   test('busy names the source while it imports', async () => {
-    let finish: (s: string) => void = () => undefined
+    let finish: (done: SavesAnswer) => void = () => undefined
     const { store } = setup({ importSaves: () => new Promise((resolve) => (finish = resolve)) })
     const running = store.import('D:/other/data')
     expect(store.busy).toBe('D:/other/data')
-    finish('ok')
+    finish(answer('imported'))
     await running
     expect(store.busy).toBeNull()
+  })
+})
+
+describe('SavesStore.use', () => {
+  const useSetup = (over: { usable?: Commands['usableSaveFolder']; refused?: string | null } = {}) => {
+    const usableSaveFolder = vi.fn(over.usable ?? (() => Promise.resolve(answer('usable', 'D:/other/data'))))
+    const setDataDir = vi.fn(() => Promise.resolve(over.refused ?? null))
+    const importSaves = vi.fn<Commands['importSaves']>()
+    const store = new SavesStore({
+      commands: { findSaves: () => Promise.resolve([SOURCE]), importSaves, usableSaveFolder },
+      dataDir: () => 'C:/data',
+      setDataDir,
+    })
+    return { store, usableSaveFolder, setDataDir, importSaves }
+  }
+
+  test('changes the setting to the folder the backend allows, and copies nothing', async () => {
+    const { store, usableSaveFolder, setDataDir, importSaves } = useSetup()
+    await store.use(SOURCE.savesDir)
+    expect(usableSaveFolder).toHaveBeenCalledWith(SOURCE.savesDir, 'C:/data')
+    expect(setDataDir).toHaveBeenCalledExactlyOnceWith('D:/other/data')
+    expect(importSaves).not.toHaveBeenCalled()
+    expect(store.results[SOURCE.savesDir]).toEqual({ text: 'Mandy now uses D:/other/data.', failed: false })
+    expect(store.busy).toBeNull()
+  })
+
+  test('a folder the backend refuses leaves the setting as it is, and says why', async () => {
+    const { store, setDataDir } = useSetup({
+      usable: () => Promise.reject(new Error('Mandy cannot write in D:/other')),
+    })
+    await store.use(SOURCE.savesDir)
+    expect(setDataDir).not.toHaveBeenCalled()
+    expect(store.results[SOURCE.savesDir]).toEqual({ text: 'Mandy cannot write in D:/other', failed: true })
+    expect(store.busy).toBeNull()
+  })
+
+  test('a setting that is refused is not said to be used', async () => {
+    const { store } = useSetup({ refused: 'This drive does not exist' })
+    await store.use(SOURCE.savesDir)
+    expect(store.results[SOURCE.savesDir]).toEqual({ text: 'This drive does not exist', failed: true })
   })
 })
 

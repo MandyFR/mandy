@@ -14,9 +14,11 @@ export type FieldSource =
   | { kind: 'path'; key: keyof Paths }
   /** A settings.rs definition key (settings.ini). */
   | { kind: 'setting'; key: string }
+  /** An option kept in the file of the game's F1 menu alone (settings.rs `SKIP_INTRO`): `1`, or no line. */
+  | { kind: 'f1'; key: 'skip_intro' }
   | { kind: 'app'; key: AppKey }
   /** A button that does something (no value): the NVIDIA driver profile, the shader cache. */
-  | { kind: 'action'; key: 'nvProfile' | 'clearCache' | 'shortcuts' }
+  | { kind: 'action'; key: 'nvProfile' | 'clearCache' | 'shortcuts' | 'givenZip' | 'playtime' }
 
 /** The sources of the rows that are not a settings.rs key. */
 type OwnSource = Exclude<FieldSource, { kind: 'setting' }>
@@ -55,6 +57,8 @@ export interface LayoutSection {
   id: string
   title: MessageId
   rows: LayoutRow[]
+  /** Keys of settings.rs shown after the rows, each as its definition says (`definitionRow`): on Advanced only. */
+  keys?: readonly string[]
 }
 
 interface RowExtras {
@@ -107,8 +111,8 @@ function own(
   return result
 }
 
-function section(id: string, title: MessageId, rows: LayoutRow[]): LayoutSection {
-  return { id, title, rows }
+function section(id: string, title: MessageId, rows: LayoutRow[], keys?: readonly string[]): LayoutSection {
+  return keys ? { id, title, rows, keys } : { id, title, rows }
 }
 
 const opt = (value: string, label?: MessageId): LayoutOption => (label ? { value, label } : { value })
@@ -117,7 +121,7 @@ const launch = (key: keyof LaunchOptions): OwnSource => ({ kind: 'launch', key }
 const path = (key: keyof Paths): OwnSource => ({ kind: 'path', key })
 const setting = (key: string): Extract<FieldSource, { kind: 'setting' }> => ({ kind: 'setting', key })
 const app = (key: AppKey): OwnSource => ({ kind: 'app', key })
-const action = (key: 'nvProfile' | 'clearCache' | 'shortcuts'): OwnSource => ({ kind: 'action', key })
+const action = (key: Extract<OwnSource, { kind: 'action' }>['key']): OwnSource => ({ kind: 'action', key })
 
 /** Frame generation reads Off for `default` (the setting's default) and for an explicit `off`. */
 const FRAME_GENERATION_OFF: DimCondition = { id: 'frame_generation', is: ['default', 'off'] }
@@ -151,6 +155,7 @@ export const SETTINGS_LAYOUT: Record<SettingsTabId, LayoutSection[]> = {
         label: 'settings.image.mode',
         dimWhen: UPSCALER_OFF,
       }),
+      // Beside what decides the picture's cost, not with the other textures: it is the first thing to lower on 8 GB.
       row('texture_detail', setting('texture_detail'), 'stepper'),
       row('upscaler_sharpening', setting('upscaler_sharpening'), 'stepper', { dimWhen: UPSCALER_OFF }),
       row('dlss_rr', setting('dlss_rr'), 'switch', { dimWhen: NOT_DLSS }),
@@ -181,6 +186,10 @@ export const SETTINGS_LAYOUT: Record<SettingsTabId, LayoutSection[]> = {
       }),
       row('reflex', setting('reflex'), 'segmented'),
     ]),
+    section('textures', 'settings.section.textures', [
+      row('texture_sharpness', setting('texture_sharpness'), 'segmented'),
+      row('anisotropic_16', setting('anisotropic_16'), 'switch'),
+    ]),
     section('post_processing', 'settings.graphics.section.post_processing', [
       row('motion_blur', setting('motion_blur'), 'segmented'),
       row('motion_blur_limit', setting('motion_blur_limit'), 'stepper', { dimWhen: MOTION_BLUR_OFF }),
@@ -204,6 +213,18 @@ export const SETTINGS_LAYOUT: Record<SettingsTabId, LayoutSection[]> = {
         },
       ),
       own(
+        'gameDisplay',
+        launch('gameDisplay'),
+        'select',
+        { label: 'settings.graphics.gameDisplay.label', hint: 'settings.graphics.gameDisplay.hint' },
+        {
+          options: [
+            opt('last', 'settings.graphics.gameDisplay.option.last'),
+            opt('primary', 'settings.graphics.gameDisplay.option.primary'),
+          ],
+        },
+      ),
+      own(
         'resolution',
         launch('resolution'),
         'select',
@@ -211,10 +232,14 @@ export const SETTINGS_LAYOUT: Record<SettingsTabId, LayoutSection[]> = {
         {
           options: [
             opt('default', 'settings.graphics.resolution.option.default'),
+            opt('5120x2160', 'settings.graphics.resolution.option.5120x2160'),
             opt('3840x2160', 'settings.graphics.resolution.option.3840x2160'),
             opt('5120x1440', 'settings.graphics.resolution.option.5120x1440'),
+            opt('3840x1600', 'settings.graphics.resolution.option.3840x1600'),
             opt('3440x1440', 'settings.graphics.resolution.option.3440x1440'),
+            opt('3840x1080', 'settings.graphics.resolution.option.3840x1080'),
             opt('2560x1440', 'settings.graphics.resolution.option.2560x1440'),
+            opt('2560x1080', 'settings.graphics.resolution.option.2560x1080'),
             opt('1920x1080', 'settings.graphics.resolution.option.1920x1080'),
             opt('1664x936', 'settings.graphics.resolution.option.1664x936'),
             opt('1280x720', 'settings.graphics.resolution.option.1280x720'),
@@ -222,11 +247,15 @@ export const SETTINGS_LAYOUT: Record<SettingsTabId, LayoutSection[]> = {
         },
       ),
       row('frame_rate', setting('frame_rate'), 'segmented'),
-      own('hdr', launch('hdr'), 'switch', {
-        label: 'settings.graphics.hdr.label',
-        hint: 'settings.graphics.hdr.hint',
-      }),
+      row('sync_interval', setting('sync_interval'), 'segmented'),
       row('gamma', setting('gamma'), 'slider', { range: { min: 0, max: 30, step: 1 } }),
+    ]),
+    section('hdr', 'settings.section.hdr', [
+      row('hdr', setting('hdr'), 'switch'),
+      row('hdr_brightness', setting('hdr_brightness'), 'select'),
+      row('hdr_peak_brightness', setting('hdr_peak_brightness'), 'select'),
+      row('hdr_black_level', setting('hdr_black_level'), 'select'),
+      row('hdr_paper_white', setting('hdr_paper_white'), 'stepper'),
     ]),
   ],
   paths: [
@@ -250,7 +279,7 @@ export const SETTINGS_LAYOUT: Record<SettingsTabId, LayoutSection[]> = {
     ]),
     // The trainer menu (F4), off by default: the game's F1 menu shows the same option, changed while the game runs.
     section('in_game', 'settings.paths.section.in_game', [
-      own('skipIntro', launch('skipIntro'), 'switch', {
+      own('skipIntro', { kind: 'f1', key: 'skip_intro' }, 'switch', {
         label: 'settings.paths.skipIntro.label',
         hint: 'settings.paths.skipIntro.hint',
       }),
@@ -315,10 +344,20 @@ export const SETTINGS_LAYOUT: Record<SettingsTabId, LayoutSection[]> = {
         label: 'settings.paths.shortcuts.label',
         hint: 'settings.paths.shortcuts.hint',
       }),
+      own('playtime', action('playtime'), 'button', {
+        label: 'settings.launcher.playtime.label',
+        hint: 'settings.launcher.playtime.hint',
+      }),
       // Shown only by a launcher that has a relay to tell (`Bootstrap.liveCount`).
       own('countPlays', app('countPlays'), 'switch', {
         label: 'settings.launcher.countPlays.label',
         hint: 'settings.launcher.countPlays.hint',
+      }),
+    ]),
+    section('updates', 'settings.section.updates', [
+      own('givenZip', action('givenZip'), 'button', {
+        label: 'settings.launcher.givenZip.label',
+        hint: 'settings.launcher.givenZip.hint',
       }),
     ]),
   ],
@@ -331,36 +370,73 @@ export const SETTINGS_LAYOUT: Record<SettingsTabId, LayoutSection[]> = {
         { label: 'settings.advanced.workers.label', hint: 'settings.advanced.workers.hint' },
         { options: WORKERS.map((count) => opt(count)) },
       ),
-      row('taa', setting('taa'), 'segmented'),
-      row('sync_interval', setting('sync_interval'), 'segmented'),
-      row('renderScale', setting('scaling_mode'), 'select'),
-      // The game adds the bias to its textures' sampling while DLSS or FSR scales the picture up (LEONIDA_MIP_BIAS).
-      own(
-        'textureSharpness',
-        launch('textureSharpness'),
-        'segmented',
-        { label: 'settings.advanced.textureSharpness.label', hint: 'settings.advanced.textureSharpness.hint' },
-        {
-          options: [
-            opt('default', 'settings.advanced.textureSharpness.option.default'),
-            opt('auto-soft', 'settings.advanced.textureSharpness.option.auto_soft'),
-            opt('auto', 'settings.advanced.textureSharpness.option.auto'),
-          ],
-        },
-      ),
-      own('streamBudget', launch('streamBudget'), 'number', {
-        label: 'settings.advanced.streamBudget.label',
-        hint: 'settings.advanced.streamBudget.hint',
-      }),
-      own('vramBudget', launch('cardBudget'), 'number', {
-        label: 'settings.advanced.vramBudget.label',
-        hint: 'settings.advanced.vramBudget.hint',
-      }),
       own('dsCache', launch('dstorageCacheGb'), 'number', {
         label: 'settings.advanced.dsCache.label',
         hint: 'settings.advanced.dsCache.hint',
       }),
     ]),
+    // The headings of the game's F1 menu, in its words, for what has no page of its own here: a player who knows a setting
+    // from there finds it under the same one. One a newer game has and no heading names comes last (`advancedSections`).
+    section(
+      'memory',
+      'settings.advanced.section.memory',
+      [
+        own('streamBudget', launch('streamBudget'), 'number', {
+          label: 'settings.advanced.streamBudget.label',
+          hint: 'settings.advanced.streamBudget.hint',
+        }),
+        own('vramBudget', launch('cardBudget'), 'number', {
+          label: 'settings.advanced.vramBudget.label',
+          hint: 'settings.advanced.vramBudget.hint',
+        }),
+      ],
+      ['nvapi_cvv'],
+    ),
+    section('smooth', 'settings.advanced.section.smooth', [], ['frame_pacer']),
+    section('fine_tuning', 'settings.advanced.section.fine_tuning', [
+      row('renderScale', setting('scaling_mode'), 'select'),
+      row('taa', setting('taa'), 'segmented'),
+    ]),
+    section('warp', 'settings.advanced.section.warp', [], ['frame_warp', 'frame_warp_reach']),
+    section('detail', 'settings.advanced.section.detail', [], ['sharp_at_speed']),
+    section('light', 'settings.advanced.section.light', [], ['full_reflections']),
+    section(
+      'effects',
+      'settings.advanced.section.effects',
+      [],
+      ['depth_of_field', 'heat_haze', 'no_vignette', 'no_letterbox'],
+    ),
+    section('streets', 'settings.advanced.section.streets', [], ['crowd_density', 'traffic_density']),
+    section(
+      'colors',
+      'settings.advanced.section.colors',
+      [],
+      ['exposure', 'color_contrast', 'color_saturation', 'color_warmth'],
+    ),
+    section(
+      'finish',
+      'settings.advanced.section.finish',
+      [],
+      ['color_clarity', 'color_sharpness', 'color_grain', 'color_vignette'],
+    ),
+    section(
+      'film',
+      'settings.advanced.section.film',
+      [],
+      [
+        'color_cine',
+        'color_two_strip',
+        'color_tint_strength',
+        'color_tint',
+        'color_split',
+        'color_shadow_tint',
+        'color_light_tint',
+        'color_neutral_greys',
+      ],
+    ),
+    section('wide', 'settings.advanced.section.wide', [], ['hud_placement', 'hud_scale']),
+    section('menu', 'settings.advanced.section.menu', [], ['language', 'perf_alerts']),
+    section('camera', 'settings.advanced.section.camera', [], ['first_person', 'first_person_fov']),
     section('overrides', 'settings.advanced.section.overrides', [
       own('mfgDll', launch('mfgUnlocker'), 'path', {
         label: 'settings.advanced.mfgDll.label',
@@ -392,8 +468,8 @@ export function isDimmed(row: LayoutRow, read: (id: string) => string | boolean)
 
 /**
  * The settings.rs keys no row shows and the tab Advanced leaves out too: DLSS 5's switch (`neural_rendering`) has its own
- * section in Image (DlssNrSection), and its strengths, style and level keep the game's defaults (changed in F1 only); the
- * picture preset is a choice of the row "Graphics preset" (`graphicsPreset`).
+ * section in Image (DlssNrSection), and its strengths, style, level, size and mask keep the game's defaults (changed in F1
+ * only); the picture preset is a choice of the row "Graphics preset" (`graphicsPreset`).
  */
 export const NOT_LISTED: ReadonlySet<string> = new Set([
   'neural_rendering',
@@ -403,11 +479,14 @@ export const NOT_LISTED: ReadonlySet<string> = new Set([
   'neural_skin',
   'neural_style',
   'neural_level',
+  'neural_scale',
+  'neural_local_tone',
+  'neural_auto_mask',
   'picture_preset',
 ])
 
 /**
- * The definitions no row names (a `setting` or `launch` row of that key): the tab Advanced shows them after its own rows,
+ * The definitions no row names (a `setting` or `launch` row of that key): the tab Advanced shows them (`advancedSections`),
  * so nothing of settings.rs goes missing (DittoSR, MVFG and the layer's generator are choices of the rows that name them),
  * save those of NOT_LISTED.
  */

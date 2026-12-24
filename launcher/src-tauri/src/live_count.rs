@@ -3,7 +3,8 @@
 //!
 //! Sent: the version, and the day the relay answered last time (so that a player is counted once a day). Nothing else:
 //! no name, no number for the player or this installation, nothing about the PC. The player turns it off in SETTINGS ›
-//! Launcher (config.rs `count_plays`), and it never runs in a development build or without a relay ([`RELAY`]).
+//! Launcher (config.rs `count_plays`), and it never runs in a development build or without a relay, whose address comes
+//! with the places the launcher is built with (`address_book::relay`).
 //!
 //! It is of no use to the game or the player, so it stays out of their way: a thread of its own, five seconds at most,
 //! no second try, and a failure is not even logged.
@@ -21,10 +22,10 @@ use anyhow::{Result, ensure};
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 
-use crate::{message, settings, stats, updater};
+use crate::{address_book, message, settings, stats, updater};
 
-/// The team's relay. Empty, nothing is sent and the switch is not shown ([`available`]).
-const RELAY: &str = "https://mandy-live-count.mandy-live.workers.dev/v1/play";
+/// At the relay.
+const PATH: &str = "v1/play";
 
 /// What is kept between two sends, beside the launcher's config.
 const FILE: &str = "live-count.json";
@@ -61,7 +62,7 @@ static KEPT: Mutex<()> = Mutex::new(());
 
 /// There is a relay for this launcher to tell, and it is a released one: the switch is shown.
 pub fn available() -> bool {
-    usable(RELAY) && released()
+    address_book::relay(PATH).is_some() && released()
 }
 
 /// This is a player's launcher: not a test, nor one that runs from where cargo built it, optimized or not. Only such a
@@ -73,10 +74,6 @@ pub fn released() -> bool {
     })
 }
 
-fn usable(relay: &str) -> bool {
-    relay.len() > "https://".len() && relay.starts_with("https://")
-}
-
 /// Whether `exe` is where cargo puts what it builds: a developer's launcher, not a player's.
 fn built_here(exe: &Path) -> bool {
     exe.ancestors().any(|dir| dir.join("CACHEDIR.TAG").is_file() || dir.join(".leonida-root").is_file())
@@ -85,13 +82,13 @@ fn built_here(exe: &Path) -> bool {
 /// Tells the relay about the game that is running, when it is time to. Called with each report of the game (every few
 /// seconds): it returns at once.
 pub fn playing(base: &Path) {
-    if available() {
-        let _ = tell(base, RELAY, updater::CURRENT_VERSION, stats::now());
+    if let Some(relay) = address_book::relay(PATH).filter(|_| released()) {
+        let _ = tell(base, relay, updater::CURRENT_VERSION, stats::now());
     }
 }
 
 /// [`playing`] at `now` to `relay`; the thread that sends, or `None` when it is not time or the player turned it off.
-fn tell(base: &Path, relay: &'static str, version: &'static str, now: u64) -> Option<thread::JoinHandle<()>> {
+fn tell(base: &Path, relay: String, version: &'static str, now: u64) -> Option<thread::JoinHandle<()>> {
     let last = {
         let _one = KEPT.lock().unwrap_or_else(|e| e.into_inner());
         let mut kept = load(base);
@@ -106,7 +103,7 @@ fn tell(base: &Path, relay: &'static str, version: &'static str, now: u64) -> Op
     };
     let base = base.to_owned();
     Some(thread::spawn(move || {
-        let Ok(day) = send(relay, version, last.as_deref()) else { return };
+        let Ok(day) = send(&relay, version, last.as_deref()) else { return };
         let _one = KEPT.lock().unwrap_or_else(|e| e.into_inner());
         let _ = save(&base, &Kept { day: Some(day), ..load(&base) });
     }))
@@ -218,8 +215,8 @@ mod tests {
     }
 
     /// `tell`, waited for; whether a message left.
-    fn told(base: &Path, relay: &'static str, now: u64) -> bool {
-        tell(base, relay, "2.2.0", now).map(|sent| sent.join().unwrap()).is_some()
+    fn told(base: &Path, relay: &str, now: u64) -> bool {
+        tell(base, relay.to_owned(), "2.2.0", now).map(|sent| sent.join().unwrap()).is_some()
     }
 
     #[test]
@@ -317,10 +314,8 @@ mod tests {
     #[test]
     fn without_a_relay_or_in_a_development_build_it_is_off() {
         assert!(!available(), "a test is a development build");
-        assert!(!usable("") && !usable("https://") && !usable("http://relay.example/v1/play"));
-        assert!(usable("https://relay.example/v1/play"));
-        assert!(RELAY.is_empty() || usable(RELAY), "the relay's address is https");
-        assert!(RELAY.is_empty() || RELAY.ends_with("/v1/play"), "the relay's one path (tools/live-count)");
+        #[cfg(not(feature = "real-places"))]
+        assert_eq!(address_book::relay(PATH).as_deref(), Some("https://relay.example/v1/play"), "its one path (tools/live-count)");
         let dir = tempfile::tempdir().unwrap();
         let exe = dir.path().join("release").join("Mandy.exe");
         assert!(!built_here(&exe));
@@ -333,6 +328,7 @@ mod tests {
 
     #[test]
     fn no_test_can_reach_the_teams_relay() {
+        const RELAY: &str = "https://relay.example/v1/play";
         let error = send(RELAY, "2.2.0", None).unwrap_err();
         assert!(error.to_string().starts_with("a test reached for"), "{error}");
         // Nor through the thread a game starts.

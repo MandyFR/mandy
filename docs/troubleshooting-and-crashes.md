@@ -46,7 +46,7 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
   1. When a buffer's `getDimensions` size query shared a uniform heap handle with the buffer's loads.
   2. When compiling pixel shader `cad3ecfdcdcf2a7d` (breakable-glass alpha prepass).
 - **Fix:**
-  1. On the [Releases page](https://git.leonida.now/leonida/mandy/releases), choose the newest **AMD Radeon [Test]** pre-release. Extract its Windows AMD **UPDATE** zip over your existing Leonida installation, or choose **FULL** for a fresh install. See [release channels](releases.md#channels).
+  1. On the [Releases page](https://git.getmandy.ch/Mandy/Mandy/releases), choose the newest **AMD Radeon [Test]** pre-release. Extract its Windows AMD **UPDATE** zip over your existing Leonida installation, or choose **FULL** for a fresh install. See [release channels](releases.md#channels).
   2. **Delete the entire `Leonida\cache` folder** (mandatory — otherwise previously cached DXIL before the translator fix will still be fed to `amdxc64.dll`!).
   3. Launch `series-s.cmd`.
   4. If a specific new shader hash still faults on an experimental AMD driver, you can skip it via `$env:LEONIDA_LEAVE_OUT = '<16-char-hex-hash>'`.
@@ -184,7 +184,7 @@ Match the **`+0x...`** offset after `dll` to the table below:
   - Known quirk when stretching a `3840x2160` Series X swapchain borderless over certain `2560x1440` displays (opening the pause menu temporarily restores it). Borderless is the default start, so this can show without pressing anything.
   - **Workaround:** Play in a window (Windows DWM scales it cleanly without white-out): press `Alt+Enter`, pick it in **`F1` → Display → `Display mode`** (both are kept for the next start), or set `LEONIDA_DISPLAY_MODE=windowed`. Or run `series-s.cmd`.
 - **Missing Voices / Audio During Phone Calls:**
-  - **Fixed in [`v2026.12.05-enhanced-v5`](https://git.leonida.now/leonida/mandy/releases/latest)+** — ported full `DECODE_CONVERT_OPUS` and `CONVERT_PCM` sample-rate conversion (`xapu.dll`) along with XMA2 overlap-buffer carry/resume (`acphal.dll` / `leonida-formats`). Replace `Leonida\bin\leonida.exe` with the latest release.
+  - **Fixed in [`v2026.12.05-enhanced-v5`](https://git.getmandy.ch/Mandy/Mandy/releases/latest)+** — ported full `DECODE_CONVERT_OPUS` and `CONVERT_PCM` sample-rate conversion (`xapu.dll`) along with XMA2 overlap-buffer carry/resume (`acphal.dll` / `leonida-formats`). Replace `Leonida\bin\leonida.exe` with the latest release.
   - *(Note: if the caller icon or subtitles shimmer/flicker while FSR Frame Generation is enabled, try toggling **Frame Generation: Off** in `F1`.)*
 - **Windows Defender Flagging `leonida.exe` / `leonida.zip`:**
   - False positive: `leonida.exe` is an unsigned Rust compatibility layer that maps and patches an Xbox PE executable in memory, which triggers generic heuristic detections. Full GPL-3.0 source is in this repository if you prefer to audit and run `cargo build --release -p leonida` yourself.
@@ -194,7 +194,7 @@ Match the **`+0x...`** offset after `dll` to the table below:
 - **Linux / Proton (`vkd3d-proton`):**
   - There is no Linux package and no `linux/` folder any more: the releases hold the Windows launcher and `mandy-win64.zip` alone, and nobody of the project plays on Linux. What follows is from players who ran earlier versions under Proton; none of it was tried on 2.2.0.
   - Black world/models but UI fine on Linux = Wine's stub `d3dcompiler_47.dll`: `winetricks -q d3dcompiler_47` installs Microsoft's own.
-  - **NVIDIA GPUs with 12 GB VRAM running Series X:** if card memory is exhausted while entering the world, try `LEONIDA_WINE_NO_SPARSE=0` for one run (export it in the shell the game is started from). This restores reserved/tiled buffers; one RTX 5070 12 GB A/B report measured about 0.2–0.6 GiB less whole-card use ([#897](https://git.leonida.now/leonida/mandy/issues/897)). Treat this as a per-system workaround, not a new default: `LEONIDA_WINE_NO_SPARSE=1` remains the NVIDIA Wine default to avoid a known Proton/vkd3d-proton GPU-VA mapping failure (`intermapRegisterDmaMapping`). If that failure appears, switch back to `1`.
+  - **NVIDIA GPUs with 12 GB VRAM running Series X:** if card memory is exhausted while entering the world, try `LEONIDA_WINE_NO_SPARSE=0` for one run (export it in the shell the game is started from). This restores reserved/tiled buffers; one RTX 5070 12 GB A/B report measured about 0.2–0.6 GiB less whole-card use (#897 of the earlier forge). Treat this as a per-system workaround, not a new default: `LEONIDA_WINE_NO_SPARSE=1` remains the NVIDIA Wine default to avoid a known Proton/vkd3d-proton GPU-VA mapping failure (`intermapRegisterDmaMapping`). If that failure appears, switch back to `1`.
   - **AMD RDNA 2 / RADV warm-cache corruption (`#732`):** `LEONIDA_PIPELINE_BLOBS=0` is no longer read (compiled pipelines are always kept as files): if cached blobs are suspected, close leonida and delete `cache\pipelines\blobs-*` (the next start's first start makes them again).
   - **AMD RADV copy queue (opt-in, `#498`):** set `LEONIDA_RADV_TRANSFER_QUEUE=1` (or `RADV_EXPERIMENTAL=transfer_queue`) on Mesa RADV — reported ~2x frame-time improvement on RX 7900 XTX.
   - `Unable to read VR Path Registry ... openvrpaths.vrpath` (`#472`) is harmless on non-VR setups — do not install SteamVR; inspect earlier `play.log` lines for the actual error.
@@ -237,7 +237,7 @@ If your issue isn't solved above, bundle your logs with the following steps. The
    & "C:\path\to\Leonida\bin\leonida.exe" zip-logs
    ```
 2. Find the generated `leonida-logs-<timestamp>.zip` inside **`Leonida\logs\`**.
-3. Open a new issue at **[git.leonida.now/leonida/mandy/issues](https://git.leonida.now/leonida/mandy/issues)** and attach:
+3. Open a new issue at **[git.getmandy.ch/Mandy/Mandy/issues](https://git.getmandy.ch/Mandy/Mandy/issues)** and attach:
    - The `leonida-logs-*.zip` file
    - Your **GPU model + VRAM**, **driver version**, **CPU**, and **RAM** (builds that print the header below already have them in the log)
    - Whether you launched **`series-s.cmd`** or **`series-x.cmd`**

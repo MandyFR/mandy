@@ -499,7 +499,7 @@
         "notice.prepare.try_again": "Grafiktreiber aktualisieren oder Shader-Cache im Launcher leeren, dann neu starten.",
         "notice.rt.not_started": "Raytracing ist nicht gestartet: Licht und Spiegelungen sehen falsch aus.",
         "notice.rt.nothing_built": "Raytracing läuft, aber ohne Szene: Licht und Spiegelungen sehen falsch aus.",
-        "notice.rt.send_logs": "Kommt es wieder, bitte die Logs senden (Launcher, Konsole, Log-Ordner).",
+        "notice.rt.send_logs": "Kommt es wieder, bitte die Logs senden (Launcher, Protokoll, Log-Ordner).",
         "notice.rt.what_to_do": "Andere Programme schließen, Grafiktreiber aktualisieren und das Spiel neu starten.",
         "online.tab": "Online",
         "online.do.host": "Hosten",

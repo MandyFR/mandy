@@ -31,7 +31,19 @@ export const QUICK_ROWS: LayoutRow[] = QUICK_IDS.map((id) => {
 })
 
 /** The sizes the backend accepts (settings.rs), for when the definitions are not there. */
-const RESOLUTIONS = ['3840x2160', '5120x1440', '3440x1440', '2560x1440', '1920x1080', '1664x936', '1280x720']
+const RESOLUTIONS = [
+  '5120x2160',
+  '3840x2160',
+  '5120x1440',
+  '3840x1600',
+  '3440x1440',
+  '3840x1080',
+  '2560x1440',
+  '2560x1080',
+  '1920x1080',
+  '1664x936',
+  '1280x720',
+]
 
 const SHORT_LISTS: Record<string, readonly string[]> = {
   console: ['series-s', 'series-x', PS5_PRO],

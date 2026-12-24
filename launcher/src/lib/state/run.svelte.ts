@@ -1,10 +1,11 @@
 import type { Commands } from '../backend/commands'
 import type { Events, Unlisten } from '../backend/events'
-import type { Config, ProcessKind } from '../backend/types'
+import type { Config, ProcessKind, StartCheck } from '../backend/types'
 import { t } from '../i18n/index.svelte'
 import type { Notify, StoreNotice } from './notify'
 import { parseShadersEnd, type ShadersEnd } from './progress'
 import { reduceRun, type RunEvent, type RunState } from './run'
+import { goneNotice, startQuestions, unmadeWhy, type StartQuestion } from './startCheck'
 import { messageOf } from '../util'
 
 export interface RunDeps {
@@ -19,23 +20,47 @@ export interface RunDeps {
   runBlocked: () => boolean
   /** Runtime packages are installing: no start (PLAY or Compile), as the backend would refuse it; a notice says why. */
   runtimesBusy: () => boolean
+  /** The launcher is installing its own update, and restarts by itself after: no start either. */
+  updating?: () => boolean
   notify: Notify
   /** Awaited before every start (the settings are saved first). */
   beforeStart: () => Promise<void>
+  /** What to ask the player before a start; a check that fails holds no start back. */
+  startCheck?: () => Promise<StartCheck>
+  /** Whether this card uses the runtime package with this id. */
+  usesPackage?: (id: string) => boolean
+  /** Takes the notice with this key away. */
+  withdraw?: (key: string) => void
   /** Called once each time a run that was active ends in ready or failed. */
   onEnded: () => void
   /** Called once each time a run reaches playing (the game is up). */
   onPlaying?: () => void
 }
 
+const QUESTION = 'run.start_question'
+
 const ACTIVE: ReadonlySet<RunState['kind']> = new Set(['starting', 'preparing', 'playing', 'stopping'])
 
-/** The notice of a shader preparation that ended with the pipeline list unmade: one at a time (a newer one replaces it). */
-function shadersEndNotice(end: ShadersEnd): StoreNotice {
+/** PLAY's preparation did not end well, for the reason `why`: the game starts all the same, and stutters. */
+function unmadeNotice(why: string): StoreNotice {
+  const body = `${unmadeWhy(why)} ${t('run.unmade.body')}`
+  return { tone: 'warn', title: t('run.unmade.title'), body, key: 'run.unmade' }
+}
+
+/**
+ * The notice of a shader preparation that ended with the pipeline list unmade, with the reason the game gave: one at a
+ * time (a newer one replaces it).
+ */
+function shadersEndNotice(end: ShadersEnd, why?: string | null): StoreNotice {
   const key = 'run.shaders_end'
   switch (end) {
     case 'failed':
-      return { tone: 'warn', title: t('setup.shaders.end.failed'), body: t('setup.shaders.end.failed_body'), key }
+      return {
+        tone: 'warn',
+        title: t('setup.shaders.end.failed'),
+        body: why ? `${unmadeWhy(why)} ${t('setup.shaders.end.failed_body')}` : t('setup.shaders.end.failed_body'),
+        key,
+      }
     case 'stopped':
       return { tone: 'info', title: t('setup.shaders.end.stopped'), body: t('setup.shaders.end.stopped_body'), key }
     case 'gave_up':
@@ -44,7 +69,7 @@ function shadersEndNotice(end: ShadersEnd): StoreNotice {
       return {
         tone: 'warn',
         title: t('setup.shaders.end.not_started'),
-        body: t('setup.shaders.end.not_started_body'),
+        body: why ? unmadeWhy(why) : t('setup.shaders.end.not_started_body'),
         key,
       }
   }
@@ -63,6 +88,10 @@ export class RunStore {
   #requesting = $state(false)
   /** The settings are being saved before a start: nothing runs yet, so a stop only calls the start off. */
   #saving = $state(false)
+  /** What the player said to start with anyway (`StartQuestion.about`). */
+  readonly #accepted: string[] = []
+  /** This run's reason for its shaders not prepared was told. */
+  #unmadeTold = false
   /** Counts stop() requests: a refusal speaks only for the latest one (an older run's late refusal is ignored). */
   #stopRequest = 0
   readonly #deps: RunDeps
@@ -134,7 +163,11 @@ export class RunStore {
       // A shader preparation that left the pipeline list unmade ends well all the same (its process exits 0): PC SETUP
       // goes back to "Not compiled yet", and the notice says why.
       const end = status.kind === 'shaders' && !status.active ? parseShadersEnd(status.message) : null
-      if (end) this.#deps.notify(shadersEndNotice(end))
+      if (end) this.#deps.notify(shadersEndNotice(end, status.unmadeWhy))
+      if (status.kind === 'play' && status.unmadeWhy && !this.#unmadeTold) {
+        this.#deps.notify(unmadeNotice(status.unmadeWhy))
+      }
+      this.#unmadeTold = status.active && (this.#unmadeTold || !!status.unmadeWhy)
     })
     let offLog: Unlisten
     try {
@@ -153,21 +186,60 @@ export class RunStore {
     }
   }
 
+  async #check(): Promise<StartCheck | null> {
+    try {
+      return (await this.#deps.startCheck?.()) ?? null
+    } catch {
+      return null
+    }
+  }
+
+  /** Says which files of the packages this card uses are not there, once a start. */
+  #tellGone(check: StartCheck): void {
+    const { usesPackage = () => true } = this.#deps
+    const files = check.gone.filter((gone) => usesPackage(gone.package)).map((gone) => gone.file)
+    if (files.length === 0) return
+    const folder = this.#deps.config().paths.leonidaExe.replace(/[\\/][^\\/]+$/, '')
+    this.#deps.notify(goneNotice(files, folder))
+  }
+
+  /** Asks it in a notice: its button starts all the same. */
+  #ask(question: StartQuestion, kind: 'play' | 'shaders'): void {
+    const go = (): void => {
+      this.#accepted.push(question.about)
+      void (kind === 'play' ? this.play() : this.prepare())
+    }
+    this.#deps.notify({
+      tone: 'warn',
+      title: question.title,
+      body: question.body,
+      key: QUESTION,
+      actions: [{ label: t('start.anyway'), onclick: go }],
+    })
+  }
+
   async #start(kind: 'play' | 'shaders'): Promise<void> {
     if (this.#requesting || (this.#state.kind !== 'ready' && this.#state.kind !== 'failed')) return
     if (this.#deps.runtimesBusy()) {
       this.#deps.notify({ tone: 'warn', title: t('play.notice.runtimes_busy'), key: 'run.runtimes_busy' })
       return
     }
+    if (this.#deps.updating?.()) {
+      this.#deps.notify({ tone: 'warn', title: t('play.notice.updating'), key: 'run.updating' })
+      return
+    }
+    this.#deps.withdraw?.(QUESTION)
     this.#requesting = true
     this.#saving = true
     this.#error = null
     // PLAY says Starting at once: the settings save before the start can take a while (a slow or busy disk).
     this.#dispatch({ type: 'start-requested' })
     const stops = this.#stopRequest
+    let check: StartCheck | null = null
     try {
       try {
         await this.#deps.beforeStart()
+        if (this.#deps.startCheck) check = await this.#check()
       } catch (error) {
         const message = messageOf(error)
         const stopped = this.#kindNow() === 'stopping'
@@ -182,6 +254,16 @@ export class RunStore {
       if (this.#stopRequest !== stops) {
         this.#dispatch({ type: 'start-cancelled' })
         return
+      }
+      if (check) {
+        // The first question the player did not answer yet.
+        const question = startQuestions(check).find(({ about }) => !this.#accepted.includes(about))
+        if (question) {
+          this.#dispatch({ type: 'start-held' })
+          this.#ask(question, kind)
+          return
+        }
+        if (kind === 'play') this.#tellGone(check)
       }
       // An end status that came during the save (nothing of this run was running) does not stand for the run starting now.
       this.#dispatch({ type: 'start-requested' })

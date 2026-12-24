@@ -4,12 +4,15 @@
   import { LAUNCH_FIELDS } from '../../lib/settings/fields'
   import type { LayoutOption, LayoutRow } from '../../lib/settings/layout'
   import { holdOf, offeredUnder } from '../../lib/settings/holds'
-  import { PS5_PRO, hasDlss, ps5ProTooHeavy } from '../../lib/settings/profile'
+  import { PS5_PRO, ps5ProTooHeavy } from '../../lib/settings/profile'
   import { renderSize } from '../../lib/settings/renderSize'
   import {
     advancedWrongParts,
+    dittoMissing,
+    hasDlss,
     isNvidiaOrUnknown,
     mfgUnlockerShown,
+    offeredWithDitto,
     pastTwoTimes,
     settingValue,
     xefgTwoTimesOnly,
@@ -17,6 +20,7 @@
   import { useStores } from '../../lib/state/context'
   import { zoomCap } from '../../lib/state/zoom'
   import { advisedLabel, recommendedSetup, rowAdvice } from '../../lib/state/recommended'
+  import { displayChoices } from '../../lib/state/displayChoices'
   import { commitRow, type RowInput } from '../../lib/state/settingsActions'
   import {
     definitionOfRow,
@@ -43,8 +47,10 @@
   import Stepper from '../../lib/ui/Stepper.svelte'
   import Switch from '../../lib/ui/Switch.svelte'
   import ClearCacheButton from './ClearCacheButton.svelte'
+  import GivenZipButton from './GivenZipButton.svelte'
   import type { Help } from './help.svelte'
   import PathRow from './PathRow.svelte'
+  import PlaytimeButton from './PlaytimeButton.svelte'
   import Row from './Row.svelte'
   import ShortcutsButton from './ShortcutsButton.svelte'
   import { useTouch } from './saveContext'
@@ -92,6 +98,11 @@
   // A setting the game holds because the picture breaks above: the choices above are not shown.
   const hold = $derived(row.source.kind === 'setting' ? holdOf(row.source.key, ctx.config.launch.advanced) : null)
 
+  // DittoSR chosen while its file is not there: the game does without it.
+  const noDitto = $derived(
+    row.source.kind === 'setting' ? dittoMissing(row.source.key, String(current.value), stores.ditto.current) : null,
+  )
+
   const ps5Pro = $derived(row.id === 'console' && current.value === PS5_PRO)
 
   /** What must be seen without asking for help: why the setting cannot be used, or what stands in its way. */
@@ -100,13 +111,15 @@
       ? t(row.off)
       : xefgNote
         ? t('settings.upscaling.xefg.two_times')
-        : noProfile
-          ? t('settings.paths.nvProfile.not_nvidia')
-          : ps5Pro && ps5ProTooHeavy(stores.hardware.current)
-            ? t('settings.graphics.console.ps5_pro.memory')
-            : capped !== null
-              ? t('settings.paths.uiSize.capped', { pct: Math.round(capped * 100) })
-              : '',
+        : noDitto
+          ? t(noDitto)
+          : noProfile
+            ? t('settings.paths.nvProfile.not_nvidia')
+            : ps5Pro && ps5ProTooHeavy(stores.hardware.current)
+              ? t('settings.graphics.console.ps5_pro.memory')
+              : capped !== null
+                ? t('settings.paths.uiSize.capped', { pct: Math.round(capped * 100) })
+                : '',
   )
   /** What the setting does. PS5 Pro says what it is, and what else it sets. */
   const hint = $derived(
@@ -147,14 +160,17 @@
 
   const choices = $derived.by((): Choice[] => {
     if (row.source.kind === 'setting') {
+      const { key } = row.source
       const of = row.control === 'stepper' ? stepChoices : settingChoices
-      const list = of(row.source.key, ctx.definitions, text).map(withName)
+      const list = of(key, ctx.definitions, text)
+        .filter((choice) => offeredWithDitto(key, choice.value, text, stores.ditto.current))
+        .map(withName)
       if (hold) return list.filter((choice) => offeredUnder(hold, choice.value))
       if (!xefgTwoTimes) return list
       const why = t('settings.upscaling.xefg.two_times')
       return list.map((choice) => (pastTwoTimes(choice.value) ? { ...choice, disabled: true, title: why } : choice))
     }
-    return (row.options ?? []).map((option) => {
+    const own = (row.options ?? []).map((option) => {
       // "Game default" says which mode the game's F1 menu keeps.
       const kept = f1 !== null && option.value === 'default' ? row.options?.find((o) => o.value === f1) : undefined
       return {
@@ -162,6 +178,8 @@
         label: kept ? t('settings.f1.default_kept', { default: named(option), value: named(kept) }) : named(option),
       }
     })
+    if (row.id !== 'gameDisplay') return own
+    return [...own, ...displayChoices(ctx.config.launch, stores.displays.current)]
   })
 
   function commit(input: RowInput): void {
@@ -271,6 +289,8 @@
         const option = row.options?.find((o) => o.value === String(value))
         return option ? named(option) : String(value)
       }
+      case 'f1':
+        return yesNo(false)
       case 'app':
         if (source.key === 'theme') return t(THEME_DEFAULT)
         if (source.key === 'minimizeWhilePlaying') return yesNo(false)
@@ -284,6 +304,7 @@
   function reset(): void {
     const { source } = row
     if (source.kind === 'setting') commit('default')
+    else if (source.kind === 'f1') commit(false)
     else if (source.kind === 'launch') commit(ctx.defaultLaunch[source.key])
     else if (source.kind === 'app') {
       const values: Record<typeof source.key, RowInput> = {
@@ -392,6 +413,10 @@
       <ClearCacheButton />
     {:else if row.source.kind === 'action' && row.source.key === 'shortcuts'}
       <ShortcutsButton />
+    {:else if row.source.kind === 'action' && row.source.key === 'playtime'}
+      <PlaytimeButton />
+    {:else if row.source.kind === 'action' && row.source.key === 'givenZip'}
+      <GivenZipButton />
     {:else}
       <Button
         variant="ghost"
@@ -406,6 +431,9 @@
     {/if}
   {/if}
   {#snippet foot()}
+    {#if row.id === 'givenZip' && !stores.knowsPlaces}
+      <p class="note">{t('update.error.no_places')}</p>
+    {/if}
     {#if wrongParts.length > 0}
       <p class="wrong">{t('settings.advanced.raw.wrong', { parts: wrongParts.join('; ') })}</p>
     {/if}
@@ -413,6 +441,10 @@
 </Row>
 
 <style>
+  .note {
+    font-size: var(--fs-hint);
+    color: var(--mute);
+  }
   /* Read by screen readers only: the button's name says which profile it applies. */
   .sr {
     position: absolute;

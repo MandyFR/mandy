@@ -25,12 +25,15 @@ const TABS = Object.keys(SETTINGS_LAYOUT) as SettingsTabId[]
 const rowsOf = (tab: SettingsTabId): LayoutRow[] => SETTINGS_LAYOUT[tab].flatMap((section) => section.rows)
 const allRows = TABS.flatMap((tab) => rowsOf(tab).map((row) => ({ tab, row })))
 
-// The definitions of crates/leonida-game/src/settings.rs: `key: "x"` of a Setting and the first argument of untested("x", ...).
+// The definitions of crates/leonida-game/src/settings.rs: `key: "x"` of a Setting and the first argument of
+// untested(...), spelled out or a constant of that file.
 const rust = readFileSync(join(process.cwd(), '..', 'crates', 'leonida-game', 'src', 'settings.rs'), 'utf8')
+const list = rust.slice(rust.indexOf('pub const SETTINGS'))
+const named = new Map([...rust.matchAll(/^pub const (\w+): &str = "([a-z0-9_]+)";/gm)].map((m) => [m[1]!, m[2]!]))
 const definitionKeys = [
-  ...rust.matchAll(/^\s*key: "([a-z0-9_]+)",/gm),
-  ...rust.matchAll(/^\s*untested\("([a-z0-9_]+)",/gm),
-].map((m) => m[1]!)
+  ...list.matchAll(/^\s*key: "([a-z0-9_]+)",/gm),
+  ...list.matchAll(/^\s*untested\((?:"([a-z0-9_]+)"|([A-Z_]+)),/gm),
+].map((m) => m[1] ?? named.get(m[2]!)!)
 
 const def = (key: string): Definition => ({
   key,
@@ -50,17 +53,36 @@ describe('the tabs', () => {
   test('hold their sections, in order', () => {
     const titles = Object.fromEntries(TABS.map((tab) => [tab, SETTINGS_LAYOUT[tab].map((s) => s.id)]))
     expect(titles).toEqual({
-      image: ['quality', 'smoothness', 'post_processing'],
-      display: ['screen'],
+      image: ['quality', 'smoothness', 'textures', 'post_processing'],
+      display: ['screen', 'hdr'],
       paths: ['folders', 'in_game', 'driver'],
-      launcher: ['appearance', 'behaviour'],
-      advanced: ['engine', 'overrides', 'launch_options'],
+      launcher: ['appearance', 'behaviour', 'updates'],
+      advanced: [
+        'engine',
+        'memory',
+        'smooth',
+        'fine_tuning',
+        'warp',
+        'detail',
+        'light',
+        'effects',
+        'streets',
+        'colors',
+        'finish',
+        'film',
+        'wide',
+        'menu',
+        'camera',
+        'overrides',
+        'launch_options',
+      ],
     })
   })
   test('every section has rows and a title that ends with its id', () => {
     for (const tab of TABS) {
       for (const section of SETTINGS_LAYOUT[tab]) {
-        expect(section.rows.length).toBeGreaterThan(0)
+        expect(section.rows.length + (section.keys?.length ?? 0), section.id).toBeGreaterThan(0)
+        if (tab !== 'advanced') expect(section.keys, section.id).toBeUndefined()
         expect(section.title).toMatch(new RegExp(`^settings\\.(?:\\w+\\.)?section\\.${section.id}$`))
       }
     }
@@ -101,23 +123,56 @@ describe('the rows', () => {
     expect(rows.find((r) => r.source.key === 'countPlays')!.control).toBe('switch')
     expect(rows.find((r) => r.source.key === 'theme')!.control).toBe('themes')
   })
-  test('Display mode and HDR are launch rows of Display, the game’s default first', () => {
+  test('Display mode is a launch row of Display, the game’s default first; HDR is the game’s own setting, the one of F1', () => {
     const display = rowsOf('display')
-    expect(display.map((r) => r.id)).toEqual(['displayMode', 'resolution', 'frame_rate', 'hdr', 'gamma'])
-    const [mode, , , hdr] = display
+    expect(display.map((r) => r.id)).toEqual([
+      'displayMode',
+      'gameDisplay',
+      'resolution',
+      'frame_rate',
+      'sync_interval',
+      'gamma',
+      'hdr',
+      'hdr_brightness',
+      'hdr_peak_brightness',
+      'hdr_black_level',
+      'hdr_paper_white',
+    ])
+    const mode = display.find((r) => r.id === 'displayMode')
+    const hdr = display.find((r) => r.id === 'hdr')
     expect(mode).toMatchObject({ source: { kind: 'launch', key: 'displayMode' }, control: 'segmented' })
-    expect(hdr).toMatchObject({ source: { kind: 'launch', key: 'hdr' }, control: 'switch' })
+    expect(hdr).toMatchObject({ source: { kind: 'setting', key: 'hdr' }, control: 'switch' })
+    expect(definitionKeys).toContain('hdr')
     expect(mode!.options!.map((o) => o.value)).toEqual(['default', 'borderless', 'windowed'])
-    expect([mode!.hint, hdr!.hint]).toEqual(['settings.graphics.displayMode.hint', 'settings.graphics.hdr.hint'])
+    expect([mode!.hint, hdr!.hint]).toEqual(['settings.graphics.displayMode.hint', 'setting.hdr.hint'])
   })
   test('the trainer menu (F4) is the setting row of Game & Paths › In game, off by default in settings.rs', () => {
     const inGame = SETTINGS_LAYOUT.paths.find((section) => section.id === 'in_game')!.rows
     expect(inGame.map((r) => [r.id, r.source, r.control])).toEqual([
-      ['skipIntro', { kind: 'launch', key: 'skipIntro' }, 'switch'],
+      ['skipIntro', { kind: 'f1', key: 'skip_intro' }, 'switch'],
       ['trainer', { kind: 'setting', key: 'trainer' }, 'switch'],
     ])
     expect(definitionKeys).toContain('trainer')
     expect(rust).toMatch(/Target::Trainer => Some\("off"\)/)
+  })
+  test('the detail of textures is with the picture’s quality, seen without scrolling: it is what 8 GB cards lower', () => {
+    const rows = SETTINGS_LAYOUT.image.find((section) => section.id === 'quality')!.rows
+    expect(rows.slice(0, 4).map((r) => r.id)).toEqual(['console', 'upscaler', 'upscaler_mode', 'texture_detail'])
+  })
+  test('the other textures are together on Image: the game’s own sharpness (the one of F1), the 16x filtering', () => {
+    const rows = SETTINGS_LAYOUT.image.find((section) => section.id === 'textures')!.rows
+    expect(rows.map((r) => [r.source, r.control])).toEqual([
+      [{ kind: 'setting', key: 'texture_sharpness' }, 'segmented'],
+      [{ kind: 'setting', key: 'anisotropic_16' }, 'switch'],
+    ])
+    expect(rust).toMatch(
+      /TEXTURE_SHARPNESS: &\[Choice\] = &\[c\("off", 0\.0\), c\("soft", 1\.0\), c\("full", 2\.0\)\];/,
+    )
+    expect(rust).toMatch(/Target::TextureSharpness => Some\("soft"\)/)
+    expect(rust).toMatch(/Target::Anisotropic16 => Some\("on"\)/)
+    // The launcher's own option of that name, passed as LEONIDA_MIP_BIAS until 2.2.0, is gone: one row says it.
+    const named = allRows.filter(({ row }) => en[row.label as keyof typeof en] === 'Texture sharpness')
+    expect(named.map(({ row }) => row.id)).toEqual(['texture_sharpness'])
   })
   test('the two buttons of "Driver and cache" are action rows: no value, no options', () => {
     const driver = SETTINGS_LAYOUT.paths.find((section) => section.id === 'driver')!.rows
@@ -150,12 +205,13 @@ describe('the rows', () => {
     // PS5 Pro is no console the backend knows: the Series X with one line of settings.ini (`graphicsPreset`).
     expect(values('console')).toEqual([...LAUNCH_FIELDS.find((f) => f.key === 'console')!.choices!, 'ps5-pro'])
     expect(values('dlssPreset')).toEqual(LAUNCH_FIELDS.find((f) => f.key === 'dlssPreset')!.choices)
-    expect(values('textureSharpness')).toEqual(LAUNCH_FIELDS.find((f) => f.key === 'textureSharpness')!.choices)
     expect(values('displayMode')).toEqual(LAUNCH_FIELDS.find((f) => f.key === 'displayMode')!.choices)
     expect(values('workers')).toEqual(LAUNCH_FIELDS.find((f) => f.key === 'subrenderWorkers')!.choices)
     expect(values('language')).toEqual(['', 'en', 'fr', 'es', 'pt', 'de', 'ru'])
     expect(values('uiSize')).toEqual(['auto', '90', '100', '115', '130'])
-    expect(values('resolution')[0]).toBe('default')
+    // Every size the game has, in its order: one chosen in F1 has its name here too.
+    const sizes = /key: "resolution",[\s\S]*?choices: &\[([\s\S]*?)\n {8}\]/.exec(list)![1]!
+    expect(values('resolution')).toEqual(['default', ...[...sizes.matchAll(/c\("(\w+)"/g)].map((m) => m[1]!)])
   })
 })
 
@@ -216,6 +272,46 @@ describe('dependencies', () => {
             ).toBe(getFieldDimState(id, values).disabled)
           }
         }
+      }
+    }
+  })
+})
+
+describe('the headings of Advanced', () => {
+  const keyed = SETTINGS_LAYOUT.advanced.flatMap((section) => section.keys ?? [])
+
+  test('name keys settings.rs has, each once, that no row shows', () => {
+    const unplaced = new Set(unplacedDefinitions(definitionKeys.map(def)).map((d) => d.key))
+    expect(new Set(keyed).size).toBe(keyed.length)
+    for (const key of keyed) expect(unplaced.has(key), key).toBe(true)
+  })
+  test('are those of the game’s F1 menu, in its words', () => {
+    const f1 = (lang: string) =>
+      (
+        JSON.parse(readFileSync(join(process.cwd(), '..', 'locales', `${lang}.json`), 'utf8')) as {
+          messages: Record<string, string>
+        }
+      ).messages
+    const own = ['engine', 'overrides', 'launch_options']
+    const headings = [...SETTINGS_LAYOUT.advanced, ...SETTINGS_LAYOUT.display]
+      .filter((section) => section.id !== 'screen' && !own.includes(section.id))
+      .map((section) => [section.title, `look.section.${section.id === 'fine_tuning' ? 'engine' : section.id}`])
+    expect(headings).toHaveLength(15)
+    for (const [lang, table] of Object.entries({ en, fr, de, es, 'pt-BR': pt, ru } as Record<string, object>)) {
+      const words = f1(lang)
+      for (const [title, id] of headings)
+        expect((table as Record<string, string>)[title!], `${lang}: ${id}`).toBe(words[id!])
+    }
+  })
+  test('hold what F1 has under the same one', () => {
+    const look = readFileSync(
+      join(process.cwd(), '..', 'crates', 'leonida-hle', 'src', 'settings', 'look.rs'),
+      'utf8',
+    ).replace(/\s+/g, ' ')
+    for (const { id, keys } of SETTINGS_LAYOUT.advanced) {
+      for (const key of keys ?? []) {
+        const of = new RegExp(`"look\\.section\\.${id}", ?&\\[([^\\]]*)\\]`).exec(look)?.[1]
+        expect(of, `${id}: ${key}`).toContain(`"${key}"`)
       }
     }
   })
@@ -320,13 +416,10 @@ describe('texts', () => {
     )
     expect(en['setting.upscaler_mode.off']).toBe('Only when an upscaler is on')
   })
-  test('Display mode says that Game default keeps the game’s own choice and a choice here wins; HDR is off or on', () => {
+  test('Display mode says that Game default keeps the game’s own choice and a choice here wins', () => {
     expect(en['settings.graphics.displayMode.option.default']).toBe('Game default')
     expect(en['settings.graphics.displayMode.hint']).toBe(
       '“Game default” keeps the choice you make in the game (F1 or Alt+Enter). “Borderless” or “Windowed” here always wins over it. Applies at the next start.',
-    )
-    expect(en['settings.graphics.hdr.hint']).toBe(
-      'HDR10 needs Windows HDR on an HDR display; otherwise the game stays SDR. Applies at the next start.',
     )
   })
   test('de, es, pt and ru are empty only where English is empty, for every referenced id', () => {

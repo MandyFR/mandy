@@ -13,6 +13,8 @@ use tauri::{AppHandle, Emitter};
 use tempfile::NamedTempFile;
 use zip::ZipArchive;
 
+use crate::partial::{Remote, Told};
+
 const MAX_DOWNLOAD: u64 = 512 * 1024 * 1024;
 const MAX_MEMBER: u64 = 192 * 1024 * 1024;
 
@@ -109,6 +111,9 @@ struct Package {
     signer: Option<&'static str>,
 }
 
+/// NVIDIA's own repository, at the commit of DLSS 310.9.16.
+const NVIDIA_DLSS: &str = "https://github.com/NVIDIA/DLSS/raw/9981c6350dc58c0ce21f024fd65e31e851c31689/lib/Windows_x86_64/rel";
+
 const PACKAGES: &[Package] = &[
     Package {
         id: "agility",
@@ -167,9 +172,7 @@ const PACKAGES: &[Package] = &[
         title: "NVIDIA DLSS 310.9.16",
         detail: "DLSS upscaling and frame generation for GeForce RTX.",
         folder: "dlss",
-        source: Source::Files {
-            base: "https://github.com/NVIDIA/DLSS/raw/9981c6350dc58c0ce21f024fd65e31e851c31689/lib/Windows_x86_64/rel",
-        },
+        source: Source::Files { base: NVIDIA_DLSS },
         members: &[
             Member::new(
                 "nvngx_dlss.dll",
@@ -259,7 +262,7 @@ const PACKAGES: &[Package] = &[
     Package {
         id: "dlss-nr",
         title: "NVIDIA DLSS 5 Neural Rendering",
-        detail: "NVIDIA's nvngx_dlssnr.dll for DLSS 5 (Neural Rendering) on GeForce RTX 50, taken from NVIDIA's RTX Remix 1.6.1 release (557 MB download, 254 MB kept) and not redistributed by the launcher. Downloaded only on request.",
+        detail: "NVIDIA's nvngx_dlssnr.dll for DLSS 5 (Neural Rendering) on GeForce RTX 50, taken from NVIDIA's RTX Remix 1.6.1 release (188 MB download, 254 MB kept) and not redistributed by the launcher. Downloaded only on request.",
         folder: "dlssnr",
         source: Source::Archive {
             url: RTX_REMIX_URL,
@@ -277,7 +280,7 @@ const PACKAGES: &[Package] = &[
     Package {
         id: "dlss-latewarp",
         title: "NVIDIA Reflex 2 Frame Warp 310.7",
-        detail: "NVIDIA's nvngx_latewarp.dll, used only by Frame Warp (off by default, F1 > Frames). Downloaded from a third-party repository, not from NVIDIA or Mandy; its SHA-256 and NVIDIA signature are checked. Downloaded only on request.",
+        detail: "NVIDIA's nvngx_latewarp.dll, used only by Frame Warp (off by default, F1 > Advanced). Downloaded from a third-party repository, not from NVIDIA or Mandy; its SHA-256 and NVIDIA signature are checked. Downloaded only on request.",
         folder: "dlss",
         source: Source::Files {
             base: "https://github.com/skuza-oss/vodka-runtimes/releases/download/latewarp-310.7",
@@ -297,7 +300,7 @@ const PACKAGES: &[Package] = &[
     Package {
         id: "dlss-nr-compat",
         title: "DLSS 5 Neural Rendering, compatibility build (unsigned, third-party, experimental, RTX 20/30/40)",
-        detail: "A compatibility build (310.9.16) of nvngx_dlssnr.dll that NVIDIA did not sign, made by third parties, for DLSS 5 (Neural Rendering) on GeForce RTX 20, 30 and 40 cards. Experimental. The game loads it itself, from its own folder, only if its SHA-256 is the one pinned here. Taken from a third-party release (745 MB download; the archive is deleted) and not redistributed by the launcher. Downloaded only on request.",
+        detail: "A compatibility build (310.9.16) of nvngx_dlssnr.dll that NVIDIA did not sign, made by third parties, for DLSS 5 (Neural Rendering) on GeForce RTX 20, 30 and 40 cards. Experimental. The game loads it itself, from its own folder, only if its SHA-256 is the one pinned here. Taken from a third-party release (192 MB download) and not redistributed by the launcher. Downloaded only on request.",
         folder: "dlss-nr-compat",
         source: Source::Archive {
             url: DLSS_NR_COMPAT_URL,
@@ -375,6 +378,25 @@ const PACKAGES: &[Package] = &[
         on_request: false,
         license: None,
         signer: None,
+    },
+    // Apart from `dlss`, which stays ready without it, and last: the packages install in this order and a failure stops
+    // the rest. On an RTX card it installs by itself, as F1 can turn the option on where the launcher cannot help.
+    // Without it NGX takes the driver's copy, whatever its version, or has none.
+    Package {
+        id: "dlss-rr",
+        title: "NVIDIA DLSS Ray Reconstruction 310.9.16",
+        detail: "The file DLSS Ray Reconstruction needs on NVIDIA RTX cards (nvngx_dlssd.dll, 48 MB download). The option itself is off by default.",
+        folder: "dlss",
+        source: Source::Files { base: NVIDIA_DLSS },
+        members: &[Member::new(
+            "nvngx_dlssd.dll",
+            "",
+            "b49435ae346f227feafe7bbe937d88277ea0ee7323975ec06488f377fdb46cee",
+        )
+        .sized(48_343_664)],
+        on_request: false,
+        license: None,
+        signer: Some("NVIDIA Corporation"),
     },
 ];
 
@@ -484,6 +506,32 @@ fn status(root: &Path, package: &Package) -> Status {
     }
 }
 
+/// A package's file that the game will not find.
+#[derive(Debug, PartialEq, Serialize)]
+pub struct Gone {
+    package: &'static str,
+    /// Under leonida.exe's folder: `dlss\nvngx_dlss.dll`.
+    file: String,
+}
+
+/// The first DLL of each package that is in neither place the game takes it from. A package installed only on request
+/// counts while something of it is there: it was installed.
+pub fn gone(root: &Path, game_dir: &Path) -> Vec<Gone> {
+    let found = |package: &Package, name: &str| {
+        crate::process::resolve_runtime_dir(root, game_dir, package.folder, name).is_some()
+    };
+    let installed = |package: &Package| !package.on_request || package.members.iter().any(|m| found(package, m.name));
+    PACKAGES
+        .iter()
+        .filter(|package| installed(package))
+        .filter_map(|package| {
+            let member = package.members.iter().find(|m| m.name.ends_with(".dll") && !found(package, m.name))?;
+            let file = Path::new(package.folder).join(member.name).display().to_string();
+            Some(Gone { package: package.id, file })
+        })
+        .collect()
+}
+
 pub fn list(root: Option<&Path>) -> Vec<Status> {
     PACKAGES
         .iter()
@@ -541,6 +589,17 @@ pub(crate) fn fetch<F: Write + Seek>(
     on_progress: &mut dyn FnMut(u64, Option<u64>),
 ) -> Result<F> {
     fetch_up_to(client, url, name, file, MAX_DOWNLOAD, on_progress)
+}
+
+/// `error` of a download, with the code the window has a sentence for when nobody answered, or no longer: this PC has no
+/// internet, or the site is out. A site that answered that it has no such file keeps its own words.
+pub fn told_offline(error: anyhow::Error) -> anyhow::Error {
+    let unanswered = error.chain().any(|cause| {
+        // What stops in the middle comes as an I/O error that holds the other.
+        let inside = cause.downcast_ref::<std::io::Error>().and_then(|io| io.get_ref()?.downcast_ref::<reqwest::Error>());
+        cause.downcast_ref::<reqwest::Error>().or(inside).is_some_and(|error| !error.is_status())
+    });
+    if unanswered { error.context("[offline] Nobody answers") } else { error }
 }
 
 /// `fetch` with at most `limit` bytes.
@@ -642,6 +701,34 @@ fn extract<'a>(
                 .by_name(member.in_archive)
                 .with_context(|| format!("Finding {} in the runtime archive", member.in_archive))?;
             Ok((member, stage(entry, parent, member)?))
+        })
+        .collect()
+}
+
+/// As [`extract`], from an archive still on its server: only what holds `members` is downloaded, and `on_progress` is told
+/// how much of it. Each file is checked against its own pins.
+fn extract_parts<'a>(
+    remote: Remote<'_>,
+    parent: &Path,
+    members: &'a [Member],
+    on_progress: &mut dyn FnMut(u64, Option<u64>),
+) -> Result<Staged<'a>> {
+    let received = remote.received();
+    let mut archive = ZipArchive::new(remote).context("Opening the runtime archive")?;
+    let mut total = received.get();
+    for member in members {
+        let entry = archive
+            .by_name(member.in_archive)
+            .with_context(|| format!("Finding {} in the runtime archive", member.in_archive))?;
+        total += entry.compressed_size();
+    }
+    let mut last = Instant::now();
+    members
+        .iter()
+        .map(|member| {
+            let inner = archive.by_name(member.in_archive)?;
+            let told = Told { inner, received: received.clone(), total, last: &mut last, on_progress: &mut *on_progress };
+            Ok((member, stage(told, parent, member)?))
         })
         .collect()
 }
@@ -807,6 +894,14 @@ fn install_into(app: &AppHandle, client: &Client, package: &Package, current: &S
     let dir = dir.to_owned();
     let staged = match package.source {
         Source::Archive { url, pin, size } => {
+            let mut told = |bytes, total| progress(app, package, "Downloading the files needed", bytes, total);
+            let parts = Remote::at(client, url).and_then(|remote| extract_parts(remote, &dir, package.members, &mut told));
+            // A server without parts, or a connection that failed in one: the whole archive, as ever.
+            if let Ok(staged) = parts {
+                check_signers(&staged, package.signer, authenticode_signer)?;
+                progress(app, package, "Installing verified files", 0, None);
+                return commit(&dir, staged);
+            }
             let file = download(
                 app,
                 client,
@@ -945,6 +1040,30 @@ mod tests {
         fs::write(dir.join(name), body).unwrap();
     }
 
+    /// A DLL is gone when it is in neither folder the game looks in; a package on request only once installed.
+    #[test]
+    fn a_dll_that_went_is_told_by_package() {
+        let (root, game) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        for package in PACKAGES.iter().filter(|package| !package.on_request) {
+            for member in package.members {
+                write_member(&root.path().join(package.folder), member.name, b"x");
+            }
+        }
+        let gone = || gone(root.path(), game.path()).into_iter().map(|g| (g.package, g.file)).collect::<Vec<_>>();
+        assert_eq!(gone(), [], "XeSS, DLSS 5 and Frame Warp were never asked for");
+        fs::remove_file(root.path().join("dlss/nvngx_dlss.dll")).unwrap();
+        fs::remove_file(root.path().join("streamline/sl.common.dll")).unwrap();
+        let file = |folder: &str, name: &str| Path::new(folder).join(name).display().to_string();
+        assert_eq!(gone(), [("dlss", file("dlss", "nvngx_dlss.dll")), ("streamline", file("streamline", "sl.common.dll"))]);
+        // The game takes it from its own folder too.
+        write_member(&game.path().join("bin").join("dlss"), "nvngx_dlss.dll", b"x");
+        write_member(&root.path().join("xess"), "LICENSE.txt", b"x");
+        assert_eq!(gone(), [("xess", file("xess", "libxess_fg.dll")), ("streamline", file("streamline", "sl.common.dll"))]);
+        // Files other than DLLs are not what the game misses.
+        fs::remove_file(root.path().join("LICENSE.txt")).unwrap();
+        assert_eq!(gone().len(), 2);
+    }
+
     #[test]
     fn dlss_package_carries_frame_generation_beside_upscaling() {
         let dlss = lookup("dlss").unwrap();
@@ -1029,6 +1148,106 @@ mod tests {
         let mut cursor = writer.finish().unwrap();
         cursor.set_position(0);
         cursor
+    }
+
+    /// Only the parts that hold the files asked for are downloaded, and each file is still checked against its pin.
+    #[test]
+    fn files_come_out_of_an_archive_on_a_server_without_the_rest() {
+        const ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let noise: Vec<u8> = (0..3_000_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+        let archive = zip_of(&[("big/first.bin", &noise), ("bin/libxell.dll", b"abc"), ("big/last.bin", &noise)]).into_inner();
+        let (members, wrong) =
+            ([Member::new("libxell.dll", "bin/libxell.dll", ABC)], [Member::new("libxell.dll", "big/last.bin", ABC)]);
+        let temp = tempfile::tempdir().unwrap();
+        let take = |members: &'static [Member], cut| {
+            let (remote, asked) = crate::partial::tests::served(archive.clone(), 4096, cut);
+            let (received, mut told) = (remote.received(), Vec::new());
+            let staged = extract_parts(remote, temp.path(), members, &mut |bytes, total| told.push((bytes, total)));
+            (staged, received.get(), asked.borrow().len(), told)
+        };
+        let members: &'static [Member] = Box::leak(Box::new(members));
+        let (staged, received, asked, told) = take(members, None);
+        commit(temp.path(), staged.unwrap()).unwrap();
+        assert_eq!(fs::read(temp.path().join("libxell.dll")).unwrap(), b"abc");
+        assert!(received < 10_000 && asked == 1, "{received} bytes in {asked} requests");
+        assert!(told.iter().all(|&(bytes, total)| Some(bytes) <= total));
+
+        let wrong: &'static [Member] = Box::leak(Box::new(wrong));
+        assert!(format!("{:#}", take(wrong, None).0.err().expect("refused")).contains("mismatch"));
+        assert!(take(members, Some(0)).0.is_err(), "a cut answer gives no file");
+        let absent: &'static [Member] = Box::leak(Box::new([Member::new("x.dll", "bin/x.dll", ABC)]));
+        assert!(take(absent, None).0.is_err());
+    }
+
+    /// Goes to the network: `cargo test parts_of_the_real_archives -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "downloads about 500 MB"]
+    fn parts_of_the_real_archives_give_the_pinned_files() {
+        let client = client().unwrap();
+        for package in PACKAGES {
+            let Source::Archive { url, .. } = package.source else { continue };
+            let (temp, start) = (tempfile::tempdir().unwrap(), Instant::now());
+            let remote = Remote::at(&client, url).unwrap_or_else(|error| panic!("{}: {error:#}", package.id));
+            let (received, whole) = (remote.received(), remote.length());
+            let staged = extract_parts(remote, temp.path(), package.members, &mut |_, _| {})
+                .unwrap_or_else(|error| panic!("{}: {error:#}", package.id));
+            let mb = |bytes: u64| bytes as f64 / 1e6;
+            println!("{}: {} files, {:.1} of {:.1} MB in {:.1?}", package.id, staged.len(), mb(received.get()), mb(whole), start.elapsed());
+            assert_eq!(staged.len(), package.members.len());
+        }
+    }
+
+    /// Goes to the network: `cargo test real_lone_files -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "downloads about 200 MB"]
+    fn the_real_lone_files_are_the_pinned_ones() {
+        let client = client().unwrap();
+        for package in PACKAGES {
+            let Source::Files { base } = package.source else { continue };
+            let temp = tempfile::tempdir().unwrap();
+            let staged: Staged<'_> = package
+                .members
+                .iter()
+                .map(|member| {
+                    let url = format!("{base}/{}", member.name);
+                    let file = tempfile::tempfile().unwrap();
+                    let file = fetch_up_to(&client, &url, member.name, file, member.limit(), &mut |_, _| {}).unwrap();
+                    (member, stage(file, temp.path(), member).unwrap_or_else(|error| panic!("{}: {error:#}", package.id)))
+                })
+                .collect();
+            check_signers(&staged, package.signer, authenticode_signer).unwrap();
+            println!("{}: {} files, signer {:?}", package.id, staged.len(), package.signer);
+        }
+    }
+
+    /// No internet, a site that is out, a download cut in the middle: the window has one sentence for them. An answer, or a
+    /// file that is not the right one, is another matter.
+    #[test]
+    fn a_download_nobody_answers_is_told_from_the_others() {
+        use std::io::{Read, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/a.dll", server.local_addr().unwrap());
+        let answers = std::thread::spawn(move || {
+            for answer in ["HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nabc"] {
+                let (mut asked, _) = server.accept().unwrap();
+                let _ = asked.read(&mut [0; 1024]).unwrap();
+                asked.write_all(answer.as_bytes()).unwrap();
+            }
+        });
+        let download = || {
+            let client = reqwest::blocking::Client::builder().no_proxy().pool_max_idle_per_host(0).build().unwrap();
+            let failed = fetch(&client, &url, "a.dll", std::io::Cursor::new(Vec::new()), &mut |_, _| {}).unwrap_err();
+            format!("{:#}", told_offline(failed))
+        };
+        let missing = download();
+        assert!(missing.starts_with("Downloading a.dll") && missing.contains("404"), "{missing}");
+        let cut = download();
+        assert!(cut.starts_with("[offline] "), "{cut}");
+        answers.join().unwrap();
+        // Nobody listens there any more.
+        let silent = download();
+        assert!(silent.starts_with("[offline] ") && silent.contains("a.dll"), "{silent}");
+        assert_eq!(told_offline(anyhow::anyhow!("a.dll: SHA-256 mismatch")).to_string(), "a.dll: SHA-256 mismatch");
     }
 
     /// The download is checked: the archive against its pin, then each file taken from it against its own.
@@ -1119,8 +1338,8 @@ mod tests {
         assert_eq!(member.size, Some(266_424_944));
         // The pinned archive and DLL pass the usual limits.
         assert!(RTX_REMIX_SIZE > MAX_DOWNLOAD && DLSS_NR_SIZE > MAX_MEMBER);
-        // Only the packages of a lone NVIDIA DLL (DLSS 5, Frame Warp) need a signer.
-        for package in PACKAGES.iter().filter(|p| !matches!(p.id, "dlss-nr" | "dlss-latewarp")) {
+        // Only the packages of a lone NVIDIA DLL (DLSS 5, Frame Warp, Ray Reconstruction) need a signer.
+        for package in PACKAGES.iter().filter(|p| !matches!(p.id, "dlss-nr" | "dlss-latewarp" | "dlss-rr")) {
             assert_eq!(package.signer, None, "{}", package.id);
         }
     }
@@ -1144,6 +1363,38 @@ mod tests {
         assert_eq!(member.sha256, "4cd075c1602458f731480db39c8c84965fb15c36e77c5ecc3304a6c199a893d2");
         assert_eq!(member.size, Some(931_952));
         assert!(warp.detail.contains("third-party") && warp.detail.contains("off by default"));
+    }
+
+    /// Ray Reconstruction's DLL: NVIDIA's own, of the same build as `dlss` and beside its files (PLAY gives that folder
+    /// to the game), pinned and signed, installed by itself, and not one DLSS waits for.
+    #[test]
+    fn ray_reconstruction_is_nvidias_pinned_dll_beside_dlss_which_does_not_need_it() {
+        let (rr, dlss) = (lookup("dlss-rr").unwrap(), lookup("dlss").unwrap());
+        assert_eq!((rr.folder, rr.on_request, rr.signer), ("dlss", false, Some("NVIDIA Corporation")));
+        for package in [rr, dlss] {
+            match package.source {
+                Source::Files { base } => assert_eq!(
+                    base,
+                    "https://github.com/NVIDIA/DLSS/raw/9981c6350dc58c0ce21f024fd65e31e851c31689/lib/Windows_x86_64/rel"
+                ),
+                Source::Archive { .. } => panic!("lone files"),
+            }
+        }
+        let [member] = rr.members else { panic!("one DLL") };
+        assert_eq!(member.name, "nvngx_dlssd.dll");
+        assert_eq!(member.sha256, "b49435ae346f227feafe7bbe937d88277ea0ee7323975ec06488f377fdb46cee");
+        assert_eq!(member.size, Some(48_343_664));
+        assert!(!dlss.members.iter().any(|member| member.name == "nvngx_dlssd.dll"));
+        assert_eq!(PACKAGES.last().unwrap().id, "dlss-rr", "its failure stops no other package");
+        // An install of before: only Ray Reconstruction is missing, and "Install All Missing" brings it.
+        let temp = tempfile::tempdir().unwrap();
+        for member in dlss.members {
+            write_member(&temp.path().join("dlss"), member.name, b"x");
+        }
+        assert!(status(temp.path(), dlss).missing.is_empty());
+        let current = status(temp.path(), rr);
+        assert_eq!(current.missing, ["nvngx_dlssd.dll"]);
+        assert!(in_install_all(rr, &current));
     }
 
     #[test]

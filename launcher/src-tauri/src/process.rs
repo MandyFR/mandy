@@ -14,7 +14,8 @@ use tauri::{AppHandle, Emitter};
 
 use crate::{
     config::{self, Config, GAME_EXE},
-    live_count,
+    device_removed, displays,
+    live_count, playtime,
     report::{Crash, Ending},
     settings::{self, DEFAULT, SETTINGS, Values},
     stats, video_memory,
@@ -60,6 +61,14 @@ struct Status {
     mods: Vec<String>,
     /// It ended on something the team can look into ([`Runner::crash`]): the interface offers to send a report.
     reportable: bool,
+    /// What the game itself gave up with ([`last_words`]), for the interface to show before any general sentence.
+    said: Option<String>,
+    /// Why the shaders were not prepared, in the game's words ([`unmade_why`]).
+    unmade_why: Option<String>,
+    /// Why the graphics card was lost, as DXGI names it (`device_removed.rs`).
+    removed: Option<String>,
+    /// It crashed in the shader compiler of NVIDIA's driver.
+    nvidia_compiler: bool,
 }
 
 /// The cause of a failed run, as a code the interface words itself (the English message stays in `message`).
@@ -221,7 +230,7 @@ pub fn runtime_dir(exe: &Path) -> Result<PathBuf> {
         .to_owned())
 }
 
-fn resolve_runtime_dir(root: &Path, game_dir: &Path, subdir: &str, marker: &str) -> Option<PathBuf> {
+pub(crate) fn resolve_runtime_dir(root: &Path, game_dir: &Path, subdir: &str, marker: &str) -> Option<PathBuf> {
     [root.join(subdir), game_dir.join("bin").join(subdir)]
         .into_iter()
         .find(|dir| dir.join(marker).is_file())
@@ -246,6 +255,16 @@ fn dlss_nr_env(root: &Path, game_dir: &Path) -> Vec<(&'static str, std::ffi::OsS
             Some((name, dir.into_os_string()))
         })
         .collect()
+}
+
+/// Whether the advanced options hold the game's frame generation off: LEONIDA_FRAME_GENERATION typed as off. A variable
+/// fixes the option for the whole run, F1 cannot turn it on again, so nothing in the run needs the MFG Unlocker.
+/// settings.ini's own "off" (SETTINGS, the PLAY page, F1: one file) is not that: F1 turns frame generation on while the
+/// game runs, and the unlocker can only be loaded as the game starts.
+fn frame_generation_held_off(advanced: &str) -> bool {
+    parse_advanced(advanced).0.iter().any(|(name, value)| {
+        name == "LEONIDA_FRAME_GENERATION" && (value.trim() == "0" || value.trim().eq_ignore_ascii_case("off"))
+    })
 }
 
 fn resolve_mfg_unlocker(
@@ -381,7 +400,7 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         }
     }
     child.arg("--");
-    if launch.skip_intro {
+    if settings::load_menu(&paths.data_dir).get(settings::SKIP_INTRO).is_some_and(|value| value == "1") {
         child.arg("-skipToIIS");
     }
     Ok(child)
@@ -490,8 +509,11 @@ fn env_for(config: &Config, root: &Path, kind: Kind, writes: bool) -> Result<Com
     }
 
     let launch = &config.launch;
-    if let Some(mfg) = resolve_mfg_unlocker(root, &paths.game_dir, launch, streamline_dir.is_some())?
-    {
+    if frame_generation_held_off(&launch.advanced) {
+        // Said as off, not left out: the game finds an unlocker in `mfg\` by itself on an RTX 20/30, where it can keep
+        // DLSS upscaling from starting. A LEONIDA_MFG_UNLOCKER typed in the advanced options still wins, below.
+        child.env("LEONIDA_MFG_UNLOCKER", "0");
+    } else if let Some(mfg) = resolve_mfg_unlocker(root, &paths.game_dir, launch, streamline_dir.is_some())? {
         child.env("LEONIDA_MFG_UNLOCKER", mfg);
         // Mandy already configures the unlocker: keep its first-launch menu closed.
         let ini = root.join(MFG_UI_INI);
@@ -526,10 +548,6 @@ fn env_for(config: &Config, root: &Path, kind: Kind, writes: bool) -> Result<Com
     if launch.subrender_workers != config::LaunchOptions::default().subrender_workers {
         child.env("LEONIDA_SUBRENDER_WORKERS", launch.subrender_workers.to_string());
     }
-    // Nothing is passed for the game's own textures.
-    if launch.texture_sharpness != DEFAULT {
-        child.env("LEONIDA_MIP_BIAS", &launch.texture_sharpness);
-    }
     if let Some(cap) = launch.dstorage_cache_gb {
         child.env("LEONIDA_DSTORAGE_CACHE_GB", cap.to_string());
     }
@@ -537,12 +555,12 @@ fn env_for(config: &Config, root: &Path, kind: Kind, writes: bool) -> Result<Com
         child.env("LEONIDA_LANGUAGE", language);
     }
     // The display mode only when chosen here: a variable set makes the game hold the option fixed, so at "default"
-    // nothing is passed and the choice made in the game (F1, Alt+Enter) is kept. HDR is off in the game unless asked.
+    // nothing is passed and the choice made in the game (F1, Alt+Enter) is kept.
     if let mode @ ("borderless" | "windowed") = launch.display_mode.as_str() {
         child.env("LEONIDA_DISPLAY_MODE", mode);
     }
-    if launch.hdr == "on" {
-        child.env("LEONIDA_HDR", "1");
+    if let Some(display) = displays::launch_value(&launch.game_display) {
+        child.env("LEONIDA_DISPLAY", display);
     }
     // The advanced options last, so a variable typed there wins over the launcher's own (as in Mandy). The cache
     // folder is set above already, from them too (`run_cache_dir`: an empty one is not passed).
@@ -641,6 +659,23 @@ fn read_pipe(pipe: Option<impl Read + Send + 'static>, done: mpsc::Sender<()>) -
         let _ = done.send(());
     });
     bytes
+}
+
+/// Whether the game finds DittoSR, which no package brings: its DLL in the folder LEONIDA_DITTOSR_PATH names (the
+/// advanced options, else `of_this_pc`, the variable PLAY hands down), else in `dittosr\` beside leonida.exe. The game's
+/// rule (`library_path` in crates/leonida-gpu/src/ffx.rs): change both together.
+pub(crate) fn ditto_found(config: &Config, root: &Path, of_this_pc: Option<std::ffi::OsString>) -> bool {
+    let typed = parse_advanced(&config.launch.advanced)
+        .0
+        .into_iter()
+        .rev()
+        .find(|(name, _)| name == "LEONIDA_DITTOSR_PATH")
+        .map(|(_, folder)| std::ffi::OsString::from(folder));
+    let folder = typed
+        .or(of_this_pc)
+        .filter(|folder| !folder.to_string_lossy().trim().is_empty())
+        .map_or_else(|| root.join("dittosr"), |folder| root.join(folder));
+    folder.join("amd_fidelityfx_dx12.dll").is_file()
 }
 
 /// What the game would find for frame generation with PLAY's settings: `leonida.exe fg-tools --json` run with
@@ -892,6 +927,15 @@ fn unmade(text: &str) -> Option<Unmade> {
     } else {
         None
     }
+}
+
+/// What such a note gives as its reason, between its parentheses: "… precompile failed (<why>); the next start …". The
+/// reason may have some of its own.
+fn unmade_why(text: &str) -> Option<&str> {
+    unmade(text)?;
+    let rest = text.split_once('(')?.1;
+    let end = ["); the game starts", "): the game starts", "); the next start", "): what is made"];
+    end.iter().filter_map(|end| rest.find(end)).min().map(|end| rest[..end].trim()).filter(|why| !why.is_empty())
 }
 
 /// Where a run's precompile ends, from the lines it said so far ([`Precompile::ends`]).
@@ -1149,6 +1193,9 @@ fn run_end(
                 status.reason = Some(crash_reason(report.exit.code(), report.panic.is_some()));
             }
             status.mods = blamed_mods(kind, &report);
+            status.said = (kind != Kind::Profile).then(|| last_words(&report)).flatten();
+            status.removed = report.removed.clone().filter(|_| status.reason == Some(CrashReason::DeviceLost));
+            status.nvidia_compiler = report.crash(kind).is_some_and(|crash| crash.in_nvidia_compiler());
             if kind == Kind::Profile && report.exit.code() == Some(2) {
                 "NVIDIA shader profile requires administrator rights".into()
             } else {
@@ -1178,8 +1225,12 @@ struct RunReport {
     fault: Vec<String>,
     /// The calls under that fault (`  #0  <module>+<offset>`).
     frames: Vec<String>,
+    /// Why the graphics card was lost, when the game said it (`device_removed.rs`).
+    removed: Option<String>,
     /// The last `Error: …` leonida.exe gave up with.
     error: Option<String>,
+    /// The lines under it, after `Caused by:`.
+    causes: Vec<String>,
     /// The mods the game said it loaded (`Mod <name> loaded (<path>).`).
     mods: Vec<String>,
 }
@@ -1198,6 +1249,7 @@ impl RunReport {
                 panic_said: self.panic_said.clone(),
                 fault: self.fault.first().cloned(),
                 frames: self.frames.clone(),
+                removed: self.removed.clone(),
                 error: self.error.clone(),
             },
         )
@@ -1328,6 +1380,7 @@ impl Taken {
         }
         if let Some(how) = unmade(text) {
             self.unmade = Some(how);
+            status.unmade_why = unmade_why(text).map(str::to_owned);
         }
         (line_status(status, ended, text), changed)
     }
@@ -1484,6 +1537,10 @@ impl Runner {
                 played_secs: None,
                 mods: Vec::new(),
                 reportable: false,
+                said: None,
+                unmade_why: None,
+                removed: None,
+                nvidia_compiler: false,
             },
             taken: Taken::new(kind, base, Instant::now()),
         };
@@ -1613,6 +1670,11 @@ impl Runner {
         let stderr = child.stderr.take().unwrap();
         active.child = Some(child);
         drop(active);
+        let mut playtime = output
+            .taken
+            .record
+            .as_ref()
+            .and_then(|(base, _)| playtime::Session::start(base, output.status.kind, Instant::now()));
 
         if output.status.kind == Kind::Play {
             output.message("Game running");
@@ -1630,7 +1692,10 @@ impl Runner {
         let mut panic_said: Option<String> = None;
         let mut fault: Vec<String> = Vec::new();
         let mut frames: Vec<String> = Vec::new();
+        // The first line on a lost card, then the one right after it.
+        let mut card: Option<(String, Option<String>)> = None;
         let mut error: Option<String> = None;
+        let mut causes: Option<Vec<String>> = None;
         let mut mods: Vec<String> = Vec::new();
         let mut exit = None;
         let mut disconnected = false;
@@ -1664,12 +1729,21 @@ impl Runner {
                     panic_said = Some(line.text.trim().to_owned());
                 }
                 if lower.starts_with("error: ") {
-                    error = Some(line.text.trim().to_owned());
+                    (error, causes) = (Some(line.text.trim().to_owned()), None);
+                } else if error.is_some() && line.source == "stderr" {
+                    take_cause(&mut causes, &line.text);
                 }
                 if (fault.is_empty() && lower.contains("leonida: unhandled exception"))
                     || (!fault.is_empty() && fault.len() < 4 && lower.trim_start().starts_with("title said:"))
                 {
                     fault.push(line.text.trim().trim_start_matches("leonida: ").to_owned());
+                }
+                if line.source == "stderr" {
+                    match &mut card {
+                        None if device_removed::is_failure(&line.text) => card = Some((line.text.clone(), None)),
+                        Some((_, next @ None)) => *next = Some(line.text.clone()),
+                        _ => {}
+                    }
                 }
                 if !fault.is_empty() && frames.len() < 40 && lower.trim_start().starts_with('#') {
                     frames.push(line.text.trim().to_owned());
@@ -1692,14 +1766,19 @@ impl Runner {
                 output.message(message);
             }
             if exit.is_none() {
-                exit = self
-                    .active
-                    .lock()
-                    .unwrap()
-                    .child
-                    .as_mut()
-                    .unwrap()
-                    .try_wait()?;
+                let polled =
+                    self.active.lock().unwrap().child.as_mut().unwrap().try_wait().map_err(anyhow::Error::from);
+                // Before the pipes are drained, or an error returned.
+                if let Some(session) = &mut playtime {
+                    let now = Instant::now();
+                    if output.taken.precompiling {
+                        session.preparing(now);
+                    }
+                    if session.observe(now, &polled) {
+                        let _ = output.app.emit("playtime-changed", ());
+                    }
+                }
+                exit = polled?;
                 if exit.is_some() {
                     exited_at = Some(Instant::now());
                 }
@@ -1720,10 +1799,40 @@ impl Runner {
             panic_said,
             fault,
             frames,
+            removed: card.and_then(|(line, next)| device_removed::reason(&line, next.as_deref())),
             error,
+            causes: causes.unwrap_or_default(),
             mods,
         })
     }
+}
+
+/// Takes a line said after an `Error: …`: under `Caused by:`, each indented line is a cause (`    0: …`, or without the
+/// number when there is one), until another line.
+fn take_cause(causes: &mut Option<Vec<String>>, line: &str) {
+    match causes {
+        None if line.trim_end() == "Caused by:" => *causes = Some(Vec::new()),
+        Some(said) if line.starts_with("    ") && !line.trim().is_empty() && said.len() < 4 => {
+            let line = line.trim();
+            let bare = line.split_once(": ").filter(|(n, _)| n.bytes().all(|b| b.is_ascii_digit())).map_or(line, |(_, rest)| rest);
+            said.push(bare.to_owned());
+        }
+        _ => {}
+    }
+}
+
+/// What the game gave up with, when it ended by itself: its last `Error: …` with its causes. A crash's code says more
+/// than a line from before it, so then there is none.
+fn last_words(report: &RunReport) -> Option<String> {
+    const MOST: usize = 700;
+    let crashed = report.panic.is_some() || !report.fault.is_empty() || report.exit.code().is_none_or(|code| code < 0);
+    let error = report.error.as_deref().filter(|_| !crashed)?;
+    let error = error.get("error: ".len()..)?.trim();
+    if error.is_empty() {
+        return None;
+    }
+    let said = std::iter::once(error).chain(report.causes.iter().map(String::as_str)).collect::<Vec<_>>().join(": ");
+    Some(if said.chars().count() > MOST { said.chars().take(MOST).chain(['…']).collect() } else { said })
 }
 
 fn read_recent_crash_tail(root: &Path, data_dir: &Path) -> String {
@@ -1756,6 +1865,9 @@ fn read_recent_crash_tail(root: &Path, data_dir: &Path) -> String {
 fn diagnose_exit(kind: Kind, report: &RunReport, root: &Path, data_dir: &Path) -> String {
     if let Some(panic) = &report.panic {
         return diagnose_panic(kind, report.exit.code(), panic);
+    }
+    if let Some(said) = last_words(report) {
+        return format!("{} ended: {said}", kind.label());
     }
     let mut tail = read_recent_crash_tail(root, data_dir);
     for line in &report.fault {
@@ -1793,7 +1905,7 @@ fn diagnose_panic(kind: Kind, code: Option<i32>, panic: &str) -> String {
         at.push('…');
     }
     format!(
-        "{} stopped on an internal Mandy error{code}: {at}. Update Mandy to the latest version; if it still happens, report it on Mandy's GitHub with your logs (Console → Open Logs Folder).",
+        "{} stopped on an internal Mandy error{code}: {at}. Update Mandy to the latest version; if it still happens, report it on Mandy's GitHub with your logs (Log → Open logs folder).",
         kind.label()
     )
 }
@@ -1881,7 +1993,7 @@ fn diagnose_cpp_exception(kind: Kind, crash_tail: &str) -> String {
     } else if lower.contains("sl.") || lower.contains("mfgunlocker") || lower.contains("nvngx") {
         "It came from DLSS / Frame Generation: turn off Built-in MFG-Unlocker or Frame Generation and update your NVIDIA driver."
     } else {
-        "Update your GPU driver, try with Frame Generation and Built-in MFG-Unlocker off, and click Play again. If it keeps happening, report it on Mandy's GitHub with your logs (Console -> Open Logs Folder)."
+        "Update your GPU driver, try with Frame Generation and Built-in MFG-Unlocker off, and click Play again. If it keeps happening, report it on Mandy's GitHub with your logs (Log → Open logs folder)."
     };
     message.push_str(hint);
     message
@@ -1907,6 +2019,37 @@ fn open_launcher_log(logs: &Path) -> std::io::Result<File> {
 
 #[cfg(test)]
 mod tests {
+    /// DittoSR is where the game looks for it: the folder typed in the advanced options, else the PC's variable, else
+    /// `dittosr\` beside leonida.exe; an empty name counts as none.
+    #[test]
+    fn ditto_is_found_where_the_game_looks_for_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("bin");
+        let elsewhere = temp.path().join("elsewhere");
+        let config = |advanced: String| {
+            let mut config = Config::default();
+            config.launch.advanced = advanced;
+            config
+        };
+        let typed = config(format!("LEONIDA_DITTOSR_PATH={}", elsewhere.display()));
+        let put = |dir: &Path| {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("amd_fidelityfx_dx12.dll"), b"x").unwrap();
+        };
+        std::fs::create_dir_all(root.join("dittosr")).unwrap();
+        assert!(!ditto_found(&config(String::new()), &root, None), "an empty folder is not it");
+        put(&elsewhere);
+        assert!(ditto_found(&typed, &root, None));
+        assert!(ditto_found(&config(String::new()), &root, Some(elsewhere.clone().into())));
+        assert!(!ditto_found(&config(String::new()), &root, None));
+        put(&root.join("dittosr"));
+        assert!(ditto_found(&config(String::new()), &root, None));
+        assert!(ditto_found(&config("LEONIDA_DITTOSR_PATH= ".into()), &root, None));
+        // The one typed wins, and it is not there.
+        std::fs::remove_file(elsewhere.join("amd_fidelityfx_dx12.dll")).unwrap();
+        assert!(!ditto_found(&typed, &root, None));
+    }
+
     #[test]
     fn launcher_log_moves_aside_past_its_limit() {
         use std::io::Write as _;
@@ -2014,6 +2157,10 @@ mod tests {
             played_secs: None,
             mods: Vec::new(),
             reportable: false,
+            said: None,
+            unmade_why: None,
+            removed: None,
+            nvidia_compiler: false,
         };
         let fresh = serde_json::to_value(&status).unwrap();
         assert!(fresh["reason"].is_null());
@@ -2271,6 +2418,10 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
                 played_secs: None,
                 mods: Vec::new(),
                 reportable: false,
+                said: None,
+                unmade_why: None,
+                removed: None,
+                nvidia_compiler: false,
             };
             let failure = Err(anyhow::anyhow!("Starting leonida.exe"));
             let message = run_end(kind, false, failure, None, &mut status, temp.path(), temp.path());
@@ -2297,6 +2448,10 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
             played_secs: None,
             mods: Vec::new(),
             reportable: false,
+            said: None,
+            unmade_why: None,
+            removed: None,
+            nvidia_compiler: false,
         }
     }
 
@@ -2707,7 +2862,76 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         let exit = std::os::windows::process::ExitStatusExt::from_raw(code);
         #[cfg(unix)]
         let exit = std::os::unix::process::ExitStatusExt::from_raw((code as i32) << 8);
-        RunReport { exit, unknown_prepare: false, compatibility_mode: false, panic: None, panic_said: None, fault: Vec::new(), frames: Vec::new(), error: None, mods: Vec::new() }
+        RunReport { exit, unknown_prepare: false, compatibility_mode: false, panic: None, panic_said: None, fault: Vec::new(), removed: None, frames: Vec::new(), error: None, causes: Vec::new(), mods: Vec::new() }
+    }
+
+    /// What the game gave up with is what the player is told, on the exit codes it gives up with, whole and with its
+    /// causes; a crash keeps the words of its own code.
+    #[test]
+    fn the_games_own_last_words_are_told_when_it_gave_up() {
+        let temp = tempfile::tempdir().unwrap();
+        let end = |report: RunReport| {
+            let mut status = active(Kind::Play);
+            let message = run_end(Kind::Play, false, Ok(report), None, &mut status, temp.path(), temp.path());
+            (message, status.said, status.reason)
+        };
+        let card = "the graphics card of this PC cannot run the game: it has no mesh shaders (SM 6.6). This PC: A card, driver 1.2.";
+        for (code, reason) in [(78, CrashReason::UnsupportedGpu), (1, CrashReason::Other)] {
+            let (message, said, why) = end(RunReport { error: Some(format!("Error: {card}")), ..exited(code) });
+            assert_eq!((said.as_deref(), why), (Some(card), Some(reason)));
+            assert!(message.contains(card) && !message.contains("Ray Tracing"), "{message}");
+        }
+        let causes = vec!["Access is denied.".to_owned()];
+        let (_, said, _) = end(RunReport { error: Some("Error: the file could not be read".into()), causes, ..exited(1) });
+        assert_eq!(said.as_deref(), Some("the file could not be read: Access is denied."));
+        // An older game says nothing: its code's sentence, as before.
+        let (message, said, _) = end(exited(78));
+        assert!(said.is_none() && message.contains("Ray Tracing"), "{message}");
+        // A crash after an error the game went on from.
+        for report in [
+            RunReport { error: Some("Error: a sound was not found".into()), ..exited(0xC000_0005) },
+            RunReport { error: Some("Error: a sound was not found".into()), panic: Some("panicked at a.rs:1:2:".into()), ..exited(101) },
+        ] {
+            let (message, said, _) = end(report);
+            assert!(said.is_none() && !message.contains("sound"), "{message}");
+        }
+    }
+
+    /// The reason a first start gives for its list not made, whole, as the four lines of first_start.rs write it.
+    #[test]
+    fn why_the_list_was_not_made_is_kept() {
+        let room = "drive C: lacks 3.2 GB for the shaders";
+        for (line, why) in [
+            (format!("The pipeline list's precompile could not be set up ({room}): the game starts without it and makes some pipelines while playing. Free 3.2 GB on drive C:, then start the game again: they are then made before it."), Some(room)),
+            (format!("The pipeline list's precompile failed ({room}): what is made is kept. Free 3.2 GB on drive C:, then start the game again: it goes on from there."), Some(room)),
+            ("The pipeline list's precompile failed (no card (os error 5)); the next start tries again.".into(), Some("no card (os error 5)")),
+            (NOT_STARTED[0].into(), Some("no sample device")),
+            (NOT_STARTED[1].into(), Some("sample error")),
+            (GAVE_UP.into(), None),
+            ("The pipeline list's precompile was stopped: the next start goes on.".into(), None),
+            ("The pipeline list is made: later starts make only what is missing.".into(), None),
+        ] {
+            assert_eq!(unmade_why(&line), why, "{line}");
+            for kind in [Kind::Play, Kind::Shaders] {
+                let mut status = active(kind);
+                let temp = tempfile::tempdir().unwrap();
+                Taken::new(kind, temp.path(), Instant::now()).line(&mut status, Instant::now(), &line);
+                assert_eq!(status.unmade_why.as_deref(), why, "{line}");
+            }
+        }
+    }
+
+    /// The causes under an error, as anyhow prints them: numbered when there are several.
+    #[test]
+    fn the_causes_under_an_error_are_kept() {
+        let read = |lines: &[&str]| {
+            let mut causes = None;
+            lines.iter().for_each(|line| take_cause(&mut causes, line));
+            causes.unwrap_or_default()
+        };
+        assert_eq!(read(&["", "Caused by:", "    0: no table: of it", "    1: Access is denied."]), ["no table: of it", "Access is denied."]);
+        assert_eq!(read(&["", "Caused by:", "    Access is denied."]), ["Access is denied."]);
+        assert!(read(&["    an indented line", "at the end"]).is_empty());
     }
 
     /// What a run of `kind` whose leonida.exe said `lines` then exited with code 0 says at its end (`cancelled`: the
@@ -3188,10 +3412,11 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         assert_eq!(language(&config).as_deref(), Some("pt"));
     }
 
-    /// The texture sharpness goes as LEONIDA_MIP_BIAS only when chosen, and a value typed in the advanced options wins;
-    /// nothing the game does not read is passed.
+    /// The texture sharpness and the 16x filtering are the game's own settings, read in settings.ini: a variable would
+    /// win over F1. LEONIDA_MIP_BIAS only goes when it is typed in the advanced options; nothing the game does not read
+    /// is passed.
     #[test]
-    fn play_passes_the_texture_sharpness_only_when_chosen() {
+    fn play_leaves_the_texture_sharpness_to_the_games_settings() {
         let temp = tempfile::tempdir().unwrap();
         let (mut config, root) = play_config(temp.path());
         let bias = |config: &Config| {
@@ -3200,16 +3425,24 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
                 .get_envs()
                 .filter_map(|(key, value)| Some((key.to_string_lossy().into_owned(), value?.to_string_lossy().into_owned())))
                 .collect();
-            for dead in ["LEONIDA_RT", "LEONIDA_ULTRAWIDE", "LEONIDA_OWNED", "LEONIDA_DLSS_INT8", "LEONIDA_OVERLAY_THEME"] {
+            for dead in [
+                "LEONIDA_RT",
+                "LEONIDA_ULTRAWIDE",
+                "LEONIDA_OWNED",
+                "LEONIDA_DLSS_INT8",
+                "LEONIDA_OVERLAY_THEME",
+                "LEONIDA_SECONDARY_MIP_BIAS",
+                "LEONIDA_ANISO_16",
+            ] {
                 assert!(!env.contains_key(dead), "{dead}");
             }
             env.get("LEONIDA_MIP_BIAS").cloned()
         };
         assert_eq!(bias(&config), None);
-        config.launch.texture_sharpness = "auto-soft".into();
-        assert_eq!(bias(&config).as_deref(), Some("auto-soft"));
-        config.launch.texture_sharpness = "auto".into();
-        assert_eq!(bias(&config).as_deref(), Some("auto"));
+        let chosen = [("texture_sharpness", "full"), ("anisotropic_16", "off")];
+        let chosen = chosen.map(|(key, value)| (key.to_owned(), value.to_owned()));
+        settings::save(&config.paths.data_dir, &settings::Values::from(chosen)).unwrap();
+        assert_eq!(bias(&config), None);
         config.launch.advanced = "LEONIDA_MIP_BIAS=-0.5".into();
         assert_eq!(bias(&config).as_deref(), Some("-0.5"));
     }
@@ -3344,6 +3577,10 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         // Game default: no variable, so the choice made in the game (F1, Alt+Enter) is kept.
         assert_eq!(config.launch.display_mode, "default");
         assert_eq!(passed(&config, &root, "LEONIDA_DISPLAY_MODE"), None);
+        // The display the game was last on is the game's own choice.
+        assert_eq!(passed(&config, &root, "LEONIDA_DISPLAY"), None);
+        config.launch.game_display = "primary".into();
+        assert_eq!(passed(&config, &root, "LEONIDA_DISPLAY").as_deref(), Some("primary"));
         for mode in ["borderless", "windowed"] {
             config.launch.display_mode = mode.into();
             assert_eq!(passed(&config, &root, "LEONIDA_DISPLAY_MODE").as_deref(), Some(mode));
@@ -3353,28 +3590,25 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         assert_eq!(passed(&config, &root, "LEONIDA_DISPLAY_MODE"), None);
     }
 
+    /// HDR is the game's own setting, in settings.ini: passed, it would hold F1's row.
     #[test]
-    fn hdr_is_passed_only_when_on() {
+    fn hdr_is_passed_only_when_it_is_typed() {
         let temp = tempfile::tempdir().unwrap();
         let (mut config, root) = play_config(temp.path());
-        assert_eq!(config.launch.hdr, "off");
+        settings::save(&config.paths.data_dir, &Values::from([("hdr".into(), "on".into())])).unwrap();
         assert_eq!(passed(&config, &root, "LEONIDA_HDR"), None);
-        config.launch.hdr = "on".into();
-        assert_eq!(passed(&config, &root, "LEONIDA_HDR").as_deref(), Some("1"));
-        config.launch.hdr = "1".into();
-        assert_eq!(passed(&config, &root, "LEONIDA_HDR"), None);
+        config.launch.advanced = "LEONIDA_HDR=0".into();
+        assert_eq!(passed(&config, &root, "LEONIDA_HDR").as_deref(), Some("0"));
     }
 
     #[test]
-    fn the_players_raw_options_win_over_display_mode_and_hdr() {
+    fn the_players_raw_options_win_over_the_display_mode() {
         let temp = tempfile::tempdir().unwrap();
         let (mut config, root) = play_config(temp.path());
-        config.launch.advanced = "LEONIDA_DISPLAY_MODE=borderless; LEONIDA_HDR=0".into();
-        for (mode, hdr) in [("windowed", "on"), ("default", "off")] {
+        config.launch.advanced = "LEONIDA_DISPLAY_MODE=borderless".into();
+        for mode in ["windowed", "default"] {
             config.launch.display_mode = mode.into();
-            config.launch.hdr = hdr.into();
             assert_eq!(passed(&config, &root, "LEONIDA_DISPLAY_MODE").as_deref(), Some("borderless"), "{mode}");
-            assert_eq!(passed(&config, &root, "LEONIDA_HDR").as_deref(), Some("0"), "{hdr}");
         }
     }
 
@@ -3385,13 +3619,13 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         let exe = game.join(GAME_EXE).to_string_lossy().into_owned();
 
         config.launch.console = "series-x".into();
-        config.launch.skip_intro = false;
         let child = prepare_command(&config, &root, Kind::Play).unwrap();
         assert_eq!(args(&child), ["run", exe.as_str(), "--execute", "--console", "series-x", "--"]);
 
         config.launch.stream_budget = Some(3000);
         config.launch.card_budget = Some(1200);
-        config.launch.skip_intro = true;
+        let skip = Values::from([(settings::SKIP_INTRO.into(), "1".into())]);
+        settings::save_menu(&config.paths.data_dir, &skip).unwrap();
         let child = prepare_command(&config, &root, Kind::Play).unwrap();
         assert_eq!(
             args(&child),
@@ -3525,6 +3759,36 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         settings::save_menu(&data, &Values::from([("mfg_unlocker".into(), DEFAULT.into())])).unwrap();
         let child = prepare_command(&config, &root, Kind::Play).unwrap();
         assert_eq!(env_value(&child, "LEONIDA_MFG_UNLOCKER").as_deref(), Some("0"));
+    }
+
+    /// The unlocker is left out only where the run holds frame generation off; settings.ini's "off", which F1 can change
+    /// while the game runs, leaves it as before.
+    #[test]
+    fn mfg_unlocker_is_not_passed_where_frame_generation_is_held_off() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, _, _, mut config) = fixture(temp.path());
+        for file in [root.join("mfg").join("MFGUnlocker.dll"), root.join("streamline").join("sl.interposer.dll")] {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, b"dll").unwrap();
+        }
+        config.launch.use_mfg_unlocker = true;
+        let data = config::data_dir(&config.paths.data_dir).unwrap();
+        settings::save(&data, &Values::from([("frame_generation".into(), "off".into())])).unwrap();
+        let said = |config: &Config| {
+            env_value(&prepare_command(config, &root, Kind::Play).unwrap(), "LEONIDA_MFG_UNLOCKER").unwrap()
+        };
+        assert!(said(&config).ends_with("MFGUnlocker.dll"), "F1 can still turn frame generation on");
+        for (advanced, passed) in [
+            ("LEONIDA_FRAME_GENERATION=off", false),
+            ("LEONIDA_FRAME_GENERATION=0", false),
+            ("LEONIDA_FRAME_GENERATION=2x", true),
+            ("LEONIDA_FRAME_GENERATION=", true),
+        ] {
+            config.launch.advanced = advanced.into();
+            assert_eq!(said(&config).ends_with("MFGUnlocker.dll"), passed, "{advanced}");
+        }
+        config.launch.advanced = "LEONIDA_FRAME_GENERATION=off;LEONIDA_MFG_UNLOCKER=1".into();
+        assert_eq!(said(&config), "1", "what is typed wins");
     }
 
     /// The display mode and the budgets the game's F1 menu keeps are not passed over it while the launcher leaves
@@ -3962,7 +4226,9 @@ mod run_end_and_precompile_lines {
             panic_said: None,
             fault: Vec::new(),
             frames: Vec::new(),
+            removed: None,
             error: None,
+            causes: Vec::new(),
             mods: Vec::new(),
         })
     }
@@ -3981,6 +4247,10 @@ mod run_end_and_precompile_lines {
             played_secs: None,
             mods: Vec::new(),
             reportable: false,
+            said: None,
+            unmade_why: None,
+            removed: None,
+            nvidia_compiler: false,
         }
     }
 

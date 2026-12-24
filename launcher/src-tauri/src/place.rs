@@ -1,0 +1,176 @@
+//! What an address of the address book may be, and the list of the places the program starts from, which is not in the
+//! repository. No dependency: `build.rs` reads it too, to check that list and to write it into the program.
+
+const MAX_ADDRESS: usize = 300;
+
+/// The sites that are GitHub, or serve what is on it. They count as one, and go as one.
+const GITHUB: &str = "github.com";
+const OF_GITHUB: &[&str] = &["githubusercontent.com", "github.io", "jsdelivr.net"];
+
+/// A place of the program's list.
+pub struct Place {
+    /// The folder the book and the team's message are read from.
+    pub folder: &'static str,
+    /// Who speaks there, when it is somebody who speaks at another place too. The first place of a voice is the one that
+    /// writes to the others.
+    pub voice: Option<&'static str>,
+    /// The repository there whose releases are Mandy's.
+    pub releases: Option<&'static str>,
+}
+
+/// What the program starts from: nothing at all when it was built without the list.
+pub struct Program {
+    pub places: &'static [Place],
+    /// Mandy's other pages, that a message may open.
+    pub links: &'static [&'static str],
+    /// Where the games are counted and the bug reports go (`tools/live-count`); without it neither is done.
+    pub relay: Option<&'static str>,
+}
+
+/// A name with nothing an address gives a meaning to.
+pub fn plain_name(name: &str) -> bool {
+    !name.is_empty() && !name.contains("..") && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+/// The host of an address the book may have: https, a plain host name (no port, no user, no number for a name), then
+/// plain names only.
+pub fn host(address: &str) -> Option<&str> {
+    let (host, path) = address.strip_prefix("https://")?.split_once('/')?;
+    let label = |label: &str| {
+        !label.is_empty()
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            // A name in another script is written this way: it can look like another one.
+            && !label.starts_with("xn--")
+            && label.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    };
+    let last = host.rsplit('.').next().unwrap_or_default();
+    let names = path.strip_suffix('/').unwrap_or(path);
+    let plain = address.len() <= MAX_ADDRESS
+        && host.contains('.')
+        && host.split('.').all(label)
+        && last.bytes().all(|b| b.is_ascii_lowercase())
+        && (names.is_empty() || names.split('/').all(|name| name != "." && plain_name(name)));
+    plain.then_some(host)
+}
+
+/// The site of an address: the last two parts of its host, and GitHub for all that is GitHub's.
+pub fn site(address: &str) -> Option<&str> {
+    let host = host(address)?;
+    let start = host.rmatch_indices('.').nth(1).map_or(0, |(at, _)| at + 1);
+    let site = &host[start..];
+    Some(if OF_GITHUB.contains(&site) { GITHUB } else { site })
+}
+
+/// Whether a repository is one of GitHub, whose addresses are not made as a forge's.
+pub fn on_github(repository: &str) -> bool {
+    host(repository) == Some(GITHUB)
+}
+
+/// Whether an address of Mandy is on one of the hosts of `gone`, which are no longer Mandy's: that host, or one under it.
+#[allow(dead_code)] // `build.rs` has no use for it.
+pub fn is_gone(address: &str, gone: &[String]) -> bool {
+    let name = address.strip_prefix("https://").and_then(|rest| rest.split('/').next()).unwrap_or(address);
+    let under = |of: &str| name == of || name.strip_suffix(of).is_some_and(|start| start.ends_with('.'));
+    gone.iter().any(|of| under(of) || of == GITHUB && OF_GITHUB.iter().any(|copy| under(copy)))
+}
+
+/// A line of the list that is a place.
+#[derive(Debug, PartialEq)]
+pub struct Listed {
+    pub folder: String,
+    pub voice: Option<String>,
+    pub releases: Option<String>,
+}
+
+/// The list, read.
+#[derive(Debug, Default, PartialEq)]
+pub struct List {
+    pub places: Vec<Listed>,
+    pub links: Vec<String>,
+    pub relay: Option<String>,
+}
+
+#[allow(dead_code)] // `build.rs` calls these, the launcher's tests check them.
+impl List {
+    /// Reads the list: one place a line, a folder over https that ends with `/`, then, if need be, `voice=<name>` and
+    /// `releases=<repository>`; or `link` and a page of Mandy; or, once, `relay` and its address. An empty line and what
+    /// follows a `#` are nothing. An error names the line and not what is in it: a build's output is read by others.
+    pub fn read(text: &str) -> Result<Self, String> {
+        let mut list = Self::default();
+        for (at, line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
+            let wrong = |why: &str| Err(format!("line {}: {why}", at + 1));
+            let mut words = line.split_whitespace().take_while(|word| !word.starts_with('#'));
+            let Some(first) = words.next() else { continue };
+            let folder = |address: &str| host(address).is_some() && address.ends_with('/');
+            if first == "link" {
+                match (words.next(), words.next()) {
+                    (Some(page), None) if folder(page) => list.links.push(page.to_owned()),
+                    _ => return wrong("a link is one address: https://, a host name, and a / at the end"),
+                }
+                continue;
+            }
+            if first == "relay" {
+                match (words.next(), words.next()) {
+                    (Some(address), None) if folder(address) && list.relay.is_none() => list.relay = Some(address.to_owned()),
+                    _ => return wrong("there is one relay, and it is one address: https://, a host name, and a / at the end"),
+                }
+                continue;
+            }
+            if !folder(first) {
+                return wrong("it does not start with the address of a folder: https://, a host name, and a / at the end");
+            }
+            let mut place = Listed { folder: first.to_owned(), voice: None, releases: None };
+            for word in words {
+                match word.split_once('=') {
+                    Some(("voice", name)) if place.voice.is_none() => {
+                        let plain = (1..=32).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+                        if !plain {
+                            return wrong("a voice is a name of small letters and numbers");
+                        }
+                        place.voice = Some(name.to_owned());
+                    }
+                    Some(("releases", repository)) if place.releases.is_none() => {
+                        // https://<host>/<team>/<repository>
+                        if host(repository).is_none() || repository.ends_with('/') || repository.split('/').count() != 5 {
+                            return wrong("its releases are not at a repository: https://host/team/repository");
+                        }
+                        place.releases = Some(repository.to_owned());
+                    }
+                    _ => return wrong("after the folder there is only voice=, then releases=, once each"),
+                }
+            }
+            for other in &list.places {
+                let one_voice = place.voice.is_some() && place.voice == other.voice;
+                if site(&place.folder) == site(&other.folder) && !one_voice {
+                    return wrong("it is on the same site as another line: they are one voice, give both the same voice=");
+                }
+                if let (Some(here), Some(there)) = (&place.releases, &other.releases)
+                    && on_github(here) == on_github(there)
+                {
+                    return wrong("a second place of releases of the same kind: there is one forge, and one GitHub");
+                }
+            }
+            list.places.push(place);
+        }
+        Ok(list)
+    }
+
+    /// How many voices its places have.
+    pub fn voices(&self) -> usize {
+        let mut voices: Vec<&str> =
+            self.places.iter().filter_map(|place| place.voice.as_deref().or_else(|| site(&place.folder))).collect();
+        voices.sort_unstable();
+        voices.dedup();
+        voices.len()
+    }
+
+    /// The list as `address_book.rs` includes it.
+    pub fn code(&self) -> String {
+        let places = self.places.iter().map(|place| {
+            format!("crate::place::Place {{ folder: {:?}, voice: {:?}, releases: {:?} }}", place.folder, place.voice, place.releases)
+        });
+        let places = places.collect::<Vec<_>>().join(", ");
+        format!("crate::place::Program {{ places: &[{places}], links: &{:?}, relay: {:?} }}", self.links, self.relay)
+    }
+}

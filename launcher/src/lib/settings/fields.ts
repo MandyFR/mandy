@@ -61,12 +61,13 @@ export const LAUNCH_FIELDS: readonly LaunchField[] = [
     control: 'segmented',
     choices: ['default', 'borderless', 'windowed'],
   },
+  // The connected displays are choices too (`displayChoices`).
   {
-    key: 'hdr',
-    label: 'settings.graphics.hdr.label',
-    hint: 'settings.graphics.hdr.hint',
-    control: 'segmented',
-    choices: ['off', 'on'],
+    key: 'gameDisplay',
+    label: 'settings.graphics.gameDisplay.label',
+    hint: 'settings.graphics.gameDisplay.hint',
+    control: 'select',
+    choices: ['last', 'primary'],
   },
   {
     key: 'resolution',
@@ -78,12 +79,6 @@ export const LAUNCH_FIELDS: readonly LaunchField[] = [
     key: 'useMfgUnlocker',
     label: 'settings.upscaling.useMfgUnlocker.label',
     hint: 'settings.upscaling.useMfgUnlocker.hint',
-    control: 'toggle',
-  },
-  {
-    key: 'skipIntro',
-    label: 'settings.paths.skipIntro.label',
-    hint: 'settings.paths.skipIntro.hint',
     control: 'toggle',
   },
   {
@@ -99,13 +94,6 @@ export const LAUNCH_FIELDS: readonly LaunchField[] = [
     hint: 'settings.upscaling.dlssPreset.hint',
     control: 'select',
     choices: ['default', 'M', 'L', 'K', 'J', 'E', 'D', 'C', 'B', 'A'],
-  },
-  {
-    key: 'textureSharpness',
-    label: 'settings.advanced.textureSharpness.label',
-    hint: 'settings.advanced.textureSharpness.hint',
-    control: 'segmented',
-    choices: ['default', 'auto-soft', 'auto'],
   },
   {
     key: 'streamBudget',

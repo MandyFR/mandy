@@ -602,6 +602,7 @@ describe('createMotionEnv', () => {
       startDragging: vi.fn(),
       isMaximized: vi.fn(),
       isMinimized: vi.fn().mockResolvedValue(true),
+      onFiles: vi.fn(),
       onResized: vi.fn().mockResolvedValue(() => {}),
       isFocused: vi.fn().mockResolvedValue(false),
       onFocusChanged: vi.fn().mockResolvedValue(() => {}),
@@ -639,6 +640,7 @@ describe('createMotionEnv', () => {
     startDragging: vi.fn(),
     isMaximized: vi.fn(),
     isMinimized: vi.fn().mockResolvedValue(false),
+    onFiles: vi.fn(),
     onResized: vi.fn().mockResolvedValue(() => {}),
     isFocused: vi.fn().mockResolvedValue(focused),
     onFocusChanged: vi.fn().mockResolvedValue(() => {}),
@@ -684,6 +686,7 @@ describe('createMotionEnv', () => {
       startDragging: vi.fn(),
       isMaximized: vi.fn(),
       isMinimized: vi.fn().mockResolvedValue(false),
+      onFiles: vi.fn(),
       onResized: vi.fn().mockResolvedValue(() => {}),
       isFocused: vi.fn().mockResolvedValue(true),
       onFocusChanged: (h: (focused: boolean) => void) => {

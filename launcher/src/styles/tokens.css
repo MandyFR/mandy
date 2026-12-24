@@ -1,22 +1,24 @@
 /*
  * Design tokens of the Sunrise launcher, copied from the mockup (INVENTORY section 1).
  * The theme is chosen by <html data-theme="sunset|ember|ocean|mono"> (absent = sunset). A theme changes the gradient
- * stops (--stops, hence --grad), the seven stops of the PLAY outline gradient (--pg-0 .. --pg-6) and the swatch of the
- * theme picker; everything else is shared and lives in :root. --pink, the logo gradient and the glow layers keep their
- * Sunset colours in every theme.
+ * stops (--stops, hence --grad), the seven stops of the PLAY outline gradient (--pg-0 .. --pg-6), the one accent of the
+ * pages (--accent) and the swatch of the theme picker; everything else is shared and lives in :root. The logo gradient
+ * and the glow layers keep their Sunset colours in every theme.
+ *
+ * The pages are neutral graphite with that one accent. The gradient is left to PLAY (its button, on every page) and to
+ * the bars of an install or an update.
  */
 :root {
   /* colour */
   --fg: #fbf8f4;
-  --mute: rgba(251, 248, 244, 0.7);
-  --sub: rgba(251, 248, 244, 0.46);
+  --mute: rgba(251, 248, 244, 0.74);
+  --sub: rgba(251, 248, 244, 0.6);
   --line: rgba(255, 255, 255, 0.1);
-  --panel: rgba(11, 8, 14, 0.8);
+  --panel: rgba(22, 22, 25, 0.86);
   --ok: #9fe0b5;
   --warn: #ffa77a;
   --bad: #ff8e8e;
   --info: rgba(251, 248, 244, 0.55);
-  --pink: #f9488c;
   --cream: #f1ece6;
   --ink: #17131a;
   --grad: linear-gradient(100deg, var(--stops));
@@ -26,15 +28,14 @@
   --intro-bg: #0b0809;
   --surface-notice: rgba(20, 10, 12, 0.82);
   --surface-notice-line: rgba(255, 142, 142, 0.28);
-  --surface-update: rgba(14, 11, 17, 0.97);
-  --surface-menu: rgba(18, 15, 21, 0.98);
-  --surface-drawer: rgba(12, 10, 15, 0.97);
+  --surface-update: rgba(24, 24, 27, 0.98);
+  --surface-menu: rgba(32, 32, 36, 0.98);
+  --surface-drawer: rgba(20, 20, 23, 0.98);
+  --surface-nav: rgba(18, 18, 21, 0.72);
   --surface-veil: rgba(6, 4, 6, 0.4);
   --surface-play-core: rgba(12, 9, 15, 0.34);
   --close-hover: #c42b1c;
   --badge-ink: #2a1305;
-  --count-bg: rgba(249, 72, 140, 0.2);
-  --count-ink: #ffc2d8;
   --src-sys: #b9a9ff;
   --log-ink: rgba(251, 248, 244, 0.82);
   --focus-ring: 2px solid rgba(255, 255, 255, 0.5);
@@ -65,7 +66,7 @@
   --ui-switch-off: rgba(255, 255, 255, 0.16);
   --ui-scroll-thumb: rgba(255, 255, 255, 0.16);
   --stepper-bar: rgba(255, 255, 255, 0.18);
-  --row-line: rgba(255, 255, 255, 0.07);
+  --row-line: rgba(255, 255, 255, 0.08);
   --ui-pill-count-on: #6a6370;
   --notice-icon-bg: rgba(255, 142, 142, 0.16);
   --notice-icon-bg-warn: rgba(255, 167, 122, 0.16);
@@ -107,8 +108,9 @@
   --lh-base: 1.45;
   --fs-headline: 60px;
   --lh-headline: 0.95;
-  --fs-page-headline: 44px;
-  --fs-drawer-title: 24px;
+  --fs-page-headline: 31px;
+  --lh-page-headline: 1.1;
+  --fs-drawer-title: 21px;
   --fs-play-label: 20px;
   --fs-play-label-busy: 15px;
   --fs-playbar-label: 16px;
@@ -148,11 +150,9 @@
   --tracking-play-label: 0.3em;
   --tracking-play-label-busy: 0.2em;
   --tracking-tab: 0.14em;
-  --tracking-section: 0.14em;
-  --tracking-steps: 0.1em;
   --tracking-badge: 0.08em;
+  --tracking-steps: 0.1em;
   --tracking-button: 0.01em;
-  --tracking-source: 0.1em;
 
   /* spacing and sizes (INVENTORY 1.6) */
   --win-w: 1040px;
@@ -160,16 +160,20 @@
   --topbar-h: 58px;
   --topbar-pad-left: 22px;
   --page-margin: 50px;
-  --page-head-top: 86px;
-  --page-content-top: 178px;
+  --page-head-top: 74px;
+  --page-content-top: 164px;
+  /* What a page gives between its main panel and its side column. */
+  --page-gap: 8px;
   /* The bar with PLAY at the foot of every page but PLAY, and the room those pages leave above it. */
   --playbar-h: 68px;
   --playbar-play-w: 226px;
   --playbar-play-h: 48px;
-  --surface-playbar: rgba(8, 6, 10, 0.92);
+  --surface-playbar: rgba(15, 15, 17, 0.94);
   --page-content-bottom: calc(var(--playbar-h) + 12px);
-  --console-toolbar-top: 186px;
-  --console-log-top: 234px;
+  /* MODS: the row of kinds over the list. */
+  --mods-kinds-h: 30px;
+  --console-toolbar-top: 164px;
+  --console-log-top: 210px;
   --play-w: 320px;
   --play-h: 76px;
   --play-gap: 12px;
@@ -181,13 +185,12 @@
   --notice-top: 78px;
   --first-run-w: 420px;
   --first-run-pad: 20px;
-  --checks-w: 616px;
-  --side-w: 262px;
+  --side-w: 288px;
   /*
-   * PC SETUP's notice column (over the side column) ends here, above the help card's buttons: This PC is 145 px tall,
-   * then the gap and the help card's title; its first button starts 199 px below the column's top.
+   * PC SETUP's notice column (over the side column) goes down to the side column's foot: a question PLAY asks from there
+   * has its button under ten lines of text in so narrow a column, and it must be seen.
    */
-  --setup-notice-max-h: 190px;
+  --setup-notice-max-h: calc(100% - var(--page-content-top) - var(--page-content-bottom));
   --side-gap: 12px;
   /* PC SETUP's side column: the height and the shade of its scroll hint (the fade at its foot while more is below). */
   --side-fade-h: 20px;
@@ -195,12 +198,10 @@
   --card-pad: 16px;
   /* SETTINGS: the profiles, then the tabs, the rows and the side column (video memory, help) down to the PLAY bar */
   --settings-head-top: 74px;
-  --profiles-top: 158px;
-  --profiles-h: 84px;
-  --profile-cut: 13px;
-  --surface-profile: rgba(14, 11, 17, 0.78);
-  /* Opaque: the gradient of the chosen profile's frame lies under it. */
-  --surface-profile-on: #130f17;
+  --profiles-top: 166px;
+  --profiles-h: 78px;
+  --surface-profile: rgba(26, 26, 29, 0.84);
+  --surface-profile-on: #222226;
   --settings-top: 260px;
   --settings-gap: 18px;
   --snav-w: 160px;
@@ -278,6 +279,7 @@
   --r-bar: 4px;
   --r-switch: 11px;
   --r-update-pill: 13px;
+  --r-nav: 18px;
   --r-round: 50%;
 
   /* easing */
@@ -305,7 +307,6 @@
   --dur-intro-scene: 2.4s;
   --dur-top-in: 600ms;
   --dur-morph: 760ms;
-  --dur-tab-underline: 420ms;
   --dur-tab-colour: 180ms;
   --dur-live-dot: 300ms;
   --dur-segmented: 380ms;
@@ -362,6 +363,7 @@
   --pg-4: #f9488c;
   --pg-5: #fc675d;
   --pg-6: #fc724f;
+  --accent: #f9488c;
   --swatch: linear-gradient(100deg, #0a6ed7, #b046c6, #f9488c, #fc724f);
 }
 
@@ -374,6 +376,7 @@
   --pg-4: #f47b3a;
   --pg-5: #f89a4b;
   --pg-6: #fbb15b;
+  --accent: #f47b3a;
   --swatch: linear-gradient(100deg, #c2341f, #f47b3a, #fbb15b);
 }
 
@@ -386,6 +389,7 @@
   --pg-4: #22b5c9;
   --pg-5: #3fcbc4;
   --pg-6: #5fe0c0;
+  --accent: #22b5c9;
   --swatch: linear-gradient(100deg, #0a6ed7, #22b5c9, #5fe0c0);
 }
 
@@ -398,5 +402,6 @@
   --pg-4: #d9d5dc;
   --pg-5: #b3b0b8;
   --pg-6: #8d8a93;
+  --accent: #d9d5dc;
   --swatch: linear-gradient(100deg, #8d8a93, #d9d5dc, #8d8a93);
 }

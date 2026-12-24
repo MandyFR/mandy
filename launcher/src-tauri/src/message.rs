@@ -1,21 +1,28 @@
-//! The team's message to every player, without an update of the launcher: a small JSON file at one fixed address, read
-//! when the launcher opens and rarely after that. docs/launcher-message.md says how to write one.
+//! The team's message to every player, without an update of the launcher: a small JSON file on Mandy's forge, or at the next
+//! place of the address book (`address_book.rs`) when the forge does not give it, read when the launcher opens and rarely
+//! after that.
+//! docs/launcher-message.md says how to write one.
 //!
-//! The file can show a text and one button, and nothing else: plain text in bounded sizes, a link to Mandy's Discord or
-//! to Mandy's GitHub only ([`allowed_link`], checked here and again when it is opened), no address, command or setting.
+//! The file can show a text and one button, and nothing else: plain text in bounded sizes, a link to Mandy's Discord
+//! or to one of its pages only ([`may_open`], checked here and again when it is opened), no address, command or setting.
 //! A file with anything unexpected in it is ignored whole ([`read`]). The request says nothing of the player: a GET with
 //! the updater's User-Agent. Nothing waits for it, and a failure is not shown.
 
-use std::{collections::BTreeMap, io::Read, time::Duration};
+use std::{collections::BTreeMap, io::Read, path::Path, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 
-use crate::{config::LANGUAGES, settings, updater};
+use crate::{
+    address_book::{self, Known},
+    config::LANGUAGES,
+    settings, updater,
+};
 
-/// Where the message is: a branch of its own (`news`), so that a message is not a commit of the code.
-const URL: &str = "https://raw.githubusercontent.com/MandyFR/mandy/news/launcher-message.json";
+/// Its name at every place: on the forge and GitHub, in a branch of its own (`news`), so that a message is not a commit of
+/// the code.
+const FILE: &str = "launcher-message.json";
 
 const MAX_FILE: u64 = 16 * 1024;
 const MAX_ID: usize = 64;
@@ -67,21 +74,16 @@ pub struct Message {
     date: Option<i64>,
 }
 
-/// Whether the launcher opens `url` from a message: an invite of Discord, or a page of Mandy's GitHub, written plainly
-/// (no port, user, query, fragment, percent sign or dot segment).
-pub fn allowed_link(url: &str) -> bool {
+/// Whether the launcher opens `url` from a message: an invite of Discord, or a page of Mandy ([`Known::is_page`]), written
+/// plainly (no port, user, query, fragment, percent sign or dot segment), on a host that is still its own.
+pub(crate) fn may_open(url: &str, book: &Known) -> bool {
     if url.len() > MAX_LINK {
         return false;
     }
     if let Some(code) = url.strip_prefix("https://discord.gg/") {
         return (2..=32).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
     }
-    url.strip_prefix("https://github.com/MandyFR/").is_some_and(|path| {
-        path.split('/').all(|part| {
-            !matches!(part, "" | "." | "..")
-                && part.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-        })
-    })
+    book.is_page(url)
 }
 
 /// A character that has no place in a plain text: controls (a line break only where `breaks`), and the marks that turn
@@ -148,7 +150,7 @@ fn parse_time(text: &str, end: bool) -> Result<i64> {
 }
 
 /// The file's message, checked whole, with when and to which versions it is shown.
-fn checked(bytes: &[u8]) -> Result<(File, Option<i64>, Option<i64>)> {
+fn checked(bytes: &[u8], book: &Known) -> Result<(File, Option<i64>, Option<i64>)> {
     ensure!(bytes.len() as u64 <= MAX_FILE, "the file is over {MAX_FILE} bytes");
     let file: File = serde_json::from_slice(settings::without_bom(bytes))?;
     ensure!(
@@ -161,7 +163,7 @@ fn checked(bytes: &[u8]) -> Result<(File, Option<i64>, Option<i64>)> {
     check_texts("text", &file.text, MAX_TEXT, true)?;
     if let Some(button) = &file.button {
         check_texts("button", &button.label, MAX_BUTTON, false)?;
-        ensure!(allowed_link(&button.url), "the button's address is not one a message may open");
+        ensure!(may_open(&button.url, book), "the button's address is not one a message may open");
     }
     let start = file.start.as_deref().map(|text| parse_time(text, false)).transpose()?;
     let end = file.end.as_deref().map(|text| parse_time(text, true)).transpose()?;
@@ -174,8 +176,8 @@ fn checked(bytes: &[u8]) -> Result<(File, Option<i64>, Option<i64>)> {
 
 /// The message in `bytes` for `version` at `now` (seconds since 1970); `None` when it is not for now or not for this
 /// version, an error when anything in the file is not as it should be.
-fn read(bytes: &[u8], now: i64, version: &str) -> Result<Option<Message>> {
-    let (file, start, end) = checked(bytes)?;
+fn read(bytes: &[u8], now: i64, version: &str, book: &Known) -> Result<Option<Message>> {
+    let (file, start, end) = checked(bytes, book)?;
     let too_old = file.min_version.as_deref().is_some_and(|min| updater::is_newer(version, min));
     let too_new = file.max_version.as_deref().is_some_and(|max| updater::is_newer(max, version));
     if start.is_some_and(|start| now < start) || end.is_some_and(|end| now > end) || too_old || too_new {
@@ -197,7 +199,7 @@ fn same_host() -> reqwest::redirect::Policy {
 }
 
 /// The file at `url`; `None` when there is none (HTTP 404).
-fn fetch(url: &str, timeout: Duration) -> Result<Option<Vec<u8>>> {
+pub(crate) fn fetch(url: &str, timeout: Duration) -> Result<Option<Vec<u8>>> {
     let answer = Client::builder()
         .connect_timeout(timeout)
         .timeout(timeout)
@@ -217,10 +219,31 @@ fn fetch(url: &str, timeout: Duration) -> Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
+/// The file at the first of `addresses` that gives one; `None` when none does and one at least says that it has none.
+fn fetch_first(addresses: &[String], timeout: Duration) -> Result<Option<Vec<u8>>> {
+    let mut failures = Vec::new();
+    for address in addresses {
+        match fetch(address, timeout) {
+            Ok(Some(bytes)) => return Ok(Some(bytes)),
+            Ok(None) => {}
+            Err(error) if address_book::is_public(address) => failures.push(format!("{error:#}")),
+            // An error can name the address, which is not for a log.
+            Err(_) => failures.push("another place does not give it".to_owned()),
+        }
+    }
+    ensure!(failures.len() < addresses.len(), "{}", failures.join("; "));
+    Ok(None)
+}
+
 /// The message to show now, if there is one.
-pub fn current() -> Result<Option<Message>> {
-    let Some(bytes) = fetch(URL, TIMEOUT)? else { return Ok(None) };
-    read(&bytes, crate::stats::now() as i64, updater::CURRENT_VERSION)
+pub fn current(base: &Path) -> Result<Option<Message>> {
+    let addresses = address_book::addresses(base, FILE);
+    // Built without a list of places: nobody to ask.
+    if addresses.is_empty() {
+        return Ok(None);
+    }
+    let Some(bytes) = fetch_first(&addresses, TIMEOUT)? else { return Ok(None) };
+    read(&bytes, crate::stats::now() as i64, updater::CURRENT_VERSION, &address_book::last(base))
 }
 
 #[cfg(test)]
@@ -231,7 +254,7 @@ mod tests {
     const NOW: i64 = 1_797_940_800; // 2026-12-22 12:00 UTC
 
     fn read_at(file: &serde_json::Value, now: i64, version: &str) -> Result<Option<Message>> {
-        read(file.to_string().as_bytes(), now, version)
+        read(file.to_string().as_bytes(), now, version, &Known::default())
     }
 
     fn full() -> serde_json::Value {
@@ -280,7 +303,7 @@ mod tests {
         assert_eq!((message.button, message.date), (None, None));
         // Saved by an editor that writes a mark at the start of the file.
         let marked = [b"\xEF\xBB\xBF".as_slice(), file.to_string().as_bytes()].concat();
-        assert!(read(&marked, NOW, "2.2.0").unwrap().is_some());
+        assert!(read(&marked, NOW, "2.2.0", &Known::default()).unwrap().is_some());
     }
 
     #[test]
@@ -314,7 +337,7 @@ mod tests {
             assert!(read_at(&file, NOW, "2.2.0").is_err(), "{what}: {file}");
         }
         for bytes in [b"".as_slice(), b"{}", b"<html>", b"null", b"\xff\xfe{", &[b' '; 20_000]] {
-            assert!(read(bytes, NOW, "2.2.0").is_err());
+            assert!(read(bytes, NOW, "2.2.0", &Known::default()).is_err());
         }
         // The longest texts there may be.
         assert!(read_at(&with(|f| f["text"]["en"] = json!(long(MAX_TEXT))), NOW, "2.2.0").unwrap().is_some());
@@ -333,14 +356,19 @@ mod tests {
     }
 
     #[test]
-    fn a_message_opens_mandys_discord_and_github_only() {
+    fn a_message_opens_mandys_discord_site_forge_and_github_only() {
         for url in [
             "https://discord.gg/GrandTheftPC",
-            "https://github.com/MandyFR/mandy",
-            "https://github.com/MandyFR/mandy/releases/tag/v2.2.0",
-            "https://github.com/MandyFR/mandy/issues/12",
+            "https://forge.example",
+            "https://forge.example/",
+            "https://forge.example/download",
+            "https://git.forge.example/Mandy/Mandy",
+            "https://git.forge.example/Mandy/Mandy/releases/tag/v2.2.0",
+            "https://github.com/sample-team/mandy",
+            "https://github.com/sample-team/mandy/releases/tag/v2.2.0",
+            "https://github.com/sample-team/mandy/issues/12",
         ] {
-            assert!(allowed_link(url), "{url}");
+            assert!(may_open(url, &Known::default()), "{url}");
         }
         for url in [
             "http://discord.gg/GrandTheftPC",
@@ -349,23 +377,50 @@ mod tests {
             "https://discord.gg/abc?x=1",
             "https://discord.gg.evil.example/abc",
             "https://discord.com/invite/abc",
-            "https://github.com/MandyFR",
-            "https://github.com/MandyFR/",
-            "https://github.com/mandyfr/mandy",
-            "https://github.com/MandyFR2/mandy",
-            "https://github.com/MandyFR/../evil/x",
-            "https://github.com/MandyFR/%2e%2e/evil",
-            "https://github.com/MandyFR/mandy#x",
-            "https://github.com/MandyFR/mandy releases",
-            "https://github.com@evil.example/MandyFR/mandy",
-            "https://github.com:444/MandyFR/mandy",
+            "https://github.com/sample-team",
+            "https://github.com/sample-team/",
+            "https://github.com/Sample-Team/mandy",
+            "https://github.com/sample-team2/mandy",
+            "https://github.com/sample-team/../evil/x",
+            "https://github.com/sample-team/%2e%2e/evil",
+            "https://github.com/sample-team/mandy#x",
+            "https://github.com/sample-team/mandy releases",
+            "https://github.com@evil.example/sample-team/mandy",
+            "https://github.com:444/sample-team/mandy",
+            "http://forge.example/",
+            "https://forge.example.evil.example/",
+            "https://forge.examplex/",
+            "https://forge.example@evil.example/",
+            "https://forge.example:444/",
+            "https://forge.example//evil.example",
+            "https://forge.example/../x",
+            "https://forge.example/%2e%2e/x",
+            "https://forge.example/a?to=evil.example",
+            "https://forge.example/a#x",
+            "https://www.forge.example/",
+            "http://git.forge.example/Mandy/Mandy",
+            "https://git.forge.example",
+            "https://git.forge.example/Mandy",
+            "https://git.forge.example/Mandy/",
+            "https://git.forge.example/mandy/mandy",
+            "https://git.forge.example/Mandy2/Mandy",
+            "https://git.forge.example/someone/Mandy",
+            "https://git.forge.example/Mandy/../someone/x",
+            "https://git.forge.example/Mandy/%2e%2e/someone",
+            "https://git.forge.example/Mandy/Mandy?x=1",
+            "https://git.forge.example/Mandy/Mandy#x",
+            "https://git.forge.example@evil.example/Mandy/Mandy",
+            "https://git.forge.example:444/Mandy/Mandy",
+            "https://git.forge.example.evil.example/Mandy/Mandy",
             "file:///C:/Windows/System32/calc.exe",
             "calc.exe",
             "",
         ] {
-            assert!(!allowed_link(url), "{url}");
+            assert!(!may_open(url, &Known::default()), "{url}");
         }
-        assert!(!allowed_link(&format!("https://github.com/MandyFR/{}", "a".repeat(MAX_LINK))));
+        for start in ["https://github.com/sample-team/", "https://git.forge.example/Mandy/", "https://forge.example/"] {
+            assert!(!may_open(&format!("{start}{}", "a".repeat(MAX_LINK)), &Known::default()));
+        }
     }
 
     /// Answers each request in turn with one of `answers`, and gives the requests it was sent.
@@ -427,6 +482,56 @@ mod tests {
         assert!(fetch("http://127.0.0.1:9/", Duration::from_millis(400)).is_err());
     }
 
+    /// A page of Mandy on a host that is no longer its own is not opened, though the program knows it.
+    #[test]
+    fn a_link_to_a_host_that_is_gone_is_not_opened() {
+        let gone = |host: &str| address_book::tests::known_without(&[host], "2.3.0", "", &["https://new.example/a.zip"], true);
+        for url in ["https://forge.example", "https://forge.example/news", "https://git.forge.example/Mandy/Mandy"] {
+            assert!(may_open(url, &Known::default()) && may_open(url, &gone("github.com")) && !may_open(url, &gone("forge.example")), "{url}");
+        }
+        assert!(!may_open("https://github.com/sample-team/mandy", &gone("github.com")));
+        assert!(may_open("https://discord.gg/sample", &gone("forge.example")) && !may_open("https://evil.example/", &Known::default()));
+    }
+
+    /// The forge first; GitHub only when the forge does not give the file (it has none, answers badly, or is not there).
+    #[test]
+    fn the_forges_message_comes_first_then_githubs() {
+        let addresses = address_book::addresses(Path::new("no such folder"), FILE);
+        assert!(addresses[0].starts_with("https://git.forge.example/Mandy/Mandy/raw/branch/news/"));
+        assert!(addresses[1].starts_with("https://raw.githubusercontent.com/sample-team/mandy/news/"));
+        let ok = |body: &str| Some(answer("200 OK", "", body));
+        let missing = || Some(answer("404 Not Found", "", "no"));
+        let broken = || Some(answer("503 Service Unavailable", "", "no"));
+        // What the forge and GitHub answer (`None`: nobody there), what comes of it, and whether GitHub is asked.
+        type Case = (Option<String>, Option<String>, Result<Option<&'static str>, ()>, bool);
+        let cases: Vec<Case> = vec![
+            (ok("forge"), ok("github"), Ok(Some("forge")), false),
+            (missing(), ok("github"), Ok(Some("github")), true),
+            (broken(), ok("github"), Ok(Some("github")), true),
+            (None, ok("github"), Ok(Some("github")), true),
+            (missing(), missing(), Ok(None), true),
+            (missing(), broken(), Ok(None), true),
+            (broken(), missing(), Ok(None), true),
+            (broken(), broken(), Err(()), true),
+            (None, None, Err(()), true),
+        ];
+        for (at, (forge, github, expected, asks_github)) in cases.into_iter().enumerate() {
+            let place = |answer: &Option<String>| match answer {
+                Some(answer) => serve(vec![answer.clone()]),
+                None => ("http://127.0.0.1:9".to_owned(), std::thread::spawn(Vec::new)),
+            };
+            let ((forge_at, forge_server), (github_at, github_server)) = (place(&forge), place(&github));
+            let got = fetch_first(&[forge_at.clone(), github_at.clone()], Duration::from_millis(800));
+            assert_eq!(got.map_err(drop), expected.map(|body| body.map(|b| b.as_bytes().to_vec())), "case {at}");
+            forge_server.join().unwrap();
+            if asks_github {
+                github_server.join().unwrap();
+            } else {
+                assert!(!github_server.is_finished(), "case {at}: GitHub was asked");
+            }
+        }
+    }
+
     #[test]
     fn a_redirect_on_the_same_host_is_followed() {
         let (address, server) = serve(vec![answer("302 Found", "Location: /b\r\n", ""), answer("200 OK", "", "here")]);
@@ -437,7 +542,7 @@ mod tests {
     #[test]
     fn the_example_in_the_docs_is_a_message() {
         let example = include_bytes!("../../../docs/launcher-message.example.json");
-        let (file, ..) = checked(example).unwrap();
+        let (file, ..) = checked(example, &Known::default()).unwrap();
         assert_eq!(file.title.len(), LANGUAGES.len(), "the example shows every language");
         assert_eq!(file.text.len(), LANGUAGES.len());
     }
@@ -448,7 +553,7 @@ mod tests {
     #[ignore = "reads the file named by MANDY_MESSAGE"]
     fn message_file_is_one_the_launcher_shows() {
         let path = std::env::var_os("MANDY_MESSAGE").expect("MANDY_MESSAGE names the file to check");
-        let (file, start, end) = checked(&std::fs::read(path).unwrap()).unwrap();
+        let (file, start, end) = checked(&std::fs::read(path).unwrap(), &Known::default()).unwrap();
         println!("ok: {} (start {start:?}, end {end:?}), in {:?}", file.id, file.title.keys().collect::<Vec<_>>());
     }
 }

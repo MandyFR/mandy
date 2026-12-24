@@ -2,9 +2,16 @@ import type { Config, Definition, LaunchOptions, Values } from '../backend/types
 import { t, tId, type MessageId } from '../i18n/index.svelte'
 import { choiceId } from '../settings/choices'
 import { holdOf, shownUnder } from '../settings/holds'
-import { SETTINGS_LAYOUT, isDimmed, unplacedDefinitions, type LayoutRow, type SettingsTabId } from '../settings/layout'
+import {
+  SETTINGS_LAYOUT,
+  isDimmed,
+  unplacedDefinitions,
+  type LayoutRow,
+  type LayoutSection,
+  type SettingsTabId,
+} from '../settings/layout'
 import { graphicsPreset } from '../settings/profile'
-import { f1Choice } from '../settings/rules'
+import { MENU_PREFIX, advancedValue, f1Choice } from '../settings/rules'
 import type { ThemeId } from './theme'
 
 export type RowValue = string | number | boolean
@@ -85,6 +92,10 @@ function valueAndDefault(row: LayoutRow, ctx: RowContext): { value: RowValue; is
       if (source.key === 'advanced') return { value, isDefault: String(current).trim() === '' }
       return { value, isDefault: current === ctx.defaultLaunch[source.key] }
     }
+    case 'f1': {
+      const on = ctx.values[MENU_PREFIX + source.key] === '1'
+      return { value: on, isDefault: !on }
+    }
     case 'app': {
       if (source.key === 'language') return { value: ctx.app.language, isDefault: ctx.app.language === '' }
       if (source.key === 'theme') return { value: ctx.app.theme, isDefault: ctx.app.theme === 'sunset' }
@@ -115,6 +126,16 @@ export function rowF1Choice(row: LayoutRow, ctx: RowContext): string | null {
     : null
 }
 
+/**
+ * Whether a row has a place as the others stand, as in F1: the sync interval does nothing under a frame-rate cap, and
+ * every choice of the cap is one. Only a cap of 0 in the advanced options takes it away.
+ */
+export function hasPlace(row: LayoutRow, ctx: RowContext): boolean {
+  return (
+    row.id !== 'sync_interval' || Number(advancedValue(ctx.config.launch.advanced, 'LEONIDA_FRAME_RATE') || 1) === 0
+  )
+}
+
 /** The state of one row: its value, whether it is at its default and whether a row it depends on greys it out. */
 export function rowState(row: LayoutRow, ctx: RowContext): RowState {
   const { value, isDefault } = valueAndDefault(row, ctx)
@@ -139,7 +160,7 @@ export function tabModifiedCount(tab: SettingsTabId, ctx: RowContext): number {
   let count = 0
   for (const section of SETTINGS_LAYOUT[tab]) {
     for (const row of section.rows) {
-      if (row.source.kind !== 'app' && !valueAndDefault(row, ctx).isDefault) count++
+      if (row.source.kind !== 'app' && hasPlace(row, ctx) && !valueAndDefault(row, ctx).isDefault) count++
     }
   }
   if (tab === 'advanced') {
@@ -250,6 +271,32 @@ export function definitionRow(definition: Definition): LayoutRow {
     label: `${stem}.label` as MessageId,
     hint: `${stem}.hint` as MessageId,
   }
+}
+
+/**
+ * The sections of Advanced: the rows of each, then the definitions no row places, each under the heading that names it
+ * (`LayoutSection.keys`). One no heading names comes last, under one of its own: nothing the game has is left out. A
+ * heading with nothing under it is; the untested ones have their fold, a launch-only one its row elsewhere.
+ */
+export function advancedSections(definitions: readonly Definition[]): LayoutSection[] {
+  const left = new Map(
+    unplacedDefinitions([...definitions])
+      .filter((definition) => !definition.advanced && !definition.launchOnly)
+      .map((definition) => [definition.key, definitionRow(definition)]),
+  )
+  const named = SETTINGS_LAYOUT.advanced.map((section) => ({
+    ...section,
+    rows: [
+      ...section.rows,
+      ...(section.keys ?? []).flatMap((key) => {
+        const row = left.get(key)
+        left.delete(key)
+        return row ? [row] : []
+      }),
+    ],
+  }))
+  const other: LayoutSection = { id: 'other', title: 'settings.advanced.section.other', rows: [...left.values()] }
+  return [...named, other].filter((section) => section.rows.length > 0)
 }
 
 /** The definitions the backend keeps on its "untested" page (their effect has not been checked). */

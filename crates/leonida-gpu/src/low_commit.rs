@@ -45,7 +45,7 @@ const CHANGE_EVERY: u64 = 10_000;
 pub(crate) const LINES: [&str; 4] = [
     "WARNING: Windows is almost out of memory (commit). The game may close.",
     "Close other apps, or set a larger or system-managed page file.",
-    "Help: troubleshooting-and-crashes.md, git.leonida.now/leonida/mandy",
+    "Help: troubleshooting-and-crashes.md, git.getmandy.ch/Mandy/Mandy",
     "LEONIDA_LOW_COMMIT_MB=0 hides this warning.",
 ];
 

@@ -217,7 +217,7 @@ describe('connectStores', () => {
     expect(listeners().status).toBeGreaterThan(0)
     expect(listeners().log).toBeGreaterThan(0)
     off()
-    expect(listeners()).toEqual({ status: 0, log: 0, stats: 0, resized: expect.any(Number), focus: expect.any(Number) })
+    expect(listeners()).toMatchObject({ status: 0, log: 0, stats: 0 })
   })
 })
 
@@ -408,8 +408,28 @@ describe('bootStores', () => {
       ]),
     )
     await vi.waitFor(() =>
-      expect(stores.notices.items.map((n) => n.title)).toContain('Runtimes installed and verified.'),
+      expect(stores.notices.items.map((n) => n.title)).toContain('Components installed and verified.'),
     )
+  })
+
+  test('an install of an earlier version gets the package this one adds, at the start, on the cards that use it', async () => {
+    const before = [pkg('agility'), pkg('sdl'), pkg('dlss'), pkg('fsr'), pkg('streamline')]
+    for (const [gpu, installed] of [
+      ['NVIDIA GeForce RTX 4070', [[EXE, 'dlss-rr']]],
+      ['NVIDIA GeForce GTX 1650', undefined],
+      ['AMD Radeon RX 7900 XTX', undefined],
+    ] as const) {
+      const { stores, calls } = await setup({
+        commands: {
+          ...runtimeBackend({ [EXE]: [...before, pkg('dlss-rr', 'Missing')] }),
+          hardwareInfo: async () => ({ gpu, vramBytes: 2 ** 33, logicalCores: 8, os: 'W' }),
+        },
+      })
+      await bootStores(stores)
+      await vi.waitFor(() => expect(stores.runtimes.checked).toBe(true))
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      await vi.waitFor(() => expect(calls.installRuntimes, gpu).toEqual(installed))
+    }
   })
 
   test('a card that cannot be read does not stop the install: it counts as NVIDIA, without the MFG Unlocker', async () => {
@@ -451,9 +471,7 @@ describe('bootStores', () => {
                 releaseName: '',
                 releaseUrl: '',
                 notes: '',
-                assetUrl: null,
                 assetSize: null,
-                checksumsUrl: null,
               })
           }),
       },
@@ -553,7 +571,7 @@ describe('watchPaths', () => {
     offs.push(watchPaths(stores))
     flushSync()
     expect(count(calls, 'loadSettings')).toBe(settingsReads)
-    stores.settings.setLaunch('skipIntro', !stores.settings.config.launch.skipIntro)
+    stores.settings.setLaunch('displayMode', 'windowed')
     flushSync()
     expect(count(calls, 'loadSettings')).toBe(settingsReads)
     expect(count(calls, 'runtimeStatus')).toBe(0)

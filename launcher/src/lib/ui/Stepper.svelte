@@ -188,7 +188,7 @@
     transition: background-color var(--dur-button) ease;
   }
   .bars button.on i {
-    background: var(--pink);
+    background: var(--accent);
   }
   .bars button:hover i {
     background: var(--fg);

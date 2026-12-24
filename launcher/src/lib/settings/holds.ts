@@ -13,6 +13,8 @@ const HOLDS: Record<string, Hold> = {
   // The limit is the game's own value, which the launcher does not know: only Low is sure to be under it.
   rt_local_shadows: { offers: ['low'], top: 'default', variable: 'LEONIDA_RT_LOCAL_SHADOWS_ABOVE_RETAIL' },
   global_illumination_quality: { offers: ['low', 'medium', 'high'], top: 'high', variable: 'LEONIDA_RT_GI_ULTRA' },
+  // Above Medium, trees at some distance are gone.
+  tree_quality: { offers: ['low', 'medium'], top: 'medium', variable: 'LEONIDA_TREES_ABOVE_MEDIUM' },
 }
 
 /**

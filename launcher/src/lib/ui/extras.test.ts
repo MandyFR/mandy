@@ -33,7 +33,7 @@ test('Notice: error is an alert with title, body, actions and a dismiss button',
       tone: 'error',
       title: 'The game closed unexpectedly',
       body: 'Memory access error',
-      actions: [{ label: 'Open the console', onclick: run }],
+      actions: [{ label: 'Open the log', onclick: run }],
       ondismiss,
     },
   })
@@ -41,7 +41,7 @@ test('Notice: error is an alert with title, body, actions and a dismiss button',
   expect(alert).toHaveTextContent('The game closed unexpectedly')
   expect(alert).toHaveTextContent('Memory access error')
   const user = userEvent.setup()
-  await user.click(screen.getByRole('button', { name: 'Open the console' }))
+  await user.click(screen.getByRole('button', { name: 'Open the log' }))
   expect(run).toHaveBeenCalledOnce()
   await user.click(screen.getByRole('button', { name: 'Dismiss' }))
   expect(ondismiss).toHaveBeenCalledOnce()

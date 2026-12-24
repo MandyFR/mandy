@@ -81,11 +81,16 @@ export class SelfInstallStore {
   }
 
   /**
-   * "Later" is offered beside an unpacked zip only (the copy): the launcher can go on from there. The standalone exe
-   * without leonida.exe has nothing to go on with, so it has Install only.
+   * "Later" is offered beside an unpacked zip (the copy) or an older Mandy: the launcher can go on from there. The
+   * standalone exe without leonida.exe has nothing to go on with, so it has Install only.
    */
   get canLater(): boolean {
-    return this.status.state === 'offer' && this.status.mode === 'copy'
+    return this.status.state === 'offer' && (this.status.mode === 'copy' || !!this.status.older)
+  }
+
+  /** The version of the Mandy that Install replaces in the folder this exe was saved in; null when it goes elsewhere. */
+  get replaces(): string | null {
+    return this.target === this.status.currentDir ? (this.status.older ?? null) : null
   }
 
   /** "Later": the box goes for this session, the launcher goes on where it is (what the start put off runs now). */

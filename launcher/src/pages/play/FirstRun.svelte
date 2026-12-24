@@ -71,7 +71,8 @@
     <div>
       <div class="tt">{t('firstrun.folder.title')}</div>
       <div class="dd" class:bad={!!folderError}>
-        {folderError || (folderOk ? paths.gameDir : t('firstrun.folder.empty'))}
+        {folderError ||
+          (folderOk ? paths.gameDir : t(settings.findingGame ? 'firstrun.folder.searching' : 'firstrun.folder.empty'))}
       </div>
     </div>
     <Button variant={folderOk ? 'ghost' : 'primary'} small onclick={choose}>

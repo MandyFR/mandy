@@ -1,189 +1,212 @@
 {
   "version": "2.2.0",
-  "draft": true,
   "texts": {
     "en": {
       "title": "Play with your friends",
-      "lead": "Start a game in F1, send the code, and you are all in the same city.",
+      "lead": "Start a game in F1, send the invitation, and you are all in the same city.",
       "items": [
         {
           "name": "Online (beta)",
-          "text": "Up to 8 players. Nothing is encrypted and the others see your IP address: only play with people you know"
+          "text": "Up to 8 in free roam, encrypted. But the other players and the servers see your IP address: only play with people you know"
         },
         {
-          "name": "F1 menu",
-          "text": "Six clear tabs, and what limits your frame rate"
-        },
-        {
-          "name": "F4 menu",
-          "text": "An autopilot and a speedometer"
+          "name": "F1, F3 and F4 menus",
+          "text": "F1 redone, F3 no longer covers your health, F4 has a speedometer"
         },
         {
           "name": "Picture",
-          "text": "Shadows, lighting and roads as before 2.1.0, and less flicker on hair"
+          "text": "Rain in free roam, sharper roads and textures, hardly any small dots left in the shadow behind moving cars (seen on a laptop RTX 4070)"
+        },
+        {
+          "name": "Smoothness",
+          "text": "Steadier frames when driving, and a busy PC slows the game less. Two mission crashes should be avoided: missions not replayed yet"
+        },
+        {
+          "name": "Launcher",
+          "text": "Much smaller downloads, Ray Reconstruction's file on RTX, a one-click bug report you read before it is sent"
         },
         {
           "name": "First start",
-          "text": "Shaders are prepared again, once. Let it finish: the next starts are fast"
+          "text": "Shaders are prepared again, once. It is long, needs about 5 GB: let it finish, then the game starts quickly"
         },
         {
-          "name": "Player count",
-          "text": "Mandy counts how many people play each version. No name, nothing about your PC: turn it off in Settings › Launcher",
+          "name": "Game count",
+          "text": "Sends the version and the day, no name, nothing about your PC. Turn it off in Settings › Launcher",
           "needs": "liveCount"
         }
       ]
     },
     "fr": {
       "title": "Joue avec tes potes",
-      "lead": "Crée une partie dans F1, envoie le code, et vous êtes dans la même ville.",
+      "lead": "Crée une partie dans F1, envoie l’invitation, et vous êtes dans la même ville.",
       "items": [
         {
           "name": "En ligne (bêta)",
-          "text": "Jusqu’à 8 joueurs. Rien n’est chiffré et les autres voient ton adresse IP : ne joue qu’avec des gens que tu connais"
+          "text": "Jusqu’à 8 en jeu libre, chiffré. Mais joueurs et serveurs voient ton adresse IP : ne joue qu’avec des gens que tu connais"
         },
         {
-          "name": "Menu F1",
-          "text": "Six onglets clairs, et ce qui limite tes images par seconde"
-        },
-        {
-          "name": "Menu F4",
-          "text": "Un autopilote et un compteur de vitesse"
+          "name": "Menus F1, F3 et F4",
+          "text": "F1 est refait, F3 ne cache plus la vie, F4 a un compteur de vitesse"
         },
         {
           "name": "Image",
-          "text": "Ombres, éclairage et routes comme avant la 2.1.0, et des cheveux qui scintillent moins"
+          "text": "Pluie en jeu libre, routes et textures plus nettes, presque plus de petits points dans l’ombre derrière les voitures (vu sur 4070 portable)"
+        },
+        {
+          "name": "Fluidité",
+          "text": "Images régulières en voiture, PC chargé moins gênant. Deux plantages de mission devraient être évités, missions pas rejouées"
+        },
+        {
+          "name": "Launcher",
+          "text": "Téléchargements bien plus petits, fichier de Ray Reconstruction sur RTX, rapport de bug en un clic, lu avant l’envoi"
         },
         {
           "name": "Premier démarrage",
-          "text": "Les shaders sont préparés à nouveau, une fois. Laisse finir : les suivants sont rapides"
+          "text": "Shaders préparés à nouveau, une fois. C’est long, prévois 5 Go : laisse finir, après ça démarre vite"
         },
         {
-          "name": "Compteur de joueurs",
-          "text": "Mandy compte combien de gens jouent à chaque version. Aucun nom, aucune info sur ton PC : ça se coupe dans Réglages › Launcher",
+          "name": "Compteur de parties",
+          "text": "Envoie la version et le jour, ni nom ni info sur ton PC. Se coupe dans Réglages › Launcher",
           "needs": "liveCount"
         }
       ]
     },
     "de": {
       "title": "Mit Freunden spielen",
-      "lead": "Partie in F1 starten, Code schicken, und alle sind in derselben Stadt.",
+      "lead": "Partie in F1 starten, Einladung schicken, und alle sind in derselben Stadt.",
       "items": [
         {
           "name": "Online (Beta)",
-          "text": "Bis zu 8 Spieler. Nichts ist verschlüsselt und die anderen sehen Ihre IP-Adresse: nur mit Leuten spielen, die man kennt"
+          "text": "Bis zu 8 im freien Spiel, verschlüsselt. Aber Mitspieler und Server sehen Ihre IP-Adresse: nur mit Leuten spielen, die man kennt"
         },
         {
-          "name": "F1-Menü",
-          "text": "Sechs klare Reiter, und was die Bildrate begrenzt"
-        },
-        {
-          "name": "F4-Menü",
-          "text": "Ein Autopilot und ein Tachometer"
+          "name": "F1-, F3- und F4-Menü",
+          "text": "F1 ist neu, F3 verdeckt die Lebensanzeige nicht mehr, F4 hat einen Tacho"
         },
         {
           "name": "Bild",
-          "text": "Schatten, Licht und Straßen wie vor 2.1.0, und weniger Flimmern bei Haaren"
+          "text": "Regen im freien Spiel, schärfere Straßen und Texturen, kaum Pünktchen im Schatten hinter Autos (gesehen auf Laptop-RTX 4070)"
+        },
+        {
+          "name": "Flüssiges Bild",
+          "text": "Gleichmäßigere Bilder im Auto, voller PC stört weniger. Zwei Missionsabstürze sollten ausbleiben, Missionen nicht nachgespielt"
+        },
+        {
+          "name": "Launcher",
+          "text": "Kleinere Downloads, Ray Reconstructions Datei auf RTX, Fehlerbericht per Klick, vor dem Senden lesbar"
         },
         {
           "name": "Erster Start",
-          "text": "Die Shader werden einmal neu vorbereitet. Einmal durchlaufen lassen: Danach startet es schnell"
+          "text": "Shader werden einmal neu vorbereitet. Dauert lange, braucht 5 GB: durchlaufen lassen, danach startet es schnell"
         },
         {
-          "name": "Spielerzähler",
-          "text": "Mandy zählt, wie viele Leute welche Version spielen. Kein Name, nichts über den PC: abschaltbar unter Einstellungen › Launcher",
+          "name": "Partienzähler",
+          "text": "Sendet Version und Tag, keinen Namen, nichts über den PC. Abschaltbar: Einstellungen › Launcher",
           "needs": "liveCount"
         }
       ]
     },
     "es": {
       "title": "Juega con tus amigos",
-      "lead": "Crea una partida en F1, envía el código y estaréis en la misma ciudad.",
+      "lead": "Crea una partida en F1, envía la invitación y estaréis en la misma ciudad.",
       "items": [
         {
           "name": "En línea (beta)",
-          "text": "Hasta 8 jugadores. Nada va cifrado y los demás ven tu dirección IP: juega solo con gente que conozcas"
+          "text": "Hasta 8 en modo libre, cifrado. Pero los jugadores y los servidores ven tu dirección IP: juega solo con gente que conozcas"
         },
         {
-          "name": "Menú F1",
-          "text": "Seis pestañas claras, y lo que limita tus imágenes por segundo"
-        },
-        {
-          "name": "Menú F4",
-          "text": "Un piloto automático y un velocímetro"
+          "name": "Menús F1, F3 y F4",
+          "text": "F1 es nuevo, F3 ya no tapa la salud, F4 tiene velocímetro"
         },
         {
           "name": "Imagen",
-          "text": "Sombras, luz y carreteras como antes de la 2.1.0, y menos parpadeo en el pelo"
+          "text": "Llueve en modo libre, calles y texturas más nítidas, casi sin puntitos en la sombra tras los coches (visto en una RTX 4070 de portátil)"
+        },
+        {
+          "name": "Fluidez",
+          "text": "Imágenes más regulares en coche, un PC cargado molesta menos. Dos cierres en misiones deberían evitarse, misiones sin rejugar"
+        },
+        {
+          "name": "Launcher",
+          "text": "Descargas mucho más pequeñas, archivo de Ray Reconstruction en RTX, informe de error con un clic, que lees antes de enviar"
         },
         {
           "name": "Primer inicio",
-          "text": "Los shaders se preparan de nuevo, una vez. Déjalo terminar: los siguientes son rápidos"
+          "text": "Los shaders se preparan de nuevo, una vez. Es largo, pide 5 GB: déjalo terminar, después el juego arranca rápido"
         },
         {
-          "name": "Contador de jugadores",
-          "text": "Mandy cuenta cuánta gente juega a cada versión. Sin nombre ni datos de tu PC: se apaga en Ajustes › Launcher",
+          "name": "Contador de partidas",
+          "text": "Envía la versión y el día, sin nombre ni datos de tu PC. Se apaga en Ajustes › Launcher",
           "needs": "liveCount"
         }
       ]
     },
     "pt": {
       "title": "Jogue com seus amigos",
-      "lead": "Crie uma partida no F1, envie o código e vocês estarão na mesma cidade.",
+      "lead": "Crie uma partida no F1, envie o convite e vocês estarão na mesma cidade.",
       "items": [
         {
           "name": "Online (beta)",
-          "text": "Até 8 jogadores. Nada é criptografado e os outros veem seu endereço IP: jogue só com quem você conhece"
+          "text": "Até 8 no modo livre, criptografado. Mas os jogadores e os servidores veem seu endereço IP: jogue só com quem você conhece"
         },
         {
-          "name": "Menu F1",
-          "text": "Seis abas claras, e o que limita seus quadros por segundo"
-        },
-        {
-          "name": "Menu F4",
-          "text": "Um piloto automático e um velocímetro"
+          "name": "Menus F1, F3 e F4",
+          "text": "O F1 é novo, o F3 não cobre mais a vida, o F4 tem velocímetro"
         },
         {
           "name": "Imagem",
-          "text": "Sombras, luz e ruas como antes da 2.1.0, e menos cintilação nos cabelos"
+          "text": "Chove no modo livre, ruas e texturas mais nítidas, quase sem pontinhos na sombra atrás dos carros (visto em uma RTX 4070 de notebook)"
+        },
+        {
+          "name": "Fluidez",
+          "text": "Quadros regulares ao dirigir, PC ocupado atrapalha menos. Dois travamentos em missões deveriam ser evitados, missões não rejogadas"
+        },
+        {
+          "name": "Launcher",
+          "text": "Downloads bem menores, arquivo do Ray Reconstruction em RTX, relatório de erro com um clique, lido antes do envio"
         },
         {
           "name": "Primeiro início",
-          "text": "Os shaders são preparados de novo, uma vez. Deixe terminar: os próximos são rápidos"
+          "text": "Os shaders são preparados de novo, uma vez. É demorado, pede 5 GB: deixe terminar, depois o jogo abre rápido"
         },
         {
-          "name": "Contagem de jogadores",
-          "text": "O Mandy conta quantas pessoas jogam cada versão. Sem nome nem dados do seu PC: desligue em Configurações › Launcher",
+          "name": "Contagem de partidas",
+          "text": "Envia a versão e o dia, sem nome nem dados do seu PC. Desligue em Configurações › Launcher",
           "needs": "liveCount"
         }
       ]
     },
     "ru": {
       "title": "Играйте с друзьями",
-      "lead": "Создайте игру в F1, отправьте код, и вы окажетесь в одном городе.",
+      "lead": "Создайте игру в F1, отправьте приглашение, и вы окажетесь в одном городе.",
       "items": [
         {
           "name": "По сети (бета)",
-          "text": "До 8 игроков. Ничего не шифруется, и другие видят ваш IP-адрес: играйте только с теми, кого знаете"
+          "text": "До 8 игроков в свободной игре, с шифрованием. Но игроки и серверы видят ваш IP-адрес: играйте только с теми, кого знаете"
         },
         {
-          "name": "Меню F1",
-          "text": "Шесть понятных вкладок и то, что ограничивает FPS"
+          "name": "Меню F1, F3 и F4",
+          "text": "F1 переделано, F3 не закрывает здоровье, в F4 есть спидометр"
         },
         {
-          "name": "Меню F4",
-          "text": "Автопилот и спидометр"
+          "name": "Изображение",
+          "text": "Дождь в свободной игре, чётче дороги и текстуры, почти нет точек в тени за машинами (видели на RTX 4070 в ноутбуке)"
         },
         {
-          "name": "Картинка",
-          "text": "Тени, свет и дороги как до 2.1.0, а волосы мерцают меньше"
+          "name": "Плавность",
+          "text": "Кадры за рулём ровнее, загруженный ПК мешает меньше. Двух вылетов в миссиях быть не должно, сами миссии мы не перепроходили"
+        },
+        {
+          "name": "Лаунчер",
+          "text": "Загрузки намного меньше, файл Ray Reconstruction на RTX, отчёт об ошибке в один клик, его можно прочитать до отправки"
         },
         {
           "name": "Первый запуск",
-          "text": "Шейдеры готовятся заново, один раз. Дождитесь конца: дальше запуск быстрый"
+          "text": "Шейдеры готовятся заново, один раз. Это долго, нужно около 5 ГБ: дождитесь конца, дальше запуск быстрый"
         },
         {
-          "name": "Счётчик игроков",
-          "text": "Mandy считает, сколько людей играет в каждую версию. Без имени и данных о ПК: выключается в Настройки › Лаунчер",
+          "name": "Счётчик игр",
+          "text": "Отправляет версию и день, без имени и данных о ПК. Выключается в Настройки › Лаунчер",
           "needs": "liveCount"
         }
       ]

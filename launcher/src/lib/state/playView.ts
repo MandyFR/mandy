@@ -5,6 +5,7 @@ import type { Config, PrepareState, Values } from '../backend/types'
 import { t, tBackend, tId, tn, type MessageId } from '../i18n/index.svelte'
 import { choiceId } from '../settings/choices'
 import { PS5_PRO, graphicsPreset } from '../settings/profile'
+import { gameSaid } from './gameSaid'
 import type { PlayScreen } from './playScreen'
 import { crashMessageId, type RunState } from './run'
 
@@ -153,18 +154,28 @@ export function crashMinutes(run: Failed, reachedPlaying: boolean): number | nul
 }
 
 /**
- * The body of the crash notice: the reason in the language (by its id), then the minutes played, then the mods to try without. The reason "other"
- * is what the backend said in its own words (an assertion's advice, a refused start), so that text wins over the id's
+ * The body of the crash notice: the reason in the language (by its id), then the minutes played, then the mods to try without. What the game itself
+ * gave up with comes before any reason. The reason "other" is what the backend said in its own words (an assertion's advice, a refused start), so that text wins over the id's
  * general one; it is in the language when the backend's table has it (`tBackend`). A refused start the backend gave no
  * words for says so: the game never ran, so no crash sentence fits it.
  */
 export function crashBody(run: Failed, reachedPlaying: boolean): string {
   const said = run.message.trim() !== ''
   if (run.refused && !said) return t('play.notice.start_refused_unknown')
+  if (run.refused && run.message.startsWith('[installing] ')) return t('play.notice.installing')
+  const windows = notStarted(run)
+  if (windows !== null) return t('play.notice.exe_not_started', { reason: windows })
   const own = run.reason === 'other' && said
-  const reason = own ? tBackend(run.message) : tId(crashMessageId(run.processKind, run.reason), run.message)
+  const reason = run.said
+    ? gameSaid(run.said)
+    : run.nvidiaCompiler
+      ? t('play.notice.nvidia_compiler')
+      : own
+        ? tBackend(run.message)
+        : tId(crashMessageId(run.processKind, run.reason), run.message)
   const minutes = crashMinutes(run, reachedPlaying)
   const parts = [reason]
+  if (run.removed) parts.push(t('play.notice.removed_why', { why: run.removed }))
   if (minutes !== null) parts.push(tn('play.notice.after_minutes', minutes))
   if (run.mods?.length) parts.push(t('play.notice.mods_loaded', { mods: run.mods.join(', ') }))
   return parts.join(' ')
@@ -173,6 +184,21 @@ export function crashBody(run: Failed, reachedPlaying: boolean): string {
 /** A start refused for a path never chosen (config.rs `NOT_SET`, always in English): Settings › Game & Paths mends it. */
 export function missingPath(run: Failed): boolean {
   return run.refused === true && run.message.includes('is not set. Choose it in Settings → Game & Paths')
+}
+
+/** Why Windows did not start leonida.exe, in its own words (process.rs `execute`); null for any other end. */
+function notStarted(run: Failed): string | null {
+  return /^Starting leonida\.exe: (.+?)\.? \(os error \d+\)$/s.exec(run.message)?.[1] ?? null
+}
+
+/** The game never opened: its start was refused, the card cannot run it, or it gave up before it played. */
+export function neverOpened(run: Failed, reachedPlaying: boolean): boolean {
+  return (
+    run.refused === true ||
+    notStarted(run) !== null ||
+    run.reason === 'unsupported_gpu' ||
+    (run.said !== undefined && !reachedPlaying)
+  )
 }
 
 /**

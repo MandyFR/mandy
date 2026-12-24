@@ -13,7 +13,7 @@ use std::{
 
 use regex::{Captures, Regex};
 
-use crate::config::Config;
+use crate::{address_book, config::Config};
 
 /// What this PC and this player are called, to be taken out wherever it stands.
 pub struct Private {
@@ -28,6 +28,8 @@ struct Names {
     user: Vec<String>,
     pc: Vec<String>,
     online: Vec<String>,
+    /// The hosts of `address_book.rs` that are not in the repository.
+    places: Vec<String>,
 }
 
 /// A folder of the player.
@@ -94,6 +96,7 @@ impl Private {
                     .collect(),
                 pc: ["COMPUTERNAME", "USERDOMAIN"].into_iter().filter_map(var).collect(),
                 online: std::fs::read_to_string(online).ok().as_deref().and_then(online_name).into_iter().collect(),
+                places: address_book::hidden_hosts().map(str::to_owned).collect(),
             },
         )
     }
@@ -126,7 +129,9 @@ impl Private {
         let user = names.user.iter().filter_map(|name| Some((word(name, true)?, "<user>")));
         let pc = names.pc.iter().filter_map(|name| Some((word(name, true)?, "<pc>")));
         let online = names.online.iter().filter_map(|name| Some((word(name, false)?, "<player>")));
-        Self { folders, names: user.chain(pc).chain(online).collect() }
+        // Where the launcher also looks for news of Mandy: not said in the repository, so not here either.
+        let places = names.places.iter().map(|host| (compiled(&format!("(?i){}", regex::escape(host))), "<place>"));
+        Self { folders, names: user.chain(pc).chain(online).chain(places).collect() }
     }
 
     /// `text` as it may leave the PC.
@@ -443,7 +448,7 @@ mod tests {
                 (PathBuf::new(), "<shaders>"),
             ],
             &[PathBuf::from(r"C:\Users\Jane Doe")],
-            Names { user: names(&["Jane Doe", "jdoe"]), pc: names(&["DESKTOP-J4NE7"]), online: names(&["Jany"]) },
+            Names { user: names(&["Jane Doe", "jdoe"]), pc: names(&["DESKTOP-J4NE7"]), online: names(&["Jany"]), places: names(&["files.hidden.example"]) },
         )
     }
 
@@ -493,6 +498,15 @@ mod tests {
             (r"C:\WINDOWS\SYSTEM32\WINMM.dll (Windows' own)", r"C:\WINDOWS\SYSTEM32\WINMM.dll (Windows' own)"),
             (r"C:\Program Files\NVIDIA Corporation\x.dll", r"C:\Program Files\NVIDIA Corporation\x.dll"),
         ]);
+    }
+
+    /// Where else the launcher looks for Mandy is not in the repository: not in a report either.
+    #[test]
+    fn the_other_places_of_the_address_book_are_taken_out() {
+        for text in ["https://files.hidden.example/mandy/where-is-mandy.json", "dns error for FILES.hidden.example: none"] {
+            let out = scrubbed(text);
+            assert!(!out.to_lowercase().contains("hidden.example"), "{out}");
+        }
     }
 
     #[test]

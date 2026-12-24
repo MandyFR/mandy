@@ -1,13 +1,16 @@
 # A message to every player
 
 The launcher can show every player a short text from the team, without an update. It reads one file when it opens, then
-every six hours while it stays open:
+every six hours while it stays open: the first of these addresses that gives it.
 
-`https://raw.githubusercontent.com/MandyFR/mandy/news/launcher-message.json`
+1. `https://git.getmandy.ch/Mandy/Mandy/raw/branch/news/launcher-message.json`
+2. `https://raw.githubusercontent.com/MandyFR/mandy/news/launcher-message.json`
+3. the other places of the address book, if there are any ([where-is-mandy.md](where-is-mandy.md))
 
 The file is on a branch of its own, `news`, so a message is not a commit of the code. **The branch lives on the forge**
-(`git.leonida.now`), whose mirror copies it to GitHub, where the launcher reads it. The mirror deletes every branch of
-GitHub that the forge does not have, so a `news` made or changed on GitHub alone is lost at the next copy.
+(`git.getmandy.ch`), whose mirror copies it to GitHub, where the launcher looks when the forge does not answer or has no
+file. The mirror deletes every branch of GitHub that the forge does not have, so a `news` made or changed on GitHub alone
+is lost at the next copy.
 
 While the branch or the file is not there, the launcher shows nothing, and no error either. Each player sees a message once (its `id` is kept in their configuration), in a
 small window with "Got it" and, if the message has one, a button that opens a page.
@@ -25,9 +28,10 @@ small window with "Got it" and, if the message has one, a button that opens a pa
 | `start`, `end` | | when it is shown: `2026-12-22` (a whole day, UTC) or `2026-12-22T18:30Z`. The window shows the day of `start` |
 | `minVersion`, `maxVersion` | | the first and the last launcher version it is for, both included: `2.2.0` |
 
-What the file cannot do: it is plain text (no HTML, no Markdown), and the button opens only `https://discord.gg/<invite>`
-or a page under `https://github.com/MandyFR/`, whose address is shown to the player. **A file with anything else in it, a
-misspelt field included, is ignored whole**, so check it first.
+What the file cannot do: it is plain text (no HTML, no Markdown), and the button opens only `https://discord.gg/<invite>`,
+`https://getmandy.ch` or a page of it, or a page under `https://git.getmandy.ch/Mandy/` or `https://github.com/MandyFR/`
+(a plain address: no `?`, `#` or `/` at the end), and the address is shown to the player. **A file with anything else in
+it, a misspelt field included, is ignored whole**, so check it first.
 
 ## Publishing one
 
@@ -52,13 +56,13 @@ misspelt field included, is ignored whole**, so check it first.
    ```
 
    After that, the file can be edited on the forge's website, on the branch `news`. Never on GitHub's.
-3. The mirror copies the branch to GitHub at each push, or else every eight hours. Open the address above to see that the
-   new file is there: GitHub may serve the old one for about five minutes more. A launcher that is open sees it within
-   six hours, the others when they open.
+3. Open the first address above to see that the new file is there. A launcher that is open sees it within six hours, the
+   others when they open. The mirror copies the branch to GitHub at each push, or else every eight hours.
 
-To take a message back, delete the file or give it an `end` that has passed, on the forge too, with the same delay. A
-message that must stop on a given day is safer with its `end` written from the start. Whoever can push to `news` can
-write to every player: protect the branch on the forge as `main` is.
+To take a message back, give it an `end` that has passed, on the forge. Deleting the file works too, but the launchers
+then find GitHub's copy until the mirror has deleted it. A message that must stop on a given day is safer with its `end`
+written from the start. Whoever can push to `news` can write to every player: protect the branch on the forge as `main`
+is.
 
 ## En français, en bref
 
@@ -66,9 +70,9 @@ write to every player: protect the branch on the forge as `main` is.
   commande de l'étape 1.
 - Mets-le sur la branche `news` **du forge**, jamais directement sur GitHub : le miroir recopie le forge et efface sur
   GitHub toute branche que le forge n'a pas.
-- Le miroir copie à chaque envoi, sinon toutes les 8 h. Ensuite, tout le monde voit le message à la prochaine ouverture
-  du launcher, une seule fois chacun (dans les 6 h si le launcher est resté ouvert).
-- Texte simple seulement, et le bouton n'ouvre que notre Discord ou notre GitHub. Une faute dans un nom de champ et
-  rien ne s'affiche.
-- Pour le retirer : supprime le fichier sur le forge, ou mets une date de fin passée. Pas de branche ou pas de fichier :
-  le launcher n'affiche rien, sans erreur.
+- Le launcher lit le forge d'abord, et GitHub si le forge ne donne pas le fichier. Tout le monde voit le message à la
+  prochaine ouverture du launcher, une seule fois chacun (dans les 6 h si le launcher est resté ouvert).
+- Texte simple seulement, et le bouton n'ouvre que notre Discord, notre site, notre forge ou notre GitHub. Une faute dans
+  un nom de champ et rien ne s'affiche.
+- Pour le retirer : mets une date de fin passée. Si tu supprimes le fichier, la copie de GitHub reste lue jusqu'au passage
+  du miroir. Pas de branche ou pas de fichier : le launcher n'affiche rien, sans erreur.

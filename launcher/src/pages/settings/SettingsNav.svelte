@@ -79,7 +79,7 @@
     width: 6px;
     height: 6px;
     border-radius: var(--r-round);
-    background: var(--pink);
+    background: var(--accent);
   }
   .sr {
     position: absolute;

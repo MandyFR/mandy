@@ -37,7 +37,11 @@
       </div>
     {:else}
       <b id="selfinstall-title">{t('selfinstall.title')}</b>
-      <p>{t('selfinstall.body', { dir: selfInstall.target })}</p>
+      <p>
+        {selfInstall.replaces
+          ? t('selfinstall.over', { dir: selfInstall.target, older: selfInstall.replaces })
+          : t('selfinstall.body', { dir: selfInstall.target })}
+      </p>
       {#if selfInstall.drives.length > 1}
         <div class="drives" role="group" aria-label={t('selfinstall.drives')}>
           {#each selfInstall.drives as drive (drive.root)}

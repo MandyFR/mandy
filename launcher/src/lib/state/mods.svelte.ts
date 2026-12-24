@@ -1,12 +1,24 @@
 import type { Commands } from '../backend/commands'
 import type { Events } from '../backend/events'
-import type { Config, ModProgress, ModsOutcome, ModsReport } from '../backend/types'
-import { t } from '../i18n/index.svelte'
+import type {
+  Config,
+  ModProfileAction,
+  ModProgress,
+  ModRelease,
+  ModStatus,
+  ModsOutcome,
+  ModsReport,
+} from '../backend/types'
+import { t, tBackend } from '../i18n/index.svelte'
 import type { Notify } from './notify'
 import { messageOf } from '../util'
+import { refusal } from './refusal'
 
 export interface ModsDeps {
-  commands: Pick<Commands, 'modsStatus' | 'installMod' | 'removeMod' | 'openModPage'>
+  commands: Pick<
+    Commands,
+    'modsStatus' | 'installMod' | 'removeMod' | 'openModPage' | 'checkModRelease' | 'switchMods' | 'modProfile'
+  >
   events: Pick<Events, 'onModProgress'>
   config: () => Config
   /** A game, shader or profile run is active: the mods folder is in use, nothing changes in it. */
@@ -23,6 +35,10 @@ export class ModsStore {
   /** The mod being installed or removed; null when none is. */
   #working = $state<string | null>(null)
   #progress = $state<ModProgress | null>(null)
+  /** The mod the player asked for while it is done, with what it runs on before it; null when none is. */
+  #asked = $state<{ id: string; chain: ModStatus[] } | null>(null)
+  /** What was found of a mod's releases, by its id; `checking` meanwhile. Asked on the player's click only. */
+  #releases = $state<Record<string, ModRelease | 'checking'>>({})
   /** A status answer is only taken when no newer request or change has started since. */
   #request = 0
   readonly #deps: ModsDeps
@@ -46,6 +62,11 @@ export class ModsStore {
 
   get busy(): boolean {
     return this.#working !== null
+  }
+
+  /** The mod the player asked for, and every mod it takes, in the order they are done; null when nothing is under way. */
+  get asked(): { id: string; chain: ModStatus[] } | null {
+    return this.#asked
   }
 
   /** The download in progress (the backend's events); null when none is. */
@@ -79,14 +100,37 @@ export class ModsStore {
     }
   }
 
-  /** Installs, updates or repairs a mod: only on the player's click, never for a mod the catalogue has no hash for. */
-  async install(id: string): Promise<void> {
+  /**
+   * Installs, updates or repairs a mod: only on the player's click, never for a mod the catalogue has no hash for.
+   * `false` when it could not be done.
+   */
+  async install(id: string): Promise<boolean> {
     const mod = this.#report?.mods.find((m) => m.id === id)
-    if (!mod || mod.pending) return
-    await this.#change(id, (exe) => this.#deps.commands.installMod(exe, id), {
+    if (!mod || mod.pending) return false
+    return this.#change(id, (exe) => this.#deps.commands.installMod(exe, id), {
       done: t('mods.notice.installed', { name: mod.name }),
       failed: t('mods.notice.install_failed', { name: mod.name }),
     })
+  }
+
+  /**
+   * Installs mod `id`, or makes the one that is there work (`itself` false): the mods of `first`, which it runs on, are
+   * installed or turned on before it, one after the other. `false` as soon as one could not be done.
+   */
+  async bring(id: string, first: readonly ModStatus[], itself: boolean): Promise<boolean> {
+    const own = this.#report?.mods.filter((m) => itself && m.id === id) ?? []
+    if (this.blocked !== null || this.#asked) return false
+    const chain = [...first, ...own]
+    this.#asked = { id, chain }
+    try {
+      for (const mod of chain) {
+        const turnOn = mod.off && mod.id !== id
+        if (!(turnOn ? await this.toggle(mod.files, true) : await this.install(mod.id))) return false
+      }
+      return true
+    } finally {
+      this.#asked = null
+    }
   }
 
   async remove(id: string): Promise<void> {
@@ -96,6 +140,42 @@ export class ModsStore {
       done: t('mods.notice.removed', { name: mod.name }),
       failed: t('mods.notice.remove_failed', { name: mod.name }),
     })
+  }
+
+  /** Turns mods of the folder on or off; the switch itself says it is done. `false` when it could not be done. */
+  async toggle(files: string[], on: boolean): Promise<boolean> {
+    return this.#change('', (exe) => this.#deps.commands.switchMods(exe, files, on), {
+      failed: t('mods.notice.switch_failed'),
+    })
+  }
+
+  /** Makes, chooses, renames or deletes a profile; `false` when it could not be done. */
+  async profile(action: ModProfileAction): Promise<boolean> {
+    const active = this.#report?.profiles?.active
+    if (active === undefined) return false
+    return this.#change('', (exe) => this.#deps.commands.modProfile(exe, action, active), {
+      failed: t('mods.notice.profile_failed'),
+    })
+  }
+
+  /** What is known of the latest release of mod `id`; null when it was not asked. */
+  release(id: string): ModRelease | 'checking' | null {
+    return this.#releases[id] ?? null
+  }
+
+  /** Asks the mod's own repository for its latest release: that one mod, on the player's click. */
+  async checkRelease(id: string): Promise<void> {
+    const mod = this.#report?.mods.find((m) => m.id === id)
+    if (!mod || this.#releases[id] === 'checking') return
+    this.#releases = { ...this.#releases, [id]: 'checking' }
+    try {
+      const release = await this.#deps.commands.checkModRelease(this.#deps.config().paths.leonidaExe, id)
+      this.#releases = { ...this.#releases, [id]: release }
+    } catch (error) {
+      this.#releases = Object.fromEntries(Object.entries(this.#releases).filter(([key]) => key !== id))
+      const title = t('mods.release.failed', { name: mod.name })
+      this.#deps.notify({ tone: 'error', title, body: tBackend(messageOf(error)) })
+    }
   }
 
   /** Opens the mod's official repository; a failure raises an error notice. */
@@ -110,9 +190,9 @@ export class ModsStore {
   async #change(
     id: string,
     work: (leonidaExe: string) => Promise<ModsOutcome>,
-    notices: { done: string; failed: string },
-  ): Promise<void> {
-    if (this.blocked !== null) return
+    notices: { done?: string; failed: string },
+  ): Promise<boolean> {
+    if (this.blocked !== null) return false
     const leonidaExe = this.#deps.config().paths.leonidaExe
     this.#working = id
     this.#request++
@@ -125,19 +205,22 @@ export class ModsStore {
       })
       const outcome = await work(leonidaExe)
       this.#report = outcome.report
-      this.#deps.notify(
-        outcome.kept.length > 0
-          ? { tone: 'info', title: notices.done, body: t('mods.notice.kept', { files: outcome.kept.join(', ') }) }
-          : { tone: 'info', title: notices.done },
-      )
+      if (notices.done !== undefined) {
+        this.#deps.notify(
+          outcome.kept.length > 0
+            ? { tone: 'info', title: notices.done, body: t('mods.notice.kept', { files: outcome.kept.join(', ') }) }
+            : { tone: 'info', title: notices.done },
+        )
+      }
     } catch (error) {
       failed = true
-      this.#deps.notify({ tone: 'error', title: notices.failed, body: messageOf(error) })
+      this.#deps.notify({ tone: 'error', title: notices.failed, body: refusal(error) })
     } finally {
       unlisten?.()
       this.#working = null
       this.#progress = null
     }
     if (failed) await this.refresh()
+    return !failed
   }
 }

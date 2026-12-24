@@ -186,6 +186,20 @@ describe('the first start’s install in Mandy’s own folder', () => {
     await waitFor(() => expect(handle.calls.selfInstall).toEqual([['D:\\Games\\Mandy']]))
   })
 
+  test('the standalone exe saved beside an older Mandy says it takes its place, and may wait', async () => {
+    const handle = await start({
+      ...status('offer', 'download'),
+      currentDir: 'D:\\Games\\Mandy',
+      inPlace: true,
+      older: '2.1.4',
+    })
+    const box = installBox()!
+    expect(box).toHaveTextContent('Mandy 2.1.4 is in D:\\Games\\Mandy: this version takes its place there.')
+    expect(within(box).getByRole('button', { name: 'Later' })).toBeInTheDocument()
+    await userEvent.setup().click(within(box).getByRole('button', { name: 'Install' }))
+    await waitFor(() => expect(handle.calls.selfInstall).toEqual([['D:\\Games\\Mandy']]))
+  })
+
   test('nothing appears when the exe is already installed: the shortcuts question comes', async () => {
     const handle = await start(status('installed'))
     expect(installBox()).not.toBeInTheDocument()

@@ -1,23 +1,35 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod address_book;
 mod benchmark;
 mod config;
+mod device_removed;
 mod diagnostics;
+mod displays;
 #[cfg(windows)]
 mod dll_search;
 mod foreground;
 mod hardware;
 mod live_count;
+mod memory;
 mod message;
 mod mods;
+mod partial;
 mod pcsetup;
+mod place;
+mod playtime;
 mod process;
+mod replace;
 mod report;
 mod runtimes;
 mod scrub;
 mod selfinstall;
 mod settings;
 mod shortcuts;
+#[cfg(windows)]
+mod single_instance;
+mod start_check;
+mod start_error;
 mod stats;
 mod updater;
 mod video_memory;
@@ -72,6 +84,10 @@ struct Bootstrap {
     self_install: selfinstall::Status,
     /// The games can be counted (`live_count.rs`): its switch is shown.
     live_count: bool,
+    /// There are places to look for updates at (`address_book.rs`).
+    knows_places: bool,
+    /// A bug report can be sent (`report.rs`), not only saved.
+    sends_reports: bool,
 }
 
 #[tauri::command]
@@ -90,7 +106,19 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
         definitions: settings::definitions(),
         notice,
         live_count: live_count::available(),
+        knows_places: !address_book::nowhere(&state.base),
+        sends_reports: report::can_send(),
     }
+}
+
+/// How long the drives are looked at for the game. The player may choose its folder meanwhile.
+const GAME_SEARCH: std::time::Duration = std::time::Duration::from_secs(6);
+
+/// The paths to change once the game is found on this PC's drives; null when it is not, or is known already.
+#[tauri::command]
+async fn find_game(state: State<'_, Launcher>, config: Config) -> Reply<Option<config::Paths>> {
+    let base = state.base.clone();
+    async_runtime::spawn_blocking(move || config.found_game(&base, GAME_SEARCH)).await.map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -134,8 +162,11 @@ fn check_path(key: String, path: PathBuf) -> Reply<()> {
 }
 
 #[tauri::command]
-fn save_config(state: State<'_, Launcher>, config: Config) -> Reply<()> {
+fn save_config(state: State<'_, Launcher>, mut config: Config) -> Reply<()> {
     let _lock = state.settings_io.lock().unwrap();
+    if let Some(saved) = Config::saved_in(&state.base) {
+        config.keep_folders(&saved);
+    }
     reply(config.save(&state.base))
 }
 
@@ -158,6 +189,12 @@ fn save_settings(state: State<'_, Launcher>, data_dir: PathBuf, changes: Values)
     }))
 }
 
+/// What the player is asked before `start_process` (start_check.rs).
+#[tauri::command]
+async fn start_check(config: Config, state: stats::PrepareState) -> Reply<start_check::StartCheck> {
+    async_runtime::spawn_blocking(move || start_check::check(&config, state)).await.map_err(|error| error.to_string())
+}
+
 #[tauri::command]
 fn start_process(
     app: AppHandle,
@@ -170,7 +207,8 @@ fn start_process(
     let _operation = state
         .operations
         .try_lock()
-        .map_err(|_| "Runtime installation is in progress".to_owned())?;
+        // An update, runtime packages or a mod: the interface words it (`playView.ts`).
+        .map_err(|_| "[installing] Mandy is installing something: start again when it is done".to_owned())?;
     if state.file_check.load(Ordering::SeqCst) {
         return Err("The game files are being checked: wait until the check ends, or cancel it in PC Setup.".to_owned());
     }
@@ -391,7 +429,7 @@ async fn install_runtimes(
     let state = state.inner().clone();
     async_runtime::spawn_blocking(move || {
         reply(runtime_operation(&state, &leonida_exe, |root| {
-            runtimes::install(&app, root, id.as_deref())
+            runtimes::install(&app, root, id.as_deref()).map_err(runtimes::told_offline)
         }))
     })
     .await
@@ -438,8 +476,9 @@ fn mods_folder(exe: &Path) -> Result<PathBuf> {
 
 /// The catalogue's mods and their state in the mods folder of this leonida.exe. Async: it hashes the installed files.
 #[tauri::command]
-async fn mods_status(leonida_exe: PathBuf) -> Reply<mods::Report> {
-    async_runtime::spawn_blocking(move || reply(mods_folder(&leonida_exe).and_then(|dir| mods::report(&dir))))
+async fn mods_status(state: State<'_, Launcher>, leonida_exe: PathBuf) -> Reply<mods::Report> {
+    let base = state.base.clone();
+    async_runtime::spawn_blocking(move || reply(mods_folder(&leonida_exe).and_then(|dir| mods::report(&base, &dir))))
         .await
         .map_err(|error| error.to_string())?
 }
@@ -451,16 +490,36 @@ struct ModProgress {
     total: Option<u64>,
 }
 
-/// A change in the mods folder: one at a time, never while the game runs (it holds the mods it loaded).
+/// A change in the mods folder: one at a time, never while the game runs, whoever started it (it holds the mods it
+/// loaded: an update would stop half way, and one turned off would go on running).
 fn mod_operation(state: &Launcher, exe: &Path, action: impl FnOnce(&Path) -> Result<Vec<String>>) -> Result<mods::Outcome> {
     let _operation = state
         .operations
         .try_lock()
         .map_err(|_| anyhow::anyhow!("An installation is already in progress"))?;
-    ensure!(!state.runner.busy(), "Close the game first: it holds the mods it loaded.");
+    ensure_mods_free(state)?;
     let dir = mods_folder(exe)?;
     let kept = action(&dir)?;
-    Ok(mods::Outcome { report: mods::report(&dir)?, kept })
+    Ok(mods::Outcome { report: mods::report(&state.base, &dir)?, kept })
+}
+
+/// The window words the code.
+fn ensure_mods_free(state: &Launcher) -> Result<()> {
+    ensure!(!a_game_runs(state), "[game-running] Close the game first: it holds the mods it loaded.");
+    Ok(())
+}
+
+/// Downloads every file of a mod, then installs it: a game started meanwhile, which a download leaves the time for, is
+/// looked for again before anything of the mods folder changes.
+fn install_downloaded(
+    state: &Launcher,
+    entry: &mods::Mod,
+    dir: &Path,
+    fetch: &mut dyn FnMut(&mods::Asset) -> Result<fs::File>,
+) -> Result<Vec<String>> {
+    let mut files = entry.assets.iter().map(fetch).collect::<Result<Vec<_>>>()?.into_iter();
+    ensure_mods_free(state)?;
+    mods::install(entry, dir, &mut |_| files.next().context("A file of the mod was not downloaded"))
 }
 
 /// Installs, updates or repairs a mod of the catalogue: its release files downloaded on this click only, each checked
@@ -472,13 +531,15 @@ async fn install_mod(app: AppHandle, state: State<'_, Launcher>, leonida_exe: Pa
         reply(mod_operation(&state, &leonida_exe, |dir| {
             use tauri::Emitter;
             let entry = mods::find(&id)?;
-            ensure!(!entry.pending(), "{} has no checked SHA-256 yet: the launcher does not download it (coming soon)", entry.name);
+            ensure!(!entry.withdrawn, "{} is no longer offered by the launcher", entry.name);
+            ensure!(!entry.pending(), "{} has no checked SHA-256 yet: the launcher does not download it", entry.name);
             let client = runtimes::client()?;
-            mods::install(entry, dir, &mut |asset| {
+            install_downloaded(&state, entry, dir, &mut |asset| {
                 let mut shown = |bytes, total| {
                     let _ = app.emit("mod-progress", ModProgress { id: id.clone(), bytes, total });
                 };
                 runtimes::fetch(&client, &asset.url, &asset.name, tempfile::tempfile()?, &mut shown)
+                    .map_err(runtimes::told_offline)
             })
         }))
     })
@@ -495,6 +556,74 @@ async fn remove_mod(state: State<'_, Launcher>, leonida_exe: PathBuf, id: String
         .map_err(|error| error.to_string())?
 }
 
+/// The connected displays, for the choice of the one the game opens on.
+#[tauri::command]
+async fn game_displays() -> Reply<Vec<displays::Screen>> {
+    async_runtime::spawn_blocking(displays::screens).await.map_err(|error| error.to_string())
+}
+
+/// The time played in the games started from here, in seconds (`playtime.rs`): for the window alone.
+#[tauri::command]
+fn playtime_seconds(state: State<'_, Launcher>) -> Option<u64> {
+    playtime::seconds(&state.base)
+}
+
+#[tauri::command]
+fn reset_playtime(state: State<'_, Launcher>) -> Reply<()> {
+    // Held against a start of the game, which takes it too.
+    let _operation = state.operations.try_lock().map_err(|_| "Another operation is in progress".to_owned())?;
+    reply((|| {
+        ensure!(!state.runner.busy(), "An operation is already running");
+        playtime::reset(&state.base)
+    })())
+}
+
+/// Turns the mods `files` of the mods folder on or off, all of them or none (`mods/switch.rs`).
+#[tauri::command]
+async fn switch_mods(state: State<'_, Launcher>, leonida_exe: PathBuf, files: Vec<String>, on: bool) -> Reply<mods::Outcome> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        reply(mod_operation(&state, &leonida_exe, |dir| mods::switch::set(dir, &files, on).map(|()| Vec::new())))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Makes, chooses, renames or deletes a mod profile, or puts back a change that was cut short (`mods/profiles.rs`).
+#[tauri::command]
+async fn mod_profile(
+    state: State<'_, Launcher>,
+    leonida_exe: PathBuf,
+    action: mods::profiles::Action,
+    active: String,
+) -> Reply<mods::Outcome> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        reply(mod_operation(&state, &leonida_exe, |dir| {
+            mods::profiles::edit(&state.base, dir, action, &active).map(|()| Vec::new())
+        }))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// The latest release in a mod's repository, on the player's click on that mod: its tag alone is read
+/// (`mods/releases.rs`).
+#[tauri::command]
+async fn check_mod_release(state: State<'_, Launcher>, leonida_exe: PathBuf, id: String) -> Reply<mods::releases::Release> {
+    let base = state.base.clone();
+    async_runtime::spawn_blocking(move || {
+        reply((|| {
+            let entry = mods::find(&id)?;
+            let there = mods::report(&base, &mods_folder(&leonida_exe)?)?.mods.into_iter().find(|status| status.id == id);
+            let version = there.and_then(|status| status.installed_version).unwrap_or_else(|| entry.version.clone());
+            mods::releases::latest(&entry.repo, &version)
+        })())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 /// Opens a mod's official repository, as the catalogue names it (no other address is accepted).
 #[tauri::command]
 fn open_mod_page(id: String) -> Reply<()> {
@@ -509,7 +638,7 @@ fn open_mod_page(id: String) -> Reply<()> {
 async fn check_update(state: State<'_, Launcher>) -> Reply<updater::UpdateInfo> {
     let state = state.inner().clone();
     async_runtime::spawn_blocking(move || {
-        let answer = reply(updater::check());
+        let answer = reply(updater::check(&state.base));
         if let Err(error) = &answer {
             // The player is shown a sentence in their language; the log keeps what happened.
             updater::log_line(&state.base, &format!("The update check failed: {error}"));
@@ -525,7 +654,7 @@ async fn check_update(state: State<'_, Launcher>) -> Reply<updater::UpdateInfo> 
 async fn team_message(state: State<'_, Launcher>) -> Reply<Option<message::Message>> {
     let base = state.base.clone();
     async_runtime::spawn_blocking(move || {
-        message::current().unwrap_or_else(|error| {
+        message::current(&base).unwrap_or_else(|error| {
             updater::log_line(&base, &format!("No message from the team: {error:#}"));
             None
         })
@@ -536,9 +665,9 @@ async fn team_message(state: State<'_, Launcher>) -> Reply<Option<message::Messa
 
 /// Opens the address of a message's button: checked again, only what a message may open.
 #[tauri::command]
-fn open_message_link(url: String) -> Reply<()> {
+fn open_message_link(state: State<'_, Launcher>, url: String) -> Reply<()> {
     reply((|| {
-        ensure!(message::allowed_link(&url), "Unknown link");
+        ensure!(message::may_open(&url, &address_book::last(&state.base)), "Unknown link");
         open_in_browser(&url)
     })())
 }
@@ -551,7 +680,7 @@ async fn install_update(
 ) -> Reply<updater::UpdateInfo> {
     let state = state.inner().clone();
     async_runtime::spawn_blocking(move || {
-        reply((|| {
+        let answer = reply((|| {
             let _operation = state
                 .operations
                 .try_lock()
@@ -561,7 +690,48 @@ async fn install_update(
                 "Stop Mandy before installing an update"
             );
             updater::install_and_restart(&app, &state.base, &leonida_exe)
-        })())
+        })());
+        if let Err(error) = &answer {
+            updater::log_line(&state.base, &format!("The update failed: {error}"));
+        }
+        answer
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// What a zip the player gave is: read only, nothing is installed.
+#[tauri::command]
+async fn look_at_zip(state: State<'_, Launcher>, path: PathBuf) -> Reply<updater::GivenZip> {
+    let base = state.base.clone();
+    async_runtime::spawn_blocking(move || {
+        let answer = reply(updater::look_at_zip(&base, &path));
+        if let Err(error) = &answer {
+            updater::log_line(&base, &format!("The zip given by hand is not taken: {error}"));
+        }
+        answer
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Installs the zip looked at last, as an update.
+#[tauri::command]
+async fn install_zip(app: AppHandle, state: State<'_, Launcher>, path: PathBuf, leonida_exe: PathBuf) -> Reply<()> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        let answer = reply((|| {
+            let _operation = state
+                .operations
+                .try_lock()
+                .map_err(|_| anyhow::anyhow!("Another installation or update is already in progress"))?;
+            ensure!(!state.runner.busy(), "Stop Mandy before installing an update");
+            updater::install_zip(&app, &state.base, &leonida_exe, &path)
+        })());
+        if let Err(error) = &answer {
+            updater::log_line(&state.base, &format!("The zip given by hand was not installed: {error}"));
+        }
+        answer
     })
     .await
     .map_err(|error| error.to_string())?
@@ -570,9 +740,6 @@ async fn install_update(
 /// Community links the launcher may open. Only these fixed URLs are accepted.
 const COMMUNITY_LINKS: &[(&str, &str)] = &[
     ("virage", "https://github.com/VIrage-bench/VIrage"),
-    ("mandy-releases", "https://github.com/MandyFR/mandy/releases"),
-    // This version's own page: everything it changes ("See every change" in the news).
-    ("release-notes", concat!("https://github.com/MandyFR/mandy/releases/tag/v", env!("CARGO_PKG_VERSION"))),
     // Mandy's Discord server, for help and news (the README's link).
     ("discord", "https://discord.gg/GrandTheftPC"),
     ("nvidia-driver", "https://www.nvidia.com/en-us/geforce/drivers/"),
@@ -605,6 +772,15 @@ async fn pc_fix(state: State<'_, Launcher>, config: Config, id: String) -> Reply
     reply(result)
 }
 
+/// Whether DittoSR's file is there: its choices are offered only then.
+#[tauri::command]
+async fn ditto_found(state: State<'_, Launcher>, config: Config) -> Reply<bool> {
+    let root = runtime_root(&state, &config);
+    async_runtime::spawn_blocking(move || process::ditto_found(&config, &root, std::env::var_os("LEONIDA_DITTOSR_PATH")))
+        .await
+        .map_err(|error| error.to_string())
+}
+
 /// What the game would find for frame generation with these settings (`leonida.exe fg-tools --json`); null when
 /// this leonida.exe cannot say.
 #[tauri::command]
@@ -628,20 +804,23 @@ async fn recommend(state: State<'_, Launcher>, config: Config, action: String) -
 /// The saves Mandy can import (pcsetup::find_saves): looked for off the main thread, the disk walk takes a moment.
 #[tauri::command]
 async fn find_saves(
+    app: AppHandle,
     state: State<'_, Launcher>,
     data_dir: PathBuf,
     game_dir: Option<PathBuf>,
     extra: Option<PathBuf>,
 ) -> Reply<Vec<pcsetup::SaveSource>> {
     let base = state.base.clone();
+    // Where an installed launcher keeps its config: another place than this one's when this one is portable.
+    let installed = app.path().app_config_dir().ok();
     async_runtime::spawn_blocking(move || {
-        // The install folder saved after a first install, read as it is (Config::load may write the file back).
-        let install_dir = fs::read(base.join("launcher-config.json"))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Config>(settings::without_bom(&bytes)).ok())
-            .map(|config| config.install_dir)
-            .filter(|dir| !dir.as_os_str().is_empty());
-        let search = pcsetup::SaveSearch::of_this_pc(Some(base), game_dir, install_dir);
+        // The install folder saved after a first install.
+        let install_dir =
+            Config::saved_in(&base).map(|config| config.install_dir).filter(|dir| !dir.as_os_str().is_empty());
+        let here = std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_owned));
+        let mut search = pcsetup::SaveSearch::of_this_pc(Some(base.clone()), game_dir, install_dir);
+        let configs = pcsetup::launcher_configs(&base, installed.as_deref(), here.as_deref(), &search.nearby);
+        search.before = pcsetup::folders_before(&configs);
         pcsetup::find_saves(&data_dir, extra.as_deref(), &search)
     })
     .await
@@ -654,10 +833,43 @@ async fn current_save(data_dir: PathBuf) -> Reply<pcsetup::CurrentSave> {
     async_runtime::spawn_blocking(move || pcsetup::current_save(&data_dir)).await.map_err(|error| error.to_string())
 }
 
+/// Not while the game runs, whoever started it, nor while anything else is under way: the game would write its next save
+/// over the imported ones, or among those set aside.
+fn with_no_game<T>(state: &Launcher, work: impl FnOnce() -> SavesResult<T>) -> SavesResult<T> {
+    let _operation = state.operations.lock().unwrap_or_else(|e| e.into_inner());
+    if a_game_runs(state) { Err(pcsetup::Refusal::GameRuns) } else { work() }
+}
+
+type SavesResult<T> = std::result::Result<T, pcsetup::Refusal>;
+
+/// A game runs, or a run of this launcher's is under way: started from here, by another launcher, or before this one was
+/// closed and opened again.
+fn a_game_runs(state: &Launcher) -> bool {
+    state.runner.busy() || updater::any_game_runs()
+}
+
 #[tauri::command]
-fn import_saves(state: State<'_, Launcher>, source: PathBuf, data_dir: PathBuf) -> Reply<String> {
-    let _settings = state.settings_io.lock().unwrap();
-    reply(pcsetup::import_saves(&source, &data_dir))
+async fn import_saves(state: State<'_, Launcher>, source: PathBuf, data_dir: PathBuf) -> Reply<pcsetup::SavesAnswer> {
+    let state = state.inner().clone();
+    // Not under `settings_io`: settings.ini is beside the saves and is not touched, and the window's own thread waits for
+    // that lock (`load_settings`), which it must not do for as long as a copy takes or an antivirus looks at it.
+    async_runtime::spawn_blocking(move || with_no_game(&state, || pcsetup::import_saves(&source, &data_dir)).into())
+        .await
+        .map_err(|error| error.to_string())
+}
+
+/// "Use this folder": the data folder that holds `saves_dir`, once it is known to be one Mandy can use. The window then
+/// changes the setting; nothing else is touched.
+#[tauri::command]
+async fn usable_save_folder(
+    state: State<'_, Launcher>,
+    saves_dir: PathBuf,
+    data_dir: PathBuf,
+) -> Reply<pcsetup::SavesAnswer> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || with_no_game(&state, || pcsetup::usable_folder(&saves_dir, &data_dir)).into())
+        .await
+        .map_err(|error| error.to_string())
 }
 
 /// "Create shortcuts" (the first start's question, and SETTINGS › Game & Paths): `Mandy.lnk` on the Desktop and in the
@@ -681,6 +893,7 @@ fn self_install_status(config: &Config) -> selfinstall::Status {
         drives: Vec::new(),
         low_space_bytes: selfinstall::LOW_SPACE_BYTES,
         in_place: false,
+        older: None,
     };
     if cfg!(debug_assertions) {
         return skip();
@@ -713,7 +926,13 @@ fn self_install_target(state: State<'_, Launcher>, dir: PathBuf) -> Reply<SelfIn
 #[tauri::command]
 async fn self_install(app: AppHandle, state: State<'_, Launcher>, dir: PathBuf) -> Reply<()> {
     let state = state.inner().clone();
-    async_runtime::spawn_blocking(move || reply(run_self_install(&app, &state, &dir)))
+    async_runtime::spawn_blocking(move || {
+        let answer = reply(run_self_install(&app, &state, &dir).map_err(|error| updater::with_places(&state.base, error)));
+        if let Err(error) = &answer {
+            updater::log_line(&state.base, &format!("The install failed: {error}"));
+        }
+        answer
+    })
         .await
         .map_err(|error| error.to_string())?
 }
@@ -756,7 +975,6 @@ fn run_self_install(app: &AppHandle, state: &Launcher, chosen: &Path) -> Result<
         }
         selfinstall::Mode::Download => {
             let (_, sha256) = selfinstall::file_digest(&places.exe)?;
-            let fetch = updater::HttpFetch(updater::http_client(std::time::Duration::from_secs(300))?);
             // The running exe is the very mandy-launcher.exe the release puts there (a standalone saved under that
             // name in its install folder): it moves aside first (Windows lets a running exe be renamed; the next
             // start removes the .old), and comes back if the download fails. Nothing is then left to clean up.
@@ -767,8 +985,13 @@ fn run_self_install(app: &AppHandle, state: &Launcher, chosen: &Path) -> Result<
                 let _ = fs::remove_file(&aside);
                 fs::rename(&places.exe, &aside).with_context(|| format!("Moving {} aside", places.exe.display()))?;
             }
-            // Its own release, or the latest when that one is gone: the box says so before the download.
-            let download = selfinstall::resolve_release(&fetch, updater::CURRENT_VERSION).and_then(|release| {
+            // Its own release, or a newer one when that one is not there: the box says so before the download.
+            let log = |line: &str| updater::log_line(&state.base, line);
+            updater::ensure_places(&state.base)?;
+            let book = address_book::current(&state.base, &log);
+            let client = updater::http_client(std::time::Duration::from_secs(300))?;
+            let fetch = updater::HttpFetch::new(client, &book).with(book.downloads());
+            let download = selfinstall::resolve_release(&fetch, updater::CURRENT_VERSION, &book, &log).and_then(|release| {
                 if let Some(fallback) = release.fallback() {
                     let message = format!(
                         "Version {} not found: installing the latest version, {}",
@@ -800,6 +1023,8 @@ fn run_self_install(app: &AppHandle, state: &Launcher, chosen: &Path) -> Result<
     remember_install(&state.base, &target, old_dir);
     let launcher = target.join(selfinstall::LAUNCHER_EXE);
     progress("restarting", "Starting the installed Mandy…".to_owned(), 0, None);
+    #[cfg(windows)]
+    single_instance::release();
     process::command(&launcher)
         .args(leftover.map(|l| l.args()).unwrap_or_default())
         .current_dir(&target)
@@ -860,15 +1085,22 @@ async fn finish_self_install() -> Reply<Option<SelfInstallDone>> {
 }
 
 #[tauri::command]
-fn open_link(name: String) -> Reply<()> {
-    reply((|| {
-        let url = COMMUNITY_LINKS
-            .iter()
-            .find(|(key, _)| *key == name)
-            .map(|(_, url)| *url)
-            .context("Unknown link")?;
-        open_in_browser(url)
-    })())
+fn open_link(state: State<'_, Launcher>, name: String) -> Reply<()> {
+    reply(community_link(&name, &address_book::last(&state.base)).and_then(|url| open_in_browser(&url)))
+}
+
+/// The address of a link. Mandy's releases (`mandy-releases`) and this version's own page (`release-notes`: everything it
+/// changes) are where the last address book says, else where the program's list does.
+fn community_link(name: &str, book: &address_book::Known) -> Result<String> {
+    if let Some((_, url)) = COMMUNITY_LINKS.iter().find(|(key, _)| *key == name) {
+        return Ok((*url).to_owned());
+    }
+    let page: fn(&str) -> String = match name {
+        "mandy-releases" => |repository| format!("{repository}/releases"),
+        "release-notes" => |repository| updater::release_page(repository, updater::CURRENT_VERSION),
+        _ => anyhow::bail!("Unknown link"),
+    };
+    book.repositories().first().map(|repository| page(repository)).context("This launcher knows no page of Mandy")
 }
 
 fn open_in_browser(url: &str) -> Result<()> {
@@ -1043,22 +1275,30 @@ fn main() {
     // Before anything loads a DLL: never one a mod left beside the launcher.
     #[cfg(windows)]
     dll_search::system32_only();
-    tauri::Builder::default()
+    #[cfg(windows)]
+    if !single_instance::claim() {
+        return;
+    }
+    start_error::watch();
+    let ran = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
-            updater::cleanup_old_launcher();
-            let user_data = Path::new("F:/UserData");
+            // Where launchers up to 2.1.4 kept their files on a PC with this folder: used on only by who has them there.
+            let earlier = Path::new("F:/UserData/leonida-launcher");
             let portable = std::env::current_exe()
                 .ok()
                 .and_then(|exe| exe.parent().map(Path::to_owned))
                 .filter(|dir| dir.join("launcher-config.json").is_file());
             let base = if let Some(dir) = portable {
                 dir
-            } else if user_data.is_dir() {
-                user_data.join("leonida-launcher")
+            } else if earlier.join("launcher-config.json").is_file() {
+                earlier.to_owned()
             } else {
                 app.path().app_config_dir()?
             };
+            start_error::speak(&base);
+            let core_exe = Config::saved_in(&base).map(|config| config.paths.leonida_exe).unwrap_or_default();
+            updater::clean_up_after_update(&core_exe);
             let webview_data = base.join("webview");
             fs::create_dir_all(&webview_data)?;
             app.manage(Launcher {
@@ -1086,6 +1326,13 @@ fn main() {
             }
             let _ = window.center();
             let _ = window.show();
+            start_error::opened();
+            #[cfg(windows)]
+            single_instance::listen(move || {
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+            });
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -1096,6 +1343,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             bootstrap,
+            find_game,
             clear_shader_cache,
             hardware_info,
             launcher_stats,
@@ -1104,6 +1352,7 @@ fn main() {
             save_config,
             load_settings,
             save_settings,
+            start_check,
             start_process,
             stop_process,
             benchmark_history,
@@ -1125,10 +1374,18 @@ fn main() {
             install_mod,
             remove_mod,
             open_mod_page,
+            check_mod_release,
+            game_displays,
+            playtime_seconds,
+            reset_playtime,
+            switch_mods,
+            mod_profile,
             check_update,
             team_message,
             open_message_link,
             install_update,
+            look_at_zip,
+            install_zip,
             open_logs,
             open_link,
             create_shortcuts,
@@ -1137,15 +1394,20 @@ fn main() {
             finish_self_install,
             pc_checks,
             pc_fix,
+            ditto_found,
             fg_tools,
             recommend,
             find_saves,
             current_save,
             import_saves,
+            usable_save_folder,
             window_is_foreground,
         ])
-        .run(tauri::generate_context!())
-        .expect("LEONIDA Launcher failed to start");
+        .run(tauri::generate_context!());
+    if let Err(error) = ran {
+        start_error::show(&error.to_string());
+        std::process::exit(1);
+    }
 }
 
 /// The launcher window's size on a screen whose work area is `screen_w` x `screen_h` logical pixels: about three
@@ -1157,6 +1419,67 @@ fn window_size(screen_w: f64, screen_h: f64) -> (f64, f64) {
 
 #[cfg(test)]
 mod tests {
+    /// A launcher as at its start: it started no game.
+    #[cfg(windows)]
+    fn launcher(base: &std::path::Path) -> super::Launcher {
+        use std::sync::Arc;
+        super::Launcher {
+            base: base.to_owned(),
+            operations: Arc::default(),
+            settings_io: Arc::default(),
+            runner: super::process::Runner::default(),
+            benchmark: Arc::default(),
+            file_check: Arc::default(),
+            file_check_cancel: Arc::default(),
+            report: Arc::default(),
+        }
+    }
+
+    /// A leonida.exe in `dir` that nobody's launcher started: it waits for its input.
+    #[cfg(windows)]
+    fn a_game(dir: &std::path::Path) -> std::process::Child {
+        use std::{path::Path, process::Stdio};
+        let exe = dir.join("leonida.exe");
+        std::fs::copy(Path::new(&std::env::var("SystemRoot").unwrap()).join("System32").join("cmd.exe"), &exe).unwrap();
+        super::process::command(&exe).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn nothing_changes_in_the_mods_folder_while_a_game_runs_whoever_started_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut game = a_game(dir.path());
+        let mut touched = false;
+        let refused = super::mod_operation(&launcher(dir.path()), &dir.path().join("leonida.exe"), |_| {
+            touched = true;
+            Ok(Vec::new())
+        });
+        game.kill().unwrap();
+        game.wait().unwrap();
+        assert!(!touched, "the mods folder was changed under the game");
+        assert!(refused.unwrap_err().to_string().starts_with("[game-running] "));
+    }
+
+    /// A download takes its time: a game started meanwhile is seen before a file of the mods folder is touched.
+    #[cfg(windows)]
+    #[test]
+    fn a_game_started_during_the_download_of_a_mod_holds_its_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let mods = dir.path().join("mods");
+        let entry = super::mods::find("x3gps").unwrap();
+        let mut game = None;
+        let refused = super::install_downloaded(&launcher(dir.path()), entry, &mods, &mut |_| {
+            game = Some(a_game(dir.path()));
+            Ok(tempfile::tempfile()?)
+        });
+        let mut game = game.expect("its file is downloaded");
+        game.kill().unwrap();
+        game.wait().unwrap();
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.starts_with("[game-running] "), "{refused}");
+        assert!(!mods.exists(), "nothing was written");
+    }
+
     #[test]
     fn the_window_grows_with_the_screen_within_bounds() {
         // 1366 x 728 laptop work area: the configured size, capped by the screen.
@@ -1172,6 +1495,24 @@ mod tests {
     }
 
     use super::*;
+
+    /// Mandy's pages: where the last book says, else where the list does, on a host that is still its own.
+    #[test]
+    fn a_link_to_mandy_follows_the_address_book() {
+        use address_book::tests::{known, known_without};
+        let version = updater::CURRENT_VERSION;
+        let of = |name: &str, book: &address_book::Known| community_link(name, book).unwrap();
+        let none = address_book::Known::default();
+        assert_eq!(of("mandy-releases", &none), "https://git.forge.example/Mandy/Mandy/releases");
+        assert_eq!(of("release-notes", &none), format!("https://git.forge.example/Mandy/Mandy/releases/tag/v{version}"));
+        let zip = "https://code.new.example/team/mandy/releases/download/v2.3.0/mandy-win64.zip";
+        assert_eq!(of("mandy-releases", &known("2.3.0", "", &[zip], true)), "https://code.new.example/team/mandy/releases");
+        let (plain, forge) = (&["https://new.example/a.zip"][..], &["forge.example"][..]);
+        assert_eq!(of("mandy-releases", &known_without(forge, "2.3.0", "", plain, true)), "https://github.com/sample-team/mandy/releases");
+        assert!(community_link("release-notes", &known_without(&["forge.example", "github.com"], "2.3.0", "", plain, true)).is_err());
+        assert!(community_link("virage", &known_without(&["github.com"], "2.3.0", "", plain, true)).is_ok());
+        assert!(community_link("else", &none).is_err());
+    }
 
     /// Clear shader cache empties the cache folder the run uses (a LEONIDA_CACHE_DIR typed in Advanced wins), never the
     /// configured one PLAY does not use then.

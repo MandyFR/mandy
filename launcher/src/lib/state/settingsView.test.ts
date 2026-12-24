@@ -3,10 +3,12 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
 import type { Config, Definition } from '../backend/types'
 import { i18n, t } from '../i18n/index.svelte'
-import { SETTINGS_LAYOUT, type LayoutRow, type SettingsTabId } from '../settings/layout'
+import { NOT_LISTED, SETTINGS_LAYOUT, type LayoutRow, type SettingsTabId } from '../settings/layout'
 import { TEST_LAUNCH, testConfig } from './fixtures/testConfig'
 import {
+  advancedSections,
   definitionRow,
+  hasPlace,
   rowState,
   searchRows,
   settingChoices,
@@ -56,13 +58,13 @@ describe('tabModifiedCount', () => {
   test('every tab counts exactly the rows its markers show as changed', () => {
     const config = testConfig()
     config.launch.console = 'series-s'
-    config.launch.skipIntro = false
     config.launch.subrenderWorkers = 6
     const ctx = context({
       config,
-      values: { upscaler: 'dlss', frame_rate: '60' },
+      values: { upscaler: 'dlss', frame_rate: '60', 'menu_style.skip_intro': '1' },
       app: { language: 'fr', theme: 'ocean', uiSize: 1.15 },
     })
+    expect(rowState(row('skipIntro'), ctx)).toMatchObject({ value: true, isDefault: false })
     for (const tab of TABS) {
       const marked = SETTINGS_LAYOUT[tab]
         .flatMap((section) => section.rows)
@@ -115,6 +117,27 @@ describe('tabModifiedCount', () => {
     const config = testConfig()
     config.launch.advanced = '  \n '
     expect(tabModifiedCount('advanced', context({ config }))).toBe(0)
+  })
+})
+
+describe('a row that does nothing for now has no place', () => {
+  const at = (advanced: string, values: Record<string, string> = {}) => {
+    const config = testConfig()
+    return context({ config: { ...config, launch: { ...config.launch, advanced } }, values })
+  }
+
+  test('the sync interval only shows without a frame-rate cap', () => {
+    for (const frame_rate of ['default', '30', 'unlimited'])
+      expect(hasPlace(row('sync_interval'), at('', { frame_rate }))).toBe(false)
+    expect(hasPlace(row('sync_interval'), at('LEONIDA_FRAME_RATE=60'))).toBe(false)
+    expect(hasPlace(row('sync_interval'), at('LEONIDA_FRAME_RATE=0'))).toBe(true)
+    expect(hasPlace(row('frame_rate'), at(''))).toBe(true)
+  })
+
+  test('nor is it counted as changed', () => {
+    const values = { sync_interval: '2' }
+    expect(tabModifiedCount('display', at('', values))).toBe(0)
+    expect(tabModifiedCount('display', at('LEONIDA_FRAME_RATE=0', values))).toBe(1)
   })
 })
 
@@ -223,8 +246,8 @@ describe('searchRows', () => {
     const hits = find('frame')
     expect(hits.map((h) => h.tab)).toEqual(['image', 'display', 'advanced'])
     expect(hits.find((h) => h.tab === 'image')!.rows.map((r) => r.id)).toContain('frame_generation')
-    expect(hits.find((h) => h.tab === 'display')!.rows.map((r) => r.id)).toEqual(['frame_rate'])
-    expect(hits.find((h) => h.tab === 'advanced')!.rows.map((r) => r.id)).toEqual(['workers', 'sync_interval'])
+    expect(hits.find((h) => h.tab === 'display')!.rows.map((r) => r.id)).toEqual(['frame_rate', 'sync_interval'])
+    expect(hits.find((h) => h.tab === 'advanced')!.rows.map((r) => r.id)).toEqual(['workers'])
     expect(find('zzzzz')).toEqual([])
   })
 
@@ -234,9 +257,53 @@ describe('searchRows', () => {
   })
 })
 
+describe('advancedSections', () => {
+  const rust = readFileSync(join(process.cwd(), '..', 'crates', 'leonida-game', 'src', 'settings.rs'), 'utf8')
+  const list = rust.slice(rust.indexOf('pub const SETTINGS'))
+  const def = (key: string, more: Partial<Definition> = {}): Definition => ({
+    key,
+    label: key,
+    description: '',
+    choices: [],
+    defaultDetail: null,
+    advanced: false,
+    launchOnly: key === 'resolution',
+    ...more,
+  })
+  const definitions = [...list.matchAll(/^ {8}key: "([a-z0-9_]+)",/gm)].map((m) => def(m[1]!))
+  const keysOf = (sections: readonly { rows: LayoutRow[] }[]) =>
+    sections.flatMap(({ rows }) => rows.flatMap(({ source }) => (source.kind === 'setting' ? [source.key] : [])))
+
+  test('every setting of the game is on one page, once: the headings lose none', () => {
+    const others = TABS.filter((tab) => tab !== 'advanced').flatMap((tab) => keysOf(SETTINGS_LAYOUT[tab]))
+    const shown = [...others, ...keysOf(advancedSections(definitions))]
+    // Resolution is a launch option's row; DLSS 5's and the picture preset have theirs elsewhere (NOT_LISTED).
+    const all = definitions.map((d) => d.key).filter((key) => key !== 'resolution' && !NOT_LISTED.has(key))
+    expect(all.length).toBeGreaterThan(50)
+    expect([...shown].sort()).toEqual([...all].sort())
+  })
+
+  test('none is without a heading today; one a newer game has comes last, and an empty heading is not shown', () => {
+    expect(advancedSections(definitions).map((s) => s.id)).toEqual(SETTINGS_LAYOUT.advanced.map((s) => s.id))
+    const later = advancedSections([...definitions, def('brand_new_key')])
+    expect(later.at(-1)).toMatchObject({ id: 'other', rows: [{ id: 'brand_new_key' }] })
+    const without = advancedSections(definitions.filter((d) => d.key !== 'frame_pacer'))
+    expect(without.map((s) => s.id)).not.toContain('smooth')
+  })
+
+  test('the untested ones keep to their fold', () => {
+    const sections = advancedSections([def('water_quality', { advanced: true })])
+    expect(keysOf(sections)).toEqual(['scaling_mode', 'taa'])
+  })
+})
+
 describe('untestedGroups', () => {
   const rust = readFileSync(join(process.cwd(), '..', 'crates', 'leonida-game', 'src', 'settings.rs'), 'utf8')
-  const untestedKeys = [...rust.matchAll(/^\s*untested\("([a-z0-9_]+)",/gm)].map((m) => m[1]!)
+  // The first argument, spelled out or a constant of that file.
+  const named = new Map([...rust.matchAll(/^pub const (\w+): &str = "([a-z0-9_]+)";/gm)].map((m) => [m[1]!, m[2]!]))
+  const untestedKeys = [...rust.matchAll(/^\s*untested\((?:"([a-z0-9_]+)"|([A-Z_]+)),/gm)].map(
+    (m) => m[1] ?? named.get(m[2]!)!,
+  )
   const def = (key: string, advanced = true): Definition => ({
     key,
     label: key,

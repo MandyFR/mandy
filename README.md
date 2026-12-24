@@ -131,18 +131,21 @@ On its first start the launcher:
   that changes the shaders; later starts take seconds. What the game meets while playing that the list did not hold
   is made at the next start. How the list works: [docs/pipeline-recipes.md](docs/pipeline-recipes.md);
 
-and then **keeps itself up to date**: at each start it asks the releases page for a newer version and offers it; one
-click downloads `mandy-win64.zip`, checks it against the release's SHA-256 and installs it, `leonida.exe` and the
-launcher together. Your saves, settings and caches are kept. Releases come from
-Mandy's own releases page only.
+and then **keeps itself up to date**: at each start it looks for a newer version and offers it; one click downloads
+`mandy-win64.zip`, checks it against the release's SHA-256 and installs it, `leonida.exe` and the launcher together.
+Your saves, settings and caches are kept. Releases come from [git.getmandy.ch](https://git.getmandy.ch/Mandy/Mandy/releases)
+first and from [github.com/MandyFR/mandy](https://github.com/MandyFR/mandy/releases) as the backup, and nowhere else. A
+version is offered only when both have it with the same SHA-256; when one of them cannot be reached, the other is enough.
 
 ### The launcher
 
-Five pages, in the order of the top bar:
+Six pages, in the order of the top bar:
 
 - **Play.** PLAY starts the game, after the shader preparation when one is due. The page shows that preparation's
-  progress and a quick choice of the main settings. The settings recommended for this PC are in *PC Setup* and
-  in *Settings › Upscaling* (applied only when you click *Apply*).
+  progress and a quick choice of the main settings, with a button for those recommended for this PC (applied only when
+  you click it); *Settings* says beside the rows what is advised.
+- **Benchmark.** Drives the same course in the game and compares the frame rates and frame times of your runs
+  ([launcher/README.md](launcher/README.md)).
 - **PC Setup.** Checks this PC and says what to change: the graphics card and its driver, the preset recommended for
   its video memory (the table above), NVIDIA's shader heap for `leonida.exe` (at the driver's default 512 MiB the
   game fills it and the card is reset, `0x887A0005`; raising it needs an administrator prompt), the card Windows
@@ -150,18 +153,19 @@ Five pages, in the order of the top bar:
   overlays and controller tools that get in the way, and the game's files. A fix is applied when you click it (or
   *Fix all*); nothing is changed without that click. The page also shows the state of the shaders (*Compile now*),
   installs the runtime files the chosen settings need, copies your story saves over from another Mandy install on
-  this PC (your current saves are backed up first, never deleted), and exports the logs for a bug report.
+  this PC or from the copy the game makes before an online game (your current saves are backed up first, never
+  deleted), and exports the logs for a bug report.
 - **Settings.** The game's options and the launcher's own:
   - **Upscaling:** DLSS (NVIDIA RTX), FSR (every card) or DittoSR, its quality mode and sharpening, and for DLSS
     its model preset;
   - **Frame generation:** off or 2x to 6x, with DLSS, FSR, MVFG, DittoSR or XeFG making the frames (XeFG 2x only
     off Intel Arc cards), MFG Unlocker for DLSS frame generation on RTX 20 and 30 cards, and NVIDIA Reflex;
   - **DLSS 5 (Neural Rendering)**, GeForce RTX 50 only, **off by default**: it needs NVIDIA's `nvngx_dlssnr.dll`,
-    which the launcher downloads only when you click *Download*, from NVIDIA's RTX Remix 1.6.1 release (557 MB
+    which the launcher downloads only when you click *Download*, from NVIDIA's RTX Remix 1.6.1 release (188 MB
     downloaded, 254 MB kept), and checks by size, SHA-256 and NVIDIA's signature. It has not been tested with frame
     generation yet;
   - graphics, display and ray tracing options, the language (English, French, Spanish, Portuguese, German,
-    Russian), the folders (game, `leonida.exe`, data, cache), *Skip intro movies*, the look of the launcher, and
+    Russian), the folders (game, `leonida.exe`, data, cache), *Skip the opening film*, the look of the launcher, and
     *Clear shader cache*.
 
   The NVIDIA, AMD and Intel files these options need (DLSS, FidelityFX, XeSS, Streamline...) are not in the
@@ -169,11 +173,12 @@ Five pages, in the order of the top bar:
   against a SHA-256 pinned in the launcher before it is kept.
 - **Mods.** A catalogue of third-party mods kept by the project: install, update and remove each with a click. Every
   file comes from the mod's official release and is checked against the SHA-256 in Mandy's list before anything is
-  written; a mod whose files have not been checked yet shows as *coming soon*. *Remove* deletes only the files the
+  written; a mod whose files have not been checked yet is listed as *not installable yet*, with the reason, and one that
+  nobody of the project has tried says so before it is installed. *Remove* deletes only the files the
   launcher wrote. Mods are other people's programs and run inside the game with your rights: install only those you
   trust. `leonida.exe` loads every `.dll` and `.asi` of its mods folder at start (`LEONIDA_NO_MODS=1` turns that
   off); Lua mods are described in [docs/lua-modding.md](docs/lua-modding.md).
-- **Console.** The output of the game and of the shader preparation as it comes, filtered by errors, game or
+- **Log.** The output of the game and of the shader preparation as it comes, filtered by errors, game or
   shaders, and copied in one click for a bug report.
 
 ### In the game
@@ -303,7 +308,7 @@ in [docs/setup-and-quickstart.md](docs/setup-and-quickstart.md), how the pieces 
 
 | Piece | What it does | Where |
 |---|---|---|
-| Mandy launcher | installs, sets up, updates and starts the game: the Play, PC Setup, Settings, Mods and Console pages (Tauri 2, Svelte front end, Rust back end) | [`launcher/`](launcher/) |
+| Mandy launcher | installs, sets up, updates and starts the game: the Play, PC Setup, Settings, Mods, Benchmark and Log pages (Tauri 2, Svelte front end, Rust back end) | [`launcher/`](launcher/) |
 | `leonida.exe` | the command-line front end: `first-start`, `run`, `warm`, `config`, `nv-profile`, `zip-logs` and the others | [`apps/leonida`](apps/leonida) |
 | Loader | maps the game's executable, runs its code natively and emulates the console processor's instructions a PC may lack | [`crates/leonida-loader`](crates/leonida-loader) |
 | Shader translator | turns the game's Xbox Series shader containers into DXIL for the PC's graphics card | [`crates/leonida-shader`](crates/leonida-shader) |

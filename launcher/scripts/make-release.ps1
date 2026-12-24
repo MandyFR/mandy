@@ -24,16 +24,23 @@
   powershell -ExecutionPolicy Bypass -File launcher\scripts\make-release.ps1 `
     -Launcher D:\leonida-targets\target-launcher\release\Mandy.exe -Leonida <bin>\leonida.exe `
     -Recipes <bin>\pipeline-recipes.bin -ShaderReplace <repo>\target\shader-replace -Out D:\mandy-release-2.1.0
+
+.EXAMPLE
+  powershell -ExecutionPolicy Bypass -File launcher\scripts\make-release.ps1 -About -Launcher <Mandy.exe>
+
+  Only says whether that launcher was built with the places of the address book (docs/where-is-mandy.md): how many, never
+  which.
 #>
-[CmdletBinding()]
+[CmdletBinding(DefaultParameterSetName = 'Release')]
 param(
   [Parameter(Mandatory = $true)] [string] $Launcher,
-  [Parameter(Mandatory = $true)] [string] $Leonida,
-  [Parameter(Mandatory = $true)] [string] $Recipes,
-  [Parameter(Mandatory = $true)] [string] $Out,
+  [Parameter(Mandatory = $true, ParameterSetName = 'About')] [switch] $About,
+  [Parameter(Mandatory = $true, ParameterSetName = 'Release')] [string] $Leonida,
+  [Parameter(Mandatory = $true, ParameterSetName = 'Release')] [string] $Recipes,
+  [Parameter(Mandatory = $true, ParameterSetName = 'Release')] [string] $Out,
   # The compiled replacement shaders: the build's target\shader-replace (apps/leonida/build.rs), with its variant
   # folders and its shadow-atlas-layout mark. Required: without them the game runs without its replacement shaders.
-  [Parameter(Mandatory = $true)] [string] $ShaderReplace,
+  [Parameter(Mandatory = $true, ParameterSetName = 'Release')] [string] $ShaderReplace,
   # The licence to ship; the repository's LICENSE when not given.
   [string] $License,
   # A folder holding vcruntime140.dll, vcruntime140_1.dll and msvcp140.dll; without it the DLLs are left out.
@@ -59,6 +66,38 @@ function Get-InputFile([string] $Path, [string] $What) {
   if ($item.Length -le 0) { throw "$What is empty: $Path" }
   if ($item.Length -gt $MaxMember) { throw "$What is over the updater's 128 MiB limit per file: $Path" }
   return $item.FullName
+}
+
+# The places of Mandy, none of which is in the repository: the file MANDY_BOOK_PLACES names, compared with what the launcher
+# holds. Their number only: an address is never written out.
+function Show-Places([string] $Exe) {
+  if (-not $env:MANDY_BOOK_PLACES) {
+    Write-Warning '================================================================='
+    Write-Warning 'MANDY_BOOK_PLACES is not set: nothing says that this launcher knows any address of Mandy.'
+    Write-Warning 'Without them it never finds an update. Not for a release.'
+    Write-Warning '================================================================='
+    return
+  }
+  # A line is a folder, then voice= and releases= (src-tauri/src/place.rs).
+  $lines = @([System.IO.File]::ReadAllLines($env:MANDY_BOOK_PLACES) | ForEach-Object { $_.Trim() } | Where-Object { $_ -like 'https://*' })
+  $places = @($lines | ForEach-Object { ($_ -split '\s+')[0] })
+  $others = @($lines | Where-Object { $_ -notmatch '\sreleases=' }).Count
+  $held = [System.Text.Encoding]::GetEncoding(28591).GetString([System.IO.File]::ReadAllBytes($Exe))
+  $found = @($places | Where-Object { $held.Contains($_) }).Count
+  if ($places.Count -eq 0 -or $found -ne $places.Count) {
+    throw "This launcher holds $found of the $($places.Count) places of MANDY_BOOK_PLACES: build it again with that variable set"
+  }
+  Write-Host "Places  : $found (MANDY_BOOK_PLACES): $($found - $others) with releases, $others other(s)"
+  # Where the games are counted and the bug reports go.
+  $relay = @([System.IO.File]::ReadAllLines($env:MANDY_BOOK_PLACES) | Where-Object { $_ -match '^\s*relay\s+(\S+)' } | ForEach-Object { $Matches[1] })
+  if ($relay.Count -eq 0) { Write-Warning 'No relay in MANDY_BOOK_PLACES: this launcher counts no game, and a bug report can only be saved as a file' }
+  elseif (-not $held.Contains($relay[0])) { throw 'This launcher does not hold the relay of MANDY_BOOK_PLACES: build it again with that variable set' }
+  if ($others -lt 2) { Write-Warning "Only $others place(s) besides those with releases: two voices must agree on a book, and three give room to lose one" }
+}
+
+if ($About) {
+  Show-Places (Get-InputFile $Launcher '-Launcher (Mandy.exe)')
+  return
 }
 
 # Archive name -> source file. The names are the updater's, exactly (release-entries-begin/end: updater.rs tests read
@@ -147,5 +186,6 @@ Write-Host "Zip     : $zipPath"
 Write-Host "Size    : $($zipItem.Length) bytes ($mib MiB)"
 Write-Host "SHA-256 : $hash"
 Write-Host "Sums    : $sumsPath"
+Show-Places $entries['mandy-launcher.exe']
 Write-Host ''
 Write-Host "Next: tag v$Version on Mandy's GitHub and attach both files to its release: $AssetName and $ChecksumsName. The launcher reads versions and checksums there only."

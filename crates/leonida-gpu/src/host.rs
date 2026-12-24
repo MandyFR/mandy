@@ -4449,7 +4449,7 @@ pub(crate) fn tier_text(tier: i32) -> String {
 }
 
 /// Where the GPUs leonida supports are listed.
-const SUPPORTED_GPUS: &str = "https://git.leonida.now/leonida/mandy/blob/main/docs/troubleshooting-and-crashes.md";
+const SUPPORTED_GPUS: &str = "https://git.getmandy.ch/Mandy/Mandy/src/branch/main/docs/troubleshooting-and-crashes.md";
 
 /// Under Wine/Proton the tier is vkd3d-proton's answer, which settings can
 /// lower on a capable card.
@@ -4628,7 +4628,7 @@ fn create() -> windows::core::Result<Host> {
                 crate::slfg::init();
             }
         }
-        tracing::info!(build = build_name(), "Mandy (git.leonida.now/leonida/mandy): leonida build {}", build_name());
+        tracing::info!(build = build_name(), "Mandy (git.getmandy.ch/Mandy/Mandy): leonida build {}", build_name());
         let native = !on_wine();
         // PIX can also launch this process with the GPU capturer already loaded.
         let pix = native
@@ -21265,6 +21265,7 @@ impl Host {
                     }
                 }
             }
+            crate::windowplace::begin(hwnd, borderless_now(hwnd));
             SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
             // Apply startup display mode (`LEONIDA_DISPLAY_MODE=borderless|fullscreen|windowed`,
             // borderless when unset: [`starts_borderless`]) asynchronously via PostMessageW to
@@ -22509,9 +22510,12 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
     if message == WM_APP_BORDERLESS || message == WM_APP_WINDOWED {
         let borderless = is_borderless(WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).as_ref(), hwnd as usize);
         if borderless != (message == WM_APP_BORDERLESS) {
-            switch_borderless(HWND(hwnd));
+            crate::windowplace::placing(HWND(hwnd), switch_borderless, borderless_now);
         }
         return true;
+    }
+    if hwnd as usize == SHOWN_IN.load(Ordering::Acquire) {
+        crate::windowplace::message(HWND(hwnd), message, borderless_now);
     }
     if message == WM_ACTIVATE && hwnd as usize == SHOWN_IN.load(Ordering::Acquire) {
         let topmost = WINDOWED
@@ -22556,7 +22560,7 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
         // On the window's own thread and synchronous: the style and place
         // are changed and `WINDOWED` updated before it returns (only the
         // menu's and the start's switches are posted, as `WM_APP_*`).
-        switch_borderless(HWND(hwnd));
+        crate::windowplace::placing(HWND(hwnd), switch_borderless, borderless_now);
         report_key_switch(ON_ALT_ENTER.get());
     }
     true
@@ -22594,6 +22598,11 @@ static WINDOWED: Mutex<Option<Windowed>> = Mutex::new(None);
 /// the old entry).
 fn is_borderless(windowed: Option<&Windowed>, hwnd: usize) -> bool {
     windowed.is_some_and(|w| w.hwnd == hwnd)
+}
+
+/// [`is_borderless`] as things are.
+fn borderless_now(hwnd: HWND) -> bool {
+    is_borderless(WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).as_ref(), hwnd.0 as usize)
 }
 
 /// What decides whether a borderless window stays a line off its
@@ -22937,15 +22946,18 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             bottom: height as i32,
         };
         AdjustWindowRect(&mut rect, WS_OVERLAPPEDWINDOW, false)?;
+        let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+        let (x, y, w, h) =
+            crate::windowplace::restore_own(w, h).unwrap_or((CW_USEDEFAULT, CW_USEDEFAULT, w, h));
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
             w!("leonida"),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            rect.right - rect.left,
-            rect.bottom - rect.top,
+            x,
+            y,
+            w,
+            h,
             None,
             None,
             Some(instance.into()),

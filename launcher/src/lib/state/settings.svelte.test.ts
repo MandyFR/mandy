@@ -7,17 +7,16 @@ import { SETTING_WRITE_DELAY_MS, SettingsStore } from './settings.svelte'
 const launch: LaunchOptions = {
   console: 'series-s',
   resolution: 'default',
-  skipIntro: true,
   streamBudget: null,
   cardBudget: null,
   dlssPreset: 'default',
-  textureSharpness: 'default',
   subrenderWorkers: 8,
   dstorageCacheGb: null,
   useMfgUnlocker: false,
   mfgUnlocker: '',
   displayMode: 'default',
-  hdr: 'off',
+  gameDisplay: 'last',
+  gameDisplayName: '',
   advanced: '',
 }
 
@@ -138,34 +137,34 @@ describe('the starting state', () => {
     b.config.theme.preset = 'obsidian'
     expect(new SettingsStore({ commands: setup().commands as never }, b).theme).toBe('ocean')
   })
-  test('a config saved before Display mode and HDR reads them at their defaults, and the next write carries them', async () => {
+  test('a config saved before Display mode reads it at its default, and the next write carries it', async () => {
     const { commands } = setup()
     const b = boot()
     const older = b.config.launch as Partial<LaunchOptions>
     delete older.displayMode
-    delete older.hdr
     const store = new SettingsStore({ commands: commands as never }, b)
     expect(store.config.launch.displayMode).toBe('default')
-    expect(store.config.launch.hdr).toBe('off')
     expect(store.modifiedCount('display')).toBe(0)
-    store.setLaunch('textureSharpness', 'auto')
+    store.setLaunch('dlssPreset', 'K')
     await store.flush()
     const saved = commands.saveConfig.mock.calls[0]![0] as Config
-    expect(saved.launch).toMatchObject({ displayMode: 'default', hdr: 'off', textureSharpness: 'auto' })
+    expect(saved.launch).toMatchObject({ displayMode: 'default', dlssPreset: 'K' })
   })
 })
 
 describe('Display mode and HDR', () => {
-  test('a choice is a launch option saved with config.json, and counts as a change of Display', async () => {
+  test('one is a launch option saved with config.json, the other a setting of settings.ini; both count as changes of Display', async () => {
     const { store, commands } = setup()
     store.setLaunch('displayMode', 'windowed')
-    store.setLaunch('hdr', 'on')
+    store.setValue('hdr', 'on')
     await store.flush()
     const saved = commands.saveConfig.mock.calls.at(-1)![0] as Config
-    expect(saved.launch).toMatchObject({ displayMode: 'windowed', hdr: 'on' })
+    expect(saved.launch.displayMode).toBe('windowed')
+    expect(store.values.hdr).toBe('on')
     expect(store.modifiedCount('display')).toBe(2)
     await store.resetTab('display')
-    expect(store.config.launch).toMatchObject({ displayMode: 'default', hdr: 'off' })
+    expect(store.config.launch.displayMode).toBe('default')
+    expect(store.modifiedCount('display')).toBe(0)
   })
 })
 
@@ -436,7 +435,7 @@ describe('setLaunch', () => {
     })
     const { store } = setup({ saveConfig })
     store.setLaunch('console', 'series-x')
-    store.setLaunch('skipIntro', false)
+    store.setLaunch('displayMode', 'windowed')
     await vi.advanceTimersByTimeAsync(0)
     expect(saveConfig).toHaveBeenCalledTimes(1)
     expect(store.saving).toBe(true)
@@ -444,8 +443,8 @@ describe('setLaunch', () => {
     await store.flush()
     expect(saveConfig).toHaveBeenCalledTimes(2)
     expect(max).toBe(1)
-    expect(calls[1]).toMatchObject({ console: 'series-x', skipIntro: false })
-    expect(store.config.launch).toMatchObject({ console: 'series-x', skipIntro: false })
+    expect(calls[1]).toMatchObject({ console: 'series-x', displayMode: 'windowed' })
+    expect(store.config.launch).toMatchObject({ console: 'series-x', displayMode: 'windowed' })
     expect(store.saving).toBe(false)
   })
   test('a failed save sets the error and the next one still runs', async () => {
@@ -454,10 +453,10 @@ describe('setLaunch', () => {
       .mockRejectedValueOnce(new BackendError('save_config', 'Disk full'))
       .mockResolvedValue(undefined)
     const { store } = setup({ saveConfig })
-    store.setLaunch('textureSharpness', 'auto')
+    store.setLaunch('dlssPreset', 'K')
     await store.flush()
     expect(store.error).toBe('Disk full')
-    store.setLaunch('textureSharpness', 'default')
+    store.setLaunch('dlssPreset', 'default')
     await store.flush()
     expect(saveConfig).toHaveBeenCalledTimes(2)
     expect(store.error).toBeNull()
@@ -472,10 +471,10 @@ describe('saves', () => {
       .mockResolvedValue(undefined)
     const { store } = setup({ saveConfig })
     expect(store.saves).toBe(0)
-    store.setLaunch('textureSharpness', 'auto')
+    store.setLaunch('dlssPreset', 'K')
     await store.flush()
     expect(store.saves).toBe(0)
-    store.setLaunch('textureSharpness', 'default')
+    store.setLaunch('dlssPreset', 'default')
     await store.flush()
     expect(store.saves).toBe(1)
     store.setValue('upscaler', 'dlss')
@@ -488,7 +487,7 @@ describe('errors of the two write queues', () => {
   test('a settings.ini write that succeeds does not clear the error of a config.json write that failed', async () => {
     const saveConfig = vi.fn().mockRejectedValueOnce(new BackendError('save_config', 'Disk full'))
     const { store } = setup({ saveConfig })
-    store.setLaunch('textureSharpness', 'auto')
+    store.setLaunch('dlssPreset', 'K')
     await vi.advanceTimersByTimeAsync(0)
     expect(store.error).toBe('Disk full')
     store.setValue('upscaler', 'dlss')
@@ -502,7 +501,7 @@ describe('errors of the two write queues', () => {
     store.setValue('upscaler', 'dlss')
     await store.flush()
     expect(store.error).toBe('Locked')
-    store.setLaunch('textureSharpness', 'auto')
+    store.setLaunch('dlssPreset', 'K')
     await store.flush()
     expect(store.error).toBe('Locked')
   })
@@ -512,12 +511,12 @@ describe('errors of the two write queues', () => {
       .mockRejectedValueOnce(new BackendError('save_config', 'Disk full'))
       .mockResolvedValue(undefined)
     const { store } = setup({ saveConfig })
-    store.setLaunch('textureSharpness', 'auto')
+    store.setLaunch('dlssPreset', 'K')
     await store.flush()
     store.setValue('upscaler', 'dlss')
     await store.flush()
     expect(store.error).toBe('Disk full')
-    store.setLaunch('textureSharpness', 'default')
+    store.setLaunch('dlssPreset', 'default')
     await store.flush()
     expect(store.error).toBeNull()
   })
@@ -769,7 +768,7 @@ describe('flush', () => {
     const gate = deferred()
     const { store } = setup({ saveConfig: vi.fn(() => gate.promise) })
     await store.flush()
-    store.setLaunch('textureSharpness', 'auto')
+    store.setLaunch('dlssPreset', 'K')
     let done = false
     void store.flush().then(() => (done = true))
     await vi.advanceTimersByTimeAsync(0)
@@ -892,19 +891,19 @@ describe('resetTab', () => {
     })
     expect(store.values).toEqual({ upscaler: 'dlss' })
   })
-  test('paths, language and theme are not reset by the Game & Paths tab, the launch options are', async () => {
-    const { store, commands } = setup()
-    store.setLaunch('skipIntro', false)
+  test('paths, language and theme are not reset by the Game & Paths tab, the option kept in the F1 file is', async () => {
+    const { store, commands } = setup({}, {}, { 'menu_style.skip_intro': '1' })
+    await store.loadValues()
     store.setLanguage('fr')
     store.setTheme('mono')
     await store.flush()
     commands.saveConfig.mockClear()
     await store.resetTab('paths')
-    const saved = commands.saveConfig.mock.calls[0]![0] as Config
-    expect(saved.launch.skipIntro).toBe(true)
-    expect(saved.language).toBe('fr')
-    expect(saved.theme.preset).toBe('zinc')
-    expect(saved.paths.gameDir).toBe('C:/game')
+    expect(commands.saveSettings).toHaveBeenCalledWith(expect.anything(), { 'menu_style.skip_intro': 'default' })
+    expect(commands.saveConfig).not.toHaveBeenCalled()
+    expect(store.config.language).toBe('fr')
+    expect(store.config.theme.preset).toBe('zinc')
+    expect(store.config.paths.gameDir).toBe('C:/game')
   })
 })
 
@@ -1069,5 +1068,78 @@ describe('setMfgUnlocker when settings.ini refuses its part', () => {
     await store.flush()
     expect(store.config.launch.useMfgUnlocker).toBe(true)
     expect(lastSaved(commands)).toBe(true)
+  })
+})
+
+describe('the game found on the drives after the window opened', () => {
+  const unknown = { ...config, paths: { ...config.paths, gameDir: '', leonidaExe: '' } }
+  const FOUND = { ...unknown.paths, gameDir: 'D:\\Games\\GTA6', leonidaExe: 'D:\\Games\\GTA6\\bin\\leonida.exe' }
+
+  function searching(saved = unknown) {
+    const answer = deferred<typeof FOUND | null>()
+    const findGame = vi.fn(() => answer.promise)
+    return { ...setup({ findGame }, { config: saved }), answer, findGame }
+  }
+
+  test('its folder and its leonida.exe are taken and saved', async () => {
+    const { store, commands, answer, findGame } = searching()
+    const done = store.findGame()
+    expect(store.findingGame).toBe(true)
+    // One search at a time.
+    expect(await store.findGame()).toBe(false)
+    expect(findGame).toHaveBeenCalledTimes(1)
+    answer.resolve(FOUND)
+    expect(await done).toBe(false)
+    expect(store.findingGame).toBe(false)
+    expect(store.config.paths).toEqual(FOUND)
+    expect(commands.saveConfig.mock.lastCall?.[0].paths).toEqual(FOUND)
+  })
+
+  test('a folder the player chose meanwhile stays, and so does another path they changed', async () => {
+    const chosen = searching()
+    const done = chosen.store.findGame()
+    await chosen.store.setPath('gameDir', 'E:\\Mine')
+    chosen.answer.resolve(FOUND)
+    expect(await done).toBe(false)
+    expect(chosen.store.config.paths).toEqual({ ...unknown.paths, gameDir: 'E:\\Mine' })
+
+    const other = searching()
+    const late = other.store.findGame()
+    await other.store.setPath('leonidaExe', 'E:\\Mandy\\leonida.exe')
+    await other.store.setPath('dataDir', 'E:\\Saves')
+    other.answer.resolve(FOUND)
+    await late
+    expect(other.store.config.paths).toEqual({
+      ...FOUND,
+      leonidaExe: 'E:\\Mandy\\leonida.exe',
+      dataDir: 'E:\\Saves',
+    })
+  })
+
+  test('nothing is taken while a game runs, nothing found or a failed search', async () => {
+    const running = searching()
+    const done = running.store.findGame(() => true)
+    running.answer.resolve(FOUND)
+    expect(await done).toBe(false)
+    expect(running.store.config.paths).toEqual(unknown.paths)
+
+    const none = searching()
+    const empty = none.store.findGame()
+    none.answer.resolve(null)
+    expect(await empty).toBe(false)
+
+    const failing = searching()
+    const failed = failing.store.findGame()
+    failing.answer.reject(new Error('no'))
+    await expect(failed).rejects.toThrow('no')
+    expect(failing.store.findingGame).toBe(false)
+  })
+
+  test('the whole game in the place of an incomplete folder says so', async () => {
+    const { store, answer } = searching({ ...config, paths: { ...config.paths, gameDir: 'C:\\Downloads' } })
+    const done = store.findGame()
+    answer.resolve({ ...config.paths, gameDir: FOUND.gameDir })
+    expect(await done).toBe(true)
+    expect(store.config.paths.gameDir).toBe(FOUND.gameDir)
   })
 })

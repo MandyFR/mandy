@@ -143,13 +143,12 @@
     {#if onnews}
       <button type="button" class="link" onclick={onnews}>{t('top.news')}</button>
     {/if}
-    <button type="button" class="link discord" title={t('top.discord')} onclick={() => void openDiscord()}>
-      Discord
-    </button>
-    <!-- The other pages have the state and the version at their foot, beside PLAY. -->
+    <button type="button" class="link" title={t('top.discord')} onclick={() => void openDiscord()}>Discord</button>
+    <!-- PLAY says its state and the version here; the other pages have them at their foot, beside PLAY. -->
     {#if page === 'play'}<StatusChip />{/if}
     <UpdatePill version={page === 'play'} />
-    <WindowButtons />
+    <!-- Apart from the rest: a press meant for the news or the update must not close the window. -->
+    <div class="window"><WindowButtons /></div>
   </div>
 </header>
 
@@ -215,7 +214,7 @@
     flex: 1;
     min-width: 0;
     height: 100%;
-    margin-left: clamp(54px, calc(7vw - 15px), 78px);
+    margin-left: clamp(42px, calc(7vw - 15px), 78px);
   }
   .tabs {
     width: max-content;
@@ -308,10 +307,9 @@
   .link:focus-visible {
     color: var(--fg);
   }
-  @media (max-width: 990px) {
-    .discord {
-      display: none;
-    }
+  .window {
+    align-self: flex-start;
+    margin-left: 12px;
   }
   .diag {
     font-size: var(--fs-badge);

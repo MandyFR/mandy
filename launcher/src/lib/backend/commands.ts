@@ -6,21 +6,29 @@ import type {
   Config,
   FgTools,
   GameFilesCheck,
+  GivenZip,
   Hardware,
   LauncherStats,
+  GameDisplay,
+  ModProfileAction,
+  ModRelease,
   ModsOutcome,
   ModsReport,
   Package,
+  Paths,
+  PrepareState,
   PrepareStatus,
   ProcessKind,
   RecommendReport,
   CurrentSave,
   SaveSource,
+  SavesAnswer,
   SelfInstallDone,
   SelfInstallTarget,
   SavedLogs,
   SentReport,
   SetupCheck,
+  StartCheck,
   TeamMessage,
   UpdateInfo,
   Values,
@@ -43,6 +51,7 @@ export class BackendError extends Error {
 /** The commands registered in `generate_handler!` (src-tauri/src/main.rs). */
 export const COMMAND_NAMES: readonly string[] = [
   'bootstrap',
+  'find_game',
   'clear_shader_cache',
   'hardware_info',
   'launcher_stats',
@@ -51,6 +60,7 @@ export const COMMAND_NAMES: readonly string[] = [
   'save_config',
   'load_settings',
   'save_settings',
+  'start_check',
   'start_process',
   'stop_process',
   'benchmark_history',
@@ -72,10 +82,18 @@ export const COMMAND_NAMES: readonly string[] = [
   'install_mod',
   'remove_mod',
   'open_mod_page',
+  'check_mod_release',
+  'game_displays',
+  'playtime_seconds',
+  'reset_playtime',
+  'switch_mods',
+  'mod_profile',
   'check_update',
   'team_message',
   'open_message_link',
   'install_update',
+  'look_at_zip',
+  'install_zip',
   'open_logs',
   'open_link',
   'create_shortcuts',
@@ -84,16 +102,20 @@ export const COMMAND_NAMES: readonly string[] = [
   'finish_self_install',
   'pc_checks',
   'pc_fix',
+  'ditto_found',
   'fg_tools',
   'recommend',
   'find_saves',
   'current_save',
   'import_saves',
+  'usable_save_folder',
   'window_is_foreground',
 ]
 
 export interface Commands {
   bootstrap(): Promise<Bootstrap>
+  findGame(config: Config): Promise<Paths | null>
+  startCheck(config: Config, state: PrepareState): Promise<StartCheck>
   startProcess(config: Config, kind: ProcessKind, diagnostic: boolean): Promise<void>
   stopProcess(): Promise<void>
   benchmarkHistory(): Promise<BenchmarkOverview>
@@ -109,9 +131,13 @@ export interface Commands {
   checkUpdate(): Promise<UpdateInfo>
   /** The team's message to show now, or null: none, not for this version, or a file that is not as it should be. */
   teamMessage(): Promise<TeamMessage | null>
-  /** Opens a message's page: only Mandy's Discord and GitHub, checked again by the backend. */
+  /** Opens a message's page: only Mandy's Discord, site, forge and GitHub, checked again by the backend. */
   openMessageLink(url: string): Promise<void>
   installUpdate(leonidaExe: string): Promise<UpdateInfo>
+  /** What a zip the player gave is; nothing is installed. */
+  lookAtZip(path: string): Promise<GivenZip>
+  /** Installs the zip looked at last, then the launcher starts again. */
+  installZip(path: string, leonidaExe: string): Promise<void>
   checkGameFiles(config: Config): Promise<GameFilesCheck>
   cancelGameFilesCheck(): Promise<void>
   hardwareInfo(): Promise<Hardware>
@@ -130,10 +156,22 @@ export interface Commands {
   removeMod(leonidaExe: string, id: string): Promise<ModsOutcome>
   /** Opens the mod's official repository in the browser. */
   openModPage(id: string): Promise<void>
+  /** The tag of the latest release in a mod's repository: only that repository's host is asked. */
+  checkModRelease(leonidaExe: string, id: string): Promise<ModRelease>
+  gameDisplays(): Promise<GameDisplay[]>
+  /** Seconds played in the games started from here; null when they cannot be read. */
+  playtimeSeconds(): Promise<number | null>
+  resetPlaytime(): Promise<void>
+  /** Turns mods of the folder on or off, all of them or none. */
+  switchMods(leonidaExe: string, files: string[], on: boolean): Promise<ModsOutcome>
+  /** `active`: the profile the page shows as the active one (an action on an old list does nothing). */
+  modProfile(leonidaExe: string, action: ModProfileAction, active: string): Promise<ModsOutcome>
   findSaves(dataDir: string, gameDir: string | null, extra: string | null): Promise<SaveSource[]>
   /** Mandy's own story save, the one in use: its slot count, date and title. */
   currentSave(dataDir: string): Promise<CurrentSave>
-  importSaves(source: string, dataDir: string): Promise<string>
+  importSaves(source: string, dataDir: string): Promise<SavesAnswer>
+  /** The data folder that holds `savesDir`, once checked that Mandy can use it instead of `dataDir`; changes nothing. */
+  usableSaveFolder(savesDir: string, dataDir: string): Promise<SavesAnswer>
   clearShaderCache(config: Config): Promise<number>
   copyInfo(config: Config, diagnostic: boolean): Promise<string>
   saveLogs(config: Config, diagnostic: boolean): Promise<SavedLogs>
@@ -156,6 +194,8 @@ export interface Commands {
   selfInstall(dir: string): Promise<void>
   /** The start after an install removes what it was installed from; null when this start is not that one. */
   finishSelfInstall(): Promise<SelfInstallDone | null>
+  /** Whether DittoSR's file is there (`dittosr\\` beside leonida.exe): no package brings it. */
+  dittoFound(config: Config): Promise<boolean>
   fgTools(config: Config): Promise<FgTools | null>
   recommend(config: Config, action: 'read' | 'apply' | 'decline'): Promise<RecommendReport | null>
   prepareStatus(config: Config): Promise<PrepareStatus>
@@ -177,7 +217,9 @@ export function createCommands(invoke: InvokeFn): Commands {
 
   return {
     bootstrap: () => call('bootstrap'),
+    findGame: (config) => call('find_game', { config }),
     windowIsForeground: () => call('window_is_foreground'),
+    startCheck: (config, state) => call('start_check', { config, state }),
     startProcess: (config, kind, diagnostic) => call('start_process', { config, kind, changes: {}, diagnostic }),
     stopProcess: () => call('stop_process'),
     benchmarkHistory: () => call('benchmark_history'),
@@ -194,6 +236,8 @@ export function createCommands(invoke: InvokeFn): Commands {
     teamMessage: () => call('team_message'),
     openMessageLink: (url) => call('open_message_link', { url }),
     installUpdate: (leonidaExe) => call('install_update', { leonidaExe }),
+    lookAtZip: (path) => call('look_at_zip', { path }),
+    installZip: (path, leonidaExe) => call('install_zip', { path, leonidaExe }),
     checkGameFiles: (config) => call('check_game_files', { config }),
     cancelGameFilesCheck: () => call('cancel_game_files_check'),
     hardwareInfo: () => call('hardware_info'),
@@ -206,9 +250,16 @@ export function createCommands(invoke: InvokeFn): Commands {
     installMod: (leonidaExe, id) => call('install_mod', { leonidaExe, id }),
     removeMod: (leonidaExe, id) => call('remove_mod', { leonidaExe, id }),
     openModPage: (id) => call('open_mod_page', { id }),
+    checkModRelease: (leonidaExe, id) => call('check_mod_release', { leonidaExe, id }),
+    gameDisplays: () => call('game_displays'),
+    playtimeSeconds: () => call('playtime_seconds'),
+    resetPlaytime: () => call('reset_playtime'),
+    switchMods: (leonidaExe, files, on) => call('switch_mods', { leonidaExe, files, on }),
+    modProfile: (leonidaExe, action, active) => call('mod_profile', { leonidaExe, action, active }),
     findSaves: (dataDir, gameDir, extra) => call('find_saves', { dataDir, gameDir, extra }),
     currentSave: (dataDir) => call('current_save', { dataDir }),
     importSaves: (source, dataDir) => call('import_saves', { source, dataDir }),
+    usableSaveFolder: (savesDir, dataDir) => call('usable_save_folder', { savesDir, dataDir }),
     clearShaderCache: (config) => call('clear_shader_cache', { config }),
     copyInfo: (config, diagnostic) => call('copy_info', { config, diagnostic }),
     saveLogs: (config, diagnostic) => call('save_logs', { config, diagnostic }),
@@ -221,6 +272,7 @@ export function createCommands(invoke: InvokeFn): Commands {
     selfInstallTarget: (dir) => call('self_install_target', { dir }),
     selfInstall: (dir) => call('self_install', { dir }),
     finishSelfInstall: () => call('finish_self_install'),
+    dittoFound: (config) => call('ditto_found', { config }),
     fgTools: (config) => call('fg_tools', { config }),
     recommend: (config, action) => call('recommend', { config, action }),
     prepareStatus: (config) => call('prepare_status', { config }),

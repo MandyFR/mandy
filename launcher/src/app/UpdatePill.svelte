@@ -74,7 +74,8 @@
       clearTimeout(flashTimer)
       flashTimer = setTimeout(() => (upToDate = false), UP_TO_DATE_MS)
     } else if (state.kind === 'failed') {
-      notices.push({ tone: 'error', title: t('update.check_failed'), body: state.message })
+      if (state.silent) notices.push({ tone: 'info', title: t('settings.section.updates'), body: state.message })
+      else notices.push({ tone: 'error', title: t('update.check_failed'), body: state.message })
     }
   }
 

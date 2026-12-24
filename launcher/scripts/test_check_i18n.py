@@ -340,6 +340,14 @@ class DynamicIds(unittest.TestCase):
         tree.all_locales(["setting.k.label", "setting.k.hint", "setting.k.choice.1_5", "crash.other"])
         self.assertTrue(has(ci.check_dynamic_ids(tree.launcher, tree.repo), "same id"))
 
+    def test_a_key_and_its_choices_may_be_constants(self):
+        text = (
+            'pub const FAR: &str = "far_away";\nconst NITS: &[Choice] = numbers![\n    80, 100,\n    2.5,\n];\n'
+            'pub const SETTINGS: &[Setting] = &[\n    Setting {\n        key: "k",\n        choices: NITS,\n    },\n'
+            '    untested(FAR, "Far", "Far.", 0x1, Kind::F32, &[c("0.5", 0.5)], When::Now),\n];\n'
+        )
+        self.assertEqual(ci.parse_settings(text), [("k", ["80", "100", "2.5"]), ("far_away", ["0.5"])])
+
 
 PROGRESS_TS = """export type NoteId = 'first_start' | 'made_again'
 

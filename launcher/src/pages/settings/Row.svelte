@@ -68,7 +68,7 @@
   onfocusin={select}
 >
   <div class="l">
-    <b id="name-{id}">{label}</b>
+    <b id="name-{id}" title={changed ? t('settings.changed') : undefined}>{label}</b>
     {#if about.text}<span class="sr" id="hint-{id}">{about.text}</span>{/if}
   </div>
   <div class="ctl" inert={dimmed}>
@@ -145,7 +145,7 @@
     margin-left: 8px;
     vertical-align: 2px;
     border-radius: var(--r-round);
-    background: var(--pink);
+    background: var(--accent);
   }
   /* Under the name and the control: beside a wide one there is no room for a sentence. */
   .note {

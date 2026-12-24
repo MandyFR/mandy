@@ -3,7 +3,9 @@ import { ALL_NEWS, NEWS_FILES, NEWS_LANGS, dueNews, isAfter, latestNews, type Ne
 
 /** What fits the window (NewsDialog) in every language without a scroll bar. */
 const LONGEST = { title: 40, lead: 110, name: 24, text: 150 }
-const MOST_ITEMS = 6
+const MOST_ITEMS = 7
+/** The items' texts together: seven of the longest would not fit. */
+const ALL_TEXTS = 760
 
 describe('the files', () => {
   test('one per version, named after it', () => {
@@ -27,6 +29,7 @@ describe('the files', () => {
           text.items.map((item) => item.needs),
           lang,
         ).toEqual(items.map((item) => item.needs))
+        expect(text.items.map((item) => item.text).join('').length, lang).toBeLessThanOrEqual(ALL_TEXTS)
         const parts: [keyof typeof LONGEST, string][] = [
           ['title', text.title],
           ['lead', text.lead],

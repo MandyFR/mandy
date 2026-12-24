@@ -5,7 +5,7 @@
   /** Why the last run failed, on the page the player is on: PLAY starts from every page. */
   let { ondismissed }: { ondismissed?: () => void } = $props()
 
-  const { run, setup, report } = useStores()
+  const { run, setup, report, sendsReports } = useStores()
   const navigate = useNavigate()
 
   const failed = $derived(run.state.kind === 'failed' ? run.state : null)
@@ -27,6 +27,7 @@
     onconsole={() => navigate('console')}
     onexport={exportLogs}
     onreport={failed.reportable && !report.sentFor(failed) ? () => void report.show(failed) : undefined}
+    {sendsReports}
     onpaths={() => navigate('settings', 'paths')}
     ondismiss={() => {
       run.dismiss()

@@ -1,6 +1,6 @@
 import type { Definition, Hardware, LaunchOptions, Values } from '../backend/types'
-import { PICTURE_PRESET, PS5_PRO, graphicsPreset, hasDlss } from './profile'
-import { cardName, settingValue } from './rules'
+import { PICTURE_PRESET, PS5_PRO, graphicsPreset } from './profile'
+import { cardName, hasDlss, settingValue } from './rules'
 
 /** The four profiles of the SETTINGS page, from the lightest. "Custom" is any other state (`activeProfile` null). */
 export const PROFILE_IDS = ['performance', 'balanced', 'quality', 'ultra'] as const
@@ -14,6 +14,9 @@ export const CONSOLE = 'console'
  * profile must not take away anything the player does not see written on it.
  */
 export const PROFILE_KEYS = [CONSOLE, PICTURE_PRESET, 'upscaler', 'upscaler_mode', 'texture_detail'] as const
+
+/** What the advice for the PC sets beside a profile (`recommendedSetup`): "Custom" gives it back too. */
+export const BESIDE_KEYS = ['frame_generation', 'frame_generator', 'reflex'] as const
 
 /** The console (PS5 Pro is the Series X with the picture preset) and the upscaler's modes, the first one offered. */
 const RECIPES: Record<ProfileId, { preset: string; modes: readonly string[] }> = {

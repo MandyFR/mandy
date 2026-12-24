@@ -2,6 +2,7 @@
   import { untrack } from 'svelte'
   import type { SettingsTabId } from '../lib/settings/layout'
   import { provideNavigate, provideStores } from '../lib/state/context'
+  import { sayHdrLeftOff } from '../lib/state/hdrLeftOff'
   import { offerSaves } from '../lib/state/savesOffer'
   import { takeFirstSetupVisit } from '../lib/state/setupSeen'
   import type { Stores } from '../lib/state/stores'
@@ -9,6 +10,7 @@
   import { dueNews, latestNews, type News } from '../lib/news'
   import { withViewTransition } from '../lib/ui/viewTransition'
   import Intro from './Intro.svelte'
+  import GivenZipPrompt from './GivenZipPrompt.svelte'
   import MessagePrompt from './MessagePrompt.svelte'
   import NewsDialog from './NewsDialog.svelte'
   import NoticeHost from './NoticeHost.svelte'
@@ -97,6 +99,20 @@
     })
   })
 
+  // HDR that the change of 2.2.0 left off is said once the intro is over.
+  let hdrSaid = false
+  $effect(() => {
+    if (hdrSaid || introing) return
+    hdrSaid = true
+    untrack(() =>
+      sayHdrLeftOff({
+        settings: stores.settings,
+        notices: stores.notices,
+        open: () => navigate('settings', 'display'),
+      }),
+    )
+  })
+
   // The start after an install removes the old copy (or says what to delete by hand).
   // svelte-ignore state_referenced_locally
   void stores.selfInstall.finish()
@@ -116,6 +132,20 @@
     const root = document.documentElement
     root.dataset.motion = stores.motion.animate ? 'on' : 'off'
     return () => delete root.dataset.motion
+  })
+
+  // A Mandy zip dropped anywhere on the window.
+  $effect(() => {
+    let gone = false
+    let unlisten: (() => void) | undefined
+    void stores.window
+      .onFiles((drag) => stores.givenZip.drag(drag))
+      .then((stop) => (gone ? stop() : (unlisten = stop)))
+      .catch(() => {})
+    return () => {
+      gone = true
+      unlisten?.()
+    }
   })
 
   $effect(() => {
@@ -160,6 +190,7 @@
   {:else if !introing && news}
     <NewsDialog {news} updated={!reopened} onclose={closeNews} />
   {/if}
+  {#if !introing}<GivenZipPrompt />{/if}
   {#if introing}
     <Intro onuiin={() => (uiin = true)} onend={endIntro} />
   {/if}

@@ -95,7 +95,7 @@
     display: grid;
     grid-template-columns: 150px 1fr;
     gap: 14px;
-    padding: 10px 0;
+    padding: 8px 0;
     border-top: 1px solid var(--row-line);
     font-size: var(--fs-row);
     line-height: 1.4;

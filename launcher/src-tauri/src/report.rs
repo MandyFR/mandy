@@ -4,7 +4,8 @@
 //!
 //! Sent: the version, which bug it is, the PC in a few lines, the end of the last game's log, and what the player wrote.
 //! What names the player or belongs to the game is taken out first (`scrub.rs`). The report shown is kept here and is
-//! the one sent. A development build builds it and shows it, but sends nothing (`live_count::released`).
+//! the one sent. A development build builds it and shows it, but sends nothing (`live_count::released`); a launcher built
+//! without the relay's address (`address_book::relay`) can only save it as a file ([`can_send`]).
 
 use std::{
     fs,
@@ -20,7 +21,9 @@ use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    address_book,
     config::Config,
+    device_removed,
     diagnostics::{self, PcFacts},
     live_count, pcsetup,
     process::{Kind, RUNS},
@@ -29,7 +32,8 @@ use crate::{
     updater,
 };
 
-const RELAY: &str = "https://mandy-live-count.mandy-live.workers.dev/v1/report";
+/// At the relay.
+const PATH: &str = "v1/report";
 const TIMEOUT: Duration = Duration::from_secs(15);
 /// `{"number":3}` and some room.
 const MAX_ANSWER: u64 = 256;
@@ -103,6 +107,8 @@ pub struct Ending {
     /// `unhandled exception <code> at <module>+<offset> …`, and the frames under it.
     pub fault: Option<String>,
     pub frames: Vec<String>,
+    /// Why the graphics card was lost (`device_removed.rs`).
+    pub removed: Option<String>,
     /// `Error: …`, what leonida.exe says when it gives up by itself.
     pub error: Option<String>,
 }
@@ -114,9 +120,19 @@ const SYSTEM: &[&str] = &[
 ];
 
 impl Crash {
-    /// The end of a run of `kind`; `None` for what is no bug: the NVIDIA profile step, and a card that cannot run the game.
+    /// The end of a run of `kind`; `None` for what is no bug: the NVIDIA profile step, a card that cannot run the game,
+    /// and a game of another version.
     pub fn of(kind: Kind, end: Ending) -> Option<Self> {
-        (kind != Kind::Profile && end.code != Some(78)).then_some(Self { kind, end })
+        let refused = end.code == Some(78) || end.error.as_deref().is_some_and(|error| error.contains(". Nothing was prepared. ("));
+        (kind != Kind::Profile && !refused).then_some(Self { kind, end })
+    }
+
+    /// The driver's shader compiler crashed, at one of the places known for it.
+    pub fn in_nvidia_compiler(&self) -> bool {
+        let at = self.end.fault.as_deref().and_then(fault).and_then(|(_, at)| place(at));
+        at.is_some_and(|(module, offset)| {
+            u64::from_str_radix(&offset, 16).is_ok_and(|offset| device_removed::in_nvidia_compiler(&module, offset))
+        })
     }
 
     /// What tells this bug from another, and its title. What the run said is cleaned before a name is made of it: a
@@ -147,16 +163,20 @@ fn name(end: &Ending) -> (String, String) {
         let under = |frame: &String| outside(frame.trim().strip_prefix('#')?.split_once(' ')?.1);
         return match outside(at).or_else(|| end.frames.iter().find_map(under)) {
             Some((module, offset)) => {
-                (format!("crash:{module}+{offset}"), format!("Crash {said} in {module}+0x{offset}"))
+                let compiler = u64::from_str_radix(&offset, 16).is_ok_and(|at| device_removed::in_nvidia_compiler(&module, at));
+                let of = if compiler { ", NVIDIA's shader compiler" } else { "" };
+                (format!("crash:{module}+{offset}"), format!("Crash {said} in {module}+0x{offset}{of}"))
             }
             // Nowhere with a name: the address changes at every start.
             None => (format!("crash:{}", key(said.trim_start_matches("0x"))), format!("Crash {said}")),
         };
     }
     match code {
-        Some(code @ (0x887A_0005 | 0x887A_0006 | 0x887A_0007 | 0x887A_0020)) => {
-            (format!("gpu:{code:x}"), format!("Graphics device lost ({code:#x})"))
-        }
+        // One bug for each reason: the exit code is the same for all of them.
+        Some(code @ (0x887A_0005 | 0x887A_0006 | 0x887A_0007 | 0x887A_0020)) => match &end.removed {
+            Some(why) => (format!("gpu:{code:x}:{}", key(why.rsplit("(0x").next().unwrap_or(why))), format!("Graphics device lost: {why}")),
+            None => (format!("gpu:{code:x}"), format!("Graphics device lost ({code:#x})")),
+        },
         Some(code) if code >= 0x8000_0000 => (format!("exit:{code:x}"), format!("Ended with {code:#x}")),
         code => match end.error.as_deref().map(steady).filter(|said| !said.is_empty()) {
             Some(said) => (format!("error:{}", key(&said)), format!("Error: {said}")),
@@ -360,12 +380,18 @@ fn plain(text: &str, most: usize, lines: bool) -> String {
 // Sending it, or keeping it
 // ---------------------------------------------------------------------------
 
+/// This launcher has somewhere to send a report to: the window offers it.
+pub fn can_send() -> bool {
+    address_book::relay(PATH).is_some()
+}
+
 /// Sends `report` with what the player wrote. Called for a press of Send, and by nothing else.
 pub fn send(report: &Report, said: &str, reply: &str, base: &Path) -> Sent {
     if !live_count::released() {
         return Sent::Development;
     }
-    post(RELAY, report, said, reply, TIMEOUT).unwrap_or_else(|error| {
+    let sent = address_book::relay(PATH).context("this launcher was built without a relay").and_then(|relay| post(&relay, report, said, reply, TIMEOUT));
+    sent.unwrap_or_else(|error| {
         updater::log_line(base, &format!("The bug report did not leave: {error:#}"));
         Sent::Failed
     })
@@ -494,6 +520,9 @@ mod tests {
     fn an_end_without_a_place_is_named_by_its_code_or_its_error() {
         let code = |code: u32| crash(Ending { code: Some(code as i32), ..Ending::default() });
         assert_eq!(code(0x887A_0005), named("gpu:887a0005", "Graphics device lost (0x887a0005)"));
+        let why = Some("DXGI_ERROR_DEVICE_HUNG (0x887A0006)".to_owned());
+        let hung = crash(Ending { code: Some(0x887A_0005_u32 as i32), removed: why, ..Ending::default() });
+        assert_eq!(hung, named("gpu:887a0005:887a0006", "Graphics device lost: DXGI_ERROR_DEVICE_HUNG (0x887A0006)"));
         assert_eq!(code(0xC000_0409), named("exit:c0000409", "Ended with 0xc0000409"));
         assert_eq!(code(3), named("exit:3", "Ended with exit code 3"));
         assert_eq!(crash(Ending::default()), named("exit:none", "Ended with exit code none"));
@@ -504,6 +533,8 @@ mod tests {
     #[test]
     fn some_ends_are_no_bug_and_the_shader_step_has_its_own() {
         assert_eq!(Crash::of(Kind::Play, Ending { code: Some(78), ..Ending::default() }), None);
+        let other = "Error: the game in this folder is version 1.0.3.0. Nothing was prepared. (LEONIDA_ANY_BUILD=1 goes on all the same.)";
+        assert_eq!(Crash::of(Kind::Play, Ending { code: Some(1), error: Some(other.into()), ..Ending::default() }), None);
         assert_eq!(Crash::of(Kind::Profile, Ending { code: Some(2), ..Ending::default() }), None);
         let step = Crash::of(Kind::Shaders, Ending { code: Some(3), ..Ending::default() }).unwrap();
         assert_eq!(step.named(&nobody()), named("prepare-exit:3", "Preparing shaders: Ended with exit code 3"));
@@ -562,6 +593,7 @@ mod tests {
             vram_gb: 11.7,
             driver: Some("621.40".into()),
             ram_gb: 31.8,
+            memory: Vec::new(),
         };
         let values: Values = [("upscaler", "dlss"), ("sharpness", "0.4"), ("crowd", "default"), ("vsync", "off")]
             .into_iter()
@@ -650,7 +682,9 @@ mod tests {
 
     #[test]
     fn no_test_and_no_development_build_reaches_the_teams_relay() {
-        assert!(RELAY.starts_with("https://") && RELAY.ends_with("/v1/report"));
+        const RELAY: &str = "https://relay.example/v1/report";
+        #[cfg(not(feature = "real-places"))]
+        assert_eq!(address_book::relay(PATH).as_deref(), Some(RELAY));
         let base = tempfile::tempdir().unwrap();
         // As the window calls it.
         assert_eq!(send(&report("x"), "", "", base.path()), Sent::Development);
