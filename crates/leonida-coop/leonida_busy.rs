@@ -665,10 +665,29 @@ mod leonida_busy_tests {
         look(&t, &slots);
         assert!(is_busy_here(slots[0].ent_ptr));
         OCCUPATIONS.lock().unwrap().as_mut().unwrap().all.values_mut().for_each(|one| one.since_ms = 0);
-        // (The clock of the tests has begun long before that.)
-        let long_ago = hook_monotonic_ms() >= BEGINS_WITHIN_MS;
+        // (The clock begins with the program: a test that comes first waits for it.)
+        while hook_monotonic_ms() < BEGINS_WITHIN_MS {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
         (0..5).for_each(|_| look(&t, &slots));
-        assert!(!long_ago || !is_busy_here(slots[0].ent_ptr) && ASKED_OF_IT.lock().unwrap().len() == 1);
+        assert!(!is_busy_here(slots[0].ent_ptr) && ASKED_OF_IT.lock().unwrap().len() == 1);
+        assert_eq!(OCCUPATIONS.lock().unwrap().as_ref().unwrap().did_not, 1, "and that is said");
+        over();
+    }
+
+    /// `LEONIDA_ONLINE_BUSY=0`: whatever was heard, nobody is given anything to do.
+    #[test]
+    fn turned_off_they_stand_there_as_before() {
+        let t = street();
+        t.player(HERE);
+        let slots = [somebody(&t, 1, 10.0)];
+        says(1, BENCH, 10.0);
+        SAY_NO.with_borrow_mut(|all| all.push("LEONIDA_ONLINE_BUSY"));
+        (0..5).for_each(|_| look(&t, &slots));
+        assert!(!is_busy_here(slots[0].ent_ptr) && ASKED_OF_IT.lock().unwrap().is_empty());
+        SAY_NO.take();
+        look(&t, &slots);
+        assert!(is_busy_here(slots[0].ent_ptr), "it was that alone");
         over();
     }
 

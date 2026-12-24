@@ -161,8 +161,18 @@ pub(crate) fn leonida_stays_on(switch: &'static OnceLock<bool>, name: &str) -> b
     stays_on(switch, name)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The switches that say `0` to the test of this thread, and to no other.
+    pub(crate) static SAY_NO: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// A switch of the environment that is on unless it says `0`, read once.
 fn stays_on(switch: &'static OnceLock<bool>, name: &str) -> bool {
+    #[cfg(test)]
+    if SAY_NO.with_borrow(|all| all.iter().any(|one| *one == name)) {
+        return false;
+    }
     *switch.get_or_init(|| {
         let on = std::env::var(name).map_or(true, |v| !matches!(v.trim(), "0" | "off"));
         if !on {
