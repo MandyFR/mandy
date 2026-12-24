@@ -26,6 +26,17 @@ fn less_detail(left: u8, now: u8) -> Option<u8> {
     }
 }
 
+/// Has the title load an outfit: `(what is made of it, the outfit, 1, a vector, and thirty-two bytes twice)`, all of these
+/// nothing. The title reads the vector by an instruction that ends the game if it is not on sixteen bytes (`0x7a0e80`, at
+/// `0xb46b78`). It was sixteen bytes that lay wherever the program had put them: right in one build and not in the next.
+type LoadOutfit = extern "system" fn(*mut [u8; 32], *const [u8; 12], u8, *const AlignedZero32, *const [u8; 32], *const [u8; 32]);
+
+fn load_outfit(base: u64, rvas: &RvaTable, outfit: &[u8; 12]) {
+    // SAFETY: the title's own function by the table of its build, and all it reads is as it wants it, by its type.
+    let load = unsafe { std::mem::transmute::<usize, LoadOutfit>((base + rvas.fn_request_metaped_handle_stream) as usize) };
+    load(&mut [0; 32], outfit, 1, &AlignedZero32::default(), &[0; 32], &[0; 32]);
+}
+
 /// Puts on what the title has loaded, one outfit an update.
 fn step_outfits(base: u64, rvas: &RvaTable) {
     // (While the title loads, an outfit is not waited for: it would be given up.)
@@ -43,7 +54,7 @@ fn step_outfits(base: u64, rvas: &RvaTable) {
     let apply = if rvas.fn_apply_metaped_item_direct != 0 { rvas.fn_apply_metaped_item_direct } else { rvas.fn_apply_metaped_outfit_direct };
     // SAFETY: the title's own functions by the table of its build, as the engine this comes from calls them: an outfit is
     // twelve bytes; the last two of `put_on` are a vector each, on sixteen bytes.
-    let (is_loaded, put_on, pin, let_go, ask) = unsafe {
+    let (is_loaded, put_on, pin, let_go) = unsafe {
         (
             std::mem::transmute::<usize, extern "system" fn(*const [u8; 12]) -> u8>((base + rvas.fn_is_metaped_handle_loaded) as usize),
             std::mem::transmute::<
@@ -53,10 +64,6 @@ fn step_outfits(base: u64, rvas: &RvaTable) {
             (rvas.fn_pin_outfit_record != 0)
                 .then(|| std::mem::transmute::<usize, extern "system" fn(*const [u8; 12])>((base + rvas.fn_pin_outfit_record) as usize)),
             std::mem::transmute::<usize, extern "system" fn(u32)>((base + rvas.fn_metaped_composer_release) as usize),
-            std::mem::transmute::<
-                usize,
-                extern "system" fn(*mut [u8; 32], *const [u8; 12], u8, *const [u8; 16], *const [u8; 32], *const [u8; 32]),
-            >((base + rvas.fn_request_metaped_handle_stream) as usize),
         )
     };
     let me = read_local_ped(base, rvas).unwrap_or(0);
@@ -96,7 +103,7 @@ fn step_outfits(base: u64, rvas: &RvaTable) {
             one.ticks_left -= 1;
             if let Some(detail) = less_detail(one.ticks_left, one.handle12b[0x0a]) {
                 one.handle12b[0x0a] = detail;
-                ask(&mut [0; 32], &one.handle12b, 1, &[0; 16], &[0; 32], &[0; 32]);
+                load_outfit(base, rvas, &one.handle12b);
             }
             still.push_back(one);
         } else {
@@ -147,7 +154,8 @@ mod leonida_outfit_tests {
     extern "system" fn let_go(state: u32) {
         LET_GO.lock().unwrap().push(state);
     }
-    extern "system" fn ask(_: *mut [u8; 32], outfit: *const [u8; 12], _: u8, _: *const [u8; 16], _: *const [u8; 32], _: *const [u8; 32]) {
+    extern "system" fn ask(_: *mut [u8; 32], outfit: *const [u8; 12], _: u8, on_sixteen: *const AlignedZero32, _: *const [u8; 32], _: *const [u8; 32]) {
+        assert_eq!(on_sixteen as usize % 16, 0, "the title reads it as a vector: this is where the game ended");
         // SAFETY: as above.
         ASKED_FOR.lock().unwrap().push(unsafe { (*outfit)[0x0a] });
     }
@@ -201,6 +209,16 @@ mod leonida_outfit_tests {
     }
     fn taken<T>(from: &Mutex<Vec<T>>) -> Vec<T> {
         std::mem::take(&mut *from.lock().unwrap())
+    }
+
+    /// Wherever the program puts them: an address that is right by chance in this build says nothing of the next.
+    #[test]
+    fn what_the_title_reads_as_a_vector_is_on_sixteen_bytes_by_its_type() {
+        fn vector_of<T>(_: extern "system" fn(*mut [u8; 32], *const [u8; 12], u8, *const T, *const [u8; 32], *const [u8; 32])) -> usize {
+            std::mem::align_of::<T>()
+        }
+        let load: LoadOutfit = ask;
+        assert_eq!(vector_of(load), 16);
     }
 
     #[test]

@@ -165,7 +165,6 @@ struct ClothesCalls {
     /// `(a piece and its variation, the recipe, 0, 0)`.
     piece: extern "system" fn(*const [u32; 2], u32, u8, u8) -> u8,
     finish: extern "system" fn(u64) -> u8,
-    load: extern "system" fn(*mut [u8; 32], *const [u8; 12], u8, *const [u8; 16], *const [u8; 32], *const [u8; 32]),
     is_loaded: extern "system" fn(*const [u8; 12]) -> u8,
     /// `(who, the outfit, 2 for in place of all they wear, 0, 0, 0)`.
     wear: extern "system" fn(u64, *const [u8; 12], u8, *const u8, *const AlignedZero32, *const AlignedZero32) -> u8,
@@ -190,10 +189,6 @@ impl ClothesCalls {
                 recipe: std::mem::transmute::<usize, extern "system" fn(u32) -> u64>(at(rvas.fn_metaped_composer_lookup)),
                 piece: std::mem::transmute::<usize, extern "system" fn(*const [u32; 2], u32, u8, u8) -> u8>(at(rvas.fn_metaped_composer_add_item)),
                 finish: std::mem::transmute::<usize, extern "system" fn(u64) -> u8>(at(rvas.fn_metaped_composer_finalize)),
-                load: std::mem::transmute::<
-                    usize,
-                    extern "system" fn(*mut [u8; 32], *const [u8; 12], u8, *const [u8; 16], *const [u8; 32], *const [u8; 32]),
-                >(at(rvas.fn_request_metaped_handle_stream)),
                 is_loaded: std::mem::transmute::<usize, extern "system" fn(*const [u8; 12]) -> u8>(at(rvas.fn_is_metaped_handle_loaded)),
                 wear: std::mem::transmute::<
                     usize,
@@ -201,10 +196,6 @@ impl ClothesCalls {
                 >(at(wear)),
             }
         })
-    }
-
-    fn loads(&self, outfit: &[u8; 12]) {
-        (self.load)(&mut [0; 32], outfit, 1, &[0; 16], &[0; 32], &[0; 32]);
     }
 }
 
@@ -298,7 +289,7 @@ fn put_together(base: u64, rvas: &RvaTable, like: &Clothes, pieces: &[[u32; 2]])
     if done {
         // (With all its details, for near and for far.)
         outfit[0x0a] = 0x0f;
-        calls.loads(&outfit);
+        load_outfit(base, rvas, &outfit);
         let _ = trainer::safe_write::<u8>(at + RECIPE_HELD, 1);
     }
     no_longer_allowed(base, rvas, &allowed);
@@ -434,7 +425,7 @@ impl Clothing {
             }
             if let Some(detail) = less_detail(left, what.outfit[0x0a]) {
                 what.outfit[0x0a] = detail;
-                calls.loads(&what.outfit);
+                load_outfit(base, rvas, &what.outfit);
             }
             one.puts = PutsOn::Loads(what, left);
         }
@@ -706,7 +697,9 @@ mod leonida_clothes_tests {
         put(at, RECIPE_DONE, 1u8);
         1
     }
-    extern "system" fn loads(_: *mut [u8; 32], _: *const [u8; 12], _: u8, _: *const [u8; 16], _: *const [u8; 32], _: *const [u8; 32]) {}
+    extern "system" fn loads(_: *mut [u8; 32], _: *const [u8; 12], _: u8, on_sixteen: *const AlignedZero32, _: *const [u8; 32], _: *const [u8; 32]) {
+        assert_eq!(on_sixteen as usize % 16, 0, "the title reads it as a vector: this is where the game ended");
+    }
     extern "system" fn has_loaded(_: *const [u8; 12]) -> u8 {
         u8::from(LOADED.load(Ordering::SeqCst))
     }
