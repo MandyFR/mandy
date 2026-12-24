@@ -23,6 +23,7 @@ use crate::wears::Wears;
 use crate::brawl::Brawl;
 use crate::carry::Carry;
 use crate::ram::Ram;
+use crate::far_off::FarOff;
 use crate::skid::{Skid, Slid};
 use crate::{Config, Scenario};
 
@@ -303,6 +304,7 @@ pub struct Player {
     /// The model of the car driven.
     car: u64,
     skid: Skid,
+    far_off: FarOff,
     ram: Ram,
     brawl: Brawl,
     carry: Carry,
@@ -391,6 +393,7 @@ impl Player {
             news: Vec::new(),
             car: CAR,
             skid: Skid::default(),
+            far_off: FarOff::default(),
             ram: Ram::default(),
             brawl: Brawl::new(config.blow),
             carry: Carry::default(),
@@ -665,13 +668,14 @@ impl Player {
             Scenario::Drive | Scenario::Wear | Scenario::Wreck if t >= FOOT_BEFORE_CAR && t < self.seconds - FOOT_AFTER_CAR => {
                 Doing::Drive
             }
-            Scenario::Skid | Scenario::Ram if t >= FOOT_BEFORE_CAR => Doing::Drive,
+            Scenario::Skid | Scenario::FarOff | Scenario::Ram if t >= FOOT_BEFORE_CAR => Doing::Drive,
             Scenario::Fly if t >= FOOT_BEFORE_CAR && t < self.seconds - FOOT_AFTER_CAR => {
                 Doing::Fly
             }
             Scenario::Doors if (FOOT_BEFORE_CAR..drives_until(self.seconds)).contains(&t) => Doing::Drive,
             Scenario::Doors => Doing::Walk,
-            Scenario::Skid | Scenario::Ram | Scenario::Brawl | Scenario::Carry | Scenario::Ride | Scenario::Throw | Scenario::Cloud(_) => Doing::Stand,
+            Scenario::Skid | Scenario::FarOff | Scenario::Ram | Scenario::Brawl | Scenario::Carry | Scenario::Ride => Doing::Stand,
+            Scenario::Throw | Scenario::Cloud(_) => Doing::Stand,
             Scenario::Drive | Scenario::Wear | Scenario::Wreck | Scenario::Fly | Scenario::Chat | Scenario::Far | Scenario::Borrow => Doing::Walk,
             _ if (t / GAIT_SECONDS) as u32 % 2 == 1 => Doing::Run,
             _ => Doing::Walk,
@@ -759,6 +763,11 @@ impl Player {
             self.placed = Some(vec3_add(is.pos, [0.0, 0.0, CAR_ORIGIN_DROP]));
             self.slid = Some(is);
             self.news.extend(self.skid.take_news());
+        } else if self.scenario == Scenario::FarOff {
+            let is = self.far_off.step(host_pos, host_looks, if doing == Doing::Drive { dt } else { 0.0 });
+            self.placed = Some(vec3_add(is.pos, [0.0, 0.0, CAR_ORIGIN_DROP]));
+            self.slid = Some(is);
+            self.news.extend(self.far_off.take_news());
         } else if self.scenario == Scenario::Carry {
             let ms = self.clock_ms(now) as u32;
             let (at, packet) = self.carry.step(&self.streets.seen, host_pos, t, self.id, ms);

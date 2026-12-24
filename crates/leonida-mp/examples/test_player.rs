@@ -47,6 +47,8 @@ mod share;
 mod sim_host;
 #[path = "test_player/ram.rs"]
 mod ram;
+#[path = "test_player/far_off.rs"]
+mod far_off;
 #[path = "test_player/skid.rs"]
 mod skid;
 #[path = "test_player/spoken.rs"]
@@ -184,6 +186,10 @@ Faux joueur de test pour le multijoueur.
                                  frein à main à 60 puis à 100 km/h, tête-à-queue d'un tour et demi à 80,
                                  freinage à 80 puis demi-tour sur place ; recommencé. Il faut du plat, sans
                                  rien : 90 m à droite de l'hôte, 60 m à gauche. Chaque manoeuvre est dite
+                      s-eloigne  3 s à pied, puis en voiture, tout droit où l'hôte regardait, à travers tout : à 200 m
+                                 (y reste 25 s), à 2 km (25 s), revient à 200 m (25 s) puis à 12 m (12 s) ; un tour
+                                 de 4 min, recommencé. L'hôte ne bouge pas. Chaque départ et chaque arrêt est dit.
+                                 Dans le journal de l'hôte : what the guests see of these streets
                       belier     3 s à pied, puis percute par l'arrière les voitures des rues de l'hôte, une toutes
                                  les 10 s : arrêtée puis en marche, à 30 puis 80 km/h, vers 20 m puis 150 m de
                                  l'hôte (80 s en tout, recommencé). Chaque choc est dit, avec sa distance. Pour la
@@ -268,6 +274,8 @@ pub enum Scenario {
     /// The same, and it blows up, and is whole again.
     Wreck,
     Skid,
+    /// Drives two kilometres away from the host, and comes back.
+    FarOff,
     /// Runs into the cars of the host's streets.
     Ram,
     /// Hits the nearest of the host's passers-by.
@@ -315,6 +323,7 @@ impl Scenario {
             "usure" => Self::Wear,
             "epave" => Self::Wreck,
             "glisse" => Self::Skid,
+            "s-eloigne" => Self::FarOff,
             "belier" => Self::Ram,
             "frappe" => Self::Brawl,
             "porte" => Self::Carry,
