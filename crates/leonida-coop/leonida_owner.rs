@@ -598,18 +598,9 @@ fn keep_from(base: u64, rvas: &RvaTable, entity: u64, bits: u32) {
     if now & PROOFS == bits {
         return;
     }
-    // SAFETY: the title's own calls, as `call_damage_proof` makes them.
-    let (get_or_create, set): (extern "system" fn(u64) -> u64, extern "system" fn(u64, u32, u8)) = unsafe {
-        (
-            std::mem::transmute((base + rvas.fn_get_or_create_damage_proof_comp) as usize),
-            std::mem::transmute((base + rvas.fn_set_damage_proof_comp_flag) as usize),
-        )
-    };
-    let comp = has.unwrap_or_else(|| get_or_create(entity));
-    if comp > 0x10000 {
-        let differs = (now ^ bits) & PROOFS;
-        (0..32u32).filter(|b| differs & (1 << b) != 0).for_each(|b| set(comp, b, u8::from(bits & (1 << b) != 0)));
-    }
+    let differs = (now ^ bits) & PROOFS;
+    set_harm(base, rvas, entity, differs & bits, true);
+    set_harm(base, rvas, entity, differs & !bits, false);
 }
 
 /// Another player's character here is hurt by this player's rounds and blows alone, and only where that is found and sent:
@@ -758,20 +749,7 @@ fn shield(base: u64, rvas: &RvaTable, which: usize, entity: u64, bits: u32) {
 }
 
 fn set_proofs_of(base: u64, rvas: &RvaTable, entity: u64, bits: u32, on: bool) {
-    if rvas.fn_set_damage_proof_comp_flag == 0 || rvas.fn_get_or_create_damage_proof_comp == 0 {
-        return;
-    }
-    // SAFETY: the title's own calls, as `call_damage_proof` makes them.
-    let (get_or_create, set): (extern "system" fn(u64) -> u64, extern "system" fn(u64, u32, u8)) = unsafe {
-        (
-            std::mem::transmute((base + rvas.fn_get_or_create_damage_proof_comp) as usize),
-            std::mem::transmute((base + rvas.fn_set_damage_proof_comp_flag) as usize),
-        )
-    };
-    let comp = get_or_create(entity);
-    if comp > 0x10000 {
-        (0..32u32).filter(|b| bits & (1 << b) != 0).for_each(|b| set(comp, b, u8::from(on)));
-    }
+    set_harm(base, rvas, entity, bits, on);
 }
 
 /// Whether the vehicles that go at `mine` and `theirs` only touch where they meet.
