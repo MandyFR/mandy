@@ -974,7 +974,8 @@ fn available(scheduler: &'static Scheduler) -> Option<&'static Scheduler> {
 
 impl Scheduler {
     fn lock(&self) -> MutexGuard<'_, Lanes> {
-        let lanes = self.lanes.lock().unwrap_or_else(|e| e.into_inner());
+        // (A wait for it that lasts is said, with who had it.)
+        let lanes = leonida_gpu::WatchedLock::Reads.lock(&self.lanes);
         #[cfg(test)]
         level::tests::note(level::tests::At::Locked);
         lanes
@@ -1140,6 +1141,7 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize) {
                 continue;
             }
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
+            leonida_gpu::WatchedLock::Reads.taken();
             #[cfg(test)]
             level::tests::note(level::tests::At::Locked);
             continue;
@@ -1621,6 +1623,7 @@ fn close_lane(id: u64) {
             .finished
             .wait(lanes)
             .unwrap_or_else(|e| e.into_inner());
+        leonida_gpu::WatchedLock::Reads.taken();
         lanes.finished_waiters -= 1;
     }
     lanes.lanes.remove(&id);
@@ -1884,6 +1887,7 @@ fn queue(this: QueueRef, command: Command) {
             .finished
             .wait(lanes)
             .unwrap_or_else(|e| e.into_inner());
+        leonida_gpu::WatchedLock::Reads.taken();
         lanes.finished_waiters -= 1;
     }
     let Lanes { lanes: queues, destinations, .. } = &mut *lanes;

@@ -14,7 +14,8 @@
 //! and the state of the locks it can look at without waiting (the guards'
 //! and the journal's: held or free, and the thread that last took each).
 //! One run stopped for 4 min 30 s with nothing said; this says who waits for
-//! whom. A shorter one gets a single line ([`freeze`]), and from the first
+//! whom. A shorter one gets a single line ([`freeze`]), a wait of a tenth of a
+//! second for a lock the frame needs another ([`held`]), and from the first
 //! report on the device is asked whether it is still there ([`lost`]).
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
@@ -22,6 +23,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 pub(crate) mod feed;
 mod freeze;
 mod frozen;
+pub mod held;
 
 /// What a thread is doing, as noted in its slot.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -56,11 +58,16 @@ pub(crate) enum Doing {
     PipelineMake,
     /// In a call of the card's driver that takes work or memory ([`in_driver`]).
     DriverCall,
+    /// Waiting for the mip handles' lock, the texture registry's, or that of
+    /// the storage reads ([`held`]).
+    HandlesLock,
+    TexturesLock,
+    ReadsLock,
 }
 
 impl Doing {
     fn from(n: u32) -> Doing {
-        const ALL: [Doing; 13] = [
+        const ALL: [Doing; 16] = [
             Doing::Nothing,
             Doing::Idle,
             Doing::GuardsLock,
@@ -74,6 +81,9 @@ impl Doing {
             Doing::PipelineWait,
             Doing::PipelineMake,
             Doing::DriverCall,
+            Doing::HandlesLock,
+            Doing::TexturesLock,
+            Doing::ReadsLock,
         ];
         ALL.get(n as usize).copied().unwrap_or(Doing::Nothing)
     }
@@ -189,6 +199,9 @@ fn zone(what: Doing) -> leonida_tracy::Zone {
         Doing::PipelineWait => at!("pipeline: wait for another thread's"),
         Doing::PipelineMake => at!("pipeline: make here"),
         Doing::DriverCall => at!("host call: the card's driver"),
+        Doing::HandlesLock => at!("wait: the mip handles' lock"),
+        Doing::TexturesLock => at!("wait: the texture registry's lock"),
+        Doing::ReadsLock => at!("wait: the storage reads' lock"),
     })
 }
 
@@ -453,6 +466,7 @@ pub(crate) fn start() {
             let mut asked = 0;
             let mut freeze = freeze::Freeze::default();
             let mut frozen = frozen::Frozen::default();
+            let mut held = held::Waits::default();
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 COARSE.store(now_ms(), Relaxed);
@@ -460,6 +474,7 @@ pub(crate) fn start() {
                 if let Some(text) = NOTICES.get().and_then(|take| take()) {
                     tracing::warn!("{text}");
                 }
+                held.look();
                 let now = crate::frame::current();
                 let ms = since.elapsed().as_millis() as u64;
                 frozen.look(now == frame && card_holds(&SLOT[..(TAKEN.load(Relaxed) as usize).min(SLOTS)], now_ms()));

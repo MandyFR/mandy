@@ -1,0 +1,329 @@
+//! Who holds a lock the frame waits for, said once a wait for it has lasted.
+//!
+//! A run on a busy processor had one frame of 0.9 s with eight render phases asleep at one time, and nothing in the
+//! log said behind whom. Three locks are followed here ([`Lock`]), each taken by the title's threads and by helpers of
+//! the layer's. The thread that takes one leaves its id, a store at most; one that finds it held notes its wait
+//! ([`super::doing`]). Nothing else is done where nobody waits.
+//!
+//! The thread that watches for stalls looks ten times a second ([`Waits::look`]). A wait seen in two looks has lasted a
+//! tenth of a second; it is followed until it is over and said in one line: for how long and how many waited, and each
+//! thread that had the lock meanwhile, with its name, its priority and how long it ran. One put off its core ran for
+//! little of that time; one with much to do, for most of it. With `LEONIDA_STALL_S=0` there is no such thread and no
+//! line.
+
+use std::fmt::Write;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::{Mutex, MutexGuard, RwLock, RwLockWriteGuard, TryLockError};
+
+use super::{Doing, SLOT, SLOTS, Slot, TAKEN, name_of, thread_id};
+
+/// Lines a run has at most.
+const LINES: u32 = 200;
+
+/// The locks followed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub enum Lock {
+    /// The mip handles' (`crate::mips`).
+    MipHandles = 0,
+    /// The registry of the textures at title addresses (`crate::texevents`).
+    Textures,
+    /// The storage reads' scheduler (`leonida_hle` dstorage).
+    Reads,
+}
+
+const ALL: [Lock; 3] = [Lock::MipHandles, Lock::Textures, Lock::Reads];
+
+/// A line of memory each: the locks have nothing to do with one another.
+#[repr(align(64))]
+struct Holder(AtomicU32);
+
+/// The thread that last took each of [`ALL`].
+static HOLDER: [Holder; 3] = [const { Holder(AtomicU32::new(0)) }; 3];
+
+impl Lock {
+    fn doing(self) -> Doing {
+        match self {
+            Lock::MipHandles => Doing::HandlesLock,
+            Lock::Textures => Doing::TexturesLock,
+            Lock::Reads => Doing::ReadsLock,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Lock::MipHandles => "the mip handles' lock",
+            Lock::Textures => "the texture registry's lock",
+            Lock::Reads => "the storage reads' lock",
+        }
+    }
+
+    /// The calling thread has just taken the lock.
+    #[inline]
+    pub fn taken(self) {
+        let (holder, thread) = (&HOLDER[self as usize].0, thread_id());
+        if holder.load(Relaxed) != thread {
+            holder.store(thread, Relaxed);
+        }
+    }
+
+    /// Takes the lock, which is `lock`.
+    #[inline]
+    pub fn lock<T>(self, lock: &Mutex<T>) -> MutexGuard<'_, T> {
+        let guard = match lock.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                let _noted = super::doing(self.doing(), 0);
+                lock.lock().unwrap_or_else(|e| e.into_inner())
+            }
+        };
+        self.taken();
+        guard
+    }
+
+    /// [`Lock::lock`], for one that can be shared.
+    #[inline]
+    pub(crate) fn write<T>(self, lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+        let guard = match lock.try_write() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                let _noted = super::doing(self.doing(), 0);
+                lock.write().unwrap_or_else(|e| e.into_inner())
+            }
+        };
+        self.taken();
+        guard
+    }
+}
+
+/// What the system says of a thread now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Thread {
+    name: String,
+    priority: i32,
+    /// The milliseconds it has run since it began (by the system's tick, some 16 ms).
+    ran: u64,
+}
+
+fn thread(id: u32) -> Option<Thread> {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows_sys::Win32::System::Threading::{
+        GetThreadPriority, GetThreadTimes, OpenThread, THREAD_QUERY_LIMITED_INFORMATION,
+    };
+    let mut times = [FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 }; 4];
+    let [made, over, kernel, user] = &mut times;
+    // SAFETY: a handle opened and closed here, and four times of ours.
+    let (priority, known) = unsafe {
+        let handle = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, id);
+        if handle.is_null() {
+            return None;
+        }
+        let (priority, known) = (GetThreadPriority(handle), GetThreadTimes(handle, made, over, kernel, user) != 0);
+        CloseHandle(handle);
+        (priority, known)
+    };
+    let ms = |t: &FILETIME| (u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime)) / 10_000;
+    known.then(|| Thread { name: name_of(id), priority, ran: ms(&times[2]) + ms(&times[3]) })
+}
+
+/// A thread that had the lock while others waited.
+struct Had {
+    id: u32,
+    thread: Option<Thread>,
+    /// From the first look that found it there to the last: the milliseconds, and those it ran of them.
+    looked: u64,
+    ran: u64,
+    first: u64,
+}
+
+/// The waits for a lock under way.
+#[derive(Default)]
+struct Under {
+    /// The waits of the last look: the thread and since when.
+    seen: Vec<(u32, u64)>,
+    /// Those that lasted, and the longest (ms).
+    waited: Vec<u32>,
+    longest: u64,
+    had: Vec<Had>,
+}
+
+/// The waits for each of [`ALL`], from one look to the next.
+#[derive(Default)]
+pub(super) struct Waits {
+    under: [Under; 3],
+    said: u32,
+}
+
+impl Waits {
+    /// Looks at what the threads wait for: says the waits that are over.
+    pub(super) fn look(&mut self) {
+        let slots = &SLOT[..(TAKEN.load(Relaxed) as usize).min(SLOTS)];
+        self.look_at(slots, super::now_ms(), |lock| HOLDER[lock as usize].0.load(Relaxed), thread, |line| {
+            tracing::warn!("{line}")
+        });
+    }
+
+    fn look_at(
+        &mut self,
+        slots: &[Slot],
+        now: u64,
+        holder: impl Fn(Lock) -> u32,
+        thread: impl Fn(u32) -> Option<Thread>,
+        mut say: impl FnMut(String),
+    ) {
+        for lock in ALL {
+            let under = &mut self.under[lock as usize];
+            let noted = lock.doing() as u32;
+            let waits: Vec<(u32, u64)> = slots
+                .iter()
+                .filter(|slot| slot.what.load(Relaxed) == noted)
+                .map(|slot| (slot.thread.load(Relaxed), slot.since.load(Relaxed)))
+                .collect();
+            // (A note's time is that of the look before it: one of the last look with the same time is the same wait.)
+            let mut lasts = false;
+            for wait in waits.iter().filter(|wait| under.seen.contains(wait)) {
+                lasts = true;
+                under.longest = under.longest.max(now.saturating_sub(wait.1));
+                if !under.waited.contains(&wait.0) {
+                    under.waited.push(wait.0);
+                }
+            }
+            under.seen = waits;
+            if lasts {
+                under.had_by(holder(lock), now, &thread);
+            } else if !under.waited.is_empty() {
+                if self.said < LINES {
+                    self.said += 1;
+                    say(under.line(lock));
+                }
+                *under = Under { seen: std::mem::take(&mut under.seen), ..Under::default() };
+            }
+        }
+    }
+}
+
+impl Under {
+    fn had_by(&mut self, id: u32, now: u64, thread: impl Fn(u32) -> Option<Thread>) {
+        let found = thread(id);
+        match self.had.iter_mut().find(|had| had.id == id) {
+            Some(had) => {
+                if let (Some(then), Some(now)) = (&had.thread, &found) {
+                    had.ran = now.ran.saturating_sub(then.ran);
+                }
+                had.looked = now.saturating_sub(had.first);
+            }
+            None => self.had.push(Had { id, thread: found, looked: 0, ran: 0, first: now }),
+        }
+    }
+
+    fn line(&self, lock: Lock) -> String {
+        let mut out = format!(
+            "lock wait: {} kept {} threads waiting, some {} ms the longest; it was held by",
+            lock.name(),
+            self.waited.len(),
+            self.longest
+        );
+        for (i, had) in self.had.iter().enumerate() {
+            let _ = write!(out, "{} thread {}", if i == 0 { "" } else { "," }, had.id);
+            match &had.thread {
+                Some(thread) => _ = write!(out, " \"{}\" at priority {}", thread.name, thread.priority),
+                None => out.push_str(" (gone)"),
+            }
+            if had.looked != 0 {
+                let _ = write!(out, ", which ran {} of the {} ms it was looked at", had.ran, had.looked);
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn note(slot: &Slot, thread: u32, what: Doing, since: u64) {
+        slot.thread.store(thread, Relaxed);
+        slot.what.store(what as u32, Relaxed);
+        slot.since.store(since, Relaxed);
+    }
+
+    #[test]
+    fn a_wait_seen_twice_is_said_once_with_who_had_the_lock() {
+        let slots = [Slot::free(), Slot::free(), Slot::free()];
+        let mut waits = Waits::default();
+        let said = std::cell::RefCell::new(Vec::new());
+        // A worker below normal that ran 5 ms of each tenth of a second.
+        let mut look = |now: u64| {
+            let thread = |id: u32| (id == 40).then(|| Thread { name: "dstorage 2".into(), priority: -1, ran: now / 20 });
+            waits.look_at(&slots, now, |_| 40, thread, |line| said.borrow_mut().push(line));
+        };
+        note(&slots[0], 1, Doing::TexturesLock, 1000);
+        note(&slots[2], 3, Doing::CardWait, 0);
+        look(1000);
+        look(1100);
+        note(&slots[1], 2, Doing::TexturesLock, 1100);
+        look(1200);
+        look(1500);
+        assert!(said.borrow().is_empty(), "not while it lasts");
+        note(&slots[0], 1, Doing::Nothing, 0);
+        note(&slots[1], 2, Doing::Nothing, 0);
+        look(1600);
+        look(1700);
+        assert_eq!(*said.borrow(), [
+            "lock wait: the texture registry's lock kept 2 threads waiting, some 500 ms the longest; it was held by \
+             thread 40 \"dstorage 2\" at priority -1, which ran 20 of the 400 ms it was looked at"
+        ]);
+    }
+
+    #[test]
+    fn a_short_wait_is_not_said_though_each_look_finds_one() {
+        let slot = [Slot::free()];
+        let mut waits = Waits::default();
+        for now in (1000..3000).step_by(100) {
+            // Another wait each time, noted since the last look.
+            note(&slot[0], 1, Doing::ReadsLock, now);
+            waits.look_at(&slot, now, |_| 40, |_| None, |line| panic!("{line}"));
+        }
+    }
+
+    #[test]
+    fn a_run_has_so_many_lines_at_most() {
+        let slot = [Slot::free()];
+        let (mut waits, mut said) = (Waits::default(), 0);
+        for wait in 0..u64::from(LINES) + 5 {
+            let at = 1000 * wait;
+            note(&slot[0], 1, Doing::HandlesLock, at);
+            for now in [at, at + 100] {
+                waits.look_at(&slot, now, |_| 40, |_| None, |_| said += 1);
+            }
+            note(&slot[0], 1, Doing::Nothing, 0);
+            waits.look_at(&slot, at + 200, |_| 40, |_| None, |_| said += 1);
+        }
+        assert_eq!(said, LINES);
+    }
+
+    /// The real thing: a thread keeps a lock, another waits for it; its note and the holder are there to be seen, and
+    /// the system knows the holder.
+    #[test]
+    fn a_thread_that_waits_is_noted_and_the_one_that_holds_known() {
+        let lock = Mutex::new(7);
+        let held = Lock::Reads.lock(&lock);
+        let me = thread_id();
+        assert_eq!(HOLDER[Lock::Reads as usize].0.load(Relaxed), me);
+        let known = thread(me).expect("this thread");
+        assert_eq!(known.priority, 0);
+        assert_eq!(known.name, std::thread::current().name().unwrap());
+        std::thread::scope(|s| {
+            let waiting = s.spawn(|| (thread_id(), *Lock::Reads.lock(&lock)));
+            let noted = || SLOT.iter().any(|slot| slot.what.load(Relaxed) == Doing::ReadsLock as u32);
+            while !noted() {
+                std::thread::yield_now();
+            }
+            drop(held);
+            let (other, value) = waiting.join().unwrap();
+            assert_eq!((HOLDER[Lock::Reads as usize].0.load(Relaxed), value), (other, 7));
+        });
+    }
+}
