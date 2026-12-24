@@ -35,7 +35,7 @@ pub(crate) const UPDATE_ENTITY_NOW_PROLOGUE: PrologueKey<15> = PrologueKey::new(
 static UPDATE_NOW_HOOK: Mutex<Option<ActiveInlineHookN<15>>> = Mutex::new(None);
 static UPDATE_NOW_TRAMP: AtomicUsize = AtomicUsize::new(0);
 
-/// In an entity: its id, the state asked for and the one it has (two 16-bit numbers side by side).
+/// In an entity: its id; and the state it has and the one asked for, two 16-bit numbers side by side ([`States`]).
 const UPDATED_ID: usize = 0x9C;
 const UPDATED_STATES: usize = 0xC0;
 /// The entities followed at once, and the updates of the game after which one is said not to have come to its state.
@@ -158,6 +158,22 @@ fn entity_of_number(base: u64, rvas: &RvaTable, pool: u64, number: u32) -> Optio
     (place < places && entity_number(rvas, entity) == number).then_some(entity)
 }
 
+/// Those that wait for their state in a loop, by their number: since which update.
+static WAIT_IN_A_LOOP: Mutex<Vec<(u32, u64, u64)>> = Mutex::new(Vec::new());
+
+/// Whether the title is to deal with one that waits, as it would without us: it waited for [`FOLLOWED_FOR`] updates, and the
+/// group is not at work right now. A mission may stand and wait for its car. (The group may start just after that look, and
+/// the two then stop the game: that is why it is not done before a thing has waited for so long.)
+fn waited_long(held: &mut Vec<(u32, u64, u64)>, number: u32, tick: u64, group_runs: impl FnOnce() -> bool) -> bool {
+    held.retain(|h| tick.saturating_sub(h.2) < FOLLOWED_FOR);
+    let Some(h) = held.iter_mut().find(|h| h.0 == number) else {
+        held.push((number, tick, tick));
+        return false;
+    };
+    h.2 = tick;
+    tick.saturating_sub(h.1) >= FOLLOWED_FOR && !group_runs()
+}
+
 /// The title's thread that is in each of the loops now, the vehicles' and the characters'; 0: none.
 static IN_A_LOOP: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
 
@@ -171,6 +187,9 @@ fn finishes_what_is_whole<const N: usize>(which: &'static Finishing<N>, characte
         // (One that is not there is left alone by the title too.)
         let Some(entity) = entity_of_number(*base, rvas, pool, number) else { return true };
         is_made_whole(entity as usize, part_that_says(*base, rvas, number, characters))
+            || waited_long(&mut WAIT_IN_A_LOOP.lock().unwrap_or_else(|e| e.into_inner()), number, MAIN_TICKS.load(Ordering::Relaxed), || {
+                the_group_runs(*base, rvas)
+            })
     };
     let (did, wait) = finishes(factory as usize, which.in_a_request, is_whole, || {
         let here = &IN_A_LOOP[usize::from(characters)];
@@ -295,6 +314,12 @@ extern "system" fn update_entity_now_detour(entities: u64, entity: u64, info: u6
     did
 }
 
+/// Whether the title is bringing its things to their state right now. (Yes, where the table does not know.)
+fn the_group_runs(base: u64, rvas: &RvaTable) -> bool {
+    let at = rvas.leonida_rva("entities_and_their_states");
+    at == 0 || trainer::safe_read::<usize>((base + at) as usize).is_some_and(entities_are_updated_now)
+}
+
 /// At the beginning of the engine's own update, in a session: whether the group is at work then. The title runs that update
 /// among its cheats, and nothing says when that is. Said at the first time it is, and every few minutes.
 fn note_the_group(base: u64, rvas: &RvaTable) {
@@ -303,7 +328,7 @@ fn note_the_group(base: u64, rvas: &RvaTable) {
     if at == 0 || !crate::coop::is_active() {
         return;
     }
-    let runs = trainer::safe_read::<usize>((base + at) as usize).is_some_and(entities_are_updated_now);
+    let runs = the_group_runs(base, rvas);
     let ran = LOOKS[1].fetch_add(u32::from(runs), Ordering::Relaxed) + u32::from(runs);
     let n = LOOKS[0].fetch_add(1, Ordering::Relaxed) + 1;
     if runs && ran == 1 || n.is_multiple_of(16_384) {
@@ -360,8 +385,25 @@ struct UpdatedEntity {
 
 fn updated_entity(entity: usize) -> Option<UpdatedEntity> {
     let id = trainer::safe_read::<u32>(entity + UPDATED_ID)?;
-    let [asked, has] = trainer::safe_read::<[u16; 2]>(entity + UPDATED_STATES)?;
-    Some(UpdatedEntity { id, has_its_state: asked == has })
+    let states = States::of(entity)?;
+    Some(UpdatedEntity { id, has_its_state: states.asked == states.has })
+}
+
+/// The two states of an entity. This is the one place that reads them, so that nobody has them the wrong way round. Which is
+/// which is seen from who writes them in the title: what makes an entity writes the one it was asked for in the second; as
+/// it comes to its state the second is copied to the first; and what begins to take it away copies the first to the second.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct States {
+    /// 0: none yet, and no parts.
+    has: u16,
+    asked: u16,
+}
+
+impl States {
+    fn of(entity: usize) -> Option<Self> {
+        let [has, asked] = trainer::safe_read::<[u16; 2]>(entity + UPDATED_STATES)?;
+        Some(Self { has, asked })
+    }
 }
 
 static UPDATES_LEFT_OUT: Mutex<UpdatesLeftOut> = Mutex::new(UpdatesLeftOut::NONE);
@@ -507,6 +549,18 @@ mod leonida_updates_tests {
         assert!(!whole([5, 6], Some(BEGUN | DONE)));
     }
 
+    #[test]
+    fn what_never_comes_to_its_state_goes_back_to_the_title() {
+        let mut held = Vec::new();
+        let mut given = |number, tick, runs: bool| waited_long(&mut held, number, tick, || runs);
+        assert!((0..FOLLOWED_FOR).all(|tick| !given(7, 10 + tick, false)));
+        // Not while the group is at work, whatever it takes; and then at once.
+        assert!((0..50).all(|i| !given(7, 10 + FOLLOWED_FOR + i, true)));
+        assert!(given(7, 700, false) && !given(8, 700, false), "each by itself");
+        // One not seen for as long begins anew: the number may be another's.
+        assert!(!given(7, 700 + 2 * FOLLOWED_FOR, false));
+    }
+
     /// The one that is followed counts as done when the loops would finish it, not as soon as it has its state.
     #[test]
     fn a_character_on_the_way_into_the_world_is_still_followed() {
@@ -585,6 +639,8 @@ mod leonida_updates_tests {
         entity[UPDATED_STATES] = 0xC;
         let seen = |entity: &[u8]| updated_entity(entity.as_ptr() as usize).map(|e| (e.id, e.has_its_state));
         assert_eq!(seen(&entity), Some((9, false)));
+        // The first is the one it has: a new one has none, and is asked for one.
+        assert_eq!(States::of(entity.as_ptr() as usize), Some(States { has: 0xC, asked: 0 }));
         entity[UPDATED_STATES + 2] = 0xC;
         assert_eq!(seen(&entity), Some((9, true)));
         assert!(updated_entity(0).is_none());

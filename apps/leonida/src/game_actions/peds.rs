@@ -1250,7 +1250,8 @@ fn remove(game: &Game, frame: u64) -> Result<(), String> {
     Ok(())
 }
 
-/// In an entity: the state it has and the one it is to have, two 16-bit numbers side by side.
+/// In an entity: the state it has and the one it is to have, two 16-bit numbers side by side, as the engine reads them
+/// (`States` in `leonida_updates.rs`, which says how that was seen).
 const STATES: usize = 0xC0;
 
 /// Whether the title is done making an entity whose states these are: it has one, and is on its way to no other. Asked away
