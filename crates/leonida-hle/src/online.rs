@@ -128,6 +128,7 @@ pub fn step() {
     if !wants_step() || IN_STEP.swap(true, Ordering::AcqRel) {
         return;
     }
+    let _over = DownAgain(&IN_STEP);
     if BROKEN.load(Ordering::Relaxed) {
         // (Its parts are guarded one by one; what fails around them ends it.)
         let more = catch_unwind(hook::leonida_clean_up).unwrap_or(false);
@@ -135,7 +136,6 @@ pub fn step() {
             tracing::info!("online: what the session had made of the game is gone");
         }
         CLEANS.store(more, Ordering::Release);
-        IN_STEP.store(false, Ordering::Release);
         return;
     }
     BRIDGE.menu_open.store(input_is_elsewhere(), Ordering::Relaxed);
@@ -143,6 +143,29 @@ pub fn step() {
     if catch_unwind(AssertUnwindSafe(hook::leonida_tick)).is_err() {
         broke();
     }
+    // (Without the menu our caller is one that nothing may unwind out of: a message would end the game.)
+    if catch_unwind(say_what_came_of_it).is_err() && !SAYS_BADLY.swap(true, Ordering::Relaxed) {
+        tracing::error!("online: what a step had to say to the player failed; the session goes on");
+    }
+}
+
+/// What a step had to say failed, and the log has it.
+static SAYS_BADLY: AtomicBool = AtomicBool::new(false);
+
+/// A mark that is down again once this is gone, whatever its step ended by: left up by a panic, no step was taken any more,
+/// and the session stood still.
+struct DownAgain(&'static AtomicBool);
+
+impl Drop for DownAgain {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// The rest of a step: what the player is told of the engine's work.
+fn say_what_came_of_it() {
+    #[cfg(test)]
+    tests::a_step_says();
     if let Some(said) = hook::leonida_race_said() {
         let why = match said {
             hook::RaceSaid::Started => String::new(),
@@ -163,7 +186,6 @@ pub fn step() {
         crate::online_hud::tell(t("online.hud.goes_on").to_owned());
     }
     together::step();
-    IN_STEP.store(false, Ordering::Release);
 }
 
 /// Whether what is held is for something else than the player's character: F1 or a line being typed (the chat, the
@@ -1219,7 +1241,42 @@ pub mod creation {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicU32;
+
     use super::*;
+
+    /// How many steps came to what they say, and which of them fails there (0: none).
+    static SAID: AtomicU32 = AtomicU32::new(0);
+    static FAILS_AT: AtomicU32 = AtomicU32::new(0);
+
+    pub(super) fn a_step_says() {
+        let nth = SAID.fetch_add(1, Ordering::SeqCst) + 1;
+        assert_ne!(nth, FAILS_AT.load(Ordering::SeqCst), "this message fails");
+    }
+
+    /// In a process of its own ([`a_message_that_fails_does_not_hold_the_session`]): the marks of a session are all tests'.
+    #[test]
+    #[ignore = "run by the test below, alone in its process"]
+    fn alone_a_message_that_fails_does_not_hold_the_session() {
+        ATTACHED.store(true, Ordering::SeqCst);
+        // (Something of a session is left to do; the engine has no title here to do it in.)
+        coop::queue_pending_despawns(vec![]);
+        assert!(wants_step());
+        FAILS_AT.store(2, Ordering::SeqCst);
+        let ends_well = [1, 2, 3, 4].map(|_| catch_unwind(step).is_ok());
+        assert_eq!((SAID.load(Ordering::SeqCst), ends_well), (4, [true; 4]), "the steps after it are taken, and our caller lives");
+        assert!(!BROKEN.load(Ordering::SeqCst), "the session goes on");
+    }
+
+    #[test]
+    fn a_message_that_fails_does_not_hold_the_session() {
+        let run = std::process::Command::new(std::env::current_exe().expect("this test"))
+            .args(["--exact", "--ignored", "online::tests::alone_a_message_that_fails_does_not_hold_the_session"])
+            .output()
+            .expect("run");
+        let (said, why) = (String::from_utf8_lossy(&run.stdout), String::from_utf8_lossy(&run.stderr));
+        assert!(run.status.success() && said.contains("1 passed"), "{said}{why}");
+    }
 
     #[test]
     fn the_switch_is_on_unless_told_off() {
