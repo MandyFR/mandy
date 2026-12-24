@@ -141,6 +141,24 @@ pub fn held() -> Option<String> {
     offer.or_else(|| gifts::feet().map(weapon_words))
 }
 
+/// What [`held`] is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeldAs {
+    Gift,
+    /// A friend calls this player to them.
+    Call,
+    /// A weapon on the ground, which nobody asks anything about.
+    Ground,
+}
+
+pub fn held_as() -> Option<HeldAs> {
+    match gifts::held() {
+        Some((_, offer)) if offer.kind == OfferKind::Come => Some(HeldAs::Call),
+        Some(_) => Some(HeldAs::Gift),
+        None => gifts::feet().map(|_| HeldAs::Ground),
+    }
+}
+
 fn weapon_words(hash: u32) -> String {
     words(Offer { kind: OfferKind::Weapon, item: hash, amount: 0 })
 }
@@ -341,7 +359,7 @@ mod tests {
 
     #[test]
     fn alone_there_is_nobody_and_nothing_is_done() {
-        assert!(friends().is_empty() && held().is_none() && !answer(true) && taken().is_none());
+        assert!(friends().is_empty() && held().is_none() && held_as().is_none() && !answer(true) && taken().is_none());
         assert_eq!(give(5, Gift::Heal), Given::Waits);
         assert!(!set_tagging(true) && !tagging() && !stars_shared());
         share_stars(true);

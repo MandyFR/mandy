@@ -186,8 +186,8 @@ nobody throws a friend out of theirs), the indicators of both, and what a friend
 game at the first session, and the log has a line for each: `online, without the F4 menu: ... as with it`, or `not ...: not
 found in this game: ...`, and then nothing is asked of the game for that one.
 
-*F1 > Online > More options* has a row for each friend that puts you beside them, and one that calls everybody; what is held
-out to you stands over the rest there, with yes and no, for who has a pad or no key for it. Giving, the effects, the game of
+*F1 > Online > Go to a friend* opens on who is there: each row puts you beside them, and one calls everybody; what is held out
+to you stands over the rest, with yes and no, for who has a pad or no key for it. Giving, the effects, the game of
 tag and copied objects are the menu's own: turned on in F1 during a session, its Together page works at once, and the rest of
 the menu from the next start on. `LEONIDA_ONLINE_WITHOUT_MENU=0`: all of this only with the menu, but the characters.
 
