@@ -448,6 +448,12 @@ fn streamline_has(live: bool, gave_up: bool, named: u32) -> bool {
     live && !gave_up && named <= 1
 }
 
+/// For the settings menu: Streamline generates in this run, and the count asked for is one that leonida's own path makes on
+/// this card, from the next start on (`crate::slfg` `past_2x_is_own`).
+pub fn count_waits_for_start() -> bool {
+    left_to_streamline() && crate::slfg::past_2x_is_own(asked())
+}
+
 /// The frames asked of Streamline to each of the title's: 0 where they are
 /// not its to generate.
 pub(crate) fn streamline_count() -> u32 {

@@ -287,6 +287,25 @@ fn budget_from(from: u8) -> &'static str {
     }
 }
 
+/// The pool budget this card has when none is asked for, in bytes; 0 before the title set its own.
+static BY_ITSELF: AtomicU64 = AtomicU64::new(0);
+
+/// [`BY_ITSELF`]: the title's `own`, or the automatic one (0: none) where that is lower.
+fn by_itself(own: u64, auto: u64) -> u64 {
+    if auto == 0 { own } else { auto.min(own) }
+}
+
+/// The streaming budget this card has when none is asked for, in MB, for the settings menu; `None` before the title runs.
+pub fn budget_by_itself() -> Option<u64> {
+    Some(BY_ITSELF.load(Relaxed) >> 20).filter(|&mb| mb != 0)
+}
+
+/// The streaming budget asked for at the launch, in MB, once the title was refused many loads for it in this run
+/// ([`starved_by_asked_budget`]): the player is told (`crate::budget_notice`).
+pub fn starving_budget() -> Option<u64> {
+    STARVED_SAID.load(Relaxed).then(|| ASKED.load(Relaxed) >> 20)
+}
+
 /// The budget the launch asked for (`leonida run --stream-budget`) takes
 /// the place of the title's, with the category budgets lowered in its
 /// ratio. Where the launch asked for none and the adapter's dedicated
@@ -317,12 +336,13 @@ fn lower_budget() {
     let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
     let process = process_budget(crate::cardmem::figures());
     let asked = auto_stream_budget(launch, process, physical);
-    if asked == 0 {
-        return;
-    }
     let t = title();
     // SAFETY: the title's pool budget, eight bytes in its mapped image.
     let own = unsafe { (t.budget as *const u64).read_volatile() };
+    BY_ITSELF.store(by_itself(own, auto_stream_budget(0, process, physical)), Relaxed);
+    if asked == 0 {
+        return;
+    }
     if own == 0 || asked >= own {
         tracing::warn!(
             asked_mb = asked >> 20,
@@ -2269,6 +2289,16 @@ mod tests {
         // What they keep over the ratio is a few megabytes, and a tiny pool keeps nothing.
         assert_eq!(of(768, 3991, [0, 0, 0, 0, 16, 8, 16, 1, 0, 0])[4..8], [3, 1, 3, 0]);
         assert_eq!(category_budget(16 * MIB + 0x1234, 2048 * MIB, 3991 * MIB) & 0xFFFF, 0);
+    }
+
+    /// What a card has by itself: the title's own on a large one, what is found for it on a small one, and no more than
+    /// the title's.
+    #[test]
+    fn a_card_has_the_titles_budget_or_a_lower_one_by_itself() {
+        const MIB: u64 = 1 << 20;
+        let (x, s) = (6236 * MIB, 3977 * MIB);
+        assert_eq!([by_itself(x, 0), by_itself(s, 0)], [x, s]);
+        assert_eq!([by_itself(x, 4000 * MIB), by_itself(s, 4000 * MIB)], [4000 * MIB, s]);
     }
 
     #[test]
