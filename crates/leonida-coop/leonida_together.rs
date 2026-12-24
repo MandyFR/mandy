@@ -87,6 +87,51 @@ fn down_beside(base: u64, rvas: &RvaTable, at: [f32; 3]) -> Option<[f32; 3]> {
     beside(at, ground)
 }
 
+/// Somebody has this player come to them: the host for everybody, or as this player joins (`joins`).
+struct Called {
+    by: String,
+    to: [f32; 3],
+    joins: bool,
+    heard_ms: u64,
+}
+
+static CALLED: Mutex<Option<Called>> = Mutex::new(None);
+/// So long it is waited for the title to have loaded, and for a scene to be over.
+const CALLED_FOR_MS: u64 = 60_000;
+
+/// Whoever is called while the title loads, the screen is black or a scene plays goes there once it is over: moved at once
+/// they were not, or fell through a world that was not there yet, and the call is made only once. The last one counts.
+fn hold_the_call(base: u64, rvas: &RvaTable, actions: &mut crate::coop::CoopTickActions, now_ms: u64) {
+    let mut called = CALLED.lock().unwrap_or_else(|e| e.into_inner());
+    for (call, joins) in [(actions.auto_teleport_pos.take(), true), (actions.summon_pos.take(), false)] {
+        if let Some((by, to)) = call {
+            *called = Some(Called { by, to, joins, heard_ms: now_ms });
+        }
+    }
+    let Some(call) = called.take() else { return };
+    let ready = !actions.cutscene_paused
+        && read_local_ped(base, rvas).is_some()
+        && !is_world_transition_or_loading_live(base, rvas)
+        && !is_any_cutscene_active_live(base, rvas);
+    if ready && call.joins {
+        // (Beside the host as they are now: they may be far from there after a minute.)
+        let host = actions.peers.iter().find(|p| call.heard_ms != now_ms && p.is_host && p.has_valid_pose);
+        let host = host.map(|p| if p.in_vehicle { p.interp_veh_pos } else { p.interp_pos });
+        actions.auto_teleport_pos = Some((call.by, host.map_or(call.to, |[x, y, z]| [x + 2.5, y, z + 0.3])));
+    } else if ready {
+        actions.summon_pos = Some((call.by, call.to));
+    } else if now_ms.saturating_sub(call.heard_ms) < CALLED_FOR_MS {
+        *called = Some(call);
+    } else {
+        tracing::info!("online: this player was called and could not be moved for {CALLED_FOR_MS} ms: they stay where they are");
+    }
+}
+
+/// Nobody calls any more: the session is over.
+fn forget_the_call() {
+    *CALLED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 /// Does what was asked, in a session and in the world.
 fn step_together(base: u64, rvas: &RvaTable, tick: u64) {
     let Ok(mut asked) = TOGETHER_ASKED.try_lock() else { return };
@@ -151,6 +196,7 @@ fn step_together(base: u64, rvas: &RvaTable, tick: u64) {
 
 #[cfg(test)]
 mod leonida_together_tests {
+    use super::fake_title::{BASE, Did, title};
     use super::*;
 
     #[test]
@@ -165,5 +211,77 @@ mod leonida_together_tests {
         assert_eq!(at(31.0, None), Some(31.0));
         assert!(at(f32::NAN, Some(1.0)).is_none() && at(9_000.0, Some(1.0)).is_none());
         assert!(beside([1.0, 2.0, 30.0], Some(30.0)).is_none(), "nowhere yet");
+    }
+
+    #[test]
+    fn who_is_called_behind_a_loading_screen_goes_once_it_is_gone() {
+        let t = title();
+        t.player([100.0, 100.0, 20.0]);
+        forget_the_call();
+        // An update: whether the host calls, and where this player is to go.
+        let update = |to: Option<f32>, now_ms| {
+            let summon_pos = to.map(|x| ("Host".to_owned(), [x, 200.0, 20.0]));
+            let mut a = crate::coop::CoopTickActions { summon_pos, ..Default::default() };
+            hold_the_call(BASE, &t.table, &mut a, now_ms);
+            a.summon_pos.map(|(_, to)| to[0])
+        };
+        assert_eq!(update(Some(300.0), 1_000), Some(300.0), "at once, in the world");
+        assert_eq!(update(None, 1_016), None, "once");
+        t.loads(true);
+        assert_eq!([update(Some(400.0), 2_000), update(Some(500.0), 3_000), update(None, 62_999)], [None; 3]);
+        t.loads(false);
+        assert_eq!([update(None, 62_999), update(None, 63_015)], [Some(500.0), None], "the last one, once");
+        // Nobody waits for ever, and nothing is left of a session that is over.
+        t.loads(true);
+        assert_eq!([update(Some(600.0), 70_000), update(None, 130_000)], [None; 2]);
+        t.loads(false);
+        assert_eq!(update(None, 130_016), None);
+        t.loads(true);
+        update(Some(700.0), 140_000);
+        leonida_give_back(BASE, &t.table, true);
+        t.loads(false);
+        assert_eq!(update(None, 141_000), None);
+        // As they join, too.
+        t.loads(true);
+        let joins = Some(("Host".to_owned(), [800.0, 200.0, 20.0]));
+        let mut a = crate::coop::CoopTickActions { auto_teleport_pos: joins.clone(), ..Default::default() };
+        hold_the_call(BASE, &t.table, &mut a, 150_000);
+        assert_eq!(a.auto_teleport_pos, None);
+        t.loads(false);
+        hold_the_call(BASE, &t.table, &mut a, 151_000);
+        assert_eq!((a.auto_teleport_pos, a.summon_pos), (joins, None));
+    }
+
+    /// In a process of its own ([`the_sessions_update_has_who_is_called_wait`]): the engine has the tests' title there.
+    #[test]
+    #[ignore = "run by the test below, alone in its process"]
+    fn alone_the_sessions_update_has_who_is_called_wait() {
+        let t = title();
+        let me = t.player([100.0, 100.0, 20.0]);
+        let host = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        leonida_attach(BASE, t.table.clone());
+        crate::coop::leonida_begin(None, false);
+        crate::coop::join_lobby(&host.local_addr().unwrap().to_string(), "Me").expect("join");
+        t.loads(true);
+        (t.clock(6, 30), t.did());
+        let given = crate::coop::CoopTickActions {
+            auto_teleport_pos: Some(("Host".to_owned(), [900.0, 900.0, 20.0])),
+            sync_clock: Some((12, 0)),
+            ..Default::default()
+        };
+        crate::coop::leonida_test_gives(Some(given));
+        (0..3).for_each(|_| leonida_tick());
+        let moves = |did: Vec<Did>| did.iter().filter(|d| matches!(d, Did::Moved(who, to) if *who == me && to[0] > 800.0)).count();
+        assert_eq!((moves(t.did()), t.time()), (0, (6, 30)), "behind the loading screen nothing is done");
+        t.loads(false);
+        leonida_tick();
+        assert_eq!((moves(t.did()) > 0, t.time()), (true, (12, 0)));
+        crate::coop::leave_lobby_and_queue_despawns();
+    }
+
+    #[test]
+    fn the_sessions_update_has_who_is_called_wait() {
+        let test = "hook::leonida_together_tests::alone_the_sessions_update_has_who_is_called_wait";
+        super::leonida_give_back_tests::alone_in_a_process(test);
     }
 }
