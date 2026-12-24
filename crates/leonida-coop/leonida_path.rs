@@ -22,6 +22,9 @@ struct StreetPath {
     /// Somebody is about to touch it: it is shown where it is now.
     now: bool,
     looked_ms: u32,
+    /// How it slows down, and whether it brakes.
+    slows: Slows,
+    brakes: bool,
 }
 
 type StreetPaths = std::collections::BTreeMap<(bool, u32), StreetPath>;
@@ -65,6 +68,8 @@ fn hear_street_places(all: &[WorldSyncEntity], at_ms: u32) {
             heard_ms: now_ms,
             now: false,
             looked_ms: now_ms,
+            slows: Slows::default(),
+            brakes: false,
         };
         let street = paths.entry(key).or_insert_with(new);
         // (The number of one that is gone, given to another; or the same after a long while.)
@@ -73,6 +78,10 @@ fn hear_street_places(all: &[WorldSyncEntity], at_ms: u32) {
         }
         street.heard_ms = now_ms;
         street.path.hear(Place { stamp_ms: at_ms, pos: one.pos, vel: one.vel, yaw_deg: one.heading_deg }, now_ms);
+        if one.is_veh && let Some(last) = street.path.newest().filter(|last| (last.stamp_ms.wrapping_sub(street.slows.at_ms) as i32) > 0) {
+            let speed = last.vel.iter().map(|v| v * v).sum::<f32>().sqrt();
+            street.brakes = street.slows.goes(last.stamp_ms, speed);
+        }
     }
 }
 
@@ -90,6 +99,17 @@ pub(crate) fn leonida_street_seen(
     street.now = touched(last.pos, last.vel, street.now);
     street.looked_ms = now_ms;
     street.path.look(now_ms, street.now)
+}
+
+/// The host says where its vehicle `net_id` was at `at_ms`.
+#[cfg(test)]
+pub(crate) fn leonida_street_word_for_tests(net_id: u32, pos: [f32; 3], vel: [f32; 3], at_ms: u32) {
+    hear_street_places(&[WorldSyncEntity { net_id, is_veh: true, model_hash: 0xCA2, pos, heading_deg: 0.0, vel, flags: 0 }], at_ms);
+}
+
+/// Whether the host's vehicle `net_id` brakes (`leonida_slows.rs`).
+pub(crate) fn leonida_street_brakes(net_id: u32) -> bool {
+    street_paths().get(&(true, net_id)).is_some_and(|street| street.brakes)
 }
 
 /// The title has the body of the host's vehicle `net_id` at `at`: how far that is from its true way, where it should have been

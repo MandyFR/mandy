@@ -23,6 +23,29 @@ fn brake_lamps_are_the_titles() -> bool {
     stays_on(&ON, "LEONIDA_ONLINE_BRAKE_LAMPS")
 }
 
+/// The brake of one of the host's cars that brakes: down at all, it lights the lamps.
+const LIGHTS_THE_LAMPS: f32 = 0.02;
+
+/// One of the host's cars, that goes along its way here: whether its driver brakes there is seen by the lamps at its back
+/// (`leonida_slows.rs`). `drives`: somebody has its wheel. Who sits at it here has nothing to do and may do anything with the
+/// foot: while it goes, that is said at each update either way. Its way is its host's all the same: it is given its speed anew at
+/// each update.
+fn show_its_brakes(base: u64, rvas: &RvaTable, veh: u64, net_id: u32, drives: bool, goes: [f32; 3]) {
+    if !crate::coop::leonida_street_brakes_are_shown() || !brake_lamps_are_the_titles() || rvas.fn_veh_ctrl_set_channel == 0 {
+        return;
+    }
+    let brakes = drives && crate::coop::leonida_street_brakes(net_id);
+    if !brakes && dist3m(goes, [0.0; 3]) < 0.35 {
+        return;
+    }
+    let Some(controls) = controls_of(base, rvas, veh) else { return };
+    // SAFETY: as in `work_the_controls`.
+    let write: extern "system" fn(u64, u64, *const CtrlChanVal, u32, u32) =
+        unsafe { std::mem::transmute((base + rvas.fn_veh_ctrl_set_channel) as usize) };
+    let val = if brakes { LIGHTS_THE_LAMPS } else { 0.0 };
+    write(controls, VEH_CTRL_CHAN_BRAKE, &CtrlChanVal { val, flags: 0, _pad: [0; 2] }, IN_PLACE, 0);
+}
+
 /// How a control is written: it takes the place of what others write at this update.
 const IN_PLACE: u32 = 1;
 /// As the engine did: added to what there is.
@@ -283,6 +306,69 @@ mod leonida_controls_tests {
             }
         }
         assert_eq!(MADE_ANEW.load(Ordering::SeqCst), 0, "all lamps of it were made anew");
+    }
+
+    /// A car of the host's that brakes there has its brake down here, a little, for as long as it does; and the title's own
+    /// driver is not heard while it goes.
+    #[test]
+    fn who_brakes_in_the_hosts_street_is_seen_to() {
+        const CAR: u32 = 0x51A1_B4AE;
+        let mut t = title();
+        let car = car(&mut t);
+        let mut at = 100.0f32;
+        let mut speed = 14.0f32;
+        let mut seen = Vec::new();
+        for i in 0..150u32 {
+            // Goes on for a second, brakes with 5 m/s² to a stand, and stands there.
+            speed = if i < 30 { 14.0 } else { (speed - 5.0 * 0.033).max(0.0) };
+            at += speed * 0.033;
+            crate::coop::leonida_street_word_for_tests(CAR, [0.0, at, 20.0], [0.0, speed, 0.0], 50_000 + 33 * i);
+            write(0, VEH_CTRL_CHAN_BRAKE, &CtrlChanVal { val: 1.0, flags: 0, _pad: [0; 2] }, 0, 0);
+            show_its_brakes(BASE, &t.table, car, CAR, true, [0.0, speed, 0.0]);
+            seen.push(update()[2]);
+        }
+        assert!(seen[1..29].iter().all(|b| *b == 0.0), "whatever its driver here does: {seen:?}");
+        let on = seen.iter().position(|b| *b > 0.0).unwrap();
+        assert!((31..40).contains(&on) && seen[on..].iter().all(|b| *b == LIGHTS_THE_LAMPS), "from {on} on: {seen:?}");
+        // Nobody at the wheel any more, and it stands: its brake is its own.
+        show_its_brakes(BASE, &t.table, car, CAR, false, [0.0; 3]);
+        assert_eq!(update()[2], 0.0);
+    }
+
+    /// Were the title to take the least brake for a full one, a car of the host's would be on its way all the same: it loses
+    /// what a full brake takes in the moment between two updates, and is given its speed anew.
+    #[test]
+    fn no_brake_holds_up_a_car_that_is_brought_along_its_way() {
+        for (dt_s, speed) in [(1.0 / 60.0, 14.0f32), (1.0 / 30.0, 14.0), (1.0 / 20.0, 30.0)] {
+            let (mut at, mut should) = (0.0f32, 0.0f32);
+            let mut worst = 0.0f32;
+            for _ in 0..(5.0 / dt_s) as usize {
+                let goes = along_the_path([0.0, should - at, 0.0], [0.0, speed, 0.0], dt_s, false)[1];
+                // (One g, for all of that moment.)
+                at += goes * dt_s - 0.5 * 9.81 * dt_s * dt_s;
+                should += speed * dt_s;
+                worst = worst.max((should - at).abs());
+            }
+            assert!(worst < 0.04, "{worst} m behind at {speed} m/s, {dt_s} s a picture");
+        }
+    }
+
+    /// Not a test: what a hundred of them take at each update, in the tests' build.
+    #[test]
+    #[ignore = "a measure"]
+    fn how_long_a_hundred_brakes_take() {
+        let mut t = title();
+        let car = car(&mut t);
+        for id in 0..100 {
+            crate::coop::leonida_street_word_for_tests(id, [0.0; 3], [0.0, 14.0, 0.0], 50_000);
+        }
+        let began = Instant::now();
+        for _ in 0..1_000 {
+            for id in 0..100 {
+                show_its_brakes(BASE, &t.table, car, id, true, [0.0, 14.0, 0.0]);
+            }
+        }
+        println!("{:.1} us an update for a hundred cars", began.elapsed().as_secs_f64() * 1_000.0);
     }
 
     #[test]

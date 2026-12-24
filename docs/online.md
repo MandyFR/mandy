@@ -617,6 +617,11 @@ The wheel, the pedals and the handbrake of that vehicle are written at each upda
 and stayed so once they had let go. Brake and throttle together, the wheels turning on the spot, are both seen: the state
 packet has room for one of the two, and the throttle goes with the indicators (`crates/leonida-mp/src/looks.rs`).
 
+The host's traffic has no word for its brakes. A guest tells them by the speeds the host says: from 1.6 m/s lost in a second on
+the lamps at the back are lit, for 0.4 s at the least, and whoever braked to a stand keeps them on
+(`crates/leonida-coop/leonida_slows.rs`; `LEONIDA_ONLINE_STREET_BRAKES=0`: they are not). They are lit by the lightest foot on
+the brake, and the car is given its speed anew at each update, so it is not held up.
+
 **A car that slides** - a half turn on the handbrake - asks for more than the rest, for it turns by 200 degrees a second and
 goes another way than its nose does:
 

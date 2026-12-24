@@ -22397,6 +22397,7 @@ include!("../leonida_rx.rs");
 include!("../leonida_course.rs");
 include!("../leonida_truth.rs");
 include!("../leonida_beside_net.rs");
+include!("../leonida_slows.rs");
 include!("../leonida_path.rs");
 include!("../leonida_cut.rs");
 include!("../leonida_moment.rs");

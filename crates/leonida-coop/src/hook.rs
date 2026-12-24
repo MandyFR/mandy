@@ -48613,6 +48613,11 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     {
                         continue; // Leonida.
                     }
+                    if let Some(seen) = path {
+                        // Leonida: the lamps at its back (`leonida_controls.rs`).
+                        let drives = slot.veh_flags & crate::coop::WORLD_ENT_FLAG_HAS_DRIVER != 0;
+                        show_its_brakes(base, rvas, slot.ent_ptr, slot.net_id, drives, seen.vel);
+                    }
                     if path.is_some_and(|seen| keeps_to_its_path(base, rvas, slot.ent_ptr, &seen, lean, tick_dt_s, now_mono_ms)) {
                         continue; // Leonida: along its true way (`leonida_follow.rs`).
                     }
