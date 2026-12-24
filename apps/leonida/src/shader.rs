@@ -238,6 +238,7 @@ fn format_instruction(i: &Instruction, wave64: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use leonida_gpu::shader_replace::Left;
     use leonida_shader::emit::{self, postfx::Strips};
 
     /// How many of the game's own programs the `depth_of_field` and `heat_haze` options change, and that each
@@ -277,11 +278,51 @@ mod tests {
                     .any(|file| file.file_name().to_string_lossy().starts_with(hash));
                 println!("  {what} #{hash} {}{}", source.label(), if replaced { " (replaced)" } else { "" });
                 assert!(left_out.expect("translates without it").dxil != kept.dxil);
-                let left = leonida_gpu::shader_replace::left_to_translation_named(hash, asked);
+                let left = Left { strips: asked, vignette: false };
+                let left = leonida_gpu::shader_replace::left_to_translation_named(hash, left);
                 assert_eq!(left, replaced, "{hash}: `shader_replace`'s two programs");
             }
             println!("{what}: {found} programs");
             assert!((1..100).contains(&found), "{what}: {found}");
         }
+    }
+
+    /// The game's own programs the `no_vignette` option changes: each still translates, to other code, and one with a
+    /// hand-written program in its place gives way to that translation (else the option does nothing on screen).
+    /// `cargo test -p leonida -- --ignored --nocapture the_permanent_vignette`.
+    #[test]
+    #[ignore = "reads the player's own copy of the game (LEONIDA_GAME_DIR)"]
+    fn the_permanent_vignette_is_in_the_final_programs_of_the_game() {
+        let Some(dir) = std::env::var_os("LEONIDA_GAME_DIR") else {
+            println!("SKIP: LEONIDA_GAME_DIR is not set");
+            return;
+        };
+        let data = std::fs::read(PathBuf::from(dir).join("shaders.rpf")).expect("shaders.rpf");
+        let folder = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        let mut seen = std::collections::HashSet::new();
+        let (mut found, mut set_aside) = (0, 0);
+        for source in sources(&data) {
+            let Some(bytes) = source.bytes() else { continue };
+            if !seen.insert(blake3::hash(&bytes)) {
+                continue;
+            }
+            emit::vignette::leave_out(true);
+            let without = emit::vignette::changes(&bytes).then(|| emit::translate(&bytes));
+            emit::vignette::leave_out(false);
+            let Some(without) = without else { continue };
+            let kept = emit::translate(&bytes).expect("translates");
+            assert!(without.expect("translates without it").dxil != kept.dxil);
+            found += 1;
+            let hash = &blake3::hash(&bytes).to_hex()[..16];
+            let replaced = folder.join(format!("{hash}.pixel.hlsl")).is_file();
+            set_aside += usize::from(replaced);
+            println!("  #{hash} {}{}", source.label(), if replaced { " (replaced)" } else { "" });
+            let left = Left { strips: Strips::default(), vignette: true };
+            assert_eq!(leonida_gpu::shader_replace::left_to_translation_named(hash, left), replaced, "{hash}");
+            // What `leonida-gpu` `pipeline/vignette.rs` asks before it reads a program's code.
+            assert!(bytes.len() <= 16_384 && memchr::memmem::find(&bytes, b"Composite").is_some(), "{hash}");
+        }
+        println!("{} programs, {found} with the vignette, {set_aside} of them replaced", seen.len());
+        assert_eq!((found, set_aside), (13, 2));
     }
 }

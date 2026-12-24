@@ -1114,9 +1114,9 @@ pub(crate) fn ready_for(p: &Arc<Pending>, may_skip: impl FnOnce() -> bool) -> Op
     if p.skips.state.load(Ordering::Acquire) == SKIP_WAITING && p.made.get().is_some() {
         note_shown(p, frame);
     }
-    if p.asked.load(Ordering::Relaxed) == u64::MAX
-        && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
-    {
+    let first = p.asked.load(Ordering::Relaxed) == u64::MAX
+        && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok();
+    if first {
         // The next start makes it at its creation ([`starts_at_creation`]), a graphics one kept resident once
         // made ([`drawn_before`]). Leonida: Mandy's early list (`super::library::note_used`), which notes
         // dispatches too. A quad mask variant made here is learned for the next precompile ([`Pending::make`]).
@@ -1167,6 +1167,9 @@ pub(crate) fn ready_for(p: &Arc<Pending>, may_skip: impl FnOnce() -> bool) -> Op
                 }
             }
         }
+    }
+    if first {
+        super::vignette::first_draw(&p.shaders);
     }
     p.made.get()?.as_ref()
 }

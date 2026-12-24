@@ -8,6 +8,7 @@ mod agility;
 mod census;
 mod child_guard;
 mod copyback;
+mod dark_edges;
 mod draw_records;
 #[cfg(windows)]
 mod drawn_first;

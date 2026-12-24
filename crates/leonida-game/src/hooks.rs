@@ -1809,6 +1809,9 @@ pub struct Hooks {
     /// The two exposure profiles that darken the picture's edges while
     /// aiming and at speed (`apps/leonida` `hooks.rs` `no_vignette`).
     pub no_vignette: Option<NoVignette>,
+    /// Where the title makes its post-processing settings from the frame's values, and which of those
+    /// are the permanent vignette's and the screen gradient's (`apps/leonida` `dark_edges.rs`).
+    pub picture_values: Option<PictureValues>,
     /// Where the title works out the height of the black bars of its cutscenes, once a frame
     /// (`apps/leonida` `hooks.rs` `no_letterbox`): the last of the instructions, a `vmulps` by how far
     /// the bars have come in, made a `vxorps` of a register with itself, which is no height.
@@ -2839,6 +2842,15 @@ const HOOKS: &[Hooks] = &[Hooks {
             ProfileSkip { jne: 0x49_6B51, rel8: 0x43, hash_at: 0x49_6B67, hash: 0xF2B6_FE6C },
         ],
     }),
+    picture_values: Some(PictureValues {
+        build_call: 0x162_DDA4,
+        builder: 0x162_DDB0,
+        values: 0xAB4_8D40,
+        table: 0x65D_9A20,
+        vignette: 0x2E5,
+        gradient: [(0x2AF, 9), (0x2BB, 6), (0x2C5, 9), (0x2D1, 6)],
+        asked: [0x765_9A80, 0x765_9B90],
+    }),
     letterbox: Some(Load {
         rva: 0x191_493A,
         // vmulps xmm1, xmm1, xmm3; vandps xmm0, xmm0, xmm1; vmulps xmm0, xmm2, xmm0; vmovlps [the height], xmm0
@@ -2944,6 +2956,82 @@ impl NoVignette {
             }
         }
         None
+    }
+}
+
+/// The time-of-day values the title makes its post-processing settings from, once a frame: an array of
+/// `f32`, one a variable, by the variable's index in a table of them (24 bytes a variable: its index,
+/// the `joaat` of its name, its default, and more). Two shades of the whole picture are among them:
+/// the permanent vignette (`postfx_vignette_intensity`) and the screen gradient (`postfx_grad_*`),
+/// colours from top to bottom and from side to side that the picture is multiplied by.
+#[derive(Debug, Clone, Copy)]
+pub struct PictureValues {
+    /// Offset in the image of the one call of the function that makes the settings.
+    pub build_call: usize,
+    pub builder: usize,
+    /// Offset of the frame's values, and of the table of the variables.
+    pub values: usize,
+    pub table: usize,
+    /// The index of the vignette's intensity.
+    pub vignette: usize,
+    /// The gradient's, as (first index, how many): the colours from top to bottom, their factors, the
+    /// colours from left to right, their factors. All are 1 by default, which is no shade.
+    pub gradient: [(usize, usize); 4],
+    /// Offsets of the two tables of the vignettes the title is asked for (by its missions and scripts),
+    /// which the settings are made from too: [`PictureValues::ASKED`] entries each, of 0x40 bytes, from
+    /// +0x10.
+    pub asked: [usize; 2],
+}
+
+impl PictureValues {
+    /// How many variables the gradient has.
+    pub const EDGES: usize = 30;
+    /// How many vignettes a table of those asked for holds.
+    pub const ASKED: usize = 4;
+
+    /// Where each vignette asked for says whether it is on (a u64, not 0) and its strength (an f32), as
+    /// offsets in the image.
+    pub fn asked_for(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let entries = |table: usize| (0..Self::ASKED).map(move |n| table + 0x10 + n * 0x40);
+        self.asked.iter().flat_map(move |&table| entries(table)).map(|entry| (entry + 0x18, entry + 0x30))
+    }
+
+    /// The gradient's indices, in order.
+    pub fn edges(&self) -> impl Iterator<Item = usize> + '_ {
+        self.gradient.iter().flat_map(|&(first, count)| first..first + count)
+    }
+
+    /// Why what `read(offset, len)` gives is not what this table was made from (the call, every variable's
+    /// index and default, the names that are known, by `hash`), or `None` when all of it is as expected.
+    pub fn mismatch(&self, read: impl Fn(usize, usize) -> Vec<u8>, hash: impl Fn(&str) -> u32) -> Option<String> {
+        let call = read(self.build_call, 5);
+        let to = i32::try_from(self.builder as i64 - self.build_call as i64 - 5).unwrap_or(0);
+        if call[0] != 0xE8 || call[1..] != to.to_le_bytes() {
+            return Some(format!("title+{:#x} is {call:02x?}, not the call of title+{:#x}", self.build_call, self.builder));
+        }
+        let entry = |index: usize| {
+            let bytes = read(self.table + 24 * index, 12);
+            let word = |at: usize| u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
+            (word(0) as usize, word(4), f32::from_bits(word(8)))
+        };
+        for index in self.edges().chain([self.vignette]) {
+            let (own, _, default) = entry(index);
+            if own != index || default != 1.0 {
+                return Some(format!("variable {index:#x} is {own:#x} with the default {default}, not itself with 1"));
+            }
+        }
+        let [vertical, _, horizontal, _] = self.gradient.map(|(first, _)| first);
+        let named = [
+            (self.vignette, "postfx_vignette_intensity"),
+            (vertical, "postfx_grad_top_col_r"),
+            (vertical + 8, "postfx_grad_bottom_col_b"),
+            (horizontal, "postfx_grad_left_col_r"),
+            (horizontal + 8, "postfx_grad_right_col_b"),
+        ];
+        named
+            .into_iter()
+            .find(|&(index, name)| entry(index).1 != hash(name))
+            .map(|(index, name)| format!("variable {index:#x} is not {name}"))
     }
 }
 
@@ -3248,6 +3336,48 @@ mod tests {
             let mut done = code.clone();
             done[s.jne] = 0xEB;
             assert!(p.mismatch(read(&done)).is_some());
+        }
+    }
+
+    /// A made-up image with the call and the variables as the table says is accepted; a change of any of
+    /// them is refused, and nothing is then placed.
+    #[test]
+    fn the_picture_values_check_every_place_first() {
+        let p = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.picture_values)
+            .expect("the build's entry");
+        assert_eq!(p.edges().count(), PictureValues::EDGES);
+        assert!(!p.edges().any(|index| index == p.vignette));
+        // (the parts the check reads, by their offsets: the image itself would be 200 MB)
+        let mut parts = std::collections::HashMap::new();
+        let mut call = vec![0xE8];
+        call.extend((p.builder as i32 - p.build_call as i32 - 5).to_le_bytes());
+        parts.insert(p.build_call, call);
+        let names = [
+            (p.vignette, "postfx_vignette_intensity"),
+            (p.gradient[0].0, "postfx_grad_top_col_r"),
+            (p.gradient[0].0 + 8, "postfx_grad_bottom_col_b"),
+            (p.gradient[2].0, "postfx_grad_left_col_r"),
+            (p.gradient[2].0 + 8, "postfx_grad_right_col_b"),
+        ];
+        for index in p.edges().chain([p.vignette]) {
+            let name = names.iter().find(|n| n.0 == index).map_or(0, |n| joaat(n.1));
+            let entry = [index as u32, name, 1f32.to_bits()];
+            parts.insert(p.table + 24 * index, entry.iter().flat_map(|w| w.to_le_bytes()).collect());
+        }
+        let check = |parts: &std::collections::HashMap<usize, Vec<u8>>| p.mismatch(|at, len| parts[&at][..len].to_vec(), joaat);
+        assert_eq!(check(&parts), None);
+        for (at, byte) in [(p.build_call, 0), (p.build_call, 3), (p.table + 24 * p.vignette, 4)] {
+            let mut other = parts.clone();
+            other.get_mut(&at).unwrap()[byte] ^= 1;
+            assert!(check(&other).is_some(), "title+{at:#x}");
+        }
+        for index in p.edges() {
+            for byte in [0, 11] {
+                let mut other = parts.clone();
+                other.get_mut(&(p.table + 24 * index)).unwrap()[byte] ^= 1;
+                assert!(check(&other).is_some(), "variable {index:#x}");
+            }
         }
     }
 
