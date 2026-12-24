@@ -4898,13 +4898,16 @@ fn call_damage_proof(base: u64, rvas: &RvaTable, entity: u64, enable: bool) -> u
         && rvas.fn_get_damage_proof_comp != 0
         && rvas.fn_get_or_create_damage_proof_comp != 0
     {
-        let comp = if enable {
-            // SAFETY: verified 1-arg `GetOrCreateDamageProofComp(CEntity*) -> CDamageProofComponent*`.
-            let get_or_create: extern "system" fn(u64) -> u64 = unsafe {
-                std::mem::transmute((base + rvas.fn_get_or_create_damage_proof_comp) as usize)
-            };
-            get_or_create(entity)
-        } else {
+        // Leonida: once the title is done making it, and by the one place that has the part made (`leonida_whole.rs`).
+        let harms = GOD_PROOF_FLAGS.iter().fold(0u32, |bits, flag| bits | 1 << flag);
+        if enable {
+            return set_harm(base, rvas, entity, harms, true);
+        }
+        let comp = {
+            if ANY_DONE_LATER.load(Ordering::Acquire) && matches!(when(base, rvas, entity), When::Later) {
+                do_later(rvas, entity, Later::Harm { bits: harms, on: false });
+                return 0;
+            }
             let Some(ent_id) = trainer::safe_read::<u32>((entity + rvas.ped_entity_id) as usize)
             else {
                 return 0;
@@ -23658,19 +23661,11 @@ fn arm_teleport_fall_shield_ms(base: u64, rvas: &RvaTable, ped: u64, duration_ms
     }
     let mut existing_mask = 0u32;
     if rvas.fn_get_or_create_damage_proof_comp != 0 && rvas.fn_set_damage_proof_comp_flag != 0 {
-        let get_or_create: extern "system" fn(u64) -> u64 = unsafe {
-            std::mem::transmute((base + rvas.fn_get_or_create_damage_proof_comp) as usize)
-        };
-        let comp = get_or_create(ped);
-        if comp > 0x10000 {
-            if !already_shielding_this_ped {
-                existing_mask = trainer::safe_read::<u32>((comp + 0x10) as usize).unwrap_or(0);
-            }
-            let set_flag: extern "system" fn(u64, u32, u8) =
-                unsafe { std::mem::transmute((base + rvas.fn_set_damage_proof_comp_flag) as usize) };
-            set_flag(comp, 2, 1); // DPF_NotDamagedByCollisions
-            set_flag(comp, 4, 1); // DPF_NotDamagedByAnything (restored cleanly on expiry!)
+        if !already_shielding_this_ped {
+            existing_mask = proofs_of(base, rvas, number).and_then(|comp| trainer::safe_read::<u32>((comp + 0x10) as usize)).unwrap_or(0);
         }
+        // DPF_NotDamagedByCollisions, and DPF_NotDamagedByAnything (restored cleanly on expiry!)
+        set_harm(base, rvas, ped, 1 << 2 | 1 << 4, true); // Leonida: (`leonida_whole.rs`).
     } else if rvas.fn_set_entity_damage_proof != 0 {
         let set_dp: extern "system" fn(u64, u32, u8) =
             unsafe { std::mem::transmute((base + rvas.fn_set_entity_damage_proof) as usize) };
@@ -24638,12 +24633,12 @@ fn apply_entity_fireproof_native(base: u64, rvas: &RvaTable, ent: u64, fireproof
     if ent <= 0x10000 || rvas.fn_set_damage_proof_comp_flag == 0 {
         return;
     }
-    let comp = if fireproof && rvas.fn_get_or_create_damage_proof_comp != 0 {
-        let get_or_create: extern "system" fn(u64) -> u64 = unsafe {
-            std::mem::transmute((base + rvas.fn_get_or_create_damage_proof_comp) as usize)
-        };
-        get_or_create(ent)
-    } else if rvas.fn_get_damage_proof_comp != 0
+    // Leonida: (`leonida_whole.rs`).
+    if fireproof && rvas.fn_get_or_create_damage_proof_comp != 0 {
+        set_harm(base, rvas, ent, 1 << 1, true);
+        return;
+    }
+    let comp = if rvas.fn_get_damage_proof_comp != 0
         && let Some(eid) = trainer::safe_read::<u32>((ent + rvas.ped_entity_id) as usize)
         && eid != 0
     {

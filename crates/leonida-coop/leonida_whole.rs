@@ -150,6 +150,8 @@ fn when(base: u64, rvas: &RvaTable, entity: u64) -> When {
 enum Later {
     /// It is somewhere else: where, turned how, and whether it stands still there.
     Place { to: [f32; 3], basis: Option<([f32; 3], [f32; 3])>, still: bool },
+    /// The harms in `bits` do nothing to it, or do again.
+    Harm { bits: u32, on: bool },
 }
 
 struct DoneLater {
@@ -167,12 +169,22 @@ fn done_later() -> std::sync::MutexGuard<'static, Vec<DoneLater>> {
     DONE_LATER.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The last word counts: a place takes that of the place before.
+/// The last word counts: a place takes that of the place before, and a harm what was said of the same harm.
 fn do_later(rvas: &RvaTable, entity: u64, what: Later) {
     let (number, now_ms) = (entity_number(rvas, entity), hook_monotonic_ms());
     let mut all = done_later();
     let since_ms = all.iter().find(|l| (l.entity, l.number) == (entity, number)).map_or(now_ms, |l| l.since_ms);
-    all.retain(|l| (l.entity, l.number) != (entity, number) || std::mem::discriminant(&l.what) != std::mem::discriminant(&what));
+    all.retain_mut(|l| {
+        (l.entity, l.number) != (entity, number)
+            || match (&mut l.what, &what) {
+                (Later::Place { .. }, Later::Place { .. }) => false,
+                (Later::Harm { bits, .. }, Later::Harm { bits: new, .. }) => {
+                    *bits &= !new;
+                    *bits != 0
+                }
+                _ => true,
+            }
+    });
     if all.len() >= DONE_LATER_MOST {
         tracing::warn!("online: {what:?} is not done for number {number:#x}: {DONE_LATER_MOST} others wait for the title already");
         return;
@@ -212,7 +224,43 @@ fn do_what_waited_by(base: u64, rvas: &RvaTable, now_ms: u64) {
     for (whole, what) in now {
         match what {
             Later::Place { to, basis, still } => _ = teleport_whole(base, rvas, whole, to, basis, still),
+            Later::Harm { bits, on } => _ = harm_does(base, rvas, whole, bits, on),
         }
+    }
+}
+
+/// Has the harms in `bits` do nothing to an entity (`on`), or do again; the part of it that says so, 0 without one. This is
+/// the one place where the title is asked to make that part.
+fn harm_does(base: u64, rvas: &RvaTable, whole: Whole, bits: u32, on: bool) -> u64 {
+    if rvas.fn_get_or_create_damage_proof_comp == 0 || rvas.fn_set_damage_proof_comp_flag == 0 {
+        return 0;
+    }
+    // SAFETY: the title's own two calls, for an entity it is done making.
+    let (make, set): (extern "system" fn(u64) -> u64, extern "system" fn(u64, u32, u8)) = unsafe {
+        (
+            std::mem::transmute((base + rvas.fn_get_or_create_damage_proof_comp) as usize),
+            std::mem::transmute((base + rvas.fn_set_damage_proof_comp_flag) as usize),
+        )
+    };
+    let part = make(whole.entity());
+    if part > 0x10000 {
+        (0..32u32).filter(|bit| bits & (1 << bit) != 0).for_each(|bit| set(part, bit, u8::from(on)));
+    }
+    part
+}
+
+/// The same for one that may still be being made: it is so as soon as it is made. The part, if there is one by now.
+fn set_harm(base: u64, rvas: &RvaTable, entity: u64, bits: u32, on: bool) -> u64 {
+    if bits == 0 || entity <= 0x10000 {
+        return 0;
+    }
+    match when(base, rvas, entity) {
+        When::Now(whole) => harm_does(base, rvas, whole, bits, on),
+        When::Later => {
+            do_later(rvas, entity, Later::Harm { bits, on });
+            0
+        }
+        When::Never => 0,
     }
 }
 
@@ -423,6 +471,32 @@ mod leonida_whole_tests {
         do_what_waited_by(BASE, &t.table, since + ASKED_AGAIN_MS);
         assert!(done_later().is_empty() && t.did().is_empty());
         assert!(!teleport_entity_native(BASE, &t.table, goes, at(50.0), None, true));
+    }
+
+    /// What keeps something from harm is a part the title makes when it is asked for it.
+    #[test]
+    fn who_is_kept_from_harm_while_being_made_is_once_made() {
+        let (t, _) = fresh();
+        done_later().clear();
+        let ped = t.make(Kind::Ped, at(10.0));
+        fake_title::has_state(ped, 0, 12);
+        call_damage_proof(BASE, &t.table, ped, true);
+        set_harm(BASE, &t.table, ped, 1 << 9 | 1 << 11, true);
+        // The last word on each harm counts.
+        set_harm(BASE, &t.table, ped, 1 << 11, false);
+        apply_entity_fireproof_native(BASE, &t.table, ped, true);
+        assert_eq!((fake_title::proofs(ped), proofs_of(BASE, &t.table, fake_title::number(ped))), (0, None), "no part is made yet");
+        fake_title::has_state(ped, 12, 12);
+        do_what_waited(BASE, &t.table);
+        let god: u32 = GOD_PROOF_FLAGS.iter().map(|flag| 1 << flag).sum();
+        assert_ne!(god & 1 << 11, 0, "said with the rest first, and taken back since");
+        assert_eq!(fake_title::proofs(ped), (god | 1 << 9 | 1 << 1) & !(1 << 11));
+        assert!(done_later().is_empty());
+        // And it is not asked of one that goes.
+        let goes = t.make(Kind::Vehicle, at(20.0));
+        fake_title::mark_going(goes);
+        call_damage_proof(BASE, &t.table, goes, true);
+        assert!(done_later().is_empty() && proofs_of(BASE, &t.table, fake_title::number(goes)).is_none());
     }
 
     #[test]

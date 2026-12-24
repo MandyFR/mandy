@@ -452,20 +452,7 @@ impl Flames {
 }
 
 fn set_spared(base: u64, rvas: &RvaTable, entity: u64, bits: u32, on: bool) {
-    if bits == 0 || rvas.fn_set_damage_proof_comp_flag == 0 || rvas.fn_get_or_create_damage_proof_comp == 0 {
-        return;
-    }
-    // SAFETY: the title's own calls, as `call_damage_proof` makes them.
-    let (get_or_create, set): (extern "system" fn(u64) -> u64, extern "system" fn(u64, u32, u8)) = unsafe {
-        (
-            std::mem::transmute((base + rvas.fn_get_or_create_damage_proof_comp) as usize),
-            std::mem::transmute((base + rvas.fn_set_damage_proof_comp_flag) as usize),
-        )
-    };
-    let comp = get_or_create(entity);
-    if comp > 0x10000 {
-        (0..32u32).filter(|bit| bits & (1 << bit) != 0).for_each(|bit| set(comp, bit, u8::from(on)));
-    }
+    set_harm(base, rvas, entity, bits, on);
 }
 
 /// Once an update of a session.

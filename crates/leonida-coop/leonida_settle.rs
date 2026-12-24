@@ -116,17 +116,7 @@ fn lift_teleport_shield(base: u64, rvas: &RvaTable) {
     }
     let bits = (0..32u32).filter(|bit| added & (1 << bit) != 0);
     if rvas.fn_get_or_create_damage_proof_comp != 0 && rvas.fn_set_damage_proof_comp_flag != 0 {
-        // SAFETY: the two calls the shield was put on with.
-        let (get_or_create, set_flag): (extern "system" fn(u64) -> u64, extern "system" fn(u64, u32, u8)) = unsafe {
-            (
-                std::mem::transmute((base + rvas.fn_get_or_create_damage_proof_comp) as usize),
-                std::mem::transmute((base + rvas.fn_set_damage_proof_comp_flag) as usize),
-            )
-        };
-        let comp = get_or_create(ped);
-        if comp > 0x10000 {
-            bits.for_each(|bit| set_flag(comp, bit, 0));
-        }
+        set_harm(base, rvas, ped, added, false);
     } else if rvas.fn_set_entity_damage_proof != 0 {
         // SAFETY: as above.
         let set: extern "system" fn(u64, u32, u8) =
