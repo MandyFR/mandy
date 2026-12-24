@@ -872,8 +872,9 @@ fn the_half_pairs_switch_keys_translations_by_its_level() {
 #[test]
 fn each_fast_math_mode_has_its_key() {
     use leonida_shader::emit::FastMath;
-    let keys = [FastMath::Exact, FastMath::Flm3, FastMath::Full].map(fast_math_key);
-    assert!(keys[0] != keys[1] && keys[1] != keys[2] && keys[0] != keys[2]);
+    let modes = [FastMath::Exact, FastMath::Flm3, FastMath::Stored, FastMath::Full];
+    let keys: std::collections::HashSet<_> = modes.into_iter().map(fast_math_key).collect();
+    assert_eq!(keys.len(), modes.len());
 }
 
 
