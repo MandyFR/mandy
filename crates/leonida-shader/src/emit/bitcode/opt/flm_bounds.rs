@@ -664,6 +664,103 @@ mod tests {
         }
     }
 
+    /// The zero tests `mode` leaves in `saturate(input) * other`, by what `other` is made from.
+    fn guards_of_mode(mode: crate::emit::passes::FastMath, other: fn(&mut Shader) -> V) -> usize {
+        let mut s = Shader::new();
+        let x = s.input(0);
+        let weight = s.saturate(x);
+        let v = other(&mut s);
+        let product = s.legacy_mul(weight, v);
+        let mut m = s.store(product);
+        crate::emit::passes::with_fast_math(mode, || m.simplify_legacy_mul_guards(false, false));
+        guards(&m)
+    }
+
+    #[test]
+    fn what_memory_held_keeps_the_zero_test_of_the_mode_that_doubts_it() {
+        use crate::emit::passes::FastMath::{Flm3, Stored};
+        fn word(s: &mut Shader) -> V {
+            let texel = s.texel(1);
+            let i32t = s.m.int(32);
+            s.m.cast(s.b, Cast::Bitcast, texel, i32t)
+        }
+        let doubted: [fn(&mut Shader) -> V; 8] = [
+            // the level of detail of a texel's coordinates
+            |s| {
+                let t = s.texel(1);
+                s.dx("calculateLOD.f32", 81, &[t])
+            },
+            // a hit's distance
+            |s| {
+                let query = s.m.i32(0);
+                s.dx("rayQuery_StateScalar.f32", 200, &[query])
+            },
+            // the greater of two words
+            |s| {
+                let (w, least) = (word(s), s.m.i32(1));
+                let i32t = s.m.int(32);
+                let most = s.m.emit_dx_op(s.b, "binary.i32", Attr::ReadNone, i32t, 39, &[w, least]);
+                s.m.cast(s.b, Cast::Bitcast, most, s.f32t)
+            },
+            // what an exchange found in group memory
+            |s| {
+                let i32t = s.m.int(32);
+                let words = s.m.array(4, i32t);
+                let words = s.m.global("group memory", words, 3);
+                let first = s.m.i32(0);
+                let at = s.m.element(s.b, words, first);
+                let old = s.m.atomic(s.b, super::super::super::Rmw::Xchg, at, first);
+                s.m.cast(s.b, Cast::Bitcast, old, s.f32t)
+            },
+            |s| s.texel(1),
+            // through a sum
+            |s| {
+                let (t, x) = (s.texel(1), s.input(1));
+                s.bin(Bin::Add, t, x)
+            },
+            // its bits with the sign turned
+            |s| {
+                let (w, sign) = (word(s), s.m.i32(i32::MIN as u32));
+                let turned = s.bin(Bin::Xor, w, sign);
+                s.m.cast(s.b, Cast::Bitcast, turned, s.f32t)
+            },
+            // the upper half of a word as a 16-bit float
+            |s| {
+                let (code, slot, k16) = (s.m.i32(4), s.m.i32(1), s.m.i32(16));
+                let ret = s.m.call(s.b, s.sample, vec![code, slot]);
+                let w = s.m.extract(s.b, ret, 4);
+                let high = s.bin(Bin::LShr, w, k16);
+                s.dx("legacyF16ToF32", 131, &[high])
+            },
+        ];
+        for (k, v) in doubted.into_iter().enumerate() {
+            assert_eq!((guards_of_mode(Flm3, v), guards_of_mode(Stored, v)), (0, 1), "form {k}");
+        }
+        let trusted: [fn(&mut Shader) -> V; 4] = [
+            |s| s.input(1),
+            // a constant buffer
+            |s| {
+                let (code, slot) = (s.m.i32(59), s.m.i32(1));
+                let ret = s.m.call(s.b, s.sample, vec![code, slot]);
+                s.m.extract(s.b, ret, 0)
+            },
+            // a texel brought between 0 and 1
+            |s| {
+                let t = s.texel(1);
+                s.saturate(t)
+            },
+            // bits that spell no infinity
+            |s| {
+                let (w, fraction) = (word(s), s.m.i32(0x007f_ffff));
+                let few = s.bin(Bin::And, w, fraction);
+                s.m.cast(s.b, Cast::Bitcast, few, s.f32t)
+            },
+        ];
+        for (k, v) in trusted.into_iter().enumerate() {
+            assert_eq!((guards_of_mode(Flm3, v), guards_of_mode(Stored, v)), (0, 0), "form {k}");
+        }
+    }
+
     fn corona() -> Module {
         let mut s = Shader::new();
         let (a, b, c) = (s.input(0), s.input(1), s.input(2));
