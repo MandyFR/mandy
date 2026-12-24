@@ -233,6 +233,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::descriptor::View;
+use crate::stall::held::Lock;
 use crate::texevents::{Hosted, Shape};
 
 mod holes;
@@ -740,8 +741,21 @@ struct Mips {
 
 static MIPS: RwLock<Option<Mips>> = RwLock::new(None);
 
+/// The handles' lock, whole: a wait for it that lasts is said, with who had it
+/// (`crate::stall::held`).
+fn whole() -> std::sync::RwLockWriteGuard<'static, Option<Mips>> {
+    Lock::MipHandles.write(&MIPS)
+}
+
+/// [`whole`], if no other thread has the lock now.
+fn whole_if_free() -> Option<std::sync::RwLockWriteGuard<'static, Option<Mips>>> {
+    let guard = MIPS.try_write().ok()?;
+    Lock::MipHandles.taken();
+    Some(guard)
+}
+
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
-    let mut g = MIPS.write().unwrap_or_else(|e| e.into_inner());
+    let mut g = whole();
     let m = g.get_or_insert_with(Mips::default);
     let r = f(m);
     sync_kept_bytes(m);
@@ -804,7 +818,7 @@ fn with_mips_read<R>(f: impl FnOnce(Option<&Mips>) -> R) -> R {
         let g = MIPS.read().unwrap_or_else(|e| e.into_inner());
         f(g.as_ref())
     } else {
-        let mut g = MIPS.write().unwrap_or_else(|e| e.into_inner());
+        let mut g = whole();
         f(Some(g.get_or_insert_with(Mips::default)))
     }
 }
@@ -3118,7 +3132,7 @@ pub(crate) fn age_trim_offer(now: (u64, u64), ms: u64, frames: u64, out: &mut Ve
 /// that left, to be let go by the caller out of the lock; none when the
 /// handles' lock is held (never waited for).
 pub(crate) fn age_trim_drop(chosen: &[crate::agetrim::Candidate]) -> Vec<(Arc<Hosted>, u64)> {
-    let Ok(mut g) = MIPS.try_write() else {
+    let Some(mut g) = whole_if_free() else {
         crate::agetrim::skipped();
         return Vec::new();
     };
@@ -3979,7 +3993,7 @@ fn ready_expired(now: u64, since: u64) -> bool {
 /// at the publication.
 /// Adapted from skuza-oss/vodka v0.7.1, GPL-3.0-or-later.
 fn choose(sparse: &[u64]) -> Option<Vec<Moving>> {
-    let Ok(mut guard) = MIPS.try_write() else { return None };
+    let mut guard = whole_if_free()?;
     let m = guard.as_mut()?;
     COMPACTED[0].fetch_add(1, Relaxed);
     let rank = |heap: u64| if heap == 0 { None } else { sparse.iter().position(|&h| h == heap) };
@@ -4067,7 +4081,7 @@ fn publish_ready() -> bool {
     if ready.is_empty() {
         return true;
     }
-    let Ok(mut guard) = MIPS.try_write() else {
+    let Some(mut guard) = whole_if_free() else {
         READY_BUSY.fetch_add(1, Relaxed);
         if !ready_expired(crate::frame::current(), READY_FRAME.load(Relaxed)) {
             return false;
@@ -4899,13 +4913,15 @@ fn trim_store_for_submission(
     trim: impl FnOnce(&mut Store),
 ) -> bool {
     let mut mips = if wait {
-        lock.write().unwrap_or_else(|e| e.into_inner())
+        Lock::MipHandles.write(lock)
     } else {
-        match lock.try_write() {
+        let guard = match lock.try_write() {
             Ok(guard) => guard,
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => return false,
-        }
+        };
+        Lock::MipHandles.taken();
+        guard
     };
     // The frame may have advanced while we waited for the store.
     let checked = frame() + 1;

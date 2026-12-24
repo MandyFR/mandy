@@ -1046,7 +1046,8 @@ impl Registry {
 static REGISTRY: Mutex<Option<Registry>> = Mutex::new(None);
 
 fn with_registry<R>(f: impl FnOnce(&mut Registry) -> R) -> R {
-    let mut g = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+    // (A wait for it that lasts is said, with who had it.)
+    let mut g = crate::stall::held::Lock::Textures.lock(&REGISTRY);
     f(g.get_or_insert_with(Registry::default))
 }
 

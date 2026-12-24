@@ -4264,11 +4264,28 @@ pub(crate) fn start_pacer() {
     });
 }
 
+/// The calling thread, [`pacer`]'s, goes before the title's threads: above normal.
+///
+/// It sleeps on a timer ([`crate::fgclock`]). Windows lifts a thread it wakes by an
+/// event for a moment, as the title's threads wake one another
+/// (`LEONIDA_PRIORITY_BOOST`), and one it wakes by a timer not at all: at normal it
+/// came after them where the processor is busy, and each picture late. It has little
+/// to do: for each picture, half a millisecond at most of waiting awake, a short list
+/// and its present. Not under Wine, where a priority is its server's to change.
+fn first_in_turn() {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+    if !crate::host::on_wine() {
+        // SAFETY: the calling thread's own priority.
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+    }
+}
+
 /// The thread that shows the pictures that wait, each at its time
 /// ([`crate::fgclock`]).
 fn pacer() {
     use crate::fgclock::End;
     crate::host::frame_thread();
+    first_in_turn();
     let Some(host) = crate::host::host() else { return };
     let mut presenting = held(&PRESENTING);
     loop {
@@ -4929,6 +4946,20 @@ mod pacing_tests {
         assert_eq!(clamp_step(Duration::from_micros(66_667)), Duration::from_micros(66_667));
         assert_eq!(clamp_step(Duration::from_millis(120)), Duration::from_millis(120));
         assert_eq!(clamp_step(Duration::from_millis(250)), Duration::from_millis(160));
+    }
+
+    /// The thread that spaces the pictures is above the title's, which are at normal at most.
+    #[test]
+    fn the_pictures_come_before_the_titles_threads() {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+        std::thread::spawn(|| {
+            super::first_in_turn();
+            // SAFETY: the pseudo-handle is the calling thread's.
+            let priority = unsafe { GetThreadPriority(GetCurrentThread()) };
+            assert_eq!(priority, if crate::host::on_wine() { 0 } else { THREAD_PRIORITY_ABOVE_NORMAL });
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]
