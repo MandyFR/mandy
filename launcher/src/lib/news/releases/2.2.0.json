@@ -7,31 +7,31 @@
       "items": [
         {
           "name": "Online (beta)",
-          "text": "Up to 8 players in free roam, 2 or 4 in the story. It is encrypted, but the others see your IP address: only play with people you know"
+          "text": "Up to 8 in free roam, encrypted. But the other players and the servers see your IP address: only play with people you know"
         },
         {
           "name": "F1, F3 and F4 menus",
-          "text": "F1 is redone, F3 is smaller and no longer covers your health, F4 has a speedometer"
+          "text": "F1 redone, F3 no longer covers your health, F4 has a speedometer"
         },
         {
           "name": "Picture",
-          "text": "Rain falls in free roam, roads and textures are sharper. On RTX cards the launcher installs Ray Reconstruction's file by itself"
+          "text": "Rain in free roam, sharper roads and textures, hardly any small dots left in the shadow behind moving cars (seen on a laptop RTX 4070)"
         },
         {
           "name": "Smoothness",
-          "text": "Far less stutter, above all when driving (F1 can turn it off). Two crashes in missions are fixed"
+          "text": "Steadier frames when driving, and a busy PC slows the game less. Two mission crashes should be avoided: missions not replayed yet"
         },
         {
           "name": "Launcher",
-          "text": "Much smaller downloads, and your old save folders are found again. After a crash, one click sends the team a report"
+          "text": "Much smaller downloads, Ray Reconstruction's file on RTX, a one-click bug report you read before it is sent"
         },
         {
           "name": "First start",
-          "text": "Shaders are prepared again, once. Let it finish: the next starts are fast"
+          "text": "Shaders are prepared again, once. It is long, needs about 5 GB: let it finish, then the game starts quickly"
         },
         {
-          "name": "Player count",
-          "text": "Mandy counts how many people play each version. No name, nothing about your PC: turn it off in Settings › Launcher",
+          "name": "Game count",
+          "text": "Sends the version and the day, no name, nothing about your PC. Turn it off in Settings › Launcher",
           "needs": "liveCount"
         }
       ]
@@ -42,7 +42,7 @@
       "items": [
         {
           "name": "En ligne (bêta)",
-          "text": "Jusqu’à 8 en jeu libre, 2 ou 4 dans l’histoire. C’est chiffré, mais les autres voient ton adresse IP : ne joue qu’avec des gens que tu connais"
+          "text": "Jusqu’à 8 en jeu libre, chiffré. Mais joueurs et serveurs voient ton adresse IP : ne joue qu’avec des gens que tu connais"
         },
         {
           "name": "Menus F1, F3 et F4",
@@ -50,23 +50,23 @@
         },
         {
           "name": "Image",
-          "text": "Il pleut en jeu libre, routes et textures sont plus nettes. Sur RTX, le launcher installe le fichier de Ray Reconstruction"
+          "text": "Pluie en jeu libre, routes et textures plus nettes, presque plus de petits points dans l’ombre derrière les voitures (vu sur 4070 portable)"
         },
         {
           "name": "Fluidité",
-          "text": "Bien moins d’à-coups, surtout en voiture (se coupe dans F1). Deux plantages en mission corrigés"
+          "text": "Images régulières en voiture, PC chargé moins gênant. Deux plantages de mission devraient être évités, missions pas rejouées"
         },
         {
           "name": "Launcher",
-          "text": "Téléchargements bien plus petits, anciens dossiers de sauvegarde retrouvés. Après un plantage, un clic envoie un rapport"
+          "text": "Téléchargements bien plus petits, fichier de Ray Reconstruction sur RTX, rapport de bug en un clic, lu avant l’envoi"
         },
         {
           "name": "Premier démarrage",
-          "text": "Les shaders sont préparés à nouveau, une fois. Laisse finir : après, le jeu démarre vite"
+          "text": "Shaders préparés à nouveau, une fois. C’est long, prévois 5 Go : laisse finir, après ça démarre vite"
         },
         {
-          "name": "Compteur de joueurs",
-          "text": "Mandy compte combien de gens jouent à chaque version. Aucun nom, aucune info sur ton PC : ça se coupe dans Réglages › Launcher",
+          "name": "Compteur de parties",
+          "text": "Envoie la version et le jour, ni nom ni info sur ton PC. Se coupe dans Réglages › Launcher",
           "needs": "liveCount"
         }
       ]
@@ -77,31 +77,31 @@
       "items": [
         {
           "name": "Online (Beta)",
-          "text": "Bis zu 8 im freien Spiel, 2 oder 4 in der Story. Verschlüsselt, aber die anderen sehen Ihre IP-Adresse: nur mit Leuten spielen, die man kennt"
+          "text": "Bis zu 8 im freien Spiel, verschlüsselt. Aber Mitspieler und Server sehen Ihre IP-Adresse: nur mit Leuten spielen, die man kennt"
         },
         {
           "name": "F1-, F3- und F4-Menü",
-          "text": "F1 ist neu, F3 verdeckt die Lebensanzeige nicht mehr, F4 hat einen Tachometer"
+          "text": "F1 ist neu, F3 verdeckt die Lebensanzeige nicht mehr, F4 hat einen Tacho"
         },
         {
           "name": "Bild",
-          "text": "Im freien Spiel regnet es, Straßen und Texturen sind schärfer. Auf RTX installiert der Launcher Ray Reconstructions Datei"
+          "text": "Regen im freien Spiel, schärfere Straßen und Texturen, kaum Pünktchen im Schatten hinter Autos (gesehen auf Laptop-RTX 4070)"
         },
         {
           "name": "Flüssiges Bild",
-          "text": "Viel weniger Ruckler, vor allem im Auto (in F1 abschaltbar). Zwei Abstürze in Missionen behoben"
+          "text": "Gleichmäßigere Bilder im Auto, voller PC stört weniger. Zwei Missionsabstürze sollten ausbleiben, Missionen nicht nachgespielt"
         },
         {
           "name": "Launcher",
-          "text": "Viel kleinere Downloads, alte Speicherordner werden wiedergefunden. Nach Abstürzen sendet ein Klick den Bericht"
+          "text": "Kleinere Downloads, Ray Reconstructions Datei auf RTX, Fehlerbericht per Klick, vor dem Senden lesbar"
         },
         {
           "name": "Erster Start",
-          "text": "Die Shader werden einmal neu vorbereitet. Durchlaufen lassen: Danach startet es schnell"
+          "text": "Shader werden einmal neu vorbereitet. Dauert lange, braucht 5 GB: durchlaufen lassen, danach startet es schnell"
         },
         {
-          "name": "Spielerzähler",
-          "text": "Mandy zählt, wie viele Leute welche Version spielen. Kein Name, nichts über den PC: abschaltbar unter Einstellungen › Launcher",
+          "name": "Partienzähler",
+          "text": "Sendet Version und Tag, keinen Namen, nichts über den PC. Abschaltbar: Einstellungen › Launcher",
           "needs": "liveCount"
         }
       ]
@@ -112,7 +112,7 @@
       "items": [
         {
           "name": "En línea (beta)",
-          "text": "Hasta 8 en modo libre, 2 o 4 en la historia. Va cifrado, pero los demás ven tu dirección IP: juega solo con gente que conozcas"
+          "text": "Hasta 8 en modo libre, cifrado. Pero los jugadores y los servidores ven tu dirección IP: juega solo con gente que conozcas"
         },
         {
           "name": "Menús F1, F3 y F4",
@@ -120,23 +120,23 @@
         },
         {
           "name": "Imagen",
-          "text": "Llueve en el modo libre, calles y texturas son más nítidas. En RTX, el launcher instala el archivo de Ray Reconstruction"
+          "text": "Llueve en modo libre, calles y texturas más nítidas, casi sin puntitos en la sombra tras los coches (visto en una RTX 4070 de portátil)"
         },
         {
           "name": "Fluidez",
-          "text": "Muchos menos tirones, sobre todo en coche (se desactiva en F1). Corregidos dos cierres en misiones"
+          "text": "Imágenes más regulares en coche, un PC cargado molesta menos. Dos cierres en misiones deberían evitarse, misiones sin rejugar"
         },
         {
           "name": "Launcher",
-          "text": "Descargas mucho más pequeñas, y se encuentran tus antiguas carpetas de partidas. Tras un cierre inesperado, un clic envía un informe"
+          "text": "Descargas mucho más pequeñas, archivo de Ray Reconstruction en RTX, informe de error con un clic, que lees antes de enviar"
         },
         {
           "name": "Primer inicio",
-          "text": "Los shaders se preparan de nuevo, una vez. Déjalo terminar: después el juego arranca rápido"
+          "text": "Los shaders se preparan de nuevo, una vez. Es largo, pide 5 GB: déjalo terminar, después el juego arranca rápido"
         },
         {
-          "name": "Contador de jugadores",
-          "text": "Mandy cuenta cuánta gente juega a cada versión. Sin nombre ni datos de tu PC: se apaga en Ajustes › Launcher",
+          "name": "Contador de partidas",
+          "text": "Envía la versión y el día, sin nombre ni datos de tu PC. Se apaga en Ajustes › Launcher",
           "needs": "liveCount"
         }
       ]
@@ -147,7 +147,7 @@
       "items": [
         {
           "name": "Online (beta)",
-          "text": "Até 8 no modo livre, 2 ou 4 na história. É criptografado, mas os outros veem seu endereço IP: jogue só com quem você conhece"
+          "text": "Até 8 no modo livre, criptografado. Mas os jogadores e os servidores veem seu endereço IP: jogue só com quem você conhece"
         },
         {
           "name": "Menus F1, F3 e F4",
@@ -155,23 +155,23 @@
         },
         {
           "name": "Imagem",
-          "text": "Chove no modo livre, ruas e texturas estão mais nítidas. Em placas RTX, o launcher instala o arquivo do Ray Reconstruction"
+          "text": "Chove no modo livre, ruas e texturas mais nítidas, quase sem pontinhos na sombra atrás dos carros (visto em uma RTX 4070 de notebook)"
         },
         {
           "name": "Fluidez",
-          "text": "Bem menos engasgos, principalmente ao dirigir (dá para desligar no F1). Dois travamentos em missões corrigidos"
+          "text": "Quadros regulares ao dirigir, PC ocupado atrapalha menos. Dois travamentos em missões deveriam ser evitados, missões não rejogadas"
         },
         {
           "name": "Launcher",
-          "text": "Downloads bem menores, e suas pastas antigas de saves são encontradas. Depois de um travamento, um clique envia um relatório"
+          "text": "Downloads bem menores, arquivo do Ray Reconstruction em RTX, relatório de erro com um clique, lido antes do envio"
         },
         {
           "name": "Primeiro início",
-          "text": "Os shaders são preparados de novo, uma vez. Deixe terminar: depois o jogo abre rápido"
+          "text": "Os shaders são preparados de novo, uma vez. É demorado, pede 5 GB: deixe terminar, depois o jogo abre rápido"
         },
         {
-          "name": "Contagem de jogadores",
-          "text": "O Mandy conta quantas pessoas jogam cada versão. Sem nome nem dados do seu PC: desligue em Configurações › Launcher",
+          "name": "Contagem de partidas",
+          "text": "Envia a versão e o dia, sem nome nem dados do seu PC. Desligue em Configurações › Launcher",
           "needs": "liveCount"
         }
       ]
@@ -182,31 +182,31 @@
       "items": [
         {
           "name": "По сети (бета)",
-          "text": "До 8 игроков в свободной игре, 2 или 4 в сюжете. Обмен шифруется, но другие видят ваш IP-адрес: играйте только с теми, кого знаете"
+          "text": "До 8 игроков в свободной игре, с шифрованием. Но игроки и серверы видят ваш IP-адрес: играйте только с теми, кого знаете"
         },
         {
           "name": "Меню F1, F3 и F4",
-          "text": "F1 переделано, F3 стало компактнее и не закрывает здоровье, в F4 есть спидометр"
+          "text": "F1 переделано, F3 не закрывает здоровье, в F4 есть спидометр"
         },
         {
           "name": "Изображение",
-          "text": "В свободной игре идёт дождь, дороги и текстуры чётче. На картах RTX лаунчер сам ставит файл Ray Reconstruction"
+          "text": "Дождь в свободной игре, чётче дороги и текстуры, почти нет точек в тени за машинами (видели на RTX 4070 в ноутбуке)"
         },
         {
           "name": "Плавность",
-          "text": "Рывков намного меньше, особенно за рулём (отключается в F1). Исправлены два вылета в миссиях"
+          "text": "Кадры за рулём ровнее, загруженный ПК мешает меньше. Двух вылетов в миссиях быть не должно, сами миссии мы не перепроходили"
         },
         {
           "name": "Лаунчер",
-          "text": "Загрузки намного меньше, а старые папки с сохранениями находятся снова. После сбоя один клик отправляет отчёт"
+          "text": "Загрузки намного меньше, файл Ray Reconstruction на RTX, отчёт об ошибке в один клик, его можно прочитать до отправки"
         },
         {
           "name": "Первый запуск",
-          "text": "Шейдеры готовятся заново, один раз. Дождитесь конца: дальше запуск быстрый"
+          "text": "Шейдеры готовятся заново, один раз. Это долго, нужно около 5 ГБ: дождитесь конца, дальше запуск быстрый"
         },
         {
-          "name": "Счётчик игроков",
-          "text": "Mandy считает, сколько людей играет в каждую версию. Без имени и данных о ПК: выключается в Настройки › Лаунчер",
+          "name": "Счётчик игр",
+          "text": "Отправляет версию и день, без имени и данных о ПК. Выключается в Настройки › Лаунчер",
           "needs": "liveCount"
         }
       ]
