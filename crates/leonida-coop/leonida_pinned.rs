@@ -237,6 +237,13 @@ fn let_go_of_the_guests(base: u64, rvas: &RvaTable) {
 fn hold_for_the_guests(base: u64, rvas: &RvaTable, host: [f32; 3]) {
     let theirs = pinned().theirs.clone();
     let mut held = HELD_FOR_GUESTS.lock().unwrap_or_else(|e| e.into_inner());
+    // (They come in turns, one of each player's after the other: no player has all the places. Who is beside the host needs
+    // none.)
+    let needs = |number: &u32| {
+        let far = |entity: u64| trainer::read_entity_basis_and_pos(entity, rvas).is_some_and(|b| !near(b.3, host, HELD_FROM_M));
+        held.iter().any(|h| h.1 == *number) || the_hosts_own(*number).is_some_and(|one| far(one.1))
+    };
+    let theirs: Vec<u32> = theirs.into_iter().filter(needs).take(HELD_AT_MOST).collect();
     held.retain(|&(entity, number, is_veh, was)| {
         // (One the title takes away all the same is its own.)
         let there = entity_is_all_there(base, rvas, entity, number, is_veh);
@@ -248,9 +255,6 @@ fn hold_for_the_guests(base: u64, rvas: &RvaTable, host: [f32; 3]) {
         there && !over
     });
     for number in theirs {
-        if held.len() >= HELD_AT_MOST {
-            break;
-        }
         let Some((is_veh, entity)) = the_hosts_own(number).filter(|_| held.iter().all(|h| h.1 != number)) else { continue };
         let at = trainer::read_entity_basis_and_pos(entity, rvas).filter(|_| entity_is_all_there(base, rvas, entity, number, is_veh));
         if at.is_none_or(|(_, _, _, at)| near(at, host, HELD_FROM_M)) || made_here(rvas, entity) {
@@ -506,6 +510,39 @@ mod leonida_pinned_tests {
         fake_title::mark_going(other);
         let_go_of_the_guests(BASE, &t.table);
         assert_eq!(kinds(), [4, 6, 4]);
+        *COOP_WS_HOST_NET_MAP.lock().unwrap() = None;
+        afresh();
+    }
+
+    /// One guest has a whole crowd after them, and another a single one: he is held too, though he comes last.
+    #[test]
+    fn no_guest_takes_all_the_places() {
+        extern "system" fn set_kind(ped: u64, kind: u32) {
+            fake_title::set_kind(ped, kind);
+        }
+        let mut t = title();
+        afresh();
+        t.table.fn_ped_set_mission_owner = set_kind as *const () as u64 - BASE;
+        t.table.entity_pop_type_flags_off = 0xE8;
+        t.player(HERE);
+        let people: Vec<u64> = (0..30).map(|i| t.make(Kind::Ped, at(100.0 + i as f32))).collect();
+        people.iter().for_each(|ped| (fake_title::set_kind(*ped, 4), fake_title::set_model(*ped, 14)).0);
+        let map = people.iter().map(|ped| (fake_title::number(*ped), (false, *ped, fake_title::number(*ped))));
+        *COOP_WS_HOST_NET_MAP.lock().unwrap() = Some(map.collect());
+        let numbers: Vec<u32> = people.iter().map(|ped| fake_title::number(*ped)).collect();
+        let hold = || {
+            pinned().theirs = crate::coop::leonida_pins_of_the_others();
+            hold_for_the_guests(BASE, &t.table, HERE);
+            people.iter().map(|ped| read_entity_pop_type(*ped, &t.table) == 6).collect::<Vec<bool>>()
+        };
+        crate::coop::leonida_heard_pins(FRIEND, &numbers[..25]);
+        let held = hold();
+        assert_eq!(held.iter().filter(|is| **is).count(), HELD_AT_MOST);
+        crate::coop::leonida_heard_pins(FRIEND + 1, &numbers[28..]);
+        let held = hold();
+        assert!(held[28] && held[29], "{held:?}");
+        assert_eq!(held.iter().filter(|is| **is).count(), HELD_AT_MOST, "and as many of the crowd less");
+        let_go_of_the_guests(BASE, &t.table);
         *COOP_WS_HOST_NET_MAP.lock().unwrap() = None;
         afresh();
     }

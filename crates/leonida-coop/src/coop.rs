@@ -20485,6 +20485,8 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
             MycpPacket::Pins(heard) => hear_pins(&rt, heard, is_direct_host_relay, now_ms), // Leonida.
             MycpPacket::Cars(heard) => hear_cars(&rt, heard, is_direct_host_relay, now_ms), // Leonida.
             MycpPacket::Asks(heard) => hear_asks(&rt, heard, now_ms),                 // Leonida.
+            MycpPacket::Clothes(heard) => hear_clothes(&rt, heard),                   // Leonida.
+            MycpPacket::Busy(heard) => hear_busy(&rt, heard, now_ms),                 // Leonida.
             MycpPacket::Heard(heard) => hear_heard(&rt, heard, now_ms),               // Leonida.
             MycpPacket::Able(heard) => hear_able(&rt, heard),                         // Leonida.
             MycpPacket::Time(heard) => hear_the_time(&mut rt, &heard, arrival_ms), // Leonida.
@@ -21795,6 +21797,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
     say_able(&rt, now_ms);
     say_doors(&rt, now_ms);
     say_riders(&rt, now_ms); // Leonida.
+    say_busy(&rt, now_ms); // Leonida.
     say_burns(&rt, now_ms);
 
     // 3a. 5 s Relay Heartbeat keeps room & NAT mapping alive + 2 s `RLY_PING` measures live solo/CGNAT RTT & jitter
@@ -22400,6 +22403,8 @@ include!("../leonida_blows_net.rs");
 include!("../leonida_holds_net.rs");
 include!("../leonida_pins_net.rs");
 include!("../leonida_cars_net.rs");
+include!("../leonida_clothes_net.rs");
+include!("../leonida_busy_net.rs");
 include!("../leonida_heard_net.rs");
 include!("../leonida_edge_net.rs");
 include!("../leonida_riders_net.rs");
