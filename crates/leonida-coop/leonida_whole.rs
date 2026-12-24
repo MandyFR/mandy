@@ -164,6 +164,9 @@ struct DoneLater {
 static DONE_LATER: Mutex<Vec<DoneLater>> = Mutex::new(Vec::new());
 static ANY_DONE_LATER: AtomicBool = AtomicBool::new(false);
 const DONE_LATER_MOST: usize = 256;
+/// Longer than anything counts as being made ([`BEING_MADE_MOST_MS`]): what was asked for once, and early, is still done for
+/// one that only counts as whole after that.
+const DONE_LATER_MS: u64 = BEING_MADE_MOST_MS + 2_000;
 
 fn done_later() -> std::sync::MutexGuard<'static, Vec<DoneLater>> {
     DONE_LATER.lock().unwrap_or_else(|e| e.into_inner())
@@ -174,9 +177,20 @@ fn do_later(rvas: &RvaTable, entity: u64, what: Later) {
     let (number, now_ms) = (entity_number(rvas, entity), hook_monotonic_ms());
     let mut all = done_later();
     let since_ms = all.iter().find(|l| (l.entity, l.number) == (entity, number)).map_or(now_ms, |l| l.since_ms);
+    drop_what_it_replaces(&mut all, (entity, number), &what);
+    if all.len() >= DONE_LATER_MOST {
+        tracing::warn!("online: {what:?} is not done for number {number:#x}: {DONE_LATER_MOST} others wait for the title already");
+        return;
+    }
+    all.push(DoneLater { entity, number, since_ms, what });
+    ANY_DONE_LATER.store(true, Ordering::Release);
+}
+
+/// Of what waits for `one`, what `what` is said instead of.
+fn drop_what_it_replaces(all: &mut Vec<DoneLater>, one: (u64, u32), what: &Later) {
     all.retain_mut(|l| {
-        (l.entity, l.number) != (entity, number)
-            || match (&mut l.what, &what) {
+        (l.entity, l.number) != one
+            || match (&mut l.what, what) {
                 (Later::Place { .. }, Later::Place { .. }) => false,
                 (Later::Harm { bits, .. }, Later::Harm { bits: new, .. }) => {
                     *bits &= !new;
@@ -185,12 +199,13 @@ fn do_later(rvas: &RvaTable, entity: u64, what: Later) {
                 _ => true,
             }
     });
-    if all.len() >= DONE_LATER_MOST {
-        tracing::warn!("online: {what:?} is not done for number {number:#x}: {DONE_LATER_MOST} others wait for the title already");
-        return;
+}
+
+/// `what` is about to be done at once: what was said of the same before, and still waits, is not to be done after it.
+fn is_done_now(rvas: &RvaTable, entity: u64, what: Later) {
+    if ANY_DONE_LATER.load(Ordering::Acquire) {
+        drop_what_it_replaces(&mut done_later(), (entity, entity_number(rvas, entity)), &what);
     }
-    all.push(DoneLater { entity, number, since_ms, what });
-    ANY_DONE_LATER.store(true, Ordering::Release);
 }
 
 /// At each update: what waited for the title.
@@ -209,7 +224,7 @@ fn do_what_waited_by(base: u64, rvas: &RvaTable, now_ms: u64) {
         }
         match when(base, rvas, l.entity) {
             When::Never => false,
-            When::Later if now_ms.saturating_sub(l.since_ms) < ASKED_AGAIN_MS => true,
+            When::Later if now_ms.saturating_sub(l.since_ms) < DONE_LATER_MS => true,
             When::Later => {
                 tracing::warn!("online: {:?} is given up for number {:#x}: the title was never done making it", l.what, l.number);
                 false
@@ -255,7 +270,10 @@ fn set_harm(base: u64, rvas: &RvaTable, entity: u64, bits: u32, on: bool) -> u64
         return 0;
     }
     match when(base, rvas, entity) {
-        When::Now(whole) => harm_does(base, rvas, whole, bits, on),
+        When::Now(whole) => {
+            is_done_now(rvas, entity, Later::Harm { bits, on });
+            harm_does(base, rvas, whole, bits, on)
+        }
         When::Later => {
             do_later(rvas, entity, Later::Harm { bits, on });
             0
@@ -277,10 +295,14 @@ fn teleport_entity_native(
     if ent < 0x10000 || !pos.iter().all(|v| v.is_finite() && v.abs() < 100_000.0) {
         return false;
     }
+    let place = Later::Place { to: pos, basis: basis_override, still: reset_vel };
     match when(base, rvas, ent) {
-        When::Now(whole) => teleport_whole(base, rvas, whole, pos, basis_override, reset_vel),
+        When::Now(whole) => {
+            is_done_now(rvas, ent, place);
+            teleport_whole(base, rvas, whole, pos, basis_override, reset_vel)
+        }
         When::Later => {
-            do_later(rvas, ent, Later::Place { to: pos, basis: basis_override, still: reset_vel });
+            do_later(rvas, ent, place);
             true
         }
         When::Never => false,
@@ -468,9 +490,66 @@ mod leonida_whole_tests {
         do_what_waited(BASE, &t.table);
         assert_eq!(done_later().iter().map(|l| l.entity).collect::<Vec<_>>(), [never]);
         let since = done_later()[0].since_ms;
-        do_what_waited_by(BASE, &t.table, since + ASKED_AGAIN_MS);
+        do_what_waited_by(BASE, &t.table, since + DONE_LATER_MS);
         assert!(done_later().is_empty() && t.did().is_empty());
         assert!(!teleport_entity_native(BASE, &t.table, goes, at(50.0), None, true));
+    }
+
+    /// The commands of an update are run before what waits: a thing may be whole by then, and be sent somewhere else.
+    #[test]
+    fn what_is_done_now_is_not_undone_by_what_waited() {
+        let (t, _) = fresh();
+        done_later().clear();
+        let god: u32 = GOD_PROOF_FLAGS.iter().map(|flag| 1 << flag).sum();
+        // A harm that is none of those.
+        const OTHER: u32 = 1 << 7;
+        assert_eq!(god & OTHER, 0);
+        for kind in [Kind::Ped, Kind::Vehicle] {
+            let one = t.make(kind, at(10.0));
+            fake_title::has_state(one, 0, 12);
+            assert!(teleport_entity_native(BASE, &t.table, one, at(50.0), None, true));
+            call_damage_proof(BASE, &t.table, one, true);
+            set_harm(BASE, &t.table, one, OTHER, true);
+            fake_title::has_state(one, 12, 12);
+            assert!(teleport_entity_native(BASE, &t.table, one, at(200.0), None, true));
+            // (There is no part of it yet: nothing to turn off, but for what waits.)
+            call_damage_proof(BASE, &t.table, one, false);
+            do_what_waited(BASE, &t.table);
+            assert!(length(minus(fake_title::place(one), at(200.0))) < 0.1, "{kind:?}: {:?}", fake_title::place(one));
+            assert_eq!(fake_title::proofs(one), OTHER, "{kind:?}: what was not taken back is done");
+            // The same of one it has; and of flames alone.
+            fake_title::has_state(one, 12, 3);
+            call_damage_proof(BASE, &t.table, one, true);
+            assert_eq!(fake_title::proofs(one), god | OTHER);
+            fake_title::has_state(one, 0, 12);
+            apply_entity_fireproof_native(BASE, &t.table, one, true);
+            fake_title::has_state(one, 12, 12);
+            apply_entity_fireproof_native(BASE, &t.table, one, false);
+            do_what_waited(BASE, &t.table);
+            assert_eq!(fake_title::proofs(one) & 1 << 1, 0, "{kind:?}");
+            assert!(done_later().is_empty());
+        }
+    }
+
+    /// Asked for once, and early, of a character that is never put in the world: they count as whole after ten seconds.
+    #[test]
+    fn what_was_asked_for_early_waits_until_one_counts_as_whole() {
+        let (t, _) = fresh();
+        done_later().clear();
+        let ped = t.make(Kind::Ped, at(10.0));
+        fake_title::set_in_the_world(ped, 0);
+        assert!(teleport_entity_native(BASE, &t.table, ped, at(50.0), None, true));
+        let since = done_later()[0].since_ms;
+        do_what_waited_by(BASE, &t.table, since + BEING_MADE_MOST_MS - 1);
+        assert_eq!((done_later().len(), fake_title::place(ped)), (1, at(10.0)));
+        BEING_MADE.lock().unwrap().iter_mut().for_each(|a| a.since_ms = 0);
+        // (The clock of the machine may be young: it counts as whole once that is ten seconds.)
+        if hook_monotonic_ms() >= BEING_MADE_MOST_MS {
+            do_what_waited_by(BASE, &t.table, since + BEING_MADE_MOST_MS);
+            assert!(length(minus(fake_title::place(ped), at(50.0))) < 0.1);
+        }
+        done_later().clear();
+        const { assert!(DONE_LATER_MS > BEING_MADE_MOST_MS) };
     }
 
     /// What keeps something from harm is a part the title makes when it is asked for it.

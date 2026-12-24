@@ -4901,11 +4901,9 @@ fn call_damage_proof(base: u64, rvas: &RvaTable, entity: u64, enable: bool) -> u
         if enable {
             return set_harm(base, rvas, entity, harms, true);
         }
+        // (What still waits to be turned on is not to be: there is no part to turn it off in.)
+        is_done_now(rvas, entity, Later::Harm { bits: harms, on: false });
         let comp = {
-            if ANY_DONE_LATER.load(Ordering::Acquire) && matches!(when(base, rvas, entity), When::Later) {
-                do_later(rvas, entity, Later::Harm { bits: harms, on: false });
-                return 0;
-            }
             let Some(ent_id) = trainer::safe_read::<u32>((entity + rvas.ped_entity_id) as usize)
             else {
                 return 0;
@@ -24312,6 +24310,7 @@ fn apply_entity_fireproof_native(base: u64, rvas: &RvaTable, ent: u64, fireproof
         set_harm(base, rvas, ent, 1 << 1, true);
         return;
     }
+    is_done_now(rvas, ent, Later::Harm { bits: 1 << 1, on: false });
     let comp = if rvas.fn_get_damage_proof_comp != 0
         && let Some(eid) = trainer::safe_read::<u32>((ent + rvas.ped_entity_id) as usize)
         && eid != 0

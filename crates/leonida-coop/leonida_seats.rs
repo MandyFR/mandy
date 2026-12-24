@@ -28,7 +28,7 @@ fn ped_can_be_seated(base: u64, rvas: &RvaTable, ped: u64, veh: u64) -> bool {
         return !seating_put_off(!in_one_place(ped, veh));
     }
     has_its_seats(base, rvas, veh)
-        && can_be_given_parts(base, rvas, ped)
+        && (can_be_given_parts(base, rvas, ped) || !seating_put_off(!in_one_place(ped, veh)))
         && (in_one_place(ped, veh) || ped_is_complete(base, rvas, ped) || !seating_put_off(true))
 }
 
