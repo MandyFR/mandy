@@ -2343,6 +2343,19 @@ pub fn leonida_streets_are_the_hosts() -> bool {
     current_mode() == COOP_MODE_CLIENT && proximity_traffic_sync_enabled() && leonida_host_traffic_comes()
 }
 
+/// How often this PC told the host of harm to its people.
+#[cfg(test)]
+pub(crate) fn leonida_told_harm_for_tests() -> u32 {
+    COOP_RUNTIME.lock().unwrap_or_else(|e| e.into_inner()).npc_damage_hit_seq.into()
+}
+
+/// The engine's whole update takes it that this PC is a guest in a session, with nobody on the line; or no more.
+#[cfg(test)]
+pub(crate) fn leonida_a_guests_session_for_tests(on: bool) {
+    leonida_the_hosts_streets_for_tests(on);
+    COOP_ACTIVE.store(on, Ordering::SeqCst);
+}
+
 /// The streets are the host's for a guest of the tests, or nobody's again.
 #[cfg(test)]
 pub(crate) fn leonida_the_hosts_streets_for_tests(on: bool) {
