@@ -7,6 +7,11 @@
 //! done, for [`PATIENCE`] at the most - but not for itself: a call from a part that has the lock already is told no at
 //! once, as before.
 //!
+//! The millionths of a second are those of a thread that runs. In a moment with more to do than the processor has cores
+//! for, the system sets the one that has the lock aside for some milliseconds: with one millisecond of patience, 5 of the
+//! 20 who had to wait in 45 minutes of games for two went on without, all of them within ten seconds of frames of more
+//! than 100 ms.
+//!
 //! A thread of ours that nobody waits for has all the time there is ([`this_thread_can_wait`]): it is not told no because
 //! the session's step takes longer, and it lets who waits go first. The one that tells the host's street takes the lock for
 //! each packet, a few hundred times in a row with many guests, and who only asks now and then would seldom find it free.
@@ -17,7 +22,12 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{LockResult, Mutex, MutexGuard, PoisonError, TryLockError, TryLockResult};
 use std::time::{Duration, Instant};
 
-const PATIENCE: Duration = Duration::from_millis(1);
+/// Who was set aside with the lock has run again by then. (On two cores with eight busy programs besides, 64 of 101 who waited
+/// did so in vain with one millisecond of it, 8 of 60 with ten, none of 247 with 20 or more; the longest took 21 ms.)
+const PATIENCE: Duration = Duration::from_millis(30);
+/// So long the one that waits keeps its core; then it sleeps between two looks, and the other may be given it.
+const AWAKE: Duration = Duration::from_micros(200);
+const NAP: Duration = Duration::from_micros(200);
 /// Of a thread that can wait; longer than this something is wrong.
 const LONG_PATIENCE: Duration = Duration::from_millis(500);
 
@@ -42,6 +52,11 @@ pub(crate) struct Lock<T> {
     inside: Mutex<T>,
     /// Who has it (0: nobody).
     held_by: AtomicUsize,
+    /// How often it was let go of: the one that has it does for the time after these.
+    let_go: AtomicU32,
+    /// The time somebody was out of patience with (0: none). Nobody waits long for the rest of it, only [`AWAKE`]: an update
+    /// asks for the lock many times, and one long wait is all a frame can lose to whoever keeps it.
+    given_up: AtomicU32,
     /// How many wait for it now, of those that cannot for long.
     wanted: Apart,
     /// How often it was waited for, and in vain.
@@ -52,6 +67,7 @@ pub(crate) struct Lock<T> {
 pub(crate) struct Held<'a, T> {
     guard: MutexGuard<'a, T>,
     held_by: &'a AtomicUsize,
+    let_go: &'a AtomicU32,
 }
 
 impl<T> Lock<T> {
@@ -59,6 +75,8 @@ impl<T> Lock<T> {
         Self {
             inside: Mutex::new(inside),
             held_by: AtomicUsize::new(0),
+            let_go: AtomicU32::new(0),
+            given_up: AtomicU32::new(0),
             wanted: Apart(AtomicU32::new(0)),
             waited: AtomicU32::new(0),
             in_vain: AtomicU32::new(0),
@@ -70,7 +88,13 @@ impl<T> Lock<T> {
         Held {
             guard,
             held_by: &self.held_by,
+            let_go: &self.let_go,
         }
+    }
+
+    /// The time it is had for the one that has it now, or for the next one to.
+    fn time(&self) -> u32 {
+        self.let_go.load(Ordering::Acquire).wrapping_add(1)
     }
 
     pub(crate) fn lock(&self) -> LockResult<Held<'_, T>> {
@@ -82,31 +106,36 @@ impl<T> Lock<T> {
 
     pub(crate) fn try_lock(&self) -> TryLockResult<Held<'_, T>> {
         if CAN_WAIT.get() {
-            return self.after_the_others();
+            return self.after_the_others(PATIENCE, LONG_PATIENCE);
         }
-        let got = self.within(PATIENCE, || {
-            self.wanted.0.fetch_add(1, Ordering::Relaxed);
-        });
+        self.before_the_others(PATIENCE)
+    }
+
+    /// For a thread that cannot wait for longer than `patience`.
+    fn before_the_others(&self, patience: Duration) -> TryLockResult<Held<'_, T>> {
+        let got = self.within(patience, true);
         if got.1 {
             self.wanted.0.fetch_sub(1, Ordering::Relaxed);
         }
         got.0
     }
 
-    /// For a thread that can wait: whoever waits already has it first.
-    fn after_the_others(&self) -> TryLockResult<Held<'_, T>> {
+    /// For a thread that can wait: whoever waits already has it first, if that is within `theirs`.
+    fn after_the_others(&self, theirs: Duration, patience: Duration) -> TryLockResult<Held<'_, T>> {
         let began = Instant::now();
-        while self.wanted.0.load(Ordering::Relaxed) != 0 && began.elapsed() < PATIENCE {
+        while self.wanted.0.load(Ordering::Relaxed) != 0 && began.elapsed() < theirs {
             std::thread::yield_now();
         }
-        self.within(LONG_PATIENCE, || {}).0
+        self.within(patience, false).0
     }
 
-    /// The lock, once whoever has it is done, if that is within `patience`; and whether it was waited for. `waits` is
-    /// called as that begins.
-    fn within(&self, patience: Duration, waits: impl Fn()) -> (TryLockResult<Held<'_, T>>, bool) {
+    /// The lock, once whoever has it is done, if that is within `patience`; and whether it was waited for. One in a `hurry`
+    /// is counted among those that want it, and hardly waits where another of them was out of patience.
+    fn within(&self, patience: Duration, hurry: bool) -> (TryLockResult<Held<'_, T>>, bool) {
         let mut began = None;
         loop {
+            // (Before the look: were it let go of in between, this is a time that is over.)
+            let time = self.time();
             match self.inside.try_lock() {
                 Ok(guard) => return (Ok(self.held(guard)), began.is_some()),
                 Err(TryLockError::Poisoned(e)) => {
@@ -121,12 +150,23 @@ impl<T> Lock<T> {
             }
             let since = began.get_or_insert_with(|| {
                 self.waited.fetch_add(1, Ordering::Relaxed);
-                waits();
+                if hurry {
+                    self.wanted.0.fetch_add(1, Ordering::Relaxed);
+                }
                 Instant::now()
             });
-            if since.elapsed() >= patience {
+            let waited = since.elapsed();
+            if waited >= patience {
+                self.given_up.store(time, Ordering::Relaxed);
+            }
+            let hopeless = hurry && waited >= AWAKE && self.given_up.load(Ordering::Relaxed) == self.time();
+            if waited >= patience || hopeless {
                 self.in_vain.fetch_add(1, Ordering::Relaxed);
                 return (Err(TryLockError::WouldBlock), true);
+            }
+            if waited >= AWAKE {
+                std::thread::sleep(NAP);
+                continue;
             }
             for _ in 0..32 {
                 std::hint::spin_loop();
@@ -166,6 +206,7 @@ impl<T> Drop for Held<'_, T> {
     fn drop(&mut self) {
         // (Before the guard lets go of it.)
         self.held_by.store(0, Ordering::Relaxed);
+        self.let_go.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -173,20 +214,40 @@ impl<T> Drop for Held<'_, T> {
 mod tests {
     use super::*;
 
-    static COUNT: Lock<u32> = Lock::new(0);
+    /// The patience of who must get it: the system may set the thread that has it aside for as long as it likes.
+    const ANY: Duration = Duration::from_secs(600);
+
+    /// Until somebody has begun to wait for `lock`.
+    fn somebody_waits(lock: &Lock<u32>) {
+        while lock.waited.load(Ordering::Relaxed) == 0 {
+            std::thread::yield_now();
+        }
+    }
 
     #[test]
     fn who_asks_while_another_has_it_gets_it_after() {
+        static COUNT: Lock<u32> = Lock::new(0);
+        static LOCK: Lock<u32> = Lock::new(7);
         std::thread::scope(|on| {
             for _ in 0..4 {
                 on.spawn(|| {
                     for _ in 0..5_000 {
-                        *COUNT.try_lock().expect("held for a moment only") += 1;
+                        *COUNT.before_the_others(ANY).expect("let go of by the others") += 1;
                     }
                 });
             }
         });
         assert_eq!(*COUNT.lock().unwrap(), 20_000);
+        assert_eq!(COUNT.take_waits().1, 0);
+        // One that is known to have found it taken.
+        let held = LOCK.lock().unwrap();
+        std::thread::scope(|on| {
+            on.spawn(|| *LOCK.before_the_others(ANY).expect("let go of below") += 1);
+            somebody_waits(&LOCK);
+            drop(held);
+        });
+        assert_eq!(*LOCK.lock().unwrap(), 8);
+        assert_eq!(LOCK.take_waits(), (1, 0));
     }
 
     /// A thread of ours lets go of the lock and takes it again at once, which another waits for: that one has it first.
@@ -196,68 +257,94 @@ mod tests {
         const TIMES: u32 = 200;
         let first = std::thread::scope(|on| {
             let ours = on.spawn(|| {
-                this_thread_can_wait();
                 let mut first = 0;
-                let mut held = LOCK.try_lock().expect("it can wait");
+                let mut held = LOCK.after_the_others(ANY, ANY).expect("it can wait");
                 for _ in 0..TIMES {
                     while LOCK.wanted.0.load(Ordering::Relaxed) == 0 {
                         std::thread::yield_now();
                     }
                     let was = *held;
                     drop(held);
-                    held = LOCK.try_lock().expect("it can wait");
+                    held = LOCK.after_the_others(ANY, ANY).expect("it can wait");
                     first += u32::from(*held != was);
                 }
                 *held = u32::MAX;
                 first
             });
-            // (Its own patience is over now and then, on a PC that does much else: it asks again.)
             loop {
-                match LOCK.try_lock() {
-                    Ok(held) if *held == u32::MAX => break,
-                    Ok(mut held) => *held += 1,
-                    Err(_) => {}
+                let mut held = LOCK.before_the_others(ANY).expect("let go of by ours");
+                if *held == u32::MAX {
+                    break;
                 }
+                *held += 1;
             }
             ours.join().unwrap()
         });
-        assert!(first > TIMES * 3 / 4, "{first} of {TIMES}");
+        assert_eq!(first, TIMES);
     }
 
-    /// Nor is it told no when another has the lock for longer than others wait.
+    /// Nor is it told no when the others are, who had the patience they have.
     #[test]
     fn who_can_wait_does_so_for_longer_than_the_others() {
         static LOCK: Lock<u32> = Lock::new(0);
         let held = LOCK.lock().unwrap();
         std::thread::scope(|on| {
-            let ours = on.spawn(|| {
-                this_thread_can_wait();
-                LOCK.try_lock().is_ok()
-            });
-            std::thread::sleep(Duration::from_millis(30));
+            let ours = on.spawn(|| LOCK.after_the_others(PATIENCE, ANY).is_ok());
+            somebody_waits(&LOCK);
+            assert!(on.spawn(|| LOCK.try_lock().is_err()).join().unwrap());
             drop(held);
             assert!(ours.join().unwrap());
         });
+        // It is told no in the end.
+        let held = LOCK.lock().unwrap();
+        let ours = std::thread::spawn(|| {
+            this_thread_can_wait();
+            let began = Instant::now();
+            LOCK.try_lock().is_err() && began.elapsed() >= LONG_PATIENCE
+        });
+        assert!(ours.join().unwrap());
+        drop(held);
     }
 
     #[test]
     fn nobody_waits_for_themselves_nor_for_long() {
         static LOCK: Lock<u32> = Lock::new(7);
         let held = LOCK.lock().unwrap();
-        let began = Instant::now();
         for _ in 0..1_000 {
             assert!(LOCK.try_lock().is_err());
         }
-        assert!(
-            began.elapsed() < Duration::from_millis(100),
-            "a thousand times no, at once"
-        );
-        assert_eq!(LOCK.take_waits(), (0, 0));
+        assert_eq!(LOCK.take_waits(), (0, 0), "a thousand times no, at once");
         std::thread::scope(|on| {
             on.spawn(|| assert!(LOCK.try_lock().is_err()));
         });
         assert_eq!(LOCK.take_waits(), (1, 1));
         drop(held);
         assert_eq!(*LOCK.try_lock().unwrap(), 7);
+    }
+
+    /// Whoever has it for longer than anybody waits costs the others one wait, however often they ask; the next to have it
+    /// is waited for again.
+    #[test]
+    fn one_time_is_waited_for_in_vain_once() {
+        static LOCK: Lock<u32> = Lock::new(7);
+        let held = LOCK.lock().unwrap();
+        std::thread::scope(|on| {
+            on.spawn(|| {
+                assert!(LOCK.try_lock().is_err());
+                for _ in 0..1_000 {
+                    assert!(LOCK.before_the_others(ANY).is_err(), "somebody was out of patience already");
+                }
+            });
+        });
+        assert_eq!(LOCK.take_waits(), (1_001, 1_001));
+        drop(held);
+        let held = LOCK.lock().unwrap();
+        std::thread::scope(|on| {
+            on.spawn(|| *LOCK.before_the_others(ANY).expect("another time") += 1);
+            somebody_waits(&LOCK);
+            drop(held);
+        });
+        assert_eq!(*LOCK.lock().unwrap(), 8);
+        assert_eq!(LOCK.take_waits(), (1, 0));
     }
 }
