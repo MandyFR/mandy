@@ -49,6 +49,9 @@ const SHOWN_MOST: usize = 24;
 /// How long the title may take to have an object there, in updates, and how often it is asked for one.
 const MADE_WITHIN: u64 = 120;
 const MADE_TRIES: u8 = 3;
+/// How many of one friend's may begin in a second: a grenade launcher fires five. Who gives what they have other numbers all
+/// the time would have the title make and take away twelve at each picture.
+const BEGUN_A_SECOND: usize = 8;
 /// So near a friend's explosion a thing of theirs has just burst.
 const BURST_M: f32 = 4.0;
 /// Marks the numbers these are asked of the title under, beside those of the things the players share.
@@ -133,6 +136,22 @@ pub(crate) fn thrown_carried_on(t: &SaidThrown, age_ms: u32) -> ([f32; 3], [f32;
     (at, [t.vel[0], t.vel[1], t.vel[2] - fall * s])
 }
 
+/// What began lately, whose and when.
+#[derive(Debug, Default)]
+struct Pace(Vec<(u32, u64)>);
+
+impl Pace {
+    /// Whether one more of player `peer`'s may begin now, of `most` in a second: then it does.
+    fn may(&mut self, peer: u32, most: usize, now_ms: u64) -> bool {
+        self.0.retain(|b| now_ms.saturating_sub(b.1) < 1_000);
+        let may = self.0.iter().filter(|b| b.0 == peer).count() < most;
+        if may {
+            self.0.push((peer, now_ms));
+        }
+        may
+    }
+}
+
 /// What stands here for a friend's thing.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Picture {
@@ -155,6 +174,8 @@ struct TheirThrown {
     id: u16,
     uid: u32,
     picture: Picture,
+    /// Its turn has come, of all that its player threw ([`Pace`]).
+    begun: bool,
     tries: u8,
     /// Where it is, and how far off that it is shown at first, and for how long it has been known.
     at: [f32; 3],
@@ -202,6 +223,9 @@ struct ThrownThings {
     last_id: u16,
     theirs: Vec<TheirThrown>,
     last_uid: u32,
+    pace: Pace,
+    /// How long these are shown, in ms.
+    shown_ms: u64,
 }
 
 static THROWN_THINGS: Mutex<Option<ThrownThings>> = Mutex::new(None);
@@ -262,6 +286,7 @@ impl ThrownThings {
     fn show(&mut self, sky: &mut impl Sky, said: &[(u32, u32, SaidThrown)], me: [f32; 3], tick: u64, dt_s: f32) {
         let flies = |(_, age, t): &&(u32, u32, SaidThrown)| *age < UNHEARD_MS || t.flags & THROWN_RESTS != 0;
         let near = |at: [f32; 3]| length(minus(at, me)) <= SHOWN_WITHIN_M;
+        self.shown_ms += (dt_s * 1000.0) as u64;
         self.theirs.retain(|t| {
             let wanted = said.iter().filter(flies).any(|(peer, _, s)| (*peer, s.id) == (t.peer, t.id) && near(s.pos));
             if let (Picture::There { object, number, .. }, false) = (t.picture, wanted)
@@ -279,14 +304,18 @@ impl ThrownThings {
                 let flies = s.flags & THROWN_RESTS == 0;
                 let hand = sky.hand(*peer).filter(|hand| flies && length(minus(*hand, at)) <= FROM_HAND_M);
                 let from_hand = hand.map_or([0.0; 3], |hand| minus(hand, at));
-                let one = TheirThrown { peer: *peer, id: s.id, uid, picture: Picture::Wanted, tries: 0, at, from_hand, known_s: 0.0 };
+                let one = TheirThrown { peer: *peer, id: s.id, uid, picture: Picture::Wanted, begun: false, tries: 0, at, from_hand, known_s: 0.0 };
                 self.theirs.push(one);
                 self.theirs.len() - 1
             });
             let room = self.theirs.iter().filter(|t| matches!(t.picture, Picture::Asked(_) | Picture::There { .. })).count();
             let t = &mut self.theirs[i];
             t.known_s += dt_s;
+            if !t.begun && t.picture == Picture::Wanted && room < SHOWN_MOST {
+                t.begun = self.pace.may(*peer, BEGUN_A_SECOND, self.shown_ms);
+            }
             match t.picture {
+                Picture::Wanted if !t.begun => {}
                 Picture::Over => {}
                 Picture::Asked(since) if tick.saturating_sub(since) < MADE_WITHIN => t.at = at,
                 Picture::Asked(_) => t.picture = if t.tries < MADE_TRIES { Picture::Wanted } else { Picture::Over },
@@ -1165,6 +1194,22 @@ mod leonida_thrown_tests {
         let many: Vec<_> = (0..40u16).map(|i| (FRIEND + u32::from(i % 4), 0, lies(i + 1, f32::from(i)))).collect();
         (0..9).for_each(|tick| things.show(&mut sky, &many, ME, tick, 0.036));
         assert_eq!(sky.there.len(), SHOWN_MOST);
+    }
+
+    /// Who says at every update that all they threw are others: a few a second are made. One who fires a grenade launcher as
+    /// fast as it goes has every one shown, and so has a friend beside the first.
+    #[test]
+    fn one_player_does_not_have_the_title_make_things_all_the_time() {
+        const SECONDS: u64 = 4;
+        let (mut things, mut sky) = (ThrownThings::default(), Fake::default());
+        for tick in 0..SECONDS * 60 {
+            let new = |i: u16| (FRIEND, 0, lies((tick as u16 * 12 + i) % 60_000 + 1, f32::from(i)));
+            let friends = (FRIEND + 1, 0, lies(1 + (tick / 12) as u16, 30.0));
+            let said: Vec<_> = (0..12).map(new).chain([friends]).collect();
+            things.show(&mut sky, &said, ME, tick, 1.0 / 60.0);
+        }
+        let theirs = SECONDS as usize * 60 / 12;
+        assert!((theirs + 8..=theirs + 8 * (SECONDS as usize + 1)).contains(&sky.asked.len()), "{} made", sky.asked.len());
     }
 
     /// This player's in the title's list: theirs, and what the vehicle they drive fired.

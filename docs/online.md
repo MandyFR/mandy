@@ -364,7 +364,7 @@ others' games an object of the same model goes that way, from the hand of the ch
 aim, and to fire when they let the trigger go: the title says neither of who throws. The character turns to where they throw
 and does the throw itself, as the title has one do that is told to shoot with such a thing in its hand. It hits nothing and never bursts by itself: what it does at its end
 is told as an explosion, and it goes at that moment. A charge stays until it is set off, also for who joins later. 12 a
-player and 24 in all at most, within 200 m (`crates/leonida-coop/leonida_thrown.rs`; `LEONIDA_ONLINE_THROWN=0`: only what the
+player and 24 in all at most, eight new ones of a player's a second, within 200 m (`crates/leonida-coop/leonida_thrown.rs`; `LEONIDA_ONLINE_THROWN=0`: only what the
 character of a friend throws by itself is seen, for 0.4 s).
 
 **The flames on the ground** are those of who threw the bottle: their game says which burn, where, how they spread and when
