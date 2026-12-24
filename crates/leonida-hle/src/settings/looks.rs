@@ -251,12 +251,12 @@ mod tests {
         o.wanted.map(|i| o.def.choices[i].text)
     }
 
-    /// Where the row `item` is on the first tab.
-    fn row(s: &State, item: look::Item) -> usize {
-        look::rows(&look::tabs(s)[0])
-            .iter()
-            .position(|&i| i == item)
-            .expect("its row")
+    /// The tab that has the row `item`, and where it is there.
+    fn row(s: &State, item: look::Item) -> (usize, usize) {
+        let tabs = look::tabs(s);
+        let places = tabs.iter().enumerate();
+        let mut at = places.filter_map(|(tab, t)| Some((tab, look::rows(t).iter().position(|&i| i == item)?)));
+        at.next().expect("its row")
     }
 
     /// The look's place in the list.
@@ -287,8 +287,8 @@ mod tests {
         }
         assert_eq!((names(&s).len(), place(&s)), (last + 2, last + 1));
         // One arrow to the left: a look, and theirs stay one arrow away.
-        let style = row(&s, look::Item::Look);
-        look::select(&mut s, 0, style);
+        let (tab, style) = row(&s, look::Item::Look);
+        look::select(&mut s, tab, style);
         look::act_on(&mut s, menu::LEFT);
         assert_eq!((now(&s), names(&s).len()), (Some(last), last + 2));
         take(&mut s, neon);
@@ -501,12 +501,8 @@ mod tests {
         take(&mut s, at("cold_night"));
         set(&mut s, "exposure", Some("-0.5"));
         set(&mut s, "motion_blur", Some("off"));
-        let rows = look::rows(&look::tabs(&s)[0]);
-        let row = rows
-            .iter()
-            .position(|&i| i == look::Item::LookReset)
-            .expect("its row");
-        look::select(&mut s, 0, row);
+        let (tab, row) = row(&s, look::Item::LookReset);
+        look::select(&mut s, tab, row);
         look::act_on(&mut s, menu::CONFIRM);
         assert_eq!(now(&s), Some(at("cold_night")), "asked first");
         look::act_on(&mut s, menu::CONFIRM);

@@ -36,6 +36,14 @@ pub(super) struct Place {
     pub(super) started_with: std::collections::BTreeMap<usize, String>,
     /// The Online tab's page (`super::online`).
     pub(super) online: super::online::Place,
+    /// The rows that show those they keep ([`FOLDS`]), by their place there; all shut as the game starts.
+    pub(super) open: std::collections::BTreeSet<usize>,
+    /// Where the page's list was as it was last clicked: its first entry in view (the top of a page just come to).
+    pub(super) from: usize,
+    /// It stays right there: the pointer is on it. Until the cursor is moved by other means.
+    pub(super) held: bool,
+    /// When a click last opened or shut a row, which moved those under it.
+    pub(super) folded: Option<std::time::Instant>,
 }
 
 /// A slider held by the mouse: its row, and the value the mouse is at.
@@ -90,6 +98,8 @@ pub(super) enum Item {
     KeyReset,
     /// The key of a control, an index of `mouse::CONTROLS`.
     Bind(usize),
+    /// Shows the rows it keeps, or puts them away: one of [`FOLDS`].
+    Fold(usize),
     /// A row of the Online tab (`super::online`).
     Online(super::online::Row),
 }
@@ -98,6 +108,8 @@ pub(super) struct Section {
     /// Its heading; empty: none.
     pub(super) title: &'static str,
     pub(super) items: Vec<Item>,
+    /// What its rows that are shut keep out of sight: which one ([`FOLDS`]), and its rows.
+    pub(super) kept: Vec<(usize, Vec<Item>)>,
 }
 
 pub(super) struct Tab {
@@ -105,33 +117,26 @@ pub(super) struct Tab {
     pub(super) sections: Vec<Section>,
 }
 
-/// The options' places: tab, then its sections and their keys. Every page but
-/// the last holds what any player may want; what is technical, experimental or
-/// for finding a fault is on the last one. A key that is not an option is
-/// passed over; `*` marks the menu's own rows, `+` a start option, `=` a
-/// control's key.
+/// The options' places: tab, then its sections and their keys. What a player looks for is where they would look for it,
+/// the most wanted first; the last page has what puts a fault right and what nobody has checked. No more than eight
+/// rows or so to a heading: the rest is under a row that opens it. A key that is not an option is passed over; `*` marks
+/// the menu's own rows, `+` a start option, `=` a control's key, `>` a row that opens others ([`FOLDS`]).
 const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.picture",
         &[
+            ("look.section.preset", &["*recommend", "*console", "+graphics_preset"]),
             ("look.section.upscaler", &["upscaler", "upscaler_mode", "upscaler_sharpening"]),
-            ("look.section.smooth", &["frame_generation", "reflex", "frame_rate", "frame_pacer"]),
+            ("look.section.smooth", &["frame_generation", "frame_generator", "frame_rate", "frame_pacer", "reflex"]),
             (
-                "look.section.colors",
-                &[
-                    "*look", "*compare", "exposure", "color_cine", "color_two_strip", "color_saturation",
-                    "color_contrast", "color_warmth", "color_tint", "color_tint_strength", "color_shadow_tint",
-                    "color_light_tint", "color_split", "color_neutral_greys",
-                ],
+                "look.section.dlss",
+                &["+dlss_preset", "dlss_rr", "+rr_preset", "neural_rendering", ">look.fold.neural.label"],
             ),
-            ("look.section.finish", &["color_clarity", "color_sharpness", "color_grain", "color_vignette", "*look_reset"]),
-            ("look.section.hdr", &["hdr", "hdr_brightness", "hdr_peak_brightness", "hdr_black_level", "hdr_paper_white"]),
         ],
     ),
     (
         "look.tab.quality",
         &[
-            ("look.section.preset", &["*recommend", "*console", "+graphics_preset"]),
             (
                 "look.section.detail",
                 &["texture_detail", "texture_sharpness", "sharp_at_speed", "anisotropic_16", "object_detail_distance", "grass_lod", "tree_quality", "particle_quality"],
@@ -144,17 +149,37 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                 ],
             ),
             ("look.section.water", &["water_quality", "volumetrics_quality"]),
-            ("look.section.effects", &["motion_blur", "depth_of_field", "heat_haze", "no_vignette", "no_letterbox"]),
+            (
+                "look.section.effects",
+                &["motion_blur", "motion_blur_scale", "motion_blur_limit", "depth_of_field", "heat_haze", "no_vignette", "no_letterbox"],
+            ),
             ("look.section.streets", &["crowd_density", "traffic_density"]),
+        ],
+    ),
+    (
+        "look.tab.colors",
+        &[
+            ("look.section.style", &["*look", "*compare", "*look_reset"]),
+            ("look.section.colors", &["exposure", "gamma", "color_contrast", "color_saturation", "color_warmth"]),
+            ("look.section.finish", &["color_clarity", "color_sharpness", "color_grain", "color_vignette"]),
+            (
+                "look.section.film",
+                &[
+                    "color_cine", "color_two_strip", "color_tint_strength", "color_tint", "color_split", "color_shadow_tint",
+                    "color_light_tint", "color_neutral_greys",
+                ],
+            ),
         ],
     ),
     (
         "look.tab.display",
         &[
-            ("look.section.output", &["+display_mode", "resolution", "+stretch", "+skip_intro"]),
-            ("look.section.sound", &["+steadier_sound"]),
+            ("look.section.output", &["resolution", "+display_mode", "+stretch"]),
+            ("look.section.hdr", &["hdr", "hdr_brightness", "hdr_peak_brightness", "hdr_black_level", "hdr_paper_white"]),
+            ("look.section.wide", &["hud_placement", "hud_scale"]),
             ("look.section.menu", &["language", "*menu_size", "*menu_opacity", "*see", "perf_alerts", "trainer"]),
-            ("look.section.settings", &["*export", "*import", "*restart"]),
+            ("look.section.sound", &["+steadier_sound"]),
+            ("look.section.settings", &["+skip_intro", "*export", "*import", "*restart"]),
         ],
     ),
     (
@@ -163,25 +188,23 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.mouse", &["+sensitivity", "+invert_y", "+wheel_invert"]),
             ("look.section.camera", &["first_person", "first_person_fov", "+vehicle_auto_center"]),
             ("look.section.vehicle", &["*keyboard_driving", "+gas_rise_ms"]),
-            ("look.section.pad", &["+controls", "+prompts"]),
+            ("look.section.pad", &["+controls", "+prompts", "+ds_connection"]),
+            ("look.section.ds_vibration", &["+ds_vibration", "+ds_haptics", "+ds_haptics_boost"]),
             (
-                "look.section.dualsense",
+                "look.section.ds_triggers",
                 &[
-                    "+ds_connection", "+ds_triggers", "+ds_trigger_strength",
-                    "+ds_trigger_aim", "+ds_trigger_shoot", "+ds_trigger_brake", "+ds_trigger_gas",
-                    "+ds_stiffness", "+ds_vibration", "+ds_haptics", "+ds_haptics_boost", "+ds_speaker", "+ds_phone",
-                    "+ds_police_radio", "+ds_speaker_volume", "+ds_mute_button",
-                    "+ds_lightbar", "+ds_light_jason",
-                    "+ds_light_lucia", "+ds_stars",
+                    "+ds_triggers", "+ds_trigger_strength", "+ds_trigger_aim", "+ds_trigger_shoot", "+ds_trigger_brake",
+                    "+ds_trigger_gas", "+ds_stiffness",
                 ],
             ),
             (
+                "look.section.ds_speaker",
+                &["+ds_speaker", "+ds_speaker_volume", "+ds_phone", "+ds_police_radio", "+ds_mute_button"],
+            ),
+            ("look.section.ds_lights", &["+ds_lightbar", "+ds_light_jason", "+ds_light_lucia", "+ds_stars"]),
+            (
                 "look.section.touchpad",
-                &[
-                    "+ds_touchpad", "+ds_touch_speed", "+ds_touch_invert",
-                    "+ds_swipe_up", "+ds_swipe_down", "+ds_swipe_left", "+ds_swipe_right",
-                    "+ds_swipe_up_hold", "+ds_swipe_down_hold", "+ds_swipe_left_hold", "+ds_swipe_right_hold",
-                ],
+                &["+ds_touchpad", "+ds_touch_speed", "+ds_touch_invert", ">look.fold.swipes.label"],
             ),
         ],
     ),
@@ -190,64 +213,24 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         &[
             ("look.section.layout", &["*layout", "*key_reset"]),
             (
-                "look.section.on_foot",
+                "look.section.pad_buttons",
                 &[
-                    "=move_up", "=move_down", "=move_left", "=move_right", "=crouch", "=walk", "=sprint", "=reload",
-                    "=shoot_key", "=aim_key", "=jump", "=weapon_wheel", "=cover", "=focus", "=look_behind", "=interact",
-                    "=enter_vehicle", "=right_stick_mouse",
+                    ">look.section.pad_foot", ">look.section.pad_drive", ">look.section.pad_boat", ">look.section.pad_fly",
+                    ">look.section.pad_edge",
                 ],
             ),
-            ("look.section.vehicle", &["=handbrake", "=horn", "=radio_wheel", "=headlights"]),
             (
-                "look.section.aircraft",
-                &[
-                    "=flight_throttle_up", "=flight_throttle_down", "=flight_yaw_left", "=flight_yaw_right",
-                    "=flight_pitch_down", "=flight_pitch_up", "=flight_roll_left", "=flight_roll_right", "=flight_fire",
-                    "=flight_gear",
-                ],
+                "look.section.on_foot",
+                &["=move_up", "=move_down", "=move_left", "=move_right", "=crouch", "=walk", "=sprint", "=reload"],
+            ),
+            ("look.section.fight", &["=shoot_key", "=aim_key", "=weapon_wheel", "=cover", "=jump", "=focus"]),
+            ("look.section.around", &["=interact", "=enter_vehicle", "=look_behind"]),
+            (
+                "look.section.vehicle",
+                &["=handbrake", "=horn", "=radio_wheel", "=headlights", ">look.section.aircraft"],
             ),
             ("look.section.dpad", &["=menu", "=view", "=dpad_up", "=dpad_down", "=dpad_left", "=dpad_right"]),
-            ("look.section.puzzle", &["=left_stick_drag", "=right_stick_drag"]),
-            (
-                "look.section.pad_foot",
-                &[
-                    "+pad_foot_cross", "+pad_foot_circle", "+pad_foot_square", "+pad_foot_triangle",
-                    "+pad_foot_l1", "+pad_foot_r1", "+pad_foot_l2", "+pad_foot_r2",
-                    "+pad_foot_l3", "+pad_foot_r3", "+pad_foot_up", "+pad_foot_down",
-                    "+pad_foot_left", "+pad_foot_right", "+pad_foot_options", "+pad_foot_touchpad",
-                ],
-            ),
-            (
-                "look.section.pad_drive",
-                &[
-                    "+pad_drive_cross", "+pad_drive_circle", "+pad_drive_square", "+pad_drive_triangle",
-                    "+pad_drive_l1", "+pad_drive_r1", "+pad_drive_l2", "+pad_drive_r2",
-                    "+pad_drive_l3", "+pad_drive_r3", "+pad_drive_up", "+pad_drive_down",
-                    "+pad_drive_left", "+pad_drive_right", "+pad_drive_options", "+pad_drive_touchpad",
-                ],
-            ),
-            (
-                "look.section.pad_boat",
-                &[
-                    "+pad_boat_cross", "+pad_boat_circle", "+pad_boat_square", "+pad_boat_triangle",
-                    "+pad_boat_l1", "+pad_boat_r1", "+pad_boat_l2", "+pad_boat_r2",
-                    "+pad_boat_l3", "+pad_boat_r3", "+pad_boat_up", "+pad_boat_down",
-                    "+pad_boat_left", "+pad_boat_right", "+pad_boat_options", "+pad_boat_touchpad",
-                ],
-            ),
-            (
-                "look.section.pad_fly",
-                &[
-                    "+pad_fly_cross", "+pad_fly_circle", "+pad_fly_square", "+pad_fly_triangle",
-                    "+pad_fly_l1", "+pad_fly_r1", "+pad_fly_l2", "+pad_fly_r2",
-                    "+pad_fly_l3", "+pad_fly_r3", "+pad_fly_up", "+pad_fly_down",
-                    "+pad_fly_left", "+pad_fly_right", "+pad_fly_options", "+pad_fly_touchpad",
-                ],
-            ),
-            (
-                "look.section.pad_edge",
-                &["+ds_edge_left_paddle", "+ds_edge_right_paddle", "+ds_edge_left_fn", "+ds_edge_right_fn"],
-            ),
+            ("look.section.puzzle", &["=left_stick_drag", "=right_stick_drag", "=right_stick_mouse"]),
             ("look.section.function_keys", &["=menu_key", "=panel_key", "=first_person_key", "=trainer_key"]),
             ("online.tab", &["=online_chat", "=online_accept"]),
         ],
@@ -256,33 +239,106 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.advanced",
         &[
-            ("look.section.memory", &["+stream_budget", "+card_budget", "*heap", "nvapi_cvv"]),
+            ("look.section.trouble", &["*heap", "+advisor"]),
+            ("look.section.memory", &["+stream_budget", "+card_budget", "nvapi_cvv"]),
+            ("look.section.generation", &["+fg_backend", "+mfg_unlocker"]),
+            ("look.section.warp", &["frame_warp", "frame_warp_reach"]),
+            ("look.section.engine", &["scaling_mode", "taa", "sync_interval"]),
             (
-                "look.section.generation",
-                &["frame_generator", "+fg_backend", "+mfg_unlocker", "frame_warp", "frame_warp_reach", "sync_interval"],
-            ),
-            (
-                "look.section.engine",
-                &["+dlss_preset", "dlss_rr", "+rr_preset", "scaling_mode", "taa", "gamma", "motion_blur_limit", "motion_blur_scale"],
-            ),
-            (
-                "look.section.neural",
+                "look.section.untested",
                 &[
-                    "neural_rendering", "neural_level", "neural_style", "neural_intensity", "neural_tone",
-                    "neural_structure", "neural_skin", "neural_local_tone", "neural_auto_mask", "neural_scale",
+                    ">look.section.untested_other", ">look.section.untested_shadows", ">look.section.untested_textures",
+                    ">look.section.untested_water",
                 ],
             ),
-            ("look.section.wide", &["hud_placement", "hud_scale"]),
-            ("look.section.start", &["+advisor"]),
         ],
     ),
+];
+
+/// The rows that open others: the name of each, what it is for, and the keys of the rows it keeps, as [`LAYOUT`] writes
+/// them. (Those of [`UNTESTED`] keep the options that have no place: [`tabs`].)
+const FOLDS: &[(&str, &str, &[&str])] = &[
+    (
+        "look.fold.neural.label",
+        "look.fold.neural.about",
+        &[
+            "neural_intensity", "neural_level", "neural_scale", "neural_style", "neural_tone", "neural_local_tone",
+            "neural_structure", "neural_skin", "neural_auto_mask",
+        ],
+    ),
+    (
+        "look.fold.swipes.label",
+        "look.fold.swipes.about",
+        &[
+            "+ds_swipe_up", "+ds_swipe_down", "+ds_swipe_left", "+ds_swipe_right",
+            "+ds_swipe_up_hold", "+ds_swipe_down_hold", "+ds_swipe_left_hold", "+ds_swipe_right_hold",
+        ],
+    ),
+    (
+        "look.section.aircraft",
+        "look.fold.aircraft.about",
+        &[
+            "=flight_throttle_up", "=flight_throttle_down", "=flight_yaw_left", "=flight_yaw_right",
+            "=flight_pitch_down", "=flight_pitch_up", "=flight_roll_left", "=flight_roll_right", "=flight_fire",
+            "=flight_gear",
+        ],
+    ),
+    (
+        "look.section.pad_foot",
+        "look.start.pad_button.about",
+        &[
+            "+pad_foot_cross", "+pad_foot_circle", "+pad_foot_square", "+pad_foot_triangle",
+            "+pad_foot_l1", "+pad_foot_r1", "+pad_foot_l2", "+pad_foot_r2",
+            "+pad_foot_l3", "+pad_foot_r3", "+pad_foot_up", "+pad_foot_down",
+            "+pad_foot_left", "+pad_foot_right", "+pad_foot_options", "+pad_foot_touchpad",
+        ],
+    ),
+    (
+        "look.section.pad_drive",
+        "look.start.pad_button.about",
+        &[
+            "+pad_drive_cross", "+pad_drive_circle", "+pad_drive_square", "+pad_drive_triangle",
+            "+pad_drive_l1", "+pad_drive_r1", "+pad_drive_l2", "+pad_drive_r2",
+            "+pad_drive_l3", "+pad_drive_r3", "+pad_drive_up", "+pad_drive_down",
+            "+pad_drive_left", "+pad_drive_right", "+pad_drive_options", "+pad_drive_touchpad",
+        ],
+    ),
+    (
+        "look.section.pad_boat",
+        "look.start.pad_button.about",
+        &[
+            "+pad_boat_cross", "+pad_boat_circle", "+pad_boat_square", "+pad_boat_triangle",
+            "+pad_boat_l1", "+pad_boat_r1", "+pad_boat_l2", "+pad_boat_r2",
+            "+pad_boat_l3", "+pad_boat_r3", "+pad_boat_up", "+pad_boat_down",
+            "+pad_boat_left", "+pad_boat_right", "+pad_boat_options", "+pad_boat_touchpad",
+        ],
+    ),
+    (
+        "look.section.pad_fly",
+        "look.start.pad_button.about",
+        &[
+            "+pad_fly_cross", "+pad_fly_circle", "+pad_fly_square", "+pad_fly_triangle",
+            "+pad_fly_l1", "+pad_fly_r1", "+pad_fly_l2", "+pad_fly_r2",
+            "+pad_fly_l3", "+pad_fly_r3", "+pad_fly_up", "+pad_fly_down",
+            "+pad_fly_left", "+pad_fly_right", "+pad_fly_options", "+pad_fly_touchpad",
+        ],
+    ),
+    (
+        "look.section.pad_edge",
+        "look.fold.edge.about",
+        &["+ds_edge_left_paddle", "+ds_edge_right_paddle", "+ds_edge_left_fn", "+ds_edge_right_fn"],
+    ),
+    (UNTESTED[0], "look.fold.untested.about", &[]),
+    (UNTESTED[1], "look.fold.untested.about", &[]),
+    (UNTESTED[2], "look.fold.untested.about", &[]),
+    (UNTESTED[3], "look.fold.untested.about", &[]),
 ];
 
 /// The option shown as a value of the console's row (PS5 Pro is the Series X
 /// with it), as the launcher shows it.
 pub(super) const IN_CONSOLE_ROW: &str = "picture_preset";
 
-/// The sections of the options the title reads whose effect here is not
+/// The rows that keep the options the title reads whose effect here is not
 /// checked yet, by what they are of ([`untested_tab`]).
 const UNTESTED: [&str; 4] =
     ["look.section.untested_other", "look.section.untested_shadows", "look.section.untested_textures", "look.section.untested_water"];
@@ -317,101 +373,115 @@ fn untested_tab(key: &str) -> usize {
     }
 }
 
-/// The tabs with the options there are, every option in one of them.
+/// The row a key of [`LAYOUT`] stands for; none where there is no such row. (Whether an option has one as the others stand
+/// is [`without_row`]'s to say.)
+fn item_of(s: &State, key: &str) -> Option<Item> {
+    if let Some(key) = key.strip_prefix('=') {
+        return mouse::CONTROLS.iter().position(|m| m.key == key).map(Item::Bind);
+    }
+    if let Some(key) = key.strip_prefix('+') {
+        return super::extra::start(key).map(Item::Start);
+    }
+    if let Some(name) = key.strip_prefix('>') {
+        return FOLDS.iter().position(|f| f.0 == name).map(Item::Fold);
+    }
+    Some(match key {
+        "*look" => Item::Look,
+        "*compare" => Item::Compare,
+        "*look_reset" => Item::LookReset,
+        "*see" => Item::See,
+        "*menu_size" => Item::MenuSize,
+        "*menu_opacity" => Item::MenuOpacity,
+        "*layout" => Item::Layout,
+        "*key_reset" => Item::KeyReset,
+        "*heap" => Item::Heap,
+        "*restart" => Item::Restart,
+        "*export" => Item::Export,
+        "*import" => Item::Import,
+        "*recommend" => Item::Recommend,
+        "*keyboard_driving" => Item::KeyboardDriving,
+        "*console" => Item::Console,
+        key => return s.opts.iter().position(|o| o.def.key == key).map(Item::Opt),
+    })
+}
+
+/// The page that has the row `key` of [`LAYOUT`], in sight or under another, so that a text that sends the player to it
+/// names the page it is on.
+pub(super) fn page_of(key: &str) -> Option<&'static str> {
+    let has = |keys: &[&str]| {
+        let kept = |k: &str| k.strip_prefix('>').and_then(|name| FOLDS.iter().find(|f| f.0 == name));
+        keys.iter().any(|&k| k == key || kept(k).is_some_and(|f| f.2.contains(&key)))
+    };
+    LAYOUT.iter().find(|(_, sections)| sections.iter().any(|(_, keys)| has(keys))).map(|tab| tab.0)
+}
+
+/// Whether the row that keeps others shows them.
+pub(super) fn is_open(s: &State, fold: usize) -> bool {
+    s.menu.look.open.contains(&fold)
+}
+
+/// The tabs with the options there are, every option in one of them: in sight, or kept by a row that is shut
+/// ([`Section::kept`]).
 pub(super) fn tabs(s: &State) -> Vec<Tab> {
-    let find = |key: &str| s.opts.iter().position(|o| o.def.key == key);
     let mut placed = vec![false; s.opts.len()];
-    let mut tabs: Vec<Tab> = LAYOUT
-        .iter()
-        .map(|(name, sections)| Tab {
-            name,
-            sections: sections
-                .iter()
-                .map(|(title, keys)| Section {
-                    title,
-                    items: keys
-                        .iter()
-                        .filter_map(|&k| {
-                            if k == "*look" {
-                                return Some(Item::Look);
-                            }
-                            if k == "*compare" {
-                                return Some(Item::Compare);
-                            }
-                            if k == "*look_reset" {
-                                return Some(Item::LookReset);
-                            }
-                            if k == "*see" {
-                                return Some(Item::See);
-                            }
-                            if k == "*menu_size" {
-                                return Some(Item::MenuSize);
-                            }
-                            if k == "*menu_opacity" {
-                                return Some(Item::MenuOpacity);
-                            }
-                            if k == "*layout" {
-                                return Some(Item::Layout);
-                            }
-                            if k == "*key_reset" {
-                                return Some(Item::KeyReset);
-                            }
-                            if let Some(key) = k.strip_prefix('=') {
-                                return mouse::CONTROLS.iter().position(|m| m.key == key).map(Item::Bind);
-                            }
-                            if k == "*heap" {
-                                return Some(Item::Heap);
-                            }
-                            if k == "*restart" {
-                                return Some(Item::Restart);
-                            }
-                            if k == "*export" {
-                                return Some(Item::Export);
-                            }
-                            if k == "*import" {
-                                return Some(Item::Import);
-                            }
-                            if k == "*recommend" {
-                                return Some(Item::Recommend);
-                            }
-                            if k == "*keyboard_driving" {
-                                return Some(Item::KeyboardDriving);
-                            }
-                            if let Some(key) = k.strip_prefix('+') {
-                                return super::extra::start(key).map(Item::Start);
-                            }
-                            if k == "*console" {
-                                return Some(Item::Console);
-                            }
-                            let o = find(k)?;
-                            placed[o] = true;
-                            (!without_row(s, o)).then_some(Item::Opt(o))
-                        })
-                        .collect(),
-                })
-                .collect(),
-        })
-        .collect();
+    let mut row = |key: &str| {
+        let item = item_of(s, key)?;
+        if let Item::Opt(o) = item {
+            placed[o] = true;
+            return (!without_row(s, o)).then_some(item);
+        }
+        Some(item)
+    };
+    let mut tabs: Vec<Tab> = Vec::with_capacity(LAYOUT.len() + 1);
+    for (name, sections) in LAYOUT {
+        let mut tab = Tab { name, sections: Vec::with_capacity(sections.len()) };
+        for (title, keys) in *sections {
+            let mut section = Section { title, items: Vec::with_capacity(keys.len()), kept: Vec::new() };
+            for key in *keys {
+                let Some(item) = row(key) else { continue };
+                section.items.push(item);
+                if let Item::Fold(fold) = item {
+                    let kept: Vec<Item> = FOLDS[fold].2.iter().filter_map(|k| row(k)).collect();
+                    section.kept.push((fold, kept));
+                }
+            }
+            tab.sections.push(section);
+        }
+        tabs.push(tab);
+    }
     // The options this layout does not name, in the last tab: the tested ones
-    // under "Other", the others by what they are of.
+    // under "Other", the others under the row for what they are of.
     let mut other: Vec<Item> = Vec::new();
-    let mut untested: Vec<Vec<Item>> = vec![Vec::new(); UNTESTED.len()];
     for (o, opt) in s.opts.iter().enumerate() {
         if placed[o] || opt.def.key == IN_CONSOLE_ROW {
             continue;
         }
-        match opt.def.page {
-            Page::Picture => other.push(Item::Opt(o)),
-            Page::Untested => untested[untested_tab(opt.def.key)].push(Item::Opt(o)),
+        let of = UNTESTED[untested_tab(opt.def.key)];
+        let kept = tabs.iter_mut().flat_map(|t| &mut t.sections).flat_map(|s| &mut s.kept).find(|k| FOLDS[k.0].0 == of);
+        match (opt.def.page, kept) {
+            (Page::Untested, Some(kept)) => kept.1.push(Item::Opt(o)),
+            _ => other.push(Item::Opt(o)),
         }
     }
     if let Some(last) = tabs.last_mut() {
-        last.sections.push(Section { title: "look.section.other", items: other });
-        last.sections.extend(UNTESTED.iter().zip(untested).map(|(title, items)| Section { title, items }));
+        last.sections.push(Section { title: "look.section.other", items: other, kept: Vec::new() });
+    }
+    // What is open shows its rows right under it; one with nothing to show has no row.
+    for section in tabs.iter_mut().flat_map(|t| &mut t.sections) {
+        for (fold, kept) in std::mem::take(&mut section.kept) {
+            let Some(at) = section.items.iter().position(|&i| i == Item::Fold(fold)) else { continue };
+            if kept.is_empty() {
+                section.items.remove(at);
+            } else if is_open(s, fold) {
+                section.items.splice(at + 1..at + 1, kept);
+            } else {
+                section.kept.push((fold, kept));
+            }
+        }
     }
     // Online play, before the last tab (none with `LEONIDA_ONLINE=0`).
     let online = super::online::shown_rows(s).into_iter().map(Item::Online).collect();
-    let online = Tab { name: super::online::TAB, sections: vec![Section { title: "", items: online }] };
+    let online = Tab { name: super::online::TAB, sections: vec![Section { title: "", items: online, kept: Vec::new() }] };
     tabs.insert(tabs.len().saturating_sub(1), online);
     for t in &mut tabs {
         t.sections.retain(|s| !s.items.is_empty());
@@ -448,6 +518,41 @@ pub(super) fn key_text(control: usize) -> String {
 
 pub(super) fn rows(tab: &Tab) -> Vec<Item> {
     tab.sections.iter().flat_map(|s| s.items.iter().copied()).collect()
+}
+
+/// The tab's rows, those too that another keeps out of sight.
+pub(super) fn every_row(tab: &Tab) -> Vec<Item> {
+    let kept = tab.sections.iter().flat_map(|s| &s.kept).flat_map(|k| &k.1);
+    rows(tab).into_iter().chain(kept.copied()).collect()
+}
+
+/// Whether a value that is not at its default is out of sight under this row.
+pub(super) fn keeps_a_change(s: &State, section: &Section, item: Item) -> bool {
+    let changed = |&item: &Item| match item {
+        // A fixed one is not the player's to put back.
+        item if fixed(s, item) => false,
+        item => choices::of(s, item).is_some_and(|c| c.changed()),
+    };
+    let Item::Fold(fold) = item else { return false };
+    section.kept.iter().any(|(f, kept)| *f == fold && kept.iter().any(changed))
+}
+
+/// The row's others shown, or put away.
+fn unfold(s: &mut State, fold: usize, open: bool) {
+    let open_now = &mut s.menu.look.open;
+    if open { open_now.insert(fold) } else { open_now.remove(&fold) };
+}
+
+/// Every row that keeps others open, for the tests that go through them all.
+#[cfg(test)]
+pub(super) fn open_all(s: &mut State) {
+    s.menu.look.open = (0..FOLDS.len()).collect();
+}
+
+/// A press or a click on a row that keeps others.
+pub(super) fn turn_fold(s: &mut State, fold: usize) {
+    let open = is_open(s, fold);
+    unfold(s, fold, !open);
 }
 
 fn t(key: &str) -> &str {
@@ -516,6 +621,7 @@ fn set_raw(s: &mut State, item: Item, raw: usize) {
         | Item::Compare
         | Item::LookReset
         | Item::Bind(_)
+        | Item::Fold(_)
         | Item::Online(_) => {}
     }
 }
@@ -605,12 +711,52 @@ pub(super) fn select(s: &mut State, tab: usize, row: usize) {
     let n = tabs(s).len();
     s.menu.look.row.resize(n, 0);
     if tab < n {
-        s.menu.look.tab = tab;
+        go_to_tab(s, tab);
         s.menu.look.row[tab] = row;
     }
+    s.menu.look.held = false;
     s.menu.note = None;
     s.menu.look.choosing = None;
 }
+
+/// Tab `tab` is the one shown, from its top on if it was not.
+fn go_to_tab(s: &mut State, tab: usize) {
+    if s.menu.look.tab != tab {
+        s.menu.look.from = 0;
+    }
+    s.menu.look.tab = tab;
+}
+
+/// The page was clicked with its list on `first`, the first entry in view, where its rows were `was` and tab `tab` shown:
+/// the list stays there, so that what the pointer is on does not go away under it and the next click is on the same row.
+/// Where the click opened or shut the row it was on, it moves no more than it takes to show what comes after that row.
+pub(super) fn clicked(s: &mut State, first: usize, tab: usize, was: &[Item]) {
+    if s.menu.look.tab != tab {
+        return;
+    }
+    let now = tabs(s).get(tab).map(rows).unwrap_or_default();
+    let row = s.menu.look.row.get(tab).copied().unwrap_or(0);
+    let same = now == was;
+    if same || row < now.len() && now.get(..=row) == was.get(..=row) {
+        s.menu.look.from = first;
+        s.menu.look.held = same;
+        if !same {
+            s.menu.look.folded = Some(std::time::Instant::now());
+        }
+    } else {
+        // Another page of the tab.
+        s.menu.look.from = 0;
+    }
+}
+
+/// Whether a click opened or shut a row so lately that this one may be the second half of a double click on it: what is
+/// under the pointer by now is not what was aimed at.
+pub(super) fn just_folded(s: &State) -> bool {
+    s.menu.look.folded.is_some_and(|at| at.elapsed() < DOUBLE_CLICK)
+}
+
+/// As the Online tab counts it (`super::online::just_turned`).
+const DOUBLE_CLICK: std::time::Duration = std::time::Duration::from_millis(350);
 
 /// Whether the Online tab is the one shown.
 pub(super) fn on_online(s: &State) -> bool {
@@ -634,6 +780,7 @@ pub(super) fn wheel(s: &mut State, notches: i32) -> bool {
         return false;
     }
     s.menu.look.row.resize(n, 0);
+    s.menu.look.held = false;
     let tab = s.menu.look.tab.min(n - 1);
     let list = rows(&tabs[tab]);
     if list.is_empty() {
@@ -670,7 +817,9 @@ fn picked(s: &State) -> Option<Item> {
 pub(super) fn on_picture_look(s: &State) -> bool {
     match picked(s) {
         Some(Item::Look | Item::Compare | Item::LookReset) => true,
-        Some(Item::Opt(o)) => matches!(s.opts[o].def.target, Target::Color(_) | Target::Exposure),
+        Some(Item::Opt(o)) => {
+            matches!(s.opts[o].def.target, Target::Color(_) | Target::Exposure) || s.opts[o].def.key == "gamma"
+        }
         _ => false,
     }
 }
@@ -765,6 +914,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     let tabs = tabs(s);
     let n = tabs.len();
     s.menu.look.row.resize(n, 0);
+    s.menu.look.held = false;
     s.menu.look.tab = s.menu.look.tab.min(n - 1);
     let tab = s.menu.look.tab;
     let list = rows(&tabs[tab]);
@@ -779,7 +929,8 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             s.menu.look.ask_reset = false;
             super::online::reset(s);
         } else if act & CONFIRM != 0 {
-            for &item in &list {
+            // (Those out of sight too: it is the whole page.)
+            for item in every_row(&tabs[tab]) {
                 match item {
                     // A set of keys goes with every key, which that row resets.
                     Item::Layout => {}
@@ -818,9 +969,9 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     } else if act & DOWN != 0 {
         s.menu.look.row[tab] = (at + 1) % list.len();
     } else if act & PREV_PAGE != 0 {
-        s.menu.look.tab = (tab + n - 1) % n;
+        go_to_tab(s, (tab + n - 1) % n);
     } else if act & NEXT_PAGE != 0 {
-        s.menu.look.tab = (tab + 1) % n;
+        go_to_tab(s, (tab + 1) % n);
     } else if act & RESET_ALL != 0 {
         s.menu.look.ask_reset = true;
     } else if act & CONFIRM != 0
@@ -877,6 +1028,13 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             }
             // (Held: [`held_to_compare`].)
             Some(Item::Compare) => {}
+            Some(Item::Fold(fold)) => {
+                if act & CONFIRM != 0 {
+                    turn_fold(s, fold);
+                } else if act & (LEFT | RIGHT) != 0 {
+                    unfold(s, fold, !back);
+                }
+            }
             Some(Item::LookReset) => {
                 if act & CONFIRM != 0 {
                     s.menu.note = Some(if look_reset_armed {
@@ -952,6 +1110,7 @@ pub(super) fn label(s: &State, item: Item) -> String {
         Item::Start(i) => return t(&format!("look.start.{}.label", super::extra::STARTS[i].key)).to_owned(),
         Item::Bind(c) => return key_label(c),
         Item::Online(row) => return super::online::label(s, row),
+        Item::Fold(fold) => FOLDS[fold].0,
         Item::Look => "look.style.label",
         Item::Compare => "look.compare.label",
         Item::LookReset => "look.style_reset.label",
@@ -998,6 +1157,7 @@ fn about(s: &State, item: Item) -> String {
         Item::Start(i) => return t(&format!("look.start.{}.about", super::extra::STARTS[i].key)).to_owned(),
         Item::Export => return leonida_core::i18n::format("look.share.export.about", &[&super::share::FILE_NAME]),
         Item::Online(row) => return super::online::about(s, row),
+        Item::Fold(fold) => FOLDS[fold].1,
         Item::Console => ["look.console.about_s", "look.console.about_x", "look.console.about_pro"][console_now(s)],
         Item::Look => "look.style.about",
         Item::Compare => "look.compare.about",
@@ -1028,7 +1188,7 @@ fn at_next_start(s: &State, item: Item) -> Option<bool> {
         Item::Console | Item::Heap | Item::KeyboardDriving => true,
         Item::Look | Item::See | Item::MenuSize | Item::MenuOpacity | Item::Layout | Item::Bind(_) => false,
         Item::Export | Item::Import | Item::Recommend | Item::Restart | Item::KeyReset | Item::Online(_) => return None,
-        Item::Compare | Item::LookReset => return None,
+        Item::Compare | Item::LookReset | Item::Fold(_) => return None,
     })
 }
 
@@ -1081,15 +1241,17 @@ fn applies(s: &State, item: Item) -> Option<Applies> {
     Some(if later { Applies::NextStart } else { Applies::Now })
 }
 
-/// When a change applies, where that is one answer for every row of the section that has one.
+/// When a change applies, where that is one answer for every row of the section that has one: two of them at least, for
+/// one alone among buttons says it itself.
 pub(super) fn same_for_all(s: &State, section: &Section) -> Option<Applies> {
     let mut each = section.items.iter().filter_map(|&item| applies(s, item));
-    let first = each.next()?;
-    each.all(|a| a == first).then_some(first)
+    let (first, second) = (each.next()?, each.next()?);
+    (first == second && each.all(|a| a == first)).then_some(first)
 }
 
-/// What stands under a row's name: that its value waits for the next start, with the one the game runs with now; else when
-/// a change applies, unless the heading says it (`said`).
+/// What stands under a row's name: that its value waits for the next start, with the one the game runs with now; else that
+/// it does nothing as the others stand ([`idle`]), or cannot be had here ([`not_here`]); else when a change applies, unless
+/// the heading says it (`said`).
 pub(super) fn under(s: &State, item: Item, said: Option<Applies>) -> Option<(String, Tone)> {
     if waits(s, item) {
         let words = match running_name(s, item) {
@@ -1098,8 +1260,104 @@ pub(super) fn under(s: &State, item: Item, said: Option<Applies>) -> Option<(Str
         };
         return Some((words, Tone::Warn));
     }
+    if let Some(why) = idle(s, item) {
+        return Some((why, Tone::Info));
+    }
+    if not_here(s, item) {
+        return Some((t("look.idle.card").to_owned(), Tone::Info));
+    }
     let when = applies(s, item).filter(|when| said != Some(*when))?;
     Some((t(when.key()).to_owned(), Tone::Info))
+}
+
+/// Whether the row cannot be turned on in this run for something the PC lacks: a long story, which the card on the right
+/// tells ([`status`]).
+pub(super) fn not_here(s: &State, item: Item) -> bool {
+    matches!(item, Item::Opt(o) if s.opts[o].def.target == Target::NeuralRendering) && leonida_gpu::dlssnr::missing().is_some()
+}
+
+/// The rows that do nothing while another is off, and that one, as [`LAYOUT`] writes them.
+const NEEDS: &[(&str, &str)] = &[
+    ("frame_generator", "frame_generation"),
+    ("frame_warp_reach", "frame_warp"),
+    ("motion_blur_scale", "motion_blur"),
+    ("motion_blur_limit", "motion_blur"),
+    ("color_tint", "color_tint_strength"),
+    ("color_shadow_tint", "color_split"),
+    ("color_light_tint", "color_split"),
+    ("neural_intensity", "neural_rendering"),
+    ("neural_level", "neural_rendering"),
+    ("neural_scale", "neural_rendering"),
+    ("neural_style", "neural_rendering"),
+    ("neural_tone", "neural_rendering"),
+    ("neural_local_tone", "neural_rendering"),
+    ("neural_structure", "neural_rendering"),
+    ("neural_skin", "neural_rendering"),
+    ("neural_auto_mask", "neural_rendering"),
+    ("+rr_preset", "dlss_rr"),
+    ("+gas_rise_ms", "*keyboard_driving"),
+    ("+ds_trigger_strength", "+ds_triggers"),
+    ("+ds_trigger_aim", "+ds_triggers"),
+    ("+ds_trigger_shoot", "+ds_triggers"),
+    ("+ds_trigger_brake", "+ds_triggers"),
+    ("+ds_trigger_gas", "+ds_triggers"),
+    ("+ds_speaker_volume", "+ds_speaker"),
+    ("+ds_phone", "+ds_speaker"),
+    ("+ds_police_radio", "+ds_speaker"),
+    ("+ds_mute_button", "+ds_speaker"),
+    ("+ds_touch_speed", "+ds_touchpad"),
+    ("+ds_touch_invert", "+ds_touchpad"),
+    ("+ds_swipe_up", "+ds_touchpad"),
+    ("+ds_swipe_down", "+ds_touchpad"),
+    ("+ds_swipe_left", "+ds_touchpad"),
+    ("+ds_swipe_right", "+ds_touchpad"),
+    ("+ds_swipe_up_hold", "+ds_touchpad"),
+    ("+ds_swipe_down_hold", "+ds_touchpad"),
+    ("+ds_swipe_left_hold", "+ds_touchpad"),
+    ("+ds_swipe_right_hold", "+ds_touchpad"),
+];
+
+/// The rows that count with DLSS alone.
+const OF_DLSS: [&str; 3] = ["+dlss_preset", "dlss_rr", "neural_rendering"];
+
+/// Whether a row is off; false where what it has is not known.
+fn is_off(s: &State, item: Item) -> bool {
+    match item {
+        Item::Opt(o) => {
+            let opt = &s.opts[o];
+            value_of(opt).or_else(|| choices::default_value(opt)) == Some(0.0)
+        }
+        // (What the environment says is not the file's to tell.)
+        Item::Start(i) => !super::extra::fixed(i) && super::extra::STARTS[i].values[super::extra::current(s, i)].0 == "0",
+        Item::KeyboardDriving => !mouse::keyboard_driving_wanted(),
+        _ => false,
+    }
+}
+
+/// Why a row does nothing as the others stand, for one that can be set ahead all the same; none for one that does. The
+/// row is quieter for it.
+pub(super) fn idle(s: &State, item: Item) -> Option<String> {
+    let key = match item {
+        Item::Opt(o) => {
+            let opt = &s.opts[o];
+            if unused(s, opt) {
+                let key = if opt.def.key == "scaling_mode" { "look.res.unused_upscaler" } else { "look.res.needs_upscaler" };
+                return Some(t(key).to_owned());
+            }
+            if opt.def.key.starts_with("hdr_") && !leonida_gpu::hdr::hdr_active() {
+                return Some(t("status.hdr_inactive").to_owned());
+            }
+            opt.def.key.to_owned()
+        }
+        Item::Start(i) => format!("+{}", super::extra::STARTS[i].key),
+        _ => return None,
+    };
+    let needs = |name: &str| Some(leonida_core::i18n::format("look.idle.needs", &[&name]));
+    if OF_DLSS.contains(&key.as_str()) {
+        return if dlss_on(s) { None } else { needs("DLSS") };
+    }
+    let other = NEEDS.iter().find(|(row, _)| *row == key).and_then(|(_, other)| item_of(s, other))?;
+    if is_off(s, other) { needs(&label(s, other)) } else { None }
 }
 
 /// The name of the value this run has while the row's own waits ([`waits`]); none where it is not known.
@@ -1173,7 +1431,7 @@ fn waits(s: &State, item: Item) -> bool {
 
 /// How many settings wait for the next start, over every tab.
 pub(super) fn waiting(s: &State) -> usize {
-    tabs(s).iter().flat_map(rows).filter(|&i| waits(s, i)).count()
+    tabs(s).iter().flat_map(every_row).filter(|&i| waits(s, i)).count()
 }
 
 /// What is known of a row: when it applies, its default, the size it gives.
@@ -1211,6 +1469,9 @@ fn status(s: &State, item: Item) -> Vec<(String, Tone)> {
     if waits(s, item) {
         say(t("look.status.waits").to_owned(), Tone::Warn);
     }
+    if let Some(why) = idle(s, item) {
+        say(why, Tone::Warn);
+    }
     if let Item::Start(i) = item
         && super::extra::STARTS[i].key == "stream_budget"
     {
@@ -1225,9 +1486,20 @@ fn status(s: &State, item: Item) -> Vec<(String, Tone)> {
             if let (Some((text, _)), Some(var)) = (&opt.env, opt.def.env) {
                 say(leonida_core::i18n::format("look.status.fixed", &[&format!("{var}={text}")]), Tone::Warn);
             }
-            if unused(s, opt) {
-                let key = if opt.def.key == "scaling_mode" { "look.res.unused_upscaler" } else { "look.res.needs_upscaler" };
-                say(t(key).to_owned(), Tone::Warn);
+            if unused(s, opt) && opt.def.key == "upscaler_mode" {
+                // (The game's own size counts then, and it is elsewhere.)
+                let place = [t(page_of("scaling_mode").unwrap_or_default()), t("setting.scaling_mode.label")];
+                say(leonida_core::i18n::format("look.res.render_scale", &[&place[0], &place[1]]), Tone::Info);
+            }
+            if opt.def.target == Target::FrameGeneration
+                && let Some(c) = choices::of(s, item)
+                && dimmed(s, item, &c).contains(&true)
+            {
+                // Which of its values this card has: the others are faded.
+                let most = c.list.iter().filter(|x| menu::offered(s, o, menu::pick(x.raw))).count();
+                for text in most_words(most, leonida_gpu::slfg::most_times() == Some(2) && !unlocker_on(s)) {
+                    say(text, Tone::Info);
+                }
             }
             if s.manager.is_none() && opt.def.target.in_block() && !cfg!(test) {
                 say(t("menu.status.no_hooks").to_owned(), Tone::Warn);
@@ -1302,6 +1574,24 @@ fn budget_words(asked: Option<u64>, card: u64, starving: bool) -> Vec<String> {
         said.push(t("look.budget.starving").to_owned());
     }
     said
+}
+
+/// What is said of frame generation that goes no further than `most` times here, and where there is more to be had, where
+/// it `can_be_raised`.
+fn most_words(most: usize, can_be_raised: bool) -> Vec<String> {
+    use leonida_core::i18n::format;
+    let mut said = vec![format("status.fg_most", &[&most])];
+    if can_be_raised {
+        let page = t(page_of("+mfg_unlocker").unwrap_or_default());
+        said.push(format("status.fg_more_unlocker", &[&page, &t("look.start.mfg_unlocker.label")]));
+    }
+    said
+}
+
+/// Whether the MFG Unlocker is on, or not the menu's to turn on.
+fn unlocker_on(s: &State) -> bool {
+    super::extra::start("mfg_unlocker")
+        .is_none_or(|i| super::extra::fixed(i) || super::extra::STARTS[i].values[super::extra::current(s, i)].0 == "1")
 }
 
 /// Whether the picture is sharpened by the upscaler too: the final sharpening
@@ -1418,11 +1708,17 @@ fn upscaler_on(s: &State) -> bool {
     opt_of(s, "upscaler").and_then(value_of).is_none_or(|v| v != 0.0)
 }
 
-/// Whether the option does nothing as the others stand.
+/// Whether DLSS is the upscaler chosen, or the one this card has by itself.
+fn dlss_on(s: &State) -> bool {
+    let chosen = opt_of(s, "upscaler").and_then(|o| value_of(o).or_else(|| choices::default_value(o)));
+    chosen == Some(f64::from(leonida_gpu::dlss::DLSS))
+}
+
+/// Whether the option does nothing for the upscaler there is, or is not (its own is not sharpened).
 fn unused(s: &State, opt: &super::Opt) -> bool {
     match opt.def.key {
         "scaling_mode" => upscaler_on(s),
-        "upscaler_mode" => !upscaler_on(s),
+        "upscaler_mode" | "upscaler_sharpening" => !upscaler_on(s),
         _ => false,
     }
 }
@@ -1538,44 +1834,221 @@ mod tests {
             Item::KeyboardDriving => "*keyboard_driving".to_owned(),
             Item::Layout => "*layout".to_owned(),
             Item::KeyReset => "*key_reset".to_owned(),
+            Item::Fold(fold) => format!(">{}", FOLDS[fold].0),
             Item::Online(row) => format!("*online_{row:?}"),
         }
     }
 
-    /// Fewer tabs, and not one setting less: what the menu shows now is what
-    /// it showed, each once (the picture preset is the console row's PS5 Pro).
-    #[test]
-    fn no_setting_is_lost_with_the_tabs() {
-        let s = super::super::cards::tests::state(None);
-        let tabs = tabs(&s);
-        // Six tabs, and online play's (its rows are no settings the menu had) before the last.
-        assert_eq!(tabs.len(), 7);
-        assert_eq!(tabs[5].name, super::super::online::TAB);
-        assert!(rows(&tabs[5]).iter().all(|i| matches!(i, Item::Online(_))));
-        let mut now: Vec<String> =
-            tabs.iter().flat_map(rows).filter(|i| !matches!(i, Item::Online(_))).map(|i| notation(&s, i)).collect();
-        now.push("picture_preset".to_owned());
-        assert!(!now.iter().any(|k| k == "sync_interval"), "it does nothing under a frame-rate cap");
-        // (By the card of the PC the tests run on.)
-        assert_eq!(now.iter().any(|k| k == "sharp_at_speed"), super::super::large_card());
-        now.retain(|k| k != "sharp_at_speed");
+    /// What the menu had before its pages were put together, with the options read from the table and every button and key.
+    fn had_before(s: &State) -> Vec<String> {
         let untested = s.opts.iter().filter(|o| o.def.page == Page::Untested).map(|o| o.def.key.to_owned());
         let buttons = super::super::extra::STARTS.iter().filter(|s| s.key.starts_with("pad_")).map(|s| format!("+{}", s.key));
         let keys = mouse::CONTROLS.iter().map(|m| format!("={}", m.key)).chain(buttons);
         let mut before: Vec<String> = BEFORE.iter().map(|k| (*k).to_owned()).chain(untested).chain(keys).collect();
-        now.sort_unstable();
         before.sort_unstable();
-        assert_eq!(now, before);
-        assert!(!tabs.iter().any(|t| t.sections.iter().any(|s| s.title == "look.section.other")), "every tested one has its place");
+        before
+    }
+
+    /// `found` as [`had_before`] has it: without the rows that are no settings, and with the picture preset, which is the
+    /// console row's PS5 Pro.
+    fn settings_of(s: &State, found: impl IntoIterator<Item = Item>) -> Vec<String> {
+        let found = found.into_iter().filter(|i| !matches!(i, Item::Online(_) | Item::Fold(_)));
+        let mut now: Vec<String> = found.map(|i| notation(s, i)).collect();
+        now.push("picture_preset".to_owned());
+        // (By the card of the PC the tests run on.)
+        assert_eq!(now.iter().any(|k| k == "sharp_at_speed"), super::super::large_card());
+        now.retain(|k| k != "sharp_at_speed");
+        now.sort_unstable();
+        now
+    }
+
+    /// Not one setting less: what the menu has now, in sight or under a row that opens, is what it had, each once.
+    #[test]
+    fn no_setting_is_lost_with_the_tabs() {
+        let mut s = super::super::cards::tests::state(None);
+        let shut = tabs(&s);
+        // Seven tabs, and online play's (its rows are no settings the menu had) before the last.
+        assert_eq!(shut.len(), 8);
+        assert_eq!(shut[6].name, super::super::online::TAB);
+        assert!(rows(&shut[6]).iter().all(|i| matches!(i, Item::Online(_))));
+        let now = settings_of(&s, shut.iter().flat_map(every_row));
+        assert!(!now.iter().any(|k| k == "sync_interval"), "it does nothing under a frame-rate cap");
+        assert_eq!(now, had_before(&s));
+        open_all(&mut s);
+        let open = tabs(&s);
+        assert_eq!(settings_of(&s, open.iter().flat_map(rows)), now, "opened, all of them are in sight");
+        assert!(open.iter().flat_map(|t| &t.sections).all(|s| s.kept.is_empty()));
+        assert!(!open.iter().any(|t| t.sections.iter().any(|s| s.title == "look.section.other")), "every tested one has its place");
         // The console row does have the picture preset.
         let c = choices::of(&s, Item::Console).expect("its values");
         assert_eq!(c.list.last().map(|c| c.name.as_str()), Some("PS5 Pro"));
     }
 
+    /// The same with the keys alone, as a player gets to them: down each page, what keeps others opened on the way.
+    #[test]
+    fn the_keys_get_to_every_setting() {
+        let mut s = super::super::cards::tests::state(None);
+        let mut found = Vec::new();
+        for tab in 0..tabs(&s).len() {
+            assert_eq!(s.menu.look.tab, tab);
+            if on_online(&s) {
+                act_on(&mut s, NEXT_PAGE);
+                continue;
+            }
+            let mut at = 0;
+            loop {
+                let item = picked(&s).expect("a row");
+                found.push(item);
+                if let Item::Fold(fold) = item {
+                    act_on(&mut s, if at % 2 == 0 { CONFIRM } else { RIGHT });
+                    assert!(is_open(&s, fold) && picked(&s) == Some(item), "the cursor stays on it");
+                }
+                act_on(&mut s, DOWN);
+                at += 1;
+                if s.menu.look.row[tab] == 0 {
+                    break;
+                }
+                assert_eq!(s.menu.look.row[tab], at);
+            }
+            act_on(&mut s, NEXT_PAGE);
+        }
+        assert_eq!(s.menu.look.tab, 0, "round to the first page");
+        assert_eq!(settings_of(&s, found), had_before(&s));
+    }
+
+    /// Few rows to a heading, and few on the last page: what is long is under a row that opens.
+    #[test]
+    fn no_page_begins_as_a_long_list() {
+        let s = super::super::cards::tests::state(None);
+        let tabs = tabs(&s);
+        for tab in tabs.iter().filter(|t| t.name != super::super::online::TAB) {
+            for section in &tab.sections {
+                assert!(section.items.len() <= 8, "{} {}: {}", tab.name, section.title, section.items.len());
+            }
+        }
+        let last = tabs.last().expect("the last page");
+        assert_eq!(last.name, "look.tab.advanced");
+        assert!(rows(last).len() <= 20, "{}", rows(last).len());
+    }
+
+    /// Shut again, a row keeps its own; a value changed there is told by its dot, waits as any other, and goes back with
+    /// the page.
+    #[test]
+    fn what_a_shut_row_keeps_still_counts() {
+        let mut s = super::super::cards::tests::state(None);
+        let of = |s: &State, key: &str| s.opts.iter().position(|o| o.def.key == key).expect("the option");
+        let place = |s: &State, item: Item| {
+            let tabs = tabs(s);
+            tabs.iter().enumerate().find_map(|(t, tab)| Some((t, rows(tab).iter().position(|&i| i == item)?)))
+        };
+        // The see-through surfaces' shadows: one of those nobody has checked, set at the next start here.
+        let (tab, row) = {
+            let fold = FOLDS.iter().position(|f| f.0 == UNTESTED[1]).unwrap();
+            place(&s, Item::Fold(fold)).expect("the shadows' row")
+        };
+        let o = of(&s, "shadow_alpha_shadow_quality");
+        let waited = waiting(&s);
+        select(&mut s, tab, row);
+        assert_eq!(place(&s, Item::Opt(o)), None);
+        act_on(&mut s, CONFIRM);
+        let opened = place(&s, Item::Opt(o)).expect("in sight");
+        assert!(opened.0 == tab && opened.1 > row);
+        s.opts[o].wanted = Some(0);
+        act_on(&mut s, LEFT);
+        assert_eq!((place(&s, Item::Opt(o)), picked(&s)), (None, Some(rows(&tabs(&s)[tab])[row])));
+        let dot = |s: &State| {
+            let tabs = tabs(s);
+            let section = tabs[tab].sections.iter().find(|section| section.items.contains(&rows(&tabs[tab])[row])).unwrap();
+            keeps_a_change(s, section, rows(&tabs[tab])[row])
+        };
+        assert!(dot(&s));
+        assert_eq!(waiting(&s), waited + 1, "no hook in a test: it waits for the next start");
+        act_on(&mut s, RESET_ALL);
+        act_on(&mut s, CONFIRM);
+        assert_eq!((s.opts[o].wanted, dot(&s), waiting(&s)), (None, false, waited));
+    }
+
+    /// A text that sends the player to a row of the menu names it and its page as the menu does, in every language: they
+    /// are given to it ([`page_of`]), and no text has such a name written in it, which a change of the pages would leave
+    /// wrong.
+    #[test]
+    fn a_text_that_sends_to_a_row_names_one_that_is_there() {
+        // The text, the row it is about, the row's name, and which of its places the page's and the row's names take.
+        let sent = [
+            ("recommend.advice.heap", "*heap", "look.heap.label", 1, 2),
+            ("recommend.advice.amd_menus", "+card_budget", "look.start.card_budget.label", 2, 0),
+            ("recommend.advice.amd_menus", "+stream_budget", "look.start.stream_budget.label", 2, 1),
+            ("notice.budget.menu", "+stream_budget", "look.start.stream_budget.label", 1, 2),
+            ("status.fg_sl_no_frames", "+fg_backend", "look.start.fg_backend.label", 0, 1),
+            ("status.fg_sl_remembered", "+fg_backend", "look.start.fg_backend.label", 0, 1),
+            ("status.fg_more_unlocker", "+mfg_unlocker", "look.start.mfg_unlocker.label", 0, 1),
+            ("look.res.render_scale", "scaling_mode", "setting.scaling_mode.label", 0, 1),
+        ];
+        assert_eq!(page_of("+card_budget"), page_of("+stream_budget"), "one page is named for the two");
+        let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../locales");
+        let mut languages = 0;
+        for file in std::fs::read_dir(folder).unwrap().map(|f| f.unwrap().path()) {
+            let all = std::fs::read_to_string(&file).unwrap();
+            let line = |key: &str| {
+                let at = all.find(&format!("\"{key}\": \"")).unwrap_or_else(|| panic!("{file:?}: {key}")) + key.len() + 5;
+                all[at..at + all[at..].find("\",").unwrap()].to_owned()
+            };
+            for (text, row, name, page_at, name_at) in sent {
+                let page = page_of(row).unwrap_or_else(|| panic!("{text}: {row} is on no page"));
+                // (The two crates under this one cannot ask: theirs is written in them.)
+                assert!(text.starts_with("recommend.") || text.starts_with("look.") || page == "look.tab.advanced", "{text}");
+                assert!(!line(page).is_empty() && !line(name).is_empty());
+                let text = line(text);
+                for at in [page_at, name_at] {
+                    assert!(text.contains(&format!("{{{at}}}")), "{file:?}: {text}");
+                }
+                // (In the middle of a sentence, a name with a colon breaks it in two.)
+                let [page, name] = [page, name].map(&line);
+                assert!(![page, name].iter().any(|n| n.contains([':', '\u{ff1a}'])), "{file:?}: {text}");
+            }
+            languages += 1;
+            if !file.ends_with("en.json") {
+                continue;
+            }
+            // The words of a place, in the language the others are made from: only where it is right there, or no place of
+            // the menu's. (The Online tab's pages speak for themselves.)
+            let beside = [
+                "cards.page", "cards.reset_tab", "look.reset.title", "look.reset.text", "look.layout.about", "look.style.about",
+                "look.style_reset.about", "setting.color_split.about", "setting.frame_pacer.about", "status.neural_paused",
+                "setting.no_letterbox.about", "setting.texture_level_bias.about", "recommend.advice.ram16",
+                "recommend.advice.amd_menus",
+            ];
+            for (key, text) in all.lines().filter_map(|l| l.trim().strip_prefix('"')?.split_once("\": \"")) {
+                let mut words = text.split(|c: char| !c.is_alphabetic()).map(str::to_lowercase);
+                let place = words.any(|w| matches!(w.as_str(), "tab" | "tabs" | "row" | "rows" | "below" | "page"));
+                assert!(!place || key.starts_with("online.") || beside.contains(&key), "{key}: {text}");
+            }
+        }
+        assert_eq!(languages, 11);
+        // And as the player reads them.
+        use super::super::recommend::Advice;
+        for (advice, names) in [
+            (Advice::Heap(1024), vec!["look.tab.advanced", "look.heap.label"]),
+            (Advice::AmdMenus, vec!["look.tab.advanced", "look.start.card_budget.label", "look.start.stream_budget.label"]),
+        ] {
+            let said = advice.text();
+            assert!(!said.contains('{') && names.iter().all(|n| said.contains(t(n))), "{said}");
+        }
+        // The one that says how to have more frames says where, and only where there are more to be had.
+        assert_eq!(most_words(2, false), [leonida_core::i18n::format("status.fg_most", &[&2])]);
+        let said = most_words(2, true);
+        assert!(said.len() == 2 && said[1].contains(t("look.start.mfg_unlocker.label")), "{said:?}");
+        let mut s = super::super::cards::tests::state(None);
+        assert!(!unlocker_on(&s));
+        super::super::extra::set(&mut s, super::super::extra::start("mfg_unlocker").unwrap(), 1);
+        assert!(unlocker_on(&s));
+    }
+
     /// Every text of the menu's own is in the catalogs: none is shown as its key.
     #[test]
     fn every_row_and_section_has_its_words() {
-        let s = super::super::cards::tests::state(None);
+        let mut s = super::super::cards::tests::state(None);
+        open_all(&mut s);
         for tab in tabs(&s) {
             assert!(leonida_core::i18n::lookup(tab.name).is_some(), "{}", tab.name);
             for section in &tab.sections {
@@ -1584,6 +2057,13 @@ mod tests {
                 for &item in &section.items {
                     for text in [label(&s, item), about(&s, item)] {
                         assert!(!text.is_empty() && !text.starts_with("look.") && !text.starts_with("setting."), "{text}");
+                    }
+                    // (Else the row has the English of the table, in every language.)
+                    if let Item::Opt(o) = item {
+                        for part in ["label", "about"] {
+                            let key = format!("setting.{}.{part}", s.opts[o].def.key);
+                            assert!(leonida_core::i18n::lookup(&key).is_some(), "{key}");
+                        }
                     }
                 }
             }
@@ -1609,22 +2089,23 @@ mod tests {
     #[test]
     fn the_picture_before_is_held_on_its_tab() {
         let mut s = super::super::cards::tests::state(None);
-        let all = rows(&tabs(&s)[0]);
+        let tab = tabs(&s).iter().position(|t| t.name == "look.tab.colors").expect("their tab");
+        let all = rows(&tabs(&s)[tab]);
         let place = |item: Item| all.iter().position(|&i| i == item).expect("its row");
         let option = |s: &State, key: &str| Item::Opt(s.opts.iter().position(|o| o.def.key == key).expect("the option"));
-        let (upscaler, grain) = (option(&s, "upscaler"), option(&s, "color_grain"));
-        select(&mut s, 0, place(upscaler));
-        assert!(held_to_compare(&s, menu::COMPARE) && !held_to_compare(&s, CONFIRM) && !held_to_compare(&s, 0));
-        assert!(!on_picture_look(&s));
-        select(&mut s, 0, place(grain));
-        assert!(on_picture_look(&s) && !held_to_compare(&s, CONFIRM));
-        select(&mut s, 0, place(Item::Compare));
+        let (gamma, grain) = (option(&s, "gamma"), option(&s, "color_grain"));
+        for row in [gamma, grain] {
+            select(&mut s, tab, place(row));
+            assert!(held_to_compare(&s, menu::COMPARE) && !held_to_compare(&s, CONFIRM) && !held_to_compare(&s, 0));
+            assert!(on_picture_look(&s));
+        }
+        select(&mut s, tab, place(Item::Compare));
         assert!(on_picture_look(&s) && held_to_compare(&s, CONFIRM));
         // A press on it changes nothing.
         act_on(&mut s, CONFIRM);
         assert!(s.menu.look.choosing.is_none() && s.menu.note.is_none());
-        select_tab(&mut s, 1);
-        assert!(!held_to_compare(&s, menu::COMPARE | CONFIRM));
+        select_tab(&mut s, 0);
+        assert!(!held_to_compare(&s, menu::COMPARE | CONFIRM) && !on_picture_look(&s));
     }
 
     /// A 24 GB card with 2000 MB, what one player had: the row says what is wrong with it. None said of what fits, nor
@@ -1642,7 +2123,10 @@ mod tests {
     #[test]
     fn the_keys_tab_has_every_control_once() {
         let (_, sections) = LAYOUT.iter().find(|(tab, _)| *tab == "look.tab.keys").expect("the keys tab");
-        let mut there: Vec<&str> = sections.iter().flat_map(|(_, keys)| keys.iter()).filter_map(|k| k.strip_prefix('=')).collect();
+        let on_it = sections.iter().flat_map(|(_, keys)| keys.iter());
+        let kept = on_it.clone().filter_map(|k| k.strip_prefix('>')).flat_map(|k| FOLDS.iter().filter(move |f| f.0 == k));
+        let all = on_it.chain(kept.flat_map(|f| f.2.iter()));
+        let mut there: Vec<&str> = all.filter_map(|k| k.strip_prefix('=')).collect();
         let mut wanted: Vec<&str> = mouse::CONTROLS.iter().map(|m| m.key).collect();
         there.sort_unstable();
         wanted.sort_unstable();

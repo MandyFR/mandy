@@ -187,6 +187,12 @@ fn of_pick(opt: &Opt, pick: super::Pick) -> Choices {
     }
 }
 
+/// Whether a start option's values are things to pick from, of which none is more than another: a button of the pad, where
+/// a sound comes out.
+fn names_things(key: &str) -> bool {
+    key == "ds_speaker" || ["pad_", "ds_swipe_", "ds_edge_"].iter().any(|start| key.starts_with(start))
+}
+
 /// A start option's values, its first one its default.
 fn of_start(s: &State, i: usize) -> Choices {
     of_start_from(s, i, extra::least_mb(extra::STARTS[i].key))
@@ -219,7 +225,12 @@ pub(super) fn of_start_from(s: &State, i: usize, least: u64) -> Choices {
             let n = |c: &Choice| value(c).parse::<f64>().unwrap_or(0.0);
             n(a).total_cmp(&n(b))
         });
-        control = if list.len() == 2 { Control::Switch } else { Control::Slider };
+        control = match list.len() {
+            2 => Control::Switch,
+            // (Kept as numbers, and no amounts.)
+            _ if names_things(o.key) => Control::Choice,
+            _ => Control::Slider,
+        };
     } else if o.key == "ds_trigger_strength" {
         list.reverse();
         control = Control::Level { from: 0 };
@@ -294,6 +305,7 @@ pub(super) fn of(s: &State, item: Item) -> Option<Choices> {
         | Item::Compare
         | Item::LookReset
         | Item::Bind(_)
+        | Item::Fold(_)
         | Item::Online(_) => return None,
     })
 }
@@ -319,6 +331,22 @@ mod tests {
 
     fn names(c: &Choices) -> Vec<&str> {
         c.list.iter().map(|c| c.name.as_str()).collect()
+    }
+
+    /// A slider is for amounts: the names on it are numbers, or levels from one end to the other; a button of the pad is
+    /// picked from a list.
+    #[test]
+    fn a_button_is_no_amount() {
+        let s = super::super::cards::tests::state(None);
+        let mut listed = 0;
+        for (i, start) in extra::STARTS.iter().enumerate() {
+            let c = of_start(&s, i);
+            let button = start.values.iter().any(|v| v.1 == "look.pad.left" || v.1 == "look.speaker.pad");
+            listed += usize::from(button);
+            assert_eq!(names_things(start.key), button, "{}", start.key);
+            assert!(!button || c.control == Control::Choice, "{}: {:?}", start.key, c.control);
+        }
+        assert!(listed > 64, "{listed}");
     }
 
     /// Every value of every option can be chosen, whatever its default is.

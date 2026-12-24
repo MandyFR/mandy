@@ -25,8 +25,8 @@ Console titles expect a 16 GB **Unified Memory Architecture (UMA)** where CPU an
 
 ### 3. How do I go Fullscreen?
 - The game starts in Borderless Fullscreen by default.
-- Press **`Alt + Enter`** at any time in-game to toggle between Borderless Fullscreen and a window; the choice is kept for the next start (also in **`F1` → `Window mode`**).
-- If you had picked a window when it was the default, nothing was saved for it, so the game starts borderless once after the update: pick the window again (**`F1` → `Window mode`** or **`Alt + Enter`**) and it is kept from then on.
+- Press **`Alt + Enter`** at any time in-game to toggle between Borderless Fullscreen and a window; the choice is kept for the next start (also in **`F1` → Display → `Display mode`**).
+- If you had picked a window when it was the default, nothing was saved for it, so the game starts borderless once after the update: pick the window again (**`F1` → Display → `Display mode`** or **`Alt + Enter`**) and it is kept from then on.
 - To always start in a window, set `$env:LEONIDA_DISPLAY_MODE = 'windowed'` (for example inside `Leonida\bin\launch.ps1`).
 
 ---
@@ -67,7 +67,7 @@ Two possibilities:
 
 ### 7. How do I switch between Gamepad and Keyboard/Mouse?
 - **Automatic (default, `LEONIDA_CONTROLS=auto`):** Both controller and keyboard/mouse work at the same time — just press a button on your controller or move the mouse. Direct 1:1 mouse camera (`LEONIDA_MOUSE_CAMERA=direct`) is on by default in `v1.1.10+` (set `LEONIDA_MOUSE_CAMERA=stick` to restore emulated right-stick).
-- **Force Gamepad-only or KBM-only:** Pick **Input mode** (`Auto` / `Keyboard & Mouse` / `Gamepad`) under **`F1` → Controls → Controller** (takes effect on next start), or set `$env:LEONIDA_CONTROLS = 'pad'` (or `'mnk'`) in `Leonida\bin\launch.ps1`. You can also choose button prompt icons (`Auto`, `Xbox`, `PlayStation`, `Keys`) right beside it in `F1`.
+- **Force Gamepad-only or KBM-only:** Pick **What you play with** (`Auto` / `Keyboard & Mouse` / `Gamepad`) under **`F1` → Controls → Controller** (takes effect on next start), or set `$env:LEONIDA_CONTROLS = 'pad'` (or `'mnk'`) in `Leonida\bin\launch.ps1`. You can also choose button prompt icons (`Auto`, `Xbox`, `PlayStation`, `Keys`) right beside it in `F1`.
 
 ---
 
@@ -85,7 +85,7 @@ Two possibilities:
 ---
 
 ### 10. Can I disable lens flares or the vignette effect?
-The vignette while aiming and at speed: yes. Turn on **No vignette** in `F1` (Display, Image section; `no_vignette` in `settings.ini`) or set `LEONIDA_NO_VIGNETTE=1`, then restart the game: the dark edges the title adds when you aim or go fast are left out, and the exposure no longer shifts at those moments. It is off by default. The same option also leaves out the faint vignette the final picture always has (its shaders are translated without it, a few seconds the first time). The part while aiming and at speed needs game build 1.0.2.1.
+The vignette while aiming and at speed: yes. Turn on **No vignette** in `F1` (Quality, Effects; `no_vignette` in `settings.ini`) or set `LEONIDA_NO_VIGNETTE=1`, then restart the game: the dark edges the title adds when you aim or go fast are left out, and the exposure no longer shifts at those moments. It is off by default. The same option also leaves out the faint vignette the final picture always has (its shaders are translated without it, a few seconds the first time). The part while aiming and at speed needs game build 1.0.2.1.
 
 There is currently no confirmed setting that disables the title's lens-flare effects. The settings menu exposes an **Untested** option named **Lens flare resolution shift** (`lens_flares_screen_res_div_exponent`, values `0`–`4`); its description says it divides the flare resolution by a power of two. This is a resolution control, not an on/off switch, and the project marks it untested, so it is not a verified fix for HDR or frame-generation artifacts. If you experiment with it, change only this value at a time and restore the original value if the image gets worse. For a useful bug report, include the Leonida build, GPU/driver, HDR state, frame-generation mode, and a comparison with HDR or frame generation disabled.
 

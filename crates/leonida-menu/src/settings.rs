@@ -100,7 +100,7 @@ pub enum Control {
     Button,
     /// The one thing a page is for: the launcher's filled button.
     Main,
-    /// More rows under this one, shown or not: quieter than a setting, with the chevron of the launcher's lists.
+    /// More rows under this one, shown or not, with the chevron of the launcher's lists.
     Fold { open: bool },
     /// A key bound to a control.
     Key,
@@ -125,6 +125,9 @@ pub struct Setting {
     pub disabled: Vec<bool>,
     /// Leonida: a few quiet words under its name, such as when a change applies; [`Tone::Warn`] where the value waits.
     pub under: Option<(String, Tone)>,
+    /// Leonida: it does nothing as the other settings stand (`under` says why): its name is quieter. It can be set all
+    /// the same.
+    pub idle: bool,
 }
 
 impl Setting {
@@ -240,8 +243,11 @@ pub struct MenuView {
     pub detail: Option<Detail>,
     /// What the mouse is over.
     pub hover: Option<Spot>,
-    /// The first entry shown, when the wheel moved the list (else the list follows the picked one).
+    /// The first entry shown, while the list is held where it is (what the pointer is on does not go away under it): as
+    /// long as the picked one is in view there.
     pub first: Option<usize>,
+    /// Leonida: where the list is else, as near to this first entry as the picked one lets it be.
+    pub from: usize,
     /// Leonida: the keys that set the row's value and the whole page back to their defaults (none: no such keys, and no
     /// button for the page).
     pub reset_keys: Option<ResetKeys>,
@@ -523,17 +529,31 @@ fn fits_from(heights: &[f32], first: usize, room: f32) -> usize {
 }
 
 /// The first of `heights` (each with its gap) to show so that `selected`
-/// is in a window `room` high, and the one after the last shown.
-pub fn window(heights: &[f32], selected: Option<usize>, room: f32) -> (usize, usize) {
+/// is in a window `room` high, and the one after the last shown: from the entry `from` on where that shows it, else no
+/// further from there than it takes.
+pub fn window(heights: &[f32], from: usize, selected: Option<usize>, room: f32) -> (usize, usize) {
+    let (first, last) = window_from(heights, from, room);
     let Some(sel) = selected.filter(|&s| s < heights.len()) else {
-        return (0, fits_from(heights, 0, room));
+        return (first, last);
     };
-    // From the top while the picked one shows; else the first that shows it at the bottom, and a heading before it.
-    if fits_from(heights, 0, room) > sel {
-        return (0, fits_from(heights, 0, room));
+    // Up: the one before it too, its heading perhaps.
+    if first > 0 && sel <= first {
+        let first = if sel > 0 && heights[sel - 1] + heights[sel] <= room { sel - 1 } else { sel };
+        return (first, fits_from(heights, first, room));
     }
-    let mut first = sel;
+    // Down: the two after it too, as long as they leave it half of the room. What comes next is seen before the cursor is
+    // there, and so is what a row that opens others has just shown.
+    let mut end = sel + 1;
     let mut used = heights[sel];
+    while end < heights.len() && end < sel + 3 && used + heights[end] <= room / 2.0 {
+        used += heights[end];
+        end += 1;
+    }
+    if last >= end {
+        return (first, last);
+    }
+    // The first that shows the last of them at the bottom, and a heading before it.
+    let mut first = sel;
     while first > 0 && used + heights[first - 1] <= room {
         first -= 1;
         used += heights[first];
@@ -541,7 +561,7 @@ pub fn window(heights: &[f32], selected: Option<usize>, room: f32) -> (usize, us
     (first, fits_from(heights, first, room))
 }
 
-/// The window from `first` (the wheel's), no further down than where the last entry still ends the window.
+/// The window from `first` on, no further down than where the last entry still ends the window.
 pub fn window_from(heights: &[f32], first: usize, room: f32) -> (usize, usize) {
     let mut lowest = heights.len();
     let mut used = 0.0;
@@ -866,9 +886,14 @@ fn paint_list(c: &mut Canvas, f: &Fonts, s: f32, view: &MenuView, b: Rect, layou
     c.outline(b, R_PANEL * s, 1.0, ink::LINE);
     let inner = b.inset(PANEL_PAD * s);
     let heights: Vec<f32> = view.entries.iter().map(|e| entry_height(e, f, s, inner.w() - 4.0 * s)).collect();
-    let (first, last) = match view.first {
-        Some(first) => window_from(&heights, first, inner.h()),
-        None => window(&heights, view.selected, inner.h()),
+    let held = view.first.map(|first| window_from(&heights, first, inner.h()));
+    let (first, last) = held
+        .filter(|&(first, last)| view.selected.is_none_or(|s| (first..last).contains(&s)))
+        .unwrap_or_else(|| window(&heights, view.from, view.selected, inner.h()));
+    // (No heading at the foot without a row of its own.)
+    let last = match view.entries[..last].last() {
+        Some(Entry::Group(..)) if last < view.entries.len() && last > first + 1 => last - 1,
+        _ => last,
     };
     layout.list = Some(b);
     (layout.first, layout.last) = (first, last);
@@ -1296,7 +1321,7 @@ fn paint_setting(
     let dot = if setting.changed { 17.0 * s } else { 0.0 };
     let room = control - 18.0 * s - left;
     let label = fit(f.label, &setting.label, (room - dot).max(40.0 * s));
-    let ink = if matches!(setting.control, Control::Fold { .. }) && !lit { ink::MUTED } else { ink::TEXT };
+    let ink = if setting.idle && !lit { ink::MUTED } else { ink::TEXT };
     // (Two lines are in the middle of the row together.)
     let mid = if setting.under.is_some() { (mid - 8.0 * s).round() } else { mid };
     let end = c.text(f.label, left, baseline(f.label, mid - 10.0 * s, 20.0 * s), &label, ink);
@@ -1563,6 +1588,57 @@ mod tests {
         }
     }
 
+    /// A list that is cut under a heading leaves the heading for the next screenful.
+    #[test]
+    fn no_heading_is_alone_at_the_foot() {
+        let mut v = view();
+        let row = |name: &str| Entry::Setting(Setting { label: name.to_owned(), ..Default::default() });
+        v.entries = (0..40)
+            .map(|i| if i % 4 == 0 { Entry::Group(format!("Group {i}"), String::new()) } else { row("Row") })
+            .collect();
+        for selected in (0..40).filter(|i| i % 4 != 0) {
+            v.selected = Some(selected);
+            let layout = laid(&v, 1.0);
+            assert!((layout.first..layout.last).contains(&selected));
+            let foot = &v.entries[layout.last - 1];
+            assert!(matches!(foot, Entry::Setting(_)), "{selected}: {}..{}", layout.first, layout.last);
+        }
+    }
+
+    /// Held, the list stays whichever row in view is picked; one that is not in view is gone to all the same.
+    #[test]
+    fn a_held_list_stays_where_it_is() {
+        let mut v = view();
+        v.entries = (0..40).map(|i| Entry::Setting(Setting { label: format!("Row {i}"), ..Default::default() })).collect();
+        (v.first, v.selected) = (Some(12), Some(12));
+        let layout = laid(&v, 1.0);
+        assert_eq!(layout.first, 12);
+        for picked in layout.first..layout.last {
+            v.selected = Some(picked);
+            assert_eq!(laid(&v, 1.0).cards, layout.cards, "{picked}");
+        }
+        v.selected = Some(35);
+        let layout = laid(&v, 1.0);
+        assert!((layout.first..layout.last).contains(&35));
+    }
+
+    /// The name of a row that does nothing for now is quieter, and nothing else of it moves.
+    #[test]
+    fn an_idle_row_is_quieter_and_stays_where_it_was() {
+        let mut v = view();
+        v.selected = None;
+        let mut fonts = Type::new(Box::new(Dots));
+        let (before, _, there) = paint_scaled(&v, 1.0, &mut fonts);
+        for entry in &mut v.entries {
+            if let Entry::Setting(setting) = entry {
+                setting.idle = true;
+            }
+        }
+        let (after, _, still) = paint_scaled(&v, 1.0, &mut fonts);
+        assert_eq!(there, still);
+        assert_ne!(before.px, after.px);
+    }
+
     #[test]
     fn segmented_controls_take_six_short_choices_at_most() {
         assert!(segmented_fits(&[40.0; 6], 2.0, 300.0));
@@ -1574,14 +1650,34 @@ mod tests {
     #[test]
     fn the_window_keeps_the_picked_row_in_view() {
         let h = [10.0; 20];
-        assert_eq!(window(&h, None, 55.0), (0, 5));
-        assert_eq!(window(&h, Some(3), 55.0), (0, 5));
-        // Further down: the picked one is the last shown.
-        assert_eq!(window(&h, Some(12), 55.0), (8, 13));
-        assert_eq!(window(&h, Some(19), 55.0), (15, 20));
+        let top = |h: &[f32], selected, room| window(h, 0, selected, room);
+        assert_eq!(top(&h, None, 55.0), (0, 5));
+        assert_eq!(top(&h, Some(3), 55.0), (0, 5));
+        // Further down: the picked one, and what comes after it.
+        assert_eq!(top(&h, Some(4), 55.0), (1, 6));
+        assert_eq!(top(&h, Some(12), 55.0), (9, 14));
+        assert_eq!(top(&h, Some(19), 55.0), (15, 20));
+        assert_eq!(top(&h, Some(12), 105.0), (5, 15), "two of them where there is room");
+        // From where the list is: not moved for one in view, and no more than it takes for another.
+        assert_eq!(window(&h, 7, Some(9), 55.0), (7, 12));
+        assert_eq!(window(&h, 7, Some(12), 55.0), (9, 14));
+        assert_eq!(window(&h, 7, Some(4), 55.0), (3, 8), "up, with the one before it");
+        assert_eq!(window(&h, 7, None, 55.0), (7, 12));
+        // Down and up again, it is in view at every step, and the list goes with it row by row.
+        for from in 0..20 {
+            for room in [15.0, 25.0, 55.0, 105.0] {
+                let mut was: Option<usize> = None;
+                for sel in 0..20 {
+                    let (first, end) = window(&h, from, Some(sel), room);
+                    assert!((first..end).contains(&sel), "{from} {sel} {room}: {first} {end}");
+                    assert!(was.is_none_or(|was| was.abs_diff(first) <= 1), "{from} {sel} {room}: {was:?} {first}");
+                    was = Some(first);
+                }
+            }
+        }
         // Mixed heights.
         let mixed = [5.0, 20.0, 20.0, 5.0, 20.0, 20.0];
-        let (first, end) = window(&mixed, Some(5), 45.0);
+        let (first, end) = window(&mixed, 0, Some(5), 45.0);
         assert!(first <= 5 && end == 6, "{first} {end}");
     }
 
@@ -1906,7 +2002,7 @@ mod tests {
                 let mut v = view();
                 v.lang = lang;
                 v.device = device;
-                // Seven pages, as many as the menu is to have.
+                // Seven pages (the host has a test of its own names).
                 v.pages = ["Picture", "Lighting", "Display", "Controls", "Tools", "Memory", "Advanced"].map(t).to_vec();
                 v.page = 6;
                 v.live = Some(Live { fps: Some(62.0), vram: Some((5_870, 7_680)) });

@@ -121,7 +121,7 @@ Match the **`+0x...`** offset after `dll` to the table below:
 - **Exact Cause:** On older builds, changing `resolution` away from the console preset's native output size (`3840x2160` on `series-x.cmd`, `1920x1080` on `series-s.cmd`) asserted the UI render-target pool check at `+0x247af2d`. Current builds automatically patch the retail UI pool (`+0x247AD4A` / `+0x247AD45`) for supported presets (`2560x1440`, `1920x1080`, `1664x936`, `1280x720`, plus `3440x1440` and `5120x1440`), so this error now only triggers on older versions or unsupported custom dimensions.
 - **Fix:**
   1. Update to a recent build that supports `2560x1440` / `1440p`, `1920x1080` / `1080p`, `1664x936` / `936p`, and `1280x720` / `720p` on Series X, or delete `resolution = ...` from `Leonida\data\7952987A\settings.ini` to reset to console default.
-  2. You can also keep output resolution higher and lower **`Upscaler Scale`** in the `F1` menu (`Quality` / `Balanced` / `Performance`) to reduce internal rendering load.
+  2. You can also keep output resolution higher and lower the **Upscaling mode** in the `F1` menu (`Quality` / `Balanced` / `Performance`) to reduce internal rendering load.
   3. For **21:9 / 32:9 Ultrawide**, leave `resolution` at `default` (the screen's own size) or choose a wide size; a size the game cannot be given is said in `play.log` (`resolution: … cannot be given to the game`) and another taken.
 
 ### `+0x2473e88` — Crashes Seconds After the First Frame, at a High Render Size
@@ -182,7 +182,7 @@ Match the **`+0x...`** offset after `dll` to the table below:
   - If the screen stays grey/black for minutes with audio playing but no picture ever appearing (no logos, no menu), that is a different fault — attach `zip-logs` (see How to Report a Bug Properly below) instead of deleting the cache.
 - **1440p Monitor Shows a White Picture in Borderless Fullscreen on `series-x.cmd`:**
   - Known quirk when stretching a `3840x2160` Series X swapchain borderless over certain `2560x1440` displays (opening the pause menu temporarily restores it). Borderless is the default start, so this can show without pressing anything.
-  - **Workaround:** Play in a window (Windows DWM scales it cleanly without white-out): press `Alt+Enter`, pick it in **`F1` → `Window mode`** (both are kept for the next start), or set `LEONIDA_DISPLAY_MODE=windowed`. Or run `series-s.cmd`.
+  - **Workaround:** Play in a window (Windows DWM scales it cleanly without white-out): press `Alt+Enter`, pick it in **`F1` → Display → `Display mode`** (both are kept for the next start), or set `LEONIDA_DISPLAY_MODE=windowed`. Or run `series-s.cmd`.
 - **Missing Voices / Audio During Phone Calls:**
   - **Fixed in [`v2026.12.05-enhanced-v5`](https://git.leonida.now/leonida/mandy/releases/latest)+** — ported full `DECODE_CONVERT_OPUS` and `CONVERT_PCM` sample-rate conversion (`xapu.dll`) along with XMA2 overlap-buffer carry/resume (`acphal.dll` / `leonida-formats`). Replace `Leonida\bin\leonida.exe` with the latest release.
   - *(Note: if the caller icon or subtitles shimmer/flicker while FSR Frame Generation is enabled, try toggling **Frame Generation: Off** in `F1`.)*

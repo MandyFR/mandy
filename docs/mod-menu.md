@@ -6,7 +6,7 @@ it, and a page *Together* comes first: go to a player, bring them, give them som
 anything online.
 
 It is **off by default**: F4 opens nothing, and no key or pad button is kept from the game, until the *Trainer menu
-(F4)* option is on: in the F1 menu (*HUD and stats* tab, *Menu*), in the launcher (*Game & Paths*, *In game*) or as
+(F4)* option is on: in the F1 menu (*Display* tab, *Menus*), in the launcher (*Game & Paths*, *In game*) or as
 `trainer = on` in `settings.ini`. Turned on in F1 while the game runs, F4 works at once, without a restart; turned
 off, the menu closes and F4 opens nothing again. The Lua mods run whether it is on or off: only their *Mods* page
 (below) is out of reach while it is off.

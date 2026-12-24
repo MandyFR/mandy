@@ -22,6 +22,7 @@ use super::menu::MouseAct;
 fn control_of(s: &State, item: Item) -> Control {
     match item {
         Item::Bind(_) => Control::Key,
+        Item::Fold(fold) => Control::Fold { open: look::is_open(s, fold) },
         Item::Online(row) => super::online::control(s, row),
         _ => Control::Button,
     }
@@ -59,6 +60,7 @@ fn setting_of(s: &State, item: Item, choosing: Option<usize>, said: Option<look:
         changed: c.changed(),
         disabled: look::dimmed(s, item, &c),
         under: look::under(s, item, said),
+        idle: look::idle(s, item).is_some() || look::not_here(s, item),
         values: c.list.into_iter().map(|x| x.name).collect(),
     }
 }
@@ -105,7 +107,10 @@ pub(super) fn menu_view(s: &State) -> MenuView {
                 selected = Some(entries.len());
             }
             let choosing = v.detail.as_ref().and_then(|d| d.chosen).filter(|_| picked);
-            entries.push(Entry::Setting(setting_of(s, item, choosing, said)));
+            let mut setting = setting_of(s, item, choosing, said);
+            // (The dot of a value changed under a row that is shut.)
+            setting.changed |= look::keeps_a_change(s, section, item);
+            entries.push(Entry::Setting(setting));
             row += 1;
         }
     }
@@ -122,6 +127,8 @@ pub(super) fn menu_view(s: &State) -> MenuView {
         lang: Lang::En,
         detail: v.detail,
         hover: s.menu.look.hover,
+        first: Some(s.menu.look.from).filter(|_| s.menu.look.held),
+        from: s.menu.look.from,
         live: Some(Live { fps, vram }),
         opacity: Some(super::menu::menu_opacity(s)),
         // Space (the pad's X) for the row's default, F (the pad's Y) for the page's.
@@ -449,6 +456,12 @@ fn mouse_on(s: &mut State, act: MouseAct, hit: Option<Hit>, spot: Option<Spot>) 
                 {
                     look::act_on(s, CONFIRM)
                 }
+                // Opened and shut wherever it is clicked, as the Online tab's.
+                Some(_) if matches!(item, Some(Item::Fold(_))) => {
+                    if let Some(Item::Fold(fold)) = item {
+                        look::turn_fold(s, fold);
+                    }
+                }
                 // Only its button: a click on the name of "Leave the session" is no yes.
                 Some(on) if matches!(item, Some(Item::Online(row)) if !row.has_values()) => {
                     let wide = matches!(item, Some(Item::Online(row)) if row.is_wide());
@@ -540,8 +553,18 @@ pub(super) fn apply(s: &mut State, act: MouseAct, at: &Pointed) -> (bool, bool) 
     if act == MouseAct::Click && look::on_online(s) && super::online::just_turned(s) {
         return (true, false);
     }
+    // Nor is the one on what a row that opened has moved, a click on the row that is there by now.
+    let on_a_row = matches!(at.hit, Some(Hit::Entry(_) | Hit::Choice { .. } | Hit::Slide { .. } | Hit::Step { .. }));
+    if act == MouseAct::Click && on_a_row && look::just_folded(s) {
+        return (true, false);
+    }
+    let tab = s.menu.look.tab;
+    let rows = look::tabs(s).get(tab).map(look::rows).unwrap_or_default();
     let done = mouse_on(s, act, at.hit, at.spot);
     if act == MouseAct::Click {
+        if let (Some(_), Some(on)) = (at.hit, &at.on) {
+            look::clicked(s, on.layout.first, tab, &rows);
+        }
         s.menu.look.drag = match (at.hit, &at.on) {
             (Some(Hit::Slide { entry, .. }), Some(on)) => {
                 on.layout.sliders.iter().find(|l| l.entry == entry).map(|&slide| look::Drag {
@@ -711,9 +734,10 @@ pub(super) mod tests {
             .collect()
     }
 
-    /// The menu brought to the tab that has the option `key`; the option.
+    /// The menu brought to the tab that has the option `key`, whatever keeps it out of sight; the option.
     fn go_to(s: &mut State, key: &str) -> usize {
         let o = s.opts.iter().position(|o| o.def.key == key).expect("the option");
+        look::open_all(s);
         let has = |t: &look::Tab| look::rows(t).contains(&Item::Opt(o));
         let tab = look::tabs(s).iter().position(has).expect("its tab");
         let row = look::rows(&look::tabs(s)[tab]).iter().position(|&i| i == Item::Opt(o)).unwrap();
@@ -731,6 +755,7 @@ pub(super) mod tests {
     #[test]
     fn every_option_is_a_card_once_across_the_tabs() {
         let mut s = state(None);
+        look::open_all(&mut s);
         let n = look::tabs(&s).len();
         let mut labels: Vec<String> = Vec::new();
         for tab in 0..n {
@@ -788,7 +813,8 @@ pub(super) mod tests {
 
     #[test]
     fn the_picked_card_carries_the_help_and_the_detail() {
-        let s = state(None);
+        let mut s = state(None);
+        go_to(&mut s, "upscaler");
         let v = menu_view(&s);
         let at = v.selected.expect("a card is picked");
         let Some(Entry::Setting(card)) = v.entries.get(at) else {
@@ -807,6 +833,7 @@ pub(super) mod tests {
     #[test]
     fn every_card_is_paired_with_its_own_row() {
         let mut s = state(Some("resolution"));
+        look::open_all(&mut s);
         for tab in 0..look::tabs(&s).len() {
             s.menu.look.tab = tab;
             let v = menu_view(&s);
@@ -824,26 +851,59 @@ pub(super) mod tests {
 
     #[test]
     fn a_row_unused_with_these_settings_stays_editable() {
-        // Without an upscaler the look dims the upscaler's mode, but it can
+        // Without an upscaler the upscaler's mode is quieter and says why, but it can
         // still be chosen ahead.
         let mut s = state(None);
-        let o = s
-            .opts
-            .iter()
-            .position(|o| o.def.key == "upscaler_mode")
-            .expect("upscaler_mode");
-        let at = look::tabs(&s)
-            .iter()
-            .position(|t| look::rows(t).contains(&Item::Opt(o)))
-            .expect("its tab");
-        s.menu.look.tab = at;
-        let v = menu_view(&s);
-        let label = menu::setting_label(s.opts[o].def);
-        let card = cards(&v)
-            .into_iter()
-            .find(|c| c.label == label)
-            .expect("its card");
-        assert!(card.disabled.is_empty(), "not locked");
+        let o = go_to(&mut s, "upscaler_mode");
+        assert!(!card_of(&s, o).idle, "DLSS is there");
+        let upscaler = s.opts.iter().position(|o| o.def.key == "upscaler").unwrap();
+        s.opts[upscaler].wanted = Some(0);
+        let card = card_of(&s, o);
+        let why = leonida_core::i18n::text("look.res.needs_upscaler").to_owned();
+        assert!(card.idle && card.disabled.is_empty(), "not locked");
+        assert_eq!(card.under.map(|u| u.0), Some(why.clone()));
+        let said: Vec<String> = menu_view(&s).detail.unwrap().status.into_iter().map(|x| x.0).collect();
+        // And the card says where the size is chosen then: a page and a row there are.
+        let place = ["look.tab.advanced", "setting.scaling_mode.label"].map(leonida_core::i18n::text);
+        assert!(said.contains(&why) && said.iter().any(|t| place.iter().all(|p| t.contains(p))), "{said:?}");
+        let was = look::values_of(&s, &Item::Opt(o));
+        look::act_on(&mut s, menu::LEFT);
+        assert_ne!(look::values_of(&s, &Item::Opt(o)), was);
+    }
+
+    /// A row that does nothing while another is off says which one, in every language its row has, and is itself again
+    /// once that one is on.
+    #[test]
+    fn a_row_that_waits_for_another_names_it() {
+        let mut s = state(None);
+        look::open_all(&mut s);
+        for (row, other, on) in [
+            ("frame_generator", "frame_generation", 1),
+            ("frame_warp_reach", "frame_warp", 1),
+            ("color_tint", "color_tint_strength", 3),
+            ("color_light_tint", "color_split", 3),
+            ("neural_skin", "neural_rendering", 1),
+        ] {
+            let other = s.opts.iter().position(|o| o.def.key == other).unwrap();
+            let o = go_to(&mut s, row);
+            let name = menu::setting_label(s.opts[other].def);
+            let card = card_of(&s, o);
+            assert!(card.idle && card.under.clone().is_some_and(|u| u.0.contains(&name)), "{row}: {card:?}");
+            s.opts[other].wanted = Some(on);
+            assert!(!card_of(&s, o).idle, "{row}");
+        }
+        // What is not known is not claimed: the game's own motion blur, before it said what it has.
+        let blur = s.opts.iter().position(|o| o.def.key == "motion_blur").unwrap();
+        let strength = go_to(&mut s, "motion_blur_scale");
+        assert!(!card_of(&s, strength).idle);
+        s.opts[blur].title = Some(0.0);
+        assert!(card_of(&s, strength).idle);
+        // DLSS's own rows, with another upscaler.
+        let model = Item::Start(super::super::extra::start("dlss_preset").unwrap());
+        assert_eq!(look::idle(&s, model), None);
+        let upscaler = s.opts.iter().position(|o| o.def.key == "upscaler").unwrap();
+        s.opts[upscaler].wanted = Some(2);
+        assert!(look::idle(&s, model).is_some_and(|why| why.contains("DLSS")));
     }
 
     #[test]
@@ -999,6 +1059,7 @@ pub(super) mod tests {
         // A click on a choice gives its index among the card's values, set
         // as the row counts them.
         let mut s = state(Some("resolution"));
+        look::open_all(&mut s);
         for tab in 0..look::tabs(&s).len() {
             s.menu.look.tab = tab;
             let v = menu_view(&s);
@@ -1320,7 +1381,10 @@ pub(super) mod tests {
 
     /// The picture of the tab shown, laid out for a 1920 x 1080 output as the player sees it.
     fn seen(s: &State) -> Arc<Laid> {
-        let (w, h) = (1920, 1080);
+        seen_on(s, (1920, 1080))
+    }
+
+    fn seen_on(s: &State, (w, h): (u32, u32)) -> Arc<Laid> {
         let v = menu_view(s);
         let mut fonts = Type::new(Box::new(leonida_menu::font::Dots));
         let (cards, _, layout) = leonida_menu::settings::paint_scaled(&v, scale_at(w, h, 1.0), &mut fonts);
@@ -1361,6 +1425,96 @@ pub(super) mod tests {
         // Let go: a move is only a move.
         s.menu.look.drag = None;
         assert!(!drag(&mut s, fx, fy) && !dragged(&mut s));
+    }
+
+    /// A click where the pointer is, on what the player sees.
+    fn click(s: &mut State, laid: &Arc<Laid>, hit: Hit) -> (bool, bool) {
+        let at = Pointed { hit: Some(hit), spot: None, shown: shown(s), stamp: maps().stamp, on: Some(Arc::clone(laid)) };
+        apply(s, MouseAct::Click, &at)
+    }
+
+    /// Whichever row in view is clicked, the list does not move: the same row is under the pointer for the next click,
+    /// and an arrow clicked twice works its own row twice. The keys go on from there.
+    #[test]
+    fn a_click_leaves_the_list_where_it_is() {
+        let mut s = state(None);
+        let seen = |s: &State| seen_on(s, (1280, 720));
+        for tab in 0..look::tabs(&s).len() {
+            let rows = look::rows(&look::tabs(&s)[tab]);
+            // From the top, and from a list the keys have scrolled.
+            for from in [0, rows.len() * 2 / 3] {
+                look::select(&mut s, tab, 0);
+                (s.menu.look.from, s.menu.look.held) = (0, false);
+                look::select(&mut s, tab, from);
+                let laid = seen(&s);
+                for &(entry, _) in &laid.layout.cards {
+                    let row = row_of(&menu_view(&s), entry).expect("a row");
+                    let item = rows[row];
+                    if matches!(item, Item::Bind(_) | Item::Export | Item::Import | Item::Recommend | Item::Online(_) | Item::Fold(_)) {
+                        continue;
+                    }
+                    assert_eq!(click(&mut s, &laid, Hit::Entry(entry)), (true, true), "{item:?}");
+                    let after = seen(&s);
+                    assert_eq!((picked_row(&s), &after.layout.cards), (row, &laid.layout.cards), "{item:?}");
+                    // Its arrow, twice. (Of the title's own values: the others are the process's, and other tests' too.)
+                    let own = matches!(item, Item::Opt(o) if s.opts[o].def.page == Page::Untested);
+                    if own && laid.layout.steps.iter().any(|step| step.0 == entry) {
+                        for step in [1, 1, -1, -1] {
+                            click(&mut s, &after, Hit::Step { entry, step });
+                        }
+                        assert_eq!((picked_row(&s), &seen(&s).layout.cards), (row, &laid.layout.cards), "{item:?}");
+                    }
+                }
+                // The next key moves the list by a row at most.
+                if let Some(&(last, _)) = laid.layout.cards.last()
+                    && !look::on_online(&s)
+                {
+                    let row = row_of(&menu_view(&s), last).unwrap();
+                    look::select(&mut s, tab, row);
+                    look::clicked(&mut s, laid.layout.first, tab, &rows);
+                    look::act_on(&mut s, menu::UP);
+                    let (was, now) = (laid.layout.first, seen(&s).layout.first);
+                    assert!(now >= was && now <= was + 2, "{was} {now}");
+                }
+            }
+        }
+        // Another page begins at its top.
+        look::select(&mut s, 1, 0);
+        assert_eq!((s.menu.look.from, s.menu.look.held), (0, false));
+    }
+
+    /// A row that opens stays in view with what it opens, and the second half of a double click on it does nothing.
+    #[test]
+    fn a_double_click_on_a_row_that_opens_opens_it() {
+        let mut s = state(None);
+        let seen = |s: &State| seen_on(s, (1280, 720));
+        let tabs = look::tabs(&s);
+        for (tab, row) in tabs.iter().enumerate().flat_map(|(tab, t)| {
+            let rows = look::rows(t).into_iter().enumerate();
+            rows.filter(|(_, i)| matches!(i, Item::Fold(_))).map(move |(row, _)| (tab, row)).collect::<Vec<_>>()
+        }) {
+            look::select(&mut s, tab, row);
+            s.menu.look.folded = None;
+            let laid = seen(&s);
+            let entry = menu_view(&s).selected.unwrap();
+            let long = look::rows(&look::tabs(&s)[tab]).len();
+            click(&mut s, &laid, Hit::Entry(entry));
+            let open = look::rows(&look::tabs(&s)[tab]).len();
+            assert!(open > long);
+            let now = seen(&s);
+            assert!(now.layout.first <= entry && now.layout.last > entry + 2, "{entry}: {}..{}", now.layout.first, now.layout.last);
+            // Wherever the pointer is by now.
+            for other in [entry, now.layout.cards[0].0] {
+                s.menu.look.folded = Some(std::time::Instant::now());
+                assert_eq!(click(&mut s, &now, Hit::Entry(other)), (true, false));
+            }
+            assert_eq!((look::rows(&look::tabs(&s)[tab]).len(), picked_row(&s)), (open, row));
+            // A click later on shuts it.
+            s.menu.look.folded = None;
+            let on = seen(&s);
+            click(&mut s, &on, Hit::Entry(entry));
+            assert_eq!(look::rows(&look::tabs(&s)[tab]).len(), long);
+        }
     }
 
     #[test]
@@ -1426,6 +1580,7 @@ pub(super) mod tests {
     fn every_value_says_when_a_change_applies() {
         let mut s = state(None);
         s.live = true;
+        look::open_all(&mut s);
         let word = |key: &str| leonida_core::i18n::text(key).to_owned();
         let (now, next) = (word("look.fact.now"), word("look.fact.next_start"));
         let (mut in_headings, mut on_rows) = (0, 0);
@@ -1446,6 +1601,13 @@ pub(super) mod tests {
                 let applies = word("look.fact.applies");
                 let told = v.detail.expect("its card").facts.into_iter().find(|f| f.0 == applies).map(|f| f.1);
                 let under = card.under.as_ref().map(|u| u.0.clone());
+                if card.idle {
+                    // (What it waits for stands there; when it applies is in the heading or on the card.)
+                    let why = look::idle(&s, item).unwrap_or_else(|| word("look.idle.card"));
+                    assert_eq!(under, Some(why), "{item:?}");
+                    assert!(told.is_some(), "{item:?}");
+                    continue;
+                }
                 if under.as_ref().is_some_and(|u| *u != now && *u != next) {
                     // (Keyboard driving, whose state is the process's.)
                     assert!(item == Item::KeyboardDriving && mouse_waits(), "{item:?}");
@@ -1620,6 +1782,35 @@ pub(super) mod tests {
         assert_eq!(s.menu.note.as_deref(), Some(leonida_core::i18n::text("look.restart.again")));
     }
 
+    /// The names of all the pages side by side in every language, with the letters the player sees: none is left off the
+    /// strip, whichever is shown.
+    #[test]
+    fn every_page_has_its_place_on_the_strip_in_every_language() {
+        let mut s = state(None);
+        look::open_all(&mut s);
+        let mut fonts = Type::new(font_source());
+        let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../locales");
+        for file in std::fs::read_dir(folder).unwrap().map(|f| f.unwrap().path()) {
+            let all = std::fs::read_to_string(&file).unwrap();
+            let line = |key: &str| {
+                let at = all.find(&format!("\"{key}\": \"")).unwrap_or_else(|| panic!("{file:?}: {key}")) + key.len() + 5;
+                all[at..at + all[at..].find("\",").unwrap()].to_owned()
+            };
+            let pages: Vec<String> = look::tabs(&s).iter().map(|t| line(t.name)).collect();
+            let way_out = Some(line("cards.close"));
+            for text in pages.iter().chain(&way_out) {
+                fonts.want(text);
+            }
+            for (w, h) in [(1280, 720), (1920, 1080), (3840, 2160), (1024, 768)] {
+                for page in [0, pages.len() - 1] {
+                    let v = MenuView { pages: pages.clone(), page, way_out: way_out.clone(), ..Default::default() };
+                    let (_, _, layout) = leonida_menu::settings::paint_scaled(&v, scale_at(w, h, 1.0), &mut fonts);
+                    assert!(layout.tabs.iter().all(|r| r.w() > 0.0), "{file:?} {w}x{h}: {pages:?}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn the_menu_stays_in_the_picture_at_every_size() {
         use leonida_menu::settings::size::{HEIGHT, WIDTH};
@@ -1650,8 +1841,14 @@ pub(super) mod tests {
 
     /// The menu of `s` as it stands, painted for an output `w` by `h` at the menus' size `size` and written as a PNG
     /// to `path`. Its numbers are samples: no game runs here.
-    fn write_preview(s: &State, (w, h): (u32, u32), size: f32, path: &std::path::Path) {
+    fn write_preview(s: &State, out: (u32, u32), size: f32, path: &std::path::Path) {
+        write_view(s, |_| (), out, size, path);
+    }
+
+    /// [`write_preview`] of the view as `with` leaves it.
+    fn write_view(s: &State, with: impl Fn(&mut MenuView), (w, h): (u32, u32), size: f32, path: &std::path::Path) {
         let mut v = menu_view(s);
+        with(&mut v);
         if v.live.is_some() {
             v.live = Some(Live { fps: Some(62.0), vram: Some((5_870, 7_680)) });
         }
@@ -1713,13 +1910,14 @@ pub(super) mod tests {
         for (lang, _) in leonida_core::i18n::languages() {
             leonida_core::i18n::set_language(Some(lang));
             let mut s = state(None);
-            let rows = look::rows(&look::tabs(&s)[0]);
+            let tab = look::tabs(&s).iter().position(|t| look::rows(t).contains(&Item::Look)).expect("their tab");
+            let rows = look::rows(&look::tabs(&s)[tab]);
             let row = |item: Item| rows.iter().position(|&i| i == item).expect("its row");
             let shot = |s: &State, name: &str| {
                 write_preview(s, (1920, 1080), 1.0, &dir.join(format!("{lang}-{name}.png")));
             };
             super::super::looks::take(&mut s, 2);
-            look::select(&mut s, 0, row(Item::Look));
+            look::select(&mut s, tab, row(Item::Look));
             shot(&s, "look");
             look::act_on(&mut s, menu::CONFIRM);
             shot(&s, "look-list");
@@ -1731,9 +1929,9 @@ pub(super) mod tests {
             look::act_on(&mut s, menu::CONFIRM);
             shot(&s, "look-list-own");
             look::act_on(&mut s, menu::BACK);
-            look::select(&mut s, 0, row(Item::Compare));
+            look::select(&mut s, tab, row(Item::Compare));
             shot(&s, "compare");
-            look::select(&mut s, 0, row(Item::LookReset));
+            look::select(&mut s, tab, row(Item::LookReset));
             shot(&s, "look-reset");
         }
     }
@@ -1761,9 +1959,9 @@ pub(super) mod tests {
         s
     }
 
-    /// Writes every tab of the menu in French, the function keys, the last one's end, a value being picked, the question before a reset,
-    /// the menu at 140 % and on a 1280 x 720 output, and two tabs in English, Russian and Chinese, as PNGs into the
-    /// folder `LEONIDA_F1_SHOTS` names (with a prefix from `LEONIDA_F1_SHOTS_TAG`):
+    /// Writes every tab of the menu in French, the function keys, the last one with one of its rows open, a value being
+    /// picked, the question before a reset, the menu at 140 % and on a 1280 x 720 output, and two tabs in English, Russian
+    /// and Chinese, as PNGs into the folder `LEONIDA_F1_SHOTS` names (with a prefix from `LEONIDA_F1_SHOTS_TAG`):
     /// `cargo test -p leonida-hle --lib f1_previews -- --ignored`.
     #[test]
     #[ignore = "writes PNG previews of the menu: set LEONIDA_F1_SHOTS to a folder"]
@@ -1790,11 +1988,12 @@ pub(super) mod tests {
         let row = look::rows(&look::tabs(&s)[keys]).iter().rposition(|i| look::label(&s, *i) == leonida_core::i18n::text("look.key.trainer_key"));
         look::select(&mut s, keys, row.unwrap());
         write_preview(&s, full, 1.0, &file("keys-2"));
-        // Further down the last tab.
-        for (row, name) in [(17, "advanced-2"), (30, "advanced-3"), (200, "advanced-4")] {
-            look::select(&mut s, tabs - 1, row);
-            write_preview(&s, full, 1.0, &file(name));
-        }
+        // Further down the last tab, and its last row opened.
+        let foot = look::rows(&look::tabs(&s)[tabs - 1]).len() - 1;
+        look::select(&mut s, tabs - 1, foot);
+        write_preview(&s, full, 1.0, &file("advanced-2"));
+        look::act_on(&mut s, menu::CONFIRM);
+        write_preview(&s, full, 1.0, &file("advanced-3"));
         look::select(&mut s, 0, 1);
         look::act_on(&mut s, menu::CONFIRM);
         write_preview(&s, full, 1.0, &file("picking"));
@@ -1814,6 +2013,151 @@ pub(super) mod tests {
             look::select(&mut s, 1, 3);
             write_preview(&s, full, 1.0, &file(&format!("{lang}-quality")));
         }
+    }
+
+    /// Writes every page of the menu but the Online one, a screenful after the other, as the player sees them in the
+    /// running game, in French and English, on a 1920 x 1080 and a 1280 x 720 output, with the mouse and with the pad, as
+    /// PNGs into the folder `LEONIDA_F1_SHOTS` names (with a prefix from `LEONIDA_F1_SHOTS_TAG`):
+    /// `cargo test -p leonida-hle --lib page_previews -- --ignored`, alone (it changes the language).
+    /// `LEONIDA_F1_SHOTS_LANGS=ru,de` for other languages.
+    #[test]
+    #[ignore = "writes PNG previews of every page: set LEONIDA_F1_SHOTS to a folder"]
+    fn page_previews() {
+        let Some(dir) = std::env::var_os("LEONIDA_F1_SHOTS").map(std::path::PathBuf::from) else {
+            return;
+        };
+        let tag = std::env::var("LEONIDA_F1_SHOTS_TAG").unwrap_or_else(|_| "page".to_owned());
+        let langs = std::env::var("LEONIDA_F1_SHOTS_LANGS").unwrap_or_else(|_| "fr,en".to_owned());
+        std::fs::create_dir_all(&dir).expect("the folder");
+        leonida_menu::i18n::set_host(leonida_core::i18n::lookup);
+        // (Never called here: only whether there is one is asked.)
+        leonida_gpu::dlss::reset_hooked(1);
+        leonida_gpu::dlss::render_thread_hooked();
+        leonida_gpu::cardmem::texture_drop_placed();
+        for lang in langs.split(',') {
+            leonida_core::i18n::set_language(Some(lang));
+            let mut s = sampled();
+            s.live = true;
+            for tab in 0..look::tabs(&s).len() {
+                let name = look::tabs(&s)[tab].name;
+                if name == super::super::online::TAB {
+                    continue;
+                }
+                let name = name.trim_start_matches("look.tab.");
+                for (out, high) in [((1920, 1080), "1080"), ((1280, 720), "720")] {
+                    let mut fonts = Type::new(Box::new(leonida_menu::font::Dots));
+                    let (mut row, mut n) = (0, 1);
+                    while row < look::rows(&look::tabs(&s)[tab]).len() {
+                        look::select(&mut s, tab, row);
+                        // The screenful that begins with the row (and its heading), as the wheel shows it.
+                        let mut v = menu_view(&s);
+                        let at = v.selected.expect("its entry");
+                        let heading = at > 0 && matches!(v.entries[at - 1], Entry::Group(..));
+                        let first = Some(at - usize::from(heading));
+                        v.first = first;
+                        let scale = scale_at(out.0, out.1, 1.0);
+                        let (_, _, layout) = leonida_menu::settings::paint_scaled(&v, scale, &mut fonts);
+                        for (pad, with) in [(false, "mouse"), (true, "pad")] {
+                            // (With the pad, the first screenful: its keys are what differs.)
+                            if pad && n > 1 {
+                                continue;
+                            }
+                            s.menu.look.pad = pad;
+                            let path = dir.join(format!("{tag}-{lang}-{high}-{with}-{name}-{n}.png"));
+                            write_view(&s, |v| v.first = first, out, 1.0, &path);
+                        }
+                        s.menu.look.pad = false;
+                        row = layout.cards.iter().filter_map(|(e, _)| row_of(&v, *e)).max().unwrap_or(row) + 1;
+                        n += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Every heading, name, quiet word and sentence of the menu is whole in every language, none cut to its room, with every
+    /// row open and the values that make rows idle: `cargo test -p leonida-hle --lib every_text_is_whole -- --ignored`,
+    /// alone (it changes the language).
+    #[test]
+    #[ignore = "changes the language: alone"]
+    fn every_text_is_whole_in_every_language() {
+        use leonida_menu::font::Face;
+        use leonida_menu::settings::size;
+        leonida_menu::i18n::set_host(leonida_core::i18n::lookup);
+        let mut cut: Vec<String> = Vec::new();
+        for (lang, _) in leonida_core::i18n::languages() {
+            leonida_core::i18n::set_language(Some(lang));
+            let mut s = sampled();
+            s.live = true;
+            look::open_all(&mut s);
+            let scale = scale_at(1920, 1080, 1.0);
+            let px = |v: f32| (v * scale).round() as u32;
+            let mut fonts = Type::new(font_source());
+            for tab in 0..look::tabs(&s).len() {
+                if look::tabs(&s)[tab].name == super::super::online::TAB {
+                    continue;
+                }
+                let rows = look::rows(&look::tabs(&s)[tab]).len();
+                let mut row = 0;
+                while row < rows {
+                    look::select(&mut s, tab, row);
+                    let mut v = menu_view(&s);
+                    v.first = v.selected.map(|at| at.saturating_sub(1));
+                    for text in texts(&v, leonida_core::i18n::lookup) {
+                        fonts.want(text);
+                    }
+                    let (_, _, layout) = leonida_menu::settings::paint_scaled(&v, scale, &mut fonts);
+                    let [label, hint, hint_on] = fonts.atlases([
+                        (Face::Bold, px(size::LABEL_PX)),
+                        (Face::Body, px(size::HINT_PX)),
+                        (Face::Bold, px(size::HINT_PX)),
+                    ]);
+                    let mut say = |what: &str, text: &str| cut.push(format!("{lang} {what}: {text}"));
+                    for &(at, card) in &layout.cards {
+                        let (left, right) = (card.x0 + size::ROW_PAD * scale, card.x1 - size::ROW_PAD * scale);
+                        let Entry::Setting(setting) = &v.entries[at] else { panic!("no card") };
+                        // Where its control starts.
+                        let choices = layout.choices.iter().filter(|c| c.0 == at).map(|c| c.2.x0);
+                        let steps = layout.steps.iter().filter(|c| c.0 == at).map(|c| c.2.x0);
+                        let sliders = layout.sliders.iter().filter(|l| l.entry == at).map(|l| l.track.x0 - 8.0 * scale);
+                        let shown = matches!(setting.control, Control::Key | Control::Info);
+                        let key = shown.then_some(right - size::FIELD_W * scale);
+                        let control = choices.chain(steps).chain(sliders).chain(key).fold(right - 16.0 * scale, f32::min);
+                        let room = control - 18.0 * scale - left;
+                        if label.measure(&setting.label) as f32 > room - 17.0 * scale {
+                            say("name", &setting.label);
+                        }
+                        if let Some((under, _)) = &setting.under
+                            && hint.measure(under) as f32 > room
+                        {
+                            say("under a name", under);
+                        }
+                        if let Some(Entry::Group(name, all)) = at.checked_sub(1).map(|i| &v.entries[i])
+                            && left + (hint_on.measure(name) + hint.measure(all)) as f32 + 12.0 * scale > right
+                        {
+                            say("heading", name);
+                        }
+                    }
+                    row = layout.cards.iter().filter_map(|(e, _)| row_of(&v, *e)).max().expect("rows in view") + 1;
+                }
+                // What the card on the right says of each of them, and the lines it has for it.
+                let mut said: Vec<(String, f32, usize)> = Vec::new();
+                let wide = (size::DETAIL - 2.0 * size::CARD_PAD) * scale;
+                for row in 0..rows {
+                    look::select(&mut s, tab, row);
+                    let detail = look::view(&s).detail.expect("its card");
+                    said.push((detail.text, wide, 8));
+                    said.extend(detail.status.into_iter().map(|(text, _)| (text, wide - 14.0 * scale, 5)));
+                }
+                said.iter().for_each(|(text, ..)| fonts.want(text));
+                let hint = fonts.atlas(Face::Body, px(size::HINT_PX));
+                let long = said.into_iter().filter(|(text, wide, most)| leonida_menu::style::wrap(hint, text, *wide).len() > *most);
+                cut.extend(long.map(|(text, ..)| format!("{lang} card: {text}")));
+            }
+        }
+        cut.sort_unstable();
+        cut.dedup();
+        assert!(cut.is_empty(), "{}", cut.join("\n"));
     }
 
     /// Writes the tabs that say when a change applies, as they are while the game runs on a card whose upscaler can change
@@ -1843,7 +2187,7 @@ pub(super) mod tests {
             };
             for (key, name) in [
                 ("upscaler_mode", "picture"), ("texture_detail", "quality"), ("water_quality", "quality-2"),
-                ("resolution", "display"), ("frame_generator", "advanced"),
+                ("resolution", "display"), ("frame_generator", "frames"),
             ] {
                 go_to(&mut s, key);
                 shot(&s, name);
