@@ -31904,6 +31904,7 @@ fn drain_all_coop_world_sync_ptrs() -> Vec<u64> {
     if let Ok(mut js) = COOP_WS_JITTER_SLOTS.lock() {
         js.clear();
     }
+    out.extend(take_passengers()); // Leonida: (`leonida_drivers.rs`).
     // Leonida: and the host's own cars that waited to be part of it (`leonida_streets.rs`).
     let left = std::mem::take(&mut *LEFT.lock().unwrap_or_else(|e| e.into_inner()));
     out.extend(left.into_iter().filter(|l| l.net_id == 0).map(|l| l.veh));
@@ -40626,8 +40627,8 @@ fn ensure_coop_vehicle_visible_and_lod0_ex(
     force_hd: bool,
     force_vis_refresh: bool,
 ) {
-    if veh_ptr <= 0x10000 {
-        return;
+    if veh_ptr <= 0x10000 || waits_for_its_driver(veh_ptr) {
+        return; // Leonida: seen once somebody drives it (`leonida_drivers.rs`).
     }
     // Wave 8 / `v4.2.6` anti-flicker & invisible-car fix: run `fn_reset_entity_alpha` and
     // `fn_entity_set_visible(&vh, 1)` on initial spawn/adopt AND during the brief `0..=10` tick
@@ -47426,6 +47427,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             driven: &driven,
         };
         step_far_streets(base, rvas, pos, &not);
+        say_who_rides(base, rvas, pos, &not, ped);
         look_for_a_friends_shock(base, rvas, &peer_exclusions, pos, now_mono_ms);
     }
     if crate::coop::is_world_sync_authority()
@@ -48672,12 +48674,19 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     }
                 }
             }
-            // Leonida: which of the host's cars have somebody at the wheel (`leonida_drivers.rs`).
-            let drivers = drivers_wanted(base, rvas, &ws, pos, |model| {
-                is_an_ordinary_driver(rvas, model, local_ped_model_hash, &active_peer_models)
-            });
-            for veh in &drivers.lose {
-                despawn_ws_driver_for_vehicle(base, rvas, *veh, ped, local_veh, &peer_exclusions);
+            // Leonida: who sits in the host's cars (`leonida_drivers.rs`).
+            if !cutscene_paused {
+                let now = GuestNow {
+                    player: pos,
+                    ped,
+                    vehicle: local_veh,
+                    own_model: local_ped_model_hash,
+                    models: &active_peer_models,
+                    others: &peer_exclusions,
+                    tick,
+                    now_ms: now_mono_ms,
+                };
+                expired_ws_ptrs.extend(step_drivers(base, rvas, &ws, &now));
             }
             for slot in ws.iter_mut() {
                 if slot.ent_ptr <= 0x10000 {
@@ -48930,168 +48939,6 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                         ensure_coop_vehicle_visible_and_lod0_ex(base, rvas, slot.ent_ptr, false, true);
                     } else if tick % 30 == 0 && vd2 <= 80.0 * 80.0 {
                         ensure_coop_vehicle_visible_and_lod0_ex(base, rvas, slot.ent_ptr, false, false);
-                    }
-                    // A driver is seated an update after it arrived at the soonest, again after a growing
-                    // pause when the seat did not take (never removed at once), and a car whose drivers keep
-                    // failing is left without one (`crate::seating`).
-                    let ws_seat_key = coop_world_sync_spawn_key(slot.net_id ^ 0x4000_0000);
-                    let ws_seat_step = if !cutscene_paused
-                        && (slot.veh_flags & crate::coop::WORLD_ENT_FLAG_HAS_DRIVER) != 0
-                    {
-                        let veh_live = slot.ent_ptr > 0x10000
-                            && trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, slot.ent_ptr);
-                        with_ws_seating(|s| {
-                            s.step(ws_seat_key, tick, veh_live, |p| {
-                                p > 0x10000
-                                    && trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, p)
-                                    && made_here(rvas, p) // Leonida: still the one that was made for it.
-                            })
-                        })
-                    } else {
-                        if (slot.veh_flags & crate::coop::WORLD_ENT_FLAG_HAS_DRIVER) == 0
-                            && let Some(Some(p)) = with_ws_seating(|q| q.cancel(ws_seat_key))
-                        {
-                            // The car has no driver any more: the one waiting is taken away, not seated.
-                            expired_ws_ptrs.push(p);
-                        }
-                        None
-                    };
-                    match ws_seat_step {
-                        Some(crate::seating::Step::Drop(drv_ped)) => {
-                            if drv_ped > 0x10000
-                                && trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, drv_ped)
-                            {
-                                expired_ws_ptrs.push(drv_ped);
-                            }
-                        }
-                        Some(crate::seating::Step::Seat(drv_ped)) => {
-                            let taken_by_other = read_veh_driver_ped_safe(base, rvas, slot.ent_ptr)
-                                .is_some_and(|d| d != drv_ped);
-                            if taken_by_other {
-                                let _ = with_ws_seating(|s| s.seated(ws_seat_key));
-                                expired_ws_ptrs.push(drv_ped);
-                            } else if driver_can_be_seated(base, rvas, drv_ped, slot.ent_ptr)
-                                && warp_any_ped_into_vehicle(base, rvas, drv_ped, slot.ent_ptr, 0)
-                                && read_ped_vehicle_ptr(base, rvas, drv_ped) == Some(slot.ent_ptr)
-                            {
-                                let _ = with_ws_seating(|s| s.seated(ws_seat_key));
-                                // Keep synced vehicle drivers damageable/killable (NEVER unkillable!) so
-                                // Guests can shoot drivers out of moving mission/traffic cars (`v4.2.6`)!
-                                call_damage_proof(base, rvas, drv_ped, false);
-                                set_ped_config_flag(base, rvas, drv_ped, PCF_DISABLE_VEHICLE_TRANSITIONS, true);
-                                if let Ok(mut dp) = COOP_WS_DRIVER_PEDS.try_lock() {
-                                    dp.push((slot.net_id, slot.ent_ptr, drv_ped));
-                                }
-                                if let Ok(mut dhp) = COOP_WS_DRIVER_HP.try_lock() {
-                                    let init_hp = read_ped_health(base, rvas, drv_ped)
-                                        .map(|(h, _)| h)
-                                        .unwrap_or(200.0);
-                                    dhp.retain(|&(id, _, _)| id != slot.net_id);
-                                    dhp.push((slot.net_id, drv_ped, init_hp));
-                                }
-                            } else if let Some((failure, gone)) =
-                                with_ws_seating(|s| s.failed(ws_seat_key, tick))
-                            {
-                                if let crate::seating::Failure::GaveUp { first: true } = failure {
-                                    crate::meter::no_driver();
-                                    tracing::warn!(
-                                        car = format_args!("{:#x}", slot.net_id),
-                                        "[MENYOO-COOP-SPAWN] no driver could be seated: the car stays without one"
-                                    );
-                                }
-                                if let Some(p) = gone {
-                                    expired_ws_ptrs.push(p);
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                    if ws_seat_step == Some(crate::seating::Step::Free)
-                        && drivers.to_have.contains(&slot.net_id) // Leonida: and not the first sixteen within 75 m.
-                        && tick.saturating_sub(COOP_WS_LAST_DRIVER_SPAWN_TICK.load(Ordering::Relaxed)) >= DRIVER_EVERY
-                        && read_veh_driver_ped_safe(base, rvas, slot.ent_ptr).is_none()
-                        && coop_ped_pool_has_headroom(base, rvas, 12)
-                    {
-                        let mut orphaned_veh_ptrs: Vec<u64> = Vec::new();
-                        let (already_tracked, driver_count) = COOP_WS_DRIVER_PEDS
-                            .try_lock()
-                            .map(|mut dp| {
-                                dp.retain(|&(_, vp, pp)| {
-                                    let v_alive = vp > 0x10000
-                                        && trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, vp);
-                                    let p_alive = pp > 0x10000
-                                        && trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, pp);
-                                    if !v_alive && p_alive && vp > 0x10000 {
-                                        if !orphaned_veh_ptrs.contains(&vp) {
-                                            orphaned_veh_ptrs.push(vp);
-                                        }
-                                        // Keep entry temporarily so `despawn_ws_driver_for_vehicle` cleans & despawns it!
-                                        return true;
-                                    }
-                                    v_alive && p_alive
-                                });
-                                (dp.iter().any(|&(id, vp, _)| id == slot.net_id || vp == slot.ent_ptr), dp.len())
-                            })
-                            .unwrap_or((true, usize::MAX));
-                        for orphan_vp in orphaned_veh_ptrs {
-                            despawn_ws_driver_for_vehicle(
-                                base,
-                                rvas,
-                                orphan_vp,
-                                ped,
-                                local_veh,
-                                &peer_exclusions,
-                            );
-                        }
-                        if !already_tracked && driver_count < drivers.most {
-                            let is_cop = (slot.veh_flags & crate::coop::WORLD_ENT_FLAG_COP_DRIVER) != 0;
-                            // Leonida: one of those around, and not the same for every car (`leonida_drivers.rs`).
-                            let pick = || {
-                                pick_loaded_world_sync_driver_model(
-                                    base,
-                                    rvas,
-                                    ped,
-                                    pos,
-                                    is_cop,
-                                    &peer_exclusions,
-                                    &active_peer_models,
-                                    tick,
-                                )
-                            };
-                            let drv_model = if is_cop { pick() } else { face_of(&drivers, slot.net_id, tick, pick) };
-                            if drv_model != 0 {
-                                COOP_WS_LAST_DRIVER_SPAWN_TICK.store(tick, Ordering::Relaxed);
-                                let drv_ped = spawn_coop_peer_ped(
-                                    base,
-                                    rvas,
-                                    ped,
-                                    coop_world_sync_spawn_key(slot.net_id ^ 0x4000_0000),
-                                    drv_model,
-                                    pred_pos,
-                                    pred_hdg,
-                                    tick,
-                                );
-                                if drv_ped > 0x10000 {
-                                    // Not seated here: it waits at least an update (and the seat's retries) above.
-                                    let (arrival, replaced) = with_ws_seating(|q| {
-                                        q.arrived(ws_seat_key, slot.ent_ptr, drv_ped, tick)
-                                    })
-                                    .map_or((None, None), |(a, r)| (Some(a), r));
-                                    if let Some(old_ped) = replaced {
-                                        expired_ws_ptrs.push(old_ped);
-                                    }
-                                    if arrival != Some(crate::seating::Arrival::Accepted) {
-                                        expired_ws_ptrs.push(drv_ped);
-                                        if arrival == Some(crate::seating::Arrival::SetAside) {
-                                            tracing::warn!(
-                                                car = format_args!("{:#x}", slot.net_id),
-                                                "[MENYOO-COOP-SPAWN] drivers made too often for this car: set aside for a while"
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                        }
                     }
                     look_for_a_shock(base, rvas, slot, pos, my_vehicle, now_mono_ms); // Leonida: measured, no more.
                     let lean = turned_as_theirs(rvas, slot, now_mono_ms); // Leonida: if the ground does not have it so.
@@ -52212,7 +52059,7 @@ fn is_coop_managed_proxy_entity(ent: u64) -> bool {
     {
         return true;
     }
-    false
+    is_a_passenger(ent) // Leonida.
 }
 
 /// Stage 2 (`#1294` §1) + `v4.2.6` fix: Zero-false-positive mission entity check

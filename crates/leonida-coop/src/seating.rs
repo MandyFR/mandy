@@ -10,22 +10,24 @@
 //! A driver is seated one update after it arrived at the soonest ([`ARRIVAL_WAIT`]), and again after a growing
 //! pause when the seat did not take ([`RETRY_DELAYS`]); after the last try the car stays without a driver
 //! ([`Step::Drop`], told once) and a key made too often is set aside for a while ([`Seating::arrived`]).
+//!
+//! What crashed was a character with a part missing: it is looked for now (`leonida_seats.rs`), and one that is not
+//! all there waits ([`Seating::not_yet`]), which is no failure. So a character is seated in the update after it came,
+//! and a car whose character would not sit has another one soon: a minute without a driver is a car seen empty.
 
-/// Updates a character waits after it arrived before it is seated (about a quarter of a second). The crash
-/// seen came 16 ms (one update) after the character was made; that this wait is what mends it is a
-/// supposition, and nothing here checks that the character is complete: the pool only says the slot is in use.
-pub const ARRIVAL_WAIT: u64 = 10;
+/// Updates a character waits after it arrived before it is seated.
+pub const ARRIVAL_WAIT: u64 = 1;
 /// Updates a character may stay pending, whatever happens to the car's slot: then it is taken away.
 pub const PENDING_MAX: u64 = 600;
 /// Updates to wait after the 1st, 2nd, ... failed seating before the next try; the last failure gives up.
-pub const RETRY_DELAYS: [u64; 3] = [10, 20, 40];
+pub const RETRY_DELAYS: [u64; 3] = [2, 6, 18];
 /// A key whose character arrived more than `MAX_ARRIVALS` times within `ARRIVAL_WINDOW` updates is set aside
 /// for `ASIDE_FOR` updates.
-pub const MAX_ARRIVALS: usize = 4;
-pub const ARRIVAL_WINDOW: u64 = 2400;
-pub const ASIDE_FOR: u64 = 2400;
+pub const MAX_ARRIVALS: usize = 6;
+pub const ARRIVAL_WINDOW: u64 = 1200;
+pub const ASIDE_FOR: u64 = 600;
 /// Updates a car that was given up on is left without a driver before it may be tried again.
-pub const GIVEN_UP_FOR: u64 = 3600;
+pub const GIVEN_UP_FOR: u64 = 60;
 /// How many cars the giving up of is remembered as told.
 const TOLD_KEPT: usize = 64;
 
@@ -149,9 +151,33 @@ impl Seating {
         (Failure::GaveUp { first }, Some(ped))
     }
 
+    /// The character is not all there: looked at again at the next update, and no failure.
+    pub fn not_yet(&mut self, key: u64, now: u64) {
+        self.pending.iter_mut().filter(|p| p.key == key).for_each(|p| p.due = now + 1);
+    }
+
+    /// The character got out of its seat: it is put back. It was made once, and that was counted then.
+    pub fn again(&mut self, key: u64, veh: u64, ped: u64, now: u64) {
+        self.pending.retain(|p| p.key != key);
+        self.pending.push(Pending { key, veh, ped, since: now, due: now, failures: 0 });
+    }
+
     /// The character is seated: nothing is pending for the car any more.
     pub fn seated(&mut self, key: u64) {
         self.pending.retain(|p| p.key != key);
+    }
+
+    /// Of those pending only these are wanted any more, by key and car: the others are handed back to be taken away.
+    pub fn keep_only(&mut self, wanted: impl Fn(u64, u64) -> bool) -> Vec<u64> {
+        let mut gone = Vec::new();
+        self.pending.retain(|p| {
+            let stays = wanted(p.key, p.veh);
+            if !stays {
+                gone.push(p.ped);
+            }
+            stays
+        });
+        gone
     }
 
     /// The car no longer wants a driver: the pending character, if any, is handed back to be taken away.
@@ -235,7 +261,7 @@ mod tests {
             assert_eq!(s.step(CAR, now + after - 1, true, |_| true), Step::Wait);
             now += after;
         }
-        assert_eq!(waits, vec![10, 20, 40]);
+        assert_eq!(waits, RETRY_DELAYS);
         assert!(waits.windows(2).all(|w| w[0] < w[1]));
     }
 
