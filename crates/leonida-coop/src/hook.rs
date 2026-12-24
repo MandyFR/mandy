@@ -48440,7 +48440,9 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                         }
                     }
                     if !is_a_players_own(slot.target_pos, &their_vehicles, &ws_protected_zones, 0, None)
-                        && !(beside_is_no_players() && would_stand_in_somebody(base, rvas, slot, &players))
+                        && !(beside_is_no_players()
+                            && (is_the_same_car(slot.target_pos, slot.model_hash, &their_ptrs, rvas)
+                                || would_stand_in_somebody(base, rvas, slot, &players)))
                         && request_coop_peer_vehicle_spawn(
                             base,
                             rvas,

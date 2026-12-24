@@ -10158,16 +10158,13 @@ fn submit_host_world_sync_inner(
 
     let now_ms_u64 = coop_now_ms();
     let protected = collect_protected_world_sync_veh_positions(&rt, None, now, now_ms_u64);
+    let their_models = models_of_players(&rt, None, now_ms_u64); // Leonida.
     let mut safe_vehs: Vec<WorldSyncEntity> = vehs
         .iter()
         .copied()
         .filter(|v| {
             (!mission_only_mode || v.is_mission())
-                && !should_exclude_world_sync_vehicle(
-                    v.pos,
-                    &protected,
-                    crate::hook::leonida_very_place_m(), // Leonida: not what is beside it.
-                )
+                && !is_a_vehicle_of_players(v, &protected, &their_models) // Leonida: not what is beside it.
         })
         .collect();
     // Stage 2 (`v4.0.0`): Mission-flagged vehicles (`WORLD_ENT_FLAG_MISSION`) strictly sort FIRST!
@@ -21143,6 +21140,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                 });
                 let protected_veh_positions =
                     collect_protected_world_sync_veh_positions(&rt, local_veh_opt, now, now_ms);
+                let their_models = models_of_players(&rt, local_veh_opt.map(|at| (at, local.veh_model)), now_ms); // Leonida.
                 let npc_cap = if story_mission_active {
                     effective_npc_sync_cap().max(STORY_MISSION_MIN_PED_CAP)
                 } else {
@@ -21167,11 +21165,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                             return false;
                         }
                         if e.is_veh {
-                            !should_exclude_world_sync_vehicle(
-                                e.pos,
-                                &protected_veh_positions,
-                                crate::hook::leonida_very_place_m(), // Leonida: not what is beside it.
-                            )
+                            !is_a_vehicle_of_players(e, &protected_veh_positions, &their_models) // Leonida: not what is beside it.
                         } else if e.is_mission() || ped_kept < npc_cap {
                             ped_kept += 1;
                             true
@@ -22372,6 +22366,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
 include!("../leonida_rx.rs");
 include!("../leonida_course.rs");
 include!("../leonida_truth.rs");
+include!("../leonida_beside_net.rs");
 include!("../leonida_moment.rs");
 include!("../leonida_sure.rs");
 include!("../leonida_halt.rs");
@@ -25316,9 +25311,10 @@ mod tests {
         );
 
         // Client receives `PKT_WORLD_SYNC` with 3 ambient cars:
-        //   - net_id 1 at (101.0, 200.0, 10.0): within 4.5m of local recently-exited car -> MUST BE EXCLUDED!
-        //   - net_id 2 at (121.0, 200.0, 10.0): within 4.5m of Host's parked car_a -> MUST BE EXCLUDED!
+        //   - net_id 1 at (100.5, 200.0, 10.0): the local recently-exited car -> MUST BE EXCLUDED!
+        //   - net_id 2 at (121.0, 200.0, 10.0): Host's parked car_a, a metre off -> MUST BE EXCLUDED!
         //   - net_id 3 at (140.0, 200.0, 10.0): clear ambient traffic -> MUST BE DELIVERED!
+        // (Leonida: another car a metre beside either is delivered: `leonida_beside.rs`.)
         let ws_raw = encode_world_sync_packet(
             host_id,
             &[
@@ -25326,7 +25322,7 @@ mod tests {
                     net_id: 1,
                     is_veh: true,
                     model_hash: 0xCC01,
-                    pos: [101.0, 200.0, 10.0],
+                    pos: [100.5, 200.0, 10.0],
                     heading_deg: 0.0,
                     vel: [0.0; 3],
                     flags: 0,
@@ -25334,7 +25330,7 @@ mod tests {
                 WorldSyncEntity {
                     net_id: 2,
                     is_veh: true,
-                    model_hash: 0xCC02,
+                    model_hash: 0xAAAA_1111,
                     pos: [121.0, 200.0, 10.0],
                     heading_deg: 0.0,
                     vel: [0.0; 3],
@@ -26306,7 +26302,8 @@ mod tests {
         // 2. WORLD_SYNC 2.6 m EXCLUSION UNDER 32 AMBIENT VEHICLES + 7 MOVING PEERS (+ 1 parked peer car)!
         //    Adjacent-lane traffic (3.6 m away) stays visible while overlapping cars (< 2.6 m) are excluded!
         let mut ambient32: Vec<WorldSyncEntity> = Vec::with_capacity(32);
-        // 14 overlapping vehicles: 2 right next to each of the 7 active moving peers (0.5 m & 2.0 m) + 1 at parked car!
+        // 7 in the place of the 7 active moving peers (0.5 m), 7 beside them (2.0 m) and 1 beside a parked car.
+        // (Leonida: what is beside a player's is a car like any other: `leonida_beside.rs`.)
         for i in 0..7u32 {
             let ppos = peer_socks[i as usize].2;
             ambient32.push(WorldSyncEntity {
@@ -26322,13 +26319,13 @@ mod tests {
                 net_id: 5000 + i * 2 + 1,
                 is_veh: true,
                 model_hash: 0x9100 + u64::from(i),
-                pos: [ppos[0], ppos[1] + 2.0, ppos[2]], // 2.0 m < 2.6 m -> MUST EXCLUDE!
+                pos: [ppos[0], ppos[1] + 2.0, ppos[2]], // beside it
                 heading_deg: 0.0,
                 vel: [0.0; 3],
                 flags: 0,
             });
         }
-        // Plus 1 ambient car 1.2 m from Peer 0's parked vehicle `[135, 240, 10]` -> MUST EXCLUDE!
+        // Plus 1 ambient car 1.2 m from Peer 0's parked vehicle `[135, 240, 10]`.
         ambient32.push(WorldSyncEntity {
             net_id: 5099,
             is_veh: true,
@@ -26369,11 +26366,12 @@ mod tests {
         assert!(!host_tx_ws.is_empty() && host_tx_ws.len() <= WORLD_SYNC_MAX_VEHS);
         for ent in &host_tx_ws {
             assert!(
-                ent.net_id >= 6000,
-                "Host WorldSync MUST exclude ALL 15 ambient cars within 6 m of 7 moving peers + parked car (leaked net_id={})",
+                ent.net_id >= 5099 || ent.net_id % 2 == 1,
+                "Host WorldSync MUST exclude what is in the place of a moving peer's car (leaked net_id={})",
                 ent.net_id
             );
         }
+        assert!(host_tx_ws.iter().any(|e| e.net_id < 6000), "and not what is beside it");
 
         // Rapid peer BYE + rejoin churn on the 8/8 lobby -> exact despawn cleanup, zero leaks!
         for (pid, ps, _) in peer_socks.drain(4..) {

@@ -18,6 +18,15 @@ pub(crate) fn leonida_very_place_m() -> f32 {
     if beside_is_no_players() { VERY_PLACE_M } else { crate::coop::WORLD_SYNC_CLIENT_CLEARANCE_M }
 }
 
+/// Whether one of the host's cars of `model`, that is not here yet, is a vehicle of a player's that stands beside `at`: the
+/// same car, a moment later. (Two of the same beside each other: the second is made once they are apart.)
+fn is_the_same_car(at: [f32; 3], model: u64, players: &[u64], rvas: &RvaTable) -> bool {
+    let beside = |veh: u64| {
+        trainer::read_entity_basis_and_pos(veh, rvas).is_some_and(|(_, _, _, p)| near(p, at, crate::coop::WORLD_SYNC_CLIENT_CLEARANCE_M))
+    };
+    players.iter().any(|veh| read_entity_model_hash64(*veh) == model && beside(*veh))
+}
+
 /// Whether one of the host's cars, that is to go to `at`, is left as it is for that: it is one of `vehicles`, the players'
 /// own. `around`: the players and their vehicles, as before; `others`: the cars here that stand for none of the host's.
 fn is_a_players_own(
@@ -122,7 +131,7 @@ fn would_stand_in_somebody(base: u64, rvas: &RvaTable, slot: &CoopWorldSyncSlot,
 
 #[cfg(test)]
 mod leonida_beside_tests {
-    use super::fake_title::{Kind, title};
+    use super::fake_title::{self, Kind, title};
     use super::*;
 
     const HERE: [f32; 3] = [100.0, 100.0, 20.0];
@@ -141,6 +150,12 @@ mod leonida_beside_tests {
         assert!(!left(beside(0.0, 0.5)), "one runs into them");
         assert!(!left(beside(12.4, 0.0)), "one stands beside the friend's");
         assert!(left(beside(10.3, 0.4)), "it is the friend's");
+        // (One of the same model beside a vehicle of a player's is that one, a moment ago; a word of another is another.)
+        let t = title();
+        let parked = t.make(Kind::Vehicle, beside(10.0, 0.0));
+        fake_title::set_model(parked, 0xCA2);
+        let same = |ahead, model| is_the_same_car(beside(10.0, ahead), model, &[parked], &t.table);
+        assert!(same(1.5, 0xCA2) && !same(1.5, 0xCA3) && !same(4.0, 0xCA2));
         // One is not in its own way.
         assert!(!is_a_players_own(friends, &[], &around, 7, Some(&[(7, friends)])));
     }

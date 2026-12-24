@@ -226,8 +226,9 @@ most, where it was 0.2 and 2.2): it goes on in front of theirs, instead of stand
 **A car beside a player is not that player's** (`leonida_beside.rs`). Whatever the host had within 2.6 m of a player, or of a
 vehicle of theirs, was neither heard of by a guest's game, nor made, nor moved: a parked car one walked along was not there,
 and one that brushed somebody stood still and was then put further on. The host does not say its players' vehicles among its
-streets; only a car whose middle is within 0.8 m of one is taken for it. One that is not here yet is made as soon as its box
-stands in nobody's (`LEONIDA_ONLINE_BESIDE=0`: as before).
+streets; only a car whose middle is within 0.8 m of one is taken for it, or one of the same model within 2.6 m: that is how
+the car a player has just got into looks by a word of a moment ago. One that is not here yet is made as soon as its box stands
+in nobody's (`LEONIDA_ONLINE_BESIDE=0`: as before).
 
 **Why the players are not shown a little late, on the way they truly took.** While their packets come, being where they are now
 costs 1 to 3 cm, 12 at the most, with 20 to 40 uneven frames a second and 5 % of the packets lost. A tenth of a second late
