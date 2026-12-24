@@ -10,20 +10,57 @@
 // address a player proved to be at, and every packet is sealed besides; the rest here is for a
 // guest of an older host, where a forged source address still passes.
 
+#[cfg(test)]
+#[test]
+fn a_game_listens_everywhere_and_a_test_here_alone() {
+    assert!(leonida_is_on_this_pc() && any_v4().is_loopback() && any_v6().is_loopback());
+    assert!(on_adapter(Ipv4Addr::new(192, 168, 1, 20)).is_loopback());
+    assert_eq!((listens_v4(false), listens_v6(false)), (Ipv4Addr::UNSPECIFIED, Ipv6Addr::UNSPECIFIED));
+    let relay = own_relay(0).expect("a relay");
+    assert!(relay.local_addr().ip().is_loopback() && relay.local_v6_addr().is_none());
+}
+
+/// Whether the engine is heard on this PC alone: in its own tests, and in those of who uses it, for which it is built as for
+/// a game ([`leonida_stay_on_this_pc`]).
+static ON_THIS_PC: AtomicBool = AtomicBool::new(cfg!(test));
+
+pub fn leonida_is_on_this_pc() -> bool {
+    ON_THIS_PC.load(Ordering::Acquire)
+}
+
+/// For a test, before anything of a session: Windows' firewall asks the person at the PC about each new test program that
+/// listens on a network, over whatever they do. No setting and no variable leads here, and there is no way back.
+#[doc(hidden)]
+pub fn leonida_stay_on_this_pc() {
+    ON_THIS_PC.store(true, Ordering::Release);
+}
+
+const fn listens_v4(here: bool) -> Ipv4Addr {
+    if here { Ipv4Addr::LOCALHOST } else { Ipv4Addr::UNSPECIFIED }
+}
+
+const fn listens_v6(here: bool) -> Ipv6Addr {
+    if here { Ipv6Addr::LOCALHOST } else { Ipv6Addr::UNSPECIFIED }
+}
+
 /// Where the engine's sockets listen: everywhere, or in the tests on this PC alone, from where
 /// Windows lets nothing out to the network.
-const ANY_V4: Ipv4Addr = if cfg!(test) { Ipv4Addr::LOCALHOST } else { Ipv4Addr::UNSPECIFIED };
-const ANY_V6: Ipv6Addr = if cfg!(test) { Ipv6Addr::LOCALHOST } else { Ipv6Addr::UNSPECIFIED };
+fn any_v4() -> Ipv4Addr {
+    listens_v4(leonida_is_on_this_pc())
+}
 
-/// The address of this PC on one of its networks, for a socket of that network: not in the tests
-/// either, where Windows' firewall would ask the person at the PC about each new test program.
-const fn on_adapter(ip: Ipv4Addr) -> Ipv4Addr {
-    if cfg!(test) { Ipv4Addr::LOCALHOST } else { ip }
+fn any_v6() -> Ipv6Addr {
+    listens_v6(leonida_is_on_this_pc())
+}
+
+/// The address of this PC on one of its networks, for a socket of that network: not in the tests either.
+fn on_adapter(ip: Ipv4Addr) -> Ipv4Addr {
+    if leonida_is_on_this_pc() { Ipv4Addr::LOCALHOST } else { ip }
 }
 
 /// The relay of this PC's own rooms; the tests' is heard on this PC alone, as their sockets are.
 fn own_relay(port: u16) -> std::io::Result<RelayServerHandle> {
-    if cfg!(test) { RelayServerHandle::spawn_loopback(port) } else { RelayServerHandle::spawn_local(port) }
+    if leonida_is_on_this_pc() { RelayServerHandle::spawn_loopback(port) } else { RelayServerHandle::spawn_local(port) }
 }
 
 /// The player a packet speaks for. Of a death it is the one who died: their own game says so.

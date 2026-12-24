@@ -358,6 +358,8 @@ pub enum Ask {
 /// Hosts (by `rules`) or joins as `name`, on a thread of its own; how it went is in [`status`] and
 /// [`note`]. `Err`: not started, and why.
 pub fn go(settings: &Path, ask: Ask, name: &str, rules: Rules) -> Result<(), String> {
+    #[cfg(test)]
+    coop::leonida_stay_on_this_pc();
     if !enabled() {
         return Err(t("online.err.off").to_owned());
     }
@@ -1305,6 +1307,68 @@ mod tests {
         mine
     }
 
+    /// Where this process's UDP sockets listen.
+    fn listens_at() -> Vec<std::net::IpAddr> {
+        use windows_sys::Win32::NetworkManagement::IpHelper::{GetExtendedUdpTable, UDP_TABLE_OWNER_PID};
+        use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+        let mut all = Vec::new();
+        for (family, row, pid) in [(AF_INET, 3, 2), (AF_INET6, 7, 6)] {
+            let mut table = vec![0u32; 1 << 18];
+            let mut size = (table.len() * 4) as u32;
+            // SAFETY: fills the buffer, whose size it is told.
+            let failed = unsafe { GetExtendedUdpTable(table.as_mut_ptr().cast(), &mut size, 0, family.into(), UDP_TABLE_OWNER_PID, 0) };
+            assert_eq!(failed, 0);
+            // (The address comes first in a row, in the network's order.)
+            let mine = table[1..].chunks_exact(row).take(table[0] as usize).filter(|r| r[pid] == std::process::id());
+            all.extend(mine.map(|r| match row {
+                3 => std::net::IpAddr::from(r[0].to_ne_bytes()),
+                _ => std::net::IpAddr::from(<[u8; 16]>::try_from([r[0], r[1], r[2], r[3]].map(u32::to_ne_bytes).concat()).unwrap()),
+            }));
+        }
+        all
+    }
+
+    /// In a process of its own ([`the_sessions_of_the_tests_are_heard_on_this_pc_alone`]).
+    #[test]
+    #[ignore = "run by the test below, alone in its process"]
+    fn alone_the_sessions_of_the_tests_are_heard_on_this_pc_alone() {
+        assert!(!coop::leonida_is_on_this_pc(), "the engine as a game has it");
+        // (There is no title in a test: nothing is opened, and the engine stays here from now on.)
+        assert_eq!(go(Path::new("settings.ini"), Ask::HostDirect(0), "Me", Rules::default()), Ok(()));
+        while connecting() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(coop::leonida_is_on_this_pc() && listens_at().is_empty());
+        let here = |what: &str| {
+            let all = listens_at();
+            assert!(!all.is_empty() && all.iter().all(std::net::IpAddr::is_loopback), "{what}: {all:?}");
+        };
+        coop::host_lobby(0, "Me").expect("host");
+        here("a host");
+        let _ = coop::tick_network_and_peers(&coop::LocalCoopFrame::default());
+        std::thread::sleep(Duration::from_millis(300));
+        here("a host a while later");
+        leave();
+        for at in ["127.0.0.1:9", "[::1]:9"] {
+            coop::join_lobby(at, "Me").expect("join");
+            let _ = coop::tick_network_and_peers(&coop::LocalCoopFrame::default());
+            here(at);
+            leave();
+        }
+    }
+
+    #[test]
+    fn the_sessions_of_the_tests_are_heard_on_this_pc_alone() {
+        let this = std::env::current_exe().expect("this test");
+        let run = std::process::Command::new(this)
+            .args(["--exact", "--ignored"])
+            .arg("online::tests::alone_the_sessions_of_the_tests_are_heard_on_this_pc_alone")
+            .output()
+            .expect("run");
+        let (said, why) = (String::from_utf8_lossy(&run.stdout), String::from_utf8_lossy(&run.stderr));
+        assert!(run.status.success() && said.contains("1 passed"), "{said}{why}");
+    }
+
     /// In a process of its own ([`no_socket_is_open_before_a_session_is_asked_for`]): the other
     /// tests open sockets.
     #[test]
@@ -1354,6 +1418,7 @@ mod tests {
     #[test]
     #[ignore = "run by the test below, alone in its process"]
     fn alone_a_typed_invitation_goes_before_the_session_before() {
+        coop::leonida_stay_on_this_pc();
         let host = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
         let at = host.local_addr().unwrap().to_string();
         let ask = || go(Path::new("settings.ini"), Ask::Join(at.clone()), "Me", Rules::default());
