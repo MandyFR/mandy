@@ -23,6 +23,12 @@ pub fn find(id: &str) -> Option<&'static Weapon> {
     KINDS.iter().flat_map(|(_, weapons)| *weapons).find(|w| w.id == id)
 }
 
+/// The weapon with this hash, if it is one of the list: whoever gives one, the menu or a friend, gives none but these. The
+/// title's registry has others, and what an edition of the title or a shop keeps apart is not marked in it.
+pub fn named(hash: u32) -> Option<&'static Weapon> {
+    KINDS.iter().flat_map(|(_, weapons)| *weapons).find(|w| w.hash == hash)
+}
+
 /// The kinds, each with its weapons in alphabetical order.
 #[rustfmt::skip]
 pub const KINDS: &[(&str, &[Weapon])] = &[

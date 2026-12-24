@@ -103,6 +103,8 @@ pub enum Given {
     Asked,
     /// No weapon in this player's hand.
     EmptyHand,
+    /// One that is not on the menu's list: nobody is given it.
+    NotThisOne,
     /// They have not answered to that yet, or to too much else.
     Waits,
 }
@@ -111,14 +113,26 @@ pub enum Given {
 pub fn give(to: u32, gift: Gift) -> Given {
     let plain = |kind| Offer { kind, item: 0, amount: 0 };
     let offer = match gift {
-        Gift::Weapon => match hook::leonida_weapon_in_hand() {
-            0 => return Given::EmptyHand,
-            item => Offer { kind: OfferKind::Weapon, item, amount: ROUNDS },
+        Gift::Weapon => match weapon_to_give(hook::leonida_weapon_in_hand()) {
+            Ok(offer) => offer,
+            Err(why) => return why,
         },
         Gift::Heal => plain(OfferKind::Health),
         Gift::Money(amount) => Offer { amount, ..plain(OfferKind::Money) },
     };
     if super::share::on() && gifts::give(to, offer) { Given::Asked } else { Given::Waits }
+}
+
+/// The weapon in this player's hand, held out: one of the menu's list, or none.
+fn weapon_to_give(item: u32) -> Result<Offer, Given> {
+    if item == 0 {
+        return Err(Given::EmptyHand);
+    }
+    if weapon(item).is_none() {
+        tracing::info!("online: weapon {item:08x} is not on the menu's list: it is not held out to anybody");
+        return Err(Given::NotThisOne);
+    }
+    Ok(Offer { kind: OfferKind::Weapon, item, amount: ROUNDS })
 }
 
 /// The offer in the player's words.
@@ -131,8 +145,7 @@ fn words(offer: Offer) -> String {
 }
 
 fn weapon(hash: u32) -> Option<&'static str> {
-    let all = leonida_menu::weapons::KINDS.iter().flat_map(|(_, all)| *all);
-    all.into_iter().find(|w| w.hash == hash).map(|w| w.label)
+    leonida_menu::weapons::named(hash).map(|w| w.label)
 }
 
 /// What is held out to this player first, as it is said; else another's weapon at their feet.
@@ -345,6 +358,13 @@ mod tests {
         let money = held_text("Tweek", offer(OfferKind::Money, 0, 5_000));
         assert!(money.starts_with("Tweek") && money.contains("5000"), "{money}");
         assert!(held_text("Tweek", offer(OfferKind::Come, 0, 0)).contains("Tweek"));
+    }
+
+    #[test]
+    fn only_a_weapon_of_the_list_is_held_out() {
+        let listed = leonida_menu::weapons::KINDS[0].1[0].hash;
+        assert_eq!(weapon_to_give(listed), Ok(Offer { kind: OfferKind::Weapon, item: listed, amount: ROUNDS }));
+        assert_eq!((weapon_to_give(0), weapon_to_give(0x11)), (Err(Given::EmptyHand), Err(Given::NotThisOne)));
     }
 
     /// What the game could not give is said to this player, whoever it came from.
