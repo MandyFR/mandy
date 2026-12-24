@@ -243,7 +243,7 @@ pub(crate) fn leonida_tell_streets(to: u32, news: &StreetNews) -> Option<usize> 
             if let Some(new) = MycpPacket::decode(&packet) {
                 sure.forget(|old| replaces(&new, old));
             }
-            sure.say((me, to), &packet, now_ms, HIT_LIVES_MS)
+            sure.say((me, to), &packet, now_ms, STATE_LIVES_MS)
         });
         let packet = said.unwrap_or(packet);
         bytes += packet.len();

@@ -1227,6 +1227,35 @@ mod leonida_rx_tests {
     }
 
     #[test]
+    fn who_has_a_vehicle_is_known_though_the_line_was_quiet_as_it_was_said() {
+        let rt = session(COOP_MODE_HOST);
+        let said = |kind| CoopEvent { peer_id: HOST, kind }.encode();
+        let owns = CoopEventKind::VehOwnership { veh_net_id: 9, owner_peer_id: HOST, epoch: 2, seat_mask: 1, flags: 0 };
+        let harmed = CoopEventKind::VehDamage {
+            net_ent_id: 7,
+            doors_broken_mask: 1,
+            doors_open_mask: 0,
+            windows_broken_mask: 0,
+            lights_state_mask: 0,
+            tire_burst_mask: 0,
+            damage_flags: 0,
+        };
+        for packet in [said(owns), said(harmed)] {
+            let (mut host, mut guest) = (Sure::default(), Sure::default());
+            let lives_ms = must_arrive(&rt, &packet).unwrap().lives_ms;
+            host.say((HOST, GUEST), &packet, 1_000, lives_ms).unwrap();
+            // Nothing comes for eight seconds.
+            (1_100..9_000).step_by(100).for_each(|ms| drop(host.due((HOST, GUEST), ms, 50)));
+            let heard = |one: &Vec<u8>| guest.hear(SurePacket::decode(one).unwrap());
+            let after: Vec<_> = (9_000..10_000).step_by(100).flat_map(|ms| host.due((HOST, GUEST), ms, 50)).collect();
+            assert_eq!(after.iter().filter_map(heard).collect::<Vec<_>>(), [packet.to_vec()]);
+        }
+        // A shot is not heard eight seconds late.
+        let shot = said(CoopEventKind::Gunshot { origin: SPOT, target: SPOT, weapon_hash: 1, damage: 1.0 });
+        assert_eq!(must_arrive(&rt, &shot).unwrap().lives_ms, SHOT_LIVES_MS);
+    }
+
+    #[test]
     fn what_must_arrive_is_not_said_to_have_come_while_there_is_no_room_for_it() {
         let hosted = Hosted::start();
         hosted.hear(&guest_socket(), &guest_at(PKT_STATE, 1, 2.0).encode());

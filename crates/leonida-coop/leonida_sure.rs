@@ -13,6 +13,10 @@ use menyoo_mp_proto::sure::{Sure, SurePacket};
 const SHOT_LIVES_MS: u32 = 400;
 const HIT_LIVES_MS: u32 = 3_000;
 const WORD_LIVES_MS: u32 = 10_000;
+/// How something is from now on, which is said once: for longer than a silent player is kept (twenty seconds). A line that
+/// was quiet for three left a vehicle with the player who had it before for as long as it was driven. What is said of the
+/// same thing meanwhile takes its place ([`replaces`]), and an older claim to a vehicle is told by its number.
+const STATE_LIVES_MS: u32 = 25_000;
 
 /// Whom what is said once is for, and how long it matters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,11 +53,13 @@ fn must_arrive(rt: &CoopRuntime, packet: &[u8]) -> Option<MustArrive> {
             // (Its kind is the byte after the protocol's head.)
             STORY.contains(packet.get(6)?).then_some(MustArrive {
                 only: None,
-                lives_ms: HIT_LIVES_MS,
+                lives_ms: if packet.get(6) == Some(&menyoo_mp_proto::STORY_MISSION_LIFECYCLE) { STATE_LIVES_MS } else { HIT_LIVES_MS },
             })
         }
         PKT_PARTY_SYNC => match PartySyncPacket::decode(packet)?.msg {
             PartySyncMsg::RaceProgress { .. } => None,
+            PartySyncMsg::RaceControl { .. } => to_all(STATE_LIVES_MS),
+            // (Who is it is said by one player after another, with nothing that tells the older word: no late one of it.)
             _ => to_all(HIT_LIVES_MS),
         },
         PKT_EVENT => match CoopEvent::decode(packet)?.kind {
@@ -71,6 +77,7 @@ fn must_arrive(rt: &CoopRuntime, packet: &[u8]) -> Option<MustArrive> {
             CoopEventKind::Gunshot { .. } | CoopEventKind::WeaponShot { .. } => {
                 to_all(SHOT_LIVES_MS)
             }
+            CoopEventKind::VehDamage { .. } | CoopEventKind::VehOwnership { .. } => to_all(STATE_LIVES_MS),
             // Said again as long as they last.
             CoopEventKind::CutsceneSync { .. }
             | CoopEventKind::VehRadio { .. }
