@@ -173,9 +173,6 @@ pub fn leonida_tick() {
     let tick = MAIN_TICKS_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
     crate::creation::begin_update();
     trainer::note_safe_mem_tick(tick);
-    if tick % 1800 == 0 {
-        trainer::bump_safe_mem_epoch();
-    }
     let has_coop = crate::coop::is_active()
         // Nothing may be left of a session but what it changed.
         || crate::coop::leonida_end_waits()

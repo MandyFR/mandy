@@ -7520,6 +7520,10 @@ const SAFE_MEM_SPARSE_TTL_TICKS: u64 = 30;
 
 const SAFE_MEM_HEAP_TTL_TICKS: u64 = 180;
 
+/// Leonida: what lies in a loaded image is asked about anew after this many updates, as when all answers were dropped at once
+/// every 1800: a guest lost 80 to 105 ms at that update, 40 more than at the others that asked much.
+const SAFE_MEM_IMAGE_TTL_TICKS: u64 = 1_800;
+
 static SAFE_MEM_TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 static SAFE_MEM_VOLATILE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -7602,6 +7606,8 @@ struct PageCacheEntry {
     /// `true` for non-image heap / pool / sparse-VA regions (subject to `vgen` + `expires_tick`).
     volatile: bool,
     vgen: u64,
+    /// Leonida: from then on it may be asked for anew, one a thread and an update.
+    renew_tick: u64,
     expires_tick: u64,
 }
 
@@ -7613,6 +7619,7 @@ impl PageCacheEntry {
         writable: false,
         volatile: false,
         vgen: 0,
+        renew_tick: 0,
         expires_tick: 0,
     };
 
@@ -7629,10 +7636,20 @@ impl PageCacheEntry {
             && cur >= self.lo
             && cur < self.hi
             && (!need_write || self.writable)
-            && (!self.volatile
-                || (self.vgen == vgen_now && (tick_now == 0 || tick_now < self.expires_tick)))
+            && (tick_now == 0 || tick_now < self.expires_tick)
+            && (!self.volatile || self.vgen == vgen_now)
+    }
+
+    /// Leonida: whether this answer, which holds still, is asked for anew at this update already: from two thirds of its time
+    /// on, if none was yet at this one. Those that came at the same update do not all end at the same one, and none is kept
+    /// for longer than before.
+    fn is_renewed(&self, tick_now: u64, last_renewed: u64) -> bool {
+        tick_now != 0 && tick_now != last_renewed && tick_now >= self.renew_tick
     }
 }
+
+// (A plain number, with nothing to do at the end of a thread.)
+thread_local!(static RENEWED_AT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) });
 
 struct PageValidityState {
     mru: [PageCacheEntry; REGION_MRU_SLOTS],
@@ -7673,16 +7690,18 @@ fn query_page_cached(cur: usize, need_write: bool) -> Option<(usize, usize)> {
     let hit = PAGE_VALIDITY_CACHE.with(|c| {
         let st = c.borrow();
         let e = st.pages[idx];
-        if e.covers(cur, need_write, epoch, tick_now, vgen_now) {
-            return Some((e.lo, e.hi));
-        }
-        for re in &st.mru {
-            if re.covers(cur, need_write, epoch, tick_now, vgen_now) {
-                return Some((re.lo, re.hi));
-            }
-        }
-        None
+        // (The newest answer about the region: its 64 KB tile may have kept an older one than the ring.)
+        let kept = std::iter::once(&e).chain(&st.mru).filter(|e| e.covers(cur, need_write, epoch, tick_now, vgen_now));
+        kept.max_by_key(|e| e.expires_tick).copied()
     });
+    let hit = hit.filter(|e| {
+        let anew = e.is_renewed(tick_now, RENEWED_AT.get());
+        if anew {
+            RENEWED_AT.set(tick_now);
+        }
+        !anew
+    });
+    let hit = hit.map(|e| (e.lo, e.hi));
     if hit.is_some() {
         return hit;
     }
@@ -7724,16 +7743,15 @@ fn query_page_cached(cur: usize, need_write: bool) -> Option<(usize, usize)> {
     let img_hi = SAFE_MEM_IMAGE_HI.load(std::sync::atomic::Ordering::Acquire);
     let in_title_image = img_hi > img_lo && lo >= img_lo && hi <= img_hi;
     let volatile = mbi.Type != MEM_IMAGE && !in_title_image;
-    let ttl = if mbi.RegionSize <= SAFE_MEM_SPARSE_TILE_MAX_BYTES {
+    let ttl = if !volatile {
+        SAFE_MEM_IMAGE_TTL_TICKS
+    } else if mbi.RegionSize <= SAFE_MEM_SPARSE_TILE_MAX_BYTES {
         SAFE_MEM_SPARSE_TTL_TICKS
     } else {
         SAFE_MEM_HEAP_TTL_TICKS
     };
-    let expires_tick = if !volatile || tick_now == 0 {
-        u64::MAX
-    } else {
-        tick_now.saturating_add(ttl)
-    };
+    let after = |ticks: u64| if tick_now == 0 { u64::MAX } else { tick_now.saturating_add(ticks) };
+    let (renew_tick, expires_tick) = (after(ttl - ttl / 3), after(ttl));
     let entry = PageCacheEntry {
         lo,
         hi,
@@ -7741,6 +7759,7 @@ fn query_page_cached(cur: usize, need_write: bool) -> Option<(usize, usize)> {
         writable: is_writable,
         volatile,
         vgen: vgen_now,
+        renew_tick,
         expires_tick,
     };
     PAGE_VALIDITY_CACHE.with(|c| {
@@ -7758,6 +7777,41 @@ fn query_page_cached(cur: usize, need_write: bool) -> Option<(usize, usize)> {
         return None;
     }
     Some((lo, hi))
+}
+
+#[cfg(test)]
+mod leonida_answers_tests {
+    use super::*;
+
+    /// Twenty regions asked about at one update, and used at each after it: at most one is asked about anew at an update,
+    /// from the first round on, and no answer is ever older than it may be.
+    #[test]
+    fn what_was_asked_at_once_is_not_asked_anew_at_once() {
+        let answer = |at: u64, ttl: u64| PageCacheEntry {
+            lo: 0x10_0000, hi: 0x20_0000, epoch: 1, vgen: 1, volatile: true, renew_tick: at + ttl - ttl / 3, expires_tick: at + ttl,
+            ..PageCacheEntry::EMPTY
+        };
+        for ttl in [SAFE_MEM_SPARSE_TTL_TICKS, SAFE_MEM_HEAP_TTL_TICKS, SAFE_MEM_IMAGE_TTL_TICKS] {
+            let regions = ttl.min(60) / 3;
+            let mut all = vec![(1_000, answer(1_000, ttl)); regions as usize];
+            let (mut last_renewed, mut renewed) = (0, 0);
+            for tick in 1_001..1_000 + 5 * ttl {
+                let mut now = 0;
+                for (asked, one) in &mut all {
+                    let holds = one.covers(0x10_0000, false, 1, tick, 1);
+                    if holds && !one.is_renewed(tick, last_renewed) {
+                        continue;
+                    }
+                    assert!(tick - *asked <= ttl, "{tick}: asked at {asked}");
+                    (last_renewed, now) = (tick, now + 1);
+                    (*asked, *one) = (tick, answer(tick, ttl));
+                }
+                assert!(now <= 1, "{now} of {regions} at update {tick}, each for {ttl}");
+                renewed += now;
+            }
+            assert!(renewed >= 4 * regions as usize, "{renewed}");
+        }
+    }
 }
 
 fn is_readable_range(addr: usize, len: usize) -> bool {
