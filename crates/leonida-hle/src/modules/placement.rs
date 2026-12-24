@@ -1252,10 +1252,36 @@ mod tests {
         assert_eq!([asked(1, false), asked(0, false)], [(7, true); 2], "the switch at 0: all go through");
     }
 
+    /// One at a time for the two tests below: with the switch at 0 the first turns the whole process's boost off.
+    fn boosts() -> std::sync::MutexGuard<'static, ()> {
+        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        ONE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The title's own call, for its process, by what Windows then says of the process.
+    #[test]
+    fn the_processs_boost_stays_on_through_the_titles_ask() {
+        use super::{SetProcessPriorityBoost, boost_kept, host};
+        let _one = boosts();
+        let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+        let get = host!("kernel32.dll", "GetProcessPriorityBoost": extern "system" fn(*mut c_void, *mut i32) -> i32);
+        let is_off = || {
+            let mut off = -1;
+            assert_ne!(get(process, &mut off), 0);
+            off != 0
+        };
+        assert!(!is_off(), "a new process has it");
+        assert_eq!(SetProcessPriorityBoost(process, 1), 1);
+        assert_eq!(is_off(), !boost_kept());
+        assert_ne!(SetProcessPriorityBoost(process, 0), 0);
+        assert!(!is_off());
+    }
+
     /// The same on a thread of its own, by what Windows then says of it.
     #[test]
     fn a_threads_boost_stays_on_through_the_titles_ask() {
         use super::{SetThreadPriorityBoost, boost_call, boost_kept, current_thread, host};
+        let _one = boosts();
         std::thread::spawn(|| {
             let set = host!("kernel32.dll", "SetThreadPriorityBoost": extern "system" fn(*mut c_void, i32) -> i32);
             let get = host!("kernel32.dll", "GetThreadPriorityBoost": extern "system" fn(*mut c_void, *mut i32) -> i32);
