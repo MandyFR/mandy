@@ -1604,6 +1604,20 @@ fn spans_wait(
     s
 }
 
+/// The same for `most` at the longest.
+fn spans_wait_for(
+    mut s: std::sync::MutexGuard<'static, Spans>,
+    what: crate::stall::Doing,
+    at: usize,
+    most: std::time::Duration,
+) -> std::sync::MutexGuard<'static, Spans> {
+    let _noted = crate::stall::doing(what, at as u64);
+    s.waiting += 1;
+    let (mut s, _) = SPANS_LEFT.wait_timeout(s, most).unwrap_or_else(|e| e.into_inner());
+    s.waiting -= 1;
+    s
+}
+
 /// Whether `[a, b)` and `[c, d)` share a byte.
 fn meet(a: usize, b: usize, c: usize, d: usize) -> bool {
     a < d && c < b
@@ -1626,6 +1640,8 @@ impl Drop for Span {
         let mut s = spans();
         if self.1 {
             s.changes.retain(|c| c.0 != self.0);
+            // (Under the lock: who finds no change here sees that this one ended.)
+            leonida_core::watched::a_change_is_over();
         } else if let Some(i) = s.reads.iter().position(|r| r.0 == self.0) {
             s.reads.swap_remove(i);
         }
@@ -1746,18 +1762,30 @@ fn install_gap() {
     });
 }
 
+/// Whether changes of mapping ever held `at`, for a thread that may have to wait for one. (The thread that makes a change
+/// touches none of its bytes.)
+fn may_be_in_a_gap(at: usize) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    CHANGING.get() == 0 && at >= CHANGED[0].load(Relaxed) && at < CHANGED[1].load(Relaxed)
+}
+
+impl Spans {
+    /// A change holds `at`, under way or waiting to be.
+    fn is_changing(&self, at: usize) -> bool {
+        self.changes.iter().any(|c| c.1 <= at && at < c.2)
+    }
+}
+
 /// An access (`write`, or a read) of `at` faulted: whether that was in the gap of a change of mapping, so that the
 /// instruction is to be run again. Waits for the end of a change under way there.
 fn gap_is_over(at: usize, write: bool) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
-    // (The thread that makes a change touches none of its bytes.)
-    if CHANGING.get() != 0 || at < CHANGED[0].load(Relaxed) || at >= CHANGED[1].load(Relaxed) {
+    if !may_be_in_a_gap(at) {
         return false;
     }
-    let held = |s: &Spans| s.changes.iter().any(|c| c.1 <= at && at < c.2);
     let mut s = spans();
-    if held(&s) {
-        while held(&s) {
+    if s.is_changing(at) {
+        while s.is_changing(at) {
             s = spans_wait(s, crate::stall::Doing::Handler, at);
         }
         drop(s);
@@ -1774,11 +1802,31 @@ fn gap_is_over(at: usize, write: bool) -> bool {
 }
 
 /// For a reader of title memory that takes its own faults (`leonida_coop`'s `reads.rs`): whether `at`, where it found
-/// nothing, was in the gap of a change of mapping and is to be read again, after the wait for the change to end. Which of
-/// the two handlers is asked first depends on which was registered last ([`install_gap`] has this one serve everybody
-/// else).
-pub fn title_memory_comes_back(at: usize) -> bool {
-    gap_is_over(at, false)
+/// nothing, was in the gap of a change of mapping and is to be read again, after the wait for the change to end, as
+/// [`install_gap`]'s handler has everybody else wait; `None`, it has not ended by `until`, which is only there so that nobody
+/// waits for ever. Which of the two handlers is asked first depends on which was registered last.
+///
+/// `over_before`: `leonida_core::watched::changes_over()` before the read. With no change over the address and none ended
+/// since, it was in no gap. Windows is not asked, as the handler has to: it walks the region's pages to answer, for
+/// milliseconds, with the spans' lock held.
+pub fn title_memory_comes_back(at: usize, over_before: u64, until: std::time::Instant) -> Option<bool> {
+    if !may_be_in_a_gap(at) {
+        return Some(false);
+    }
+    let mut s = spans();
+    if !s.is_changing(at) {
+        return Some(leonida_core::watched::changes_over() != over_before);
+    }
+    while s.is_changing(at) {
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return None;
+        }
+        s = spans_wait_for(s, crate::stall::Doing::Handler, at, left);
+    }
+    drop(s);
+    VIEW_CALLS[6].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Some(true)
 }
 
 /// What the runtime holds while it changes what title memory shows

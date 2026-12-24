@@ -7537,6 +7537,11 @@ pub(crate) struct Asked {
     /// of a second each: none where it was known already.
     pub missed: u32,
     pub faults: u32,
+    /// How many of all found something that was away for a moment, or is still, and how many of them waited for more than 2 ms;
+    /// and how long it took to know that of those that found nothing, in microseconds, the waiting included.
+    pub away: u32,
+    pub away_long: u32,
+    pub away_us: f32,
 }
 
 impl Asked {
@@ -7548,12 +7553,15 @@ impl Asked {
             longest_us: self.longest_us.max(other.longest_us),
             missed: self.missed + other.missed,
             faults: self.faults + other.faults,
+            away: self.away + other.away,
+            away_long: self.away_long + other.away_long,
+            away_us: self.away_us + other.away_us,
         }
     }
 }
 
 impl Asked {
-    pub(crate) const NOTHING: Self = Self { to_read: 0, to_write: 0, us: 0.0, longest_us: 0.0, missed: 0, faults: 0 };
+    pub(crate) const NOTHING: Self = Self { to_read: 0, to_write: 0, us: 0.0, longest_us: 0.0, missed: 0, faults: 0, away: 0, away_long: 0, away_us: 0.0 };
 }
 
 // (Plain numbers, with nothing to do at the end of a thread, as below.)
@@ -7568,6 +7576,14 @@ pub(crate) fn take_asked() -> Asked {
 #[cold]
 pub(crate) fn count_missed(faults: u32) {
     ASKED.set(ASKED.get().and(Asked { missed: 1, faults, ..Asked::NOTHING }));
+}
+
+/// Leonida: a read of this thread found nothing at first, and it took so long to know whether that was only `away` (`reads.rs`).
+#[cold]
+pub(crate) fn count_away(away: bool, took: std::time::Duration) {
+    let away_us = took.as_secs_f32() * 1_000_000.0;
+    let away_long = u32::from(away && away_us > 2_000.0);
+    ASKED.set(ASKED.get().and(Asked { away: u32::from(away), away_long, away_us, ..Asked::NOTHING }));
 }
 
 /// Called once per title main tick to advance tiered volatile page-cache TTLs without flushing
@@ -7819,8 +7835,8 @@ pub fn safe_read_bytes(addr: usize, dst: &mut [u8]) -> bool {
 }
 
 /// Leonida: what the runtime says of memory where a watched read found nothing: whether it was away for a moment only, and is
-/// there now (`reads.rs`).
-pub fn leonida_memory_comes_back(asks: fn(usize) -> bool) {
+/// there now; `None`, it is not back by then (`reads.rs`).
+pub fn leonida_memory_comes_back(asks: crate::reads::ComesBack) {
     crate::reads::memory_comes_back(asks);
 }
 

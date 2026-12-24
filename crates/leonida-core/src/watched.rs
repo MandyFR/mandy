@@ -5,8 +5,12 @@
 //! handlers serve the title's own accesses, and two of them commit the page that was touched, for good
 //! (`leonida_gpu::wcdemand`, `leonida_hle`'s alias pool): a dead pointer would take memory and read as zeroes. Windows asks
 //! the handler that was registered last first, and nothing fixes that order. So those two ask here whose the fault is.
+//!
+//! And some memory is away for a moment, while the runtime changes a view of it (`leonida_gpu::title_memory_remapping`). Who
+//! found nothing there has to know whether that was why, without a question to the system: the changes that ended are counted
+//! ([`changes_over`]), and one that ended since before the read may have been the reason.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 /// From the first of the instructions to behind the last.
 static FROM: AtomicUsize = AtomicUsize::new(0);
@@ -22,6 +26,19 @@ pub fn answer_for_themselves(from: usize, end: usize) {
 pub fn answers_for_itself(at: usize) -> bool {
     let from = FROM.load(Ordering::Acquire);
     from != 0 && from <= at && at < END.load(Ordering::Acquire)
+}
+
+static CHANGES_OVER: AtomicU64 = AtomicU64::new(0);
+
+/// How many changes of what title memory shows have ended.
+#[inline]
+pub fn changes_over() -> u64 {
+    CHANGES_OVER.load(Ordering::Acquire)
+}
+
+/// One more: all is mapped again.
+pub fn a_change_is_over() {
+    CHANGES_OVER.fetch_add(1, Ordering::Release);
 }
 
 #[cfg(test)]

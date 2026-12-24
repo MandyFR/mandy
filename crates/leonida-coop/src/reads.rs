@@ -14,7 +14,8 @@
 //! Some of the title's memory is away for a moment and comes back: to change one page of a view the runtime takes the whole
 //! view away and maps it again. A handler of the runtime's has whoever touches it wait and try again, but only if it is asked
 //! before the one here, which nothing fixes. So a read that finds nothing asks the runtime ([`memory_comes_back`]), and is
-//! done again if that was all.
+//! done again if that was all. It waits for as long as the change takes, as whoever else touches the view does: a picture that
+//! is late is seen less than a car that is taken for gone. [`WAITS_AT_MOST`] is there for a change that never ends.
 //!
 //! A read that finds nothing costs some microseconds, for the system has to find the handler. Who asks for the same page a
 //! third time within a moment is told no without another try ([`MISSED`]).
@@ -23,8 +24,12 @@
 //!
 //! In a session, with `LEONIDA_ONLINE_READS=1`. Without either the system is asked before each read, as before.
 
+use std::cell::Cell;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use leonida_core::watched::changes_over;
 
 use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, EXCEPTION_IN_PAGE_ERROR, NTSTATUS, STATUS_GUARD_PAGE_VIOLATION};
 use windows_sys::Win32::System::Diagnostics::Debug::{
@@ -259,15 +264,30 @@ fn wanted() -> bool {
 }
 
 /// What the runtime says of an address where nothing was found: whether it was away for a moment, and is to be read again. It
-/// waits until it is back.
-static COMES_BACK: OnceLock<fn(usize) -> bool> = OnceLock::new();
+/// is told how many changes had ended before the read, and waits until that time at the most: `None`, it is away still.
+pub type ComesBack = fn(usize, u64, Instant) -> Option<bool>;
+static COMES_BACK: OnceLock<ComesBack> = OnceLock::new();
 
-pub(crate) fn memory_comes_back(asks: fn(usize) -> bool) {
+pub(crate) fn memory_comes_back(asks: ComesBack) {
     let _ = COMES_BACK.set(asks);
 }
 
-/// So often one read waits for memory that comes back, and goes again meanwhile: each time was a change of its own that ended.
-const COMES_BACK_AT_MOST: u32 = 100;
+/// One read waits for so long at the most: something is wrong then, and the game is not to stand still for it. For a while
+/// after that the reads of this thread do not wait at all.
+const WAITS_AT_MOST: Duration = Duration::from_millis(250);
+const WAITS_AGAIN_AFTER: Duration = Duration::from_secs(1);
+
+// (A plain number, with nothing to do at the end of a thread.)
+thread_local! {
+    /// When a read of this thread waited in vain.
+    static IN_VAIN: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// So long a read of this thread waits that begins to at `now`.
+fn may_wait(now: Instant) -> Duration {
+    let lately = IN_VAIN.get().is_some_and(|at| now.saturating_duration_since(at) < WAITS_AGAIN_AFTER);
+    if lately { Duration::ZERO } else { WAITS_AT_MOST }
+}
 
 /// Pages where nothing was found just now, each in the place of its number: the page, how often it was tried (two bits), and
 /// when, in the system's count of milliseconds, which goes on every 15 or so (its lowest 26 bits). All in one number, for all
@@ -326,11 +346,12 @@ pub(crate) unsafe fn copy(to: *mut u8, from: usize, bytes: usize) -> bool {
         crate::trainer::count_missed(0);
         return false;
     }
+    let over_before = changes_over();
     // SAFETY: the room is the caller's word, so below; whatever `from` is, the copies are watched ([`on`] was asked before).
     unsafe {
         match take(to, from, bytes, last) {
             0 => true,
-            missing => take_again(missing, to, from, bytes, last),
+            missing => take_again((missing, over_before), to, (from, bytes, last)),
         }
     }
 }
@@ -356,22 +377,49 @@ unsafe fn take(to: *mut u8, from: usize, bytes: usize, last: usize) -> usize {
 
 /// Nothing was at `missing`: that counts unless the runtime says that it was away for a moment.
 #[cold]
-unsafe fn take_again(mut missing: usize, to: *mut u8, from: usize, bytes: usize, last: usize) -> bool {
-    let mut tries = 0;
-    while tries < COMES_BACK_AT_MOST {
-        tries += 1;
-        if !COMES_BACK.get().is_some_and(|comes_back| comes_back(missing)) {
-            note_missed(missing);
-            break;
+unsafe fn take_again((mut missing, mut over_before): (usize, u64), to: *mut u8, (from, bytes, last): (usize, usize, usize)) -> bool {
+    let Some(comes_back) = COMES_BACK.get() else {
+        note_missed(missing);
+        crate::trainer::count_missed(1);
+        return false;
+    };
+    let began = Instant::now();
+    let until = began + may_wait(began);
+    let (mut faults, mut found, mut away) = (1, false, false);
+    loop {
+        match comes_back(missing, over_before, until) {
+            Some(true) => away = true,
+            Some(false) => {
+                note_missed(missing);
+                break;
+            }
+            // (It is there, only not now: that is no page to be held for missing.)
+            None => {
+                away = true;
+                if until > began {
+                    IN_VAIN.set(Some(Instant::now()));
+                }
+                break;
+            }
         }
+        over_before = changes_over();
         // SAFETY: the caller's word.
         missing = unsafe { take(to, from, bytes, last) };
-        if missing == 0 {
-            return true;
+        found = missing == 0;
+        if found {
+            break;
+        }
+        faults += 1;
+        // (Each time it was a change of its own that ended. The runtime sees to the time only while one is under way.)
+        if Instant::now() >= until {
+            break;
         }
     }
-    crate::trainer::count_missed(tries);
-    false
+    crate::trainer::count_away(away, began.elapsed());
+    if !found {
+        crate::trainer::count_missed(faults);
+    }
+    found
 }
 
 /// The first address, one of each page from the one of `first` to that of `last`, that cannot be read; 0: they all can. (A long
@@ -758,6 +806,16 @@ mod tests {
             // SAFETY: a page of ours.
             unsafe { VirtualFree(at as *mut _, PAGE, MEM_DECOMMIT) };
         }
+    }
+
+    /// A thread that waited in vain does not do so again at once.
+    #[test]
+    fn who_waited_in_vain_waits_no_more_for_a_while() {
+        let now = Instant::now();
+        assert_eq!(may_wait(now), WAITS_AT_MOST);
+        IN_VAIN.set(Some(now));
+        assert_eq!(may_wait(now + WAITS_AGAIN_AFTER / 2), Duration::ZERO);
+        assert_eq!(may_wait(now + WAITS_AGAIN_AFTER), WAITS_AT_MOST);
     }
 
     /// Not a test: what each way costs here. `cargo test --release -p leonida-coop reads -- --ignored --nocapture`

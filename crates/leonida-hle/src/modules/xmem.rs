@@ -857,7 +857,7 @@ pub fn alias_pool_pages(count: usize) {
             return EXCEPTION_CONTINUE_SEARCH;
         }
         // A read of the online engine's down a pointer that may be dead: it is answered « nothing there », and takes no page.
-        if leonida_core::watched::answers_for_itself(r.ExceptionAddress as usize) {
+        if r.ExceptionInformation[0] == 0 && leonida_core::watched::answers_for_itself(r.ExceptionAddress as usize) {
             return EXCEPTION_CONTINUE_SEARCH;
         }
         let at = r.ExceptionInformation[1];
@@ -3053,6 +3053,41 @@ mod watched_reads_tests {
         leonida_coop::trainer::leonida_reads_watched(at, &mut bytes).then(|| u64::from_ne_bytes(bytes))
     }
 
+    /// A change that takes `ms`: a read meanwhile waits until it is over, and finds what is there. One that seems to have no
+    /// end is not waited for by a thousand reads one after another, and once it is over what they did not find is there at once.
+    fn a_read_during_a_change_of(ms: u64) {
+        let ends = ms < 250;
+        // SAFETY: new address space, with nothing in it as yet: so it is while a view is away.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), PAGE, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_ne!(at, 0);
+        let [away, over] = [(); 2].map(|()| std::sync::Barrier::new(2));
+        std::thread::scope(|on| {
+            on.spawn(|| {
+                let change = leonida_gpu::title_memory_remapping(at, PAGE);
+                away.wait();
+                std::thread::sleep(Duration::from_millis(ms));
+                // SAFETY: the page reserved above; it is back before the change is over.
+                unsafe {
+                    assert!(!VirtualAlloc(at as *const c_void, PAGE, MEM_COMMIT, PAGE_READWRITE).is_null());
+                    (at as *mut u64).write(77);
+                }
+                drop(change);
+                over.wait();
+            });
+            away.wait();
+            let began = Instant::now();
+            if ends {
+                assert_eq!(reads(at), Some(77));
+                assert!(began.elapsed() >= Duration::from_millis(ms / 2), "{:?}", began.elapsed());
+            } else {
+                assert!((0..1_000).all(|_| reads(at).is_none()));
+                assert!(began.elapsed() < Duration::from_millis(ms), "{:?}", began.elapsed());
+            }
+            over.wait();
+            assert_eq!(reads(at), Some(77));
+        });
+    }
+
     /// Registers the engine's handler.
     fn engine_reads() {
         let ours = 0x5EA5_u64;
@@ -3114,13 +3149,19 @@ mod watched_reads_tests {
     fn watched_reads_child() {
         let Ok(case) = std::env::var(CASE) else { return };
         let (what, engine_first) = case.split_once(", ").map(|(what, order)| (what, order == "the engine first")).unwrap();
-        if what == "a view that changes" {
+        if matches!(what, "a view that changes" | "a long change") {
             leonida_coop::trainer::leonida_memory_comes_back(leonida_gpu::title_memory_comes_back);
         }
         if engine_first {
             engine_reads();
         }
         match what {
+            "a long change" => {
+                a_view();
+                engine_reads();
+                a_read_during_a_change_of(100);
+                a_read_during_a_change_of(1_500);
+            }
             "a view that changes" | "a view that changes and nobody says so" => {
                 // (The first change registers the runtime's handler.)
                 a_view();
@@ -3161,8 +3202,12 @@ mod watched_reads_tests {
     #[test]
     fn the_engines_reads_and_the_layers_handlers() {
         let mut failed = Vec::new();
-        for what in ["a view that changes", "a view that changes and nobody says so", "the alias pool", "the heap on demand"] {
+        for what in ["a view that changes", "a view that changes and nobody says so", "a long change", "the alias pool", "the heap on demand"] {
             for order in ["the engine first", "the layer first"] {
+                // (The layer's own handler waits for as long as it takes, whatever that is.)
+                if (what, order) == ("a long change", "the engine first") {
+                    continue;
+                }
                 let out = std::process::Command::new(std::env::current_exe().unwrap())
                     .args(["--exact", "modules::xmem::watched_reads_tests::watched_reads_child", "--nocapture"])
                     .env(CASE, format!("{what}, {order}"))
