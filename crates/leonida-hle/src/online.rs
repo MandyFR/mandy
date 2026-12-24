@@ -45,6 +45,11 @@ fn enabled_with(value: Option<&str>) -> bool {
         .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
 }
 
+/// Whether the title is still making an entity, as far as the engine knows the title: from the first session of a run on.
+pub fn is_being_made(entity: usize) -> bool {
+    hook::leonida_is_being_made_here(entity)
+}
+
 /// Whether a session does without the F4 menu what it does with it: unless `LEONIDA_ONLINE_WITHOUT_MENU=0`. (The menu's
 /// own hook in the title is there only for who had the menu on as the game started, which is off at first.)
 pub fn without_menu() -> bool {

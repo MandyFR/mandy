@@ -69,6 +69,11 @@ pub(crate) fn leonida_is_being_made(base: u64, rvas: &RvaTable, entity: u64) -> 
     made != Made::Whole && is_still_made(&mut BEING_MADE.lock().unwrap_or_else(|e| e.into_inner()), one, made, hook_monotonic_ms())
 }
 
+/// The same for the application, which has its own ways to take things away: no, before the engine knows the title.
+pub fn leonida_is_being_made_here(entity: usize) -> bool {
+    leonida_attached().is_some_and(|(base, rvas)| leonida_is_being_made(base, &rvas, entity as u64))
+}
+
 fn is_still_made(all: &mut Vec<BeingMade>, one: (u64, u32), far: Made, now_ms: u64) -> bool {
     all.retain(|a| now_ms.saturating_sub(a.looked_ms) < FORGOTTEN_AFTER_MS);
     let Some(a) = all.iter_mut().find(|a| a.one == one) else {
