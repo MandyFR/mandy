@@ -741,8 +741,13 @@ struct Mips {
 
 static MIPS: RwLock<Option<Mips>> = RwLock::new(None);
 
-/// The handles' lock, whole: a wait for it that lasts is said, with who had it
-/// (`crate::stall::held`).
+/// Whether no thread has the handles' lock now (`crate::stall::held`).
+pub(crate) fn handles_free() -> bool {
+    crate::stall::held::is_free_whole(&MIPS)
+}
+
+/// The handles' lock, whole: a wait for it that lasts is said, with who took it
+/// last (`crate::stall::held`).
 fn whole() -> std::sync::RwLockWriteGuard<'static, Option<Mips>> {
     Lock::MipHandles.write(&MIPS)
 }

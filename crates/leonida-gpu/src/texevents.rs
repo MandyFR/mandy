@@ -1045,8 +1045,13 @@ impl Registry {
 
 static REGISTRY: Mutex<Option<Registry>> = Mutex::new(None);
 
+/// Whether no thread has the registry's lock now (`crate::stall::held`).
+pub(crate) fn registry_free() -> bool {
+    crate::stall::held::is_free(&REGISTRY)
+}
+
 fn with_registry<R>(f: impl FnOnce(&mut Registry) -> R) -> R {
-    // (A wait for it that lasts is said, with who had it.)
+    // (A wait for it that lasts is said, with who took it last.)
     let mut g = crate::stall::held::Lock::Textures.lock(&REGISTRY);
     f(g.get_or_insert_with(Registry::default))
 }

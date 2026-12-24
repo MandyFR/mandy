@@ -1,4 +1,4 @@
-//! Who holds a lock the frame waits for, said once a wait for it has lasted.
+//! Who last took a lock the frame waits for, said once a wait for it has lasted.
 //!
 //! A run on a busy processor had one frame of 0.9 s with eight render phases asleep at one time, and nothing in the
 //! log said behind whom. Three locks are followed here ([`Lock`]), each taken by the title's threads and by helpers of
@@ -6,14 +6,18 @@
 //! ([`super::doing`]). Nothing else is done where nobody waits.
 //!
 //! The thread that watches for stalls looks ten times a second ([`Waits::look`]). A wait seen in two looks has lasted a
-//! tenth of a second; it is followed until it is over and said in one line: for how long and how many waited, and each
-//! thread that had the lock meanwhile, with its name, its priority and how long it ran. One put off its core ran for
-//! little of that time; one with much to do, for most of it. With `LEONIDA_STALL_S=0` there is no such thread and no
-//! line.
+//! tenth of a second; it is followed until it is over and said in one line: for how long and how many waited, at how
+//! many of the looks the lock was free, and each thread that had taken it last at one of them, with its name, its
+//! priority and how long it ran.
+//!
+//! The thread that took a lock last may have let go of it since: nothing is noted then. So each look tries the lock
+//! too, without waiting. Held at every look, the thread named has it: put off its core, it ran for little of that time;
+//! with much to do, for most of it. Free at some, it was the threads that wait that did not get to run, or the lock went
+//! from one to the next. With `LEONIDA_STALL_S=0` there is no such thread and no line.
 
 use std::fmt::Write;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
-use std::sync::{Mutex, MutexGuard, RwLock, RwLockWriteGuard, TryLockError};
+use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockWriteGuard, TryLockError};
 
 use super::{Doing, SLOT, SLOTS, Slot, TAKEN, name_of, thread_id};
 
@@ -38,8 +42,26 @@ const ALL: [Lock; 3] = [Lock::MipHandles, Lock::Textures, Lock::Reads];
 #[repr(align(64))]
 struct Holder(AtomicU32);
 
-/// The thread that last took each of [`ALL`].
+/// The thread that last took each of [`ALL`]: it has it still, or let go of it since.
 static HOLDER: [Holder; 3] = [const { Holder(AtomicU32::new(0)) }; 3];
+
+/// Whether the storage reads' lock is free now ([`Lock::free`]): that crate's to say.
+static READS_FREE: OnceLock<Box<dyn Fn() -> bool + Send + Sync>> = OnceLock::new();
+
+/// Keeps `free`, which tries the storage reads' lock without waiting for it.
+pub fn storage_reads_free(free: impl Fn() -> bool + Send + Sync + 'static) {
+    let _ = READS_FREE.set(Box::new(free));
+}
+
+/// Whether no thread has `lock` now: it is tried, without waiting, and let go of at once.
+pub fn is_free<T>(lock: &Mutex<T>) -> bool {
+    !matches!(lock.try_lock(), Err(TryLockError::WouldBlock))
+}
+
+/// [`is_free`], for one that can be shared: free of those that share it too, as one that waits for it whole needs it.
+pub(crate) fn is_free_whole<T>(lock: &RwLock<T>) -> bool {
+    !matches!(lock.try_write(), Err(TryLockError::WouldBlock))
+}
 
 impl Lock {
     fn doing(self) -> Doing {
@@ -55,6 +77,15 @@ impl Lock {
             Lock::MipHandles => "the mip handles' lock",
             Lock::Textures => "the texture registry's lock",
             Lock::Reads => "the storage reads' lock",
+        }
+    }
+
+    /// Whether no thread has the lock now.
+    fn free(self) -> bool {
+        match self {
+            Lock::MipHandles => crate::mips::handles_free(),
+            Lock::Textures => crate::texevents::registry_free(),
+            Lock::Reads => READS_FREE.get().is_some_and(|free| free()),
         }
     }
 
@@ -128,7 +159,7 @@ fn thread(id: u32) -> Option<Thread> {
     known.then(|| Thread { name: name_of(id), priority, ran: ms(&times[2]) + ms(&times[3]) })
 }
 
-/// A thread that had the lock while others waited.
+/// A thread that had taken the lock last, at a look while others waited.
 struct Had {
     id: u32,
     thread: Option<Thread>,
@@ -146,6 +177,9 @@ struct Under {
     /// Those that lasted, and the longest (ms).
     waited: Vec<u32>,
     longest: u64,
+    /// The looks that found one that lasts, and those of them that found the lock free.
+    looks: u32,
+    free: u32,
     had: Vec<Had>,
 }
 
@@ -160,16 +194,16 @@ impl Waits {
     /// Looks at what the threads wait for: says the waits that are over.
     pub(super) fn look(&mut self) {
         let slots = &SLOT[..(TAKEN.load(Relaxed) as usize).min(SLOTS)];
-        self.look_at(slots, super::now_ms(), |lock| HOLDER[lock as usize].0.load(Relaxed), thread, |line| {
-            tracing::warn!("{line}")
-        });
+        let last = |lock: Lock| (HOLDER[lock as usize].0.load(Relaxed), lock.free());
+        self.look_at(slots, super::now_ms(), last, thread, |line| tracing::warn!("{line}"));
     }
 
+    /// (`last`: the thread that took a lock last, and whether it is free now; asked only while a wait for it lasts.)
     fn look_at(
         &mut self,
         slots: &[Slot],
         now: u64,
-        holder: impl Fn(Lock) -> u32,
+        last: impl Fn(Lock) -> (u32, bool),
         thread: impl Fn(u32) -> Option<Thread>,
         mut say: impl FnMut(String),
     ) {
@@ -192,7 +226,10 @@ impl Waits {
             }
             under.seen = waits;
             if lasts {
-                under.had_by(holder(lock), now, &thread);
+                let (id, free) = last(lock);
+                under.looks += 1;
+                under.free += u32::from(free);
+                under.had_by(id, now, &thread);
             } else if !under.waited.is_empty() {
                 if self.said < LINES {
                     self.said += 1;
@@ -220,10 +257,12 @@ impl Under {
 
     fn line(&self, lock: Lock) -> String {
         let mut out = format!(
-            "lock wait: {} kept {} threads waiting, some {} ms the longest; it was held by",
+            "lock wait: {} kept {} threads waiting, some {} ms the longest; free at {} of {} looks; last taken by",
             lock.name(),
             self.waited.len(),
-            self.longest
+            self.longest,
+            self.free,
+            self.looks
         );
         for (i, had) in self.had.iter().enumerate() {
             let _ = write!(out, "{} thread {}", if i == 0 { "" } else { "," }, had.id);
@@ -250,14 +289,15 @@ mod tests {
     }
 
     #[test]
-    fn a_wait_seen_twice_is_said_once_with_who_had_the_lock() {
+    fn a_wait_seen_twice_is_said_once_with_who_took_the_lock_last() {
         let slots = [Slot::free(), Slot::free(), Slot::free()];
         let mut waits = Waits::default();
         let said = std::cell::RefCell::new(Vec::new());
         // A worker below normal that ran 5 ms of each tenth of a second.
         let mut look = |now: u64| {
             let thread = |id: u32| (id == 40).then(|| Thread { name: "dstorage 2".into(), priority: -1, ran: now / 20 });
-            waits.look_at(&slots, now, |_| 40, thread, |line| said.borrow_mut().push(line));
+            // (Let go of by the last look.)
+            waits.look_at(&slots, now, |_| (40, now >= 1500), thread, |line| said.borrow_mut().push(line));
         };
         note(&slots[0], 1, Doing::TexturesLock, 1000);
         note(&slots[2], 3, Doing::CardWait, 0);
@@ -272,8 +312,8 @@ mod tests {
         look(1600);
         look(1700);
         assert_eq!(*said.borrow(), [
-            "lock wait: the texture registry's lock kept 2 threads waiting, some 500 ms the longest; it was held by \
-             thread 40 \"dstorage 2\" at priority -1, which ran 20 of the 400 ms it was looked at"
+            "lock wait: the texture registry's lock kept 2 threads waiting, some 500 ms the longest; free at 1 of 3 \
+             looks; last taken by thread 40 \"dstorage 2\" at priority -1, which ran 20 of the 400 ms it was looked at"
         ]);
     }
 
@@ -284,7 +324,7 @@ mod tests {
         for now in (1000..3000).step_by(100) {
             // Another wait each time, noted since the last look.
             note(&slot[0], 1, Doing::ReadsLock, now);
-            waits.look_at(&slot, now, |_| 40, |_| None, |line| panic!("{line}"));
+            waits.look_at(&slot, now, |_| panic!("the lock is asked of"), |_| None, |line| panic!("{line}"));
         }
     }
 
@@ -296,10 +336,10 @@ mod tests {
             let at = 1000 * wait;
             note(&slot[0], 1, Doing::HandlesLock, at);
             for now in [at, at + 100] {
-                waits.look_at(&slot, now, |_| 40, |_| None, |_| said += 1);
+                waits.look_at(&slot, now, |_| (40, false), |_| None, |_| said += 1);
             }
             note(&slot[0], 1, Doing::Nothing, 0);
-            waits.look_at(&slot, at + 200, |_| 40, |_| None, |_| said += 1);
+            waits.look_at(&slot, at + 200, |_| (40, false), |_| None, |_| said += 1);
         }
         assert_eq!(said, LINES);
     }
@@ -309,7 +349,9 @@ mod tests {
     #[test]
     fn a_thread_that_waits_is_noted_and_the_one_that_holds_known() {
         let lock = Mutex::new(7);
+        assert!(is_free(&lock));
         let held = Lock::Reads.lock(&lock);
+        assert!(!is_free(&lock));
         let me = thread_id();
         assert_eq!(HOLDER[Lock::Reads as usize].0.load(Relaxed), me);
         let known = thread(me).expect("this thread");
@@ -325,5 +367,19 @@ mod tests {
             let (other, value) = waiting.join().unwrap();
             assert_eq!((HOLDER[Lock::Reads as usize].0.load(Relaxed), value), (other, 7));
         });
+        assert!(is_free(&lock), "tried, and let go of");
+    }
+
+    #[test]
+    fn a_lock_that_is_shared_is_not_free_for_one_that_wants_it_whole() {
+        let lock = RwLock::new(7);
+        assert!(is_free_whole(&lock) && is_free_whole(&lock), "tried, and let go of");
+        let shared = lock.read().unwrap();
+        assert!(!is_free_whole(&lock));
+        drop(shared);
+        let whole = Lock::MipHandles.write(&lock);
+        assert!(!is_free_whole(&lock));
+        drop(whole);
+        assert!(is_free_whole(&lock));
     }
 }
