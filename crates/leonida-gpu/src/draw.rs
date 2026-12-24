@@ -1223,12 +1223,15 @@ struct SlotTable {
     /// The lists of the last tables of other layouts bound here
     /// ([`SlotTable::turn_to`]), one of a layout at most.
     others: Vec<Box<Built>>,
+    /// By place in `others`, the layout of the list there; 0 where none stands: what is looked for is
+    /// found without a look at each.
+    layouts: [u64; crate::perf_flags::LAYOUTS_MOST],
     /// The place in `others` whose list goes next.
     turn: usize,
+    /// For the counts of a phase's work (`crate::phasework`): the layouts bound here in this list, the
+    /// last first ([`SlotTable::look_back`]).
+    past: Vec<u64>,
 }
-
-/// The most of [`SlotTable::others`].
-const OTHER_LAYOUTS: usize = 3;
 
 /// Max capacity kept per vector inside a [`Built`] across list resets.
 const BUILT_KEEP_BYTES: usize = 4 << 10;
@@ -1274,6 +1277,32 @@ impl SlotTable {
     fn reuse(&mut self) {
         self.built.reuse();
         self.others.iter_mut().for_each(|b| b.reuse());
+        self.layouts = Default::default();
+        self.past.clear();
+    }
+
+    /// Counts how far back a table of `layout` was bound here last, where its list was not `kept`.
+    #[cold]
+    fn look_back(&mut self, layout: u64, kept: bool) {
+        use crate::phasework::Count;
+        const MOST: usize = 32;
+        let back = self.past.iter().position(|&l| l == layout);
+        if !kept {
+            match back {
+                Some(0..=3) => {}
+                Some(4..=7) => crate::phasework::count(Count::LayoutTo7, 1),
+                Some(8..=15) => crate::phasework::count(Count::LayoutTo15, 1),
+                Some(_) => crate::phasework::count(Count::LayoutTo31, 1),
+                None => crate::phasework::count(Count::LayoutNew, 1),
+            }
+        }
+        match back {
+            Some(at) => self.past[..=at].rotate_right(1),
+            None => {
+                self.past.truncate(MOST - 1);
+                self.past.insert(0, layout);
+            }
+        }
     }
 
     /// A new table of `layout` was filled and is bound here: `built` becomes
@@ -1286,29 +1315,36 @@ impl SlotTable {
     /// is of the fill just before: the same part of the title's list, host
     /// list, live serial and heap, no staged slot moved since, and by entry
     /// the same 32 bytes of record; what its counts say was emptied since is
-    /// owed again. Whether another list took its place.
-    fn turn_to(&mut self, layout: u64) -> bool {
+    /// owed again. `most` lists are kept beside `built`. Whether another list took its place.
+    fn turn_to(&mut self, layout: u64, most: usize) -> bool {
         if self.built.made && self.built.layout == layout {
             return false;
         }
-        if let Some(kept) = self.others.iter_mut().find(|b| b.made && b.layout == layout) {
-            std::mem::swap(&mut self.built, kept);
+        // (A list that was built names its layout, never 0: `State::stand`.)
+        let left = if self.built.made { self.built.layout } else { 0 };
+        let here = self.others.len();
+        if layout != 0
+            && let Some(at) = self.layouts[..here].iter().position(|&l| l == layout)
+        {
+            std::mem::swap(&mut self.built, &mut self.others[at]);
+            self.layouts[at] = left;
             return true;
         }
-        if self.built.made {
+        if left != 0 {
             // (A list bound and never read is not one: its place is taken.)
-            let place = match self.others.iter().position(|b| !b.made) {
+            let place = match self.layouts[..here].iter().position(|&l| l == 0) {
                 Some(free) => free,
-                None if self.others.len() < OTHER_LAYOUTS => {
+                None if here < most => {
                     self.others.push(Box::default());
-                    self.others.len() - 1
+                    here
                 }
                 None => {
-                    self.turn = (self.turn + 1) % OTHER_LAYOUTS;
+                    self.turn = (self.turn + 1) % most;
                     self.turn
                 }
             };
             std::mem::swap(&mut self.built, &mut self.others[place]);
+            self.layouts[place] = left;
             // (What stood in that place is of a layout not asked for.)
             self.built.made = false;
         }
@@ -3781,8 +3817,12 @@ impl State {
         crate::phasework::count(crate::phasework::Count::SameTable, u32::from(at.table == handle));
         if let Some(layout) = crate::tablefill::noted(handle) {
             if crate::perf_flags::tables_by_layout() {
-                let other = at.turn_to(layout);
+                let other = at.turn_to(layout, crate::perf_flags::layouts_kept());
                 crate::phasework::count(crate::phasework::Count::LayoutKept, u32::from(other));
+                if crate::phasework::counting() {
+                    let kept = other || at.built.made && at.built.layout == layout;
+                    at.look_back(layout, kept);
+                }
             }
             // (Whether the list of the fill before stands: a build from it.)
             at.built.prior = at.built.made;
@@ -10542,7 +10582,7 @@ mod tests {
     /// and never one of a table nothing was drawn with.
     #[test]
     fn a_slot_keeps_the_last_list_of_each_layout() {
-        use super::{OTHER_LAYOUTS, SlotTable};
+        use super::SlotTable;
         let mut random = 0x9e37_79b9_7f4a_7c15u64;
         let mut next = move |n: u64| {
             random ^= random << 13;
@@ -10550,7 +10590,7 @@ mod tests {
             random ^= random << 17;
             (random >> 11) % n
         };
-        for layouts in [1u64, 2, 3, 4, 5, 9] {
+        for (layouts, most) in [(1u64, 3usize), (2, 3), (3, 3), (4, 3), (5, 3), (9, 3), (9, 8), (16, 15), (40, 15)] {
             let mut slot = SlotTable::default();
             // By layout, the number of the last table of it drawn with.
             let mut last = std::collections::HashMap::<u64, u32>::new();
@@ -10558,10 +10598,14 @@ mod tests {
             for table in 1..4_000u32 {
                 let layout = 0x1000 * (1 + next(layouts));
                 let fresh = slot.built.made && slot.built.layout == layout;
-                let other = slot.turn_to(layout);
+                let other = slot.turn_to(layout, most);
                 assert!(!(fresh && other));
+                // (What is looked for by is what stands there.)
+                for (at, b) in slot.others.iter().enumerate() {
+                    assert_eq!(slot.layouts[at], if b.made { b.layout } else { 0 });
+                }
                 let prior = std::mem::take(&mut slot.built.made);
-                assert!(slot.others.len() <= OTHER_LAYOUTS);
+                assert!(slot.others.len() <= most);
                 let mut kept: Vec<u64> = slot.others.iter().filter(|b| b.made).map(|b| b.layout).collect();
                 kept.sort_unstable();
                 assert!(kept.windows(2).all(|w| w[0] != w[1]) && !kept.contains(&layout), "one of a layout: {kept:x?}");
@@ -10578,14 +10622,29 @@ mod tests {
                     last.insert(layout, table);
                 }
             }
-            if layouts <= OTHER_LAYOUTS as u64 + 1 {
+            if layouts <= most as u64 + 1 {
                 assert!(found > whole * 4, "{layouts} layouts: {found} found, {whole} built whole");
             }
             // A list's end: nothing of it is taken over, the room stays.
             slot.reuse();
             assert!(!slot.built.made && slot.others.iter().all(|b| !b.made && b.words.is_empty()));
-            assert!(!slot.turn_to(0x1000) && !slot.built.made);
+            assert!(!slot.turn_to(0x1000, most) && !slot.built.made);
         }
+    }
+
+    /// How far back a layout was bound at the slot: of the other layouts since, each once.
+    #[test]
+    fn a_layout_is_as_far_back_as_the_others_bound_since() {
+        let mut slot = super::SlotTable::default();
+        for layout in 1..=40 {
+            slot.look_back(layout, false);
+        }
+        assert_eq!(slot.past.len(), 32);
+        assert_eq!(slot.past[..3], [40, 39, 38]);
+        slot.look_back(38, true);
+        assert_eq!(slot.past[..4], [38, 40, 39, 37]);
+        slot.look_back(2, false);
+        assert_eq!((slot.past.len(), slot.past[0], slot.past[31]), (32, 2, 10));
     }
 
     /// Threads that ask for the same signatures at once are lent the same

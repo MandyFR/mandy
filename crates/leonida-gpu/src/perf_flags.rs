@@ -1423,6 +1423,36 @@ pub(crate) fn tables_by_layout() -> bool {
     env_default_on(&ON, "LEONIDA_TABLES_BY_LAYOUT", "a table's list is built from the last one of its layout at the root slot")
 }
 
+/// How many lists of other layouts a root slot keeps beside the one it has: [`LAYOUTS_KEPT`], or
+/// what `LEONIDA_TABLES_BY_LAYOUT` says where it is a number above 1, [`LAYOUTS_MOST`] at most.
+#[inline]
+pub(crate) fn layouts_kept() -> usize {
+    static KEPT: OnceLock<usize> = OnceLock::new();
+    *KEPT.get_or_init(|| {
+        let kept = layouts_of(std::env::var("LEONIDA_TABLES_BY_LAYOUT").ok().as_deref());
+        if tables_by_layout() {
+            tracing::info!(kept, "perf: lists of other layouts kept at a root slot (LEONIDA_TABLES_BY_LAYOUT)");
+        }
+        kept
+    })
+}
+
+/// [`layouts_kept`] by default, and at most.
+pub(crate) const LAYOUTS_KEPT: usize = 3;
+pub(crate) const LAYOUTS_MOST: usize = 15;
+
+fn layouts_of(value: Option<&str>) -> usize {
+    value.and_then(|v| v.trim().parse().ok()).filter(|&n| n > 1).map_or(LAYOUTS_KEPT, |n: usize| n.min(LAYOUTS_MOST))
+}
+
+#[cfg(test)]
+#[test]
+fn the_layouts_kept_are_a_number_above_one() {
+    for (value, kept) in [(None, 3), (Some("1"), 3), (Some("on"), 3), (Some(" 7 "), 7), (Some("2"), 2), (Some("99"), 15)] {
+        assert_eq!(layouts_of(value), kept, "{value:?}");
+    }
+}
+
 /// Whether the tables of a layout none of which was found again lately are
 /// built without a look (`crate::draw::transient` `worth`; on by default, `0`
 /// turns it off).
