@@ -6,8 +6,14 @@
 //! from `nativedb/db/1794606036/names/vehicles.tsv` of modpapi/scripthook-vi's native database
 //! (CC BY 4.0; "GTA VI NativeDB from ScriptHook VI"), build 1.0.2.1.
 //! Left out: the entries of that table that are not vehicles (animations, clothes, voice lines)
-//! and the damaged and broken models of the bus. Where the table's name is a stray text (a line of
+//! and the damaged and broken models of the bus. So are the six ([`SOLD`]) the public pages name among what a paid edition of
+//! the title, or an order ahead of its release, brings: whether the title has one of its own beside them is not known, and
+//! nothing here gives what is sold. Where the table's name is a stray text (a line of
 //! dialogue, a user name) the name here is the model's own.
+
+/// The models no page offers, for they are sold or were a gift for an order ahead.
+#[cfg(test)]
+const SOLD: [&str; 6] = ["cheetah2", "dominatorbuggy", "stanier55", "squalo", "enduro", "kayak"];
 
 /// One model: the menu item's id, the model's name, the label shown, and the model's key.
 pub struct Vehicle {
@@ -174,7 +180,6 @@ pub const CATEGORIES: &[Category] = &[
                 title: "Fishing and small boats",
                 help: SPAWN_HELP,
                 vehicles: &[
-                    v!("kayak", "Crest Kayak", 0x590417B30B283C70),
                     v!("dinghy", "Dingus Como", 0xCA0D7CD291657C2A),
                     v!("pontoon", "Hulls Pontoon", 0x786497C08FD081F8),
                     v!("seacab", "Hulls Seacab", 0x00408EADCA42BEF4),
@@ -215,7 +220,6 @@ pub const CATEGORIES: &[Category] = &[
                     v!("fortune", "Rugger Fortune", 0x14B868D41CBF2B96),
                     v!("hemming", "Rugger Hemming", 0x743D62FABE07D567),
                     v!("rhode", "Rugger Rhode", 0x9B5FFA9D722EF2D7),
-                    v!("squalo", "Shitzu Squalo", 0x1894B0C683E7E218),
                     v!("speeder700gt", "Speeder 700 GT", 0xEED924E131E0F119),
                 ],
             },
@@ -284,7 +288,6 @@ pub const CATEGORIES: &[Category] = &[
                     v!("sentinelclassic2", "'85 Übermacht Sentinel", 0x4956E53AFB9AE09A),
                     v!("ganado", "'70 Vapid Ganado", 0x65A46D35B8A9CFAD),
                     v!("hustler", "'32 Vapid Hustler", 0x2F81C06CC0A606B0),
-                    v!("stanier55", "'55 Vapid Stanier", 0xE5735C4129014981),
                 ],
             },
             Group {
@@ -352,7 +355,6 @@ pub const CATEGORIES: &[Category] = &[
                     v!("wastelander", "HVY Wastelander", 0x37BBC46694970469),
                     v!("outlaw", "Mer-Can Outlaw", 0x047F7E807B407545),
                     v!("swamp", "Swamp Airboat", 0x1064EA864C37F874),
-                    v!("dominatorbuggy", "'67 Vapid Dominator Buggy", 0x10B562DEC1E138AA),
                     v!("riataclassic", "'70 Vapid Riata", 0xFD9FB6022CD2E727),
                     v!("riata", "Vapid Riata", 0x1798B68C10F9C5D6),
                     v!("sandking_4dr", "Vapid Sandking XL", 0x5414B212485DF7C9),
@@ -446,7 +448,6 @@ pub const CATEGORIES: &[Category] = &[
                 help: SPAWN_HELP,
                 vehicles: &[
                     v!("zorrusso", "Granforma Zorrusso", 0xE2DB600C92AC9F01),
-                    v!("cheetah2", "'95 Grotti Cheetah", 0xA7F6AF9F0637077C),
                     v!("italirsx", "Grotti Itali RSX", 0xFC18EF4CCE88602D),
                     v!("infernus2", "'96 Pegassi Infernus", 0x541613F9417C82BA),
                     v!("tempesta", "Pegassi Tempesta", 0xC5DFEB180225A12A),
@@ -597,7 +598,6 @@ pub const CATEGORIES: &[Category] = &[
                 title: "Dirt bikes",
                 help: SPAWN_HELP,
                 vehicles: &[
-                    v!("enduro", "'72 Dinka Enduro", 0xC63881012176A9D4),
                     v!("manchez", "Maibatsu Manchez", 0x502184DCCEADEC47),
                     v!("sanchez", "Maibatsu Sanchez", 0x10D323D555AC74DB),
                 ],
@@ -832,6 +832,18 @@ pub fn sort_key(label: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a paid edition or an order ahead brings: no page has it, no search finds it, no id makes it.
+    #[test]
+    fn what_is_sold_is_not_offered() {
+        for model in SOLD {
+            assert!(all().all(|v| v.model != model), "{model}");
+            assert!(find(&format!("spawn.v.{model}")).is_none(), "{model}");
+        }
+        for name in ["Dominator Buggy", "Squalo", "Enduro", "Kayak"] {
+            assert!(search(name).is_empty(), "{name}");
+        }
+    }
 
     #[test]
     fn every_list_is_in_alphabetical_order() {

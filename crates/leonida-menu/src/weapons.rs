@@ -1,6 +1,9 @@
 //! The weapons given one at a time: those the title's inventory takes from a pickup (seen in a run of "Get all
 //! weapons"), by kind. The names and the items' hashes come from modpapi/scripthook-vi's native database
 //! (CC BY 4.0; "GTA VI NativeDB from ScriptHook VI"), build 1.0.2.1.
+//!
+//! One of them is left out: the long revolver the public pages name among what a paid edition of the title brings. Whether
+//! the title has one of its own beside it is not known, and nothing here gives what is sold.
 
 /// One weapon: the menu item's id, the name shown, and the item's hash.
 pub struct Weapon {
@@ -39,7 +42,6 @@ pub const KINDS: &[(&str, &[Weapon])] = &[
         w!("pistol_military_burst", "Girardi ES18", 0xB46F_4EFE),
         w!("pistol_military_default", "Girardi ES9", 0x362C_337E),
         w!("revolver_civilian_default", "Hawk & Little .38", 0xB094_2FB7),
-        w!("revolver_long_default", "Hawk & Little Morgan", 0x796A_1F2A),
         w!("pistol_polymer_default", "Klose K17", 0x5875_B5DC),
         w!("pistol_polymer_auto", "Klose K17 MCD", 0x58A6_DAA2),
         w!("pistol_tactical_default", "Schlamm DRX", 0x9FCA_D864),
@@ -104,3 +106,17 @@ pub const KINDS: &[(&str, &[Weapon])] = &[
         w!("thrown_bomb_default", "Sticky Bomb", 0x25EA_E03C),
     ]),
 ];
+
+#[cfg(test)]
+mod tests {
+    /// The long revolver, which the public pages name among what a paid edition of the title brings: neither the menu nor a
+    /// friend gives it.
+    #[test]
+    fn what_a_paid_edition_brings_is_not_given() {
+        assert!(super::find("weapons.give.revolver_long_default").is_none());
+        assert!(super::named(0x796A_1F2A).is_none());
+        let all: Vec<_> = super::KINDS.iter().flat_map(|(_, weapons)| *weapons).collect();
+        assert_eq!(all.len(), 56);
+        assert!(all.iter().all(|w| !w.label.contains("Morgan")));
+    }
+}

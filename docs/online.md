@@ -146,10 +146,11 @@ of a free roam session, stays in free roam. A host too old to say a mode is free
   (they carry that weapon already, or all the money they may), both of you are told. Only a weapon of the F4 menu's own list
   is given, by a friend as by « Get all weapons »; any other is refused, with a line in the log.
 
-**Still to be checked, by somebody who knows the editions of the game**: that none of the 57 weapons of that list
-(`crates/leonida-menu/src/weapons.rs`) and none of the vehicles of F4 > Vehicles > Spawn
-(`crates/leonida-menu/src/vehicles.rs`, every model the title has) comes with a paid edition or a pack. The game's program
-has no mark for it that we found. One that does goes off the list.
+**What a paid edition or an order ahead of the release brings is not given**: the public pages of the title's editions were
+read for it, and one revolver, six vehicles and the place where one of them is picked up are off the lists
+(`crates/leonida-menu/src/weapons.rs`, `vehicles.rs`, `places.rs`). Where it is not known whether the title has a plain one
+of its own beside the sold one, it is off as well. The pages name no more; the game's program has no mark for it that we
+found. One that is found later goes off the list.
 
 The others' things go at the end of the session, or as soon as *Share everything* is turned off, and so do the objects you
 placed; one you are sitting in goes once you are out. Your own vehicle and people stay with you. A host with an older

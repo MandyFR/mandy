@@ -418,9 +418,10 @@ mod tests {
     #[test]
     fn only_the_weapons_of_the_list_are_given() {
         let all: Vec<u32> = leonida_menu::weapons::KINDS.iter().flat_map(|(_, all)| *all).map(|w| w.hash).collect();
-        assert_eq!(all.len(), 57);
-        let title_has = vec![all[3], 0x11, all[0], 0x33];
-        assert_eq!(listed(title_has), (vec![all[3], all[0]], vec![0x11, 0x33]));
+        assert_eq!(all.len(), 56);
+        // The last of these is the long revolver a paid edition brings.
+        let title_has = vec![all[3], 0x11, all[0], 0x796A_1F2A];
+        assert_eq!(listed(title_has), (vec![all[3], all[0]], vec![0x11, 0x796A_1F2A]));
         assert!(HIDDEN.iter().all(|hash| leonida_menu::weapons::named(*hash).is_none()));
         // A friend's gift: said no to before anything is asked of the title.
         let game = super::super::online::tests::title_without(&[]);
