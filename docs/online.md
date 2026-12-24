@@ -141,8 +141,8 @@ of a free roam session, stays in free roam. A host too old to say a mode is free
 - **A weapon you put down** (F4 > Weapons > Drop this weapon, or the game's own gesture) lies there for the others as
   well. Who comes to it takes it with the key, the first one gets it. The game's own pickup stays on your side.
 - **Gifts** (F4 > Together > Give something): the weapon in your hand, health and armour, money. The other one is told
-  « Tweek gives you: ... » and says yes with **U** (`online_accept` in F1 > Keys) or in F4 > Together, within 20
-  seconds. Nothing is taken from you, and nothing enters anybody's pockets without their yes. If their game cannot give it
+  « Tweek gives you: ... » and says yes with **U** (`online_accept` in F1 > Keys), in F1 > Online or in F4 > Together, within
+  20 seconds. Nothing is taken from you, and nothing enters anybody's pockets without their yes. If their game cannot give it
   (they carry that weapon already, or all the money they may), both of you are told.
 
 The others' things go at the end of the session, or as soon as *Share everything* is turned off, and so do the objects you
@@ -176,6 +176,20 @@ or walk).
 
 The F4 menu's **Together** page is there only during a session: go to a player, bring everyone, give, and for the host
 the effects, the game of tag (who is « it » passes it on by coming within 5.5 m) and shared stars.
+
+### Without the F4 menu
+
+The menu is off until the player turns it on, and its hook in the game is there only if it was on as the game started. A
+session does not need it. The hook a session puts in for itself does the same, at the same place of the same call of the
+game (`apps/leonida/src/game_actions/online.rs`): the characters, getting in and out of a vehicle as it happens (and so that
+nobody throws a friend out of theirs), the indicators of both, and what a friend gives. What it goes by is looked for in the
+game at the first session, and the log has a line for each: `online, without the F4 menu: ... as with it`, or `not ...: not
+found in this game: ...`, and then nothing is asked of the game for that one.
+
+*F1 > Online > More options* has a row for each friend that puts you beside them, and one that calls everybody; what is held
+out to you stands over the rest there, with yes and no, for who has a pad or no key for it. Giving, the effects, the game of
+tag and copied objects are the menu's own: turned on in F1 during a session, its Together page works at once, and the rest of
+the menu from the next start on. `LEONIDA_ONLINE_WITHOUT_MENU=0`: all of this only with the menu, but the characters.
 
 ## In game
 

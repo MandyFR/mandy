@@ -179,6 +179,11 @@ pub fn taken() -> Option<Taken> {
     TAKEN.try_lock().ok().and_then(|mut t| t.pop_front())
 }
 
+/// Says over the game what came of something asked in F1, or in the F4 menu since closed.
+pub fn tell(what: String) {
+    crate::online_hud::tell(what);
+}
+
 /// What was taken is there, or the game could not give it: both players are told, over the game.
 pub fn given(taken: Taken, there: bool) {
     if let Some((from, id)) = taken.of {
@@ -221,6 +226,8 @@ pub(super) fn step() {
     let tell = crate::online_hud::tell;
     let ask = |what: String| match key_text() {
         Some(key) => format!("{what} ({})", format("online.hud.accept", &[&key])),
+        // (F1 asks it too, for who has no F4 menu.)
+        None if !leonida_menu::enabled() => format!("{what} ({})", mouse::key_name(mouse::menu_key())),
         None => format!("{what} ({})", crate::settings::trainer_key_text()),
     };
     let now = Instant::now();

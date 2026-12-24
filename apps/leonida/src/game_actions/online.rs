@@ -7,6 +7,10 @@
 //! of the 16 bytes that hold it (`leonida_loader::game_actions::install_live`). The other players'
 //! characters are made there as with the menu, by the title's own asynchronous creation: it is
 //! looked for then ([`MAKES`]).
+//!
+//! What else a session has the title do goes the same two ways, at the same place of the same call: the
+//! doors and the indicators ([`known`]), what a friend gives and the menu's Together page
+//! ([`super::together`]). `LEONIDA_ONLINE_WITHOUT_MENU=0` leaves these to who has the menu.
 
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
@@ -23,11 +27,124 @@ struct Update {
 static UPDATE: OnceLock<Update> = OnceLock::new();
 /// How often the title's update came by here, from 1 on.
 static UPDATES: AtomicU64 = AtomicU64::new(0);
-/// What makes the session's characters without the trainer menu: the title's natives, looked for once, at the first session,
-/// on its thread. Not [`super::GAME`]: that one is there with the menu alone, and says that it is.
+/// What makes the session's characters without the trainer menu, and what the others are told and given goes by: the title's
+/// natives and [`Part`]'s places, looked for once, at the first session, on its thread. Not [`super::GAME`]: that one is
+/// there with the menu alone, and says that it is.
 static MAKES: OnceLock<Game> = OnceLock::new();
 /// It failed once: from then on the engine makes them itself.
 static MAKES_NO_MORE: AtomicBool = AtomicBool::new(false);
+/// The gifts and the page failed once: they are left alone from then on.
+static GIVES_NO_MORE: AtomicBool = AtomicBool::new(false);
+
+/// What a session has the title do besides the characters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Part {
+    /// This player is seen getting into a vehicle from the press of the key on, and out of it while the door is open; and a
+    /// friend is not thrown out of theirs.
+    Doors,
+    /// The indicators of this player's vehicle are told, and those of a friend's shown.
+    Lamps,
+    /// What a friend gives is there.
+    Gifts,
+}
+
+impl Part {
+    const ALL: [Part; 3] = [Part::Doors, Part::Lamps, Part::Gifts];
+
+    fn name(self) -> &'static str {
+        match self {
+            Part::Doors => "getting in and out",
+            Part::Lamps => "the indicators",
+            Part::Gifts => "what a friend gives",
+        }
+    }
+
+    /// The title's natives it goes by, and the other places of the title ([`places`]).
+    fn needs(self) -> (&'static [(u64, &'static str)], &'static [(Site, &'static str)]) {
+        const ME: (u64, &str) = (super::PLAYER_PED_ID, "PLAYER_PED_ID");
+        const USING: (u64, &str) = (super::effects::GET_VEHICLE_PED_IS_USING, "GET_VEHICLE_PED_IS_USING");
+        // (Its code says how an entity is looked up, and where the lights are.)
+        const LOOK_UP: (u64, &str) = (super::IS_VEHICLE_SIREN_ON, "IS_VEHICLE_SIREN_ON");
+        const PLAYER: (Site, &str) = (Site::PlayerPed, "the player");
+        match self {
+            Part::Doors => (
+                &[
+                    ME,
+                    USING,
+                    LOOK_UP,
+                    (GET_VEHICLE_PED_IS_ENTERING, "GET_VEHICLE_PED_IS_ENTERING"),
+                    (GET_SEAT_PED_IS_TRYING_TO_ENTER, "GET_SEAT_PED_IS_TRYING_TO_ENTER"),
+                    (IS_PED_EXITING_TRANSPORT, "IS_PED_EXITING_TRANSPORT"),
+                ],
+                &[PLAYER],
+            ),
+            Part::Lamps => (
+                &[LOOK_UP, (super::effects::SET_VEHICLE_INDICATOR_LIGHTS, "SET_VEHICLE_INDICATOR_LIGHTS")],
+                &[PLAYER, (Site::VehTransmission, "a vehicle's gearbox"), (Site::VehDrive, "a vehicle's drive")],
+            ),
+            Part::Gifts => (
+                &[ME, USING, (super::weapons::HAS_PED_GOT_WEAPON, "HAS_PED_GOT_WEAPON")],
+                &[PLAYER, (Site::CheatDispatch, "the title's cheats"), (Site::CheatTable, "their table")],
+            ),
+        }
+    }
+
+    /// What of it `game` does not have.
+    fn missing(self, game: &Game) -> Vec<&'static str> {
+        let (natives, sites) = self.needs();
+        let natives = natives.iter().filter(|(hash, _)| game.natives.find(*hash).is_none()).map(|(_, name)| *name);
+        let sites = sites.iter().filter(|(site, _)| game.sites.get(*site).is_none()).map(|(_, name)| *name);
+        let build = (!super::effects::known_build(game)).then_some("the build these are known of");
+        natives.chain(sites).chain(build).collect()
+    }
+}
+
+/// The title for `part`: with the trainer menu the menu's, else the session's own, and that one only where all is there
+/// that the part goes by. Nothing is asked of the title where this has none.
+fn known(part: Part) -> Option<&'static Game> {
+    let own = MAKES.get().filter(|_| leonida_hle::online::without_menu());
+    one_of(super::GAME.get(), own, part)
+}
+
+fn one_of<'a>(menu: Option<&'a Game>, own: Option<&'a Game>, part: Part) -> Option<&'a Game> {
+    match menu {
+        Some(menu) => Some(menu).filter(|game| super::effects::known_build(game)),
+        None => own.filter(|game| part.missing(game).is_empty()),
+    }
+}
+
+/// The places [`Part`]s go by, for the look through the title's code.
+fn places_needed() -> Vec<Site> {
+    Part::ALL.iter().flat_map(|part| part.needs().1).map(|(site, _)| *site).collect()
+}
+
+/// For the log, once: what a session does without the menu in this game, and what it does not, and why. `took_ms`: how
+/// long the look through the title's code took, on the thread that connects.
+fn say_what_is_there(game: &Game, took_ms: u128) {
+    if !leonida_hle::online::without_menu() {
+        tracing::info!("online, without the F4 menu: only the characters (LEONIDA_ONLINE_WITHOUT_MENU=0)");
+        return;
+    }
+    for part in Part::ALL {
+        let missing = part.missing(game);
+        if missing.is_empty() {
+            tracing::info!("online, without the F4 menu: {} as with it (looked for in {took_ms} ms)", part.name());
+        } else {
+            tracing::warn!("online, without the F4 menu: not {}: not found in this game: {}", part.name(), missing.join(", "));
+        }
+    }
+    if let Err(why) = game.entity_lookup() {
+        tracing::warn!("online, without the F4 menu: getting in and this player's indicators are not told: {why}");
+    }
+}
+
+/// Said once, the first time that something comes of a part.
+fn say_first(said: &AtomicBool, what: &str) {
+    if !said.swap(true, Ordering::Relaxed) {
+        let how = if super::on() { "with" } else { "without" };
+        tracing::info!("online, {how} the F4 menu: {what}");
+    }
+}
 
 /// Tells `leonida_hle::online` where the title is, whether it is the build the session's addresses
 /// are for, and how to hook its update when asked. Reads and changes nothing of the title.
@@ -48,17 +165,24 @@ pub fn provide(hash: &str, image: &Arc<LoadedImage>) {
 /// The indicators that are on of the vehicle `reference` names, for the others to see: 1 the left one, 2 the right one.
 /// They are in the state word of its lights ([`Game::vehicle_dash`]).
 fn lamps(reference: [u64; 2]) -> Option<u8> {
-    let game = super::GAME.get().filter(|game| super::effects::known_build(game))?;
+    static SAID: AtomicBool = AtomicBool::new(false);
+    let game = known(Part::Lamps)?;
     // SAFETY: on the title's thread, in its deferred call ([`step`]), with a reference the title made.
     let word = (unsafe { game.vehicle_dash(&reference) }.ok()?[3] >> 32) as u32;
     // (All ones: it was not read.)
-    (word != u32::MAX).then_some(u8::from(word & 0x8000 != 0) | u8::from(word & 0x4000 != 0) << 1)
+    let lamps = (word != u32::MAX).then_some(u8::from(word & 0x8000 != 0) | u8::from(word & 0x4000 != 0) << 1)?;
+    if lamps != 0 {
+        say_first(&SAID, "the indicators of this player's vehicle are on, and told");
+    }
+    Some(lamps)
 }
 
 fn set_lamps(reference: [u64; 2], lamps: u8) {
-    let Some(game) = super::GAME.get().filter(|game| super::effects::known_build(game)) else {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    let Some(game) = known(Part::Lamps) else {
         return;
     };
+    say_first(&SAID, "the indicators of a friend's vehicle are shown");
     for (side, on) in [(1, lamps & 1 != 0), (0, lamps & 2 != 0)] {
         let args = [reference[0], reference[1], side, u64::from(on)];
         // SAFETY: as above; the native takes the vehicle's two slots, an int (0 right, 1 left) and a BOOL.
@@ -151,7 +275,7 @@ unsafe fn says_exiting(game: &Game, me: &[u64; 4], vehicle: [u64; 2]) -> bool {
 /// Whether this PC's player is on their way out of the vehicle they are in: the title has them in it until the door is
 /// shut again.
 fn gets_out() -> bool {
-    let Some(game) = super::GAME.get().filter(|game| super::effects::known_build(game)) else {
+    let Some(game) = known(Part::Doors) else {
         return false;
     };
     let mut word = WORD.lock().unwrap_or_else(|e| e.into_inner());
@@ -175,7 +299,8 @@ fn gets_out() -> bool {
 /// The vehicle this PC's player is on their way into, from the press of the key on: the title names it as theirs only
 /// once its door opens. Their character, the vehicle, and the seat (0 the wheel).
 fn gets_into() -> Option<(u64, u64, i32)> {
-    let game = super::GAME.get().filter(|game| super::effects::known_build(game))?;
+    static SAID: AtomicBool = AtomicBool::new(false);
+    let game = known(Part::Doors)?;
     // SAFETY: on the title's thread, in its deferred call ([`step`]), with what each of the three takes: nothing, a
     // character's two slots and a BOOL, a character's two slots.
     let (me, to, seat) = unsafe {
@@ -193,6 +318,7 @@ fn gets_into() -> Option<(u64, u64, i32)> {
     };
     // (The title counts seats from -1, and has -2 for any and -3 for none.)
     let seat = (seat as i32).checked_add(1).filter(|s| (0..16).contains(s))?;
+    say_first(&SAID, "the title names the vehicle this player gets into");
     // SAFETY: on the title's thread, with references it has just given.
     unsafe { Some((game.object_of(&me)?, game.object_of(&to)?, seat)) }
 }
@@ -213,15 +339,23 @@ fn hook(mapped: &Weak<LoadedImage>) -> Result<(), String> {
                 std::mem::transmute::<usize, unsafe extern "win64" fn(u32, *const Closure)>(defer),
             )
         };
-        let _ = MAKES.set(Game {
+        let started = std::time::Instant::now();
+        let sites = if leonida_hle::online::without_menu() {
+            // SAFETY: the mapped image; the title does not write its code, and the one change of ours comes after this.
+            unsafe { places::find(image.base(), image.info(), Some(&places_needed())) }
+        } else {
+            places::Sites::default()
+        };
+        let game = MAKES.get_or_init(|| Game {
             base: image.base(),
             size: image.info().size_of_image as usize,
-            sites: places::Sites::default(),
+            sites,
             cheats_update,
             defer,
-            // SAFETY: the mapped image; the title does not write its code, and the one change of ours comes after this.
+            // SAFETY: as above.
             natives: unsafe { leonida_loader::natives::find(image.base(), image.info()) },
         });
+        say_what_is_there(game, started.elapsed().as_millis());
         let _ = UPDATE.set(Update { cheats_update, defer });
     };
     let to = update_hook as extern "win64" fn() as usize;
@@ -229,7 +363,17 @@ fn hook(mapped: &Weak<LoadedImage>) -> Result<(), String> {
     // and `update_hook` is a function of this program, callable from any thread.
     unsafe { places::install_live(image.base(), image.info(), to, keep)? };
     say!("online         the title's update calls the session's step");
+    if leonida_hle::online::without_menu() {
+        // (The trainer turned on in F1 from now on has its Together page work at once.)
+        use super::together::{apply, available, value};
+        leonida_menu::knobs::provide_session(leonida_menu::knobs::GameHook { available, value, apply });
+    }
     Ok(())
+}
+
+/// Whether the gifts or the page have something to do at this update, session or not.
+fn waits(update: u64) -> bool {
+    leonida_hle::online::without_menu() && (weapons::waits(update) || together::waits(update))
 }
 
 /// The title's update step calls this in place of its cheat input function.
@@ -237,9 +381,10 @@ extern "win64" fn update_hook() {
     let Some(title) = UPDATE.get() else { return };
     // SAFETY: the title's own function, called where the title called it, with what it takes: nothing.
     unsafe { (title.cheats_update)() };
-    leonida_loader::last_steps::update(UPDATES.fetch_add(1, Ordering::Relaxed) + 1);
+    let update = UPDATES.fetch_add(1, Ordering::Relaxed) + 1;
+    leonida_loader::last_steps::update(update);
     leonida_hle::online::each_update();
-    if leonida_hle::online::wants_step() {
+    if leonida_hle::online::wants_step() || waits(update) {
         let closure = Closure {
             data: TICKET.as_ptr().cast(),
             call: step,
@@ -256,31 +401,44 @@ unsafe extern "win64" fn step(_ticket: *mut u32) {
     leonida_hle::online::step();
     if let Some(game) = MAKES.get() {
         // SAFETY: this is the deferred call, on the title's thread.
-        unsafe { makes(game, UPDATES.load(Ordering::Relaxed)) };
+        unsafe { works(game, UPDATES.load(Ordering::Relaxed)) };
     }
     leonida_loader::last_steps::at("the title's own work");
 }
 
-/// Has the title make the session's next character, one in an update.
+/// What follows the session's step, as in the menu's own work ([`Game::work`]): the title makes the session's
+/// next character, one in an update; then what this player took of a friend, and the Together page.
 ///
 /// # Safety
 /// On the title's thread, in its deferred call.
-unsafe fn makes(game: &Game, update: u64) {
+unsafe fn works(game: &Game, update: u64) {
     static AT_IT: AtomicBool = AtomicBool::new(false);
     // (The title may run its update on one worker while another is still in ours.)
-    if MAKES_NO_MORE.load(Ordering::Relaxed) || AT_IT.swap(true, Ordering::AcqRel) {
+    if AT_IT.swap(true, Ordering::AcqRel) {
         return;
     }
     // SAFETY: forwarded from this function's contract.
-    if catch_unwind(AssertUnwindSafe(|| unsafe { peds::coop_step(game, update) })).is_err() {
+    let makes = || catch_unwind(AssertUnwindSafe(|| unsafe { peds::coop_step(game, update) }));
+    if !MAKES_NO_MORE.load(Ordering::Relaxed) && makes().is_err() {
         MAKES_NO_MORE.store(true, Ordering::Relaxed);
         tracing::warn!("online: the title's own creation of characters failed: the engine makes them from here on");
+    }
+    let gives = || {
+        // SAFETY: forwarded from this function's contract. Where the title has not what a gift goes by, it is not given.
+        catch_unwind(AssertUnwindSafe(|| unsafe {
+            weapons::step(game, update);
+            together::step(game, update);
+        }))
+    };
+    if leonida_hle::online::without_menu() && !GIVES_NO_MORE.load(Ordering::Relaxed) && gives().is_err() {
+        GIVES_NO_MORE.store(true, Ordering::Relaxed);
+        tracing::warn!("online, without the F4 menu: a gift failed; nothing more is given in this run");
     }
     AT_IT.store(false, Ordering::Release);
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     const CAR: [u64; 2] = [7, 9];
@@ -288,13 +446,174 @@ mod tests {
     unsafe extern "win64" fn no_update() {}
     unsafe extern "win64" fn no_defer(_: u32, _: *const Closure) {}
 
+    // ---- A title of these tests, without the trainer menu ----
+
+    /// The references of its player and of the vehicle they sit in.
+    const ME: [u64; 2] = [11, 1];
+    const MY_CAR: [u64; 2] = [22, 1];
+    /// What its indicators were told, and the cheat it ran last.
+    static LIT: Mutex<Vec<[u64; 4]>> = Mutex::new(Vec::new());
+    pub(in crate::game_actions) static RUN: AtomicU32 = AtomicU32::new(u32::MAX);
+
+    /// The arguments of a native, and its answer.
+    unsafe fn answers<const N: usize>(context: *mut CallContext, answer: impl FnOnce([u64; N]) -> [u64; 2]) {
+        // SAFETY: `call_native`'s context and slots, alive through the call.
+        unsafe {
+            assert_eq!((*context).count, N as i32);
+            let args = std::array::from_fn(|i| (*context).args.add(i).read());
+            (*context).ret.cast::<[u64; 2]>().write(answer(args));
+        }
+    }
+
+    unsafe extern "win64" fn the_player(c: *mut CallContext) {
+        // SAFETY: as above; so are those below.
+        unsafe { answers(c, |[]| ME) }
+    }
+    unsafe extern "win64" fn their_vehicle(c: *mut CallContext) {
+        unsafe { answers(c, |[a, b, _]| if [a, b] == ME { MY_CAR } else { [0; 2] }) }
+    }
+    unsafe extern "win64" fn is_on_the_way_out(c: *mut CallContext) {
+        unsafe { answers(c, |[a, b, of, it]| [u64::from([a, b] == ME && [of, it] == MY_CAR), 0]) }
+    }
+    unsafe extern "win64" fn sets_a_lamp(c: *mut CallContext) {
+        unsafe {
+            answers(c, |args: [u64; 4]| {
+                LIT.lock().unwrap().push(args);
+                [0; 2]
+            })
+        }
+    }
+    unsafe extern "win64" fn nothing(_: *mut CallContext) {}
+    unsafe extern "win64" fn runs_a_cheat(number: *const u32) {
+        // SAFETY: the number the caller has.
+        RUN.store(unsafe { number.read() }, Ordering::SeqCst);
+    }
+
+    /// Its natives and places; without those of `left_out`.
+    pub(in crate::game_actions) fn title_without(left_out: &[u64]) -> Game {
+        type Handler = unsafe extern "win64" fn(*mut CallContext);
+        static CHEATS: OnceLock<[usize; 16]> = OnceLock::new();
+        let cheats = CHEATS.get_or_init(|| [runs_a_cheat as *const () as usize; 16]).as_ptr() as usize;
+        let dispatch = runs_a_cheat as *const () as usize;
+        let handlers: Vec<(u64, usize)> = [
+            (super::super::PLAYER_PED_ID, the_player as Handler),
+            (super::super::effects::GET_VEHICLE_PED_IS_USING, their_vehicle),
+            (IS_PED_EXITING_TRANSPORT, is_on_the_way_out),
+            (super::super::effects::SET_VEHICLE_INDICATOR_LIGHTS, sets_a_lamp),
+            (GET_VEHICLE_PED_IS_ENTERING, nothing),
+            (GET_SEAT_PED_IS_TRYING_TO_ENTER, nothing),
+            (super::super::IS_VEHICLE_SIREN_ON, nothing),
+            (super::super::weapons::HAS_PED_GOT_WEAPON, nothing),
+        ]
+        .into_iter()
+        .filter(|(hash, _)| !left_out.contains(hash))
+        .map(|(hash, handler)| (hash, handler as *const () as usize))
+        .collect();
+        let base = handlers.iter().map(|h| h.1).chain([cheats, dispatch]).min().unwrap() & !0xFFFF;
+        let sites = [
+            (Site::PlayerPed, super::super::effects::BUILD_PLAYER_PED),
+            (Site::VehTransmission, 1),
+            (Site::VehDrive, 1),
+            (Site::CheatDispatch, dispatch - base),
+            (Site::CheatTable, cheats - base),
+        ];
+        Game {
+            base,
+            size: 1 << 32,
+            sites: places::Sites::of(&sites),
+            cheats_update: no_update,
+            defer: no_defer,
+            natives: leonida_loader::natives::Natives::of(
+                handlers.into_iter().map(|(hash, at)| (hash, u32::try_from(at - base).unwrap())).collect(),
+            ),
+        }
+    }
+
+    /// It is this one that a session has without the menu, for all tests.
+    fn title() -> &'static Game {
+        MAKES.get_or_init(|| title_without(&[]))
+    }
+
+    /// The deferred call is one at a time.
+    fn alone() -> std::sync::MutexGuard<'static, ()> {
+        static ONE: Mutex<()> = Mutex::new(());
+        ONE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Who has no trainer menu is told and shown like who has it: on their way out of a vehicle while its door is open, and
+    /// a friend's indicators on the vehicle that stands for theirs.
+    #[test]
+    fn without_the_menu_the_doors_and_the_lamps_are_the_titles_too() {
+        assert!(super::super::GAME.get().is_none() && leonida_hle::online::without_menu());
+        title();
+        assert!(gets_out(), "the title says so");
+        set_lamps(MY_CAR, 1);
+        assert_eq!(*LIT.lock().unwrap(), [[22, 1, 1, 1], [22, 1, 0, 0]], "the left one, and not the right one");
+        assert_eq!(gets_into(), None, "to no vehicle now");
+    }
+
+    /// Where something is not found nothing of that part is done, and the rest is.
+    #[test]
+    fn a_part_the_title_has_not_all_of_is_left_out_alone() {
+        let whole = title_without(&[]);
+        let there = |game: &Game| Part::ALL.map(|part| one_of(None, Some(game), part).is_some());
+        assert_eq!(there(&whole), [true; 3]);
+        assert_eq!(there(&title_without(&[IS_PED_EXITING_TRANSPORT])), [false, true, true]);
+        assert_eq!(there(&title_without(&[super::super::effects::SET_VEHICLE_INDICATOR_LIGHTS])), [true, false, true]);
+        assert_eq!(there(&title_without(&[super::super::PLAYER_PED_ID])), [false, true, false]);
+        let other_build = Game { sites: places::Sites::default(), ..title_without(&[]) };
+        assert_eq!(there(&other_build), [false; 3]);
+        assert!(Part::Lamps.missing(&other_build).len() >= 3, "each is said");
+        // Switched off there is none; and the menu's own goes first.
+        assert!(one_of(None, None, Part::Doors).is_none());
+        assert!(one_of(Some(&whole), None, Part::Doors).is_some_and(|game| std::ptr::eq(game, &whole)));
+    }
+
+    /// The gifts and the page have their turn in the session's own call, and a last one after the session.
+    #[test]
+    fn without_the_menu_the_gifts_have_their_turn_in_the_same_call() {
+        let _alone = alone();
+        title();
+        together::tests::as_after_a_session();
+        UPDATES.store(10, Ordering::Relaxed);
+        assert!(waits(10) && !waits(11));
+        // SAFETY: no session is on: nothing of the title is called.
+        unsafe { step(TICKET.as_ptr().cast()) };
+        assert!(!waits(10), "it was looked at");
+    }
+
+    /// With the player's own copy at `LEONIDA_GAME_DIR`: all that a session goes by without the menu is found in it.
+    #[test]
+    #[ignore = "reads the player's copy of the title"]
+    fn all_a_session_goes_by_without_the_menu_is_in_the_players_copy() {
+        use leonida_core::title_code::{in_file, player_copy};
+        use leonida_loader::natives;
+        let Some(file) = player_copy() else { return };
+        let info = leonida_pe::ImageInfo::parse(&file).expect("a PE image");
+        let bytes = |name: &str| {
+            let s = info.sections.iter().find(|s| s.name == name).expect(name);
+            (s.rva as usize, in_file(&file, s.rva as usize, s.file_size.min(s.virtual_size) as usize).expect(name))
+        };
+        let (code, table) = (bytes(".text"), bytes(".pdata"));
+        let started = std::time::Instant::now();
+        let sites = places::resolve_some(&[code], info.size_of_image as usize, Some(&places_needed()));
+        println!("the places: {} ms", started.elapsed().as_millis());
+        let natives = natives::scan(&[code], &natives::functions_of(table.1));
+        println!("and the natives: {} ms", started.elapsed().as_millis());
+        let (base, size) = (0, info.size_of_image as usize);
+        let game = Game { base, size, sites, cheats_update: no_update, defer: no_defer, natives };
+        for part in Part::ALL {
+            assert!(part.missing(&game).is_empty(), "{part:?}: {:?}", part.missing(&game));
+        }
+    }
+
     /// Without the trainer menu the session's step has the title make the characters, and hands over those it made: nobody
     /// else does then. What the NPC page asked for is left to it.
     #[test]
     fn without_the_menu_the_sessions_characters_are_made_too() {
-        let (sites, natives) = (places::Sites::default(), leonida_loader::natives::Natives::default());
-        let _ = MAKES.set(Game { base: 0, size: 0, sites, cheats_update: no_update, defer: no_defer, natives });
-        // SAFETY: no session is on and no native of this title is known: nothing of a title is called.
+        let _alone = alone();
+        title();
+        // SAFETY: no session is on: nothing of the title is called.
         assert!(peds::tests::hands_over_what_was_made(71, 72, || unsafe { step(TICKET.as_ptr().cast()) }));
     }
 

@@ -45,6 +45,13 @@ fn enabled_with(value: Option<&str>) -> bool {
         .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
 }
 
+/// Whether a session does without the F4 menu what it does with it: unless `LEONIDA_ONLINE_WITHOUT_MENU=0`. (The menu's
+/// own hook in the title is there only for who had the menu on as the game started, which is off at first.)
+pub fn without_menu() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| enabled_with(std::env::var("LEONIDA_ONLINE_WITHOUT_MENU").ok().as_deref()))
+}
+
 /// The running title, as the engine needs it.
 pub struct Title {
     /// Where its image is mapped, and the image's size.
