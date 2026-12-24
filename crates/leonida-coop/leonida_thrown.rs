@@ -172,6 +172,7 @@ enum Picture {
 struct TheirThrown {
     peer: u32,
     id: u16,
+    weapon: u32,
     uid: u32,
     picture: Picture,
     /// Its turn has come, of all that its player threw ([`Pace`]).
@@ -307,7 +308,7 @@ impl ThrownThings {
                 let flies = s.flags & THROWN_RESTS == 0;
                 let hand = sky.hand(*peer).filter(|hand| flies && length(minus(*hand, at)) <= FROM_HAND_M);
                 let from_hand = hand.map_or([0.0; 3], |hand| minus(hand, at));
-                let one = TheirThrown { peer: *peer, id: s.id, uid, picture: Picture::Wanted, begun: false, tries: 0, at, from_hand, known_s: 0.0 };
+                let one = TheirThrown { peer: *peer, id: s.id, weapon: s.weapon, uid, picture: Picture::Wanted, begun: false, tries: 0, at, from_hand, known_s: 0.0 };
                 self.theirs.push(one);
                 self.theirs.len() - 1
             });
@@ -378,6 +379,13 @@ impl ThrownThings {
             Picture::There { object, number, .. } => Some((object, number)),
             _ => None,
         }
+    }
+
+    /// The weapon of what player `peer` had there, if they had something.
+    fn weapon_at(&self, peer: u32, at: [f32; 3]) -> Option<u32> {
+        let off = |t: &TheirThrown| length(minus(t.at, at));
+        let its = self.theirs.iter().filter(|t| t.peer == peer && t.weapon != 0 && off(t) <= BURST_M);
+        its.min_by(|a, b| off(a).total_cmp(&off(b))).map(|t| t.weapon)
     }
 
     fn pictures(&self) -> impl Iterator<Item = (u32, u64, u32)> {
@@ -648,6 +656,11 @@ fn thrown_bursts(base: u64, rvas: &RvaTable, peer: u32, at: [f32; 3]) {
     if let Some((object, _)) = burst.filter(|(object, number)| entity_number(rvas, *object) == *number) {
         take_away(base, rvas, object);
     }
+}
+
+/// With what player `peer`, who holds `held` by now, made the explosion they told of at `at`.
+fn burst_with(peer: u32, at: [f32; 3], held: u32) -> u32 {
+    thrown_things().as_ref().and_then(|t| t.weapon_at(peer, at)).unwrap_or(held)
 }
 
 /// The session is over.
@@ -1074,6 +1087,8 @@ mod leonida_thrown_tests {
             things.show(&mut sky, &charges.map(|c| (FRIEND, age, c)), ME, tick, 0.036);
         }
         assert_eq!((sky.asked.len(), sky.there.len()), (2, 2));
+        assert_eq!((things.weapon_at(FRIEND, off(12.3)), things.weapon_at(FRIEND, off(60.0))), (Some(5), None));
+        assert_eq!(things.weapon_at(9, off(12.3)), None);
         // One is set off: its explosion is heard before the list without it.
         let (object, number) = things.bursts(FRIEND, off(12.3)).expect("the one that burst");
         assert_eq!(sky.there.iter().find(|t| (t.0, t.1) == (object, number)).unwrap().2, off(12.0));

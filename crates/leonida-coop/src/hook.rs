@@ -43821,7 +43821,9 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 let owner_ped = owner_info.map_or(0, |p| p.spawned_ped_ptr);
                 let owner_passive = owner_info.is_some_and(|p| p.is_passive);
                 if let Some(owner) = owner_info.filter(|_| ff_enabled && !local_passive && !owner_passive) {
-                    credit_a_blast(owner.peer_id, &owner.name, owner.weapon_hash, d2.sqrt()); // Leonida.
+                    // Leonida: by what flew there, for they may hold something else since.
+                    let with = burst_with(owner.peer_id, cmd.pos, owner.weapon_hash);
+                    credit_a_blast(owner.peer_id, &owner.name, with, d2.sqrt());
                 }
                 let (exp_scale, protect_local) = compute_coop_explosion_effective_scale(
                     ff_enabled,
