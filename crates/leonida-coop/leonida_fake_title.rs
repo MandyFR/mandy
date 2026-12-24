@@ -90,6 +90,8 @@ pub(crate) mod fake_title {
     static DID: Mutex<Vec<Did>> = Mutex::new(Vec::new());
     /// How high the ground is, once it is there.
     static GROUND: Mutex<Option<f32>> = Mutex::new(None);
+    /// And how far from where it is, if not everywhere.
+    static GROUND_AROUND: Mutex<Option<([f32; 3], f32)>> = Mutex::new(None);
     /// The title takes nothing away it is asked to.
     static KEEPS: AtomicBool = AtomicBool::new(false);
     /// It takes its time: what it was asked for is marked and stays in its tables.
@@ -635,7 +637,9 @@ pub(crate) mod fake_title {
         let Some(z) = *GROUND.lock().unwrap_or_else(|e| e.into_inner()) else { return 0 };
         // SAFETY: as above.
         let (ray, hit) = unsafe { (&*ray, &mut *hit) };
-        if !(ray.end[2]..=ray.start[2]).contains(&z) {
+        let around = *GROUND_AROUND.lock().unwrap_or_else(|e| e.into_inner());
+        let is_far = around.is_some_and(|(at, far)| (ray.start[0] - at[0]).hypot(ray.start[1] - at[1]) > far);
+        if is_far || !(ray.end[2]..=ray.start[2]).contains(&z) {
             return 0;
         }
         hit.hit_pos = [ray.start[0], ray.start[1], z, 0.0];
@@ -1261,6 +1265,7 @@ pub(crate) mod fake_title {
         // (The next test's cars have the addresses and numbers of this one's: a car its player had left was spared there.)
         super::LEFT.lock().unwrap_or_else(|e| e.into_inner()).clear();
         *GROUND.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *GROUND_AROUND.lock().unwrap_or_else(|e| e.into_inner()) = None;
         KEEPS.store(false, Ordering::SeqCst);
         LATER.store(false, Ordering::SeqCst);
         ALONG.store(0, Ordering::SeqCst);
@@ -1772,6 +1777,11 @@ pub(crate) mod fake_title {
 
         pub(crate) fn ground(&self, z: Option<f32>) {
             *GROUND.lock().unwrap_or_else(|e| e.into_inner()) = z;
+        }
+
+        /// It has ground only so far from a place.
+        pub(crate) fn ground_within(&self, around: Option<([f32; 3], f32)>) {
+            *GROUND_AROUND.lock().unwrap_or_else(|e| e.into_inner()) = around;
         }
 
         pub(crate) fn keeps_all(&self, on: bool) {

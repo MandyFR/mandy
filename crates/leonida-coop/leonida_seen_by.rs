@@ -119,6 +119,9 @@ fn held_for_they_are_seen(base: u64, rvas: &RvaTable, host: [f32; 3], now_ms: u6
     note_what_went(base, rvas, seen, now_ms);
     let passed_ms = now_ms.saturating_sub(seen.ms);
     let (hold, near_one) = if guests.is_empty() { Default::default() } else { seen_by(base, rvas, host, &guests, seen, passed_ms) };
+    if !guests.is_empty() {
+        look_for_ground(base, rvas, host, now_ms);
+    }
     seen.most = seen.most.max(hold.len());
     (seen.ms, seen.near) = (now_ms.max(1), near_one);
     seen.hold = if what_is_seen_is_held() { hold } else { Vec::new() };

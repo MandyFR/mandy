@@ -448,7 +448,8 @@ its street with it (`crates/leonida-mp/examples/test_player/leaves.rs`).
   gone: `test_player --invite INVITATION --scenario s-eloigne` drives 2 km away from a real host and back.
 
 The guest's log says of each of the host's things that the title takes away who did it, by the place in the title's code, and how
-the thing was a moment before, and the host's how many are held (`crates/leonida-coop/leonida_who_takes.rs`).
+the thing was a moment before; the host's how many are held, and how far from its player the ground is there under its own
+vehicles (`crates/leonida-coop/leonida_who_takes.rs`, `leonida_where_ground.rs`).
 
 **How they are turned** is told as well where it is not as the ground has it: an aircraft that banks or climbs, a boat
 with its bow up, a car on its side or its roof (`crates/leonida-coop/leonida_leans.rs`, `crates/leonida-mp/src/turned.rs`).
