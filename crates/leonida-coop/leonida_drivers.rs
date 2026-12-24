@@ -131,6 +131,8 @@ fn drivers_wanted(
         .collect();
     let part = BROUGHT.lock().unwrap_or_else(|e| e.into_inner()).part;
     let most = drivers_there_may_be(drivers_asked(), seated.len(), census_room(base, rvas, rvas.ped_pool), part);
+    // (No more of them while scripts hold too much: `leonida_all.rs`.)
+    let most = if held_stops(base, rvas)[1] { most.min(seated.len()) } else { most };
     let (to_have, lose) = who_has_a_driver(&cars, most);
     let mut faces: Vec<u64> = Vec::new();
     if cars.iter().any(|c| !c.has && to_have.contains(&c.net_id)) {
