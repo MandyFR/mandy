@@ -769,19 +769,15 @@ fn ours_status(target: Target) -> String {
     }
 }
 
-/// What is said of the rows that count in HDR alone: that it does not run, or
-/// the peak the title was given.
+/// What is said of the peak brightness while HDR runs: the one the title was given. (While it does not, the rows that
+/// count in HDR alone say so: `look::idle`.)
 fn hdr_note(key: &str) -> String {
-    use leonida_core::i18n::{format, text};
-    if !key.starts_with("hdr_") {
+    if key != "hdr_peak_brightness" || !leonida_gpu::hdr::hdr_active() {
         return String::new();
     }
-    if !leonida_gpu::hdr::hdr_active() {
-        return text("status.hdr_inactive").to_owned();
-    }
     match leonida_gpu::hdr::display_info() {
-        Some([_, peak, _]) if key == "hdr_peak_brightness" => format("status.hdr_peak", &[&format!("{peak:.0}")]),
-        _ => String::new(),
+        Some([_, peak, _]) => leonida_core::i18n::format("status.hdr_peak", &[&format!("{peak:.0}")]),
+        None => String::new(),
     }
 }
 

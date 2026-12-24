@@ -249,10 +249,17 @@ impl Advice {
         }
     }
 
+    /// Its words. The rows and the page of the menu it sends to are named as the menu names them, wherever they are.
     pub fn text(self) -> String {
+        use leonida_core::i18n::{format, text};
+        let page = |row: &str| text(super::look::page_of(row).unwrap_or("look.tab.advanced"));
         match self {
-            Self::Heap(mb) => leonida_core::i18n::format(self.key(), &[&mb]),
-            _ => leonida_core::i18n::text(self.key()).to_owned(),
+            Self::Heap(mb) => format(self.key(), &[&mb, &page("*heap"), &text("look.heap.label")]),
+            Self::AmdMenus => {
+                let [card, stream] = ["look.start.card_budget.label", "look.start.stream_budget.label"].map(text);
+                format(self.key(), &[&card, &stream, &page("+stream_budget")])
+            }
+            _ => text(self.key()).to_owned(),
         }
     }
 }

@@ -179,7 +179,7 @@ Five pages, in the order of the top bar:
 ### In the game
 
 - **F1** (or on a pad View + Menu, or LB + RB + View; on a PlayStation pad Create + Options, or L1 + R1 + Create, Create
-  being Share on a DualShock 4): the settings menu, over the game. Its *Picture* tab has ready-made styles for the
+  being Share on a DualShock 4): the settings menu, over the game. Its *Colours* tab has ready-made styles for the
   picture; **C** held there (LT on a pad) shows it without them. Its *Keys* tab lists every key, and a key is changed
   there. View is kept from the game for 0.1 s, the time for Menu (or LB + RB) to join it: View first, then Menu
   within 0.1 s, opens F1 without the map behind it. Otherwise View reaches the game 0.1 s late and stays down for as
@@ -190,7 +190,7 @@ Five pages, in the order of the top bar:
   the upscaler and frame generation in use), then nothing. The next start shows what it was left at.
 - **F4** (or on a pad LB + RB held, then Menu held about 0.4 s; L1 + R1, then Options held on a PlayStation pad):
   the trainer menu, single player only ([docs/mod-menu.md](docs/mod-menu.md)). A short press of Menu stays the
-  game's pause. It is off by default: turn on *Trainer menu (F4)* in F1 (*HUD and stats*) or in the launcher
+  game's pause. It is off by default: turn on *Trainer menu (F4)* in F1 (*Display*) or in the launcher
   (*Game & Paths*).
 - A mod that uses F4, or F7 (the first-person view), can have it: F1 → *Keys* → *Function keys* gives ours another key
   from F2 to F12, or none.

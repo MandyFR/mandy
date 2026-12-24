@@ -308,16 +308,18 @@ pub(crate) fn gave_way() -> Option<crate::fg_notice::Why> {
 /// it was meant to.
 pub(crate) fn note() -> Option<String> {
     use leonida_core::i18n::{format, text};
+    // Where the menu has the path chosen by hand (`leonida_hle`'s tests: it is there).
+    let row = ["look.tab.advanced", "look.start.fg_backend.label"].map(text);
     if past_2x_is_own(crate::dlssfg::asked_count()) {
         return Some(text("status.fg_sl_past_2x").to_owned());
     }
     let why = FALLBACK.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
     Some(match why {
         Fallback::Missing(file) => format("status.fg_sl_missing", &[&file]),
-        Fallback::Remembered => text("status.fg_sl_remembered").to_owned(),
+        Fallback::Remembered => format("status.fg_sl_remembered", &[&row[0], &row[1]]),
         Fallback::NextStart => text("status.fg_sl_next_start").to_owned(),
         Fallback::Failed(reason) => format("status.fg_sl_failed", &[&reason]),
-        Fallback::NoFrames => text("status.fg_sl_no_frames").to_owned(),
+        Fallback::NoFrames => format("status.fg_sl_no_frames", &[&row[0], &row[1]]),
         Fallback::NeverOn => format("status.fg_sl_failed", &[&"its frame generation never turned on"]),
         Fallback::NoHardwareScheduling => format(
             "status.fg_sl_failed",
