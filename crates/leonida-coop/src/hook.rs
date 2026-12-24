@@ -30872,9 +30872,19 @@ fn unlock_local_passenger_knockoff(base: u64, rvas: &RvaTable, local_ped: u64) {
     }
 }
 
+/// Leonida: what keeps a friend's passenger in their seat and on their feet is taken off, at a session's end as when they
+/// get out: one that ended on board left the player never to fall again.
+fn unfasten_local_passenger(base: u64, rvas: &RvaTable, local_ped: u64) {
+    let loops = LOOP_MASK.load(Ordering::Relaxed);
+    if local_ped > 0x10000 && COOP_PASSENGER_SEATBELT_ENGAGED.swap(false, Ordering::AcqRel) && loops & LOOP_SEATBELT == 0 {
+        apply_seatbelt(base, rvas, false, loops);
+    }
+}
+
 /// Clears all Co-Op edge-change caches cleanly on leave OR `RoomNotFound` auto-disconnect.
 fn clear_all_coop_runtime_caches(base: u64, rvas: &RvaTable, local_ped: u64) {
     unlock_local_passenger_knockoff(base, rvas, local_ped);
+    unfasten_local_passenger(base, rvas, local_ped);
     COOP_TRANSITION_SETTLE_TICKS.store(0, Ordering::Relaxed);
     COOP_TRANSITION_PINS_RELEASED.store(false, Ordering::Release);
     release_coop_weather(base, rvas);
@@ -31263,6 +31273,11 @@ fn despawn_any_entities(
     // of a vehicle being destroyed; NEVER destroy a vehicle while `local_ped` is seated or mid-exit!
     let mut skip_destroy_vehs: Vec<u64> = Vec::new();
     for &(ptr, number) in &numbered {
+        // Leonida: one made for the session that the player is in goes once they are out of it (`leonida_way_out.rs`):
+        // nobody asked for it again, and it stood there until the game was closed.
+        if ptr == local_veh && made_here(rvas, ptr) {
+            is_taken_later(ptr, number);
+        }
         if ptr <= 0x10000
             || ptr == local_ped
             || ptr == local_veh
@@ -31318,6 +31333,9 @@ fn despawn_any_entities(
                 detach_ped_from_vehicle(base, rvas, local_ped);
                 if !skip_destroy_vehs.contains(&ptr) {
                     skip_destroy_vehs.push(ptr);
+                }
+                if made_here(rvas, ptr) {
+                    is_taken_later(ptr, number); // Leonida: as above.
                 }
             }
             for &peer_ped in active_peer_peds {
@@ -49040,6 +49058,47 @@ mod session_end_tests {
         holds_on(BASE, &t.table, ped, true);
         clear(ped);
         assert!(stays_on());
+    }
+
+    /// What keeps a friend's passenger in their seat, and on their feet, for as long as they ride.
+    #[test]
+    fn a_player_who_was_a_passenger_falls_as_ever_after_the_session() {
+        static BODY: [AtomicU32; 0x240 / 4] = [const { AtomicU32::new(0) }; 0x240 / 4];
+        extern "system" fn body_of(_id: u32) -> u64 {
+            BODY.as_ptr() as u64
+        }
+        let _one = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (id, car) = (7u32, 0x7_0000u64);
+        let ped = &raw const id as u64;
+        let table = RvaTable {
+            local_player_ped: &raw const ped as u64,
+            current_vehicle: &raw const car as u64,
+            fn_get_ped_ragdoll_comp: body_of as *const () as u64,
+            ..table()
+        };
+        let clear = |ped| clear_all_coop_runtime_caches(0, &table, ped);
+        FLAGS.iter().for_each(|word| word.store(0, Ordering::SeqCst));
+        BODY.iter().for_each(|word| word.store(0, Ordering::SeqCst));
+        // As the title has them: what 21 and 37 say is that they fall.
+        let now = || {
+            let falls = BODY[0x238 / 4].load(Ordering::SeqCst) & 1 << 29 != 0;
+            ([3, 21, 37, 90, 125, 1107].map(|f| read_ped_config_flag_pair(0, &table, ped, f).expect("read").0), falls)
+        };
+        let ever = ([false, true, true, false, false, false], true);
+        apply_seatbelt(0, &table, false, 0);
+        assert_eq!(now(), ever);
+        // As an update does while they ride.
+        COOP_PASSENGER_SEATBELT_ENGAGED.store(true, Ordering::SeqCst);
+        apply_seatbelt(0, &table, true, 0);
+        assert_eq!(now(), ([true, false, false, true, true, true], false));
+        clear(0);
+        assert_ne!(now(), ever, "no character yet: it waits");
+        clear(ped);
+        assert_eq!(now(), ever);
+        // Once: put on by something else, it is not ours to take off.
+        apply_seatbelt(0, &table, true, 0);
+        clear(ped);
+        assert_ne!(now(), ever);
     }
 
     #[test]

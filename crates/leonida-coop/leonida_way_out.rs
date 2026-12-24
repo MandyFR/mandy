@@ -137,12 +137,21 @@ fn take_who_waited(base: u64, rvas: &RvaTable) {
 
 fn take_who_waited_by(base: u64, rvas: &RvaTable, now_ms: u64) {
     let mut asked = Vec::new();
+    let me = read_local_ped(base, rvas).unwrap_or(0);
+    let in_it = read_current_vehicle(base, rvas).or_else(|| read_ped_vehicle_ptr(base, rvas, me));
     let is_thing = |ptr| trainer::is_entity_live_in_pool(base, rvas, rvas.object_pool, ptr);
     waits().retain_mut(|w| {
         // (One a player has got into since is theirs.)
         let there = still_stands(base, rvas, w.ptr, w.number) || is_thing(w.ptr) && entity_number(rvas, w.ptr) == w.number;
         if !there || crate::coop::is_veh_ptr_claimed_by_any_peer(w.ptr) {
             return false;
+        }
+        // (So is one of this world this player has got into, and one that others see them drive. In another that was made for
+        // the session they only ride: it goes once they are out.)
+        if in_it == Some(w.ptr) {
+            w.since_ms = now_ms;
+            let drives = crate::coop::is_active() && read_ped_seat_index_in_veh(base, rvas, w.ptr, me) == 0;
+            return made_here(rvas, w.ptr) && !drives;
         }
         if now_ms.saturating_sub(w.since_ms) >= ASKED_AGAIN_MS {
             let ours = made_here(rvas, w.ptr);
@@ -164,7 +173,7 @@ fn take_who_waited_by(base: u64, rvas: &RvaTable, now_ms: u64) {
         true
     });
     if !asked.is_empty() {
-        let (me, mine) = (read_local_ped(base, rvas).unwrap_or(0), read_current_vehicle(base, rvas).unwrap_or(0));
+        let mine = read_current_vehicle(base, rvas).unwrap_or(0);
         let (things, rest): (Vec<u64>, Vec<u64>) = asked.iter().partition(|ptr| is_thing(**ptr));
         despawn_any_entities(base, rvas, &rest, me, mine, &[]);
         things.into_iter().for_each(|thing| take_object_away(base, rvas, thing));
@@ -277,6 +286,43 @@ mod leonida_way_out_tests {
         });
         assert!(gone.is_some_and(|i| i <= 64), "{gone:?}");
         assert!(waits().is_empty() && !ANY_WAITS.load(Ordering::SeqCst));
+    }
+
+    /// The host goes with the player in one of their cars, or at its door: it is not taken from under them, and goes once they
+    /// are out, whether a session is on or not. One of this world is theirs.
+    #[test]
+    fn a_car_of_the_sessions_goes_once_the_player_is_out_of_it() {
+        for at_the_door in [false, true] {
+            let (t, me, car, driver) = street();
+            fake_title::remove(driver);
+            let own = t.make(Kind::Vehicle, at(60.0));
+            note_made(&t.table, car);
+            let mut now_ms = hook_monotonic_ms();
+            let mut looks = |for_ms: u64| {
+                for _ in 0..for_ms / 16 {
+                    now_ms += 16;
+                    take_who_waited_by(BASE, &t.table, now_ms);
+                }
+            };
+            t.sit(me, car, 1);
+            // (At the door the title names the car in the character's seat alone: they are sent out of it at once.)
+            despawn_any_entities(BASE, &t.table, &[car], me, if at_the_door { 0 } else { car }, &[]);
+            assert_eq!(t.did(), if at_the_door { vec![Did::Out(me)] } else { vec![] });
+            if !at_the_door {
+                looks(60_000);
+                assert_eq!((t.did(), fake_title::sits_in(me)), (vec![], Some(car)), "for as long as they ride");
+                fake_title::is_out(me);
+            }
+            looks(32);
+            assert_eq!(t.did(), [Did::Deleted(car)], "at the door: {at_the_door}");
+            assert!(waits().is_empty() && !ANY_WAITS.load(Ordering::SeqCst));
+            // One of their own world they sit in.
+            t.sit(me, own, 1);
+            despawn_any_entities(BASE, &t.table, &[own], me, own, &[]);
+            fake_title::is_out(me);
+            looks(20_000);
+            assert!(t.did().is_empty() && t.live(own));
+        }
     }
 
     #[test]
