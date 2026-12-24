@@ -32,7 +32,6 @@
   --surface-menu: rgba(32, 32, 36, 0.98);
   --surface-drawer: rgba(20, 20, 23, 0.98);
   --surface-nav: rgba(18, 18, 21, 0.72);
-  --nav-on: rgba(255, 255, 255, 0.14);
   --surface-veil: rgba(6, 4, 6, 0.4);
   --surface-play-core: rgba(12, 9, 15, 0.34);
   --close-hover: #c42b1c;
@@ -122,7 +121,7 @@
   --fs-button: 13px;
   --fs-button-small: 12px;
   --fs-control: 12.5px;
-  --fs-tab: 12.5px;
+  --fs-tab: 12px;
   --fs-hint: 12px;
   --fs-steps: 11.5px;
   --fs-small: 11.5px;
@@ -150,6 +149,8 @@
   --tracking-drawer-title: -0.01em;
   --tracking-play-label: 0.3em;
   --tracking-play-label-busy: 0.2em;
+  --tracking-tab: 0.14em;
+  --tracking-badge: 0.08em;
   --tracking-steps: 0.1em;
   --tracking-button: 0.01em;
 
@@ -157,11 +158,7 @@
   --win-w: 1040px;
   --win-h: 700px;
   --topbar-h: 58px;
-  /* The two sides of the bar, whatever they hold: the tabs are in the middle and never move. */
-  --topbar-side-w: 270px;
-  /* The small logo and the air around it. */
-  --topbar-logo-w: 92px;
-  --nav-tab-h: 29px;
+  --topbar-pad-left: 22px;
   --page-margin: 50px;
   --page-head-top: 74px;
   --page-content-top: 164px;
@@ -212,7 +209,7 @@
   --drawer-w: 392px;
   --drawer-pad: 70px 28px 28px;
   --update-card-top: 52px;
-  --update-card-left: 50px;
+  --update-card-right: 150px;
   --update-card-w: 330px;
   --update-card-pad: 18px;
   --news-w: 612px;

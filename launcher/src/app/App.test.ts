@@ -110,10 +110,10 @@ describe('tabs', () => {
     const tabs = screen.getAllByRole('tab')
     expect(tabs).toHaveLength(6)
     expect(tabs[0]).toHaveAccessibleName('Play')
-    expect(tabs[1]).toHaveAccessibleName(/^PC Setup/)
-    expect(tabs[2]).toHaveAccessibleName('Settings')
-    expect(tabs[3]).toHaveAccessibleName('Mods')
-    expect(tabs[4]).toHaveAccessibleName('Benchmark')
+    expect(tabs[1]).toHaveAccessibleName('Benchmark')
+    expect(tabs[2]).toHaveAccessibleName(/^PC Setup/)
+    expect(tabs[3]).toHaveAccessibleName('Settings')
+    expect(tabs[4]).toHaveAccessibleName('Mods')
     expect(tabs[5]).toHaveAccessibleName('Log')
     expect(tabs[0]).toHaveAttribute('aria-selected', 'true')
     expect(screen.getByRole('tabpanel')).toHaveAccessibleName('Play')
@@ -132,7 +132,7 @@ describe('tabs', () => {
     const user = userEvent.setup()
     screen.getByRole('tab', { name: 'Play' }).focus()
     await user.keyboard('{ArrowRight}')
-    expect(screen.getByRole('tab', { name: /^PC Setup/ })).toHaveAttribute('aria-selected', 'true')
+    expect(screen.getByRole('tab', { name: 'Benchmark' })).toHaveAttribute('aria-selected', 'true')
     await user.keyboard('{ArrowLeft}{ArrowLeft}')
     expect(screen.getByRole('tab', { name: 'Log' })).toHaveAttribute('aria-selected', 'true')
   })
@@ -166,13 +166,21 @@ describe('tabs', () => {
     expect(screen.getByRole('tabpanel')).toHaveAccessibleName('Settings')
   })
 
-  // They jumped by 88 px between PLAY and the other pages, and were off the middle by what the right side held.
-  test('the tabs are in the middle of the window, at the same place on every page: two sides of one fixed width', () => {
-    // jsdom keeps no grid it cannot resolve: the source is what says there is one for every page, and none for PLAY.
-    const css = readFileSync(join(process.cwd(), 'src', 'app', 'TopBar.svelte'), 'utf8')
-    const grids = css.match(/grid-template-columns:[^;]*/g) ?? []
-    expect(grids).toEqual(['grid-template-columns: var(--topbar-side-w) minmax(0, 1fr) var(--topbar-side-w)'])
-    expect(css).toMatch(/\.tabs-slot \{[^}]*justify-content: center/)
+  test('nothing but the tabs is in the tab list, and the line under them is no tab', async () => {
+    await startPlain()
+    const list = screen.getByRole('tablist')
+    expect(within(list).getAllByRole('tab')).toHaveLength(6)
+    expect(list.querySelector('.ul')).not.toBeNull()
+    expect(within(list).queryByText('Discord')).not.toBeInTheDocument()
+  })
+
+  test('the state and the version are in the bar on Play, at the foot of the other pages: said once', async () => {
+    await startPlain()
+    const bar = document.querySelector('header')!
+    expect(within(bar).getByTestId('status-chip')).toBeInTheDocument()
+    await userEvent.setup().click(screen.getByRole('tab', { name: 'Settings' }))
+    expect(within(bar).queryByTestId('status-chip')).not.toBeInTheDocument()
+    expect(screen.getAllByTestId('status-chip')).toHaveLength(1)
   })
 
   // withViewTransition replays a press lost to a page change only where what was seen is what the click would hit.

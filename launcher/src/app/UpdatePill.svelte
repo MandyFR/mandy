@@ -186,14 +186,14 @@
   .card {
     position: absolute;
     top: var(--update-card-top);
-    left: var(--update-card-left);
+    right: var(--update-card-right);
     width: var(--update-card-w);
     z-index: 9;
     padding: var(--update-card-pad);
     border-radius: var(--r-update);
     background: var(--surface-update);
     box-shadow: var(--shadow-update);
-    transform-origin: 15% 0;
+    transform-origin: 85% 0;
     animation: card-in var(--dur-update-move) var(--ease-out) both;
   }
   .card b {

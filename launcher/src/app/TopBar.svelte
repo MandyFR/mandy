@@ -43,17 +43,25 @@
   const live = $derived(run.state.kind === 'starting' || run.state.kind === 'preparing' || run.state.kind === 'playing')
 
   let tabs = $state<Partial<Record<Page, HTMLButtonElement>>>({})
+  let labels = $state<Partial<Record<Page, HTMLSpanElement>>>({})
+  let underline = $state('')
   let strip = $state<HTMLDivElement>()
   let tabRow = $state<HTMLDivElement>()
   let tabScale = $state(1)
 
-  /** The tabs shrink as one when a long language leaves them too little room. */
+  /** The underline sits under the label of the selected tab (not under its badge or dot). */
   function place(): void {
-    if (strip && tabRow?.offsetWidth) tabScale = Math.min(1, strip.clientWidth / tabRow.offsetWidth)
+    if (strip && tabRow?.offsetWidth) {
+      tabScale = Math.min(1, strip.clientWidth / tabRow.offsetWidth)
+    }
+    const tab = tabs[page]
+    const label = labels[page]
+    if (!tab || !label) return
+    underline = `translateX(${tab.offsetLeft + label.offsetLeft}px) scaleX(${label.offsetWidth / 10})`
   }
 
   $effect(() => {
-    // The page, the language and the end of the intro change the room there is.
+    // The page, the language and the end of the intro move the labels.
     void [page, i18n.lang, introing]
     place()
   })
@@ -93,16 +101,8 @@
   data-tauri-drag-region
 >
   <img class="mark" src={logo} alt="Mandy" />
-  <!-- PLAY says its state and the version here; the other pages have them at their foot, beside PLAY. -->
-  <div class="left" data-tauri-drag-region>
-    {#if page === 'play'}<StatusChip />{/if}
-    <UpdatePill version={page === 'play'} />
-    {#if setup.diagnostic}
-      <span class="diag" data-tauri-drag-region>{t('top.diagnostic')}</span>
-    {/if}
-  </div>
-  <!-- data-vt-moves: a press lost to a page change reaches a tab only once the tabs are still, or when it was on that
-       same tab before and after (withViewTransition). -->
+  <!-- data-vt-moves: the tabs travel between PLAY and the other pages, so a press lost to that page change reaches a
+       tab only once they stop, or when it was on that same tab before and after (withViewTransition). -->
   <div class="tabs-slot" bind:this={strip}>
     <div
       class="tabs"
@@ -124,7 +124,7 @@
           onclick={() => onnavigate(id)}
           onkeydown={(event) => onkeydown(event, id)}
         >
-          <span class="lbl">{t(PAGE_LABEL[id])}</span>
+          <span class="lbl" bind:this={labels[id]}>{t(PAGE_LABEL[id])}</span>
           {#if id === 'setup' && toFix > 0}
             <span class="n" data-testid="setup-badge">{toFix}</span>
           {/if}
@@ -133,14 +133,22 @@
           {/if}
         </button>
       {/each}
+      <span class="ul" style:transform={underline}></span>
     </div>
   </div>
   <div class="right" data-tauri-drag-region>
+    {#if setup.diagnostic}
+      <span class="diag" data-tauri-drag-region>{t('top.diagnostic')}</span>
+    {/if}
     {#if onnews}
       <button type="button" class="link" onclick={onnews}>{t('top.news')}</button>
     {/if}
-    <button type="button" class="link" title={t('top.discord')} onclick={() => void openDiscord()}> Discord </button>
-    <WindowButtons />
+    <button type="button" class="link" title={t('top.discord')} onclick={() => void openDiscord()}>Discord</button>
+    <!-- PLAY says its state and the version here; the other pages have them at their foot, beside PLAY. -->
+    {#if page === 'play'}<StatusChip />{/if}
+    <UpdatePill version={page === 'play'} />
+    <!-- Apart from the rest: a press meant for the news or the update must not close the window. -->
+    <div class="window"><WindowButtons /></div>
   </div>
 </header>
 
@@ -151,13 +159,9 @@
     right: 0;
     top: 0;
     height: var(--topbar-h);
-    /*
-     * The tabs in the middle of the window, at the same place on every page: the two sides are of one fixed width,
-     * whatever they hold. What is on the left gives way inside its side; a long language shrinks the tabs (`place`).
-     */
-    display: grid;
-    grid-template-columns: var(--topbar-side-w) minmax(0, 1fr) var(--topbar-side-w);
+    display: flex;
     align-items: center;
+    padding-left: var(--topbar-pad-left);
     z-index: 6;
     view-transition-name: topbar;
   }
@@ -206,69 +210,44 @@
     filter: var(--logo-play-filter);
   }
 
-  /* Beside the small logo; on PLAY, where the logo is the big one below, from the page's own margin. */
-  .left {
-    grid-column: 1;
-    grid-row: 1;
+  .tabs-slot {
+    flex: 1;
     min-width: 0;
     height: 100%;
-    padding: 0 4px 0 var(--topbar-logo-w);
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    white-space: nowrap;
-  }
-  .onplay .left {
-    padding-left: var(--page-margin);
-  }
-  .left > :global(*) {
-    flex: none;
-  }
-  .left > :global(.chip) {
-    flex: 0 1 auto;
-  }
-  .tabs-slot {
-    grid-column: 2;
-    grid-row: 1;
-    min-width: 0;
-    display: grid;
-    justify-content: center;
+    margin-left: clamp(42px, calc(7vw - 15px), 78px);
   }
   .tabs {
     width: max-content;
     position: relative;
     display: flex;
+    height: 100%;
     align-items: center;
     gap: 2px;
-    padding: 3px;
-    border-radius: var(--r-nav);
-    background: var(--surface-nav);
-    box-shadow: inset 0 0 0 1px var(--line);
-    transform-origin: center;
+    transform-origin: left center;
     view-transition-name: tabs;
+  }
+  .onplay .tabs-slot {
+    margin-left: 0;
   }
   .tabs button {
     white-space: nowrap;
     flex: none;
     position: relative;
-    height: var(--nav-tab-h);
-    padding: 0 12px;
-    border-radius: var(--r-nav);
-    font-size: var(--fs-tab);
-    font-weight: var(--fw-semi);
-    color: var(--mute);
-    transition:
-      color var(--dur-tab-colour) ease,
-      background-color var(--dur-tab-colour) ease;
+    height: 100%;
+    padding: 0 clamp(3px, calc(2.2vw - 15px), 14px);
+    font-size: clamp(10px, calc(1vw + 2px), var(--fs-tab));
+    font-weight: var(--fw-label);
+    font-stretch: var(--stretch-mid);
+    letter-spacing: clamp(0px, calc(0.25vw - 2px), var(--tracking-tab));
+    text-transform: uppercase;
+    color: var(--sub);
+    transition: color var(--dur-tab-colour) ease;
     display: inline-flex;
     align-items: center;
   }
-  .tabs button:hover {
-    color: var(--fg);
-  }
+  .tabs button:hover,
   .tabs button[aria-selected='true'] {
     color: var(--fg);
-    background: var(--nav-on);
   }
   .n {
     display: inline-grid;
@@ -295,22 +274,32 @@
   :where(.live.loop) {
     animation: loop-blink var(--dur-blink-tab) ease-in-out infinite;
   }
+  .ul {
+    position: absolute;
+    left: 0;
+    bottom: 12px;
+    height: 2px;
+    width: 10px;
+    background: var(--grad);
+    transform-origin: 0 50%;
+    transition: transform var(--dur-tab-underline) var(--ease-out);
+  }
 
   .right {
-    grid-column: 3;
-    grid-row: 1;
-    justify-self: end;
+    flex: none;
     white-space: nowrap;
+    margin-left: auto;
     display: flex;
     align-items: center;
-    gap: 2px;
+    gap: clamp(4px, calc(2vw - 13px), 14px);
     height: 100%;
   }
   .link {
-    font-size: var(--fs-hint);
-    font-weight: var(--fw-semi);
+    font-size: var(--fs-badge);
+    font-weight: var(--fw-label);
+    letter-spacing: var(--tracking-badge);
     color: var(--mute);
-    padding: 4px;
+    padding: 4px 6px;
     border-radius: var(--r-diag);
     transition: color var(--dur-button) ease;
   }
@@ -318,9 +307,15 @@
   .link:focus-visible {
     color: var(--fg);
   }
+  .window {
+    align-self: flex-start;
+    margin-left: 12px;
+  }
   .diag {
     font-size: var(--fs-badge);
     font-weight: var(--fw-label);
+    letter-spacing: var(--tracking-badge);
+    text-transform: uppercase;
     padding: 4px 8px;
     border-radius: var(--r-diag);
     color: var(--warn);

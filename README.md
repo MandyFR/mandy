@@ -144,6 +144,8 @@ Six pages, in the order of the top bar:
 - **Play.** PLAY starts the game, after the shader preparation when one is due. The page shows that preparation's
   progress and a quick choice of the main settings, with a button for those recommended for this PC (applied only when
   you click it); *Settings* says beside the rows what is advised.
+- **Benchmark.** Drives the same course in the game and compares the frame rates and frame times of your runs
+  ([launcher/README.md](launcher/README.md)).
 - **PC Setup.** Checks this PC and says what to change: the graphics card and its driver, the preset recommended for
   its video memory (the table above), NVIDIA's shader heap for `leonida.exe` (at the driver's default 512 MiB the
   game fills it and the card is reset, `0x887A0005`; raising it needs an administrator prompt), the card Windows
@@ -176,8 +178,6 @@ Six pages, in the order of the top bar:
   launcher wrote. Mods are other people's programs and run inside the game with your rights: install only those you
   trust. `leonida.exe` loads every `.dll` and `.asi` of its mods folder at start (`LEONIDA_NO_MODS=1` turns that
   off); Lua mods are described in [docs/lua-modding.md](docs/lua-modding.md).
-- **Benchmark.** Drives the same course in the game and compares the frame rates and frame times of your runs
-  ([launcher/README.md](launcher/README.md)).
 - **Log.** The output of the game and of the shader preparation as it comes, filtered by errors, game or
   shaders, and copied in one click for a bug report.
 
