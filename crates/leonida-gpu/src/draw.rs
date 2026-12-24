@@ -1166,6 +1166,9 @@ struct Built {
     /// entries the build found anew, a bit by the entry's slot of the table
     /// (their work was done by the build; the carried ones' is owed work).
     found: Vec<u64>,
+    /// While a phase's work is counted (`crate::phasework`): the slots a stage bound with the list reads, a bit
+    /// each; empty where none was noted.
+    readers: Vec<u64>,
 }
 
 impl Built {
@@ -1266,6 +1269,7 @@ impl Built {
     /// Empties the built list and drops oversized per-vector capacities so
     /// idle command lists do not retain megabytes of descriptor-table scratch.
     fn reuse(&mut self) {
+        self.unread();
         self.made = false;
         self.prior = false;
         self.owed = 0;
@@ -1279,6 +1283,36 @@ impl Built {
         reuse_built_vec(&mut self.before);
         reuse_built_vec(&mut self.before_bytes);
         reuse_built_vec(&mut self.found);
+    }
+}
+
+impl Built {
+    /// For the counts of a phase's work: a stage that reads `reads` is bound with the list, built `anew` for it.
+    #[cold]
+    fn read_by(&mut self, anew: bool, reads: &Reads<'_>) {
+        if anew {
+            self.unread();
+        }
+        let most = reads.picks.last().map_or(0, |&k| k as usize / 64 + 1);
+        self.readers.resize(self.readers.len().max(reads.bits.len()).max(most).max(1), 0);
+        self.readers.iter_mut().zip(reads.bits).for_each(|(all, bits)| *all |= bits);
+        for &k in reads.picks {
+            self.readers[k as usize / 64] |= 1 << (k % 64);
+        }
+    }
+
+    /// The list goes: its entries that no stage noted ([`Built::read_by`]) reads are counted.
+    fn unread(&mut self) {
+        if self.readers.is_empty() {
+            return;
+        }
+        let read = |e: &&u32| {
+            let k = **e & crate::tablefill::INDEX;
+            self.readers.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0)
+        };
+        let unread = self.entries.len() - self.entries.iter().filter(read).count();
+        crate::phasework::count(crate::phasework::Count::Unread, unread as u32);
+        self.readers.clear();
     }
 }
 
@@ -7544,6 +7578,9 @@ impl State {
             && built.live == self.live.serial()
             && built.heap == heap_key
             && built.writes == writes;
+        if crate::phasework::counting() {
+            built.read_by(!stands, &reads);
+        }
         // The entries with a record: those in the heap ([`entries_in`]).
         let in_heap = entries_in(heap, table);
         let title = |k: u32| (k < in_heap).then_some(first + k);
@@ -7613,6 +7650,7 @@ impl State {
                 );
             }
             if batch {
+                let _work = crate::phasework::enter(crate::phasework::Kind::TableRecords);
                 capture_records(table, in_heap, &built.entries, &mut records);
                 read = true;
             }
@@ -7773,6 +7811,7 @@ impl State {
             tablefill::add(if matches!(described, Described::Persistent(_)) { N::BuiltPersistent } else { N::BuiltTransient }, 1);
             tablefill::add(N::Entries, built.entries.len() as u64);
             crate::phasework::count(Count::Entries, built.entries.len() as u32);
+            crate::phasework::count(Count::Bytes, built.bytes.len() as u32);
             tablefill::add(N::Bytes, built.bytes.len() as u64);
             if !from_before {
                 self.scratch.records = records;
@@ -8310,7 +8349,7 @@ impl State {
             }
         };
         let view = match record {
-            Some(r) if staged_here => match stage::take(&r, &self.live) {
+            Some(r) if staged_here => match first_named(&r, &self.live) {
                 Got::Staged(taken) => {
                     // What its making noted (a structured view read raw).
                     #[cfg(feature = "diagnostics")]
@@ -9755,6 +9794,25 @@ fn entry_kind(entry: u32) -> ResourceType {
     }
 }
 
+/// [`crate::descriptor::stage::take`], counted with a phase's work (`crate::phasework`).
+#[inline]
+fn first_named(r: &crate::descriptor::Record, live: &crate::descriptor::stage::Live) -> crate::descriptor::stage::Got {
+    use crate::descriptor::stage::{Found, Got, take};
+    use crate::phasework::{Count, Kind};
+    let _work = crate::phasework::enter(Kind::FirstViews);
+    let got = take(r, live);
+    if let Got::Staged(taken) = &got {
+        let how = match (taken.made, taken.found) {
+            (true, _) => Count::FirstMade,
+            (false, Found::Table) => Count::FirstKept,
+            (false, Found::Carried) => Count::FirstCarried,
+            (false, Found::Fallback) => Count::FirstByAddress,
+        };
+        crate::phasework::count(how, 1);
+    }
+    got
+}
+
 /// The word of the table entry of record `r` if it carries bytes of
 /// the fed heap (`crate::descriptor::stage::carried_bytes`): their place in
 /// the heap view (`leonida_shader::emit::BYTES_IN_HEAP`), and the list's
@@ -10790,6 +10848,31 @@ mod tests {
         }
         assert_eq!(MADE.get((9, 9), || Some(7)), Some(&7), "refused once, asked again");
         assert_eq!(MADE.find((3, 16)), Some(&300));
+    }
+
+    /// What a phase's counts say of a list's readers: the entries that no stage bound with it reads, once the list is
+    /// built anew or goes; a list nothing was noted of says nothing.
+    #[test]
+    fn the_entries_no_stage_reads_are_those_left_when_the_list_goes() {
+        use super::{Built, Reads};
+        let left = |built: &Built| {
+            let bit = |k: u32| built.readers.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
+            built.entries.iter().map(|e| e & crate::tablefill::INDEX).filter(|&k| !bit(k)).collect::<Vec<_>>()
+        };
+        fn reads<'a>(bits: &'a [u64], picks: &'a [u32]) -> Reads<'a> {
+            Reads { named: &[], bits, picks, rooted: false, plain: false }
+        }
+        let mut built = Built::default();
+        built.entries = [1, 3, 64, 130].map(|k| k | crate::tablefill::UAV << crate::tablefill::CLASS_SHIFT).to_vec();
+        built.read_by(true, &reads(&[1 << 3], &[]));
+        assert_eq!(left(&built), [1, 64, 130]);
+        built.read_by(false, &reads(&[0, 1], &[130]));
+        assert_eq!(left(&built), [1]);
+        // (Built anew for a stage that reads none by name.)
+        built.read_by(true, &reads(&[], &[1]));
+        assert_eq!(left(&built), [3, 64, 130]);
+        built.reuse();
+        assert!(built.readers.is_empty());
     }
 
     #[test]

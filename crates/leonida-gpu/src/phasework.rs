@@ -35,6 +35,11 @@ pub enum Kind {
     Tables,
     /// A table's list made ([`crate::draw`], `stand`): its entries' slots.
     TableMade,
+    /// The records of such a table read together.
+    TableRecords,
+    /// The staged view of an entry the title's list names for the first time, found or made
+    /// (`crate::descriptor::stage::take`).
+    FirstViews,
     /// A view's memory made readable (`readable`): texture uses, refreshes.
     Readable,
     /// Direct3D's own calls that set a pipeline or a root signature.
@@ -68,7 +73,7 @@ pub enum Kind {
     Wait,
 }
 
-pub(crate) const KINDS: usize = 24;
+pub(crate) const KINDS: usize = 26;
 const NAMES: [&str; KINDS] = [
     "title",
     "state",
@@ -78,6 +83,8 @@ const NAMES: [&str; KINDS] = [
     "bind",
     "tables",
     "table made",
+    "tables' records",
+    "views first named",
     "readable",
     "d3d pipeline",
     "d3d draw",
@@ -128,9 +135,19 @@ pub(crate) enum Count {
     LayoutTo15,
     LayoutTo31,
     LayoutNew,
+    /// Entries of lists that went without a stage having read them.
+    Unread,
+    /// Entries named by their bytes' place in the heap view.
+    Bytes,
+    /// Views the title's list names for the first time: kept with the title's view or its place, at the slot the
+    /// record carries, found by their address, and made.
+    FirstKept,
+    FirstCarried,
+    FirstByAddress,
+    FirstMade,
 }
 
-pub(crate) const COUNTS: usize = 16;
+pub(crate) const COUNTS: usize = 22;
 const COUNT_NAMES: [&str; COUNTS] = [
     "entries",
     "entries carried",
@@ -148,6 +165,12 @@ const COUNT_NAMES: [&str; COUNTS] = [
     "8 to 15 back",
     "16 to 31 back",
     "new to the slot",
+    "entries no stage read",
+    "entries of bytes in place",
+    "first views kept",
+    "first views carried",
+    "first views by address",
+    "first views made",
 ];
 
 /// Whether the job this thread is in is counted.
@@ -610,6 +633,6 @@ mod tests {
     fn every_kind_has_a_name() {
         assert_eq!(Kind::Wait as usize + 1, KINDS);
         assert!(NAMES.iter().all(|n| !n.is_empty()));
-        assert_eq!(Count::LayoutNew as usize + 1, COUNTS);
+        assert_eq!(Count::FirstMade as usize + 1, COUNTS);
     }
 }
