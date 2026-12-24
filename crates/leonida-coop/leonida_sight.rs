@@ -145,6 +145,8 @@ pub(crate) fn streets_are_shared(host: [f32; 3], at: [f32; 3], were: bool) -> bo
 /// What one guest is told at one moment.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct StreetNews {
+    /// When the places in it were read, on the session's clock; now, if it is not said.
+    pub(crate) read_ms: Option<u32>,
     pub(crate) cars: Vec<WorldSyncEntity>,
     pub(crate) people: Vec<WorldSyncEntity>,
     /// Said until it came: how a car was harmed. And once: how somebody is, which is said again anyway.
@@ -164,11 +166,16 @@ pub(crate) struct StreetNews {
     pub(crate) stands: Option<([i32; 2], u16)>,
 }
 
+/// The session's clock, as a packet has it.
+pub(crate) fn leonida_now_ms() -> u32 {
+    coop_now_ms() as u32
+}
+
 /// Tells guest `to`. How many bytes that was; `None`: the session is held by another thread, and nothing was said.
 pub(crate) fn leonida_tell_streets(to: u32, news: &StreetNews) -> Option<usize> {
     static SEQ: AtomicU16 = AtomicU16::new(0);
     let mut rt = COOP_RUNTIME.try_lock().ok()?;
-    let (me, now_ms) = (rt.local_peer_id, coop_now_ms() as u32);
+    let (me, now_ms) = (rt.local_peer_id, news.read_ms.unwrap_or_else(leonida_now_ms));
     if !rt.peers.iter().any(|p| p.peer_id == to) {
         return Some(0);
     }
