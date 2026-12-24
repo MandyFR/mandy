@@ -364,7 +364,9 @@ people who sits at a wheel comes first, and passengers and who is on foot stop a
 the guest's own missions make their people from the same tables. What a mission of theirs has taken is not given up, and what
 the players make appear themselves waits for nothing here. The guest's line of the log says which table is the
 fullest, how often something waited for it and how many gave up their place. `LEONIDA_ONLINE_PLACES=0`: first come, first
-served, as before.
+served, as before. And each vehicle is asked for once: the title asks before it makes it whether it is wanted still, and drops
+it when the host has it no more or the session is over; one made all the same goes again (`leonida_askings.rs`;
+`LEONIDA_ONLINE_ASKED_ONCE=0`: asked for again after 180 updates, and made whatever became of it, as before).
 
 **They look as they do at the host's**: all a vehicle of the title's has on it is a list of items, by keys that are the same
 in every game, paints and how they shine, rims, livery, windows and every part that could be another one; beside it are its

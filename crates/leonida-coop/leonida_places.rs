@@ -120,10 +120,12 @@ fn askings_of_the_title(base: u64, rvas: &RvaTable, which: usize) -> Option<u32>
 /// too. Those asked for and not made yet have theirs. Never with the queue of characters in hand, nor from what that calls:
 /// they are counted there.
 fn title_places_left(base: u64, rvas: &RvaTable, which: usize) -> i32 {
-    let asked = match which {
-        0 => COOP_VEH_INFLIGHT_MAP.lock().unwrap_or_else(|e| e.into_inner()).len(),
+    let ours = match which {
+        0 => askings_open().max(COOP_VEH_INFLIGHT_MAP.lock().unwrap_or_else(|e| e.into_inner()).len()),
         _ => crate::creation::on_their_way(),
     };
+    // (Or what waits in its queue, if that is more: it is served in its order, before what is asked for now.)
+    let asked = ours.max(askings_of_the_title(base, rvas, which).unwrap_or(0) as usize);
     fullest_table(base, rvas, which).map_or(i32::MAX, |table| table.left - asked as i32)
 }
 

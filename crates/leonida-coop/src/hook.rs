@@ -30606,6 +30606,7 @@ fn drain_and_clear_coop_veh_pins(base: u64, rvas: &RvaTable) -> Vec<u64> {
     // The queue of characters to make: emptied, what was made handed back with the unconsumed vehicles. The
     // models it waited for are let go below with the pins.
     let (_, queued_peds) = crate::creation::clear();
+    asks_for_nothing(); // Leonida: (`leonida_askings.rs`).
     COOP_VEH_INFLIGHT_PEER.store(0, Ordering::Release);
     COOP_VEH_INFLIGHT_TICK.store(0, Ordering::Relaxed);
     COOP_PENDING_BOARD_PEER.store(0, Ordering::Release);
@@ -37457,6 +37458,9 @@ fn request_coop_peer_vehicle_spawn(
         return false;
     }
     let is_world_sync = coop_is_world_sync_spawn_key(peer_id);
+    if is_world_sync && is_asked_for(peer_id, tick) {
+        return false; // Leonida: the title has that asking still (`leonida_askings.rs`).
+    }
     // (Leonida: 30 and not 5: those asked for already are not counted, and the title has its own to make.)
     let min_headroom = if is_world_sync { 30 } else { 2 };
     if !trainer::vehicle_pool_has_headroom(base, rvas, min_headroom) {
@@ -37590,6 +37594,9 @@ fn request_coop_peer_vehicle_spawn(
         coop_noop_cb as *const () as usize as u64,
     ]);
     let cb_3 = TitleCallback::default();
+    // Leonida: and one of the host's streets is made once, while it is wanted (`leonida_askings.rs`).
+    let asking = (is_world_sync && is_asked_for_once()).then(|| asks_for(peer_id, tick));
+    let [cb_ok, cb_fail, cb_3] = asking.as_ref().map_or([cb_ok, cb_fail, cb_3], asking_calls);
     if let Ok(mut inf) = COOP_VEH_INFLIGHT_MAP.lock() {
         inf.retain(|&(pid, _, t)| pid != peer_id && tick.saturating_sub(t) < 240);
         inf.push((peer_id, veh_model_hash64, tick));
@@ -37621,6 +37628,7 @@ fn request_coop_peer_vehicle_spawn(
         if let Ok(mut inf) = COOP_VEH_INFLIGHT_MAP.lock() {
             inf.retain(|&(pid, _, _)| pid != peer_id);
         }
+        asks_no_more_for(peer_id); // Leonida.
         return false;
     }
     true
@@ -37711,6 +37719,7 @@ fn makes_the_hosts(base: u64, rvas: &RvaTable, ws: &mut [CoopWorldSyncSlot], now
                 let its = (slot.net_id, slot.model_hash, slot.target_pos);
                 match for_the_hosts_car(base, rvas, its, (pos, last_veh), &others) {
                     ForIt::This(veh) => {
+                        asks_no_more_for(coop_world_sync_spawn_key(slot.net_id)); // Leonida: (`leonida_askings.rs`).
                         becomes_traffic(base, rvas, slot, veh, tick);
                         host_thing_made(true, slot.net_id);
                         continue;
@@ -42996,6 +43005,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 let mut bound = false;
                 if let Ok(mut ws) = COOP_WORLD_SYNC_ENTS.try_lock()
                     && let Some(slot) = ws.iter_mut().find(|s| s.is_veh && s.net_id == net_id)
+                    && !is_there_already(base, rvas, slot, veh_ptr) // Leonida: the one that is there stays (`leonida_askings.rs`).
                 {
                     if slot.ent_ptr > 0x10000 && slot.ent_ptr != veh_ptr {
                         purge_coop_entity_pointer_caches(&[slot.ent_ptr]);
@@ -43829,6 +43839,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
 
     // Clear client synced proximity traffic/peds cleanly when host moves > 95 m away or stops!
     if actions.world_sync_clear {
+        asks_for_nothing(); // Leonida: (`leonida_askings.rs`).
         for ptr in drain_all_coop_world_sync_ptrs() {
             if !actions.despawn_entities.contains(&ptr) {
                 actions.despawn_entities.push(ptr);
@@ -48006,6 +48017,9 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         }
         for (is_v, tag_id) in expired_ws_pins {
             let nid = coop_spawn_key_id32(tag_id);
+            if is_v {
+                asks_no_more_for(tag_id); // Leonida: (`leonida_askings.rs`).
+            }
             if let Ok(mut jslots) = COOP_WS_JITTER_SLOTS.try_lock() {
                 jslots.retain(|x| !(x.0 == is_v && x.1 == nid));
             }
@@ -48809,6 +48823,9 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         }
         for (is_v, tag_id) in expired_ws_pins_30 {
             let nid = coop_spawn_key_id32(tag_id);
+            if is_v {
+                asks_no_more_for(tag_id); // Leonida: (`leonida_askings.rs`).
+            }
             if let Ok(mut jslots) = COOP_WS_JITTER_SLOTS.try_lock() {
                 jslots.retain(|x| !(x.0 == is_v && x.1 == nid));
             }
@@ -57285,6 +57302,7 @@ include!("../leonida_eye.rs");
 include!("../leonida_teller.rs");
 include!("../leonida_all.rs");
 include!("../leonida_places.rs");
+include!("../leonida_askings.rs");
 include!("../leonida_edge.rs");
 include!("../leonida_change.rs");
 include!("../leonida_leans.rs");
