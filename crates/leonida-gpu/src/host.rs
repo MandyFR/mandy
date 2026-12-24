@@ -4629,7 +4629,7 @@ fn create() -> windows::core::Result<Host> {
                 crate::slfg::init();
             }
         }
-        tracing::info!(build = build_name(), "Mandy (git.leonida.now/leonida/mandy): leonida build {}", build_name());
+        tracing::info!(build = build_name(), "Mandy (git.getmandy.ch/Mandy/Mandy): leonida build {}", build_name());
         let native = !on_wine();
         // PIX can also launch this process with the GPU capturer already loaded.
         let pix = native
