@@ -30,7 +30,7 @@ struct HeardRiders {
     all: Vec<Rider>,
 }
 
-/// The same of who is dead in one: which seats, a bit each.
+/// The same of who is dead in one: which seats, a bit each. (Of who is hurt: how much is left of them.)
 struct SaidDead {
     seats: u16,
     times: u8,
@@ -41,6 +41,8 @@ struct AllRiders {
     own: std::collections::BTreeMap<u32, SaidRiders>,
     hosts: std::collections::BTreeMap<u32, HeardRiders>,
     own_dead: std::collections::BTreeMap<u32, SaidDead>,
+    /// Who is hurt in one, by the number of each ([`number_of`]): the hundredths of their health that are left.
+    own_hurt: std::collections::BTreeMap<u32, SaidDead>,
     /// When anything of the dead was said last; 0: never.
     dead_said_ms: u64,
     /// By car: the host's time of the word, when it was heard, and the seats.
@@ -53,6 +55,7 @@ static ALL_RIDERS: Mutex<AllRiders> = Mutex::new(AllRiders {
     own: std::collections::BTreeMap::new(),
     hosts: std::collections::BTreeMap::new(),
     own_dead: std::collections::BTreeMap::new(),
+    own_hurt: std::collections::BTreeMap::new(),
     dead_said_ms: 0,
     hosts_dead: std::collections::BTreeMap::new(),
     dead_heard_ms: None,
@@ -102,6 +105,21 @@ pub(crate) fn leonida_say_dead_riders(now: &[(u32, u16)]) {
     }
 }
 
+/// Who is hurt in this host's cars, by the number of each, and how many hundredths of their health are left. It goes the way
+/// that of somebody on foot does: an older guest knows nobody of that number.
+pub(crate) fn leonida_say_hurt_riders(now: &[(u32, u8)]) {
+    let own = &mut all_riders().own_hurt;
+    own.iter_mut().filter(|(id, was)| was.seats != 100 && now.iter().all(|one| one.0 != **id)).for_each(|(_, was)| {
+        (was.seats, was.times) = (100, 0);
+    });
+    for (number, left) in now {
+        let was = own.entry(*number).or_insert(SaidDead { seats: 100, times: 0, said_ms: 0 });
+        if was.seats != u16::from(*left) {
+            (was.seats, was.times) = (u16::from(*left), 0);
+        }
+    }
+}
+
 /// Who is dead in the host's cars, by its last words: which seats of which. `None`: it does not say.
 pub(crate) fn leonida_dead_riders() -> Option<std::collections::BTreeMap<u32, u16>> {
     let now_ms = coop_now_ms();
@@ -117,6 +135,7 @@ fn forget_riders() {
     all.own.clear();
     all.hosts.clear();
     all.own_dead.clear();
+    all.own_hurt.clear();
     all.hosts_dead.clear();
     (all.dead_said_ms, all.dead_heard_ms) = (0, None);
 }
@@ -151,6 +170,13 @@ fn say_riders(rt: &CoopRuntime, now_ms: u64) {
         }
         car.seats != 0 || car.times < RIDERS_SAID
     });
+    let mut hurt = Vec::new();
+    all.own_hurt.retain(|number, one| {
+        if one.seats != 100 && is_said_now(&mut one.times, &mut one.said_ms, now_ms) {
+            hurt.push((*number, one.seats as u8));
+        }
+        one.seats != 100
+    });
     let says_dead = !dead.is_empty() || all.dead_said_ms == 0 || now_ms.saturating_sub(all.dead_said_ms) >= RIDERS_AGAIN_MS;
     if says_dead {
         all.dead_said_ms = now_ms.max(1);
@@ -161,6 +187,10 @@ fn say_riders(rt: &CoopRuntime, now_ms: u64) {
     if says_dead {
         packets.extend(DeadRidersPacket::of(me, at_ms, &dead).iter().map(DeadRidersPacket::encode));
     }
+    packets.extend(hurt.into_iter().map(|(net_ent_id, health_pct)| {
+        let kind = CoopEventKind::WorldNpcCombatState { net_ent_id, weapon_hash: 0, health_pct, flags: 0, outfit_hash: 0 };
+        CoopEvent { peer_id: me, kind }.encode()
+    }));
     for packet in packets {
         for id in &guests {
             send_raw_to_peer_locked(rt, *id, None, &packet);

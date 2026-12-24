@@ -362,7 +362,8 @@ the nearest first and before the passers-by; there are fewer only when the guest
 (no more are made with 325 entities held by scripts, and past that as many go as there are too many, if they are seen to take
 places there). The host says who sits in which seat, by model and clothes, half a
 second after it changed at the latest, passengers too, who are there within 120 m; of a host that does not say it, a driver is
-one of the people around, and not the same for every car. An animal is none of them: the title has no seat for one, and says
+one of the people around, and not the same for every car. A model this game does not have at hand is asked for and held until
+who has it is there (`leonida_model_pins.rs`); after 120 updates it is somebody of the people around all the same. An animal is none of them: the title has no seat for one, and says
 nothing when it is asked. A driver the title refuses is asked for again, another one after four tries whoever the host says it
 is, and one who fell out of the seat is put back unless a player stands at the car. Nobody is made for a wreck, nor for a car
 that has not all its parts yet, of which the title would read one that is not there. A car that was just made, more than 12 m
@@ -375,8 +376,13 @@ cars that go have a driver, how far off, and why the title refused some (`crates
 host, by a number each has by their car and seat, and the host's own are hurt and die of it. Who died there, by whoever's
 hand, is said a tenth of a second later at the most, by a second form of the same packet that an older game drops; they die
 in their seat at every guest's. One who is dead at a guest's alone, in a crash that was none at the host's, is made again after
-three seconds, but not in a wreck. With an older host a passenger cannot be hurt, for it would not hear of it
-(`crates/leonida-coop/leonida_riders_harm.rs`).
+three seconds, but not in a wreck. With an older host a passenger cannot be hurt, for it would not hear of it. Who is only
+wounded there is so at a guest's as well (`crates/leonida-coop/leonida_riders_harm.rs`).
+
+**Who gets out of them** gets out for all: a driver of the host's who runs from their car, or whom a player pulls out of it,
+gets out of it at a guest's too, by the door where it stands, and is the one the host then tells of on foot, by their looks and
+where they stand. It was another, made a second later, and the first was gone from the seat at once. Only within 80 m of the
+player; whom the host tells nothing of within four seconds goes (`crates/leonida-coop/leonida_riders_out.rs`).
 
 **What it costs**: all of this is done on the title's thread, and a picture waits for it. Every ten seconds the log of either
 PC has a line `the session's step takes ... ms of an update`: on average and at the worst, and how much of it is making the
