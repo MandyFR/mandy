@@ -314,9 +314,9 @@ as it did: 16 cars and 12 people within 140 m (`crates/leonida-coop/leonida_far.
 boats and 220 people around its player. A guest whose game says that it takes all is told of up to 540 vehicles and 440
 people: what goes first, then what is parked by how far it is, then moored boats; vehicles from 600 m, people from 320 m.
 What stands is said three times and then every 5 s, or every 20 s from farther than 150 m, and the host looks at it less
-often than at what goes. The title parks few cars beyond 300 m of its own player, so the guest's own stay where the host
-has none: with the two together everything parked within 600 m is the host's, 200 m apart what is within 300 m of the host.
-The guest's own table is read at each update: from 550 vehicles or 450 people on, whoever made them, nothing far is made
+often than at what goes. What is parked
+within 600 m of the host is the host's; beyond that the guest's title parks its own, which is so far from the guest that
+none comes before their eyes. The guest's own table is read at each update: from 550 vehicles or 450 people on, whoever made them, nothing far is made
 any more, and what is over goes, moored boats first and then what is parked from the farthest in, never what goes, is near
 a player or in use; under 520 and 420 it goes on. What the title's scripts hold has a table of 400 places, and the title
 ends when that is full: from 300 on no person of the host's is made there, from 340 on nothing, until it is under 270. The host's line has no most. Both logs have a line every

@@ -36589,6 +36589,7 @@ fn sync_coop_ambient_world_suppression(
     COOP_AMBIENT_SUPPRESSED.store(true, Ordering::Release);
     let _ = trainer::direct_set_ped_density(base, rvas, 0.0);
     let _ = trainer::direct_set_veh_density(base, rvas, 0.0);
+    park_beyond_the_hosts(base, rvas); // Leonida: but its parked cars, where the host sees none (`leonida_all.rs`).
     if tick % 8 != 0 {
         return;
     }

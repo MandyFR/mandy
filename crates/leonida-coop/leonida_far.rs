@@ -357,7 +357,7 @@ impl Views {
         view.changed |= shares != view.shares;
         view.shares = shares;
         let had = |t: &SeenThing| view.told.get(&t.number).is_some_and(|o| o.entity == t.entity);
-        view.stands = guest.all.map(|_| if shares { stands_within(host, guest.at) } else { ([0; 2], 0) });
+        view.stands = guest.all.map(|_| if shares { stands_within(host) } else { ([0; 2], 0) });
         let (chosen, whole) = match (guest.all, view.stands) {
             (Some(room), Some(stands)) if shares => {
                 let asked = Most::asked_of_all();

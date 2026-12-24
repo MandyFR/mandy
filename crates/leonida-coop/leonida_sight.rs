@@ -467,6 +467,12 @@ pub(crate) fn leonida_named_for_tests(vehicles: &[u32], people: &[u32]) {
     *last_named() = Some(LastNamed { host: 1, seq: 1, at_ms, news: true, vehicles, people, reach: [WHOLE; 4], long: None });
 }
 
+/// That list was one of all there is.
+#[cfg(test)]
+pub(crate) fn leonida_told_all_for_tests(centre: [i32; 2], stands_m: u16) {
+    last_named().as_mut().unwrap().long = Some(Long { part: 0, parts: 1, centre, stands_m });
+}
+
 #[cfg(test)]
 pub(crate) fn leonida_colours_for_tests(net_id: u32, colours: [Option<[u8; 3]>; 2]) {
     car_colours().insert(net_id, colours);
