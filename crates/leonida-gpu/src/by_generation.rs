@@ -36,10 +36,12 @@ type Off = (Generation, &'static [(&'static str, &'static str)]);
 /// A name that is in here must be one of [`READ_LATER`].
 const OFF: &[Off] = &[(Generation::Ampere, OLDER_TABLES), (Generation::Turing, OLDER_TABLES)];
 
-/// The tables read as they were before they went through the root: with that, an RTX 3090 has the ground in the shade
-/// lighter by two thirds (165/157/189 where it is 96/91/109) and a ghost behind all that moves, whichever way else the
-/// layer goes; without, what it had before (97/92/110). An RTX 4070 has the same light in both. The one behind Ampere was
-/// not looked at, and has it off with it. For every program, be there replacements for some or none.
+/// The tables read as they were before they went through the root. With the root, an RTX 3090 has the ground in the shade
+/// lighter by two thirds (165/157/189 where it is 96/91/109) and a ghost behind all that moves; without, what it had
+/// before (97/92/110). For every program, be there replacements for some or none.
+///
+/// Seen on one card alone, an RTX 3090 of 24 GB, in one scene. An RTX 4070 of 8 GB has the same light in both: whether it
+/// is the generation, or the memory of the card, is not known. No Turing card was looked at: it has it off with Ampere.
 const OLDER_TABLES: &[(&str, &str)] = &[("LEONIDA_ROOT_TABLES", "0"), ("LEONIDA_PACKED_SHIFTS", "0")];
 
 /// The switches known to be read once the host's card is, never before: the others would be read as they were. Each is
@@ -143,15 +145,23 @@ pub(crate) fn device_made(device: &ID3D12Device) {
         tracing::info!(card = ?card, as_on = ?asked, "host device: NVIDIA generation");
     }
     apply(asked.or(card));
+    // Always, and as the translator has them, not as the variables say: a process started by another has the variables of
+    // that one, and sets nothing.
+    let (tables, shifts) = (leonida_shader::emit::root_tables(), leonida_shader::emit::packed_shifts());
+    println!("{}", tables_line(asked.or(card), tables, shifts));
     // (A switch read before now is read for good.)
-    for (name, on) in [
-        ("LEONIDA_ROOT_TABLES", leonida_shader::emit::root_tables as fn() -> bool),
-        ("LEONIDA_PACKED_SHIFTS", leonida_shader::emit::packed_shifts),
-    ] {
-        if std::env::var_os(name).is_some_and(|v| v == "0") && on() {
+    for (name, on) in [("LEONIDA_ROOT_TABLES", tables), ("LEONIDA_PACKED_SHIFTS", shifts)] {
+        if std::env::var_os(name).is_some_and(|v| v == "0") && on {
             tracing::error!("{name} was read before the card was known: it is on though it is off for this card");
         }
     }
+}
+
+/// The log's `tables` line: how programs read the title's tables in this process.
+fn tables_line(generation: Option<Generation>, root_tables: bool, packed_shifts: bool) -> String {
+    let said = |on: bool| if on { "on" } else { "off" };
+    let card = generation.map_or_else(|| "a card of no generation known here".to_owned(), |g| format!("{g:?}"));
+    format!("tables         {card}: through the root {}, shifts in their words {}", said(root_tables), said(packed_shifts))
 }
 
 /// For `leonida translate`, which makes no device: does as on a card of the generation `LEONIDA_HOST_GENERATION` names;
@@ -239,6 +249,18 @@ mod tests {
             assert_eq!(of(0x9999, name), is, "{name}");
         }
         assert_eq!(Generation::of(0x1002, 0x2204, "AMD Radeon RX 6800"), None, "not NVIDIA's");
+    }
+
+    #[test]
+    fn the_tables_line_says_what_is_on_whoever_set_it() {
+        assert_eq!(
+            tables_line(Some(Generation::Ampere), false, false),
+            "tables         Ampere: through the root off, shifts in their words off"
+        );
+        assert_eq!(
+            tables_line(None, true, false),
+            "tables         a card of no generation known here: through the root on, shifts in their words off"
+        );
     }
 
     #[test]
