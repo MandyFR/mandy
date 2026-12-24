@@ -509,6 +509,8 @@ mod leonida_made_tests {
             Some(GuestSuppressedPartnerState { ped: hidden, saved_pcfs: SavedPartnerPcfs::default(), last_park_tick: 0 });
         COOP_STORY_PARTNER_BOUND_PED.store(played, Ordering::SeqCst);
         let look = || forget_what_another_has(&t.table, std::iter::empty());
+        // (Another test may have left what was kept in its own world, at these very addresses.)
+        KEPT.lock().unwrap().clear();
         (0..3).for_each(|_| look());
         assert_eq!(COOP_GUEST_SUPPRESSED_PARTNER_PED.load(Ordering::SeqCst), hidden, "still them");
         assert_eq!(COOP_STORY_PARTNER_BOUND_PED.load(Ordering::SeqCst), played);
