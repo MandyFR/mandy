@@ -4752,6 +4752,11 @@ impl State {
         // The constants this bind copies on the card wait once for the shader
         // work recorded before it (`crate::barriers::card_copy_before`).
         list.owe_card_copy_wait();
+        // A replacement's code may store where the title's does not: no depth
+        // texture and twin are held equal through it (`crate::barriers::twins`).
+        if list.list.twins_held() && p.stages.iter().any(|s| s.translated().replaced) {
+            list.list.twins_let_go();
+        }
         // Scope thread-local weak shadow lookups (`descriptor::host::find_in_list`)
         // to this list while binding this draw/dispatch (zero TLS traffic when off).
         let _memo = crate::descriptor::host::copy_memo()
@@ -6143,7 +6148,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
         let card = crate::phasework::enter(crate::phasework::Kind::CardDraw);
-        let equal = list.list.twins_equal();
+        let (equal, held) = (list.list.twins_equal(), list.list.twins_held());
         match group_base(p) {
             Some((param, dword)) if x > crate::indirect::PART => {
                 // More than the host runs in one dimension: in parts.
@@ -6167,6 +6172,11 @@ impl State {
         // (`crate::barriers::twins`).
         if equal && p.stages.first().is_some_and(|s| !s.translated().replaced && !s.translated().stores_images) {
             list.list.twins_kept();
+        }
+        // Nor does any program of the title's write a depth texture its barriers
+        // left for reads, or that one's twin.
+        if held {
+            list.list.twins_held_on();
         }
         drop(card);
         #[cfg(feature = "diagnostics")]
@@ -6987,8 +6997,13 @@ impl State {
                     #[cfg(feature = "diagnostics")]
                     let recorded = self.record_before(list, false, || format!("mesh {x}"));
                     let _work = crate::phasework::enter(crate::phasework::Kind::CardDraw);
+                    let held = list.list.twins_held();
                     // SAFETY: an open list with everything set.
                     unsafe { list.list.DispatchMesh(x, 1, 1) };
+                    // (`crate::barriers::twins`: the title's draws write no texture its barriers left for reads)
+                    if held {
+                        list.list.twins_held_on();
+                    }
                     #[cfg(feature = "diagnostics")]
                     crate::passrec::after(list, recorded);
                     #[cfg(feature = "diagnostics")]
@@ -8825,11 +8840,16 @@ impl State {
                 viewports(list, &[viewport]);
             }
             let card = crate::phasework::enter(crate::phasework::Kind::CardDraw);
+            let held = list.list.twins_held();
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            // (`crate::barriers::twins`: the title's draws write no texture its barriers left for reads)
+            if held {
+                list.list.twins_held_on();
+            }
             drop(card);
             if hud.is_some() { scissors(list, &self.scissors); }
             if frontend.is_some() {
@@ -9136,11 +9156,16 @@ impl State {
                 viewports(list, &[viewport]);
             }
             let card = crate::phasework::enter(crate::phasework::Kind::CardDraw);
+            let held = list.list.twins_held();
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
+            // (`crate::barriers::twins`: the title's draws write no texture its barriers left for reads)
+            if held {
+                list.list.twins_held_on();
+            }
             drop(card);
             if hud.is_some() {
                 scissors(list, &self.scissors);
@@ -9411,6 +9436,7 @@ impl State {
         // (`crate::rt::gathers`: on AMD cards, a full barrier on both sides of two ray traced gathers)
         let apart = kind == DISPATCH && crate::rt::gathers::before(list, p);
         let card = crate::phasework::enter(crate::phasework::Kind::CardDraw);
+        let held = list.list.twins_held();
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
@@ -9436,6 +9462,10 @@ impl State {
                 )
             }
         };
+        // (`crate::barriers::twins`: the title's draws write no texture its barriers left for reads)
+        if held {
+            list.list.twins_held_on();
+        }
         drop(card);
         if apart {
             crate::rt::gathers::after(list);
