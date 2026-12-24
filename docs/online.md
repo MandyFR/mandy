@@ -369,7 +369,9 @@ off has the rest: none more is made with fewer than 40 places left until there a
 moored boats first and then from the farthest in, and people who walk where the camera does not look. Nothing of the streets is asked for with 25 left; of the
 people who sits at a wheel comes first, then who is on foot near by, then passengers, of whom no more come with 33 left:
 the guest's own missions make their people from the same tables. What a mission of theirs has taken is not given up, and what
-the players make appear themselves waits for nothing here. The guest's line of the log says which table is the
+the players make appear themselves waits for nothing here. For people the table that fills is none of those that every asking
+takes a place in, but one of the parts of a person: of three of them there are 150, and all that a session makes have them,
+where most of its own streets have none. They are read as well (`LEONIDA_ONLINE_PEOPLE_PARTS=0`: not). The guest's line of the log says which table is the
 fullest, how often something waited for it and how many gave up their place. `LEONIDA_ONLINE_PLACES=0`: first come, first
 served, as before. And each vehicle is asked for once: the title asks before it makes it whether it is wanted still, and drops
 it when the host has it no more or the session is over; one made all the same goes again (`leonida_askings.rs`;
