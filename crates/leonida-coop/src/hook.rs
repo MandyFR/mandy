@@ -57197,6 +57197,7 @@ include!("../leonida_holds.rs");
 include!("../leonida_kept_off.rs");
 include!("../leonida_all_there.rs");
 include!("../leonida_pinned.rs");
+include!("../leonida_seen_by.rs");
 include!("../leonida_dress.rs");
 include!("../leonida_taken.rs");
 include!("../leonida_wears.rs");
