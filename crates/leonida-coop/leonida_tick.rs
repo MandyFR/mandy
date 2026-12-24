@@ -34,6 +34,7 @@ pub fn leonida_needs_tick() -> bool {
         || ANY_LENT.load(Ordering::Acquire)
         || CHARACTER_WAITS.load(Ordering::Acquire)
         || ANY_WAITS.load(Ordering::Acquire)
+        || SHOWN_LATER.load(Ordering::Acquire)
 }
 
 /// Whether the player said `value` for the switch `name`, once for the run.
@@ -60,6 +61,7 @@ fn step_direct_creation(base: u64, rvas: &RvaTable) {
     let Some(order) = crate::creation::next_direct(|order| coop_order_model_ready(base, rvas, order)) else {
         return;
     };
+    note_made_at_once("the application asks the title for none");
     match create_coop_ped_direct(base, rvas, &order) {
         0 => crate::creation::refuse(order.key),
         ped => crate::creation::made_direct(order.key, ped),
@@ -127,7 +129,9 @@ pub fn leonida_tick() {
         // One asked of the title before the session ended.
         || HAS_COOP_SPAWNED_VEHS.load(Ordering::Acquire)
         // What is to go and waits for the title (`leonida_way_out.rs`).
-        || ANY_WAITS.load(Ordering::Acquire);
+        || ANY_WAITS.load(Ordering::Acquire)
+        // What is still out of sight after it (`leonida_rails.rs`).
+        || SHOWN_LATER.load(Ordering::Acquire);
     let shares = share_waits();
 
     let mut batch: Vec<MainThreadCmd> = Vec::new();
@@ -178,6 +182,7 @@ pub fn leonida_tick() {
         step_updates_left_out(tick);
         step_stops(base, &rvas, tick);
         take_who_waited(base, &rvas);
+        show_who_is_left(base, &rvas);
         now_in("online: this player");
         step_coop_main_tick(base, &rvas, tick);
         now_in("online: a character to make");

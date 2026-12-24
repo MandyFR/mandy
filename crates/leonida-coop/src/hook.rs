@@ -33,7 +33,7 @@ use windows_sys::Win32::System::Memory::{
     PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS,
     VirtualAlloc, VirtualFree, VirtualQuery,
 };
-use windows_sys::Win32::System::Threading::GetCurrentProcess;
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThreadId};
 use super::menu::BRIDGE;
 use super::trainer::{self, RvaTable};
 
@@ -17214,6 +17214,7 @@ fn finish_ped_spawn_now(
     params.raw[0x64] = 1;
     params.raw[0x69] = 1;
 
+    note_made_at_once("one the engine asked for by itself"); // Leonida.
     let restore_guard = role == 5 && hash64 == ORIG_PLAYER_SKIN_HASH64.load(Ordering::Relaxed);
     if restore_guard {
         PERM_SKIN_IN_MENYOO_RESTORE.store(true, Ordering::Release);
@@ -25220,6 +25221,11 @@ fn destroy_ped_deferred_safe(base: u64, rvas: &RvaTable, ped: u64) -> bool {
         return true;
     }
     if is_ped_destroying_or_missing_ecs_comp(base, rvas, ped) {
+        return true;
+    }
+    // Leonida: not while the title is not done with them in their seat (`leonida_way_out.rs`).
+    if read_ped_vehicle_ptr(base, rvas, ped).is_some_and(|in_it| !sits_still(base, rvas, ped, in_it)) {
+        is_taken_later(ped, entity_number(rvas, ped));
         return true;
     }
     if rvas.fn_clear_ped_tasks_immediately != 0 {
