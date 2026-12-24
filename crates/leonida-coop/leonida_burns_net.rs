@@ -2,8 +2,8 @@
 
 /// Two explosions of one kind this near each other, a moment apart, are one that is told twice.
 const SAME_BLAST_M: f32 = 0.5;
-/// How many explosions of this player's are told in a second: as many as the others take of one player.
-const BLASTS_A_SECOND: usize = RxClass::Blast.per_second() as usize;
+/// How many explosions of this player's are told in a second: as many as the others take of one player, each said twice.
+const BLASTS_A_SECOND: usize = RxClass::Blast.per_second() as usize / 2;
 
 /// Where this player's own were that are about to be told.
 static MADE_BY_ME: Mutex<Vec<[f32; 3]>> = Mutex::new(Vec::new());

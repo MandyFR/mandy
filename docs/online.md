@@ -591,7 +591,8 @@ of the first tries, so that friends take several attempts to get in.
 
 - **To a direct host.** Anyone may knock at the port. They get a question, no longer than what they sent, a few times,
   and the sentence for an older player; no place in the session, nobody's position.
-- **To a player.** Explosions count only within 500 m of the character of the player who sends them, four a second. For 3
+- **To a player.** Explosions count only within 500 m of the character of the player who sends them, of the kinds a game
+  tells of, as strong as the title has them, and sixteen a second at the most (a game tells of eight, each twice). For 3
   seconds after a character jumped further than it could go - on foot, driven, flown, or caught up after a cut - its
   explosions do not count: a player cannot appear beside everyone in turn. Being brought to a friend is such a jump too,
   and changes nothing else.

@@ -19264,7 +19264,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                                 peer_id: evt.peer_id,
                                 pos: *pos,
                                 explosion_tag: *explosion_tag,
-                                dmg_scale: *dmg_scale,
+                                dmg_scale: dmg_scale.min(1.0), // Leonida: all that a game tells of are as the title has them.
                             });
                         }
                         continue;
