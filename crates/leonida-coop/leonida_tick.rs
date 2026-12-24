@@ -292,6 +292,9 @@ pub fn leonida_tick() {
         }
         crate::coop::leonida_over();
     }
+    if has_coop {
+        step_costs(began);
+    }
     now_in("the runtime's work, after the session's");
     MAIN_TICKS.store(tick, Ordering::Release);
 }
