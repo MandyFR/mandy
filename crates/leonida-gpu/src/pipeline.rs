@@ -1214,6 +1214,7 @@ pub(crate) mod samplers;
 /// `note_presented`, `Run`'s), which the tags' point 6 hooks in.
 #[allow(dead_code)]
 pub mod tags;
+mod vignette;
 mod vkd3d;
 
 /// The pipeline makings' part of the report when the host device is
