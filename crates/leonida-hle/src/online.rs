@@ -456,7 +456,7 @@ const CONNECT_MAX: Duration = Duration::from_secs(60);
 
 fn connect(settings: &Path, ask: Ask, name: &str, rules: Rules) -> Result<(), String> {
     attach(settings)?;
-    let kept = keep_saves(&folder(settings)).map_err(|e| {
+    let kept = copies::keep_saves(&folder(settings)).map_err(|e| {
         tracing::warn!("online: the saves could not be copied: {e}");
         format("online.err.saves", &[&e])
     })?;
@@ -582,80 +582,6 @@ fn plain(reason: &str) -> String {
         tracing::warn!("online: no session: {reason}");
         t("online.err.other").to_owned()
     }
-}
-
-/// How many copies of the saves are kept, the newest ones.
-const COPIES: usize = 5;
-
-/// Copies the title's saves to `<online>\saves-<date>`, before a session changes anything, and
-/// gives how many files: 0, no save was found.
-fn keep_saves(online: &Path) -> std::io::Result<usize> {
-    keep_copy(online, &now_text(), crate::modules::xgamesave::copy_saves)
-}
-
-/// [`keep_saves`] with what copies. A copy that failed on its way, or of nothing, is taken away: it
-/// would count as one of the [`COPIES`] and push a good one out.
-fn keep_copy(
-    online: &Path,
-    now: &str,
-    copy: impl FnOnce(&Path) -> std::io::Result<usize>,
-) -> std::io::Result<usize> {
-    let to = online.join(format!("saves-{now}"));
-    let ours = !to.exists();
-    let copied = copy(&to);
-    if !matches!(copied, Ok(1..)) {
-        if ours && to.exists() {
-            let _ = std::fs::remove_dir_all(&to);
-        }
-        return copied;
-    }
-    let files = copied?;
-    tracing::info!(
-        "online: {files} files of the saves copied to {}",
-        to.display()
-    );
-    for old in to_drop(copies(online), COPIES) {
-        let _ = std::fs::remove_dir_all(online.join(old));
-    }
-    Ok(files)
-}
-
-fn copies(online: &Path) -> Vec<String> {
-    let Ok(all) = std::fs::read_dir(online) else {
-        return Vec::new();
-    };
-    all.flatten()
-        .filter(|e| e.path().is_dir())
-        .filter_map(|e| e.file_name().into_string().ok())
-        .collect()
-}
-
-/// Of the folders of `online\`, the copies past the `keep` newest: only names [`keep_saves`]
-/// gives, `saves-` then a date whose order is that of the text.
-fn to_drop(names: Vec<String>, keep: usize) -> Vec<String> {
-    let dated = |n: &String| {
-        n.strip_prefix("saves-").is_some_and(|d| {
-            d.len() == 17
-                && d.bytes()
-                    .all(|b| b.is_ascii_digit() || b == b'-' || b == b'_')
-        })
-    };
-    let mut names: Vec<String> = names.into_iter().filter(dated).collect();
-    names.sort_unstable();
-    names.truncate(names.len().saturating_sub(keep));
-    names
-}
-
-/// The PC's date and time as `2026-12-21_213005`.
-fn now_text() -> String {
-    // SAFETY: SYSTEMTIME is plain data the call fills.
-    let mut now: windows_sys::Win32::Foundation::SYSTEMTIME = unsafe { std::mem::zeroed() };
-    // SAFETY: as above.
-    unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut now) };
-    format!(
-        "{:04}-{:02}-{:02}_{:02}{:02}{:02}",
-        now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond
-    )
 }
 
 /// Leaves the session, or gives up the connection being made. The other players' characters go
@@ -1073,6 +999,8 @@ pub fn copy(text: &str) -> bool {
 }
 
 pub mod together;
+
+mod copies;
 
 /// What the players make appear with the F4 menu, for the others to see (`leonida_coop::share`).
 pub mod share {
@@ -1784,53 +1712,5 @@ mod tests {
         assert_eq!(plain("You were kicked by the lobby host"), t("online.err.sent_away"));
         assert_eq!(plain("Relay room limit reached"), t("online.err.busy"));
         assert_eq!(plain("Something new"), t("online.err.other"), "its English is for the log");
-    }
-
-    #[test]
-    fn a_copy_that_failed_or_of_nothing_is_not_one_of_those_kept() {
-        let online = std::env::temp_dir().join(format!("leonida-keep-copy-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&online);
-        let write = |to: &Path| {
-            std::fs::create_dir_all(to)?;
-            std::fs::write(to.join("0"), b"save")
-        };
-        let day = |n: usize| format!("2026-12-{n:02}_000000");
-        for n in 1..=COPIES {
-            assert_eq!(keep_copy(&online, &day(n), |to| write(to).map(|()| 1)).unwrap(), 1);
-        }
-        let all = || {
-            let mut all = copies(&online);
-            all.sort_unstable();
-            all
-        };
-        let good = all();
-        assert_eq!(good.len(), COPIES);
-        // The disk is full after the first file; then no save at all, its folder made or not.
-        let full = || std::io::Error::other("the disk is full");
-        assert!(keep_copy(&online, &day(20), |to| write(to).and(Err(full()))).is_err());
-        let empty = |to: &Path| std::fs::create_dir_all(to).map(|()| 0);
-        assert_eq!(keep_copy(&online, &day(21), empty).unwrap(), 0);
-        assert_eq!(keep_copy(&online, &day(22), |_| Ok(0)).unwrap(), 0);
-        assert_eq!(all(), good);
-        // The next good one takes the oldest one's place.
-        assert_eq!(keep_copy(&online, &day(23), |to| write(to).map(|()| 1)).unwrap(), 1);
-        assert_eq!(all()[..COPIES - 1], good[1..]);
-        std::fs::remove_dir_all(&online).unwrap();
-    }
-
-    #[test]
-    fn only_old_copies_of_the_saves_are_dropped() {
-        let names = [
-            "saves-2026-12-21_213005",
-            "saves-2026-12-20_080000",
-            "saves-mine",
-            "logs",
-            "saves-2026-12-22_000000",
-        ];
-        let names: Vec<String> = names.iter().map(|n| (*n).to_owned()).collect();
-        assert_eq!(to_drop(names.clone(), 2), ["saves-2026-12-20_080000"]);
-        assert!(to_drop(names, 5).is_empty());
-        let now = now_text();
-        assert_eq!(now.len(), 17, "{now}");
     }
 }
