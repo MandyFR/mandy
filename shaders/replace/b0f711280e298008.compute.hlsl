@@ -67,8 +67,12 @@
 //   0x5660): compiled with each of them, and the address words _5697 and _5698, set to other constants, the
 //   program differs only in that discarded value. The inverse direction site 2 sets before its E (v77, v78;
 //   _5759, _5761) is kept as the translation has it at X.
-// - The walks' group-shared stack (_57's walk use) and their LDS meetings go with them: what is left in _57 is the
-//   program's own use outside the walks. The program reads no title memory by address: memory_pages (t254) and
+// - The walks' group-shared stack and their LDS meetings go with them. The program's own list there, of the lights that
+//   meet the group's pixels (0 to 127), is each lane's own array: on the console the lanes put down theirs and read all in
+//   step, and on the host a lane could read a place before the lane that fills it. A wait of the group cannot stand
+//   there, as the lanes come by their own pixels. Every lane goes through all the lights and puts down all that meet, in
+//   the lanes' order; past 128 the last place is written over, and no more than 128 are read, where the program read
+//   places it never filled. The program reads no title memory by address: memory_pages (t254) and
 //   memory_faults (u253) are not declared (README "Ray tracing": they stay bound), and no memory_copy_* read is left.
 // - The stores are the translation's: the two image stores to the texture at table +0xc0 (0x92c and 0x5680).
 //
@@ -107,8 +111,6 @@ struct SPIRV_Cross_Input
     uint3 gl_WorkGroupID : SV_GroupID;
     uint gl_LocalInvocationIndex : SV_GroupIndex;
 };
-
-groupshared uint _57[640];
 
 uint spvPackHalf2x16(float2 value)
 {
@@ -640,106 +642,50 @@ void comp_main()
             uint _738 = min((_734 ? HEAP_VIEW_SLOT : _732), NULL_SLOT);
             uint _750 = asuint(asfloat(uint4(_743, _743, _743, heap_ByteAddressBuffer(_738).Load<uint>(((min(((_734 ? (_732 << 4u) : 0u) + 48u), 2147483584u) >> 2u) + 3u) * 4 + 0))).w);
             uint _757 = countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u));
-            uint _848;
-            bool _16418;
-            bool _17010;
-            if (_750 > _757)
+            // The lights that meet the group's pixels, by their numbers: 32 are looked at a pass, one a lane. The console's
+            // lanes stopped each behind its own last one; here they go on together, so that each has the whole list.
+            uint lights[128];
+            uint _848 = 0u;
+            uint _763 = min((((_86 + 96u) >> 5u) << 2u), 2147483584u);
+            uint _785 = min(asuint(asfloat(table_lists.Load<uint>((_763 >> 2u) * 4 + 0))), NULL_SLOT);
+            float _766 = float(gl_WorkGroupID.y << 3u);
+            float _767 = float(gl_WorkGroupID.x << 4u);
+            float _768 = 8.0f + _766;
+            float _770 = 16.0f + _767;
+            for (uint light_pass = 0u; light_pass < 4096u; ++light_pass)
             {
-                uint _763 = min((((_86 + 96u) >> 5u) << 2u), 2147483584u);
-                float _766 = float(gl_WorkGroupID.y << 3u);
-                float _767 = float(gl_WorkGroupID.x << 4u);
-                float _768 = 8.0f + _766;
-                float _770 = 16.0f + _767;
-                uint _777;
-                uint _775;
-                bool _16420;
-                bool _17009;
-                uint _772 = 0u;
-                uint _774 = 0u;
-                uint _776 = _757;
-                bool _810;
-                bool _814;
-                uint _816;
-                for (;;)
+                uint _776 = _757 + (light_pass << 5u);
+                bool in_list = _776 < _750;
+                if (!WaveActiveAnyTrue(in_list))
+                {
+                    break;
+                }
+                bool _810 = false;
+                if (in_list)
                 {
                     uint _778 = _776 << 1u;
-                    uint _785 = min(asuint(asfloat(table_lists.Load<uint>((_763 >> 2u) * 4 + 0))), NULL_SLOT);
                     float4 _791 = heap_Buffer_float4(_785).Load(min(_778, 134217727u));
                     float4 _796 = heap_Buffer_float4(_785).Load(min((1u | _778), 134217727u));
                     _810 = (_791.x < _770) && ((_791.y < _768) && ((_723 > _791.z) && ((_796.x > _767) && ((_796.y > _766) && (_722 < _796.z)))));
-                    _814 = countbits(WaveActiveBallot(_810).x) != 0u;
-                    _816 = WaveActiveBallot(true).x;
-                    if (_814)
-                    {
-                        uint _822 = (WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u);
-                        uint4 _825 = WaveActiveBallot(_810);
-                        uint _826 = _825.x;
-                        uint _829 = (firstbitlow(_816) == countbits(_822)) ? countbits(_826) : 0u;
-                        uint _830 = WaveReadLaneFirst(_774);
-                        uint _836 = _810 ? (_830 + (_810 ? countbits(_826 & _822) : _829)) : _829;
-                        if (_810)
-                        {
-                            _57[(_810 ? ((_810 ? ((127u < _836) ? 127u : _836) : _829) << 2u) : _829) >> 2u] = _776;
-                        }
-                        _775 = _829 + _774;
-                    }
-                    else
-                    {
-                        _775 = _774;
-                    }
-                    _777 = 32u + _776;
-                    if (_750 <= _777)
-                    {
-                        _17009 = false;
-                        _16420 = true;
-                        break;
-                    }
-                    else
-                    {
-                        uint _773 = _772 + 1u;
-                        if (_773 < 4096u)
-                        {
-                            _772 = _773;
-                            _774 = _775;
-                            _776 = _777;
-                            continue;
-                        }
-                        else
-                        {
-                            _17009 = true;
-                            _16420 = false;
-                            break;
-                        }
-                    }
                 }
-                uint _16974;
-                bool _17031;
-                if (_16420)
+                uint met = WaveActiveBallot(_810).x;
+                while (met != 0u)
                 {
-                    _16974 = _775;
-                    _17031 = true;
+                    lights[min(_848, 127u)] = (light_pass << 5u) + firstbitlow(met);
+                    ++_848;
+                    met &= met - 1u;
                 }
-                else
-                {
-                    _16974 = _743;
-                    _17031 = false;
-                }
-                _848 = _16974;
-                _17010 = _17009;
-                _16418 = _17031;
             }
-            else
-            {
-                _848 = 0u;
-                _17010 = false;
-                _16418 = true;
-            }
+            // A lane whose lights the 4096 passes did not get through, as the translation does.
+            bool _17010 = _750 > _757 && _750 - _757 > 131072u;
+            bool _16418 = !_17010;
             bool _16416;
             uint _16571;
             bool _17008;
             if (_16418)
             {
-                uint _849 = WaveReadLaneFirst(_848);
+                // (No more than the list holds: a light counted again would add to the sum the shadow is divided by.)
+                uint _849 = min(WaveReadLaneFirst(_848), 128u);
                 bool _850 = _849 == 0u;
                 if (!(_538 ? false : (!_850)))
                 {
@@ -1024,7 +970,7 @@ void comp_main()
                     bool _1681;
                     for (;;)
                     {
-                        _1494 = _57[(_1474 << 2u) >> 2u];
+                        _1494 = lights[_1474];
                         _1496 = WaveReadLaneFirst(_1494) * 92u;
                         uint _1502 = asuint(asfloat(table_lists.Load<uint>((_888 >> 2u) * 4 + 0)));
                         uint _1503 = min(_1502, NULL_SLOT);

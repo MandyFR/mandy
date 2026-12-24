@@ -38,8 +38,8 @@ uint shadow_rays_tile_entry(uint entry, uint leader)
 
 // The least of `low` and the greatest of `high` over the lanes of a wave that are of one tile, `tile` of the `tiles` the
 // wave has, and still in the program. The console's lanes cleared, joined and read them in group shared memory one
-// instruction after the other, in step; a host lane may read before another has added its own, or clear behind it. A wait
-// of the group cannot stand there: a lane may have left the program.
+// instruction after the other, in step; a host lane may read before another has added its own, or clear behind it. The
+// wave's own operations, and no wait of the group, so that it holds even if a lane left.
 uint2 shadow_rays_tile_range(uint low, uint high, uint tile, uint tiles)
 {
     uint2 range = uint2(0xffffffffu, 0u);

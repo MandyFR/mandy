@@ -53,7 +53,6 @@ struct SPIRV_Cross_Input
     uint gl_LocalInvocationIndex : SV_GroupIndex;
 };
 
-
 #include "trace_shadow_rays.hlsli"
 
 uint spvPackHalf2x16(float2 value)
