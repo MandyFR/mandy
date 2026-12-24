@@ -1354,8 +1354,10 @@ mod leonida_dress_tests {
         /// The part with a vehicle's lamps, and what its light is drawn with.
         static LAMPS: [AtomicU64; 128] = [const { AtomicU64::new(0) }; 128];
         static DRAWN: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+        /// The title does not have them at the moment.
+        static NO_LAMPS: AtomicBool = AtomicBool::new(false);
         extern "system" fn lamps_of(_: u32) -> u64 {
-            LAMPS.as_ptr() as u64
+            if NO_LAMPS.load(Ordering::SeqCst) { 0 } else { LAMPS.as_ptr() as u64 }
         }
         extern "system" fn drawn_with(_: u64) -> u64 {
             DRAWN.as_ptr() as u64
@@ -1404,6 +1406,11 @@ mod leonida_dress_tests {
         (0..140).for_each(|_| update(&t, std::slice::from_ref(&slot)));
         assert!(apply_vehicle_neon_on(BASE, &t.table, veh, [0, 255, 0], 0b1111));
         assert_eq!((worn(veh), is()), (vec![0x1EE, 0x902], (*b"FRIEND 7", (Some([0, 255, 0]), 0b1111))));
+        // (At the first look its light cannot be put on: that is not the last word of it.)
+        NO_LAMPS.store(true, Ordering::SeqCst);
+        step_taken(BASE, &t.table, Some(veh), me);
+        NO_LAMPS.store(false, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(PLATE_AGAIN_MS + 20));
         for _ in 0..5 {
             step_taken(BASE, &t.table, Some(veh), me);
             the_title_sees_to_it();
