@@ -19409,7 +19409,8 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                                 && evt.peer_id != rt.local_peer_id
                                 && speaks_for_host(&rt, evt.peer_id)
                         };
-                        if accept && actions.incoming_veh_damage.len() < 32 {
+                        // Leonida: a street's worth, for one that arrives.
+                        if accept && actions.incoming_veh_damage.len() < STREETS_AT_ONCE {
                             actions.incoming_veh_damage.push(IncomingVehDamageCmd {
                                 peer_id: evt.peer_id,
                                 net_ent_id: *net_ent_id,

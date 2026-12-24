@@ -796,6 +796,7 @@ fn kept_of_the_hosts(cars: usize, people: usize) -> (usize, usize) {
 fn keep_what_is_named(slots: &mut [CoopWorldSyncSlot], now: Instant) {
     let Some((vehicles, people)) = crate::coop::leonida_take_named() else { return };
     let [vehicles, people] = [vehicles, people].map(|of| of.into_iter().collect::<std::collections::HashSet<u32>>());
+    keep_harm_of(&vehicles, hook_monotonic_ms());
     let shares = crate::coop::leonida_streets_are_the_hosts();
     for slot in slots.iter_mut().filter(|s| !s.is_mission) {
         let named = if slot.is_veh { &vehicles } else { &people }.contains(&slot.net_id);

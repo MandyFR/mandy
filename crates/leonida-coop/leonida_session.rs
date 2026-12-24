@@ -212,6 +212,7 @@ pub fn leonida_over() {
     forget_able();
     forget_riders();
     crate::hook::leonida_forget_shocks();
+    crate::hook::leonida_forget_harm();
     crate::hook::leonida_forget_faces();
     crate::hook::leonida_forget_fights();
     COOP_PASSIVE_MODE.store(false, Ordering::Release);

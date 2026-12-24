@@ -72,6 +72,8 @@ static LAMPS_TOLD: Mutex<Vec<(u32, u64, u8)>> = Mutex::new(Vec::new());
 
 /// The copy of a player's vehicle has its lamps.
 fn show_lamps(base: u64, rvas: &RvaTable, peer_id: u32, veh: u64) {
+    // (They are in one: the next they leave is left anew.)
+    LEFT_DARK.lock().unwrap_or_else(|e| e.into_inner()).retain(|left| left.0 != peer_id);
     let (Some((_, set)), Some((_, lamps))) = (LAMPS.get(), crate::coop::leonida_looks_of(peer_id)) else {
         return;
     };
@@ -90,6 +92,63 @@ fn show_lamps(base: u64, rvas: &RvaTable, peer_id: u32, veh: u64) {
         told.remove(0);
     }
     told.push((peer_id, veh, lamps));
+}
+
+/// The vehicles that were seen to since their player left them: whose, and which.
+static LEFT_DARK: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
+
+/// The vehicle `veh` that player `peer_id`, whose character is `ped`, left behind: open for whoever wants it, when it is
+/// time to see to that, and no more. The engine had it made ready to drive for as long as somebody was near, so that its
+/// engine ran again and again; and its lamps, its siren and its horn stayed as they were told last, for good.
+///
+/// Once nobody sits in it all of that is off, once. One that another drives by then is theirs.
+fn see_to_what_was_left(base: u64, rvas: &RvaTable, (peer_id, ped, veh): (u32, u64, u64), doors: u8, opens: bool, tick: u64) {
+    if opens {
+        opens_what_was_left(base, rvas, veh);
+    }
+    let left = (peer_id, veh);
+    let mut dark = LEFT_DARK.lock().unwrap_or_else(|e| e.into_inner());
+    if dark.contains(&left) {
+        return;
+    }
+    let is_anothers = read_veh_driver_ped_safe(base, rvas, veh).is_some_and(|driver| driver != ped);
+    if !is_anothers && read_veh_occupied_seats_mask(base, rvas, veh, &[]).0 != 0 {
+        return;
+    }
+    dark.retain(|left| left.0 != peer_id);
+    dark.push(left);
+    drop(dark);
+    if is_anothers {
+        return;
+    }
+    let doors = crate::coop::pack_veh_flags_with_door_mask(0, doors);
+    // (As if all of it was on: what was told last may not be what it shows.)
+    if let Ok(mut told) = COOP_PEER_VEH_FLAGS.try_lock() {
+        told.retain(|told| told.0 != peer_id);
+        told.push((peer_id, veh, doors | !crate::coop::VEH_FLAG_DOORS_OPEN_MASK));
+    }
+    apply_remote_veh_controls_and_flags(base, rvas, peer_id, veh, 0.0, 0, doors, true, 0.0, false, tick);
+    let mut told = LAMPS_TOLD.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, set)) = LAMPS.get()
+        && let Some(lamps) = told.iter_mut().find(|told| (told.0, told.1) == left && told.2 != 0)
+        && let Some(handle) = get_entity_script_handle(base, rvas, veh)
+    {
+        set(handle.0, 0);
+        lamps.2 = 0;
+    }
+}
+
+/// (Its engine is for whoever gets in: [`ensure_warped_vehicle_ready`] is for a vehicle somebody is to drive.)
+fn opens_what_was_left(base: u64, rvas: &RvaTable, veh: u64) {
+    let _ = bypass_vehicle_immobilizer_ex(base, rvas, veh, true, true);
+    if rvas.fn_veh_set_lock_flag != 0
+        && let Some(handle) = get_entity_script_handle(base, rvas, veh)
+    {
+        // SAFETY: the title's own function, as the engine calls it elsewhere, on its thread.
+        let unlock: extern "system" fn(*const trainer::ScriptHandle, u32) =
+            unsafe { std::mem::transmute((base + rvas.fn_veh_set_lock_flag) as usize) };
+        unlock(&handle, u32::from(veh_lock_flag_arg(false)));
+    }
 }
 
 /// The weapons given to a character for its back: whose, the character, the weapon.
@@ -151,6 +210,92 @@ fn doors_of_the_vehicle_left(base: u64, rvas: &RvaTable, veh: u64, from: [f32; 3
 mod leonida_lamps_tests {
     use super::fake_title::{self, Kind, title};
     use super::*;
+
+    /// What runs of a vehicle, as the title was told it last.
+    static RUNS: Mutex<Vec<(&str, i32)>> = Mutex::new(Vec::new());
+
+    fn runs(what: &'static str, how: i32) {
+        let mut all = RUNS.lock().unwrap();
+        all.retain(|one| one.0 != what);
+        all.push((what, how));
+        all.sort();
+    }
+
+    extern "system" fn engine(_: *const trainer::ScriptHandle, on: u8) {
+        runs("engine", i32::from(on));
+    }
+
+    extern "system" fn lights(_: u64, how: i32) {
+        runs("lights", how);
+    }
+
+    extern "system" fn full_beam(_: u64, on: u8) {
+        runs("full beam", i32::from(on));
+    }
+
+    extern "system" fn no_horn(_: u64, _: u32) {
+        runs("horn", 0);
+    }
+
+    extern "system" fn siren(_: *const trainer::ScriptHandle, sound: i32, _: i32, _: i32) {
+        runs("siren", sound);
+    }
+
+    extern "system" fn is_open(_: *const trainer::ScriptHandle, open: u32) {
+        runs("open", open as i32);
+    }
+
+    extern "system" fn a_part(_: u32) -> u64 {
+        static PART: [AtomicU32; 0x100] = [const { AtomicU32::new(0) }; 0x100];
+        PART.as_ptr() as u64
+    }
+
+    #[test]
+    fn a_vehicle_its_player_left_goes_dark_and_quiet_and_is_open() {
+        let mut t = title();
+        let of = |f: *const ()| f as u64 - fake_title::BASE;
+        t.table.fn_get_veh_engine_comp = of(a_part as *const ());
+        t.table.fn_veh_set_engine_bit_220 = of(engine as *const ());
+        t.table.fn_veh_set_lights_direct = of(lights as *const ());
+        t.table.fn_veh_set_fullbeam_direct = of(full_beam as *const ());
+        t.table.fn_veh_stop_horn_direct = of(no_horn as *const ());
+        t.table.fn_veh_set_emergency_siren_state = of(siren as *const ());
+        t.table.fn_veh_set_lock_flag = of(is_open as *const ());
+        LEFT_DARK.lock().unwrap().clear();
+        let (car, theirs) = (t.make(Kind::Vehicle, [0.0; 3]), t.make(Kind::Ped, [0.0; 3]));
+        let (friend, driver) = (t.make(Kind::Ped, [0.0; 3]), t.make(Kind::Ped, [0.0; 3]));
+        t.seats(car, 4);
+        t.sit(theirs, car, 0);
+        t.sit(friend, car, 1);
+        let on = [("engine", 1), ("full beam", 1), ("horn", 1), ("lights", 2), ("siren", 1)];
+        let as_told = || *RUNS.lock().unwrap() = on.to_vec();
+        let now = || RUNS.lock().unwrap().clone();
+        let see = |opens| see_to_what_was_left(fake_title::BASE, &t.table, (9, theirs, car), 0, opens, 60);
+        as_told();
+        see(false);
+        fake_title::is_out(theirs);
+        see(false);
+        assert_eq!(now(), on, "somebody sits in it");
+        fake_title::is_out(friend);
+        see(false);
+        let off = [("engine", 0), ("full beam", 0), ("horn", 0), ("lights", 1), ("siren", 0)];
+        assert_eq!(now(), off);
+        // It is opened now and then for whoever is near, and nothing else happens to it.
+        see(true);
+        assert_eq!(now(), [&off[..4], &[("open", 1), ("siren", 0)]].concat());
+        // Who gets in has it as they have it.
+        as_told();
+        see(false);
+        assert_eq!(now(), on);
+        // It is left again, and somebody else is at the wheel at once.
+        LEFT_DARK.lock().unwrap().clear();
+        t.sit(driver, car, 0);
+        see(false);
+        fake_title::is_out(driver);
+        see(false);
+        assert_eq!(now(), on, "it is theirs");
+        RUNS.lock().unwrap().clear();
+    }
 
     #[test]
     fn a_lamp_that_flashes_is_on_until_it_stays_dark() {
