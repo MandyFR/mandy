@@ -93,7 +93,8 @@ fn take_who_waited(base: u64, rvas: &RvaTable) {
     }
     let before = {
         let mut all = waits();
-        all.retain(|w| still_stands(base, rvas, w.0, w.1));
+        // (One a player has got into since is theirs.)
+        all.retain(|w| still_stands(base, rvas, w.0, w.1) && !crate::coop::is_veh_ptr_claimed_by_any_peer(w.0));
         let given_up = all.extract_if(.., |w| w.2 >= ASKED_AGAIN).count();
         if given_up != 0 {
             tracing::warn!("online: {given_up} left where they are: the title was never done with who sits there");
