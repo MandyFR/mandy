@@ -345,7 +345,8 @@ the nearest first and before the passers-by; there are fewer only when the guest
 (no more are made with 325 entities held by scripts, and past that as many go as there are too many, if they are seen to take
 places there). The host says who sits in which seat, by model and clothes, half a
 second after it changed at the latest, passengers too, who are there within 120 m; of a host that does not say it, a driver is
-one of the people around, and not the same for every car. An animal is none of them: the title has no seat for one, and says
+one of the people around, and not the same for every car. A model this game does not have at hand is asked for and held until
+who has it is there (`leonida_model_pins.rs`); after 120 updates it is somebody of the people around all the same. An animal is none of them: the title has no seat for one, and says
 nothing when it is asked. A driver the title refuses is asked for again, another one after four tries whoever the host says it
 is, and one who fell out of the seat is put back unless a player stands at the car. Nobody is made for a wreck, nor for a car
 that has not all its parts yet, of which the title would read one that is not there. A car that was just made, more than 12 m

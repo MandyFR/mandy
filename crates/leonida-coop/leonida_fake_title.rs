@@ -1192,6 +1192,8 @@ pub(crate) mod fake_title {
         LATER.store(false, Ordering::SeqCst);
         ALONG.store(0, Ordering::SeqCst);
         SEATS_NOBODY.store(0, Ordering::SeqCst);
+        the_models_are_there();
+        *MODELS_HELD.lock().unwrap_or_else(|e| e.into_inner()) = (Vec::new(), 0, 0);
         TAKES_SPEED.store(true, Ordering::SeqCst);
         AFRESH.store(0, Ordering::SeqCst);
         *CHUTE.lock().unwrap_or_else(|e| e.into_inner()) = Chute::NEW;
@@ -1364,8 +1366,44 @@ pub(crate) mod fake_title {
         unsafe { *to = 1 };
     }
 
+    /// Whether the models are still on their way: they are there once they are asked for and this is over.
+    static MODELS_COME: AtomicBool = AtomicBool::new(false);
+    /// The requests for a model that are held, and how many were let go.
+    static MODELS_HELD: Mutex<(Vec<u32>, u32, u32)> = Mutex::new((Vec::new(), 0, 0));
+
     extern "system" fn model_is_there(_number: u32) -> u8 {
-        1
+        u8::from(!MODELS_COME.load(Ordering::SeqCst))
+    }
+
+    extern "system" fn asks_for_a_model(to: *mut u32, _number: u32) -> *mut u32 {
+        let mut held = MODELS_HELD.lock().unwrap_or_else(|e| e.into_inner());
+        held.1 += 1;
+        let request = held.1;
+        held.0.push(request);
+        // SAFETY: the engine's own word for it.
+        unsafe { *to = request };
+        to
+    }
+
+    extern "system" fn lets_a_model_go(request: *mut u32) {
+        // SAFETY: as above.
+        let is = unsafe { std::mem::take(&mut *request) };
+        let mut held = MODELS_HELD.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(held.0.contains(&is), "a request that is not held is let go");
+        held.0.retain(|one| *one != is);
+        held.2 += 1;
+    }
+
+    pub(crate) fn models_held() -> usize {
+        MODELS_HELD.lock().unwrap_or_else(|e| e.into_inner()).0.len()
+    }
+
+    pub(crate) fn models_let_go() -> u32 {
+        MODELS_HELD.lock().unwrap_or_else(|e| e.into_inner()).2
+    }
+
+    pub(crate) fn the_models_are_there() {
+        MODELS_COME.store(false, Ordering::SeqCst);
     }
 
     /// (The place is the last row of the matrix.)
@@ -1526,6 +1564,13 @@ pub(crate) mod fake_title {
             if at::<u64>(BASE + self.table.local_player_ped, 0) == ped {
                 put(BASE + self.table.current_vehicle, 0, vehicle);
             }
+        }
+
+        /// No model is there before [`the_models_are_there`], and each is to be asked for.
+        pub(crate) fn has_models_to_come(&mut self) {
+            self.table.fn_request_model_by_id = asks_for_a_model as *const () as u64 - BASE;
+            self.table.fn_release_model_request = lets_a_model_go as *const () as u64 - BASE;
+            MODELS_COME.store(true, Ordering::SeqCst);
         }
 
         /// It puts characters into seats itself, but not the next `refuses` times it is asked.
