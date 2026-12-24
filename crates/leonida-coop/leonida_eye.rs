@@ -20,6 +20,10 @@ const STIRS_M: f32 = 0.02;
 const STIRS_COS: f32 = 0.9995;
 /// Slower than this, in metres a second, it stands.
 const STANDS_MPS: f32 = 0.2;
+/// One that has a speed and was at the same place for this long stands: the host's game is held, and its world with it.
+const HELD_MS: u64 = 200;
+/// Longer than this after the last picture the host's game hung: no way is worked out over it.
+const HUNG_MS: u64 = 500;
 
 /// What the title's thread knows of one thing.
 #[derive(Clone, Copy, Debug)]
@@ -34,6 +38,8 @@ struct Watched {
     /// Where it was a tenth of a second ago at the least, and its speed by that way, for one that is not in the physics.
     from: [f32; 3],
     from_ms: u64,
+    /// Since when it is where it is.
+    there_ms: u64,
     way: [f32; 3],
     by_its_way: bool,
     /// When that was so last: the title drives it, with nobody at the wheel (0: never).
@@ -183,6 +189,7 @@ impl Eye {
             goes: [0.0; 3],
             from: at,
             from_ms: 0,
+            there_ms: 0,
             way: [0.0; 3],
             by_its_way: false,
             drives_ms: 0,
@@ -244,13 +251,22 @@ impl Eye {
             let went = !near(k.goes, [0.0; 3], STANDS_MPS);
             let same = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2] > STIRS_COS;
             let stirs = !near(k.at, at, STIRS_M) || !same(k.turned[1], ahead) || !same(k.turned[2], up);
+            if at != k.at || k.there_ms == 0 {
+                k.there_ms = now_ms.max(1);
+            }
             if !went && !stirs {
                 (k.from, k.from_ms) = (at, now_ms);
                 continue;
             }
+            // (The game hung: it goes on from here, by the way it had.)
+            if k.from_ms != 0 && now_ms.saturating_sub(k.from_ms) >= HUNG_MS {
+                (k.from, k.from_ms) = (at, now_ms);
+            }
             let own = read_entity_velocity_direct(base, rvas, k.entity).unwrap_or([0.0; 3]);
             let passed_ms = now_ms.saturating_sub(k.from_ms);
-            if k.from_ms == 0 || passed_ms >= TELL_MS {
+            let held = now_ms.saturating_sub(k.there_ms) >= HELD_MS;
+            // (Far off the title moves them now and then only: in between they have not come to a stand.)
+            if k.from_ms == 0 || passed_ms >= TELL_MS && (at != k.from || held) {
                 let passed = if k.from_ms == 0 { 0.0 } else { passed_ms as f32 / 1_000.0 };
                 k.way = if k.sort == SeenSort::Person {
                     resolve_ws_ped_velocity_with_fd_fallback(own, Some(k.from), at, passed)
@@ -262,11 +278,12 @@ impl Eye {
             // (One that was in the physics and has no speed there any more has come to stand, if it is where it was.)
             let stopped = went && !k.by_its_way && !stirs;
             let goes = match near(own, [0.0; 3], STANDS_MPS) {
+                _ if held => [0.0; 3],
                 true if stopped => own,
                 true => k.way,
                 false => own,
             };
-            k.by_its_way = goes != own;
+            k.by_its_way = !held && goes != own;
             if k.by_its_way && k.sort != SeenSort::Person {
                 k.drives_ms = now_ms.max(1);
             }

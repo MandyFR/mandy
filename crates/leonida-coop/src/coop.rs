@@ -17343,7 +17343,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
             cutscene_sync_ext: CoopEvent::peek_cutscene_sync_ext(raw),
             veh_type_icon: StateBagPacket::peek_veh_type_icon(raw),
             passed_on: false,
-            places_at: menyoo_mp_proto::streets::at_ms(raw),
+            places_at: count_streets(menyoo_mp_proto::streets::at_ms(raw)), // Leonida: (`leonida_heard_net.rs`).
         }
     };
     let mut recv_mycp: Vec<(SocketAddr, bool, RxPacketExt, MycpPacket, u64)> = Vec::new();
@@ -20481,6 +20481,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
             MycpPacket::Pins(heard) => hear_pins(&rt, heard, is_direct_host_relay, now_ms), // Leonida.
             MycpPacket::Cars(heard) => hear_cars(&rt, heard, is_direct_host_relay, now_ms), // Leonida.
             MycpPacket::Asks(heard) => hear_asks(&rt, heard, now_ms),                 // Leonida.
+            MycpPacket::Heard(heard) => hear_heard(&rt, heard, now_ms),               // Leonida.
             MycpPacket::Time(heard) => hear_the_time(&mut rt, &heard, arrival_ms), // Leonida.
             MycpPacket::Share(share) => {
                 leonida_shared(&rt, is_direct_host_relay, share, &mut actions);
@@ -21783,6 +21784,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
     say_pins(&rt, now_ms);
     say_asks(&rt, now_ms);
     say_own_look(&rt, now_ms);
+    say_heard(&rt, now_ms);
     say_doors(&rt, now_ms);
     say_riders(&rt, now_ms); // Leonida.
     say_burns(&rt, now_ms);
@@ -22388,6 +22390,7 @@ include!("../leonida_blows_net.rs");
 include!("../leonida_holds_net.rs");
 include!("../leonida_pins_net.rs");
 include!("../leonida_cars_net.rs");
+include!("../leonida_heard_net.rs");
 include!("../leonida_riders_net.rs");
 include!("../leonida_door.rs");
 include!("../leonida_hud.rs");

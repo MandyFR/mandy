@@ -36590,6 +36590,7 @@ fn sync_coop_ambient_world_suppression(
     COOP_AMBIENT_SUPPRESSED.store(true, Ordering::Release);
     let _ = trainer::direct_set_ped_density(base, rvas, 0.0);
     let _ = trainer::direct_set_veh_density(base, rvas, 0.0);
+    park_beyond_the_hosts(base, rvas); // Leonida: but its parked cars, where the host sees none (`leonida_all.rs`).
     if tick % 8 != 0 {
         return;
     }
@@ -39155,6 +39156,9 @@ fn scan_local_active_explosions_for_coop(
         let at = [epos4[0], epos4[1], epos4[2]];
         let whose = whose_blast(base, rvas, e_ptr, crate::coop::leonida_tells_harm_of());
         let by = made_by(base, rvas, &mut reader, e_ptr, at);
+        if by != MadeBy::Me && whose == Blast::Here {
+            note_a_blast_here(at, tag, hook_monotonic_ms());
+        }
         if by == MadeBy::Friend && matches!(whose, Blast::Theirs | Blast::Here) {
             continue;
         }
@@ -39173,10 +39177,13 @@ fn scan_local_active_explosions_for_coop(
         match whose {
             Blast::Theirs => {}
             Blast::OwnVehicle(veh) => note_own_blast(veh, at, tag, hook_monotonic_ms()),
-            Blast::OfAnother => tell_a_blast(at, tag | OF_A_VEHICLE),
-            // (This player's own however far it is: a rocket from the air bursts beside a friend.)
-            Blast::Here if by == MadeBy::Me || d2 <= 160.0 * 160.0 => tell_a_blast(at, tag),
-            Blast::Here => {}
+            Blast::OfAnother(veh) if others_have(veh) => tell_a_blast(at, tag | OF_A_VEHICLE),
+            // (This player's own however far it is: a rocket from the air bursts beside a friend. What nobody did, a pump or a
+            // script, each game has by itself: the host's is the one that is told.)
+            Blast::Here if by == MadeBy::Me || d2 <= 160.0 * 160.0 && crate::coop::is_world_sync_authority() => {
+                tell_a_blast(at, tag);
+            }
+            Blast::OfAnother(_) | Blast::Here => {}
         }
     }
 }
@@ -42194,7 +42201,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         is_local_melee_weapon_or_unarmed(weapon_hash, rvas.weapon_unarmed_human, local_wep_group);
     // Leonida: that is the weapon chosen, in their hand or put away.
     let in_hand = weapon_is_in_hand(base, rvas, ped, weapon_hash);
-    let (throws, holds_it) = own_throw(base, rvas, ped, weapon_hash, in_hand, hook_monotonic_ms());
+    let (throws, holds_it) = own_throw(base, rvas, ped, (weapon_hash, in_hand), in_vehicle, hook_monotonic_ms());
     let in_hand = in_hand || holds_it;
     let native_aiming = (rvas.fn_is_ped_aiming != 0 && {
         let is_aim: extern "system" fn(u64) -> u8 =
@@ -43833,7 +43840,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     // below (`P1-3`) so newly equipped peer weapons have loaded audio banks before firing!
     if !actions.cutscene_paused {
         let reach_m = blasts_are_made_within(crate::coop::is_world_sync_authority()); // Leonida.
-        for cmd in &actions.incoming_explosions {
+        let character = |peer: u32| actions.peers.iter().find(|p| p.peer_id == peer).map_or(0, |p| p.spawned_ped_ptr);
+        for cmd in &blasts_to_make(base, rvas, &actions.incoming_explosions, character, now_mono_ms) {
             let d2 = (cmd.pos[0] - pos[0]).powi(2)
                 + (cmd.pos[1] - pos[1]).powi(2)
                 + (cmd.pos[2] - pos[2]).powi(2);
@@ -43845,7 +43853,9 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 let owner_ped = owner_info.map_or(0, |p| p.spawned_ped_ptr);
                 let owner_passive = owner_info.is_some_and(|p| p.is_passive);
                 if let Some(owner) = owner_info.filter(|_| ff_enabled && !local_passive && !owner_passive) {
-                    credit_a_blast(owner.peer_id, &owner.name, owner.weapon_hash, d2.sqrt()); // Leonida.
+                    // Leonida: by what flew there, for they may hold something else since.
+                    let with = burst_with(owner.peer_id, cmd.pos, owner.weapon_hash);
+                    credit_a_blast(owner.peer_id, &owner.name, with, d2.sqrt());
                 }
                 let (exp_scale, protect_local) = compute_coop_explosion_effective_scale(
                     ff_enabled,
@@ -43858,8 +43868,11 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 }
                 // Leonida: a vehicle of theirs that nobody was in: the one here blows up, and nothing beside it.
                 let told = owner_info.map_or([0; 2], |p| [p.spawned_veh_ptr, p.parked_veh_ptr]);
+                let spared = (!ff_enabled || local_passive || owner_passive).then_some((ped, local_veh));
                 if cmd.explosion_tag & OF_A_VEHICLE != 0
-                    && blows_up_with(base, rvas, cmd.peer_id, told, cmd.pos, now_mono_ms)
+                    && (blows_up_with(base, rvas, cmd.peer_id, told, cmd.pos, now_mono_ms)
+                        || crate::coop::leonida_is_the_host(cmd.peer_id)
+                            && the_hosts_car_goes_up(base, rvas, cmd.pos, tick, local_veh, spared))
                 {
                     continue;
                 }
@@ -48328,6 +48341,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     if trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, slot.ent_ptr) {
                         if slot.outfit_hash != 0
                             && slot.applied_outfit_hash != slot.outfit_hash
+                            // Leonida: not while the title makes them, or takes them away (`leonida_whole.rs`).
+                            && person_is_all_there(base, rvas, slot.ent_ptr, entity_number(rvas, slot.ent_ptr))
                             && ped_has_metaped(base, rvas, slot.ent_ptr)
                         {
                             let _ = apply_metaped_outfit_for_ped(base, rvas, slot.ent_ptr, slot.outfit_hash);
@@ -48947,7 +48962,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                             // Real explosions sync via `EVT_EXPLOSION_EX`; here just cut the engine cleanly.
                             call_damage_proof(base, rvas, slot.ent_ptr, false);
                             apply_coop_remote_veh_engine_audio(base, rvas, slot.ent_ptr, false);
-                            the_hosts_car_blew_up(base, rvas, slot, tick, (ped, local_veh)); // Leonida.
+                            let spared = (!ff_enabled || local_passive).then_some((ped, local_veh)); // Leonida.
+                            the_hosts_car_blew_up(base, rvas, slot, tick, spared);
                         }
                         slot.applied_veh_flags |= vdiff;
                     }
@@ -51245,6 +51261,7 @@ fn execute_timed_randomizer_effect(base: u64, rvas: &RvaTable, eid: u8, tick: u6
                         pos[1] + angle.sin() * dist,
                         pos[2] + 0.6,
                     ];
+                    leonida_asks_for_a_blast(impact); // Leonida: this player's, though the title notes nobody.
                     spawn_explosion_at(base, rvas, tag, impact);
                 }
             }

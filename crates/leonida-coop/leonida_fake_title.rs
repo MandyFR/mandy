@@ -230,6 +230,11 @@ pub(crate) mod fake_title {
         by_number(number).filter(there).map_or(0, |p| beside(p) + PED_PART as u64)
     }
 
+    /// Its own part.
+    pub(crate) fn part_of_person(ped: u64) -> u64 {
+        ped_part_of(number(ped))
+    }
+
     fn delete_marked(vehicle: u64) {
         let marks = at::<u32>(beside(vehicle), GOING);
         if marks & 1 != 0 {

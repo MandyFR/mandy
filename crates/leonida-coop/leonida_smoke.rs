@@ -35,6 +35,8 @@ const CLOUD_ENDS_S: f32 = 0.5;
 /// How often one is made, at the soonest.
 const CLOUD_MADE_MOST: u8 = 4;
 const CLOUD_AGAIN_MS: u64 = 1_000;
+/// How many of one friend's may begin in a second.
+const CLOUDS_A_SECOND: usize = 4;
 /// One of which nothing more is said is over this long after its time.
 const CLOUD_FORGOTTEN_MS: u64 = 2_000;
 
@@ -69,6 +71,7 @@ struct Clouds {
     own: Vec<(u64, u16)>,
     last_id: u16,
     theirs: Vec<TheirCloud>,
+    pace: Pace,
 }
 
 /// All that hang there. Read, and nothing else.
@@ -208,6 +211,7 @@ impl Clouds {
                 || (t.made != 0 && now.now_ms.saturating_sub(t.made_ms) < CLOUD_AGAIN_MS)
                 || left_s < CLOUD_LEFT_S
                 || apart_m(t.at, now.at) > CLOUD_WITHIN_M
+                || t.made == 0 && !self.pace.may(t.peer, CLOUDS_A_SECOND, now.now_ms)
             {
                 continue;
             }

@@ -172,6 +172,7 @@ pub fn leonida_over() {
     forget_pins();
     forget_car_looks();
     crate::hook::leonida_forget_looks();
+    forget_heard();
     forget_riders();
     crate::hook::leonida_forget_shocks();
     crate::hook::leonida_forget_faces();
@@ -188,6 +189,12 @@ pub fn leonida_over() {
 pub(crate) fn leonida_unpoison() {
     COOP_RUNTIME.clear_poison();
     PENDING_DESPAWN_ENTITIES.clear_poison();
+}
+
+#[cfg(test)]
+pub(crate) fn leonida_fails_with_the_session_for_tests() {
+    let _held = COOP_RUNTIME.lock();
+    panic!("(a test's)");
 }
 
 /// A session was on at the last update.

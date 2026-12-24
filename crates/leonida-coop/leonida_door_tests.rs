@@ -1657,6 +1657,50 @@ fn direct_only_players_of_the_session_are_in_a_race() {
     assert_eq!(std::mem::take(&mut rt.race_first_finish_ms), 11);
 }
 
+/// A guest says how many packets of the host's street came, and by it the host knows what was lost of what it sent. One of an
+/// older version, beside them, says nothing of it: the host judges as it did.
+#[test]
+fn direct_a_guest_says_what_came_of_the_street() {
+    use menyoo_mp_proto::heard::HeardPacket;
+    let (_shut, host, secret) = Shut::direct();
+    forget_heard();
+    let mut newer = Pal::comes(OTHER, host, Some(secret.clone()));
+    assert!(until(&mut [&mut newer], |p| p[0].hears_us() && there().len() == 1));
+    let car = |x: f32| WorldSyncEntity { net_id: 9, is_veh: true, model_hash: 7, pos: [x, 0.0, 0.0], ..WorldSyncEntity::default() };
+    let full = || {
+        let rt = COOP_RUNTIME.lock().unwrap();
+        guests_say_it_is_full(&rt, coop_now_ms())
+    };
+    // The guest's word after each twenty packets, of which it says that so many came.
+    let mut came = 0;
+    let mut twenty = |newer: &mut Pal, of_them: u32| {
+        let mut at_ms = 0;
+        for i in 0..20u32 {
+            at_ms = leonida_now_ms();
+            let news = StreetNews { read_ms: Some(at_ms), cars: vec![car(i as f32)], ..StreetNews::default() };
+            assert!(leonida_tell_streets(OTHER, &news).is_some());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        came += of_them;
+        newer.send(Way::Straight(host), &HeardPacket { peer_id: OTHER, came, newest_ms: at_ms, late_ms: 20, drawn_ms: 0 }.encode());
+        go(&mut [newer], 120);
+    };
+    assert_eq!(full(), None);
+    twenty(&mut newer, 20);
+    twenty(&mut newer, 20);
+    assert_eq!(full(), Some(false));
+    twenty(&mut newer, 14);
+    assert_eq!(full(), Some(true));
+    assert!(leonida_what_they_heard(OTHER).contains("30.0% of 20"), "{}", leonida_what_they_heard(OTHER));
+    // One who does not say it is told of the street too.
+    let mut older = Pal::comes(FRIEND, host, Some(secret));
+    assert!(until(&mut [&mut newer, &mut older], |p| p[1].hears_us() && there().len() == 2));
+    let news = StreetNews { cars: vec![car(1.0)], ..StreetNews::default() };
+    assert!(leonida_tell_streets(FRIEND, &news).is_some());
+    assert_eq!(full(), None);
+    forget_heard();
+}
+
 /// A car of the host's drives past a guest for a second, told by the thread of its own: the guest gets a word of each
 /// picture, each with a time of its own that is later than the one before, and nothing after the session has nobody.
 #[test]
@@ -1668,7 +1712,7 @@ fn direct_the_thread_tells_a_guest_of_every_picture() {
     assert!(until(&mut [&mut newer], |_| leonida_far_guests().is_some_and(|g| g.len() == 1)));
     let guest = FarGuest { at: SPOT, ..leonida_far_guests().unwrap()[0] };
     newer.heard.clear();
-    let tells = std::thread::spawn(move || crate::hook::leonida_hand_pictures_for_tests(guest, 50));
+    let tells = std::thread::spawn(move || crate::hook::leonida_hand_pictures_for_tests(guest, 50, 0));
     go(&mut [&mut newer], 1_400);
     tells.join().unwrap();
     go(&mut [&mut newer], 200);
@@ -1680,6 +1724,42 @@ fn direct_the_thread_tells_a_guest_of_every_picture() {
     assert!((40..=50).contains(&said.len()), "{}", said.len());
     assert!(said.windows(2).all(|w| w[1].0 > w[0].0 && w[1].1 > w[0].1), "{said:?}");
     assert!(newer.heard.iter().filter_map(|(_, p)| NamedPacket::decode(p)).any(|n| n.vehicles == [77]));
+    rooms().others.clear();
+}
+
+/// The host's game hangs for a second and a half while a car of its street drives past a guest. The guest is told after a
+/// quarter of a second that it stands where it was, the list goes on and has it, and when the game goes on so does the car,
+/// from there: it never goes back, and is never gone.
+#[test]
+fn direct_a_host_whose_game_hangs_has_its_street_stand_still() {
+    let (_shut, host, secret) = Shut::direct();
+    let mut newer = Pal::comes(OTHER, host, Some(secret));
+    assert!(until(&mut [&mut newer], |p| p[0].hears_us() && there().len() == 1));
+    newer.send(Way::Straight(host), &RoomPacket::all(OTHER, 468, 300).encode());
+    assert!(until(&mut [&mut newer], |_| leonida_far_guests().is_some_and(|g| g.len() == 1)));
+    let guest = FarGuest { at: SPOT, ..leonida_far_guests().unwrap()[0] };
+    newer.heard.clear();
+    let tells = std::thread::spawn(move || crate::hook::leonida_hand_pictures_for_tests(guest, 40, 2_500));
+    go(&mut [&mut newer], 3_600);
+    tells.join().unwrap();
+    go(&mut [&mut newer], 200);
+    let words: Vec<(u32, f32, f32)> = newer
+        .heard
+        .iter()
+        .filter_map(|(_, p)| {
+            let car = decode_world_sync_packet(p)?.1.remove(0);
+            Some((menyoo_mp_proto::streets::at_ms(p)?, car.pos[1], car.vel[1]))
+        })
+        .collect();
+    assert!(words.windows(2).all(|w| w[1].0 > w[0].0 && w[1].1 >= w[0].1), "{words:?}");
+    let stood: Vec<_> = words.iter().filter(|w| w.2 == 0.0).collect();
+    assert!((2..=3).contains(&stood.len()), "{words:?}");
+    let before = words.iter().rev().find(|w| w.0 < stood[0].0).unwrap();
+    assert!(stood.iter().all(|w| w.1 == before.1) && (200..450).contains(&(stood[0].0 - before.0)), "{before:?} {stood:?}");
+    assert!(words.last().unwrap().2 > 0.0 && words.iter().filter(|w| w.0 > stood[0].0 + 1_500 && w.2 > 0.0).count() > 12);
+    // (Once in a second and a quarter while it hangs: the guest keeps what was on the last for more than four seconds.)
+    let lists: Vec<NamedPacket> = newer.heard.iter().filter_map(|(_, p)| NamedPacket::decode(p)).collect();
+    assert!(lists.len() >= 3 && lists.iter().all(|n| n.vehicles == [77]), "{}", lists.len());
     rooms().others.clear();
 }
 
