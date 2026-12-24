@@ -80,6 +80,8 @@ pub struct Guest {
     pub boot_open: u32,
     /// The life of the engine of their vehicle, each time it was said.
     pub engines: Vec<u8>,
+    /// The marks of its harm, each time they were.
+    pub harms: Vec<u8>,
     last_pos: Option<[f32; 3]>,
     pub said_bye: bool,
     pub timed_out: bool,
@@ -286,6 +288,11 @@ fn serve(sock: &UdpSocket, stop: &AtomicBool, plays: Plays, mut door: Door) -> V
                     if let CoopEventKind::DamageHit { target_peer_id: HOST_ID, damage, .. } = e.kind {
                         health = health.saturating_sub(damage as u8);
                     }
+                    if let CoopEventKind::VehDamage { net_ent_id: 0, damage_flags, .. } = e.kind
+                        && let Some(g) = guests.iter_mut().find(|g| g.id == e.peer_id)
+                    {
+                        g.harms.push(damage_flags);
+                    }
                     if let CoopEventKind::Gunshot {
                         target,
                         weapon_hash,
@@ -489,6 +496,7 @@ fn new_guest(s: &CoopStatePacket, addr: SocketAddr, now: Instant) -> Guest {
         doors: Vec::new(),
         boot_open: 0,
         engines: Vec::new(),
+        harms: Vec::new(),
         last_pos: None,
         said_bye: false,
         timed_out: false,

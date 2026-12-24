@@ -9934,19 +9934,22 @@ pub fn submit_local_veh_damage(veh_ptr: u64, snap: VehDamageSnapshot) -> bool {
     }
     let steady = snap.steady_state();
     let mut wire = steady;
+    let whole = whole_is_said(steady, coop_now_ms()); // Leonida: a few times, and of a new vehicle too.
     match rt.last_local_veh_damage {
         Some((prev_ptr, prev_steady)) if prev_ptr == veh_ptr => {
-            if prev_steady == steady && !harm_is_said_again(steady, coop_now_ms()) {
+            if prev_steady == steady && !whole && !harm_is_said_again(steady, coop_now_ms()) {
                 return false;
             }
-            if prev_steady.has_any_damage() && !steady.has_any_damage() {
+            if whole || prev_steady.has_any_damage() && !steady.has_any_damage() {
                 wire.damage_flags |= VEH_DMG_FLAG_REPAIRED;
             }
             rt.last_local_veh_damage = Some((veh_ptr, steady));
         }
         _ => {
             rt.last_local_veh_damage = Some((veh_ptr, steady));
-            if !steady.has_any_damage() {
+            if whole {
+                wire.damage_flags |= VEH_DMG_FLAG_REPAIRED;
+            } else if !steady.has_any_damage() {
                 return false;
             }
         }
@@ -12633,6 +12636,7 @@ fn reset_runtime_session_fields(rt: &mut CoopRuntime) {
     rt.ws_ped_dead_since.clear();
     rt.ws_veh_damage_cache.clear();
     rt.last_local_veh_damage = None;
+    WHOLE_TO_SAY.store(0, Ordering::Relaxed); // Leonida.
     rt.recent_rx_npc_damage.clear();
     rt.local_last_pos = [0.0; 3];
     rt.peers_out_of_bubble = 0;

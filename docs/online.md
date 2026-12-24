@@ -565,6 +565,11 @@ up - is found in their game alone and told to the others, whose games show it an
   is given the same: a friend's engine smokes in your game while it does in theirs, and not only once it burns. An engine or
   a tank is never given less than 6 of 100: the fire is their game's to say (`crates/leonida-coop/leonida_lives.rs`;
   `LEONIDA_ONLINE_LIVES=0`: as before).
+- A wreck that is whole again - a garage, a trainer, another car of the same model - is whole in your game too: that is said
+  a few times, and of the new vehicle as well, for it was said once and only of the same one. What burned out here is
+  repaired, and besides gives way to a new one of its model between two pictures, as nobody can say that the repair takes the
+  burnt look away (`crates/leonida-coop/leonida_anew.rs`; `LEONIDA_ONLINE_ANEW=0`: repaired and no more). A burst tyre has
+  always been told, and one that was put right.
 - It is put where they have it, and something may stand there in your game alone: until its place is free, and for a second
   at least, it runs into nothing. The same for one that is brought back from more than 2.5 m off, for a friend's aircraft
   in flight that you ride in, and for one more than 60 m from you unless you may shoot at each other
