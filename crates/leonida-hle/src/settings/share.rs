@@ -379,20 +379,6 @@ impl Outcome {
     }
 }
 
-/// Whether a start option's change waits for the next start: not the display
-/// mode (set at once, as Alt+Enter does), not the panels' (read at their next
-/// painting), and not live DualSense controls (`ds_trigger_strength`,
-/// `ds_lightbar`, the pad's options, or `ds_haptics` while the mixer hook is active).
-fn start_needs_restart(key: &str) -> bool {
-    start_needs_restart_with_haptics(key, crate::modules::gameinput::dualsense_haptics_live())
-}
-
-fn start_needs_restart_with_haptics(key: &str, haptics_live: bool) -> bool {
-    !matches!(key, "display_mode" | "ds_trigger_strength" | "ds_lightbar")
-        && extra::pad_option(key).is_none()
-        && !(key == "ds_haptics" && haptics_live)
-}
-
 /// Whether the Controls values to import wait for the next start: keyboard
 /// driving is read once at the title's start (`running`: what the title runs
 /// with), and the vehicle camera's auto-center only without its hook.
@@ -446,7 +432,7 @@ pub(super) fn apply(s: &mut State, mut plan: Plan) -> Outcome {
         }
         if extra::current(s, i) != v {
             extra::set(s, i, v);
-            restart |= start_needs_restart(key);
+            restart |= !super::look::start_is_live(s, key);
         }
         applied += 1;
     }
@@ -975,13 +961,12 @@ mod tests {
 
     #[test]
     fn the_display_mode_and_live_pad_options_do_not_ask_for_a_restart() {
-        assert!(!start_needs_restart("display_mode"));
-        assert!(!start_needs_restart("ds_trigger_strength"));
-        assert!(!start_needs_restart("ds_lightbar"));
-        assert!(!start_needs_restart("ds_haptics_boost") && !start_needs_restart("ds_speaker"));
-        assert!(!start_needs_restart_with_haptics("ds_haptics", true));
-        assert!(start_needs_restart_with_haptics("ds_haptics", false));
-        assert!(start_needs_restart("advisor"));
+        let s = super::super::cards::tests::state(None);
+        let live = |key| super::super::look::start_is_live(&s, key);
+        assert!(live("display_mode") && live("ds_trigger_strength") && live("ds_lightbar"));
+        assert!(live("ds_haptics_boost") && live("ds_speaker"));
+        // (The haptics are only with the title's mixer hooked, as in no test.)
+        assert!(!live("ds_haptics") && !live("advisor"));
     }
 
     #[test]

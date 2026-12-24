@@ -267,8 +267,8 @@ to take any vehicle away, it is looked at whether it is all there and not on its
 **Each guest sees the host's world from where they stand**: what flies or sails from two kilometres on (a parked aircraft
 from 700 m, a boat at rest from 120 m), cars that are driven from 300 m, parked ones from 170 m, people from 150 m, by the map, however high the one
 is over the other. The nearest first: 120 cars, 60 people and 24 aircraft and boats at the most, aircraft before boats, fewer where the guest's
-game has less room or either game labours at it (1.5 ms an update), or the host's line does (60 kB a second for all
-guests together). What is near is said ten times a second, what is far three times, and a parked car no more than now and
+game has less room. Nothing goes off a guest's list for want of time or of line: what is farther than 150 m is said up to
+three times less often while the host's game labours at it (2.5 ms an update) or its line loses. What is near is said ten times a second, what is far three times, and a parked car no more than now and
 then; once a second the host says by number which there are, so that none stays that is gone. Further than 235 m from the
 host the streets are the guest's own again, and only what flies or sails is the host's. For an older game everything goes
 as it did: 16 cars and 12 people within 140 m (`crates/leonida-coop/leonida_far.rs`, `leonida_sight.rs`,
@@ -283,8 +283,7 @@ has none: with the two together everything parked within 600 m is the host's, 20
 The guest's own table is read at each update: from 550 vehicles or 450 people on, whoever made them, nothing far is made
 any more, and what is over goes, moored boats first and then what is parked from the farthest in, never what goes, is near
 a player or in use; under 520 and 420 it goes on. What the title's scripts hold has a table of 400 places, and the title
-ends when that is full: from 300 on no person of the host's is made there, from 340 on nothing, until it is under 270. The host's line may take 60 kB a second to begin with, and up to 250
-while nothing is lost and the way there and back does not grow longer; it falls back at once. Both logs have a line every
+ends when that is full: from 300 on no person of the host's is made there, from 340 on nothing, until it is under 270. The host's line has no most. Both logs have a line every
 ten seconds that says what was told and what is there, by distance. `LEONIDA_ONLINE_ALL=0` on either PC: as above, and so
 it is with a friend whose game is older (`crates/leonida-coop/leonida_all.rs`).
 
@@ -324,22 +323,29 @@ wreck blows up at the guest's as well
 (`crates/leonida-coop/leonida_deeds.rs`).
 
 **Explosions and fire** are made in each game, at the same place and at the same moment: every one a player causes is told
-once, however close they come. Where the players may shoot each other, each is hurt by them on their own PC, by what
+once, however close they come, and the log says of each that it was told, or made here, and its kind. Until 24 December only
+those were that the title gives a time to last (steam, smoke, jets of flame): of a grenade's, a bottle's, a rocket's or a
+tank's nobody else heard. Where the players may shoot each other, each is hurt by them on their own PC, by what
 burns there and where they stand, and not on the PC of who threw it: nobody burns in a fire they do not see
 (`crates/leonida-coop/leonida_blasts.rs`; `LEONIDA_ONLINE_BLASTS=0`: as before). A round is still found by who fires it.
 A friend whose version is older than this one hurts you with theirs once too, and is not hurt by yours. A rocket or a
 grenade is seen leaving the hands of the character that stands for a friend, and is taken out of the air 0.4 s later, before
-it can hit something their player may have missed: only the explosion they tell of bursts.
+it can hit something their player may have missed: only the explosion they tell of bursts. A bottle or a smoke grenade of the
+character's own goes at once.
 
 **What flies and what lies there** - a bottle, a grenade, a charge on a wall, a rocket - is shown to the others where it is
-at who threw it: their game says where each is and how fast it goes, fifteen times a second while one flies, and in the
-others' games an object of the same model goes that way. It hits nothing and never bursts by itself: what it does at its end
+at who threw it: their game says where each is and how fast it goes, thirty times a second while one flies, and in the
+others' games an object of the same model goes that way, from the hand of the character on. Who draws back the arm is said to
+aim, and to fire when they let the trigger go: the title says neither of who throws. The character turns to where they throw
+and does the throw itself, as the title has one do that is told to shoot with such a thing in its hand. It hits nothing and never bursts by itself: what it does at its end
 is told as an explosion, and it goes at that moment. A charge stays until it is set off, also for who joins later. 12 a
 player and 24 in all at most, within 200 m (`crates/leonida-coop/leonida_thrown.rs`; `LEONIDA_ONLINE_THROWN=0`: only what the
 character of a friend throws by itself is seen, for 0.4 s).
 
 **The flames on the ground** are those of who threw the bottle: their game says which burn, where, how they spread and when
-they go out, and the others' games light one at each place and put it out with theirs. Who joins later, or comes nearer than
+they go out, and the others' games light one at each place at once and put it out with theirs, though not before it burned
+for a second: of a bottle's dozen most are over sooner, and two or three go on for ten seconds. What the bottle's own burst
+lights in the others' games stays as long as anything of theirs burns within 6 m of it. Who joins later, or comes nearer than
 90 m, sees those that still burn. Where the players leave each other alone, a friend's flames do nothing to you nor to the
 vehicle you drive. 48 a player at most, in one packet of 738 bytes, said once a second and at each change (`crates/leonida-coop/leonida_flames.rs`;
 `LEONIDA_ONLINE_FLAMES=0`: each game has its own).

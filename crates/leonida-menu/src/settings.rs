@@ -123,6 +123,8 @@ pub struct Setting {
     /// The choices this card cannot run (as long as `values`; empty: all can): drawn dimmed. A value chosen earlier
     /// that is one of them stays chosen.
     pub disabled: Vec<bool>,
+    /// Leonida: a few quiet words under its name, such as when a change applies; [`Tone::Warn`] where the value waits.
+    pub under: Option<(String, Tone)>,
 }
 
 impl Setting {
@@ -135,8 +137,8 @@ impl Setting {
 /// A line of a page.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Entry {
-    /// A small heading over the rows after it.
-    Group(String),
+    /// A small heading over the rows after it, and at its right a few words that hold for all of them (empty: none).
+    Group(String, String),
     Setting(Setting),
     /// A few words between the rows, wrapped; not picked.
     Text(String),
@@ -583,7 +585,7 @@ fn text_lines(f: &Fonts, s: f32, text: &str, width: f32) -> Vec<String> {
 /// The height of an entry in a list `width` wide.
 fn entry_height(entry: &Entry, f: &Fonts, s: f32, width: f32) -> f32 {
     match entry {
-        Entry::Group(_) => (size::GROUP * s).round(),
+        Entry::Group(..) => (size::GROUP * s).round(),
         Entry::Setting(_) => (size::ROW * s).round(),
         Entry::Text(text) => (text_lines(f, s, text, width).len() as f32 * text_line(f) + 14.0 * s).round(),
     }
@@ -878,9 +880,14 @@ fn paint_list(c: &mut Canvas, f: &Fonts, s: f32, view: &MenuView, b: Rect, layou
         let row = Rect::new(inner.x0, y, right - inner.x0, heights[i]);
         y += heights[i];
         let setting = match entry {
-            Entry::Group(name) => {
-                let room = row.w() - 2.0 * ROW_PAD * s;
-                c.text(f.hint_on, row.x0 + ROW_PAD * s, row.y1 - 9.0 * s, &fit(f.hint_on, name, room), ink::SUB);
+            Entry::Group(name, all) => {
+                let (left, base) = (row.x0 + ROW_PAD * s, row.y1 - 9.0 * s);
+                let end = if all.is_empty() {
+                    row.x1 - ROW_PAD * s
+                } else {
+                    c.text_right(f.hint, row.x1 - ROW_PAD * s, base, all, ink::MUTED) - 12.0 * s
+                };
+                c.text(f.hint_on, left, base, &fit(f.hint_on, name, (end - left).max(0.0)), ink::SUB);
                 continue;
             }
             Entry::Text(text) => {
@@ -1214,8 +1221,8 @@ struct At {
     lit: bool,
 }
 
-/// A setting's row: its name, the dot of one that is not at its default, and its control at the right. Where the
-/// control's parts are goes into `layout` under the row's entry.
+/// A setting's row: its name, the dot of one that is not at its default, the words under them, and its control at the
+/// right. Where the control's parts are goes into `layout` under the row's entry.
 #[allow(clippy::too_many_arguments)]
 fn paint_setting(
     c: &mut Canvas,
@@ -1287,11 +1294,19 @@ fn paint_setting(
         }
     };
     let dot = if setting.changed { 17.0 * s } else { 0.0 };
-    let label = fit(f.label, &setting.label, (control - 18.0 * s - left - dot).max(40.0 * s));
+    let room = control - 18.0 * s - left;
+    let label = fit(f.label, &setting.label, (room - dot).max(40.0 * s));
     let ink = if matches!(setting.control, Control::Fold { .. }) && !lit { ink::MUTED } else { ink::TEXT };
+    // (Two lines are in the middle of the row together.)
+    let mid = if setting.under.is_some() { (mid - 8.0 * s).round() } else { mid };
     let end = c.text(f.label, left, baseline(f.label, mid - 10.0 * s, 20.0 * s), &label, ink);
     if setting.changed {
         c.dot(end + 11.0 * s, mid, 3.0 * s, ink::PINK);
+    }
+    if let Some((words, tone)) = &setting.under {
+        let ink = if *tone == Tone::Warn { ink::WARN } else { ink::MUTED };
+        let base = baseline(f.hint, mid + 9.0 * s, 16.0 * s);
+        c.text(f.hint, left, base, &fit(f.hint, words, room.max(40.0 * s)), ink);
     }
 }
 
@@ -1470,7 +1485,7 @@ mod tests {
             page: 1,
             lead: "How the game's picture is shown".into(),
             entries: vec![
-                Entry::Group("Window".into()),
+                Entry::Group("Window".into(), String::new()),
                 Entry::Setting(setting(&["16:9", "21:9", "32:9", "Screen"], 0, Control::Choice)),
                 Entry::Setting(setting(
                     &["Default (K)", "K transformer", "J transformer", "M transformer", "L transformer", "x", "y"],
@@ -1526,6 +1541,26 @@ mod tests {
         // One row shown: down while there are more below, else up.
         assert_eq!(more_mark(3, 3, 1, 9), Some("\u{2193}"));
         assert_eq!(more_mark(8, 8, 1, 9), Some("\u{2191}"));
+    }
+
+    /// The words under a name and at a heading's right are drawn, and move nothing the mouse is on.
+    #[test]
+    fn quiet_words_leave_every_part_where_it_was() {
+        let plain = view();
+        let mut told = view();
+        for entry in &mut told.entries {
+            match entry {
+                Entry::Group(_, all) => *all = "Live".into(),
+                Entry::Setting(set) => set.under = Some(("At the next start".into(), Tone::Info)),
+                Entry::Text(_) => {}
+            }
+        }
+        for s in [0.5, 1.0, 1.6] {
+            let paint = |v: &MenuView| paint_scaled(v, s, &mut Type::new(Box::new(Dots)));
+            let ((a, _, before), (b, _, after)) = (paint(&plain), paint(&told));
+            assert_eq!(before, after);
+            assert!(a.px != b.px);
+        }
     }
 
     #[test]

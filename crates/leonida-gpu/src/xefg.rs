@@ -276,6 +276,16 @@ static GENERATED: AtomicU64 = AtomicU64::new(0);
 /// Why XeFG asked for does not present (no DLLs, no XeLL, ...), once known.
 static NOT_THERE: OnceLock<String> = OnceLock::new();
 
+/// For the settings menu: the generator named is not one this run can go over to, as Intel's swap chain is made at the
+/// start: XeFG named, with frames asked for, while it does not present, or another while it does. (Asked for at the start
+/// and not there: no next start has it either.)
+pub fn waits_for_start() -> bool {
+    if crate::dlssfg::asked_generator() != GENERATOR {
+        return presents();
+    }
+    crate::dlssfg::asked_count() > 0 && !presents() && NOT_THERE.get().is_none() && !OPTISCALER.load(Relaxed)
+}
+
 /// For the settings menu: how XeFG stands, when the generator named is XeFG or it presents; `None` otherwise.
 pub fn status() -> Option<String> {
     use leonida_core::i18n::{format, text};

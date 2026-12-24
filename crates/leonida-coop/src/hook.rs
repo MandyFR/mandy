@@ -39083,7 +39083,7 @@ fn spawn_coop_explosion_ex(
 /// Zero-hook read-only scanner over `g_active_explosions` (`32` `CExplosion*`) reporting newly
 /// detonated local explosions within `160 m` to `crate::coop::report_local_explosion` (`v4.2.6`:
 /// whitelists genuine explosive tags, silently seeds pre-existing slots on Co-Op start, and holds
-/// seen pointers until `[e_ptr + 0x110c] <= 0.0` AND `>= 8 s` wall-clock elapsed!).
+/// seen pointers until they leave the list AND `>= 8 s` wall-clock elapsed!).
 fn scan_local_active_explosions_for_coop(
     base: u64,
     rvas: &RvaTable,
@@ -39107,12 +39107,10 @@ fn scan_local_active_explosions_for_coop(
         if e_ptr <= 0x10000 {
             continue;
         }
-        let Some(active_timer) = reader.read::<f32>((e_ptr + 0x110c) as usize) else {
-            continue;
-        };
-        if active_timer.is_finite() && active_timer > 0.0 {
-            live_ptrs.push(e_ptr);
-        }
+        // Leonida: the title takes one out of the list as it ends. (At 0x110c is how long a kind was given to last, which
+        // steam, smoke and jets of flame have; a grenade, a bottle, a rocket or a tank has none there, and of all of
+        // these the others were told nothing.)
+        live_ptrs.push(e_ptr);
     }
     // Leonida: told apart by when they were born as well (`blast_id`).
     let live: Vec<(u64, u64)> = live_ptrs.iter().map(|&e| (blast_id(&mut reader, e), e)).collect();
@@ -39124,6 +39122,7 @@ fn scan_local_active_explosions_for_coop(
         }
         return;
     }
+    tell_the_blasts_that_wait(); // Leonida.
     seen.retain(|&(p, seen_at)| {
         live.iter().any(|&(id, _)| id == p) || now.saturating_duration_since(seen_at) < Duration::from_secs(8)
     });
@@ -39164,13 +39163,9 @@ fn scan_local_active_explosions_for_coop(
         match whose {
             Blast::Theirs => {}
             Blast::OwnVehicle(veh) => note_own_blast(veh, at, tag, hook_monotonic_ms()),
-            Blast::OfAnother => {
-                let _ = crate::coop::report_local_explosion(at, tag | OF_A_VEHICLE, 1.0);
-            }
+            Blast::OfAnother => tell_a_blast(at, tag | OF_A_VEHICLE),
             // (This player's own however far it is: a rocket from the air bursts beside a friend.)
-            Blast::Here if by == MadeBy::Me || d2 <= 160.0 * 160.0 => {
-                let _ = crate::coop::report_local_explosion(at, tag, 1.0);
-            }
+            Blast::Here if by == MadeBy::Me || d2 <= 160.0 * 160.0 => tell_a_blast(at, tag),
             Blast::Here => {}
         }
     }
@@ -42186,6 +42181,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         is_local_melee_weapon_or_unarmed(weapon_hash, rvas.weapon_unarmed_human, local_wep_group);
     // Leonida: that is the weapon chosen, in their hand or put away.
     let in_hand = weapon_is_in_hand(base, rvas, ped, weapon_hash);
+    let (throws, holds_it) = own_throw(base, rvas, ped, weapon_hash, in_hand, hook_monotonic_ms());
+    let in_hand = in_hand || holds_it;
     let native_aiming = (rvas.fn_is_ped_aiming != 0 && {
         let is_aim: extern "system" fn(u64) -> u8 =
             unsafe { std::mem::transmute((base + rvas.fn_is_ped_aiming) as usize) };
@@ -42197,7 +42194,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     });
     // `v4.3.2` (`GH #197`): Gate `ACT_AIM` on `!is_melee_wep_local` so unarmed LT/RMB lock-on NEVER
     // broadcasts firearm aiming IK to remote peers!
-    let aiming_now = in_hand && !is_melee_wep_local && (native_aiming || is_player_aiming_firearm(base, rvas, ped));
+    let aiming_now = in_hand && !is_melee_wep_local && (native_aiming || is_player_aiming_firearm(base, rvas, ped))
+        || throws.aims; // Leonida.
     if aiming_now {
         action_flags |= crate::coop::ACT_AIM;
     }
@@ -42373,7 +42371,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         NO_ROUNDS.fetch_add(1, Ordering::Relaxed);
     }
     let now_mono_ms = hook_monotonic_ms();
-    if fired_now || native_shooting {
+    if fired_now || native_shooting || throws.fires {
         LAST_ROUND_MS.store(now_mono_ms, Ordering::Relaxed);
     }
     if fired_now || firing_flag_now || is_melee || (local_reset_lo & 0x04) != 0 {
@@ -42422,7 +42420,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     say_own_looks(base, rvas, tick, cur_veh.filter(|_| seat_idx <= 0), (weapon_hash, weapon_said), || {
         own_air(base, rvas, ped, !in_vehicle, vel[2])
     }); // Leonida.
-    if crate::coop::is_active() && tick % 3 == 0 {
+    // Leonida: at every update: one that has no time given is over in a tenth of a second.
+    if crate::coop::is_active() {
         scan_local_active_explosions_for_coop(base, rvas, if in_vehicle { veh_pos } else { pos }, tick);
     }
 
@@ -43843,6 +43842,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 {
                     continue;
                 }
+                count_a_blast(BLASTS_MADE, cmd.explosion_tag); // Leonida.
                 let _ = spawn_coop_explosion_ex(
                     base,
                     rvas,
@@ -44992,9 +44992,9 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 apply_remote_ped_ragdoll(base, rvas, p_ptr, true);
             } else {
                 // Respawned: if local proxy died as a corpse (`hp <= 1.0` OR `is_ped_dead_safe`), replace with a fresh living ped!
-                let proxy_dead = is_ped_dead_safe(base, rvas, p_ptr)
-                    || is_down_for_the_title(base, rvas, p_ptr) // Leonida: burnt to death, with its health whole.
-                    || read_ped_health_inner(base, rvas, p_ptr, 0).map_or(false, |(hp, _)| hp <= 1.0);
+                // Leonida: burnt to death as well, with its health whole; and remembered, for this is asked once and another
+                // is there some updates later (`leonida_alight.rs`).
+                let proxy_dead = is_owed_another(base, rvas, p_ptr);
                 if proxy_dead
                     && !is_bound_story_partner
                     && !spawn_and_bridge_suspended
@@ -46928,6 +46928,9 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                         remote_fire,
                         prev_aiming && !stopped_from_moving_aim,
                     );
+                }
+                if !aim_handled_by_loco && (remote_aim || remote_fire) {
+                    faces_the_throw(base, rvas, p_ptr, peer.weapon_hash, peer.aim_pos, tick_dt_s); // Leonida.
                 }
                 // Replay remote melee swings strictly against an UPRIGHT live target inside the peer's
                 // forward cone (`<= 3.5 m`, `dot > 0.35`, Sweep `#186`: never sitting/prone/ragdolled

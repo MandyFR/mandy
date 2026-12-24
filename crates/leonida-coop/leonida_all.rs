@@ -82,14 +82,6 @@ fn all_for(
 
 // ---- The host's line ----
 
-/// What the host's line may take, in bytes a second for all guests: today's to begin with and never less.
-const LINE_MOST: f32 = 250_000.0;
-/// It gives more by this much a second while it is used and nothing is lost, and gives back this much at once.
-const LINE_GROWS: f32 = 1.15;
-const LINE_YIELDS: f32 = 0.6;
-/// After it had to it does not grow for so long.
-const LINE_RESTS_MS: u64 = 10_000;
-
 /// What the session knows of the line: there and back in milliseconds, and how many of the guests' places came and were
 /// lost since it began.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -99,39 +91,19 @@ pub(crate) struct LineNow {
     pub(crate) lost: u64,
 }
 
-#[derive(Debug)]
+/// The line has no most of its own: it is as wide as it carries.
+#[derive(Debug, Default)]
 struct Line {
-    most: f32,
     now: LineNow,
     was: LineNow,
-    /// The shortest way there and back lately.
-    best_ms: f32,
-    rests_until_ms: u64,
-}
-
-impl Default for Line {
-    fn default() -> Self {
-        let none = LineNow::default();
-        Self { most: LINE_BYTES, now: none, was: none, best_ms: 0.0, rests_until_ms: 0 }
-    }
 }
 
 impl Line {
-    /// Once a second: how much there may be from now on, with `a_second` bytes said in the last.
-    fn follow(&mut self, a_second: f32, now_ms: u64) -> f32 {
+    /// Once a second: whether more than one in twenty-five was lost in the last.
+    fn loses(&mut self) -> bool {
         let (came, lost) = (self.now.came.saturating_sub(self.was.came), self.now.lost.saturating_sub(self.was.lost));
         self.was = self.now;
-        // (Not known: it is as it was.)
-        let Some(rtt) = self.now.rtt_ms.map(|ms| ms as f32) else { return self.most };
-        self.best_ms = if self.best_ms == 0.0 { rtt } else { (self.best_ms * 1.01 + 0.1).min(rtt) };
-        let is_full = lost >= 3 && lost * 25 > came || rtt > self.best_ms * 1.5 + 25.0;
-        if is_full {
-            self.most = (self.most * LINE_YIELDS).max(LINE_BYTES);
-            self.rests_until_ms = now_ms + LINE_RESTS_MS;
-        } else if a_second > self.most * 0.6 && now_ms >= self.rests_until_ms {
-            self.most = (self.most * LINE_GROWS).min(LINE_MOST);
-        }
-        self.most
+        lost >= 3 && lost * 25 > came
     }
 }
 
@@ -309,7 +281,7 @@ fn let_go_of_the_far(
 }
 
 /// How many vehicles and people of a host's this game has room for besides its own: `here` of them are here already.
-fn room_for_all(base: u64, rvas: &RvaTable, here: [usize; 2], part: f32) -> (usize, usize) {
+fn room_for_all(base: u64, rvas: &RvaTable, here: [usize; 2]) -> (usize, usize) {
     let taken = table_has(base, rvas);
     // (Each of the host's keeps a script's handle: never more than three quarters of those, with what the title has.)
     let handles = handles_taken(base, rvas).map_or(1_000, |(taken, room)| {
@@ -321,7 +293,7 @@ fn room_for_all(base: u64, rvas: &RvaTable, here: [usize; 2], part: f32) -> (usi
     let more = |i: usize| here[i] + (HELD_FULL[i] as usize).saturating_sub(held);
     let vehicles = room(0).min(VEHICLES_OF_ALL).min(if held < HELD_FULL[0] as usize { usize::MAX } else { here[0] });
     let people = room(1).min(PEOPLE_OF_ALL).min(more(1));
-    let part = part.min(handles as f32 / (vehicles + people).max(1) as f32);
+    let part = (handles as f32 / (vehicles + people).max(1) as f32).min(1.0);
     ((vehicles as f32 * part) as usize, (people as f32 * part) as usize)
 }
 
@@ -376,9 +348,9 @@ fn say_what_is_told(views: &mut Views, guests: &[crate::coop::FarGuest], now_ms:
             rings[which].away_m.push(on_the_map(word.pos, guest.at));
         }
         tracing::info!(
-            "online, the world as player {:08x} is told of it: {} (0-50/50-100/100-150/150-300/300-600 m/beyond); at most \
-             {:.0} kB a second for all",
-            view.guest, rings.map(|r| r.says()).join(", "), views.line.most / 1_000.0,
+            "online, the world as player {:08x} is told of it: {} (0-50/50-100/100-150/150-300/300-600 m/beyond); what is \
+             far {:.1} times less often than ever",
+            view.guest, rings.map(|r| r.says()).join(", "), views.slow,
         );
     }
 }
@@ -458,7 +430,7 @@ mod leonida_all_tests {
         cars.iter().for_each(|car| fake_title::set_model(*car, 11));
         let not = NotTold { vehicles: &[], people: &[], places: &[], models: &[], own_model: 5, driven: &[] };
         let guest = crate::coop::FarGuest { id: 9, at: HOST, room: 900, all: Some(ROOM) };
-        let mut views = Views { load: 1.0, ..Views::default() };
+        let mut views = Views { slow: 1.0, ..Views::default() };
         let mut said: Vec<(u64, Vec<u32>)> = Vec::new();
         for ms in (1_000..41_000).step_by(100) {
             if ms % 200 == 0 {
@@ -483,6 +455,99 @@ mod leonida_all_tests {
         };
         assert!((100..240).step_by(7).all(|car| times(car, 0, 6_000) == 3 && times(car, 6_000, 40_000) <= 2));
         assert!(times(200, 40_000, 41_000) >= 1, "it was put elsewhere");
+    }
+
+    /// The session was in use when a parked car, somebody and the list were to be said: all of it is said at the next step,
+    /// and not a third of a second later, or a second for the list.
+    #[test]
+    fn what_did_not_go_out_is_said_at_the_next_step() {
+        let t = title();
+        t.player(HOST);
+        for (kind, model, x) in [(Kind::Vehicle, 11, 20.0), (Kind::Ped, 14, 25.0)] {
+            fake_title::set_model(t.make(kind, [HOST[0] + x, HOST[1], HOST[2]]), model);
+        }
+        let not = NotTold { vehicles: &[], people: &[], places: &[], models: &[], own_model: 5, driven: &[] };
+        let guest = crate::coop::FarGuest { id: 9, at: HOST, room: 900, all: Some(ROOM) };
+        let mut views = Views { slow: 1.0, ..Views::default() };
+        for _ in 0..2 {
+            views.look(BASE, &t.table, HOST, &not);
+        }
+        views.choose(&guest, HOST, 1_000, &not);
+        let said = |news: &crate::coop::StreetNews| (news.cars.len(), news.people.len(), news.states.len(), news.named.is_some());
+        let first = views.news(BASE, &t.table, &guest, 1_000);
+        assert_eq!(said(&first), (1, 1, 1, true));
+        views.was_not_said(guest.id, &first);
+        assert_eq!(said(&views.news(BASE, &t.table, &guest, 1_100)), (1, 1, 1, true));
+        assert_eq!(said(&views.news(BASE, &t.table, &guest, 1_200)), (0, 0, 0, false), "it went out");
+    }
+
+    /// Six hundred things around a host whose game hitches again and again, who walks along the parked cars with a guest
+    /// behind; one word in thirty is lost, and one step in fifty finds the session in use. In three minutes nobody goes at the
+    /// guest's but who went at the host's, and nobody comes there but who came.
+    #[test]
+    fn nobody_goes_at_the_guests_but_who_went_at_the_hosts() {
+        let t = title();
+        t.player(HOST);
+        let mut dice = 4_711u64;
+        let mut roll = move |most: f32| {
+            dice = dice.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (dice >> 40) as f32 / (1u64 << 24) as f32 * most
+        };
+        let mut make = |kind, model, x: f32, y: f32| {
+            let one = t.make(kind, [HOST[0] + x, HOST[1] + y, HOST[2]]);
+            fake_title::set_model(one, model);
+            one
+        };
+        // Two rows of parked cars along the way they walk, others in the streets around, and people.
+        let mut parked: Vec<u64> = (0..120).map(|i| make(Kind::Vehicle, 11, (i / 2) as f32 * 6.0, if i % 2 == 0 { 1.2 } else { -1.2 })).collect();
+        parked.extend((0..160).map(|_| make(Kind::Vehicle, 11, 20.0 + roll(460.0), 20.0 + roll(300.0))));
+        let mut goes: Vec<u64> = (0..60).map(|_| make(Kind::Vehicle, 12, roll(250.0), 10.0 + roll(200.0))).collect();
+        (0..260).for_each(|_| _ = make(Kind::Ped, 14, roll(260.0), 5.0 + roll(100.0)));
+        let mut views = Views { slow: 1.0, ..Views::default() };
+        let (mut there, mut made, mut gone) = (std::collections::BTreeSet::<u32>::new(), 0usize, 0usize);
+        let (mut came, mut went, mut slowest) = (600usize, 0usize, 1.0f32);
+        for (step, ms) in (1_000..181_000u64).step_by(100).enumerate() {
+            let s = step as f32 / 10.0;
+            for (i, car) in goes.iter().enumerate() {
+                let is = fake_title::place(*car);
+                let speed = if (step / 80 + i) % 2 == 0 { 11.0 } else { -11.0 };
+                fake_title::set_place(*car, [is[0] + speed * 0.1, is[1], is[2]]);
+                fake_title::set_speed_of(*car, [speed, 0.0, 0.0]);
+            }
+            // Every second one is taken away by the title, and one comes.
+            if step % 10 == 9 && step < 1_750 {
+                fake_title::remove(goes.remove(0));
+                goes.push(make(Kind::Vehicle, 12, roll(250.0), 10.0 + roll(200.0)));
+                (came, went) = (came + 1, went + 1);
+            }
+            let host = [HOST[0] + 1.4 * s, HOST[1], HOST[2]];
+            let eye = [host[0] - 8.0, host[1], host[2]];
+            let not = NotTold {
+                vehicles: &[], people: &[], places: &[(host, 2.6), (eye, 2.6)], models: &[], own_model: 5, driven: &[],
+            };
+            let guest = crate::coop::FarGuest { id: 9, at: eye, room: 900, all: Some(ROOM) };
+            if step % 2 == 0 {
+                views.look(BASE, &t.table, host, &not);
+                views.choose(&guest, host, ms, &not);
+            }
+            views.weigh(if (step / 50) % 4 == 3 { 9_000.0 } else { 1_400.0 }, ms);
+            slowest = slowest.max(views.slow);
+            let news = views.news(BASE, &t.table, &guest, ms);
+            if step % 50 == 49 {
+                views.was_not_said(guest.id, &news);
+                continue;
+            }
+            for word in news.cars.iter().chain(&news.people).filter(|_| roll(30.0) >= 1.0) {
+                made += usize::from(there.insert(word.net_id));
+            }
+            if let Some((cars, people, _)) = news.named.filter(|_| roll(30.0) >= 1.0) {
+                let before = there.len();
+                there.retain(|id| cars.contains(id) || people.contains(id));
+                gone += before - there.len();
+            }
+        }
+        assert!(slowest > 2.0, "the host's game hitched: {slowest}");
+        assert_eq!((made, gone, there.len()), (came, went, 600));
     }
 
     /// With less room what goes is told first, then what is parked by how far it is, and the boats last.
@@ -523,35 +588,6 @@ mod leonida_all_tests {
         }
         // Some were left out: around the guest, and no further than those that were told.
         assert_eq!(nothing_parks_where(HOST, ([1_000.0, 1_000.0], 600.0), 140.0), (HOST, 140.0));
-    }
-
-    /// The line is given more while it is used and nothing is lost, and less at once when it is full.
-    #[test]
-    fn the_line_grows_while_it_carries_and_yields_at_once() {
-        let mut line = Line::default();
-        let mut came = 0;
-        let mut second = |line: &mut Line, s: u64, rtt, lost: u64, bytes: f32| {
-            came += 30;
-            line.now = LineNow { rtt_ms: rtt, came, lost: line.was.lost + lost };
-            line.follow(bytes, s * 1_000)
-        };
-        // Not known, or not used: today's.
-        (0..5).for_each(|s| assert_eq!(second(&mut line, s, None, 0, 60_000.0), LINE_BYTES));
-        (5..9).for_each(|s| assert_eq!(second(&mut line, s, Some(40), 0, 20_000.0), LINE_BYTES));
-        let mut most = LINE_BYTES;
-        for s in 10..30 {
-            // (A little more or less there and back, and one lost now and then.)
-            most = second(&mut line, s, Some(40 + (s % 4) as u32 * 5), u64::from(s % 7 == 0), most);
-        }
-        assert_eq!(most, LINE_MOST);
-        let less = second(&mut line, 31, Some(140), 0, most);
-        assert_eq!(less, LINE_MOST * LINE_YIELDS);
-        assert_eq!(second(&mut line, 32, Some(40), 0, less), less, "and not more again at once");
-        let less = second(&mut line, 33, Some(40), 6, less);
-        assert!(less < LINE_MOST * 0.4);
-        // A line that is full whatever is said: as much as ever.
-        (34..60).for_each(|s| assert!(second(&mut line, s, Some(300), 9, 60_000.0) >= LINE_BYTES));
-        assert_eq!(line.most, LINE_BYTES);
     }
 
     fn slot(net_id: u32, is_veh: bool, entity: u64, x: f32) -> CoopWorldSyncSlot {
@@ -600,7 +636,7 @@ mod leonida_all_tests {
         t.table.leonida_set_rva("script_handles", 0);
         let mut room = |held| {
             fake_title::set_held_by_scripts(held);
-            room_for_all(BASE, &t.table, [100, 50], 1.0)
+            room_for_all(BASE, &t.table, [100, 50])
         };
         assert_eq!((room(46), room(280), room(300)), ((540, 304), (540, 70), (540, 50)));
         assert_eq!(room(345), (100, 50));
@@ -665,13 +701,12 @@ mod leonida_all_tests {
         fake_title::set_taken(&t.table, true, 480);
         fake_title::set_taken(&t.table, false, 300);
         // (The tests' title has room for four hundred handles, of which a quarter is left to it.)
-        let (vehicles, people) = room_for_all(BASE, &t.table, [380, 215], 1.0);
+        let (vehicles, people) = room_for_all(BASE, &t.table, [380, 215]);
         assert!((290..=300).contains(&(vehicles + people)) && vehicles > people, "{vehicles} {people}");
         t.table.leonida_set_rva("script_handles", 0);
-        assert_eq!(room_for_all(BASE, &t.table, [380, 215], 1.0), (450, 365));
-        assert_eq!(room_for_all(BASE, &t.table, [380, 215], 0.5), (225, 182));
-        assert_eq!(room_for_all(BASE, &t.table, [0, 0], 1.0), (70, 150));
+        assert_eq!(room_for_all(BASE, &t.table, [380, 215]), (450, 365));
+        assert_eq!(room_for_all(BASE, &t.table, [0, 0]), (70, 150));
         fake_title::set_taken(&t.table, true, 650);
-        assert_eq!(room_for_all(BASE, &t.table, [0, 0], 1.0).0, 0);
+        assert_eq!(room_for_all(BASE, &t.table, [0, 0]).0, 0);
     }
 }

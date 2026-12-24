@@ -9,6 +9,11 @@
 //
 // No script handle is asked of the title for any of this: it has only so many. A thing's speed is found from its places.
 //
+// Who throws is seen to: a player who draws back their arm is said to aim, and to fire as the arm goes ([`Throwing`]); the
+// title says neither of who throws. Their character here turns to where they throw before that ([`faces_the_throw`]) and
+// does what the title has one do that is told to shoot with such a thing in its hand. What it lets go goes at once
+// (`leonida_air.rs`): the picture of the true one leaves its hand instead.
+//
 // `LEONIDA_ONLINE_THROWN=0`: only what the character of a friend throws by itself is seen, for 0.4 s, as before.
 
 use menyoo_mp_proto::burns::{MAX_THROWN, THROWN_FALLS, THROWN_RESTS, Thrown as SaidThrown};
@@ -34,6 +39,10 @@ const UNHEARD_MS: u32 = 1_500;
 /// What was foreseen wrong - it hit a wall there - fades within about this long, unless it is this much.
 const FADES_S: f32 = 0.06;
 const JUMPS_M: f32 = 5.0;
+/// It has flown for some time already when it is heard of: it leaves the hand of their character, this near, and is on its
+/// way within about this long.
+const FROM_HAND_M: f32 = 6.0;
+const FROM_HAND_S: f32 = 0.12;
 /// Shown up to this far, so many at once.
 const SHOWN_WITHIN_M: f32 = 200.0;
 const SHOWN_MOST: usize = 24;
@@ -147,8 +156,17 @@ struct TheirThrown {
     uid: u32,
     picture: Picture,
     tries: u8,
-    /// Where it is shown.
+    /// Where it is, and how far off that it is shown at first, and for how long it has been known.
     at: [f32; 3],
+    from_hand: [f32; 3],
+    known_s: f32,
+}
+
+impl TheirThrown {
+    /// How much of the way back to the hand it is shown at now.
+    fn towards_hand(&self) -> f32 {
+        (-self.known_s / FROM_HAND_S).exp()
+    }
 }
 
 /// What asking the title for an object came to.
@@ -174,6 +192,8 @@ trait Sky {
     fn hold(&mut self, object: u64, on: bool);
     fn place(&mut self, object: u64, at: [f32; 3], turn: [f32; 3], vel: [f32; 3]);
     fn take_away(&mut self, object: u64);
+    /// The hand of the character that stands for a friend.
+    fn hand(&self, peer: u32) -> Option<[f32; 3]>;
 }
 
 #[derive(Default)]
@@ -206,6 +226,7 @@ impl ThrownThings {
                 }
                 None => {
                     self.last_id = self.last_id.wrapping_add(1).max(1);
+                    LEFT_THE_HAND_MS.store(now_ms, Ordering::Relaxed);
                     OwnThrown {
                         object: f.object,
                         number,
@@ -255,11 +276,16 @@ impl ThrownThings {
             let i = self.theirs.iter().position(|t| (t.peer, t.id) == (*peer, s.id)).unwrap_or_else(|| {
                 self.last_uid = self.last_uid.wrapping_add(1) & !THROWN_UID;
                 let uid = self.last_uid | THROWN_UID;
-                self.theirs.push(TheirThrown { peer: *peer, id: s.id, uid, picture: Picture::Wanted, tries: 0, at });
+                let flies = s.flags & THROWN_RESTS == 0;
+                let hand = sky.hand(*peer).filter(|hand| flies && length(minus(*hand, at)) <= FROM_HAND_M);
+                let from_hand = hand.map_or([0.0; 3], |hand| minus(hand, at));
+                let one = TheirThrown { peer: *peer, id: s.id, uid, picture: Picture::Wanted, tries: 0, at, from_hand, known_s: 0.0 };
+                self.theirs.push(one);
                 self.theirs.len() - 1
             });
             let room = self.theirs.iter().filter(|t| matches!(t.picture, Picture::Asked(_) | Picture::There { .. })).count();
             let t = &mut self.theirs[i];
+            t.known_s += dt_s;
             match t.picture {
                 Picture::Over => {}
                 Picture::Asked(since) if tick.saturating_sub(since) < MADE_WITHIN => t.at = at,
@@ -268,7 +294,7 @@ impl ThrownThings {
                 Picture::Wanted | Picture::Refused(_) if room >= SHOWN_MOST => {}
                 Picture::Wanted | Picture::Refused(_) => {
                     t.at = at;
-                    let asked = sky.make(t.uid, s, at);
+                    let asked = sky.make(t.uid, s, along(at, t.from_hand, t.towards_hand()));
                     t.tries += u8::from(matches!(asked, AskedFor::Refused | AskedFor::Later));
                     t.picture = match asked {
                         AskedFor::Loads => Picture::Wanted,
@@ -282,16 +308,17 @@ impl ThrownThings {
                     let off = minus(along(t.at, vel, dt_s), at);
                     let left = if length(off) < JUMPS_M { (-dt_s / FADES_S).exp() } else { 0.0 };
                     t.at = along(at, off, left);
+                    let shown = along(t.at, t.from_hand, t.towards_hand());
                     let lies = s.flags & THROWN_RESTS != 0;
                     if held && !lies {
                         sky.hold(object, false);
                     }
                     // It runs into nothing, the ground neither, and has its weight: where it truly is counts.
-                    let truly_off = sky.at(object).is_none_or(|is| length(minus(is, t.at)) > BACK_FROM_M);
+                    let truly_off = sky.at(object).is_none_or(|is| length(minus(is, shown)) > BACK_FROM_M);
                     if !lies || truly_off {
-                        sky.place(object, t.at, s.turn, vel);
+                        sky.place(object, shown, s.turn, vel);
                     }
-                    let settled = lies && length(minus(t.at, at)) < 0.001;
+                    let settled = lies && length(minus(shown, at)) < 0.001;
                     if settled && !held {
                         sky.hold(object, true);
                     }
@@ -385,6 +412,106 @@ impl Sky for TheTitle<'_, '_> {
 
     fn take_away(&mut self, object: u64) {
         take_away(self.0.base, self.0.rvas, object);
+    }
+
+    fn hand(&self, peer: u32) -> Option<[f32; 3]> {
+        let i = STAND_FOR.iter().position(|p| peer != 0 && p.load(Ordering::Acquire) == peer)?;
+        let (base, rvas, character) = (self.0.base, self.0.rvas, STAND_FOR_THE_OTHERS[i].load(Ordering::Acquire));
+        if character <= 0x10000 || !trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, character) {
+            return None;
+        }
+        let place = |entity| trainer::read_entity_basis_and_pos(entity, rvas).map(|(_, _, _, p)| p);
+        let is = place(character)?;
+        let holds = held_weapon_object(base, rvas, character).and_then(place).filter(|h| length(minus(*h, is)) < 2.5);
+        Some(holds.unwrap_or([is[0], is[1], is[2] + SHOULDER_M]))
+    }
+}
+
+/// The hand that throws is about this high over a character's place, if it holds nothing by then.
+const SHOULDER_M: f32 = 0.6;
+
+/// When something of this player's was last seen leaving their hand (`hook_monotonic_ms`), 0 for never.
+static LEFT_THE_HAND_MS: AtomicU64 = AtomicU64::new(0);
+
+/// How this player throws, from one update to the next. The title says of nobody who throws that they aim, or that they
+/// fire: the arm goes when the trigger is let go, and the thing leaves the hand some tenths of a second later.
+#[derive(Clone, Copy, Debug, Default)]
+struct Throwing {
+    pulled: bool,
+    arm_goes_ms: u64,
+}
+
+/// What the others are to be told of it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Throws {
+    aims: bool,
+    fires: bool,
+}
+
+/// The arm is said to go for this long, and they are said to look there for this long after it went, or after the thing
+/// left the hand: the character needs it for the whole movement.
+const ARM_GOES_MS: u64 = 200;
+const LOOKS_THERE_MS: u64 = 900;
+
+impl Throwing {
+    /// `holds`: there is a thing to throw in the hand. `pulls`, `aims`: the trigger, and the sight. `left_ms`: when one last
+    /// left the hand.
+    fn goes_on(&mut self, holds: bool, pulls: bool, aims: bool, left_ms: u64, now_ms: u64) -> Throws {
+        let within = |since: u64, ms: u64| since != 0 && now_ms.saturating_sub(since) < ms;
+        if self.pulled && !pulls && holds {
+            self.arm_goes_ms = now_ms;
+        }
+        self.pulled = pulls && (holds || self.pulled);
+        // (Thrown some other way: it is out of the hand, so the arm went.)
+        if within(left_ms, ARM_GOES_MS) && !within(self.arm_goes_ms, LOOKS_THERE_MS + ARM_GOES_MS) {
+            self.arm_goes_ms = left_ms;
+        }
+        let looks = within(self.arm_goes_ms, LOOKS_THERE_MS) || within(left_ms, LOOKS_THERE_MS) && self.arm_goes_ms != 0;
+        Throws { aims: holds && (pulls || aims) || looks, fires: within(self.arm_goes_ms, ARM_GOES_MS) }
+    }
+}
+
+/// This player, at this update: `chosen` is the weapon they have chosen, `in_hand` whether it is in their hand. And whether
+/// a thing to throw is.
+fn own_throw(base: u64, rvas: &RvaTable, ped: u64, chosen: u32, in_hand: bool, now_ms: u64) -> (Throws, bool) {
+    static THROWING: Mutex<Throwing> = Mutex::new(Throwing { pulled: false, arm_goes_ms: 0 });
+    let mut throwing = THROWING.lock().unwrap_or_else(|e| e.into_inner());
+    if !thrown_are_shared() || !is_to_throw(base, rvas, chosen) {
+        *throwing = Throwing::default();
+        return (Throws::default(), false);
+    }
+    // (Drawn back, it is in the title's list and no more what the character holds.)
+    let holds = in_hand || {
+        let me = title_word(base, rvas, rvas.ped_pool, ped);
+        all_that_is_thrown(base, rvas).iter().any(|(f, marks)| Some(f.by) == me && marks & (IS_OUT | IS_OVER) == 0)
+    };
+    let left_ms = LEFT_THE_HAND_MS.load(Ordering::Relaxed);
+    let was = throwing.arm_goes_ms;
+    let throws = throwing.goes_on(holds, input_fire_held(), input_aim_held(), left_ms, now_ms);
+    if throwing.arm_goes_ms != was {
+        let how = if throwing.arm_goes_ms == left_ms { "it had left the hand" } else { "the trigger was let go" };
+        tracing::info!(target: "leonida_coop::meter", "online: this player throws, as the others are told: {how}");
+    }
+    (throws, holds)
+}
+
+/// A bottle, a grenade, a charge.
+fn is_to_throw(base: u64, rvas: &RvaTable, weapon: u32) -> bool {
+    rvas.wep_group_thrown != 0 && weapon_group(base, rvas, weapon) == rvas.wep_group_thrown
+}
+
+/// The character `ped` of a friend who holds `weapon` and aims at `to`: with a thing to throw in its hand it is turned there
+/// at once. (One that aims where it stands is left to the title, which turns it with a gun, and it stood there with its
+/// back to where it threw.)
+fn faces_the_throw(base: u64, rvas: &RvaTable, ped: u64, weapon: u32, to: [f32; 3], dt_s: f32) {
+    if !thrown_are_shared() || !is_to_throw(base, rvas, weapon) {
+        return;
+    }
+    let Some((_, _, _, is)) = trainer::read_entity_basis_and_pos(ped, rvas) else { return };
+    let [x, y, _] = minus(to, is);
+    if x.hypot(y) > 0.5 {
+        let goes = read_entity_velocity_direct(base, rvas, ped).unwrap_or([0.0; 3]);
+        move_coop_entity_smooth_3d(base, rvas, ped, rvas.ped_pool, is, (-x).atan2(y).to_degrees(), 0.0, 0.0, goes, dt_s);
     }
 }
 
@@ -497,6 +624,7 @@ mod leonida_thrown_tests {
         placed: usize,
         /// What it answers instead of making it at once.
         answers: Option<AskedFor>,
+        hand: Option<[f32; 3]>,
     }
 
     impl Sky for Fake {
@@ -539,6 +667,175 @@ mod leonida_thrown_tests {
             self.there.retain(|t| t.0 != object);
             self.gone.push(object);
         }
+
+        fn hand(&self, _: u32) -> Option<[f32; 3]> {
+            self.hand
+        }
+    }
+
+    /// A bottle at 18 m/s, heard of when it is two metres away already.
+    #[test]
+    fn it_leaves_the_hand_of_who_threw_it() {
+        let hand = [ME[0] + 5.0, ME[1], ME[2] + 0.6];
+        let mut shown = |known: Option<[f32; 3]>| {
+            let (mut things, mut sky) = (ThrownThings::default(), Fake { hand: known, ..Fake::default() });
+            let flies = |s: f32| SaidThrown {
+                id: 1,
+                flags: THROWN_FALLS,
+                model: 0xB0,
+                weapon: 5,
+                pos: [hand[0] + 18.0 * s, hand[1], hand[2] + 3.0 * s - FALL_M_S2 * s * s / 2.0],
+                vel: [18.0, 0.0, 3.0 - FALL_M_S2 * s],
+                turn: [0.0; 3],
+            };
+            (0..30u64).map(|tick| {
+                let s = 0.11 + 0.016 * tick as f32;
+                things.show(&mut sky, &[(FRIEND, 0, flies(s))], ME, tick, 0.016);
+                (length(minus(sky.there[0].2, hand)), length(minus(sky.there[0].2, flies(s).pos)))
+            }).collect::<Vec<_>>()
+        };
+        let all = shown(Some(hand));
+        assert!(all[1].0 < 1.0, "first seen {} m from the hand", all[1].0);
+        assert!(all.windows(2).all(|w| w[1].0 > w[0].0 && w[1].0 - w[0].0 < 0.7), "on its way without a jump: {all:?}");
+        assert!(all.last().unwrap().1 < 0.05, "and then where theirs is");
+        // Whoever threw it is not here, or stands elsewhere by now: it is where it is.
+        for known in [None, Some([hand[0] - 30.0, hand[1], hand[2]])] {
+            assert!(shown(known).iter().all(|m| m.1 < 0.05));
+        }
+    }
+
+    /// They look where they throw from when the arm is drawn back until the thing is well away, and the arm goes once.
+    #[test]
+    fn who_throws_is_said_to_aim_and_to_fire_as_the_arm_goes() {
+        // Half a second of the trigger, let go at 1 500 ms; the thing leaves the hand at 1 800 and with it what is held.
+        let mut throwing = Throwing::default();
+        let mut told = Vec::new();
+        for now_ms in (1_000..4_000u64).step_by(16) {
+            let (holds, left_ms) = (now_ms < 1_800, if now_ms >= 1_800 { 1_800 } else { 0 });
+            told.push((now_ms, throwing.goes_on(holds, (1_016..1_500).contains(&now_ms), false, left_ms, now_ms)));
+        }
+        let span = |what: fn(&Throws) -> bool| {
+            let all: Vec<u64> = told.iter().filter(|t| what(&t.1)).map(|t| t.0).collect();
+            (all[0], *all.last().unwrap(), all.len() as u64 * 16)
+        };
+        let (from, until, whole) = span(|t| t.aims);
+        assert!(from < 1_040 && (2_600..2_750).contains(&until) && whole > until - from, "{from} {until} {whole}");
+        let (from, until, whole) = span(|t| t.fires);
+        assert!((1_496..1_530).contains(&from) && until < 1_750 && whole > until - from, "once: {from} {until} {whole}");
+        // With the sight up they aim for as long as that is; one that was thrown in a way not seen here is told too.
+        let mut throwing = Throwing::default();
+        assert_eq!(throwing.goes_on(true, false, true, 0, 5_000), Throws { aims: true, fires: false });
+        assert_eq!(throwing.goes_on(true, false, false, 0, 5_016), Throws::default());
+        assert_eq!(throwing.goes_on(false, false, false, 5_030, 5_032), Throws { aims: true, fires: true });
+        assert_eq!(throwing.goes_on(false, false, false, 5_030, 5_300), Throws { aims: true, fires: false });
+        assert_eq!(throwing.goes_on(false, false, false, 5_030, 7_000), Throws::default());
+        // The trigger of something else, let go with a grenade in the hand by then, throws nothing.
+        let mut throwing = Throwing::default();
+        assert_eq!(throwing.goes_on(false, true, false, 0, 9_000), Throws::default());
+        assert_eq!(throwing.goes_on(true, false, false, 0, 9_016), Throws::default());
+    }
+
+    const BOTTLE: u32 = 0xB077;
+    const PISTOL: u32 = 0x6370;
+    /// What shoots smoke.
+    const SMOKE_GUN: u32 = 0x5304;
+
+    /// A table with these three weapons in it: the title's group of each, and the kind of its harm.
+    fn with_weapons(table: &RvaTable) -> RvaTable {
+        const THROWN: u32 = 0x5C4C_5883;
+        static ALL: OnceLock<[usize; 3]> = OnceLock::new();
+        extern "system" fn info(hash: u32) -> u64 {
+            [BOTTLE, PISTOL, SMOKE_GUN].iter().position(|w| *w == hash).map_or(0, |i| ALL.get().unwrap()[i] as u64)
+        }
+        ALL.get_or_init(|| {
+            [(THROWN, 8u32), (0x1111, 4), (0x2222, 15)].map(|(group, harm)| {
+                let block = |words: usize| Box::leak(vec![0u64; words].into_boxed_slice());
+                let (info, of, modes, mode, does) = (block(0x24), block(8), block(1), block(3), block(4));
+                of[0x28 / 8] = u64::from(group) << 32;
+                does[3] = u64::from(harm) << 32;
+                mode[2] = does.as_ptr() as u64;
+                modes[0] = mode.as_ptr() as u64;
+                (info[0x10 / 8], info[0x110 / 8], info[0x118 / 8]) = (of.as_ptr() as u64, modes.as_ptr() as u64, 1);
+                info.as_ptr() as usize
+            })
+        });
+        let base = super::fake_title::BASE;
+        RvaTable { fn_get_weapon_info: info as *const () as u64 - base, wep_group_thrown: THROWN, ..table.clone() }
+    }
+
+    /// The character of a friend who throws a bottle: it does the throwing too, and nothing of its own bursts here.
+    #[test]
+    fn a_character_throws_with_its_player_and_its_own_bottle_bursts_nowhere() {
+        use super::fake_air::{sky, throws};
+        use super::fake_title::{BASE, Kind, title};
+        let mut t = title();
+        sky(&mut t);
+        let table = with_weapons(&t.table);
+        let fires = |weapon| flags_for_character(BASE, &table, crate::coop::ACT_FIRE, weapon) & crate::coop::ACT_FIRE != 0;
+        assert_eq!([BOTTLE, PISTOL, SMOKE_GUN].map(fires), [true, false, false]);
+        let (_, friend) = (t.player(ME), t.make(Kind::Ped, off(60.0)));
+        note_who_stands_for_the_others([(FRIEND, friend)].into_iter());
+        let word = title_word(BASE, &table, table.ped_pool, friend).unwrap();
+        let [bottle, stone] = [BOTTLE, PISTOL].map(|weapon| {
+            let object = t.make(Kind::Object, off(59.0));
+            throws(object, word, weapon);
+            object
+        });
+        step_the_air(BASE, &table, ME, 1_000);
+        assert_eq!(t.deleted(), [bottle], "at once, though its player's is not shown yet");
+        assert!(t.live(stone));
+        note_who_stands_for_the_others(std::iter::empty());
+        THEIRS_IN_THE_AIR.lock().unwrap().clear();
+    }
+
+    /// It stood there with its back to where it threw: the title turns one that aims a gun, and it was left to the title.
+    #[test]
+    fn a_character_turns_to_where_its_player_throws_before_the_arm_goes() {
+        use super::fake_title::{BASE, Kind, title, turn_to};
+        let t = title();
+        let table = with_weapons(&t.table);
+        let friend = t.make(Kind::Ped, off(10.0));
+        let looks = || {
+            let (r, f, u, _) = trainer::read_entity_basis_and_pos(friend, &table).unwrap();
+            extract_yaw_pitch_roll_from_basis(r, f, u).0
+        };
+        // Headings grow counter-clockwise from +Y: 12 m to their west is at 90 degrees.
+        for (was, to, is_to_look) in [(0.0, off(-2.0), 90.0), (-100.0, off(-2.0), 90.0), (80.0, [ME[0] + 10.0, ME[1] - 9.0, ME[2] + 4.0], 180.0)] {
+            turn_to(friend, was, 0.0, 0.0);
+            faces_the_throw(BASE, &table, friend, PISTOL, to, 0.016);
+            assert!(menyoo_mp_proto::shortest_angle_delta_deg(looks(), was).abs() < 0.1, "with a gun it is the title's");
+            (0..16).for_each(|_| faces_the_throw(BASE, &table, friend, BOTTLE, to, 0.016));
+            let off_deg = menyoo_mp_proto::shortest_angle_delta_deg(looks(), is_to_look).abs();
+            assert!(off_deg < 8.0, "a quarter of a second later {off_deg} degrees off");
+        }
+        assert!(length(minus(super::fake_title::place(friend), off(10.0))) < 0.01, "where it stands");
+    }
+
+    /// This player with a bottle that is drawn back: the title has it in its list and no more in the hand.
+    #[test]
+    fn a_player_who_throws_is_told_of_as_one() {
+        use super::fake_air::{draws_back, is_over, sky};
+        use super::fake_title::{BASE, Kind, title};
+        let mut t = title();
+        sky(&mut t);
+        let table = with_weapons(&t.table);
+        let (me, friend) = (t.player(ME), t.make(Kind::Ped, off(9.0)));
+        let word = |ped| title_word(BASE, &table, table.ped_pool, ped).unwrap();
+        let trigger = |held: u32| BRIDGE.pad_rt_u8.store(held, Ordering::Relaxed);
+        LEFT_THE_HAND_MS.store(0, Ordering::Relaxed);
+        let own = |weapon, in_hand, now_ms| own_throw(BASE, &table, me, weapon, in_hand, now_ms);
+        assert_eq!(own(BOTTLE, false, 1_000), (Throws::default(), false));
+        draws_back(t.make(Kind::Object, off(9.0)), word(friend), BOTTLE);
+        assert!(!own(BOTTLE, false, 1_016).1, "that one is a friend's");
+        let mine = draws_back(t.make(Kind::Object, ME), word(me), BOTTLE);
+        trigger(255);
+        assert_eq!(own(PISTOL, true, 1_032), (Throws::default(), false), "a gun is told of as before");
+        assert_eq!(own(BOTTLE, false, 1_048), (Throws { aims: true, fires: false }, true));
+        trigger(0);
+        assert_eq!(own(BOTTLE, false, 1_064), (Throws { aims: true, fires: true }, true));
+        is_over(mine);
+        assert_eq!(own(BOTTLE, false, 1_500), (Throws { aims: true, fires: false }, false));
+        assert_eq!(own(BOTTLE, false, 2_500), (Throws::default(), false));
     }
 
     fn off(x: f32) -> [f32; 3] {
