@@ -262,6 +262,16 @@ fn moment_of_own_place(rt: &mut CoopRuntime, now_ms: u64, local: &LocalCoopFrame
     rt.moments.of(now_ms as u32, title, pos, local.vel, takes_ms)
 }
 
+/// The time of the places of the host's street that this very update read, for the thread that tells of them a little later:
+/// asked by then, it was that of the next update, or none; two pictures had one time, and a guest throws the second away.
+pub(crate) fn leonida_moment_of_streets(cars: impl Iterator<Item = (u32, [f32; 3], [f32; 3])>) -> u32 {
+    let now_ms = leonida_now_ms();
+    if !says_its_moment() {
+        return now_ms;
+    }
+    COOP_RUNTIME.try_lock().ok().and_then(|mut rt| rt.moments.of_the_streets(now_ms, cars)).unwrap_or(now_ms)
+}
+
 /// The time the places of the host's cars and people are said with, which this update read.
 fn moment_of_the_streets(rt: &mut CoopRuntime, now_ms: u32, vehs: &[WorldSyncEntity]) -> u32 {
     if !says_its_moment() {

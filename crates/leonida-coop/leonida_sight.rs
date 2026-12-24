@@ -154,7 +154,7 @@ pub(crate) fn streets_are_shared(host: [f32; 3], at: [f32; 3], were: bool) -> bo
 /// What one guest is told at one moment.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct StreetNews {
-    /// When the places in it were read, on the session's clock; now, if it is not said.
+    /// The time the places in it are of, on the session's clock; that of this update, if it is not said.
     pub(crate) read_ms: Option<u32>,
     pub(crate) cars: Vec<WorldSyncEntity>,
     pub(crate) people: Vec<WorldSyncEntity>,
@@ -188,11 +188,16 @@ pub(crate) fn leonida_tell_streets(to: u32, news: &StreetNews) -> Option<usize> 
     if !rt.peers.iter().any(|p| p.peer_id == to) {
         return Some(0);
     }
-    let own_speed = |c: &&WorldSyncEntity| !news.by_their_way.contains(&c.net_id);
-    let tell: Vec<WorldSyncEntity> = news.cars.iter().filter(own_speed).copied().collect();
     let says = !news.cars.is_empty() || !news.people.is_empty();
-    let at_ms = if says { moment_of_the_streets(&mut rt, now_ms, &tell) } else { now_ms };
+    let at_ms = if says && news.read_ms.is_none() {
+        let own_speed = |c: &&WorldSyncEntity| !news.by_their_way.contains(&c.net_id);
+        let tell: Vec<WorldSyncEntity> = news.cars.iter().filter(own_speed).copied().collect();
+        moment_of_the_streets(&mut rt, now_ms, &tell)
+    } else {
+        now_ms
+    };
     drop(rt);
+    let at_ms = after_the_last(to, at_ms);
     let mut packets = if says { menyoo_mp_proto::streets::encode(me, &news.cars, &news.people, at_ms) } else { Vec::new() };
     let with_places = packets.len();
     if let Some((vehicles, people, shares)) = news.named.clone() {
