@@ -215,6 +215,43 @@ mod leonida_whole_tests {
         assert!(!ANY_WAITS.load(Ordering::SeqCst));
     }
 
+    /// Things a mission or the menu made, and the vehicles the menu's effects throw: they went past the gate.
+    #[test]
+    fn things_and_the_menus_vehicles_wait_as_well() {
+        let (t, _) = fresh();
+        ASKED_OUT.lock().unwrap().clear();
+        let [thing, thrown, old, replaced, new] = [Kind::Object, Kind::Object, Kind::Vehicle, Kind::Vehicle, Kind::Vehicle]
+            .map(|kind| t.make(kind, at(20.0)));
+        [thing, thrown, old, replaced].iter().for_each(|one| fake_title::has_state(*one, 0, 12));
+        assert!(!destroy_spooner_entity_by_kind_safe(BASE, &t.table, thing, 3));
+        take_away(BASE, &t.table, thrown);
+        *CHAOS_VEH_RING.lock().unwrap() = Default::default();
+        let spec = |replace_old_veh| ChaosVehSpec {
+            pos: at(20.0),
+            right: [1.0, 0.0, 0.0],
+            fwd: [0.0, 1.0, 0.0],
+            paint_rgb: [0; 3],
+            paint_preset: 0,
+            replace_old_veh,
+            is_police_swap: false,
+        };
+        apply_chaos_spawned_vehicle(BASE, &t.table, old, spec(0));
+        apply_chaos_spawned_vehicle(BASE, &t.table, new, spec(replaced));
+        take_who_waited(BASE, &t.table);
+        assert_eq!(t.deleted(), [], "nothing that has no state goes");
+        [thing, thrown, old, replaced].iter().for_each(|one| fake_title::has_state(*one, 12, 12));
+        take_who_waited(BASE, &t.table);
+        let mut gone = t.deleted();
+        gone.sort_unstable();
+        let mut whole = vec![thing, replaced];
+        whole.sort_unstable();
+        assert_eq!(gone, whole);
+        // (The one in the air is asked for by its own look at each update.)
+        take_away(BASE, &t.table, thrown);
+        assert_eq!(t.deleted(), [thrown]);
+        nobody_waits();
+    }
+
     #[test]
     fn who_is_never_put_in_the_world_counts_as_whole_in_the_end() {
         let (mut all, never) = (Vec::new(), Made::NotInTheWorld);

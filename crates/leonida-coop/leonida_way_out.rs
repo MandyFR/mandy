@@ -120,9 +120,11 @@ fn take_who_waited(base: u64, rvas: &RvaTable) {
 
 fn take_who_waited_by(base: u64, rvas: &RvaTable, now_ms: u64) {
     let mut asked = Vec::new();
+    let is_thing = |ptr| trainer::is_entity_live_in_pool(base, rvas, rvas.object_pool, ptr);
     waits().retain_mut(|w| {
         // (One a player has got into since is theirs.)
-        if !still_stands(base, rvas, w.ptr, w.number) || crate::coop::is_veh_ptr_claimed_by_any_peer(w.ptr) {
+        let there = still_stands(base, rvas, w.ptr, w.number) || is_thing(w.ptr) && entity_number(rvas, w.ptr) == w.number;
+        if !there || crate::coop::is_veh_ptr_claimed_by_any_peer(w.ptr) {
             return false;
         }
         if now_ms.saturating_sub(w.since_ms) >= ASKED_AGAIN_MS {
@@ -146,7 +148,9 @@ fn take_who_waited_by(base: u64, rvas: &RvaTable, now_ms: u64) {
     });
     if !asked.is_empty() {
         let (me, mine) = (read_local_ped(base, rvas).unwrap_or(0), read_current_vehicle(base, rvas).unwrap_or(0));
-        despawn_any_entities(base, rvas, &asked, me, mine, &[]);
+        let (things, rest): (Vec<u64>, Vec<u64>) = asked.iter().partition(|ptr| is_thing(**ptr));
+        despawn_any_entities(base, rvas, &rest, me, mine, &[]);
+        things.into_iter().for_each(|thing| take_object_away(base, rvas, thing));
         // (Who was not put off again was asked of the title just now, or is not to go.)
         waits().retain(|w| w.again || !asked.contains(&w.ptr));
     }
