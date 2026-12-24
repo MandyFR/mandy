@@ -60,6 +60,9 @@ fn has_a_body(rvas: &RvaTable, entity: u64) -> bool {
 /// title is still making or already taking away, and no wagon it cannot follow. (No body at all is no hindrance here: these
 /// calls look for that. What leads nowhere is.)
 fn can_go_out_of_sight(base: u64, rvas: &RvaTable, entity: u64) -> bool {
+    if !is_at_rest(base, rvas, entity) {
+        return false;
+    }
     let body = || trainer::safe_read::<u64>((entity + rvas.entity_ph_inst) as usize);
     if rvas.entity_ph_inst != 0 && !body().is_some_and(|body| body == 0 || leonida_points_somewhere(body)) {
         return false;
@@ -73,6 +76,7 @@ fn can_go_out_of_sight(base: u64, rvas: &RvaTable, entity: u64) -> bool {
 }
 
 fn set_in_sight(base: u64, rvas: &RvaTable, entity: u64, seen: bool) {
+    keep_what_was_asked(rvas, if seen { "seen again" } else { "out of sight" }, entity);
     let hold = if seen { rvas.fn_phys_unfreeze } else { rvas.fn_phys_freeze };
     if !seen {
         apply_entity_collision_native(base, rvas, entity, false);
