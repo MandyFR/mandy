@@ -41352,7 +41352,10 @@ fn spawn_coop_peer_ped_ex(
     } else {
         0
     };
-    let (mp_comp, applied_oh) = if ped_has_metaped(base, rvas, new_ped) {
+    // Leonida: one of the host's whose outfit has no key keeps the one it was made in until the host's is put together
+    // (`leonida_clothes.rs`): another one was drawn by chance here.
+    let as_made = is_world_sync && preferred_outfit_hash == 0 && keeps_what_they_have(base, rvas, new_ped);
+    let (mp_comp, applied_oh) = if !as_made && ped_has_metaped(base, rvas, new_ped) {
         apply_metaped_outfit_for_ped(base, rvas, new_ped, preferred_oh)
     } else {
         (0, 0)
@@ -47993,6 +47996,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         keep_what_is_named(&mut ws, now_ws);
         keep_the_pinned(&mut ws, now_ws, now_mono_ms);
         dress_the_hosts_cars(base, rvas, &ws, pos, [local_veh, last_local_veh_opt.map_or(0, |(p, _)| p)]);
+        clothe_the_hosts_people(base, rvas, &mut ws, pos); // (`leonida_clothes.rs`)
     }
     if let Some(ents) = actions.world_sync_entities {
         let mut stale_ptrs: Vec<u64> = Vec::new();
@@ -48556,6 +48560,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     if ent_ptr > 0x10000 {
                         host_thing_made(false, slot.net_id);
                         slot.ent_ptr = ent_ptr;
+                        waits_for_their_clothes(base, rvas, slot, pos); // Leonida: (`leonida_clothes.rs`).
                         slot.spawned_at_tick = tick;
                         slot.last_hp = read_ped_health(base, rvas, ent_ptr)
                             .map(|(h, _)| h)
@@ -57640,6 +57645,7 @@ include!("../leonida_all_there.rs");
 include!("../leonida_pinned.rs");
 include!("../leonida_dress.rs");
 include!("../leonida_wears.rs");
+include!("../leonida_clothes.rs");
 #[cfg(test)]
 include!("../leonida_fake_title.rs");
 include!("../leonida_fake_fires.rs");

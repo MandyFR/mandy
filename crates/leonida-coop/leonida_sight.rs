@@ -431,7 +431,8 @@ pub(crate) fn leonida_take_named() -> Option<(Vec<u32>, Vec<u32>)> {
         return None;
     }
     leans().all.retain(|id, _| last.vehicles.contains(id));
-    keep_looks_of(&last.vehicles);
+    keep_looks_of(&last.vehicles, &last.people);
+    keep_clothes_of(&last.vehicles, &last.people);
     Some((last.vehicles.clone(), last.people.clone()))
 }
 

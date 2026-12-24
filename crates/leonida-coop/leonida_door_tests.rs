@@ -2065,9 +2065,10 @@ fn direct_looks_go_to_who_asks_and_a_players_own_to_all() {
     assert!(until(&mut [&mut older, &mut newer], |p| p[0].hears_us() && p[1].hears_us() && there().len() == 2));
     forget_car_looks();
     assert!(leonida_who_takes_looks().is_empty());
-    newer.send(Way::Straight(host), &AsksPacket { peer_id: OTHER, net_ids: vec![5, 6] }.encode());
+    let asked = vec![LookOf::itself(5), LookOf { net_id: 6, seat: Some(2) }];
+    newer.send(Way::Straight(host), &AsksPacket { peer_id: OTHER, all: asked.clone() }.encode());
     go(&mut [&mut older, &mut newer], 200);
-    assert_eq!(leonida_who_takes_looks(), [(OTHER, vec![5, 6])]);
+    assert_eq!(leonida_who_takes_looks(), [(OTHER, asked)]);
     assert_eq!(leonida_who_takes_looks(), [(OTHER, vec![])], "asked for once");
     let look = |net_id: u32, items: u32| CarLook { net_id, model: 7, combo: 2, items: (1..=items).collect(), ..CarLook::default() };
     let cars = [look(5, 60), look(6, 250), look(7, 0)];
@@ -2077,6 +2078,16 @@ fn direct_looks_go_to_who_asks_and_a_players_own_to_all() {
     let heard = |pal: &Pal| pal.heard.iter().filter_map(|(_, p)| CarsPacket::decode(p)).collect::<Vec<_>>();
     assert_eq!(heard(&newer).into_iter().flat_map(|p| p.cars).collect::<Vec<_>>(), cars);
     assert!(older.heard.iter().all(|(_, p)| p.get(5) != Some(&PKT_CARS)));
+    // And what the host's people wear, the same way. No guest says it of anybody.
+    let one = |net_id: u32, pieces: u32| Clothes { net_id, model: 7, pieces: (1..=pieces).map(|i| [i, 9]).collect(), ..Clothes::default() };
+    let people = [one(8, 40), one(9, 90), one(10, 0)];
+    (older.heard.clear(), newer.heard.clear());
+    assert!(leonida_tell_clothes(OTHER, &people).is_some_and(|bytes| bytes > 1_040));
+    newer.send(Way::Straight(host), &ClothesPacket { host_peer_id: OTHER, people: vec![one(8, 1)] }.encode());
+    go(&mut [&mut older, &mut newer], 200);
+    let worn = newer.heard.iter().filter_map(|(_, p)| ClothesPacket::decode(p)).flat_map(|p| p.people).collect::<Vec<_>>();
+    assert!(worn == people && older.heard.iter().all(|(_, p)| ClothesPacket::decode(p).is_none()));
+    assert!(leonida_clothes_of(LookOf::itself(8)).is_none());
     // A guest's own: the host has it, and the other guest. A host's vehicle is not a guest's to describe.
     let own = CarsPacket { host_peer_id: OTHER, cars: vec![look(PLAYERS_OWN, 9)] };
     newer.send(Way::Straight(host), &own.encode());

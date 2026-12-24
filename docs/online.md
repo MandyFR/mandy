@@ -347,6 +347,17 @@ it and not the first two dozen items. A vehicle is not seen before, for half a s
 the guest's own, or that a player had, stays as it is (`crates/leonida-coop/leonida_dress.rs`,
 `crates/leonida-mp/src/cars.rs`; `LEONIDA_ONLINE_COLOURS=0`: each game gives them what it likes).
 
+**The people wear what they wear at the host's.** Most of the title's people have an outfit with a key, and that key was
+told. Some wear one that was put together of single pieces: they stood at a guest's in an outfit by chance, with another face
+and another skin. The title keeps the recipe of each such outfit in one pool of 192: the pieces, each in its variation, and
+lists that go over all of them, as the colour of skin and hair. A guest asks for it as it hears of somebody, the host reads
+it, and the guest's title puts the same together, by the calls that dress the other players, whoever a player has to do with
+first and then the nearest, 25 loading at a time and 120 at the most; for who rides as well as for who walks. Nobody is seen
+before they are dressed, for 0.9 s at the longest, unless they are within 12 m. A piece a game does not have is left out, and
+with fewer than three in four they stay as they were made. Both logs say every ten seconds how many there are
+(`crates/leonida-coop/leonida_clothes.rs`, `crates/leonida-mp/src/clothes.rs`; `LEONIDA_ONLINE_CLOTHES=0`: an outfit by
+chance, as before).
+
 **Whom a player has to do with comes first**: whom they strike, aim at, shoot, carry or touch, who is after a player, and the
 car they stand at or are about to run into. Each game finds that out for its own player and says it to the others. They are
 on every guest's list, whatever there is room for, said at each update of the host's game, made before anybody else, and not

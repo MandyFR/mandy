@@ -9,7 +9,7 @@
 
 use menyoo_mp_proto::cars::{ASKS_MOST, AsksPacket, CarsPacket, PLAYERS_OWN};
 
-pub(crate) use menyoo_mp_proto::cars::CarLook;
+pub(crate) use menyoo_mp_proto::cars::{LookOf, CarLook};
 
 /// So often a guest asks at the most, and says that it takes looks at all.
 const LOOKS_ASKED_EVERY_MS: u64 = 60;
@@ -27,10 +27,10 @@ struct CarLooks {
     /// For a guest: what was heard, by the host's numbers; what is to be asked for, and when it was last.
     heard: std::collections::BTreeMap<u32, Arc<CarLook>>,
     any_ms: u64,
-    to_ask: Vec<u32>,
+    to_ask: Vec<LookOf>,
     asked_ms: u64,
     /// For a host: which guests take looks, when they said so last, and what they asked for since it was looked at.
-    takes: Vec<(u32, u64, Vec<u32>)>,
+    takes: Vec<(u32, u64, Vec<LookOf>)>,
     /// The vehicle this player is in, how often it is still to be said soon, and when it was last; and the other players'.
     own: Option<CarLook>,
     again: u8,
@@ -72,18 +72,19 @@ pub(crate) fn leonida_host_tells_looks() -> bool {
     all.any_ms != 0 && leonida_looks_are_told() && leonida_far_is_on()
 }
 
-/// Which of the host's vehicles this guest has no word on, the nearest first.
-pub(crate) fn leonida_ask_looks(net_ids: impl Iterator<Item = u32>) {
-    let mut all = car_looks();
-    for id in net_ids {
-        if all.to_ask.len() < LOOKS_KEPT && !all.to_ask.contains(&id) {
-            all.to_ask.push(id);
+/// What of the host's this guest has no word on, the nearest first.
+pub(crate) fn leonida_ask_looks(all: impl Iterator<Item = LookOf>) {
+    let to_ask = &mut car_looks().to_ask;
+    let mut there: std::collections::BTreeSet<LookOf> = to_ask.iter().copied().collect();
+    for one in all {
+        if to_ask.len() < LOOKS_KEPT && there.insert(one) {
+            to_ask.push(one);
         }
     }
 }
 
 /// The guests whose games take looks, and what each asked for since the last time.
-pub(crate) fn leonida_who_takes_looks() -> Vec<(u32, Vec<u32>)> {
+pub(crate) fn leonida_who_takes_looks() -> Vec<(u32, Vec<LookOf>)> {
     let now_ms = coop_now_ms();
     let mut all = car_looks();
     all.takes.retain(|t| now_ms.saturating_sub(t.1) < LOOKS_TAKEN_FOR_MS);
@@ -106,7 +107,8 @@ pub(crate) fn leonida_tell_looks(to: u32, cars: &[CarLook]) -> Option<usize> {
 /// As a guest whose host sends it a list of its own: asks for what is missing, and says now and then that it takes looks.
 fn say_asks(rt: &CoopRuntime, now_ms: u64) {
     let host = last_named().as_ref().filter(|l| now_ms.saturating_sub(l.at_ms) < NAMED_FOR_MS).map(|l| l.host);
-    let Some(host) = host.filter(|_| rt.door.is_some() && rt.mode == COOP_MODE_CLIENT && leonida_looks_are_told()) else { return };
+    let told = leonida_looks_are_told() || leonida_clothes_are_told();
+    let Some(host) = host.filter(|_| rt.door.is_some() && rt.mode == COOP_MODE_CLIENT && told) else { return };
     let mut all = car_looks();
     let every_ms = if all.to_ask.is_empty() { LOOKS_ASKED_ANYWAY_MS } else { LOOKS_ASKED_EVERY_MS };
     if all.asked_ms != 0 && now_ms.saturating_sub(all.asked_ms) < every_ms {
@@ -114,14 +116,15 @@ fn say_asks(rt: &CoopRuntime, now_ms: u64) {
     }
     all.asked_ms = now_ms.max(1);
     let some = all.to_ask.len().min(ASKS_MOST);
-    let net_ids: Vec<u32> = all.to_ask.drain(..some).collect();
+    let some: Vec<LookOf> = all.to_ask.drain(..some).collect();
     drop(all);
-    let packet = AsksPacket { peer_id: rt.local_peer_id, net_ids }.encode();
+    let packet = AsksPacket { peer_id: rt.local_peer_id, all: some }.encode();
     send_raw_to_peer_locked(rt, host, None, &packet);
 }
 
 fn hear_asks(rt: &CoopRuntime, heard: AsksPacket, now_ms: u64) {
-    if rt.peers.iter().all(|p| p.peer_id != heard.peer_id) || !leonida_looks_are_told() {
+    let told = leonida_looks_are_told() || leonida_clothes_are_told();
+    if rt.peers.iter().all(|p| p.peer_id != heard.peer_id) || !told {
         return;
     }
     let mut all = car_looks();
@@ -129,9 +132,9 @@ fn hear_asks(rt: &CoopRuntime, heard: AsksPacket, now_ms: u64) {
         Some(guest) => {
             guest.1 = now_ms;
             let room = LOOKS_KEPT.saturating_sub(guest.2.len());
-            guest.2.extend(heard.net_ids.into_iter().take(room));
+            guest.2.extend(heard.all.into_iter().take(room));
         }
-        None => all.takes.push((heard.peer_id, now_ms, heard.net_ids)),
+        None => all.takes.push((heard.peer_id, now_ms, heard.all)),
     }
 }
 
@@ -204,12 +207,13 @@ fn hear_cars(rt: &CoopRuntime, heard: CarsPacket, passes_on: bool, now_ms: u64) 
     }
 }
 
-/// With each list of the host's: of vehicles that are on it no more nothing is kept.
-fn keep_looks_of(vehicles: &[u32]) {
+/// With each list of the host's: of vehicles that are on it no more nothing is kept, and nobody is asked for who is not.
+fn keep_looks_of(vehicles: &[u32], people: &[u32]) {
     let there: std::collections::BTreeSet<u32> = vehicles.iter().copied().collect();
+    let on_foot: std::collections::BTreeSet<u32> = people.iter().copied().collect();
     let mut all = car_looks();
     all.heard.retain(|id, _| there.contains(id));
-    all.to_ask.retain(|id| there.contains(id));
+    all.to_ask.retain(|one| there.contains(&one.net_id) || one.seat.is_none() && on_foot.contains(&one.net_id));
 }
 
 /// The session is over.
@@ -238,11 +242,12 @@ pub(crate) fn leonida_their_look_for_tests(peer_id: u32, car: CarLook) {
 }
 
 #[cfg(test)]
-pub(crate) fn leonida_asked_for_tests() -> Vec<u32> {
+pub(crate) fn leonida_asked_for_tests() -> Vec<LookOf> {
     car_looks().to_ask.clone()
 }
 
 #[cfg(test)]
 pub(crate) fn leonida_forget_looks_for_tests() {
     forget_car_looks();
+    forget_clothes();
 }

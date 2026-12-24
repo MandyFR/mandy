@@ -16,6 +16,7 @@ extern crate std;
 pub mod able;
 pub mod burns;
 pub mod cars;
+pub mod clothes;
 pub mod course;
 pub mod doors;
 pub mod edge;

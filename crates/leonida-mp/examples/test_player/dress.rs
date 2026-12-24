@@ -1,10 +1,11 @@
-//! What the host's vehicles look like: what the pretend player notes of a real host's, and what the pretend host says of the
-//! cars it shows a real guest.
+//! What the host's vehicles look like and what its people wear: what the pretend player notes of a real host's, and what the
+//! pretend host says of the cars it shows a real guest.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use leonida_mp::cars::{ASKS_MOST, AsksPacket, CarLook, CarsPacket, PLAYERS_OWN};
+use leonida_mp::cars::{ASKS_MOST, LookOf, AsksPacket, CarLook, CarsPacket, PLAYERS_OWN};
+use leonida_mp::clothes::{Clothes, ClothesPacket};
 
 use crate::streets::Seen;
 
@@ -12,31 +13,53 @@ const ASKED_EVERY: Duration = Duration::from_millis(200);
 const ASKED_AGAIN: Duration = Duration::from_millis(600);
 const TOLD_EVERY: Duration = Duration::from_secs(10);
 
-/// What a host's game told this player of its vehicles' looks.
+/// What a host's game told this player of its vehicles' looks, and of its people's.
 #[derive(Default)]
 pub struct Looks {
     asked: BTreeMap<u32, Instant>,
     asked_last: Option<Instant>,
     heard: BTreeMap<u32, CarLook>,
+    worn: BTreeMap<u32, Clothes>,
     told: Option<Instant>,
+    told_worn: Option<Instant>,
 }
 
 impl Looks {
-    /// Asks for the vehicles seen whose looks are not known.
+    /// Asks for the vehicles and the people seen whose looks are not known.
     pub fn ask(&mut self, seen: &BTreeMap<u32, Seen>, me: u32, now: Instant) -> Option<Vec<u8>> {
         if self.asked_last.is_some_and(|at| now.duration_since(at) < ASKED_EVERY) {
             return None;
         }
         self.heard.retain(|id, _| seen.contains_key(id));
+        self.worn.retain(|id, _| seen.contains_key(id));
         self.asked.retain(|_, at| now.duration_since(*at) < ASKED_AGAIN);
-        let unknown = |id: &u32| !self.heard.contains_key(id) && !self.asked.contains_key(id);
-        let net_ids: Vec<u32> = seen.iter().filter(|(id, s)| s.vehicle && unknown(id)).map(|(id, _)| *id).take(ASKS_MOST).collect();
-        if net_ids.is_empty() && self.asked_last.is_some() {
+        let unknown = |id: &u32| !self.heard.contains_key(id) && !self.worn.contains_key(id) && !self.asked.contains_key(id);
+        let all: Vec<LookOf> = seen.keys().filter(|id| unknown(id)).map(|id| LookOf::itself(*id)).take(ASKS_MOST).collect();
+        if all.is_empty() && self.asked_last.is_some() {
             return None;
         }
         self.asked_last = Some(now);
-        self.asked.extend(net_ids.iter().map(|id| (*id, now)));
-        Some(AsksPacket { peer_id: me, net_ids }.encode())
+        self.asked.extend(all.iter().map(|one| (one.net_id, now)));
+        Some(AsksPacket { peer_id: me, all }.encode())
+    }
+
+    pub fn heard_clothes(&mut self, packet: &ClothesPacket, now: Instant) -> Option<String> {
+        self.worn.extend(packet.people.iter().filter(|one| one.seat.is_none()).map(|one| (one.net_id, one.clone())));
+        if self.worn.is_empty() || self.told_worn.is_some_and(|at| now.duration_since(at) < TOLD_EVERY) {
+            return None;
+        }
+        self.told_worn = Some(now);
+        let together: Vec<&Clothes> = self.worn.values().filter(|one| !one.pieces.is_empty()).collect();
+        let sum = |of: fn(&Clothes) -> usize| together.iter().map(|one| of(one)).sum::<usize>() / together.len().max(1);
+        Some(format!(
+            "tenues : {} passants dits, {} avec une clé, {} composées de {} pièces ({} au plus) et {} listes",
+            self.worn.len(),
+            self.worn.values().filter(|one| one.pieces.is_empty() && one.outfit != 0).count(),
+            together.len(),
+            sum(|one| one.pieces.len()),
+            together.iter().map(|one| one.pieces.len()).max().unwrap_or(0),
+            sum(|one| one.keys.len() + one.numbers.len()),
+        ))
     }
 
     pub fn heard(&mut self, packet: &CarsPacket, seen: usize, now: Instant) -> Option<String> {
@@ -66,7 +89,8 @@ impl Looks {
 /// the same model. So one sees by eye whether all of it is put on.
 pub fn like_the_guests(asked: &AsksPacket, own: Option<&CarLook>, model: u64, host: u32) -> Vec<Vec<u8>> {
     let Some(own) = own.filter(|own| own.model == model) else { return Vec::new() };
-    let cars: Vec<CarLook> = asked.net_ids.iter().map(|id| CarLook { net_id: *id, ..own.clone() }).collect();
+    let itself = asked.all.iter().filter(|one| one.seat.is_none());
+    let cars: Vec<CarLook> = itself.map(|one| CarLook { net_id: one.net_id, ..own.clone() }).collect();
     CarsPacket::of(host, &cars).iter().map(CarsPacket::encode).collect()
 }
 
@@ -82,14 +106,17 @@ mod tests {
         let mut looks = Looks::default();
         let asks = |looks: &mut Looks, ms| looks.ask(&seen, 9, now + Duration::from_millis(ms)).and_then(|p| AsksPacket::decode(&p));
         let first = asks(&mut looks, 0).unwrap();
-        assert_eq!(first.net_ids, [5, 6]);
+        assert_eq!(first.all, [5, 6, 7].map(LookOf::itself));
+        let one = Clothes { net_id: 7, model: 3, pieces: vec![[1, 2], [3, 4]], ..Clothes::default() };
+        let line = looks.heard_clothes(&ClothesPacket { host_peer_id: 1, people: vec![one] }, now);
+        assert!(line.is_some_and(|line| line.contains("1 passants dits, 0 avec une clé, 1 composées de 2 pièces (2 au plus) et 0 listes")));
         assert_eq!(asks(&mut looks, 300), None);
         let own = CarLook { net_id: PLAYERS_OWN, model: 3, items: vec![1, 2], ..CarLook::default() };
         assert!(like_the_guests(&first, Some(&own), 4, 1).is_empty() && like_the_guests(&first, None, 3, 1).is_empty());
-        let said = like_the_guests(&AsksPacket { net_ids: vec![5], ..first }, Some(&own), 3, 1);
+        let said = like_the_guests(&AsksPacket { all: vec![LookOf::itself(5)], ..first }, Some(&own), 3, 1);
         let said = CarsPacket::decode(&said[0]).unwrap();
         assert_eq!((said.cars[0].net_id, said.cars[0].items.as_slice()), (5, &[1, 2][..]));
         assert!(looks.heard(&said, 2, now).is_some_and(|line| line.contains("1 véhicules dits sur 2, 2 pièces chacun")));
-        assert_eq!(asks(&mut looks, 700).map(|p| p.net_ids), Some(vec![6]));
+        assert_eq!(asks(&mut looks, 700).map(|p| p.all), Some(vec![LookOf::itself(6)]));
     }
 }
