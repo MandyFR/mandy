@@ -43,7 +43,35 @@ fn who_is_dead(base: u64, rvas: &RvaTable) -> Vec<(u32, u16)> {
     dead.into_iter().collect()
 }
 
+/// The host's side: who is hurt in its cars, by the number of each, and how many hundredths of their health are left.
+fn who_is_hurt(base: u64, rvas: &RvaTable) -> Vec<(u32, u8)> {
+    let left = |one: &Rides| {
+        let there = still_stands(base, rvas, one.ped, one.number) && !is_ped_dead_safe(base, rvas, one.ped);
+        let (is, most) = read_ped_health(base, rvas, one.ped).filter(|(_, most)| there && *most > 1.0)?;
+        let left = (is / most * 100.0).round().clamp(1.0, 100.0) as u8;
+        (left < 100).then_some((crate::coop::number_of(one.car, one.seat), left))
+    };
+    rides().iter().filter_map(left).collect()
+}
+
 // ---- A guest's side ----
+
+/// The host's word that somebody has so many hundredths of their health left: whether that is one who sits in one of its cars
+/// here. They have no more than that then.
+fn hurts_a_rider(base: u64, rvas: &RvaTable, who: u32, left: u8) -> bool {
+    let is_meant = |car: u32, seat: u8| crate::coop::number_of(car, seat) == who;
+    let driver = drivers_here().iter().find(|d| is_meant(d.0, 0)).map(|d| d.2);
+    let Some(ped) = driver.or_else(|| passengers().iter().find(|p| is_meant(p.0, p.2)).map(|p| p.3)) else { return false };
+    let can_be = left != 0 && !is_ped_dead_safe(base, rvas, ped) && is_at_rest(base, rvas, ped);
+    let Some((is, most)) = read_ped_health(base, rvas, ped).filter(|_| can_be) else { return true };
+    let to = most * f32::from(left.min(100)) / 100.0;
+    // (As with somebody on foot: not for a scratch.)
+    if is - to >= 5.0 && apply_network_damage_to_ped(base, rvas, ped, is - to, false) {
+        let mut all = COOP_WS_DRIVER_HP.lock().unwrap_or_else(|e| e.into_inner());
+        all.iter_mut().filter(|d| d.1 == ped).for_each(|d| d.2 = d.2.min(to));
+    }
+    true
+}
 
 /// Somebody dead in one of the host's cars here, whose like at the host's lives, is given this long: what this player did to
 /// them may be on its way.
@@ -100,7 +128,8 @@ fn share_the_fate_of_the_hosts(base: u64, rvas: &RvaTable, slots: &[CoopWorldSyn
             continue;
         }
         let is_dead = is_ped_dead_safe(base, rvas, ped);
-        if died && !is_dead {
+        // (Nothing is asked of one the title is still making: at the next update.)
+        if died && !is_dead && is_at_rest(base, rvas, ped) {
             // (What is told of their health ends here: it is the host's own word.)
             COOP_WS_DRIVER_HP.lock().unwrap_or_else(|e| e.into_inner()).retain(|d| d.1 != ped);
             call_damage_proof(base, rvas, ped, false);
@@ -294,6 +323,25 @@ mod leonida_riders_harm_tests {
         assert_eq!((fake_title::proofs(beside), known()), (0, vec![number_of(1, 0), number_of(1, 1)]));
     }
 
+    /// Whom the host's player wounds is wounded here, and that is not told back as this player's doing. Nobody gets better by it.
+    #[test]
+    fn who_is_hurt_at_the_hosts_is_hurt_here() {
+        let mut s = Street::new();
+        let car = s.car(40.0);
+        say(1, vec![rider(0), rider(1)]);
+        died(9, 0);
+        s.updates(20);
+        let [driver, beside] = [0, 1].map(|seat| s.sits(car, seat).unwrap());
+        let hurts = |who, left| hurts_a_rider(BASE, &s.t.table, who, left);
+        assert_eq!([hurts(number_of(1, 0), 40), hurts(number_of(1, 1), 99), hurts(number_of(7, 0), 10)], [true, true, false]);
+        assert_eq!([driver, beside].map(fake_title::health), [80.0, 200.0]);
+        assert!(hurts(number_of(1, 0), 90) && fake_title::health(driver) == 80.0);
+        *deeds() = Deeds::NONE;
+        note_round(HERE, fake_title::place(driver), 5_000);
+        tell_harm_of_riders(BASE, &s.t.table, 5_100, |who, harm, _| panic!("{who:x} {harm}"));
+        *deeds() = Deeds::NONE;
+    }
+
     /// The host's side: a guest means that driver, and that passenger, by the number it says, for as long as they are there;
     /// and who is dead is said by seat, a passenger too, who was taken for gone.
     #[test]
@@ -317,10 +365,19 @@ mod leonida_riders_harm_tests {
         let number = fake_title::number(car);
         let meant = |seat| the_rider(BASE, &t.table, number_of(number, seat));
         assert_eq!((look(), [0, 1, 2].map(meant), who_is_dead(BASE, &t.table)), (2, [Some(driver), Some(beside), None], vec![]));
+        fake_title::set_health_to(beside, 50.0);
+        assert_eq!(who_is_hurt(BASE, &t.table), [(number_of(number, 1), 25)]);
         fake_title::set_health_to(beside, 0.0);
-        assert_eq!((who_is_dead(BASE, &t.table), look()), (vec![(number, 0b10)], 2));
+        assert_eq!((who_is_dead(BASE, &t.table), look(), who_is_hurt(BASE, &t.table)), (vec![(number, 0b10)], 2, vec![]));
         fake_title::set_health_to(driver, 0.0);
         assert_eq!(who_is_dead(BASE, &t.table), [(number, 0b11)]);
+        // The driver got out: who sits beside is there still, until they get out too; and nobody looks into it after that.
+        fake_title::is_out(driver);
+        assert_eq!((look(), meant(0), meant(1)), (1, None, Some(beside)));
+        fake_title::is_out(beside);
+        assert_eq!((look(), look()), (0, 0));
+        [driver, beside].iter().enumerate().for_each(|(seat, ped)| t.sit(*ped, car, seat));
+        assert_eq!(look(), 2);
         // Another at the same address is not who was meant.
         fake_title::renumber(driver);
         assert_eq!((meant(0), who_is_dead(BASE, &t.table)), (None, vec![(number, 0b10)]));
