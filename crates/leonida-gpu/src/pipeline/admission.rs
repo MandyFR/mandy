@@ -11,7 +11,8 @@
 //! - two with under 2 GiB of memory or commit free, one under 1 GiB, until 3 GiB are free again ([`BulkLimit`]).
 //!
 //! What is being made is never stopped, and the first thread always goes on: the same pipelines are made, by fewer
-//! threads for a while. In play nothing of this holds a pipeline back (`super::make`, `in_game_worker_cap`).
+//! threads for a while. Where that first thread is not there, none is held back ([`Pool`]). In play nothing of this
+//! holds a pipeline back (`super::make`, `in_game_worker_cap`).
 // Adapted: see docs/credits.md.
 
 use std::time::{Duration, Instant};
@@ -263,6 +264,57 @@ impl Gate {
     }
 }
 
+/// The memory's say over the title's workers ([`Gate`]), for as long as the first of them is there: the one that always
+/// goes on. Without it the others could all wait, with pipelines queued that nobody makes.
+pub(super) struct Pool {
+    /// `None` until the workers are started, with `LEONIDA_PIPELINE_RECOVERY=0`, and without the first worker.
+    gate: Option<Gate>,
+    /// It left ([`Pool::first_leaves`]), maybe before the others were started.
+    first_left: bool,
+}
+
+impl Pool {
+    pub(super) const fn new() -> Pool {
+        Pool { gate: None, first_left: false }
+    }
+
+    /// The workers are started, `started` of them, the first among them or not (`first`). `fit`: as [`Gate::opened`]'s.
+    /// Returns how many may work at first; none is ever held back (`None`) where the first is not there.
+    pub(super) fn opens(&mut self, fit: Option<Fit>, started: usize, first: bool) -> Option<usize> {
+        if !first || self.first_left {
+            self.gate = None;
+            return None;
+        }
+        let mut gate = Gate::new();
+        let working = gate.opened(fit, started);
+        self.gate = Some(gate);
+        Some(working)
+    }
+
+    /// The first worker left: the others are held back no more.
+    pub(super) fn first_leaves(&mut self) {
+        self.first_left = true;
+        self.gate = None;
+    }
+
+    /// [`Gate::holds`]; never without the first worker.
+    pub(super) fn holds(
+        &mut self,
+        worker: usize,
+        sample: impl FnOnce() -> Option<headroom::Sample>,
+        now: Instant,
+    ) -> (bool, Option<Change>) {
+        self.gate.as_mut().map_or((false, None), |gate| gate.holds(worker, sample, now))
+    }
+
+    /// [`Gate::rest`].
+    pub(super) fn rest(&mut self) {
+        if let Some(gate) = &mut self.gate {
+            gate.rest();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -470,6 +522,35 @@ mod tests {
         assert_eq!(gate.holds(0, || panic!("the first worker must go on"), Instant::now()), (false, None));
         gate.rest();
         assert_eq!(gate.limit, BulkLimit::Full);
+    }
+
+    #[test]
+    fn without_the_first_worker_none_of_the_others_is_ever_held() {
+        let short = || Some((GIB - 1, GIB - 1, 0));
+        let now = Instant::now();
+        // It did not start, the others did: under 1 GiB free each goes on.
+        let mut pool = Pool::new();
+        assert_eq!(pool.opens(Some(fit(GIB)), 3, false), None);
+        for worker in 1..4 {
+            assert_eq!(pool.holds(worker, short, now), (false, None), "{worker}");
+        }
+        // There, it goes on alone.
+        let mut pool = Pool::new();
+        assert_eq!(pool.opens(Some(fit(GIB)), 4, true), Some(2));
+        let held = |pool: &mut Pool| [0, 1, 2, 3].map(|worker| pool.holds(worker, short, now).0);
+        assert_eq!(held(&mut pool), [false, true, true, true]);
+        pool.rest();
+        assert_eq!(held(&mut pool), [false, true, true, true]);
+        // It leaves: the others make the rest.
+        pool.first_leaves();
+        assert_eq!(held(&mut pool), [false; 4]);
+        // It left before all of them were started.
+        let mut pool = Pool::new();
+        pool.first_leaves();
+        assert_eq!(pool.opens(Some(fit(GIB)), 4, true), None);
+        assert_eq!(held(&mut pool), [false; 4]);
+        // Not started yet: nothing is held either.
+        assert_eq!(held(&mut Pool::new()), [false; 4]);
     }
 
     #[test]
