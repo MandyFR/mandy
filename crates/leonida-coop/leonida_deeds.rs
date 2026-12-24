@@ -59,6 +59,12 @@ impl Deeds {
         self.rounds.push((now_ms, from, to));
     }
 
+    /// Whether they fired or struck so lately that harm may still be found of it.
+    fn did_lately(&self, now_ms: u64) -> bool {
+        let lately = |when: u64, for_ms: u64| now_ms.saturating_sub(when) < for_ms;
+        self.rounds.iter().any(|r| lately(r.0, ROUND_COUNTS_MS)) || self.blow.is_some_and(|b| lately(b.0, BLOW_COUNTS_MS))
+    }
+
     /// Which of them can have harmed what is at `at` and reaches `reach` metres from there.
     fn did(&self, at: [f32; 3], reach: f32, now_ms: u64) -> Option<Deed> {
         let lately = |when: u64, for_ms: u64| now_ms.saturating_sub(when) < for_ms;

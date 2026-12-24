@@ -1854,3 +1854,39 @@ fn direct_a_blow_is_heard_once_and_a_deed_by_the_host_alone() {
     assert!(said.len() == 3 && said.iter().all(|b| b.who == Who::Player(us) && b.blow == 0xCD && *b == said[0]), "{said:?}");
     forget_blows();
 }
+
+/// Whom a guest has to do with is known to the host and to the other guest at once, and for a moment after it stopped being
+/// said; and the host says its own, a new one without waiting.
+#[test]
+fn direct_whom_a_player_has_to_do_with_is_known_to_all() {
+    use menyoo_mp_proto::pins::PinsPacket;
+    let (_shut, host, secret) = Shut::direct();
+    let mut friend = Pal::comes(FRIEND, host, Some(secret.clone()));
+    let mut other = Pal::comes(OTHER, host, Some(secret));
+    assert!(until(&mut [&mut friend, &mut other], |p| p[0].hears_us() && p[1].hears_us() && there().len() == 2));
+    forget_pins();
+    let says = |peer_id, seq, net_ids: &[u32]| PinsPacket { peer_id, seq, net_ids: net_ids.to_vec() }.encode();
+    let of = |pal: &Pal, who: u32| -> Vec<Vec<u32>> {
+        let all = pal.heard.iter().filter_map(|(_, p)| PinsPacket::decode(p));
+        all.filter(|p| p.peer_id == who).map(|p| p.net_ids).collect()
+    };
+    friend.send(Way::Straight(host), &says(FRIEND, 2, &[77, 78]));
+    friend.send(Way::Straight(host), &says(FRIEND, 1, &[5]));
+    friend.send(Way::Straight(host), &says(OTHER, 9, &[6]));
+    go(&mut [&mut friend, &mut other], 200);
+    assert_eq!(leonida_pins_of_the_others(), [77, 78], "neither an older word, nor one in another's name");
+    assert_eq!(of(&other, FRIEND), [vec![77, 78], vec![5]]);
+    let us = COOP_RUNTIME.lock().unwrap().local_peer_id;
+    assert!(of(&other, us).is_empty(), "nothing as long as there is nobody");
+    leonida_say_pins(vec![9]);
+    go(&mut [&mut friend, &mut other], 60);
+    leonida_say_pins(vec![9, 10]);
+    go(&mut [&mut friend, &mut other], 1_000);
+    leonida_say_pins(Vec::new());
+    go(&mut [&mut friend, &mut other], 800);
+    let said = of(&other, us);
+    assert_eq!((said[0].as_slice(), said[1].as_slice()), (&[9][..], &[9, 10][..]));
+    assert!((3..=8).contains(&said.iter().filter(|s| s.len() == 2).count()), "{said:?}");
+    assert_eq!(said.iter().filter(|s| s.is_empty()).count(), 3, "that it is over, three times");
+    forget_pins();
+}

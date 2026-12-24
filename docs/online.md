@@ -290,6 +290,13 @@ ends when that is full: from 300 on no person of the host's is made there, from 
 ten seconds that says what was told and what is there, by distance. `LEONIDA_ONLINE_ALL=0` on either PC: as above, and so
 it is with a friend whose game is older (`crates/leonida-coop/leonida_all.rs`).
 
+**Whom a player has to do with comes first**: whom they strike, aim at, shoot, carry or touch, who is after a player, and the
+car they stand at or are about to run into. Each game finds that out for its own player and says it to the others. They are
+on every guest's list, whatever there is room for, said at each update of the host's game, made before anybody else, and not
+taken away as long as it lasts and ten seconds more, not by the host's title either when a guest fights them far from its
+own player; and nobody on foot within 25 m of a player is left out (`crates/leonida-coop/leonida_pinned.rs`,
+`crates/leonida-mp/src/pins.rs`; `LEONIDA_ONLINE_PINS=0`: everybody by how near they are).
+
 **How they are turned** is told as well where it is not as the ground has it: an aircraft that banks or climbs, a boat
 with its bow up, a car on its side or its roof (`crates/leonida-coop/leonida_leans.rs`, `crates/leonida-mp/src/turned.rs`).
 What stands on its wheels is told by its heading alone: the slope and the springs are the guest's own game's. A car that

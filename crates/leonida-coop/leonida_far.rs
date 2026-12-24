@@ -304,12 +304,6 @@ struct NotTold<'a> {
 /// as the host's game has it.
 const BESIDE_M: f32 = 25.0;
 
-/// Whether somebody or something is held on every guest's list, before the sorting and whatever limit there is: whom a
-/// player strikes, aims at, runs into or carries. (The one place that asks it: [`Views::choose`].)
-fn is_pinned(_number: u32) -> bool {
-    false
-}
-
 impl Views {
     /// What a picture of the host's game says.
     fn take(&mut self, picture: &Glance) {
@@ -402,7 +396,11 @@ impl Views {
         let mut told = std::mem::take(&mut self.of[i].told);
         // (A whole street does not come at one picture; the nearest first.)
         let new = told.iter().filter(|(_, one)| one.word.is_none());
-        let place = |number: &u32| self.known.get(number).map_or(f32::INFINITY, |k| on_the_map(k.place.at, guest.at));
+        let pins = pinned_now();
+        let place = |number: &u32| match pins.binary_search(number) {
+            Ok(_) => -1.0,
+            Err(_) => self.known.get(number).map_or(f32::INFINITY, |k| on_the_map(k.place.at, guest.at)),
+        };
         let mut new: Vec<(f32, u32)> = new.map(|(number, _)| (place(number), *number)).collect();
         new.sort_by(|a, b| a.0.total_cmp(&b.0));
         let waits: std::collections::BTreeSet<u32> = new.into_iter().skip(FIRST_AT_ONCE).map(|one| one.1).collect();
@@ -753,7 +751,7 @@ fn keep_what_is_named(slots: &mut [CoopWorldSyncSlot], now: Instant) {
     let shares = crate::coop::leonida_streets_are_the_hosts();
     for slot in slots.iter_mut().filter(|s| !s.is_mission) {
         let named = if slot.is_veh { &vehicles } else { &people }.contains(&slot.net_id);
-        if named {
+        if stays_though_unnamed(slot.net_id, named, hook_monotonic_ms()) || named {
             // (Until two lists more were lost.)
             slot.last_rx_instant = now + Duration::from_secs(2);
         } else if shares {

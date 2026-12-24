@@ -30,10 +30,12 @@ pub const REFUSED_PAUSE: u64 = 120;
 /// How many updates apart the application's last drain may be for it to count as there.
 const ASYNC_FRESH: u64 = 3;
 
-/// Who an order is for: the players' characters are made before the passers-by.
+/// Who an order is for: the players' characters are made before the passers-by, and of those whom a player has to do with
+/// (`leonida_pinned.rs`) before the others.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Rank {
     Player,
+    Pinned,
     Passerby,
 }
 
@@ -652,6 +654,20 @@ mod tests {
             order_made.push(q.next(0, all).unwrap().key);
         }
         assert_eq!(order_made, vec![PLAYER, PLAYER2, WS, WS2]);
+    }
+
+    /// Somebody who waits in line turns out to be the one a player strikes: made next, after the players.
+    #[test]
+    fn whom_a_player_has_to_do_with_comes_before_the_other_passers_by() {
+        let mut q = queue_of(&[WS, WS2, PLAYER]);
+        q.begin_update();
+        q.poll(Order { rank: Rank::Pinned, ..order(WS2) });
+        let mut order_made = Vec::new();
+        for _ in 0..3 {
+            q.begin_update();
+            order_made.push(q.next(0, all).unwrap().key);
+        }
+        assert_eq!(order_made, vec![PLAYER, WS2, WS]);
     }
 
     #[test]

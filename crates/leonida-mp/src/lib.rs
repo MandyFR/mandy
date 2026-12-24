@@ -24,6 +24,7 @@ pub mod named;
 pub mod turned;
 pub mod blows;
 pub mod holds;
+pub mod pins;
 pub mod myrl;
 pub mod share;
 pub mod streets;

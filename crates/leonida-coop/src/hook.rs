@@ -37863,7 +37863,8 @@ fn request_coop_peer_vehicle_spawn(
             } else {
                 8
             };
-            if !already_pinned && bucket_count < bucket_limit {
+            // (Leonida: or for one a player has to do with.)
+            if !already_pinned && (bucket_count < bucket_limit || is_pinned_key(peer_id)) {
                 let mut tok = 0u32;
                 let _ = request_model_nonblocking(base, rvas, &mut tok, mid);
                 #[cfg(feature = "live-verify")]
@@ -41020,7 +41021,8 @@ fn request_coop_peer_ped_model_nonblocking(
             .iter()
             .filter(|&&(pid, _, _, _)| coop_is_world_sync_spawn_key(pid) == is_world_sync)
             .count();
-        if bucket_count < bucket_limit {
+        // (Leonida: or for somebody a player has to do with, who waits for nobody else's.)
+        if bucket_count < bucket_limit || is_pinned_key(peer_id) {
             let mut tok = 0u32;
             let _ = request_model_nonblocking(base, rvas, &mut tok, mid);
             if is_valid_coop_stream_token(tok) {
@@ -41273,7 +41275,9 @@ fn spawn_coop_peer_ped_ex(
         model: effective_hash,
         place: [pos[0], pos[1], pos[2] + 0.05],
         heading: heading_deg,
-        rank: if is_world_sync {
+        rank: if is_pinned_key(peer_id) {
+            crate::creation::Rank::Pinned // Leonida.
+        } else if is_world_sync {
             crate::creation::Rank::Passerby
         } else {
             crate::creation::Rank::Player
@@ -42388,6 +42392,10 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         .map_or_else(|| read_local_aim_pos_v4(base, rvas, ped, pos, fwd, cam_pair), |s| s.aim);
     if is_shooting {
         action_flags |= crate::coop::ACT_FIRE;
+    }
+    // Leonida: whom they aim at comes first at the others' (`leonida_pinned.rs`).
+    if let Some((from, sight)) = muzzle.zip(sighted.as_ref()) {
+        note_aim(from, sight.end, now_mono_ms);
     }
     if fired_now
         && let Some(muzzle) = muzzle
@@ -47393,6 +47401,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             driven: &driven,
         };
         step_far_streets(base, rvas, pos, &not);
+        hold_for_the_guests(base, rvas, pos); // Leonida: (`leonida_pinned.rs`).
         look_for_a_friends_shock(base, rvas, &peer_exclusions, pos, now_mono_ms);
     }
     if crate::coop::is_world_sync_authority()
@@ -47924,6 +47933,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     // Leonida: what is on the host's last list stays, and what is not goes.
     if let Ok(mut ws) = COOP_WORLD_SYNC_ENTS.try_lock() {
         keep_what_is_named(&mut ws, now_ws);
+        keep_the_pinned(&mut ws, now_ws, now_mono_ms);
         if tick % 10 == 0 {
             paint_the_hosts_cars(rvas, &ws, pos);
         }
@@ -48075,7 +48085,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     let evict_idx = ws
                         .iter()
                         .enumerate()
-                        .filter(|(_, s)| s.is_veh == e.is_veh && !s.is_mission)
+                        // (Leonida: nor one a player has to do with.)
+                        .filter(|(_, s)| s.is_veh == e.is_veh && !s.is_mission && !is_pinned(s.net_id))
                         .map(|(i, s)| {
                             let d = ((s.target_pos[0] - pos[0]).powi(2)
                                 + (s.target_pos[1] - pos[1]).powi(2)
@@ -48371,6 +48382,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             let comes_and_goes = come_and_go();
             let held = crate::coop::leonida_who_holds(); // Leonida.
             let full = the_table(base, rvas, &ws, pos); // Leonida: (`leonida_all.rs`).
+            let pins = if is_made_all_the_same(base, rvas) { pinned_now() } else { Vec::new() }; // Leonida.
+            let counts = |s: &CoopWorldSyncSlot| pins.binary_search(&s.net_id).is_ok();
             let mut unspawned_order: Vec<(usize, u8, f32)> = ws
                 .iter()
                 .enumerate()
@@ -48380,17 +48393,17 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                         // Leonida: not one the host has stopped naming: it would go again before it is well there.
                         && now_ws.saturating_duration_since(s.last_rx_instant) <= WORD_IS_FRESH
                         // Leonida: nor one that went at once the last time (`leonida_again.rs`).
-                        && !is_to_wait(&comes_and_goes, (s.is_veh, s.net_id), s.is_mission, hook_monotonic_ms())
+                        && (counts(s) || !is_to_wait(&comes_and_goes, (s.is_veh, s.net_id), s.is_mission, hook_monotonic_ms()))
                         && (!s.is_veh || !claimed_guest_veh_ids.contains(&s.net_id))
                         // Leonida: or whom a player has in their arms (`leonida_holds.rs`).
-                        && !waits_for_room(s, full, pos)
+                        && (counts(s) || !waits_for_room(s, full, pos))
                         && (!is_left_out_dead(s) || held.iter().any(|(_, h)| h.net_id == s.net_id))
                         && (s.last_spawn_try_tick == 0
-                            || tick.saturating_sub(s.last_spawn_try_tick) >= 6)
+                            || tick.saturating_sub(s.last_spawn_try_tick) >= if counts(s) { 1 } else { 6 })
                 })
                 .map(|(i, s)| {
                     let d = (s.target_pos[0] - pos[0]).hypot(s.target_pos[1] - pos[1]);
-                    let prio = if s.is_mission { 0u8 } else { 1u8 };
+                    let prio = if s.is_mission || counts(s) { 0u8 } else { 1u8 }; // Leonida: whom a player has to do with.
                     (i, prio, d)
                 })
                 .collect();
@@ -57715,6 +57728,7 @@ include!("../leonida_drivers.rs");
 include!("../leonida_shocks.rs");
 include!("../leonida_blows.rs");
 include!("../leonida_holds.rs");
+include!("../leonida_pinned.rs");
 #[cfg(test)]
 include!("../leonida_fake_title.rs");
 include!("../leonida_fake_fires.rs");
