@@ -17212,9 +17212,14 @@ fn finish_ped_spawn_now(
                 && ped != new_ped
                 && read_local_ped(base, rvas) == Some(new_ped)
             {
-                let destroy: extern "system" fn(u64, u8) =
-                    unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
-                destroy(ped, 0);
+                // Leonida: later, if the title is not done with it (`leonida_whole.rs`).
+                if is_at_rest(base, rvas, ped) {
+                    let destroy: extern "system" fn(u64, u8) =
+                        unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
+                    destroy(ped, 0);
+                } else {
+                    is_taken_later(ped, entity_number(rvas, ped));
+                }
             }
             // Release any composed `kind = 3` outfit owned by `old_ped` ONLY when `old_ped` was destroyed.
             if !stashed_old_protag {
@@ -24956,11 +24961,7 @@ fn destroy_spooner_entity_by_kind_safe(
             if !in_obj {
                 return true;
             }
-            if rvas.fn_destroy_entity != 0 {
-                let destroy: extern "system" fn(u64, u8) =
-                    unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
-                destroy(ptr, 0);
-            }
+            take_object_away(base, rvas, ptr); // Leonida: by the one gate for things.
             !trainer::is_entity_live_in_pool(base, rvas, rvas.object_pool, ptr)
         }
         SpoonerEntityDestroyRoute::Skip => true,
@@ -25332,12 +25333,8 @@ fn apply_launched_vehicle_blast(base: u64, rvas: &RvaTable, veh: u64, spec: CarL
     if let Some(old) = evicted
         && old != veh
         && read_current_vehicle(base, rvas) != Some(old)
-        && trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, old)
-        && rvas.fn_destroy_entity != 0
     {
-        let destroy: extern "system" fn(u64, u8) =
-            unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
-        destroy(old, 0);
+        let _ = destroy_vehicle_safe(base, rvas, old); // Leonida: by the one gate.
     }
 
     let _ = teleport_entity_native(
@@ -28669,24 +28666,18 @@ fn apply_chaos_spawned_vehicle(base: u64, rvas: &RvaTable, veh: u64, spec: Chaos
         && old != veh
         && cur_v != Some(old)
         && trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, old)
-        && rvas.fn_destroy_entity != 0
     {
         eject_seated_npcs_from_vehicle(base, rvas, old);
-        let destroy: extern "system" fn(u64, u8) =
-            unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
-        destroy(old, 0);
+        let _ = destroy_vehicle_safe(base, rvas, old); // Leonida: by the one gate.
         DIAG_W5_CHAOS_VEHS_EVICTED.fetch_add(1, Ordering::Relaxed);
     }
     if spec.replace_old_veh > 0x10000
         && spec.replace_old_veh != veh
         && cur_v != Some(spec.replace_old_veh)
         && trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, spec.replace_old_veh)
-        && rvas.fn_destroy_entity != 0
     {
         eject_seated_npcs_from_vehicle(base, rvas, spec.replace_old_veh);
-        let destroy: extern "system" fn(u64, u8) =
-            unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
-        destroy(spec.replace_old_veh, 0);
+        let _ = destroy_vehicle_safe(base, rvas, spec.replace_old_veh); // Leonida: by the one gate.
     }
     let _ = teleport_entity_native(
         base,
@@ -56007,8 +55998,6 @@ fn apply_guest_mission_objects(
     let Ok(mut slots) = COOP_GUEST_MISSION_OBJECTS.try_lock() else {
         return;
     };
-    let destroy_ent: Option<extern "system" fn(u64, u8)> = (rvas.fn_destroy_entity != 0)
-        .then(|| unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) });
     // Despawn Guest-spawned objects no longer in Host's mission object list (NEVER destroy adopted world props!).
     slots.retain_mut(|s| {
         let keep = objects.iter().any(|o| o.net_id == s.net_id && o.model_hash64 == s.model_hash64);
@@ -56016,11 +56005,9 @@ fn apply_guest_mission_objects(
             if s.str_tok != 0 {
                 release_str_request(base, rvas, &mut s.str_tok);
             }
-            if s.owned_by_guest
-                && s.has_its_own(base, rvas) // Leonida: and no other at its address.
-                && let Some(del) = destroy_ent
-            {
-                del(s.ent_ptr, 0);
+            // Leonida: and no other at its address; by the one gate for things.
+            if s.owned_by_guest && s.has_its_own(base, rvas) {
+                take_object_away(base, rvas, s.ent_ptr);
             }
         }
         keep
@@ -56211,19 +56198,14 @@ fn apply_guest_mission_objects(
 }
 
 fn clear_guest_mission_objects(base: u64, rvas: &RvaTable) {
-    let destroy_ent: Option<extern "system" fn(u64, u8)> = (base > 0x10000
-        && rvas.fn_destroy_entity != 0)
-        .then(|| unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) });
     if let Ok(mut slots) = COOP_GUEST_MISSION_OBJECTS.lock() {
         for mut s in slots.drain(..) {
             if s.str_tok != 0 && base > 0x10000 {
                 release_str_request(base, rvas, &mut s.str_tok);
             }
-            if s.owned_by_guest
-                && s.has_its_own(base, rvas) // Leonida.
-                && let Some(del) = destroy_ent
-            {
-                del(s.ent_ptr, 0);
+            // Leonida: by the one gate for things.
+            if s.owned_by_guest && s.has_its_own(base, rvas) {
+                take_object_away(base, rvas, s.ent_ptr);
             }
         }
     }
