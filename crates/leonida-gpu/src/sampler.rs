@@ -29,13 +29,28 @@ struct Fields {
     border: [f32; 4],
 }
 
+/// For a comparison: `LEONIDA_OLD_SAMPLERS` puts back what the samplers were until 22 December: `point` the anisotropic
+/// point sampler at a ratio of 1 (it blended four texels), `heap` the slots past the title's (points, not filters), `1`
+/// both.
+pub(crate) fn old_samplers(which: &str) -> bool {
+    static ASKED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let asked = ASKED.get_or_init(|| {
+        let said = std::env::var("LEONIDA_OLD_SAMPLERS").unwrap_or_default().trim().to_owned();
+        if !said.is_empty() {
+            tracing::info!(said, "samplers: as they were before (LEONIDA_OLD_SAMPLERS)");
+        }
+        said
+    });
+    asked == "1" || asked == which
+}
+
 impl Fields {
     fn host(&self) -> D3D12_SAMPLER_DESC {
         let linear = |f: u32| u32::from(f == 1 || f == 3);
         // Anisotropic point both ways at a ratio of 1 is point sampling on the console; the
         // host's anisotropic filter at 1 blends the neighbouring texels.
         // Adapted from a GPL-3.0-or-later port (docs/credits.md).
-        let point = self.mag == 2 && self.min == 2 && self.anisotropy == 1;
+        let point = self.mag == 2 && self.min == 2 && self.anisotropy == 1 && !old_samplers("point");
         let aniso = !point && (self.mag >= 2 || self.min >= 2);
         // The console compares when the instruction says so, with the
         // sampler's function; the host needs a comparison sampler for that.

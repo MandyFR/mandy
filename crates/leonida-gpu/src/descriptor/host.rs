@@ -762,7 +762,7 @@ impl HostHeap {
 /// computes got points where it was to get a filter.) Adapted from a
 /// GPL-3.0-or-later port (docs/credits.md).
 fn null_slots(sampler: bool, count: u32, size: u32) -> u32 {
-    if sampler { count } else { size }
+    if sampler && !crate::sampler::old_samplers("heap") { count } else { size }
 }
 
 #[cfg(test)]
