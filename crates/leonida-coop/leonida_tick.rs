@@ -26,6 +26,7 @@ pub fn leonida_attach(base: u64, rvas: RvaTable) {
 pub fn leonida_needs_tick() -> bool {
     HAS_QUEUED_CMDS.load(Ordering::Acquire)
         || crate::coop::is_active()
+        || crate::coop::leonida_end_waits()
         || crate::coop::has_pending_despawns()
         || crate::creation::busy()
         || HAS_COOP_SPAWNED_VEHS.load(Ordering::Acquire)
@@ -124,6 +125,8 @@ pub fn leonida_tick() {
         trainer::bump_safe_mem_epoch();
     }
     let has_coop = crate::coop::is_active()
+        // Nothing may be left of a session but what it changed.
+        || crate::coop::leonida_end_waits()
         || crate::coop::has_pending_despawns()
         || crate::coop::has_pending_auto_join()
         || crate::creation::busy()
@@ -165,6 +168,15 @@ pub fn leonida_tick() {
         return;
     };
     let began = Instant::now();
+    // Another session was begun before the end of the one before was seen to: first that, while there is nothing of the new one.
+    if let Some(black) = crate::coop::leonida_end_owed() {
+        now_in("online: what the session before left");
+        leonida_give_back(base, &rvas, true);
+        step_after_session(base, &rvas);
+        if black {
+            request_cam_fade_safe(base, &rvas, 350, true, false);
+        }
+    }
     now_in("online: what was asked");
     step_settle(base, &rvas, hook_monotonic_us());
     let was_in_story = crate::guard::story();

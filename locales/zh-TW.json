@@ -520,7 +520,7 @@
         "online.done.ended": "連線場次已結束。",
         "online.partly": "這次連線中有些內容不會共享：遊戲的一部分無法連接。其餘部分正常。",
         "online.err.off": "連線功能已關閉（LEONIDA_ONLINE=0）。",
-        "online.err.already": "你已經在連線場次中。",
+        "online.err.already": "你已經在連線場次中，請先離開。",
         "online.err.broken": "連線功能發生錯誤：在重新啟動遊戲之前保持關閉。",
         "online.err.no_game": "遊戲尚未執行。",
         "online.err.build": "連線需要遊戲版本 1.0.2.1，而你的版本不同。",
