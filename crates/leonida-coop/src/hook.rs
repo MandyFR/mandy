@@ -42400,6 +42400,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         rvas,
         actions.peers.iter_mut().map(|p| (p.peer_id, [&mut p.spawned_ped_ptr, &mut p.spawned_veh_ptr, &mut p.parked_veh_ptr])),
     );
+    hold_the_call(base, rvas, &mut actions, hook_monotonic_ms()); // Leonida: later, if it cannot be now (`leonida_together.rs`).
     remember_own(base, rvas, &actions);
     let tick_dt_s = clamp_coop_tick_dt_s(actions.tick_dt_s);
     // `v4.3.1` (`#1862` / `#1863` Bug #1): Suspend Co-Op entity/vehicle spawning, model streaming

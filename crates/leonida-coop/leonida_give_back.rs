@@ -155,6 +155,7 @@ fn leonida_give_back(base: u64, rvas: &RvaTable, over: bool) {
     if over {
         *SAID_MEANWHILE.lock().unwrap_or_else(|e| e.into_inner()) = SaidMeanwhile::NOTHING;
         forget_harm(base, rvas);
+        forget_the_call();
         nothing_goes_through(base, rvas);
         nobody_waits_for_a_weapon();
         let_go_of_the_guests(base, rvas);
