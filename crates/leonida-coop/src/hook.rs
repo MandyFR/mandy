@@ -44981,9 +44981,9 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 apply_remote_ped_ragdoll(base, rvas, p_ptr, true);
             } else {
                 // Respawned: if local proxy died as a corpse (`hp <= 1.0` OR `is_ped_dead_safe`), replace with a fresh living ped!
-                let proxy_dead = is_ped_dead_safe(base, rvas, p_ptr)
-                    || is_down_for_the_title(base, rvas, p_ptr) // Leonida: burnt to death, with its health whole.
-                    || read_ped_health_inner(base, rvas, p_ptr, 0).map_or(false, |(hp, _)| hp <= 1.0);
+                // Leonida: burnt to death as well, with its health whole; and remembered, for this is asked once and another
+                // is there some updates later (`leonida_alight.rs`).
+                let proxy_dead = is_owed_another(base, rvas, p_ptr);
                 if proxy_dead
                     && !is_bound_story_partner
                     && !spawn_and_bridge_suspended
