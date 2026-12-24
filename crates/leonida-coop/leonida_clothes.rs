@@ -398,8 +398,10 @@ impl Clothing {
     fn puts_on(&mut self, base: u64, rvas: &RvaTable, began: Instant) {
         let Some(calls) = ClothesCalls::of(base, rvas) else { return };
         let wait: Vec<u64> = self.all.iter().filter(|(_, one)| matches!(one.puts, PutsOn::Loads(..))).map(|(ped, _)| *ped).collect();
-        for (n, ped) in wait.into_iter().enumerate() {
-            if !self.takes.has_time(began, n == 0, CLOTHED_US) {
+        // (Only who is dressed takes time. One who waits does not take the turn of the others.)
+        let mut first = true;
+        for ped in wait {
+            if !self.takes.has_time(began, first, CLOTHED_US) {
                 break;
             }
             let Some(one) = self.all.get_mut(&ped) else { continue };
@@ -420,6 +422,7 @@ impl Clothing {
                     one.puts = PutsOn::On(what);
                     self.put_on += 1;
                     self.one_took(since);
+                    first = false;
                     continue;
                 }
             }
@@ -456,13 +459,14 @@ impl Clothing {
                 continue;
             }
             let Some(like) = crate::coop::leonida_clothes_of(who) else { continue };
-            first = false;
             let since = Instant::now();
             let mut one = Clothed { number, who, whole: person_is_all_there(base, rvas, ped, number), puts: PutsOn::Nothing };
             if one.whole && known.is_some_and(|one| one.whole) {
                 one.puts = self.clothe(base, rvas, (ped, model), &like);
                 (held, loading) = (held + loads(one.puts), loading + loads(one.puts));
                 self.one_took(since);
+                // (Nor does one who is still being made.)
+                first = false;
             }
             self.all.insert(ped, one);
         }
@@ -830,7 +834,13 @@ mod leonida_clothes_tests {
         *COOP_WS_HOST_NET_MAP.lock().unwrap() = Some([(number, (false, theirs, number))].into_iter().collect());
         let mut told = LooksTold::default();
         told.asked(9, &[LookOf::itself(number), LookOf::itself(number + 900)]);
-        let answers = told.answers(BASE, &t.table, 9, 1_000, Instant::now());
+        let mut answers = LookAnswers::default();
+        // (As many updates as it takes: one of them does what there is time for.)
+        for _ in 0..3 {
+            let more = told.answers(BASE, &t.table, 9, 1_000, Instant::now());
+            answers.people.extend(more.people);
+            answers.cars.extend(more.cars);
+        }
         assert!(answers.people == [outfit(number, 31)] && answers.cars.is_empty() && told.due.is_empty(), "{answers:?}");
         let heard = ClothesPacket::decode(&ClothesPacket::of(1, &answers.people)[0].encode()).unwrap();
         crate::coop::leonida_clothes_for_tests(outfit(1, 1));
@@ -852,6 +862,7 @@ mod leonida_clothes_tests {
         updates(&t, &mut slots, 100);
         assert_eq!(DRESSED.lock().unwrap().as_slice(), [ped]);
         // They go, and what was held for them goes back to the title.
+        CLOTHING.lock().unwrap().as_mut().unwrap().takes = LookTakes::default();
         fake_title::remove(ped);
         updates(&t, &mut slots, 4);
         assert_eq!(USED.lock().unwrap().len(), 1, "the host's own is not ours");
@@ -883,7 +894,11 @@ mod leonida_clothes_tests {
         MADE_HERE.lock().unwrap().retain(|made| made.0 != all[4]);
         updates(&t, &mut slots, 1);
         assert!(DRESSED.lock().unwrap().is_empty() && USED.lock().unwrap().is_empty(), "the title has one update to itself with them");
-        updates(&t, &mut slots, 30);
+        // (A game that labours: one is done at an update, and whoever is not all there does not take that turn.)
+        for _ in 0..30 {
+            CLOTHING.lock().unwrap().as_mut().unwrap().takes.one_us = 9_000.0;
+            updates(&t, &mut slots, 1);
+        }
         let mut dressed = DRESSED.lock().unwrap().clone();
         dressed.sort_unstable();
         let mut to_be = vec![all[5], all[6]];
