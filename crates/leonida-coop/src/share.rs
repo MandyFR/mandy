@@ -32,8 +32,9 @@ const NONE_EVERY: Duration = Duration::from_millis(300);
 /// What moves faster than this, in metres a second, moves.
 const MOVES: f32 = 0.3;
 
-/// A maker not heard of for this long has nothing any more.
-const SILENCE: Duration = Duration::from_secs(6);
+/// A maker not heard of for this long has nothing any more: longer than a silent player is kept (twenty seconds). After six
+/// all that a friend had made was gone here, and made again one by one, each time their line was quiet for that long.
+const SILENCE: Duration = Duration::from_secs(25);
 /// A copy is made within this distance of this player, and goes past the other, in metres: nearer
 /// than the title takes the ground away.
 const NEAR_M: f32 = 120.0;
@@ -767,6 +768,21 @@ mod tests {
         assert!(w.entities.is_empty() && t.is_empty());
         // One that arrives for a maker who left is nobody's.
         assert!(!t.made(3, 0x9999, 1));
+    }
+
+    #[test]
+    fn what_a_player_made_stays_while_their_line_is_quiet_for_ten_seconds() {
+        let (mut t, mut w, now) = (Theirs::default(), Fake::default(), Instant::now());
+        t.hear(5, VEHICLE, &[car(1)], now);
+        t.step(&mut w, ME, now, true);
+        finish(&mut t, &mut w);
+        t.keep(&[5], now + ms(10_000));
+        t.step(&mut w, ME, now + ms(10_000), true);
+        assert!(w.removed.is_empty() && !t.is_empty());
+        // They left: at once.
+        t.keep(&[], now + ms(10_100));
+        t.step(&mut w, ME, now + ms(10_100), true);
+        assert_eq!(w.removed, [0x1001]);
     }
 
     #[test]
