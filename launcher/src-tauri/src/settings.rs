@@ -548,6 +548,7 @@ mod tests {
             "newer_key = setting\r\n",
             "[untested]\r\n",
             "water_quality = high\r\n",
+            "tree_quality = ultra ; mine\r\n",
         );
         atomic_write(&path(temp.path()), original.as_bytes()).unwrap();
         assert_eq!(load(temp.path()).unwrap()["upscaler_mode"], "performance");
@@ -563,6 +564,8 @@ mod tests {
             assert!(updated.contains(comment));
         }
         assert!(updated.contains("newer_key = setting"));
+        // The game holds the trees at Medium: what the player wrote stays theirs.
+        assert!(updated.contains("tree_quality = ultra ; mine"), "{updated:?}");
         assert_eq!(loaded["water_quality"], "high");
         assert_eq!(loaded["frame_rate"], "30");
         assert_eq!(loaded, load(temp.path()).unwrap());
