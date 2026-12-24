@@ -69,6 +69,8 @@ fn say_busy(rt: &CoopRuntime, now_ms: u64) {
     }
     let guests: Vec<u32> = rt.peers.iter().map(|p| p.peer_id).filter(|id| has_own_list(rt, *id)).collect();
     if guests.is_empty() || !leonida_busy_is_told() {
+        // (Nothing is kept for nobody: whoever comes hears all of it from the start.)
+        all_busy().own.clear();
         return;
     }
     let mut due = Vec::new();

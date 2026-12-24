@@ -281,14 +281,14 @@ impl Occupations {
         self.all.is_empty()
     }
 
-    /// The one here stops, by itself or at once.
+    /// The one here stops, by itself or at once. (Not while the title is at them: it is then asked for at the next look.)
     fn ends(&mut self, base: u64, rvas: &RvaTable, calls: &ScenarioCalls, ped: u64, at_once: bool) {
-        if let Some(one) = self.all.remove(&ped).filter(|one| person_is_all_there(base, rvas, ped, one.number)) {
-            if calls.at_it(one.number).is_some() {
-                (if at_once { calls.end_now } else { calls.end })(ped);
-            }
-            self.ended += 1;
+        let Some(one) = self.all.get(&ped).filter(|one| person_is_all_there(base, rvas, ped, one.number)) else { return };
+        if calls.at_it(one.number).is_some() {
+            (if at_once { calls.end_now } else { calls.end })(ped);
         }
+        self.all.remove(&ped);
+        self.ended += 1;
     }
 
     fn step(&mut self, base: u64, rvas: &RvaTable, slots: &[CoopWorldSyncSlot], player: [f32; 3], now_ms: u64) {
@@ -330,6 +330,9 @@ impl Occupations {
         let may = |ped: u64| {
             person_is_all_there(base, rvas, ped, entity_number(rvas, ped))
                 && made_here(rvas, ped)
+                // (Who sits in a vehicle, or is in a player's arms, is where that is.)
+                && read_ped_vehicle_ptr(base, rvas, ped).is_none()
+                && !is_held(ped)
                 && !is_ped_dead_safe(base, rvas, ped)
                 && !read_ped_ragdoll_active(base, rvas, ped)
                 && !makes_a_move(ped, now_ms)
@@ -372,7 +375,9 @@ fn occupy_the_hosts_people(base: u64, rvas: &RvaTable, slots: &[CoopWorldSyncSlo
     }
     let all = all.get_or_insert_default();
     all.turn = all.turn.wrapping_add(1);
-    if all.turn % BUSY_TURN == 1 {
+    // (While the title loads nobody is given anything to do, nor taken from it.)
+    let loads = COOP_TRANSITION_SETTLE_TICKS.load(Ordering::Relaxed) == 45;
+    if all.turn % BUSY_TURN == 1 && !loads {
         all.step(base, rvas, slots, player, now_ms);
         all.took_us = all.took_us.max(began.elapsed().as_micros());
         all.say(now_ms);
@@ -452,6 +457,7 @@ mod leonida_busy_tests {
             t.table.leonida_set_rva(key.name, call as u64 - BASE);
         }
         (DOES.lock().unwrap().clear(), ASKED_OF_IT.lock().unwrap().clear());
+        (COOP_TRANSITION_SETTLE_TICKS.store(0, Ordering::SeqCst), *HELD_BY_ME.lock().unwrap() = None);
         leonida_forget_occupations();
         crate::coop::leonida_forget_busy_for_tests();
         crate::coop::leonida_the_hosts_streets_for_tests(true);
@@ -571,6 +577,40 @@ mod leonida_busy_tests {
         says(1, 0, 20.0);
         look(&t, &slots);
         assert!(!is_busy_here(ped) && DOES.lock().unwrap().is_empty());
+        over();
+    }
+
+    /// Who sits in a vehicle or is in a player's arms has nothing to do on a bench, nor has anybody while the title loads.
+    /// And whom the title is at just then gets up once it is done with them.
+    #[test]
+    fn nobody_sits_down_out_of_a_car_or_out_of_somebodys_arms() {
+        let mut t = street();
+        t.seats_people(0);
+        t.player(HERE);
+        let slots = [somebody(&t, 1, 10.0), somebody(&t, 2, 12.0), somebody(&t, 3, 14.0)];
+        [(1, 10.0), (2, 12.0), (3, 14.0)].into_iter().for_each(|(id, away)| says(id, BENCH, away));
+        let car = t.make(Kind::Vehicle, at(10.0));
+        t.seats(car, 4);
+        t.sit(slots[0].ent_ptr, car, 0);
+        *HELD_BY_ME.lock().unwrap() = Some((slots[1].ent_ptr, fake_title::number(slots[1].ent_ptr)));
+        COOP_TRANSITION_SETTLE_TICKS.store(45, Ordering::SeqCst);
+        (0..3).for_each(|_| look(&t, &slots));
+        assert!(ASKED_OF_IT.lock().unwrap().is_empty(), "the title loads");
+        COOP_TRANSITION_SETTLE_TICKS.store(0, Ordering::SeqCst);
+        (0..3).for_each(|_| look(&t, &slots));
+        assert_eq!(slots.each_ref().map(|s| is_busy_here(s.ent_ptr)), [false, false, true]);
+        *HELD_BY_ME.lock().unwrap() = None;
+        look(&t, &slots);
+        let sits = slots[1].ent_ptr;
+        assert!(is_busy_here(sits));
+        // Theirs gets up while the title is at the one here.
+        says(2, 0, 12.0);
+        fake_title::take_seating_part(sits);
+        look(&t, &slots);
+        assert!(DOES.lock().unwrap().contains_key(&fake_title::number(sits)));
+        fake_title::give_seating_part(sits);
+        look(&t, &slots);
+        assert!(!DOES.lock().unwrap().contains_key(&fake_title::number(sits)) && !is_busy_here(sits));
         over();
     }
 
