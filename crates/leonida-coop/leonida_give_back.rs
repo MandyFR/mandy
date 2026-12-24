@@ -128,6 +128,7 @@ fn leonida_give_back(base: u64, rvas: &RvaTable, over: bool) {
     if over {
         forget_harm(base, rvas);
         nothing_goes_through(base, rvas);
+        nobody_waits_for_a_weapon();
         let_go_of_the_guests(base, rvas);
         let_go_of_their_clothes(base, rvas);
     }
@@ -295,7 +296,7 @@ fn unpoison() {
         COOP_WS_HOSTILE_UNLOCKED, COOP_WS_HOST_NET_MAP, COOP_WS_JITTER_SLOTS, COOP_WS_NPC_LOCO_STATE,
         COPIES_TO_PAINT, DEAD_ALONE, GOT_OUT, RIDES, COOP_WS_PENDING_NPC_STATES, COOP_WS_SEATING, COOP_WS_VEH_SCAN_SCRATCH, COOP_WS_VEH_SIREN_STATE,
         CUSTOM_BODY_MORPHS, DECK_PAST, DECK_RIDERS, FRESH_CARS, FP_HEAD_ONLY_CACHED_KEY, GETTING_IN, GROUND, HEAD_GUARD_CACHED_KEY,
-        HEIGHT_WATCH, HELD_UP, LEFT, LENT, MADE_HERE, OBJECTS, OBJECT_SAID, OUT_OF_SIGHT, OWN_BLASTS, OWN_PEOPLE, PENDING_WP_SETTLE,
+        HEIGHT_WATCH, HELD_UP, LEFT, LENT, MADE_HERE, OBJECTS, OBJECT_SAID, OUT_OF_SIGHT, OWN_BLASTS, OWN_PEOPLE, PENDING_NPC_EQUIPS, PENDING_WP_SETTLE,
         PROTAG_BODY_PROFILES, REFUSED_HOOKS, SCALE_EVER_OVERRIDDEN_HASHES, SEEN, LOOSE, SET_MISSION_FLAG_HOOK_STATE,
         SHIELDS, SHOTS_WAITING, SITTING, THEIRS, THROUGH, WORDS, SKIN_MTX_HOOK_STATE, SKY_TC_HOOK_STATE, SNOW_CACHED_GPU_BUFS, SNOW_ORIG_STATE,
         STORY_MISSION_LIFECYCLE_TRACKER, STORY_PARTNER_BRIDGE, TAKEN, TIMED_RAND_SCHEDULER,
@@ -413,11 +414,13 @@ mod leonida_give_back_tests {
 
     #[test]
     fn the_session_before_is_given_back_whatever_comes_after() {
-        let run = std::process::Command::new(std::env::current_exe().expect("this test"))
-            .args(["--exact", "--ignored"])
-            .arg("hook::leonida_give_back_tests::alone_the_session_before_is_given_back_whatever_comes_after")
-            .output()
-            .expect("run");
+        alone_in_a_process("hook::leonida_give_back_tests::alone_the_session_before_is_given_back_whatever_comes_after");
+    }
+
+    /// Runs one ignored test in a process of its own, where it may give the engine the tests' title.
+    pub(super) fn alone_in_a_process(test: &str) {
+        let mut run = std::process::Command::new(std::env::current_exe().expect("this test"));
+        let run = run.args(["--exact", "--ignored", test]).output().expect("run");
         let (said, why) = (String::from_utf8_lossy(&run.stdout), String::from_utf8_lossy(&run.stderr));
         assert!(run.status.success() && said.contains("1 passed"), "{said}{why}");
     }

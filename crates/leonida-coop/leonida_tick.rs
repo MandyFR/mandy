@@ -208,6 +208,7 @@ pub fn leonida_tick() {
             step_direct_creation(base, &rvas);
             step_outfits(base, &rvas);
         }
+        step_in_hand(base, &rvas);
         say_what_became_of_the_player(base, &rvas);
         step_census(base, &rvas);
         try_parked(base, &rvas);
