@@ -13,10 +13,12 @@
 //! - [`sandbox`]: a mod's Lua state and what the mod can reach in it.
 //! - [`api`]: the `leonida` table.
 //! - [`runtime`]: the mods, and the passes that call their handlers.
+//! - [`files`]: where a mod's files are, and the mods in the executable itself.
 //! - [`memory`], [`keys`], [`input`], [`settings`], [`manifest`]: what the API stands on.
 //! - [`platform`]: what the host provides (a fake in the tests).
 
 pub mod api;
+pub mod files;
 pub mod input;
 mod json;
 pub mod keys;
@@ -91,12 +93,19 @@ pub fn start() {
     });
 }
 
-/// A fresh runtime with the mods of the mods folder loaded.
+/// Whether the player's mods folder has a mod: the menu then offers to load them again.
+fn look_for_mods(dir: Option<&std::path::Path>) {
+    leonida_menu::mods::set_folder(dir.is_some_and(|d| !manifest::folders(d).is_empty()));
+}
+
+/// A fresh runtime with the mods of the mods folder loaded, then the executable's own.
 fn fresh(platform: &Rc<dyn platform::Platform>) -> Option<runtime::Runtime> {
     let mut rt = runtime::Runtime::new(platform.clone(), runtime::Config::default());
-    match manifest::mods_dir() {
+    let dir = manifest::mods_dir();
+    look_for_mods(dir.as_deref());
+    match &dir {
         Some(dir) => {
-            let report = rt.load_dir(&dir);
+            let report = rt.load_dir(dir);
             let running = report
                 .iter()
                 .filter(|(_, s)| *s == runtime::Status::Running)
@@ -110,6 +119,15 @@ fn fresh(platform: &Rc<dyn platform::Platform>) -> Option<runtime::Runtime> {
         }
         None => tracing::info!("Lua mods: no mods folder (LEONIDA_MODS names one)"),
     }
+    // Their pages are the trainer menu's, and all they do goes through the game actions, which are there with it.
+    if leonida_menu::knobs::script().is_some() {
+        for (name, status) in rt.load_built_in(dir.as_deref()) {
+            match status {
+                runtime::Status::Failed(why) => tracing::warn!(%name, %why, "Lua mod of the executable's own not running"),
+                _ => tracing::info!(%name, "Lua mod of the executable's own"),
+            }
+        }
+    }
     Some(rt)
 }
 
@@ -117,10 +135,16 @@ fn run() {
     let platform: Rc<dyn platform::Platform> = Rc::new(platform::Real::new());
     let mut rt = fresh(&platform);
     let mut crashes = 0;
+    let mut looked = Instant::now();
     loop {
         let listening = rt.as_ref().is_some_and(|r| r.listens());
         LISTENING.store(listening, Ordering::Relaxed);
         std::thread::park_timeout(Duration::from_millis(if listening { 16 } else { 250 }));
+        // A first mod put in the folder while the title runs can be loaded.
+        if !leonida_menu::mods::folder() && looked.elapsed() >= Duration::from_secs(5) {
+            looked = Instant::now();
+            look_for_mods(manifest::mods_dir().as_deref());
+        }
         let reload = platform.take_reload();
         let step = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if reload {

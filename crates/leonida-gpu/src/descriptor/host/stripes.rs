@@ -1,10 +1,24 @@
-//! LEONIDA_DESCRIPTOR_STRIPES selects the mapping once per heap. The default keeps the
-//! original 64 low-bit locks. Modes 1 and 2 hash the slot into at most 1024 and
-//! 16384 cache-line-sized locks respectively (64 KiB and 1 MiB per large heap).
+//! LEONIDA_DESCRIPTOR_STRIPES selects the mapping once per heap. Modes 1, the
+//! default, and 2 hash the slot into at most 1024 and 16384 cache-line-sized
+//! locks respectively (64 KiB and 1 MiB per large heap); 0 keeps the original 64
+//! low-bit locks. A lock is held while a slot's view is made, its buffer's host
+//! copy with it, and the pass over the heap's buffer views makes hundreds a
+//! frame on four threads: with 64 locks, a thread that wrote another slot
+//! waited for one of those makings now and then
+//! (`crate::draw`, `bench_writes_beside_a_pass`).
 
 // Adapted from Darner 710852a (descriptor/host.rs), based on ReVIctory
 // 74ff043. The mapping is fixed for each heap's entire lifetime. Every
 // reader, writer, eviction check and try-lock must choose the same stripe.
+/// The mode the variable's value asks for: 1 where it is unset or empty, 0
+/// for one that is no mode.
+pub(super) fn mode_of(value: Option<&str>) -> u8 {
+    match value.map(str::trim) {
+        None | Some("") => 1,
+        Some(v) => v.parse().unwrap_or(0),
+    }
+}
+
 pub(super) struct Stripes {
     bits: u32,
     hash: bool,
@@ -67,7 +81,18 @@ mod tests {
     }
 
     #[test]
-    fn default_and_unknown_modes_keep_the_original_mapping() {
+    fn a_thousand_locks_unless_asked_otherwise() {
+        for value in [None, Some(""), Some("  "), Some("1"), Some(" 1 ")] {
+            assert_eq!(Stripes::new(1_000_000, mode_of(value)).len(), 1024, "{value:?}");
+        }
+        for value in [Some("0"), Some("3"), Some("off"), Some("-1"), Some("300")] {
+            assert_eq!(Stripes::new(1_000_000, mode_of(value)).len(), 64, "{value:?}");
+        }
+        assert_eq!(Stripes::new(1_000_000, mode_of(Some("2"))).len(), 16384);
+    }
+
+    #[test]
+    fn mode_0_and_unknown_modes_keep_the_original_mapping() {
         for mode in [0, 3, 255] {
             let m = Stripes::new(1_000_000, mode);
             assert_eq!(m.len(), 64);

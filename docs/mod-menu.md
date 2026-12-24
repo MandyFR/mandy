@@ -1,10 +1,12 @@
 # The trainer menu (F4)
 
-An in-game menu drawn by the runtime over the presented picture, against its right side. Single player only:
-nothing in it touches other players, money or anything online.
+An in-game menu drawn by the runtime over the presented picture, against its right side. In a session with other players
+([online](online.md#what-you-make-appear-and-what-you-give)) they see the vehicle, the people and the objects made with
+it, and a page *Together* comes first: go to a player, bring them, give them something. Alone, nothing in it touches
+anything online.
 
 It is **off by default**: F4 opens nothing, and no key or pad button is kept from the game, until the *Trainer menu
-(F4)* option is on: in the F1 menu (*HUD and stats* tab, *Menu*), in the launcher (*Game & Paths*, *In game*) or as
+(F4)* option is on: in the F1 menu (*Display* tab, *Menus*), in the launcher (*Game & Paths*, *In game*) or as
 `trainer = on` in `settings.ini`. Turned on in F1 while the game runs, F4 works at once, without a restart; turned
 off, the menu closes and F4 opens nothing again. The Lua mods run whether it is on or off: only their *Mods* page
 (below) is out of reach while it is off.
@@ -48,7 +50,7 @@ one in the trainer.
 | `LEONIDA_MENU_OPEN=1` | the menu on, and open on its first page from the start, for a run that cannot press F4 |
 | `LEONIDA_GAME_ACTIONS=1` | the game actions (below) on even with the trainer off at the start, for the Lua mods or a test |
 | `LEONIDA_GAME_ACTIONS=0` | the game actions off even with the trainer on: the menu's items that need them say why not |
-| `LEONIDA_GAME_ACTIONS_RUN` | commands with their times, `<seconds>:<command>` parts between `;`. Camera: `lookpush <x> <y> <seconds>` pushes the right stick by x and y (each -1 to 1; a turning speed, not an angle; 0 to 60 s, then it ends; 0 seconds leaves the push on with no end, until the next `lookpush` or `leonida.look`), for example `120:lookpush 0.4 0;122:info`. `info` writes `camera: heading ... deg, tilt ... deg` (heading clockwise from +Y with Z up, tilt positive up; read from the last frame drawn, `camera: not read` if none; the axes are to be confirmed in the game) |
+| `LEONIDA_GAME_ACTIONS_RUN` | commands with their times, `<seconds>:<command>` parts between `;`. Camera: `lookpush <x> <y> <seconds>` pushes the right stick by x and y (each -1 to 1; a turning speed, not an angle; 0 to 60 s, then it ends; 0 seconds leaves the push on with no end, until the next `lookpush` or `leonida.look`), for example `120:lookpush 0.4 0;122:info`. `info` writes `camera: heading ... deg, tilt ... deg` (heading clockwise from +Y with Z up, tilt positive up; read from the last frame drawn, `camera: not read` if none; the axes are to be confirmed in the game). `online host`, `online host:<port>`, `online join:<code or address>`, `online leave` and `online status` do what F1's Online tab does, for a test with no keyboard (also `online mode:free`, `shoot:1`, `untouched:0`, `stars:1`, `traffic:0`, `world:0`, `race:1`, `story:yes`; `online share` says in one line what the players made appear, `share:object:<copy, undo or clear>` places and removes objects, `share:all:<0 or 1>` is *Share everything*; `online together:<goto, bring, effect:0 to 8 or off, tag:1, stars:1, give:<weapon, heal or dollars>, answer:<0 or 1>>` does what the *Together* page does with the first of the others; `online point:<x>,<y>` is where the next race ends, in metres, in place of the point on the game's map, which stays as it is), and log the session in one line (a room code included: keep that log to yourself); a Lua mod cannot. `fgsep <metres|0>`, `fgdilated <0|1>` and `fgformats <0|1>` change what DLSS frame generation is told while the game runs, in place of `LEONIDA_FG_SEPARATION` (0: DLSS-G's own), `LEONIDA_FG_DILATED` and `LEONIDA_FG_FORMATS`, to compare its pictures within one run |
 | `LEONIDA_GAME_ACTIONS_WARP=1` | an experiment, apart: where the title's teleport native was not found, a teleport writes the ped's position instead |
 | `LEONIDA_VICE_CITY=x,y,z` | another place for Teleport, To Vice City to go to, in metres |
 
@@ -56,10 +58,14 @@ The other `LEONIDA_MENU_*` variables belong to the F1 settings menu and its laun
 
 ## What it does
 
+- It looks as the F1 menu does: its letters, colours, switches and keys (`crates/leonida-menu/src/settings.rs`), the
+  logo at the head, the way to the page over its title (`Trainer › Vehicles`), the selected line in full white on a
+  lighter box with a pink edge, the keys at the foot and the line's help in a card under them
+  (`crates/leonida-menu/src/paint.rs`; `cargo run -p leonida-menu --example preview` shows it without the game).
 - Player, Appearance, NPCs, Vehicles, Weapons, Teleport, World, Weather (33 types by name, any other by its
   number), Time, Misc (radio, camera shake, colour filters), Favourites, Search (every item of the menu by its
   name, in English or in the language shown), Settings (the menu's size) and, while Lua mods run
-  (`mods/`), Mods with the pages they add. The 33 weather names are those of the title's 167 types whose hashes
+  (`mods/`), Mods with the pages they add (Autopilot and Speedometer, Mandy's own, are in Vehicles; the speedometer has ten styles and a size from 60 to 160 %). The 33 weather names are those of the title's 167 types whose hashes
   match a name of ScriptHook VI's lists; "(ambient)" marks its `am_` variants.
 - The menu speaks the language chosen in the launcher or the F1 menu, and changes with it while the game runs: the
   texts are in `crates/leonida-menu/src/i18n_trainer/table.rs`, by their English wording. A text or a language that
@@ -96,15 +102,16 @@ The other `LEONIDA_MENU_*` variables belong to the F1 settings menu and its laun
 - Vehicles > Spawn vehicle: "Spawn inside", a search by name, every vehicle model by name in 13 categories
   (`crates/leonida-menu/src/vehicles.rs`; models and keys from the GTA VI NativeDB of ScriptHook VI, CC BY 4.0),
   then the title's nine vehicle cheats. The title's own spawn makes it (the vehicle spawned before is removed).
-  A car, motorcycle or bicycle is then stood 4 m ahead of the player (where the player is with "Spawn inside",
-  who is then put at the wheel), facing the player's way, on the ground (`game_actions/placed.rs`); larger ones
-  (motorhomes and the longest vans, buses, trucks, planes, boats, trains, trailers), and any spawned while the
-  player is in a vehicle, keep the place the title gives. The title's spawn can make its vehicle some updates
-  after the call (seen: the first spawn after a vehicle a script spawned, the autopilot mod's at the start,
-  whatever the model): a spawn whose kept vehicle id did not change at once is looked at again 30 updates later,
-  in its place in the order asked: the spawns asked after it wait behind it for those updates. Made by then, it
-  is placed as any; if not, the title's spawn is asked again, once, and if that makes nothing either, nothing is
-  moved or entered. A vehicle cheat run from the menu or a script in that wait gives it up: the cheat's vehicle stays, it is
+  It is then stood ahead of the player, 4 m for a car, motorcycle or bicycle and up to 14 m for a plane (where the
+  player is with "Spawn inside", who is then put at the wheel), facing the player's way, on the ground
+  (`game_actions/placed.rs`). "Spawn inside" from the vehicle spawned before puts it in that one's place, at its
+  speed. With the player in a vehicle that stays (not one spawned before), it is stood 4 m further, past that one.
+  Boats, trains and the two airliners keep the place the title gives. The title's spawn makes its vehicle 5 to 7 updates
+  after the call, the one before gone at once: it is looked for every update and placed as soon as it is there. One
+  vehicle is made at a time: called again meanwhile, the title made a second one and forgot the first, left in the
+  air. The spawns asked in that time wait, and only the last of them is done. No vehicle after 90 updates: the
+  title's spawn is called again, once, and if none comes of that either, nothing is moved or entered. A vehicle
+  cheat run from the menu or a script in that wait gives it up: the cheat's vehicle stays, it is
   not replaced (a cheat typed in game is not seen). A spawn first asks the title for its model and waits for
   it; a model still not loaded (or with no answer) once both 300 updates and 30 s have passed is given up and
   nothing is spawned (called with a model not loaded, the title's spawn waits for it inside the title's update:

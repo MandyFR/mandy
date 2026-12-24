@@ -42,14 +42,19 @@ use super::pass::{PassConfig, Pipeline};
 use super::uniform_analysis::{Level, Scope, UniformAnalysis};
 
 mod bounded_loops;
+mod fast_math;
 mod flm3;
 mod flm_bounds;
+mod gates;
 mod gfx_flow;
 mod mesh_fold_v2;
 mod pressure;
 mod trial;
 mod guarded_facts;
 mod bitcode_passes;
+// amd-only: begin
+pub mod shared_values;
+// amd-only: end
 
 use super::{
     Attr, Bin, Cast, Const, Func, Inst, MdDef, Module, Op, Term, Ty, TypeDef, V,
@@ -624,6 +629,10 @@ impl Module {
     pub(crate) fn run_passes(&mut self, cfg: &PassConfig, ctx: &OptContext) {
         let passes = cfg.passes;
         let mut p = Pipeline::start(&cfg.instrument, self);
+        self.fast_math = cfg.fast_math;
+        if cfg.fast_math && passes & DEAD != 0 {
+            p.run(self, "relax_class_products", Self::relax_class_products);
+        }
         self.allow_byte_loop = self.exact_mesh_counts && !self.lane_pairs && cfg.byte_loop;
         if passes & (FOLD | REUSE | FACTS | LOADS | FIXED | HOIST | LICM | GUARDED | BARRIERS | DOM_LOADS) != 0 {
             let mut licm_cheap: HashMap<usize, usize> = HashMap::default();
@@ -755,6 +764,22 @@ impl Module {
             if !self.whole_quad.is_empty() && passes & (FOLD | DEAD) == (FOLD | DEAD) {
                 p.run(self, "fold_quad_derivatives", Self::fold_quad_derivatives);
             }
+            if cfg.fast_math && passes & (FOLD | DEAD) == (FOLD | DEAD) && !self.blocks.is_empty() {
+                let mut changed = p.run(self, "contract_multiply_adds", Self::contract_multiply_adds);
+                for _ in 0..3 {
+                    if !p.run(self, "simplify_fast_products", Self::simplify_fast_products) {
+                        break;
+                    }
+                    changed = true;
+                    p.run(self, "drop_dead_insts", Self::drop_dead_insts);
+                }
+                if changed && p.run(self, "remove_guarded_selects", Self::remove_guarded_selects) {
+                    p.run(self, "simplify_select_trees", Self::simplify_select_trees);
+                }
+                if changed {
+                    p.run(self, "merge", |m| m.merge(passes, &mut None));
+                }
+            }
         } else if passes & WIDE != 0 {
             p.run(self, "coalesce_raw_loads", Self::coalesce_raw_loads);
         }
@@ -794,6 +819,11 @@ impl Module {
                 }
             }
         }
+        // amd-only: begin
+        if self.place_shared {
+            p.run(self, "place_shared_values", |m| m.place_shared_values(passes));
+        }
+        // amd-only: end
         if passes & DEAD != 0 {
             if passes & (FIXED | FOLD) == (FIXED | FOLD)
                 && !self.blocks.is_empty()
@@ -1941,6 +1971,11 @@ impl Module {
     }
 
     fn simplify(&mut self, i: u32, changed: &mut bool) -> Option<V> {
+        if self.fast_math
+            && let Ok(known) = self.simplify_fast_float(i, changed)
+        {
+            return known;
+        }
         let f16_intrinsic = crate::emit::passes::f16_intrinsic();
         let ty = self.insts[i as usize].ty;
         match self.insts[i as usize].op {
@@ -3711,9 +3746,11 @@ impl Module {
             Op::Bin(op, a, b, fmf) => {
                 // Integer sums, products and bit operations whichever way
                 // round; float ones as written (which NaN an operation of
-                // two NaNs gives is the hardware's choice by operand).
+                // two NaNs gives is the hardware's choice by operand) but with
+                // fast maths.
+                let float = self.fast_math && matches!(self.types[inst.ty.0 as usize], TypeDef::Float);
                 let commutes = matches!(op, Bin::Add | Bin::Mul | Bin::And | Bin::Or | Bin::Xor)
-                    && self.int_bits(inst.ty).is_some();
+                    && (float || self.int_bits(inst.ty).is_some());
                 let (a, b) = if commutes && b < a {
                     (*b, *a)
                 } else {
@@ -3728,7 +3765,13 @@ impl Module {
             }
             Op::Select(c, t, f) => Key::Select(*c, *t, *f),
             Op::Extract(a, n) => Key::Extract(*a, *n),
-            Op::Call(f, args) => Key::Call(*f, args.clone()),
+            Op::Call(f, args) => {
+                let mut args = args.clone();
+                if self.fast_math && self.fast_call_commutes(*f, &args) && args[2] < args[1] {
+                    args.swap(1, 2);
+                }
+                Key::Call(*f, args)
+            }
             Op::Gep(ty, p, idx) => Key::Gep(*ty, *p, idx.clone()),
             Op::Load(p) => Key::Load(*p),
             _ => return None,
@@ -4339,6 +4382,10 @@ impl Module {
             let mut kept = Vec::with_capacity(body.len());
             let mut barriers = BarrierState::default();
             let mut dropped_kept = false;
+            // amd-only: begin
+            // The lane masks of the block being walked (`Module::local_masks`).
+            let mut masks: HashMap<Key, V> = HashMap::default();
+            // amd-only: end
             for i in body {
                 map_operands(&mut self.insts[i as usize].op, |v| {
                     let v = resolve(&repl, v);
@@ -4372,6 +4419,20 @@ impl Module {
                     changed = true;
                     continue;
                 }
+                // amd-only: begin
+                if self.local_masks && self.is_lane_mask(i) {
+                    if passes & REUSE != 0 && let Some(key) = self.key(i) {
+                        if let Some(&first) = masks.get(&key) {
+                            repl[i as usize] = Some(first);
+                            changed = true;
+                            continue;
+                        }
+                        masks.insert(key, V::Inst(i));
+                    }
+                    kept.push(i);
+                    continue;
+                }
+                // amd-only: end
                 let class = self.class(&effects, i);
                 let across = if passes & REUSE != 0 && class == Effect::Pure {
                     self.key(i)
@@ -10661,6 +10722,7 @@ mod tests {
             (6, [x]) => x.abs(),
             (7, [x]) if x.is_nan() => 0.0,
             (7, [x]) => x.clamp(0.0, 1.0),
+            (25, [x]) => x.sqrt().recip(),
             (35, [x, y]) => x.max(*y),
             (36, [x, y]) => x.min(*y),
             (46, [x, y, z]) => x.mul_add(*y, *z),

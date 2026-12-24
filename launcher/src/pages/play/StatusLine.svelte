@@ -106,7 +106,7 @@
     width: 7px;
     height: 7px;
     border-radius: var(--r-round);
-    background: var(--pink);
+    background: var(--accent);
   }
   .st.neutral::before {
     background: var(--mute);

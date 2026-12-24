@@ -4,11 +4,13 @@
 //! player's system, and GDI's font mapper substitutes one it has if a name
 //! is missing.
 
+use std::sync::OnceLock;
+
 use windows_sys::Win32::Graphics::Gdi::{
     ANTIALIASED_QUALITY, CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateFontW, DEFAULT_CHARSET,
-    DEFAULT_PITCH, DeleteDC, DeleteObject, FIXED, FW_BOLD, FW_NORMAL, FW_SEMIBOLD,
+    DEFAULT_PITCH, DeleteDC, DeleteObject, FIXED, FW_BOLD, FW_LIGHT, FW_NORMAL, FW_SEMIBOLD,
     GGI_MARK_NONEXISTING_GLYPHS, GGO_GRAY8_BITMAP, GLYPHMETRICS, GetGlyphIndicesW,
-    GetGlyphOutlineW, GetTextMetricsW, HDC, HFONT, HGDIOBJ, MAT2, OUT_TT_PRECIS, SelectObject,
+    GetGlyphOutlineW, GetTextFaceW, GetTextMetricsW, HDC, HFONT, HGDIOBJ, MAT2, OUT_TT_PRECIS, SelectObject,
     TEXTMETRICW,
 };
 
@@ -33,8 +35,29 @@ fn named(face: Face) -> (&'static str, i32) {
         Face::Bold => ("Segoe UI Semibold", FW_SEMIBOLD),
         Face::Mono => ("Consolas", FW_NORMAL),
         Face::Icons => ("Segoe MDL2 Assets", FW_NORMAL),
+        // Segoe UI Variable comes with Windows 11, Bahnschrift with Windows 10 and 11.
+        Face::Light => {
+            static NAME: OnceLock<&str> = OnceLock::new();
+            (*NAME.get_or_init(|| installed("Segoe UI Variable Display Light", "Segoe UI Light")), FW_LIGHT)
+        }
+        Face::Digital => {
+            static NAME: OnceLock<&str> = OnceLock::new();
+            (*NAME.get_or_init(|| installed("Bahnschrift Light", "Segoe UI Light")), FW_LIGHT)
+        }
     };
     (name, weight as i32)
+}
+
+/// Leonida: `name` if the system has a font of that name, else `other`.
+fn installed(name: &'static str, other: &'static str) -> &'static str {
+    let there = Font::new(name, FW_LIGHT as i32, 20).is_some_and(|f| f.name() == name);
+    if there { name } else { other }
+}
+
+/// Leonida: how many times larger than asked [`Gdi`] rasterises `face` at `px`: the thin faces as [`GdiSmooth`] does,
+/// for hinting makes their strokes a whole pixel wide; at a large size it no longer shows.
+fn fineness(face: Face, px: u32) -> u32 {
+    if matches!(face, Face::Light | Face::Digital) && px <= 48 { SMOOTH } else { 1 }
 }
 
 /// Leonida: the face asked for a character the named one lacks (Chinese,
@@ -44,12 +67,12 @@ const FALLBACK: &str = "Microsoft YaHei UI";
 impl FontSource for Gdi {
     fn atlas(&self, face: Face, px: u32) -> Atlas {
         let (name, weight) = named(face);
-        made(name, weight, px, 1).unwrap_or_else(|| crate::font::Dots.atlas(face, px))
+        made(name, weight, px, fineness(face, px)).unwrap_or_else(|| crate::font::Dots.atlas(face, px))
     }
 
     fn glyphs(&self, face: Face, px: u32, chars: &[char]) -> Vec<(char, Glyph)> {
         let (name, weight) = named(face);
-        glyphs_for(name, weight, px, 1, chars)
+        glyphs_for(name, weight, px, fineness(face, px), chars)
     }
 }
 
@@ -181,6 +204,15 @@ impl Font {
             GetTextMetricsW(self.dc, &mut metrics);
             metrics
         }
+    }
+
+    /// Leonida: the name of the font GDI took, another's when there is none of the name asked for.
+    fn name(&self) -> String {
+        let mut name = [0u16; 64];
+        // SAFETY: a live DC; GDI writes at most the length it is given.
+        let len = unsafe { GetTextFaceW(self.dc, name.len() as i32, name.as_mut_ptr()) };
+        let name = &name[..(len.max(0) as usize).min(name.len())];
+        String::from_utf16_lossy(name).trim_end_matches('\0').to_owned()
     }
 
     /// Whether the font itself has `c` (not its empty box, nor a glyph GDI
@@ -331,6 +363,20 @@ mod tests {
         // Segoe UI has the middle dot and the arrows of the F1 menu's keys.
         assert!(a.extra.iter().any(|(c, _)| *c == '\u{b7}'));
         assert!(a.extra.iter().any(|(c, _)| *c == '\u{2192}'));
+    }
+
+    #[test]
+    fn the_thin_faces_are_thinner_than_the_body_and_a_font_that_is_not_there_is_told() {
+        let ink = |face, px| {
+            let a = Gdi.atlas(face, px);
+            a.glyph('0').unwrap().alpha.iter().map(|&v| u32::from(v)).sum::<u32>()
+        };
+        for px in [20, 60] {
+            let body = ink(Face::Body, px);
+            assert!(ink(Face::Light, px) < body && ink(Face::Digital, px) < body, "{px}");
+        }
+        assert_eq!(installed("No Such Font Of Mandy's", "Segoe UI Light"), "Segoe UI Light");
+        assert_eq!(installed("Segoe UI", "Arial"), "Segoe UI");
     }
 
     #[test]

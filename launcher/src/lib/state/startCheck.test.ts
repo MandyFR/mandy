@@ -1,0 +1,46 @@
+import { afterEach, expect, test } from 'vitest'
+import type { StartCheck } from '../backend/types'
+import { i18n } from '../i18n/index.svelte'
+import { goneNotice, startQuestions } from './startCheck'
+
+const CLEAR: StartCheck = { missing: [], missingCount: 0, room: null, gone: [] }
+
+afterEach(() => i18n.setLang('en'))
+
+test('a clear start asks nothing', () => {
+  expect(startQuestions(CLEAR)).toEqual([])
+})
+
+test('missing files are named, the first ones and how many', () => {
+  const one = startQuestions({ ...CLEAR, missing: ['audio.rpf'], missingCount: 1 })
+  expect(one.map((q) => [q.title, q.body])).toEqual([
+    [
+      'Game files are missing',
+      'audio.rpf is not in the game folder: the game may stop while loading. Copy the whole game again from your Xbox.',
+    ],
+  ])
+  const four = { ...CLEAR, missing: ['a.rpf', 'b.rpf', 'c.rpf'], missingCount: 4 }
+  expect(startQuestions(four)[0]?.body).toMatch(/^4 files are not in the game folder \(a\.rpf, b\.rpf, c\.rpf…\): /)
+  i18n.setLang('fr')
+  expect(startQuestions(four)[0]?.body).toMatch(/^4\sfichiers ne sont pas dans le dossier du jeu \(a\.rpf, /)
+  // Other files are another question.
+  expect(one[0]?.about).not.toBe(startQuestions(four)[0]?.about)
+})
+
+test('a drive without the room is told with what is free and what it takes', () => {
+  const room = { drive: 'D:', free: 3.2 * 1024 ** 3, needed: 4.99 * 1024 ** 3 }
+  const [question] = startQuestions({ ...CLEAR, room })
+  expect(question?.title).toBe('Not enough room for the shaders')
+  expect(question?.body).toMatch(/^There is 3\.2 GiB free on drive D:, and preparing the shaders takes about 5 GiB\. /)
+  i18n.setLang('fr')
+  expect(startQuestions({ ...CLEAR, room })[0]?.body).toMatch(/^Il reste 3,2 GiB sur le disque D:, /)
+  // The files first: without them the room does not matter.
+  const both = startQuestions({ missing: ['audio.rpf'], missingCount: 1, room, gone: [] })
+  expect(both.map((q) => q.title)).toEqual(['Il manque des fichiers du jeu', 'Pas assez de place pour les shaders'])
+})
+
+test('the files that went are named with their folder, three at most', () => {
+  const body = goneNotice(['dlss\\nvngx_dlss.dll'], 'C:\\Mandy\\bin').body
+  expect(body).toMatch(/^Not in C:\\Mandy\\bin: dlss\\nvngx_dlss\.dll\. .*quarantine/)
+  expect(goneNotice(['a', 'b', 'c', 'd'], 'bin').body).toContain(': a, b, c…. ')
+})

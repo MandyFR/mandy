@@ -14,9 +14,7 @@ function info(patch: Partial<UpdateInfo> = {}): UpdateInfo {
     releaseName: 'Mandy 1.1.0',
     releaseUrl: 'https://example.invalid/r',
     notes: '',
-    assetUrl: 'https://example.invalid/a',
     assetSize: 10,
-    checksumsUrl: null,
     ...patch,
   }
 }

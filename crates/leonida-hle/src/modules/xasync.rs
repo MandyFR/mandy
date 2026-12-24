@@ -1147,6 +1147,23 @@ pub fn pending_with(
         inner: Mutex<(Option<WorkFn>, Vec<u8>)>,
         cleaned: AtomicBool,
     }
+    fn run(state: Arc<PendingData>, block: usize) {
+        let work = state.inner.lock().unwrap_or_else(|e| e.into_inner()).0.take();
+        let result = work.map_or(Err(E_ABORT), |work| work());
+        if state.cleaned.load(Ordering::Acquire) {
+            return;
+        }
+        let (hr, len) = match &result {
+            Ok(bytes) => (S_OK, bytes.len()),
+            Err(hr) => (*hr, 0),
+        };
+        if let Ok(bytes) = result {
+            state.inner.lock().unwrap_or_else(|e| e.into_inner()).1 = bytes;
+        }
+        // `state` stays alive across `complete_with_context`, so its address
+        // cannot be that of a newer call at the same `block`.
+        complete_with_context(block as *mut AsyncBlock, Arc::as_ptr(&state) as usize, hr, len);
+    }
     extern "system" fn provider(op: u32, data: *const ProviderData) -> HRESULT {
         // SAFETY: the runtime passes valid provider data; the context is an
         // `Arc<PendingData>` reference owned by the call until `OP_CLEANUP`.
@@ -1166,27 +1183,17 @@ pub fn pending_with(
                     Arc::increment_strong_count(state);
                     Arc::from_raw(state)
                 };
-                let work = worker_state.inner.lock().unwrap_or_else(|e| e.into_inner()).0.take();
-                let (block, context) = (data.block as usize, Arc::as_ptr(&worker_state) as usize);
-                std::thread::spawn(move || {
+                let (block, here) = (data.block as usize, worker_state.clone());
+                let spawned = std::thread::Builder::new().spawn(move || {
                     leonida_tracy::thread_name("xasync: asynchronous work");
                     // (Its completion can run the title's callback on this thread.)
                     super::placement::title_thread();
-                    let result = work.map_or(Err(E_ABORT), |work| work());
-                    if worker_state.cleaned.load(Ordering::Acquire) {
-                        return;
-                    }
-                    let (hr, len) = match &result {
-                        Ok(bytes) => (S_OK, bytes.len()),
-                        Err(hr) => (*hr, 0),
-                    };
-                    if let Ok(bytes) = result {
-                        worker_state.inner.lock().unwrap_or_else(|e| e.into_inner()).1 = bytes;
-                    }
-                    // `worker_state` stays alive across `complete_with_context`,
-                    // so `context` cannot alias a newer call at the same `block`.
-                    complete_with_context(block as *mut AsyncBlock, context, hr, len);
+                    run(worker_state, block);
                 });
+                // No thread to be had: the title waits for it, as it is done here.
+                if spawned.is_err() {
+                    run(here, block);
+                }
             }
             // SAFETY: as above; the runtime checked the buffer's size.
             OP_GET_RESULT => unsafe {

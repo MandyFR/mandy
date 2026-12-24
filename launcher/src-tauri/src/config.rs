@@ -1,6 +1,9 @@
 use std::{
     env, fs,
     path::{Path, PathBuf},
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -45,12 +48,9 @@ const WORKERS: std::ops::RangeInclusive<u8> = 5..=8;
 pub struct LaunchOptions {
     pub console: String,
     pub resolution: String,
-    pub skip_intro: bool,
     pub stream_budget: Option<u64>,
     pub card_budget: Option<u64>,
     pub dlss_preset: String,
-    /// "default" (the game's own textures), "auto-soft" or "auto" (sharper ones with an upscaler): LEONIDA_MIP_BIAS.
-    pub texture_sharpness: String,
     /// The game's recording threads, one of [`WORKERS`].
     pub subrender_workers: u8,
     pub dstorage_cache_gb: Option<u64>,
@@ -58,8 +58,10 @@ pub struct LaunchOptions {
     pub mfg_unlocker: PathBuf,
     /// "default" (the game's own choice: F1, Alt+Enter), "borderless" or "windowed": LEONIDA_DISPLAY_MODE.
     pub display_mode: String,
-    /// "off" (the game's default: nothing passed) or "on": LEONIDA_HDR=1.
-    pub hdr: String,
+    /// "last" (the display it was last on), "primary" or a display's id (displays.rs): LEONIDA_DISPLAY.
+    pub game_display: String,
+    /// That display's own name, to show while it is not connected.
+    pub game_display_name: String,
     /// Mandy's advanced options: LEONIDA_* variables as NAME=value, separated by ; or new lines, passed last at
     /// PLAY (they win over the launcher's own).
     pub advanced: String,
@@ -70,17 +72,16 @@ impl Default for LaunchOptions {
         Self {
             console: "series-s".into(),
             resolution: DEFAULT.into(),
-            skip_intro: false,
             stream_budget: None,
             card_budget: None,
             dlss_preset: DEFAULT.into(),
-            texture_sharpness: DEFAULT.into(),
             subrender_workers: 8,
             dstorage_cache_gb: None,
             use_mfg_unlocker: false,
             mfg_unlocker: PathBuf::new(),
             display_mode: DEFAULT.into(),
-            hdr: "off".into(),
+            game_display: crate::displays::LAST.into(),
+            game_display_name: String::new(),
             advanced: String::new(),
         }
     }
@@ -106,7 +107,7 @@ impl Default for Theme {
 /// source text). The game takes each of them as LEONIDA_LANGUAGE too (pt as its pt-BR).
 pub const LANGUAGES: &[&str] = &["en", "fr", "es", "pt", "de", "ru"];
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct Config {
     pub paths: Paths,
@@ -122,14 +123,57 @@ pub struct Config {
     /// or not installed yet. A config saved before the field existed reads empty.
     #[serde(rename = "installDir")]
     pub install_dir: PathBuf,
+    /// The data folders used before, the last one first: kept each time the setting changes ([`Config::keep_folders`]),
+    /// so that the saves left there are found again.
+    #[serde(rename = "dataDirsUsed", skip_serializing_if = "Vec::is_empty")]
+    pub data_dirs_used: Vec<PathBuf>,
     /// The start's notice "Saves found on this PC: import them?" was closed or used: it is not shown again. A config
     /// saved before the notice existed reads false.
     #[serde(rename = "savesOffered")]
     pub saves_offered: bool,
+    /// HDR was on in the launcher and off in F1 when the two became one setting ([`move_hdr`]): the window says that it is
+    /// off now, until that notice is closed.
+    #[serde(rename = "hdrLeftOff", skip_serializing_if = "std::ops::Not::not")]
+    pub hdr_left_off: bool,
     /// What choosing PS5 Pro replaced, kept by the window (`SettingsStore.setGraphicsPreset`) to put it back when
     /// another console is chosen; none while PS5 Pro is not on.
     #[serde(rename = "ps5ProReplaced", skip_serializing_if = "Option::is_none")]
     pub ps5_pro_replaced: Option<Replaced>,
+    /// The player's own values of the settings a profile sets, by key, from before a profile was chosen: "Custom" puts
+    /// them back (the window's `SettingsStore.applyProfile`). None while no profile replaced any.
+    #[serde(rename = "ownSettings", skip_serializing_if = "Option::is_none")]
+    pub own_settings: Option<settings::Values>,
+    /// The last version whose news were closed; empty in a config of a launcher that had none. A first start has its own
+    /// version here ([`Config::initial`]): the news are for a player who comes from another one.
+    #[serde(rename = "newsSeen")]
+    pub news_seen: String,
+    /// The ids of the team's messages already closed (message.rs), the newest last.
+    #[serde(rename = "messagesSeen", skip_serializing_if = "Vec::is_empty")]
+    pub messages_seen: Vec<String>,
+    /// Count this player's games by version (live_count.rs). On unless turned off, also in a config saved before.
+    #[serde(rename = "countPlays")]
+    pub count_plays: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            paths: Paths::default(),
+            launch: LaunchOptions::default(),
+            theme: Theme::default(),
+            language: String::new(),
+            shortcuts_asked: false,
+            install_dir: PathBuf::new(),
+            data_dirs_used: Vec::new(),
+            saves_offered: false,
+            hdr_left_off: false,
+            ps5_pro_replaced: None,
+            own_settings: None,
+            news_seen: String::new(),
+            messages_seen: Vec::new(),
+            count_plays: true,
+        }
+    }
 }
 
 /// Settings a choice wrote, by key, each with the value it had before.
@@ -141,10 +185,11 @@ pub struct Replaced {
 }
 
 impl Config {
-    /// The config of a first start: the paths found on this PC, and the console profile its card's memory calls for
-    /// (`pcsetup::initial_console`; a saved config is never changed by it).
+    /// The config of a first start: the paths found beside the launcher, and the console profile its card's memory calls
+    /// for (`pcsetup::initial_console`; a saved config is never changed by it). The drives are looked at once the window
+    /// is there ([`Config::found_game`]).
     pub fn initial(base: &Path) -> Self {
-        Self::initial_with(base, &GameSearch::of_this_pc(), vram_of_this_pc())
+        Self::initial_with(base, &GameSearch::beside_the_launcher(), vram_of_this_pc())
     }
 
     fn initial_with(base: &Path, search: &GameSearch, vram_bytes: Option<usize>) -> Self {
@@ -157,16 +202,7 @@ impl Config {
         let launcher = env::current_exe().ok();
         let beside = launcher.as_deref().and_then(Path::parent);
         let game_dir = search.env_dir.clone().or_else(|| search.find()).unwrap_or_default();
-        let leonida_exe = [beside, cwd.as_deref(), Some(game_dir.as_path())]
-            .into_iter()
-            .flatten()
-            .filter(|dir| !dir.as_os_str().is_empty())
-            .flat_map(|dir| {
-                // The game's runtime is leonida.exe; the launcher is Mandy.exe, never taken for it.
-                [dir.join("leonida.exe"), dir.join("bin").join("leonida.exe")]
-            })
-            .find(|file| file.is_file() && !is_this_launcher(file))
-            .unwrap_or_default();
+        let leonida_exe = leonida_exe_in([beside, cwd.as_deref(), Some(game_dir.as_path())].into_iter().flatten());
         let data_dir = from_env("LEONIDA_DATA_DIR")
             .unwrap_or_else(|| default_data_dir(beside, &game_dir, base));
         Self {
@@ -181,12 +217,57 @@ impl Config {
                 console: crate::pcsetup::initial_console(vram_bytes).into(),
                 ..LaunchOptions::default()
             },
+            news_seen: crate::updater::CURRENT_VERSION.into(),
             ..Self::default()
         }
     }
 
     pub fn load(base: &Path) -> Result<Self> {
-        Self::load_with(base, &GameSearch::of_this_pc(), vram_of_this_pc)
+        Self::load_with(base, &GameSearch::beside_the_launcher(), vram_of_this_pc)
+    }
+
+    /// The paths a longer look finds, on every drive but for `limit` at most: the folder with the game for a config that
+    /// has none, the whole game's for one that has not all of it ([`Config::load_with`]'s rules); then leonida.exe, and
+    /// on a first start the data folder, when they are the found folder's. `None` when nothing changes.
+    pub fn found_game(&self, base: &Path, limit: Duration) -> Option<Paths> {
+        if !self.wants_game(&GameSearch::beside_the_launcher()) {
+            return None;
+        }
+        let (config, base) = (self.clone(), base.to_owned());
+        let (tell, told) = mpsc::channel();
+        // A drive that sleeps, or a network's, can hold one read for longer than the limit: it is left behind.
+        thread::spawn(move || {
+            let search = GameSearch { until: Some(Instant::now() + limit), ..GameSearch::of_this_pc() };
+            let _ = tell.send(config.found_game_with(&base, &search));
+        });
+        told.recv_timeout(limit + Duration::from_secs(1)).ok().flatten()
+    }
+
+    /// Whether the game's folder is still to be found: none is known, or it lacks something. Never while
+    /// LEONIDA_GAME_DIR is set, nor, for an incomplete one, while the size check is turned off.
+    fn wants_game(&self, search: &GameSearch) -> bool {
+        let skip_check =
+            search.skip_check || crate::diagnostics::file_check_skipped(&self.launch.advanced, None);
+        let folder = &self.paths.game_dir;
+        search.env_dir.is_none() && (folder.as_os_str().is_empty() || !skip_check && !search.is_complete(folder))
+    }
+
+    fn found_game_with(&self, base: &Path, search: &GameSearch) -> Option<Paths> {
+        if !self.wants_game(search) {
+            return None;
+        }
+        let known = !self.paths.game_dir.as_os_str().is_empty();
+        let game_dir = if known { search.find_complete() } else { search.find() }?;
+        let launcher = env::current_exe().ok();
+        let beside = launcher.as_deref().and_then(Path::parent);
+        let mut paths = Paths { game_dir, ..self.paths.clone() };
+        if paths.leonida_exe.as_os_str().is_empty() {
+            paths.leonida_exe = leonida_exe_in([paths.game_dir.as_path()].into_iter());
+        }
+        if Self::saved_in(base).is_none() && paths.data_dir == default_data_dir(beside, Path::new(""), base) {
+            paths.data_dir = default_data_dir(beside, &paths.game_dir, base);
+        }
+        (paths != self.paths).then_some(paths)
     }
 
     /// `vram` is only asked when no config is saved yet (the first start).
@@ -205,18 +286,17 @@ impl Config {
                     config.language.clear();
                     changed = true;
                 }
-                // "Game default", a choice until 2.1.0, was the same as "off" in the game.
-                if config.launch.hdr == DEFAULT {
-                    config.launch.hdr = "off".into();
-                    changed = true;
-                }
+                changed |= move_texture_sharpness(&bytes, &config.paths.data_dir);
+                changed |= move_hdr(&bytes, &mut config);
+                changed |= move_skip_intro(&bytes, &config.paths.data_dir);
                 // A count an earlier launcher offered and the game never took: the nearest it takes.
                 let workers = config.launch.subrender_workers.clamp(*WORKERS.start(), *WORKERS.end());
                 if workers != config.launch.subrender_workers {
                     config.launch.subrender_workers = workers;
                     changed = true;
                 }
-                // A saved config without the game's folder: look for it once more (a copy added since).
+                // A saved config without the game's folder: look for it once more (a copy added since), beside the
+                // launcher only; the drives come later, as for the next one ([`Config::found_game`]).
                 if config.paths.game_dir.as_os_str().is_empty()
                     && let Some(dir) = search.find()
                 {
@@ -227,12 +307,8 @@ impl Config {
                 // 2.0.0 did with an exe in Downloads): a folder with the whole game found elsewhere replaces it.
                 // PLAY only warns about an incomplete folder; a complete one, picked or found, is never changed, nor
                 // is anything while LEONIDA_GAME_DIR is set or the size check is turned off.
-                let skip_check = search.skip_check
-                    || crate::diagnostics::file_check_skipped(&config.launch.advanced, None);
-                if search.env_dir.is_none()
-                    && !skip_check
-                    && !config.paths.game_dir.as_os_str().is_empty()
-                    && !search.is_complete(&config.paths.game_dir)
+                if !config.paths.game_dir.as_os_str().is_empty()
+                    && config.wants_game(search)
                     && let Some(dir) = search.find_complete()
                 {
                     config.paths.game_dir = dir;
@@ -253,6 +329,28 @@ impl Config {
         let mut bytes = serde_json::to_vec_pretty(self)?;
         bytes.push(b'\n');
         settings::atomic_write(&base.join("launcher-config.json"), &bytes)
+    }
+
+    /// The config saved in `folder`, read as it is: nothing is looked for, brought up to date or written back.
+    pub fn saved_in(folder: &Path) -> Option<Self> {
+        let bytes = fs::read(folder.join("launcher-config.json")).ok()?;
+        serde_json::from_slice(settings::without_bom(&bytes)).ok()
+    }
+
+    /// Before this config replaces `saved`, the one on disk: the data folder it leaves joins those used before, and none
+    /// that `saved` knew is lost (the window may not know them all).
+    pub fn keep_folders(&mut self, saved: &Self) {
+        const MOST: usize = 10;
+        let known = [&saved.paths.data_dir].into_iter().chain(&self.data_dirs_used).chain(&saved.data_dirs_used);
+        let mut kept: Vec<PathBuf> = Vec::new();
+        for dir in known {
+            let same = |other: &PathBuf| other.as_os_str().eq_ignore_ascii_case(dir.as_os_str());
+            if !dir.as_os_str().is_empty() && !same(&self.paths.data_dir) && !kept.iter().any(same) {
+                kept.push(dir.clone());
+            }
+        }
+        kept.truncate(MOST);
+        self.data_dirs_used = kept;
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -280,19 +378,8 @@ impl Config {
             "Choose a supported DLSS preset"
         );
         ensure!(
-            matches!(
-                options.texture_sharpness.as_str(),
-                "default" | "auto-soft" | "auto"
-            ),
-            "Choose a texture sharpness"
-        );
-        ensure!(
             matches!(options.display_mode.as_str(), "default" | "borderless" | "windowed"),
             "Choose a display mode"
-        );
-        ensure!(
-            matches!(options.hdr.as_str(), "off" | "on"),
-            "Choose an HDR mode"
         );
         ensure!(
             WORKERS.contains(&options.subrender_workers),
@@ -481,11 +568,74 @@ pub fn migrate_core_exe(paths: &mut Paths, _beside: Option<&Path>) -> bool {
     false
 }
 
+/// The game's own texture sharpness in settings.ini, which SETTINGS and the game's F1 menu share.
+const TEXTURE_SHARPNESS: &str = "texture_sharpness";
+
+/// The launcher had a texture sharpness of its own until 2.2.0 (`launch.textureSharpness`, passed as LEONIDA_MIP_BIAS).
+/// What was chosen there goes to the game's setting, unless that one has a choice already. True once this is settled:
+/// `saved` (launcher-config.json's bytes) is then written again without it, so it is done once.
+fn move_texture_sharpness(saved: &[u8], data_dir: &Path) -> bool {
+    let old = serde_json::from_slice::<serde_json::Value>(settings::without_bom(saved)).unwrap_or_default();
+    let value = match old.pointer("/launch/textureSharpness").and_then(|value| value.as_str()) {
+        Some("auto") => "full",
+        Some("auto-soft") => "soft",
+        _ => return false,
+    };
+    give_to_game(data_dir, TEXTURE_SHARPNESS, value)
+}
+
+/// The game's own HDR in settings.ini, which SETTINGS and the game's F1 menu share.
+const HDR: &str = "hdr";
+
+/// HDR was the launcher's own until 2.2.0 (`launch.hdr`, passed as LEONIDA_HDR, which held F1's row). Turned on there, it
+/// goes to the game's setting, as the sharpness above; "off" passed nothing, so there is nothing to say of it. Off in F1,
+/// which the launcher's went over: F1's choice stays, the picture changes, and the window says it.
+fn move_hdr(saved: &[u8], config: &mut Config) -> bool {
+    let old = serde_json::from_slice::<serde_json::Value>(settings::without_bom(saved)).unwrap_or_default();
+    let on = old.pointer("/launch/hdr").and_then(|value| value.as_str()) == Some("on");
+    let data = &config.paths.data_dir;
+    if !on || !give_to_game(data, HDR, "on") {
+        return false;
+    }
+    config.hdr_left_off = settings::load(data).is_ok_and(|now| now.get(HDR).is_some_and(|hdr| hdr == "off"));
+    true
+}
+
+/// Writes `key` in settings.ini unless it has a choice there already; false where it could not be settled.
+fn give_to_game(data_dir: &Path, key: &str, value: &str) -> bool {
+    !data_dir.as_os_str().is_empty()
+        && settings::load(data_dir).is_ok_and(|now| {
+            now.contains_key(key)
+                || settings::save(data_dir, &settings::Values::from([(key.to_owned(), value.to_owned())])).is_ok()
+        })
+}
+
+/// "Skip intro movies" was the launcher's own until 2.2.0 (`launch.skipIntro`). Turned on there, it goes to the option the
+/// game has for it, unless that one has a choice already. True once this is settled, as for the sharpness above.
+fn move_skip_intro(saved: &[u8], data_dir: &Path) -> bool {
+    let old = serde_json::from_slice::<serde_json::Value>(settings::without_bom(saved)).unwrap_or_default();
+    let on = old.pointer("/launch/skipIntro").and_then(|value| value.as_bool()) == Some(true);
+    if !on || data_dir.as_os_str().is_empty() {
+        return false;
+    }
+    let choice = settings::Values::from([(settings::SKIP_INTRO.into(), "1".into())]);
+    settings::load_menu(data_dir).contains_key(settings::SKIP_INTRO) || settings::save_menu(data_dir, &choice).is_ok()
+}
+
 /// Whether `file` is this launcher's own exe (Mandy.exe): it must never be taken for the game's runtime, which
 /// it would start again and again.
 fn is_this_launcher(file: &std::path::Path) -> bool {
     let canon = |p: &std::path::Path| std::fs::canonicalize(p).ok();
     std::env::current_exe().ok().and_then(|me| canon(&me)).is_some_and(|me| canon(file) == Some(me))
+}
+
+/// The first `leonida.exe` of `dirs`, or of the `bin` in them: the game's runtime. The launcher is Mandy.exe, never taken
+/// for it.
+fn leonida_exe_in<'a>(dirs: impl Iterator<Item = &'a Path>) -> PathBuf {
+    dirs.filter(|dir| !dir.as_os_str().is_empty())
+        .flat_map(|dir| [dir.join("leonida.exe"), dir.join("bin").join("leonida.exe")])
+        .find(|file| file.is_file() && !is_this_launcher(file))
+        .unwrap_or_default()
 }
 
 /// This PC's card's own memory, read once for a first start's console profile. In the tests, none (the card of the PC
@@ -509,12 +659,19 @@ pub struct GameSearch<'a> {
     pub nearby: Vec<PathBuf>,
     /// Where to look further, a few levels down (`search_roots`).
     pub roots: Vec<PathBuf>,
+    /// When to stop looking further.
+    pub until: Option<Instant>,
 }
 
 impl GameSearch<'static> {
-    /// This PC's: the environment, the launcher's folders and the usual places a copy is kept. In the tests, nothing
-    /// of the PC they run on (a game copied there must not change what they check).
+    /// This PC's: the environment, the launcher's folders and the usual places a copy is kept, on every drive.
     pub fn of_this_pc() -> Self {
+        Self { roots: if cfg!(test) { Vec::new() } else { search_roots() }, ..Self::beside_the_launcher() }
+    }
+
+    /// The environment and the launcher's own folders: a few files to look at, before the window is there. In the tests,
+    /// nothing of the PC they run on (a game copied there must not change what they check).
+    pub fn beside_the_launcher() -> Self {
         let env_set = |key| env::var_os(key).filter(|v| !v.is_empty());
         let mut search = Self {
             files: crate::diagnostics::manifest(),
@@ -525,6 +682,7 @@ impl GameSearch<'static> {
             ),
             nearby: Vec::new(),
             roots: Vec::new(),
+            until: None,
         };
         if cfg!(test) {
             search.env_dir = None;
@@ -536,7 +694,6 @@ impl GameSearch<'static> {
             .into_iter()
             .flatten()
             .collect();
-        search.roots = search_roots();
         search
     }
 }
@@ -571,8 +728,9 @@ impl GameSearch<'_> {
         self.walk(|dir| self.is_complete(dir))
     }
 
-    /// The first folder `wanted` accepts: the launcher's folders, then the roots, breadth first a few levels down,
-    /// skipping Windows' own folders. Bounded (depth, folders looked at) so a first start stays quick.
+    /// The first folder `wanted` accepts: the launcher's folders, then all the roots together, breadth first a few levels
+    /// down, skipping Windows' own folders: a slow drive does not keep the first levels of the next one waiting. Bounded
+    /// in depth, in folders looked at and in time (`until`).
     fn walk(&self, mut wanted: impl FnMut(&Path) -> bool) -> Option<PathBuf> {
         const DEPTH: usize = 4;
         const MAX_FOLDERS: usize = 40_000;
@@ -589,27 +747,28 @@ impl GameSearch<'_> {
                         | "perflogs" | "msocache" | "windowsapps"
                 )
         };
-        let mut seen = 0usize;
-        for root in &self.roots {
-            let mut queue = std::collections::VecDeque::from([(root.clone(), 0usize)]);
-            while let Some((dir, depth)) = queue.pop_front() {
-                if wanted(&dir) {
-                    return Some(dir);
-                }
-                seen += 1;
-                if seen > MAX_FOLDERS || depth >= DEPTH {
-                    continue;
-                }
-                let Ok(entries) = std::fs::read_dir(&dir) else { continue };
-                for entry in entries.flatten() {
-                    let Ok(kind) = entry.file_type() else { continue };
-                    if kind.is_dir() && !kind.is_symlink() && !skip(&entry.file_name().to_string_lossy()) {
-                        queue.push_back((entry.path(), depth + 1));
-                    }
-                }
-            }
-            if seen > MAX_FOLDERS {
+        let mut seen = std::collections::HashSet::new();
+        let mut queue: std::collections::VecDeque<_> = self.roots.iter().map(|root| (root.clone(), 0usize)).collect();
+        while let Some((dir, depth)) = queue.pop_front() {
+            if seen.len() >= MAX_FOLDERS || self.until.is_some_and(|until| Instant::now() >= until) {
                 break;
+            }
+            // (A drive's Games is a root, and in its drive.)
+            if !seen.insert(dir.clone()) {
+                continue;
+            }
+            if wanted(&dir) {
+                return Some(dir);
+            }
+            if depth >= DEPTH {
+                continue;
+            }
+            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+            for entry in entries.flatten() {
+                let Ok(kind) = entry.file_type() else { continue };
+                if kind.is_dir() && !kind.is_symlink() && !skip(&entry.file_name().to_string_lossy()) {
+                    queue.push_back((entry.path(), depth + 1));
+                }
             }
         }
         None
@@ -640,6 +799,30 @@ fn search_roots() -> Vec<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    /// A player who comes from an older launcher is shown the news, and is counted unless they say no; a first start has
+    /// nothing new to be told.
+    #[test]
+    fn an_older_config_has_not_seen_the_news_and_a_first_one_has() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("launcher-config.json"), r#"{"launch": {"console": "series-x"}, "shortcutsAsked": true}"#).unwrap();
+        let older = Config::load(dir.path()).unwrap();
+        assert_eq!(older.news_seen, "");
+        assert!(older.count_plays && older.messages_seen.is_empty() && older.own_settings.is_none());
+        let files: Vec<crate::diagnostics::ManifestFile> = Vec::new();
+        let search = GameSearch { files: &files, env_dir: None, skip_check: false, nearby: Vec::new(), roots: Vec::new(), until: None };
+        let first = Config::initial_with(dir.path(), &search, None);
+        assert_eq!(first.news_seen, crate::updater::CURRENT_VERSION);
+        assert!(first.count_plays);
+        // Kept as they are.
+        let mut changed = older;
+        changed.count_plays = false;
+        changed.news_seen = "2.2.0".into();
+        changed.messages_seen = vec!["a".into(), "b".into()];
+        changed.own_settings = Some(settings::Values::from([("upscaler".to_owned(), "fsr".to_owned())]));
+        changed.save(dir.path()).unwrap();
+        assert_eq!(Config::load(dir.path()).unwrap(), changed);
+    }
+
 
     #[test]
     fn cache_folder_is_the_packages_one_the_bat_files_use() {
@@ -674,16 +857,139 @@ mod tests {
 
     use super::*;
 
+    /// The launcher's own texture sharpness (until 2.2.0) goes to the game's setting of that name, once and never over
+    /// a choice made there; any other value of it is dropped, and the rest of the config is read as it is.
     #[test]
-    fn texture_sharpness_is_the_games_own_by_default_and_takes_three_values() {
-        let mut config: Config = serde_json::from_str(r#"{"launch": {"dlssPreset": "K"}}"#).unwrap();
-        assert_eq!(config.launch.texture_sharpness, "default");
-        for value in ["default", "auto-soft", "auto"] {
-            config.launch.texture_sharpness = value.into();
-            config.validate().unwrap();
+    fn the_launchers_own_texture_sharpness_goes_to_the_games_setting_once() {
+        for (old, before, after) in [
+            ("auto", None, Some("full")),
+            ("auto-soft", None, Some("soft")),
+            ("auto", Some("texture_sharpness = off\r\n"), Some("off")),
+            ("auto", Some("texture_sharpness = default\r\n"), Some("full")),
+            ("auto", Some("upscaler = fsr\r\n"), Some("full")),
+            ("default", None, None),
+            ("-1.5", None, None),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path().join("data");
+            let file = dir.path().join("launcher-config.json");
+            let ini = settings::path(&data);
+            fs::create_dir_all(ini.parent().unwrap()).unwrap();
+            if let Some(text) = before {
+                fs::write(&ini, text).unwrap();
+            }
+            let saved = serde_json::json!({
+                "paths": { "dataDir": &data },
+                "launch": { "console": "series-x", "textureSharpness": old },
+            });
+            fs::write(&file, serde_json::to_vec(&saved).unwrap()).unwrap();
+            let sharpness = || settings::load(&data).unwrap().get(TEXTURE_SHARPNESS).cloned();
+
+            let config = Config::load(dir.path()).unwrap();
+            assert_eq!(config.launch.console, "series-x");
+            assert_eq!(sharpness().as_deref(), after, "{old} over {before:?}");
+            if before == Some("upscaler = fsr\r\n") {
+                assert_eq!(settings::load(&data).unwrap()["upscaler"], "fsr");
+            }
+
+            // Back at its default in the game: the launcher's old choice does not come again.
+            if after.is_some() {
+                let default = settings::Values::from([(TEXTURE_SHARPNESS.into(), DEFAULT.into())]);
+                settings::save(&data, &default).unwrap();
+                Config::load(dir.path()).unwrap();
+                assert_eq!(sharpness(), None, "{old}");
+            }
+            config.save(dir.path()).unwrap();
+            assert!(!fs::read_to_string(&file).unwrap().contains("textureSharpness"));
         }
-        config.launch.texture_sharpness = "-1.5".into();
-        assert_eq!(config.validate().unwrap_err().to_string(), "Choose a texture sharpness");
+    }
+
+    /// "Skip intro movies" turned on in the launcher until 2.2.0 goes to the game's option once, never over a choice made
+    /// in F1; the file's other lines stay. Turned off afterwards, it does not come back.
+    #[test]
+    fn the_launchers_own_skip_intro_goes_to_the_games_option_once() {
+        for (old, before, after) in [
+            (true, None, Some("1")),
+            (true, Some("see = 30\n"), Some("1")),
+            (true, Some("skip_intro = 0\n"), Some("0")),
+            (false, None, None),
+            (false, Some("skip_intro = 1\n"), Some("1")),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path().join("data");
+            let menu = settings::menu_path(&data);
+            fs::create_dir_all(menu.parent().unwrap()).unwrap();
+            if let Some(text) = before {
+                fs::write(&menu, text).unwrap();
+            }
+            let launch = serde_json::json!({ "console": "series-x", "skipIntro": old });
+            let saved = serde_json::json!({ "paths": { "dataDir": &data }, "launch": launch });
+            let file = dir.path().join("launcher-config.json");
+            fs::write(&file, serde_json::to_vec(&saved).unwrap()).unwrap();
+            let choice = || settings::load_menu(&data).get(settings::SKIP_INTRO).cloned();
+
+            let config = Config::load(dir.path()).unwrap();
+            assert_eq!(config.launch.console, "series-x");
+            assert_eq!(choice().as_deref(), after, "{old} over {before:?}");
+            if before == Some("see = 30\n") {
+                assert_eq!(fs::read_to_string(&menu).unwrap(), "see = 30\nskip_intro = 1\n");
+            }
+            config.save(dir.path()).unwrap();
+            assert!(!fs::read_to_string(&file).unwrap().contains("skipIntro"));
+            settings::save_menu(&data, &settings::Values::from([(settings::SKIP_INTRO.into(), DEFAULT.into())])).unwrap();
+            Config::load(dir.path()).unwrap();
+            assert_eq!(choice(), None, "{old}");
+        }
+    }
+
+    /// The launcher's own HDR (until 2.2.0), turned on, goes to the game's setting of that name once, never over a choice
+    /// made in F1; "off" and the "Game default" of before 2.1.0 passed nothing and leave F1's choice as it is.
+    #[test]
+    fn the_launchers_own_hdr_goes_to_the_games_setting_once() {
+        for (old, before, after) in [
+            ("on", None, Some("on")),
+            ("on", Some("hdr = off\r\n"), Some("off")),
+            ("on", Some("hdr = default\r\n"), Some("on")),
+            ("off", None, None),
+            ("off", Some("hdr = on\r\n"), Some("on")),
+            ("default", None, None),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path().join("data");
+            let file = dir.path().join("launcher-config.json");
+            let ini = settings::path(&data);
+            fs::create_dir_all(ini.parent().unwrap()).unwrap();
+            if let Some(text) = before {
+                fs::write(&ini, text).unwrap();
+            }
+            let launch = serde_json::json!({ "console": "series-x", "hdr": old });
+            let saved = serde_json::json!({ "paths": { "dataDir": &data }, "launch": launch });
+            fs::write(&file, serde_json::to_vec(&saved).unwrap()).unwrap();
+            let hdr = || settings::load(&data).unwrap().get(HDR).cloned();
+
+            let config = Config::load(dir.path()).unwrap();
+            assert_eq!(config.launch.console, "series-x");
+            assert_eq!(hdr().as_deref(), after, "{old} over {before:?}");
+            // Said, at every start until the notice is closed, only where it was on and no longer is.
+            let left_off = old == "on" && after == Some("off");
+            assert_eq!(config.hdr_left_off, left_off, "{old} over {before:?}");
+            assert_eq!(Config::load(dir.path()).unwrap().hdr_left_off, left_off);
+            let config = Config { hdr_left_off: false, ..config };
+            config.save(dir.path()).unwrap();
+            assert!(!fs::read_to_string(&file).unwrap().contains("hdr"));
+            // Turned off afterwards, it does not come back.
+            settings::save(&data, &settings::Values::from([(HDR.into(), DEFAULT.into())])).unwrap();
+            Config::load(dir.path()).unwrap();
+            assert_eq!(hdr(), None, "{old}");
+        }
+    }
+
+    /// Without a data folder there is nowhere to put it: the config loads all the same.
+    #[test]
+    fn an_old_texture_sharpness_without_a_data_folder_is_left_out() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("launcher-config.json"), r#"{"launch": {"textureSharpness": "auto"}, "language": "fr"}"#).unwrap();
+        assert_eq!(Config::load(dir.path()).unwrap().language, "fr");
     }
 
     /// The options that did nothing in the game (2.1.0) are gone: a config that has them loads, with its other values,
@@ -694,12 +1000,11 @@ mod tests {
         let path = dir.path().join("launcher-config.json");
         let dead = r#""ultimateEdition": true, "viceCityPack": true, "dlssInt8": "m-int8", "rt": "off", "mipBias": -0.5, "ultrawide": true"#;
         for (saved, workers) in [(12, 8), (3, 5), (6, 6)] {
-            let launch = format!(r#"{{"launch": {{"console": "series-x", "hdr": "default", "subrenderWorkers": {saved}, {dead}}}}}"#);
+            let launch = format!(r#"{{"launch": {{"console": "series-x", "subrenderWorkers": {saved}, {dead}}}}}"#);
             fs::write(&path, launch).unwrap();
             let config = Config::load(dir.path()).unwrap();
             assert_eq!(config.launch.console, "series-x");
             assert_eq!(config.launch.subrender_workers, workers, "{saved}");
-            assert_eq!(config.launch.hdr, "off", "Game default was off in the game");
             config.save(dir.path()).unwrap();
             let text = fs::read_to_string(&path).unwrap();
             for key in ["ultimateEdition", "viceCityPack", "dlssInt8", "\"rt\"", "mipBias", "ultrawide"] {
@@ -726,28 +1031,19 @@ mod tests {
     }
 
     #[test]
-    fn display_mode_and_hdr_read_as_the_games_default_when_missing_and_validate_their_choices() {
-        // A config saved before the two rows existed.
+    fn display_mode_reads_as_the_games_default_when_missing_and_validates_its_choices() {
+        // A config saved before the row existed.
         let mut config: Config =
             serde_json::from_str(r#"{"launch": {"console": "series-x"}}"#).unwrap();
         assert_eq!(config.launch.display_mode, "default");
-        assert_eq!(config.launch.hdr, "off");
         let json = serde_json::to_value(&config.launch).unwrap();
         assert_eq!(json["displayMode"], "default");
-        assert_eq!(json["hdr"], "off");
         for mode in ["default", "borderless", "windowed"] {
             config.launch.display_mode = mode.into();
             config.validate().unwrap();
         }
         config.launch.display_mode = "fullscreen".into();
         assert_eq!(config.validate().unwrap_err().to_string(), "Choose a display mode");
-        config.launch.display_mode = "default".into();
-        for hdr in ["off", "on"] {
-            config.launch.hdr = hdr.into();
-            config.validate().unwrap();
-        }
-        config.launch.hdr = "1".into();
-        assert_eq!(config.validate().unwrap_err().to_string(), "Choose an HDR mode");
     }
 
     /// The first start takes the console profile from the card's memory (Series X from 11 GB, Series S below it or
@@ -756,7 +1052,7 @@ mod tests {
     fn the_first_config_takes_its_console_from_the_video_memory_and_a_saved_one_keeps_its_own() {
         let gib = |gb: u64| Some((gb << 30) as usize);
         let files: Vec<crate::diagnostics::ManifestFile> = Vec::new();
-        let search = GameSearch { files: &files, env_dir: None, skip_check: false, nearby: Vec::new(), roots: Vec::new() };
+        let search = GameSearch { files: &files, env_dir: None, skip_check: false, nearby: Vec::new(), roots: Vec::new(), until: None };
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(Config::initial_with(dir.path(), &search, gib(8)).launch.console, "series-s");
         assert_eq!(Config::initial_with(dir.path(), &search, gib(16)).launch.console, "series-x");
@@ -764,7 +1060,7 @@ mod tests {
         // No config saved yet: load builds the first one from the memory it is given.
         assert_eq!(Config::load_with(dir.path(), &search, || gib(16)).unwrap().launch.console, "series-x");
         // A saved Series S config on a 32 GB card: unchanged, and the card is not even read.
-        let mut config = Config::initial_with(dir.path(), &search, gib(8));
+        let config = Config::initial_with(dir.path(), &search, gib(8));
         config.save(dir.path()).unwrap();
         let before = fs::read(dir.path().join("launcher-config.json")).unwrap();
         let loaded = Config::load_with(dir.path(), &search, || panic!("a saved config does not read the card")).unwrap();
@@ -895,6 +1191,43 @@ mod tests {
     }
 
     /// The saves notice: not shown yet in a new config, nor in one saved before the field existed; once shown it is kept.
+    /// A data folder that is left is kept, once, the last one first, whatever the window sends back; the one in use is
+    /// not among them, and the list has an end.
+    #[test]
+    fn a_data_folder_left_is_kept_among_those_used_before() {
+        let with = |data: &str, used: &[&str]| Config {
+            paths: Paths { data_dir: data.into(), ..Paths::default() },
+            data_dirs_used: used.iter().map(PathBuf::from).collect(),
+            ..Config::default()
+        };
+        let used = |config: &Config| config.data_dirs_used.iter().map(|d| d.display().to_string()).collect::<Vec<_>>();
+        let mut next = with(r"D:\b", &[]);
+        next.keep_folders(&with(r"D:\a", &[]));
+        assert_eq!(used(&next), [r"D:\a"]);
+        // Saved again as it is, by a window that does not send the list back.
+        let mut again = with(r"D:\b", &[]);
+        again.keep_folders(&next);
+        assert_eq!(used(&again), [r"D:\a"]);
+        // Back to the first one, whose name is written another way.
+        let mut back = with(r"d:\A", &[r"D:\a"]);
+        back.keep_folders(&again);
+        assert_eq!(used(&back), [r"D:\b"]);
+        // A first config, without a folder yet.
+        let mut first = with(r"D:\a", &[]);
+        first.keep_folders(&Config::default());
+        assert!(first.data_dirs_used.is_empty());
+        assert!(!serde_json::to_string(&first).unwrap().contains("dataDirsUsed"));
+
+        let mut config = with(r"D:\0", &[]);
+        for n in 1..30 {
+            let saved = std::mem::replace(&mut config, with(&format!(r"D:\{n}"), &[]));
+            config.keep_folders(&saved);
+        }
+        assert_eq!((config.data_dirs_used.len(), used(&config)[0].as_str()), (10, r"D:\28"));
+        let read: Config = serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
+        assert_eq!(read, config);
+    }
+
     #[test]
     fn saves_offered_is_false_by_default_and_in_an_older_config_and_is_kept() {
         let dir = tempfile::tempdir().unwrap();
@@ -950,6 +1283,7 @@ mod tests {
             skip_check: false,
             nearby: nearby.iter().map(|dir| dir.to_path_buf()).collect(),
             roots: roots.iter().map(|dir| dir.to_path_buf()).collect(),
+            until: None,
         }
     }
 
@@ -993,6 +1327,51 @@ mod tests {
         assert_eq!(search.find(), Some(other));
         // No exe anywhere: nothing.
         assert_eq!(search_in(&files, &[], &[&root.path().join("base")]).find(), None);
+    }
+
+    /// The look at the drives, after the window: the game's folder for a config without one, with the leonida.exe and,
+    /// on a first start only, the data folder it holds; nothing once the whole game is known.
+    #[test]
+    fn the_longer_look_gives_the_paths_that_change() {
+        let root = tempfile::tempdir().unwrap();
+        let files = game_files();
+        let (base, game) = (root.path().join("base"), root.path().join("Games").join("GTA6"));
+        write_game(&game, &files, true);
+        fs::create_dir_all(game.join("bin")).unwrap();
+        fs::write(game.join("bin/leonida.exe"), "x").unwrap();
+        fs::create_dir_all(game.join("data").join(TITLE_ID)).unwrap();
+        let near = search_in(&files, &[], &[]);
+        let far = search_in(&files, &[], &[&root.path().join("Games")]);
+        let first = Config::initial_with(&base, &near, None);
+        assert_eq!(first.paths.game_dir, PathBuf::new());
+        assert!(first.found_game_with(&base, &near).is_none());
+        let found = first.found_game_with(&base, &far).unwrap();
+        assert_eq!(found.game_dir, game);
+        assert_eq!(found.leonida_exe, game.join("bin/leonida.exe"));
+        // The very paths a first start found when it looked everywhere at once.
+        assert_eq!(found, Config::initial_with(&base, &far, None).paths);
+        assert_eq!(found.data_dir, game.join("data"));
+        // Saved once: the data folder is the player's, whatever the game's folder holds.
+        first.save(&base).unwrap();
+        assert_eq!(first.found_game_with(&base, &far).unwrap().data_dir, first.paths.data_dir);
+        let known = Config { paths: found, ..first.clone() };
+        assert!(known.found_game_with(&base, &far).is_none());
+        // Pinned by LEONIDA_GAME_DIR; out of time.
+        assert!(first.found_game_with(&base, &GameSearch { env_dir: Some(base.clone()), ..search_in(&files, &[], &[&game]) }).is_none());
+        let late = GameSearch { until: Some(Instant::now()), ..search_in(&files, &[], &[&game]) };
+        assert!(first.found_game_with(&base, &late).is_none());
+    }
+
+    /// The first levels of every root come before the depths of the first one.
+    #[test]
+    fn a_deep_drive_does_not_keep_the_next_one_waiting() {
+        let root = tempfile::tempdir().unwrap();
+        let files = game_files();
+        let (deep, near) = (root.path().join("c/a/b/GTA6"), root.path().join("d/GTA6"));
+        write_game(&deep, &files, true);
+        write_game(&near, &files, true);
+        let search = search_in(&files, &[], &[&root.path().join("c"), &root.path().join("d")]);
+        assert_eq!(search.find(), Some(near));
     }
 
     /// A config 2.0.0 saved with the lone exe's folder: replaced (and saved) by the folder with the whole game. Not

@@ -109,6 +109,7 @@ pub use by_hash::{code_key, rules_for};
 pub mod sites;
 mod container;
 mod counted;
+pub mod float_counts;
 pub mod lmul;
 pub mod hpairs;
 /// The 16-bit pairs kept packed, translated with each level.
@@ -130,6 +131,9 @@ pub(crate) mod tune;
 pub mod validator;
 pub mod reflect;
 pub mod vignette;
+// option-only: begin
+pub mod postfx;
+// option-only: end
 mod wave;
 
 use crate::dxbc::{Container, FourCC};
@@ -138,17 +142,21 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
 // amd-only: begin
-pub use amd::{host_amd, host_rdna2, rdna2_device, set_host_amd, set_host_rdna2};
+pub use amd::{
+    host_amd, host_intel, host_rdna2, host_rdna3, host_rx_9000, rdna2_device, rdna3_device, rx_9000_device, set_host_amd,
+    set_host_intel, set_host_rdna2, set_host_rdna3, set_host_rx_9000,
+};
+pub use bitcode::opt::shared_values::{Placement, reported as placements_reported};
 pub use shader::SLOT_STRIDE_CBV;
 // amd-only: end
-pub use lower::{host_float_bits, host_nvidia, host_uses_wave32, set_host_max_wave, set_host_nvidia};
-pub use passes::{host_native_16bit, set_host_native_16bit};
+pub use lower::{host_float_bits, host_max_wave, host_nvidia, host_uses_wave32, set_host_max_wave, set_host_nvidia};
+pub use passes::{FastMath, fast_math, fast_math_card, host_native_16bit, set_host_native_16bit, with_fast_math};
 pub use meshexact::{MeshExact, mesh_exact, mesh_exact_setting, summary as mesh_exact_summary};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANT_WINDOW, CONSTANT_WINDOWS, CONSTANTS_IN_HEAP, SINGLE_SLOTS, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
-    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, constant_window_slot, heap_view_slot, set_view_heap_limit, set_view_title_limit, CBV_HEAP_UNGUARDED, CBV_RAW_GROUPS, CBV_UNGUARDED, CBV_VIEWS, CONSTANTS_CBV_DEFAULT, IN_HEAP_UNITS, SHIFT_MASK, constants_cbv, constants_cbv_for, constants_cbv_views, view_heap_limit, view_title_limit, null_constants_slot, PACKED_SHIFT_BITS, pack_shift, packed_shifts, set_replacements_used, ROOT_CONSTANTS_SPACE, RootConstants, TABLE_LIST_SPACE, TABLE_LIST_WORDS, USER_CONSTANT_ROWS, constants_as_cbv, root_tables,
+    SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_PROMOTED_SHIFTS, USER_QUAD_MASK, USER_ZERO,
+    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, constant_window_slot, heap_view_slot, set_view_heap_limit, set_view_title_limit, CBV_HEAP_UNGUARDED, CBV_RAW_GROUPS, CBV_UNGUARDED, CBV_VIEWS, CONSTANTS_CBV_DEFAULT, IN_HEAP_UNITS, SHIFT_MASK, constants_cbv, constants_cbv_for, constants_cbv_views, view_heap_limit, view_title_limit, null_constants_slot, PACKED_SHIFT_BITS, pack_shift, packed_shifts, plain_words, replaced, set_replaced, set_replacements_used, ROOT_CONSTANTS_SPACE, RootConstants, TABLE_LIST_SPACE, TABLE_LIST_WORDS, USER_CONSTANT_ROWS, constants_as_cbv, root_tables,
 };
 pub use shader::{MESH_REPORT_BUCKETS, MESH_REPORT_DWORDS, mesh_report_cell};
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
@@ -267,7 +275,7 @@ pub struct HostShader {
     /// Root CBVs the shader reads: root parameter indices, each bound as
     /// `b<index>` in [`ROOT_CBV_SPACE`].
     pub root_cbvs: Vec<u8>,
-    /// The tables (root parameters) whose lists a compute program reads through root constant
+    /// The tables (root parameters) whose lists the program reads through root constant
     /// buffers in [`TABLE_LIST_SPACE`], and the constants those name it reads so
     /// ([`ROOT_CONSTANTS_SPACE`]).
     pub table_lists: Vec<u8>,
@@ -400,6 +408,10 @@ fn translate_for_host(container: &[u8]) -> Result<HostShader, ShaderError> {
     let mut native = translated_program(&c)?;
     // (the composite's vignette, when the option leaves it out: [`vignette`])
     vignette::apply(&mut native);
+    // option-only: begin
+    // (depth of field and heat haze, when their options leave them out: [`postfx`])
+    postfx::apply(container, &mut native);
+    // option-only: end
     // (the reflections' upscale, when `LEONIDA_REFLECT_SKIPPED_TEXELS` or
     // `LEONIDA_REFLECT_UPSCALE_DENOM` asks: [`reflect`])
     reflect::apply(&mut native);
@@ -461,16 +473,17 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
     s.inputs = vec![position];
     let b = s.entry;
     let h = s.user_data_handle();
-    s.user_data = 1;
-    let row = s.m.i32(0);
-    let r = s.op(b, "cbufferLoadLegacy.i32", bitcode::Attr::ReadOnly, s.t.cbuf_ret, 59, &[h, row]);
-    let mask = s.m.extract(b, r, 0);
+    let zeroed = lower::user_zero_wanted(HwStage::Ps);
+    let mask = quad_mask_dword(&mut s, h, zeroed);
     s.kill_by_quad_mask(b, 0, mask);
     s.m.terminate(b, bitcode::Term::Ret);
+    let dword = |index, kind| UserData { index, slot: 0, root: RootType::Other(kind), dword: 0 };
+    let mut user_data = vec![dword(0, USER_QUAD_MASK)];
+    user_data.extend(zeroed.then(|| dword(1, USER_ZERO)));
     Ok(HostShader {
         stage: HwStage::Ps,
         dxil: s.finish(),
-        user_data: vec![UserData { index: 0, slot: 0, root: RootType::Other(USER_QUAD_MASK), dword: 0 }],
+        user_data,
         samplers: Vec::new(),
         static_samplers: Vec::new(),
         root_cbvs: Vec::new(),
@@ -486,6 +499,26 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         lds_meetings: [0; 2],
         packed_outputs: false,
     })
+}
+
+/// [`quad_mask_ps`]'s mask, user-data dword 0, read through `h` in the entry block; with
+/// `zeroed`, at a row the host's zero is added to (dword 1, [`USER_ZERO`]), as every other read
+/// of a graphics stage's user data on NVIDIA (`lower::Lower::user_at`). (Source:
+/// docs/credits.md.)
+fn quad_mask_dword(s: &mut shader::Shader, h: bitcode::V, zeroed: bool) -> bitcode::V {
+    let b = s.entry;
+    s.user_data = 1 + u32::from(zeroed);
+    let load = |s: &mut shader::Shader, row| {
+        s.op(b, "cbufferLoadLegacy.i32", bitcode::Attr::ReadOnly, s.t.cbuf_ret, 59, &[h, row])
+    };
+    let row = s.m.i32(0);
+    let mut r = load(s, row);
+    if zeroed {
+        let zero = s.m.extract(b, r, 1);
+        let row = s.m.bin(b, bitcode::Bin::Add, row, zero);
+        r = load(s, row);
+    }
+    s.m.extract(b, r, 0)
 }
 
 /// The program of `c` that [`translate`] translates: its vertex, pixel, compute or mesh
@@ -531,7 +564,15 @@ fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Re
     // past the kills ([`amd::KILLS_GO_ON`]), else they leave at them.
     if amd::NO_LIVE_QUADS.on() {
         if amd::KILLS_GO_ON.on() && !structure::live_quad_sources(p).is_empty() {
-            return match lower::with_kills_going_on(|| translate_structured(c, native, p)) {
+            let at_entry = amd::HELPER_AT_ENTRY.on() && amd::HELPER_AT_ENTRY_PROGRAMS.contains(&by_hash::hash(c));
+            let run = || {
+                if at_entry {
+                    lower::with_helper_at_entry(|| translate_structured(c, native, p))
+                } else {
+                    translate_structured(c, native, p)
+                }
+            };
+            return match lower::with_kills_going_on(run) {
                 Err(e) => {
                     FELL_BACK.with(|f| f.set(Some(e)));
                     structure::without_live_quads(|| translate_structured(c, native, p))
@@ -1178,6 +1219,22 @@ pub(super) fn has_multi_returning_lds_counters(p: &ir::Program) -> bool {
     first_block.is_some_and(|b| block_in_loop(p, b))
 }
 
+/// The dwords of a root signature the program `l` takes: its user data, a root descriptor for each
+/// buffer of its own (two), a table for its lists' raw view and for each title buffer it writes (one).
+fn root_dwords(l: &lower::Lowered) -> u32 {
+    let user = l.user_data.iter().map(|u| u.index + 1).max().unwrap_or(0).next_multiple_of(4);
+    let buffers = l.root_cbvs.len() + l.table_lists.len() + l.root_constants.len() + l.root_srvs.len() + l.root_uavs.len();
+    user + 2 * buffers as u32 - u32::from(l.root_srvs.contains(&SLOT_TABLES))
+}
+
+/// Whether the program `l` of a stage of a draw reads its lists through a root it takes more of
+/// than its share ([`shader::root_share`]).
+// Adapted: see docs/credits.md.
+fn past_share(stage: HwStage, l: &lower::Lowered) -> bool {
+    let shared = stage != HwStage::Cs && shader::draw_roots() != shader::DrawRoots::Listed;
+    shared && !l.table_lists.is_empty() && root_dwords(l) > shader::root_share(stage)
+}
+
 /// The translated program, and the wave size it requires of the host.
 fn emit_program(
     c: &Container,
@@ -1268,11 +1325,20 @@ fn emit_program(
         prims,
         mesh_stride,
     };
-    let l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || {
-        lower::with_idle_raw_loads(by_hash::idle_raw_loads(c), || {
-            passes::with_sound_legacy_muls(by_hash::sound_legacy_muls(c), || lower::lower(&parts))
+    let lowered = || {
+        lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || {
+            lower::with_idle_raw_loads(by_hash::idle_raw_loads(c), || {
+                passes::with_sound_legacy_muls(by_hash::sound_legacy_muls(c), || {
+                    passes::with_own_rounding(by_hash::own_rounding(c), || lower::lower(&parts))
+                })
+            })
         })
-    })?;
+    };
+    let mut l = lowered()?;
+    // A stage of a draw past its share of the root: its lists read as before.
+    if past_share(native.stage, &l) {
+        l = shader::without_root_lists(lowered)?;
+    }
     let wave_size = l.wave_size;
     if l.unsafe_split {
         UNSAFE_SPLITS.with_borrow_mut(|of| of.push(*blake3::hash(&l.dxil).as_bytes()));

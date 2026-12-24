@@ -34,7 +34,6 @@ describe('counts that can be 1 are plural families', () => {
     expect(tn('settings.untested.hint', 81)).toBe(
       '81 values the game reads directly. Their effect has not been checked yet.',
     )
-    expect(tn('settings.summary.changed', 1)).toBe('1 changed from default · applies at next start')
     expect(tn('play.notice.after_minutes', 1)).toBe('It closed after 1 minute of play.')
     expect(tn('play.notice.after_minutes', 14)).toBe('It closed after 14 minutes of play.')
   })
@@ -48,7 +47,6 @@ describe('counts that can be 1 are plural families', () => {
     expect(tn('settings.untested.hint', 1)).toBe(
       '1 valeur lue directement par le jeu. Son effet n’a pas encore été vérifié.',
     )
-    expect(tn('settings.summary.changed', 1)).toBe('1 réglage modifié · s’applique au prochain lancement')
   })
 
   test.each(['en', 'fr', 'de', 'es', 'pt', 'ru'] as const)('%s: one minute is not worded like fourteen', (lang) => {
@@ -60,7 +58,7 @@ describe('counts that can be 1 are plural families', () => {
     '%s: the "1 changed" sentence carries the number',
     (lang) => {
       i18n.setLang(lang)
-      expect(tn('settings.summary.changed', 1)).toContain('1')
+      expect(tn('settings.tab.changed', 1)).toContain('1')
     },
   )
 })
@@ -99,28 +97,41 @@ describe('Russian counts', () => {
 })
 
 describe('labels', () => {
-  test('the recommended block and marks read right', () => {
-    expect(t('settings.reco.mark', { value: 'Quality' })).toBe('recommended: Quality')
-    i18n.setLang('fr')
-    expect(t('settings.reco.mark', { value: 'Qualité' })).toBe('recommandé\u00a0: Qualité')
-    expect(t('settings.reco.title')).toBe('Recommandé pour votre PC')
-    expect(t('play.reco.apply')).toBe('Appliquer les réglages recommandés')
+  // The profiles have the names players know from games, the upscaler's modes included ("Équilibré", never "Beau").
+  test.each([
+    ['en', 'Performance', 'Balanced', 'Quality', 'Ultra', 'Custom'],
+    ['fr', 'Performance', 'Équilibré', 'Qualité', 'Ultra', 'Perso'],
+    ['de', 'Leistung', 'Ausgewogen', 'Qualität', 'Ultra', 'Angepasst'],
+    ['es', 'Rendimiento', 'Equilibrado', 'Calidad', 'Ultra', 'Personalizado'],
+    ['pt', 'Desempenho', 'Equilibrado', 'Qualidade', 'Ultra', 'Personalizado'],
+    ['ru', 'Производительность', 'Баланс', 'Качество', 'Ультра', 'Свой'],
+  ] as const)('%s: the profiles', (lang, performance, balanced, quality, ultra, custom) => {
+    i18n.setLang(lang)
+    expect(t('settings.profile.performance')).toBe(performance)
+    expect(t('settings.profile.balanced')).toBe(balanced)
+    expect(t('settings.profile.quality')).toBe(quality)
+    expect(t('settings.profile.ultra')).toBe(ultra)
+    expect(t('settings.profile.custom')).toBe(custom)
+    // The same words as the modes they set.
+    expect(t('setting.upscaler_mode.choice.performance')).toBe(performance)
+    expect(t('setting.upscaler_mode.choice.balanced')).toBe(balanced)
+    expect(t('setting.upscaler_mode.choice.quality')).toBe(quality)
   })
 
-  // One word for the advice in each language (as the PC Setup notices and the game's own recommendation say it), and
-  // the language's usual form of address: vous in French, tú in Spanish, você in Portuguese, Sie in German, вы in
-  // Russian.
+  // The form of address: tu in French, tú in Spanish, você in Portuguese, Sie in German, вы in Russian. All of the
+  // French says so; some older German texts outside these pages still say du.
+  const PAGES = /^(?:settings?|news|message|playbar|report)\./
   test.each([
-    ['en', 'Recommended for your PC', 'Recommended settings ✓'],
-    ['fr', 'Recommandé pour votre PC', 'Réglages recommandés ✓'],
-    ['es', 'Recomendado para tu PC', 'Ajustes recomendados ✓'],
-    ['pt', 'Recomendado para o seu PC', 'Configurações recomendadas ✓'],
-    ['de', 'Empfohlen für Ihren PC', 'Empfohlene Einstellungen ✓'],
-    ['ru', 'Рекомендуется для вашего ПК', 'Рекомендуемые настройки ✓'],
-  ] as const)('%s: the Settings block and the Play line name the advice alike', (lang, title, applied) => {
-    i18n.setLang(lang)
-    expect(t('settings.reco.title')).toBe(title)
-    expect(t('play.reco.applied')).toBe(applied)
+    ['fr', /\b(?:vous|votre|vos|vôtres?|(?!(?:ass|ch)ez)\w+ez)\b/i, /./],
+    ['de', /\b(?:du|dich|dir|dein\w*)\b/i, PAGES],
+    ['ru', /(?:^|\s)(?:ты|тебя|тебе|тво\S+)(?=\s|$|[.,])/i, PAGES],
+  ] as const)('%s: one form of address', async (lang, other, ids) => {
+    for (const name of [lang, `${lang}.backend`]) {
+      const table = (await import(`./locales/${name}.json`)).default as Record<string, string>
+      const texts = Object.entries(table).filter(([id]) => ids.test(id))
+      if (name === lang) expect(texts.length).toBeGreaterThan(150)
+      for (const [id, text] of texts) expect(text, id).not.toMatch(other)
+    }
   })
 
   test('American spelling', () => {

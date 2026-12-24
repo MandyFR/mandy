@@ -1,5 +1,8 @@
-//! Get all weapons: every weapon item the title defines, added to the player's inventory by the title's own
+//! Get all weapons: every weapon of the menu's own list, added to the player's inventory by the title's own
 //! inventory functions, as a pickup adds one (1.0.2.1 only).
+//!
+//! The title's registry has more, some of which may come with an edition of the title or be kept apart by a shop, and says
+//! nothing of that: they are given to nobody, by the menu or by a friend, and named in the log ([`listed`]).
 //!
 //! The give natives cannot be called from the game-actions update: `VI_GIVE_ITEM_TO_PED_ASYNC` wants a task type
 //! of a calling script program and ends the title without one, and `_GIVE_WEAPON_COLLECTION_TO_PED` replaces what
@@ -18,12 +21,14 @@
 
 use std::sync::Mutex;
 
+use leonida_core::title_code::Code;
+
 use crate::player::mem;
 
 use super::Game;
 
 /// HAS_PED_GOT_WEAPON (Ped, Hash, int, BOOL) and SET_CURRENT_PED_WEAPON (Ped, Hash, BOOL now, int, BOOL, BOOL, int).
-const HAS_PED_GOT_WEAPON: u64 = 0x770B_D743_7213_4FD0;
+pub(super) const HAS_PED_GOT_WEAPON: u64 = 0x770B_D743_7213_4FD0;
 const SET_CURRENT_PED_WEAPON: u64 = 0xAB68_83F3_5209_6D4D;
 const MAKE_PED_DROP_WEAPON: u64 = 0x1AFD_2C98_310B_39A2;
 
@@ -31,6 +36,7 @@ const MAKE_PED_DROP_WEAPON: u64 = 0x1AFD_2C98_310B_39A2;
 /// The title drops only the weapon in hand, and takes its time to bring it there.
 struct Swap {
     wanted: u32,
+    rounds: u32,
     /// Those that may go, in order, and the one in hand now.
     others: Vec<u32>,
     /// What comes next, and at which of the title's updates.
@@ -75,17 +81,26 @@ fn in_its_place(wanted: u32, carried: &[u32]) -> Vec<u32> {
 
 /// The weapons of the menu's list the player carries.
 unsafe fn carried(game: &Game) -> Result<Vec<u32>, String> {
-    // SAFETY: forwarded from this function's contract.
-    let [p0, p1] = unsafe { game.player_ref() }?;
     let mut out = Vec::new();
     for weapon in leonida_menu::weapons::KINDS.iter().flat_map(|(_, all)| *all) {
-        // SAFETY: the ped, a hash, an int and a BOOL.
-        let has = unsafe { game.native(HAS_PED_GOT_WEAPON, &[p0, p1, u64::from(weapon.hash), 0, 0]) }?;
-        if has[0] & 0xFF != 0 {
+        // SAFETY: forwarded from this function's contract.
+        if unsafe { carries(game, weapon.hash) }? {
             out.push(weapon.hash);
         }
     }
     Ok(out)
+}
+
+/// Whether the player carries this weapon, in the hand or not.
+///
+/// # Safety
+/// On the title's thread, from the deferred call.
+pub(super) unsafe fn carries(game: &Game, weapon: u32) -> Result<bool, String> {
+    // SAFETY: forwarded from this function's contract.
+    let [p0, p1] = unsafe { game.player_ref() }?;
+    // SAFETY: the ped, a hash, an int and a BOOL.
+    let has = unsafe { game.native(HAS_PED_GOT_WEAPON, &[p0, p1, u64::from(weapon), 0, 0]) }?;
+    Ok(has[0] & 0xFF != 0)
 }
 
 /// Whether a swap has a step to take at this update.
@@ -112,7 +127,7 @@ pub(super) unsafe fn step(game: &Game, frame: u64) {
             unsafe { game.on_player(MAKE_PED_DROP_WEAPON, &[1, 0, 0, 0]) }.err().map(Err)
         }
         // SAFETY: forwarded from this function's contract.
-        Next::Give => match unsafe { give(game, &[now.wanted]) } {
+        Next::Give => match unsafe { give(game, &[now.wanted], now.rounds) } {
             Ok((1, _)) => Some(Ok(())),
             Ok(_) => {
                 now.others.remove(0);
@@ -136,36 +151,16 @@ pub(super) unsafe fn step(game: &Game, frame: u64) {
 
 const NO_ROOM: &str = "You carry this weapon already, or have no room for its kind.";
 
-/// The functions called, by their place in the image, and the bytes each starts with on 1.0.2.1.
+/// The functions called, by their place in the image, and the code each starts with on 1.0.2.1.
 const INVENTORY_OF: usize = 0x050A_B0D0;
 const WEAPON_INFO: usize = 0x0008_1790;
 const CAN_ADD: usize = 0x02EC_72C0;
 const GIVE: usize = 0x0192_D2A0;
-const PROLOGUES: [(usize, &[u8]); 4] = [
-    (
-        INVENTORY_OF,
-        &[
-            0x48, 0x83, 0xEC, 0x28, 0xE8, 0x17, 0x00, 0x00, 0x00, 0x48, 0x85, 0xC0,
-        ],
-    ),
-    (
-        WEAPON_INFO,
-        &[
-            0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28,
-        ],
-    ),
-    (
-        CAN_ADD,
-        &[
-            0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x48,
-        ],
-    ),
-    (
-        GIVE,
-        &[
-            0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0xA8, 0x01, 0x00, 0x00,
-        ],
-    ),
+const PROLOGUES: [(usize, Code); 4] = [
+    (INVENTORY_OF, Code::new(12, 0xd145_4c1e_aba2_d3f8)),
+    (WEAPON_INFO, Code::new(13, 0x3a84_471f_c598_bf40)),
+    (CAN_ADD, Code::new(12, 0xc8b2_cfc7_6f04_33c0)),
+    (GIVE, Code::new(12, 0xf399_7dbc_9349_b838)),
 ];
 
 /// The title's id of no transaction (a u32 it sets at start), which the give leaves when nothing was added.
@@ -199,11 +194,17 @@ const REQUEST_AMMO: usize = 0x74;
 const REQUEST_SLOT: usize = 0x78;
 const FROM_PICKUP: u32 = 0xBC93_F7C8;
 const ANY_SLOT: u32 = 0xA121_2100;
-const AMMO: u32 = 9999;
+/// The rounds the menu gives with a weapon.
+pub(super) const AMMO: u32 = 9999;
 
 /// A block handed to the title, aligned as its own structures are.
 #[repr(C, align(16))]
 struct Block<const N: usize>([u8; N]);
+
+/// The weapons of the menu's list among `items`, and the others.
+fn listed(items: Vec<u32>) -> (Vec<u32>, Vec<u32>) {
+    items.into_iter().partition(|hash| leonida_menu::weapons::named(*hash).is_some())
+}
 
 /// Every weapon item of the registry, in its order.
 fn weapon_items(base: usize) -> Result<Vec<u32>, String> {
@@ -233,60 +234,69 @@ fn weapons_of(all: &[u8], count: usize) -> Vec<u32> {
         .collect()
 }
 
-/// Gives the player every weapon the inventory can take, with ammunition.
+/// Gives the player every weapon of the list the inventory can take, with ammunition.
 ///
 /// # Safety
 /// On the title's thread, from the deferred call.
 pub(super) unsafe fn give_all(game: &Game) -> Result<String, String> {
-    let items = weapon_items(game.base)?;
+    let (items, others) = listed(weapon_items(game.base)?);
+    if !others.is_empty() {
+        let names: Vec<String> = others.iter().map(|hash| format!("{hash:08x}")).collect();
+        super::log(&format!("{} weapons of the title's are not on the list and are not given: {}", others.len(), names.join(" ")));
+    }
     // SAFETY: forwarded from this function's contract.
-    let (given, full) = unsafe { give(game, &items) }?;
+    let (given, full) = unsafe { give(game, &items, AMMO) }?;
     let all = items.len();
     Ok(format!("{given} of {all} weapons given ({full} not taken: carried, or that kind full)"))
 }
 
-/// Gives the player one weapon, with ammunition.
+/// Gives the player one weapon of the list, with so many rounds: what the menu names, or what a friend gives.
 ///
 /// # Safety
 /// On the title's thread, from the deferred call.
-pub(super) unsafe fn give_one(game: &Game, hash: u32) -> Result<String, String> {
+pub(super) unsafe fn give_one(game: &Game, hash: u32, rounds: u32) -> Result<(bool, String), String> {
+    if leonida_menu::weapons::named(hash).is_none() {
+        tracing::info!("weapon {hash:08x} is not on the menu's list: refused");
+        leonida_menu::knobs::tell("This weapon cannot be given.", true);
+        return Err(format!("weapon {hash:08x} is not on the menu's list: refused"));
+    }
     if !weapon_items(game.base)?.contains(&hash) {
         leonida_menu::knobs::tell("The game does not have this weapon.", true);
         return Err(format!("weapon {hash:08x} is not in the registry"));
     }
     // SAFETY: forwarded from this function's contract.
-    let (given, full) = unsafe { give(game, &[hash]) }?;
+    let (given, full) = unsafe { give(game, &[hash], rounds) }?;
     if given == 0 {
         // SAFETY: as above.
         let carried = unsafe { carried(game) }?;
         let others = in_its_place(hash, &carried);
         if carried.contains(&hash) || others.is_empty() {
             leonida_menu::knobs::tell(NO_ROOM, true);
-            return Ok(format!("weapon {hash:08x}: carried already, or no place to make for it"));
+            return Ok((false, format!("weapon {hash:08x}: carried already, or no place to make for it")));
         }
         // SAFETY: as above.
         let in_car = unsafe { game.vehicle_ref() }.is_ok();
         if in_car {
             leonida_menu::knobs::tell("Get out of the vehicle to change weapons.", true);
-            return Ok(format!("weapon {hash:08x}: no change of weapons in a vehicle"));
+            return Ok((false, format!("weapon {hash:08x}: no change of weapons in a vehicle")));
         }
         *SWAP.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some(Swap { wanted: hash, others, next: Next::Equip, at: 0 });
-        return Ok(format!("weapon {hash:08x}: its place is taken, making room"));
+            Some(Swap { wanted: hash, rounds, others, next: Next::Equip, at: 0 });
+        return Ok((true, format!("weapon {hash:08x}: its place is taken, making room")));
     }
-    Ok(format!("weapon {hash:08x}: {given} given, {full} not taken"))
+    Ok((true, format!("weapon {hash:08x}: {given} given, {full} not taken")))
 }
 
-/// Gives `items` one after the other: how many were added, and how many the inventory did not take.
+/// Gives `items` one after the other, each with `rounds`: how many were added, and how many the inventory did not take.
 ///
 /// # Safety
 /// On the title's thread, from the deferred call.
-unsafe fn give(game: &Game, items: &[u32]) -> Result<(usize, usize), String> {
+unsafe fn give(game: &Game, items: &[u32], rounds: u32) -> Result<(usize, usize), String> {
     if !super::effects::known_build(game) {
         return Err("Not this build: the inventory's places are known on 1.0.2.1 only.".into());
     }
     for (rva, code) in PROLOGUES {
-        if mem::read_vec(game.base + rva, code.len()).as_deref() != Some(code) {
+        if !mem::read_vec(game.base + rva, code.length()).is_some_and(|found| code.is(&found)) {
             return Err(format!(
                 "Not this build: the title's function at +{rva:#x} is not the one expected."
             ));
@@ -339,7 +349,7 @@ unsafe fn give(game: &Game, items: &[u32]) -> Result<(usize, usize), String> {
             for (at, value) in [
                 (REQUEST_WEAPON, *hash),
                 (REQUEST_SOURCE, FROM_PICKUP),
-                (REQUEST_AMMO, AMMO),
+                (REQUEST_AMMO, rounds),
                 (REQUEST_SLOT, ANY_SLOT),
             ] {
                 request.0[at..at + 4].copy_from_slice(&value.to_le_bytes());
@@ -357,6 +367,16 @@ unsafe fn give(game: &Game, items: &[u32]) -> Result<(usize, usize), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With the player's own copy at `LEONIDA_GAME_DIR` (its folder or its executable); skipped without.
+    #[test]
+    fn the_functions_called_are_the_builds() {
+        let Some(file) = leonida_core::title_code::player_copy() else { return };
+        for (rva, code) in PROLOGUES {
+            let found = leonida_core::title_code::in_file(&file, rva, code.length());
+            assert!(found.is_some_and(|found| code.is(found)), "title+{rva:#x}");
+        }
+    }
 
     #[test]
     fn a_weapon_takes_the_place_of_one_its_size() {
@@ -392,5 +412,21 @@ mod tests {
         }
         assert_eq!(weapons_of(&all, records.len()), [0x11, 0x33]);
         assert_eq!(weapons_of(&all, 0), [] as [u32; 0]);
+    }
+
+    /// Whatever else the title has, and whoever gives it.
+    #[test]
+    fn only_the_weapons_of_the_list_are_given() {
+        let all: Vec<u32> = leonida_menu::weapons::KINDS.iter().flat_map(|(_, all)| *all).map(|w| w.hash).collect();
+        assert_eq!(all.len(), 56);
+        // The last of these is the long revolver a paid edition brings.
+        let title_has = vec![all[3], 0x11, all[0], 0x796A_1F2A];
+        assert_eq!(listed(title_has), (vec![all[3], all[0]], vec![0x11, 0x796A_1F2A]));
+        assert!(HIDDEN.iter().all(|hash| leonida_menu::weapons::named(*hash).is_none()));
+        // A friend's gift: said no to before anything is asked of the title.
+        let game = super::super::online::tests::title_without(&[]);
+        // SAFETY: nothing of the title's is called for one that is not on the list.
+        let refused = unsafe { give_one(&game, 0x11, 60) };
+        assert_eq!(refused, Err("weapon 00000011 is not on the menu's list: refused".to_owned()));
     }
 }

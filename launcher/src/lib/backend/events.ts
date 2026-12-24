@@ -19,6 +19,7 @@ export const EVENT_NAMES = [
   'mod-progress',
   'update-progress',
   'launcher-stats',
+  'playtime-changed',
   'selfinstall-progress',
 ] as const
 
@@ -30,6 +31,8 @@ export interface Events {
   onModProgress(h: (p: ModProgress) => void): Promise<Unlisten>
   onUpdateProgress(h: (p: UpdateProgress) => void): Promise<Unlisten>
   onLauncherStats(h: (s: LauncherStats) => void): Promise<Unlisten>
+  /** The time played was written: every minute of a game, and at its end. */
+  onPlaytimeChanged(h: () => void): Promise<Unlisten>
   /** The first start's install (copy or download), as the updater's progress. */
   onSelfInstallProgress(h: (p: UpdateProgress) => void): Promise<Unlisten>
 }
@@ -43,6 +46,7 @@ export function createEvents(listen: ListenFn): Events {
     onModProgress: (h) => listen<ModProgress>('mod-progress', h),
     onUpdateProgress: (h) => listen<UpdateProgress>('update-progress', h),
     onLauncherStats: (h) => listen<LauncherStats>('launcher-stats', h),
+    onPlaytimeChanged: (h) => listen<void>('playtime-changed', h),
     onSelfInstallProgress: (h) => listen<UpdateProgress>('selfinstall-progress', h),
   }
 }

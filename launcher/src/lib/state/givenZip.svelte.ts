@@ -1,0 +1,103 @@
+import type { Commands, Dialogs } from '../backend'
+import type { Config, GivenZip } from '../backend/types'
+import type { FileDrag } from '../backend/window'
+import { t } from '../i18n/index.svelte'
+import type { Notify } from './notify'
+import { releaseError } from './releaseError'
+
+export type GivenZipState =
+  | { kind: 'idle' }
+  /** A file is held over the window. */
+  | { kind: 'over' }
+  | { kind: 'looking' }
+  /** What the file is; the player says whether it goes in. */
+  | { kind: 'asked'; zip: GivenZip }
+  | { kind: 'installing'; zip: GivenZip }
+
+export interface GivenZipDeps {
+  commands: Pick<Commands, 'lookAtZip' | 'installZip'>
+  dialogs: Pick<Dialogs, 'pickFiles'>
+  config: () => Config
+  /** Why nothing can be installed now (a game, the runtimes, an update), in the player's language; null when it can. */
+  waits: () => string | null
+  notify: Notify
+}
+
+const KEY = 'given-zip'
+
+/**
+ * A Mandy zip the player has: dropped on the window, or picked in SETTINGS. It is looked at first (whether it is the
+ * official file, its version), and nothing is installed before the player says so.
+ */
+export class GivenZipStore {
+  #state = $state.raw<GivenZipState>({ kind: 'idle' })
+  readonly #deps: GivenZipDeps
+
+  constructor(deps: GivenZipDeps) {
+    this.#deps = deps
+  }
+
+  get state(): GivenZipState {
+    return this.#state
+  }
+
+  get #busy(): boolean {
+    return this.#state.kind !== 'idle' && this.#state.kind !== 'over'
+  }
+
+  drag(drag: FileDrag): void {
+    if (this.#busy) return
+    this.#state = drag.kind === 'over' ? { kind: 'over' } : { kind: 'idle' }
+    if (drag.kind === 'drop' && drag.paths.length > 0) void this.look(drag.paths)
+  }
+
+  async pick(): Promise<void> {
+    if (this.#busy) return
+    const picked = await this.#deps.dialogs.pickFiles([{ name: 'Mandy', extensions: ['zip'] }])
+    if (picked.length > 0) await this.look(picked)
+  }
+
+  async look(paths: readonly string[]): Promise<void> {
+    if (this.#busy) return
+    const path = paths.length === 1 ? paths[0]! : null
+    if (path === null || !/\.zip$/i.test(path)) {
+      this.#fail(t('zip.not_mandy'))
+      return
+    }
+    if (this.#refused()) return
+    this.#state = { kind: 'looking' }
+    try {
+      this.#state = { kind: 'asked', zip: await this.#deps.commands.lookAtZip(path) }
+    } catch (error) {
+      this.#state = { kind: 'idle' }
+      this.#fail(releaseError(error))
+    }
+  }
+
+  /** After a good start the state stays `installing`: the launcher restarts. */
+  async install(): Promise<void> {
+    if (this.#state.kind !== 'asked' || this.#state.zip.origin === 'another' || this.#refused()) return
+    const { zip } = this.#state
+    this.#state = { kind: 'installing', zip }
+    try {
+      await this.#deps.commands.installZip(zip.path, this.#deps.config().paths.leonidaExe)
+    } catch (error) {
+      this.#state = { kind: 'idle' }
+      this.#fail(releaseError(error))
+    }
+  }
+
+  close(): void {
+    if (this.#state.kind === 'asked') this.#state = { kind: 'idle' }
+  }
+
+  #refused(): boolean {
+    const why = this.#deps.waits()
+    if (why !== null) this.#deps.notify({ tone: 'warn', title: why, key: KEY })
+    return why !== null
+  }
+
+  #fail(body: string): void {
+    this.#deps.notify({ tone: 'error', title: t('zip.failed'), body, key: KEY })
+  }
+}

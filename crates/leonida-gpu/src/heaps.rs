@@ -53,8 +53,8 @@
 //! - ray tracing's chunks ([`Tiles`] of its pool) and its buffers of
 //!   prebuilt structures, 4 MiB each, take heaps of [`FIXED_HEAP`]
 //!   ([`Kind::CardFixed`]), which go back as soon as their chunks do;
-//! - streamed geometry's chunks take heaps of four of them on a small card,
-//!   eight on others ([`Kind::CardGeometry`]);
+//! - streamed geometry's chunks take heaps of four of them on a card with a
+//!   tight budget, eight on others ([`Kind::CardGeometry`], [`geometry_tight`]);
 //! - everything else keeps [`Kind::Card`], in heaps of [`SMALL_HEAP`] on a
 //!   small card (the least that still holds [`MOST`]).
 //!
@@ -87,22 +87,39 @@ use crate::cardmem::SpareTrim;
 const HEAP: u64 = 128 << 20;
 const MOST: u64 = 32 << 20;
 
-/// With `LEONIDA_CARD_HEAP_KINDS`: a heap of [`Kind::CardFixed`], a chunk of
-/// streamed geometry (`crate::pieces`) and a heap of [`Kind::Card`] on a
-/// small card (`crate::cardmem::small_host_card`).
+/// With `LEONIDA_CARD_HEAP_KINDS`: a heap of [`Kind::CardFixed`] and a heap
+/// of [`Kind::Card`] on a small card (`crate::cardmem::small_host_card`).
 pub(crate) const FIXED_HEAP: u64 = 4 << 20;
-const GEOMETRY_CHUNK: u64 = crate::pieces::CHUNK;
 const SMALL_HEAP: u64 = 32 << 20;
 
-/// The bytes of a heap of `kind`, by the switch and whether the card is
-/// small.
-fn heap_size_for(kind: Kind, by_use: bool, small: impl FnOnce() -> bool) -> u64 {
+/// Whether streamed geometry's memory comes in small chunks and heaps: a
+/// budget under 10 GB, or a small card where the system reports no figures.
+/// Asked once (`crate::pieces::geometry_sizing`).
+pub(crate) fn geometry_tight() -> bool {
+    if crate::cardmem::figures().is_some() {
+        crate::cardmem::tight_budget()
+    } else {
+        crate::cardmem::small_host_card()
+    }
+}
+
+/// The bytes of a heap of `kind`, by the switch, whether the card is small,
+/// and streamed geometry's chunk with whether its heaps hold four or eight.
+fn heap_size_for(
+    kind: Kind,
+    by_use: bool,
+    small: impl FnOnce() -> bool,
+    geometry: impl FnOnce() -> (u64, bool),
+) -> u64 {
     if !by_use {
         return HEAP;
     }
     match kind {
         Kind::CardFixed => FIXED_HEAP,
-        Kind::CardGeometry => GEOMETRY_CHUNK * if small() { 4 } else { 8 },
+        Kind::CardGeometry => {
+            let (chunk, tight) = geometry();
+            chunk * if tight { 4 } else { 8 }
+        }
         Kind::Card if small() => SMALL_HEAP,
         Kind::Card | Kind::Upload | Kind::ReadBack | Kind::Shared => HEAP,
     }
@@ -110,16 +127,28 @@ fn heap_size_for(kind: Kind, by_use: bool, small: impl FnOnce() -> bool) -> u64 
 
 /// [`heap_size_for`] on this run and card.
 fn heap_size(kind: Kind) -> u64 {
-    heap_size_for(kind, crate::perf_flags::card_heap_kinds(), crate::cardmem::small_host_card)
+    heap_size_for(
+        kind,
+        crate::perf_flags::card_heap_kinds(),
+        crate::cardmem::small_host_card,
+        crate::pieces::geometry_sizing,
+    )
 }
 
 /// The kind a piece of `len` bytes asked of `kind` for `pool` with no buffer
-/// in it comes from (`by_use`: `LEONIDA_CARD_HEAP_KINDS`).
-fn route(kind: Kind, pool: crate::hostmem::Pool, len: u64, by_use: bool) -> Kind {
+/// in it comes from (`by_use`: `LEONIDA_CARD_HEAP_KINDS`; `chunk`: streamed
+/// geometry's, `crate::pieces::chunk_size`).
+fn route(
+    kind: Kind,
+    pool: crate::hostmem::Pool,
+    len: u64,
+    by_use: bool,
+    chunk: impl FnOnce() -> u64,
+) -> Kind {
     use crate::hostmem::Pool;
     match (kind, pool) {
         (Kind::Card, Pool::RayTracing) if by_use && len <= FIXED_HEAP => Kind::CardFixed,
-        (Kind::Card, Pool::Geometry) if by_use && len == GEOMETRY_CHUNK => Kind::CardGeometry,
+        (Kind::Card, Pool::Geometry) if by_use && len == chunk() => Kind::CardGeometry,
         (kind, _) => kind,
     }
 }
@@ -455,6 +484,7 @@ fn make(device: &ID3D12Device, kind: Kind, ahead: bool) -> Option<ID3D12Heap> {
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     };
     let mut heap: Option<ID3D12Heap> = None;
+    let _noted = crate::stall::in_driver();
     // SAFETY: plain creation.
     let made = unsafe { device.CreateHeap(&desc, &mut heap) };
     let error = made.as_ref().err().map(windows::core::Error::code);
@@ -644,6 +674,10 @@ fn give(kind: usize, heap: usize, at: u64, len: u64) {
 /// leaves empty is released unless it is its kind's spare (module comment,
 /// "Heaps go back").
 fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
+    // While the PC is short of memory, one in its memory stays for the thread
+    // that gives memory back ([`extras`]): a frame can wait for this one.
+    let later = !on_card(kind) && crate::ram::short();
+    let mut left = false;
     let released = {
         let mut pools = pools();
         let pool = &mut pools[kind];
@@ -654,13 +688,50 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
         }
         let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
         if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
-            pool.heaps[heap].take()
+            left = later;
+            if later { None } else { pool.heaps[heap].take() }
         } else {
             None
         }
     };
+    if left {
+        EXTRAS.store(true, Ordering::Release);
+        crate::ram::wake();
+        return;
+    }
     // Dropped outside the lock: the host's release of the heap.
     release(kind, released);
+}
+
+/// An empty heap was left beside its pool's spare ([`put_back`]).
+static EXTRAS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// On the thread that gives memory back (`crate::ram`): the empty heaps left
+/// beside a pool's spare are released, whatever the memory is by now.
+pub(crate) fn extras() {
+    if !EXTRAS.swap(false, Ordering::Acquire) {
+        return;
+    }
+    for kind in (0..KINDS).filter(|&kind| !on_card(kind)) {
+        let gone: Vec<Heap> = {
+            let mut pools = pools();
+            let pool = &mut pools[kind];
+            let empty = pool.heaps.iter().enumerate().filter(|(_, h)| h.as_ref().is_some_and(Heap::empty));
+            let extra = beside_the_spare(empty.map(|(i, h)| (i, h.as_ref().and_then(|h| h.empty_since))));
+            extra.into_iter().filter_map(|i| pool.heaps[i].take()).collect()
+        };
+        for heap in gone {
+            release(kind, Some(heap));
+        }
+    }
+}
+
+/// Of a pool's `empty` heaps (number, empty since), all but the one emptied last.
+fn beside_the_spare(empty: impl Iterator<Item = (usize, Option<u64>)>) -> Vec<usize> {
+    let mut empty: Vec<_> = empty.collect();
+    empty.sort_by_key(|&(_, since)| since);
+    empty.pop();
+    empty.into_iter().map(|(i, _)| i).collect()
 }
 
 /// A heap taken out of its pool goes back to the system: counted, with the
@@ -695,6 +766,13 @@ fn release(kind: usize, released: Option<Heap>) {
 //   of 16 GB, short of RAM for a whole game, it could release and make a heap
 //   of 128 MB again and again.
 //
+// By default the PC memory's spares go more slowly, in the one order of
+// `crate::ram` (`LEONIDA_RAM_RELIEF`, [`Relief`]): the read-back and the shared
+// ones after [`RELIEF_IDLE_MS`] of no use, once the RAM has stayed short; the
+// upload one, which streaming takes again soonest, only under 1 GiB. `0` keeps
+// them. And all of this is done on that module's thread: with it off, on the
+// frame's, as before.
+//
 // A pool that may not make a heap now (a creation refused a moment ago,
 // [`Growth`]) keeps its spare: its next buffer could not have another. What
 // a spare held is nothing (every piece free), so nothing drawn changes; the
@@ -707,6 +785,28 @@ const CARD_NEAR_IDLE_MS: u64 = 5_000;
 const RAM_IDLE_MS: u64 = 1_000;
 const RAM_SHORT: u64 = 2 << 30;
 const RAM_BACK: u64 = 3 << 30;
+const RELIEF_IDLE_MS: u64 = 10_000;
+
+/// What the PC's want of memory asks of the spares (`crate::ram`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Relief {
+    #[default]
+    None,
+    /// The read-back and the shared ones nobody used for a while.
+    Idle,
+    /// The upload one too.
+    Critical,
+}
+
+impl Relief {
+    pub(crate) fn of(give: bool, critical: bool) -> Relief {
+        match (give, critical) {
+            (false, _) => Relief::None,
+            (true, false) => Relief::Idle,
+            (true, true) => Relief::Critical,
+        }
+    }
+}
 
 /// `LEONIDA_HEAP_SPARE_TRIM`: which spares go back under pressure (comment
 /// above), read once (`crate::cardmem::heap_defaults`) and said in the log.
@@ -718,7 +818,7 @@ fn spare_trim() -> SpareTrim {
             SpareTrim::Off => {}
             SpareTrim::Card => tracing::info!(
                 "placed buffers: the card's empty spare heap goes back while the card is past its target; the PC \
-                 memory's stay (LEONIDA_HEAP_SPARE_TRIM=1 gives them back too while the RAM is short)"
+                 memory's in the order of LEONIDA_RAM_RELIEF (LEONIDA_HEAP_SPARE_TRIM=1: as soon as the RAM is short)"
             ),
             SpareTrim::All => tracing::info!(
                 "placed buffers: an empty spare heap goes back while the card is past its target (its own) or the \
@@ -731,15 +831,24 @@ fn spare_trim() -> SpareTrim {
 
 /// How long an empty heap of `kind` must have stayed so to go back: `card`
 /// as [`card_idle_ms`] says; `short`: the RAM is ([`ram_short`]), asked only
-/// with [`SpareTrim::All`]. None: it stays.
-fn spare_idle_ms(kind: usize, card: Option<u64>, short: bool) -> Option<u64> {
-    if on_card(kind) { card } else { short.then_some(RAM_IDLE_MS) }
+/// with [`SpareTrim::All`]; `relief`: what `crate::ram` asks. None: it stays.
+fn spare_idle_ms(kind: usize, card: Option<u64>, short: bool, relief: Relief) -> Option<u64> {
+    if on_card(kind) {
+        return card;
+    }
+    let upload = kind == Kind::Upload as usize;
+    match relief {
+        _ if short => Some(RAM_IDLE_MS),
+        Relief::Critical if upload => Some(RAM_IDLE_MS),
+        Relief::Critical | Relief::Idle if !upload => Some(RELIEF_IDLE_MS),
+        _ => None,
+    }
 }
 
 /// Whether the RAM is short, with the last answer `before` and the bytes
 /// left to commit and physically free (none: the query failed, the answer
 /// stays).
-fn ram_short(before: bool, left: Option<(u64, u64)>) -> bool {
+pub(crate) fn ram_short(before: bool, left: Option<(u64, u64)>) -> bool {
     let Some((commit, physical)) = left else { return before };
     commit.min(physical) < if before { RAM_BACK } else { RAM_SHORT }
 }
@@ -764,7 +873,7 @@ fn spare_goes(growth: Growth, empty_since: Option<u64>, now: u64, idle_ms: u64) 
 }
 
 /// Bytes left to commit and physically free, from Windows.
-fn ram_left() -> Option<(u64, u64)> {
+pub(crate) fn ram_left() -> Option<(u64, u64)> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: plain data the call fills in.
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
@@ -777,8 +886,11 @@ fn ram_left() -> Option<(u64, u64)> {
 /// `LEONIDA_HEAP_DEFER_RELEASE` (`crate::heapreap`): asked of Windows at
 /// the call (a heap empties a few times a second at most), with the line
 /// [`second`] last kept (`LEONIDA_HEAP_SPARE_TRIM`; [`RAM_SHORT`] when it
-/// keeps none).
+/// keeps none). Where `crate::ram` looks at the memory, its last answer.
 pub(crate) fn ram_short_now() -> bool {
+    if crate::ram::running() {
+        return crate::ram::short();
+    }
     ram_short(RAM_SHORT_NOW.load(Ordering::Relaxed), ram_left())
 }
 
@@ -805,25 +917,40 @@ fn ram_short_for(trim: SpareTrim, left: impl FnOnce() -> Option<(u64, u64)>) -> 
     short
 }
 
-/// Once a second (`crate::hostmem::second`): the spares that pressure makes
-/// useless go back, as `LEONIDA_HEAP_SPARE_TRIM` says (comment above).
+/// Once a second on the frame's thread (`crate::hostmem::second`), where
+/// `crate::ram` does not run: the spares that pressure makes useless go back, as
+/// `LEONIDA_HEAP_SPARE_TRIM` says (comment above).
 pub(crate) fn second() {
     let trim = spare_trim();
-    if trim == SpareTrim::Off {
-        return;
+    if trim != SpareTrim::Off {
+        trim_spares(trim, crate::cardmem::figures(), ram_short_for(trim, ram_left), Relief::None);
     }
-    let card = card_idle_ms(crate::cardmem::figures());
-    let short = ram_short_for(trim, ram_left);
-    if short {
+}
+
+/// The same once a second on `crate::ram`'s thread, with what it found (`short`)
+/// and asks (`relief`; not where `LEONIDA_HEAP_SPARE_TRIM=0` keeps the spares).
+pub(crate) fn look(short: bool, relief: Relief) {
+    let trim = spare_trim();
+    let kept = trim == SpareTrim::Off && crate::cardmem::heap_defaults().spare_trim_why == crate::cardmem::DefaultWhy::Explicit;
+    let relief = if kept { Relief::None } else { relief };
+    if trim != SpareTrim::Off || relief != Relief::None {
+        // (Asked of nobody: no frame's thread waits for this one's question.)
+        trim_spares(trim, crate::cardmem::figures_held(), short && trim == SpareTrim::All, relief);
+    }
+}
+
+fn trim_spares(trim: SpareTrim, figures: Option<crate::cardmem::Figures>, short: bool, relief: Relief) {
+    let card = if trim == SpareTrim::Off { None } else { card_idle_ms(figures) };
+    if short || relief != Relief::None {
         SPARES[2].fetch_add(1, Ordering::Relaxed);
     }
-    if card.is_some() || short {
+    if card.is_some() || short || relief != Relief::None {
         let now = crate::host::now_ms();
         let released: Vec<(usize, Heap)> = {
             let mut pools = pools();
             let mut out = Vec::new();
             for (kind, pool) in pools.iter_mut().enumerate() {
-                let Some(idle) = spare_idle_ms(kind, card, short) else { continue };
+                let Some(idle) = spare_idle_ms(kind, card, short, relief) else { continue };
                 let growth = pool.growth;
                 for slot in &mut pool.heaps {
                     if slot.as_ref().is_some_and(|h| h.empty() && spare_goes(growth, h.empty_since, now, idle))
@@ -839,25 +966,28 @@ pub(crate) fn second() {
             let i = usize::from(!on_card(kind));
             SPARES[i].fetch_add(1, Ordering::Relaxed);
             SPARE_BYTES[i].fetch_add(h.size, Ordering::Relaxed);
+            if !on_card(kind) {
+                crate::ram::gave(crate::ram::Source::Heaps, h.size);
+            }
             release(kind, Some(h));
         }
     }
-    spares_line(trim);
+    spares_line(trim, relief);
 }
 
 /// The INFO line of the spares released: where a count moved since the last
 /// one, at most every [`SPARES_EVERY`].
-fn spares_line(trim: SpareTrim) {
+fn spares_line(trim: SpareTrim, relief: Relief) {
     let now: [u64; 3] = std::array::from_fn(|i| SPARES[i].load(Ordering::Relaxed));
     let mut said = SPARES_SAID.lock().unwrap_or_else(|e| e.into_inner());
     if now[..2] == said.0[..2] || said.1.is_some_and(|at| at.elapsed() < SPARES_EVERY) {
         return;
     }
     let mb = |i: usize| SPARE_BYTES[i].load(Ordering::Relaxed) >> 20;
-    let pc = if trim == SpareTrim::All {
+    let pc = if trim == SpareTrim::All || relief != Relief::None || now[1] != 0 {
         format!("{} of the PC's memory ({} MB) released; RAM short {} s", now[1], mb(1), now[2])
     } else {
-        "released; the PC memory's stay".to_owned()
+        "released".to_owned()
     };
     tracing::info!(
         "placed buffers, spares under pressure (LEONIDA_HEAP_SPARE_TRIM) since the start: {} of the card's ({} MB), {pc}",
@@ -1047,7 +1177,7 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
     if len == 0 || !len.is_multiple_of(STEP) || len > MOST {
         return None;
     }
-    let kind = route(kind, pool, len, crate::perf_flags::card_heap_kinds());
+    let kind = route(kind, pool, len, crate::perf_flags::card_heap_kinds(), crate::pieces::chunk_size);
     let (heap, number, at) = take(device, kind, len)?;
     crate::hostmem::piece(pool, kind.place(), len);
     Some(Tiles { heap, number, at, len, kind, pool })
@@ -1081,6 +1211,32 @@ pub(crate) fn counts() -> [u64; 5] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The thread that lets the frame's buffers go (`leonida-reaper`) gives their
+    /// pieces back under [`POOLS`]: level with the threads that wait for it.
+    #[test]
+    fn the_thread_that_gives_pieces_back_is_not_below_the_title() {
+        struct Gone(std::sync::mpsc::Sender<(String, i32)>);
+        impl Drop for Gone {
+            fn drop(&mut self) {
+                use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
+                let name = std::thread::current().name().unwrap_or_default().to_owned();
+                // SAFETY: the pseudo-handle is the calling thread's.
+                let _ = self.0.send((name, unsafe { GetThreadPriority(GetCurrentThread()) }));
+            }
+        }
+        if !crate::perf_flags::opt_release_held() {
+            return;
+        }
+        // (Let go here where that thread's queue is full, by the other tests.)
+        let (gone, seen) = std::sync::mpsc::channel();
+        let at = (0..100).find_map(|_| {
+            crate::host::reap_now(0, Gone(gone.clone()));
+            let (name, priority) = seen.recv().unwrap();
+            (name == "leonida-reaper").then_some(priority)
+        });
+        assert_eq!(at, Some(windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL));
+    }
 
     #[test]
     fn a_heap_made_ahead_is_empty_and_holds_its_largest_piece_from_the_start() {
@@ -1138,45 +1294,56 @@ mod tests {
 
     #[test]
     fn the_cards_heaps_are_sized_by_their_use_only_with_the_switch() {
+        use crate::pieces::{CHUNK, CHUNK_TIGHT};
+        let no_geometry = || -> (u64, bool) { panic!("the geometry's chunk was asked of") };
         for kind in ALL {
-            assert_eq!(heap_size_for(kind, false, || panic!("the card was asked of")), HEAP, "{kind:?}");
+            assert_eq!(heap_size_for(kind, false, || panic!("the card was asked of"), no_geometry), HEAP, "{kind:?}");
             for small in [false, true] {
-                let size = heap_size_for(kind, true, || small);
-                assert_eq!(size % STEP, 0);
-                let largest = match kind {
-                    Kind::CardFixed => FIXED_HEAP,
-                    Kind::CardGeometry => GEOMETRY_CHUNK,
-                    _ => MOST,
-                };
-                assert!(size >= largest, "{kind:?} holds the largest piece asked of it");
+                for chunk in [1 << 20, CHUNK_TIGHT, CHUNK] {
+                    let size = heap_size_for(kind, true, || small, || (chunk, small));
+                    assert_eq!(size % STEP, 0);
+                    let largest = match kind {
+                        Kind::CardFixed => FIXED_HEAP,
+                        Kind::CardGeometry => chunk,
+                        _ => MOST,
+                    };
+                    assert!(size >= largest, "{kind:?} holds the largest piece asked of it");
+                }
             }
         }
-        assert_eq!(heap_size_for(Kind::Card, true, || true), 32 << 20);
-        assert_eq!(heap_size_for(Kind::Card, true, || false), HEAP);
-        assert_eq!(heap_size_for(Kind::CardGeometry, true, || true), 16 << 20);
-        assert_eq!(heap_size_for(Kind::CardGeometry, true, || false), 32 << 20);
+        assert_eq!(heap_size_for(Kind::Card, true, || true, no_geometry), 32 << 20);
+        assert_eq!(heap_size_for(Kind::Card, true, || false, no_geometry), HEAP);
+        // The geometry's goes by its own answer alone, not by the card's size.
+        for (chunk, tight, mib) in
+            [(CHUNK_TIGHT, true, 8), (CHUNK_TIGHT, false, 16), (CHUNK, true, 16), (CHUNK, false, 32)]
+        {
+            let size = heap_size_for(Kind::CardGeometry, true, || panic!("the card was asked of"), || (chunk, tight));
+            assert_eq!(size, mib << 20);
+        }
         for kind in [Kind::Upload, Kind::ReadBack, Kind::Shared] {
-            assert_eq!(heap_size_for(kind, true, || true), HEAP);
+            assert_eq!(heap_size_for(kind, true, || true, no_geometry), HEAP);
         }
     }
 
     #[test]
     fn chunks_go_to_the_heaps_of_their_use_and_other_pieces_stay() {
         use crate::hostmem::Pool;
-        for (kind, pool, len) in [
-            (Kind::Card, Pool::RayTracing, STEP),
-            (Kind::Card, Pool::Geometry, GEOMETRY_CHUNK),
-            (Kind::Upload, Pool::Geometry, GEOMETRY_CHUNK),
-        ] {
-            assert_eq!(route(kind, pool, len, false), kind);
+        let not_asked = || -> u64 { panic!("the geometry's chunk was asked of") };
+        assert_eq!(route(Kind::Card, Pool::RayTracing, STEP, false, not_asked), Kind::Card);
+        assert_eq!(route(Kind::Card, Pool::RayTracing, STEP, true, not_asked), Kind::CardFixed);
+        assert_eq!(route(Kind::Card, Pool::RayTracing, FIXED_HEAP, true, not_asked), Kind::CardFixed);
+        assert_eq!(route(Kind::Card, Pool::RayTracing, FIXED_HEAP + STEP, true, not_asked), Kind::Card);
+        for chunk in [1 << 20, crate::pieces::CHUNK_TIGHT, crate::pieces::CHUNK] {
+            for kind in [Kind::Card, Kind::Upload] {
+                assert_eq!(route(kind, Pool::Geometry, chunk, false, not_asked), kind);
+            }
+            assert_eq!(route(Kind::Card, Pool::Geometry, chunk, true, || chunk), Kind::CardGeometry);
+            for len in [chunk - STEP, chunk + STEP] {
+                assert_eq!(route(Kind::Card, Pool::Geometry, len, true, || chunk), Kind::Card);
+            }
+            assert_eq!(route(Kind::Card, Pool::Copies, chunk, true, not_asked), Kind::Card);
+            assert_eq!(route(Kind::Upload, Pool::Geometry, chunk, true, not_asked), Kind::Upload);
         }
-        assert_eq!(route(Kind::Card, Pool::RayTracing, STEP, true), Kind::CardFixed);
-        assert_eq!(route(Kind::Card, Pool::RayTracing, FIXED_HEAP, true), Kind::CardFixed);
-        assert_eq!(route(Kind::Card, Pool::RayTracing, FIXED_HEAP + STEP, true), Kind::Card);
-        assert_eq!(route(Kind::Card, Pool::Geometry, GEOMETRY_CHUNK, true), Kind::CardGeometry);
-        assert_eq!(route(Kind::Card, Pool::Geometry, GEOMETRY_CHUNK - STEP, true), Kind::Card);
-        assert_eq!(route(Kind::Card, Pool::Copies, GEOMETRY_CHUNK, true), Kind::Card);
-        assert_eq!(route(Kind::Upload, Pool::Geometry, GEOMETRY_CHUNK, true), Kind::Upload);
         for shared in [false, true] {
             assert_eq!(structures_kind_for(FIXED_HEAP, shared, true), Some(Kind::CardFixed));
             assert_eq!(structures_kind_for(3 << 20, shared, false), Some(Kind::Card));
@@ -1199,7 +1366,7 @@ mod tests {
             let card = matches!(kind, Kind::Card | Kind::CardFixed | Kind::CardGeometry);
             assert_eq!(on_card(i), card);
             assert_eq!(matches!(kind.place(), crate::hostmem::Place::Card), card);
-            assert_eq!(spare_idle_ms(i, Some(7), false), card.then_some(7));
+            assert_eq!(spare_idle_ms(i, Some(7), false, Relief::None), card.then_some(7));
         }
     }
 
@@ -1224,17 +1391,47 @@ mod tests {
             let short = ram_short_for(trim, || panic!("the RAM was asked of with {trim:?}"));
             assert!(!short);
             for kind in pc {
-                assert_eq!(spare_idle_ms(kind, Some(CARD_OVER_IDLE_MS), short), None, "{trim:?}");
+                assert_eq!(spare_idle_ms(kind, Some(CARD_OVER_IDLE_MS), short, Relief::None), None, "{trim:?}");
             }
         }
-        assert_eq!(spare_idle_ms(Kind::Card as usize, Some(CARD_NEAR_IDLE_MS), false), Some(CARD_NEAR_IDLE_MS));
+        let card = Kind::Card as usize;
+        assert_eq!(spare_idle_ms(card, Some(CARD_NEAR_IDLE_MS), false, Relief::None), Some(CARD_NEAR_IDLE_MS));
         // Set to 1.
         assert!(ram_short_for(SpareTrim::All, || Some((1 << 30, 1 << 30))));
         for kind in pc {
-            assert_eq!(spare_idle_ms(kind, None, true), Some(RAM_IDLE_MS));
+            assert_eq!(spare_idle_ms(kind, None, true, Relief::None), Some(RAM_IDLE_MS));
         }
         assert!(!ram_short_for(SpareTrim::All, || Some((8 << 30, 8 << 30))));
-        assert_eq!(spare_idle_ms(Kind::Card as usize, None, true), None);
+        assert_eq!(spare_idle_ms(card, None, true, Relief::None), None);
+    }
+
+    /// `crate::ram`'s order: the read-back and shared spares once unused for a
+    /// while, the upload one only at the last; none of the card's.
+    #[test]
+    fn the_pc_memorys_spares_go_in_order_as_its_memory_runs_out() {
+        let idle = |kind: Kind, relief| spare_idle_ms(kind as usize, None, false, relief);
+        for kind in ALL {
+            assert_eq!(idle(kind, Relief::of(false, true)), None, "{kind:?}");
+        }
+        for relief in [Relief::of(true, false), Relief::of(true, true)] {
+            assert_eq!(idle(Kind::ReadBack, relief), Some(RELIEF_IDLE_MS));
+            assert_eq!(idle(Kind::Shared, relief), Some(RELIEF_IDLE_MS));
+            for kind in [Kind::Card, Kind::CardFixed, Kind::CardGeometry] {
+                assert_eq!(idle(kind, relief), None, "{kind:?}");
+            }
+        }
+        assert_eq!(idle(Kind::Upload, Relief::Idle), None);
+        assert_eq!(idle(Kind::Upload, Relief::Critical), Some(RAM_IDLE_MS));
+        // `LEONIDA_HEAP_SPARE_TRIM=1` asks for more than either.
+        assert_eq!(spare_idle_ms(Kind::Upload as usize, None, true, Relief::Idle), Some(RAM_IDLE_MS));
+    }
+
+    #[test]
+    fn of_the_empty_heaps_the_one_emptied_last_stays() {
+        let extra = |empty: &[(usize, Option<u64>)]| beside_the_spare(empty.iter().copied());
+        assert_eq!(extra(&[]), [0; 0]);
+        assert_eq!(extra(&[(3, Some(5))]), [0; 0]);
+        assert_eq!(extra(&[(0, Some(30)), (2, Some(40)), (5, Some(10))]), [5, 0]);
     }
 
     #[test]

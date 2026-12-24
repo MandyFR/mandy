@@ -3,12 +3,12 @@ import { flushSync } from 'svelte'
 import { afterEach, describe, expect, test, vi } from 'vitest'
 import type { Commands } from '../backend/commands'
 import type { Events, Unlisten } from '../backend/events'
-import type { Config, LogLine, ProcessStatus } from '../backend/types'
+import type { Config, LogLine, ProcessStatus, StartCheck } from '../backend/types'
 import type { Notify, StoreNotice } from './notify'
 import CrashNotice from '../../pages/play/CrashNotice.svelte'
 import { RunStore } from './run.svelte'
 
-const CONFIG = { language: 'en' } as unknown as Config
+const CONFIG = { language: 'en', paths: { leonidaExe: 'C:\\Mandy\\bin\\leonida.exe' } } as unknown as Config
 
 function status(patch: Partial<ProcessStatus>): ProcessStatus {
   return {
@@ -31,6 +31,10 @@ function setup(
     beforeStart?: () => Promise<void>
     runBlocked?: () => boolean
     notify?: Notify
+    updating?: () => boolean
+    startCheck?: () => Promise<StartCheck>
+    usesPackage?: (id: string) => boolean
+    withdraw?: (key: string) => void
   } = {},
 ) {
   const statusHandlers: ((s: ProcessStatus) => void)[] = []
@@ -61,6 +65,10 @@ function setup(
     runtimesBusy: () => false,
     notify: over.notify ?? (() => undefined),
     beforeStart,
+    updating: over.updating,
+    startCheck: over.startCheck,
+    usesPackage: over.usesPackage,
+    withdraw: over.withdraw,
     onEnded,
   })
   return {
@@ -201,6 +209,18 @@ describe('RunStore', () => {
     })
     expect(screen.getByRole('alert')).toHaveTextContent('Could not start the compile')
     unmount()
+  })
+
+  test('nothing starts while the launcher updates itself, and the notice says it is the update', async () => {
+    const notices: StoreNotice[] = []
+    const s = inRoot(() => setup({ updating: () => true, notify: (notice) => notices.push(notice) }))
+    await s.store.play()
+    await s.store.prepare()
+    expect(s.beforeStart).not.toHaveBeenCalled()
+    expect(s.store.state).toEqual({ kind: 'ready' })
+    expect(notices.map((n) => n.title)).toEqual(
+      Array(2).fill('Mandy is updating and restarts by itself: start the game after that.'),
+    )
   })
 
   test('a string rejection is used as it is', async () => {
@@ -729,7 +749,7 @@ describe('a shader preparation that left the pipeline list unmade', () => {
       {
         tone: 'warn',
         title: 'Compile could not start',
-        body: 'The compile could not be set up or started, so no pipeline was compiled. The next compile or start tries again; the Console says why.',
+        body: 'The compile could not be set up or started, so no pipeline was compiled. The next compile or start tries again; the log says why.',
         key: 'run.shaders_end',
       },
     ])
@@ -748,5 +768,144 @@ describe('a shader preparation that left the pipeline list unmade', () => {
     expect(await ended('shaders', 'Operation canceled')).toEqual([])
     expect(await ended('shaders', 'Shader preparation crashed (0xC0000005).', true)).toEqual([])
     expect(await ended('play', 'Play finished')).toEqual([])
+  })
+})
+
+describe('a question before a start', () => {
+  const LACKS: StartCheck = { missing: ['audio.rpf'], missingCount: 1, room: null, gone: [] }
+
+  function asking(check: () => Promise<StartCheck>) {
+    const notices: StoreNotice[] = []
+    const withdraw = vi.fn()
+    const s = inRoot(() => setup({ startCheck: check, notify: (notice) => notices.push(notice), withdraw }))
+    return { ...s, notices, withdraw }
+  }
+
+  test('holds the start until the player says to start anyway, then asks no more about the same thing', async () => {
+    let lacks = LACKS
+    const s = asking(() => Promise.resolve(lacks))
+    await s.store.play()
+    expect(s.startProcess).not.toHaveBeenCalled()
+    expect(s.store.state).toEqual({ kind: 'ready' })
+    expect(s.store.active).toBe(false)
+    const [notice] = s.notices
+    expect(notice).toMatchObject({ tone: 'warn', title: 'Game files are missing', key: 'run.start_question' })
+    expect(notice?.actions?.map((a) => a.label)).toEqual(['Start anyway'])
+
+    notice?.actions?.[0]?.onclick()
+    await vi.waitFor(() => expect(s.startProcess).toHaveBeenCalledWith(CONFIG, 'play', false))
+    expect(s.withdraw).toHaveBeenCalledWith('run.start_question')
+    expect(s.notices).toHaveLength(1)
+
+    // The run ends; the same files are still missing.
+    await s.store.connect()
+    s.emit({ active: false })
+    await s.store.play()
+    expect(s.startProcess).toHaveBeenCalledTimes(2)
+    // One more is.
+    s.emit({ active: false })
+    lacks = { missing: ['audio.rpf', 'levels.rpf'], missingCount: 2, room: null, gone: [] }
+    await s.store.play()
+    expect(s.startProcess).toHaveBeenCalledTimes(2)
+    expect(s.notices).toHaveLength(2)
+  })
+
+  test('a Compile only held back starts as a Compile only', async () => {
+    const s = asking(() => Promise.resolve(LACKS))
+    await s.store.prepare()
+    s.notices[0]?.actions?.[0]?.onclick()
+    await vi.waitFor(() => expect(s.startProcess).toHaveBeenCalledWith(CONFIG, 'shaders', false))
+  })
+
+  test('files that went are said once a start of the game, for the packages the card uses, and hold nothing back', async () => {
+    const notices: StoreNotice[] = []
+    const gone = [
+      { package: 'dlss', file: 'dlss\\nvngx_dlss.dll' },
+      { package: 'mfg', file: 'mfg\\MFGUnlocker.dll' },
+    ]
+    const s = inRoot(() =>
+      setup({
+        startCheck: () => Promise.resolve({ missing: [], missingCount: 0, room: null, gone }),
+        usesPackage: (id) => id === 'dlss',
+        notify: (notice) => notices.push(notice),
+      }),
+    )
+    await s.store.connect()
+    await s.store.prepare()
+    expect(notices).toEqual([])
+    s.emit({ kind: 'shaders', active: false })
+    await s.store.play()
+    expect(s.startProcess).toHaveBeenCalledTimes(2)
+    expect(notices).toHaveLength(1)
+    expect(notices[0]?.body).toMatch(/^Not in C:\\Mandy\\bin: dlss\\nvngx_dlss\.dll\. /)
+  })
+
+  test('a check that fails holds nothing back', async () => {
+    const s = asking(() => Promise.reject(new Error('no answer')))
+    await s.store.play()
+    expect(s.startProcess).toHaveBeenCalledTimes(1)
+    expect(s.notices).toEqual([])
+  })
+
+  test('a stop pressed meanwhile starts nothing and asks nothing', async () => {
+    let answer!: (check: StartCheck) => void
+    const s = asking(() => new Promise((resolve) => (answer = resolve)))
+    const started = s.store.play()
+    await vi.waitFor(() => expect(answer).toBeDefined())
+    await s.store.stop()
+    answer(LACKS)
+    await started
+    expect(s.store.state).toEqual({ kind: 'ready' })
+    expect(s.startProcess).not.toHaveBeenCalled()
+    expect(s.stopProcess).not.toHaveBeenCalled()
+    expect(s.notices).toEqual([])
+  })
+})
+
+describe('why the shaders were not prepared', () => {
+  const ROOM = 'drive C: lacks 3.2 GB for the shaders'
+
+  async function telling() {
+    const notices: StoreNotice[] = []
+    const s = inRoot(() => setup({ notify: (notice) => notices.push(notice) }))
+    await s.store.connect()
+    return { ...s, notices }
+  }
+
+  test('PLAY says it once a run, when the game says it', async () => {
+    const s = await telling()
+    for (let run = 1; run <= 2; run++) {
+      await s.store.play()
+      s.emit({ message: 'Starting Play' })
+      expect(s.notices).toHaveLength(run - 1)
+      s.emit({ message: '', unmadeWhy: ROOM })
+      s.emit({ message: 'Game running', unmadeWhy: ROOM })
+      s.emit({ active: false, unmadeWhy: ROOM })
+      expect(s.notices).toHaveLength(run)
+    }
+    expect(s.notices[0]).toMatchObject({
+      tone: 'warn',
+      title: 'The shaders are not all prepared',
+      body:
+        'Drive C: is 3.2 GiB short. Free that much, then start again. The game makes the rest while playing, and ' +
+        'stutters meanwhile.',
+    })
+  })
+
+  test('a Compile only says it with its end', async () => {
+    const s = await telling()
+    const end = (message: string, unmadeWhy?: string) => {
+      s.emit({ kind: 'shaders', active: false, message, unmadeWhy })
+      return s.notices.at(-1)?.body
+    }
+    const failed = "Prepare Shaders ended: the pipeline list's precompile failed"
+    const notStarted = "Prepare Shaders ended: the pipeline list's precompile could not start"
+    expect(end(failed, 'no card')).toBe(
+      'The game says: no card. Some pipelines were not compiled. The next compile or start tries again.',
+    )
+    expect(end(failed)).toBe('Some pipelines were not compiled. The next compile or start tries again.')
+    expect(end(notStarted, ROOM)).toBe('Drive C: is 3.2 GiB short. Free that much, then start again.')
+    expect(end(notStarted)).toMatch(/the log says why\.$/)
+    expect(s.notices).toHaveLength(4)
   })
 })

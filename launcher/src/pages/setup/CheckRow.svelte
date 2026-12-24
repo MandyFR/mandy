@@ -59,24 +59,37 @@
   }
 
   const done = $derived(row.tone === 'ok' && result !== undefined && !result.failed)
+
+  /** A row with nothing to do nor to read twice: one line, the fact at its end. */
+  const fine = $derived(row.tone === 'ok' && !row.action && !result)
+
+  /** The folders of the runtime packages are for the few who look for a file: behind a button. */
+  let foldersOpen = $state(false)
+  const foldersId = $props.id()
 </script>
 
 <li
   class="chk {row.tone}"
   class:in={animate}
+  class:fine
+  title={row.note}
   style={animate ? `animation-delay: ${300 + index * 35}ms` : undefined}
   data-check={row.id}
 >
   <span class="ic" aria-hidden="true">{ICONS[row.tone]}</span>
   <div class="txt">
     <div class="tt">
-      {row.title}{#if row.tone !== 'ok'}<span class="sr">, {t(STATUS[row.tone])}</span>{/if}
+      {row.title}{#if row.tone !== 'ok'}<span class="sr">, {t(STATUS[row.tone])}</span>{/if}{#if row.note}<span
+          class="sr"
+        >
+          . {row.note}
+        </span>{/if}
     </div>
     <div class="dd">
-      {row.detail}{#if row.expected}<em> · {row.expected}</em>{/if}
+      {row.detail}{#if row.expected}<em>{` · ${row.expected}`}</em>{/if}
     </div>
-    {#if row.folders}
-      <div class="folders">
+    {#if row.folders && row.folders.length > 0 && foldersOpen}
+      <div class="folders" id={foldersId}>
         {#each row.folders as folder (folder.id)}
           <Button variant="ghost" small disabled={rootMissing} onclick={() => onopen(folder.id)}>
             {t('setup.runtimes.open_folder', { folder: folder.name })}
@@ -131,7 +144,18 @@
     {:else if done}
       {t('setup.status.done')}
     {:else if row.tone === 'ok'}
-      {t('setup.status.ok')}
+      <span class="sr">{t('setup.status.ok')}</span>
+    {/if}
+    {#if row.folders && row.folders.length > 0}
+      <button
+        type="button"
+        class="more"
+        aria-expanded={foldersOpen}
+        aria-controls={foldersOpen ? foldersId : undefined}
+        onclick={() => (foldersOpen = !foldersOpen)}
+      >
+        {t('setup.runtimes.folders')}
+      </button>
     {/if}
   </span>
 </li>
@@ -146,8 +170,30 @@
     border-top: 1px solid var(--line);
     list-style: none;
   }
-  .chk:first-child {
-    border-top: 0;
+  .chk.fine {
+    min-height: 38px;
+    border-top-color: var(--row-line);
+  }
+  .fine .txt {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 0 18px;
+  }
+  .fine .folders {
+    flex: 1 0 100%;
+    margin-bottom: 3px;
+  }
+  .more {
+    font-size: var(--fs-hint);
+    color: var(--mute);
+    text-decoration: underline;
+    text-decoration-color: var(--ui-ghost-line);
+    text-underline-offset: 3px;
+  }
+  .more:hover {
+    color: var(--fg);
   }
   /* The entrance: the delay is set per row (inline) so the rows come one after the other. */
   .in {
@@ -189,10 +235,10 @@
     color: var(--info);
   }
   .busy .ic {
-    background: var(--count-bg);
-    color: var(--pink);
+    background: var(--notice-icon-bg-info);
+    color: var(--accent);
   }
-  /* Read by screen readers only: the icon says the status to the eye. */
+  /* Read by screen readers only. */
   .sr {
     position: absolute;
     width: 1px;
@@ -275,7 +321,7 @@
   .pbar i {
     display: block;
     height: 100%;
-    background: var(--grad);
+    background: var(--accent);
     transform-origin: 0 50%;
   }
 </style>

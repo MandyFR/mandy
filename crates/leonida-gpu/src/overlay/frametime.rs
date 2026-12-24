@@ -3,7 +3,7 @@
 //! seconds, one line gives the median, the 95th and 99th percentiles, the
 //! longest frame and how many took over 100 ms and over a second, beside what
 //! stalls frames: host pipelines queued and made a second, and the commit the
-//! system has left. The F3 panel (`super::panel`) shows the last one.
+//! system has left.
 
 use std::time::Instant;
 
@@ -70,24 +70,6 @@ impl FrameTimes {
     }
 }
 
-/// One line's numbers.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) struct Stalls {
-    pub(crate) times: Summary,
-    /// Host pipelines queued and not made yet.
-    pub(crate) queued: u64,
-    pub(crate) made_per_s: f64,
-    pub(crate) commit_left_gb: f64,
-}
-
-/// The last line's numbers, for the panel.
-pub(crate) static LAST: std::sync::Mutex<Option<Stalls>> = std::sync::Mutex::new(None);
-
-/// The last line's numbers, once there is one.
-pub(crate) fn last() -> Option<Stalls> {
-    *LAST.lock().unwrap_or_else(|e| e.into_inner())
-}
-
 /// The frame meter's part (`crate::host`'s): frame times, and the total the
 /// next line counts from.
 pub(crate) struct Meter {
@@ -125,29 +107,22 @@ impl Meter {
         };
         let now = Instant::now();
         let seconds = (now - self.since).as_secs_f64().max(1e-3);
-        let stalls = Stalls {
-            times,
-            queued,
-            made_per_s: made.saturating_sub(self.made) as f64 / seconds,
-            commit_left_gb: super::facts::memory()
-                .map_or(0.0, |[_, _, commit]| super::facts::gb(commit)),
-        };
+        let made_per_s = made.saturating_sub(self.made) as f64 / seconds;
+        let commit_left_gb =
+            super::facts::memory().map_or(0.0, |[_, _, commit]| super::facts::gb(commit));
         (self.since, self.made) = (now, made);
         tracing::info!(
             "frame times over {seconds:.1} s, {} frames: median {:.1} ms, 95th percentile {:.1}, 99th {:.1}, longest {:.1}; \
-             {} over 100 ms, {} over 1 s; host pipelines {queued} queued, {:.1} made a second; commit left \
-             {:.1} GB",
+             {} over 100 ms, {} over 1 s; host pipelines {queued} queued, {made_per_s:.1} made a second; commit \
+             left {commit_left_gb:.1} GB",
             times.frames,
             times.p50,
             times.p95,
             times.p99,
             times.longest,
             times.over_100,
-            times.over_1s,
-            stalls.made_per_s,
-            stalls.commit_left_gb
+            times.over_1s
         );
-        *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(stalls);
     }
 }
 

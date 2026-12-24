@@ -20,25 +20,35 @@
 mod ab;
 mod submitzones;
 mod submitpath;
+mod budget_notice;
 mod buswrite;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod allocators;
+mod answers;
+mod arc;
 /// `LEONIDA_ANTILAG2=1`: AMD Anti-Lag 2.0 where the title's frame begins, on AMD cards.
 mod antilag;
 mod askwhy;
 mod texheap;
 mod barriers;
+#[cfg(test)]
+mod benchtool;
+pub mod betweenruns;
+pub mod by_generation;
 mod byteviews;
 mod pix;
 mod made;
 mod heaps;
 mod heapreap;
+mod ram;
 mod sparse;
+mod cardawake;
 pub mod cardmem;
 mod cardwrite;
 mod hostmem;
+mod unnamed;
 mod copyshare;
 mod poolheap;
 mod ownedslab;
@@ -55,7 +65,10 @@ mod mipwaves;
 mod agetrim;
 mod mip_bias;
 pub mod mips;
+#[doc(hidden)]
+pub mod tickrig;
 mod bufobj;
+mod byplace;
 /// The title's freed view slots, held back from its pool while lists in flight can name them.
 pub mod slotfree;
 /// The presents' own queue, for leonida's own frame generation.
@@ -89,6 +102,7 @@ pub mod console;
 pub mod copyback;
 #[cfg(feature = "diagnostics")]
 mod constcheck;
+mod counts;
 #[cfg(feature = "diagnostics")]
 pub mod passrec;
 #[cfg(feature = "diagnostics")]
@@ -98,11 +112,16 @@ mod copystat;
 #[cfg(feature = "diagnostics")]
 pub use copystat::Counting;
 pub use list::order_behind_earlier;
+pub use pipeline::{uses_blend_factor, uses_stencil};
 pub mod descriptor;
 pub mod device;
 mod draw;
 mod drivercache;
+pub mod disk;
+pub mod ending;
 mod deferrec;
+mod demoted;
+mod depth16;
 #[cfg(any(test, pgo_gen))]
 mod pgo_gate;
 mod perf_flags;
@@ -117,10 +136,12 @@ pub mod frame;
 mod finals;
 pub mod cardzones;
 pub mod phaseorder;
+mod phasedelay;
 pub mod phasestats;
 pub mod phasework;
 mod fillclose;
 mod formatviews;
+mod hairtables;
 mod halves;
 pub mod hdr;
 pub mod hwinfo;
@@ -133,9 +154,17 @@ pub mod list;
 mod loopreport;
 #[cfg(feature = "diagnostics")]
 mod meshreport;
+mod meshrest;
 pub(crate) mod fg_notice;
+pub mod refusal;
+mod rt_notice;
+pub use rt_notice::in_the_world;
 /// A cap on the frames shown with DLSS frame generation, off unless asked for.
 mod fgcap;
+/// The waits of the thread that shows leonida's own generated pictures.
+mod fgclock;
+mod longsession;
+mod lostbefore;
 mod low_commit;
 #[cfg(windows)]
 pub mod nvprofile;
@@ -144,20 +173,25 @@ pub mod overlay;
 mod output_mode;
 pub mod pipeline;
 mod primitive;
+mod published;
 pub mod query;
 pub mod queue;
 mod queues;
+mod radeon;
 pub mod reflex;
 mod reflex_cpu;
 pub mod regions;
 mod residency;
+mod roomfirst;
 pub mod resource;
 mod cache_generations;
 pub mod root;
 pub mod rootsize;
 mod rt;
 mod sampler;
+pub use sampler::{ask_aniso_16, ask_texture_sharpness, parse_texture_sharpness};
 pub mod shader_cache;
+pub(crate) mod raw_shadows;
 pub mod shader_replace;
 pub mod sharpen;
 mod memory;
@@ -176,16 +210,23 @@ mod pickwatch;
 #[cfg(feature = "diagnostics")]
 mod texlevels;
 mod tdr;
+mod texreuse;
 mod texture;
 mod titleviews;
 pub mod planes;
+pub mod color;
+pub mod finish;
+mod standing;
 mod stall;
+pub use stall::card_wait;
 pub mod streamed;
 pub mod tablefill;
 mod vmcalls;
 mod watch;
 pub mod wcheap;
 pub mod wcdemand;
+mod gamedisplay;
+pub mod windowplace;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
@@ -196,6 +237,8 @@ pub use host::{
 };
 pub use output_mode::{set_default_present_cap, set_present_size};
 pub use hostmem::title_wc_heap;
+pub use ram::on_ram_relief;
+pub use stall::held::{Lock as WatchedLock, is_free as lock_is_free, storage_reads_free};
 pub use titleviews::title_memory_view;
 /// For the runtime's changes of mapping (`leonida-hle` xmem): `f`, a call
 /// that maps (`unmap` false) or takes away (true) a view of title memory,
@@ -258,7 +301,7 @@ pub fn mapping_change(origin: MappingOrigin, map: bool, pages: u64) {
     let _ = (origin, map, pages);
 }
 pub use watch::{
-    ViewShort, kernel_write_begins, kernel_wrote, title_memory_reading, title_memory_remapped,
+    ViewShort, kernel_write_begins, kernel_wrote, title_memory_comes_back, title_memory_reading, title_memory_remapped,
     title_memory_remapping,
     title_memory_view_again, title_memory_view_call, title_memory_view_cut, title_memory_view_short,
 };

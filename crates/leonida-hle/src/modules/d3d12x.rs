@@ -19,7 +19,16 @@ extern "system" fn create_device(
 ) -> HRESULT {
     leonida_gpu::resource::use_allocator(super::xmem::XMemAlloc, super::xmem::XMemFree);
     leonida_gpu::on_failure(host_gpu_failed);
+    leonida_gpu::ending::prepare(host_gpu_failing);
+    leonida_loader::card_wait_from(leonida_gpu::card_wait);
+    leonida_gpu::refusal::title_runs();
     device::create(adapter, parameters, iid, out)
+}
+
+/// The cause of a host GPU failure, noted before its report is gathered, which can stand in the driver.
+fn host_gpu_failing(what: &str) {
+    leonida_loader::last_steps::said(format_args!("{}: {what}", leonida_core::runinfo::CARD_FAILED));
+    leonida_loader::log_note(&format!("leonida: the card failed, the report follows: {what}"));
 }
 
 /// A host GPU failure ends the run like a crash: reported to the crash log,
@@ -27,6 +36,7 @@ extern "system" fn create_device(
 fn host_gpu_failed(what: &str) -> ! {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
     super::gameinput::shutdown();
+    super::xgamesave::settle();
     leonida_loader::log_crash(&format!("leonida: host GPU failure: {what}"));
     // The pipelines noted in the last seconds, for the next run (Mandy's).
     leonida_gpu::pipeline::known::flush_on_gpu_failure();
@@ -60,7 +70,7 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 }
 
 pub use leonida_gpu::pipeline::{
-    configure_graphics_pipeline_residency, ingame_tick, render_phases_built, render_phases_hooked,
+    configure_graphics_pipeline_residency, ingame_tick, notices_from, render_phases_built, render_phases_hooked,
     save_pipeline_cache, stacks_at_stall,
 };
 /// Our own compiled shaders in place of translations, for the run's start and the offline

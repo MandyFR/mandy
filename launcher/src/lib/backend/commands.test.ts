@@ -23,7 +23,14 @@ interface Row {
 }
 
 const rows: Row[] = [
+  { method: 'findGame', run: (c) => c.findGame(config), command: 'find_game', args: { config } },
   { method: 'bootstrap', run: (c) => c.bootstrap(), command: 'bootstrap', args: undefined },
+  {
+    method: 'startCheck',
+    run: (c) => c.startCheck(config, 'not_prepared'),
+    command: 'start_check',
+    args: { config, state: 'not_prepared' },
+  },
   {
     method: 'startProcess',
     run: (c) => c.startProcess(config, kind, true),
@@ -78,11 +85,25 @@ const rows: Row[] = [
     args: { key: 'gameDir', path: 'x' },
   },
   { method: 'checkUpdate', run: (c) => c.checkUpdate(), command: 'check_update', args: undefined },
+  { method: 'teamMessage', run: (c) => c.teamMessage(), command: 'team_message', args: undefined },
+  {
+    method: 'openMessageLink',
+    run: (c) => c.openMessageLink('sample-link'),
+    command: 'open_message_link',
+    args: { url: 'sample-link' },
+  },
   {
     method: 'installUpdate',
     run: (c) => c.installUpdate('exe'),
     command: 'install_update',
     args: { leonidaExe: 'exe' },
+  },
+  { method: 'lookAtZip', run: (c) => c.lookAtZip('a.zip'), command: 'look_at_zip', args: { path: 'a.zip' } },
+  {
+    method: 'installZip',
+    run: (c) => c.installZip('a.zip', 'exe'),
+    command: 'install_zip',
+    args: { path: 'a.zip', leonidaExe: 'exe' },
   },
   {
     method: 'checkGameFiles',
@@ -140,6 +161,27 @@ const rows: Row[] = [
     command: 'remove_mod',
     args: { leonidaExe: 'exe', id: 'vicehook' },
   },
+  { method: 'playtimeSeconds', run: (c) => c.playtimeSeconds(), command: 'playtime_seconds', args: undefined },
+  { method: 'resetPlaytime', run: (c) => c.resetPlaytime(), command: 'reset_playtime', args: undefined },
+  { method: 'gameDisplays', run: (c) => c.gameDisplays(), command: 'game_displays', args: undefined },
+  {
+    method: 'switchMods',
+    run: (c) => c.switchMods('exe', ['a.dll'], false),
+    command: 'switch_mods',
+    args: { leonidaExe: 'exe', files: ['a.dll'], on: false },
+  },
+  {
+    method: 'modProfile',
+    run: (c) => c.modProfile('exe', { kind: 'select', name: 'Photos' }, 'Default'),
+    command: 'mod_profile',
+    args: { leonidaExe: 'exe', action: { kind: 'select', name: 'Photos' }, active: 'Default' },
+  },
+  {
+    method: 'checkModRelease',
+    run: (c) => c.checkModRelease('exe', 'a-mod'),
+    command: 'check_mod_release',
+    args: { leonidaExe: 'exe', id: 'a-mod' },
+  },
   { method: 'openModPage', run: (c) => c.openModPage('vicehook'), command: 'open_mod_page', args: { id: 'vicehook' } },
   {
     method: 'findSaves',
@@ -160,6 +202,12 @@ const rows: Row[] = [
     args: { source: 'src', dataDir: 'data' },
   },
   {
+    method: 'usableSaveFolder',
+    run: (c) => c.usableSaveFolder('saves', 'data'),
+    command: 'usable_save_folder',
+    args: { savesDir: 'saves', dataDir: 'data' },
+  },
+  {
     method: 'clearShaderCache',
     run: (c) => c.clearShaderCache(config),
     command: 'clear_shader_cache',
@@ -177,8 +225,27 @@ const rows: Row[] = [
     command: 'save_logs',
     args: { config, diagnostic: true },
   },
+  {
+    method: 'prepareReport',
+    run: (c) => c.prepareReport(config, false, true),
+    command: 'prepare_report',
+    args: { config, diagnostic: false, crash: true },
+  },
+  {
+    method: 'sendReport',
+    run: (c) => c.sendReport('driving', 'jany'),
+    command: 'send_report',
+    args: { said: 'driving', reply: 'jany' },
+  },
+  {
+    method: 'saveReport',
+    run: (c) => c.saveReport('driving', ''),
+    command: 'save_report',
+    args: { said: 'driving', reply: '' },
+  },
   { method: 'openLogs', run: (c) => c.openLogs(), command: 'open_logs', args: undefined },
   { method: 'openLink', run: (c) => c.openLink('site'), command: 'open_link', args: { name: 'site' } },
+  { method: 'dittoFound', run: (c) => c.dittoFound(config), command: 'ditto_found', args: { config } },
   { method: 'fgTools', run: (c) => c.fgTools(config), command: 'fg_tools', args: { config } },
   {
     method: 'recommend',
@@ -226,7 +293,7 @@ describe('commands', () => {
   test('the table covers every command exactly once', () => {
     expect(rows.map((r) => r.command).sort()).toEqual([...COMMAND_NAMES].sort())
     expect(new Set(rows.map((r) => r.method)).size).toBe(rows.length)
-    expect(COMMAND_NAMES).toHaveLength(43)
+    expect(COMMAND_NAMES).toHaveLength(60)
   })
 
   test.each(rows)('$method sends $command with the exact arguments', async (row) => {

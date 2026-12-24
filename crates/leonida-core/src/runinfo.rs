@@ -6,6 +6,10 @@
 
 use std::sync::Mutex;
 
+/// What a run's last steps say when its card failed: written by `leonida-hle`, looked for at the next starts by
+/// `leonida-gpu` (`lostbefore`).
+pub const CARD_FAILED: &str = "the end: the card failed";
+
 static FACTS: Mutex<Vec<(&'static str, String)>> = Mutex::new(Vec::new());
 
 /// Sets `key`'s fact, replacing an earlier one.

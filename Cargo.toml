@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*", "apps/*"]
 
 [workspace.package]
-version = "2.1.0"
+version = "2.2.0"
 edition = "2024"
 rust-version = "1.88"
 license = "GPL-3.0-or-later"
@@ -21,8 +21,12 @@ leonida-formats = { path = "crates/leonida-formats" }
 leonida-pipeline = { path = "crates/leonida-pipeline" }
 leonida-game = { path = "crates/leonida-game" }
 leonida-tracy = { path = "crates/leonida-tracy" }
+leonida-ultrawide = { path = "crates/leonida-ultrawide" }
 leonida-menu = { path = "crates/leonida-menu" }
 leonida-lua = { path = "crates/leonida-lua" }
+leonida-mp = { path = "crates/leonida-mp" }
+leonida-mp-relay = { path = "crates/leonida-mp-relay" }
+leonida-coop = { path = "crates/leonida-coop" }
 
 # External crates
 anyhow = "1.0.104"
@@ -58,6 +62,10 @@ opus-pure = "0.2.4"
 # The `leonida` binary's global allocator (MIT; Microsoft's mimalloc, built
 # from C++ source with the host compiler, no malloc override).
 mimalloc = { version = "0.1.52", default-features = false }
+# The F1 menu's built-in face (`leonida-menu`, `embedded.rs`): TrueType outlines rasterised by `ab_glyph`
+# (Apache-2.0), a WOFF2 file inflated by `brotli-decompressor` (BSD-3-Clause or MIT).
+ab_glyph = "0.2.32"
+brotli-decompressor = "6.4.2"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

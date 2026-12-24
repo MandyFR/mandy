@@ -328,6 +328,11 @@ fn settings_for_run(
         }
         snapshot.insert(key.to_owned(), effective.to_owned());
     }
+    // A benchmark holds frame generation off for the whole run: the MFG Unlocker has nothing to do in it, and on an RTX
+    // 20/30 it can keep DLSS upscaling from starting (the game would find it in `mfg\` by itself, so off is said).
+    if overrides.get("frame_generation").is_some_and(|value| value == "off") {
+        command.env("LEONIDA_MFG_UNLOCKER", "0");
+    }
     if snapshot
         .get("picture_preset")
         .is_some_and(|value| value == "ps5-pro")
@@ -335,8 +340,9 @@ fn settings_for_run(
     {
         snapshot.insert("profile".into(), "ps5-pro".into());
     }
+    let hdr = values.get("hdr").cloned().unwrap_or_else(|| "off".to_owned());
     for (key, name, fallback) in [
-        ("hdr", "LEONIDA_HDR", &config.launch.hdr),
+        ("hdr", "LEONIDA_HDR", &hdr),
         (
             "dlss_preset",
             "LEONIDA_DLSS_PRESET",
@@ -378,6 +384,20 @@ mod tests {
                 .and_then(|(_, value)| value),
             Some(std::ffi::OsStr::new("1000"))
         );
+    }
+
+    #[test]
+    fn a_benchmark_runs_without_the_mfg_unlocker() {
+        let (config, overrides) = variant_config(&Config::default(), None, false).unwrap();
+        let mut env = Command::new("leonida.exe");
+        env.env("LEONIDA_MFG_UNLOCKER", r"C:\Example\mfg\MFGUnlocker.dll");
+        let mut runner = Command::new("virage.exe");
+        settings_for_run(&mut runner, &env, &config, &Values::new(), &overrides);
+        let said = |name: &str| {
+            runner.get_envs().find(|(key, _)| *key == name).and_then(|(_, value)| value).map(|v| v.to_owned())
+        };
+        assert_eq!(said("LEONIDA_FRAME_GENERATION").unwrap(), "off");
+        assert_eq!(said("LEONIDA_MFG_UNLOCKER").unwrap(), "0");
     }
 }
 

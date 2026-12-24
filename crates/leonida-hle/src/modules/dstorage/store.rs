@@ -28,7 +28,8 @@
 //! (256 by default), or sooner when storing more would leave its drive
 //! with less than [`KEEP_FREE`] free ([`Room`]).
 //!
-//! With `LEONIDA_DSTORAGE_STORE_ZLIB` (on by default) plain zlib requests
+//! With `LEONIDA_DSTORAGE_STORE_ZLIB=1` (off by default: writing these while
+//! the game streams froze it for seconds) plain zlib requests
 //! from a file of [`ZLIB_STORE_MIN_BYTES`] or more are kept too, in the same
 //! two files. They have a budget of their own, `LEONIDA_DSTORAGE_ZLIB_CAP_MB`
 //! (8192 by default), which takes nothing from BCPack's, and the drive's
@@ -230,10 +231,16 @@ fn parse_zlib_cap_bytes(raw: Option<&str>) -> u64 {
 }
 
 /// `LEONIDA_DSTORAGE_STORE_ZLIB`: plain zlib requests are kept and served
-/// too; on by default, read once.
+/// too; off by default, read once.
 fn store_zlib_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| leonida_core::switch::on_by_default("LEONIDA_DSTORAGE_STORE_ZLIB"))
+    *ON.get_or_init(|| store_zlib_asked(std::env::var_os("LEONIDA_DSTORAGE_STORE_ZLIB").as_deref()))
+}
+
+/// Only when asked for: these are written while the game streams, and the
+/// writes froze it for seconds, with the store full or still filling.
+fn store_zlib_asked(value: Option<&std::ffi::OsStr>) -> bool {
+    leonida_core::switch::value_on("LEONIDA_DSTORAGE_STORE_ZLIB", value)
 }
 
 /// Plain zlib requests served from the store and the bytes of them, and
@@ -288,6 +295,24 @@ fn enqueue_entry(store: &Store, writing: &AtomicBool, entry: Entry) -> bool {
     drop(queue);
     store.wake.notify_one();
     true
+}
+
+/// Gives back the copies still waiting for the drive, where memory runs out:
+/// a result not stored is decoded again the next run. The batch the writer
+/// has and the copies not handed over yet are not touched, and writing goes
+/// on. (Source: docs/credits.md.)
+#[cold]
+pub(super) fn release_queued() {
+    if let Some(store) = STORE.get() {
+        let n = drop_queued(store);
+        DROPPED.fetch_add(n as u64, Relaxed);
+    }
+}
+
+/// Empties `store`'s queue, its bytes freed behind the lock; how many went.
+fn drop_queued(store: &Store) -> usize {
+    let gone = std::mem::take(&mut *store.queue.lock().unwrap_or_else(|e| e.into_inner()));
+    gone.len()
 }
 
 /// Keeps decoded results in `dir` (a folder of the cache) across runs. The
@@ -390,7 +415,7 @@ impl Room {
 
 fn read_all_at(file: &std::fs::File, mut out: &mut [u8], mut at: u64) -> std::io::Result<()> {
     while !out.is_empty() {
-        match file.seek_read(out, at)? {
+        match super::shield::waits(|| file.seek_read(out, at))? {
             0 => return Err(std::io::ErrorKind::UnexpectedEof.into()),
             n => {
                 out = &mut out[n..];
@@ -1285,6 +1310,14 @@ pub(crate) fn report() {
 mod tests {
     use super::*;
 
+    #[test]
+    fn plain_zlib_is_written_to_the_drive_only_when_asked_for() {
+        for off in [None, Some(""), Some("0"), Some("off")] {
+            assert!(!store_zlib_asked(off.map(std::ffi::OsStr::new)), "{off:?}");
+        }
+        assert!(store_zlib_asked(Some(std::ffi::OsStr::new("1"))));
+    }
+
     const GB: u64 = 1 << 30;
 
     #[test]
@@ -2045,6 +2078,28 @@ mod tests {
         let late = make_entry(&file, 0x9000, vec![0xCD; 8192]);
         assert!(!enqueue_entry(&store, &writing, late));
         assert!(store.queue.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn copies_waiting_for_the_drive_can_be_given_back_and_writing_goes_on() {
+        let dir = TempDir::new("give-back");
+        let store = Store::new(&dir.0, 64 << 20);
+        let writing = AtomicBool::new(true);
+        let file = fake_file("G:\\data\\stream.rpf");
+        let put = |i: u64| assert!(enqueue_entry(&store, &writing, make_entry(&file, i * 0x1000, vec![i as u8; 4096])));
+        put(1);
+        // One the writer has already.
+        let mut batch = Vec::new();
+        take_batch(&mut store.queue.lock().unwrap(), &mut batch);
+        put(2);
+        put(3);
+        assert_eq!(drop_queued(&store), 2);
+        assert_eq!(drop_queued(&store), 0);
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].bytes.0, [1; 4096]);
+        put(4);
+        let queue = store.queue.lock().unwrap();
+        assert_eq!(queue.iter().map(|e| e.bytes.0[0]).collect::<Vec<_>>(), [4]);
     }
 
     #[test]

@@ -2,6 +2,7 @@
 //! Right repeating while held, and which keys the title must not see.
 //! Platform-free: the poller (`crate::poll`) feeds it what is held.
 
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::model::Input;
@@ -20,13 +21,37 @@ pub const VK_NUMPAD5: u8 = 0x65;
 pub const VK_NUMPAD6: u8 = 0x66;
 pub const VK_NUMPAD8: u8 = 0x68;
 pub const VK_F4: u8 = 0x73;
+/// Either Alt.
+pub const VK_MENU: u8 = 0x12;
 pub const VK_INSERT: u8 = 0x2D;
 pub const VK_ADD: u8 = 0x6B;
 
-/// The keys the menu reads, and what each asks: F4 opens and closes; the
-/// arrows or the number pad's 8, 2, 4, 6 move; Enter or 5 selects;
+/// The key that opens and closes the menu: [`VK_F4`] unless the player chose another (0: none).
+static TOGGLE_KEY: AtomicU8 = AtomicU8::new(VK_F4);
+
+/// The player's key for the menu (`controls.ini`, `trainer_key`): a function key, or 0 for none.
+pub fn set_toggle_key(vk: u8) {
+    TOGGLE_KEY.store(vk, Ordering::Relaxed);
+}
+
+pub fn toggle_key() -> u8 {
+    TOGGLE_KEY.load(Ordering::Relaxed)
+}
+
+/// Its name (`F4`); none without one.
+pub fn toggle_name() -> Option<String> {
+    function_name(toggle_key())
+}
+
+/// The name of a function key.
+pub fn function_name(vk: u8) -> Option<String> {
+    (0x70..=0x7B).contains(&vk).then(|| format!("F{}", vk - 0x6F))
+}
+
+/// The keys the menu reads, and what each asks: the first, in whose place
+/// [`toggle_key`] stands, opens and closes; the arrows or the number pad's 8, 2, 4, 6 move; Enter or 5 selects;
 /// Backspace or 0 goes back; Insert or + makes the line a favourite.
-pub const KEYS: [(u8, Input); 15] = [
+const KEYS: [(u8, Input); 15] = [
     (VK_F4, Input::Toggle),
     (VK_UP, Input::Up),
     (VK_NUMPAD8, Input::Up),
@@ -43,6 +68,23 @@ pub const KEYS: [(u8, Input); 15] = [
     (VK_INSERT, Input::Favourite),
     (VK_ADD, Input::Favourite),
 ];
+
+/// The place of `vk` in [`KEYS`], `toggle` in the first one's.
+fn place(toggle: u8, vk: u8) -> Option<usize> {
+    if vk == toggle {
+        return (vk != 0).then_some(0);
+    }
+    KEYS.iter().skip(1).position(|(key, _)| *key == vk).map(|i| i + 1)
+}
+
+/// The keys the menu reads now.
+pub fn keys() -> impl Iterator<Item = u8> {
+    keys_with(toggle_key())
+}
+
+fn keys_with(toggle: u8) -> impl Iterator<Item = u8> {
+    KEYS.iter().enumerate().map(move |(i, (vk, _))| if i == 0 { toggle } else { *vk }).filter(|&vk| vk != 0)
+}
 
 /// XInput pad buttons.
 pub const PAD_UP: u16 = 0x0001;
@@ -103,8 +145,8 @@ impl Held {
     /// The inputs of the keys in `down` (virtual keys held).
     pub fn of_keys(down: impl IntoIterator<Item = u8>) -> Held {
         down.into_iter().fold(Held::default(), |held, vk| {
-            match KEYS.iter().find(|(k, _)| *k == vk) {
-                Some(&(_, input)) => held.with(input),
+            match place(toggle_key(), vk) {
+                Some(i) => held.with(KEYS[i].1),
                 None => held,
             }
         })
@@ -207,6 +249,22 @@ impl Keys {
     }
 }
 
+/// F4 with Alt down is the window's, which it closes, and not the menu's: it opened as the game ended. It stays the
+/// window's until F4 is let go of, with Alt let go of first or not. Adapted from a GPL-3.0-or-later port
+/// (docs/credits.md).
+#[derive(Debug, Default)]
+pub struct WindowKeys {
+    closing: bool,
+}
+
+impl WindowKeys {
+    /// Whether F4 is the menu's in this sample.
+    pub fn leaves_f4(&mut self, f4: bool, alt: bool) -> bool {
+        self.closing = f4 && (self.closing || alt);
+        !self.closing
+    }
+}
+
 /// Which keys the title must not see: all of the menu's while it is open,
 /// and after it closes those still held from then until they are let go
 /// (the Enter or Backspace that closed it does not reach the title).
@@ -218,11 +276,7 @@ pub struct Withheld {
 impl Withheld {
     /// The mask (bit `i`: `KEYS[i]`) for keys `down` with the menu `open`.
     pub fn update(&mut self, open: bool, down: impl Fn(u8) -> bool) -> u16 {
-        let held = KEYS
-            .iter()
-            .enumerate()
-            .filter(|(_, (vk, _))| down(*vk))
-            .fold(0u16, |m, (i, _)| m | 1 << i);
+        let held = keys().filter(|&vk| down(vk)).filter_map(|vk| place(toggle_key(), vk)).fold(0u16, |m, i| m | 1 << i);
         self.mask = if open {
             (1u16 << KEYS.len()) - 1
         } else {
@@ -234,9 +288,7 @@ impl Withheld {
 
 /// Whether `vk` is withheld under `mask`.
 pub fn withheld(mask: u16, vk: u8) -> bool {
-    KEYS.iter()
-        .enumerate()
-        .any(|(i, (k, _))| *k == vk && mask & (1 << i) != 0)
+    place(toggle_key(), vk).is_some_and(|i| mask & (1 << i) != 0)
 }
 
 /// Leonida: what the F1 settings menu (`leonida-gpu`, `host/menu.rs`)
@@ -398,6 +450,41 @@ mod tests {
 
     fn ms(t: Instant, n: u64) -> Instant {
         t + Duration::from_millis(n)
+    }
+
+    #[test]
+    fn f4_with_alt_is_the_windows_until_it_is_let_go() {
+        let (mut w, mut k, t) = (WindowKeys::default(), Keys::default(), Instant::now());
+        let mut at = 0;
+        // The menu's presses for F4 and Alt down or not, a sample each.
+        let mut sample = |f4: bool, alt: bool| {
+            at += 300;
+            let ours = w.leaves_f4(f4, alt);
+            let down = [VK_F4].into_iter().filter(|_| f4 && ours);
+            k.step(Held::of_keys(down), ms(t, at)).len()
+        };
+        // F4 alone opens the menu.
+        assert_eq!([sample(true, false), sample(true, false), sample(false, false)], [1, 0, 0]);
+        // Alt, then F4, Alt let go of first: nothing. The next F4 alone opens it again.
+        assert_eq!([sample(false, true), sample(true, true), sample(true, false), sample(false, false)], [0; 4]);
+        assert_eq!(sample(true, false), 1);
+        // Alt pressed while F4 is held already: no second press when it is let go of.
+        assert_eq!([sample(true, true), sample(true, false), sample(false, false)], [0; 3]);
+    }
+
+    #[test]
+    fn the_menu_reads_the_players_key_in_the_place_of_f4() {
+        const F9: u8 = 0x78;
+        let input = |toggle, vk| place(toggle, vk).map(|i| KEYS[i].1);
+        assert_eq!((input(VK_F4, VK_F4), input(VK_F4, F9)), (Some(Input::Toggle), None));
+        assert_eq!((input(F9, F9), input(F9, VK_F4)), (Some(Input::Toggle), None), "F4 is the title's, or a mod's");
+        assert_eq!(input(F9, VK_UP), Some(Input::Up));
+        assert!(keys_with(F9).any(|vk| vk == F9) && !keys_with(F9).any(|vk| vk == VK_F4));
+        // None: nothing opens it, and no key 0 is asked for.
+        assert_eq!((input(0, 0), input(0, VK_F4)), (None, None));
+        assert_eq!(keys_with(0).count(), KEYS.len() - 1);
+        let names = [0x70, VK_F4, 0x7B, 0, VK_UP].map(function_name);
+        assert_eq!(names.map(Option::unwrap_or_default), ["F1", "F4", "F12", "", ""]);
     }
 
     #[test]

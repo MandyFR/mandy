@@ -1,7 +1,8 @@
-//! Paints the menu on the CPU over a made-up backdrop and saves a PNG:
+//! Paints the menu on the CPU over a made-up backdrop, against its right side as in the game, and saves a PNG:
 //! `cargo run -p leonida-menu --example preview -- <out.png> [height] [page]`
-//! (`page`: `main`, `player`, `appearance`, `npcs`, `vehicles`, `teleport`, `world`, `misc`, `search`; on the last, the
-//! text of `LEONIDA_PREVIEW_TYPED` is typed).
+//! (`page`: `main`, `player`, `appearance`, `npcs`, `vehicles`, `spawn`, `category`, `teleport`, `world`, `weather`,
+//! `misc`, `search`; on the last, the text of `LEONIDA_PREVIEW_TYPED` is typed), in the language of
+//! `LEONIDA_LANGUAGE`. With `LEONIDA_PREVIEW_ALONE=1` the menu alone, see-through, to lay it over a picture of the game.
 
 use leonida_menu::model::Input;
 
@@ -15,22 +16,29 @@ fn main() {
         static TAG: std::sync::OnceLock<String> = std::sync::OnceLock::new();
         TAG.get_or_init(|| std::env::var("LEONIDA_LANGUAGE").unwrap_or_else(|_| "en".into()))
     });
-    // Where each page is from the main menu, and how far down its cursor goes.
-    let (item, down) = match page.as_str() {
-        "player" => (0, 19),
-        "appearance" => (1, 1),
-        "npcs" => (2, 2),
-        "vehicles" => (3, 12),
-        "teleport" => (5, 2),
-        "search" => (11, 0),
-        "world" => (6, 1),
-        "misc" => (9, 2),
-        _ => (usize::MAX, 1),
+    // The item of the main menu that opens each page, the items to open from there, and how far down the cursor goes.
+    let (item, then, down): (_, &[usize], _) = match page.as_str() {
+        "player" => ("go.player", &[], 19),
+        "appearance" => ("go.skin", &[], 1),
+        "npcs" => ("go.peds", &[], 2),
+        "vehicles" => ("go.vehicle", &[], 12),
+        "spawn" => ("go.vehicle", &[0], 3),
+        "category" => ("go.vehicle", &[0, 3], 4),
+        "teleport" => ("go.teleport", &[], 2),
+        "search" => ("go.search", &[], 0),
+        "world" => ("go.world", &[], 1),
+        "weather" => ("go.weather", &[], 0),
+        "misc" => ("go.misc", &[], 2),
+        _ => ("", &[], 1),
     };
     let mut inputs = Vec::new();
-    if item != usize::MAX {
-        inputs.extend(vec![Input::Down; item]);
+    let mut open = |at: usize| {
+        inputs.extend(vec![Input::Down; at]);
         inputs.push(Input::Select);
+    };
+    if let Some(at) = leonida_menu::tree::pages()[0].items.iter().position(|i| i.id == item) {
+        open(at);
+        then.iter().for_each(|&at| open(at));
     }
     inputs.extend(vec![Input::Down; down]);
     // As in the game: every item can be done.
@@ -41,50 +49,49 @@ fn main() {
     });
     let typed = std::env::var("LEONIDA_PREVIEW_TYPED").unwrap_or_default();
     let layers = leonida_menu::preview_typed(&inputs, &typed, leonida_menu::scale_for(height));
+    let (wide, high) = (layers.width, layers.height);
+    let band = layers.band_top()..layers.band_top() + layers.row_height;
+    // The selected layer on the cursor's row, the other elsewhere; premultiplied.
+    let menu = |x: u32, y: u32| {
+        let layer = u32::from(band.contains(&y) && layers.rows > 0);
+        let at = ((y * 2 * wide + layer * wide + x) * 4) as usize;
+        [0, 1, 2, 3].map(|c| u32::from(layers.pixels[at + c]))
+    };
+    println!("{page}: {wide}x{high}");
+    if std::env::var_os("LEONIDA_PREVIEW_ALONE").is_some() {
+        let mut rgba = Vec::with_capacity((wide * high * 4) as usize);
+        for y in 0..high {
+            for x in 0..wide {
+                let [r, g, b, a] = menu(x, y);
+                rgba.extend([r, g, b].map(|c| ((c * 255 + a / 2) / a.max(1)).min(255) as u8));
+                rgba.push(a as u8);
+            }
+        }
+        let png = leonida_menu::png::encode(wide, high, 4, wide as usize * 4, &rgba);
+        std::fs::write(&out, png).expect("written");
+        return;
+    }
     let width = height * 16 / 9;
-    // A sky-to-ground backdrop for the menu's translucent rows.
+    let (left, top) = (
+        width - wide - (leonida_menu::paint::LEFT * layers.scale).round() as u32,
+        (leonida_menu::paint::TOP * layers.scale).round() as u32,
+    );
     let mut rgb = Vec::with_capacity((width * height * 3) as usize);
     for y in 0..height {
         for x in 0..width {
             let t = y as f32 / height as f32;
             let u = x as f32 / width as f32;
-            let c = if t < 0.55 {
-                [
-                    (90.0 + 80.0 * t) as u8,
-                    (150.0 + 60.0 * t) as u8,
-                    (220.0 - 30.0 * u) as u8,
-                ]
+            // A sky-to-ground backdrop.
+            let under = if t < 0.55 {
+                [(90.0 + 80.0 * t) as u8, (150.0 + 60.0 * t) as u8, (220.0 - 30.0 * u) as u8]
             } else {
                 [(70.0 + 40.0 * u) as u8, (90.0 + 20.0 * t) as u8, 60]
             };
-            rgb.extend(c);
+            let inside = (left..left + wide).contains(&x) && (top..top + high).contains(&y);
+            let over = if inside { menu(x - left, y - top) } else { [0; 4] };
+            rgb.extend([0, 1, 2].map(|c| (over[c] + u32::from(under[c]) * (255 - over[3]) / 255).min(255) as u8));
         }
     }
-    let menu = layers.over([0, 0, 0, 255]);
-    let (left, top) = (
-        (leonida_menu::paint::LEFT * layers.scale) as u32,
-        (leonida_menu::paint::TOP * layers.scale) as u32,
-    );
-    // Lay the premultiplied band picture over the backdrop.
-    let band = layers.band_top()..layers.band_top() + layers.row_height;
-    for y in 0..layers.height {
-        let layer = u32::from(band.contains(&y));
-        for x in 0..layers.width {
-            let p = &layers.pixels
-                [((y * 2 * layers.width + layer * layers.width + x) * 4) as usize..][..4];
-            let at = (((top + y) * width + left + x) * 3) as usize;
-            for c in 0..3 {
-                let under = u32::from(rgb[at + c]);
-                rgb[at + c] =
-                    (u32::from(p[c]) + under * (255 - u32::from(p[3])) / 255).min(255) as u8;
-            }
-        }
-    }
-    let _ = menu;
-    std::fs::write(
-        &out,
-        leonida_menu::png::encode(width, height, 3, width as usize * 3, &rgb),
-    )
-    .expect("written");
-    println!("{out}");
+    let png = leonida_menu::png::encode(width, height, 3, width as usize * 3, &rgb);
+    std::fs::write(&out, png).expect("written");
 }

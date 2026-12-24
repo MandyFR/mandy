@@ -11,7 +11,11 @@ describe('the settings the game holds because the picture breaks above', () => {
   test('global illumination: everything but Ultra', () => {
     expect(offered('global_illumination_quality')).toEqual(['default', 'low', 'medium', 'high'])
   })
-  test.each(['rt_directional_shadows', 'tree_quality', 'imposter_quality', 'alpha_transmission', 'reflection_quality'])(
+  test('trees: nothing above Medium', () => {
+    expect(offered('tree_quality')).toEqual(['default', 'low', 'medium'])
+    expect(offered('tree_quality', 'LEONIDA_TREES_ABOVE_MEDIUM=1')).toEqual(QUALITY)
+  })
+  test.each(['rt_directional_shadows', 'imposter_quality', 'alpha_transmission', 'reflection_quality'])(
     '%s is free',
     (key) => expect(offered(key)).toEqual(QUALITY),
   )
@@ -20,7 +24,9 @@ describe('the settings the game holds because the picture breaks above', () => {
     expect(shown('global_illumination_quality', 'ultra')).toBe('high')
     expect(shown('global_illumination_quality', 'medium')).toBe('medium')
     expect(shown('rt_local_shadows', 'ultra')).toBe('default')
-    expect(shown('tree_quality', 'ultra')).toBe('ultra')
+    expect(shown('tree_quality', 'ultra')).toBe('medium')
+    expect(shown('tree_quality', 'high')).toBe('medium')
+    expect(shown('tree_quality', 'low')).toBe('low')
     expect(shown('global_illumination_quality', 'ultra', 'LEONIDA_RT_GI_ULTRA=1')).toBe('ultra')
   })
   test('its variable set to 1 in the advanced options lifts one hold, not the other', () => {

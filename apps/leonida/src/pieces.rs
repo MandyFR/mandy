@@ -516,27 +516,26 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
         ("gbuf_uav_alias_slot_create_q", &p.uav_alias, uav_alias as *const () as usize),
     ];
     // SAFETY: the image is mapped at `base`; each entry's bytes are read.
-    let bytes = |rva: usize, n: usize| unsafe { std::slice::from_raw_parts((base + rva) as *const u8, n) };
-    if let Some((name, f, _)) = replacements.iter().find(|(_, f, _)| bytes(f.rva, f.entry.len()) != f.entry) {
+    if let Some((name, f, _)) = replacements.iter().find(|(_, f, _)| !unsafe { f.stands(base) }) {
         return Err(format!("{name} at title+{:#x} is not the code the table names (pieces)", f.rva));
     }
-    if let Some(l) = p.loads.iter().find(|l| bytes(l.rva, l.old.len()) != l.old || l.new.len() != l.old.len()) {
+    // SAFETY: as above.
+    if let Some(l) = p.loads.iter().find(|l| unsafe { l.old.read(base + l.rva) }.is_none()) {
         return Err(format!("the load at title+{:#x} is not the code the table names (pieces)", l.rva));
     }
     let _ = AT.set(At { p, base });
     leonida_hle::pieces::classes(base + p.globals.placed_vtable, base + p.globals.vertex_vtable);
     for l in p.loads {
         // SAFETY: the table is for this exact image (its hash), mapped at
-        // `base`, the bytes compared above, the same length; no title code
-        // runs yet.
-        if let Err(e) = unsafe { leonida_loader::patch(base + l.rva, l.old, l.new) } {
+        // `base`, the code compared above; no title code runs yet.
+        if let Err(e) = unsafe { leonida_loader::patch_part(base + l.rva, &l.old, l.at, l.to) } {
             panic!("the load at title+{:#x} not rewritten after it was compared: {e}", l.rva);
         }
     }
     tracing::debug!("hook: {} loads of a buffer's memory as a root view's address read +0x38 (pieces)", p.loads.len());
     for (name, f, hook) in replacements {
         // SAFETY: as above, the entries compared above.
-        match unsafe { leonida_loader::replace(base + f.rva, f.entry, hook) } {
+        match unsafe { leonida_loader::replace(base + f.rva, &f.entry, hook) } {
             Ok(()) => tracing::debug!("hook: {name} at title+{:#x} replaced (pieces)", f.rva),
             Err(e) => panic!(
                 "{name} at title+{:#x} not replaced after its entry was compared: {e}; the pieces would be half placed",

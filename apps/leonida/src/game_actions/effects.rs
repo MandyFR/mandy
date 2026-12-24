@@ -74,7 +74,7 @@ const SET_VEHICLE_TYRE_BURST: u64 = 0x7EBE_F0D1_E7E8_8C8D;
 const SET_VEHICLE_DOOR_BROKEN: u64 = 0x5E39_287F_6999_30DF;
 /// SET_VEHICLE_FORWARD_SPEED (Vehicle, float, BOOL), SET_VEHICLE_GRAVITY and SET_VEHICLE_FULLBEAM
 /// (Vehicle, BOOL).
-const SET_VEHICLE_FORWARD_SPEED: u64 = 0x60ED_0918_0606_D50B;
+pub(super) const SET_VEHICLE_FORWARD_SPEED: u64 = 0x60ED_0918_0606_D50B;
 const SET_VEHICLE_GRAVITY: u64 = 0x588A_DBCC_60B3_3179;
 const SET_VEHICLE_FULLBEAM: u64 = 0x9408_EC23_8C9C_66B2;
 const SET_VEHICLE_DOORS_LOCKED: u64 = 0xF8A2_AA26_6908_7595;
@@ -112,7 +112,7 @@ const VI_CHARGE_SPECIAL_ABILITY: u64 = 0x8C63_A232_9E25_363C;
 const CLEAR_PED_BLOOD_DAMAGE: u64 = 0x5A5B_A7E8_701D_D98A;
 const CLEAR_PED_WETNESS: u64 = 0x255B_C181_638D_F889;
 /// SET_VEHICLE_INDICATOR_LIGHTS (Vehicle, int side, BOOL).
-const SET_VEHICLE_INDICATOR_LIGHTS: u64 = 0x1561_A233_A564_614A;
+pub(super) const SET_VEHICLE_INDICATOR_LIGHTS: u64 = 0x1561_A233_A564_614A;
 /// SET_VEHICLE_DOOR_OPEN (Vehicle, int door, BOOL loose, BOOL at once) and SET_VEHICLE_DOORS_SHUT (Vehicle, BOOL).
 const SET_VEHICLE_DOOR_OPEN: u64 = 0x5B98_DBED_AAF3_1C6D;
 const SET_VEHICLE_DOORS_SHUT: u64 = 0xA4EE_0DA5_5B00_329B;
@@ -1111,6 +1111,19 @@ fn cash_amount_at(base: usize) -> Option<usize> {
         .iter()
         .find(|&&(id, _)| id == CASH_INVENTORY)
         .map(|&(_, at)| at)?;
+    cash_amount_in(inventory)
+}
+
+/// The same in an inventory known already.
+fn cash_amount_in(inventory: usize) -> Option<usize> {
+    use crate::player::mem;
+    let word =
+        |at: usize| mem::read_vec(at, 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    let ptr = |at: usize| {
+        mem::read_u64(at)
+            .map(|v| v as usize)
+            .filter(|&v| v >= 0x1_0000)
+    };
     let tag = word(inventory + 0x0C)?;
     let items = ptr(inventory + 0x10)?;
     let (name, category) = (joaat("currency_cash"), joaat("currency"));
@@ -1136,6 +1149,15 @@ fn cash_amount_at(base: usize) -> Option<usize> {
 /// Fills the cash the player carries up to the title's cap (20 000 $). Only that amount is written: writing
 /// other copies too had broken purchases in fro-trainer's runs, the amount alone kept them working.
 unsafe fn cash(game: &Game) -> Result<String, String> {
+    // SAFETY: forwarded from this function's contract.
+    unsafe { add_cash(game, CASH_CAP) }
+}
+
+/// Adds `dollars` to the cash the player carries, up to the title's cap; written as [`cash`] says.
+///
+/// # Safety
+/// On the title's thread, from the deferred call.
+pub(super) unsafe fn add_cash(game: &Game, dollars: u32) -> Result<String, String> {
     use crate::player::mem;
     if !known_build(game) {
         return Err("Not this build: the inventory's places are known on 1.0.2.1 only.".into());
@@ -1149,15 +1171,51 @@ unsafe fn cash(game: &Game) -> Result<String, String> {
             "cash already {before} $ (the game's cap is {CASH_CAP})"
         ));
     }
-    if !mem::write(at, &CASH_CAP.to_le_bytes()) {
+    let after = before.saturating_add(dollars).min(CASH_CAP);
+    if !mem::write(at, &after.to_le_bytes()) {
         return Err("the cash could not be written".into());
     }
-    Ok(format!("cash {before} -> {CASH_CAP} $"))
+    Ok(format!("cash {before} -> {after} $"))
+}
+
+/// Cash written over what an inventory held.
+#[derive(Debug)]
+pub(super) struct Written {
+    at: usize,
+    before: u32,
+}
+
+impl Written {
+    /// It was not the player's: back to what it was.
+    pub(super) fn undo(&self) {
+        crate::player::mem::write(self.at, &self.before.to_le_bytes());
+    }
+}
+
+/// Adds `dollars` to the cash in the inventory at `inventory`, up to the title's cap, as [`add_cash`] does to one
+/// character's.
+///
+/// # Safety
+/// As [`add_cash`]; `inventory` is one of the title's.
+pub(super) unsafe fn add_cash_of(game: &Game, inventory: usize, dollars: u32) -> Result<Written, String> {
+    use crate::player::mem;
+    if !known_build(game) {
+        return Err("Not this build: the inventory's places are known on 1.0.2.1 only.".into());
+    }
+    let at = cash_amount_in(inventory).ok_or("no cash in the player's inventory")?;
+    let before = mem::read_vec(at, 4)
+        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .ok_or("unreadable")?;
+    let after = before.saturating_add(dollars).min(CASH_CAP.max(before));
+    if !mem::write(at, &after.to_le_bytes()) {
+        return Err("the cash could not be written".into());
+    }
+    Ok(Written { at, before })
 }
 
 /// 1.0.2.1: where the title keeps its local player's ped; the places below are this build's only, so a build whose
 /// player place is elsewhere (or an image too small to hold it) is not this one.
-const BUILD_PLAYER_PED: usize = 0x0AB5_6E38;
+pub(super) const BUILD_PLAYER_PED: usize = 0x0AB5_6E38;
 
 pub(super) fn known_build(game: &Game) -> bool {
     game.sites.get(crate::game_actions::Site::PlayerPed) == Some(BUILD_PLAYER_PED)
@@ -1423,7 +1481,9 @@ unsafe fn explosion(game: &Game) -> Result<String, String> {
     // SAFETY: forwarded from this function's contract.
     let here = unsafe { game.world_position() }.ok_or("no player")?;
     let ahead = game.forward().unwrap_or([0.0, 1.0, 0.0]);
-    let [x, y, z] = [here[0] + ahead[0] * 15.0, here[1] + ahead[1] * 15.0, here[2]].map(f32::to_bits);
+    let at = [here[0] + ahead[0] * 15.0, here[1] + ahead[1] * 15.0, here[2]];
+    leonida_hle::online::share::makes_an_explosion(at);
+    let [x, y, z] = at.map(f32::to_bits);
     let place = [u64::from(x) | u64::from(y) << 32, u64::from(z)];
     // SAFETY: the place (two slots), an int, a float, two BOOLs and a float.
     unsafe { game.native(ADD_EXPLOSION, &[place[0], place[1], 0, float(1.0), 1, 0, float(1.0)]) }?;

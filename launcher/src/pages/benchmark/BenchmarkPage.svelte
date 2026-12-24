@@ -741,7 +741,7 @@
     margin-right: auto;
   }
   .title p {
-    margin: 2px 0 0;
+    margin: 5px 0 0;
     line-height: 1.15;
   }
   .title a {
@@ -754,7 +754,7 @@
   }
   .brand {
     position: relative;
-    flex: 0 0 calc(var(--fs-page-headline) * var(--lh-headline) + 2px + var(--fs-hint) * 1.15);
+    flex: 0 0 calc(var(--fs-page-headline) * var(--lh-page-headline) + 18px + var(--fs-hint) * 1.15);
     cursor: pointer;
   }
   .brand img {
@@ -832,12 +832,8 @@
     }
   }
   h2 {
-    color: var(--sub);
-    font-size: var(--fs-section);
-    font-stretch: var(--stretch-mid);
-    letter-spacing: var(--tracking-section);
-    text-transform: uppercase;
-    font-weight: var(--fw-label);
+    font-size: var(--fs-notice-title);
+    font-weight: var(--fw-bold);
   }
   h3 {
     font-size: var(--fs-row);

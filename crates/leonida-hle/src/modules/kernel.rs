@@ -254,11 +254,31 @@ pub extern "system" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *
     }
 }
 
+/// Every name a module of ours exports (the registry does not change once
+/// made), for [`host_override`]'s early answer.
+fn overridden_name(name: &str) -> bool {
+    static NAMES: std::sync::LazyLock<std::collections::HashSet<&'static str>> =
+        std::sync::LazyLock::new(|| registry().iter().flat_map(|m| m.exports.iter().map(|e| e.name)).collect());
+    NAMES.contains(name)
+}
+
+/// `LEONIDA_FAST_PROC_LOOKUP` (on unless `0`, `off`, `false`, `no`): the
+/// title's `GetProcAddress` of a host function goes straight to the host
+/// when no module of ours exports that name, without the image table's
+/// lock and the module path query of every lookup. Same answers.
+fn fast_override_reject() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LEONIDA_FAST_PROC_LOOKUP")
+            .is_ok_and(|v| ["0", "off", "false", "no"].iter().any(|w| v.trim().eq_ignore_ascii_case(w)))
+    })
+}
+
 /// What a host module's `name` (or ordinal) is bound to at import binding
 /// when we override it: a title that looks a function up by name must not
 /// get past our overrides (the network guard, path rewriting).
 fn host_override(module: *mut c_void, name: *const u8) -> Option<*mut c_void> {
-    if module.is_null() || runtime::image_path(module as usize).is_some() {
+    if module.is_null() {
         return None;
     }
     let symbol = if (name as usize) < 0x1_0000 {
@@ -266,6 +286,15 @@ fn host_override(module: *mut c_void, name: *const u8) -> Option<*mut c_void> {
     } else {
         narrow(name)
     };
+    // A name no module of ours exports cannot be overridden: no need for
+    // the image table's lock or the module's path (the title looks native
+    // functions up by name while it plays, events and waits among them).
+    if fast_override_reject() && !overridden_name(&symbol) {
+        return None;
+    }
+    if runtime::image_path(module as usize).is_some() {
+        return None;
+    }
     let mut path = [0u16; 260];
     let len = host::get_module_file_name_w(module, path.as_mut_ptr(), path.len() as u32) as usize;
     let path = String::from_utf16_lossy(&path[..len.min(path.len())]);
@@ -318,31 +347,44 @@ pub(crate) fn title_said_to(text: &str, keep: fn(&str)) {
     tracing::info!(target: "title", "{}", text.trim_end());
 }
 
+/// Keeps how the title ended the run, and where from: the log that says so goes with the next start.
+fn ends(how: std::fmt::Arguments) {
+    leonida_loader::last_steps::said(format_args!("the end: {how}"));
+    leonida_loader::last_steps::said(format_args!("from {}", host::callers()));
+}
+
 /// The CRT's `exit`, through which the title's entry point returns: logs
 /// the code and the caller, then exits on the host.
 pub extern "C" fn exit(code: i32) -> ! {
+    ends(format_args!("the title exits, code {code}"));
     tracing::info!(code, from = %host::callers(), "title: exits");
     super::gameinput::shutdown();
+    super::xgamesave::settle();
     host::exit(code)
 }
 
 /// The CRT's `abort` (also reached from `terminate`): logged like [`exit`].
 pub extern "C" fn abort() -> ! {
+    ends(format_args!("the title aborts"));
     tracing::error!(from = %host::callers(), "title: aborts");
     super::gameinput::shutdown();
+    super::xgamesave::settle();
     host::abort()
 }
 
 /// The CRT's `terminate` and the STL's invalid-argument exit: logged, then
 /// the host's `abort`.
 pub extern "C" fn terminate() -> ! {
+    ends(format_args!("the title calls terminate"));
     tracing::error!(from = %host::callers(), "title: calls terminate");
     super::gameinput::shutdown();
+    super::xgamesave::settle();
     host::abort()
 }
 
 /// See [`terminate`].
 pub extern "C" fn _invalid_parameter_noinfo_noreturn() -> ! {
+    ends(format_args!("the title passed an invalid parameter"));
     tracing::error!(from = %host::callers(), "title: passed an invalid parameter");
     host::abort()
 }
@@ -414,8 +456,10 @@ extern "system" fn report_unhandled(info: *const c_void) -> i32 {
 /// See [`exit`]; only the current process is logged.
 pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 {
     if process as isize == -1 {
+        ends(format_args!("the title terminates the process, code {code:#x}"));
         tracing::info!(code, from = %host::callers(), "title: terminates the process");
         super::gameinput::shutdown();
+        super::xgamesave::settle();
     }
     host::terminate_process(process, code)
 }
@@ -511,10 +555,32 @@ fn asked_priority(threads: &mut Asked, id: u32, asked: i32, capped: i32) -> i32 
     capped
 }
 
+/// `LEONIDA_THREAD_ID_FRESH`: a thread the title creates starts with nothing
+/// known of its id ([`forget_thread`]); on by default, read once.
+pub(crate) fn fresh_thread_ids() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = leonida_core::switch::on_by_default("LEONIDA_THREAD_ID_FRESH");
+        tracing::info!(on, "title: a new thread starts with nothing known of its id (LEONIDA_THREAD_ID_FRESH)");
+        on
+    })
+}
+
+/// The title's thread `id` is a new one, not running yet: what is known of a
+/// thread that had the id before it is not its own. Windows gives the ids of
+/// threads that ended again: a job thread that got one of a thread that made
+/// sound kept the priority it asked for, above the threads that record the
+/// frame, which the cap is there to stop. Source: `docs/credits.md`.
+pub(crate) fn forget_thread(id: u32) {
+    let mut threads = asked_priorities();
+    threads.held.remove(&id);
+    threads.audio.remove(&id);
+}
+
 /// The calling title thread makes sound (`super::audiothreads`): the priority
 /// it asked for and did not get, if any, which it gets now with `give`. (A
-/// thread's id may have been another's: its first request, which comes
-/// before its first block, has replaced what was kept then.)
+/// thread's id may have been another's: what was known of that one went when
+/// the title made this one, [`forget_thread`].)
 pub(crate) fn audio_priority(give: bool) -> Option<i32> {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, GetCurrentThreadId};
     // SAFETY: no arguments.
@@ -1049,6 +1115,67 @@ mod priority_tests {
 #[cfg(test)]
 mod tests {
     use super::{host_abort_line, wide_to_code_page};
+
+    #[test]
+    fn only_names_a_module_of_ours_exports_can_be_overridden() {
+        for name in super::registry().iter().flat_map(|m| m.exports.iter().map(|e| e.name)) {
+            assert!(super::overridden_name(name), "{name}");
+        }
+        assert!(!super::overridden_name("ReleaseSemaphore"));
+        assert!(!super::overridden_name(""));
+    }
+
+    /// An id that made sound, given to a new thread by the title's own
+    /// `CreateThread`: the new thread is held at normal like any other. (The
+    /// id of a thread that waits to be let go is known before it runs.)
+    #[cfg(windows)]
+    #[test]
+    fn a_new_thread_does_not_keep_what_its_id_was_given() {
+        use super::{asked_priorities, asked_priority};
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{GetCurrentThreadId, ResumeThread, WaitForSingleObject};
+        extern "system" fn ask(out: *mut std::ffi::c_void) -> u32 {
+            // SAFETY: no arguments; the place the test passes, alive until this thread has ended.
+            unsafe { out.cast::<i32>().write(asked_priority(&mut asked_priorities(), GetCurrentThreadId(), 2, 0)) };
+            0
+        }
+        const CREATE_SUSPENDED: u32 = 4;
+        // Every id Windows may give next has made sound: how soon it gives one again is its own affair (after some
+        // 23 000 threads on Windows 11 build 26300).
+        let sound: std::collections::HashSet<u32> =
+            (0..1 << 20).step_by(4).filter(|&id| asked_priorities().audio.insert(id)).collect();
+        let mut again = 0;
+        for round in 0..20 {
+            let (mut given, mut id) = (-9i32, 0u32);
+            let flags = if round % 2 == 0 { CREATE_SUSPENDED } else { 0 };
+            let thread = super::super::placement::CreateThread(
+                std::ptr::null(),
+                0,
+                ask as *const std::ffi::c_void,
+                (&raw mut given).cast(),
+                flags,
+                &mut id,
+            );
+            assert!(!thread.is_null() && id != 0, "the title is told the id");
+            // SAFETY: the handle just made.
+            unsafe {
+                if flags != 0 {
+                    assert_eq!(ResumeThread(thread), 1, "still waiting to be let go, as asked");
+                }
+                WaitForSingleObject(thread, u32::MAX);
+                CloseHandle(thread);
+            }
+            assert_eq!(given, 0, "held at normal: nothing of the thread that had the id before");
+            again += usize::from(sound.contains(&id));
+        }
+        let mut threads = asked_priorities();
+        sound.iter().for_each(|id| {
+            threads.audio.remove(id);
+            threads.held.remove(id);
+        });
+        drop(threads);
+        assert!(again > 0, "no new thread had an id that made sound: nothing was tested");
+    }
 
     #[test]
     fn a_thread_that_makes_sound_keeps_the_priority_it_asks() {

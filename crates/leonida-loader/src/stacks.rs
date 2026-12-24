@@ -223,6 +223,7 @@ fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32)) {
     COPY.with(|copy| {
         let mut copy = copy.borrow_mut();
         let mut got = None;
+        let alone = crate::live_patch::one_at_a_time();
         // SAFETY: suspends, reads and resumes a thread that is not this one;
         // nothing between suspend and resume allocates or takes a lock the
         // thread could hold.
@@ -249,6 +250,7 @@ fn frames_of(thread: HANDLE) -> (Vec<u64>, (i32, i32)) {
             }
             ResumeThread(thread);
         }
+        drop(alone);
         if let Some(len) = got {
             copy[len..].fill(0);
             unwind_copy(context.0, &copy, len, &mut frames);

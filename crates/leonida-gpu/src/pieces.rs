@@ -36,10 +36,10 @@
 //!   the tail.
 //! - **A large buffer's memory** is where its pieces lie. The buffer is a
 //!   reserved one (`crate::sparse`, class `Geometry`), its memory mapped in
-//!   chunks of [`CHUNK`]: a piece holds the chunks it lies on from its
+//!   chunks of [`chunk_size`]: a piece holds the chunks it lies on from its
 //!   making until its space is free again, and a chunk no piece holds is
 //!   unmapped after the reserved buffers' idle time. So the card holds the
-//!   pieces' bytes on [`CHUNK`], not [`LARGE`] bytes a buffer: a drive as a
+//!   pieces' bytes on whole chunks, not [`LARGE`] bytes a buffer: a drive as a
 //!   Series S had 611 MB of pieces in four large buffers, 1,024 MB. Pieces
 //!   are placed first fit, which keeps them low and the chunks few. Where
 //!   the host cannot do it (`crate::sparse` has from which tier and why)
@@ -112,7 +112,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
@@ -132,8 +132,12 @@ const OWN: u64 = LARGE / 2;
 /// that the pieces made and released each frame map and unmap few of them
 /// (a mapping is an operation on the graphics queue, which the copy queue
 /// then waits for: `Host::copies_behind_tiles`), small against what a
-/// buffer holds.
+/// buffer holds. Half as many on a card with a tight budget
+/// ([`geometry_sizing`]), where the bytes a chunk holds beside its pieces
+/// are missed more than the mappings cost. Both divide [`LARGE`] into whole
+/// tiles.
 pub(crate) const CHUNK: u64 = 4 << 20;
+pub(crate) const CHUNK_TIGHT: u64 = 2 << 20;
 /// Upload memory is cut from buffers of this size; a request over
 /// [`OWN_UPLOAD`] gets a buffer of its own.
 const UPLOAD: u64 = 32 << 20;
@@ -142,6 +146,76 @@ const OWN_UPLOAD: u64 = 8 << 20;
 const MOST: u64 = 256 << 20;
 /// The arena's bytes one entry of the index by system copy stands for.
 const REACH: usize = 1 << 16;
+
+/// What `LEONIDA_GEOMETRY_CHUNK_MB` asks for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Sizing {
+    /// Unset: by the card's budget.
+    Auto,
+    /// `0`: [`CHUNK`] on every card, as before the variable.
+    Before,
+    /// 1, 2 or 4 MiB.
+    Bytes(u64),
+}
+
+/// `None`: a value the variable does not take.
+fn sizing_asked(raw: &str) -> Option<Sizing> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" => Some(Sizing::Auto),
+        "0" | "off" | "false" | "no" => Some(Sizing::Before),
+        "1" => Some(Sizing::Bytes(1 << 20)),
+        "2" => Some(Sizing::Bytes(2 << 20)),
+        "4" => Some(Sizing::Bytes(4 << 20)),
+        _ => None,
+    }
+}
+
+/// The bytes of a chunk, and whether its heaps hold four of them rather than
+/// eight (`crate::heaps`). A size asked for does not change how many chunks
+/// a heap holds.
+fn sizing_for(asked: Sizing, tight: impl FnOnce() -> bool, small: impl FnOnce() -> bool) -> (u64, bool) {
+    match asked {
+        Sizing::Before => (CHUNK, small()),
+        Sizing::Bytes(bytes) => (bytes, tight()),
+        Sizing::Auto => {
+            let tight = tight();
+            (if tight { CHUNK_TIGHT } else { CHUNK }, tight)
+        }
+    }
+}
+
+/// [`sizing_for`] on this run and card: one answer for the run, the chunk's
+/// size and the heaps' together. What is said before there is a host is not
+/// kept.
+pub(crate) fn geometry_sizing() -> (u64, bool) {
+    static SIZING: OnceLock<(u64, bool)> = OnceLock::new();
+    if let Some(&sizing) = SIZING.get() {
+        return sizing;
+    }
+    if crate::host::host_if_initialized().is_none() {
+        return (CHUNK, false);
+    }
+    *SIZING.get_or_init(|| {
+        let raw = std::env::var("LEONIDA_GEOMETRY_CHUNK_MB").unwrap_or_default();
+        let asked = sizing_asked(&raw).unwrap_or_else(|| {
+            tracing::warn!("LEONIDA_GEOMETRY_CHUNK_MB takes 1, 2, 4 or 0, not {raw:?}: the size goes by the card");
+            Sizing::Auto
+        });
+        let sizing = sizing_for(asked, crate::heaps::geometry_tight, crate::cardmem::small_host_card);
+        tracing::info!(
+            chunk_mb = sizing.0 >> 20,
+            chunks_a_heap = if sizing.1 { 4 } else { 8 },
+            ?asked,
+            "pieces: the memory of streamed geometry comes in chunks of this size (LEONIDA_GEOMETRY_CHUNK_MB)"
+        );
+        sizing
+    })
+}
+
+/// The bytes of a large buffer that get their memory together.
+pub(crate) fn chunk_size() -> u64 {
+    geometry_sizing().0
+}
 
 /// The reserved range: start and length (0 before [`open`]).
 static RANGE: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
@@ -214,6 +288,10 @@ fn kind_of(vtable: usize) -> Kind {
 struct Piece {
     /// Which making this is (a copy queued for an older one is dropped).
     id: u64,
+    /// Its first bytes are queued: until then no other object is given its
+    /// address ([`alias_source`]). (It is in the tables before, so that the
+    /// memory's release finds it.)
+    ready: bool,
     /// The slot of its buffer, its offset there and its bytes (on 256).
     slot: u32,
     offset: u64,
@@ -238,6 +316,12 @@ struct Piece {
 }
 
 impl Piece {
+    /// Bytes of it were queued: its first ones, or later ones (`refill`), which
+    /// can be queued while the first are still on their way.
+    fn queued(&mut self, refill: bool) {
+        self.ready |= !refill;
+    }
+
     fn meets(&self, a: usize, b: usize) -> bool {
         self.system < b && a < self.system + self.used.max(1)
     }
@@ -442,7 +526,7 @@ impl State {
         let sparse = if large {
             let sparse = crate::sparse::Sparse::new(
                 size,
-                CHUNK,
+                chunk_size(),
                 windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
                 crate::sparse::Class::Geometry,
             );
@@ -559,6 +643,12 @@ impl State {
         let rest = if own { Rest::Own(p.slot) } else { Rest::Units(p.slot, (p.offset / UNIT) as u32, (p.len / UNIT) as u32, p.span) };
         self.resting.push_back((started, rest));
         NEXT_REST.store(self.resting.front().map_or(u64::MAX, |r| r.0), Ordering::Release);
+    }
+
+    /// The piece of buffer object `object`, once its first bytes are queued.
+    fn ready_piece(&self, object: usize) -> Option<u64> {
+        let &address = self.by_object.get(&object)?;
+        self.pieces.get(&address)?.ready.then_some(address)
     }
 
     /// `len` bytes of upload memory, cut from the current upload buffer, or
@@ -750,6 +840,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
             address,
             Piece {
                 id,
+                ready: len == 0,
                 slot,
                 offset,
                 len: plen,
@@ -773,14 +864,34 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
     if !settled_drop.is_empty() {
         crate::host::reap_now(0, settled_drop);
     }
+    let up = go_up(address, id, system, len, None);
+    #[cfg(feature = "diagnostics")]
+    add(MADE_US, began.elapsed().as_micros() as u64);
+    let address = first_bytes(&STATE, address, id, up)?;
     add(MADE + kind as usize, 1);
     #[cfg(feature = "diagnostics")]
     made_bind(bind, kind, vtable);
-    go_up(address, id, system, len, 0);
     add(MADE_BYTES, len as u64);
-    #[cfg(feature = "diagnostics")]
-    add(MADE_US, began.elapsed().as_micros() as u64);
     Some(address)
+}
+
+/// The address of the piece `id` made at `address` once its first bytes are
+/// queued (`up`). Where they are not (no upload memory), the piece holds what
+/// the one before it left there: it is released, unless the address is another
+/// one's by now, and the buffer is served from title memory (counted refused).
+/// Adapted from a GPL-3.0-or-later port (docs/credits.md).
+fn first_bytes(table: &Mutex<Option<State>>, address: u64, id: u64, up: bool) -> Option<u64> {
+    if up {
+        return Some(address);
+    }
+    add(REFUSED, 1);
+    let mut g = table.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = g.as_mut()
+        && s.pieces.get(&address).is_some_and(|p| p.id == id)
+    {
+        s.release(address);
+    }
+    None
 }
 
 /// The piece made at `address` was not used after all (the title's
@@ -812,32 +923,37 @@ pub fn ended(object: usize, system: usize) {
     }
 }
 
-/// `len` bytes of the system copy at `system` go up to `at` bytes into the
-/// piece `id` at `address`, queued for the next submission; dropped if the
-/// piece is gone by then.
-fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
+/// `len` bytes of the system copy at `system` go up to the piece `id` at
+/// `address`, queued for the next submission: its first bytes, or later ones
+/// `refill` bytes into it. False where nothing was queued: no upload memory, or
+/// the piece is gone by then.
+fn go_up(address: u64, id: u64, system: usize, len: usize, refill: Option<u64>) -> bool {
     if len == 0 {
-        return;
+        return true;
     }
     let mut reservation = wait_for_room(len as u64);
     let upload = upload(len as u64);
     let Some((buffer, offset, data)) = upload else {
         add(NO_UPLOAD, 1);
         said_once(&SAID_UPLOAD, "pieces: no upload memory; a piece's bytes did not go up (said once; counted)");
-        return;
+        return false;
     };
     // SAFETY: the upload memory cut for these `len` bytes.
     let into = unsafe { std::slice::from_raw_parts_mut(data, len) };
-    if !crate::host::read_title(system as *const u8, into) {
+    if !read_system(system, into) {
         add(UNREADABLE, 1);
     }
     let mut g = state();
     let s = g.get_or_insert_with(State::default);
-    let Some(to) = s.pieces.get(&address).filter(|p| p.id == id).and_then(|p| Some((s.buffers.get(&p.slot)?.resource.clone(), p.offset)))
-    else {
+    let piece = s.pieces.get_mut(&address).filter(|p| p.id == id);
+    let Some(to) = piece.and_then(|p| {
+        let to = s.buffers.get(&p.slot)?.resource.clone();
+        p.queued(refill.is_some());
+        Some((to, p.offset))
+    }) else {
         // (The reservation's end takes this lock.)
         drop(g);
-        return;
+        return false;
     };
     let (to, offset_in) = to;
     s.copies.push(crate::host::CopyUp {
@@ -845,11 +961,72 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
         to,
         from: buffer,
         offset,
-        at: offset_in + at,
+        at: offset_in + refill.unwrap_or(0),
         len: len as u64,
     });
     reservation.commit(s);
     HAS_COPIES.store(true, Ordering::Release);
+    true
+}
+
+/// The bytes of a piece's system copy at `system` into `into`, upload memory
+/// of ours. Whether all were read.
+///
+/// The copy lies in the streaming allocator's arena (`crate::pager`), our own
+/// reservation: its pages are readable or not committed, never a guard page.
+/// `crate::host::read_title` does not know them for readable and asked the
+/// kernel for every piece. Here they are copied where they lie: at a piece's
+/// making and at a vertex copy's fill the title is inside the call the chunk is
+/// for. If the pager takes the block back meanwhile the copy faults, and
+/// the kernel is asked as before, for every byte again.
+/// `LEONIDA_PIECES_READ_IN_PLACE=0`: the kernel alone.
+fn read_system(system: usize, into: &mut [u8]) -> bool {
+    let in_place = crate::perf_flags::pieces_read_in_place() && crate::pager::in_arena(system, into.len());
+    read_system_by(system, into, in_place, crate::safecopy::copy_known, crate::host::read_title)
+}
+
+fn read_system_by(
+    system: usize,
+    into: &mut [u8],
+    in_place: bool,
+    known: impl FnOnce(*const u8, *mut u8, usize) -> bool,
+    asked: impl FnOnce(*const u8, &mut [u8]) -> bool,
+) -> bool {
+    #[cfg(feature = "diagnostics")]
+    if in_place {
+        crate::regions::read_any(system, into.len());
+    }
+    in_place && known(system as *const u8, into.as_mut_ptr(), into.len()) || asked(system as *const u8, into)
+}
+
+#[cfg(test)]
+mod system_copy_tests {
+    use super::read_system_by;
+
+    #[test]
+    fn a_system_copy_is_read_where_it_lies_or_else_by_the_kernel() {
+        let bytes: Vec<u8> = (0..300u32).map(|i| (i * 7) as u8).collect();
+        let at = bytes.as_ptr() as usize;
+        let read = |in_place: bool, faults: bool, readable: bool| {
+            let mut into = vec![0u8; bytes.len()];
+            let asked = std::cell::Cell::new(false);
+            let known = |src, dst: *mut u8, len| {
+                // (A fault leaves what was copied before it.)
+                let ok = crate::safecopy::copy_known(src, dst, if faults { len / 2 } else { len });
+                assert!(in_place);
+                ok && !faults
+            };
+            let all = read_system_by(at, &mut into, in_place, known, |src, into| {
+                asked.set(true);
+                readable && crate::host::read_title(src, into)
+            });
+            (all, asked.get(), into == bytes)
+        };
+        assert_eq!(read(true, false, true), (true, false, true));
+        assert_eq!(read(true, true, true), (true, true, true), "every byte again");
+        assert!(!read(true, true, false).0, "given back meanwhile");
+        assert_eq!(read(false, false, true), (true, true, true), "outside the arena");
+    }
 }
 
 impl State {
@@ -988,7 +1165,7 @@ pub(crate) fn filled(system: usize, len: usize) {
         add(FILLS_NO_PIECE, 1);
     }
     for (address, id, from, n, at) in found {
-        go_up(address, id, from, n, at);
+        go_up(address, id, from, n, Some(at));
         add(FILLS, 1);
         add(FILL_BYTES, n as u64);
     }
@@ -1014,11 +1191,38 @@ pub(crate) fn released(system: usize, len: usize) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_tight_budget_takes_chunks_of_two_mebibytes_and_the_sizes_asked_for_are_whole_tiles() {
+        for (tight, by_itself) in [(true, 2 << 20), (false, 4 << 20)] {
+            let sized = |raw| sizing_for(sizing_asked(raw).unwrap(), || tight, || panic!("only as before asks the card's size"));
+            assert_eq!(sized(""), (by_itself, tight));
+            for (raw, mib) in [("1", 1), ("2", 2), ("4", 4), (" 2 ", 2)] {
+                let (chunk, few) = sized(raw);
+                assert_eq!((chunk, few), (mib << 20, tight));
+                assert!(chunk.is_multiple_of(64 << 10) && LARGE.is_multiple_of(chunk));
+            }
+        }
+        for unknown in ["3", "8", "16", "-1", "2MB"] {
+            assert_eq!(sizing_asked(unknown), None, "{unknown}");
+        }
+    }
+
+    #[test]
+    fn the_variable_at_zero_is_as_before_it() {
+        for raw in ["0", "off", "False", " no "] {
+            for small in [false, true] {
+                let asked = sizing_asked(raw).unwrap();
+                assert_eq!(sizing_for(asked, || panic!("the budget was asked of"), || small), (CHUNK, small));
+            }
+        }
+    }
+
     fn insert(s: &mut State, address: u64, system: usize, used: usize) {
         s.pieces.insert(
             address,
             Piece {
                 id: address,
+                ready: true,
                 slot: 0,
                 offset: address,
                 len: (used as u64).max(1).next_multiple_of(UNIT),
@@ -1037,6 +1241,45 @@ mod tests {
         for part in system / REACH..=(system + used.max(1) - 1) / REACH {
             s.by_system.entry(part).or_default().push(address);
         }
+    }
+
+    #[test]
+    fn a_piece_is_no_ones_source_before_its_first_bytes_are_queued() {
+        let mut s = State::default();
+        insert(&mut s, UNIT, REACH, 32);
+        s.pieces.get_mut(&UNIT).unwrap().ready = false;
+        assert_eq!(s.ready_piece(UNIT as usize), None);
+        assert_eq!(s.by_object.get(&(UNIT as usize)), Some(&UNIT), "its end finds it");
+        s.pieces.get_mut(&UNIT).unwrap().queued(true);
+        assert_eq!(s.ready_piece(UNIT as usize), None, "later bytes are not the first");
+        s.pieces.get_mut(&UNIT).unwrap().queued(false);
+        assert_eq!(s.ready_piece(UNIT as usize), Some(UNIT));
+        s.pieces.get_mut(&UNIT).unwrap().queued(true);
+        assert_eq!(s.ready_piece(UNIT as usize), Some(UNIT));
+    }
+
+    #[test]
+    fn a_piece_whose_first_bytes_did_not_go_up_is_released_and_no_other() {
+        let mut s = State::default();
+        insert(&mut s, UNIT, REACH - 1, 2);
+        s.pieces.get_mut(&UNIT).unwrap().ready = false;
+        let table = Mutex::new(Some(s));
+        assert_eq!(first_bytes(&table, UNIT, UNIT, false), None);
+        {
+            let mut g = table.lock().unwrap();
+            let s = g.as_mut().unwrap();
+            assert!(s.pieces.is_empty() && s.by_object.is_empty() && s.by_system.is_empty());
+            assert!(matches!(s.resting.front(), Some((_, Rest::Units(0, 1, 1, None)))), "its units wait for the card");
+            // Another making took the address since.
+            insert(s, UNIT, REACH, 32);
+            s.pieces.get_mut(&UNIT).unwrap().id = UNIT + 1;
+        }
+        assert_eq!(first_bytes(&table, UNIT, UNIT, false), None);
+        assert_eq!(first_bytes(&table, UNIT, UNIT + 1, true), Some(UNIT));
+        let g = table.lock().unwrap();
+        let s = g.as_ref().unwrap();
+        assert_eq!(s.by_object.get(&(UNIT as usize)), Some(&UNIT));
+        assert_eq!((s.meeting(REACH, REACH + 32), s.resting.len()), (vec![UNIT], 1));
     }
 
     #[test]
@@ -1295,7 +1538,7 @@ pub fn alias_source(object: usize, size: u64) -> Option<u64> {
     }
     let g = state();
     let s = g.as_ref()?;
-    let Some(&address) = s.by_object.get(&object) else {
+    let Some(address) = s.ready_piece(object) else {
         add(ALIAS_NO_PIECE, 1);
         return None;
     };
@@ -1611,10 +1854,10 @@ pub(crate) fn report(frames: f64) {
     let mib = |b: u64| b as f64 / (1 << 20) as f64;
     // What the live pieces would hold with memory in steps of each size:
     // the steps any piece lies on (the pieces are in address order).
-    const STEPS: [u64; 4] = [64 << 10, 256 << 10, 1 << 20, 4 << 20];
-    let on_steps: [u64; 4] = state().as_ref().map_or([0; 4], |s| {
-        let mut held = [0u64; 4];
-        let mut next = [0u64; 4];
+    const STEPS: [u64; 5] = [64 << 10, 256 << 10, 1 << 20, CHUNK_TIGHT, CHUNK];
+    let on_steps = state().as_ref().map_or([0; STEPS.len()], |s| {
+        let mut held = [0u64; STEPS.len()];
+        let mut next = [0u64; STEPS.len()];
         for (&address, p) in &s.pieces {
             for (i, step) in STEPS.iter().enumerate() {
                 let first = (address / step).max(next[i]);
@@ -1629,15 +1872,16 @@ pub(crate) fn report(frames: f64) {
     });
     tracing::debug!(
         "  pieces, the large buffers as reserved buffers with memory where pieces lie (tiled resources tier {}; from \
-         tier 2): {} alive ({:.0} MB reserved, {:.1} MB with memory in {} chunks mapped); per frame: chunks mapped \
+         tier 2): {} alive ({:.0} MB reserved, {:.1} MB with memory in {} chunks of {} MiB mapped); per frame: chunks mapped \
          {:.2}, unmapped {:.2}, the copy queue told to wait for mappings {:.2}; since the start: pieces refused for \
          want of a chunk's memory {} (expected 0), large buffers made whole instead {}; the live pieces lie on {:.0} \
-         MB in steps of 64 KiB, {:.0} of 256 KiB, {:.0} of 1 MiB, {:.0} of 4 MiB (own buffers with them)",
+         MB in steps of 64 KiB, {:.0} of 256 KiB, {:.0} of 1 MiB, {:.0} of 2 MiB, {:.0} of 4 MiB (own buffers with them)",
         n.tier,
         n.buffers,
         mib(n.reserved),
         mib(n.held),
         n.mapped,
+        chunk_size() >> 20,
         n.maps as f64 / frames,
         n.unmaps as f64 / frames,
         per(COPY_WAITS),
@@ -1647,6 +1891,7 @@ pub(crate) fn report(frames: f64) {
         mib(on_steps[1]),
         mib(on_steps[2]),
         mib(on_steps[3]),
+        mib(on_steps[4]),
     );
     let (answered, answerers) = ANSWERED.take(frames);
     let (arena, arena_askers) = ARENA_ASKERS.take(frames);

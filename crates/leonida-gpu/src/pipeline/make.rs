@@ -37,8 +37,8 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize,
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
+use super::{Shader, admission};
 
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
@@ -334,7 +334,13 @@ impl Pending {
             }
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
-            drop(made);
+            // (On an Intel card on Windows nothing the driver made goes while a submission runs, with the command
+            // memory: `crate::list`.)
+            if crate::arc::on_windows().is_some() {
+                crate::host::retire(made);
+            } else {
+                drop(made);
+            }
         }
         {
             let (lock, done) = &DONE;
@@ -1108,9 +1114,9 @@ pub(crate) fn ready_for(p: &Arc<Pending>, may_skip: impl FnOnce() -> bool) -> Op
     if p.skips.state.load(Ordering::Acquire) == SKIP_WAITING && p.made.get().is_some() {
         note_shown(p, frame);
     }
-    if p.asked.load(Ordering::Relaxed) == u64::MAX
-        && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
-    {
+    let first = p.asked.load(Ordering::Relaxed) == u64::MAX
+        && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok();
+    if first {
         // The next start makes it at its creation ([`starts_at_creation`]), a graphics one kept resident once
         // made ([`drawn_before`]). Leonida: Mandy's early list (`super::library::note_used`), which notes
         // dispatches too. A quad mask variant made here is learned for the next precompile ([`Pending::make`]).
@@ -1161,6 +1167,9 @@ pub(crate) fn ready_for(p: &Arc<Pending>, may_skip: impl FnOnce() -> bool) -> Op
                 }
             }
         }
+    }
+    if first {
+        super::vignette::first_draw(&p.shaders);
     }
     p.made.get()?.as_ref()
 }
@@ -1423,7 +1432,7 @@ fn note_held(now: u64) {
 /// [`IN_PLAY_WAITS_AT_MOST_MS`]). Not during the menu and the loadings, nor in the first start's processes,
 /// nor at all without the tick's hook for this build: nothing changes from the earlier behaviour then. Logs
 /// nothing (asked under the queue's lock).
-fn in_play() -> bool {
+pub(super) fn in_play() -> bool {
     in_play_from(
         LAST_TICK_MS.load(Ordering::Relaxed),
         IN_PLAY_WAIT_ENDED_MS.load(Ordering::Relaxed),
@@ -2190,11 +2199,38 @@ fn tell_episode() {
     );
 }
 
+/// When a title thread began to read what earlier runs left ([`reading`]); 0: none does.
+static READING: AtomicU64 = AtomicU64::new(0);
+/// The longest such a reading is fed.
+const READING_MOST_MS: u64 = 120_000;
+
+/// Runs `f`, in which a title thread reads files of ours before the title's first frame (the pipelines' book,
+/// some 250 MB): the title's watchdog is fed meanwhile. On a PC whose disk was busy with other programs that took
+/// 0.5, 1.5 and 7 s, and once the watchdog ended the title 30 s into it.
+pub(super) fn reading<R>(f: impl FnOnce() -> R) -> R {
+    let began = crate::host::now_ms().max(1);
+    READING.store(began, Ordering::Relaxed);
+    let read = f();
+    READING.store(0, Ordering::Relaxed);
+    let ms = crate::host::now_ms().saturating_sub(began);
+    if ms >= 5_000 {
+        tracing::warn!(ms, "start: the pipelines' book took long to read; the disk is busy or slow");
+    }
+    read
+}
+
+/// Whether a reading that began at `began` (0: none) is fed at `now`, in ms.
+fn reading_holds(began: u64, now: u64) -> bool {
+    began != 0 && now.saturating_sub(began) < READING_MOST_MS
+}
+
 /// Starts, once, the thread that feeds the title's watchdog twice a second
 /// while pipelines are queued or being made ([`WAITING`]) or a title thread
-/// waits for one, or all the time ([`feeds_always`]) (its heartbeat changes,
-/// as when the title advances: the watchdog ends the title after 30 seconds
-/// without a change), and ends the wait episodes ([`end_episode`]).
+/// waits for one, while one reads what earlier runs left ([`reading`]), while
+/// the card's driver holds a call of ours
+/// ([`crate::stall::feed`]), or all the time ([`feeds_always`]) (its heartbeat
+/// changes, as when the title advances: the watchdog ends the title after 30
+/// seconds without a change), and ends the wait episodes ([`end_episode`]).
 ///
 /// While the queue is not empty, and not only while a title thread waits
 /// in here: at its start the title maps its memory pool for some hundred
@@ -2211,19 +2247,21 @@ fn feeder() {
             loop {
                 std::thread::sleep(Duration::from_millis(500));
                 let at = HEARTBEAT.load(Ordering::Relaxed);
+                // (Asked at every look: it counts the time without a frame.)
+                let held = crate::stall::feed::wanted()
+                    || reading_holds(READING.load(Ordering::Relaxed), crate::host::now_ms());
                 // (Not for the in-play backlog alone, [`BACKLOG`].)
-                if at != 0
-                    && (WAITING.load(Ordering::Relaxed).saturating_sub(BACKLOG.load(Ordering::Relaxed)) != 0
-                        || IN_WAIT.load(Ordering::Relaxed) != 0
-                        || feeds_always())
-                {
+                let making = WAITING.load(Ordering::Relaxed).saturating_sub(BACKLOG.load(Ordering::Relaxed)) != 0
+                    || IN_WAIT.load(Ordering::Relaxed) != 0
+                    || feeds_always();
+                if at != 0 && (making || held) {
                     // SAFETY: the heartbeat of this build of the title
                     // (`leonida_loader::watchdog_heartbeat`), an aligned
                     // 8-byte value in its mapped data; the title only
                     // stores times there and compares them.
                     unsafe { (*(at as *const AtomicU64)).fetch_add(1, Ordering::Relaxed) };
                     FEEDS.fetch_add(1, Ordering::Relaxed);
-                    if !fed {
+                    if making && !fed {
                         fed = true;
                         if feeds_always() {
                             tracing::info!("title's watchdog: fed for the whole run (GPU-based validation is on)");
@@ -2769,6 +2807,9 @@ fn in_world_load(hooked: bool, phases_done: bool, batch_made_ms: u64, now_ms: u6
 /// Leonida (this base): beta's warm manifest, which this loaded, went with Mandy's blobs.
 fn first_creation() {
     progress();
+    // What the driver reads at the first shader it does not know, before the
+    // world rather than in it (`LEONIDA_DRIVER_CACHE_WARM`).
+    crate::drivercache::warm();
 }
 
 /// `LEONIDA_QUAD_PREWARM=1`: [`created`] also prewarms the quad
@@ -3090,6 +3131,14 @@ impl Queue {
         }
     }
 
+    /// Whether a pipeline may be queued (one claimed since counts until it is passed over).
+    fn has_jobs(&self) -> bool {
+        !(self.starved.is_empty()
+            && self.requested.is_empty()
+            && self.compute_queued.is_empty()
+            && self.queued.is_empty())
+    }
+
     /// Worker `worker` made what it popped last, or left ([`Leaving`]).
     fn done(&mut self, worker: usize) {
         self.compiling.retain(|&(w, _)| w != worker);
@@ -3202,6 +3251,11 @@ struct Leaving<'a> {
 impl Drop for Leaving<'_> {
     fn drop(&mut self) {
         self.queue.lock().unwrap_or_else(|e| e.into_inner()).done(self.worker);
+        if self.worker == 0 {
+            // The one that always goes on ([`admission::Pool`]) is gone: the memory holds back none of the others any
+            // more.
+            MEMORY.lock().unwrap_or_else(|e| e.into_inner()).first_leaves();
+        }
     }
 }
 static AVAILABLE: Condvar = Condvar::new();
@@ -3283,46 +3337,105 @@ static ASKED_ONLY: Condvar = Condvar::new();
 /// no call of ours ([`in_play`]), and the workers past the cap then take every pipeline again.
 const ASKED_ONLY_LOOK: Duration = Duration::from_secs(1);
 
+/// What a worker takes from the queue now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Takes {
+    /// Every pipeline.
+    All,
+    /// Those a draw asks for ([`works_now`]).
+    Asked,
+    /// None, for want of memory while the title loads ([`admission`]).
+    Nothing,
+}
+
 fn next(worker: usize) -> Arc<Pending> {
-    next_in(&QUEUE, &AVAILABLE, &ASKED_ONLY, ASKED_ONLY_LOOK, worker, || {
-        works_now(worker, in_play(), in_game_worker_cap())
+    next_in(&QUEUE, &AVAILABLE, &ASKED_ONLY, ASKED_ONLY_LOOK, worker, |waiting| {
+        let playing = in_play();
+        match works_now(worker, playing, in_game_worker_cap()) {
+            Takes::All if waiting && !playing && memory_holds(worker) => Takes::Nothing,
+            takes => {
+                if playing {
+                    memory_rests();
+                }
+                takes
+            }
+        }
     })
 }
 
-/// The next pipeline for worker `worker` from `queue`. While it may take every pipeline (`works`) it waits on
-/// `available`; past the cap in play it takes only those a draw asks for ([`Queue::pop_asked`]: the cap never
-/// keeps a draw from its pipeline, whatever the workers under it are doing), and waits for one on `asked`, or
-/// `look` at most. A worker that finds itself past the cap after a wake on `available` passes the wake on: the
-/// queued pipeline it was for goes to a worker that may take it (one `notify_one` from [`start`] is otherwise
-/// lost on a sleeper that cannot).
+/// The memory's say over the workers while the title loads ([`admission`]): none until they are started, and with
+/// `LEONIDA_PIPELINE_RECOVERY=0`.
+static MEMORY: Mutex<admission::Pool> = Mutex::new(admission::Pool::new());
+/// A loading asked [`MEMORY`] since the last play.
+static MEMORY_ASKED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the memory keeps worker `worker` from another pipeline now. Asked under the queue's lock, right before it
+/// takes one: one look at the memory every 100 ms, whoever asks.
+fn memory_holds(worker: usize) -> bool {
+    let mut memory = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    MEMORY_ASKED.store(true, Ordering::Relaxed);
+    let (holds, change) = memory.holds(worker, || super::headroom::sample(super::headroom::MAX_AGE), Instant::now());
+    if let Some(c) = change {
+        tracing::info!(
+            workers = c.workers,
+            of = c.of,
+            why = c.cause.name(),
+            commit_free_mb = ?c.commit_mb,
+            ram_free_mb = ?c.phys_mb,
+            "host pipeline workers: this many make pipelines now, by the memory free (LEONIDA_PIPELINE_RECOVERY)"
+        );
+    }
+    holds
+}
+
+/// The title plays: its next loading is looked at anew.
+fn memory_rests() {
+    if MEMORY_ASKED.swap(false, Ordering::Relaxed) {
+        MEMORY.lock().unwrap_or_else(|e| e.into_inner()).rest();
+    }
+}
+
+/// The next pipeline for worker `worker` from `queue`. While it may take every pipeline (`takes`, told whether any is
+/// queued) it waits on `available`; past the cap in play it takes only those a draw asks for ([`Queue::pop_asked`]:
+/// the cap never keeps a draw from its pipeline, whatever the workers under it are doing), and waits for one on
+/// `asked`, or `look` at most; held back by the memory, it looks again a moment later. A worker that finds itself set
+/// aside after a wake on `available` passes the wake on: the queued pipeline it was for goes to a worker that may take
+/// it (one `notify_one` from [`start`] is otherwise lost on a sleeper that cannot).
 fn next_in(
     queue: &Mutex<Queue>,
     available: &Condvar,
     asked: &Condvar,
     look: Duration,
     worker: usize,
-    works: impl Fn() -> bool,
+    takes: impl Fn(bool) -> Takes,
 ) -> Arc<Pending> {
+    /// Where the workers the memory holds back wait: nothing wakes them but the time.
+    static HELD: Condvar = Condvar::new();
     let mut queue = queue.lock().unwrap_or_else(|e| e.into_inner());
-    // Whether it waited on `asked` last: a wake there is not one meant for the whole queue, and is not passed on.
-    let mut waited_asked = false;
+    // Whether it waited elsewhere than on `available` last: a wake there is not one meant for the whole queue, and is
+    // not passed on.
+    let mut set_aside = false;
     loop {
-        if works() {
-            waited_asked = false;
+        let takes = takes(queue.has_jobs());
+        if takes == Takes::All {
+            set_aside = false;
             if let Some(p) = queue.pop(worker) {
                 return p;
             }
             queue = available.wait(queue).unwrap_or_else(|e| e.into_inner());
             continue;
         }
-        if let Some(p) = queue.pop_asked(worker) {
+        if takes == Takes::Nothing {
+            queue.done(worker);
+        } else if let Some(p) = queue.pop_asked(worker) {
             return p;
         }
-        if !waited_asked {
+        if !set_aside {
             available.notify_one();
         }
-        waited_asked = true;
-        queue = asked.wait_timeout(queue, look).unwrap_or_else(|e| e.into_inner()).0;
+        set_aside = true;
+        let (elsewhere, long) = if takes == Takes::Nothing { (&HELD, admission::LOOK) } else { (asked, look) };
+        queue = elsewhere.wait_timeout(queue, long).unwrap_or_else(|e| e.into_inner()).0;
     }
 }
 
@@ -3332,8 +3445,8 @@ fn next_in(
 ///
 /// Adapted from skuza-oss/vodka `a89d025` (GPL-3.0-or-later): `Work::for_worker`; here a worker past the cap still takes
 /// the pipelines asked for, whichever it is.
-fn works_now(worker: usize, in_play: bool, cap: usize) -> bool {
-    !in_play || worker < cap
+fn works_now(worker: usize, in_play: bool, cap: usize) -> Takes {
+    if !in_play || worker < cap { Takes::All } else { Takes::Asked }
 }
 
 /// How many workers make the pipelines no draw asks for in play ([`works_now`]), by the PC: a sixth of the
@@ -3394,10 +3507,14 @@ fn in_game_workers_for(logical: usize, raw: Option<&str>) -> (usize, bool) {
 /// Fewer on a PC with less memory ([`default_workers_for`]).
 /// `LEONIDA_PRELOAD_THREADS` (or `LEONIDA_PRELOAD_CPU`) sets the count:
 /// `low`, `medium`, `high`, `max` or a number.
-fn worker_count() -> usize {
+///
+/// Also returns the memory free now, by which fewer of them work while there is not enough of it ([`admission`]): none
+/// with a count asked for.
+fn worker_count() -> (usize, Option<admission::Fit>) {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let ram_gib = total_ram_gib();
-    let default = default_workers_for(logical, ram_gib).min(vendor_cap(amd_card()));
+    let card = compiling_for();
+    let default = default_workers_for(logical, ram_gib).min(vendor_cap(card, ram_gib));
     let env_val = std::env::var("LEONIDA_PRELOAD_THREADS")
         .or_else(|_| std::env::var("LEONIDA_PRELOAD_CPU"))
         .ok();
@@ -3410,8 +3527,8 @@ fn worker_count() -> usize {
         None => None,
     };
     let workers = asked.unwrap_or(default);
-    tracing::info!(workers, logical, ram_gib = ?ram_gib, amd = amd_card(), "host pipeline workers: started");
-    workers
+    tracing::info!(workers, logical, ram_gib = ?ram_gib, ?card, "host pipeline workers: started");
+    (workers, asked.is_none().then(admission::Fit::now))
 }
 
 /// The most driver compiles at once on an AMD card: AMD's compiler (`amdxc64.dll`) has
@@ -3419,20 +3536,67 @@ fn worker_count() -> usize {
 /// driver, not a refusal). Asked counts (`LEONIDA_PRELOAD_THREADS`) are kept as asked.
 const AMD_COMPILES: usize = 8;
 
-/// [`AMD_COMPILES`] on an AMD card (`amd`), no cap elsewhere.
-fn vendor_cap(amd: bool) -> usize {
-    if amd { AMD_COMPILES } else { usize::MAX }
+/// The most driver compiles at once on an Intel card of a PC with `ram_gib` of memory: each
+/// one of Intel's compiler (`igc-default64.dll`) takes up to 2 GB for itself. Another port saw
+/// six at once page a 16 GB PC to a standstill, and seventeen end the process. A processor's own
+/// graphics (`own_memory` false) shares that memory with the title and the compiler: two.
+/// Asked counts are kept as asked.
+// Adapted: see docs/credits.md.
+fn intel_compiles(ram_gib: Option<u64>, own_memory: bool) -> usize {
+    match ram_gib {
+        _ if !own_memory => 2,
+        Some(gb) if gb <= 16 => 3,
+        Some(gb) if gb <= 24 => 4,
+        _ => 6,
+    }
 }
 
-/// Whether this process compiles for an AMD card: the host device's adapter once it is
-/// made (an NVIDIA or Intel host is never taken for AMD, whatever else the PC holds), else
-/// the card DXGI puts first for performance (`crate::hwinfo`), as a precompile that starts
-/// its processes before any device asks.
-fn amd_card() -> bool {
-    static AMD: OnceLock<bool> = OnceLock::new();
+/// The card this process compiles for, as far as [`vendor_cap`] asks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Compiler {
+    Amd,
+    /// With memory of its own, or a processor's graphics.
+    Intel { own_memory: bool },
+    Other,
+}
+
+impl Compiler {
+    /// Of a card of `vendor` with `vram_mb` MiB of its own. (An Arc A310 has 4 GB; what a
+    /// processor's graphics keep to themselves is under 2.)
+    fn of(vendor: crate::hwinfo::Vendor, vram_mb: u64) -> Compiler {
+        match vendor {
+            crate::hwinfo::Vendor::Amd => Compiler::Amd,
+            crate::hwinfo::Vendor::Intel => Compiler::Intel { own_memory: vram_mb >= 3 << 10 },
+            _ => Compiler::Other,
+        }
+    }
+}
+
+/// [`AMD_COMPILES`] on an AMD card, [`intel_compiles`] on an Intel one, no cap elsewhere.
+fn vendor_cap(card: Compiler, ram_gib: Option<u64>) -> usize {
+    match card {
+        Compiler::Amd => AMD_COMPILES,
+        Compiler::Intel { own_memory } => intel_compiles(ram_gib, own_memory),
+        Compiler::Other => usize::MAX,
+    }
+}
+
+/// The card this process compiles for: the host device's adapter once it is made (an NVIDIA
+/// host is never taken for another, whatever else the PC holds), else the card DXGI puts
+/// first for performance (`crate::hwinfo`), as a precompile that starts its processes before
+/// any device asks.
+fn compiling_for() -> Compiler {
+    static FIRST: OnceLock<Compiler> = OnceLock::new();
     match crate::host::host_if_initialized() {
-        Some(host) => host.is_amd(),
-        None => *AMD.get_or_init(|| crate::hwinfo::detect().vendor == crate::hwinfo::Vendor::Amd),
+        Some(host) => {
+            let vendor = crate::hwinfo::Vendor::of(host.adapter_vendor_id().unwrap_or(0));
+            // (0x1022, AMD's processors' vendor id, is no graphics card's: as `Host::is_amd`.)
+            Compiler::of(vendor, host.adapter_memory() >> 20)
+        }
+        None => *FIRST.get_or_init(|| {
+            let pc = crate::hwinfo::detect();
+            Compiler::of(pc.vendor, pc.vram_mb)
+        }),
     }
 }
 
@@ -3468,7 +3632,8 @@ fn default_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
 /// its installed memory): the precompile before the title caps its
 /// processes by it (`super::precompile::compile_memory_cap`).
 pub(super) fn compile_memory_cap() -> usize {
-    memory_cap(total_ram_gib()).min(vendor_cap(amd_card()))
+    let ram_gib = total_ram_gib();
+    memory_cap(ram_gib).min(vendor_cap(compiling_for(), ram_gib))
 }
 
 /// The most workers a PC's memory lets compile at once.
@@ -3508,7 +3673,9 @@ fn workers() -> bool {
         let mut running = false;
         // Read and said here, not first under the queue's lock where the workers look at it ([`next`]).
         let _ = in_game_worker_cap();
-        for i in 0..worker_count() {
+        let (count, fit) = worker_count();
+        let (mut started, mut first) = (0, false);
+        for i in 0..count {
             let mut builder = std::thread::Builder::new().name(format!("leonida-pipelines-{i}"));
             if let Some(stack) = worker_stack() {
                 builder = builder.stack_size(stack);
@@ -3590,6 +3757,22 @@ fn workers() -> bool {
             } else {
                 WORKERS.fetch_add(1, Ordering::Relaxed);
                 running = true;
+                started += 1;
+                first |= i == 0;
+            }
+        }
+        if admission::on() {
+            match MEMORY.lock().unwrap_or_else(|e| e.into_inner()).opens(fit, started, first) {
+                Some(working) => tracing::info!(
+                    workers = working,
+                    of = started,
+                    "host pipeline workers: while the title loads, this many at first by the memory free \
+                     (LEONIDA_PIPELINE_RECOVERY)"
+                ),
+                None => tracing::warn!(
+                    of = started,
+                    "host pipeline workers: the first is not there, so none waits for memory"
+                ),
             }
         }
         running
@@ -4076,6 +4259,16 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
 mod tests {
     use super::*;
 
+    /// A long reading at the start is fed, for two minutes at most, and none is once it is over.
+    #[test]
+    fn a_title_thread_that_reads_what_earlier_runs_left_is_fed() {
+        assert!(!reading_holds(0, 500));
+        assert!(reading_holds(1, 1) && reading_holds(1_000, 31_000) && reading_holds(1_000, 120_999));
+        assert!(!reading_holds(1_000, 121_000), "a hang still ends the run");
+        assert!(reading(|| reading_holds(READING.load(Ordering::Relaxed), crate::host::now_ms())));
+        assert_eq!(READING.load(Ordering::Relaxed), 0);
+    }
+
     /// The glass prepass is left out on an AMD card unless it is one known to compile it;
     /// the switch wins on any AMD card; another card always keeps it.
     #[test]
@@ -4430,9 +4623,26 @@ mod tests {
         assert_eq!(default_workers_for(1, Some(7)), 2);
         assert_eq!(default_workers_for(4, Some(127)), 3);
         // An AMD card compiles 8 at most, whatever the PC; another card is not capped.
-        assert_eq!(default_workers_for(32, Some(127)).min(vendor_cap(true)), 8);
-        assert_eq!(default_workers_for(12, Some(15)).min(vendor_cap(true)), 4);
-        assert_eq!(default_workers_for(32, Some(127)).min(vendor_cap(false)), 24);
+        let on = |card, logical, ram| default_workers_for(logical, ram).min(vendor_cap(card, ram));
+        assert_eq!(on(Compiler::Amd, 32, Some(127)), 8);
+        assert_eq!(on(Compiler::Amd, 12, Some(15)), 4);
+        assert_eq!(on(Compiler::Other, 32, Some(127)), 24);
+        // An Intel card by the PC's memory, and its processors' own graphics by nothing.
+        let arc = Compiler::Intel { own_memory: true };
+        for (ram, most) in [(Some(15), 3), (Some(16), 3), (Some(23), 4), (Some(31), 6), (Some(127), 6), (None, 6)] {
+            assert_eq!(on(arc, 32, ram).min(6), most, "{ram:?}");
+            assert_eq!(on(Compiler::Intel { own_memory: false }, 32, ram), 2, "{ram:?}");
+        }
+    }
+
+    #[test]
+    fn the_card_compiled_for_is_known_by_its_maker_and_its_memory() {
+        use crate::hwinfo::Vendor;
+        assert_eq!(Compiler::of(Vendor::Nvidia, 8188), Compiler::Other);
+        assert_eq!(Compiler::of(Vendor::Amd, 512), Compiler::Amd);
+        assert_eq!(Compiler::of(Vendor::Intel, 4032), Compiler::Intel { own_memory: true }, "Arc A310");
+        assert_eq!(Compiler::of(Vendor::Intel, 12_216), Compiler::Intel { own_memory: true }, "Arc B580");
+        assert_eq!(Compiler::of(Vendor::Intel, 1024), Compiler::Intel { own_memory: false }, "Core Ultra 7 155H");
     }
 
     fn pending(stage: &'static str, name: &str) -> Arc<Pending> {
@@ -5669,7 +5879,7 @@ mod tests {
         // A worker past the cap (worker 5, cap 1), waiting for one asked for only: woken by the push.
         let (tx, rx) = mpsc::channel();
         let worker = std::thread::spawn(move || {
-            let taken = next_in(&Q, &AVAILABLE_T, &ASKED_T, Duration::from_secs(60), 5, || works_now(5, true, 1));
+            let taken = next_in(&Q, &AVAILABLE_T, &ASKED_T, Duration::from_secs(60), 5, |_| works_now(5, true, 1));
             let _ = taken.made.set(None);
             let _ = tx.send(());
         });
@@ -5697,7 +5907,7 @@ mod tests {
         static ASKED_T: Condvar = Condvar::new();
         let (tx, rx) = mpsc::channel();
         let worker = std::thread::spawn(move || {
-            let taken = next_in(&Q, &AVAILABLE_T, &ASKED_T, Duration::from_secs(60), 3, || works_now(3, true, 1));
+            let taken = next_in(&Q, &AVAILABLE_T, &ASKED_T, Duration::from_secs(60), 3, |_| works_now(3, true, 1));
             let _ = tx.send(taken.shaders[0].hash.clone());
         });
         std::thread::sleep(Duration::from_millis(100));
@@ -5948,8 +6158,8 @@ mod tests {
         assert_eq!(in_game_workers_for(22, Some("")), (3, false));
         // Every worker while loading, the first `cap` in play.
         for worker in 0..16 {
-            assert!(works_now(worker, false, 3));
-            assert_eq!(works_now(worker, true, 3), worker < 3);
+            assert_eq!(works_now(worker, false, 3), Takes::All);
+            assert_eq!(works_now(worker, true, 3), if worker < 3 { Takes::All } else { Takes::Asked });
         }
         assert!(worker_normal_priority(false), "loading: normal");
         assert!(!worker_normal_priority(true), "in play: below normal");
@@ -5991,7 +6201,7 @@ mod tests {
         // Worker 0 (under the cap of 1) is not here: busy elsewhere. Worker 1 is past it, in play.
         let w1 = std::thread::spawn(move || {
             for _ in 0..2 {
-                let p = next_in(&Q, &AVAILABLE_T, &ASKED_T, Duration::from_millis(50), 1, || works_now(1, true, 1));
+                let p = next_in(&Q, &AVAILABLE_T, &ASKED_T, Duration::from_millis(50), 1, |_| works_now(1, true, 1));
                 let _ = tx.send(p.shaders[0].hash.clone());
             }
         });
@@ -6016,6 +6226,48 @@ mod tests {
         w1.join().unwrap();
     }
 
+    /// A worker the memory holds back takes nothing, asked for or not, passes the wake it took on to one that works,
+    /// and goes on by itself once there is memory again.
+    #[test]
+    fn a_worker_held_back_by_the_memory_leaves_its_wake_to_another_and_comes_back_by_itself() {
+        use std::sync::mpsc;
+        static Q: Mutex<Queue> = Mutex::new(Queue::new());
+        static AVAILABLE_T: Condvar = Condvar::new();
+        static ASKED_T: Condvar = Condvar::new();
+        static SHORT_T: AtomicBool = AtomicBool::new(false);
+        let spawn = |worker: usize, tx: mpsc::Sender<(usize, String)>| {
+            std::thread::spawn(move || {
+                let takes = move |waiting: bool| {
+                    if waiting && worker != 0 && SHORT_T.load(Ordering::SeqCst) { Takes::Nothing } else { Takes::All }
+                };
+                let p = next_in(&Q, &AVAILABLE_T, &ASKED_T, Duration::from_secs(60), worker, takes);
+                let _ = tx.send((worker, p.shaders[0].hash.clone()));
+            })
+        };
+        let (tx, rx) = mpsc::channel();
+        let w1 = spawn(1, tx.clone());
+        std::thread::sleep(Duration::from_millis(50));
+        let w0 = spawn(0, tx.clone());
+        std::thread::sleep(Duration::from_millis(50));
+        SHORT_T.store(true, Ordering::SeqCst);
+        {
+            // One wake: worker 1 waited first.
+            let mut q = Q.lock().unwrap();
+            q.push(&pending("pixel", "first"), QUEUED);
+            AVAILABLE_T.notify_one();
+        }
+        let (worker, name) = rx.recv_timeout(Duration::from_secs(5)).expect("the first worker takes it");
+        assert_eq!((worker, name.as_str()), (0, "first"));
+        w0.join().unwrap();
+        push_and_wake(&mut Q.lock().unwrap(), &AVAILABLE_T, &ASKED_T, &pending("pixel", "second"), REQUESTED);
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "held back, asked for or not");
+        SHORT_T.store(false, Ordering::SeqCst);
+        let (worker, name) = rx.recv_timeout(Duration::from_secs(5)).expect("it goes on by itself");
+        assert_eq!((worker, name.as_str()), (1, "second"));
+        w1.join().unwrap();
+        assert!(!Q.lock().unwrap().has_jobs());
+    }
+
     /// A wake meant for the whole queue that lands on a worker past the cap is passed on to one under it; a
     /// worker past the cap takes every pipeline again once play ends, within its look.
     #[test]
@@ -6027,7 +6279,7 @@ mod tests {
         static IN_PLAY_T: AtomicBool = AtomicBool::new(false);
         let spawn = |worker: usize, tx: mpsc::Sender<(usize, String)>| {
             std::thread::spawn(move || {
-                let works = move || works_now(worker, IN_PLAY_T.load(Ordering::SeqCst), 1);
+                let works = move |_| works_now(worker, IN_PLAY_T.load(Ordering::SeqCst), 1);
                 let p = next_in(&Q, &AVAILABLE_T, &ASKED_T, Duration::from_millis(50), worker, works);
                 let _ = tx.send((worker, p.shaders[0].hash.clone()));
             })

@@ -62,7 +62,7 @@ afterEach(() => {
   Reflect.deleteProperty(HTMLElement.prototype, 'scrollTo')
 })
 
-/** The app on a test backend, on its Console page (the intro is skipped when motion is on). */
+/** The app on a test backend, on its Log page (the intro is skipped when motion is on). */
 async function open(reduced = true) {
   backend = testBackend()
   render(App, {
@@ -72,10 +72,10 @@ async function open(reduced = true) {
       stores = s
     },
   })
-  const tab = await screen.findByRole('tab', { name: 'Console' })
+  const tab = await screen.findByRole('tab', { name: 'Log' })
   if (!reduced) await fireEvent.pointerDown(screen.getByTestId('intro'))
   await fireEvent.click(tab)
-  await screen.findByRole('heading', { name: 'Console' })
+  await screen.findByRole('heading', { name: 'Log' })
 }
 
 const lines = (n: number, text = 'line', source = 'stdout') =>
@@ -100,8 +100,8 @@ async function append(batch: { source: string; text: string }[], kind: 'play' | 
 describe('head', () => {
   test('the page title sits in a word mask, so it can rise as the mockup does', async () => {
     await open()
-    const heading = screen.getByRole('heading', { level: 2, name: 'Console' })
-    expect([...heading.querySelectorAll('.w > span')].map((w) => w.textContent)).toEqual(['Console'])
+    const heading = screen.getByRole('heading', { level: 2, name: 'Log' })
+    expect([...heading.querySelectorAll('.w > span')].map((w) => w.textContent)).toEqual(['Log'])
   })
 })
 
@@ -318,7 +318,7 @@ describe('follow', () => {
 describe('the log region', () => {
   test('is a log named for readers, silent (the lines are many) and reachable by keyboard for scrolling', async () => {
     await open()
-    const box = screen.getByRole('log', { name: 'Console log' })
+    const box = screen.getByRole('log', { name: 'Output of the game and of Mandy' })
     expect(box).toBe(logBox())
     expect(box).toHaveAttribute('aria-live', 'off')
     expect(box).toHaveAttribute('tabindex', '0')
@@ -332,7 +332,7 @@ describe('the log region', () => {
 })
 
 describe('the buffer in the view', () => {
-  /** The app on another page, with lines already in the buffer, then the Console page opened. */
+  /** The app on another page, with lines already in the buffer, then the Log page opened. */
   async function openFilled(n: number) {
     backend = testBackend()
     render(App, {
@@ -342,10 +342,10 @@ describe('the buffer in the view', () => {
         stores = s
       },
     })
-    const tab = await screen.findByRole('tab', { name: 'Console' })
+    const tab = await screen.findByRole('tab', { name: 'Log' })
     stores.console.append(lines(n), 'play')
     await fireEvent.click(tab)
-    await screen.findByRole('heading', { name: 'Console' })
+    await screen.findByRole('heading', { name: 'Log' })
   }
 
   test('a page opened on a buffer that is already full starts at its end, with no jump button', async () => {
@@ -499,8 +499,8 @@ describe('language', () => {
         stores = s
       },
     })
-    await fireEvent.click(await screen.findByRole('tab', { name: 'Console' }))
-    await screen.findByRole('heading', { name: 'Console' })
+    await fireEvent.click(await screen.findByRole('tab', { name: 'Journal' }))
+    await screen.findByRole('heading', { name: 'Journal' })
     expect(screen.getByRole('button', { name: 'Copier' })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Effacer' })).toBeInTheDocument()
     expect(screen.getByRole('switch', { name: 'Suivre les nouvelles lignes' })).toBeInTheDocument()

@@ -20,7 +20,9 @@
 //! displaced bytes (whole instructions, five bytes or more, from the
 //! disassembly of the one build the hook is for), and they are compared
 //! with the image before anything is written, so another build is refused
-//! and not broken. A moved instruction needs one thing changed, a
+//! and not broken. The title's are named by their length and hash
+//! (`leonida_core::title_code::Code`), and the ones moved are the ones read
+//! there. A moved instruction needs one thing changed, a
 //! RIP-relative displacement, and the caller says where those lie.
 //! Relative branches and calls cannot be displaced, nor can instructions
 //! another branch of the function jumps to.
@@ -28,6 +30,7 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use leonida_core::title_code::Expected;
 use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, VirtualProtect};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -56,6 +59,8 @@ pub enum DetourError {
     Length(usize),
     #[error("a displacement at {0} is not inside the displaced bytes")]
     Displacement(usize),
+    #[error("the call at {0:#x} cannot be written in one go while the title runs")]
+    Split(usize),
     #[error("the code at {0:#x} is not the code the hook was written for")]
     OtherCode(usize),
     #[error("no free page near {0:#x}")]
@@ -64,6 +69,8 @@ pub enum DetourError {
     Reach(usize),
     #[error("the code at {0:#x} cannot be made writable")]
     Protect(usize),
+    #[error("a thread of the title stayed in the code at {0:#x}")]
+    Busy(usize),
 }
 
 /// Puts `hook` in place of the function at `target`, whose first bytes are
@@ -81,7 +88,7 @@ pub enum DetourError {
 /// write over them is not atomic: detours go in before the title runs).
 pub unsafe fn detour(
     target: usize,
-    displaced: &[u8],
+    displaced: &(impl Expected + ?Sized),
     rip_relative: &[usize],
     hook: usize,
     original: &AtomicUsize,
@@ -93,12 +100,12 @@ pub unsafe fn detour(
 unsafe fn detour_in(
     pages_pool: &Mutex<Vec<(usize, usize)>>,
     target: usize,
-    displaced: &[u8],
+    displaced: &(impl Expected + ?Sized),
     rip_relative: &[usize],
     hook: usize,
     original: &AtomicUsize,
 ) -> Result<(), DetourError> {
-    let len = displaced.len();
+    let len = displaced.length();
     if !(5..=MAX_DISPLACED).contains(&len) {
         return Err(DetourError::Length(len));
     }
@@ -106,9 +113,7 @@ unsafe fn detour_in(
         return Err(DetourError::Displacement(at));
     }
     // SAFETY: mapped code, by contract.
-    if unsafe { std::slice::from_raw_parts(target as *const u8, len) } != displaced {
-        return Err(DetourError::OtherCode(target));
-    }
+    let displaced = unsafe { displaced.read(target) }.ok_or(DetourError::OtherCode(target))?;
     let mut pages = pages_pool.lock().unwrap_or_else(|e| e.into_inner());
     let serves = |&(page, used): &(usize, usize)| page.abs_diff(target) <= REACH && used + SLOT <= PAGE;
     let index = match pages.iter().position(serves) {
@@ -126,7 +131,7 @@ unsafe fn detour_in(
     let mut code = Vec::with_capacity(SLOT);
     code.extend_from_slice(&JUMP);
     code.extend_from_slice(&(hook as u64).to_le_bytes());
-    code.extend_from_slice(displaced);
+    code.extend_from_slice(&displaced);
     for &at in rip_relative {
         // The operand is where it was; the instruction is not.
         let field = JUMP_LEN + at;
@@ -239,13 +244,13 @@ fn reach(target: usize, hook: usize) -> Result<i32, DetourError> {
 /// and does all the function did that its callers rely on, and lives as long
 /// as the process; no thread is executing those bytes (replacements go in
 /// before the title runs).
-pub unsafe fn replace(target: usize, entry: &[u8], hook: usize) -> Result<(), DetourError> {
-    let len = entry.len();
+pub unsafe fn replace(target: usize, entry: &(impl Expected + ?Sized), hook: usize) -> Result<(), DetourError> {
+    let len = entry.length();
     if !(5..=MAX_DISPLACED).contains(&len) {
         return Err(DetourError::Length(len));
     }
     // SAFETY: mapped code, by contract.
-    if unsafe { std::slice::from_raw_parts(target as *const u8, len) } != entry {
+    if unsafe { entry.read(target) }.is_none() {
         return Err(DetourError::OtherCode(target));
     }
     let jump = reach(target, hook)?;
@@ -296,6 +301,73 @@ pub unsafe fn call_site(target: usize, old: &[u8; 5], hook: usize) -> Result<(),
     unsafe { patch(target, old, &new) }
 }
 
+/// [`call_site`] for a direct jump (`E9`), as a function ends in another's
+/// call: `hook` has the signature of the function it named, and returns to that
+/// function's caller.
+///
+/// # Safety
+/// As [`call_site`], of a jump.
+pub unsafe fn jump_site(target: usize, old: &[u8; 5], hook: usize) -> Result<(), DetourError> {
+    // SAFETY: mapped code, by contract.
+    if old[0] != 0xE9 || unsafe { std::slice::from_raw_parts(target as *const u8, 5) } != old {
+        return Err(DetourError::OtherCode(target));
+    }
+    let to = reach(target, hook)?;
+    let mut new = *old;
+    new[1..].copy_from_slice(&to.to_le_bytes());
+    // SAFETY: as this function's contract.
+    unsafe { patch(target, old, &new) }
+}
+
+/// Aims the conditional jump at `target` (the six bytes `old`: `0F 8x` and
+/// a 32-bit displacement) at `hook`, through a relay of ours when `hook` is
+/// out of its reach; the condition is the instruction's own. On an error the
+/// code is as it was.
+///
+/// # Safety
+/// `target` is a near conditional jump in mapped code whose bytes are `old`;
+/// `hook` may be jumped to there (it continues the title's code with every
+/// register and the stack as they were) and lives as long as the process; no
+/// thread is executing those bytes (they go in before the title runs).
+pub unsafe fn branch_site(target: usize, old: &[u8; 6], hook: usize) -> Result<(), DetourError> {
+    if old[0] != 0x0F || old[1] & 0xF0 != 0x80 {
+        return Err(DetourError::OtherCode(target));
+    }
+    // SAFETY: mapped code, by contract.
+    if unsafe { std::slice::from_raw_parts(target as *const u8, 6) } != old {
+        return Err(DetourError::OtherCode(target));
+    }
+    // The displacement counts from the end of the six bytes, as `reach`'s
+    // from the end of five bytes at `target + 1`.
+    let to = reach(target + 1, hook)?;
+    let mut new = *old;
+    new[2..].copy_from_slice(&to.to_le_bytes());
+    // SAFETY: as this function's contract.
+    unsafe { patch(target, old, &new) }
+}
+
+/// [`call_site`] while the title runs: other threads may be executing the call, so its five bytes
+/// change in one 16-byte exchange (a thread fetches the old call or the new one, never a mix), and
+/// a call that crosses a 16-byte boundary is refused. On an error the code is as it was.
+///
+/// # Safety
+/// `target` is a direct call in mapped code whose bytes are `old`; `hook` may be called there from
+/// any thread and lives as long as the process.
+pub unsafe fn call_site_live(target: usize, old: &[u8; 5], hook: usize) -> Result<(), DetourError> {
+    if (target & 15) + old.len() > 16 || !std::arch::is_x86_feature_detected!("cmpxchg16b") {
+        return Err(DetourError::Split(target));
+    }
+    // SAFETY: mapped code, by contract.
+    if old[0] != 0xE8 || unsafe { std::slice::from_raw_parts(target as *const u8, 5) } != old {
+        return Err(DetourError::OtherCode(target));
+    }
+    let to = reach(target, hook)?;
+    let mut new = *old;
+    new[1..].copy_from_slice(&to.to_le_bytes());
+    // SAFETY: as this function's contract; the call lies in one 16-byte line.
+    unsafe { crate::live_patch::exchange(target, old, &new) }
+}
+
 /// `len` zeroed, writable bytes of ours that a 32-bit displacement in code
 /// near `target` reaches, for a table of the title's moved out of its
 /// image ([`patch`] then aims the instructions that address it). Never
@@ -311,15 +383,15 @@ pub fn near_data(target: usize, len: usize) -> Result<usize, DetourError> {
 /// `target` is mapped code whose bytes `old` are whole instructions, and
 /// `new` is code that may stand there; no thread is executing those bytes
 /// (patches go in before the title runs).
-pub unsafe fn patch(target: usize, old: &[u8], new: &[u8]) -> Result<(), DetourError> {
-    let len = old.len();
+pub unsafe fn patch(target: usize, old: &(impl Expected + ?Sized), new: &[u8]) -> Result<(), DetourError> {
+    let len = old.length();
     if len == 0 || new.len() != len {
         return Err(DetourError::Length(new.len()));
     }
     // SAFETY: mapped code, by contract; made writable for the write and
     // given its protection back.
     unsafe {
-        if std::slice::from_raw_parts(target as *const u8, len) != old {
+        if old.read(target).is_none() {
             return Err(DetourError::OtherCode(target));
         }
         let mut before = 0u32;
@@ -333,6 +405,27 @@ pub unsafe fn patch(target: usize, old: &[u8], new: &[u8]) -> Result<(), DetourE
     Ok(())
 }
 
+/// [`patch`] of the bytes from `at` on alone: `with` over them, the rest of `old` as it stands.
+///
+/// # Safety
+/// As [`patch`], for the bytes that come out of it.
+pub unsafe fn patch_part(
+    target: usize,
+    old: &(impl Expected + ?Sized),
+    at: usize,
+    with: &[u8],
+) -> Result<(), DetourError> {
+    if at + with.len() > old.length() {
+        return Err(DetourError::Displacement(at));
+    }
+    // SAFETY: mapped code, by contract.
+    let was = unsafe { old.read(target) }.ok_or(DetourError::OtherCode(target))?;
+    let mut new = was.clone();
+    new[at..at + with.len()].copy_from_slice(with);
+    // SAFETY: this function's contract.
+    unsafe { patch(target, &was, &new) }
+}
+
 /// Puts `stub` (position-independent code that ends in `ret` and leaves
 /// every register the title's code at `target` still needs) in a page of
 /// ours near `target` and writes a call to it over the instructions `old`
@@ -344,7 +437,7 @@ pub unsafe fn patch(target: usize, old: &[u8], new: &[u8]) -> Result<(), DetourE
 /// `target` is mapped code whose bytes `old` are whole instructions that no
 /// branch enters but at their first; `stub` may run in their place; no
 /// thread is executing those bytes (stubs go in before the title runs).
-pub unsafe fn call_stub(target: usize, old: &[u8], stub: &[u8]) -> Result<(), DetourError> {
+pub unsafe fn call_stub(target: usize, old: &(impl Expected + ?Sized), stub: &[u8]) -> Result<(), DetourError> {
     // SAFETY: forwarded from `call_stub`'s safety contract.
     unsafe { call_stub_in(&PAGES, target, old, stub) }
 }
@@ -352,17 +445,17 @@ pub unsafe fn call_stub(target: usize, old: &[u8], stub: &[u8]) -> Result<(), De
 unsafe fn call_stub_in(
     pages_pool: &Mutex<Vec<(usize, usize)>>,
     target: usize,
-    old: &[u8],
+    old: &(impl Expected + ?Sized),
     stub: &[u8],
 ) -> Result<(), DetourError> {
-    if !(5..=MAX_DISPLACED).contains(&old.len()) {
-        return Err(DetourError::Length(old.len()));
+    if !(5..=MAX_DISPLACED).contains(&old.length()) {
+        return Err(DetourError::Length(old.length()));
     }
     if stub.is_empty() || stub.len() > SLOT {
         return Err(DetourError::Length(stub.len()));
     }
     // SAFETY: mapped code, by contract.
-    if unsafe { std::slice::from_raw_parts(target as *const u8, old.len()) } != old {
+    if unsafe { old.read(target) }.is_none() {
         return Err(DetourError::OtherCode(target));
     }
     let mut pages = pages_pool.lock().unwrap_or_else(|e| e.into_inner());
@@ -380,7 +473,7 @@ unsafe fn call_stub_in(
     let (page, used) = pages[index];
     let at = page + used;
     let to = i32::try_from(at as i64 - (target + 5) as i64).map_err(|_| DetourError::Reach(at))?;
-    let mut new = vec![0x90u8; old.len()];
+    let mut new = vec![0x90u8; old.length()];
     new[0] = 0xE8;
     new[1..5].copy_from_slice(&to.to_le_bytes());
     // SAFETY: our page, executable whenever code in it can run.
@@ -407,6 +500,33 @@ mod tests {
         CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE,
         MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile, VirtualAlloc, VirtualFree,
     };
+
+    /// A function that ends in a jump to another then ends in the hook, whose
+    /// answer is its caller's; another jump, or a call there, is refused.
+    #[test]
+    fn a_jump_at_a_functions_end_goes_to_the_hook() {
+        extern "system" fn hook(a: u64) -> u64 {
+            a + 7
+        }
+        // SAFETY: new memory; the bytes are whole instructions: a jump to 16
+        // bytes on, and there `mov eax, 1; ret`.
+        unsafe {
+            let page = VirtualAlloc(std::ptr::null(), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE) as usize;
+            assert_ne!(page, 0);
+            let old = [0xE9, 11, 0, 0, 0];
+            std::ptr::copy_nonoverlapping(old.as_ptr(), page as *mut u8, 5);
+            std::ptr::copy_nonoverlapping([0xB8, 1, 0, 0, 0, 0xC3].as_ptr(), (page + 16) as *mut u8, 6);
+            let title: extern "system" fn(u64) -> u64 = std::mem::transmute(page);
+            assert_eq!(title(5), 1);
+            let hook = hook as *const () as usize;
+            assert!(jump_site(page, &[0xE9, 12, 0, 0, 0], hook).is_err(), "another jump");
+            assert!(jump_site(page, &[0xE8, 11, 0, 0, 0], hook).is_err(), "no jump");
+            assert_eq!(title(5), 1);
+            jump_site(page, &old, hook).expect("aimed at the hook");
+            assert_eq!(title(5), 12);
+            VirtualFree(page as *mut _, 0, MEM_RELEASE);
+        }
+    }
 
     #[test]
     fn detour_failed_target_protect_leaves_original_and_pages_unchanged() {
@@ -645,6 +765,41 @@ mod tests {
                 assert_ne!(VirtualFree(page as *mut _, 0, MEM_RELEASE), 0);
             }
             assert_ne!(VirtualFree(mem, 0, MEM_RELEASE), 0);
+        }
+    }
+
+    /// The call goes to the hook while another thread keeps calling, and a call across a 16-byte
+    /// boundary is refused.
+    #[test]
+    fn a_call_is_redirected_while_a_thread_runs_it() {
+        extern "system" fn hook() -> u32 {
+            7
+        }
+        // At 0: sub rsp, 28h; call +7 (to 10h); add rsp, 28h; ret. At 10h: mov eax, 5; ret.
+        let mut code = [0xCCu8; 0x40];
+        code[..14].copy_from_slice(&[0x48, 0x83, 0xEC, 0x28, 0xE8, 7, 0, 0, 0, 0x48, 0x83, 0xC4, 0x28, 0xC3]);
+        code[0x10..0x16].copy_from_slice(&[0xB8, 5, 0, 0, 0, 0xC3]);
+        code[0x2D..0x32].copy_from_slice(&[0xE8, 0, 0, 0, 0]);
+        // SAFETY: a private page made executable, called at its start, and left mapped (the relay
+        // page that names the hook is the process's for good).
+        unsafe {
+            let mem = VirtualAlloc(std::ptr::null(), PAGE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            assert!(!mem.is_null());
+            std::ptr::copy_nonoverlapping(code.as_ptr(), mem.cast::<u8>(), code.len());
+            let mut old = 0u32;
+            assert_ne!(VirtualProtect(mem, PAGE, PAGE_EXECUTE_READ, &mut old), 0);
+            let func: extern "system" fn() -> u32 = std::mem::transmute(mem);
+            assert_eq!(func(), 5);
+            let other = std::thread::spawn(move || while func() != 7 {});
+            let (at, call) = (mem as usize, [0xE8, 7, 0, 0, 0]);
+            let hook = hook as extern "system" fn() -> u32 as usize;
+            assert!(call_site_live(at + 0x2D, &[0xE8, 0, 0, 0, 0], hook).is_err());
+            assert!(call_site_live(at + 4, &[0xE8, 8, 0, 0, 0], hook).is_err());
+            assert_eq!(func(), 5, "refused: the code is as it was");
+            call_site_live(at + 4, &call, hook).expect("redirected");
+            other.join().expect("the other thread saw one call or the other");
+            assert_eq!(func(), 7);
+            assert!(call_site_live(at + 4, &call, hook).is_err(), "not twice");
         }
     }
 }

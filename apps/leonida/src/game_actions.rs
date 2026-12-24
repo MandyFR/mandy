@@ -22,7 +22,14 @@
 //!   `action <menu id>` (a menu action, such as `action weapons.all`) and
 //!   `native <0x hash> [slots]` (any native, its results into the log: the arguments are the asker's).
 //!   `menu <menu id> [value]` gives any item of the menu a value as its keys would, `check` logs the items that
-//!   cannot be done.
+//!   cannot be done. `online <host|host:<port>|join:<invitation>|invite|leave|status>` hosts, joins or leaves a
+//!   session as F1's Online tab would (with its name), and logs the session in one line, `***` for its invitation; `online share` logs what the
+//!   players made appear, `online share:see:<0|1>` hides or shows the others', `online share:all:<0|1>` is « share
+//!   everything », `online share:door` pushes the nearest free door, and `online together:<...>` does what the F4 menu's page of that name does. `fgsep <metres|0>`,
+//!   `fgdilated <0|1>` and `fgformats <0|1>` change what DLSS frame generation is told while the game runs, in place
+//!   of `LEONIDA_FG_SEPARATION` (0: DLSS-G's own), `LEONIDA_FG_DILATED` and `LEONIDA_FG_FORMATS`, to compare its
+//!   pictures within one run; these and `menu world.empty <0|1>` a mod can ask for too, with
+//!   `LEONIDA_GAME_ACTIONS=1` ([`test_command`]).
 //! - `LEONIDA_GAME_ACTIONS_FILE=<path>` does the lines added to that file as they come, the same commands.
 //! - `LEONIDA_GAME_ACTIONS_WARP=1` lets a teleport write the ped's position on the title's thread: an
 //!   experiment, the title's own function for moving a ped was not found.
@@ -36,6 +43,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use leonida_core::title_code::Code;
 use leonida_loader::game_actions::{self as places, Site, Sites};
 use leonida_loader::natives::{self, Natives};
 use leonida_menu::model::Value;
@@ -45,8 +53,10 @@ use crate::player::mem;
 
 mod effects;
 mod flight;
+pub mod online;
 mod peds;
 mod placed;
+mod together;
 mod weapons;
 mod world;
 
@@ -281,6 +291,71 @@ const PLAYER_PED_ID: u64 = 0x6471_F11F_F69D_8A77;
 /// Not called here (asked for any model it reads through a null for some vehicles): its handler is read for the
 /// function that gives an entity's reference ([`reference_of_entity`]).
 const GET_CLOSEST_VEHICLE: u64 = 0xC9BA_E7E4_AD0B_A2FC;
+/// IS_VEHICLE_SIREN_ON: its code gives a script reference's object and where the object keeps its id.
+const IS_VEHICLE_SIREN_ON: u64 = 0x2BD8_340A_7E06_12F6;
+
+/// The code of IS_VEHICLE_SIREN_ON that its calls are found by, each the first of its kind where it is looked for.
+struct SirenCode {
+    /// In the handler: the entity is copied for the handler's own call, and that call's opcode.
+    copy: Code,
+    /// In what it calls: the address of a local in the first argument, and the opcode of the call that gives the
+    /// entity's object.
+    entity: Code,
+    /// After that: the id is read from the object, at the 32-bit offset that follows; then the call that gives the
+    /// siren's component from it.
+    id: Code,
+}
+
+const SIREN: SirenCode = SirenCode {
+    copy: Code::new(5, 0x0286_628a_e9b8_1c9a),
+    entity: Code::new(6, 0xa673_57bc_0745_8f86),
+    id: Code::new(2, 0x0a03_9607_b676_19c6),
+};
+
+impl SirenCode {
+    /// [`Game::entity_lookup`] from the handler at `handler`: `read` gives so many bytes of the title at an address,
+    /// `inside` says whether an address is in its image.
+    fn read(
+        &self,
+        handler: usize,
+        read: impl Fn(usize, usize) -> Option<Vec<u8>>,
+        inside: impl Fn(usize) -> bool,
+    ) -> Result<(usize, usize, usize), String> {
+        const CALL: u8 = 0xe8;
+        // Where the call whose opcode is at `op` of `code`, which is at `from`, goes.
+        let rel = |code: &[u8], from: usize, op: usize| -> Option<usize> {
+            let d = i32::from_le_bytes(code.get(op + 1..op + 5)?.try_into().ok()?);
+            Some((from + op + 5).wrapping_add_signed(d as isize)).filter(|a| inside(*a))
+        };
+        let code = read(handler, 0x60).ok_or("IS_VEHICLE_SIREN_ON: not readable")?;
+        if matches!(code[0], 0xe9 | 0xff) {
+            return Err("IS_VEHICLE_SIREN_ON is hooked".into());
+        }
+        let at = self.copy.find(&code).ok_or("the siren native has changed")? + self.copy.length();
+        let inner = rel(&code, handler, at - 1).ok_or("the siren native has changed")?;
+        let code = read(inner, 0x40).ok_or("the siren code is not readable")?;
+        let at = self.entity.find(&code[..0x36]).ok_or("the siren code has changed")? + self.entity.length();
+        let lookup = rel(&code, inner, at - 1).ok_or("the siren code has changed")?;
+        let from = at + 4;
+        let after = &code[from..(from + 0x20).min(code.len())];
+        let read_id = self.id.find(after).ok_or("the siren code has changed")? + self.id.length();
+        let id = after
+            .get(read_id..read_id + 4)
+            .filter(|_| after.get(read_id + 4) == Some(&CALL))
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap_or_default()) as usize)
+            .filter(|id| *id < 0x1000)
+            .ok_or("the siren code has changed")?;
+        // The call after it: the vehicle's lights component (siren, indicators, headlights), from its id.
+        let lights = rel(&code, inner, from + read_id + 4).ok_or("the siren code has changed")?;
+        Ok((lookup, id, lights))
+    }
+}
+
+/// Not a native of the title: Mandy's own call a script makes as a native (`leonida.natives`), with a vehicle's
+/// two slots: its gearbox and engine ([`Game::vehicle_dash`]). "LEONDASH" in ASCII.
+pub const VEHICLE_DASH: u64 = 0x4C45_4F4E_4441_5348;
+/// Mandy's own: 256 bytes of a vehicle's lights component, read only ([`Game::lights_dump`]). "LEONLITE" in ASCII.
+pub const LIGHTS_DUMP: u64 = 0x4C45_4F4E_4C49_5445;
 const SET_ENTITY_INVINCIBLE: u64 = 0x3BD9_0347_5A3C_78C9;
 /// SET_ENTITY_COORDS: an entity's reference (two slots), a place as four packed floats (two slots), three axis
 /// flags, a flag to clear the area, and a float; the database has it go to the title's teleport. CLEAR_PLAYER_WANTED_LEVEL:
@@ -322,6 +397,8 @@ enum SpawnStep {
     /// its watchdog ended the game (two autopilot benches on a 4070 Laptop, 13/12/2026: no frame for 20 s, the
     /// thread inside the title's spawn, then the watchdog's write to 0).
     GiveUp,
+    /// The title's spawn was called [`SPAWN_CALLS`] times and no vehicle came of it: given up too.
+    NotMade,
 }
 
 /// A spawn the title's thread has taken and that waits for its model, from the update it was asked at.
@@ -334,25 +411,31 @@ struct SpawnWait {
     /// Whether REQUEST_MODEL was called for it; if not, it spawns at once, as before it waited (no such wait is
     /// made now: a model that cannot be asked for or waited on is not spawned, [`model_asked`]).
     requested: bool,
-    /// `Some` for the one time a spawn that made nothing at once is looked at again ([`SPAWN_RETRY_AFTER`] updates
-    /// after `asked_at`).
+    /// `Some` once the title's spawn was called for it, until its vehicle is there: looked at every update, and the
+    /// spawns behind it wait. Called again before that, the title's spawn made a second vehicle and forgot the
+    /// first, which stayed in the air with nobody in it (cpt13, 23/12/2026: seven spawns within 60 updates).
     retry: Option<Retry>,
 }
 
-/// What a spawn looked at again keeps from its first call.
+/// What a spawn whose vehicle is being made keeps from the call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Retry {
-    /// The id the title kept when the first call made nothing at once (`None` when it could not be read).
+    /// The id the title kept when it was called (`None` when it could not be read).
     kept: Option<u32>,
-    /// Whether the player was in a vehicle at the first call (what the placing goes by).
-    was_in: bool,
+    /// How many times the title's spawn was called for it.
+    calls: u8,
 }
 
 impl SpawnWait {
     /// `loaded`: what HAS_MODEL_LOADED answered at update `frame` (at `now`), `None` when it could not be asked.
     fn step(&self, loaded: Option<bool>, frame: u64, now: Instant) -> SpawnStep {
-        if self.retry.is_some() && self.waited(frame) < SPAWN_RETRY_AFTER {
-            return SpawnStep::Wait;
+        if let Some(retry) = self.retry {
+            if self.waited(frame) < SPAWN_RETRY_AFTER {
+                return SpawnStep::Wait;
+            }
+            if retry.calls >= SPAWN_CALLS {
+                return SpawnStep::NotMade;
+            }
         }
         match loaded {
             Some(true) => SpawnStep::Spawn { loaded: true },
@@ -380,17 +463,36 @@ impl SpawnWait {
 /// (the last one made is the vehicle a script reads).
 static SPAWN_WAITS: Mutex<VecDeque<SpawnWait>> = Mutex::new(VecDeque::new());
 
-/// How many updates after a spawn that made nothing at once it is looked at again. The title's spawn can make its
-/// vehicle some updates after the call: on 1.0.2.1 the first spawn after a vehicle a script spawned, any model, left
-/// the kept id unchanged right after the call and changed it within 30 updates. Changed by then, it was made late;
-/// still the same, the title's spawn is asked again, once.
-const SPAWN_RETRY_AFTER: u64 = 30;
+/// How many updates the title has to make a vehicle before its spawn is called again. On 1.0.2.1 it makes it 5 to 7
+/// updates after the call (40 spawns of cpt13, 23/12/2026), the vehicle spawned before gone at once: long past that,
+/// so that no second one is asked while the first is being made.
+const SPAWN_RETRY_AFTER: u64 = 90;
+
+/// How many times the title's spawn is called for one spawn, at most.
+const SPAWN_CALLS: u8 = 2;
 
 /// The id the title keeps when it has no spawned vehicle (the low 17 bits all set).
 const NO_SPAWNED: u32 = 0x1FFFF;
 
-/// Whether the vehicle there is one the first call made late: the id kept when it made nothing at once (`retry`)
-/// changed since, to a vehicle's (not to "none", as when the vehicle before only went away).
+/// The update after the last call of the title's spawn (0: none was made).
+static SPAWN_CALLED: AtomicU64 = AtomicU64::new(0);
+/// How many updates online play leaves the world alone after a spawn, at least, and at most while the title keeps
+/// "none" for its vehicle. The spawn takes away the vehicle before (which the player may sit in) and makes the new one
+/// over some updates; the session's step, which looks at every vehicle around, read the velocity of one that was
+/// neither there nor gone, and the title stopped.
+const SPAWN_SETTLES: std::ops::Range<u64> = 5..90;
+
+/// Whether online play waits at update `frame` for a spawn called just before the update `called` (0: none) to settle,
+/// `kept` the id the title keeps for its vehicle.
+fn spawn_settling(called: u64, frame: u64, kept: Option<u32>) -> bool {
+    let since = frame.saturating_sub(called);
+    called != 0
+        && (since < SPAWN_SETTLES.start
+            || since < SPAWN_SETTLES.end && kept.is_some_and(|id| id & NO_SPAWNED == NO_SPAWNED))
+}
+
+/// Whether the vehicle there is the one a call was for: the id kept then (`retry`) changed since, to a vehicle's
+/// (not to "none", as when the vehicle before only went away).
 fn made_late(retry: Option<Retry>, now: Option<u32>) -> bool {
     match (retry.and_then(|r| r.kept), now) {
         (Some(kept), Some(now)) => now != kept && now & NO_SPAWNED != NO_SPAWNED,
@@ -401,11 +503,11 @@ fn made_late(retry: Option<Retry>, now: Option<u32>) -> bool {
 /// What one take of a spawn came to.
 #[derive(Debug, PartialEq)]
 enum Taken {
-    /// The first call made it late: the title's spawn was not called again.
+    /// It is there, made since the call: the title's spawn was not called again.
     Late,
-    /// The title's spawn was called and made it.
+    /// The title's spawn was called and it was there at once (or its id does not read: taken as there).
     Made,
-    /// The title's spawn was called and made nothing at once; the id it kept.
+    /// The title's spawn was called, its vehicle is not there yet; the id kept before.
     Nothing { kept: Option<u32> },
 }
 
@@ -420,21 +522,15 @@ fn take_spawn(retry: Option<Retry>, before: Option<u32>, call: impl FnOnce() -> 
     }
 }
 
-/// Whether the placing goes by the player being in a vehicle: in one now (`in_now`), or at the first call of a
-/// spawn looked at again (got in since, the vehicle is not put over theirs; got out since, it is placed as asked).
-fn was_in_vehicle(retry: Option<Retry>, in_now: impl FnOnce() -> bool) -> bool {
-    retry.is_some_and(|r| r.was_in) || in_now()
-}
-
 /// Whether the model a spawn asked for is let go once it was taken: not while it is still to be looked at again.
 fn lets_model_go(wait: &SpawnWait, asked_again: bool) -> bool {
     wait.requested && !asked_again
 }
 
-/// A spawn the title's spawn made nothing for at once, `retry` what its first call keeps: put first in the list again, to be looked
-/// at again [`SPAWN_RETRY_AFTER`] updates after `frame` (its waits counted from `frame` and `now`), and counted pending again (it was counted down when taken),
-/// so the spawns asked after it keep their order and the placing waits for it. False when it was already asked
-/// again: given up, nothing changed.
+/// A spawn the title was called for at `frame` and whose vehicle is not there yet, `retry` what that call keeps: put
+/// first in the list again (its waits counted from `frame` and `now`) and counted pending again (it was counted down
+/// when taken), so the spawns asked after it wait and so does the placing. False, and nothing changed, when it was
+/// called for [`SPAWN_CALLS`] times before that one already.
 fn ask_again(
     waits: &mut VecDeque<SpawnWait>,
     pending: &mut u32,
@@ -443,7 +539,7 @@ fn ask_again(
     now: Instant,
     retry: Retry,
 ) -> bool {
-    if wait.retry.is_some() {
+    if wait.retry.is_some_and(|r| r.calls >= SPAWN_CALLS) {
         return false;
     }
     *pending += 1;
@@ -454,6 +550,15 @@ fn ask_again(
         ..wait
     });
     true
+}
+
+/// A spawn is asked: the ones before it the title was not called for yet are taken out of the list and counted down,
+/// as each one's vehicle would be taken away by the next one's. Gives them; the one being made stays first.
+fn newest_only(waits: &mut VecDeque<SpawnWait>, pending: &mut u32) -> Vec<SpawnWait> {
+    let (kept, dropped): (Vec<_>, Vec<_>) = waits.drain(..).partition(|w| w.retry.is_some());
+    waits.extend(kept);
+    *pending = pending.saturating_sub(dropped.len() as u32);
+    dropped
 }
 
 /// A vehicle cheat ran: its vehicle replaces the spawned one as the title's spawns do, and is the last asked, so the
@@ -551,17 +656,16 @@ enum Took {
     /// Taken out of the list and counted down, the title's spawn not called ([`SpawnStep::GiveUp`]): its placing
     /// ends, and its model is let go when it was asked for.
     GaveUp { wait: SpawnWait, let_model_go: bool },
+    /// Taken out of the list and counted down: the title's spawn was called and made nothing ([`SpawnStep::NotMade`]).
+    NotMade { wait: SpawnWait },
 }
 
 /// The first of `waits` at a `step` of its wait, with what is counted done: taken out of the list and counted down
 /// in `pending` (spawned or given up, as a spawn is counted down done or not), or left first while it waits.
-/// `made_late`: whether a spawn looked at again had its vehicle made late by its first call; given up at its timeout,
-/// it is still taken as made (the title's spawn is not called for it: [`take_spawn`]).
 fn take_first(
     waits: &mut VecDeque<SpawnWait>,
     pending: &mut u32,
     step: SpawnStep,
-    made_late: bool,
 ) -> Took {
     let Some(&wait) = waits.front() else {
         return Took::Waits;
@@ -569,14 +673,11 @@ fn take_first(
     let took = match step {
         SpawnStep::Wait => return Took::Waits,
         SpawnStep::Spawn { loaded } => Took::Spawn { wait, loaded },
-        SpawnStep::GiveUp if made_late => Took::Spawn {
-            wait,
-            loaded: false,
-        },
         SpawnStep::GiveUp => Took::GaveUp {
             wait,
             let_model_go: wait.requested,
         },
+        SpawnStep::NotMade => Took::NotMade { wait },
     };
     waits.pop_front();
     *pending = pending.saturating_sub(1);
@@ -592,7 +693,7 @@ fn wait_line_due(wait: &SpawnWait, frame: u64) -> bool {
     wait.requested && waited > 0 && waited.is_multiple_of(SPAWN_WAIT_LOG_EVERY)
 }
 
-/// What the title's spawn did: made a vehicle (the log line), or nothing, what the first call keeps then.
+/// What the title's spawn did: a vehicle that is there (the log line), or none yet, what the call keeps then.
 enum Spawn {
     Made(String),
     Nothing(Retry),
@@ -729,6 +830,28 @@ struct SpawnedPlaces {
     reference_of: usize,
 }
 
+/// The id the title's spawn keeps and the vehicle that has it, 0 when there is none.
+///
+/// # Safety
+/// On the title's thread, from the deferred call, in the world.
+unsafe fn spawned_entity(at: SpawnedPlaces) -> (u32, usize) {
+    let id = read_u32(at.id).unwrap_or(NO_SPAWNED);
+    // 0 can be a vehicle's id (the first of the pool): it is checked below.
+    if id & NO_SPAWNED == NO_SPAWNED {
+        return (id, 0);
+    }
+    let entity_of: unsafe extern "win64" fn(u32) -> usize =
+        // SAFETY: the function the title's spawn calls with this id, taken from its code.
+        unsafe { std::mem::transmute(at.entity_of) };
+    // SAFETY: as the spawn calls it on this thread; it answers 0 for an id with no entity.
+    let entity = unsafe { entity_of(id) };
+    // The entity must be the one with this id, or it is not what a reference is made of.
+    match entity.checked_add(places::ENTITY_ID_AT) {
+        Some(id_at) if entity >= 0x10000 && read_u32(id_at) == Some(id) => (id, entity),
+        _ => (id, 0),
+    }
+}
+
 /// The spawned vehicle as a script sees it: the id it was read for and its reference, while the title has it.
 /// `pending`: spawns a script asked that the title's thread has not taken yet; while there are any, the vehicle
 /// before them is not given any more. Each one taken counts down, done or not; one asked again (nothing made the
@@ -748,13 +871,13 @@ static SPAWNED: Mutex<Spawned> = Mutex::new(Spawned {
 });
 static SPAWNED_PLACES: OnceLock<Result<SpawnedPlaces, String>> = OnceLock::new();
 
-/// Whether the title's spawn made a vehicle, from the id it keeps before and after: a changed id, or no id to
-/// compare (then it is taken as made, as before this check). An id gone to "none" counts as made: right after a call
-/// that works the title has removed the vehicle before and keeps "none" until its new one is read (the log's
-/// `…ffff none` then `… read`), unlike [`made_late`], which looks for the new vehicle's id itself.
+/// Whether the vehicle of the title's spawn is there right after the call, from the id it keeps before and after: a
+/// changed id that is a vehicle's, or no id to compare (then it is taken as there). An id gone to "none" is not one:
+/// the title has removed the vehicle before and makes the new one over the next updates (the log's `…ffff none`
+/// then `… read`).
 fn spawn_made_one(before: Option<u32>, after: Option<u32>) -> bool {
     match (before, after) {
-        (Some(before), Some(after)) => before != after,
+        (Some(before), Some(after)) => before != after && after & NO_SPAWNED != NO_SPAWNED,
         _ => true,
     }
 }
@@ -768,6 +891,15 @@ fn spawn_call_target(code: &[u8], at: usize) -> Option<usize> {
     }
     let rel = i32::from_le_bytes(code[15..19].try_into().ok()?);
     (at + 19).checked_add_signed(rel as isize)
+}
+
+/// The weather type asked for here and not let go since, -1 for none.
+static WEATHER_HELD: AtomicI32 = AtomicI32::new(-1);
+
+/// The weather type held because it was asked for here: it stays until it is let go here
+/// (`weather/schedule.rs`).
+pub fn weather_held() -> Option<i32> {
+    Some(WEATHER_HELD.load(Ordering::Acquire)).filter(|&index| index >= 0)
 }
 
 /// The names the menu's weather choices are looked up by in the title's table of weather types (which holds
@@ -843,6 +975,10 @@ enum Command {
     Menu(String, Option<f64>),
     /// Every item of the menu that cannot be done now, into the log.
     Check,
+    /// The online session, as F1's Online tab asks for it.
+    Online(String),
+    /// Another setting of DLSS frame generation, from the next frame on.
+    Compare(leonida_hle::dlssfg::Compared),
 }
 
 fn parse_command(text: &str) -> Result<Command, String> {
@@ -960,6 +1096,19 @@ fn parse_command(text: &str) -> Result<Command, String> {
             return Ok(Command::Menu((*id).to_owned(), value));
         }
         "check" => return Ok(Command::Check),
+        "fgsep" => {
+            let setting = leonida_hle::dlssfg::Compared::separation(float(0)?);
+            return setting.map(Command::Compare).ok_or_else(|| "fgsep: 0, or 0.05 to 100 metres".to_owned());
+        }
+        "fgdilated" => return Ok(Command::Compare(leonida_hle::dlssfg::Compared::Dilated(int(0)? != 0))),
+        "fgformats" => return Ok(Command::Compare(leonida_hle::dlssfg::Compared::Formats(int(0)? != 0))),
+        "online" => {
+            // (An invitation may have a space in it.)
+            let what = Some(rest.join(" ")).filter(|w| !w.is_empty());
+            return what.map(Command::Online).ok_or_else(|| {
+                "online: host, host:<port>, join:<invitation>, invite, leave or status".to_owned()
+            });
+        }
         _ => return Err(format!("{name}: not a command")),
     }))
 }
@@ -967,7 +1116,7 @@ fn parse_command(text: &str) -> Result<Command, String> {
 /// What the menu gives item `id` for `value`: by the item's kind, as the menu itself would.
 fn menu_value(id: &str, value: Option<f64>) -> Result<Value, String> {
     use leonida_menu::model::Kind;
-    let kind = leonida_menu::tree::pages().into_iter().flat_map(|p| p.items).find(|i| i.id == id).map(|i| i.kind);
+    let kind = leonida_menu::tree::pages_with_mods().into_iter().flat_map(|p| p.items).find(|i| i.id == id).map(|i| i.kind);
     let given = || value.ok_or_else(|| format!("menu: {id} takes a value"));
     Ok(match kind.ok_or_else(|| format!("menu: {id} is not an item"))? {
         Kind::Toggle => Value::Bool(given()? != 0.0),
@@ -992,6 +1141,11 @@ fn run_command(command: Command) {
             let can = available(&id);
             let done = match can {
                 Some(Err(why)) => format!("cannot be done: {why}"),
+                // An item of a Lua mod's page.
+                None if id.starts_with("mod.") => match menu_value(&id, value) {
+                    Ok(value) => format!("{:?}", leonida_menu::mods::apply(&id, value)),
+                    Err(why) => why,
+                },
                 // As the menu does: the player's own teleports.
                 None => {
                     use leonida_menu::actions::GameActions;
@@ -1028,6 +1182,20 @@ fn run_command(command: Command) {
             }
             return log("check done");
         }
+        // Without the code or address asked for: the session's own line says what F1 shows of it.
+        Command::Online(what) => {
+            let kind = what.split(':').next().unwrap_or_default();
+            let said = match kind {
+                "share" => leonida_hle::online::share::asked(&what),
+                "together" => leonida_hle::online::together::asked(&what),
+                _ => leonida_hle::settings::online_asked(&what),
+            };
+            return log(&format!("online {kind}: {said:?}"));
+        }
+        Command::Compare(what) => {
+            leonida_hle::dlssfg::compare(what);
+            return log(&format!("frame generation: {what:?}"));
+        }
     };
     log(&format!("asking {request:?} (updates so far: {})", FRAMES.load(Ordering::Relaxed)));
     ask(request);
@@ -1047,13 +1215,18 @@ fn follow_file(path: PathBuf) {
         for line in new.lines().map(str::trim).filter(|l| !l.is_empty()) {
             match parse_command(line) {
                 Ok(command) => run_command(command),
-                Err(why) => log(&format!("{line}: {why}")),
+                Err(why) => log(&format!("{}: {why}", sayable(line))),
             }
         }
     });
     if spawned.is_err() {
         log("the commands' file could not be followed");
     }
+}
+
+/// A command as it may be written in a log: without the invitation of a session to join.
+fn sayable(line: &str) -> &str {
+    line.find("join:").map_or(line, |at| &line[..at])
 }
 
 /// `LEONIDA_GAME_ACTIONS_RUN`: `<seconds>:<command>` parts between `;`, in the order given.
@@ -1064,14 +1237,14 @@ fn parse_script(text: &str) -> Result<Vec<(f32, Command)>, String> {
         .map(|part| {
             let (at, command) = part
                 .split_once(':')
-                .ok_or_else(|| format!("{part}: expected <seconds>:<command>"))?;
+                .ok_or_else(|| format!("{}: expected <seconds>:<command>", sayable(part)))?;
             let at = at
                 .trim()
                 .parse::<f32>()
                 .ok()
                 .filter(|s| s.is_finite() && *s >= 0.0);
             Ok((
-                at.ok_or_else(|| format!("{part}: the seconds do not read"))?,
+                at.ok_or_else(|| format!("{}: the seconds do not read", sayable(part)))?,
                 parse_command(command)?,
             ))
         })
@@ -1421,6 +1594,7 @@ impl Game {
                 let force: unsafe extern "win64" fn(u32, u32) =
                     // SAFETY: the address of the title's function, found by its pattern.
                     unsafe { std::mem::transmute(force) };
+                WEATHER_HELD.store(index as i32, Ordering::Release);
                 // SAFETY: the title's own function, with a type index below its count and no flag.
                 unsafe { force(index, 0) };
                 let after = self.weather().map(|w| (w.prev, w.next, w.forced as i32));
@@ -1441,6 +1615,7 @@ impl Game {
                 let clear: unsafe extern "win64" fn() =
                     // SAFETY: the address of the title's function, found by its pattern.
                     unsafe { std::mem::transmute(clear) };
+                WEATHER_HELD.store(-1, Ordering::Release);
                 // SAFETY: the title's own function, which takes nothing.
                 unsafe { clear() };
                 Ok("weather runs again".into())
@@ -1489,16 +1664,30 @@ impl Game {
                     count_down_one,
                     placed::made_nothing,
                 )?;
-                SPAWN_WAITS
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push_back(SpawnWait {
+                let dropped = {
+                    let mut spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut waits = SPAWN_WAITS.lock().unwrap_or_else(|e| e.into_inner());
+                    let dropped = newest_only(&mut waits, &mut spawned.pending);
+                    waits.push_back(SpawnWait {
                         key,
                         asked_at: frame,
                         asked_when: Instant::now(),
                         requested: true,
                         retry: None,
                     });
+                    dropped
+                };
+                // The same model asked again: its placing and its model are the new spawn's.
+                for wait in dropped.iter().filter(|w| w.key != key) {
+                    placed::made_nothing(wait.key);
+                    if wait.requested {
+                        // SAFETY: on the title's thread; SET_MODEL_AS_NO_LONGER_NEEDED takes a model.
+                        let _ = unsafe { self.native(SET_MODEL_AS_NO_LONGER_NEEDED, &[wait.key]) };
+                    }
+                }
+                if !dropped.is_empty() {
+                    log(&format!("update {frame}: {} spawns not begun left out for the one asked now", dropped.len()));
+                }
                 // SAFETY: forwarded from this function's contract; it may spawn at once, the model there already.
                 unsafe { self.step_spawn_waits(frame) };
                 Ok(format!("vehicle {key:#018x}: {asked}"))
@@ -1568,7 +1757,7 @@ impl Game {
             // SAFETY: forwarded from this function's contract.
             Request::Effect(index) => unsafe { effects::run(self, index) },
             // SAFETY: forwarded from this function's contract.
-            Request::Weapon(hash) => unsafe { weapons::give_one(self, hash) },
+            Request::Weapon(hash) => unsafe { weapons::give_one(self, hash, weapons::AMMO) }.map(|done| done.1),
             Request::Toggle(ref id, on) => effects::set(id, on).ok_or_else(|| format!("{id} is not a menu toggle")),
         }
     }
@@ -1622,7 +1811,12 @@ impl Game {
             } else {
                 None
             };
-            let step = wait.step(loaded, frame, Instant::now());
+            // Being made: there or not, looked at every update, so that it is placed as soon as it is.
+            let step = if made_late(wait.retry, self.spawned_places_once().and_then(|at| read_u32(at.id))) {
+                SpawnStep::Spawn { loaded: true }
+            } else {
+                wait.step(loaded, frame, Instant::now())
+            };
             if step == SpawnStep::Wait && wait_line_due(&wait, frame) {
                 log(&format!(
                     "update {frame}: vehicle {:#018x}: HAS_MODEL_LOADED {} after {} updates",
@@ -1635,15 +1829,10 @@ impl Game {
                     wait.waited(frame)
                 ));
             }
-            let late = step == SpawnStep::GiveUp
-                && made_late(
-                    wait.retry,
-                    self.spawned_places_once().and_then(|at| read_u32(at.id)),
-                );
             let took = {
                 let mut spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
                 let mut waits = SPAWN_WAITS.lock().unwrap_or_else(|e| e.into_inner());
-                take_first(&mut waits, &mut spawned.pending, step, late)
+                take_first(&mut waits, &mut spawned.pending, step)
             };
             match took {
                 Took::Waits => return,
@@ -1657,26 +1846,40 @@ impl Game {
                         let _ = unsafe { self.native(SET_MODEL_AS_NO_LONGER_NEEDED, &[key]) };
                     },
                 )),
+                Took::NotMade { wait } => {
+                    // The vehicle there was, if it stays, is neither moved nor entered.
+                    placed::made_nothing(wait.key);
+                    if wait.requested {
+                        // SAFETY: forwarded from this function's contract; SET_MODEL_AS_NO_LONGER_NEEDED takes a model.
+                        let _ = unsafe { self.native(SET_MODEL_AS_NO_LONGER_NEEDED, &[wait.key]) };
+                    }
+                    log(&format!(
+                        "update {frame}: vehicle {:#018x} not spawned: the title's spawn, called {SPAWN_CALLS} times, \
+                         made nothing",
+                        wait.key
+                    ));
+                }
                 // SAFETY: forwarded from this function's contract.
                 Took::Spawn { wait, loaded } => unsafe { self.spawn_taken(wait, loaded, frame) },
             }
         }
     }
 
-    /// The title's spawn for a wait taken out of the list ([`take_first`]), and what follows: logged, asked again
-    /// once when it made nothing at once, its model let go.
+    /// The title's spawn for a wait taken out of the list ([`take_first`]), and what follows: logged, put
+    /// first in the list again while its vehicle is being made, its model let go once it is there.
     ///
     /// # Safety
     /// On the title's thread, from the deferred call.
     unsafe fn spawn_taken(&self, wait: SpawnWait, loaded: bool, frame: u64) {
         let waited = wait.waited(frame);
         let how = match (wait.requested, loaded) {
-            _ if wait.retry.is_some() => format!("looked at again after {waited} updates"),
+            _ if wait.retry.is_some() => format!("{waited} updates after the call"),
             (true, true) => format!("model reported loaded after {waited} updates"),
             (true, false) => format!("model not reported loaded after {waited} updates"),
             (false, _) => "model not waited for".to_owned(),
         };
         let mut asked_again = false;
+        SPAWN_CALLED.store(frame.max(1), Ordering::Relaxed);
         // SAFETY: forwarded from this function's contract.
         match unsafe { self.spawn_now(wait.key, frame, wait.retry) } {
             Ok(Spawn::Made(line)) => log(&format!("update {frame}: {line}; {how}")),
@@ -1693,12 +1896,11 @@ impl Game {
                 )
             } {
                 true => {
-                    // The model is kept until it is looked at again.
+                    // The model is kept until its vehicle is there.
                     asked_again = true;
                     log(&format!(
-                        "update {frame}: vehicle {:#018x}: nothing made at once by the title's spawn; looked at again in \
-                         {SPAWN_RETRY_AFTER} updates; {how}",
-                        wait.key
+                        "update {frame}: vehicle {:#018x}: the title's spawn called, call {}; {how}",
+                        wait.key, retry.calls
                     ));
                 }
                 false => {
@@ -1726,9 +1928,8 @@ impl Game {
         }
     }
 
-    /// The title's vehicle spawn with `key`, as its vehicle cheats call it, and whether it made a vehicle; `retry`:
-    /// what a first call that made nothing keeps, the id the title kept then and whether the player was in a vehicle
-    /// (a vehicle made since was made by that call, late, and the title's spawn is not called again).
+    /// The title's vehicle spawn with `key`, as its vehicle cheats call it, and whether its vehicle is there;
+    /// `retry`: what a call before keeps (its vehicle there since, the title's spawn is not called again).
     ///
     /// # Safety
     /// On the title's thread, from the deferred call.
@@ -1743,17 +1944,18 @@ impl Game {
         // The id of the title's spawned vehicle before and after its spawn: the same one when it made nothing.
         let id_now = || self.spawned_places_once().and_then(|at| read_u32(at.id));
         let before = id_now();
-        let was_in = was_in_vehicle(retry, || {
-            // SAFETY: on the title's thread, from the deferred call.
-            unsafe { self.vehicle_ref() }.is_ok()
-        });
         let taken = take_spawn(retry, before, || {
+            // SAFETY: on the title's thread, from the deferred call.
+            unsafe { placed::before_spawn(self) };
             // SAFETY: what the title's vehicle cheats do on this thread: the spawn with a model's key.
             unsafe { call(key) };
             id_now()
         });
         let late = match taken {
-            Taken::Nothing { kept } => return Ok(Spawn::Nothing(Retry { kept, was_in })),
+            Taken::Nothing { kept } => {
+                let calls = retry.map_or(0, |r| r.calls) + 1;
+                return Ok(Spawn::Nothing(Retry { kept, calls }));
+            }
             Taken::Late => true,
             Taken::Made => false,
         };
@@ -1761,15 +1963,15 @@ impl Game {
         let mut spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
         (spawned.id, spawned.reference) = (0, None);
         drop(spawned);
-        placed::made(was_in);
+        placed::made();
         // SAFETY: on the title's thread, from the deferred call.
         unsafe { effects::spawned(self, frame) };
         Ok(Spawn::Made(format!(
             "vehicle {key:#018x} {} (+{:#x})",
             match (retry.is_some(), late) {
-                (_, true) => "made late by the title's spawn's first call",
-                (true, false) => "made when asked again of the title's spawn",
-                (false, false) => "asked of the title's spawn",
+                (_, true) => "made by the title's spawn",
+                (true, false) => "made at once by the title's spawn, called again",
+                (false, false) => "made at once by the title's spawn",
             },
             spawn - self.base
         )))
@@ -1799,6 +2001,14 @@ impl Game {
     /// # Safety
     /// On the title's thread, from the deferred call, with the arguments that native takes.
     unsafe fn native(&self, hash: u64, args: &[u64]) -> Result<[u64; 4], String> {
+        if hash == VEHICLE_DASH {
+            // SAFETY: forwarded from this function's contract.
+            return unsafe { self.vehicle_dash(args) };
+        }
+        if hash == LIGHTS_DUMP {
+            // SAFETY: forwarded from this function's contract.
+            return unsafe { self.lights_dump(args) };
+        }
         let rva = self
             .natives
             .find(hash)
@@ -1810,6 +2020,155 @@ impl Game {
         }
         // SAFETY: a handler the scan found in the image; the rest is the caller's contract.
         Ok(unsafe { call_native(self.base + rva as usize, args) })
+    }
+
+    /// The object of the entity a native gave a reference of (its first two result slots).
+    ///
+    /// # Safety
+    /// On the title's thread, with a reference the title has just given.
+    unsafe fn object_of(&self, reference: &[u64; 4]) -> Option<u64> {
+        #[repr(C, align(16))]
+        struct Reference([u64; 2]);
+        let (lookup, ..) = self.entity_lookup().ok()?;
+        let reference = Reference([reference[0], reference[1]]);
+        // SAFETY: the function the title's own natives call for this, with a pointer to the two slots.
+        let lookup: unsafe extern "win64" fn(*const u64) -> usize = unsafe { std::mem::transmute(lookup) };
+        // SAFETY: forwarded from this function's contract.
+        Some(unsafe { lookup(reference.0.as_ptr()) } as u64).filter(|object| *object > 0x10000)
+    }
+
+    /// The function from a script's entity reference to the entity's object, and where the object keeps its id:
+    /// read out of IS_VEHICLE_SIREN_ON's handler as ViceHook does (0x000NULL/vicehook src/gamefields.cpp,
+    /// `innerOf` and `decodeSiren`, MIT). Read once.
+    fn entity_lookup(&self) -> Result<(usize, usize, usize), String> {
+        static FOUND: OnceLock<Result<(usize, usize, usize), String>> = OnceLock::new();
+        FOUND
+            .get_or_init(|| {
+                let handler = self.base
+                    + self
+                        .natives
+                        .find(IS_VEHICLE_SIREN_ON)
+                        .ok_or("IS_VEHICLE_SIREN_ON: not found in this executable")? as usize;
+                SIREN.read(handler, mem::read_vec, |at| (self.base..self.base + self.size).contains(&at))
+            })
+            .clone()
+    }
+
+    /// [`LIGHTS_DUMP`]: 256 bytes of the vehicle's lights component from `args[2]` (a multiple of 8, below 1000h)
+    /// into the batch's scratch; slot 0 is the component's address. The speedometer mod reads the headlight switch
+    /// there (the low byte at +60h: 0 automatic, 1 off, 2 on); the other fields are not named yet.
+    ///
+    /// # Safety
+    /// On the title's thread, from the deferred call, inside a script's batch.
+    unsafe fn lights_dump(&self, args: &[u64]) -> Result<[u64; 4], String> {
+        let [lo, hi, from] = args[..] else {
+            return Err("the dump takes a vehicle's two slots and an offset".into());
+        };
+        let from = from as usize & 0xff8;
+        if !effects::known_build(self) {
+            return Err("the lights' places are known on 1.0.2.1 only".into());
+        }
+        let (lookup, id_at, lights) = self.entity_lookup()?;
+        #[repr(C, align(16))]
+        struct Reference([u64; 2]);
+        let reference = Reference([lo, hi]);
+        // SAFETY: as in vehicle_dash.
+        let lookup: unsafe extern "win64" fn(*const u64) -> usize = unsafe { std::mem::transmute(lookup) };
+        let object = unsafe { lookup(reference.0.as_ptr()) };
+        if object < 0x10000 {
+            return Err("not an entity".into());
+        }
+        let id = mem::read_vec(object + id_at, 4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .ok_or("the entity is not readable")?;
+        // SAFETY: the title's own component lookup (IS_VEHICLE_SIREN_ON calls it), null when there is none.
+        let lights: unsafe extern "win64" fn(u32) -> usize = unsafe { std::mem::transmute(lights) };
+        let comp = unsafe { lights(id) };
+        if comp < 0x10000 {
+            return Err("no lights component".into());
+        }
+        let bytes = mem::read_vec(comp + from, 256).ok_or("the component is not readable")?;
+        let scratch = script_scratch();
+        for (i, chunk) in bytes.chunks_exact(8).enumerate().take(SCRATCH_SLOTS) {
+            // SAFETY: the batch's own 32 slots (script_scratch), on this thread.
+            unsafe { *scratch.add(i) = u64::from_le_bytes(chunk.try_into().unwrap_or_default()) };
+        }
+        Ok([comp as u64, from as u64, 0, 0])
+    }
+
+    /// [`VEHICLE_DASH`]: the gearbox and the engine of the vehicle `args` (its two slots), read from the title's
+    /// transmission and drive components as ViceHook's game fields do. Slot 0: current gear (low 32 bits) and first
+    /// forward gear (high), slot 1: reverse gear (low, -1 for none) and gear count (high), slot 2: the engine's
+    /// speed (low, f32) and redline (high, f32), slot 3: idle (low, f32) and the lights' state word (high: 40h
+    /// headlights lit, 80h high beam, 8000h and 4000h the indicators); radians a second (x 9.549 is rpm). A part the
+    /// title does not give is all ones.
+    ///
+    /// # Safety
+    /// On the title's thread, from the deferred call.
+    unsafe fn vehicle_dash(&self, args: &[u64]) -> Result<[u64; 4], String> {
+        let [lo, hi] = args[..] else {
+            return Err("the dash takes a vehicle's two slots".into());
+        };
+        let (lookup, id_at, lights) = self.entity_lookup()?;
+        let trans = self.at(Site::VehTransmission).ok_or("no transmission getter in this executable")?;
+        let drive = self.at(Site::VehDrive).ok_or("no drive getter in this executable")?;
+        #[repr(C, align(16))]
+        struct Reference([u64; 2]);
+        let reference = Reference([lo, hi]);
+        // SAFETY: the title's function from a reference to its object (read from its own native), called on its
+        // thread with a reference the script gave; it answers null for one that is not an entity.
+        let lookup: unsafe extern "win64" fn(*const u64) -> usize = unsafe { std::mem::transmute(lookup) };
+        let object = unsafe { lookup(reference.0.as_ptr()) };
+        if object < 0x10000 {
+            return Err("not an entity".into());
+        }
+        let id = mem::read_vec(object + id_at, 4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .ok_or("the entity is not readable")?;
+        let int_at = |at: usize| mem::read_vec(at, 4).map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+        let f32_at = |at: usize| mem::read_vec(at, 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+        let mut out = [u64::MAX; 4];
+        // SAFETY: the title's own pool lookups (found by their code), which take an entity id and answer null when
+        // the entity has no such component.
+        let trans: unsafe extern "win64" fn(u32) -> usize = unsafe { std::mem::transmute(trans) };
+        let comp = unsafe { trans(id) };
+        if comp >= 0x10000 {
+            let box_at = comp + 0x10;
+            if let (Some(count), Some(now), Some(reverse), Some(first)) =
+                (int_at(box_at + 0xd4), int_at(box_at + 0xc4), int_at(box_at + 0xe4), int_at(box_at + 0xe8))
+                && (1..=16).contains(&count)
+                && (0..count).contains(&first)
+                && reverse >= -1
+                && reverse < first
+            {
+                out[0] = u64::from(now as u32) | u64::from(first as u32) << 32;
+                out[1] = u64::from(reverse as u32) | u64::from(count as u32) << 32;
+            }
+        }
+        // SAFETY: as above.
+        let drive: unsafe extern "win64" fn(u32) -> usize = unsafe { std::mem::transmute(drive) };
+        let comp = unsafe { drive(id) };
+        if comp >= 0x10000
+            && let Some(engine) = mem::read_u64(comp + 0xf0)
+            && (0x10000..0x8000_0000_0000).contains(&engine)
+            && let (Some(speed), Some(redline), Some(idle)) =
+                (f32_at(engine as usize + 0x34), f32_at(engine as usize + 0x70), f32_at(engine as usize + 0x74))
+        {
+            out[2] = u64::from(speed) | u64::from(redline) << 32;
+            out[3] = (out[3] & !0xffff_ffff) | u64::from(idle);
+        }
+        // The lights component's state word (+20h): 40h the headlights, 8000h and 4000h the indicators (1 and 0 of
+        // SET_VEHICLE_INDICATOR_LIGHTS); found with LIGHTS_DUMP, switching each by its native. Known on 1.0.2.1 only:
+        // on another build they are not given, and the speedometer has no lamps.
+        // SAFETY: the title's own component lookup (IS_VEHICLE_SIREN_ON calls it), null when there is none.
+        let lights: unsafe extern "win64" fn(u32) -> usize = unsafe { std::mem::transmute(lights) };
+        let comp = if effects::known_build(self) { unsafe { lights(id) } } else { 0 };
+        if comp >= 0x10000
+            && let Some(word) = f32_at(comp + 0x20)
+        {
+            out[3] = (out[3] & 0xffff_ffff) | u64::from(word) << 32;
+        }
+        Ok(out)
     }
 
     /// Where the spawned vehicle is read: the id the title's spawn keeps and its function from an id to an entity
@@ -1840,6 +2199,12 @@ impl Game {
             entity_of,
             reference_of,
         })
+    }
+
+    /// Whether online play waits at update `frame` for a spawn to settle ([`spawn_settling`]).
+    fn spawn_settles(&self, frame: u64) -> bool {
+        let called = SPAWN_CALLED.load(Ordering::Relaxed);
+        called != 0 && spawn_settling(called, frame, self.spawned_places_once().and_then(|at| read_u32(at.id)))
     }
 
     /// Where the title keeps its spawned vehicle, found once (and logged) the first time it is asked.
@@ -1880,22 +2245,8 @@ impl Game {
             return;
         }
         let Some(at) = self.spawned_places_once() else { return };
-        let id = read_u32(at.id).unwrap_or(0x1FFFF);
-        let entity_of: unsafe extern "win64" fn(u32) -> usize =
-            // SAFETY: the function the title's spawn calls with this id, taken from its code.
-            unsafe { std::mem::transmute(at.entity_of) };
-        // SAFETY: as the spawn calls it on this thread; it answers 0 for an id with no entity.
-        // 0x1FFFF is the spawn's "none"; 0 can be a vehicle's id (the first of the pool), it is checked below.
-        let entity = if id & 0x1FFFF == 0x1FFFF {
-            0
-        } else {
-            unsafe { entity_of(id) }
-        };
-        // The entity must be the one with this id, or it is not what the reference is made of.
-        let entity = match entity.checked_add(places::ENTITY_ID_AT) {
-            Some(id_at) if entity >= 0x10000 && read_u32(id_at) == Some(id) => entity,
-            _ => 0,
-        };
+        // SAFETY: forwarded from this function's contract.
+        let (id, entity) = unsafe { spawned_entity(at) };
         let known = {
             let spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
             spawned.id == id && spawned.reference.is_some()
@@ -2119,6 +2470,18 @@ impl Game {
         unsafe { weapons::step(self, frame) };
         // SAFETY: forwarded from this function's contract.
         unsafe { world::step(self) };
+        if !self.spawn_settles(frame) {
+            if leonida_hle::online::share::on() {
+                // SAFETY: forwarded from this function's contract.
+                let made = self.spawned_places_once().map_or(0, |at| unsafe { spawned_entity(at) }.1);
+                leonida_hle::online::share::own_vehicle(made);
+            }
+            leonida_hle::online::step();
+            // SAFETY: forwarded from this function's contract.
+            unsafe { peds::coop_step(self, frame) };
+        }
+        // SAFETY: as above.
+        unsafe { together::step(self, frame) };
         let sync = CLOCK_SYNC.load(Ordering::Relaxed);
         let wanted = if sync { Some(local_time()) } else { clock_held() };
         if let Some((hour, minute, second)) = wanted.filter(|_| self.sites.has(CLOCK_SITES)) {
@@ -2187,6 +2550,14 @@ fn work_waits(frame: u64) -> bool {
         || peds::waits(frame)
         || weapons::waits(frame)
         || world::waits()
+        || leonida_hle::online::wants_step()
+        || together::waits(frame)
+}
+
+/// Whether the title is asked for our turn at this update. Once the work failed (`broken`) the `session` alone has one: it
+/// stood still at the others' and was never given back, whoever's the failure was, the menu's or a mod's.
+fn is_to_run(broken: bool, work: impl FnOnce() -> bool, session: impl FnOnce() -> bool) -> bool {
+    if broken { session() } else { work() }
 }
 
 /// How many of the title's updates apart god mode is given to the player again while it is on.
@@ -2198,7 +2569,9 @@ extern "win64" fn frame_hook() {
     // SAFETY: the title's own function, called where the title called it, with what it takes: nothing.
     unsafe { (game.cheats_update)() };
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
-    if BROKEN.load(Ordering::Relaxed) || !work_waits(frame) {
+    leonida_loader::last_steps::update(frame);
+    leonida_hle::online::each_update();
+    if !is_to_run(BROKEN.load(Ordering::Relaxed), || work_waits(frame), leonida_hle::online::wants_step) {
         return;
     }
     HOOK_THREAD.store(thread_id(), Ordering::Relaxed);
@@ -2226,9 +2599,26 @@ unsafe extern "win64" fn deferred(_ticket: *mut u32) {
     }
     WORK_THREAD.store(thread_id(), Ordering::Relaxed);
     // SAFETY: this is the deferred call, on the title's thread.
+    unsafe { take_turn(game, BROKEN.load(Ordering::Relaxed)) };
+    leonida_loader::last_steps::at("the title's own work");
+}
+
+/// Our turn at an update of the title's: the menu's work with the session's in it, or the session's alone where the other
+/// is `broken`.
+///
+/// # Safety
+/// On the title's thread, from the deferred call.
+unsafe fn take_turn(game: &Game, broken: bool) {
+    if broken {
+        // SAFETY: forwarded from this function's contract.
+        unsafe { online::session_alone(game, FRAMES.load(Ordering::Relaxed)) };
+        return;
+    }
+    leonida_loader::last_steps::at("the runtime's work (F4, mods)");
+    // SAFETY: as above.
     if catch_unwind(AssertUnwindSafe(|| unsafe { game.work() })).is_err() {
         BROKEN.store(true, Ordering::Relaxed);
-        log("the runtime's work in the title failed; nothing more is done there");
+        log("the runtime's work in the title failed; nothing more is done there but a session's");
     }
 }
 
@@ -2300,9 +2690,42 @@ fn ask_for_script(request: Request) -> Result<(), String> {
     Ok(())
 }
 
+/// The commands of a test a script can give too, where the run is one (`tests`: `LEONIDA_GAME_ACTIONS=1`, not the
+/// trainer alone): the streets emptied, and what DLSS frame generation is told. Done at once; `None` for any other.
+fn test_command(command: &Command, tests: bool) -> Option<Result<(), String>> {
+    let mine = match command {
+        Command::Compare(_) => true,
+        Command::Menu(id, _) => id == "world.empty",
+        _ => false,
+    };
+    if !mine {
+        return None;
+    }
+    if !tests {
+        return Some(Err("for a test: LEONIDA_GAME_ACTIONS=1 allows it".into()));
+    }
+    Some(match command {
+        Command::Compare(what) => {
+            leonida_hle::dlssfg::compare(*what);
+            Ok(())
+        }
+        Command::Menu(id, value) => menu_value(id, *value).and_then(|value| {
+            available(id).unwrap_or_else(|| Err(format!("{id}: not an action")))?;
+            apply(id, value).unwrap_or_else(|| Err(format!("{id}: not taken"))).map(|_| ())
+        }),
+        _ => return None,
+    })
+}
+
 /// `leonida.game(text)`: one of the commands of `LEONIDA_GAME_ACTIONS_RUN`, queued.
 fn script_command(text: &str) -> Result<(), String> {
-    let request = match parse_command(text)? {
+    let command = parse_command(text)?;
+    let tests = places::wanted_with(std::env::var_os(places::ENV).as_deref(), false);
+    if let Some(done) = test_command(&command, tests) {
+        log(&format!("a script asks {command:?}: {done:?}"));
+        return done;
+    }
+    let request = match command {
         Command::Do(request) => request,
         Command::WeatherNamed(name) => {
             let found = GAME
@@ -2313,7 +2736,9 @@ fn script_command(text: &str) -> Result<(), String> {
                 found.ok_or_else(|| format!("the title has no weather type named {name}"))? as u32,
             )
         }
-        Command::Menu(..) | Command::Check => return Err("menu and check are for tests, not for a script".into()),
+        Command::Menu(..) | Command::Check | Command::Online(..) | Command::Compare(..) => {
+            return Err("menu, check and online are for tests, not for a script".into());
+        }
     };
     let spawn = matches!(request, Request::Spawn(_));
     if spawn {
@@ -2579,6 +3004,7 @@ fn available(id: &str) -> Option<Result<(), String>> {
         }),
         _ => {
             return peds::available(game, id)
+                .or_else(|| together::available(id))
                 .or_else(|| world::available(game, id))
                 .or_else(|| effects::available(game, id));
         }
@@ -2617,14 +3043,17 @@ fn value(id: &str) -> Option<Value> {
         "weather.index" => Value::Number(game.weather().map_or(0.0, |w| f64::from(w.next))),
         "weather.freeze" => Value::Bool(game.weather().is_some_and(|w| w.forced != u32::MAX)),
         _ => {
-            return peds::value(id).or_else(|| world::value(id)).or_else(|| effects::value(id).map(Value::Bool));
+            return peds::value(id)
+                .or_else(|| together::value(id))
+                .or_else(|| world::value(id))
+                .or_else(|| effects::value(id).map(Value::Bool));
         }
     })
 }
 
 fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
     let game = GAME.get()?;
-    if let Some(done) = peds::apply(id, value).or_else(|| world::apply(id, value)) {
+    if let Some(done) = together::apply(id, value).or_else(|| peds::apply(id, value)).or_else(|| world::apply(id, value)) {
         return Some(done);
     }
     let asked = |request: Request, line: String| -> Result<Option<String>, String> {
@@ -2652,7 +3081,7 @@ fn apply(id: &str, value: Value) -> Option<Result<Option<String>, String>> {
             Some(vehicle) => {
                 // The vehicle is read once made, to stand it where the player is: counted as pending until the
                 // title's thread takes the spawn, so the vehicle before is not taken for it.
-                placed::place_next(leonida_menu::vehicles::stands(id), model_key(vehicle.model));
+                placed::place_next(leonida_menu::vehicles::room(id), model_key(vehicle.model));
                 {
                     let mut spawned = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
                     (spawned.pending, spawned.reference) = (spawned.pending + 1, None);
@@ -2905,8 +3334,8 @@ fn start(
 #[cfg(test)]
 mod spawn_tests {
     use super::{
-        CallContext, call_native, closest_vehicle_search, model_key, murmur3_x64_128_low,
-        reference_of_entity, spawn_call_target, spawned_id_and_entity_of,
+        CallContext, Code, IS_VEHICLE_SIREN_ON, SIREN, SirenCode, call_native, closest_vehicle_search, model_key,
+        murmur3_x64_128_low, places, reference_of_entity, spawn_call_target, spawned_id_and_entity_of,
     };
 
     /// Writes the sum of its arguments, their count and whether both slot arrays are 16-byte aligned (0) into
@@ -2974,43 +3403,120 @@ mod spawn_tests {
         assert_eq!(model_key("SANCHEZ"), model_key("sanchez"));
     }
 
+    /// Aims the `rel32` at `code[field..]`, of an instruction that ends at `code[end]`, at `to`; `code` is at `at`.
+    fn aim(code: &mut [u8], at: usize, field: usize, end: usize, to: usize) {
+        let rel = to as i64 - (at + end) as i64;
+        code[field..field + 4].copy_from_slice(&i32::try_from(rel).unwrap().to_le_bytes());
+    }
+
     #[test]
-    fn the_spawned_vehicle_is_read_through_the_titles_own_code() {
-        // The title's bytes (build 1.0.2.1), each with the place it was at.
-        let spawn = [
-            0xE8, 0x35, 0xFC, 0xFF, 0xFF, 0x8B, 0x0D, 0xBF, 0x14, 0xA8, 0x03, 0xE8, 0x5A, 0xEE,
-            0xDB, 0x01, 0x48, 0x85, 0xC0, 0x74, 0x14, 0x48, 0x89, 0xC1, 0x31, 0xD2, 0xE8, 0x5B,
-            0x8A, 0x9D, 0xFD, 0x81, 0x0D, 0xA1, 0x14, 0xA8, 0x03, 0xFF, 0xFF, 0x01, 0x00,
-        ];
-        assert_eq!(
-            spawned_id_and_entity_of(&spawn, 0x1_4301_1D66),
-            Some((0x1_46A9_3230, 0x1_44DD_0BD0))
-        );
+    fn the_siren_s_calls_are_read_from_its_code_or_refused() {
+        // Code of ours in the shape looked for: a handler at 0, what it calls at 100h.
+        const OURS: SirenCode = SirenCode {
+            copy: Code::of(&[b'c', b'o', b'p', b'y', 0xE8]),
+            entity: Code::of(&[b'o', b'b', b'j', b'e', b'c', 0xE8]),
+            id: Code::of(b"id"),
+        };
+        const AT: usize = 0x1_0010_0000;
+        let title = || {
+            let mut code = vec![0x90; 0x200];
+            code[0x20..0x25].copy_from_slice(b"copy\xE8");
+            aim(&mut code, AT, 0x25, 0x29, AT + 0x100);
+            code[0x110..0x116].copy_from_slice(b"objec\xE8");
+            aim(&mut code, AT, 0x116, 0x11A, AT + 0x1000);
+            code[0x11D..0x11F].copy_from_slice(b"id");
+            code[0x11F..0x123].copy_from_slice(&0x9Cu32.to_le_bytes());
+            code[0x123] = 0xE8;
+            aim(&mut code, AT, 0x124, 0x128, AT + 0x2000);
+            code
+        };
+        let read = |code: &[u8]| {
+            OURS.read(
+                AT,
+                |at, len| code.get(at - AT..at - AT + len).map(<[u8]>::to_vec),
+                |at| (AT..AT + 0x10_0000).contains(&at),
+            )
+        };
+        assert_eq!(read(&title()), Ok((AT + 0x1000, 0x9C, AT + 0x2000)));
+        // Any other byte of the code looked for, no call after the id, an id too far, a handler that is hooked.
+        for (at, byte) in [
+            (0x20, b'C'), (0x24, 0xE9), (0x110, b'O'), (0x115, 0xE9), (0x11D, b'I'), (0x123, 0xE9), (0x120, 0x10),
+            (0, 0xE9), (0, 0xFF),
+        ] {
+            let mut other = title();
+            other[at] = byte;
+            assert!(read(&other).is_err(), "byte {at:#x}");
+        }
+        // A call that leaves the image, each in turn.
+        for (field, end) in [(0x25, 0x29), (0x116, 0x11A), (0x124, 0x128)] {
+            let mut other = title();
+            aim(&mut other, AT, field, end, AT + 0x20_0000);
+            assert!(read(&other).is_err(), "the call at {field:#x}");
+        }
+        // The first read of an id is the one, and what is not followed by a call is refused, not passed over.
+        let mut other = title();
+        other[0x11B..0x11D].copy_from_slice(b"id");
+        assert!(read(&other).is_err());
+        // The title's own code is not code of ours.
+        let code = title();
+        let there = |at: usize, len: usize| code.get(at - AT..at - AT + len).map(<[u8]>::to_vec);
+        assert!(SIREN.read(AT, there, |_| true).is_err());
+    }
+
+    /// With the player's own copy at `LEONIDA_GAME_DIR` (its folder or its executable): the calls are read from it.
+    #[test]
+    #[ignore = "reads the player's copy of the title"]
+    fn the_siren_s_calls_are_in_the_players_copy() {
+        use leonida_core::title_code::{in_file, player_copy};
+        use leonida_loader::natives;
+        let Some(file) = player_copy() else { return };
+        let info = leonida_pe::ImageInfo::parse(&file).expect("a PE image");
+        let bytes = |name: &str| {
+            let s = info.sections.iter().find(|s| s.name == name).expect(name);
+            (s.rva as usize, in_file(&file, s.rva as usize, s.file_size.min(s.virtual_size) as usize).expect(name))
+        };
+        let (code, table) = (bytes(".text"), bytes(".pdata"));
+        let inside = |at: usize| (code.0..code.0 + code.1.len()).contains(&at);
+        let handler = natives::scan(&[code], &natives::functions_of(table.1)).find(IS_VEHICLE_SIREN_ON);
+        let handler = handler.expect("the native") as usize;
+        let read = |at: usize, len: usize| in_file(&file, at, len).map(<[u8]>::to_vec);
+        let (lookup, id, lights) = SIREN.read(handler, read, inside).expect("its code");
+        assert!(lookup != lights && id == places::ENTITY_ID_AT, "{lookup:#x} {id:#x} {lights:#x}");
+    }
+
+    #[test]
+    fn the_spawned_vehicle_is_read_through_the_code_that_makes_it() {
+        // Code of ours in the three shapes looked for, between no-ops.
+        const AT: usize = 0x1_0010_0000;
+        let (id, entity_of) = (AT + 0x20_0000, AT - 0x3000);
+        let mut spawn = vec![0x90; 3];
+        spawn.extend([0x8B, 0x0D, 0, 0, 0, 0]); // mov ecx, [rip+id]
+        spawn.extend([0xE8, 0, 0, 0, 0]); // call entity_of
+        spawn.extend([0x48, 0x85, 0xC0]); // test rax, rax
+        spawn.extend([0x90; 6]);
+        spawn.extend([0x81, 0x0D, 0, 0, 0, 0, 0xFF, 0xFF, 0x01, 0x00]); // or dword [rip+id], 1FFFFh
+        aim(&mut spawn, AT, 5, 9, id);
+        aim(&mut spawn, AT, 10, 14, entity_of);
+        aim(&mut spawn, AT, 25, 33, id);
+        assert_eq!(spawned_id_and_entity_of(&spawn, AT), Some((id, entity_of)));
         // The two must name the same place.
         let mut other = spawn;
-        other[33] ^= 1;
-        assert_eq!(spawned_id_and_entity_of(&other, 0x1_4301_1D66), None);
-        let handler = [
-            0xC5, 0xF8, 0x29, 0x02, 0x89, 0x4C, 0x24, 0x20, 0x48, 0x89, 0xD9, 0xE8, 0x74, 0x12,
-            0x03, 0x00, 0xC5, 0xF8, 0x10, 0x03, 0x48, 0x8B, 0x46, 0x08,
-        ];
-        assert_eq!(
-            closest_vehicle_search(&handler, 0x1_44A8_24FC),
-            Some(0x1_44AB_3780)
-        );
-        let search = [
-            0x84, 0xC0, 0x74, 0x15, 0x4C, 0x89, 0xF1, 0x48, 0x89, 0xDA, 0x41, 0xB8, 0x02, 0x00,
-            0x00, 0x00, 0xE8, 0x43, 0x82, 0x50, 0xFD, 0xC5, 0xF8, 0x28, 0xF7,
-        ];
-        assert_eq!(
-            reference_of_entity(&search, 0x1_44AB_3868),
-            Some(0x1_41FB_BAC0)
-        );
+        other[25] ^= 1;
+        assert_eq!(spawned_id_and_entity_of(&other, AT), None);
+
+        let mut handler = vec![0x90; 4];
+        handler.extend([0x48, 0x89, 0xD9, 0xE8, 0, 0, 0, 0]); // mov rcx, rbx; call search
+        handler.extend([0xC5, 0xF8, 0x10, 0x03, 0x90]); // vmovups xmm0, [rbx]
+        aim(&mut handler, AT, 8, 12, AT + 0x4000);
+        assert_eq!(closest_vehicle_search(&handler, AT), Some(AT + 0x4000));
+
+        let mut search = vec![0x90; 2];
+        search.extend([0x4C, 0x89, 0xF1, 0x48, 0x89, 0xDA]); // mov rcx, r14; mov rdx, rbx
+        search.extend([0x41, 0xB8, 2, 0, 0, 0, 0xE8, 0, 0, 0, 0, 0x90]); // mov r8d, 2; call reference_of
+        aim(&mut search, AT, 15, 19, AT - 0x5000);
+        assert_eq!(reference_of_entity(&search, AT), Some(AT - 0x5000));
         // Twice in the code is not the one place it was taken for.
-        assert_eq!(
-            reference_of_entity(&[search, search].concat(), 0x1_44AB_3868),
-            None
-        );
+        assert_eq!(reference_of_entity(&[&search[..], &search[..]].concat(), AT), None);
     }
 
     #[test]
@@ -3050,34 +3556,49 @@ mod tests {
         t0() + SPAWN_MODEL_WAIT_MIN * 10
     }
 
+    /// Online play leaves the world alone from the spawn's call until its vehicle is there, and not for ever.
+    #[test]
+    fn online_play_waits_for_a_spawn_to_settle() {
+        let (none, there) = (Some(0x285_FFFF), Some(0x284_0175));
+        assert!(!spawn_settling(0, 3, none), "no spawn was called");
+        for frame in 100..105 {
+            assert!(spawn_settling(100, frame, there), "{frame}");
+        }
+        assert!(!spawn_settling(100, 105, there));
+        assert!(spawn_settling(100, 105, none) && spawn_settling(100, 189, none));
+        assert!(!spawn_settling(100, 190, none), "given up");
+        assert!(!spawn_settling(100, 105, None), "the id is not read in this game");
+    }
+
     #[test]
     fn a_spawn_that_made_nothing_is_asked_again_once_after_a_wait() {
-        let r = |kept| Retry { kept, was_in: false };
+        let r = |kept| Retry { kept, calls: 1 };
         let first = SpawnWait { key: 1, asked_at: 90, requested: true, asked_when: t0(), retry: None };
         let later = SpawnWait { key: 2, ..first };
         let (mut waits, mut pending) = (VecDeque::from([later]), 1);
-        let kept = Retry { kept: Some(0x41), was_in: true };
+        let kept = Retry { kept: Some(0x41), calls: 1 };
         assert!(ask_again(&mut waits, &mut pending, first, 100, t0(), kept));
         assert_eq!(pending, 2, "counted pending again");
-        assert_eq!(waits.front(), Some(&SpawnWait { asked_at: 100, retry: Some(kept), ..first }), "was_in kept");
+        assert_eq!(waits.front(), Some(&SpawnWait { asked_at: 100, retry: Some(kept), ..first }));
         assert_eq!(waits.get(1), Some(&later), "the spawn asked after it stays behind it");
         let again_wait = waits.pop_front().unwrap();
-        assert!(!ask_again(&mut waits, &mut pending, again_wait, 130, t0(), kept), "asked again once, never more");
+        let twice = SpawnWait { retry: Some(Retry { calls: SPAWN_CALLS, ..kept }), ..again_wait };
+        assert_eq!(twice.step(Some(true), 100 + SPAWN_RETRY_AFTER - 1, long_after()), SpawnStep::Wait);
+        assert_eq!(twice.step(Some(true), 100 + SPAWN_RETRY_AFTER, long_after()), SpawnStep::NotMade);
+        assert!(!ask_again(&mut waits, &mut pending, twice, 130, t0(), kept), "called twice, never more");
         assert_eq!((pending, waits.len()), (2, 1));
+        // A spawn asked now leaves out the ones not begun, never the one being made.
+        let (mut waits, mut pending) = (VecDeque::from([again_wait, later, later]), 3);
+        assert_eq!(newest_only(&mut waits, &mut pending), vec![later, later]);
+        assert_eq!((pending, waits), (1, VecDeque::from([again_wait])));
         // Made late: the kept id changed to a vehicle's; not when it went to "none", nor without a kept id.
         assert!(made_late(Some(r(Some(0x00c4_00f7))), Some(0x0104_01cb)));
         assert!(!made_late(Some(r(Some(0x00c4_00f7))), Some(0x00c4_00f7)));
         assert!(!made_late(Some(r(Some(0x00c4_00f7))), Some(0x00c5_ffff)), "the vehicle before only went away");
-        assert!(!made_late(Some(r(None)), Some(0x0104_01cb)), "no id kept: asked again");
+        assert!(!made_late(Some(r(None)), Some(0x0104_01cb)), "no id kept");
         assert!(!made_late(None, Some(0x0104_01cb)), "a first ask");
         // The model is let go once taken, not while it is still to be looked at again.
         assert!(lets_model_go(&first, false) && !lets_model_go(&first, true));
-        // In a vehicle at the first call, or now (got in during the wait).
-        let at_first = |was_in| Some(Retry { kept: None, was_in });
-        assert!(was_in_vehicle(at_first(true), || false));
-        assert!(was_in_vehicle(at_first(false), || true), "got in during the wait");
-        assert!(!was_in_vehicle(at_first(false), || false));
-        assert!(was_in_vehicle(None, || true) && !was_in_vehicle(None, || false));
         assert!(!lets_model_go(&SpawnWait { requested: false, ..first }, false));
         let again = SpawnWait { key: 1, asked_at: 100, requested: true, asked_when: t0(), retry: Some(kept) };
         assert_eq!(again.step(Some(true), 100 + SPAWN_RETRY_AFTER - 1, long_after()), SpawnStep::Wait, "not before the wait");
@@ -3089,7 +3610,7 @@ mod tests {
 
     #[test]
     fn a_take_calls_the_title_unless_the_first_call_made_it_late() {
-        let r = |kept| Some(Retry { kept, was_in: false });
+        let r = |kept| Some(Retry { kept, calls: 1 });
         let calls = std::cell::Cell::new(0);
         let call = |after: Option<u32>| {
             calls.set(calls.get() + 1);
@@ -3110,7 +3631,7 @@ mod tests {
     fn a_vehicle_cheat_gives_up_the_spawns_waiting_to_be_looked_at_again() {
         let plain = SpawnWait { key: 1, asked_at: 90, requested: true, asked_when: t0(), retry: None };
         let other = SpawnWait { key: 3, ..plain };
-        let waiting = SpawnWait { key: 2, retry: Some(Retry { kept: Some(0x41), was_in: false }), ..plain };
+        let waiting = SpawnWait { key: 2, retry: Some(Retry { kept: Some(0x41), calls: 1 }), ..plain };
         let (mut waits, mut pending) = (VecDeque::from([waiting, plain, other]), 3);
         assert_eq!(drop_retries(&mut waits, &mut pending), vec![waiting]);
         let left: Vec<_> = waits.into_iter().collect();
@@ -3126,6 +3647,7 @@ mod tests {
         assert!(spawn_made_one(Some(0x41), Some(0x42)));
         assert!(!spawn_made_one(Some(0x41), Some(0x41)), "the old vehicle is still the one kept: nothing made");
         assert!(!spawn_made_one(Some(0x1FFFF), Some(0x1FFFF)));
+        assert!(!spawn_made_one(Some(0x1c4_0077), Some(0x1c5_FFFF)), "the vehicle before gone, the new one not there yet");
         assert!(spawn_made_one(None, Some(0x42)) && spawn_made_one(Some(0x41), None));
     }
 
@@ -3205,8 +3727,7 @@ mod tests {
         // Looked at again, the same: given up at the timeout, not spawned.
         let again = SpawnWait {
             retry: Some(Retry {
-                kept: Some(0x41),
-                was_in: false,
+                kept: Some(0x41), calls: 1,
             }),
             ..wait
         };
@@ -3326,7 +3847,7 @@ mod tests {
         let mut took = Vec::new();
         // The update of the timeout: the first is given up, the one behind it (its model there) spawned.
         let step = given_up.step(Some(false), 10 + SPAWN_MODEL_WAIT_UPDATES, long_after());
-        took.push(take_first(&mut waits, &mut pending, step, false));
+        took.push(take_first(&mut waits, &mut pending, step));
         assert_eq!(
             (waits.len(), pending),
             (1, 1),
@@ -3337,7 +3858,6 @@ mod tests {
             &mut waits,
             &mut pending,
             SpawnStep::Spawn { loaded: true },
-            false,
         ));
         assert_eq!(
             (waits.len(), pending),
@@ -3348,7 +3868,6 @@ mod tests {
             &mut waits,
             &mut pending,
             SpawnStep::GiveUp,
-            false,
         ));
         assert_eq!(pending, 0, "nothing left to count down");
         assert_eq!(
@@ -3380,7 +3899,7 @@ mod tests {
     }
 
     #[test]
-    fn a_waiting_spawn_stays_first_and_one_made_late_is_taken_as_made_at_its_timeout() {
+    fn a_waiting_spawn_stays_first_and_one_never_made_is_taken_out() {
         let wait = SpawnWait {
             key: 0xA,
             asked_at: 10,
@@ -3390,39 +3909,34 @@ mod tests {
         };
         let (mut waits, mut pending) = (VecDeque::from([wait]), 1);
         assert_eq!(
-            take_first(&mut waits, &mut pending, SpawnStep::Wait, false),
+            take_first(&mut waits, &mut pending, SpawnStep::Wait),
             Took::Waits
         );
         assert_eq!((waits.len(), pending), (1, 1), "left as it was");
-        // Spawned, it made nothing at once: asked again (counted up), then given up at its timeout. Made late by
-        // its first call, it is taken as made, not given up; either way the count is back to none.
+        // The title called, it is first again (counted up) until its vehicle is there, or never is; or its model goes
+        // and it is given up: either way the count is back to none.
         assert_eq!(
             take_first(
                 &mut waits,
                 &mut pending,
-                SpawnStep::Spawn { loaded: true },
-                false
+                SpawnStep::Spawn { loaded: true }
             ),
             Took::Spawn { wait, loaded: true }
         );
         let retry = Retry {
-            kept: Some(0x41),
-            was_in: false,
+            kept: Some(0x41), calls: 1,
         };
         assert!(ask_again(&mut waits, &mut pending, wait, 20, t0(), retry));
         assert_eq!(pending, 1);
         let again = waits[0];
         assert_eq!(
-            take_first(&mut waits, &mut pending, SpawnStep::GiveUp, true),
-            Took::Spawn {
-                wait: again,
-                loaded: false
-            }
+            take_first(&mut waits, &mut pending, SpawnStep::NotMade),
+            Took::NotMade { wait: again }
         );
         assert_eq!((waits.len(), pending), (0, 0));
         let (mut waits, mut pending) = (VecDeque::from([again]), 1);
         assert_eq!(
-            take_first(&mut waits, &mut pending, SpawnStep::GiveUp, false),
+            take_first(&mut waits, &mut pending, SpawnStep::GiveUp),
             Took::GaveUp {
                 wait: again,
                 let_model_go: true
@@ -3486,8 +4000,7 @@ mod tests {
         );
         // Asked again: both waits count from then.
         let retry = Retry {
-            kept: Some(0x41),
-            was_in: false,
+            kept: Some(0x41), calls: 1,
         };
         let (mut waits, mut pending) = (VecDeque::new(), 0);
         assert!(ask_again(
@@ -3657,6 +4170,39 @@ mod tests {
         assert!(parse_command("lookpush 2 0 1").is_err());
         assert!(parse_command("lookpush 0 0 61").is_err());
         assert!(parse_command("lookpush 0 0").is_err());
+        assert_eq!(parse_command("online host:7788"), Ok(Command::Online("host:7788".to_owned())));
+        assert!(parse_command("online").is_err());
+        let whole = "192.168.1.40:27019 K7M-9P2-4HTQ-XB7P";
+        assert_eq!(parse_command(&format!("online join:{whole}")), Ok(Command::Online(format!("join:{whole}"))));
+        // A command that does not read is written in the log, not its invitation.
+        assert_eq!(sayable(&format!("onlin join:{whole}")), "onlin ");
+        assert_eq!(sayable("weather rain"), "weather rain");
+        for script in [format!("x:online join:{whole}"), format!("online join:{whole}")] {
+            let why = parse_script(&script).expect_err("not a script");
+            assert!(!why.contains("K7M") && !why.contains("4HTQ"), "{why}");
+        }
+        // What frame generation is told, and what of a test's a script can ask for.
+        use leonida_hle::dlssfg::Compared;
+        let c = |what| Ok(Command::Compare(what));
+        assert_eq!(parse_command("fgsep 1.5"), c(Compared::Separation(Some(1.5))));
+        assert_eq!(parse_command("fgsep 0"), c(Compared::Separation(None)));
+        assert_eq!(parse_command("fgdilated 1"), c(Compared::Dilated(true)));
+        assert_eq!(parse_command("fgformats 0"), c(Compared::Formats(false)));
+        for wrong in ["fgsep", "fgsep -1", "fgsep 200", "fgsep near", "fgdilated", "fgformats on"] {
+            assert!(parse_command(wrong).is_err(), "{wrong:?}");
+        }
+        let empty = Command::Menu("world.empty".into(), Some(1.0));
+        for command in [&empty, &Command::Compare(Compared::Dilated(false))] {
+            assert!(test_command(command, false).is_some_and(|done| done.is_err()), "{command:?}");
+        }
+        assert_eq!(test_command(&Command::Compare(Compared::Separation(None)), true), Some(Ok(())));
+        // (The title's code is not there in a test: a reason, not a refusal as another item's.)
+        assert!(test_command(&empty, true).is_some());
+        for other in [Command::Check, Command::Online("host".into()), Command::Menu("weapons.all".into(), None), Command::Do(Request::Info)] {
+            assert_eq!(test_command(&other, true), None, "{other:?}");
+        }
+        // A mod starts no session of its own.
+        assert!(script_command("online host").is_err());
         assert_eq!(parse_command(" cheat 2 "), d(Request::Cheat(2)));
         assert_eq!(parse_command("wanted 3"), d(Request::Wanted(3)));
         assert_eq!(

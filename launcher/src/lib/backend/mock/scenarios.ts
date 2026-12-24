@@ -2,8 +2,8 @@
 import type {
   Bootstrap,
   Config,
-  Definition,
   FgTools,
+  GivenZip,
   Hardware,
   LaunchOptions,
   LauncherStats,
@@ -11,10 +11,15 @@ import type {
   Package,
   PrepareState,
   ProcessStatus,
+  SentReport,
   SetupCheck,
+  StartCheck,
+  TeamMessage,
   UpdateInfo,
   Values,
+  VideoMemory,
 } from '../types'
+import { definitions } from './definitions'
 
 export const SCENARIO_NAMES = [
   'first-run',
@@ -29,10 +34,32 @@ export const SCENARIO_NAMES = [
   'playing',
   'stopping',
   'failed',
+  'card-hung',
+  'card-compiler',
+  'card-refused',
+  'files-missing',
+  'sites-silent',
+  'zip-unknown',
+  'zip-another',
+  'disk-low',
+  'dll-gone',
+  'one-channel',
   'setup-problems',
+  'setup-full',
   'settings-loaded',
   'console-busy',
   'runtime-missing',
+  'card-8gb',
+  'card-12gb',
+  'card-unknown',
+  'memory-over',
+  'memory-brief',
+  'memory-changed',
+  'message',
+  'news',
+  'message-and-news',
+  'report-many',
+  'report-offline',
 ] as const
 
 export type ScenarioName = (typeof SCENARIO_NAMES)[number]
@@ -54,7 +81,17 @@ export interface StatusStep {
 export interface Scenario {
   bootstrap: Bootstrap
   prepareState: PrepareState
+  /** What PLAY asks first. */
+  startCheck: StartCheck
   update: UpdateInfo
+  /** The backend's error when Mandy's sites do not answer. */
+  sitesSilent: string | null
+  /** What the zip the player gives is. */
+  givenZip: GivenZip
+  /** The team's message to show, if any. */
+  message: TeamMessage | null
+  /** What the relay says to a report. Nothing leaves a mock. */
+  sent: SentReport
   checks: SetupCheck[]
   hardware: Hardware
   stats: LauncherStats
@@ -71,49 +108,18 @@ export interface Scenario {
 const defaultLaunch: LaunchOptions = {
   console: 'series-x',
   resolution: '1920x1080',
-  skipIntro: false,
   streamBudget: null,
   cardBudget: null,
   dlssPreset: 'default',
-  textureSharpness: 'default',
   subrenderWorkers: 6,
   dstorageCacheGb: null,
   useMfgUnlocker: false,
   mfgUnlocker: '',
   displayMode: 'default',
-  hdr: 'off',
+  gameDisplay: 'last',
+  gameDisplayName: '',
   advanced: '',
 }
-
-const definitions: Definition[] = [
-  {
-    key: 'upscaler',
-    label: 'Upscaler',
-    description: 'Sample setting for the mock.',
-    choices: ['Native/DLAA', 'Quality', 'Balanced', 'Performance'],
-    defaultDetail: 'Quality',
-    advanced: false,
-    launchOnly: false,
-  },
-  {
-    key: 'shadow_quality',
-    label: 'Shadow quality',
-    description: 'Sample setting for the mock.',
-    choices: ['Low', 'Medium', 'High'],
-    defaultDetail: 'High',
-    advanced: false,
-    launchOnly: false,
-  },
-  {
-    key: 'sample_cache',
-    label: 'Sample cache',
-    description: 'Sample advanced setting for the mock.',
-    choices: ['1.5x', '2x'],
-    defaultDetail: null,
-    advanced: true,
-    launchOnly: true,
-  },
-]
 
 const sampleConfig: Config = {
   paths: {
@@ -127,6 +133,7 @@ const sampleConfig: Config = {
   theme: { preset: 'sunset', colors: {} },
   language: 'en',
   shortcutsAsked: true,
+  newsSeen: '2.2.0',
 }
 
 const emptyConfig: Config = {
@@ -152,9 +159,7 @@ const upToDate: UpdateInfo = {
   releaseName: 'Sample release 2.0.0',
   releaseUrl: '',
   notes: '',
-  assetUrl: null,
   assetSize: null,
-  checksumsUrl: null,
 }
 
 const newerRelease: UpdateInfo = {
@@ -163,9 +168,15 @@ const newerRelease: UpdateInfo = {
   updateAvailable: true,
   releaseName: 'Sample release 1.10.0',
   notes: 'Sample notes: faster start, new themes.',
-  assetUrl: 'sample-asset',
   assetSize: 12_582_912,
-  checksumsUrl: 'sample-checksums',
+}
+
+const officialZip: GivenZip = {
+  path: '',
+  version: '2.2.1',
+  currentVersion: '2.2.0',
+  origin: 'official',
+  older: false,
 }
 
 const hardware: Hardware = {
@@ -235,6 +246,28 @@ const problemChecks: SetupCheck[] = [
   },
 ]
 
+// The checks a PC gets, by their real ids: PC SETUP as a player sees it, with two rows to fix.
+const fullChecks: SetupCheck[] = [
+  ['gpu', 'ok', '{gpu} · {gb} GB', { gpu: 'NVIDIA GeForce RTX 4070', gb: '12' }],
+  ['driver', 'ok', '999.99', {}],
+  ['preset', 'ok', 'Series X', {}],
+  ['pagefile', 'warn', 'Up to {gb} GB', { gb: '8' }],
+  ['nvprofile', 'bad', '{mb} MiB (driver default)', { mb: '512' }],
+  ['hags', 'ok', 'On', {}],
+  ['gamefiles', 'ok', '{all} files with their sizes', { all: '109' }],
+  ['memory', 'ok', '{ram} GB RAM · {free} GB free', { ram: '32', free: '412' }],
+].map(([id, status, text, vars]) => ({
+  id: id as string,
+  title: id as string,
+  status: status as SetupCheck['status'],
+  detail: 'Sample.',
+  ...(status !== 'ok' && { fix: 'Fix' }),
+  admin: status !== 'ok',
+  reboot: id === 'pagefile',
+  measured: { text: text as string, vars: vars as Record<string, string> },
+  ...(id === 'pagefile' && { expected: { text: 'System managed or {gb} GB', vars: { gb: '32' } } }),
+}))
+
 const packages: Package[] = [
   {
     id: 'sample_a',
@@ -262,7 +295,7 @@ const missingPackages: Package[] = packages.map((p) =>
   p.id === 'sample_b' ? { ...p, status: 'Missing', missing: ['sample.dll'] } : p,
 )
 
-const settings: Values = { upscaler: 'Quality', shadow_quality: 'High' }
+const settings: Values = { upscaler: 'dlss', upscaler_mode: 'quality' }
 
 const noFgTools: FgTools | null = null
 
@@ -314,7 +347,60 @@ const failedStatus = status({
   message: 'The game stopped: the display driver reset (sample message).',
   reason: 'device_lost',
   playedSecs: 95,
+  reportable: true,
 })
+
+const clearStart: StartCheck = { missing: [], missingCount: 0, room: null, gone: [] }
+
+const refusedCard: Partial<Scenario> = {
+  startOnLoad: true,
+  statusScript: [
+    { delayMs: 0, status: starting },
+    {
+      delayMs: 200,
+      status: status({
+        active: false,
+        failed: true,
+        message: 'Play ended (sample message).',
+        reason: 'unsupported_gpu',
+        playedSecs: 1,
+        said:
+          'the graphics card of this PC cannot run the game: it has no DirectX ray tracing (DXR). Update the graphics ' +
+          'driver first: an old one hides what a card can do. The game needs an NVIDIA RTX 20, an AMD RX 6000, an ' +
+          'Intel Arc or a newer card. This PC: Sample GPU 6 GB, driver 999.99.',
+      }),
+    },
+  ],
+}
+
+const crashed: Partial<Scenario> = {
+  startOnLoad: true,
+  statusScript: [
+    { delayMs: 0, status: starting },
+    { delayMs: 200, status: madeBefore },
+    { delayMs: 200, status: failedStatus },
+  ],
+}
+
+const endedWith = (end: Partial<ProcessStatus>): Partial<Scenario> => ({
+  ...crashed,
+  statusScript: [
+    { delayMs: 0, status: starting },
+    { delayMs: 200, status: { ...failedStatus, ...end } },
+  ],
+})
+
+const oneChannel: SetupCheck = {
+  id: 'memory_channels',
+  title: 'Memory channels',
+  status: 'warn',
+  detail: '2 memory modules on channel A alone (sample).',
+  fix: null,
+  admin: false,
+  reboot: false,
+  measured: { text: '{modules} modules on channel {channel} alone', vars: { modules: '2', channel: 'A' } },
+  expected: { text: "Two channels (the motherboard's manual says which slots)", vars: {} },
+}
 
 const busyScript: StatusStep[] = [
   { delayMs: 0, status: starting },
@@ -332,7 +418,12 @@ function scenario(overrides: Partial<Scenario>): Scenario {
   return {
     bootstrap: bootstrap(sampleConfig),
     prepareState: 'prepared',
+    startCheck: clearStart,
     update: upToDate,
+    sitesSilent: null,
+    givenZip: officialZip,
+    message: null,
+    sent: { kind: 'sent', number: 3 },
     checks: okChecks,
     hardware,
     stats: readyStats,
@@ -346,6 +437,76 @@ function scenario(overrides: Partial<Scenario>): Scenario {
   }
 }
 
+const laptop8: Hardware = {
+  ...hardware,
+  gpu: 'NVIDIA GeForce RTX 4070 Laptop GPU',
+  vendor: 0x10de,
+  vramBytes: 8188 * 1024 ** 2,
+}
+const desktop12: Hardware = {
+  ...hardware,
+  gpu: 'NVIDIA GeForce RTX 4070',
+  vendor: 0x10de,
+  vramBytes: 12282 * 1024 ** 2,
+}
+const performance8: Values = { upscaler: 'dlss', upscaler_mode: 'balanced', texture_detail: '1 level down' }
+const balanced12: Values = { upscaler: 'dlss', upscaler_mode: 'quality' }
+
+/** The last game's memory on `card`, within its budget. */
+function measured(card: Hardware, console: string, values: Values): VideoMemory {
+  const budgetMb = Math.round(((card.vramBytes ?? 0) / 1024 ** 2) * 0.88)
+  return {
+    gpu: card.gpu ?? '',
+    driver: '999.99',
+    usedMb: Math.round(budgetMb * 0.81),
+    budgetMb,
+    samples: 240,
+    over: 0,
+    at: 1_765_103_600,
+    settings: { console, resolution: '2560x1440', ...values },
+  }
+}
+
+/** A PC with `card`, at 1440p, its settings and the measure of its last game. */
+function onCard(
+  card: Hardware,
+  launch: Partial<LaunchOptions>,
+  values: Values,
+  videoMemory: VideoMemory | null,
+): Scenario {
+  // As the launcher starts them (config.rs `LaunchOptions::default`).
+  const fresh: LaunchOptions = { ...defaultLaunch, console: 'series-s', resolution: 'default', subrenderWorkers: 8 }
+  const boot = bootstrap({ ...sampleConfig, launch: { ...fresh, resolution: '2560x1440', ...launch } })
+  return scenario({
+    bootstrap: { ...boot, appVersion: '2.2.0', liveCount: true, defaultLaunch: fresh },
+    hardware: card,
+    settings: values,
+    stats: { ...readyStats, videoMemory, preparedFor: { ...preparedFor, gpu: card.gpu ?? '' } },
+  })
+}
+
+const message: TeamMessage = {
+  id: 'sample-message',
+  title: { en: 'Our Discord has moved', fr: 'Le Discord a changé d’adresse', de: 'Unser Discord ist umgezogen' },
+  text: {
+    en: 'Join the new server for help and news.\nBe careful with links sent to you in private.',
+    fr: 'Rejoins le nouveau serveur pour l’aide et les nouveautés.\nMéfie-toi des liens envoyés en privé.',
+    de: 'Auf dem neuen Server gibt es Hilfe und Neuigkeiten.\nVorsicht bei Links, die privat geschickt werden.',
+  },
+  button: {
+    label: { en: 'Join the new Discord', fr: 'Rejoindre le nouveau Discord', de: 'Dem neuen Discord beitreten' },
+    url: ['https:', '', 'discord.gg', 'GrandTheftPC'].join('/'),
+  },
+  date: 1_797_897_600,
+}
+
+/** A launcher just updated: its last news closed were an older version's. */
+const updated: Bootstrap = {
+  ...bootstrap({ ...sampleConfig, newsSeen: '2.1.4' }),
+  appVersion: '2.2.0',
+  liveCount: true,
+}
+
 export const scenarios: Record<ScenarioName, Scenario> = {
   'first-run': scenario({
     bootstrap: bootstrap(emptyConfig),
@@ -354,6 +515,11 @@ export const scenarios: Record<ScenarioName, Scenario> = {
     checks: problemChecks,
   }),
   'update-ready': scenario({ update: newerRelease }),
+  'sites-silent': scenario({
+    sitesSilent: '[unreachable] at git.forge.example/team/mandy, mandy.example;: sample',
+  }),
+  'zip-unknown': scenario({ givenZip: { ...officialZip, version: '1.9.0', origin: 'unknown', older: true } }),
+  'zip-another': scenario({ givenZip: { ...officialZip, origin: 'another' } }),
   ready: scenario({}),
   'first-start': scenario({
     prepareState: 'not_prepared',
@@ -391,18 +557,62 @@ export const scenarios: Record<ScenarioName, Scenario> = {
   playing: scenario({ startOnLoad: true }),
   // The game plays; press STOP to see Stopping (the game takes 5 s to stop here).
   stopping: scenario({ startOnLoad: true, stopDelayMs: 5000 }),
-  failed: scenario({
-    startOnLoad: true,
-    statusScript: [
-      { delayMs: 0, status: starting },
-      { delayMs: 200, status: madeBefore },
-      { delayMs: 200, status: failedStatus },
-    ],
+  failed: scenario(crashed),
+  // The card gave up: why, and the driver's own compiler at fault.
+  'card-hung': scenario(endedWith({ removed: 'DXGI_ERROR_DEVICE_HUNG (0x887A0006)' })),
+  'card-compiler': scenario(endedWith({ reason: 'access_violation', nvidiaCompiler: true })),
+  'card-refused': scenario(refusedCard),
+  'files-missing': scenario({
+    startCheck: { ...clearStart, missing: ['audio.rpf', 'data/ttdb/ui/ttdb_ui.ttpf', 'levels.rpf'], missingCount: 4 },
+  }),
+  'disk-low': scenario({
+    prepareState: 'not_prepared',
+    stats: freshStats,
+    statusScript: firstStartScript,
+    startCheck: { ...clearStart, room: { drive: 'C:', free: 3.2 * 1024 ** 3, needed: 4.99 * 1024 ** 3 } },
+  }),
+  'dll-gone': scenario({
+    hardware: { ...hardware, gpu: 'NVIDIA GeForce RTX 4070' },
+    startCheck: { ...clearStart, gone: [{ package: 'dlss', file: 'dlss\\nvngx_dlss.dll' }] },
   }),
   'setup-problems': scenario({ checks: problemChecks }),
+  'setup-full': {
+    ...onCard(desktop12, { console: 'series-x' }, balanced12, measured(desktop12, 'series-x', balanced12)),
+    checks: fullChecks,
+  },
+  'one-channel': scenario({ checks: [...okChecks, oneChannel] }),
   'settings-loaded': scenario({
-    settings: { upscaler: 'Balanced', shadow_quality: 'Medium', sample_cache: '2x' },
+    settings: { upscaler: 'fsr', upscaler_mode: 'balanced', shadow_soft_shadows: 'medium', gamma: '18' },
   }),
   'console-busy': scenario({ startOnLoad: true, statusScript: busyScript }),
   'runtime-missing': scenario({ packages: missingPackages }),
+  // SETTINGS on the cards the profiles and the advice differ on.
+  'card-8gb': onCard(laptop8, { console: 'series-s' }, performance8, measured(laptop8, 'series-s', performance8)),
+  'card-12gb': onCard(desktop12, { console: 'series-x' }, balanced12, measured(desktop12, 'series-x', balanced12)),
+  'card-unknown': onCard({ ...laptop8, gpu: null, vramBytes: null }, { console: 'series-x' }, {}, null),
+  // The last game asked for more than the card has: for good, for a moment, and with other settings than now.
+  'memory-over': onCard(
+    laptop8,
+    { console: 'series-x' },
+    { ...balanced12, frame_generation: '2x' },
+    {
+      ...measured(laptop8, 'series-x', { ...balanced12, frame_generation: '2x' }),
+      usedMb: 7609,
+      budgetMb: 6848,
+      over: 61,
+    },
+  ),
+  'memory-brief': onCard(laptop8, { console: 'series-s' }, performance8, {
+    ...measured(laptop8, 'series-s', performance8),
+    usedMb: 7221,
+    budgetMb: 7108,
+    over: 1,
+  }),
+  'memory-changed': onCard(laptop8, { console: 'series-s' }, performance8, measured(laptop8, 'series-x', balanced12)),
+  // What a player who comes from an older version sees, and the team's message.
+  message: scenario({ bootstrap: { ...updated, config: sampleConfig }, message }),
+  news: scenario({ bootstrap: updated }),
+  'message-and-news': scenario({ bootstrap: updated, message }),
+  'report-many': scenario({ ...crashed, sent: { kind: 'many' } }),
+  'report-offline': scenario({ ...crashed, sent: { kind: 'failed' } }),
 }

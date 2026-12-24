@@ -1,9 +1,13 @@
 import type { Backend, Commands, Dialogs } from '../backend'
-import type { Bootstrap, Hardware, LauncherStats } from '../backend/types'
+import type { Bootstrap, GameDisplay, Hardware, LauncherStats } from '../backend/types'
 import type { WindowControls } from '../backend/window'
+import { t } from '../i18n/index.svelte'
+import { runtimeNeeded } from '../settings/rules'
 import { ConsoleStore } from './console.svelte'
 import { FgToolsStore } from './fgtools.svelte'
+import { MessageStore } from './message.svelte'
 import { GameFilesStore } from './gamefiles.svelte'
+import { GivenZipStore } from './givenZip.svelte'
 import { Flag, Loaded } from './loaded.svelte'
 import { ModsStore } from './mods.svelte'
 import { Motion, createMotionEnv, type MotionEnv } from './motion.svelte'
@@ -11,8 +15,10 @@ import { NoticeStore } from './notices.svelte'
 import type { Notify } from './notify'
 import { playScreen, type PlayScreen } from './playScreen'
 import { shownRun } from './playView'
+import { PlayWindow } from './playWindow.svelte'
 import { PrepareStore } from './prepare.svelte'
 import { RecommendStore } from './recommend.svelte'
+import { ReportStore } from './report.svelte'
 import { RunStore } from './run.svelte'
 import { RuntimesStore } from './runtimes.svelte'
 import { SavesStore } from './saves.svelte'
@@ -36,7 +42,27 @@ export interface Stores {
   selfInstall: SelfInstallStore
   prepare: PrepareStore
   update: UpdateStore
+  /** A Mandy zip the player drops on the window or picks. */
+  givenZip: GivenZipStore
+  /** The team's message to every player. */
+  message: MessageStore
+  /** A bug report the player sends to the team. */
+  report: ReportStore
+  /** This launcher can count its games by version: the switch is shown (`Bootstrap.liveCount`). */
+  liveCount: boolean
+  /** It knows where to look for updates: not so for a launcher built from the public source alone. */
+  knowsPlaces: boolean
+  /** It can send a bug report; without, the report is saved as a file. */
+  sendsReports: boolean
   fgTools: FgToolsStore
+  /** DittoSR's file is there; null until it was looked for. */
+  ditto: Loaded<boolean>
+  /** The connected displays; null until they were looked for. */
+  displays: Loaded<GameDisplay[]>
+  /** Seconds played in the games started from here; null until read, or when they cannot be. */
+  playtime: Loaded<number | null>
+  /** A game, a shader preparation or a profile run is on. */
+  processActive: () => boolean
   recommend: RecommendStore
   console: ConsoleStore
   motion: Motion
@@ -49,6 +75,8 @@ export interface Stores {
   dialogs: Dialogs
   /** The interface size the player chose (`auto` fits the window). */
   uiScale: UiScale
+  /** Minimise the launcher while the game runs (the player's choice, off by default). */
+  playWindow: PlayWindow
   /** Seconds since the game started playing; null when it is not playing or the window is not seen. */
   session: SessionClock
   /** A profile run (the NVIDIA profile) is active: the run store does not follow those, the update and runtimes wait for them. */
@@ -99,6 +127,7 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
     settings,
     runActive: () => run.active || profileActive.current,
   })
+  const playWindow = new PlayWindow(backend.window)
   const run: RunStore = new RunStore({
     commands,
     events,
@@ -107,9 +136,15 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
     // A recommend answer may be writing settings.ini: the game must not read it half written.
     runBlocked: () => recommend.busy,
     runtimesBusy: () => runtimes.busy,
+    updating: () => update.state.kind === 'installing' || givenZip.state.kind === 'installing',
     notify,
     beforeStart: () => settings.flush(),
+    startCheck: () => commands.startCheck(config(), prepare.state),
+    withdraw: (key) => notices.withdraw(key),
+    usesPackage: (id) => runtimeNeeded(id, hardware.current),
+    onPlaying: () => playWindow.playing(),
     onEnded: () => {
+      playWindow.ended()
       void prepare.refresh()
       void stats.refresh()
       void setup.refresh()
@@ -131,7 +166,19 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
     runtimesBusy: () => runtimes.busy,
     notify,
   })
+  const message = new MessageStore({ commands, settings, processActive })
   const update = new UpdateStore({ commands, events, config, processActive, runtimeBusy: () => runtimes.busy, notify })
+  const givenZip = new GivenZipStore({
+    commands,
+    dialogs,
+    config,
+    waits: () => {
+      if (processActive()) return t('update.error.process_running')
+      if (update.state.kind === 'installing') return t('play.notice.updating')
+      return runtimes.busy ? t('update.error.runtime_busy') : null
+    },
+    notify,
+  })
 
   const motion = new Motion(
     options.motionEnv ?? createMotionEnv(backend.window, () => commands.windowIsForeground()),
@@ -154,6 +201,9 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
       commands,
       dataDir: () => settings.config.paths.dataDir,
       gameDir: () => settings.config.paths.gameDir,
+      // Changed only once it is written.
+      setDataDir: async (folder) => (await settings.setPath('dataDir', folder)) ?? settings.error,
+      processActive,
     }),
     selfInstall: new SelfInstallStore(
       {
@@ -161,10 +211,12 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
         dialogs,
         events,
         notify,
-        // After "Later", the launcher goes on where it is: the update check and the runtime packages the start put
-        // off while the box was up (wiring.svelte.ts `bootStores`).
+        // After "Later", the launcher goes on where it is: the update check, the team's message and the runtime
+        // packages the start put off while the box was up (wiring.svelte.ts `bootStores`).
         resume: () => {
+          void settings.findGame().catch(() => {})
           void update.check().catch(() => {})
+          void message.start()
           void runtimes
             .refresh()
             .then(() => runtimes.autoInstall(hardware.current))
@@ -175,7 +227,17 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
     ),
     prepare,
     update,
+    givenZip,
+    message,
+    report: new ReportStore({ commands, config, diagnostic: () => setup.diagnostic, flush: () => settings.flush() }),
+    liveCount: boot.liveCount === true,
+    knowsPlaces: boot.knowsPlaces !== false,
+    sendsReports: boot.sendsReports !== false,
     fgTools: new FgToolsStore({ commands, config }),
+    ditto: new Loaded(() => commands.dittoFound(config())),
+    displays: new Loaded(() => commands.gameDisplays()),
+    playtime: new Loaded(() => commands.playtimeSeconds()),
+    processActive,
     recommend,
     console: new ConsoleStore(),
     motion,
@@ -185,6 +247,7 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
     commands,
     dialogs,
     uiScale: new UiScale(),
+    playWindow,
     session,
     profileActive,
     window: backend.window,
@@ -201,6 +264,7 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
     dispose() {
       motion.destroy()
       session.destroy()
+      message.destroy()
       notices.destroy()
     },
   }

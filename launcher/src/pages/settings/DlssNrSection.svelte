@@ -12,6 +12,8 @@
   import { useStores } from '../../lib/state/context'
   import Button from '../../lib/ui/Button.svelte'
   import Switch from '../../lib/ui/Switch.svelte'
+  import type { Help } from './help.svelte'
+  import Row from './Row.svelte'
   import { useTouch } from './saveContext'
 
   /**
@@ -45,6 +47,17 @@
     touch()
   }
 
+  const help = (): Help => ({
+    title: t('settings.upscaling.dlssNr.label'),
+    text: [
+      compat ? t('settings.upscaling.dlssNr.compat_hint') : t('settings.upscaling.dlssNr.hint'),
+      t('settings.upscaling.dlssNr.in_game'),
+    ].join(' '),
+    facts: [],
+    byDefault: t('settings.off'),
+    reset: on ? () => setOn(false) : null,
+  })
+
   async function openSource(): Promise<void> {
     try {
       await commands.openLink('dlssnr-source')
@@ -56,17 +69,9 @@
 
 {#if shown}
   <div data-testid="dlss-nr-section">
-    <h3>{t('settings.upscaling.section.dlss_nr')}</h3>
-    <div class="row" class:mod={on} data-row="dlssNr">
-      <div class="l">
-        <b>{t('settings.upscaling.dlssNr.label')}</b>
-        <span>{compat ? t('settings.upscaling.dlssNr.compat_hint') : t('settings.upscaling.dlssNr.hint')}</span>
-        <span>{t('settings.upscaling.dlssNr.in_game')}</span>
-      </div>
-      <div class="ctl">
-        <Switch label={t('settings.upscaling.dlssNr.label')} checked={on} onchange={setOn} />
-      </div>
-    </div>
+    <Row id="dlssNr" label={t('settings.upscaling.dlssNr.label')} {help} changed={on}>
+      <Switch label={t('settings.upscaling.dlssNr.label')} checked={on} onchange={setOn} />
+    </Row>
     {#if withFrameGeneration}
       <p class="warn" role="note" data-testid="dlss-nr-fg-warning">{t('settings.upscaling.dlssNr.fg_warning')}</p>
     {/if}
@@ -132,55 +137,22 @@
 {/if}
 
 <style>
-  .row {
-    position: relative;
-    display: grid;
-    grid-template-columns: 1fr auto;
-    align-items: center;
-    gap: 18px;
-    min-height: var(--row-min-h);
-    border-top: 1px solid var(--line);
-    padding: 8px 0;
-  }
-  .l {
-    min-width: 0;
-  }
-  .l b {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    font-size: var(--fs-row);
-    font-weight: var(--fw-label);
-  }
-  .l span {
-    display: block;
-    font-size: var(--fs-hint);
-    color: var(--mute);
-    margin-top: 1px;
-  }
-  .row.mod .l b::after {
-    content: '';
-    width: 6px;
-    height: 6px;
-    border-radius: var(--r-round);
-    background: var(--pink);
-  }
   .warn {
-    margin: 6px 0;
+    margin: 6px 14px;
     font-size: var(--fs-hint);
-    color: var(--fg);
+    color: var(--warn);
   }
   .callout {
-    display: grid;
-    grid-template-columns: 1fr auto;
-    align-items: center;
-    gap: 14px;
-    margin: 12px 0 6px;
-    padding: 14px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin: 8px 14px 10px;
+    padding: 12px 14px;
     border-radius: var(--r-callout);
     background: var(--callout-bg);
     box-shadow: inset 0 0 0 1px var(--line);
-    font-size: var(--fs-control);
+    font-size: var(--fs-hint);
+    line-height: 1.4;
     color: var(--mute);
   }
   .callout b {

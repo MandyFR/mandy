@@ -25,7 +25,7 @@
 //! Not read in the title: the blend its own one-plane path uses for the
 //! same picture.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::RECT;
@@ -42,6 +42,16 @@ cbuffer Params : register(b0) {
     // Not 0: the interface plane, 16:9, drawn over a wider target: the
     // target's width over the plane's centred 16:9 part (`side_scale`).
     float side_scale;
+#if defined(LEONIDA_GRADE)
+    // The colour filters (`crate::color`, `Effective::constants`).
+    float3 grade_gains;
+    float grade_saturation;
+    float3 grade_tint;
+    float grade_tint_strength;
+    float3 grade_luma;
+    float grade_contrast;
+    float grade_separation;
+#endif
 };
 struct Corner {
     float4 at : SV_Position;
@@ -103,6 +113,23 @@ float4 texel(Corner c) : SV_Target {
         col.a = alpha;
         return col;
     }
+#if defined(LEONIDA_GRADE)
+    // The first plane with the colour filters (`crate::color`), after the
+    // exposure offset, on linear light: under HDR10 in paper whites, the
+    // highlights uncut, the contrast a power around the middle grey; in SDR
+    // out of the 2.2 power, the contrast an S curve on the encoded value.
+    if ((flags & 1u) != 0u) {
+        float3 lin = pq_to_linear(col.rgb) * (exposure_mul / paper_white_nits);
+        lin = graded(lin, grade_gains, grade_saturation, grade_tint, grade_tint_strength, grade_luma, grade_separation);
+        lin = 0.18 * pow(max(lin, 0.0) / 0.18, grade_contrast);
+        col.rgb = linear_to_pq(lin * paper_white_nits);
+    } else {
+        float3 lin = pow(max(col.rgb, 0.0), 2.2) * exposure_mul;
+        lin = graded(lin, grade_gains, grade_saturation, grade_tint, grade_tint_strength, grade_luma, grade_separation);
+        col.rgb = s_curve(pow(saturate(lin), 1.0 / 2.2), grade_contrast);
+    }
+    return col;
+#else
     if (exposure_mul != 1.0) {
         if ((flags & 1u) != 0u) {
             col.rgb = linear_to_pq(pq_to_linear(col.rgb) * exposure_mul);
@@ -112,6 +139,7 @@ float4 texel(Corner c) : SV_Target {
         }
     }
     return col;
+#endif
 }
 "#;
 
@@ -129,9 +157,196 @@ pub fn exposure_ev() -> f32 {
     f32::from_bits(EXPOSURE_EV.load(Ordering::Relaxed))
 }
 
-/// Whether a non-zero exposure offset is currently active.
+/// Whether the first plane is changed on its way to the back buffer: a
+/// non-zero exposure offset, or a filter of `crate::color`. It is
+/// then drawn through the pass, never copied (`Host::present`,
+/// `crate::dlssfg`). A filter counts once its shader is there
+/// ([`filters_ready`]).
 pub(crate) fn exposure_active() -> bool {
-    exposure_ev().abs() > 1e-4
+    changes(exposure_ev(), crate::color::active(), || {
+        filters_ready(OUTPUT.load(Ordering::Relaxed))
+    })
+}
+
+/// [`exposure_active`] of its parts: `ready` is asked only while a filter is
+/// on.
+fn changes(ev: f32, filters: bool, ready: impl FnOnce() -> bool) -> bool {
+    ev.abs() > 1e-4 || filters && ready()
+}
+
+/// The swap chain's format, as its number; 0 before there is one.
+static OUTPUT: AtomicI32 = AtomicI32::new(0);
+/// The filters' shaders are wanted whether one is on or not: the settings
+/// menu was opened.
+static WANTED: AtomicBool = AtomicBool::new(false);
+/// The format they were last made for, or are being made for; 0 for none.
+static MADE_FOR: AtomicI32 = AtomicI32::new(0);
+
+/// The swap chain has this format from now on (`crate::hdr::apply_swap_chain`:
+/// at its making, and when the output goes to HDR10 or back).
+pub(crate) fn output_is(format: DXGI_FORMAT) {
+    OUTPUT.store(format.0, Ordering::Relaxed);
+    if WANTED.load(Ordering::Relaxed) || crate::color::active() {
+        make_ahead(format.0);
+    }
+}
+
+/// The settings menu opens: the shaders its filters draw with are made now,
+/// on a thread of their own, for the first press on one to show at once.
+pub fn make_ready() {
+    WANTED.store(true, Ordering::Relaxed);
+    make_ahead(OUTPUT.load(Ordering::Relaxed));
+}
+
+/// Whether `format` is another than the last one asked for, kept as that.
+fn is_new(format: i32, last: &AtomicI32) -> bool {
+    format != 0 && last.swap(format, Ordering::Relaxed) != format
+}
+
+/// Makes the shaders that draw the first plane into an output of `format`, on
+/// a thread of their own: two compilations and a pipeline each, some tens of
+/// milliseconds that no present waits for (with frame generation of ours, the
+/// presenting thread is the one that spaces the pictures).
+fn make_ahead(format: i32) {
+    if !is_new(format, &MADE_FOR) {
+        return;
+    }
+    let work = move || {
+        let Some(host) = crate::host::host() else { return };
+        let Some(pass) = pass(&host.device) else { return };
+        let since = std::time::Instant::now();
+        for shader in [Shader::Plain, Shader::Graded, Shader::Finished] {
+            pass.pipeline(&host.device, DXGI_FORMAT(format), false, shader);
+        }
+        tracing::info!(
+            format,
+            ms = since.elapsed().as_millis() as u64,
+            "present planes: the filters' shaders are made"
+        );
+    };
+    if let Err(e) = std::thread::Builder::new().name("leonida-filters".into()).spawn(work) {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(error = %e, "present planes: no thread to make the filters' shaders on, tried again")
+        });
+        MADE_FOR.store(0, Ordering::Relaxed);
+    }
+}
+
+/// Whether the shader the filters that are on draw with is there for an
+/// output of `format`. Where it is not, it is asked for ([`make_ahead`]) and
+/// the picture is shown without them until it is.
+fn filters_ready(format: i32) -> bool {
+    let shader = Shader::for_grade(Some(&crate::color::Grade::current()));
+    let ready = PASS
+        .get()
+        .and_then(Option::as_ref)
+        .is_some_and(|pass| pass.made.has(&(format, false, shader)));
+    if !ready {
+        make_ahead(format);
+    }
+    ready
+}
+
+/// What is made once and kept by its key.
+struct Kept<K, V>(Mutex<Vec<(K, V)>>);
+
+impl<K: PartialEq, V: Clone> Kept<K, V> {
+    fn all(&self) -> std::sync::MutexGuard<'_, Vec<(K, V)>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn has(&self, key: &K) -> bool {
+        self.all().iter().any(|(k, _)| k == key)
+    }
+
+    fn get(&self, key: &K) -> Option<V> {
+        self.all().iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+    }
+
+    /// `key`'s, made by `make` where there is none yet. Nothing is held while
+    /// it is made, so whoever asks for another does not wait for it; of two
+    /// made at once, the first put away is kept.
+    fn or_make(&self, key: K, make: impl FnOnce() -> V) -> V {
+        if let Some(kept) = self.get(&key) {
+            return kept;
+        }
+        let made = make();
+        let mut all = self.all();
+        if let Some((_, first)) = all.iter().find(|(k, _)| *k == key) {
+            return first.clone();
+        }
+        all.push((key, made.clone()));
+        made
+    }
+}
+
+/// Which of the pass's shaders draws a plane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shader {
+    /// As it is, with the exposure offset.
+    Plain,
+    /// With the colour filters (`crate::color`).
+    Graded,
+    /// With the finishing filters too (`crate::finish`).
+    Finished,
+}
+
+impl Shader {
+    /// The one that draws with `grade` (none: no filter is on).
+    fn for_grade(grade: Option<&crate::color::Grade>) -> Shader {
+        match grade {
+            None => Shader::Plain,
+            Some(g) if g.finish.is_identity() => Shader::Graded,
+            Some(_) => Shader::Finished,
+        }
+    }
+
+    /// The one to draw with where this one could not be made.
+    fn without(self) -> Option<Shader> {
+        match self {
+            Shader::Finished => Some(Shader::Graded),
+            Shader::Graded => Some(Shader::Plain),
+            Shader::Plain => None,
+        }
+    }
+
+    /// Its source: [`SOURCE`] as it is, with the colour filters
+    /// (`crate::color::HLSL` ahead of it and `LEONIDA_GRADE`), or with the
+    /// finishing filters' pixel shader after that.
+    fn source(self) -> std::borrow::Cow<'static, str> {
+        let graded = || format!("#define LEONIDA_GRADE 1\n{}{SOURCE}", crate::color::HLSL);
+        match self {
+            Shader::Plain => SOURCE.into(),
+            Shader::Graded => graded().into(),
+            Shader::Finished => format!("{}{}", graded(), crate::finish::hlsl()).into(),
+        }
+    }
+
+    /// Its pixel shader's name in it.
+    fn entry(self) -> windows::core::PCSTR {
+        use windows::core::s;
+        match self {
+            Shader::Plain | Shader::Graded => s!("texel"),
+            Shader::Finished => s!("finished"),
+        }
+    }
+}
+
+/// The root constants: the four of every draw, then the colour filters'. The
+/// finishing filters' are a root parameter of their own.
+const CONSTANTS: u32 = 4 + 16;
+
+/// Whether an interface plane was drawn since the first plane last was, and
+/// whether one was over the picture before.
+static OVER: AtomicBool = AtomicBool::new(false);
+static APART: AtomicBool = AtomicBool::new(false);
+
+/// Whether the title gave its interface as a plane of its own over the last
+/// picture drawn here: the filters leave it as it is. Else the title drew it
+/// into its picture and it is filtered with it.
+pub fn interface_apart() -> bool {
+    APART.load(Ordering::Relaxed)
 }
 
 /// Status string for the F10 settings menu.
@@ -140,9 +355,10 @@ pub fn exposure_status() -> String {
     if ev.abs() <= 1e-4 {
         String::new()
     } else {
-        let sign_ev = format!("{ev:+.2}");
-        let mul = format!("{:.2}", ev.exp2());
-        leonida_core::i18n::format("status.exposure_active", &[&sign_ev, &mul])
+        use leonida_core::i18n::{decimal, format};
+        let sign_ev = decimal(&format!("{ev:+.2}"));
+        let mul = decimal(&format!("{:.2}", ev.exp2()));
+        format("status.exposure_active", &[&sign_ev, &mul])
     }
 }
 
@@ -151,8 +367,8 @@ pub fn exposure_status() -> String {
 const VIEWS: u32 = 64;
 
 /// What the planes are drawn with: the heap of their views, the root
-/// signature, and a pipeline for each back buffer format, blending or not
-/// (`None`: the host refused).
+/// signature, and a pipeline for each back buffer format, blending or not,
+/// with each of its shaders (`None`: the host refused).
 struct Pass {
     views: ID3D12DescriptorHeap,
     cpu: usize,
@@ -160,7 +376,7 @@ struct Pass {
     step: u32,
     next: AtomicU32,
     root: ID3D12RootSignature,
-    made: Mutex<Vec<(i32, bool, Option<ID3D12PipelineState>)>>,
+    made: Kept<(i32, bool, Shader), Option<ID3D12PipelineState>>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -168,8 +384,9 @@ unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
 
+static PASS: OnceLock<Option<Pass>> = OnceLock::new();
+
 fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
-    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
     PASS.get_or_init(|| match Pass::new(device) {
         Ok(pass) => Some(pass),
         Err(e) => {
@@ -204,7 +421,18 @@ impl Pass {
                     Constants: D3D12_ROOT_CONSTANTS {
                         ShaderRegister: 0,
                         RegisterSpace: 0,
-                        Num32BitValues: 4,
+                        Num32BitValues: CONSTANTS,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+            },
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    Constants: D3D12_ROOT_CONSTANTS {
+                        ShaderRegister: 1,
+                        RegisterSpace: 0,
+                        Num32BitValues: crate::finish::CONSTANTS as u32,
                     },
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
@@ -251,33 +479,38 @@ impl Pass {
                 views,
                 next: AtomicU32::new(0),
                 root,
-                made: Mutex::default(),
+                made: Kept(Mutex::default()),
             })
         }
     }
 
     /// The pipeline that draws into a target of `format`, blending over it
-    /// (`blend`) or not.
-    fn pipeline(&self, device: &ID3D12Device, format: DXGI_FORMAT, blend: bool) -> Option<ID3D12PipelineState> {
-        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, _, pipeline)) = made.iter().find(|m| (m.0, m.1) == (format.0, blend)) {
-            return pipeline.clone();
-        }
-        let pipeline = match self.make(device, format, blend) {
+    /// (`blend`) or not, with `shader`.
+    fn pipeline(&self, device: &ID3D12Device, format: DXGI_FORMAT, blend: bool, shader: Shader) -> Option<ID3D12PipelineState> {
+        self.made.or_make((format.0, blend, shader), || match self.make(device, format, blend, shader) {
             Ok(pipeline) => Some(pipeline),
+            Err(e) if shader != Shader::Plain => {
+                tracing::warn!(error = %e, format = format.0, ?shader, "present planes: no pipeline with these filters, the picture is drawn without them");
+                None
+            }
             Err(e) => {
                 tracing::warn!(error = %e, format = format.0, blend, "present planes: no pipeline to draw one, it is not shown");
                 None
             }
-        };
-        made.push((format.0, blend, pipeline.clone()));
-        pipeline
+        })
     }
 
-    fn make(&self, device: &ID3D12Device, format: DXGI_FORMAT, blend: bool) -> windows::core::Result<ID3D12PipelineState> {
+    fn make(
+        &self,
+        device: &ID3D12Device,
+        format: DXGI_FORMAT,
+        blend: bool,
+        shader: Shader,
+    ) -> windows::core::Result<ID3D12PipelineState> {
         use windows::core::s;
-        let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1"))?;
-        let ps = crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1"))?;
+        let source = shader.source();
+        let vs = crate::host::compile(&source, s!("corner"), s!("vs_5_1"))?;
+        let ps = crate::host::compile(&source, shader.entry(), s!("ps_5_1"))?;
         let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
         let mut blending = D3D12_BLEND_DESC::default();
         blending.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
@@ -434,75 +667,160 @@ pub(crate) fn record(
     blend: bool,
 ) -> bool {
     let Some(pass) = pass(&host.device) else { return false };
-    let Some(pipeline) = pass.pipeline(&host.device, format, blend) else { return false };
-    let slot = pass.next.fetch_add(1, Ordering::Relaxed) % VIEWS;
-    let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
-        Format: viewed,
-        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-            Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
-        },
-    };
-    let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + (slot * pass.step) as usize };
-    let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) };
-    let target = host.rtv(0, Some(back), None);
-    // SAFETY: an open list; a slot of our heap; live resources and objects
-    // (the pass's own live as long as the process).
-    unsafe {
-        host.device.CreateShaderResourceView(plane, Some(&view), cpu);
-        crate::shows::wrote(cpu, Some(plane), "as a pass's view of a plane");
-        list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
-        list.SetGraphicsRootSignature(&pass.root);
-        list.SetPipelineState(&pipeline);
-        list.SetGraphicsRootDescriptorTable(0, gpu);
-        let hdr = crate::hdr::hdr_active();
-        let exposure_mul = if blend { 1.0f32 } else { exposure_ev().exp2() };
-        let paper_white = crate::hdr::paper_white();
-        let flags: u32 = if hdr && blend {
-            2
-        } else if hdr {
-            1
-        } else {
-            0
-        };
-        let window_viewport = aspect_viewport(size);
-        let mut vp = window_viewport.unwrap_or(D3D12_VIEWPORT {
-            TopLeftX: 0.0,
-            TopLeftY: 0.0,
-            Width: size[0] as f32,
-            Height: size[1] as f32,
-            MinDepth: 0.0,
-            MaxDepth: 1.0,
-        });
-        let mut side_scale = 0.0f32;
-        if blend && !crate::hud_layout::active()
-            && leonida_core::NATIVE_OUTPUT.get() == Some(&(size[0], size[1])) {
-            let source = plane.GetDesc();
-            if source.Height > 0 && source.Width * 9 == u64::from(source.Height) * 16 {
-                side_scale = if side_bars_on() { side_scale_for(size) } else { 0.0 };
-                if side_scale == 0.0 {
-                    let width = vp.Width * (size[1] as f32 * 16.0 / 9.0) / size[0] as f32;
-                    vp.TopLeftX += (vp.Width - width) * 0.5;
-                    vp.Width = width;
-                } else {
-                    side_bars_drawn();
-                }
+    if blend {
+        OVER.store(true, Ordering::Relaxed);
+    } else {
+        APART.store(OVER.swap(false, Ordering::Relaxed), Ordering::Relaxed);
+    }
+    let hdr = crate::hdr::hdr_active();
+    let window_viewport = aspect_viewport(size);
+    let mut vp = window_viewport.unwrap_or(D3D12_VIEWPORT {
+        TopLeftX: 0.0,
+        TopLeftY: 0.0,
+        Width: size[0] as f32,
+        Height: size[1] as f32,
+        MinDepth: 0.0,
+        MaxDepth: 1.0,
+    });
+    let mut side_scale = 0.0f32;
+    if blend && !crate::hud_layout::active() && leonida_core::NATIVE_OUTPUT.get() == Some(&(size[0], size[1])) {
+        // SAFETY: a live resource.
+        let source = unsafe { plane.GetDesc() };
+        if source.Height > 0 && source.Width * 9 == u64::from(source.Height) * 16 {
+            side_scale = if side_bars_on() { side_scale_for(size) } else { 0.0 };
+            if side_scale == 0.0 {
+                let width = vp.Width * (size[1] as f32 * 16.0 / 9.0) / size[0] as f32;
+                vp.TopLeftX += (vp.Width - width) * 0.5;
+                vp.Width = width;
+            } else {
+                side_bars_drawn();
             }
         }
-        let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags, side_scale.to_bits()];
-        list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
-        if !blend && window_viewport.is_some() {
-            list.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0], None);
-        }
-        list.OMSetRenderTargets(1, Some(&target), false, None);
-        list.RSSetViewports(&[vp]);
-        list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: size[0] as i32, bottom: size[1] as i32 }]);
-        list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
-        list.DrawInstanced(3, 1, 0, 0);
     }
-    true
+    let draw = Draw {
+        size,
+        format,
+        viewed,
+        blend,
+        // The filters, on the first plane alone, once their shader is there.
+        grade: (!blend)
+            .then(crate::color::Grade::current)
+            .filter(|g| !g.is_identity() && filters_ready(format.0)),
+        exposure: if blend { 1.0 } else { exposure_ev().exp2() },
+        paper_white: crate::hdr::paper_white(),
+        hdr,
+        viewport: vp,
+        side_scale,
+        clear: !blend && window_viewport.is_some(),
+        seed: crate::finish::seed_now(),
+    };
+    pass.draw(&host.device, list, host.rtv(0, Some(back), None), plane, &draw)
 }
+
+/// How a plane is drawn ([`Pass::draw`]).
+struct Draw {
+    /// The target's.
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    /// The format the plane is read in.
+    viewed: DXGI_FORMAT,
+    /// Blended over what the target holds, or in place of it.
+    blend: bool,
+    /// The filters that are on.
+    grade: Option<crate::color::Grade>,
+    exposure: f32,
+    paper_white: f32,
+    hdr: bool,
+    viewport: D3D12_VIEWPORT,
+    side_scale: f32,
+    /// The target is black where the plane does not cover it.
+    clear: bool,
+    /// The grain's pattern.
+    seed: u32,
+}
+
+impl Pass {
+    /// Records the draw of `plane` into `target`. False if nothing was drawn.
+    fn draw(
+        &self,
+        device: &ID3D12Device,
+        list: &ID3D12GraphicsCommandList,
+        target: D3D12_CPU_DESCRIPTOR_HANDLE,
+        plane: &ID3D12Resource,
+        d: &Draw,
+    ) -> bool {
+        // The pipeline with the filters, or the one without them where it
+        // could not be made.
+        let mut shader = Shader::for_grade(d.grade.as_ref());
+        let pipeline = loop {
+            if let Some(pipeline) = self.pipeline(device, d.format, d.blend, shader) {
+                break pipeline;
+            }
+            match shader.without() {
+                Some(next) => shader = next,
+                None => return false,
+            }
+        };
+        let slot = self.next.fetch_add(1, Ordering::Relaxed) % VIEWS;
+        let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: d.viewed,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
+            },
+        };
+        let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.cpu + (slot * self.step) as usize };
+        let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: self.gpu + u64::from(slot * self.step) };
+        // SAFETY: an open list; a slot of our heap; live resources and objects
+        // (the pass's own live as long as it).
+        unsafe {
+            device.CreateShaderResourceView(plane, Some(&view), cpu);
+            crate::shows::wrote(cpu, Some(plane), "as a pass's view of a plane");
+            list.SetDescriptorHeaps(&[Some(self.views.clone())]);
+            list.SetGraphicsRootSignature(&self.root);
+            list.SetPipelineState(&pipeline);
+            list.SetGraphicsRootDescriptorTable(0, gpu);
+            let flags: u32 = if d.hdr && d.blend {
+                2
+            } else if d.hdr {
+                1
+            } else {
+                0
+            };
+            let constants = [d.exposure.to_bits(), d.paper_white.to_bits(), flags, d.side_scale.to_bits()];
+            list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
+            if let Some(grade) = d.grade.as_ref().filter(|_| shader != Shader::Plain) {
+                let filters = grade.effective(d.hdr).constants();
+                list.SetGraphicsRoot32BitConstants(1, filters.len() as u32, filters.as_ptr().cast(), constants.len() as u32);
+                if shader == Shader::Finished {
+                    let read = plane.GetDesc();
+                    let frame = crate::finish::Frame {
+                        plane: [read.Width as u32, read.Height],
+                        shown: [d.viewport.Width, d.viewport.Height],
+                        hdr: d.hdr,
+                        paper_white: d.paper_white,
+                        seed: d.seed,
+                    };
+                    let finish = grade.finish.effective(&frame).constants();
+                    list.SetGraphicsRoot32BitConstants(2, finish.len() as u32, finish.as_ptr().cast(), 0);
+                }
+            }
+            if d.clear {
+                list.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0], None);
+            }
+            list.OMSetRenderTargets(1, Some(&target), false, None);
+            list.RSSetViewports(&[d.viewport]);
+            list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: d.size[0] as i32, bottom: d.size[1] as i32 }]);
+            list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
+            list.DrawInstanced(3, 1, 0, 0);
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod drawn;
 
 #[cfg(test)]
 mod tests {
@@ -586,6 +904,97 @@ mod tests {
         use windows::core::s;
         assert!(crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1")).is_ok());
         assert!(crate::host::compile(SOURCE, s!("texel"), s!("ps_5_1")).is_ok());
+    }
+
+    #[test]
+    fn without_the_filters_the_source_is_the_one_it_was_and_each_compiles() {
+        assert_eq!(Shader::Plain.source(), SOURCE, "the pass without the filters runs the source unchanged");
+        assert!(!Shader::Plain.source().contains("#define LEONIDA_GRADE"));
+        let graded = Shader::Graded.source();
+        assert!(graded.starts_with("#define LEONIDA_GRADE 1\n"));
+        assert!(graded.contains("float3 graded("));
+        assert!(!graded.contains("finished"));
+        // To the letter what drew the picture before the finishing filters
+        // were there (FNV-1a of the two texts then).
+        let print = |text: &str| {
+            text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
+        };
+        assert_eq!(print(&Shader::Plain.source()), 0xa56a_39ad_c46c_1f6b, "the shader without filters is another");
+        assert_eq!(print(&graded), 0x75c3_53f9_ff8b_0583, "the colour filters' shader is another");
+        assert!(Shader::Finished.source().starts_with(&*graded));
+        use windows::core::s;
+        for shader in [Shader::Plain, Shader::Graded, Shader::Finished] {
+            let text = shader.source();
+            assert!(crate::host::compile(&text, s!("corner"), s!("vs_5_1")).is_ok(), "{shader:?}");
+            if let Err(e) = crate::host::compile(&text, shader.entry(), s!("ps_5_1")) {
+                panic!("{shader:?}: {e}");
+            }
+        }
+        // The filters' sixteen constants follow the draw's four; a root
+        // signature holds 64 with the plane's table.
+        assert_eq!(CONSTANTS, 20);
+        assert!(1 + CONSTANTS as usize + crate::finish::CONSTANTS <= 64);
+    }
+
+    #[test]
+    fn a_picture_is_drawn_through_the_shader_its_filters_need_and_no_more() {
+        use crate::color::Grade;
+        use crate::finish::Finish;
+        assert_eq!(Shader::for_grade(None), Shader::Plain);
+        let colours = Grade { saturation: 1.2, ..Grade::default() };
+        assert_eq!(Shader::for_grade(Some(&colours)), Shader::Graded);
+        // The two hues alone are no filter.
+        let hues = Finish { shadow_hue: 10.0, light_hue: 90.0, ..Finish::default() };
+        assert_eq!(Shader::for_grade(Some(&Grade { finish: hues, ..colours })), Shader::Graded);
+        let grain = Finish { grain: 0.2, ..Finish::default() };
+        assert_eq!(Shader::for_grade(Some(&Grade { finish: grain, ..Grade::default() })), Shader::Finished);
+        assert_eq!(Shader::Finished.without(), Some(Shader::Graded));
+        assert_eq!(Shader::Graded.without(), Some(Shader::Plain));
+        assert_eq!(Shader::Plain.without(), None);
+    }
+
+    /// With no filter on nothing asks for their shader; with one on the
+    /// picture is copied as before until it is there.
+    #[test]
+    fn a_picture_is_shown_without_its_filters_until_their_shader_is_there() {
+        assert!(!changes(0.0, false, || panic!("asked with no filter on")));
+        assert!(!changes(0.0, true, || false));
+        assert!(changes(0.0, true, || true));
+        assert!(changes(-0.5, false, || panic!("asked for the exposure offset")));
+    }
+
+    #[test]
+    fn the_filters_shaders_are_made_once_a_format() {
+        let last = AtomicI32::new(0);
+        let (sdr, hdr) = (DXGI_FORMAT_R8G8B8A8_UNORM.0, DXGI_FORMAT_R10G10B10A2_UNORM.0);
+        assert!(!is_new(0, &last), "no swap chain yet");
+        assert!(is_new(sdr, &last) && !is_new(sdr, &last));
+        assert!(is_new(hdr, &last) && !is_new(hdr, &last), "HDR turned on");
+        assert!(is_new(sdr, &last), "and off again: found, or made if it was let go");
+    }
+
+    /// The thread that presents looks for a pipeline while another makes one.
+    #[test]
+    fn nothing_is_held_while_a_pipeline_is_made() {
+        let kept = Kept(Mutex::default());
+        let made = kept.or_make("filters", || {
+            assert!(kept.0.try_lock().is_ok(), "the lock is held while it is made");
+            assert_eq!((kept.has(&"filters"), kept.or_make("plain", || 1)), (false, 1));
+            // Another thread made the same meanwhile and was first.
+            kept.or_make("filters", || 7);
+            8
+        });
+        assert_eq!((made, kept.get(&"filters")), (7, Some(7)));
+        assert_eq!(kept.or_make("filters", || panic!("made twice")), 7);
+        assert_eq!(kept.all().len(), 2);
+    }
+
+    #[test]
+    fn the_filters_alone_turn_the_copy_into_a_draw() {
+        // At the defaults nothing asks for the draw: the first plane is
+        // copied as before.
+        assert!(!crate::color::active());
+        assert!(!exposure_active());
     }
 
     #[test]

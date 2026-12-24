@@ -15,6 +15,8 @@ export interface CheckRowModel {
   title: string
   /** What was found (the measured fact), else the backend's own sentence. */
   detail: string
+  /** More about it than a row needs, shown when the pointer rests on it (how long the shaders took). */
+  note?: string
   /** What the check wants ("needs 572.16 or newer"); null when there is none or it says what `detail` says. */
   expected: string | null
   flags: ('admin' | 'restart')[]
@@ -119,8 +121,17 @@ function shadersRow(actual: RunState, prepare: PrepareState, stats: LauncherStat
   }
   const ready = stats?.ready
   const count = typeof ready === 'number' ? tn('setup.shaders.ready', ready) : t('setup.shaders.ready_unknown')
-  const detail = [count, ...shaderFacts(stats)].join(' · ')
-  return { id: 'shaders', tone: 'ok', title, detail, progress: null, action: null, ...none }
+  const note = shaderFacts(stats).join(' · ')
+  return {
+    id: 'shaders',
+    tone: 'ok',
+    title,
+    detail: count,
+    ...(note && { note }),
+    progress: null,
+    action: null,
+    ...none,
+  }
 }
 
 function runtimesRow(
@@ -203,6 +214,43 @@ export function checkRows(i: CheckRowsInput): CheckRowModel[] {
 
 const isToFix = (row: CheckRowModel): boolean => row.tone === 'warn' || row.tone === 'bad'
 
+/** What a row is about, for the page's groups. */
+export type CheckTopic = 'card' | 'windows' | 'game'
+export const CHECK_TOPICS: readonly CheckTopic[] = ['card', 'windows', 'game']
+
+const TOPIC: Record<string, CheckTopic> = {
+  gpu: 'card',
+  driver: 'card',
+  nvprofile: 'card',
+  gpupref: 'card',
+  hags: 'windows',
+  pagefile: 'windows',
+  memory: 'windows',
+  memory_channels: 'windows',
+  overlays: 'windows',
+  remappers: 'windows',
+}
+
+export interface CheckGroups {
+  /** What the player has to see: to fix, to do or at work, whatever it is about. */
+  now: CheckRowModel[]
+  /** The rest, by topic, in the page's order; a topic without rows is left out. */
+  fine: { topic: CheckTopic; rows: CheckRowModel[] }[]
+}
+
+/** The rows as the page shows them: what is to do on top, what is fine by topic under it. */
+export function groupChecks(rows: CheckRowModel[]): CheckGroups {
+  const now = rows.filter((row) => isToFix(row) || isToDo(row) || row.tone === 'busy')
+  const rest = rows.filter((row) => !now.includes(row))
+  return {
+    now,
+    fine: CHECK_TOPICS.map((topic) => ({
+      topic,
+      rows: rest.filter((row) => (TOPIC[row.id] ?? 'game') === topic),
+    })).filter((group) => group.rows.length > 0),
+  }
+}
+
 /** The number the PC SETUP badge shows: the rows the page itself counts as to fix (warn and bad), runtime packages included. */
 export function setupToFix(i: CheckRowsInput): number {
   return setupSummary(checkRows(i)).toFix
@@ -236,7 +284,9 @@ export function setupIssues(s: {
  * driver, a version the launcher has no record for). It is not fine, and not a problem either (the badge and PLAY's
  * line do not count it).
  */
-const isToDo = (row: CheckRowModel): boolean => row.action?.kind === 'compile'
+function isToDo(row: CheckRowModel): boolean {
+  return row.action?.kind === 'compile'
+}
 
 /**
  * Rows that are fine (ok, and rec: a recommendation, unless it is to do), the total, the rows to fix (warn and bad) and

@@ -234,7 +234,7 @@ fn watch_values() {
 
 /// Says whether a queue stands at an unmet wait for a memory value
 /// ([`STANDS_AT_VALUE`]), and starts the thread that watches for it.
-fn stands_at_value(stands: bool) {
+pub(crate) fn stands_at_value(stands: bool) {
     let mut now = lock(&STANDS_AT_VALUE.0);
     if *now == stands {
         return;
@@ -244,7 +244,7 @@ fn stands_at_value(stands: bool) {
     if stands {
         static WATCHER: std::sync::Once = std::sync::Once::new();
         WATCHER.call_once(|| {
-            if let Err(e) = std::thread::Builder::new().name("leonida-value-wait".into()).spawn(watch_values) {
+            if let Err(e) = std::thread::Builder::new().name("leonida-value-wait".into()).spawn(crate::ending::waited_for(watch_values)) {
                 tracing::warn!(error = %e, "queues: no thread to watch the memory values they wait for");
             }
         });
@@ -779,6 +779,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
         leonida_tracy::title_thread_name("title: submits");
+        let _between = crate::betweenruns::call();
         // This thread hands the title's lists over in this frame: its
         // write-lock closes count as the submitters' (`crate::submitpath`).
         crate::submitpath::title_submits(presented());
@@ -974,6 +975,11 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Signal);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Signal);
     crate::framewaits::signalled(fence as usize, value);
+    // Told before it is held, put behind flights or set: a CPU wait for a
+    // value it covers then waits for it alone.
+    if crate::fence::covered_wait() {
+        crate::fence::announce(fence, value);
+    }
     // A queue that waits signals after what it holds.
     if hold(this, || Held::Signal(crate::fence::FenceRef::retain(fence), value)) {
         return S_OK;
@@ -1190,8 +1196,11 @@ extern "system" fn present(
     _parameters: *const u8,
 ) -> HRESULT {
     leonida_tracy::title_thread_name("title: presents");
+    let _between = crate::betweenruns::call();
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Present);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Present);
+    // Consume even on a skipped frame. No later present may inherit this flip.
+    let gate = crate::frame::take_gate();
     crate::viewahead::kick();
     #[cfg(feature = "diagnostics")]
     crate::copystat::present_begins();
@@ -1299,13 +1308,15 @@ extern "system" fn present(
             .filter_map(|(_, plane)| crate::resource::host_copy(unsafe { *plane.resources }))
             .collect();
         let reflex = crate::reflex::present_begin();
-        let shown = host.present(&texture, &over, frame);
+        let shown = host.present(texture, &over, frame, gate);
         crate::reflex::present_end(reflex);
         #[cfg(feature = "diagnostics")]
         blinks(frame, resource, shown);
         #[cfg(not(feature = "diagnostics"))]
         let _ = shown;
     }
+    // Outside of it: its three minutes run on where no picture was given.
+    crate::cardawake::presented(crate::draw::drawn());
     // Diagnostics: the pass recorder's frame, triggers and saves.
     #[cfg(feature = "diagnostics")]
     crate::passrec::presented(frame);

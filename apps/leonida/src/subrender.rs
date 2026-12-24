@@ -48,8 +48,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 mod longfirst;
 pub(crate) mod split;
+mod wakes;
 
-use leonida_game::subrender::{Act, By, Fill, Subrender, Table};
+use leonida_game::subrender::{Act, By, Fill, Site, Subrender, Table};
 
 /// The build's recording threads, and the elements it has by slot.
 const BUILT: usize = 5;
@@ -104,6 +105,27 @@ impl Live {
             }
         }
     }
+}
+
+/// The elements of the arrays that the thread with index byte `index` and flag
+/// `flag` has, 16 KiB of each at most (`split::found`).
+#[cfg_attr(test, allow(dead_code))]
+fn elements_of(index: u8, flag: u8) -> Vec<split::found::Element> {
+    let Some(live) = LIVE.get() else { return Vec::new() };
+    let mut out = Vec::new();
+    for (t, home) in live.table.tables.iter().zip(&live.homes) {
+        let element = match t.by {
+            By::Slot => usize::from(index) + usize::from(flag),
+            By::Worker => usize::from(index),
+            By::Thread | By::Rank => continue,
+        };
+        out.extend(t.rows.iter().map(|row| split::found::Element {
+            array: t.rva + row,
+            at: home + row + element * t.stride,
+            len: t.stride.min(0x4000),
+        }));
+    }
+    out
 }
 
 /// The pointers a texture's state record would hold for the queue slots
@@ -437,13 +459,16 @@ extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 
         live.added_elements(s.wait_semaphores, |element, _| unsafe { (element as *mut usize).write(create(0)) });
         leonida_loader::replay_for(live.added);
     });
-    longfirst::run_started();
+    // (With `LEONIDA_MIP_TICK_BESIDE`: the textures' tick is over.)
+    crate::mips::tick_over();
     split::run_started(list);
+    longfirst::run_started();
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize, usize, usize, usize) -> u64 = unsafe { std::mem::transmute(RUN_PHASES.load(Ordering::Acquire)) };
     let run = leonida_gpu::phasestats::run_start();
     let result = original(list, b, c, d);
     leonida_gpu::phasestats::run_end(run);
+    wakes::run_ended();
     split::run_ended();
     result
 }
@@ -473,8 +498,7 @@ fn built(first: usize, k: usize) {
     let Some(live) = LIVE.get() else { return };
     let built = &live.table.built[k];
     let (count, _) = elements(built.by, 0);
-    let rel = i32::from_le_bytes([built.call.bytes[1], built.call.bytes[2], built.call.bytes[3], built.call.bytes[4]]);
-    let callee = (live.base + built.call.rva + 5).wrapping_add_signed(rel as isize);
+    let callee = live.base + built.call.target;
     for &row in built.rows {
         let last = first.wrapping_add_signed(row);
         for (k, &index) in live.added.iter().enumerate() {
@@ -590,8 +614,7 @@ fn async_queue_size(s: &Subrender) -> usize {
 extern "system" fn async_queue(this: usize, b: usize, c: usize, d: usize) -> usize {
     let Some(live) = LIVE.get() else { return 0 };
     let q = &live.table.async_queue;
-    let rel = i32::from_le_bytes([q.construct.bytes[1], q.construct.bytes[2], q.construct.bytes[3], q.construct.bytes[4]]);
-    let target = (live.base + q.construct.rva + 5).wrapping_add_signed(rel as isize);
+    let target = live.base + q.construct.target;
     // SAFETY: the constructor the title's call names, and its own maker of
     // these events; the object is allocated as long as the events need.
     unsafe {
@@ -605,11 +628,11 @@ extern "system" fn async_queue(this: usize, b: usize, c: usize, d: usize) -> usi
     }
 }
 
-/// `mov byte [rax + flag], 1` as the title has it, then the index byte:
-/// the thread's number (sil) for the build's five, an added one's from
+/// `mov byte [rax + flag], 1` as the title has it (`title`), then the index
+/// byte: the thread's number (sil) for the build's five, an added one's from
 /// `added`, which are consecutive.
-fn index_store_stub(s: &Subrender) -> Vec<u8> {
-    let mut stub = s.index_store.old.to_vec();
+fn index_store_stub(s: &Subrender, title: Vec<u8>) -> Vec<u8> {
+    let mut stub = title;
     stub.extend([0x40, 0x80, 0xFE, BUILT as u8, 0x72, 0x04]); // cmp sil, 5; jb +4
     stub.extend([0x40, 0x80, 0xC6, s.added[0] - BUILT as u8]); // add sil, first - 5
     stub.extend([0x40, 0x88, 0xB0]); // mov [rax + index], sil
@@ -618,10 +641,10 @@ fn index_store_stub(s: &Subrender) -> Vec<u8> {
     stub
 }
 
-/// `movzx r10d, byte [rax + index]` as the title has it, then the
+/// `movzx r10d, byte [rax + index]` as the title has it (`title`), then the
 /// thread's number from an added thread's index byte.
-fn tag_stub(s: &Subrender) -> Vec<u8> {
-    let mut stub = s.tag_index.old.to_vec();
+fn tag_stub(s: &Subrender, title: Vec<u8>) -> Vec<u8> {
+    let mut stub = title;
     stub.extend([0x41, 0x80, 0xFA, s.added[0], 0x72, 0x04]); // cmp r10b, first; jb +4
     stub.extend([0x41, 0x83, 0xEA, s.added[0] - BUILT as u8]); // sub r10d, first - 5
     stub.push(0xC3);
@@ -631,11 +654,17 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
 /// The recording threads to run, if more than the build's: what
 /// `LEONIDA_SUBRENDER_WORKERS` asks for, else `most`; with
 /// `LEONIDA_SUBRENDER_BY_CORES` on, no more than [`by_cores`] gives for the
-/// processors the title's threads run on. Says the choice in one line.
+/// processors the title's threads run on. Unset, that is on where they are few
+/// and of one kind (`placement::few_like_cores`). Says the choice in one line.
 fn asked(most: usize) -> Option<usize> {
     let text = std::env::var("LEONIDA_SUBRENDER_WORKERS").ok();
     let wanted = wanted(text.as_deref(), most);
-    let on = leonida_core::switch::on("LEONIDA_SUBRENDER_BY_CORES");
+    let said = std::env::var("LEONIDA_SUBRENDER_BY_CORES").is_ok_and(|v| !v.trim().is_empty());
+    let on = if said {
+        leonida_core::switch::on("LEONIDA_SUBRENDER_BY_CORES")
+    } else {
+        leonida_hle::modules::placement::few_like_cores()
+    };
     let logical = leonida_hle::modules::placement::effective_frame_threads();
     let chosen = capped(wanted, on.then_some(logical), most);
     // An Intel hybrid processor: no more than its performance cores give room for.
@@ -674,7 +703,7 @@ fn wanted(text: Option<&str>, most: usize) -> Option<usize> {
 /// The source found eight recording threads beside its own list translators
 /// oversubscribe a six-core processor; this tree has no such translators, so
 /// here that is a hypothesis to A/B. Unlike the source, the cap also lowers an
-/// explicit `LEONIDA_SUBRENDER_WORKERS`, since the launcher always sets it.
+/// explicit `LEONIDA_SUBRENDER_WORKERS`: a launcher before 2.2.0 always set it.
 ///
 /// Adapted from skuza-oss/vodka v0.7.3, GPL-3.0-or-later.
 fn by_cores(most: usize, logical: usize) -> Option<usize> {
@@ -755,18 +784,19 @@ mod by_cores_tests {
 /// [`asked`] says, if it is a build we have the table
 /// for. Call before any other hook is placed (a detour's moved
 /// instructions would keep an address this aims elsewhere) and before the
-/// title runs.
-pub fn recording_threads(blake3_hex: &str, base: usize) {
+/// title runs. Whether a batch's threads are woken once it is queued
+/// ([`wakes`]).
+pub fn recording_threads(blake3_hex: &str, base: usize) -> bool {
     let Some(s) = leonida_game::hooks::hooks(blake3_hex).and_then(|h| h.subrender) else {
         tracing::warn!("hook: none for this build (recording threads); the title keeps its {BUILT}");
-        return;
+        return false;
     };
     // Eight at most: a recording thread's context takes a bit of a byte.
-    let Some(threads) = asked((BUILT + s.added.len().min(leonida_loader::MAX_ADDED)).min(8)) else { return };
+    let Some(threads) = asked((BUILT + s.added.len().min(leonida_loader::MAX_ADDED)).min(8)) else { return false };
     let added = &s.added[..threads - BUILT];
     let Some(tls) = leonida_loader::title_tls_index() else {
         tracing::warn!("recording threads: the title's TLS index is not known; the title keeps its {BUILT}");
-        return;
+        return false;
     };
     let highest = *s.added.iter().max().unwrap_or(&0);
 
@@ -782,7 +812,7 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
         Ok(homes) => homes,
         Err(e) => {
             tracing::warn!("recording threads: the title's arrays not moved: {e}; the title keeps its {BUILT}");
-            return;
+            return false;
         }
     };
     let sites: u32 = s.tables.iter().map(|t| t.sites).sum();
@@ -802,8 +832,12 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
             );
             let exec = longfirst::install(s, base, threads, split::wanted());
             split::install(s, base, exec);
+            wakes::install(s, base)
         }
-        Err(e) => tracing::warn!("recording threads: {e}; the title keeps its {BUILT}"),
+        Err(e) => {
+            tracing::warn!("recording threads: {e}; the title keeps its {BUILT}");
+            false
+        }
     }
 }
 
@@ -829,11 +863,13 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
         let (start, end) = ends(&[rva])?[0];
         unsafe { leonida_loader::detour_found(start, end, hook, original) }.map_err(|e| format!("{what} at title+{rva:#x} not placed: {e}"))
     };
-    let with_last = |site: &leonida_game::subrender::Site, last: &[u8]| -> Vec<u8> {
-        let mut new = site.old.to_vec();
-        let at = new.len() - last.len();
-        new[at..].copy_from_slice(last);
-        new
+    // The last bytes of an instruction, its immediate, made `last`.
+    let patch_last = |what: &str, site: &Site, last: &[u8]| unsafe {
+        leonida_loader::patch_part(base + site.rva, &site.old, site.old.length() - last.len(), last)
+            .map_err(|e| format!("{what} at title+{:#x} not patched: {e}", site.rva))
+    };
+    let read = |what: &str, site: &Site| unsafe {
+        site.old.read(base + site.rva).ok_or_else(|| format!("{what} at title+{:#x} is not the code the table names", site.rva))
     };
 
     // 3. The setters.
@@ -850,39 +886,41 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
     // 5. Arrays inside objects, and elements the title constructs.
     let p = &s.particles;
     let (arrays, size) = particle_arrays(s);
-    patch("the particle manager's size", p.alloc.rva, p.alloc.old, &with_last(&p.alloc, &(size as u32).to_le_bytes()))?;
-    patch("the particle manager's size", p.free.rva, p.free.old, &with_last(&p.free, &(size as u32).to_le_bytes()))?;
+    patch_last("the particle manager's size", &p.alloc, &(size as u32).to_le_bytes())?;
+    patch_last("the particle manager's size", &p.free, &(size as u32).to_le_bytes())?;
     detour("the particle manager's constructor", p.constructor, particles as *const () as usize, &PARTICLES)?;
     for &(rva, array) in p.uses {
         patch("a particle array's offset", rva, &(p.arrays[array].0 as u32).to_le_bytes(), &(arrays[array].0 as u32).to_le_bytes())?;
     }
     let q = &s.async_queue;
     let size = (async_queue_size(s) as u32).to_le_bytes();
-    patch("the async queue's size", q.alloc.rva, q.alloc.old, &with_last(&q.alloc, &size))?;
-    patch("the async queue's size", q.free.rva, q.free.old, &with_last(&q.free, &size))?;
-    unsafe { leonida_loader::call_site(base + q.construct.rva, &q.construct.bytes, async_queue as *const () as usize) }
+    patch_last("the async queue's size", &q.alloc, &size)?;
+    patch_last("the async queue's size", &q.free, &size)?;
+    unsafe { leonida_loader::call_site(base + q.construct.rva, &q.construct.bytes(), async_queue as *const () as usize) }
         .map_err(|e| format!("the async queue's constructor call not replaced: {e}"))?;
     for (k, b) in s.built.iter().enumerate() {
-        unsafe { leonida_loader::call_after(base + b.call.rva, &b.call.bytes, built, k) }
+        unsafe { leonida_loader::call_after(base + b.call.rva, &b.call.bytes(), built, k) }
             .map_err(|e| format!("the call at title+{:#x} not replaced: {e}", b.call.rva))?;
     }
     for (site, size) in s.grown {
-        patch("an object's size", site.rva, site.old, &with_last(site, &size.to_le_bytes()))?;
+        patch_last("an object's size", site, &size.to_le_bytes())?;
     }
     detour("the slot viewports' maker", s.slot_viewports.create, viewports_create as *const () as usize, &VIEWPORTS_CREATE)?;
     detour("the slot viewports' refresh", s.slot_viewports.refresh, viewports_refresh as *const () as usize, &VIEWPORTS_REFRESH)?;
     detour("the reset of an array", s.reset.0, reset as *const () as usize, &RESET)?;
 
     // 4. Counted or encoded by thread.
-    unsafe { leonida_loader::call_stub(base + s.tag_index.rva, s.tag_index.old, &tag_stub(s)) }
+    let title = read("the waiter's tag", &s.tag_index)?;
+    unsafe { leonida_loader::call_stub(base + s.tag_index.rva, &s.tag_index.old, &tag_stub(s, title)) }
         .map_err(|e| format!("the waiter's tag at title+{:#x} not patched: {e}", s.tag_index.rva))?;
-    unsafe { leonida_loader::call_stub(base + s.index_store.rva, s.index_store.old, &index_store_stub(s)) }
+    let title = read("the index byte's store", &s.index_store)?;
+    unsafe { leonida_loader::call_stub(base + s.index_store.rva, &s.index_store.old, &index_store_stub(s, title)) }
         .map_err(|e| format!("the index byte's store at title+{:#x} not patched: {e}", s.index_store.rva))?;
     // Every rank the table of ours has an entry for; the title fills as
     // many as it has threads and the rest stay 0, which is what a rank
     // without an entry gets.
     for bound in &s.rank_bounds {
-        patch("a rank bound", bound.rva, bound.old, &with_last(bound, &[(BUILT + s.added.len() - 1) as u8]))?;
+        patch_last("a rank bound", bound, &[(BUILT + s.added.len() - 1) as u8])?;
     }
     let routines: [unsafe extern "C" fn(); 6] = [
         leonida_track_load_first,
@@ -897,21 +935,21 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
         // stub goes on into the routine, which returns to the title.
         let mut stub = vec![0xFF, 0x25, 0, 0, 0, 0];
         stub.extend((routine as usize as u64).to_le_bytes());
-        unsafe { leonida_loader::call_stub(base + site.rva, site.old, &stub) }
+        unsafe { leonida_loader::call_stub(base + site.rva, &site.old, &stub) }
             .map_err(|e| format!("a state record's slot at title+{:#x} not patched: {e}", site.rva))?;
     }
     let views: [unsafe extern "C" fn(); 2] = [leonida_shadow_view_r12, leonida_shadow_view_r15];
     for (site, routine) in s.shadow_views.iter().zip(views) {
         let mut stub = vec![0xFF, 0x25, 0, 0, 0, 0];
         stub.extend((routine as usize as u64).to_le_bytes());
-        unsafe { leonida_loader::call_stub(base + site.rva, site.old, &stub) }
+        unsafe { leonida_loader::call_stub(base + site.rva, &site.old, &stub) }
             .map_err(|e| format!("a shadow map's view at title+{:#x} not patched: {e}", site.rva))?;
     }
-    unsafe { leonida_loader::call_after(base + s.track_made.rva, &s.track_made.bytes, track_made, 0) }
+    unsafe { leonida_loader::call_after(base + s.track_made.rva, &s.track_made.bytes(), track_made, 0) }
         .map_err(|e| format!("the state record's clearing at title+{:#x} not replaced: {e}", s.track_made.rva))?;
-    patch("the contexts' slot mask", s.context_slots.rva, s.context_slots.old, &with_last(&s.context_slots, &[((1u32 << threads) - 1) as u8]))?;
+    patch_last("the contexts' slot mask", &s.context_slots, &[((1u32 << threads) - 1) as u8])?;
     detour("frame_run_render_phases", s.run_phases, run_phases as *const () as usize, &RUN_PHASES)?;
-    patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
-    patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
+    patch_last("async compute's switch", &s.async_compute, &[0])?;
+    patch_last("the count", &s.count, &(threads as u32).to_le_bytes())?;
     Ok(s.replay.len())
 }

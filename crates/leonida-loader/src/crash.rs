@@ -16,6 +16,8 @@
 //! `heap_report`).
 
 use std::ptr::null_mut;
+
+use leonida_core::title_code::Code;
 use windows_sys::Win32::Foundation::{
     EXCEPTION_ACCESS_VIOLATION, EXCEPTION_BREAKPOINT, EXCEPTION_ILLEGAL_INSTRUCTION,
     EXCEPTION_INT_DIVIDE_BY_ZERO, EXCEPTION_PRIV_INSTRUCTION, EXCEPTION_STACK_OVERFLOW, HMODULE,
@@ -71,20 +73,42 @@ pub fn log_crash(text: &str) {
     append_to_log(&text);
 }
 
+/// The seconds the card has been waited for, while it is.
+static CARD_WAIT: std::sync::OnceLock<fn() -> Option<u64>> = std::sync::OnceLock::new();
+
+/// Has a crash report say for how long the card was waited for: a title whose frame stands on the card ends itself with
+/// a breakpoint, which says nothing of the card. `seconds` is asked where a thread has faulted: it may neither lock nor
+/// wait. Adapted from a GPL-3.0-or-later port (docs/credits.md).
+pub fn card_wait_from(seconds: fn() -> Option<u64>) {
+    let _ = CARD_WAIT.set(seconds);
+}
+
 /// Appends one line to the crash log, nothing else: no print, no debug output.
 pub fn log_note(line: &str) {
     append_to_log(line);
 }
 
 fn append_to_log(text: &str) {
-    use std::io::Write;
     let Some(file) = LOG.get() else { return };
+    crate::last_steps::said(format_args!("a report goes to the crash log"));
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
+    append_record(file, now, std::process::id(), text);
+}
+
+/// Appends one record, its header and its text in a single write. Threads fail
+/// together (a removed device fails every list's reset), and a formatted write
+/// goes out piece by piece: records came out in one another ("unix time unix
+/// time 17..."), and the launcher found this run's in none. An append is put
+/// whole at the end of the file. Adapted from a GPL-3.0-or-later port
+/// (docs/credits.md).
+fn append_record(file: &std::path::Path, now: u64, process: u32, text: &str) {
+    use std::io::Write;
+    let record = format!("unix time {now}, process {process}\n{text}\n");
     let opened = std::fs::OpenOptions::new().create(true).append(true).open(file);
     if let Ok(mut f) = opened {
-        let _ = write!(f, "unix time {now}, process {}\n{text}\n", std::process::id());
+        let _ = f.write_all(record.as_bytes());
     }
 }
 
@@ -114,14 +138,118 @@ fn title_output() -> String {
     said.iter().map(|l| format!("  title said: {l}\n")).collect()
 }
 
+/// The report of a thread that ran out of stack, made by another one.
+///
+/// The thread itself has a page or two left: the walk of its frames and the text of a report do not fit, the process was
+/// ended in the middle of it, and the crash log had nothing. (Windows' own journal has it as an access violation.)
+mod no_stack {
+    use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent, WaitForSingleObject};
+
+    use super::*;
+
+    /// The exception, then the bounds of the stack that is used up.
+    static INFO: AtomicPtr<EXCEPTION_POINTERS> = AtomicPtr::new(null_mut());
+    static LOW: AtomicUsize = AtomicUsize::new(0);
+    static HIGH: AtomicUsize = AtomicUsize::new(0);
+    /// Events: a report is asked for, and it is done.
+    static ASKED: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(null_mut());
+    static DONE: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(null_mut());
+    /// How long the thread waits for it: the lock its report needs may be one it holds.
+    const PATIENCE_MS: u32 = 5_000;
+
+    pub(super) fn start() {
+        // SAFETY: unnamed events of ours, never closed.
+        let [asked, done] = [(); 2].map(|()| unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) });
+        if asked.is_null() || done.is_null() {
+            return;
+        }
+        let ours = asked as usize;
+        let waits = std::thread::Builder::new().name("leonida: out of stack".into()).spawn(move || {
+            loop {
+                // SAFETY: the events above; the exception stands until DONE is set.
+                unsafe {
+                    WaitForSingleObject(ours as HANDLE, INFINITE);
+                    if let Some(info) = INFO.load(Ordering::Acquire).as_ref() {
+                        report(info, LOW.load(Ordering::Acquire), HIGH.load(Ordering::Acquire));
+                    }
+                    SetEvent(DONE.load(Ordering::Acquire));
+                }
+            }
+        });
+        if waits.is_ok() {
+            DONE.store(done, Ordering::Release);
+            ASKED.store(asked, Ordering::Release);
+        }
+    }
+
+    /// # Safety
+    /// `info` comes from the system, or is null.
+    pub(super) unsafe fn is_it(info: *const EXCEPTION_POINTERS) -> bool {
+        // SAFETY: the system's own pointers, looked at when they are there.
+        unsafe {
+            info.as_ref().and_then(|i| i.ExceptionRecord.as_ref()).is_some_and(|r| r.ExceptionCode == EXCEPTION_STACK_OVERFLOW)
+        }
+    }
+
+    /// Has the other thread report `info`, and waits for it.
+    ///
+    /// # Safety
+    /// `info` comes from the system, for an exception being dispatched on this thread.
+    pub(super) unsafe fn hand_over(info: *mut EXCEPTION_POINTERS) {
+        let asked = ASKED.load(Ordering::Acquire);
+        if asked.is_null() || INFO.compare_exchange(null_mut(), info, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            return;
+        }
+        let (mut low, mut high) = (0, 0);
+        // SAFETY: writes the current thread's stack bounds; the events of `start`.
+        unsafe {
+            GetCurrentThreadStackLimits(&mut low, &mut high);
+            LOW.store(low, Ordering::Release);
+            HIGH.store(high, Ordering::Release);
+            SetEvent(asked);
+            WaitForSingleObject(DONE.load(Ordering::Acquire), PATIENCE_MS);
+        }
+        INFO.store(null_mut(), Ordering::Release);
+    }
+
+    fn report(info: &EXCEPTION_POINTERS, low: usize, high: usize) {
+        // SAFETY: the record and the context of an exception being dispatched; its thread waits.
+        let (Some(record), Some(context)) = (unsafe { info.ExceptionRecord.as_ref() }, unsafe { info.ContextRecord.as_ref() })
+        else {
+            return;
+        };
+        let mut text = format!(
+            "leonida: exception {:#010x} at {}: a thread ran out of stack ({} KB, rsp {:#x})\n",
+            record.ExceptionCode as u32,
+            locate(record.ExceptionAddress as usize),
+            (high - low) / 1024,
+            context.Rsp
+        );
+        let mut frames = Vec::with_capacity(MAX_FRAMES);
+        unwind_into(*context, low, high, &mut frames);
+        for (i, pc) in frames.into_iter().enumerate() {
+            text.push_str(&format!("  #{i:<2} {}\n", locate(pc as usize)));
+        }
+        text.push_str(&title_output());
+        eprint!("{text}");
+        append_to_log(&text);
+    }
+}
+
 /// Installs the handlers; call once before running title code.
 pub fn report_crashes() {
+    no_stack::start();
     unsafe extern "system" fn filter(info: *const EXCEPTION_POINTERS) -> i32 {
         // SAFETY: the system passes the exception being dispatched.
         unsafe { report_unhandled(info) };
         EXCEPTION_CONTINUE_SEARCH
     }
     crate::console_insn::configure();
+    let limit = repeats_limited(std::env::var("LEONIDA_FIRST_CHANCE_LIMIT").ok().as_deref());
+    REPEATS_LIMITED.store(limit, std::sync::atomic::Ordering::Relaxed);
     // SAFETY: registers handlers that only read the exception they are
     // given; the title's own filter, once it sets one, takes the place of
     // ours and calls `report_unhandled` first.
@@ -374,7 +502,210 @@ unsafe fn sse4a(code: *const u8, xmm: &mut [M128A; 16]) -> Option<usize> {
     Some(len)
 }
 
+/// The `int3` a frame pool allocation stops on when its pool has no room
+/// (title+0x31f50 in 1.0.2.1), with the instruction after it.
+const FRAME_POOL_STOP: usize = 0x31f50;
+const FRAME_POOL_STOP_CODE: Code = Code::new(5, 0xfad4_3506_37e4_cc29);
+/// Where the same function loads its pool's word (title+0x31ee0):
+/// `lea rax, [rip + ...]` then `mov r14, [rax + r12*8]`.
+const FRAME_POOL_LOAD: usize = 0x31ee0;
+const FRAME_POOL_LOAD_CODE: Code = Code::new(11, 0xae8d_a1e7_12c0_db69);
+/// The instruction after the load and its flag test (title+0x31ef4): from
+/// there the function works with the word in `r14`.
+const FRAME_POOL_RESUME: usize = 0x31ef4;
+/// The pools' words, one per pool (title+0x77ae340), and how many pools.
+const FRAME_POOL_WORDS: usize = 0x77a_e340;
+const FRAME_POOLS: u64 = 6;
+/// How long a stop waits for the set-up to write its pool's word.
+const FRAME_POOL_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Resumed stops logged, at most.
+const FRAME_POOL_LOGGED: u32 = 8;
+
+/// What a breakpoint turned out to be for [`frame_pool_written`].
+#[derive(Debug, PartialEq, Eq)]
+enum FramePoolStop {
+    /// Anything else: another place, another build, other bytes, or a pool
+    /// whose word was already written (set up and full: the title's own stop).
+    NotThis,
+    /// The frame pool stop on a word read as 0 that stayed 0 for the whole wait.
+    NeverWritten,
+    /// The word is written now: `r14` takes `word`, execution goes on at `rip`.
+    Resume { word: u64, rip: u64 },
+}
+
+/// The title's frame pools hand out memory between two marks kept in one
+/// 64-bit word per pool. The pool's set-up (title+0xcc8570, on its own
+/// thread) writes the word first; an allocation loads it once
+/// (title+0x31ee0) and, with no room, stops on `int3` (title+0x31f50).
+///
+/// Early in the start another thread can allocate from a pool before the
+/// set-up has run: it loads 0, finds no room and stops ("Game Init, frame
+/// 0", about one start in 22). When that stop is taken on a word loaded as
+/// 0, this waits (at most [`FRAME_POOL_WAIT`]) for the set-up to write it
+/// and has the allocation go on after its load with the word as written. A
+/// word still 0 after the wait, or one loaded as written, leaves the stop
+/// fatal as before.
+///
+/// `at` is the breakpoint's address, `pool` and `loaded` the title's `r12`
+/// and `r14`; `module` names `at` as `module+rva`, `read` reads memory;
+/// `code` is the stop's and the load's.
+fn frame_pool_written(
+    at: usize,
+    pool: u64,
+    loaded: u64,
+    module: impl FnOnce() -> Option<String>,
+    read: impl Fn(usize, &mut [u8]) -> bool,
+    [stop, load]: &[Code; 2],
+    wait: std::time::Duration,
+) -> FramePoolStop {
+    if loaded != 0 || pool >= FRAME_POOLS {
+        return FramePoolStop::NotThis;
+    }
+    let Some(base) = at.checked_sub(FRAME_POOL_STOP) else {
+        return FramePoolStop::NotThis;
+    };
+    let ours = module().is_some_and(|m| {
+        m.starts_with(&format!("leonida-image-{}", crate::hooks::BUILD_1_0_2_1))
+            && m.ends_with(&format!("+{FRAME_POOL_STOP:#x}"))
+    });
+    let stands = |at: usize, code: &Code| {
+        let mut found = vec![0u8; code.length()];
+        read(at, &mut found) && code.is(&found)
+    };
+    if !ours || !stands(at, stop) || !stands(base + FRAME_POOL_LOAD, load) {
+        return FramePoolStop::NotThis;
+    }
+    let address = base + FRAME_POOL_WORDS + pool as usize * 8;
+    let started = std::time::Instant::now();
+    loop {
+        let mut word = [0u8; 8];
+        if !read(address, &mut word) {
+            return FramePoolStop::NeverWritten;
+        }
+        match u64::from_le_bytes(word) {
+            0 if started.elapsed() < wait => std::thread::sleep(std::time::Duration::from_millis(1)),
+            0 => return FramePoolStop::NeverWritten,
+            word => return FramePoolStop::Resume { word, rip: (base + FRAME_POOL_RESUME) as u64 },
+        }
+    }
+}
+
+/// [`frame_pool_written`] for the exception being dispatched: true when the
+/// thread was set to go on.
+///
+/// # Safety
+/// `info` is the exception pointers the system passed to the handler, with a
+/// record and a context.
+unsafe fn resume_frame_pool(info: *mut EXCEPTION_POINTERS) -> bool {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    static RESUMED: AtomicU32 = AtomicU32::new(0);
+    // SAFETY: the caller checked both pointers.
+    let (record, context) = unsafe { (&*(*info).ExceptionRecord, &mut *(*info).ContextRecord) };
+    if record.ExceptionCode != EXCEPTION_BREAKPOINT {
+        return false;
+    }
+    let at = record.ExceptionAddress as usize;
+    let started = std::time::Instant::now();
+    let code = [FRAME_POOL_STOP_CODE, FRAME_POOL_LOAD_CODE];
+    match frame_pool_written(at, context.R12, context.R14, || module_of(at), diagnostic_read, &code, FRAME_POOL_WAIT) {
+        FramePoolStop::NotThis => false,
+        FramePoolStop::NeverWritten => {
+            tracing::warn!(pool = context.R12, "frame pool stop: the pool's word is still 0 after the wait; the stop is fatal");
+            false
+        }
+        FramePoolStop::Resume { word, rip } => {
+            if RESUMED.fetch_add(1, Relaxed) < FRAME_POOL_LOGGED {
+                tracing::warn!(
+                    pool = context.R12,
+                    waited_ms = started.elapsed().as_millis() as u64,
+                    "frame pool read before its set-up wrote it: waited for the set-up, the allocation goes on"
+                );
+            }
+            context.R14 = word;
+            context.Rip = rip;
+            true
+        }
+    }
+}
+
+/// The break of the title's frame-stall check (title+0x2279daa in 1.0.2.1),
+/// `int3` with the short jump after it.
+const FRAME_STALL_BREAK: usize = 0x227_9daa;
+const FRAME_STALL_BREAK_CODE: Code = Code::new(3, 0x77f1_301c_2b08_9f7c);
+/// Breaks stepped over that are logged, at most; then one at each power of two.
+const FRAME_STALLS_LOGGED: u64 = 4;
+
+/// Whether a breakpoint at `at` is the title's frame-stall break.
+///
+/// After a few slow frames in a row that none of the jobs it lists explains,
+/// that check stops for a debugger, then jumps to its function's normal
+/// return: nothing is wrong in the title's state, and nobody listens here.
+/// Cards short of memory (6 and 8 GB) stall that way while streaming is
+/// refused, and the game ended there with 0x80000003.
+///
+/// `module` names `at` as `module+rva`, `read` reads memory; `code` is the
+/// break's.
+fn frame_stall_break(
+    at: usize,
+    module: impl FnOnce() -> Option<String>,
+    read: impl Fn(usize, &mut [u8]) -> bool,
+    code: &Code,
+) -> bool {
+    // The offset's low bits first: the name costs a call to the system.
+    if at & 0xfff != FRAME_STALL_BREAK & 0xfff {
+        return false;
+    }
+    let ours = module().is_some_and(|m| {
+        m.starts_with(&format!("leonida-image-{}", crate::hooks::BUILD_1_0_2_1))
+            && m.ends_with(&format!("+{FRAME_STALL_BREAK:#x}"))
+    });
+    let mut found = vec![0u8; code.length()];
+    ours && read(at, &mut found) && code.is(&found)
+}
+
+/// Steps over [`frame_stall_break`] for the exception being dispatched, as a
+/// debugger would: true when the thread was set to go on after the `int3`.
+///
+/// # Safety
+/// `info` is the exception pointers the system passed to the handler, with a
+/// record and a context.
+unsafe fn step_over_frame_stall(info: *mut EXCEPTION_POINTERS) -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    // SAFETY: the caller checked both pointers.
+    let (record, context) = unsafe { (&*(*info).ExceptionRecord, &mut *(*info).ContextRecord) };
+    let at = record.ExceptionAddress as usize;
+    if record.ExceptionCode != EXCEPTION_BREAKPOINT
+        || !frame_stall_break(at, || module_of(at), diagnostic_read, &FRAME_STALL_BREAK_CODE)
+    {
+        return false;
+    }
+    let seen = SEEN.fetch_add(1, Relaxed) + 1;
+    if seen <= FRAME_STALLS_LOGGED || seen.is_power_of_two() {
+        tracing::warn!(
+            seen,
+            "the title's frame-stall check stopped for a debugger after slow frames in a row; stepped over, the game goes on"
+        );
+    }
+    context.Rip = at as u64 + 1;
+    true
+}
+
 unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
+    // First, and with next to nothing on the stack: there is none left.
+    // SAFETY: the system passes the exception being dispatched.
+    if unsafe { no_stack::is_it(info) } {
+        // SAFETY: as above.
+        unsafe { no_stack::hand_over(info) };
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    // SAFETY: as above.
+    unsafe { handle(info) }
+}
+
+/// [`handler`], for a thread that has a stack to do it on.
+#[inline(never)]
+unsafe fn handle(info: *mut EXCEPTION_POINTERS) -> i32 {
     // A fault inside the heap-corruption report (its unwind reading a
     // damaged frame) must not enter emulation or another report.
     if info.is_null() || heap_report::reporting_on_this_thread() {
@@ -399,16 +730,107 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     if unsafe { emulate_amd_only(info) } {
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
+    // SAFETY: as above; record and context checked non-null.
+    if unsafe { resume_frame_pool(info) } {
+        return -1; // EXCEPTION_CONTINUE_EXECUTION
+    }
     // SAFETY: as above.
-    if is_fatal(unsafe { (*(*info).ExceptionRecord).ExceptionCode }) {
-        // SAFETY: as above.
-        unsafe { report("first-chance exception", info, false) };
+    if unsafe { step_over_frame_stall(info) } {
+        return -1; // EXCEPTION_CONTINUE_EXECUTION
+    }
+    // SAFETY: as above.
+    if crate::script_guard::recover(unsafe { &*(*info).ExceptionRecord }, unsafe { &mut *(*info).ContextRecord }) {
+        return -1; // EXCEPTION_CONTINUE_EXECUTION
+    }
+    // SAFETY: as above.
+    // SAFETY: as above.
+    let (code, at) = unsafe { ((*(*info).ExceptionRecord).ExceptionCode, (*(*info).ExceptionRecord).ExceptionAddress as usize) };
+    if is_fatal(code) {
+        match first_chance(&SITES, code, at) {
+            // SAFETY: as above.
+            FirstChance::Report => unsafe { report("first-chance exception", info, false) },
+            FirstChance::Quiet => {}
+            FirstChance::Summary(seen) => eprintln!(
+                "leonida: first-chance exception {:#010x} at {} seen {seen} times; only the first {REPORTS_PER_SITE} were reported in full",
+                code as u32,
+                locate(at)
+            ),
+        }
         // SAFETY: as above.
         if unsafe { writes_zero(&*(*info).ExceptionRecord) } && stacks_at_kill() {
             crate::stacks::dump_stacks();
         }
     }
     EXCEPTION_CONTINUE_SEARCH
+}
+
+/// Faulting instructions whose first-chance access violations are counted:
+/// a mod (or a library) that catches its own faults can raise thousands a
+/// second, and a full report with its stack walk for each costs the frame
+/// more than the fault itself. A site past the table is always reported.
+const SITE_COUNT: usize = 64;
+/// Full reports for one faulting instruction; after them a one-line summary
+/// at each power of two.
+const REPORTS_PER_SITE: u32 = 8;
+
+struct Site {
+    at: std::sync::atomic::AtomicUsize,
+    seen: std::sync::atomic::AtomicU32,
+}
+
+impl Site {
+    const fn new() -> Self {
+        Self { at: std::sync::atomic::AtomicUsize::new(0), seen: std::sync::atomic::AtomicU32::new(0) }
+    }
+}
+
+static SITES: [Site; SITE_COUNT] = [const { Site::new() }; SITE_COUNT];
+
+/// `LEONIDA_FIRST_CHANCE_LIMIT`, read once at [`report_crashes`] (the
+/// handler reads no environment): on unless `0`, `off`, `false` or `no`.
+static REPEATS_LIMITED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+fn repeats_limited(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum FirstChance {
+    /// The full report.
+    Report,
+    /// Counted only.
+    Quiet,
+    /// One line: the site has been seen this many times.
+    Summary(u32),
+}
+
+/// What a first-chance exception `code` at `at` gets, without a lock (any
+/// thread, inside the vectored handler). Only access violations are
+/// limited: a heap corruption needs its own report and a stack overflow
+/// the report that skips the module lookup, and every other code is rare.
+fn first_chance(sites: &[Site], code: i32, at: usize) -> FirstChance {
+    use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
+    if code != EXCEPTION_ACCESS_VIOLATION || at == 0 || !REPEATS_LIMITED.load(Relaxed) {
+        return FirstChance::Report;
+    }
+    for site in sites {
+        let owner = match site.at.compare_exchange(0, at, AcqRel, Acquire) {
+            Ok(_) => at,
+            Err(current) => current,
+        };
+        if owner != at {
+            continue;
+        }
+        let seen = site.seen.fetch_add(1, Relaxed).saturating_add(1);
+        return if seen <= REPORTS_PER_SITE {
+            FirstChance::Report
+        } else if seen.is_power_of_two() {
+            FirstChance::Summary(seen)
+        } else {
+            FirstChance::Quiet
+        };
+    }
+    FirstChance::Report
 }
 
 /// A write to address 0: how the title kills itself on purpose. Its
@@ -436,6 +858,11 @@ fn stacks_at_kill() -> bool {
 /// # Safety
 /// `info` comes from the system, for an exception being dispatched.
 pub unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
+    // Reported when it was raised ([`no_stack`]).
+    // SAFETY: forwarded from the caller.
+    if unsafe { no_stack::is_it(info) } {
+        return;
+    }
     // SAFETY: forwarded from the caller.
     unsafe { report("unhandled exception", info, true) };
 }
@@ -587,6 +1014,8 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     if heap_report::started() {
         return;
     }
+    // Asked before anything is written: the wait may end meanwhile.
+    let card_wait = CARD_WAIT.get().filter(|_| to_file).and_then(|seconds| seconds());
     let at = record.ExceptionAddress as usize;
     let p = record.ExceptionInformation;
     let detail = if code == EXCEPTION_ACCESS_VIOLATION {
@@ -616,6 +1045,9 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         code as u32,
         locate(at)
     ));
+    if let Some(seconds) = card_wait {
+        line(format!("  the card was being waited for, for {seconds} s"));
+    }
     line(format!(
         "  rax {:#x} rbx {:#x} rcx {:#x} rdx {:#x} rsi {:#x} rdi {:#x} rsp {:#x} rbp {:#x}",
         context.Rax,
@@ -640,6 +1072,9 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     ));
     for (i, pc) in unwind(*context).into_iter().enumerate() {
         line(format!("  #{i:<2} {}", locate(pc as usize)));
+    }
+    if let Some(text) = crate::script_guard::for_the_report(record, context) {
+        line(text);
     }
     // A breakpoint is a title assertion. One of them fires on a pointer
     // read from the thread's static block (the texture-request job's lists
@@ -859,7 +1294,7 @@ fn walk_frames(context: CONTEXT, low: usize, high: usize, room: usize, mut frame
 
 /// Diagnostic pointers may be stale. Let Windows check the source range and
 /// discard partial reads instead of faulting again inside the crash reporter.
-fn diagnostic_read(address: usize, bytes: &mut [u8]) -> bool {
+pub(crate) fn diagnostic_read(address: usize, bytes: &mut [u8]) -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
@@ -1402,6 +1837,27 @@ mod tests {
     }
 
     #[test]
+    fn records_of_threads_that_fail_together_stay_whole() {
+        let file = std::env::temp_dir().join(format!("leonida-crash-records-{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let body = "host GPU failure: a list did not reset\n  title said: loading";
+        std::thread::scope(|scope| {
+            for thread in 0..8u32 {
+                let file = &file;
+                scope.spawn(move || (0..50).for_each(|i| append_record(file, 1_797_353_951 + i, 21_032 + thread, body)));
+            }
+        });
+        let text = std::fs::read_to_string(&file).unwrap();
+        let _ = std::fs::remove_file(&file);
+        let records: Vec<&str> = text.split_terminator(&format!("\n{body}\n")).collect();
+        assert_eq!(records.len(), 8 * 50);
+        for header in records {
+            let (time, process) = header.strip_prefix("unix time ").and_then(|h| h.split_once(", process ")).unwrap();
+            assert!(time.parse::<u64>().is_ok() && process.parse::<u32>().is_ok(), "{header:?}");
+        }
+    }
+
+    #[test]
     fn words_near_lists_the_words_around_a_pointer_and_nothing_for_a_number() {
         let words: Vec<u64> = (0..32).map(|i| 0xA000 + i).collect();
         let at = words.as_ptr() as usize + 8 * 8;
@@ -1855,6 +2311,92 @@ mod heap_tests {
         assert!(core < frame, "{file}");
     }
 
+    /// The child: a breakpoint nobody handles, as the title's own when its frame stands, with the card waited for.
+    fn break_with_the_card_waited_for(log: std::path::PathBuf) -> ! {
+        use windows_sys::Win32::System::Diagnostics::Debug::{EXCEPTION_RECORD, RtlCaptureContext};
+
+        log_crashes_to(log);
+        // SAFETY: a zeroed CONTEXT is valid, then filled with this thread's; so is a zeroed EXCEPTION_RECORD.
+        let mut context = Aligned16(unsafe { std::mem::zeroed() });
+        let mut record: EXCEPTION_RECORD = unsafe { std::mem::zeroed() };
+        // SAFETY: an aligned, writable CONTEXT.
+        unsafe { RtlCaptureContext(&mut context.0) };
+        record.ExceptionCode = EXCEPTION_BREAKPOINT;
+        record.ExceptionAddress = context.0.Rip as *mut _;
+        let info = EXCEPTION_POINTERS { ExceptionRecord: &mut record, ContextRecord: &mut context.0 };
+        // Not waited for: nothing of it. Then 27 s, and one second more at each time it is asked.
+        static SECONDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(26);
+        card_wait_from(|| Some(SECONDS.fetch_add(1, Ordering::Relaxed)).filter(|&s| s > 26));
+        // SAFETY: valid pointers for the duration of each call.
+        unsafe {
+            report_unhandled(&info);
+            report_unhandled(&info);
+        }
+        end_process(0);
+    }
+
+    #[test]
+    fn a_report_says_for_how_long_the_card_was_waited_for() {
+        const CHILD: &str = "LEONIDA_TEST_CARD_WAIT_LOG";
+        if let Some(log) = std::env::var_os(CHILD) {
+            break_with_the_card_waited_for(log.into());
+        }
+        let (ended, code, stderr, file) = run_child(CHILD);
+        assert!(ended && code == Some(0), "{stderr}");
+        for report in [&stderr, &file] {
+            assert_eq!(report.matches("leonida: unhandled exception 0x80000003 at ").count(), 2, "{report}");
+            // Asked once a report, so both places have the same.
+            assert_eq!(report.matches("the card was being waited for").count(), 1, "{report}");
+            assert!(report.contains("\n  the card was being waited for, for 27 s\n  rax "), "{report}");
+        }
+    }
+
+    /// Uses up the stack of the thread it runs on.
+    #[inline(never)]
+    fn deeper(n: u64) -> u64 {
+        let here = std::hint::black_box([n; 64]);
+        if n == 0 { here[1] } else { deeper(std::hint::black_box(n + 1)) + here[(n % 64) as usize] }
+    }
+
+    /// The child: a thread made as the title makes its own runs out of stack.
+    fn run_out_of_stack(log: std::path::PathBuf) -> ! {
+        use windows_sys::Win32::System::Diagnostics::Debug::{
+            SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode,
+        };
+        use windows_sys::Win32::System::Threading::{CreateThread, INFINITE, WaitForSingleObject};
+
+        unsafe extern "system" fn start(_: *mut core::ffi::c_void) -> u32 {
+            deeper(1) as u32
+        }
+
+        // SAFETY: no Windows dialog for a fault in this process.
+        unsafe { SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX) };
+        log_crashes_to(log);
+        report_crashes();
+        // SAFETY: a thread of ours, waited for until the process ends with it.
+        unsafe {
+            let thread = CreateThread(std::ptr::null(), 0x4_0000, Some(start), std::ptr::null(), 0, std::ptr::null_mut());
+            WaitForSingleObject(thread, INFINITE);
+        }
+        end_process(97);
+    }
+
+    #[test]
+    fn a_thread_of_the_titles_that_runs_out_of_stack_is_reported() {
+        const CHILD: &str = "LEONIDA_TEST_STACK_OVERFLOW_LOG";
+        if let Some(log) = std::env::var_os(CHILD) {
+            run_out_of_stack(log.into());
+        }
+        let (ended, code, stderr, file) = run_child(CHILD);
+        assert!(ended, "{stderr}");
+        assert_eq!(code, Some(EXCEPTION_STACK_OVERFLOW), "{stderr}");
+        let lower = file.to_ascii_lowercase();
+        assert!(lower.contains("0xc00000fd") && lower.contains("ran out of stack"), "{file:?}\n{stderr}");
+        let exe = std::env::current_exe().unwrap();
+        let ours = format!(" {}+0x", exe.file_name().unwrap().to_string_lossy().to_ascii_lowercase());
+        assert!(lower.lines().filter(|l| l.trim_start().starts_with('#') && l.contains(&ours)).count() > 8, "{file}");
+    }
+
     #[test]
     fn exceptions_after_heap_corruption_are_not_described_with_the_heap() {
         const CHILD: &str = "LEONIDA_TEST_HEAP_CORRUPTION_THEN_FAULT_LOG";
@@ -1868,6 +2410,243 @@ mod heap_tests {
             let lower = report.to_ascii_lowercase();
             assert_eq!(lower.matches("leonida: unhandled exception 0xc0000374 at ").count(), 1, "{report}");
             assert!(!lower.contains("0xc0000005"), "{report}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod frame_pool_tests {
+    use super::{
+        FRAME_POOL_LOAD, FRAME_POOL_LOAD_CODE, FRAME_POOL_RESUME, FRAME_POOL_STOP, FRAME_POOL_WORDS, FramePoolStop,
+    };
+    use leonida_core::title_code::Code;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    const BASE: usize = 0x7ff6_0000_0000;
+    const STOP: usize = BASE + FRAME_POOL_STOP;
+    const WORD: u64 = 0x0040_0000_0000_0000;
+    const SHORT: Duration = Duration::from_millis(5);
+    /// Code of ours in the place of the stop's and the load's.
+    const STOP_BYTES: [u8; 5] = [0xcc, 1, 2, 3, 4];
+    const LOAD_BYTES: [u8; 11] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+
+    /// [`super::frame_pool_written`] of an image that holds our code.
+    fn frame_pool_written(
+        at: usize,
+        pool: u64,
+        loaded: u64,
+        module: impl FnOnce() -> Option<String>,
+        read: impl Fn(usize, &mut [u8]) -> bool,
+        wait: Duration,
+    ) -> FramePoolStop {
+        super::frame_pool_written(at, pool, loaded, module, read, &[Code::of(&STOP_BYTES), Code::of(&LOAD_BYTES)], wait)
+    }
+
+    /// A fake image at `BASE`: the stop's and the load's bytes, and pool 1's
+    /// word as `word` holds it. Nothing else is readable.
+    fn image(word: Arc<AtomicU64>) -> impl Fn(usize, &mut [u8]) -> bool {
+        move |at, out: &mut [u8]| {
+            let bytes = if at == STOP {
+                STOP_BYTES.to_vec()
+            } else if at == BASE + FRAME_POOL_LOAD {
+                LOAD_BYTES.to_vec()
+            } else if at == BASE + FRAME_POOL_WORDS + 8 {
+                word.load(Ordering::Acquire).to_le_bytes().to_vec()
+            } else {
+                return false;
+            };
+            out.copy_from_slice(&bytes[..out.len()]);
+            true
+        }
+    }
+
+    fn fixed(word: u64) -> impl Fn(usize, &mut [u8]) -> bool {
+        image(Arc::new(AtomicU64::new(word)))
+    }
+
+    fn named(rva: usize) -> impl FnOnce() -> Option<String> {
+        move || Some(format!("leonida-image-{}.dll+{rva:#x}", crate::hooks::BUILD_1_0_2_1))
+    }
+
+    #[test]
+    fn a_word_written_by_then_resumes_after_the_load() {
+        assert_eq!(
+            frame_pool_written(STOP, 1, 0, named(FRAME_POOL_STOP), fixed(WORD), SHORT),
+            FramePoolStop::Resume { word: WORD, rip: (BASE + FRAME_POOL_RESUME) as u64 }
+        );
+    }
+
+    #[test]
+    fn a_word_written_during_the_wait_resumes_with_that_word() {
+        let word = Arc::new(AtomicU64::new(0));
+        let setup = {
+            let word = word.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(20));
+                word.store(WORD, Ordering::Release);
+            })
+        };
+        let found = frame_pool_written(STOP, 1, 0, named(FRAME_POOL_STOP), image(word), Duration::from_secs(5));
+        setup.join().unwrap();
+        assert_eq!(found, FramePoolStop::Resume { word: WORD, rip: (BASE + FRAME_POOL_RESUME) as u64 });
+    }
+
+    #[test]
+    fn a_word_never_written_leaves_the_stop_after_the_whole_wait() {
+        let started = Instant::now();
+        assert_eq!(
+            frame_pool_written(STOP, 1, 0, named(FRAME_POOL_STOP), fixed(0), Duration::from_millis(30)),
+            FramePoolStop::NeverWritten
+        );
+        assert!(started.elapsed() >= Duration::from_millis(30));
+        // A word that cannot be read (pool 2 is not in the fake image) is not waited for.
+        assert_eq!(
+            frame_pool_written(STOP, 2, 0, named(FRAME_POOL_STOP), fixed(WORD), Duration::from_secs(5)),
+            FramePoolStop::NeverWritten
+        );
+    }
+
+    #[test]
+    fn any_other_breakpoint_is_left_alone() {
+        let unasked = || -> Option<String> { panic!("module asked for") };
+        // A pool loaded as written (set up and full), and a pool number past the last.
+        assert_eq!(frame_pool_written(STOP, 1, WORD, unasked, fixed(WORD), SHORT), FramePoolStop::NotThis);
+        assert_eq!(frame_pool_written(STOP, 6, 0, unasked, fixed(WORD), SHORT), FramePoolStop::NotThis);
+        // Another place in the image, another build, no module.
+        assert_eq!(frame_pool_written(STOP, 1, 0, named(0x131f50), fixed(WORD), SHORT), FramePoolStop::NotThis);
+        let other = || Some("leonida-image-0123456789abcdef.dll+0x31f50".to_owned());
+        assert_eq!(frame_pool_written(STOP, 1, 0, other, fixed(WORD), SHORT), FramePoolStop::NotThis);
+        assert_eq!(frame_pool_written(STOP, 1, 0, || None, fixed(WORD), SHORT), FramePoolStop::NotThis);
+        // Other bytes at the stop or the load.
+        let nothing = |_: usize, _: &mut [u8]| false;
+        assert_eq!(frame_pool_written(STOP, 1, 0, named(FRAME_POOL_STOP), nothing, SHORT), FramePoolStop::NotThis);
+        let other_load = |at: usize, out: &mut [u8]| {
+            if at == STOP {
+                out.copy_from_slice(&STOP_BYTES);
+            } else {
+                out.fill(0x90);
+            }
+            true
+        };
+        assert_eq!(frame_pool_written(STOP, 1, 0, named(FRAME_POOL_STOP), other_load, SHORT), FramePoolStop::NotThis);
+        // An address below the stop's offset cannot be the image.
+        assert_eq!(frame_pool_written(0x1000, 1, 0, named(FRAME_POOL_STOP), fixed(WORD), SHORT), FramePoolStop::NotThis);
+    }
+
+    /// The load, its flag test (9 bytes) and the resume point follow each
+    /// other, a short way before the stop.
+    #[test]
+    fn the_resume_point_follows_the_load_in_the_same_function() {
+        assert_eq!(FRAME_POOL_LOAD + FRAME_POOL_LOAD_CODE.length() + 9, FRAME_POOL_RESUME);
+        const { assert!(FRAME_POOL_RESUME < FRAME_POOL_STOP && FRAME_POOL_STOP - FRAME_POOL_RESUME < 0x80) };
+    }
+}
+
+#[cfg(test)]
+mod frame_stall_tests {
+    use super::{FRAME_STALL_BREAK, FRAME_STALL_BREAK_CODE, frame_stall_break};
+    use leonida_core::title_code::Code;
+
+    const BASE: usize = 0x7ff6_0000_0000;
+    const AT: usize = BASE + FRAME_STALL_BREAK;
+    /// Code of ours in the place of the break's.
+    const BYTES: [u8; 3] = [0xcc, 1, 2];
+
+    fn read(at: usize, out: &mut [u8]) -> bool {
+        out.copy_from_slice(&BYTES[..out.len()]);
+        at == AT
+    }
+
+    fn named(build: &str, rva: usize) -> impl FnOnce() -> Option<String> + use<> {
+        let name = format!("leonida-image-{build}.dll+{rva:#x}");
+        move || Some(name)
+    }
+
+    #[test]
+    fn the_frame_stall_break_is_known_by_its_place_and_its_code() {
+        let build = crate::hooks::BUILD_1_0_2_1;
+        let code = Code::of(&BYTES);
+        assert!(frame_stall_break(AT, named(build, FRAME_STALL_BREAK), read, &code));
+        assert_eq!(FRAME_STALL_BREAK_CODE.length(), BYTES.len());
+    }
+
+    /// With the player's own copy at `LEONIDA_GAME_DIR`; skipped without. It is only read.
+    #[test]
+    fn the_break_is_where_the_build_has_it() {
+        let Some(file) = leonida_core::title_code::player_copy() else { return };
+        let there = |at: usize, out: &mut [u8]| {
+            let found = leonida_core::title_code::in_file(&file, at - BASE, out.len());
+            found.map(|found| out.copy_from_slice(found)).is_some()
+        };
+        let name = named(crate::hooks::BUILD_1_0_2_1, FRAME_STALL_BREAK);
+        assert!(frame_stall_break(AT, name, there, &FRAME_STALL_BREAK_CODE));
+    }
+
+    #[test]
+    fn every_other_breakpoint_stays_a_stop() {
+        let build = crate::hooks::BUILD_1_0_2_1;
+        let code = Code::of(&BYTES);
+        // Another place of the page: the module is not even asked for.
+        assert!(!frame_stall_break(AT + 1, || panic!("asked"), read, &code));
+        // The same place in a page of the title that is not its own, another build, no module.
+        assert!(!frame_stall_break(AT, named(build, FRAME_STALL_BREAK + 0x1000), read, &code));
+        assert!(!frame_stall_break(AT, named(build, 0x1227_9daa), read, &code));
+        assert!(!frame_stall_break(AT, named("0123456789abcdef", FRAME_STALL_BREAK), read, &code));
+        assert!(!frame_stall_break(AT, || None, read, &code));
+        // Other code there, and memory that cannot be read.
+        assert!(!frame_stall_break(AT, named(build, FRAME_STALL_BREAK), read, &Code::of(&[0xcc, 1, 3])));
+        assert!(!frame_stall_break(AT, named(build, FRAME_STALL_BREAK), |_, _| false, &code));
+    }
+}
+
+#[cfg(test)]
+mod first_chance_tests {
+    use super::{EXCEPTION_ACCESS_VIOLATION as AV, FATAL, FirstChance, REPORTS_PER_SITE, Site, first_chance, repeats_limited};
+
+    #[test]
+    fn a_repeating_access_violation_is_reported_then_summed_up() {
+        let sites = [const { Site::new() }; 4];
+        for _ in 0..REPORTS_PER_SITE {
+            assert_eq!(first_chance(&sites, AV, 0x1000), FirstChance::Report);
+        }
+        let mut lines = Vec::new();
+        for _ in REPORTS_PER_SITE..1024 {
+            match first_chance(&sites, AV, 0x1000) {
+                FirstChance::Quiet => {}
+                FirstChance::Summary(n) => lines.push(n),
+                FirstChance::Report => panic!("a full report past the limit"),
+            }
+        }
+        assert_eq!(lines, [16, 32, 64, 128, 256, 512, 1024]);
+        // Another instruction has its own reports.
+        assert_eq!(first_chance(&sites, AV, 0x2000), FirstChance::Report);
+    }
+
+    #[test]
+    fn other_codes_a_null_address_and_a_full_table_are_always_reported() {
+        let sites = [const { Site::new() }; 2];
+        for at in [0x10, 0x20] {
+            for _ in 0..=REPORTS_PER_SITE {
+                first_chance(&sites, AV, at);
+            }
+        }
+        for _ in 0..100 {
+            assert_eq!(first_chance(&sites, AV, 0x30), FirstChance::Report);
+            assert_eq!(first_chance(&sites, AV, 0), FirstChance::Report);
+            for code in FATAL.into_iter().filter(|&c| c != AV) {
+                assert_eq!(first_chance(&sites, code, 0x10), FirstChance::Report, "{code:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_switch_is_on_unless_said_off() {
+        assert!(repeats_limited(None));
+        assert!(repeats_limited(Some("1")));
+        for off in ["0", "off", "FALSE", " no "] {
+            assert!(!repeats_limited(Some(off)), "{off}");
         }
     }
 }

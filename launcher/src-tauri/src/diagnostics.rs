@@ -366,6 +366,7 @@ pub struct PcFacts {
     pub vram_gb: f64,
     pub driver: Option<String>,
     pub ram_gb: f64,
+    pub memory: Vec<crate::memory::MemoryModule>,
 }
 
 #[cfg(windows)]
@@ -388,6 +389,7 @@ pub fn pc_facts() -> PcFacts {
         vram_gb: facts.vram_gb,
         driver: hardware.driver().map(str::to_owned),
         ram_gb: facts.ram_gb,
+        memory: crate::memory::detect().to_vec(),
     }
 }
 
@@ -408,6 +410,29 @@ fn setting<'a>(values: &'a Values, key: &str) -> &'a str {
     values.get(key).map_or(DEFAULT, String::as_str)
 }
 
+/// The memory modules after the RAM's size: how many, their kind and speed, and their channels.
+fn memory_text(modules: &[crate::memory::MemoryModule]) -> String {
+    let Some(first) = modules.first() else { return String::new() };
+    let same = |of: fn(&crate::memory::MemoryModule) -> u32| modules.iter().all(|module| of(module) == of(first));
+    let count = modules.len();
+    let mut text = format!(", {count} module{}", if count == 1 { "" } else { "s" });
+    if same(|module| module.memory_type.into()) {
+        text.push_str(&format!(", {}", crate::memory::memory_type_name(first.memory_type)));
+    }
+    if first.speed_mts > 0 && same(|module| module.speed_mts) {
+        text.push_str(&format!(" at {} MT/s", first.speed_mts));
+    }
+    text + ", " + &crate::memory::layout_label(&crate::memory::layout(modules))
+}
+
+/// The RAM's line for the PC this runs on.
+#[cfg(test)]
+#[test]
+#[ignore = "reads this PC"]
+fn the_memory_of_this_pc() {
+    println!("RAM: .. GB{}", memory_text(crate::memory::detect()));
+}
+
 /// What Copy my info puts on the clipboard (English, for whoever helps): the launcher, the PC, the options PLAY
 /// passes, the game folder's state. No folder names: they can carry the user's name.
 pub fn info_text(version: &str, pc: &PcFacts, config: &Config, values: &Values, files: &[String], diagnostic: bool) -> String {
@@ -423,7 +448,7 @@ pub fn info_text(version: &str, pc: &PcFacts, config: &Config, values: &Values, 
     }
     lines.push(card);
     if pc.ram_gb > 0.0 {
-        lines.push(format!("RAM: {:.0} GB", pc.ram_gb));
+        lines.push(format!("RAM: {:.0} GB{}", pc.ram_gb, memory_text(&pc.memory)));
     }
     // PS5 Pro: the Series X with the game's picture preset on (the window's `graphicsPreset`).
     let ps5_pro = launch.console == "series-x" && setting(values, "picture_preset") == "ps5-pro";
@@ -501,14 +526,17 @@ pub fn redact_user_paths(text: &str) -> String {
             } else {
                 None
             };
-            // An absolute path: a drive (`C:`), the start of the text, or a space, quote, `=` or bracket before it.
-            let absolute = i == 0
-                || bytes[i - 1] == b':'
-                || matches!(bytes[i - 1], b' ' | b'"' | b'\'' | b'=' | b'(' | b'[' | b'\t' | b'\n');
+            // An absolute path: a drive (`C:`), the start of the text, or a space, quote, `=` or bracket before it. A
+            // path written as code has each bar twice (`C:\\Users\\Name`).
+            let bar = |at: usize| matches!(bytes.get(at), Some(b'\\' | b'/'));
+            let before = if i > 0 && bar(i - 1) { i - 1 } else { i };
+            let absolute = before == 0
+                || bytes[before - 1] == b':'
+                || matches!(bytes[before - 1], b' ' | b'"' | b'\'' | b'=' | b'(' | b'[' | b'\t' | b'\n');
             if let Some(len) = root.filter(|_| absolute) {
                 let after = i + 1 + len;
-                if after < bytes.len() && (bytes[after] == b'\\' || bytes[after] == b'/') {
-                    let start = after + 1;
+                if bar(after) {
+                    let start = if bar(after + 1) { after + 2 } else { after + 1 };
                     let end = text[start..]
                         .find(['\\', '/', '"', '\'', '\r', '\n', '\t', ';'])
                         .map_or(text.len(), |n| start + n);
@@ -544,7 +572,7 @@ pub fn parse_zip_path(stdout: &str) -> Option<PathBuf> {
 }
 
 /// The last `max` bytes of a file, as text (a long launcher.log keeps its end, where the last run is).
-fn read_tail(path: &Path, max: u64) -> Option<String> {
+pub(crate) fn read_tail(path: &Path, max: u64) -> Option<String> {
     use std::io::{Seek, SeekFrom};
     let mut file = File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
@@ -800,6 +828,8 @@ mod tests {
         assert_eq!(redact_user_paths(r"[launcher] Play • c:/users/jd/leonida.exe"), r"[launcher] Play • c:/users/<user>/leonida.exe");
         assert_eq!(redact_user_paths("LEONIDA_X=C:\\Users\\a;LEONIDA_Y=/home/b/c"), "LEONIDA_X=C:\\Users\\<user>;LEONIDA_Y=/home/<user>/c");
         assert_eq!(redact_user_paths(r"data\users\x and C:\Users\Public\y"), r"data\users\x and C:\Users\Public\y");
+        assert_eq!(redact_user_paths(r#"path="C:\\Users\\Jane\\x""#), r#"path="C:\\Users\\<user>\\x""#);
+        assert_eq!(redact_user_paths(r"C:\Users\"), r"C:\Users\");
         assert_eq!(redact_user_paths("no path here"), "no path here");
     }
 
@@ -807,7 +837,7 @@ mod tests {
     fn copy_my_info_says_what_support_asks_for() {
         let mut config = Config::default();
         config.launch.advanced = r"LEONIDA_X=C:\Users\Jane\x".into();
-        let pc = PcFacts { os: "Windows 11 · 10.0.26100.1 (24H2)".into(), gpu: "NVIDIA GeForce RTX 4070".into(), vram_gb: 11.7, driver: Some("591.44".into()), ram_gb: 31.8 };
+        let pc = PcFacts { os: "Windows 11 · 10.0.26100.1 (24H2)".into(), gpu: "NVIDIA GeForce RTX 4070".into(), vram_gb: 11.7, driver: Some("591.44".into()), ram_gb: 31.8, memory: Vec::new() };
         let values: Values = [("upscaler", "dlss"), ("upscaler_mode", "quality"), ("frame_generation", "2x")]
             .into_iter()
             .map(|(k, v)| (k.to_owned(), v.to_owned()))

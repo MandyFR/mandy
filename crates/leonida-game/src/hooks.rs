@@ -1,7 +1,10 @@
 //! The hooks we place in the title's own code, by build: where each
 //! function is, what its first instructions are (the signature a detour
 //! checks before it writes, and what it moves), and what the function
-//! means to us. Offsets are for one exact executable.
+//! means to us. Offsets are for one exact executable. The title's code is
+//! named by its length and hash ([`Code`]): none of its bytes are here.
+
+use leonida_core::title_code::Code;
 
 /// A title function to detour.
 #[derive(Debug, Clone, Copy)]
@@ -10,10 +13,21 @@ pub struct Function {
     pub rva: usize,
     /// Its first whole instructions, five bytes or more: what the detour's
     /// jump displaces. None is a relative branch or a branch's target.
-    pub entry: &'static [u8],
+    pub entry: Code,
     /// Offsets in `entry` of the 32-bit displacements of RIP-relative
     /// operands.
     pub rip_relative: &'static [usize],
+}
+
+impl Function {
+    /// Whether the code at its place in the image mapped at `base` is the one expected.
+    ///
+    /// # Safety
+    /// The image is mapped at `base` and the function lies inside it.
+    pub unsafe fn stands(&self, base: usize) -> bool {
+        // SAFETY: this function's contract.
+        unsafe { self.entry.read(base + self.rva) }.is_some()
+    }
 }
 
 /// Streamed buffers on the card as pieces of the layer's buffers
@@ -65,13 +79,57 @@ pub struct Pieces {
     pub compute_dirty_at: usize,
 }
 
-/// A load in title code rewritten in place: its bytes and what they become
-/// (the same length).
+/// An instruction or a few in title code rewritten in place: the code there
+/// (`old`), the bytes written over it (`to`, from its byte `at` on) and what
+/// it then is (`new`, the same length).
 #[derive(Debug, Clone, Copy)]
 pub struct Load {
     pub rva: usize,
-    pub old: &'static [u8],
-    pub new: &'static [u8],
+    pub old: Code,
+    pub at: usize,
+    pub to: &'static [u8],
+    pub new: Code,
+}
+
+/// The title's table of its global illumination's quality levels, Low to Ultra, a row each
+/// (`apps/leonida` `gi_levels.rs`). Read at every frame reset.
+#[derive(Debug, Clone, Copy)]
+pub struct GiLevels {
+    /// Where the first row is.
+    pub table: usize,
+}
+
+impl GiLevels {
+    /// A row's bytes, and the table's.
+    pub const ROW: usize = 0x100;
+    pub const SIZE: usize = Self::ROW * 4;
+    /// The rows of these levels; Ultra's is the last.
+    pub const MEDIUM: usize = 1;
+    pub const ULTRA: usize = 3;
+    /// In a row, three switches of a dword each: reflections on half the grid, for each of the
+    /// title's kinds of reflecting surface.
+    pub const HALF_GRID: usize = 0x20;
+    /// In a row, three ranges of four floats, the first two of them the ends. The title takes the
+    /// reciprocal of their distance.
+    pub const RANGES: [usize; 3] = [0x80, 0x90, 0xA0];
+}
+
+/// The two lists of tiles the title keeps for its reflections, for each of its kinds of reflecting
+/// surface: one by texels of the half grid, one by pixels (`apps/leonida` `gi_levels.rs`).
+#[derive(Debug, Clone, Copy)]
+pub struct ReflectionLists {
+    /// The frame reset's callback `(reset)` that makes the reflections' textures and buffers for
+    /// the quality level, each from the object its slot holds. On the full grid (Ultra) one list
+    /// does, and the second list's slots get the first's buffer and view.
+    pub setup: Function,
+    /// The places of the first list's slots and the second's: the buffers, then their views. A
+    /// pointer for each kind.
+    pub slots: [(usize, usize); 2],
+}
+
+impl ReflectionLists {
+    /// The kinds of reflecting surface.
+    pub const KINDS: usize = 3;
 }
 
 /// Title functions the pieces' replacements call, by offset in the image.
@@ -332,10 +390,10 @@ pub struct Capacities {
     /// room for 0x4000 before the next global.
     pub alias_page_table: usize,
     /// The four instructions that address that table, each `lea reg,
-    /// [rip + disp32]` of seven bytes: its offset and its first three
-    /// bytes (three in the placer, one in the page allocation). No other
+    /// [rip + disp32]` of seven bytes: its offset and its register, r8 to
+    /// r15 (three in the placer, one in the page allocation). No other
     /// code names the table.
-    pub alias_page_table_uses: [(usize, [u8; 3]); 4],
+    pub alias_page_table_uses: [(usize, u8); 4],
 }
 
 /// The title's 16-bit range allocator, whose two defects are issue #395's:
@@ -440,6 +498,10 @@ pub struct CopyBack {
     /// `tex_water_query_readback_step_q` (state 3): a query target's address,
     /// read right after.
     pub query_read: CallSite,
+    /// Direct calls of `LinearLayout::Init(layout, &item->desc)` where `rdx` is
+    /// `item + 8` and the reader indexes `item + 0x18` directly via
+    /// `LinearLayout::vt+0x10` (image export, full JPEG `GA411`, cropped JPEG `GA811`).
+    pub linear_layout_inits: [CallSite; 3],
     pub calls: CopyBackCalls,
     pub globals: CopyBackGlobals,
     /// The read points the check judges: `tex_water_region_map_sample_q(query,
@@ -475,6 +537,40 @@ pub struct InstanceList {
     pub first: usize,
     /// The next-record pointer, in the image, right after the last record.
     pub next_at: usize,
+}
+
+/// The title's pool of 48-byte draw records (the records
+/// `gpupool_record48_rebuild_q` writes, `HeapEvents::record_pool`), made
+/// once at start for 20,000 records, and its allocator's exit with none left
+/// (`apps/leonida` `draw_records.rs`, `LEONIDA_DRAW_RECORDS`). With every
+/// record taken the allocator returns null and its caller writes the record
+/// there: an access violation writing at title+0x4F3FC13 in dense scenes.
+#[derive(Debug, Clone, Copy)]
+pub struct DrawRecordRoom {
+    /// The call of the function that lays the frame heaps out
+    /// (title+0xCC8170); the pool is made later, from the extent it wrote.
+    pub laid_out: CallSite,
+    /// Offsets in the image: the records' address (u64) and their size in
+    /// bytes (u32), as the layout writes them.
+    pub records: usize,
+    pub bytes: usize,
+    /// The address and size (u64 each) of the region the layout reserves
+    /// and commits whole; the records are the last thing in it, and the rest
+    /// of it is unused.
+    pub region: usize,
+    pub region_size: usize,
+    /// A record's size, and the most records the title's code holds: the
+    /// list of records given back in a frame (image+0x8F71F50) has 40,000
+    /// places and no bound check.
+    pub record: usize,
+    pub most: usize,
+    /// In the allocator (title+0x4F3FAD0), after its lock is released:
+    /// `mov [rsi],eax` (the index, to the caller) and `mov rax,rdi` (the
+    /// address). With no record left rdi is null there.
+    pub taken: Function,
+    /// Offset in the image of the index (u32) of the record that stands for
+    /// none: made first, what a set starts with, never given back.
+    pub none: usize,
 }
 
 /// The rain collision volume's height range, read by the height map's
@@ -528,6 +624,8 @@ pub struct CopyBackCalls {
     pub cmdlist_begin: usize,
     /// `j_j_xmem_free_any_allocator_0(memory)`.
     pub free: usize,
+    /// `tex_linear_layout_init_q(layout, desc)` (`0x141F7A220`).
+    pub linear_layout_init: usize,
 }
 
 /// Title globals and offsets the copy-back replacements read.
@@ -721,7 +819,7 @@ pub struct SettingsManager {
 /// it (`leonida_hle::settings` `lod_scale_once`): the scale is a f32 at
 /// +0xa15e200, reset to 1.0 by the LOD start-up (+0x1df5040, `vmovups
 /// [0xa15e200], xmm0` at +0x1df504d) and to 0.0 by a subsystem init
-/// (+0x5c7c855), while the layer's `lod_scale` option wanted another value
+/// (+0x5c7c855), while the object detail distance wanted another value
 /// for the whole session. The hold puts that value back where the title's
 /// per-frame consumer divides by it. The metres global at +0x6b520b0 is
 /// written only by the title's settings apply and never clobbered, so the
@@ -775,8 +873,11 @@ pub struct StreamPager {
     pub starved: usize,
     pub peak: usize,
     /// `g_mem_stream_category_budgets`: ten budgets of eight bytes each,
-    /// set with the pool's by `xmem_set_stream_budgets`.
+    /// set with the pool's by `xmem_set_stream_budgets`; and what each category
+    /// uses, eight bytes each. The stream tick reads both every frame: an owner in a
+    /// category that uses more than its budget goes to a coarser band.
     pub categories: usize,
+    pub categories_used: usize,
     /// `g_mem_pager_window_A_prereserved` and
     /// `g_mem_pager_window_size_prereserved`: the windows the boot reserved
     /// (`xmem_init_memtype_heaps`), whose size overrides the init's argument.
@@ -1258,27 +1359,41 @@ pub struct Speech {
 #[derive(Debug, Clone, Copy)]
 pub struct AudioMixUnlock {
     /// Offset in the image of the early return's `je rel32` (after the
-    /// lock and `cmp dword [rdi+52Ch], 0`), with its bytes.
+    /// lock and `cmp dword [rdi+52Ch], 0`), and where it goes: the plain
+    /// epilogue.
     pub rva: usize,
-    pub bytes: [u8; 6],
+    pub plain: usize,
     /// Offset in the image of the function's unlocking exit (`mov rcx,
     /// rdi`, the epilogue, `vzeroupper` and a jump to the unlock; `rdi`
-    /// holds the manager from before the lock on), with all its bytes. The
+    /// holds the manager from before the lock on), with all its code. The
     /// early return's epilogue is the same but for the unlock, so the frame
     /// is as the exit expects it.
     pub tail: usize,
-    pub tail_bytes: [u8; 30],
+    pub tail_code: Code,
     /// `aud_engine_set_no_output_q(engine, on)`: `on` (dl) 1 when the
     /// title gives up on an output, 0 when it has one again; hooked to say
     /// so, every register kept.
     pub no_output: Function,
+    /// The mix's own entry (`aud_mix_output_streams_q`): `rdx` the blocks it
+    /// hands to the output rings, looked at by the sound's log.
+    pub mix: Function,
 }
 
 impl AudioMixUnlock {
+    /// The early return as the title has it: `je rel32` to
+    /// [`Self::plain`]; `None` if the distance does not fit.
+    pub fn stock(&self) -> Option<[u8; 6]> {
+        self.je(self.plain)
+    }
+
     /// The `je rel32` that goes to [`Self::tail`] in place of
-    /// [`Self::bytes`]; `None` if the distance does not fit.
+    /// [`Self::stock`]; `None` if the distance does not fit.
     pub fn patched(&self) -> Option<[u8; 6]> {
-        let rel = i32::try_from(self.tail as i64 - (self.rva as i64 + 6)).ok()?;
+        self.je(self.tail)
+    }
+
+    fn je(&self, to: usize) -> Option<[u8; 6]> {
+        let rel = i32::try_from(to as i64 - (self.rva as i64 + 6)).ok()?;
         let mut code = [0x0F, 0x84, 0, 0, 0, 0];
         code[2..].copy_from_slice(&rel.to_le_bytes());
         Some(code)
@@ -1308,6 +1423,19 @@ pub struct SpatialAudioInit {
     pub init: Function,
     /// Offset in the image of the title's `u8` force-stereo flag.
     pub force_stereo_rva: usize,
+    /// `aud_engine_output_changed_q(engine)`, all of it: what the title's own
+    /// `IMMNotificationClient` calls, on Windows' threads, when the default
+    /// playback device changes. It notes that the output is to be set up
+    /// again, unless that is being done just then; the audio thread sees the
+    /// note, and a thread of the title's runs `aud_engine_init_devices_q`.
+    pub changed: Function,
+    /// How far inside the engine the manager is that `init` is given.
+    pub manager_in_engine: usize,
+    /// Where in the engine the note is, a `u8`.
+    pub changed_note: usize,
+    /// Offset in the image of the title's pointer to the engine: null before
+    /// it is made and once it is freed, as the title closes.
+    pub engine: usize,
 }
 
 /// The title's fence wait and its default comparison helper.
@@ -1361,6 +1489,219 @@ pub struct PoolTake {
     pub empty: u32,
 }
 
+/// Two loops of the title over the children of an entity made of others
+/// (title+0xDAB060 and after; `apps/leonida` `child_guard.rs`). Both read a
+/// child's table of virtual functions and call through it at once, and a
+/// child destroyed while the array still names it has a null one.
+#[derive(Debug, Clone, Copy)]
+pub struct ChildGuard {
+    /// The first loop hands the parent's state on: `mov rax, [r15]` (the
+    /// child) and `call [rax + slot]`. (Not a function: the two instructions
+    /// a stub replaces. No branch enters at the second.)
+    pub hand_on: Function,
+    pub slot: u8,
+    /// Where that loop tests whether a child is left, past the copy of the
+    /// state into the child.
+    pub hand_on_next: usize,
+    /// The second loop asks each child (rdi) what it is, three times: the
+    /// one instruction its first question starts with (`mov edx`, a hash).
+    pub ask: Function,
+    /// Where that loop goes on to the next child.
+    pub ask_next: usize,
+}
+
+/// The title's sets of state records, whose sizes are 16-bit
+/// (`apps/leonida` `record_sets.rs`).
+#[derive(Debug, Clone, Copy)]
+pub struct RecordSets {
+    /// Adds a record of kind 0x1A (0x30 bytes) to the set in `rcx`: the only
+    /// function that makes that kind, which a new record never replaces.
+    pub push: Function,
+    /// The same function's code up to the call that takes the record's room
+    /// (its kind and size are in it); compared, not changed, like the rest.
+    pub push_code: Function,
+    /// Drops the record in `rcx`: gives back what it holds and makes its
+    /// kind 0.
+    pub drop_record: Function,
+    /// Takes the dropped records out of the set in `rcx`.
+    pub close_gaps: Function,
+    /// Where a set's new capacity, worked out in 32 bits, is stored in 16.
+    pub capacity_store: Function,
+}
+
+impl RecordSets {
+    /// The code relied on, beside the entry that is hooked.
+    pub fn code(&self) -> [Function; 4] {
+        [self.push_code, self.drop_record, self.close_gaps, self.capacity_store]
+    }
+}
+
+/// The render side's water pass and the turn of the two lists it adds to
+/// (`apps/leonida` `water_order.rs`).
+#[derive(Debug, Clone, Copy)]
+pub struct WaterOrder {
+    /// The one call of the water pass.
+    pub pass: CallSite,
+    /// Turns the lists of what stirs the water over, once a frame, on a job
+    /// worker: a function of the lists' address.
+    pub turn: Function,
+}
+
+/// The title's software occlusion (`apps/leonida` `occlusion_stats.rs`): the three functions that
+/// rasterise large objects' stand-ins, on its job workers, to find what they hide.
+#[derive(Debug, Clone, Copy)]
+pub struct Occlusion {
+    /// Puts a mesh's triangles in the twelve tiles of a picture: `(picture, vertices, indices,
+    /// index count, vertex count, whether to clip)`, no result.
+    pub bin_mesh: Function,
+    /// Fill a tile with the small and with the large triangles put in it: `(their numbers, how
+    /// many, the triangles, the tile's depth, the tile's place)`, no result.
+    pub small: Function,
+    pub large: Function,
+}
+
+/// The title's weather (`apps/leonida` `weather.rs`): its update and what it keeps.
+#[derive(Debug, Clone, Copy)]
+pub struct Weather {
+    /// Once a frame, on the title's own thread: the weather type there was, the one that comes and
+    /// how far it has, from the season's schedule. No argument and no result.
+    pub update: Function,
+    pub state: WeatherState,
+    pub rain: RainPlaces,
+    pub schedule: WeatherSchedule,
+}
+
+/// The title's schedule of its weather, and what scripts put in its place (`apps/leonida`
+/// `weather/schedule.rs`).
+#[derive(Debug, Clone, Copy)]
+pub struct WeatherSchedule {
+    /// One step of a change of weather over time: `(may it end: u8) -> whether it is at its end: u8`.
+    pub timed_step: Function,
+    /// What lets a held weather go: no argument.
+    pub let_go: Function,
+    /// Where a weather is in the season's days: `(type, *days away, *part of a day away) -> found: u8`.
+    pub look_up: Function,
+    /// The schedule goes on from a weather: `(type, whether another may come if it is not found: u8)`.
+    pub hand_over: Function,
+    /// What the weather is in some hours: `(hours: f32, *what)`.
+    pub ahead: Function,
+    /// The day before one: `(*[set, season, day]) -> the day's record`.
+    pub day_before: Function,
+    /// Reads the clock and the season from a save: `(*save) -> u64`.
+    pub loaded: Function,
+    /// Where a script's change over time is started: held whatever the script said (`mov r8b, 1`),
+    /// for what it said (`mov r8b, bl`).
+    pub timed: Load,
+    pub calls: WeatherCalls,
+    /// The type a change over time goes to (i32, -1 for none), how long it is and what is left of it
+    /// (f32, ms), and whether it is held at its end (u8).
+    pub over: usize,
+    pub over_length: usize,
+    pub over_left: usize,
+    pub over_held: usize,
+    /// The way back to the schedule is under way (u8), the weather is stopped as it is (u8), and the
+    /// two types a script mixes itself (i32, -1 for none).
+    pub returning: usize,
+    pub stopped: usize,
+    pub mixed: [usize; 2],
+    /// Until when the schedule waits (i32, seconds since 1970; 0 for no wait), and what it was moved
+    /// by: days (i32) and a part of one (f32).
+    pub wait_until: usize,
+    pub moved_days: usize,
+    pub moved_time: usize,
+    /// The clock's date (eight i32) and the last frame's length (f32, s).
+    pub clock: usize,
+    pub frame_time: usize,
+    /// The sets of seasons and the days: pointer and count (u16).
+    pub sets: usize,
+    pub sets_count: usize,
+    pub days: usize,
+    pub days_count: usize,
+    /// The season there is: its set and its place in it (u32 each).
+    pub set: usize,
+    pub season: usize,
+    /// The title's locks of its scripts and of its weather.
+    pub script_lock: usize,
+    pub weather_lock: usize,
+    /// The table of what the story has reached: its size (u32) and its pointer.
+    pub story_slots: usize,
+    pub story_table: usize,
+    /// What the story has reached by its name's hash, and the set and the season that go with it, the
+    /// last one first.
+    pub story: [(u32, u32, u32); 5],
+}
+
+/// Functions of the title's the schedule's hooks call, as offsets in the image.
+#[derive(Debug, Clone, Copy)]
+pub struct WeatherCalls {
+    /// Takes and gives back a lock: `(*lock)`.
+    pub lock: usize,
+    pub unlock: usize,
+    /// Whether the story has reached a point: `(hash) -> u8`.
+    pub story_has: usize,
+    /// `(hash of the set's name, hash of the season's)`, under the weather's lock.
+    pub set_season: usize,
+    /// Lets the held weather go at once: no argument.
+    pub clear: usize,
+    /// `(*date, 1970) -> i32`.
+    pub seconds_since: usize,
+    pub days_since: usize,
+    /// `(*date, how many)`.
+    pub add_days: usize,
+    pub add_seconds: usize,
+}
+
+/// Offsets in the image of what the title keeps of its weather.
+#[derive(Debug, Clone, Copy)]
+pub struct WeatherState {
+    /// How many weather types there are (u32) and the pointer to their records.
+    pub types_count: usize,
+    pub types: usize,
+    /// The type there was and the one that comes (i32: -1 for none), and how far it has (f32, 0 to 1).
+    pub before: usize,
+    pub coming: usize,
+    pub blend: usize,
+    /// The type held until it is let go (i32, -1 for none).
+    pub held: usize,
+    /// The type put in the place of both once the schedule has been looked at (i32, -1 for none).
+    pub instead: usize,
+    /// 1 during a mission (u8).
+    pub on_mission: usize,
+    /// Pointer to what keeps the atmospheres missions and cutscenes ask for. How many are in force
+    /// is a u32 at +4.
+    pub atmospheres: usize,
+}
+
+/// Offsets in the image of what the title's rain effect works from, once a frame
+/// (title+0xE5F880).
+#[derive(Debug, Clone, Copy)]
+pub struct RainPlaces {
+    /// Three floats for the title's scripts: the drops, the mist, the snow. One that is 0 or more
+    /// goes before what the title works out; negative for none. And the first two as they were, kept
+    /// while the title shows a still scene (title+0x336E6D0) and put back after it.
+    pub asked: usize,
+    pub asked_kept: usize,
+    /// In the time cycle's values of the moment (f32): the rain; what is not 0 where the rain is
+    /// the clouds' ([`Self::clouds`]) instead; two that stop the rain when above 0.
+    pub cycle: usize,
+    pub from_clouds: usize,
+    pub stops: [usize; 2],
+    /// Two grids of [`Self::CELLS`] cells of 8 bytes around the camera, one read while the other is
+    /// written: the card works them out with the clouds and the title reads them back each frame.
+    /// A cell's rain is its byte [`Self::CELL_RAIN`].
+    pub clouds: usize,
+    /// How hard the effect makes it rain at the camera (f32): what wets the ground.
+    pub level: usize,
+    /// Pointer to the camera's state (u32), and the state the title makes no rain of its own in.
+    pub camera: usize,
+    pub camera_dry: u32,
+}
+
+impl RainPlaces {
+    pub const CELLS: usize = 1024;
+    pub const CELL_RAIN: usize = 2;
+}
+
 /// The hooks of one build.
 #[derive(Debug, Clone, Copy)]
 pub struct Hooks {
@@ -1404,6 +1745,11 @@ pub struct Hooks {
     pub subrender: Option<&'static crate::subrender::Subrender>,
     pub job_pool: Option<JobPool>,
     pub pool_take: Option<PoolTake>,
+    pub child_guard: Option<ChildGuard>,
+    pub record_sets: Option<RecordSets>,
+    pub water_order: Option<WaterOrder>,
+    pub occlusion: Option<Occlusion>,
+    pub weather: Option<Weather>,
     pub viewports: Option<Viewports>,
     /// `xmem_alloc_wc_256_or_break(size) -> address`: a block of ray-tracing structure memory
     /// from the write-combined heap (it calls `xmem_alloc_bvh_q(size, 1)` and breaks on a null
@@ -1445,7 +1791,7 @@ pub struct Hooks {
     pub stream_band: Option<Function>,
     pub settings: Option<SettingsManager>,
     /// The title's world LOD scale and the metres global beside it, which
-    /// the layer's `lod_scale` option holds (`apps/leonida` `hooks.rs`
+    /// the object detail distance holds (`apps/leonida` `hooks.rs`
     /// `lod_scale`).
     pub lod_scale: Option<LodScale>,
     pub copy_back: Option<CopyBack>,
@@ -1454,14 +1800,49 @@ pub struct Hooks {
     pub heap_events: Option<HeapEvents>,
     pub rain_height_range: Option<RainHeightRange>,
     pub instance_list: Option<InstanceList>,
+    pub draw_record_room: Option<DrawRecordRoom>,
     pub speech: Option<Speech>,
     pub audio_mix_unlock: Option<AudioMixUnlock>,
     pub spatial_audio_init: Option<SpatialAudioInit>,
     pub first_person: Option<FirstPerson>,
+    pub first_person_lens: Option<FirstPersonLens>,
     /// The two exposure profiles that darken the picture's edges while
     /// aiming and at speed (`apps/leonida` `hooks.rs` `no_vignette`).
     pub no_vignette: Option<NoVignette>,
-    /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
+    /// Where the title makes its post-processing settings from the frame's values, and which of those
+    /// are the permanent vignette's and the screen gradient's (`apps/leonida` `dark_edges.rs`).
+    pub picture_values: Option<PictureValues>,
+    /// Where the title works out the height of the black bars of its cutscenes, once a frame
+    /// (`apps/leonida` `hooks.rs` `no_letterbox`): the last of the instructions, a `vmulps` by how far
+    /// the bars have come in, made a `vxorps` of a register with itself, which is no height.
+    pub letterbox: Option<Load>,
+    /// The jump to where the title turns the last frame's camera towards this
+    /// one's (`apps/leonida` `hooks.rs` `turn_limit`), taken when the turn
+    /// between them is above a rate (about 330 degrees a second) times the
+    /// frame's time. The motion vectors are made from that last camera: past
+    /// the limit they tell only a part of the turn. Made nops of its length,
+    /// which is the way of a slower turn.
+    pub turn_limit: Option<Load>,
+    /// Where the draw of a character's hair works its flags out (`apps/leonida`
+    /// `hooks.rs` `hair_sun_shadows`): bit 28, which has an area made for the
+    /// sun's hair shadow programs, is set only when `rt_local_shadows` was
+    /// above Low at the start. The block's first instructions (a test, its
+    /// `je` and a load) become ones that set the bit and jump to where the
+    /// block's two ways meet; the rest of it is not reached any more.
+    pub hair_sun_shadows: Option<Load>,
+    /// The Screen Probes reset's latch of the GI probe spacing (`apps/leonida`
+    /// `hooks.rs` `gi_probe_latch`): `cmp r15d, esi; cmovae r15d, esi`, where
+    /// `esi` is the selected GI quality row's spacing and `r15d` the spacing
+    /// the previous reset kept, keeps the smaller of the two. Once one reset
+    /// ran at Ultra (spacing 8), a later one at High (32) keeps 8 while the
+    /// probe buffers are sized for 32. The `cmovae` becomes `mov r15d, esi;
+    /// nop`: the selected row's spacing, always (the `cmp` and its flags stay).
+    pub gi_probe_latch: Option<Load>,
+    /// The quality levels of the global illumination, for the reflections' grid and Ultra's ranges.
+    pub gi_levels: Option<GiLevels>,
+    /// The reflections' tile lists, which stay one after a level that traces on the full grid.
+    pub reflection_lists: Option<ReflectionLists>,
+    /// Offsets in the image of `mov r8d, 10h` (with a 32-bit immediate), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
     /// (`gctx_upload_cbv_slot_impl`, `cctx_upload_cbv_slot_impl_q`), the
@@ -1474,6 +1855,11 @@ pub struct Hooks {
     /// earlier is followed by a new one. With 100h the constants lie on
     /// 256 bytes, which a constant buffer view on the PC must.
     pub constant_alignments: &'static [usize],
+    /// How many people and cars the title asks for its streets (`leonida_hle::population`).
+    pub population: Option<Population>,
+    /// The title's limit on a streamed texture's rising level while the player drives fast (wanted, current, an object
+    /// or null; the level in eax), replaced whole (`apps/leonida` `stream_speed.rs`).
+    pub stream_speed: Option<Function>,
 }
 
 const HOOKS: &[Hooks] = &[Hooks {
@@ -1481,7 +1867,7 @@ const HOOKS: &[Hooks] = &[Hooks {
     fence_wait: Some(FenceWait {
         wait: Function {
             rva: 0x4FB_0AD0,
-            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x58],
+            entry: Code::new(16, 0xfbcc_3e99_239a_ff6f),
             rip_relative: &[],
         },
         default_compare: 0x10_A330,
@@ -1491,65 +1877,65 @@ const HOOKS: &[Hooks] = &[Hooks {
         create: Function {
             rva: 0x006_DC20,
             // Three pushes.
-            entry: &[0x41, 0x57, 0x41, 0x56, 0x56],
+            entry: Code::new(5, 0x32e7_a4b4_3d7f_319c),
             rip_relative: &[],
         },
         lock: Function {
             rva: 0x512_1690,
             // Three pushes.
-            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55],
+            entry: Code::new(6, 0xfe94_e744_7ef0_8d04),
             rip_relative: &[],
         },
         graphics_root_view: Function {
             rva: 0x4F8_0240,
             // Three pushes and the frame's allocation.
-            entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20],
+            entry: Code::new(7, 0xe38b_79e4_3fe6_f432),
             rip_relative: &[],
         },
         compute_root_view: Function {
             rva: 0x248_FF90,
             // The load of window A's base, RIP-relative.
-            entry: &[0x4C, 0x8B, 0x0D, 0x29, 0xDB, 0x98, 0x07],
+            entry: Code::new(7, 0x5fbd_8474_58c5_a702),
             rip_relative: &[3],
         },
         bvh_geometry: Function {
             rva: 0x4EE_0430,
             // Three pushes.
-            entry: &[0x41, 0x57, 0x41, 0x56, 0x56],
+            entry: Code::new(5, 0x32e7_a4b4_3d7f_319c),
             rip_relative: &[],
         },
         uav_alias: Function {
             rva: 0x06E_B570,
             // Four pushes.
-            entry: &[0x41, 0x56, 0x56, 0x57, 0x53],
+            entry: Code::new(5, 0x46f5_a6ae_9142_c3da),
             rip_relative: &[],
         },
         loads: &[
             // sub_140033CC0, twice.
-            Load { rva: 0x003_3EF9, old: &[0x48, 0x8B, 0x50, 0x18], new: &[0x48, 0x8B, 0x50, 0x38] },
-            Load { rva: 0x003_433E, old: &[0x49, 0x8B, 0x51, 0x18], new: &[0x49, 0x8B, 0x51, 0x38] },
+            Load { rva: 0x003_3EF9, old: Code::new(4, 0xcaa2_e7da_688b_7c5c), at: 3, to: &[0x38], new: Code::new(4, 0xcaa2_c7da_688b_45fc) },
+            Load { rva: 0x003_433E, old: Code::new(4, 0xb522_c7cd_47c4_44d4), at: 3, to: &[0x38], new: Code::new(4, 0xb522_e7cd_47c4_7b34) },
             // sub_1409D3540.
-            Load { rva: 0x09D_3995, old: &[0x48, 0x8B, 0x50, 0x18], new: &[0x48, 0x8B, 0x50, 0x38] },
+            Load { rva: 0x09D_3995, old: Code::new(4, 0xcaa2_e7da_688b_7c5c), at: 3, to: &[0x38], new: Code::new(4, 0xcaa2_c7da_688b_45fc) },
             // xmem_vglass_draw_vertex_copy_q.
-            Load { rva: 0x0EF_5F6F, old: &[0x48, 0x8B, 0x50, 0x18], new: &[0x48, 0x8B, 0x50, 0x38] },
+            Load { rva: 0x0EF_5F6F, old: Code::new(4, 0xcaa2_e7da_688b_7c5c), at: 3, to: &[0x38], new: Code::new(4, 0xcaa2_c7da_688b_45fc) },
             // sub_14141F930.
-            Load { rva: 0x142_01C5, old: &[0x48, 0x8B, 0x56, 0x18], new: &[0x48, 0x8B, 0x56, 0x38] },
+            Load { rva: 0x142_01C5, old: Code::new(4, 0xca9c_2bda_6885_d13a), at: 3, to: &[0x38], new: Code::new(4, 0xca9c_4bda_6886_079a) },
             // sub_1439DAA00.
-            Load { rva: 0x39D_B069, old: &[0x49, 0x8B, 0x57, 0x18], new: &[0x49, 0x8B, 0x57, 0x38] },
+            Load { rva: 0x39D_B069, old: Code::new(4, 0xb51b_cbcd_47be_2cf2), at: 3, to: &[0x38], new: Code::new(4, 0xb51b_ebcd_47be_6352) },
             // xmem_vglass_entry_draw_vertex_copy_q.
-            Load { rva: 0x39D_B2F6, old: &[0x48, 0x8B, 0x57, 0x18], new: &[0x48, 0x8B, 0x57, 0x38] },
+            Load { rva: 0x39D_B2F6, old: Code::new(4, 0xca9f_61da_6888_62d3), at: 3, to: &[0x38], new: Code::new(4, 0xca9f_41da_6888_2c73) },
             // gbuf_thread_ring_draw_all_q.
-            Load { rva: 0x3A0_0EFC, old: &[0x48, 0x8B, 0x50, 0x18], new: &[0x48, 0x8B, 0x50, 0x38] },
+            Load { rva: 0x3A0_0EFC, old: Code::new(4, 0xcaa2_e7da_688b_7c5c), at: 3, to: &[0x38], new: Code::new(4, 0xcaa2_c7da_688b_45fc) },
             // pass_geom_draw_vb_override_q (displacement at +4).
-            Load { rva: 0x43C_5937, old: &[0x49, 0x8B, 0x54, 0x24, 0x18], new: &[0x49, 0x8B, 0x54, 0x24, 0x38] },
+            Load { rva: 0x43C_5937, old: Code::new(5, 0x73b1_14d0_e332_ab1f), at: 4, to: &[0x38], new: Code::new(5, 0x73b0_f4d0_e332_74bf) },
             // gctx_bind_vpull_vb_and_ib_q.
-            Load { rva: 0x4B9_5C27, old: &[0x48, 0x8B, 0x57, 0x18], new: &[0x48, 0x8B, 0x57, 0x38] },
+            Load { rva: 0x4B9_5C27, old: Code::new(4, 0xca9f_61da_6888_62d3), at: 3, to: &[0x38], new: Code::new(4, 0xca9f_41da_6888_2c73) },
             // pass_vfxvbuffer_draw_geom_cb.
-            Load { rva: 0x4E9_6CBB, old: &[0x48, 0x8B, 0x50, 0x18], new: &[0x48, 0x8B, 0x50, 0x38] },
+            Load { rva: 0x4E9_6CBB, old: Code::new(4, 0xcaa2_e7da_688b_7c5c), at: 3, to: &[0x38], new: Code::new(4, 0xcaa2_c7da_688b_45fc) },
             // sub_144F80120.
-            Load { rva: 0x4F8_01C6, old: &[0x48, 0x8B, 0x50, 0x18], new: &[0x48, 0x8B, 0x50, 0x38] },
+            Load { rva: 0x4F8_01C6, old: Code::new(4, 0xcaa2_e7da_688b_7c5c), at: 3, to: &[0x38], new: Code::new(4, 0xcaa2_c7da_688b_45fc) },
             // The compute setter's one caller.
-            Load { rva: 0x325_A33B, old: &[0x48, 0x8B, 0x50, 0x18], new: &[0x48, 0x8B, 0x50, 0x38] },
+            Load { rva: 0x325_A33B, old: Code::new(4, 0xcaa2_e7da_688b_7c5c), at: 3, to: &[0x38], new: Code::new(4, 0xcaa2_c7da_688b_45fc) },
         ],
         calls: PiecesCalls {
             alloc_gpu_memory: 0x247_4690,
@@ -1589,19 +1975,19 @@ const HOOKS: &[Hooks] = &[Hooks {
             rva: 0x50F_75C0,
             // The load of window A's base, RIP-relative (then the compare
             // with window B's, a short branch and a return).
-            entry: &[0x48, 0x8B, 0x05, 0xF9, 0x64, 0xD2, 0x04],
+            entry: Code::new(7, 0x8b10_3dfc_5ba3_3620),
             rip_relative: &[3],
         },
         release: Function {
             rva: 0x4F8_EB60,
             // The frame's allocation.
-            entry: &[0x48, 0x81, 0xEC, 0x98, 0x00, 0x00, 0x00],
+            entry: Code::new(7, 0xc1a0_c044_395c_8c52),
             rip_relative: &[],
         },
         release_map: Function {
             rva: 0x4F8_EA40,
             // Five pushes.
-            entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53],
+            entry: Code::new(7, 0x1ac5_4164_061b_7446),
             rip_relative: &[],
         },
         window_a: 0x9E1_DAC0,
@@ -1609,24 +1995,24 @@ const HOOKS: &[Hooks] = &[Hooks {
         window_b: 0x9E1_DAD0,
         // Each begins with four pushes (r15, r14, r13, r12).
         vertex_copy_fills: [
-            Function { rva: 0x9B_1CC0, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54], rip_relative: &[] },
-            Function { rva: 0xF8_33E0, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54], rip_relative: &[] },
-            Function { rva: 0x336_1680, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54], rip_relative: &[] },
+            Function { rva: 0x9B_1CC0, entry: Code::new(8, 0x1d8c_6e68_bc55_19d1), rip_relative: &[] },
+            Function { rva: 0xF8_33E0, entry: Code::new(8, 0x1d8c_6e68_bc55_19d1), rip_relative: &[] },
+            Function { rva: 0x336_1680, entry: Code::new(8, 0x1d8c_6e68_bc55_19d1), rip_relative: &[] },
         ],
     }),
     stream_pager: Some(StreamPager {
         // Four pushes (r15, r14, r13, r12).
-        init: Function { rva: 0x1E6_C110, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54], rip_relative: &[] },
+        init: Function { rva: 0x1E6_C110, entry: Code::new(8, 0x1d8c_6e68_bc55_19d1), rip_relative: &[] },
         // Four pushes (r14, rsi, rdi, rbx).
-        alloc_map: Function { rva: 0x14_C640, entry: &[0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] },
+        alloc_map: Function { rva: 0x14_C640, entry: Code::new(5, 0x46f5_a6ae_9142_c3da), rip_relative: &[] },
         // Three pushes (r15, r14, r13).
-        free_map: Function { rva: 0x4F8_ED40, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
+        free_map: Function { rva: 0x4F8_ED40, entry: Code::new(6, 0xfe94_e744_7ef0_8d04), rip_relative: &[] },
         // Four pushes (r14, rsi, rdi, rbx).
-        span_encode: Function { rva: 0x4FF_D920, entry: &[0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] },
+        span_encode: Function { rva: 0x4FF_D920, entry: Code::new(5, 0x46f5_a6ae_9142_c3da), rip_relative: &[] },
         // Six pushes (r15, r14, rsi, rdi, rbp, rbx).
         readback_dest: Function {
             rva: 0x97_99E0,
-            entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53],
+            entry: Code::new(8, 0x98a9_81f6_60ac_e64d),
             rip_relative: &[],
         },
         readback_calls: ReadbackCalls {
@@ -1647,6 +2033,7 @@ const HOOKS: &[Hooks] = &[Hooks {
         starved: 0x98D_26D0,
         peak: 0x75D_DB98,
         categories: 0x98D_26E0,
+        categories_used: 0x9C3_E120,
         prereserved: 0x71B_F970,
         prereserved_size: 0x71B_F980,
         window_a: 0x9E1_DAC0,
@@ -1655,7 +2042,7 @@ const HOOKS: &[Hooks] = &[Hooks {
     }),
     stream_thread: Some(StreamThread {
         // Four pushes (r15, r14, r13, r12).
-        pass: Function { rva: 0x259_0E60, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54], rip_relative: &[] },
+        pass: Function { rva: 0x259_0E60, entry: Code::new(8, 0x1d8c_6e68_bc55_19d1), rip_relative: &[] },
         object: 0x7BC_5D90,
         pool_at: 0xB0,
         quit_at: 0x10,
@@ -1663,19 +2050,19 @@ const HOOKS: &[Hooks] = &[Hooks {
     }),
     // `push r15`, `push r14`, `push rsi`, `push rdi`; `push rbx` and
     // `sub rsp, 40h` follow.
-    render_phases_create: Some(Function { rva: 0x1D8_7EF0, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57], rip_relative: &[] }),
+    render_phases_create: Some(Function { rva: 0x1D8_7EF0, entry: Code::new(6, 0xfece_a944_7f21_9bf1), rip_relative: &[] }),
     // `push rsi`, `sub rsp, 30h`; `mov rsi, rcx` and a call follow.
-    ingame_tick: Some(Function { rva: 0x81_2620, entry: &[0x56, 0x48, 0x83, 0xEC, 0x30], rip_relative: &[] }),
+    ingame_tick: Some(Function { rva: 0x81_2620, entry: Code::new(5, 0xfd28_cb75_7896_35ec), rip_relative: &[] }),
     // `sub rsp, 58h`, `mov rax, cs:g_frame_index`.
     post_frame_token: Some(Function {
         rva: 0x248_44D0,
-        entry: &[0x48, 0x83, 0xEC, 0x58, 0x48, 0x8B, 0x05, 0x2D, 0x9E, 0x86, 0x04],
+        entry: Code::new(11, 0xaf4b_2275_390c_0c05),
         rip_relative: &[7],
     }),
     render_phases: Some(RenderPhases {
         // Two loads from the record (`mov edx, [rcx+18h]`, `mov rax,
         // [rcx+8]`); a third and a jump follow.
-        invoke: Function { rva: 0x43C_3890, entry: &[0x8B, 0x51, 0x18, 0x48, 0x8B, 0x41, 0x08], rip_relative: &[] },
+        invoke: Function { rva: 0x43C_3890, entry: Code::new(7, 0x256e_e5dd_9ba9_6fb7), rip_relative: &[] },
         id: 0x1C,
         names: &[
             (1, "lighting"),
@@ -1729,8 +2116,8 @@ const HOOKS: &[Hooks] = &[Hooks {
     global_tables: Some(GlobalTables {
         // Each begins with four pushes (r15, r14, r13, r12).
         binds: [
-            Function { rva: 0x4D_5880, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54], rip_relative: &[] },
-            Function { rva: 0x10_2830, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54], rip_relative: &[] },
+            Function { rva: 0x4D_5880, entry: Code::new(8, 0x1d8c_6e68_bc55_19d1), rip_relative: &[] },
+            Function { rva: 0x10_2830, entry: Code::new(8, 0x1d8c_6e68_bc55_19d1), rip_relative: &[] },
         ],
         written: 0x765_1190,
         blocks: 62,
@@ -1739,8 +2126,8 @@ const HOOKS: &[Hooks] = &[Hooks {
         // Each begins with eight pushes and the frame's allocation; the
         // first four pushes (r15, r14, r13, r12) are displaced.
         fills: [
-            Function { rva: 0x4D9_EFD0, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54], rip_relative: &[] },
-            Function { rva: 0x4EE_C8E0, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54], rip_relative: &[] },
+            Function { rva: 0x4D9_EFD0, entry: Code::new(8, 0x1d8c_6e68_bc55_19d1), rip_relative: &[] },
+            Function { rva: 0x4EE_C8E0, entry: Code::new(8, 0x1d8c_6e68_bc55_19d1), rip_relative: &[] },
         ],
         objects: 0x765_0D90,
         count: 124,
@@ -1752,44 +2139,44 @@ const HOOKS: &[Hooks] = &[Hooks {
         ring_lock: Function {
             rva: 0x512_1550,
             // Three pushes and the frame's allocation.
-            entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20],
+            entry: Code::new(7, 0xe38b_79e4_3fe6_f432),
             rip_relative: &[],
         },
         unlock: Function {
             rva: 0x4E8_ABE0,
             // The lock kept in r8, the load of its unmap resource.
-            entry: &[0x49, 0x89, 0xC8, 0x48, 0x8B, 0x49, 0x10],
+            entry: Code::new(7, 0x87da_dda0_b27d_e8ed),
             rip_relative: &[],
         },
         release: Function {
             rva: 0x4FA_FE10,
             // A push and the frame's allocation.
-            entry: &[0x56, 0x48, 0x83, 0xEC, 0x20],
+            entry: Code::new(5, 0xfd28_db75_7896_511c),
             rip_relative: &[],
         },
         ring_fill: Function {
             rva: 0x249_59D0,
             // Three pushes.
-            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54],
+            entry: Code::new(6, 0xfe94_e844_7ef0_8eb7),
             rip_relative: &[],
         },
         taken_rings: [
             Function {
                 rva: 0x5D1_58A0,
                 // Three pushes and the frame's allocation.
-                entry: &[0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00],
+                entry: Code::new(10, 0xdcda_5bc0_acad_93ec),
                 rip_relative: &[],
             },
             Function {
                 rva: 0x22_C990,
                 // Four pushes (r15, r14, r13, r12).
-                entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54],
+                entry: Code::new(8, 0x1d8c_6e68_bc55_19d1),
                 rip_relative: &[],
             },
             Function {
                 rva: 0x15E_1170,
                 // Three pushes and the frame's allocation.
-                entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x60],
+                entry: Code::new(7, 0xe38b_b9e4_3fe7_60f2),
                 rip_relative: &[],
             },
             // `gbuf_ring_1498FB580_create`: ring 1498FB580's three members
@@ -1799,7 +2186,7 @@ const HOOKS: &[Hooks] = &[Hooks {
             Function {
                 rva: 0xCB_C970,
                 // Three pushes and the frame's allocation.
-                entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x50],
+                entry: Code::new(7, 0xe38b_e9e4_3fe7_b282),
                 rip_relative: &[],
             },
         ],
@@ -1808,14 +2195,14 @@ const HOOKS: &[Hooks] = &[Hooks {
             Function {
                 rva: 0xCB_BFE0,
                 // Two pushes and the frame's allocation.
-                entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x58],
+                entry: Code::new(6, 0x8f00_9f00_e3b4_3033),
                 rip_relative: &[],
             },
         ],
         buffer_release: Function {
             rva: 0x4FA_FDB0,
             // A push and the frame's allocation.
-            entry: &[0x56, 0x48, 0x83, 0xEC, 0x40],
+            entry: Code::new(5, 0xfd28_7b75_7895_adfc),
             rip_relative: &[],
         },
         watched_rings: WatchedRings {
@@ -1848,7 +2235,7 @@ const HOOKS: &[Hooks] = &[Hooks {
     pool_take: Some(PoolTake {
         take: Function {
             rva: 0xC3_2580,
-            entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53],
+            entry: Code::new(8, 0x98a9_81f6_60ac_e64d),
             rip_relative: &[],
         },
         // xor edi, edi; jmp +0xA6 (the null return at +0x3B); int3; xor edi, edi.
@@ -1859,8 +2246,10 @@ const HOOKS: &[Hooks] = &[Hooks {
         // only those two: 0 branches to +0x43 or +0x44.
         trap: Load {
             rva: 0xC3_263B,
-            old: &[0x31, 0xFF, 0xE9, 0xA6, 0x00, 0x00, 0x00, 0xCC, 0x31, 0xFF],
-            new: &[0x31, 0xFF, 0xE9, 0xA6, 0x00, 0x00, 0x00, 0xEB, 0xF7, 0xFF],
+            old: Code::new(10, 0xad62_df7e_addf_8156),
+            at: 7,
+            to: &[0xEB, 0xF7],
+            new: Code::new(10, 0xdb99_7a7f_58c6_8b7d),
         },
         pool: 0xA9E_C960,
         storage_at: 0x0,
@@ -1868,9 +2257,136 @@ const HOOKS: &[Hooks] = &[Hooks {
         head_at: 0x20,
         empty: 0x1_FFFE,
     }),
+    child_guard: Some(ChildGuard {
+        hand_on: Function { rva: 0xDA_B0EE, entry: Code::new(6, 0xb2a4_7997_c4eb_a353), rip_relative: &[] },
+        slot: 0x28,
+        hand_on_next: 0xDA_B11F,
+        ask: Function { rva: 0xDA_B157, entry: Code::new(5, 0x2f95_67cb_c4a6_d4a9), rip_relative: &[] },
+        ask_next: 0xDA_B196,
+    }),
+    record_sets: Some(RecordSets {
+        // push r14, rsi, rdi, rbx; sub rsp, 28h.
+        push: Function { rva: 0x4E4_E010, entry: Code::new(9, 0x1c97_65a5_486c_d103), rip_relative: &[] },
+        push_code: Function { rva: 0x4E4_E010, entry: Code::new(29, 0x9fcd_9a71_6d93_8fb7), rip_relative: &[] },
+        drop_record: Function { rva: 0x4E4_E790, entry: Code::new(36, 0x71b3_6451_034a_dd64), rip_relative: &[] },
+        close_gaps: Function { rva: 0x529_6600, entry: Code::new(48, 0x3c18_5f2e_a2e7_da21), rip_relative: &[] },
+        capacity_store: Function { rva: 0x4DA_2EAC, entry: Code::new(9, 0x6fd6_9534_947c_3379), rip_relative: &[] },
+    }),
+    water_order: Some(WaterOrder {
+        pass: CallSite { rva: 0xA8_DE37, target: 0x262_3BD0 },
+        // push rsi, rdi; sub rsp, 28h.
+        turn: Function { rva: 0x39_5990, entry: Code::new(6, 0x8f01_0f00_e3b4_ee83), rip_relative: &[] },
+    }),
+    occlusion: Some(Occlusion {
+        // The registers saved and the frame's size, up to the call that probes the stack.
+        bin_mesh: Function { rva: 0x4DE_9760, entry: Code::new(17, 0x2ad7_c028_80fa_121a), rip_relative: &[] },
+        // Up to the first register stored in the frame.
+        small: Function { rva: 0x528_36E0, entry: Code::new(17, 0xb864_8fe0_e90b_2264), rip_relative: &[] },
+        // The registers saved and the frame's allocation.
+        large: Function { rva: 0x528_3BF0, entry: Code::new(19, 0xf97b_bb3d_d92c_82e6), rip_relative: &[] },
+    }),
+    weather: Some(Weather {
+        // push rsi; sub rsp, 50h.
+        update: Function { rva: 0x237_0F50, entry: Code::new(5, 0xfd28_6b75_7895_92cc), rip_relative: &[] },
+        state: WeatherState {
+            types_count: 0xAB4_5E80,
+            types: 0xAB4_5EB8,
+            before: 0xAB4_6190,
+            coming: 0xAB4_6194,
+            blend: 0xAB4_6198,
+            held: 0xAB4_61CC,
+            instead: 0xAB4_6418,
+            on_mission: 0x9E4_0E38,
+            atmospheres: 0x856_E340,
+        },
+        rain: RainPlaces {
+            asked: 0x9E6_FFD0,
+            asked_kept: 0x9E6_FFE0,
+            cycle: 0xAB4_A03C,
+            from_clouds: 0xAB4_A050,
+            stops: [0xAB4_A01C, 0xAB4_A020],
+            clouds: 0x848_E070,
+            level: 0xAB4_6204,
+            camera: 0xA02_D000,
+            camera_dry: 2,
+        },
+        schedule: WeatherSchedule {
+            // push r14; push rsi; push rdi; push rbx.
+            timed_step: Function { rva: 0x237_1B40, entry: Code::new(5, 0x46f5_a6ae_9142_c3da), rip_relative: &[] },
+            // mov ecx, [the held type].
+            let_go: Function { rva: 0x3EB_8510, entry: Code::new(6, 0x1164_aa11_deeb_93f9), rip_relative: &[2] },
+            // push r15; push r14; push r13.
+            look_up: Function { rva: 0x237_0A60, entry: Code::new(6, 0xfe94_e744_7ef0_8d04), rip_relative: &[] },
+            // push rsi; push rdi; push rbx; sub rsp, 40h.
+            hand_over: Function { rva: 0x237_0C10, entry: Code::new(7, 0xe38b_d9e4_3fe7_9752), rip_relative: &[] },
+            // sub rsp, 38h; mov r8, rdx.
+            ahead: Function { rva: 0x237_0E40, entry: Code::new(7, 0xc0f6_a314_7206_096a), rip_relative: &[] },
+            // mov edx, [rcx]; mov rax, [the sets].
+            day_before: Function { rva: 0x237_0F00, entry: Code::new(9, 0x9c8d_cd4c_f3ff_166f), rip_relative: &[5] },
+            // push rsi; sub rsp, 20h.
+            loaded: Function { rva: 0x288_0D50, entry: Code::new(5, 0xfd28_db75_7896_511c), rip_relative: &[] },
+            // mov ecx, eax; mov r8b, 1; call.
+            timed: Load {
+                rva: 0x3E9_513F,
+                old: Code::new(10, 0x2be4_9258_626e_4308),
+                at: 2,
+                to: &[0x41, 0x88, 0xD8],
+                new: Code::new(10, 0xe29e_d42f_7fda_9701),
+            },
+            calls: WeatherCalls {
+                lock: 0x000_4B40,
+                unlock: 0x4D9_DAB0,
+                story_has: 0x00F_CE80,
+                set_season: 0x237_0890,
+                clear: 0x237_0E70,
+                seconds_since: 0x535_1DC0,
+                days_since: 0x535_1DF0,
+                add_days: 0x51A_D0A0,
+                add_seconds: 0x51A_CFB0,
+            },
+            over: 0xAB4_61B0,
+            over_length: 0xAB4_61B4,
+            over_left: 0xAB4_61B8,
+            over_held: 0xAB4_61C5,
+            returning: 0xAB4_61C6,
+            stopped: 0xAB4_61D0,
+            mixed: [0xAB4_61E8, 0xAB4_61EC],
+            wait_until: 0xAB4_61C8,
+            moved_days: 0xAB4_6140,
+            moved_time: 0xAB4_6144,
+            clock: 0xAB5_CDC0,
+            frame_time: 0xABB_EF4C,
+            sets: 0xAB4_6538,
+            sets_count: 0xAB4_6540,
+            days: 0xAB4_6528,
+            days_count: 0xAB4_6530,
+            set: 0xAB4_6548,
+            season: 0xAB4_654C,
+            script_lock: 0xAAD_44E0,
+            weather_lock: 0xAB4_5E60,
+            story_slots: 0x9DF_7A28,
+            story_table: 0x9DF_7A30,
+            story: [
+                (0x9817_5B29, 3, 0),
+                (0x47B0_3A5C, 2, 0),
+                (0x35C1_167E, 1, 1),
+                (0x63F7_F2EB, 1, 0),
+                (0x0161_2DBB, 0, 1),
+            ],
+        },
+    }),
+    // `cmp byte [flag], 0; je; mov cl, [flag]; ...; jmp +5`, 35 bytes to where its other way begins.
+    hair_sun_shadows: Some(Load {
+        rva: 0x3B_10A5,
+        old: Code::new(35, 0x83b3_063f_e950_cfa6),
+        at: 0,
+        // mov eax, [rbp-10h]; mov ecx, 10000000h; jmp to title+0x3B10CD; nop.
+        to: &[0x8B, 0x45, 0xF0, 0xB9, 0x00, 0x00, 0x00, 0x10, 0xEB, 0x1E, 0x0F, 0x1F, 0x44, 0x00, 0x00],
+        new: Code::new(35, 0x56b8_28ad_8650_2670),
+    }),
     job_pool: Some(JobPool {
         // `call sub_1450CEF40` at title+0x5ADA160 in `sub_145ADA140`.
-        size_lookup: CallSite { rva: 0x5AD_A160, bytes: [0xE8, 0xDB, 0x4D, 0x5F, 0xFF] },
+        size_lookup: CallSite { rva: 0x5AD_A160, target: 0x50C_EF40 },
         lookup: 0x50C_EF40,
         hash: 0x2B86_8553,
         default: 1,
@@ -1886,25 +2402,25 @@ const HOOKS: &[Hooks] = &[Hooks {
         // Four pushes and the frame's allocation.
         wc_heap_alloc: Function {
             rva: 0x221_A620,
-            entry: &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28],
+            entry: Code::new(9, 0x1c97_65a5_486c_d103),
             rip_relative: &[],
         },
         // Three pushes and the frame's allocation.
-        wc_heap_free: Function { rva: 0x53E_A000, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
+        wc_heap_free: Function { rva: 0x53E_A000, entry: Code::new(7, 0xe38b_79e4_3fe6_f432), rip_relative: &[] },
         alias_pages: [(0x1D4_88AC, 0xB8, 0x1290), (0x1D4_88B1, 0xBE, 0x2C60)],
         alias_page_table: 0x75E_AEE0,
         alias_page_table_uses: [
-            (0x247_3FA1, [0x4C, 0x8D, 0x1D]),
-            (0x247_4079, [0x4C, 0x8D, 0x1D]),
-            (0x247_40EC, [0x4C, 0x8D, 0x1D]),
-            (0x5EB_278D, [0x4C, 0x8D, 0x05]),
+            (0x247_3FA1, 11),
+            (0x247_4079, 11),
+            (0x247_40EC, 11),
+            (0x5EB_278D, 8),
         ],
     }),
     // push rsi, rdi, rbp, rbx; sub rsp, 28h; mov ebp, [r8+4]; mov rdi, r8.
     range_allocator: Some(RangeAllocator {
         slot_ensure: Function {
             rva: 0xBC_0380,
-            entry: &[0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x41, 0x8B, 0x68, 0x04, 0x4C, 0x89, 0xC7],
+            entry: Code::new(15, 0x0adb_d9cd_06d6_8ba9),
             rip_relative: &[],
         },
         lock_object: 0x76B_8E70,
@@ -1913,8 +2429,10 @@ const HOOKS: &[Hooks] = &[Hooks {
         // cmp word [908F030h], cx; je short (the free node's head check).
         is_free_node_head: Load {
             rva: 0xAD_52DB,
-            old: &[0x66, 0x39, 0x0D, 0x4E, 0x9D, 0x5B, 0x08, 0x74, 0x0A],
-            new: &[0x66, 0x39, 0x0D, 0x4E, 0x9D, 0x5B, 0x08, 0x76, 0x0A],
+            old: Code::new(9, 0x05fd_0083_04de_abc7),
+            at: 7,
+            to: &[0x76],
+            new: Code::new(9, 0x0603_c083_04e4_5db5),
         },
         capacity: 0x908_F01C,
         watermark: 0x908_F02E,
@@ -1926,50 +2444,50 @@ const HOOKS: &[Hooks] = &[Hooks {
             rva: 0x7E_93F0,
             // The frame's allocation and the compare of the caps' guard
             // byte, RIP-relative (an 8-bit immediate after it).
-            entry: &[0x48, 0x83, 0xEC, 0x28, 0x80, 0x3D, 0x6D, 0xF0, 0x3A, 0x07, 0x00],
+            entry: Code::new(11, 0x6921_6f04_75c6_0d57),
             rip_relative: &[6],
         },
         caps: 0x7B9_846C,
         render_size: Function {
             rva: 0x28E_F680,
             // push r14, rsi, rdi, rbx.
-            entry: &[0x41, 0x56, 0x56, 0x57, 0x53],
+            entry: Code::new(5, 0x46f5_a6ae_9142_c3da),
             rip_relative: &[],
         },
         reset_sizes: Function {
             rva: 0x261_92A0,
             // push rsi; sub rsp, 0x210.
-            entry: &[0x56, 0x48, 0x81, 0xEC, 0x10, 0x02, 0x00, 0x00],
+            entry: Code::new(8, 0x42b3_afad_78a7_6468),
             rip_relative: &[],
         },
         reset_request: 0x75D_E420,
     }),
     // sub rsp, 28h; mov dl, 1.
-    bvh_alloc: Some(Function { rva: 0x56A_BF90, entry: &[0x48, 0x83, 0xEC, 0x28, 0xB2, 0x01], rip_relative: &[] }),
+    bvh_alloc: Some(Function { rva: 0x56A_BF90, entry: Code::new(6, 0xefc3_2673_1bef_3ddd), rip_relative: &[] }),
     // A push and the frame's allocation.
-    bvh_free: Some(Function { rva: 0xBF_AFB0, entry: &[0x56, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] }),
+    bvh_free: Some(Function { rva: 0xBF_AFB0, entry: Code::new(5, 0xfd28_db75_7896_511c), rip_relative: &[] }),
     bvh_arena: Some(0x842_0808),
     bvh_alloc_fail: Some(0x840_DB20),
     // mov rax, rcx; sub rax, [the pool's base], RIP-relative.
     view_pool_free: Some(Function {
         rva: 0x4FB_0580,
-        entry: &[0x48, 0x89, 0xC8, 0x48, 0x2B, 0x05, 0x5E, 0x6F, 0x63, 0x02],
+        entry: Code::new(10, 0x718e_8906_fb15_67bc),
         rip_relative: &[6],
     }),
     // test r8d, r8d; jz short (compared only: the function is replaced, not
     // run).
-    stream_band: Some(Function { rva: 0x4F5_0520, entry: &[0x45, 0x85, 0xC0, 0x74, 0x2C], rip_relative: &[] }),
+    stream_band: Some(Function { rva: 0x4F5_0520, entry: Code::new(5, 0x193a_2efa_0ae2_de15), rip_relative: &[] }),
     settings: Some(SettingsManager {
         apply: Function {
             rva: 0x1D7_0C40,
             // push r15, r14, r13, r12, rsi, rdi, rbp, rbx.
-            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53],
+            entry: Code::new(12, 0x045a_a609_d2bd_b0de),
             rip_relative: &[],
         },
         // push rsi; sub rsp, 20h.
-        update: Function { rva: 0xCA_B420, entry: &[0x56, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
+        update: Function { rva: 0xCA_B420, entry: Code::new(5, 0xfd28_db75_7896_511c), rip_relative: &[] },
         // mov edx, [rcx+840h]; mov al, 1.
-        needs_update: Function { rva: 0x4F_6C90, entry: &[0x8B, 0x91, 0x40, 0x08, 0x00, 0x00, 0xB0, 0x01], rip_relative: &[] },
+        needs_update: Function { rva: 0x4F_6C90, entry: Code::new(8, 0xec2d_96a7_f3ba_748e), rip_relative: &[] },
         current_at: 0x848,
         pending_flag_at: 0x2488,
         restart_flag_at: 0x248B,
@@ -1981,25 +2499,30 @@ const HOOKS: &[Hooks] = &[Hooks {
     lod_scale: Some(LodScale { scale: 0x0A15_E200, metres: 0x06B5_20B0 }),
     copy_back: Some(CopyBack {
         // push rsi, rdi, rbx; sub rsp, 20h.
-        view_init: Function { rva: 0x1FE_2E30, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
+        view_init: Function { rva: 0x1FE_2E30, entry: Code::new(7, 0xe38b_79e4_3fe6_f432), rip_relative: &[] },
         // push r15, r14, rsi, rdi, rbp, rbx.
-        views_setup: Function { rva: 0x4F4_1850, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53], rip_relative: &[] },
+        views_setup: Function { rva: 0x4F4_1850, entry: Code::new(8, 0x98a9_81f6_60ac_e64d), rip_relative: &[] },
         // push rsi, rdi; sub rsp, 38h.
-        target_create: Function { rva: 0x291_3410, entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x38], rip_relative: &[] },
+        target_create: Function { rva: 0x291_3410, entry: Code::new(6, 0x8f00_ff00_e3b4_d353), rip_relative: &[] },
         // sub rsp, 28h; movsxd rax, [rip+disp] (never run again: its
         // displacement needs no fixing).
         targets_a_clear: Function {
             rva: 0x5EB_EA10,
-            entry: &[0x48, 0x83, 0xEC, 0x28, 0x48, 0x63, 0x05, 0xBD, 0x57, 0x7F, 0x01],
+            entry: Code::new(11, 0x4e13_4f77_7eb4_e810),
             rip_relative: &[],
         },
         // push rsi, rdi, rbx; sub rsp, 30h.
-        copy_from_texture: Function { rva: 0x97_9650, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30], rip_relative: &[] },
+        copy_from_texture: Function { rva: 0x97_9650, entry: Code::new(7, 0xe38b_89e4_3fe7_0f62), rip_relative: &[] },
         // push rsi; sub rsp, 20h.
-        free_copy_dest: Function { rva: 0x1F7_9130, entry: &[0x56, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
+        free_copy_dest: Function { rva: 0x1F7_9130, entry: Code::new(5, 0xfd28_db75_7896_511c), rip_relative: &[] },
         // push rsi, rdi, rbx; sub rsp, 30h.
-        query_item_create: Function { rva: 0x292_60E0, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30], rip_relative: &[] },
-        query_read: CallSite { rva: 0x149_1356, bytes: [0xE8, 0xE5, 0x15, 0xB4, 0x03] },
+        query_item_create: Function { rva: 0x292_60E0, entry: Code::new(7, 0xe38b_89e4_3fe7_0f62), rip_relative: &[] },
+        query_read: CallSite { rva: 0x149_1356, target: 0x4FD_2940 },
+        linear_layout_inits: [
+            CallSite { rva: 0x249_ABBA, target: 0x1F7_A220 },
+            CallSite { rva: 0x249_C28C, target: 0x1F7_A220 },
+            CallSite { rva: 0x249_C75B, target: 0x1F7_A220 },
+        ],
         calls: CopyBackCalls {
             bits_per_element: 0x4D9_F3C0,
             thread_id: 0x63F0,
@@ -2012,6 +2535,7 @@ const HOOKS: &[Hooks] = &[Hooks {
             gpu_address: 0x4EC_C8F0,
             cmdlist_begin: 0x18_8430,
             free: 0x4D9_C130,
+            linear_layout_init: 0x1F7_A220,
         },
         globals: CopyBackGlobals {
             region_map_layout: 0x7EC_8940,
@@ -2024,9 +2548,9 @@ const HOOKS: &[Hooks] = &[Hooks {
             tls_thread_id_set: 0x1440,
         },
         // push r15, r14, r13, r12.
-        region_sample: Function { rva: 0x51D_CFF0, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54], rip_relative: &[] },
+        region_sample: Function { rva: 0x51D_CFF0, entry: Code::new(8, 0x1d8c_6e68_bc55_19d1), rip_relative: &[] },
         // push r14, rsi, rdi, rbp, rbx.
-        set_b_sample: Function { rva: 0x4_7640, entry: &[0x41, 0x56, 0x56, 0x57, 0x55, 0x53], rip_relative: &[] },
+        set_b_sample: Function { rva: 0x4_7640, entry: Code::new(6, 0xd61a_03a0_d462_0581), rip_relative: &[] },
         set_b: WaterSetB {
             slot: 0x7B9_9A38,
             kinds: [(0x7B9_96B0, 0x40, 1), (0x7B9_9770, 0x78, 2), (0x7B9_98D8, 0x40, 1)],
@@ -2035,24 +2559,24 @@ const HOOKS: &[Hooks] = &[Hooks {
             written: 0x30,
         },
         // push r15, r14, r13.
-        set_a_sample: Function { rva: 0x124_E100, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
+        set_a_sample: Function { rva: 0x124_E100, entry: Code::new(6, 0xfe94_e744_7ef0_8d04), rip_relative: &[] },
         set_a_pointers: &[0x20, 0x38, 0x60, 0x78, 0xA0, 0xB8],
     }),
     mip_counts: Some(MipCounts {
         // push r15, r14, r13.
-        add_entry: Function { rva: 0xF_CFB0, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
+        add_entry: Function { rva: 0xF_CFB0, entry: Code::new(6, 0xfe94_e744_7ef0_8d04), rip_relative: &[] },
         // push rsi; push rdi; and ecx, 0FFFh.
-        eligible: Function { rva: 0xF_CF00, entry: &[0x56, 0x57, 0x81, 0xE1, 0xFF, 0x0F, 0x00, 0x00], rip_relative: &[] },
+        eligible: Function { rva: 0xF_CF00, entry: Code::new(8, 0xfad0_80e8_0846_f5d6), rip_relative: &[] },
         // push r15, r14, r13.
-        lower_caps: Function { rva: 0x3E4_5000, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
+        lower_caps: Function { rva: 0x3E4_5000, entry: Code::new(6, 0xfe94_e744_7ef0_8d04), rip_relative: &[] },
         // push r15, r14, r13.
-        expire: Function { rva: 0x4E4_63F0, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
+        expire: Function { rva: 0x4E4_63F0, entry: Code::new(6, 0xfe94_e744_7ef0_8d04), rip_relative: &[] },
         // push rsi; sub rsp, 20h.
-        release: Function { rva: 0x4E3_AF50, entry: &[0x56, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
+        release: Function { rva: 0x4E3_AF50, entry: Code::new(5, 0xfd28_db75_7896_511c), rip_relative: &[] },
         // push r14, rsi, rdi, rbp.
-        record_init: Function { rva: 0x51A_C1F0, entry: &[0x41, 0x56, 0x56, 0x57, 0x55], rip_relative: &[] },
+        record_init: Function { rva: 0x51A_C1F0, entry: Code::new(5, 0x46f5_a0ae_9142_b9a8), rip_relative: &[] },
         // push r15, r14, rsi, rdi.
-        set_band: Function { rva: 0x4DA_C230, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57], rip_relative: &[] },
+        set_band: Function { rva: 0x4DA_C230, entry: Code::new(6, 0xfece_a944_7f21_9bf1), rip_relative: &[] },
         slots: 0x9C3_E108,
         classes: 0x9C3_E1D0,
         limits: 0x9C3_E1C0,
@@ -2069,7 +2593,7 @@ const HOOKS: &[Hooks] = &[Hooks {
     }),
     video_planes: Some(VideoPlanes {
         // push rsi, rdi, rbx; sub rsp, 20h.
-        writeback: Function { rva: 0x532_F140, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
+        writeback: Function { rva: 0x532_F140, entry: Code::new(7, 0xe38b_79e4_3fe6_f432), rip_relative: &[] },
         no_textures_at: 408,
         state_at: 452,
         playing: 9,
@@ -2082,42 +2606,42 @@ const HOOKS: &[Hooks] = &[Hooks {
     }),
     heap_events: Some(HeapEvents {
         // lea rax, [rdx+rcx-1].
-        writeback: Function { rva: 0x4E4_B670, entry: &[0x48, 0x8D, 0x44, 0x0A, 0xFF], rip_relative: &[] },
+        writeback: Function { rva: 0x4E4_B670, entry: Code::new(5, 0x5ac8_5b11_a742_e979), rip_relative: &[] },
         // movzx eax, byte [rip+...] (a buffer index), RIP-relative.
-        flip: Function { rva: 0x267_84B0, entry: &[0x0F, 0xB6, 0x05, 0x4D, 0x5E, 0x13, 0x05], rip_relative: &[3] },
+        flip: Function { rva: 0x267_84B0, entry: Code::new(7, 0x8001_e840_3da3_8564), rip_relative: &[3] },
         // push r15, r14, r13.
-        enqueue_lists: Function { rva: 0x2A_42D0, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
+        enqueue_lists: Function { rva: 0x2A_42D0, entry: Code::new(6, 0xfe94_e744_7ef0_8d04), rip_relative: &[] },
         // push r15, r14, r13.
-        enqueue_batch: Function { rva: 0x60_7530, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
+        enqueue_batch: Function { rva: 0x60_7530, entry: Code::new(6, 0xfe94_e744_7ef0_8d04), rip_relative: &[] },
         // push r15, r14, r13.
-        discard_batch: Function { rva: 0x1F_6130, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
+        discard_batch: Function { rva: 0x1F_6130, entry: Code::new(6, 0xfe94_e744_7ef0_8d04), rip_relative: &[] },
         // push r15, r14, rsi.
-        kick: Function { rva: 0x5_7300, entry: &[0x41, 0x57, 0x41, 0x56, 0x56], rip_relative: &[] },
+        kick: Function { rva: 0x5_7300, entry: Code::new(5, 0x32e7_a4b4_3d7f_319c), rip_relative: &[] },
         // push r15, r14, rsi.
-        kick_async: Function { rva: 0x9_4460, entry: &[0x41, 0x57, 0x41, 0x56, 0x56], rip_relative: &[] },
+        kick_async: Function { rva: 0x9_4460, entry: Code::new(5, 0x32e7_a4b4_3d7f_319c), rip_relative: &[] },
         // push rsi, rbx; sub rsp, 28h.
-        end_phase_submit: Function { rva: 0x6_0780, entry: &[0x56, 0x53, 0x48, 0x83, 0xEC, 0x28], rip_relative: &[] },
+        end_phase_submit: Function { rva: 0x6_0780, entry: Code::new(6, 0x0441_9686_f252_4e8f), rip_relative: &[] },
         // push r15, r14, r13.
-        material_create: Function { rva: 0x4F9_66A0, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
+        material_create: Function { rva: 0x4F9_66A0, entry: Code::new(6, 0xfe94_e744_7ef0_8d04), rip_relative: &[] },
         // push r15, r14, r13.
-        material_set_param: Function { rva: 0x4F9_6890, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
+        material_set_param: Function { rva: 0x4F9_6890, entry: Code::new(6, 0xfe94_e744_7ef0_8d04), rip_relative: &[] },
         // push r15, r14, r12.
-        material_copy_param: Function { rva: 0x128_08C0, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54], rip_relative: &[] },
+        material_copy_param: Function { rva: 0x128_08C0, entry: Code::new(6, 0xfe94_e844_7ef0_8eb7), rip_relative: &[] },
         // push r15, r14, r12.
-        material_set_texture: Function { rva: 0x4F6_69B0, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54], rip_relative: &[] },
+        material_set_texture: Function { rva: 0x4F6_69B0, entry: Code::new(6, 0xfe94_e844_7ef0_8eb7), rip_relative: &[] },
         // push rbp, r15, r14.
-        material_rebuild_textures: Function { rva: 0x249_A790, entry: &[0x55, 0x41, 0x57, 0x41, 0x56], rip_relative: &[] },
+        material_rebuild_textures: Function { rva: 0x249_A790, entry: Code::new(5, 0xa554_a23d_bce8_a863), rip_relative: &[] },
         // push r15, r14, r13.
-        material_bind: Function { rva: 0x4DA_8BD0, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
+        material_bind: Function { rva: 0x4DA_8BD0, entry: Code::new(6, 0xfe94_e744_7ef0_8d04), rip_relative: &[] },
         // push r15, r14, r13.
-        hit_record: Function { rva: 0x4EE_0570, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
+        hit_record: Function { rva: 0x4EE_0570, entry: Code::new(6, 0xfe94_e744_7ef0_8d04), rip_relative: &[] },
         hit_table_at: 64,
         // push r14, rsi, rdi, rbx.
-        record_rebuild: Function { rva: 0x4F3_F640, entry: &[0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] },
+        record_rebuild: Function { rva: 0x4F3_F640, entry: Code::new(5, 0x46f5_a6ae_9142_c3da), rip_relative: &[] },
         // push r15, r14, r13.
-        drawpacket_build: Function { rva: 0x35A_3B80, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
+        drawpacket_build: Function { rva: 0x35A_3B80, entry: Code::new(6, 0xfe94_e744_7ef0_8d04), rip_relative: &[] },
         // push r15, r14, r13.
-        view_finish: Function { rva: 0x3_1890, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
+        view_finish: Function { rva: 0x3_1890, entry: Code::new(6, 0xfe94_e744_7ef0_8d04), rip_relative: &[] },
         view_items: ViewItems {
             view_at: 0x184,
             lists: 0x856_3F08,
@@ -2213,52 +2737,100 @@ const HOOKS: &[Hooks] = &[Hooks {
     // The append at title+0x25E6310 (push rsi; push rdi; push rbx; mov eax, 0x20) and its
     // array of 47,500 records of 32 bytes, followed by the next-record pointer.
     instance_list: Some(InstanceList {
-        append: Function { rva: 0x25E_6310, entry: &[0x56, 0x57, 0x53, 0xB8, 0x20, 0x00, 0x00, 0x00], rip_relative: &[] },
+        append: Function { rva: 0x25E_6310, entry: Code::new(8, 0x7c2f_bb71_ea54_ebd9), rip_relative: &[] },
         first: 0x940_BFF0,
         next_at: 0x957_F170,
     }),
+    // The frame heaps' layout, called at title+0xCBA720, and the draw-record
+    // pool's allocator: 20,000 records of 48 bytes at start. From VODKA's
+    // `15449c1` (GPL-3.0-or-later, see docs/credits.md).
+    draw_record_room: Some(DrawRecordRoom {
+        laid_out: CallSite { rva: 0xCB_A720, target: 0xCC_8170 },
+        records: 0x77A_E2F8,
+        bytes: 0x77A_E300,
+        region: 0x77A_EB08,
+        region_size: 0x77A_EB18,
+        record: 48,
+        most: 40_000,
+        // mov [rsi],eax; mov rax,rdi.
+        taken: Function { rva: 0x4F3_FC06, entry: Code::new(5, 0xc2e1_1931_ed5c_46f3), rip_relative: &[] },
+        none: 0x6BA_7C30,
+    }),
     rain_height_range: Some(RainHeightRange {
         // push rsi, rdi; sub rsp, 38h.
-        prepare: Function { rva: 0x200_E050, entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x38], rip_relative: &[] },
+        prepare: Function { rva: 0x200_E050, entry: Code::new(6, 0x8f00_ff00_e3b4_d353), rip_relative: &[] },
         reads: [
-            CallSite { rva: 0x359_DEFD, bytes: [0xE8, 0x2E, 0xB5, 0xC0, 0xFD] },
-            CallSite { rva: 0x359_DF10, bytes: [0xE8, 0x1B, 0xB5, 0xC0, 0xFD] },
+            CallSite { rva: 0x359_DEFD, target: 0x11A_9430 },
+            CallSite { rva: 0x359_DF10, target: 0x11A_9430 },
         ],
         range_at: 0xF50,
     }),
     speech: Some(Speech {
         // push r15, r14, r13 / push r15, r14, r12 / push r14, rsi, rdi, rbp, rbx.
-        line_play: Function { rva: 0x1AA_9BB0, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
-        prepare_sound: Function { rva: 0x2A9_B810, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54], rip_relative: &[] },
-        prepare_with_dsp: Function { rva: 0x2A9_C100, entry: &[0x41, 0x56, 0x56, 0x57, 0x55, 0x53], rip_relative: &[] },
+        line_play: Function { rva: 0x1AA_9BB0, entry: Code::new(6, 0xfe94_e744_7ef0_8d04), rip_relative: &[] },
+        prepare_sound: Function { rva: 0x2A9_B810, entry: Code::new(6, 0xfe94_e844_7ef0_8eb7), rip_relative: &[] },
+        prepare_with_dsp: Function { rva: 0x2A9_C100, entry: Code::new(6, 0xd61a_03a0_d462_0581), rip_relative: &[] },
     }),
     audio_mix_unlock: Some(AudioMixUnlock {
         // je title+0x526_7CFB (the epilogue and ret that skip the unlock).
         rva: 0x526_7747,
-        bytes: [0x0F, 0x84, 0xAE, 0x05, 0x00, 0x00],
+        plain: 0x526_7CFB,
         // mov rcx, rdi; add rsp, 468h; pop rbx, rbp, rdi, rsi, r12, r13,
         // r14, r15; vzeroupper; jmp title+0x4D9_DAB0 (the unlock).
         tail: 0x526_7C7F,
-        tail_bytes: [
-            0x48, 0x89, 0xF9, 0x48, 0x81, 0xC4, 0x68, 0x04, 0x00, 0x00, 0x5B, 0x5D, 0x5F, 0x5E, 0x41, 0x5C, 0x41, 0x5D,
-            0x41, 0x5E, 0x41, 0x5F, 0xC5, 0xF8, 0x77, 0xE9, 0x13, 0x5E, 0xB3, 0xFF,
-        ],
+        tail_code: Code::new(30, 0x6661_8a8e_4ae4_dc31),
         // push rsi, rdi, rbx; sub rsp, 20h.
-        no_output: Function { rva: 0x5A6_5430, entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
+        no_output: Function { rva: 0x5A6_5430, entry: Code::new(7, 0xe38b_79e4_3fe6_f432), rip_relative: &[] },
+        // push r15, r14, r13, r12, rsi, rdi, rbp, rbx.
+        mix: Function { rva: 0x526_7720, entry: Code::new(12, 0x045a_a609_d2bd_b0de), rip_relative: &[] },
     }),
     spatial_audio_init: Some(SpatialAudioInit {
         // push rbp; push r15; push r14; push r13; push r12; push rsi; push rdi; push rbx.
         init: Function {
             rva: 0x1E7_F580,
-            entry: &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53],
+            entry: Code::new(12, 0xb9ff_4fd4_94ba_b900),
             rip_relative: &[],
         },
         force_stereo_rva: 0x9AE_A534,
+        changed: Function {
+            rva: 0x43A_D600,
+            entry: Code::new(28, 0x2949_16aa_912b_557b),
+            rip_relative: &[],
+        },
+        manager_in_engine: 0x3_CED0,
+        changed_note: 0x3_CEBA,
+        engine: 0xA92_4088,
     }),
     first_person: Some(FirstPerson {
         // push r15, r14, rsi, rdi, rbx.
-        select: Function { rva: 0x83_17A0, entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] },
+        select: Function { rva: 0x83_17A0, entry: Code::new(7, 0x1ac5_4164_061b_7446), rip_relative: &[] },
         view_state: 0x507_3C20,
+        view_mode_at: 0x98,
+    }),
+    first_person_lens: Some(FirstPersonLens {
+        hand_over: crate::mips::CallSite { rva: 0x0C6_CB20, target: 0x0F5_1CB0 },
+        frame_at: 0x1D0,
+        lens_at: 0x50,
+        code: [
+            (0x0C6_CB18, Code::new(13, 0x3d30_6556_4b0a_11b5)),
+            (0x0F5_202A, Code::new(5, 0x397d_d5dd_60f1_0e8f)),
+            (0x53A_FAC5, Code::new(5, 0xfc55_4a9b_6e28_fa5c)),
+            (0x507_3C20, Code::new(9, 0x9b42_42d3_9980_1857)),
+        ],
+        gameplay: 0x99F_ECE8,
+        director: 0x98C_14E8,
+        directors: 0x98C_14F4,
+        camera: 0x98C_1580,
+        cameras: 0x98C_15B4,
+        class: 0x98C_1590,
+        classes: [0x1F13_C983, 0xA2E9_2989],
+        director_table: 0x65B_6020,
+        state_at: 0x258,
+        blends_at: 0x25E,
+        camera_at: [0x238, 0x910],
+        frame_in_director: 0x180,
+        view_state: 0x507_3C20,
+        view_table: 0x65B_7D70,
         view_mode_at: 0x98,
     }),
     no_vignette: Some(NoVignette {
@@ -2269,6 +2841,59 @@ const HOOKS: &[Hooks] = &[Hooks {
             // mov edx, joaat("spotmeter_fast").
             ProfileSkip { jne: 0x49_6B51, rel8: 0x43, hash_at: 0x49_6B67, hash: 0xF2B6_FE6C },
         ],
+    }),
+    picture_values: Some(PictureValues {
+        build_call: 0x162_DDA4,
+        builder: 0x162_DDB0,
+        values: 0xAB4_8D40,
+        table: 0x65D_9A20,
+        vignette: 0x2E5,
+        gradient: [(0x2AF, 9), (0x2BB, 6), (0x2C5, 9), (0x2D1, 6)],
+        asked: [0x765_9A80, 0x765_9B90],
+    }),
+    letterbox: Some(Load {
+        rva: 0x191_493A,
+        // vmulps xmm1, xmm1, xmm3; vandps xmm0, xmm0, xmm1; vmulps xmm0, xmm2, xmm0; vmovlps [the height], xmm0
+        old: Code::new(20, 0x7388_3157_0205_c4dd),
+        at: 10,
+        // vxorps xmm0, xmm2, xmm2, over the third.
+        to: &[0x57, 0xC2],
+        new: Code::new(20, 0xcc30_23dd_0f7b_c62d),
+    }),
+    turn_limit: Some(Load {
+        rva: 0x87_52D4,
+        // ja rel32
+        old: Code::new(6, 0x657f_7d68_db7a_58ec),
+        at: 0,
+        to: &[0x90; 6],
+        new: Code::of(&[0x90; 6]),
+    }),
+    gi_probe_latch: Some(Load {
+        rva: 0x1EE_805E,
+        // cmp r15d, esi; cmovae r15d, esi
+        old: Code::new(7, 0x4b7f_7ae8_2846_b5b8),
+        // mov r15d, esi; nop, after the cmp
+        at: 3,
+        to: &[0x41, 0x89, 0xF7, 0x90],
+        new: Code::new(7, 0x8f56_40cc_65cb_2629),
+    }),
+    gi_levels: Some(GiLevels { table: 0x6B4_D760 }),
+    reflection_lists: Some(ReflectionLists {
+        // push rbp, r15, r14, r13.
+        setup: Function { rva: 0x1EE_A9E0, entry: Code::new(7, 0x7649_8d36_de9c_bcc9), rip_relative: &[] },
+        slots: [(0x876_E680, 0x876_E640), (0x876_E6A0, 0x876_E660)],
+    }),
+    // cmp cl, dl; ja +3; mov eax, ecx; ret; cmp byte [rip+...], 1: `mip_counts.motion` + 1Dh. (Replaced only: its
+    // short branch lands inside.)
+    stream_speed: Some(Function { rva: 0x4FC_AB50, entry: Code::new(14, 0xa2d5_9ae5_cd6b_ea7d), rip_relative: &[] }),
+    population: Some(Population {
+        // sub rsp, 48h; vmovaps [rsp+30h], xmm7.
+        ped_desired_scale: Function { rva: 0x4_0580, entry: Code::new(10, 0xc9e9_5edb_8475_6634), rip_relative: &[] },
+        // vmovss xmm0, [rip+disp32]: a leaf that returns the factor, as the three below.
+        ped_density: Function { rva: 0x4ED_4F00, entry: Code::new(8, 0x107f_b64b_63c7_b0a5), rip_relative: &[4] },
+        ped_scenario_density: Function { rva: 0xE_9F40, entry: Code::new(8, 0x3960_9512_0648_8552), rip_relative: &[4] },
+        vehicle_density: Function { rva: 0x513_F300, entry: Code::new(8, 0x6694_3f9c_9d08_cc56), rip_relative: &[4] },
+        vehicle_parked_density: Function { rva: 0x4F5_66A0, entry: Code::new(8, 0xb4b1_4d4b_c0ab_e27d), rip_relative: &[4] },
     }),
 }];
 
@@ -2334,6 +2959,82 @@ impl NoVignette {
     }
 }
 
+/// The time-of-day values the title makes its post-processing settings from, once a frame: an array of
+/// `f32`, one a variable, by the variable's index in a table of them (24 bytes a variable: its index,
+/// the `joaat` of its name, its default, and more). Two shades of the whole picture are among them:
+/// the permanent vignette (`postfx_vignette_intensity`) and the screen gradient (`postfx_grad_*`),
+/// colours from top to bottom and from side to side that the picture is multiplied by.
+#[derive(Debug, Clone, Copy)]
+pub struct PictureValues {
+    /// Offset in the image of the one call of the function that makes the settings.
+    pub build_call: usize,
+    pub builder: usize,
+    /// Offset of the frame's values, and of the table of the variables.
+    pub values: usize,
+    pub table: usize,
+    /// The index of the vignette's intensity.
+    pub vignette: usize,
+    /// The gradient's, as (first index, how many): the colours from top to bottom, their factors, the
+    /// colours from left to right, their factors. All are 1 by default, which is no shade.
+    pub gradient: [(usize, usize); 4],
+    /// Offsets of the two tables of the vignettes the title is asked for (by its missions and scripts),
+    /// which the settings are made from too: [`PictureValues::ASKED`] entries each, of 0x40 bytes, from
+    /// +0x10.
+    pub asked: [usize; 2],
+}
+
+impl PictureValues {
+    /// How many variables the gradient has.
+    pub const EDGES: usize = 30;
+    /// How many vignettes a table of those asked for holds.
+    pub const ASKED: usize = 4;
+
+    /// Where each vignette asked for says whether it is on (a u64, not 0) and its strength (an f32), as
+    /// offsets in the image.
+    pub fn asked_for(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let entries = |table: usize| (0..Self::ASKED).map(move |n| table + 0x10 + n * 0x40);
+        self.asked.iter().flat_map(move |&table| entries(table)).map(|entry| (entry + 0x18, entry + 0x30))
+    }
+
+    /// The gradient's indices, in order.
+    pub fn edges(&self) -> impl Iterator<Item = usize> + '_ {
+        self.gradient.iter().flat_map(|&(first, count)| first..first + count)
+    }
+
+    /// Why what `read(offset, len)` gives is not what this table was made from (the call, every variable's
+    /// index and default, the names that are known, by `hash`), or `None` when all of it is as expected.
+    pub fn mismatch(&self, read: impl Fn(usize, usize) -> Vec<u8>, hash: impl Fn(&str) -> u32) -> Option<String> {
+        let call = read(self.build_call, 5);
+        let to = i32::try_from(self.builder as i64 - self.build_call as i64 - 5).unwrap_or(0);
+        if call[0] != 0xE8 || call[1..] != to.to_le_bytes() {
+            return Some(format!("title+{:#x} is {call:02x?}, not the call of title+{:#x}", self.build_call, self.builder));
+        }
+        let entry = |index: usize| {
+            let bytes = read(self.table + 24 * index, 12);
+            let word = |at: usize| u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
+            (word(0) as usize, word(4), f32::from_bits(word(8)))
+        };
+        for index in self.edges().chain([self.vignette]) {
+            let (own, _, default) = entry(index);
+            if own != index || default != 1.0 {
+                return Some(format!("variable {index:#x} is {own:#x} with the default {default}, not itself with 1"));
+            }
+        }
+        let [vertical, _, horizontal, _] = self.gradient.map(|(first, _)| first);
+        let named = [
+            (self.vignette, "postfx_vignette_intensity"),
+            (vertical, "postfx_grad_top_col_r"),
+            (vertical + 8, "postfx_grad_bottom_col_b"),
+            (horizontal, "postfx_grad_left_col_r"),
+            (horizontal + 8, "postfx_grad_right_col_b"),
+        ];
+        named
+            .into_iter()
+            .find(|&(index, name)| entry(index).1 != hash(name))
+            .map(|(index, name)| format!("variable {index:#x} is not {name}"))
+    }
+}
+
 /// The title's first-person view, which no control of its reaches
 /// (`leonida_hle::firstperson`). Seen working in this build on foot and in a
 /// car (2026-12-04, under another layer, from the same hook). What did not
@@ -2368,6 +3069,59 @@ pub struct FirstPerson {
     pub view_mode_at: usize,
 }
 
+/// Where the title's camera thread hands the frame's camera on, and what it picked before
+/// (`apps/leonida` `first_person_fov.rs`). Offsets in the image, but for the `_at` and `_in` ones.
+#[derive(Debug, Clone, Copy)]
+pub struct FirstPersonLens {
+    /// The one call of the function that takes the frame's camera, its argument on the caller's
+    /// stack at `frame_at`. The lens (f32, vertical degrees) is at `lens_at` in it.
+    pub hand_over: crate::mips::CallSite,
+    pub frame_at: usize,
+    pub lens_at: usize,
+    /// Code that must be there: the argument's making, the frame's copy, the lens' in it and the
+    /// accessor of the view object.
+    pub code: [(usize, Code); 4],
+    /// Pointers to the player's own director of cameras and to the one picked, and how many were
+    /// (u32); the camera picked (pointer), how many (u32) and its class (u32).
+    pub gameplay: usize,
+    pub director: usize,
+    pub directors: usize,
+    pub camera: usize,
+    pub cameras: usize,
+    pub class: usize,
+    /// The classes of the player's own cameras.
+    pub classes: [u32; 2],
+    /// The method table of the player's director; in it, its state (u32, 1 with one camera), whether
+    /// it goes from one to another (u8), the camera it shows and the one it runs, and its own copy of
+    /// the frame.
+    pub director_table: usize,
+    pub state_at: usize,
+    pub blends_at: usize,
+    pub camera_at: [usize; 2],
+    pub frame_in_director: usize,
+    /// The accessor of the object that holds the view mode (as [`FirstPerson::view_state`]), its
+    /// method table and the mode the title is in (u32).
+    pub view_state: usize,
+    pub view_table: usize,
+    pub view_mode_at: usize,
+}
+
+/// Population density getter functions in the title executable (`leonida_hle::population`),
+/// scaled on return to adjust ambient pedestrian crowds and road/parked traffic live.
+#[derive(Debug, Clone, Copy)]
+pub struct Population {
+    /// `CPedPopulation` desired active ped count fraction (`0..=1.0` returned in `xmm0`).
+    pub ped_desired_scale: Function,
+    /// `CPedPopulation` ambient/zone ped density multiplier (leaf returning `f32` in `xmm0`).
+    pub ped_density: Function,
+    /// `CPedPopulation` scenario cluster ped density multiplier (leaf returning `f32` in `xmm0`).
+    pub ped_scenario_density: Function,
+    /// `CVehiclePopulation` road vehicle density multiplier (leaf returning `f32` in `xmm0`).
+    pub vehicle_density: Function,
+    /// `CVehiclePopulation` parked/ambient vehicle density multiplier (leaf returning `f32` in `xmm0`).
+    pub vehicle_parked_density: Function,
+}
+
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.
 pub fn hooks(blake3_hex: &str) -> Option<&'static Hooks> {
     HOOKS.iter().find(|h| h.blake3.eq_ignore_ascii_case(blake3_hex))
@@ -2375,6 +3129,59 @@ pub fn hooks(blake3_hex: &str) -> Option<&'static Hooks> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_photo_readers_call_one_initializer() {
+        let copy = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.copy_back)
+            .unwrap();
+        for site in copy.linear_layout_inits {
+            assert_eq!(site.target, copy.calls.linear_layout_init);
+        }
+    }
+
+    /// The GI probe latch keeps the `cmp` and turns only the `cmovae r15d, esi`
+    /// into `mov r15d, esi; nop`, same length.
+    #[test]
+    fn the_gi_probe_latch_takes_the_selected_spacing() {
+        let l = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.gi_probe_latch)
+            .expect("the build's entry");
+        assert_eq!(l.rva, 0x1EE_805E);
+        assert_eq!((l.old.length(), l.new.length()), (7, 7));
+        assert_eq!(l.at, 3, "the cmp is kept");
+        assert_eq!(l.to, [0x41, 0x89, 0xF7, 0x90], "mov r15d, esi; nop");
+    }
+
+    /// The cutscenes' bars: two bytes of one instruction, nothing else of the code around it.
+    #[test]
+    fn the_letterbox_is_one_instruction_for_another_of_its_length() {
+        let l = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.letterbox)
+            .expect("the build's entry");
+        assert_eq!((l.old.length(), l.new.length(), l.at + l.to.len()), (20, 20, 12));
+        let Some(file) = leonida_core::title_code::player_copy() else {
+            eprintln!("SKIP: no copy of the game (LEONIDA_GAME_DIR)");
+            return;
+        };
+        let mut code = leonida_core::title_code::in_file(&file, l.rva, l.old.length()).expect("in the image").to_vec();
+        assert!(l.old.is(&code));
+        code[l.at..l.at + l.to.len()].copy_from_slice(l.to);
+        assert!(l.new.is(&code));
+    }
+
+    /// The camera's turn limit is one jump made nops of its length, with nothing else of the
+    /// function moved.
+    #[test]
+    fn the_turn_limit_is_a_jump_made_nops_of_its_length() {
+        let l = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.turn_limit)
+            .expect("the build's entry");
+        assert_eq!((l.rva, l.at), (0x87_52D4, 0));
+        assert_eq!((l.old.length(), l.to.len(), l.new.length()), (6, 6, 6));
+        assert!(l.to.iter().all(|&b| b == 0x90));
+        assert!(l.new.is(l.to) && !l.old.is(l.to));
+    }
+
     use super::*;
 
     /// The early return's `je` is retargeted from the plain epilogue to the
@@ -2384,9 +3191,11 @@ mod tests {
         for h in HOOKS {
             let Some(p) = h.audio_mix_unlock else { continue };
             let next = p.rva as i64 + 6;
-            let old = i32::from_le_bytes(p.bytes[2..].try_into().unwrap()) as i64;
-            assert_eq!(p.bytes[..2], [0x0F, 0x84], "a je rel32");
-            assert!(next + old > p.tail as i64, "the plain epilogue follows the unlocking exit");
+            let stock = p.stock().expect("in reach");
+            let old = i32::from_le_bytes(stock[2..].try_into().unwrap()) as i64;
+            assert_eq!(stock[..2], [0x0F, 0x84], "a je rel32");
+            assert_eq!(next + old, p.plain as i64);
+            assert!(p.plain > p.tail, "the plain epilogue follows the unlocking exit");
             let new = p.patched().expect("in reach");
             assert_eq!(new[..2], [0x0F, 0x84]);
             let rel = i32::from_le_bytes(new[2..].try_into().unwrap()) as i64;
@@ -2396,6 +3205,77 @@ mod tests {
             .and_then(|h| h.audio_mix_unlock)
             .expect("the build's entry");
         assert_eq!(p.patched(), Some([0x0F, 0x84, 0x32, 0x05, 0x00, 0x00]));
+    }
+
+    /// The places of the tables, by their `Debug` text, so that none is left out: where each is,
+    /// and the code there (a call's made from what it calls).
+    fn places(tables: &str) -> Vec<(usize, Code)> {
+        let after = |text: &str, name: &str| -> Option<usize> {
+            let digits = text.strip_prefix(name)?;
+            digits[..digits.find(|c: char| !c.is_ascii_digit())?].parse().ok()
+        };
+        let code = |text: &str| -> Option<Code> {
+            let text = text.strip_prefix("Code { ")?;
+            let fnv = text.split_once("fnv: ")?.1;
+            Some(Code::new(after(text, "len: ")?, fnv[..fnv.find(' ')?].parse().ok()?))
+        };
+        let named = ["entry: ", "old: ", "tail_code: "];
+        tables
+            .match_indices("rva: ")
+            .chain(tables.match_indices("tail: "))
+            .filter_map(|(at, name)| {
+                let rva = after(&tables[at..], name)?;
+                let next = tables[at..].split_once(", ")?.1;
+                let there = named.iter().find_map(|n| code(next.strip_prefix(n)?));
+                let call = || Some(Code::of(&leonida_core::title_code::call_bytes(rva, after(next, "target: ")?)));
+                Some((rva, there.or_else(call)?))
+            })
+            .collect()
+    }
+
+    /// With the player's own copy at `LEONIDA_GAME_DIR` (its folder or its executable); skipped
+    /// without. It is only read, and no byte of it is said.
+    #[test]
+    fn every_place_of_the_tables_is_the_builds() {
+        let Some(file) = leonida_core::title_code::player_copy() else { return };
+        let there = |rva: usize, len: usize| leonida_core::title_code::in_file(&file, rva, len);
+        let build = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+        let h = hooks(build).expect("the build's hooks");
+        let mips = crate::mips::mips(build).expect("the build's mips");
+        let all = places(&format!("{h:?} {mips:?}"));
+        for &(rva, code) in &all {
+            assert!(there(rva, code.length()).is_some_and(|found| code.is(found)), "title+{rva:#x}");
+        }
+        assert_eq!(all.len(), 228);
+        let p = h.audio_mix_unlock.unwrap();
+        assert_eq!(there(p.rva, 6), p.stock().as_ref().map(|je| &je[..]), "the early return");
+        for &rva in h.constant_alignments {
+            assert_eq!(there(rva + 2, 4), Some(&0x10u32.to_le_bytes()[..]), "title+{rva:#x}: the alignment");
+        }
+        for (rva, register) in h.capacities.unwrap().alias_page_table_uses {
+            let found = there(rva, 7).unwrap();
+            assert_eq!(found[2], 0x05 | (register & 7) << 3, "title+{rva:#x}: the register");
+        }
+    }
+
+    /// The change sets bit 28 alone and jumps to where the block's two ways meet, over whole
+    /// instructions; with the player's own copy (skipped without), what it makes is what the
+    /// table says, and the block's own jump lands at the same place.
+    #[test]
+    fn the_hair_flag_is_set_on_the_way_the_block_ends() {
+        let build = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+        let p = hooks(build).and_then(|h| h.hair_sun_shadows).expect("the build's entry");
+        let meet = 0x3B_10CD;
+        assert_eq!((p.at, p.to.len()), (0, 15));
+        assert_eq!((p.to[3], u32::from_le_bytes(p.to[4..8].try_into().unwrap())), (0xB9, 1 << 28), "mov ecx, bit 28");
+        assert_eq!((p.to[8], p.rva + 10 + usize::from(p.to[9])), (0xEB, meet), "jmp");
+        let Some(file) = leonida_core::title_code::player_copy() else { return };
+        let mut block = leonida_core::title_code::in_file(&file, p.rva, p.old.length()).expect("in the file").to_vec();
+        assert_eq!((block[33], p.rva + 35 + usize::from(block[34])), (0xEB, meet), "the block's own way there");
+        // A compare with memory (7 bytes), a `je` (2) and a load of a byte (6) give way.
+        assert_eq!((block[7], 7 + 2 + 6), (0x74, p.to.len()));
+        block[..p.to.len()].copy_from_slice(p.to);
+        assert!(p.new.is(&block));
     }
 
     /// Jenkins' one-at-a-time hash, as the title names its profiles.
@@ -2459,14 +3339,82 @@ mod tests {
         }
     }
 
+    /// A made-up image with the call and the variables as the table says is accepted; a change of any of
+    /// them is refused, and nothing is then placed.
+    #[test]
+    fn the_picture_values_check_every_place_first() {
+        let p = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.picture_values)
+            .expect("the build's entry");
+        assert_eq!(p.edges().count(), PictureValues::EDGES);
+        assert!(!p.edges().any(|index| index == p.vignette));
+        // (the parts the check reads, by their offsets: the image itself would be 200 MB)
+        let mut parts = std::collections::HashMap::new();
+        let mut call = vec![0xE8];
+        call.extend((p.builder as i32 - p.build_call as i32 - 5).to_le_bytes());
+        parts.insert(p.build_call, call);
+        let names = [
+            (p.vignette, "postfx_vignette_intensity"),
+            (p.gradient[0].0, "postfx_grad_top_col_r"),
+            (p.gradient[0].0 + 8, "postfx_grad_bottom_col_b"),
+            (p.gradient[2].0, "postfx_grad_left_col_r"),
+            (p.gradient[2].0 + 8, "postfx_grad_right_col_b"),
+        ];
+        for index in p.edges().chain([p.vignette]) {
+            let name = names.iter().find(|n| n.0 == index).map_or(0, |n| joaat(n.1));
+            let entry = [index as u32, name, 1f32.to_bits()];
+            parts.insert(p.table + 24 * index, entry.iter().flat_map(|w| w.to_le_bytes()).collect());
+        }
+        let check = |parts: &std::collections::HashMap<usize, Vec<u8>>| p.mismatch(|at, len| parts[&at][..len].to_vec(), joaat);
+        assert_eq!(check(&parts), None);
+        for (at, byte) in [(p.build_call, 0), (p.build_call, 3), (p.table + 24 * p.vignette, 4)] {
+            let mut other = parts.clone();
+            other.get_mut(&at).unwrap()[byte] ^= 1;
+            assert!(check(&other).is_some(), "title+{at:#x}");
+        }
+        for index in p.edges() {
+            for byte in [0, 11] {
+                let mut other = parts.clone();
+                other.get_mut(&(p.table + 24 * index)).unwrap()[byte] ^= 1;
+                assert!(check(&other).is_some(), "variable {index:#x}");
+            }
+        }
+    }
+
+    /// The record pool's table agrees with the heap events' view of the same
+    /// pool and with the title's limits.
+    #[test]
+    fn the_draw_record_room_matches_the_record_pool() {
+        for h in HOOKS {
+            let Some(room) = h.draw_record_room else {
+                continue;
+            };
+            if let Some(events) = h.heap_events {
+                assert_eq!(room.record, events.record_pool.record);
+                // The allocator's exit lies after the rebuild's entry.
+                assert!(
+                    events.record_rebuild.rva + events.record_rebuild.entry.length() <= room.taken.rva
+                );
+            }
+            assert_eq!(room.laid_out.target, 0xCC_8170);
+            // The list of records given back in a frame: a count, then `most`
+            // places (0x27108 bytes).
+            assert_eq!(8 + room.most * 4, 0x2_7108);
+            // An index has 17 bits; all set ends the free list.
+            assert!(room.most < 0x1_FFFF);
+            assert_eq!(room.taken.entry.length(), 5);
+            assert!(room.records < room.bytes && room.region < room.region_size);
+        }
+    }
+
     #[test]
     fn spatial_audio_init_prologue_meets_detour_invariants() {
         for h in HOOKS {
             let Some(s) = h.spatial_audio_init else { continue };
             assert!(
-                (5..=19).contains(&s.init.entry.len()),
+                (5..=19).contains(&s.init.entry.length()),
                 "detour prologue length must be in 5..=19, got {}",
-                s.init.entry.len()
+                s.init.entry.length()
             );
             assert!(
                 s.init.rip_relative.is_empty(),
@@ -2478,10 +3426,9 @@ mod tests {
             .and_then(|h| h.spatial_audio_init)
             .expect("1.0.2.1 spatial_audio_init entry");
         assert_eq!(s.init.rva, 0x1E7_F580);
-        assert_eq!(
-            s.init.entry,
-            &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53]
-        );
+        assert_eq!(s.init.entry.length(), 12);
         assert_eq!(s.force_stereo_rva, 0x9AE_A534);
+        // The note lies before the manager, in the same engine.
+        assert!(s.changed_note < s.manager_in_engine);
     }
 }

@@ -35,6 +35,11 @@ pub enum Kind {
     Tables,
     /// A table's list made ([`crate::draw`], `stand`): its entries' slots.
     TableMade,
+    /// The records of such a table read together.
+    TableRecords,
+    /// The staged view of an entry the title's list names for the first time, found or made
+    /// (`crate::descriptor::stage::take`).
+    FirstViews,
     /// A view's memory made readable (`readable`): texture uses, refreshes.
     Readable,
     /// Direct3D's own calls that set a pipeline or a root signature.
@@ -42,8 +47,16 @@ pub enum Kind {
     /// Direct3D's own calls that draw, dispatch or execute indirectly.
     CardDraw,
     Barriers,
-    /// Views the title creates or copies.
+    /// Views of its objects the title creates.
     Views,
+    /// Constant buffer views the title creates.
+    ViewsConstant,
+    /// Views of buffers it placed itself.
+    ViewsPlaced,
+    /// Views of textures it placed itself, and of mip handles.
+    ViewsTexture,
+    /// Views it copies.
+    ViewsCopied,
     /// A list's reset and its close.
     ListEnds,
     /// Copies, clears, queries, values written.
@@ -60,7 +73,7 @@ pub enum Kind {
     Wait,
 }
 
-pub(crate) const KINDS: usize = 20;
+pub(crate) const KINDS: usize = 26;
 const NAMES: [&str; KINDS] = [
     "title",
     "state",
@@ -70,11 +83,17 @@ const NAMES: [&str; KINDS] = [
     "bind",
     "tables",
     "table made",
+    "tables' records",
+    "views first named",
     "readable",
     "d3d pipeline",
     "d3d draw",
     "barriers",
-    "views",
+    "views of objects",
+    "views of constants",
+    "views of placed buffers",
+    "views of placed textures",
+    "views copied",
     "list ends",
     "copies",
     "structures",
@@ -107,9 +126,28 @@ pub(crate) enum Count {
     ConstantViews,
     /// The title bound the table it had bound there before.
     SameTable,
+    /// Tables of another layout than the one before, whose layout's last list
+    /// was kept (`crate::draw`, `SlotTable::turn_to`).
+    LayoutKept,
+    /// Tables whose list was not kept: how many other layouts were bound at the root slot since the
+    /// last of theirs (`SlotTable::look_back`); and those of a layout new there in the title's list.
+    LayoutTo7,
+    LayoutTo15,
+    LayoutTo31,
+    LayoutNew,
+    /// Entries of lists that went without a stage having read them.
+    Unread,
+    /// Entries named by their bytes' place in the heap view.
+    Bytes,
+    /// Views the title's list names for the first time: kept with the title's view or its place, at the slot the
+    /// record carries, found by their address, and made.
+    FirstKept,
+    FirstCarried,
+    FirstByAddress,
+    FirstMade,
 }
 
-pub(crate) const COUNTS: usize = 11;
+pub(crate) const COUNTS: usize = 22;
 const COUNT_NAMES: [&str; COUNTS] = [
     "entries",
     "entries carried",
@@ -122,7 +160,24 @@ const COUNT_NAMES: [&str; COUNTS] = [
     "other names",
     "constant views",
     "same table bound again",
+    "of a layout whose last list was kept",
+    "of a layout 4 to 7 back",
+    "8 to 15 back",
+    "16 to 31 back",
+    "new to the slot",
+    "entries no stage read",
+    "entries of bytes in place",
+    "first views kept",
+    "first views carried",
+    "first views by address",
+    "first views made",
 ];
+
+/// Whether the job this thread is in is counted.
+#[inline]
+pub(crate) fn counting() -> bool {
+    ON.load(Ordering::Relaxed) && mine(|m| m.on)
+}
 
 /// Adds `n` to `what` of the job this thread is in.
 #[inline]
@@ -138,8 +193,12 @@ pub(crate) fn count(what: Count, n: u32) {
 
 /// Phases counted apart (as `phasestats`).
 const PHASES: usize = 256;
-/// Phases the line gives, the longest first.
+/// Phases the line gives, the longest first, and those behind them that take
+/// [`SAID_MS`] a frame, up to [`SAID_MOST`]: the short ones that the title
+/// records alone, before and behind the others, are as long for the frame.
 const SAID: usize = 8;
+const SAID_MS: f64 = 1.5;
+const SAID_MOST: usize = 20;
 
 /// Set at the first job with the counters on.
 static ON: AtomicBool = AtomicBool::new(false);
@@ -401,6 +460,12 @@ pub(crate) fn text(sums: &[Sum], frames: u64, per_ms: f64) -> String {
     s
 }
 
+/// How many of `sums`, the longest first, the line gives.
+fn said(sums: &[Sum], frames: u64, per_ms: f64) -> usize {
+    let long = SAID_MS * per_ms * frames as f64;
+    sums.iter().take_while(|s| s.wall as f64 >= long).count().max(SAID)
+}
+
 /// Time stamp ticks to the millisecond, measured since the first call.
 fn per_ms() -> f64 {
     static START: std::sync::OnceLock<(std::time::Instant, u64)> = std::sync::OnceLock::new();
@@ -444,7 +509,7 @@ pub(crate) fn report(frames: u64) {
         })
         .collect();
     sums.sort_by_key(|s| std::cmp::Reverse(s.wall));
-    sums.truncate(SAID);
+    sums.truncate(SAID_MOST);
     for (l, at) in LONGEST.iter().zip(0..) {
         l.store(
             sums.get(at).map_or(u32::MAX, |s| s.id as u32),
@@ -452,7 +517,9 @@ pub(crate) fn report(frames: u64) {
         );
     }
     if frames != 0 && !sums.is_empty() {
-        tracing::info!("{}", text(&sums, frames, per_ms()));
+        let per_ms = per_ms();
+        sums.truncate(said(&sums, frames, per_ms));
+        tracing::info!("{}", text(&sums, frames, per_ms));
     }
 }
 
@@ -552,9 +619,20 @@ mod tests {
     }
 
     #[test]
+    fn the_line_has_the_long_ones_and_eight_at_least() {
+        let sums = |walls: &[u64]| walls.iter().map(|&wall| Sum { wall, ..Sum::default() }).collect::<Vec<_>>();
+        // 100 ticks a millisecond, 10 frames: 1,500 ticks are 1.5 ms a frame.
+        assert_eq!(said(&sums(&[9_000; 3]), 10, 100.0), 8, "the line cuts nothing it has not");
+        assert_eq!(said(&sums(&[1_499; 12]), 10, 100.0), 8);
+        let mut long = vec![1_500; 11];
+        long.push(1_499);
+        assert_eq!(said(&sums(&long), 10, 100.0), 11);
+    }
+
+    #[test]
     fn every_kind_has_a_name() {
         assert_eq!(Kind::Wait as usize + 1, KINDS);
         assert!(NAMES.iter().all(|n| !n.is_empty()));
-        assert_eq!(Count::SameTable as usize + 1, COUNTS);
+        assert_eq!(Count::FirstMade as usize + 1, COUNTS);
     }
 }

@@ -1,0 +1,14 @@
+{
+  "seq": 1,
+  "version": "2.2.1",
+  "size": 102484203,
+  "sha256": "2eb994a69c66d9d6c1b5a1b6a4f0c1f0a7f7f6d3f4c5b6a798897a6b5c4d3e2f",
+  "hosts": [
+    "https://git.forge.example/team/mandy/releases/download/v2.2.1/mandy-win64.zip",
+    "https://files.example.org/mandy/mandy-win64.zip"
+  ],
+  "books": [
+    "https://files.example.org/mandy/"
+  ],
+  "gone": []
+}

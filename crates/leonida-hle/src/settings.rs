@@ -19,10 +19,15 @@
 //! (`leonida_game::settings::When::Reset`).
 
 mod cards;
+mod choices;
 mod extra;
 mod file;
+mod fps_panel;
 mod look;
+mod looks;
 mod menu;
+mod online;
+pub use online::asked as online_asked;
 pub mod recommend;
 mod share;
 
@@ -32,15 +37,17 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use leonida_game::hooks::SettingsManager;
 use leonida_game::settings::{
-    BLOCK_SIZE, Kind, Neural, PS5_PRO, PS5_PRO_KEPT_BY_TITLE, SETTINGS, Setting, Target, When, size, size_of,
+    BLOCK_SIZE, Color, Kind, Neural, OBJECT_DISTANCE, PS5_PRO, PS5_PRO_KEPT_BY_TITLE, SETTINGS, Setting, Target, When,
+    size, size_of,
 };
 
 pub use menu::{
-    BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, MouseAct, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP,
+    BACK, COMPARE, CONFIRM, DOWN, FIRST_PERSON, LEFT, MouseAct, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP,
     from_pad, input_with_state, is_open, mouse as menu_mouse,
 };
 #[cfg(test)]
 pub(crate) use menu::{SWALLOW_MAX, Swallow};
+pub(crate) use menu::trainer_key_text;
 
 /// An option's value: one of its choices, or `None`, the title's own (the
 /// layer's, for one of the layer's options).
@@ -102,6 +109,9 @@ impl Opt {
 
     /// The number this run writes, if any.
     fn written(&self) -> Option<f64> {
+        if let (Target::OutputSize { .. }, Some(&(w, h))) = (self.def.target, FALLEN_BACK.get()) {
+            return Some(size(w, h));
+        }
         self.env
             .as_ref()
             .map(|e| e.1)
@@ -123,11 +133,16 @@ impl Opt {
                     When::Start("the experimental HUD frame reset is unavailable")
                 }
             }
+            _ if self.def.target == Target::HudPlacement && wide_on()
+                || self.def.target == Target::HudScale && wide_ran() =>
+            {
+                When::Start("a wide screen's interface is laid out once, at the start")
+            }
             When::Now | When::Reset if !live && self.def.target.in_block() => {
                 When::Start("no hook of the condition of the settings manager's update")
             }
             When::Reset if matches!(self.def.target, Target::Upscaler | Target::UpscalerScale) && !leonida_gpu::dlss::live() => {
-                When::Start("neither DLSS nor FSR is there, or no hook of the title's frame reset")
+                When::Start("neither DLSS nor FSR is there, no hook of the title's frame reset, or a change waits for the next start on this card (LEONIDA_UPSCALER_RESET_LATER)")
             }
             w => w,
         }
@@ -143,37 +158,6 @@ impl Opt {
                 Some(v) => format!("title ({})", self.number(v)),
                 None => "title".to_owned(),
             },
-        }
-    }
-
-    /// Display text for the F10 overlay menu (localised, unlike [`Self::text`]).
-    fn display_text(&self, pick: Pick) -> String {
-        match pick {
-            Some(i) => display_choice(self.def.target, self.def.choices[i].text),
-            None if let Some(v) = self.preset => {
-                format!("PS5 Pro ({})", display_choice(self.def.target, &self.number(v)))
-            }
-            None if let Some(v) = self.auto => {
-                format!("{} ({})", display_choice(self.def.target, "auto"), self.number(v))
-            }
-            None if let Some(ours) = self.def.target.layer_default() => {
-                let default_word = leonida_core::i18n::text("menu.value.default");
-                let ours_label = match self.def.target {
-                    Target::Upscaler | Target::FrameGenerator => {
-                        leonida_core::i18n::text("menu.default.dlss_or_fsr").to_owned()
-                    }
-                    _ => display_choice(self.def.target, ours),
-                };
-                format!("{default_word} ({ours_label})")
-            }
-            None => {
-                let title_word = leonida_core::i18n::text("menu.value.title");
-                let most = self.most(Free::now()).unwrap_or(f64::INFINITY);
-                match self.title.map(|v| v.min(most)) {
-                    Some(v) => format!("{title_word} ({})", self.number(v)),
-                    None => title_word.to_owned(),
-                }
-            }
         }
     }
 
@@ -212,7 +196,7 @@ static QUEUED: AtomicBool = AtomicBool::new(false);
 /// made while the title runs takes effect at once, and [`asking`] runs
 /// every frame (the LOD scale's hold rides on it).
 static LIVE: AtomicBool = AtomicBool::new(false);
-/// The world LOD scale the `lod_scale` option asked for, as f32 bits (`0` =
+/// The world LOD scale the object detail distance (`OBJECT_DISTANCE`) asked for, as f32 bits (`0` =
 /// nothing asked): the title's LOD start-up stores 1.0 over it and a
 /// subsystem init 0.0, and its per-frame consumer divides by it, so
 /// [`lod_scale_once`] puts the asked value back.
@@ -230,16 +214,21 @@ static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 struct Free {
     local: bool,
     gi_ultra: bool,
+    trees: bool,
 }
 
 impl Free {
-    /// `LEONIDA_RT_LOCAL_SHADOWS_ABOVE_RETAIL` and `LEONIDA_RT_GI_ULTRA`, read
-    /// once.
+    /// `LEONIDA_RT_LOCAL_SHADOWS_ABOVE_RETAIL`, `LEONIDA_RT_GI_ULTRA` and
+    /// `LEONIDA_TREES_ABOVE_MEDIUM`, read once.
     fn now() -> Free {
         static FREE: OnceLock<Free> = OnceLock::new();
         *FREE.get_or_init(|| {
             let on = |var: &str| std::env::var(var).is_ok_and(|v| v.trim() == "1");
-            Free { local: on("LEONIDA_RT_LOCAL_SHADOWS_ABOVE_RETAIL"), gi_ultra: on("LEONIDA_RT_GI_ULTRA") }
+            Free {
+                local: on("LEONIDA_RT_LOCAL_SHADOWS_ABOVE_RETAIL"),
+                gi_ultra: on("LEONIDA_RT_GI_ULTRA"),
+                trees: on("LEONIDA_TREES_ABOVE_MEDIUM"),
+            }
         })
     }
 }
@@ -252,6 +241,13 @@ impl Free {
 /// - `rt_local_shadows`: above Low, lamps cast blocky tiles and dark spots
 ///   indoors, whatever value the title starts with.
 /// - `global_illumination_quality`: at Ultra, white fog outdoors.
+/// - `tree_quality`: above Medium, trees at some distance are gone. The title
+///   has a tree give way to its flat stand-in 1, 1, 1.5 and 2 times as far at
+///   its four levels (a table at +0x62034b8, one reader at +0xdc576f), and
+///   nothing keeps the tree itself that much longer. `imposter_quality` is
+///   free: its two numbers (tables at +0x615a110 and +0x5fc6ef0) are read
+///   where one of four levels is picked for the stand-in's picture
+///   (+0xc7034a, +0xea1c30 and +0xea1c38), at no distance of a tree's.
 fn held(key: &str, _title: Option<f64>, free: Free) -> Option<(f64, &'static str, &'static str)> {
     match key {
         // Low, the console's own: the title's value read at its first apply
@@ -262,6 +258,9 @@ fn held(key: &str, _title: Option<f64>, free: Free) -> Option<(f64, &'static str
         }
         "global_illumination_quality" if !free.gi_ultra => {
             Some((2.0, "above it outdoor white fog appears", "LEONIDA_RT_GI_ULTRA"))
+        }
+        "tree_quality" if !free.trees => {
+            Some((1.0, "above it trees are gone before their flat stand-ins are there", "LEONIDA_TREES_ABOVE_MEDIUM"))
         }
         _ => None,
     }
@@ -284,20 +283,59 @@ fn clamp_ultra_setting(key: &str, written: Option<f64>, title: Option<f64>, free
     Some(most)
 }
 
-/// `rt_local_shadows` was at Low at the title's first apply: the title sizes
-/// its pool by it then, once, and a higher value later in the run reads past
-/// that pool, which ends the title ([`within_local_pool`]).
-static RT_LOCAL_STARTED_LOW: AtomicBool = AtomicBool::new(false);
+/// What `rt_local_shadows` was at the title's first apply ([`LocalPool`]).
+static LOCAL_POOL: AtomicU8 = AtomicU8::new(LocalPool::NotYet as u8);
 
-/// `v` for the option `key`, with `rt_local_shadows` left at Low for the rest
-/// of a run that `started_low`.
-fn within_local_pool(key: &str, v: Option<f64>, started_low: bool) -> Option<f64> {
-    if key == "rt_local_shadows" && started_low && v.is_some_and(|v| v > 0.0) { Some(0.0) } else { v }
+/// The title makes the scene its local shadows are traced in once, at its first apply, with one
+/// list of instances at Low and more above it. A change between the two later in the run does not
+/// hold: turned up, the passes read past the one list; turned down, lists that the scene still
+/// fills shrink under it and the heap breaks. Either ends the title.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum LocalPool {
+    NotYet,
+    Low,
+    AboveLow,
 }
 
-pub(super) fn menu_open() -> bool {
+impl LocalPool {
+    /// Of a first apply at `value`.
+    fn made_at(value: f64) -> LocalPool {
+        if value <= 0.0 { LocalPool::Low } else { LocalPool::AboveLow }
+    }
+
+    fn now() -> LocalPool {
+        match LOCAL_POOL.load(Ordering::Relaxed) {
+            v if v == LocalPool::Low as u8 => LocalPool::Low,
+            v if v == LocalPool::AboveLow as u8 => LocalPool::AboveLow,
+            _ => LocalPool::NotYet,
+        }
+    }
+}
+
+/// `v` for the option `key`, with `rt_local_shadows` kept on the side of Low it started the run
+/// on: at Low, or at the least above it.
+fn within_local_pool(key: &str, v: Option<f64>, pool: LocalPool) -> Option<f64> {
+    match (key, pool, v) {
+        ("rt_local_shadows", LocalPool::Low, Some(v)) if v > 0.0 => Some(0.0),
+        ("rt_local_shadows", LocalPool::AboveLow, Some(v)) if v <= 0.0 => Some(1.0),
+        _ => v,
+    }
+}
+
+pub(crate) fn menu_open() -> bool {
     MENU_OPEN.load(Ordering::Relaxed)
 }
+
+/// Whether the keys pressed now are none of the title's: the F1 menu is open, or a line is typed
+/// over the game for an online session.
+pub(super) fn keyboard_taken() -> bool {
+    menu_open() || online::chatting()
+}
+
+pub(crate) use cards::font_source;
+pub(crate) use cards::menu_width;
+pub(crate) use online::{chat_key, draft};
 
 pub(super) fn set_menu_open(open: bool) {
     MENU_OPEN.store(open, Ordering::Relaxed);
@@ -354,6 +392,14 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
         .map(Some)
 }
 
+/// A level of neural rendering as `LEONIDA_DLSS_NR_LEVEL` gives it: `x2`,
+/// `2x` or `2`; out of range, the nearest level; no number, none.
+fn neural_level(text: &str) -> Option<f64> {
+    let t = text.trim();
+    let number = t.strip_prefix(['x', 'X']).or_else(|| t.strip_suffix(['x', 'X'])).unwrap_or(t);
+    number.parse::<u32>().ok().map(|v| f64::from(v.clamp(1, 3)))
+}
+
 /// The environment's value for `s`, if a variable fixes it.
 fn env(s: &Setting) -> Option<(String, f64)> {
     let var = s.env?;
@@ -404,19 +450,34 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "1" => Some(1.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        Target::NeuralStrength(_) => {
+        Target::NeuralStrength(Neural::Skin) | Target::NeuralLocalTone if text.trim().eq_ignore_ascii_case("auto") => {
+            Some(-1.0)
+        }
+        Target::NeuralStrength(_) | Target::NeuralLocalTone => {
             text.trim().parse::<f64>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0))
         }
         Target::NeuralStyle => text.trim().parse::<u32>().ok().filter(|v| *v < 3).map(f64::from),
-        Target::FrameWarp | Target::RayReconstruction => match text.trim().to_ascii_lowercase().as_str() {
+        Target::NeuralLevel => neural_level(&text),
+        // One of the option's own values, by its text, or a part of the output's size.
+        Target::NeuralScale => {
+            let t = text.trim();
+            let named = s.choices.iter().find(|c| c.text == t).map(|c| c.value);
+            named.or_else(|| t.parse::<f64>().ok().filter(|v| (0.25..=1.0).contains(v)))
+        }
+        Target::FrameWarp | Target::RayReconstruction | Target::FramePacer => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
+            // (On, by the other rules: `leonida_gpu::frame` reads which.)
+            "steady" if s.target == Target::FramePacer => Some(1.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         Target::Exposure => match text.trim() {
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
             t => t.parse::<f64>().ok().filter(|v| (-2.0..=2.0).contains(v)),
         },
+        // A number in the filter's range (a colour also by its name, a
+        // strength also off).
+        Target::Color(part) => color_value(part, s.choices, &text),
         // One of the option's own values, by its text.
         Target::HudPlacement | Target::HudScale | Target::Reflex => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
@@ -443,12 +504,32 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
+        // Any number of degrees between the least and the most of the option's.
+        Target::FirstPersonFov => {
+            let (least, most) = (s.choices.first()?.value, s.choices.last()?.value);
+            text.trim().parse::<f64>().ok().filter(|v| (least..=most).contains(v))
+        }
         Target::PicturePreset => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "default" => Some(0.0),
             "1" | "ps5-pro" => Some(1.0),
             _ => None,
         },
-        Target::NvapiCvv | Target::Trainer | Target::NoVignette => match text.trim().to_ascii_lowercase().as_str() {
+        Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
+        // One of the option's own values, by its text or its number.
+        Target::PerfAlerts | Target::SharpAtSpeed => parse(s, text.trim()).flatten().map(|i| s.choices[i].value),
+        Target::TextureSharpness => leonida_gpu::parse_texture_sharpness(&text).map(f64::from),
+        Target::HdrPaperWhite => leonida_gpu::hdr::parse_paper_white(&text).map(f64::from),
+        Target::FrameWarpReach => leonida_gpu::framewarp::parse_reach(&text).map(f64::from),
+        Target::Hdr
+        | Target::NeuralAutoMask
+        | Target::NvapiCvv
+        | Target::Trainer
+        | Target::NoVignette
+        | Target::NoLetterbox
+        | Target::FullReflections
+        | Target::DepthOfField
+        | Target::HeatHaze
+        | Target::Anisotropic16 => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
             _ => None,
@@ -473,6 +554,57 @@ fn env(s: &Setting) -> Option<(String, f64)> {
     }
 }
 
+/// A factor as a variable gives it, between `min` and `max`: `75%` or `0.75`.
+fn parse_scale_env(text: &str, min: f64, max: f64) -> Option<f64> {
+    let t = text.trim();
+    let v = if let Some(pct) = t.strip_suffix('%') {
+        pct.trim().parse::<f64>().ok()? / 100.0
+    } else {
+        t.parse::<f64>().ok()?
+    };
+    (v.is_finite() && (min..=max).contains(&v)).then_some(v)
+}
+
+/// The layer's filter a colour option sets.
+fn color_part(part: Color) -> leonida_gpu::color::Part {
+    use leonida_gpu::color::Part;
+    match part {
+        Color::Saturation => Part::Saturation,
+        Color::Contrast => Part::Contrast,
+        Color::Warmth => Part::Warmth,
+        Color::TintHue => Part::TintHue,
+        Color::TintStrength => Part::TintStrength,
+        Color::Cine => Part::Cine,
+        Color::TwoStrip => Part::TwoStrip,
+        Color::Clarity => Part::Clarity,
+        Color::Sharpness => Part::Sharpness,
+        Color::ShadowHue => Part::ShadowHue,
+        Color::LightHue => Part::LightHue,
+        Color::Split => Part::Split,
+        Color::NeutralGreys => Part::NeutralGreys,
+        Color::Grain => Part::Grain,
+        Color::Vignette => Part::Vignette,
+    }
+}
+
+/// A colour option's value from its text: a number in the filter's range
+/// (`+0.4` as `0.4`), `off` for a strength, and for a colour one of its
+/// names or a hue in degrees.
+fn color_value(part: Color, choices: &[leonida_game::settings::Choice], text: &str) -> Option<f64> {
+    let t = text.trim();
+    if let Some(c) = choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)) {
+        return Some(c.value);
+    }
+    if t.eq_ignore_ascii_case("off") && part.is_strength() {
+        return Some(0.0);
+    }
+    let (low, high) = color_part(part).range();
+    t.trim_start_matches('+')
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && (f64::from(low)..=f64::from(high)).contains(v))
+}
+
 /// Gives the layer the value of one of its own options that takes effect
 /// while the title runs (`None`: its default); nothing for the others.
 fn ours(target: Target, value: Option<f64>) {
@@ -483,6 +615,8 @@ fn ours(target: Target, value: Option<f64>) {
             Some(2.0) => Mode::Boost,
             _ => Mode::On,
         }),
+        // (On where nothing is asked for, as `layer_default` says; the variable's own `0` comes here as 0.)
+        Target::FramePacer => leonida_gpu::frame::ask_pacer(value != Some(0.0)),
         Target::FrameGeneration => {
             leonida_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
         }
@@ -500,17 +634,41 @@ fn ours(target: Target, value: Option<f64>) {
             value.map(|v| v as f32),
         ),
         Target::NeuralStyle => leonida_gpu::dlssnr::ask_style(value.map(|v| v as u32)),
+        Target::NeuralLevel => leonida_gpu::dlssnr::ask_level(value.map(|v| v as u32)),
+        Target::NeuralScale => leonida_gpu::dlssnr::ask_scale(value.map(|v| v as f32)),
+        Target::NeuralLocalTone => leonida_gpu::dlssnr::ask_local_tone(value.map(|v| v as f32)),
+        Target::NeuralAutoMask => leonida_gpu::dlssnr::ask_auto_mask(value == Some(1.0)),
         Target::FrameWarp => leonida_gpu::framewarp::ask(value == Some(1.0)),
+        Target::FrameWarpReach => leonida_gpu::framewarp::ask_reach(value.map(|v| v as f32)),
         Target::RayReconstruction => leonida_gpu::rr::ask(value == Some(1.0)),
         Target::Exposure => leonida_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
+        Target::Color(part) => leonida_gpu::color::ask(color_part(part), value),
         Target::HudPlacement => leonida_gpu::hud_layout::ask_placement(value.unwrap_or(0.0)),
         Target::HudScale => leonida_gpu::hud_layout::ask_scale(value.unwrap_or(1.0)),
         Target::FrameGenerator => leonida_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => leonida_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::NvapiCvv => leonida_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
+        // Read once, with the title's question for HDR.
+        Target::Hdr => leonida_gpu::hdr::ask_hdr(value.is_some_and(|v| v >= 0.5)),
+        Target::HdrPaperWhite => leonida_gpu::hdr::ask_paper_white(value.map(|v| v as f32)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
-        // Taken before the title runs ([`no_vignette`]).
-        Target::NoVignette => {}
+        Target::FirstPersonFov => crate::firstperson::set_fov(value),
+        // Taken before the title runs ([`no_vignette`], [`no_letterbox`], [`full_reflections`], [`effects_kept`],
+        // [`sharp_at_speed`]).
+        Target::NoVignette
+        | Target::NoLetterbox
+        | Target::FullReflections
+        | Target::DepthOfField
+        | Target::HeatHaze
+        | Target::SharpAtSpeed => {}
+        Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
+        Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
+        Target::PerfAlerts => {
+            use leonida_gpu::overlay::advisor::{Mode, set_mode};
+            set_mode(Mode::from_setting(value));
+        }
+        Target::TextureSharpness => leonida_gpu::ask_texture_sharpness(value.unwrap_or(1.0) as u32),
+        Target::Anisotropic16 => leonida_gpu::ask_aniso_16(value != Some(0.0)),
         // Off or on from the next sample of the menu's thread on (`leonida_menu::set_trainer`).
         Target::Trainer => leonida_menu::set_trainer(value == Some(1.0)),
         Target::Language => {
@@ -546,12 +704,33 @@ fn display_choice(target: Target, text: &str) -> String {
         "performance" => Some("menu.choice.performance"),
         "ultra performance" => Some("menu.choice.ultra_performance"),
         "boost" => Some("menu.choice.boost"),
+        "soft" => Some("menu.choice.soft"),
         "full" => Some("menu.choice.full"),
         "1 level down" => Some("menu.choice.1_level_down"),
         "2 levels down" => Some("menu.choice.2_levels_down"),
         "auto" => Some("menu.choice.auto"),
+        "always" => Some("menu.choice.always"),
         "unlimited" => Some("menu.choice.unlimited"),
+        "red" => Some("menu.choice.red"),
+        "orange" => Some("menu.choice.orange"),
+        "gold" => Some("menu.choice.gold"),
+        "green" => Some("menu.choice.green"),
+        "teal" => Some("menu.choice.teal"),
+        "blue" => Some("menu.choice.blue"),
+        "violet" => Some("menu.choice.violet"),
+        "rose" => Some("menu.choice.rose"),
+        "centered" => Some("menu.choice.centered"),
+        "screen edges" => Some("menu.choice.screen_edges"),
+        "style 1" | "style 2" | "style 3" => {
+            return leonida_core::i18n::format("menu.choice.style", &[&text.trim_start_matches("style ")]);
+        }
+        // Names, written as their makers do.
         "ps5-pro" => return "PS5 Pro".to_owned(),
+        "dlss" => return "DLSS".to_owned(),
+        "fsr" => return "FSR".to_owned(),
+        "dittosr" | "ditto" => return "DittoSR".to_owned(),
+        "mvfg" => return "MVFG".to_owned(),
+        "xefg" => return "XeFG".to_owned(),
         _ => None,
     };
     key.map_or_else(|| text.to_owned(), |k| leonida_core::i18n::text(k).to_owned())
@@ -562,25 +741,58 @@ fn display_choice(target: Target, text: &str) -> String {
 fn ours_status(target: Target) -> String {
     match target {
         Target::Reflex => leonida_gpu::reflex::status(),
+        Target::FramePacer => leonida_gpu::frame::pacer_status(),
         Target::FrameGeneration => leonida_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => leonida_gpu::dlss::status(),
         Target::Sharpening => leonida_gpu::sharpen::status(),
         Target::NeuralRendering => leonida_gpu::dlssnr::status(),
-        Target::NeuralStrength(_) | Target::NeuralStyle => String::new(),
+        Target::NeuralStrength(_)
+        | Target::NeuralStyle
+        | Target::NeuralScale
+        | Target::NeuralLocalTone
+        | Target::NeuralAutoMask => String::new(),
+        Target::NeuralLevel => leonida_gpu::dlssnr::level_status(),
         Target::FrameWarp => leonida_gpu::framewarp::status(),
         Target::RayReconstruction => leonida_gpu::rr::status(),
         Target::Exposure => leonida_gpu::planes::exposure_status(),
+        Target::Color(_) => leonida_gpu::color::status(),
         Target::HudPlacement | Target::HudScale => String::new(),
         Target::FrameGenerator => leonida_gpu::dlssfg::status(),
         Target::TextureDetail => leonida_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => leonida_gpu::nvapi::status(),
+        Target::CrowdDensity => crate::population::crowd_status(),
+        Target::TrafficDensity => crate::population::traffic_status(),
+        Target::PerfAlerts => leonida_gpu::overlay::advisor::status(),
+        Target::Hdr => leonida_gpu::hdr::status(),
         Target::PicturePreset
+        | Target::HdrPaperWhite
+        | Target::FrameWarpReach
         | Target::Language
         | Target::FirstPerson
+        | Target::FirstPersonFov
         | Target::NoVignette
+        | Target::NoLetterbox
+        | Target::FullReflections
+        | Target::DepthOfField
+        | Target::HeatHaze
+        | Target::SharpAtSpeed
+        | Target::TextureSharpness
+        | Target::Anisotropic16
         | Target::Trainer
         | Target::Field { .. }
         | Target::OutputSize { .. } => String::new(),
+    }
+}
+
+/// What is said of the peak brightness while HDR runs: the one the title was given. (While it does not, the rows that
+/// count in HDR alone say so: `look::idle`.)
+fn hdr_note(key: &str) -> String {
+    if key != "hdr_peak_brightness" || !leonida_gpu::hdr::hdr_active() {
+        return String::new();
+    }
+    match leonida_gpu::hdr::display_info() {
+        Some([_, peak, _]) => leonida_core::i18n::format("status.hdr_peak", &[&format!("{peak:.0}")]),
+        None => String::new(),
     }
 }
 
@@ -726,11 +938,67 @@ mod layer_tests {
 /// reads it once, before the title runs; false before [`load`].
 pub fn no_vignette() -> bool {
     let guard = state();
-    guard.as_ref().is_some_and(|s| no_vignette_in(&s.opts))
+    guard.as_ref().is_some_and(|s| on_in(&s.opts, Target::NoVignette))
 }
 
-fn no_vignette_in(opts: &[Opt]) -> bool {
-    opts.iter().find(|o| o.def.target == Target::NoVignette).and_then(Opt::written) == Some(1.0)
+/// Whether this run leaves out the black bars of the title's cutscenes (the
+/// `no_letterbox` option, `LEONIDA_NO_LETTERBOX`), as [`no_vignette`].
+pub fn no_letterbox() -> bool {
+    let guard = state();
+    guard.as_ref().is_some_and(|s| on_in(&s.opts, Target::NoLetterbox))
+}
+
+/// Whether this run traces the reflections on the full grid at every level (the `full_reflections` option,
+/// `LEONIDA_FULL_REFLECTIONS`), as [`no_vignette`].
+pub fn full_reflections() -> bool {
+    let guard = state();
+    guard.as_ref().is_some_and(|s| on_in(&s.opts, Target::FullReflections))
+}
+
+/// Whether this PC's card has more than 8 GB of its own (they report a little less or more than their name): where
+/// finer textures at speed have room.
+fn large_card() -> bool {
+    recommend::hardware().vram_mb > SMALL_CARD_MB
+}
+
+/// 8.5 GiB, in MiB, as the reads' workers count a small card (`crate::modules::dstorage`).
+const SMALL_CARD_MB: u64 = 8704;
+
+/// How textures are loaded at high speed in this run (the `sharp_at_speed` option, `LEONIDA_SHARP_AT_SPEED`): 0 as the
+/// title does, 1 finer while there is room, 2 finer. The file's on a large card alone, for it may come from another
+/// PC; the variable's on any.
+pub fn sharp_at_speed() -> u32 {
+    let guard = state();
+    let (value, by_variable) = guard.as_ref().map_or((0, false), |s| sharp_at_speed_in(&s.opts));
+    drop(guard);
+    if value != 0 && !by_variable && !large_card() {
+        tracing::info!("settings: sharp_at_speed is left aside: the card has 8 GB of memory or less, or is not known");
+        return 0;
+    }
+    value
+}
+
+fn sharp_at_speed_in(opts: &[Opt]) -> (u32, bool) {
+    let o = opts.iter().find(|o| o.def.target == Target::SharpAtSpeed);
+    o.map_or((0, false), |o| (o.written().unwrap_or(0.0) as u32, o.env.is_some()))
+}
+
+/// Whether this run keeps the title's depth of field and its heat haze (the `depth_of_field` and
+/// `heat_haze` options, `LEONIDA_DEPTH_OF_FIELD`, `LEONIDA_HEAT_HAZE`), as [`no_vignette`]; both
+/// kept before [`load`].
+pub fn effects_kept() -> [bool; 2] {
+    let guard = state();
+    guard.as_ref().map_or([true; 2], |s| effects_kept_in(&s.opts))
+}
+
+fn effects_kept_in(opts: &[Opt]) -> [bool; 2] {
+    [Target::DepthOfField, Target::HeatHaze]
+        .map(|target| opts.iter().find(|o| o.def.target == target).and_then(Opt::written) != Some(0.0))
+}
+
+/// Whether the settings file or the variable has this switch on.
+fn on_in(opts: &[Opt], target: Target) -> bool {
+    opts.iter().find(|o| o.def.target == target).and_then(Opt::written) == Some(1.0)
 }
 
 /// The console chosen in the settings menu for the next start: true for
@@ -773,16 +1041,80 @@ pub fn requested_resolution() -> Option<(u32, u32)> {
 }
 
 /// The output size `resolution` at `default` takes this run, as a choice's
-/// number, and the monitor it is for: the primary display (where the
-/// layer's window opens), by `leonida_game::settings::auto_output_size`,
-/// at most 1440p's pixels on the Series S console. `None` where the
-/// monitor is not known or no listed size fits it.
-fn auto_output() -> Option<(f64, (u32, u32))> {
-    let monitor = leonida_gpu::hwinfo::primary_display_size()?;
+/// number, and the monitor it is for: the display the window will open on
+/// (`leonida_gpu::windowplace`), the primary one where nothing says which or no
+/// size fits that one. At most 1080p's pixels on the Series S console. `None`
+/// where no monitor is known or no size fits either.
+fn auto_output(wide: bool) -> Option<(f64, (u32, u32))> {
     let max = (crate::console::current() == crate::console::Console::SeriesS)
         .then_some(leonida_game::settings::SERIES_S_AUTO_PIXELS);
-    let (w, h) = leonida_game::settings::auto_output_size(monitor, max)?;
-    Some((size(w, h), monitor))
+    let screens = [leonida_gpu::windowplace::opening_size(), leonida_gpu::hwinfo::primary_display_size()];
+    auto_for(screens.into_iter().flatten(), wide, max)
+}
+
+/// The size for the first of `screens` that one fits, and that screen: by
+/// `leonida_ultrawide::automatic` on a wide one (`wide`: it may be used), by
+/// `leonida_game::settings::auto_output_size` on any other. None fits a screen
+/// that stands upright, or one below 1280x720.
+fn auto_for(screens: impl IntoIterator<Item = (u32, u32)>, wide: bool, max: Option<u64>) -> Option<(f64, (u32, u32))> {
+    screens.into_iter().find_map(|monitor| {
+        let (w, h) = wide
+            .then(|| leonida_ultrawide::automatic(monitor, max))
+            .flatten()
+            .or_else(|| leonida_game::settings::auto_output_size(monitor, max))?;
+        Some((size(w, h), monitor))
+    })
+}
+
+/// `LEONIDA_ULTRAWIDE`: whether the title may be changed for a size it does
+/// not list (`leonida-ultrawide`); on unless `0`. Read once.
+pub fn wide_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| leonida_core::switch::on_by_default("LEONIDA_ULTRAWIDE"))
+}
+
+/// Whether this run has the title changed for its size: the interface then
+/// takes `hud_scale` whole and at the start, not the minimap's viewport.
+fn wide_ran() -> bool {
+    WIDE.get().is_some()
+}
+
+/// Whether a wide screen's interface was asked for in the middle
+/// (`hud_placement`, or the experimental virtual HUD, which goes with it).
+pub fn interface_centred() -> bool {
+    leonida_gpu::hud_layout::virtual_hud()
+        || state().as_ref().is_some_and(|s| wanted_in(&s.opts, Target::HudPlacement) == Some(0.0))
+}
+
+/// The interface's size asked for (`hud_scale`), none at its default.
+pub fn interface_scale() -> Option<f64> {
+    state().as_ref().and_then(|s| wanted_in(&s.opts, Target::HudScale))
+}
+
+fn wanted_in(opts: &[Opt], target: Target) -> Option<f64> {
+    opts.iter().find(|o| o.def.target == target).and_then(Opt::written)
+}
+
+/// The title is changed for this run's output size (`apps/leonida` wide.rs);
+/// `Some` where its interface plane is to have another size than 3840x2160.
+static WIDE: OnceLock<Option<(u32, u32)>> = OnceLock::new();
+/// The size this run has where the one asked for could not be given.
+static FALLEN_BACK: OnceLock<(u32, u32)> = OnceLock::new();
+
+/// The title is changed for the size asked for. `plane`: the size of its
+/// interface plane, where it is not 3840x2160. Before the title runs.
+pub fn wide_ready(plane: Option<(u32, u32)>) {
+    let _ = WIDE.set(plane);
+}
+
+/// The output size this run has, once it is known that the title can be
+/// given it: the one asked for, or another in its place. Before the title
+/// runs, and before the first present.
+pub fn output_settled(width: u32, height: u32) {
+    if requested_resolution() != Some((width, height)) {
+        let _ = FALLEN_BACK.set((width, height));
+    }
+    leonida_gpu::set_present_size(width, height);
 }
 
 /// Reads the settings file at `path`, writing it with its defaults first
@@ -824,8 +1156,12 @@ pub fn load(path: PathBuf) {
             );
         }
     }
-    // The F3 pill and panel speak the menu's language from here on.
+    // The notices and the trainer speak the menu's language from here on.
     leonida_menu::i18n::set_host_language(leonida_core::i18n::language);
+    // The menus' size, as the F1 menu last set it.
+    leonida_menu::knobs::MENU_SCALE.set(
+        f32::from(menu::size_of_text(menu_value(&path, "menu_size").as_deref())) / 100.0,
+    );
     let file = file::File::parse(&text);
     let mut opts: Vec<Opt> = SETTINGS
         .iter()
@@ -841,13 +1177,6 @@ pub fn load(path: PathBuf) {
             own: None,
         })
         .collect();
-    // What `default` gives the output size: worked out whatever the file
-    // says, so the menu's `default` row names it, and used only while
-    // neither the environment nor the file gives a size.
-    let auto = auto_output();
-    if let Some(o) = opts.iter_mut().find(|o| matches!(o.def.target, Target::OutputSize { .. })) {
-        o.auto = auto.map(|(v, _)| v);
-    }
     for line in file.strays() {
         tracing::warn!(
             "settings: {} line {line}: not a `key = value` line, ignored",
@@ -879,6 +1208,16 @@ pub fn load(path: PathBuf) {
                 file::values(o.def)
             ),
         }
+    }
+    // What `default` gives the output size: worked out whatever the file
+    // says of it, so the menu's `default` row names it, and used only while
+    // neither the environment nor the file gives a size.
+    let placed = opts.iter().find(|o| o.def.target == Target::HudPlacement);
+    let centred = leonida_gpu::hud_layout::virtual_hud()
+        || placed.and_then(|o| o.env.as_ref().map(|e| e.1).or(o.wanted.map(|i| o.def.choices[i].value))) == Some(0.0);
+    let auto = auto_output(wide_on() && !centred);
+    if let Some(o) = opts.iter_mut().find(|o| matches!(o.def.target, Target::OutputSize { .. })) {
+        o.auto = auto.map(|(v, _)| v);
     }
     for o in &mut opts {
         // (One held at the title's own value waits for it: `apply_to`.)
@@ -926,7 +1265,10 @@ pub fn load(path: PathBuf) {
     for o in opts.iter().filter(|o| matches!(o.def.target, Target::OutputSize { .. })) {
         if let Some(value) = o.written() {
             let (width, height) = size_of(value);
-            leonida_gpu::set_present_size(width, height);
+            // (Any other size waits for [`output_settled`]: the title may not take it.)
+            if leonida_game::settings::title_lists(width, height) {
+                leonida_gpu::set_present_size(width, height);
+            }
         }
         let given = match (&o.env, o.running, auto) {
             (Some((_, v)), _, _) => format!("{} from {}", o.number(*v), o.def.env.unwrap_or_default()),
@@ -953,11 +1295,14 @@ pub fn load(path: PathBuf) {
         Preset::NotHere => println!("picture preset PS5 Pro: not used, it is for the Series X console"),
         Preset::Ps5Pro(n) => {
             println!("picture preset PS5 Pro: {n} of {} options, those left at default", PS5_PRO.len());
+            leonida_gpu::overlay::ps5_pro_preset();
             if !ran_before {
                 menu::set_value(&mut loaded, PRESET_RAN, Some("1"));
             }
         }
     }
+    fps_panel::begin(&loaded.path);
+    extra::apply_pad_options(&loaded);
     *state() = Some(loaded);
     leonida_gpu::on_alt_enter(alt_enter_switched);
     #[cfg(windows)]
@@ -1048,7 +1393,7 @@ pub fn lod_scale_at(at: usize) {
     LOD_SCALE_AT.store(at, Ordering::Relaxed);
 }
 
-/// The value the `lod_scale` option asks this run for, `None` for the
+/// The value of ours the title's settings have for the object detail distance, `None` for the
 /// title's own: as much of it as the hold needs (`0` = nothing asked).
 fn lod_want(want: Option<f64>) {
     LOD_WANT.store(want.map_or(0, |v| (v as f32).to_bits()), Ordering::Relaxed);
@@ -1084,7 +1429,7 @@ fn lod_say(said: &AtomicU8) -> bool {
     true
 }
 
-/// One hold of the title's world LOD scale: what the `lod_scale` option
+/// One hold of the title's world LOD scale: what the object detail distance
 /// asked for is put back whenever the title has replaced it (its LOD
 /// start-up stores 1.0 at +0x1df504d, a subsystem init 0.0 at +0x5c7c855,
 /// and the per-frame consumer divides by it, so 0.0 is worse than 1.0).
@@ -1240,23 +1585,43 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             )),
             Target::UpscalerScale
             | Target::Reflex
+            | Target::FramePacer
             | Target::Upscaler
             | Target::Sharpening
             | Target::NeuralRendering
             | Target::NeuralStrength(_)
             | Target::NeuralStyle
+            | Target::NeuralLevel
+            | Target::NeuralScale
+            | Target::NeuralLocalTone
+            | Target::NeuralAutoMask
             | Target::FrameWarp
+            | Target::FrameWarpReach
             | Target::RayReconstruction
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
+            | Target::Color(_)
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::PicturePreset
+            | Target::Hdr
+            | Target::HdrPaperWhite
             | Target::FirstPerson
+            | Target::FirstPersonFov
             | Target::NoVignette
+            | Target::NoLetterbox
+            | Target::FullReflections
+            | Target::DepthOfField
+            | Target::HeatHaze
+            | Target::CrowdDensity
+            | Target::TrafficDensity
+            | Target::PerfAlerts
+            | Target::SharpAtSpeed
+            | Target::TextureSharpness
+            | Target::Anisotropic16
             | Target::Trainer
             | Target::Language => None,
         }
@@ -1285,7 +1650,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
                     let active = if leonida_gpu::hud_layout::virtual_hud() {
                         leonida_gpu::hud_layout::active_virtual_size()
                     } else {
-                        None
+                        WIDE.get().copied().flatten()
                     };
                     let legacy = legacy_ui_size(active);
                     write(block, 0x63C, Kind::U32, f64::from(legacy.0));
@@ -1294,27 +1659,77 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             }
             Target::UpscalerScale
             | Target::Reflex
+            | Target::FramePacer
             | Target::Upscaler
             | Target::Sharpening
             | Target::NeuralRendering
             | Target::NeuralStrength(_)
             | Target::NeuralStyle
+            | Target::NeuralLevel
+            | Target::NeuralScale
+            | Target::NeuralLocalTone
+            | Target::NeuralAutoMask
             | Target::FrameWarp
+            | Target::FrameWarpReach
             | Target::RayReconstruction
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
+            | Target::Color(_)
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::PicturePreset
+            | Target::Hdr
+            | Target::HdrPaperWhite
             | Target::FirstPerson
+            | Target::FirstPersonFov
             | Target::NoVignette
+            | Target::NoLetterbox
+            | Target::FullReflections
+            | Target::DepthOfField
+            | Target::HeatHaze
+            | Target::CrowdDensity
+            | Target::TrafficDensity
+            | Target::PerfAlerts
+            | Target::SharpAtSpeed
+            | Target::TextureSharpness
+            | Target::Anisotropic16
             | Target::Trainer
             | Target::Language => {}
         }
     }
+}
+
+/// Whether `taa = 0` must not reach the title's block: DLSS or FSR is to
+/// answer the next reset, and `LEONIDA_ALLOW_TAA_OFF` is not `1`. The title
+/// jitters its camera only while its TAA setting is above 0 (the check in
+/// `frame_settings_apply_sharpen_taa_fsr`), and a temporal upscaler given
+/// no jitter resolves nothing finer than the render size.
+fn jitter_needed() -> bool {
+    static ALLOW_OFF: OnceLock<bool> = OnceLock::new();
+    let allow_off = *ALLOW_OFF.get_or_init(|| allows_taa_off(std::env::var("LEONIDA_ALLOW_TAA_OFF").ok().as_deref()));
+    !allow_off && leonida_gpu::dlss::external_requested()
+}
+
+fn allows_taa_off(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+
+/// The `taa` value written into a block: ours, unless it is 0 while the
+/// jitter is needed ([`jitter_needed`]); then the title's own value when it
+/// is above 0, else 1 (the title's default). The file keeps its `taa = 0`,
+/// which applies again once the title's own upscaler runs. Said once.
+fn jitter_kept(value: Option<f64>, title: Option<f64>, needed: bool) -> Option<f64> {
+    if !needed || value != Some(0.0) {
+        return value;
+    }
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        println!("settings       taa = 0 left out while DLSS or FSR upscales: the title jitters its camera only with TAA on (LEONIDA_ALLOW_TAA_OFF=1 keeps it off)");
+    });
+    Some(title.filter(|&t| t > 0.0).unwrap_or(1.0))
 }
 
 /// At the entry of `frame_settings_mgr_apply(manager, block, flag)`: our
@@ -1332,25 +1747,29 @@ pub unsafe fn applying(block: *mut u8) {
     crate::modules::gameinput::set_feedback_strength(feedback_strength);
     if let Some(s) = state().as_mut() {
         // SAFETY: the caller's.
-        unsafe { apply_to(s, block) };
+        lod_want(unsafe { apply_to(s, block) });
     }
 }
 
-/// [`applying`], with the settings `s`.
+/// [`applying`], with the settings `s`. The object detail distance of ours now in the block, `None` for the title's.
 ///
 /// # Safety
 /// As [`applying`].
-unsafe fn apply_to(s: &mut State, block: *mut u8) {
+unsafe fn apply_to(s: &mut State, block: *mut u8) -> Option<f64> {
+    let mut distance = None;
     let first = !s.applied;
     s.applied = true;
     let mut ours = Vec::new();
     for o in &mut s.opts {
-        if o.def.key == "lod_scale" {
-            lod_want(o.written());
-        }
         // SAFETY: the caller's block.
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
+        };
+        // Never the one-frame step as the title's own ([`hdr_step`]).
+        let was = if o.def.key == "hdr_black_level" {
+            hdr_title_level(was, HDR_STEP.load(Ordering::Acquire), STEP_FROM.load(Ordering::Relaxed))
+        } else {
+            was
         };
         if first {
             o.title = Some(o.own.unwrap_or(was));
@@ -1361,9 +1780,12 @@ unsafe fn apply_to(s: &mut State, block: *mut u8) {
         }
         let asked = o.written().or(o.own.filter(|own| *own != was));
         let mut value = clamp_ultra_setting(o.def.key, asked, o.title, Free::now());
+        if o.def.key == "taa" {
+            value = jitter_kept(value, o.title, jitter_needed());
+        }
         if o.def.key == "rt_local_shadows" {
             if first {
-                RT_LOCAL_STARTED_LOW.store(value.unwrap_or(was) <= 0.0, Ordering::Relaxed);
+                LOCAL_POOL.store(LocalPool::made_at(value.unwrap_or(was)) as u8, Ordering::Relaxed);
                 // Said once: what the title started with, what the file asked
                 // and what runs, so a report says where a value above Low came from.
                 println!(
@@ -1372,8 +1794,11 @@ unsafe fn apply_to(s: &mut State, block: *mut u8) {
                     value.unwrap_or(was)
                 );
             } else {
-                value = within_local_pool(o.def.key, value, RT_LOCAL_STARTED_LOW.load(Ordering::Relaxed));
+                value = within_local_pool(o.def.key, value, LocalPool::now());
             }
+        }
+        if o.def.key == OBJECT_DISTANCE {
+            distance = value;
         }
         match value {
             None => o.title = Some(was),
@@ -1396,11 +1821,31 @@ unsafe fn apply_to(s: &mut State, block: *mut u8) {
             }
         }
     }
+    if HDR_STEP.load(Ordering::Acquire) == STEP_GIVEN {
+        if let Some(at) = black_level_at() {
+            // SAFETY: the caller's block, writable; a field of the table.
+            let level = unsafe { read(block, at, Kind::U32) as u32 };
+            let from = STEP_FROM.load(Ordering::Relaxed);
+            if let Some(to) = keep_hdr_step(level, from) {
+                // The apply of our step: our own black level, if set, would undo it.
+                // SAFETY: the caller's block, writable; a field of the table.
+                unsafe { write(block, at, Kind::U32, f64::from(to)) };
+                HDR_STEP.store(STEP_BACK, Ordering::Release);
+            } else {
+                HDR_STEP.store(STEP_DONE, Ordering::Release);
+                println!(
+                    "settings       HDR refresh left the title's changed black level ({level}) alone"
+                );
+            }
+        } else {
+            HDR_STEP.store(STEP_DONE, Ordering::Release);
+        }
+    }
     // The cap now in the block, ours or the title's: the frame clock's.
     for o in s.opts.iter().filter(|o| o.def.key == "frame_rate") {
         // SAFETY: the caller's block.
         if let Some(cap) = unsafe { get(block, o.def.target) } {
-            leonida_gpu::frame::set_cap(cap as u32);
+            leonida_gpu::frame::set_cap(cap as u32, o.written().map(|v| v.round() as u32));
         }
     }
     if first {
@@ -1413,6 +1858,7 @@ unsafe fn apply_to(s: &mut State, block: *mut u8) {
             }
         );
     }
+    distance
 }
 
 /// At the entry of `frame_settings_mgr_update(manager)`, in a diagnostics
@@ -1454,6 +1900,10 @@ pub unsafe fn asking(manager: usize) {
     lod_scale_once();
     #[cfg(feature = "diagnostics")]
     count::asked();
+    if HDR_STEP.load(Ordering::Acquire) != STEP_DONE {
+        // SAFETY: the caller's.
+        unsafe { hdr_step(manager) };
+    }
     if !QUEUED.load(Ordering::Acquire) {
         return;
     }
@@ -1489,9 +1939,9 @@ pub unsafe fn asking(manager: usize) {
         if o.def.target.in_block()
             && let asked = pick.map(|i| o.def.choices[i].value).or(o.preset)
             && let Some(v) = clamp_ultra_setting(o.def.key, asked, o.title, Free::now()).or(o.title)
+            && let Some(v) = if o.def.key == "taa" { jitter_kept(Some(v), o.title, jitter_needed()) } else { Some(v) }
         {
-            let started_low = RT_LOCAL_STARTED_LOW.load(Ordering::Relaxed);
-            let v = within_local_pool(o.def.key, Some(v), started_low).unwrap_or(v);
+            let v = within_local_pool(o.def.key, Some(v), LocalPool::now()).unwrap_or(v);
             // SAFETY: our copy, BLOCK_SIZE bytes.
             unsafe { put(block, o.def.target, v) };
             given.push(format!("{}={}", o.def.key, o.number(v)));
@@ -1502,32 +1952,247 @@ pub unsafe fn asking(manager: usize) {
     if given.is_empty() {
         return;
     }
-    // SAFETY: the manager's vtable and its set slot (the table); the set
-    // reads the copy (frame_settings_copy into its pending block) and does
-    // not keep it.
-    let changed = unsafe {
-        let vtable = *(manager as *const usize);
-        let set: extern "system" fn(usize, usize) -> u8 =
-            std::mem::transmute(*((vtable + m.set_slot) as *const usize));
-        set(manager, block as usize)
-    };
+    // SAFETY: the caller's manager and our aligned copy of its block.
+    let changed = unsafe { give(manager, m, block) };
     #[cfg(feature = "diagnostics")]
-    count::given(changed & 1 != 0);
+    count::given(changed);
     println!(
         "settings       given at once to the title's settings manager ({}): {}{}",
         thread(),
         given.join(", "),
-        if changed & 1 != 0 {
-            ""
-        } else {
-            "; it took no change"
-        }
+        if changed { "" } else { "; it took no change" }
     );
     drop(copy);
 }
 
+/// Give the manager a settings block. Its set method copies the block
+/// into pending storage and returns the change bit.
+///
+/// # Safety
+/// As [`asking`]. `m` must describe this manager and `block` must point to
+/// an aligned, readable copy of its current settings with our changes.
+unsafe fn give(manager: usize, m: &SettingsManager, block: *const u8) -> bool {
+    // SAFETY: the manager and vtable slot match the caller's build.
+    unsafe {
+        let vtable = *(manager as *const usize);
+        let set: extern "system" fn(usize, usize) -> u8 =
+            std::mem::transmute(*((vtable + m.set_slot) as *const usize));
+        set(manager, block as usize) & 1 != 0
+    }
+}
+
+/// Where the one-frame step of the title's HDR black level stands
+/// ([`hdr_step`]).
+static HDR_STEP: AtomicU8 = AtomicU8::new(STEP_WAITING);
+/// For the world to draw.
+const STEP_WAITING: u8 = 0;
+/// Given with the level one step off; [`applying`] keeps the step.
+const STEP_GIVEN: u8 = 1;
+/// Applied; the level goes back at the next frame.
+const STEP_BACK: u8 = 2;
+const STEP_DONE: u8 = 3;
+/// The black level the step went from.
+static STEP_FROM: AtomicU32 = AtomicU32::new(0);
+
+#[derive(Debug, PartialEq, Eq)]
+enum PendingHdrStep {
+    Applied,
+    Restore(u32),
+    Changed(u32),
+    NotApplied(u32),
+}
+
+fn pending_hdr_step(step: u8, level: u32, from: u32) -> PendingHdrStep {
+    let to = stepped(from);
+    match (step, level) {
+        (STEP_GIVEN, level) if level == to => PendingHdrStep::Applied,
+        (STEP_GIVEN, level) if level == from => PendingHdrStep::NotApplied(level),
+        (STEP_GIVEN, level) => PendingHdrStep::Changed(level),
+        (STEP_BACK, level) if level == to => PendingHdrStep::Restore(from),
+        (STEP_BACK, level) => PendingHdrStep::Changed(level),
+        _ => PendingHdrStep::NotApplied(level),
+    }
+}
+
+fn keep_hdr_step(level: u32, from: u32) -> Option<u32> {
+    let to = stepped(from);
+    (level == from || level == to).then_some(to)
+}
+
+fn hdr_title_level(was: f64, step: u8, from: u32) -> f64 {
+    if matches!(step, STEP_GIVEN | STEP_BACK) && was == f64::from(stepped(from)) {
+        f64::from(from)
+    } else {
+        was
+    }
+}
+
+fn parse_hdr_refresh(value: &str) -> bool {
+    !matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+}
+
+fn hdr_refresh_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let enabled = std::env::var("LEONIDA_HDR_REFRESH").map_or(true, |v| parse_hdr_refresh(&v));
+        if !enabled {
+            println!("settings       startup HDR refresh disabled by LEONIDA_HDR_REFRESH");
+        }
+        enabled
+    })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum HdrStartup {
+    Unavailable,
+    Wait,
+    Ready,
+}
+
+fn hdr_startup(available: bool, active: bool) -> HdrStartup {
+    if !available {
+        HdrStartup::Unavailable
+    } else if !active {
+        HdrStartup::Wait
+    } else {
+        HdrStartup::Ready
+    }
+}
+
+/// Startup workaround for intermittent dim HDR. The display query is cached,
+/// but the title sometimes misses its first HDR settings apply. Replace this
+/// step once the renderer's initialization or listener ordering is understood.
+/// Setting unchanged values has no effect. After two seconds of world draws,
+/// change black level for one frame, then restore it even if HDR goes inactive.
+/// `LEONIDA_HDR_REFRESH=0` disables the workaround for diagnosis.
+///
+/// # Safety
+/// As [`asking`].
+unsafe fn hdr_step(manager: usize) {
+    let step = HDR_STEP.load(Ordering::Acquire);
+    if step == STEP_DONE {
+        return;
+    }
+    if step == STEP_WAITING {
+        // title_display_info includes the HDR opt-in and turns empty once
+        // the swap chain refused HDR10, so this does not wait for good.
+        // Swap-chain activity can change on resize or Alt+Enter.
+        let available = hdr_refresh_enabled() && leonida_gpu::hdr::title_display_info().is_some();
+        match hdr_startup(available, leonida_gpu::hdr::hdr_active()) {
+            HdrStartup::Unavailable => {
+                HDR_STEP.store(STEP_DONE, Ordering::Release);
+                return;
+            }
+            HdrStartup::Wait => return,
+            HdrStartup::Ready if !world_drawn() => return,
+            HdrStartup::Ready => {}
+        }
+    }
+    let Some(at) = black_level_at() else {
+        HDR_STEP.store(STEP_DONE, Ordering::Release);
+        return;
+    };
+    let Some(m) = state().as_ref().and_then(|s| s.manager) else {
+        return;
+    };
+    // SAFETY: the manager's flag bytes (the caller; offsets of the table).
+    let busy = unsafe {
+        ((manager + m.pending_flag_at) as *const u8).read() != 0
+            || ((manager + m.restart_flag_at) as *const u8).read() != 0
+    };
+    if busy {
+        return;
+    }
+    let mut copy = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+    let block = copy.as_mut_ptr().cast::<u8>();
+    // SAFETY: the manager's current block, BLOCK_SIZE bytes, as in `asking`.
+    unsafe {
+        std::ptr::copy_nonoverlapping((manager + m.current_at) as *const u8, block, BLOCK_SIZE)
+    };
+    // SAFETY: our copy.
+    let level = unsafe { read(block, at, Kind::U32) } as u32;
+    let from = STEP_FROM.load(Ordering::Relaxed);
+    let to = if step == STEP_WAITING {
+        STEP_FROM.store(level, Ordering::Relaxed);
+        HDR_STEP.store(STEP_GIVEN, Ordering::Release);
+        stepped(level)
+    } else {
+        match pending_hdr_step(step, level, from) {
+            PendingHdrStep::Applied => {
+                // The apply hook did not run, but the title now holds our
+                // temporary value. Restore it on the next settings pass.
+                HDR_STEP.store(STEP_BACK, Ordering::Release);
+                println!(
+                    "settings       HDR refresh apply was observed; restoring on the next pass"
+                );
+                return;
+            }
+            PendingHdrStep::Restore(value) => {
+                HDR_STEP.store(STEP_DONE, Ordering::Release);
+                value
+            }
+            PendingHdrStep::Changed(value) => {
+                HDR_STEP.store(STEP_DONE, Ordering::Release);
+                println!(
+                    "settings       HDR refresh kept the title's changed black level ({value})"
+                );
+                return;
+            }
+            PendingHdrStep::NotApplied(value) => {
+                HDR_STEP.store(STEP_DONE, Ordering::Release);
+                println!("settings       HDR refresh was not applied; keeping black level {value}");
+                return;
+            }
+        }
+    };
+    // SAFETY: our copy.
+    unsafe { write(block, at, Kind::U32, f64::from(to)) };
+    // SAFETY: the caller's manager and our aligned copy of its block.
+    let changed = unsafe { give(manager, m, block) };
+    if !changed {
+        // Nothing pending, so no apply comes.
+        HDR_STEP.store(STEP_DONE, Ordering::Release);
+    }
+    println!(
+        "settings       the title's HDR picture: black level {level} -> {to} {}{}",
+        if step == STEP_WAITING {
+            "for a frame, so the picture takes its HDR settings"
+        } else {
+            "(back)"
+        },
+        if changed { "" } else { " (no change)" }
+    );
+    drop(copy);
+}
+
+/// The black level one step off, within 0 to 100.
+fn stepped(level: u32) -> u32 {
+    if level < 100 { level + 1 } else { level - 1 }
+}
+
+/// Where the title's settings block holds its HDR black level.
+fn black_level_at() -> Option<usize> {
+    SETTINGS.iter().find(|s| s.key == "hdr_black_level").and_then(|s| match s.target {
+        Target::Field { at, .. } => Some(at),
+        _ => None,
+    })
+}
+
+/// Whether the title has had its world on the screen for two seconds without a
+/// break, with no menu, cutscene or load.
+fn world_drawn() -> bool {
+    static SINCE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let mut since = SINCE.lock().unwrap_or_else(|e| e.into_inner());
+    if !leonida_gpu::in_the_world() {
+        *since = None;
+        return false;
+    }
+    since.get_or_insert_with(std::time::Instant::now).elapsed() >= std::time::Duration::from_secs(2)
+}
+
 /// Resolves the legacy UI surface size (`+0x63C/+0x640`) for sub-4K outputs.
-/// Only uses a virtual HUD layout when `ultrawide_output` actually installed one;
+/// Only uses a virtual HUD layout when `ultrawide_output` actually installed one, or the size
+/// `leonida-ultrawide` gave the interface plane ([`wide_ready`]);
 /// standard sub-4K Series X/S outputs (`2560x1440`, `1920x1080`, `1664x936`, `1280x720`)
 /// use `(3840, 2160)` to match the patched UI memory pool.
 fn legacy_ui_size(active_virtual: Option<(u32, u32)>) -> (u32, u32) {
@@ -1547,13 +2212,34 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use leonida_game::settings::{
-        BLOCK_SIZE, PICTURE_PRESET, PS5_PRO, PS5_PRO_KEPT_BY_TITLE, SETTINGS, Setting, Target, size_of,
+        BLOCK_SIZE, OBJECT_DISTANCE, PICTURE_PRESET, PS5_PRO, PS5_PRO_KEPT_BY_TITLE, SETTINGS, Setting, Target,
+        size_of,
     };
 
+    use super::{allows_taa_off, auto_for, jitter_kept};
     use super::{
-        Opt, Pick, Preset, State, apply_to, applying, env, file, get, legacy_ui_size, lod_hold, lod_say, menu,
-        no_vignette_in, parse, put, state, take_preset,
+        Opt, Pick, Preset, State, apply_to, applying, effects_kept_in, env, file, get, legacy_ui_size, lod_hold,
+        lod_say, menu, on_in, parse, parse_scale_env, put, sharp_at_speed_in, state, take_preset,
     };
+
+    #[test]
+    fn the_automatic_size_is_the_opening_screens_or_the_primary_ones_where_none_fits() {
+        let auto = |screens: &[(u32, u32)], wide| {
+            auto_for(screens.iter().copied(), wide, None).map(|(size, monitor)| (size_of(size), monitor))
+        };
+        let main = (2560, 1440);
+        assert_eq!(auto(&[(1920, 1080), main], true), Some(((1920, 1080), (1920, 1080))));
+        assert_eq!(auto(&[(3440, 1440), main], true), Some(((3440, 1440), (3440, 1440))));
+        // Upright, or too small: the primary one's, and that is the one said.
+        for none_fits in [(1080, 1920), (1280, 700), (1024, 600)] {
+            assert_eq!(auto(&[none_fits, main], true), Some((main, main)), "{none_fits:?}");
+            assert_eq!(auto(&[none_fits], true), None, "{none_fits:?}");
+        }
+        assert_eq!(auto(&[], false), None);
+        // The Series S console's pixels, whichever screen it is.
+        let small = auto_for([(1080, 1920), (3840, 2160)], true, Some(1920 * 1080));
+        assert_eq!(small.map(|(size, _)| size_of(size)), Some((1920, 1080)));
+    }
 
     #[test]
     fn the_interval_asked_at_start_is_the_one_the_highest_cap_gives() {
@@ -1647,6 +2333,42 @@ mod tests {
         assert_eq!(said.load(Ordering::Relaxed), 16);
     }
 
+    /// The object detail distance kept in the file is the one the hold is given at each apply, and none when it is
+    /// left to the title: once the option had another key than the one looked for here, and nothing was held.
+    #[test]
+    fn the_distance_kept_is_the_one_held_in_the_world() {
+        let mut copy = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+        let block = copy.as_mut_ptr().cast::<u8>();
+        let mut held = |values: &[(&str, &str)]| {
+            let mut s = state_of(options_with(values));
+            let target = s.opts[at(&s.opts, OBJECT_DISTANCE)].def.target;
+            // SAFETY: our copy, BLOCK_SIZE bytes, on this thread only.
+            unsafe {
+                put(block, target, 1.0);
+                let held = apply_to(&mut s, block);
+                (held, get(block, target))
+            }
+        };
+        assert_eq!(held(&[(OBJECT_DISTANCE, "0.5")]), (Some(0.5), Some(0.5)));
+        assert_eq!(held(&[(OBJECT_DISTANCE, "4")]), (Some(4.0), Some(4.0)));
+        assert_eq!(held(&[]), (None, Some(1.0)));
+    }
+
+    /// `taa = 0` is kept out of the block only while DLSS or FSR is to
+    /// upscale, and then gives the title's positive value or 1.
+    #[test]
+    fn taa_off_keeps_the_jitter_under_an_external_upscaler() {
+        assert_eq!(jitter_kept(Some(0.0), Some(2.0), true), Some(2.0));
+        assert_eq!(jitter_kept(Some(0.0), Some(0.0), true), Some(1.0));
+        assert_eq!(jitter_kept(Some(0.0), None, true), Some(1.0));
+        assert_eq!(jitter_kept(Some(0.0), Some(2.0), false), Some(0.0));
+        assert_eq!(jitter_kept(Some(1.0), Some(2.0), true), Some(1.0));
+        assert_eq!(jitter_kept(None, Some(2.0), true), None);
+        assert!(allows_taa_off(Some(" 1 ")));
+        assert!(!allows_taa_off(Some("0")));
+        assert!(!allows_taa_off(None));
+    }
+
     /// The title's first [`applying`] of a block holding its own `taa`:
     /// with `taa` at default the block keeps the title's value (nothing of
     /// ours goes in); an explicit 0, 1 or 2 is written over it. Either way
@@ -1718,6 +2440,73 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn colour_options_read_their_numbers_names_and_off() {
+        use super::{color_part, color_value, display_choice};
+        use leonida_game::settings::{Color, When};
+        let def = |key: &str| SETTINGS.iter().find(|s| s.key == key).expect("the option");
+        let sat = def("color_saturation");
+        assert_eq!(color_value(Color::Saturation, sat.choices, " 1.3 "), Some(1.3));
+        assert_eq!(color_value(Color::Saturation, sat.choices, "1.25"), Some(1.25));
+        assert_eq!(color_value(Color::Saturation, sat.choices, "2"), None);
+        assert_eq!(color_value(Color::Saturation, sat.choices, "off"), None);
+        let warmth = def("color_warmth");
+        assert_eq!(color_value(Color::Warmth, warmth.choices, "+0.4"), Some(0.4));
+        assert_eq!(color_value(Color::Warmth, warmth.choices, "-1"), Some(-1.0));
+        let tint = def("color_tint");
+        assert_eq!(color_value(Color::TintHue, tint.choices, "Teal"), Some(180.0));
+        assert_eq!(color_value(Color::TintHue, tint.choices, "95"), Some(95.0));
+        assert_eq!(color_value(Color::TintHue, tint.choices, "purple"), None);
+        assert_eq!(color_value(Color::ShadowHue, def("color_shadow_tint").choices, "Blue"), Some(215.0));
+        assert_eq!(color_value(Color::LightHue, def("color_light_tint").choices, "off"), None);
+        assert_eq!(color_value(Color::Saturation, sat.choices, "0"), Some(0.0));
+        for (key, part) in [
+            ("color_tint_strength", Color::TintStrength),
+            ("color_cine", Color::Cine),
+            ("color_two_strip", Color::TwoStrip),
+            ("color_split", Color::Split),
+            ("color_neutral_greys", Color::NeutralGreys),
+            ("color_clarity", Color::Clarity),
+            ("color_sharpness", Color::Sharpness),
+            ("color_grain", Color::Grain),
+            ("color_vignette", Color::Vignette),
+        ] {
+            assert_eq!(color_value(part, def(key).choices, "OFF"), Some(0.0), "{key}");
+            assert_eq!(color_value(part, def(key).choices, "0.35"), Some(0.35), "{key}");
+            assert_eq!(color_value(part, def(key).choices, "1.5"), None, "{key}");
+        }
+        // Every colour option is live, of the layer's own, and its default
+        // changes nothing.
+        let mut seen = 0;
+        for s in SETTINGS.iter().filter(|s| matches!(s.target, Target::Color(_))) {
+            seen += 1;
+            assert_eq!(s.when, When::Now, "{}", s.key);
+            assert!(!s.target.in_block(), "{}", s.key);
+            let Target::Color(part) = s.target else { unreachable!() };
+            let default = s.target.layer_default().expect("a default");
+            let value = color_value(part, s.choices, default).expect("the default is a value");
+            assert_eq!(value as f32, color_part(part).default_value(), "{}", s.key);
+            assert!(!display_choice(s.target, default).is_empty());
+        }
+        assert_eq!(seen, 15);
+    }
+
+    /// A choice that has a word in the menu's languages is shown by it, not by the settings file's own.
+    #[test]
+    fn a_choice_with_a_translation_is_shown_by_it() {
+        let mut seen = 0;
+        for s in SETTINGS.iter().filter(|s| s.target != Target::Language) {
+            for c in s.choices {
+                let key = format!("menu.choice.{}", c.text.replace(' ', "_"));
+                if let Some(word) = leonida_core::i18n::lookup(&key) {
+                    seen += 1;
+                    assert_eq!(super::display_choice(s.target, c.text), word, "{} = {}", s.key, c.text);
+                }
+            }
+        }
+        assert!(seen > 20, "{seen}");
+    }
+
     fn at(opts: &[Opt], key: &str) -> usize {
         opts.iter().position(|o| o.def.key == key).unwrap_or_else(|| panic!("{key} is no option"))
     }
@@ -1737,27 +2526,75 @@ mod tests {
         opts.iter().map(Opt::written).collect()
     }
 
-    /// `no_vignette` is off unless the file or the variable turns it on;
-    /// the game's dark edges are kept by default.
+    /// What the title draws around its picture (its dark edges, the bars of its
+    /// cutscenes) is kept unless the file or the variable has it left out, and its reflections are its levels' own.
     #[test]
-    fn no_vignette_is_off_unless_asked() {
-        assert!(!no_vignette_in(&options()));
-        for text in ["0", "off", "default"] {
-            assert!(!no_vignette_in(&options_with(&[("no_vignette", text)])), "{text}");
+    fn the_picture_s_edges_are_kept_unless_asked() {
+        let switches = [
+            ("no_vignette", Target::NoVignette, "LEONIDA_NO_VIGNETTE"),
+            ("no_letterbox", Target::NoLetterbox, "LEONIDA_NO_LETTERBOX"),
+            ("full_reflections", Target::FullReflections, "LEONIDA_FULL_REFLECTIONS"),
+        ];
+        for (key, target, variable) in switches {
+            assert!(!on_in(&options(), target));
+            for text in ["0", "off", "default"] {
+                assert!(!on_in(&options_with(&[(key, text)]), target), "{key} {text}");
+            }
+            for text in ["1", "on", "ON"] {
+                assert!(on_in(&options_with(&[(key, text)]), target), "{key} {text}");
+            }
+            let mut env = options();
+            let i = at(&env, key);
+            env[i].env = Some(("1".to_owned(), 1.0));
+            assert!(on_in(&env, target), "{variable}=1 over a file without it");
+            let mut env_off = options_with(&[(key, "on")]);
+            env_off[i].env = Some(("0".to_owned(), 0.0));
+            assert!(!on_in(&env_off, target), "{variable}=0 over the file's on");
+            let no = SETTINGS.iter().find(|s| s.key == key).expect("the option");
+            assert_eq!((no.env, no.target.layer_default(), no.target.in_block()), (Some(variable), Some("off"), false));
+            assert!(matches!(no.when, leonida_game::settings::When::Start(_)), "applied before the title runs");
         }
-        for text in ["1", "on", "ON"] {
-            assert!(no_vignette_in(&options_with(&[("no_vignette", text)])), "{text}");
-        }
-        let mut env = options();
-        let i = at(&env, "no_vignette");
+    }
+
+    /// The title's screen effects stay unless the file or the variable has one left out, and one alone is.
+    #[test]
+    fn the_screen_effects_are_kept_unless_asked() {
+        assert_eq!(effects_kept_in(&options()), [true; 2]);
+        assert_eq!(effects_kept_in(&options_with(&[("depth_of_field", "on"), ("heat_haze", "default")])), [true; 2]);
+        assert_eq!(effects_kept_in(&options_with(&[("depth_of_field", "off")])), [false, true]);
+        assert_eq!(effects_kept_in(&options_with(&[("heat_haze", "0")])), [true, false]);
+        let mut env = options_with(&[("heat_haze", "off")]);
+        let i = at(&env, "heat_haze");
         env[i].env = Some(("1".to_owned(), 1.0));
-        assert!(no_vignette_in(&env), "LEONIDA_NO_VIGNETTE=1 over a file without it");
-        let mut env_off = options_with(&[("no_vignette", "on")]);
-        env_off[i].env = Some(("0".to_owned(), 0.0));
-        assert!(!no_vignette_in(&env_off), "LEONIDA_NO_VIGNETTE=0 over the file's on");
-        let no = SETTINGS.iter().find(|s| s.key == "no_vignette").expect("the option");
-        assert_eq!((no.env, no.target.layer_default(), no.target.in_block()), (Some("LEONIDA_NO_VIGNETTE"), Some("off"), false));
-        assert!(matches!(no.when, leonida_game::settings::When::Start(_)), "applied before the title runs");
+        assert_eq!(effects_kept_in(&env), [true; 2], "the variable over the file");
+        for (key, variable) in [("depth_of_field", "LEONIDA_DEPTH_OF_FIELD"), ("heat_haze", "LEONIDA_HEAT_HAZE")] {
+            let def = SETTINGS.iter().find(|s| s.key == key).expect("the option");
+            assert_eq!((def.env, def.target.layer_default(), def.target.in_block()), (Some(variable), Some("on"), false));
+            assert!(matches!(def.when, leonida_game::settings::When::Start(_)), "before the first translation");
+        }
+    }
+
+    /// Off by itself, the file's, and the variable's over it, told apart: a file may come from a PC with a larger card.
+    #[test]
+    fn textures_at_speed_are_the_titles_unless_asked() {
+        assert_eq!(sharp_at_speed_in(&options()), (0, false));
+        for (text, value) in [("off", 0), ("default", 0), ("auto", 1), ("ALWAYS", 2)] {
+            assert_eq!(sharp_at_speed_in(&options_with(&[("sharp_at_speed", text)])), (value, false), "{text}");
+        }
+        let mut env = options_with(&[("sharp_at_speed", "always")]);
+        let i = at(&env, "sharp_at_speed");
+        env[i].env = Some(("auto".to_owned(), 1.0));
+        assert_eq!(sharp_at_speed_in(&env), (1, true));
+        let def = SETTINGS.iter().find(|s| s.key == "sharp_at_speed").expect("the option");
+        assert_eq!((def.env, def.target.layer_default()), (Some("LEONIDA_SHARP_AT_SPEED"), Some("off")));
+    }
+
+    /// The streets' factors by a variable: a percentage or a number, none out of what the menu offers.
+    #[test]
+    fn a_factor_is_read_as_a_percentage_or_a_number() {
+        let read = |text| parse_scale_env(text, 0.0, 1.5);
+        assert_eq!([read("75%"), read(" 0.75 "), read("0%"), read("1.5")], [Some(0.75), Some(0.75), Some(0.0), Some(1.5)]);
+        assert_eq!([read("160%"), read("-0.1"), read("NaN"), read("many")], [None; 4]);
     }
 
     /// The preset is beneath the player's values: it gives the options left at
@@ -1914,7 +2751,6 @@ mod tests {
         assert_eq!(clamp_ultra_setting("rt_local_shadows", Some(3.0), Some(0.0), local), Some(3.0));
         for key in [
             "rt_directional_shadows",
-            "tree_quality",
             "imposter_quality",
             "alpha_transmission",
             "shadow_soft_shadows",
@@ -1928,18 +2764,58 @@ mod tests {
     /// above; an option nothing holds keeps both.
     #[test]
     fn a_kept_value_above_a_hold_comes_down_and_is_not_shown() {
-        let keys = ["global_illumination_quality", "rt_local_shadows", "tree_quality"];
+        let keys = ["global_illumination_quality", "rt_local_shadows", "tree_quality", "imposter_quality"];
         let opts = options_with(&keys.map(|key| (key, "ultra")));
         let (after, s) = applied(opts, &keys.map(|key| (key, 1.0)));
         // rt_local_shadows at Low though the title started at medium.
-        assert_eq!(after, [2.0, 0.0, 3.0]);
+        assert_eq!(after, [2.0, 0.0, 1.0, 3.0]);
         let now = |key: &str| {
             let o = &s.opts[at(&s.opts, key)];
             (o.wanted.map(|i| o.def.choices[i].text), o.running == o.wanted, o.shown())
         };
         assert_eq!(now("global_illumination_quality"), (Some("high"), true, 3));
         assert_eq!(now("rt_local_shadows"), (Some("low"), true, 1));
-        assert_eq!(now("tree_quality"), (Some("ultra"), true, 4));
+        assert_eq!(now("tree_quality"), (Some("medium"), true, 2));
+        assert_eq!(now("imposter_quality"), (Some("ultra"), true, 4));
+    }
+
+    /// Trees are kept at Medium, also from a value the title saved in its own settings in an earlier run, and stay at
+    /// Low where that is asked for or is the console's.
+    #[test]
+    fn trees_are_held_at_medium() {
+        use super::{Free, clamp_ultra_setting};
+        let trees = |written, title, trees| {
+            clamp_ultra_setting("tree_quality", written, title, Free { trees, ..Free::default() })
+        };
+        assert_eq!(trees(Some(3.0), Some(0.0), false), Some(1.0));
+        assert_eq!(trees(Some(2.0), Some(1.0), false), Some(1.0));
+        assert_eq!(trees(None, Some(2.0), false), Some(1.0));
+        assert_eq!(trees(Some(1.0), Some(0.0), false), Some(1.0));
+        assert_eq!(trees(Some(0.0), Some(1.0), false), Some(0.0));
+        assert_eq!(trees(None, Some(0.0), false), None);
+        assert_eq!(trees(Some(3.0), Some(0.0), true), Some(3.0));
+    }
+
+    /// A player who had taken Ultra gets Medium in the title and in the menu; the settings file keeps what they wrote,
+    /// comment and all, also once another option is changed.
+    #[test]
+    fn a_tree_quality_kept_above_medium_stays_in_the_file() {
+        let dir = std::env::temp_dir().join(format!("leonida-trees-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let text = "[picture]\ngamma = 18\n\n[untested]\ntree_quality = ultra ; mine\n";
+        let opts = options_with(&[("gamma", "18"), ("tree_quality", "ultra")]);
+        let (after, mut s) = applied(opts, &[("tree_quality", 0.0)]);
+        assert_eq!(after, [1.0]);
+        let trees = &s.opts[at(&s.opts, "tree_quality")];
+        assert_eq!(trees.wanted.map(|i| trees.def.choices[i].text), Some("medium"));
+        s.path = dir.join("settings.ini");
+        s.file = file::File::parse(text);
+        let gamma = at(&s.opts, "gamma");
+        let other = parse(s.opts[gamma].def, "20").expect("a gamma");
+        menu::change(&mut s, gamma, other);
+        let kept = std::fs::read_to_string(&s.path).expect("written");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(kept, text.replace("gamma = 18", "gamma = 20"));
     }
 
     #[test]
@@ -1957,12 +2833,19 @@ mod tests {
     }
 
     #[test]
-    fn the_local_shadows_are_not_raised_in_a_run_that_started_at_low() {
-        use super::within_local_pool;
-        assert_eq!(within_local_pool("rt_local_shadows", Some(2.0), true), Some(0.0));
-        assert_eq!(within_local_pool("rt_local_shadows", Some(2.0), false), Some(2.0));
-        assert_eq!(within_local_pool("rt_local_shadows", None, true), None);
-        assert_eq!(within_local_pool("local_shadow_quality", Some(2.0), true), Some(2.0));
+    fn the_local_shadows_stay_on_the_side_of_low_the_run_started_on() {
+        use super::{LocalPool, within_local_pool};
+        let within = |v, pool| within_local_pool("rt_local_shadows", v, pool);
+        assert_eq!((LocalPool::made_at(0.0), LocalPool::made_at(1.0)), (LocalPool::Low, LocalPool::AboveLow));
+        for v in [0.0, 1.0, 2.0, 3.0] {
+            assert_eq!(within(Some(v), LocalPool::NotYet), Some(v), "before the scene is made");
+            assert_eq!(within(Some(v), LocalPool::Low), Some(0.0));
+            assert_eq!(within(Some(v), LocalPool::AboveLow), Some(v.max(1.0)));
+        }
+        for pool in [LocalPool::NotYet, LocalPool::Low, LocalPool::AboveLow] {
+            assert_eq!(within(None, pool), None);
+            assert_eq!(within_local_pool("local_shadow_quality", Some(0.0), pool), Some(0.0));
+        }
     }
 
     /// The PS5 Pro preset asks for nothing that is held.
@@ -1998,6 +2881,58 @@ mod tests {
     }
 
     #[test]
+    fn a_neural_level_is_x_or_a_number_and_held_to_1_to_3() {
+        assert_eq!(super::neural_level("x1"), Some(1.0));
+        assert_eq!(super::neural_level(" X3 "), Some(3.0));
+        assert_eq!(super::neural_level("2x"), Some(2.0));
+        assert_eq!(super::neural_level("2"), Some(2.0));
+        assert_eq!(super::neural_level("0"), Some(1.0));
+        assert_eq!(super::neural_level("8"), Some(3.0));
+        assert_eq!(super::neural_level("strong"), None);
+        assert_eq!(super::neural_level(""), None);
+        // The menu's and settings.ini's texts are its choices, x1 the default.
+        let def = SETTINGS.iter().find(|s| s.key == "neural_level").unwrap();
+        assert_eq!(def.target, Target::NeuralLevel);
+        assert_eq!(def.target.layer_default(), Some(def.choices[0].text));
+        for c in def.choices {
+            assert_eq!(super::neural_level(c.text), Some(c.value), "{}", c.text);
+        }
+    }
+
+    /// `steady` names other rules for the same option: on, and for no other.
+    #[test]
+    fn the_frame_pacer_s_variable_also_takes_steady() {
+        const VAR: &str = "LEONIDA_TEST_220_FRAME_PACER";
+        let from_env = |target: Target, value: &str| {
+            let def = SETTINGS.iter().find(|s| s.target == target).unwrap();
+            let s = Setting { env: Some(VAR), ..*def };
+            // SAFETY: only this test reads or writes this variable.
+            unsafe { std::env::set_var(VAR, value) };
+            let got = env(&s).map(|(_, v)| v);
+            // SAFETY: as above.
+            unsafe { std::env::remove_var(VAR) };
+            got
+        };
+        for (text, value) in [("steady", 1.0), (" Steady ", 1.0), ("1", 1.0), ("on", 1.0), ("0", 0.0), ("off", 0.0)] {
+            assert_eq!(from_env(Target::FramePacer, text), Some(value), "{text}");
+        }
+        assert_eq!(from_env(Target::FramePacer, "2"), None);
+        assert_eq!(from_env(Target::FrameWarp, "steady"), None);
+    }
+
+    /// Left at default the option is on, as the menu and the file say it is: every bench and every player
+    /// without a value of their own had it turned off by the first look at the settings.
+    #[test]
+    fn the_frame_pacer_left_at_default_stays_on() {
+        assert_eq!(Target::FramePacer.layer_default(), Some("on"));
+        let on = || !super::ours_status(Target::FramePacer).is_empty();
+        for (value, wanted) in [(None, true), (Some(0.0), false), (Some(1.0), true), (Some(0.0), false), (None, true)] {
+            super::ours(Target::FramePacer, value);
+            assert_eq!(on(), wanted, "{value:?}");
+        }
+    }
+
+    #[test]
     fn upscaler_scale_env_takes_the_choice_names() {
         assert_eq!(
             scale_from_env("quality"),
@@ -2012,5 +2947,68 @@ mod tests {
         assert_eq!(scale_from_env("0.75"), Some(("0.75".to_owned(), 0.75)));
         assert_eq!(scale_from_env("0.2"), None);
         assert_eq!(scale_from_env("junk"), None);
+    }
+}
+
+#[cfg(test)]
+mod hdr_tests {
+    use super::*;
+
+    #[test]
+    fn hdr_refresh_does_not_replace_the_title_default() {
+        for step in [STEP_GIVEN, STEP_BACK] {
+            assert_eq!(hdr_title_level(51.0, step, 50), 50.0);
+            assert_eq!(hdr_title_level(99.0, step, 100), 100.0);
+            assert_eq!(hdr_title_level(55.0, step, 50), 55.0);
+        }
+        assert_eq!(hdr_title_level(51.0, STEP_DONE, 50), 51.0);
+    }
+
+    #[test]
+    fn hdr_refresh_preserves_changes_and_recovers_when_apply_is_missing() {
+        assert_eq!(keep_hdr_step(50, 50), Some(51));
+        assert_eq!(keep_hdr_step(51, 50), Some(51));
+        assert_eq!(keep_hdr_step(55, 50), None);
+        assert_eq!(keep_hdr_step(100, 100), Some(99));
+
+        assert_eq!(
+            pending_hdr_step(STEP_GIVEN, 50, 50),
+            PendingHdrStep::NotApplied(50)
+        );
+        assert_eq!(
+            pending_hdr_step(STEP_GIVEN, 51, 50),
+            PendingHdrStep::Applied
+        );
+        assert_eq!(
+            pending_hdr_step(STEP_GIVEN, 55, 50),
+            PendingHdrStep::Changed(55)
+        );
+        assert_eq!(
+            pending_hdr_step(STEP_BACK, 51, 50),
+            PendingHdrStep::Restore(50)
+        );
+        assert_eq!(
+            pending_hdr_step(STEP_BACK, 55, 50),
+            PendingHdrStep::Changed(55)
+        );
+        assert_eq!(
+            pending_hdr_step(STEP_BACK, 99, 100),
+            PendingHdrStep::Restore(100)
+        );
+    }
+
+    #[test]
+    fn hdr_paper_white_setting_reaches_the_interface_at_once() {
+        let def = SETTINGS.iter().find(|d| d.target == Target::HdrPaperWhite).unwrap();
+        assert!(file::default_text().contains("hdr_paper_white = default\n"));
+        assert_eq!(parse(def, "190"), None);
+        if std::env::var_os("LEONIDA_HDR_PAPER_WHITE").is_some() || std::env::var_os("DARNER_HDR_PAPER_WHITE").is_some() {
+            return;
+        }
+        for (text, nits) in [("203", 203.0), ("80", 80.0), ("default", 150.0)] {
+            let pick = parse(def, text).unwrap();
+            ours(def.target, pick.map(|i| def.choices[i].value));
+            assert_eq!(leonida_gpu::hdr::paper_white(), nits, "{text}");
+        }
     }
 }

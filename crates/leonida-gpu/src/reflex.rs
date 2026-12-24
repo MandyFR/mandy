@@ -60,7 +60,8 @@
 //!
 //! `LEONIDA_REFLEX_MARKERS=legacy` puts the markers back where they were:
 //! every frame numbered before the sleep, the submission from the origin
-//! event to the title's present.
+//! event to the title's present. `origin`, which comes with
+//! `LEONIDA_FRAME_PACER=steady`, is a third placement ([`Placement::Origin`]).
 //!
 //! The mode is asked for ([`set`]: off, on, or on with boost, which also
 //! holds the card at its highest clock whatever the load) by the layer's
@@ -69,6 +70,9 @@
 //! to a tick, an origin event or a present, so NVAPI is first called where
 //! the host device is sure to be there, and is not loaded at all while the
 //! mode stays off.
+//!
+//! While the title draws next to nothing the card is held at its highest clock
+//! too, with the mode at on ([`lift`], [`crate::cardawake`]).
 
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -226,9 +230,82 @@ fn api() -> Option<&'static Api> {
     if ACTIVE.load(Relaxed) { API.get()?.as_ref().ok() } else { None }
 }
 
-/// Held while a mode, or a pause of it ([`pause_driver`]), is given to the
-/// driver.
+/// Held while a mode, a pause of it ([`pause_driver`]) or a lift ([`lift`])
+/// is given to the driver.
 static GIVING: Mutex<()> = Mutex::new(());
+
+/// The card is held at its highest clock whatever the mode asks ([`lift`]).
+static LIFTED: AtomicBool = AtomicBool::new(false);
+
+/// What the driver is told for `mode`, `paused` while the processor is the
+/// limit ([`pause_driver`]) and `lifted` ([`lift`]): whether its low latency
+/// mode is on, and whether the card is held at its highest clock. Neither
+/// with the mode off.
+const fn told(mode: u8, paused: bool, lifted: bool) -> (bool, bool) {
+    let on = mode != Mode::Off as u8;
+    (on && !paused, on && (lifted || (!paused && mode == Mode::Boost as u8)))
+}
+
+/// Tells the driver, through Streamline or NVAPI: 0 when it took it.
+fn tell(api: &Api, (low_latency, boost): (bool, bool)) -> i32 {
+    if api.streamline {
+        return crate::slfg::reflex_set(if low_latency { 1 + u32::from(boost) } else { 0 });
+    }
+    let mut mode = SleepMode {
+        version: version::<SleepMode>(),
+        low_latency: u8::from(low_latency),
+        boost: u8::from(boost),
+        minimum_interval_us: 0,
+        use_markers: 1,
+        use_min_queue_time: 0,
+        reserved: [0; 30],
+    };
+    // SAFETY: the host device and a structure of the version it names. The
+    // mode is the device's: a swap chain made later takes it.
+    unsafe { (api.set_sleep_mode)(api.device as *mut c_void, &mut mode) }
+}
+
+/// Whether the driver has its low latency mode on (or paused while the
+/// processor is the limit).
+pub(crate) fn active() -> bool {
+    ACTIVE.load(Relaxed)
+}
+
+/// Has the driver hold the card at its highest clock whatever the load, or
+/// no longer: the boost of the mode beside whatever was asked for, which
+/// stays as it is. Only while the mode is on in the driver: nothing is loaded
+/// or told for a player who has it off. Called at every present
+/// ([`crate::cardawake`]).
+pub(crate) fn lift(awake: bool) {
+    let awake = awake && ACTIVE.load(Relaxed);
+    if LIFTED.load(Relaxed) == awake {
+        return;
+    }
+    let _one = GIVING.lock().unwrap_or_else(PoisonError::into_inner);
+    LIFTED.store(awake, Relaxed);
+    let Some(api) = active_api() else { return };
+    let (mode, paused) = (GIVEN.load(Relaxed), crate::reflex_cpu::skips_sleep());
+    let now = told(mode, paused, awake);
+    if now == told(mode, paused, !awake) {
+        return;
+    }
+    let status = tell(api, now);
+    if status != 0 {
+        REFUSED.fetch_add(1, Relaxed);
+        // Asked again at the next present: the card is not left awake for a
+        // refusal. A refused lift waits for the next stretch.
+        LIFTED.store(LIFTED.load(Relaxed) || !awake, Relaxed);
+    }
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    if SAID.fetch_add(1, Relaxed) < 16 {
+        tracing::info!(
+            awake,
+            status,
+            "card clocks: {} (LEONIDA_CARD_AWAKE)",
+            if awake { "kept up while the title draws next to nothing" } else { "the driver's again" }
+        );
+    }
+}
 
 /// Gives the mode asked for to the driver: one thread at a time.
 #[cold]
@@ -250,23 +327,7 @@ fn give(wanted: u8) {
         }
         Some(Ok(api)) => {
             let boost = wanted == Mode::Boost as u8;
-            let mut mode = SleepMode {
-                version: version::<SleepMode>(),
-                low_latency: u8::from(on),
-                boost: u8::from(boost),
-                minimum_interval_us: 0,
-                use_markers: 1,
-                use_min_queue_time: 0,
-                reserved: [0; 30],
-            };
-            // SAFETY: the host device and a structure of the version it
-            // names. The mode is the device's: a swap chain made later
-            // takes it.
-            let status = if api.streamline {
-                crate::slfg::reflex_set(u32::from(on) + u32::from(boost))
-            } else {
-                unsafe { (api.set_sleep_mode)(api.device as *mut c_void, &mut mode) }
-            };
+            let status = tell(api, told(wanted, false, LIFTED.load(Relaxed)));
             if status != 0 {
                 tracing::warn!(status, "Reflex: NvAPI_D3D_SetSleepMode refused the low latency mode (status -3: the driver has none)");
                 false
@@ -298,18 +359,7 @@ fn pause_driver(api: &Api, paused: bool, generation: u64) {
     if !ACTIVE.load(Relaxed) || crate::reflex_cpu::generation() != generation {
         return;
     }
-    let boost = !paused && GIVEN.load(Relaxed) == Mode::Boost as u8;
-    let mut mode = SleepMode {
-        version: version::<SleepMode>(),
-        low_latency: u8::from(!paused),
-        boost: u8::from(boost),
-        minimum_interval_us: 0,
-        use_markers: 1,
-        use_min_queue_time: 0,
-        reserved: [0; 30],
-    };
-    // SAFETY: the host device and a structure of the version it names.
-    let status = unsafe { (api.set_sleep_mode)(api.device as *mut c_void, &mut mode) };
+    let status = tell(api, told(GIVEN.load(Relaxed), paused, LIFTED.load(Relaxed)));
     if status != 0 {
         REFUSED.fetch_add(1, Relaxed);
         // Once: a refused return is asked again at each frame (counted in
@@ -325,8 +375,9 @@ fn pause_driver(api: &Api, paused: bool, generation: u64) {
 /// A frame presented through NVAPI's mode ([`around_present`]): the
 /// CPU-bound verdict, and the pause it asks for.
 fn cpu_bound_frame(api: &Api, frame: u64, present_us: u64) {
-    let held = crate::dlssfg::streamline_count() != 0 || crate::xefg::presents();
-    let want = crate::reflex_cpu::presented(frame, present_us, held, |results| {
+    let held = crate::reflex_cpu::needs_sleep();
+    let issued = crate::reflex_cpu::whole().then(|| LAST.load(Relaxed));
+    let want = crate::reflex_cpu::presented(frame, crate::reflex_cpu::load(present_us), held, issued, |results| {
         // SAFETY: the host device and a structure of the version it names.
         api.latency.map(|latency| unsafe { latency(api.device as *mut c_void, results) })
     });
@@ -422,16 +473,33 @@ enum Placement {
     /// every frame numbered, the submission from the origin event to the
     /// title's present, the present's markers around the layer's present.
     Legacy,
+    /// `LEONIDA_REFLEX_MARKERS=origin`, and with `LEONIDA_FRAME_PACER=steady`
+    /// unless the variable names another: every frame numbered before the
+    /// sleep and its submission from the origin event, as [`Self::Legacy`];
+    /// it ends before the first blocking wait for the flip, or else as the
+    /// title's present begins ([`submit_end_before_pace`]); the simulation
+    /// ends where the update thread flips the frame heaps, before it waits
+    /// for the render thread; the present's markers as in [`Self::Work`].
+    /// Taken over from the port `docs/credits.md` names, GPL-3.0-or-later.
+    Origin,
 }
 
-fn parse_placement(value: Option<&str>) -> Placement {
-    if value.is_some_and(|v| v.trim().eq_ignore_ascii_case("legacy")) { Placement::Legacy } else { Placement::Work }
+fn parse_placement(value: Option<&str>, steady: bool) -> Placement {
+    let is = |word: &str| value.is_some_and(|v| v.trim().eq_ignore_ascii_case(word));
+    if is("legacy") {
+        Placement::Legacy
+    } else if is("origin") || (steady && !is("work")) {
+        Placement::Origin
+    } else {
+        Placement::Work
+    }
 }
 
 fn placement() -> Placement {
     static PLACEMENT: OnceLock<Placement> = OnceLock::new();
     *PLACEMENT.get_or_init(|| {
-        let placement = parse_placement(std::env::var("LEONIDA_REFLEX_MARKERS").ok().as_deref());
+        let asked = std::env::var("LEONIDA_REFLEX_MARKERS").ok();
+        let placement = parse_placement(asked.as_deref(), crate::frame::steady_asked());
         if placement == Placement::Legacy {
             tracing::info!("Reflex: markers at the origin event and the title's present (LEONIDA_REFLEX_MARKERS=legacy)");
         }
@@ -439,14 +507,20 @@ fn placement() -> Placement {
     })
 }
 
+/// Whether the markers are those that come with the steady frame pacer, for
+/// the line at the start.
+pub(crate) fn from_origin() -> bool {
+    placement() == Placement::Origin
+}
+
 /// Whether every frame takes a number, a frame no tick built too, and a
 /// tick's number is drawn before the driver's sleep: through Streamline,
 /// whose frame generation needs a number on every present and whose sleep
-/// takes the tick's, and with the legacy placement. Otherwise only ticks
-/// draw numbers, behind the sleep, so the ticks' numbers have no gaps and
-/// no present of a frame without a tick passes one.
+/// takes the tick's, and with the placements from the origin event. Otherwise
+/// only ticks draw numbers, behind the sleep, so the ticks' numbers have no
+/// gaps and no present of a frame without a tick passes one.
 fn every_frame(placement: Placement, streamline: bool) -> bool {
-    placement == Placement::Legacy || streamline
+    placement != Placement::Work || streamline
 }
 
 /// The counter the frames' numbers come from (the first is 1).
@@ -487,6 +561,11 @@ struct Submitting {
     /// The frame the submit thread began whose submission has not started
     /// (no work of it sent to the card yet); 0: none.
     unstarted: u64,
+    /// The thread that began the current frame (the system's number; 0: none).
+    thread: u32,
+    /// The frame whose submission has ended already, before the wait for its
+    /// flip ([`submit_end_before_pace`]); 0: none.
+    ended: u64,
 }
 
 impl Submitting {
@@ -495,7 +574,29 @@ impl Submitting {
         let frame = self.posted.pop_front().unwrap_or_else(own);
         self.current = Some(frame);
         self.unstarted = if placement == Placement::Work { frame.0 } else { 0 };
+        self.thread = this_thread();
+        self.ended = 0;
         frame
+    }
+
+    /// The submit thread waits for the flip: the frame it is in whose
+    /// submission ends here, 0 for none (another thread, a frame without
+    /// markers, or one that has ended).
+    fn end_before_wait(&mut self) -> u64 {
+        let here = self.thread == this_thread();
+        match self.current {
+            Some((frame, _)) if here && self.ended != frame => {
+                self.ended = frame;
+                frame
+            }
+            _ => 0,
+        }
+    }
+
+    /// Whether the submission of `frame`, being presented, had ended before
+    /// its wait.
+    fn had_ended(&mut self, frame: u64) -> bool {
+        std::mem::take(&mut self.ended) == frame && frame != 0
     }
 
     /// The frame whose submission starts now, 0 for none (started already).
@@ -513,6 +614,11 @@ impl Submitting {
     fn close(&mut self, frame: u64) -> bool {
         !self.start_of(frame)
     }
+}
+
+fn this_thread() -> u32 {
+    // SAFETY: takes nothing.
+    unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }
 }
 
 /// The render thread ends a frame only when the submit thread has made the
@@ -552,6 +658,53 @@ fn mark(api: &Api, frame: u64, kind: Kind) {
     }
 }
 
+/// `LEONIDA_SL_REFLEX_SLEEP`: when the pre-tick sleep goes through
+/// Streamline (`slReflexSleep`). The mode and every marker are given in
+/// all three cases; only the sleep itself is left out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlSleep {
+    /// Every tick (unset, `1`): as before.
+    Always,
+    /// `auto`: not while DLSS frame generation runs through an unlocker
+    /// (an external MFG Unlocker, or an RTX 20/30, which has DLSS frame
+    /// generation only through one), unless Reflex limits the frame rate
+    /// for the shown-frame cap. Native DLSS-G on RTX 40/50 keeps it.
+    Auto,
+    /// `0`: never.
+    Off,
+}
+
+fn parse_sl_sleep(value: Option<&str>) -> SlSleep {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("auto") => SlSleep::Auto,
+        Some("0" | "off" | "false" | "no") => SlSleep::Off,
+        _ => SlSleep::Always,
+    }
+}
+
+const fn sl_sleeps(policy: SlSleep, dlss_fg: bool, unlocked: bool, frame_limit: bool) -> bool {
+    match policy {
+        SlSleep::Always => true,
+        SlSleep::Auto => !(dlss_fg && unlocked) || frame_limit,
+        SlSleep::Off => false,
+    }
+}
+
+fn sl_sleep_now() -> bool {
+    static POLICY: OnceLock<SlSleep> = OnceLock::new();
+    let policy = *POLICY.get_or_init(|| {
+        let policy = parse_sl_sleep(std::env::var("LEONIDA_SL_REFLEX_SLEEP").ok().as_deref());
+        tracing::info!(?policy, "Reflex: the sleep through Streamline (LEONIDA_SL_REFLEX_SLEEP)");
+        policy
+    });
+    if policy != SlSleep::Auto {
+        return policy == SlSleep::Always;
+    }
+    let dlss_fg = crate::dlssfg::running() == Some(crate::dlssfg::Generator::Dlss);
+    let unlocked = crate::mfg::external_loaded() || crate::mfg::arch() == crate::mfg::Arch::AmpereTuring;
+    sl_sleeps(policy, dlss_fg, unlocked, crate::slfg::frame_limit_us() != 0)
+}
+
 /// The calls while the mode is on, without giving the driver a change of
 /// what is asked for (the queue calls' path: [`queue_turn`]).
 fn active_api() -> Option<&'static Api> {
@@ -587,13 +740,19 @@ fn sleep_enabled() -> bool {
 pub fn tick_begin() {
     let Some(api) = api() else { return };
     let mut frame = if every_frame(placement(), api.streamline) { number() } else { 0 };
+    if crate::reflex_cpu::whole() && crate::reflex_cpu::skips_sleep() && crate::reflex_cpu::needs_sleep() {
+        // Frame generation was asked for since the last present.
+        pause_driver(api, false, crate::reflex_cpu::generation());
+    }
     if sleep_enabled() && crate::reflex_cpu::skips_sleep() {
         // The CPU limits the frame rate: the mode is paused, no sleep.
         crate::reflex_cpu::skipped();
     } else if sleep_enabled() {
         let _zone = leonida_tracy::zone!("Reflex: the driver's sleep before the game tick");
         let before = Instant::now();
-        let refused = if api.streamline {
+        let refused = if api.streamline && !sl_sleep_now() {
+            false
+        } else if api.streamline {
             crate::slfg::reflex_sleep(frame) != 0
         } else {
             // SAFETY: the host device.
@@ -626,18 +785,34 @@ fn slept(us: u64) {
 pub fn tick_end() {
     let frame = TICK.swap(0, Relaxed);
     if frame != 0
+        && !ends_at_flip(placement(), FLIPPED.load(Relaxed) == frame)
         && let Some(api) = api()
     {
         mark(api, frame, Kind::SimulationEnd);
     }
 }
 
+/// Whether a tick's simulation ends at its heap flip, not at its return:
+/// where it `flipped` them, with [`Placement::Origin`].
+fn ends_at_flip(placement: Placement, flipped: bool) -> bool {
+    placement == Placement::Origin && flipped
+}
+
 /// The update thread flips the frame heaps: the tick it is in has a frame
 /// for the render thread. Outside a tick (the title's start and end) and at
 /// a tick's second flip, nothing.
 pub fn frame_built() {
+    crate::betweenruns::flipped();
     let frame = TICK.load(Relaxed);
-    if frame != 0 && FLIPPED.swap(frame, Relaxed) != frame && BUILT.swap(frame, Relaxed) != 0 {
+    if frame == 0 || FLIPPED.swap(frame, Relaxed) == frame {
+        return;
+    }
+    if ends_at_flip(placement(), true)
+        && let Some(api) = active_api()
+    {
+        mark(api, frame, Kind::SimulationEnd);
+    }
+    if BUILT.swap(frame, Relaxed) != 0 {
         NOT_BEGUN.fetch_add(1, Relaxed);
     }
 }
@@ -647,6 +822,7 @@ pub fn frame_built() {
 /// origin event. A record that has its token is shown again with no origin
 /// event; its present takes a number of its own, or none ([`own_frame`]).
 pub fn frame_posted(token: u64) {
+    crate::betweenruns::posted();
     let built = BUILT.swap(0, Relaxed);
     if token != 0 {
         NOT_BEGUN.fetch_add(u64::from(built != 0), Relaxed);
@@ -670,12 +846,12 @@ pub fn frame_posted(token: u64) {
 /// with its first work sent to the card ([`StartPending`], [`queue_turn`]),
 /// behind the waits for the card ahead of it: a wait inside the submission
 /// is counted as the application's submitting time, by which the driver
-/// doses its sleep. (Legacy placement: here.)
+/// doses its sleep. (Legacy and origin placement: here.)
 pub(crate) fn submit_begin() {
     let Some(api) = api() else { return };
     let placement = placement();
     let frame = submitting().begin(placement, || own_frame(placement, api.streamline)).0;
-    if placement == Placement::Legacy && frame != 0 {
+    if placement != Placement::Work && frame != 0 {
         mark(api, frame, Kind::SubmitStart);
     }
 }
@@ -727,7 +903,7 @@ pub(crate) fn queue_turn() {
 
 #[cold]
 fn submit_started() {
-    if placement() == Placement::Legacy {
+    if placement() != Placement::Work {
         return;
     }
     let Some(api) = active_api() else { return };
@@ -785,21 +961,45 @@ fn end_submission(api: &Api, frame: u64) {
     mark(api, frame, Kind::SubmitEnd);
 }
 
+/// Ends the frame's submission before the first blocking wait for its flip:
+/// what the pacer adds there is not the title's submitting time, by which the
+/// driver doses its sleep. The picture's copy after the wait then goes without
+/// a marker. Only with `LEONIDA_FRAME_PACER=steady` (`crate::frame`).
+pub(crate) fn submit_end_before_pace() {
+    let Some(api) = api() else { return };
+    let mut frames = submitting();
+    let frame = frames.end_before_wait();
+    if frame == 0 {
+        return;
+    }
+    if frames.start_of(frame) {
+        mark(api, frame, Kind::SubmitStart);
+    }
+    mark(api, frame, Kind::SubmitEnd);
+}
+
 /// The title presents: the frame its present carries, for
 /// [`present_end`]; 0 without the mode, or for a frame without markers.
 pub(crate) fn present_begin() -> u64 {
     let Some(api) = api() else { return 0 };
     let placement = placement();
-    let (frame, ticked) = submitting().current.take().unwrap_or_else(|| own_frame(placement, api.streamline));
+    let (frame, ticked, ended) = {
+        let mut frames = submitting();
+        let (frame, ticked) = frames.current.take().unwrap_or_else(|| own_frame(placement, api.streamline));
+        (frame, ticked, frames.had_ended(frame))
+    };
     if frame == 0 {
         return 0;
     }
     if ticked { &OF_A_TICK } else { &OF_THEIR_OWN }.fetch_add(1, Relaxed);
-    if placement == Placement::Legacy {
+    if placement != Placement::Work && !ended {
         mark(api, frame, Kind::SubmitEnd);
+    }
+    if placement == Placement::Legacy {
         mark(api, frame, Kind::PresentStart);
     } else {
-        SHOWING.with(|s| s.set((frame, Steps::new())));
+        let ended = ended || placement == Placement::Origin;
+        SHOWING.with(|s| s.set((frame, Steps { ended, presented: false })));
     }
     PRESENTING.store(frame, Relaxed);
     frame
@@ -946,15 +1146,88 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
-    use super::{Kind, Mode, Placement, Steps, Submitting, every_frame, parse_placement, parse_sleep_enabled, paused_for_xefg};
+    use super::{Kind, Mode, Placement, Steps, Submitting, ends_at_flip, every_frame, parse_placement, parse_sleep_enabled, paused_for_xefg};
+    use super::{Api, SleepMode, SlSleep, parse_sl_sleep, sl_sleeps, tell, told};
+
+    #[test]
+    fn the_streamline_sleep_policy_defaults_to_every_tick() {
+        assert_eq!(parse_sl_sleep(None), SlSleep::Always);
+        assert_eq!(parse_sl_sleep(Some("1")), SlSleep::Always);
+        assert_eq!(parse_sl_sleep(Some("bogus")), SlSleep::Always);
+        assert_eq!(parse_sl_sleep(Some(" AUTO ")), SlSleep::Auto);
+        for off in ["0", "off", "false", "no"] {
+            assert_eq!(parse_sl_sleep(Some(off)), SlSleep::Off, "{off}");
+        }
+    }
+
+    /// `auto` leaves the sleep out only while unlocked DLSS-G runs with no
+    /// frame limit of Reflex's; the other two ignore the state.
+    #[test]
+    fn auto_skips_the_sleep_only_under_unlocked_dlss_fg() {
+        for dlss_fg in [false, true] {
+            for unlocked in [false, true] {
+                for limit in [false, true] {
+                    assert!(sl_sleeps(SlSleep::Always, dlss_fg, unlocked, limit));
+                    assert!(!sl_sleeps(SlSleep::Off, dlss_fg, unlocked, limit));
+                    let skip = dlss_fg && unlocked && !limit;
+                    assert_eq!(sl_sleeps(SlSleep::Auto, dlss_fg, unlocked, limit), !skip);
+                }
+            }
+        }
+    }
+
+    /// A lift adds the highest clock to the mode the player has, also while
+    /// the mode is paused for the processor's sake, and takes nothing from
+    /// it; with the mode off it asks for nothing.
+    #[test]
+    fn a_lift_adds_the_highest_clock_to_whatever_mode_is_on() {
+        let [off, on, boost] = [Mode::Off, Mode::On, Mode::Boost].map(|m| m as u8);
+        for lifted in [false, true] {
+            assert_eq!(told(off, false, lifted), (false, false));
+            assert_eq!(told(on, false, lifted), (true, lifted));
+            assert_eq!(told(boost, false, lifted), (true, true));
+            assert_eq!(told(on, true, lifted), (false, lifted));
+            assert_eq!(told(boost, true, lifted), (false, lifted));
+        }
+    }
+
+    #[test]
+    fn the_driver_is_told_both_apart() {
+        static SEEN: std::sync::Mutex<Vec<(u8, u8)>> = std::sync::Mutex::new(Vec::new());
+        unsafe extern "C" fn mode(_: *mut std::ffi::c_void, mode: *mut SleepMode) -> i32 {
+            // SAFETY: the structure `tell` made.
+            let mode = unsafe { &*mode };
+            SEEN.lock().unwrap().push((mode.low_latency, mode.boost));
+            assert_eq!((mode.minimum_interval_us, mode.use_markers), (0, 1));
+            0
+        }
+        unsafe extern "C" fn sleep(_: *mut std::ffi::c_void) -> i32 {
+            0
+        }
+        unsafe extern "C" fn marker(_: *mut std::ffi::c_void, _: *mut super::Marker) -> i32 {
+            0
+        }
+        let api = Api { streamline: false, device: 0, set_sleep_mode: mode, sleep, marker, latency: None };
+        for (low_latency, boost) in [(true, false), (true, true), (false, true), (false, false)] {
+            assert_eq!(tell(&api, (low_latency, boost)), 0);
+        }
+        assert_eq!(*SEEN.lock().unwrap(), [(1, 0), (1, 1), (0, 1), (0, 0)]);
+    }
 
     #[test]
     fn reflex_markers_default_to_work_and_legacy_is_read() {
-        assert_eq!(parse_placement(None), Placement::Work);
-        assert_eq!(parse_placement(Some("")), Placement::Work);
-        assert_eq!(parse_placement(Some("1")), Placement::Work);
-        assert_eq!(parse_placement(Some("legacy")), Placement::Legacy);
-        assert_eq!(parse_placement(Some(" LEGACY ")), Placement::Legacy);
+        assert_eq!(parse_placement(None, false), Placement::Work);
+        assert_eq!(parse_placement(Some(""), false), Placement::Work);
+        assert_eq!(parse_placement(Some("1"), false), Placement::Work);
+        for steady in [false, true] {
+            assert_eq!(parse_placement(Some("legacy"), steady), Placement::Legacy);
+            assert_eq!(parse_placement(Some(" LEGACY "), steady), Placement::Legacy);
+            assert_eq!(parse_placement(Some("origin"), steady), Placement::Origin);
+            assert_eq!(parse_placement(Some("Work"), steady), Placement::Work);
+        }
+        // With the steady frame pacer, unless the variable names another.
+        assert_eq!(parse_placement(None, true), Placement::Origin);
+        assert_eq!(parse_placement(Some(""), true), Placement::Origin);
     }
 
     /// Only ticks draw numbers, behind the sleep, except through Streamline
@@ -966,6 +1239,12 @@ mod tests {
         assert!(every_frame(Placement::Work, true));
         assert!(every_frame(Placement::Legacy, false));
         assert!(every_frame(Placement::Legacy, true));
+        assert!(every_frame(Placement::Origin, false));
+        assert!(every_frame(Placement::Origin, true));
+        // Only there does a tick's simulation end at its heap flip.
+        assert!(ends_at_flip(Placement::Origin, true));
+        assert!(!ends_at_flip(Placement::Origin, false), "a tick that built no frame");
+        assert!(!ends_at_flip(Placement::Work, true) && !ends_at_flip(Placement::Legacy, true));
     }
 
     /// A frame's submission starts once: at the first queue call behind its
@@ -994,6 +1273,42 @@ mod tests {
         // Legacy: marked at the origin event, nothing left pending.
         assert_eq!(frames.begin(Placement::Legacy, || (11, false)), (11, false));
         assert_eq!(frames.start(), 0);
+        assert_eq!(frames.begin(Placement::Origin, || (12, false)), (12, false));
+        assert_eq!(frames.start(), 0);
+        assert!(frames.close(12), "started where it began");
+    }
+
+    /// Before the wait for the flip the submission ends once, on the thread
+    /// that began the frame; the present then does not end it again.
+    #[test]
+    fn reflex_a_submission_ended_before_the_flip_wait_is_not_ended_again() {
+        let mut frames = Submitting::default();
+        assert_eq!(frames.end_before_wait(), 0, "no frame begun");
+        frames.begin(Placement::Work, || (7, true));
+        assert_eq!(frames.end_before_wait(), 7);
+        assert!(frames.start_of(7), "it had sent nothing: started right before its end");
+        assert_eq!(frames.end_before_wait(), 0, "a second wait before the present");
+        assert_eq!(frames.current.take(), Some((7, true)));
+        assert!(frames.had_ended(7));
+        assert!(!frames.had_ended(7));
+        // The copy after the wait marks nothing; the present only itself.
+        let mut steps = Steps { ended: true, presented: false };
+        assert!(!steps.end());
+        assert_eq!(steps.owed(true), &[Kind::PresentStart, Kind::PresentEnd]);
+        assert_eq!(steps.present(), Some(false));
+        // A frame that did not wait, and one without markers.
+        frames.begin(Placement::Work, || (8, true));
+        assert!(!frames.had_ended(8));
+        frames.begin(Placement::Work, || (0, false));
+        assert_eq!(frames.end_before_wait(), 0);
+        assert!(!frames.had_ended(0));
+        // Another thread's wait for an event ends nothing.
+        frames.begin(Placement::Work, || (9, true));
+        let frames = std::thread::spawn(move || {
+            assert_eq!(frames.end_before_wait(), 0);
+            frames
+        });
+        assert_eq!(frames.join().unwrap().end_before_wait(), 9);
     }
 
     /// The submission ends once, before the first swap chain call's

@@ -25,8 +25,8 @@ Console titles expect a 16 GB **Unified Memory Architecture (UMA)** where CPU an
 
 ### 3. How do I go Fullscreen?
 - The game starts in Borderless Fullscreen by default.
-- Press **`Alt + Enter`** at any time in-game to toggle between Borderless Fullscreen and a window; the choice is kept for the next start (also in **`F1` → `Window mode`**).
-- If you had picked a window when it was the default, nothing was saved for it, so the game starts borderless once after the update: pick the window again (**`F1` → `Window mode`** or **`Alt + Enter`**) and it is kept from then on.
+- Press **`Alt + Enter`** at any time in-game to toggle between Borderless Fullscreen and a window; the choice is kept for the next start (also in **`F1` → Display → `Display mode`**).
+- If you had picked a window when it was the default, nothing was saved for it, so the game starts borderless once after the update: pick the window again (**`F1` → Display → `Display mode`** or **`Alt + Enter`**) and it is kept from then on.
 - To always start in a window, set `$env:LEONIDA_DISPLAY_MODE = 'windowed'` (for example inside `Leonida\bin\launch.ps1`).
 
 ---
@@ -34,7 +34,7 @@ Console titles expect a 16 GB **Unified Memory Architecture (UMA)** where CPU an
 ### 4. I don't see `series-s.cmd`, `series-x.cmd`, or `configure.cmd`!
 Two possibilities:
 1. **Windows hides file extensions by default:** Look for files simply named **`configure`**, **`series-s`**, and **`series-x`** (with gear/command icons) in your `Leonida\` folder.
-2. **You downloaded the GitHub *Source code* ZIP instead of the release FULL ZIP:** Always download the **`...-FULL.zip`** asset from [**Releases**](https://git.leonida.now/leonida/mandy/releases/latest) (not "Source code (zip)"). The FULL zip contains the complete `Leonida\` folder (`configure.cmd`, `series-s.cmd`, `series-x.cmd`, `bin\leonida.exe`, `bin\dlss\`, `bin\fsr\`, and `bin\D3D12\`). Use the smaller **`...-UPDATE.zip`** only when updating an existing `Leonida\` folder.
+2. **You downloaded the GitHub *Source code* ZIP instead of the release FULL ZIP:** Always download the **`...-FULL.zip`** asset from [**Releases**](https://git.getmandy.ch/Mandy/Mandy/releases/latest) (not "Source code (zip)"). The FULL zip contains the complete `Leonida\` folder (`configure.cmd`, `series-s.cmd`, `series-x.cmd`, `bin\leonida.exe`, `bin\dlss\`, `bin\fsr\`, and `bin\D3D12\`). Use the smaller **`...-UPDATE.zip`** only when updating an existing `Leonida\` folder.
 
 ---
 
@@ -54,7 +54,7 @@ Two possibilities:
 ### 6. Why does my game crash after 5–10 minutes on an 8 GB GPU (e.g., RTX 3070 Laptop / 4060), or have random frame drops while driving?
 - **Crashes after 5–10 minutes:**
   1. Verify the NVIDIA shader heap (`0x001ABC0F`) is actually applied to **`leonida.exe`** (`& "C:\path\to\Leonida\bin\leonida.exe" nv-profile` should say `1024 MiB` or `2048 MiB`, not `512 MiB`).
-  2. Leave the streaming budget in the launcher (or `stream_budget` in the `F1` menu) at **default**: on cards under 10 GiB the streaming budget is already lowered automatically to a third of the card's memory. A budget far below it can trigger the `+0x2279daa` crash ([troubleshooting](troubleshooting-and-crashes.md)); lower **Texture Detail** instead.
+  2. Leave the streaming budget in the launcher (or `stream_budget` in the `F1` menu) at **default**: on cards under 10 GiB the streaming budget is already lowered automatically to a third of the card's memory. A budget far below it can trigger the `+0x2279daa` crash ([troubleshooting](troubleshooting-and-crashes.md)); lower **Texture Detail** instead. `F1` offers no budget under three quarters of what the card gets by itself, says so beside one that is set all the same, and a game that was refused many loads for a budget you set says it once on the picture, with the way back.
   3. Press **`F1`** in-game and set **Texture Detail** to **`-1`** if VRAM still hits 100%.
   4. On 16 GB RAM PCs, make sure your Windows **Pagefile (Virtual Memory)** is enabled on an SSD (System Managed or 16–32 GB).
 - **Stutters / frame drops in new areas:**
@@ -67,7 +67,7 @@ Two possibilities:
 
 ### 7. How do I switch between Gamepad and Keyboard/Mouse?
 - **Automatic (default, `LEONIDA_CONTROLS=auto`):** Both controller and keyboard/mouse work at the same time — just press a button on your controller or move the mouse. Direct 1:1 mouse camera (`LEONIDA_MOUSE_CAMERA=direct`) is on by default in `v1.1.10+` (set `LEONIDA_MOUSE_CAMERA=stick` to restore emulated right-stick).
-- **Force Gamepad-only or KBM-only:** Pick **Input mode** (`Auto` / `Keyboard & Mouse` / `Gamepad`) under **`F1` → Controls → Controller** (takes effect on next start), or set `$env:LEONIDA_CONTROLS = 'pad'` (or `'mnk'`) in `Leonida\bin\launch.ps1`. You can also choose button prompt icons (`Auto`, `Xbox`, `PlayStation`, `Keys`) right beside it in `F1`.
+- **Force Gamepad-only or KBM-only:** Pick **What you play with** (`Auto` / `Keyboard & Mouse` / `Gamepad`) under **`F1` → Controls → Controller** (takes effect on next start), or set `$env:LEONIDA_CONTROLS = 'pad'` (or `'mnk'`) in `Leonida\bin\launch.ps1`. You can also choose button prompt icons (`Auto`, `Xbox`, `PlayStation`, `Keys`) right beside it in `F1`.
 
 ---
 
@@ -79,13 +79,13 @@ Two possibilities:
 
 ### 9. Where did the source code come from, and what if I don't trust prebuilt `.exe` files?
 - The original `src.zip` (`commit 1c2a608`, `GPL-3.0-or-later`) was published by the original author in Fluxer announcements.
-- The [`stock-original`](https://git.leonida.now/leonida/mandy/tree/stock-original) branch is the **exact, unmodified** source archive.
+- The `stock-original` branch of the earlier forge was the **exact, unmodified** source archive; this one does not have it.
 - Every single line added in Mandy (`main`) is public and auditable via GitHub commit diffs. If you never run prebuilt `.exe` binaries from the internet (good security practice!), simply install Rust + Visual Studio C++ Build Tools + Windows SDK and run `cargo build --release -p leonida` yourself.
 
 ---
 
 ### 10. Can I disable lens flares or the vignette effect?
-The vignette while aiming and at speed: yes. Turn on **No vignette** in `F1` (Display, Image section; `no_vignette` in `settings.ini`) or set `LEONIDA_NO_VIGNETTE=1`, then restart the game: the dark edges the title adds when you aim or go fast are left out, and the exposure no longer shifts at those moments. It is off by default. The same option also leaves out the faint vignette the final picture always has (its shaders are translated without it, a few seconds the first time). The part while aiming and at speed needs game build 1.0.2.1.
+The vignette while aiming and at speed: yes. Turn on **No vignette** in `F1` (Quality, Effects; `no_vignette` in `settings.ini`) or set `LEONIDA_NO_VIGNETTE=1`, then restart the game: the dark edges the title adds when you aim or go fast are left out, and the exposure no longer shifts at those moments. It is off by default. The same option also takes away the vignette the final picture always has (up to 2.1.4 this part had no effect with the shader folder that comes with the package), the dark top, bottom and sides the game gives the picture by the hour and the weather, and the vignettes its missions ask for. On another game build than 1.0.2.1 only the vignette the final picture always has goes.
 
 There is currently no confirmed setting that disables the title's lens-flare effects. The settings menu exposes an **Untested** option named **Lens flare resolution shift** (`lens_flares_screen_res_div_exponent`, values `0`–`4`); its description says it divides the flare resolution by a power of two. This is a resolution control, not an on/off switch, and the project marks it untested, so it is not a verified fix for HDR or frame-generation artifacts. If you experiment with it, change only this value at a time and restore the original value if the image gets worse. For a useful bug report, include the Leonida build, GPU/driver, HDR state, frame-generation mode, and a comparison with HDR or frame generation disabled.
 

@@ -1,7 +1,7 @@
 # Releases — which one do I download?
 
-Mandy releases are on this repository's [releases page](https://github.com/MandyFR/mandy/releases). Each
-release holds:
+Mandy releases are on two pages, with the same files: [git.getmandy.ch](https://git.getmandy.ch/Mandy/Mandy/releases) and
+[GitHub](https://github.com/MandyFR/mandy/releases). Each release holds:
 
 - **`mandy-win64.zip`**: the Mandy launcher (`mandy-launcher.exe`), the game's runtime (`leonida.exe`), the shipped
   pipeline list (`pipeline-recipes.bin`), Microsoft's Visual C++

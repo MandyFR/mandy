@@ -2,6 +2,8 @@
 
 Use this guide to diagnose any startup error, exit code, or mid-game crash in seconds using `Leonida\logs\play.log` and `Leonida\data\7952987A\crashes.log`.
 
+**The game is gone and `crashes.log` has nothing new?** Then it did not crash: it was ended. `Leonida\data\7952987A\last-steps.txt` says by what, on its last lines (`the end: window closed, Alt and F4 held`, `the end: the title exits`, `the end: the card failed: ...`...); with no "the end" in it, it was ended from outside (Task Manager, another program). Its first line says when the title's last update was and where it was: long before the end, the game had frozen first. Those of the three runs before are beside it (`last-steps.1.txt` is the one before this).
+
 ---
 
 ## 1. Quick Exit Code Lookup Table
@@ -12,7 +14,7 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 | **`-2005270522`** | `0x887A0006` | `DXGI_ERROR_DEVICE_HUNG` | See section 2A. Include the removal reason and DRED output from `play.log` when reporting the hang. |
 | **`-1073741819`** | `0xC0000005` | Access violation | If `crashes.log` names `amdxc64.dll` during shader compilation on Windows Radeon, see section 2B for the AMD build. |
 | **`-1073740791`** | `0xC0000409` | Intentional abort (`WaterTarget: no host copy of the texture; stopping`) | **Laptops/Dual-GPU:** Force `Leonida\bin\leonida.exe` to **High Performance GPU** in Windows Graphics Settings.<br>**8 GB GPUs:** Use `series-s.cmd` and leave the streaming budget in the launcher (or `stream_budget` in the `F1` menu) at default (automatic; a budget far below it can trigger the `+0x2279daa` crash). |
-| **`78`** | `0x4E` | leonida's own stop: the GPU has no DirectX ray tracing (`host device: unsupported GPU` in `play.log`) | Not supported (see the GTX 10-Series entry in section 4). `LEONIDA_ALLOW_NO_RT=1` runs anyway, expect a crash in 3D scenes. Under Wine/Proton, check `VKD3D_CONFIG` for `nodxr`. |
+| **`78`** | `0x4E` | leonida's own stop: the graphics card, or its driver, cannot run the game. The `Error:` line of `play.log` says what is missing (no DirectX 12 device, D3D12 enhanced barriers, mesh shaders or barycentrics of shader model 6.6, DirectX ray tracing) and names the cards of the PC with their drivers | Update the graphics driver: an old one hides what a card can do. A card older than NVIDIA RTX 20, AMD RX 6000 or Intel Arc is not supported (see the GTX 10-Series entry in section 4). For ray tracing alone, `LEONIDA_ALLOW_NO_RT=1` runs anyway, expect a crash in 3D scenes. Under Wine/Proton, check `VKD3D_CONFIG` for `nodxr`. |
 | **`-2147483645`** | `0x80000003` | Engine breakpoint / assertion (`int3`) | Check the `+0x...` offset in `Leonida\data\7952987A\crashes.log` against **Section 3** below! (Usually missing `ttdb_graphics.ttpf` or custom `resolution` in `settings.ini`). |
 
 ---
@@ -27,10 +29,11 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
     ```
     *(Use `--mb 1024` on 8 GB cards.)* Verify it applied by running `& "C:\path\to\Leonida\bin\leonida.exe" nv-profile`.
   - Make sure **Resizable BAR** is enabled in BIOS and Windows **Hardware-Accelerated GPU Scheduling (HAGS)** is on.
+- **The card was lost once (since 2.2.0):** nothing to set. For the next runs, or a week, the log keeps what tells where it stood, and says so at the start (`one of the last runs lost the card: ...`, twice). Should it be lost again, attach the `zip-logs`: the report has a line for each list, `BEGUN BY THE CARD AND NOT FINISHED` on the one it stood in, and either `page fault at ...` or `no page fault`. Leave `LEONIDA_D3D12_DRED` unset for this. Only where that list is a very long one is a run with `LEONIDA_D3D12_DRED=1` (slow) the next step.
 - **NVIDIA, removal minutes into play with the shader heap already set:** the log line `no breadcrumbs (... 0x887A0004)` in older builds is *not* the reason (it only means device-removed data was off); the reason is the `0x887A0005` after it. To find which part of the layer goes with the removal, run one change at a time from a `cmd` window in the `Leonida` folder, each until it crashes or clearly outlasts the usual time:
   1. Enable `LEONIDA_D3D12_DRED=1` and confirm that `play.log` says `device-removed data on`. Attach that log, including the submission count, breadcrumbs and any fault address. If the breadcrumbs are `[]` and no address is reported, the cause is still unknown. On NVIDIA, include the shader heap size reported at startup.
   2. `set LEONIDA_BYTE_VIEWS=0` — buffer views by element instead of the 1.620 byte-offset views.
-  3. If `LEONIDA_SHADER_REPLACE` is set, unset it — no replacement shaders, the default (first start rebuilds the affected pipelines).
+  3. `set LEONIDA_SHADER_REPLACE=0` — no replacement shaders (first start rebuilds the affected pipelines).
   Then `series-s.cmd`. The first switch that makes the removal go away names the suspect. The log also names Windows' TDR settings (`TdrLevel`, `TdrDelay`, `TdrDdiDelay`), and warns when a GPU hang would freeze the PC or blue-screen it instead of ending the run with a device removal.
 - **On AMD GPUs (e.g., RX 6700 XT / 6900 XT / 7000 / 9000):**
   - Launch with **`series-s.cmd`** first (Series X mode allocates significantly larger heaps and ray-tracing pools).
@@ -43,7 +46,7 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
   1. When a buffer's `getDimensions` size query shared a uniform heap handle with the buffer's loads.
   2. When compiling pixel shader `cad3ecfdcdcf2a7d` (breakable-glass alpha prepass).
 - **Fix:**
-  1. On the [Releases page](https://git.leonida.now/leonida/mandy/releases), choose the newest **AMD Radeon [Test]** pre-release. Extract its Windows AMD **UPDATE** zip over your existing Leonida installation, or choose **FULL** for a fresh install. See [release channels](releases.md#channels).
+  1. On the [Releases page](https://git.getmandy.ch/Mandy/Mandy/releases), choose the newest **AMD Radeon [Test]** pre-release. Extract its Windows AMD **UPDATE** zip over your existing Leonida installation, or choose **FULL** for a fresh install. See [release channels](releases.md#channels).
   2. **Delete the entire `Leonida\cache` folder** (mandatory — otherwise previously cached DXIL before the translator fix will still be fed to `amdxc64.dll`!).
   3. Launch `series-s.cmd`.
   4. If a specific new shader hash still faults on an experimental AMD driver, you can skip it via `$env:LEONIDA_LEAVE_OUT = '<16-char-hex-hash>'`.
@@ -61,7 +64,7 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
   - On 8 GB cards and smaller, leonida plans with 512 MB less than the system's budget by default (`LEONIDA_VRAM_MARGIN_MB`; `play.log`: `card memory margin: ...`). Its effect is not measured yet.
 
 ### D. `Error: no replacement shaders: none of these folders exists`
-- **Cause:** A version before 2.1.0 without its `shader-replace` folder. Since 2.1.0 no shader is replaced unless `LEONIDA_SHADER_REPLACE` names a folder, and none is looked for; a `shader-replace` folder an older version left is not read and can be deleted.
+- **Cause:** A version before 2.1.0 without its `shader-replace` folder. Since then a missing folder is no error: the game reads the `shader-replace` folder beside `leonida.exe` when there is one and runs every shader as translated when there is none, which the log and the first start's lines warn about: ray traced shadows and reflections are missing then (`LEONIDA_SHADER_REPLACE=0` reads none on purpose; a folder it names must exist).
 - **Fix:** Update, or put the older version's whole package back. To run a source build's `target\release\leonida.exe` in place, see [Running a source build in place](../README.md#running-a-source-build-in-place) for the other runtime files.
 
 ### E. Command Prompt Opens and Closes Immediately
@@ -75,11 +78,35 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 - **Fix:** close other programs, or set the page file as in section C (**System managed size**, or at least 2× your physical RAM). Task Manager → **Performance** → **Memory** → **Committed** shows what is in use and the limit.
 - **Switch:** `LEONIDA_LOW_COMMIT_MB` sets the floor in MB (default `2048`); `0` turns the warning off.
 
+### G. On-screen warning: "The shaders could not be prepared" or "Drive ... is full"
+- **What it means:** the shaders the game needs are made before it starts, about 5 GB on the drive of the shader cache. That drive has not the room, so nothing was made, or not all: the game makes what it lacks while you play, and stutters at every start.
+- **Fix:** free the gigabytes the box names on that drive and restart the game: the shaders are then made before it, from where they were left. In the launcher the shader cache can also be put on another drive.
+- **With "after two tries":** the graphics driver could not make them. They are tried again after a driver update, or once the shader cache is cleared in the launcher.
+
+### H. On-screen warning: "The graphics card has stopped answering"
+- **What it means:** no picture has begun for ten seconds and the graphics card has not finished its work, or its driver holds the game: the last picture stays on the screen, often with the sound going on. It can come back, and the box goes then. If not, the game closes by itself after 30 seconds without a picture (`+0x23cf683` in section 3), or up to two and a half minutes while the driver makes room on a full card.
+- **Fix:** restart the game, update the graphics driver, and take off any overclock of the card. If it happens again, send the report: `play.log` says where the card stands (`card wait:`).
+- **Switch:** `LEONIDA_CARD_NOTICE=0` never shows it.
+
+### I. On-screen warning: "Your saves cannot be written" or "The shaders cannot be kept"
+- **What it means:** the folder named on the second line takes no file. Without the saves' folder, what you play is lost when the game closes; without the shaders', the game stutters at every start.
+- **Fix:** allow `leonida.exe` in your antivirus (in Windows Security, *Ransomware protection* blocks programs from the Documents folder), take the *Read-only* mark off the folder, or free some room on its drive.
+
+### J. "The game in this folder is version ..., and only version 1.0.2.1 works"
+- **What it means:** the game's executable is not the one of version 1.0.2.1 of the Xbox Series package, the only one leonida knows. Nothing was prepared. With *"it was changed, or it was not copied whole"* the package is the right one and `game_scarlett_master.exe` is not.
+- **Fix:** choose the folder of a copy of 1.0.2.1, or put the original executable back.
+
+### K. Sound that crackles only in the game
+Turn on **Steadier sound** in `F1` (Display) and restart the game. If it still crackles, send `play.log` from a few minutes
+of play: once a minute it says whether blocks of sound came late, whether the mix is over full scale or whether the
+playback device went without (`audio: the mix`, `audio: the last 60 s`), and at the start what kind of device Windows gave
+the game, on which bus and in what format (`audio: the playback device's own format`).
+
 ---
 
 ## 3. Diagnosing `exit -2147483645` (`0x80000003`) by Exact Crash Offset
 
-Whenever the game exits with **`-2147483645`**, open **`Leonida\data\7952987A\crashes.log`** in Notepad and look at `#0` at the end of the file:
+Whenever the game exits with **`-2147483645`**, open **`Leonida\data\7952987A\crashes.log`** in Notepad and look at `#0` at the end of the file. A line `the card was being waited for, for ... s` under the first one says that the graphics card had not finished its work for that long: look at Section 2A, not at the address.
 ```text
 leonida: unhandled exception 0x80000003 at leonida-image-b99f876b74d4a77f.dll+0x3e42541
 ```
@@ -94,8 +121,8 @@ Match the **`+0x...`** offset after `dll` to the table below:
 - **Exact Cause:** On older builds, changing `resolution` away from the console preset's native output size (`3840x2160` on `series-x.cmd`, `1920x1080` on `series-s.cmd`) asserted the UI render-target pool check at `+0x247af2d`. Current builds automatically patch the retail UI pool (`+0x247AD4A` / `+0x247AD45`) for supported presets (`2560x1440`, `1920x1080`, `1664x936`, `1280x720`, plus `3440x1440` and `5120x1440`), so this error now only triggers on older versions or unsupported custom dimensions.
 - **Fix:**
   1. Update to a recent build that supports `2560x1440` / `1440p`, `1920x1080` / `1080p`, `1664x936` / `936p`, and `1280x720` / `720p` on Series X, or delete `resolution = ...` from `Leonida\data\7952987A\settings.ini` to reset to console default.
-  2. You can also keep output resolution higher and lower **`Upscaler Scale`** in the `F1` menu (`Quality` / `Balanced` / `Performance`) to reduce internal rendering load.
-  3. For **21:9 / 32:9 Ultrawide**, use `resolution = 3440x1440` or `5120x1440` (or [VI-Ultrawide](https://github.com/outcome/VI-Ultrawide)).
+  2. You can also keep output resolution higher and lower the **Upscaling mode** in the `F1` menu (`Quality` / `Balanced` / `Performance`) to reduce internal rendering load.
+  3. For **21:9 / 32:9 Ultrawide**, leave `resolution` at `default` (the screen's own size) or choose a wide size; a size the game cannot be given is said in `play.log` (`resolution: … cannot be given to the game`) and another taken.
 
 ### `+0x2473e88` — Crashes Seconds After the First Frame, at a High Render Size
 - **Registers:** `rcx = 0x80000000`, `rax` above it (for example `0x975d0000`)
@@ -124,10 +151,16 @@ Match the **`+0x...`** offset after `dll` to the table below:
 - **Exact Cause:** The game could not set up your default playback device (it uses Windows spatial audio, `ISpatialAudioClient`, on it) and went on without an audio output. In that mode its audio mix takes the audio stream lock and returns without giving it back (a bug in the game that a console never reaches). The audio thread then waits on that lock forever, nothing empties the effect command buffers the game fills every tick, and the game breaks when one is full.
 - **Fix:** Fixed in leonida: the game's early return now goes through its own unlocking exit, so the game keeps running. It has no sound while it has no output, and the log says so (`audio: the title found no audio output it could use`); it may stay silent until the playback device changes or you restart the game. What may help: on the one PC where this was seen, the default playback device had never had its spatial sound set, and setting it once (**Settings → System → Sound → your device → Spatial sound → Windows Sonic for Headphones**, then back to **Off** if you like) made the game's setup succeed from then on. Which step of the setup failed there is not known.
 
+### `+0x3de5030` or `+0x4aad563` — Crashes as a Story Mission Begins or During One
+- **Seen on:** any card, with `0xC0000005`. `+0x3de5030` reads `0x2c` or `0x30`, mostly as the mission with the game console begins; `+0x4aad563` reads `0x8`.
+- **Exact Cause:** The game's own code reads through something that is not there: a script lets go of two handles it was started without, or a search among entities meets one without a model. Why they are missing is not known.
+- **Fix:** Since Leonida 2.2.0 both go on as the game does when there is nothing (`LEONIDA_SCRIPT_GUARD`, on). `play.log` says `script guard: went on past ...` when it happens. If a mission then stays stuck, load your save from before it and tell us, with `play.log` and `last-steps.txt`.
+
 ### `+0x2279daa` — Crashes Minutes Into Play at a Scripted Streaming Wait
 - **Seen on:** 6 GB and 8 GB cards with the streaming budget set well below the title's own.
 - **Exact Cause:** The title's own streaming deadlock check. During a scripted prestream (prologue, story transitions, heists) the game waits on its stream pool; when the pool is held full by a budget far below what the title is sized for (just under 4000 MB with `series-s.cmd`, just under 6000 MB with `series-x.cmd`), the queued loads stop moving and the title breaks. On cards under 10 GiB the budget is already lowered automatically to a third of the card's memory; a manual `stream_budget` can push it lower still. When a budget asked for at launch is refusing thousands of loads a minute, `play.log` says so once at WARN: `streamed memory: the title's budget of N MB was asked for at launch, and ... streamed loads were refused`.
-- **What helps (likely, not certain):**
+- **Fix:** Fixed in Leonida 2.2.0: after its `int3` the title's code returns as if nothing had happened (it stops for a debugger only), so the break is stepped over and the game goes on. `play.log` says `the title's frame-stall check stopped for a debugger`. A pool that is too small still loads late:
+- **What helps against late loads (and on an older version, likely, not certain):**
   1. Set the streaming budget in the launcher (or `stream_budget` in the `F1` menu) to default; never below the automatic value.
   2. On 6–8 GB cards use `series-s.cmd` and lower **Texture Detail** in `F1` rather than `stream_budget`.
   3. If the card has room (the `card memory` line of `play.log` below its budget), raise `stream_budget` a few hundred MB above the automatic value.
@@ -149,9 +182,9 @@ Match the **`+0x...`** offset after `dll` to the table below:
   - If the screen stays grey/black for minutes with audio playing but no picture ever appearing (no logos, no menu), that is a different fault — attach `zip-logs` (see How to Report a Bug Properly below) instead of deleting the cache.
 - **1440p Monitor Shows a White Picture in Borderless Fullscreen on `series-x.cmd`:**
   - Known quirk when stretching a `3840x2160` Series X swapchain borderless over certain `2560x1440` displays (opening the pause menu temporarily restores it). Borderless is the default start, so this can show without pressing anything.
-  - **Workaround:** Play in a window (Windows DWM scales it cleanly without white-out): press `Alt+Enter`, pick it in **`F1` → `Window mode`** (both are kept for the next start), or set `LEONIDA_DISPLAY_MODE=windowed`. Or run `series-s.cmd`.
+  - **Workaround:** Play in a window (Windows DWM scales it cleanly without white-out): press `Alt+Enter`, pick it in **`F1` → Display → `Display mode`** (both are kept for the next start), or set `LEONIDA_DISPLAY_MODE=windowed`. Or run `series-s.cmd`.
 - **Missing Voices / Audio During Phone Calls:**
-  - **Fixed in [`v2026.12.05-enhanced-v5`](https://git.leonida.now/leonida/mandy/releases/latest)+** — ported full `DECODE_CONVERT_OPUS` and `CONVERT_PCM` sample-rate conversion (`xapu.dll`) along with XMA2 overlap-buffer carry/resume (`acphal.dll` / `leonida-formats`). Replace `Leonida\bin\leonida.exe` with the latest release.
+  - **Fixed in [`v2026.12.05-enhanced-v5`](https://git.getmandy.ch/Mandy/Mandy/releases/latest)+** — ported full `DECODE_CONVERT_OPUS` and `CONVERT_PCM` sample-rate conversion (`xapu.dll`) along with XMA2 overlap-buffer carry/resume (`acphal.dll` / `leonida-formats`). Replace `Leonida\bin\leonida.exe` with the latest release.
   - *(Note: if the caller icon or subtitles shimmer/flicker while FSR Frame Generation is enabled, try toggling **Frame Generation: Off** in `F1`.)*
 - **Windows Defender Flagging `leonida.exe` / `leonida.zip`:**
   - False positive: `leonida.exe` is an unsigned Rust compatibility layer that maps and patches an Xbox PE executable in memory, which triggers generic heuristic detections. Full GPL-3.0 source is in this repository if you prefer to audit and run `cargo build --release -p leonida` yourself.
@@ -159,9 +192,9 @@ Match the **`+0x...`** offset after `dll` to the table below:
   - The game heavily uses DirectX 12 Ultimate features (Shader Model 6.6, hardware ray tracing / DXR, tiled resources). Cards without DXR / SM 6.6 (GTX 10-series, GTX 16-series) are not supported by Leonida's GPU layer. If `logs/play.log` reports `host GPU has no mesh shaders (or no shader model 6.6)`, the host cannot create the affected translated mesh-shader pipeline; missing geometry or black areas can therefore be a hardware-capability limitation, not damaged game textures. Reinstalling the game or clearing its texture cache cannot add these D3D12 features.
   - On a card with no DXR at all (tier 0.0, e.g. GTX 1650) leonida stops when it makes its GPU device: `play.log` shows `host device: unsupported GPU`, and leonida exits with code 78. `LEONIDA_ALLOW_NO_RT=1` starts the title anyway, without host ray tracing; it is expected to stall or crash once 3D gameplay begins. A tier 1.0 card (e.g. GTX 1660) runs with a `host device: DXR tier 1.0` warning: host ray tracing stays off, so indirectly lit places are dark. Under Wine/Proton the tier comes from vkd3d-proton: make sure `VKD3D_CONFIG` has no `nodxr`.
 - **Linux / Proton (`vkd3d-proton`):**
-  - Use the **Linux/Proton release zip** and the `linux/` scripts inside it (see `README-LINUX.txt` in the zip) — do not use `configure.cmd`/`series-x.cmd` on Linux (Windows PowerShell wrappers). Scripts are pure LF.
-  - Black world/models but UI fine on Linux = Wine's stub `d3dcompiler_47.dll`: run `linux/setup.sh` (installs Microsoft's real one) or `winetricks -q d3dcompiler_47`.
-  - **NVIDIA GPUs with 12 GB VRAM running Series X:** if card memory is exhausted while entering the world, try `LEONIDA_WINE_NO_SPARSE=0` for one run (export it in the shell before starting `linux/run.sh`). This restores reserved/tiled buffers; one RTX 5070 12 GB A/B report measured about 0.2–0.6 GiB less whole-card use ([#897](https://git.leonida.now/leonida/mandy/issues/897)). Treat this as a per-system workaround, not a new default: `LEONIDA_WINE_NO_SPARSE=1` remains the NVIDIA Wine default to avoid a known Proton/vkd3d-proton GPU-VA mapping failure (`intermapRegisterDmaMapping`). If that failure appears, switch back to `1`.
+  - There is no Linux package and no `linux/` folder any more: the releases hold the Windows launcher and `mandy-win64.zip` alone, and nobody of the project plays on Linux. What follows is from players who ran earlier versions under Proton; none of it was tried on 2.2.0.
+  - Black world/models but UI fine on Linux = Wine's stub `d3dcompiler_47.dll`: `winetricks -q d3dcompiler_47` installs Microsoft's own.
+  - **NVIDIA GPUs with 12 GB VRAM running Series X:** if card memory is exhausted while entering the world, try `LEONIDA_WINE_NO_SPARSE=0` for one run (export it in the shell the game is started from). This restores reserved/tiled buffers; one RTX 5070 12 GB A/B report measured about 0.2–0.6 GiB less whole-card use (#897 of the earlier forge). Treat this as a per-system workaround, not a new default: `LEONIDA_WINE_NO_SPARSE=1` remains the NVIDIA Wine default to avoid a known Proton/vkd3d-proton GPU-VA mapping failure (`intermapRegisterDmaMapping`). If that failure appears, switch back to `1`.
   - **AMD RDNA 2 / RADV warm-cache corruption (`#732`):** `LEONIDA_PIPELINE_BLOBS=0` is no longer read (compiled pipelines are always kept as files): if cached blobs are suspected, close leonida and delete `cache\pipelines\blobs-*` (the next start's first start makes them again).
   - **AMD RADV copy queue (opt-in, `#498`):** set `LEONIDA_RADV_TRANSFER_QUEUE=1` (or `RADV_EXPERIMENTAL=transfer_queue`) on Mesa RADV — reported ~2x frame-time improvement on RX 7900 XTX.
   - `Unable to read VR Path Registry ... openvrpaths.vrpath` (`#472`) is harmless on non-VR setups — do not install SteamVR; inspect earlier `play.log` lines for the actual error.
@@ -179,6 +212,12 @@ Match the **`+0x...`** offset after `dll` to the table below:
   - The precompile before the title (`leonida first-start`, `leonida warm`) passes over the pipelines it made for this translation and driver (`warm-done.txt`) whose compiled file is on disk (`cache\pipelines\blobs-...\`, or under `LEONIDA_PIPELINE_CACHE_DIR`). A new driver or translation setting makes the first start run again, and so do pipelines the game met while playing that are not made yet, and a change of the replacement shaders (`bin\shader-replace`, which a package update changes, or `LEONIDA_SHADER_REPLACE`); a new leonida build does only when it changes how compiled pipelines are named. `LEONIDA_LEAVE_OUT`, `LEONIDA_SKIP_PIPELINES`, `LEONIDA_NVIDIA_SHADOW_REPLACE` and `LEONIDA_AMD_GLASS_PREPASS` do not: a pipeline they change or let back in that has no compiled file yet is compiled in the game at its first use, once. Under Wine, a change of `VKD3D_CONFIG` or `VKD3D_DISABLE_EXTENSIONS` does not either, and it can make vkd3d-proton refuse the compiled files: each pipeline is then compiled in the game at its first use, once per change. At the end of a run `play.log` says `pipeline misses this run:` with how many the game compiled and the first by name. To make the first start go over the whole list again, close leonida and delete `recipes-done.txt` and `warm-done.txt` in `cache\pipelines\`. Do not delete the rest of `cache\` for this.
 - **Stuck in First-Person View After an Update:**
   - It's a saved setting, not your save file: press **F7** to toggle it back, or set `first_person = off` in `data\7952987A\settings.ini` (F1 → Controls → *First-person view* also shows its state). An accidental F7 press is the usual cause.
+- **Shadows, Reflections or Other Effects Missing After the Upscaler or Its Quality Was Changed in Play:**
+  - For some seconds the card holds the pictures of both sizes. What Windows refused then (`no host texture` with `0x8007000E` in `play.log`) stayed missing up to 2.1.4: start the game again. Since 2.2.0 it is asked for again until there is room (`host textures: those refused for want of memory are there`). Best is still to choose the quality before playing.
+- **Characters' Faces or Whole Effects Missing in Every Run, `not made: listed in warm-bad.txt` in `play.log`:**
+  - The driver's compiler ended while the first start made those pipelines, twice, and they were left out for good, even with a new driver. Since 2.2.0 a new driver, a new version, or the update to 2.2.0 itself has them tried again. Before: close leonida and delete `cache\pipelines\warm-bad.txt`.
+- **XeSS Frame Generation Goes Back and Forth Between "FG idle" and 2x:**
+  - 2.1.2 to 2.1.4, fixed in 2.2.0. Before: `LEONIDA_XEFG_KEEP_INPUTS=0` in the launcher's **Options passed to the game**.
 - **Pixelated / Blocky Shadows (Worse Above 1080p):**
   - Try in order: in-game RT Local Shadows on **Low**, `series-s.cmd` (its shadow setup differs), and F1 *Texture detail* at full. If the blocks appear only while pipelines are still compiling at launch and clear after a minute, that's pipeline warm-up, not settings. Still blocky afterwards? Attach `zip-logs` — we need the first `refused`/`dropped` lines.
   - **NVIDIA sun-shadow workaround (e.g. RTX 3080 Ti, Series X & S):** if coarse square shadow blocks persist on sunlit surfaces, set `directional_screen_space_shadow_quality = 0`, `rt_directional_shadows = low`, and `shadow_soft_shadows = low` in `data\7952987A\settings.ini`.
@@ -198,14 +237,14 @@ If your issue isn't solved above, bundle your logs with the following steps. The
    & "C:\path\to\Leonida\bin\leonida.exe" zip-logs
    ```
 2. Find the generated `leonida-logs-<timestamp>.zip` inside **`Leonida\logs\`**.
-3. Open a new issue at **[git.leonida.now/leonida/mandy/issues](https://git.leonida.now/leonida/mandy/issues)** and attach:
+3. Open a new issue at **[git.getmandy.ch/Mandy/Mandy/issues](https://git.getmandy.ch/Mandy/Mandy/issues)** and attach:
    - The `leonida-logs-*.zip` file
    - Your **GPU model + VRAM**, **driver version**, **CPU**, and **RAM** (builds that print the header below already have them in the log)
    - Whether you launched **`series-s.cmd`** or **`series-x.cmd`**
 
 The `.bat` launchers from `docs/launchers` run `zip-logs` by themselves when the game ends with a code other than `0`, and print the zip's path before the window closes.
 
-**What the zip holds:** every `*.log` and `*.txt` in `logs\` and `bin\logs\`, `options.ini`, `BUILD.txt`, `controls.ini`, each title's `crashes.log` and `settings.ini`, and the text files beside the compiled pipelines (`early-pipelines.txt`, `slow-pipelines.txt`, `warm-bad.txt`, `recipes-done.txt`, `recipes-missing.txt`, `library-failed.txt`, `pipeline-tags.txt`, under `cache/pipelines/` in the zip). Compiled pipelines, saves and Aftermath dumps are not included.
+**What the zip holds:** every `*.log` and `*.txt` in `logs\` and `bin\logs\`, `options.ini`, `BUILD.txt`, `controls.ini`, each title's `crashes.log`, `settings.ini` and `last-steps.txt` (what the last four runs did last, and how each ended), and the text files beside the compiled pipelines (`early-pipelines.txt`, `slow-pipelines.txt`, `warm-bad.txt`, `recipes-done.txt`, `recipes-missing.txt`, `library-failed.txt`, `pipeline-tags.txt`, under `cache/pipelines/` in the zip). Compiled pipelines, saves and Aftermath dumps are not included.
 
 ### What the first lines of `play.log` say
 

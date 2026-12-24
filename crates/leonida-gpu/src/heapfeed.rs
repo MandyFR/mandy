@@ -885,6 +885,80 @@ fn in_place_copy_wide(card: &crate::cardwrite::CardBytes, at: usize, src: usize,
     card.write_known_wide(at, src, len)
 }
 
+/// A flip's bytes under this are written where they are told of: waking a
+/// thread costs as much.
+const BESIDE_LEAST: usize = 128 << 10;
+
+/// The frame heaps' ranges `(address, bytes)` the title's write-back did not
+/// have, final at the flip: [`written`] of each. With `LEONIDA_FED_FLIP_BESIDE`
+/// and the heap written with no lock, a thread of the layer's writes them and
+/// the flip goes on: the title's update thread makes it with the render thread
+/// idle, which is told to go on right after.
+///
+/// Each range is in the count of writes in flight before this returns, so the
+/// next submission waits for it as for any other ([`before_lists`]), and a
+/// change of the card's own ranges too. Its bytes are read a little later than
+/// they were: they are final, and the title comes back to that buffer some
+/// flips on, behind submissions that waited.
+pub fn written_at_flip(ranges: &[(usize, usize)]) {
+    let stop = RANGE[1].load(Ordering::Acquire) as usize;
+    let bytes: usize = ranges.iter().map(|r| r.1).sum();
+    if stop != 0
+        && bytes >= BESIDE_LEAST
+        && on()
+        && crate::perf_flags::fed_flip_beside()
+        && let Some(card) = UNLOCKED.get()
+        && let Some(writer) = flip_writer()
+    {
+        let start = RANGE[0].load(Ordering::Acquire) as usize;
+        let ranges = ranges.iter().map(|&(a, len)| (a.max(start), a.saturating_add(len).min(stop))).filter(|r| r.0 < r.1);
+        leave_to(writer, &IN_FLIGHT, ranges, move |guard, from, to| {
+            let noted = crate::cardzones::times().then_some(NOTES);
+            let light = LIGHT.load(Ordering::Relaxed).then_some(&LIGHT_COUNTS);
+            let wide = WIDE.load(Ordering::Relaxed);
+            with_cards_own_here(|own| write_unlocked(card, guard, noted, light, wide, own, start, from, to, Event::Flip));
+        });
+        return;
+    }
+    for &(address, len) in ranges {
+        written(address, len, Event::Flip);
+    }
+}
+
+type Work = Box<dyn FnOnce() + Send>;
+
+/// `ranges` left to `writer`'s thread, each entered in `flight` here first:
+/// `land` writes one and lets its place in the count go. A writer that is gone
+/// is stood in for by this thread.
+fn leave_to(
+    writer: &std::sync::mpsc::Sender<Work>,
+    flight: &'static WritesInFlight,
+    ranges: impl Iterator<Item = (usize, usize)>,
+    land: impl Fn(InFlightGuard, usize, usize) + Send + 'static,
+) {
+    let entered: Vec<(InFlightGuard, usize, usize)> = ranges.map(|(from, to)| (flight.enter(), from, to)).collect();
+    let work: Work = Box::new(move || entered.into_iter().for_each(|(guard, from, to)| land(guard, from, to)));
+    if let Err(std::sync::mpsc::SendError(work)) = writer.send(work) {
+        work();
+    }
+}
+
+/// The thread that writes them, made at the first flip that has some; `None`:
+/// there could be none.
+fn flip_writer() -> Option<&'static std::sync::mpsc::Sender<Work>> {
+    static WRITER: OnceLock<Option<std::sync::mpsc::Sender<Work>>> = OnceLock::new();
+    WRITER
+        .get_or_init(|| {
+            let (writer, work) = std::sync::mpsc::channel::<Work>();
+            let serve = crate::ending::waited_for(move || {
+                crate::host::frame_thread();
+                work.into_iter().for_each(|work| work());
+            });
+            std::thread::Builder::new().name("leonida-flip".into()).spawn(serve).ok().map(|_| writer)
+        })
+        .as_ref()
+}
+
 /// Whether an enqueue's announcements are to be handed over as one batch
 /// ([`written_all`]): false until the heap is made that way, and the hooks
 /// then announce one by one, as without the switch.
@@ -2705,12 +2779,39 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
     cards_own_into(&FEED, &IN_FLIGHT, || UNLOCKED.get().is_some(), joined);
 }
 
+/// `LEONIDA_FED_SAME_CARDS`, asked by [`cards_own_into`] at each flip.
+fn same_cards_pass() -> bool {
+    #[cfg(test)]
+    if let Some(on) = SAME_CARDS_PASS.get() {
+        return on;
+    }
+    crate::perf_flags::fed_same_cards()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What a test has [`same_cards_pass`] say on its thread.
+    static SAME_CARDS_PASS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// [`cards_own`] of `lock`'s feed, the ranges `joined` (sorted and
 /// apart). `unlocked`, asked under the lock: whether announcements write
 /// with no lock of the feed's ([`Mode::unlocked`]).
+///
+/// The flip tells them at every frame, and they are the same from one to the
+/// next: the title places the buffers of its heaps once. Nothing is published
+/// then and nobody waited for: what the wait below keeps apart is a write
+/// planned with ranges that are not the card's any more, and there is none.
+/// (What was published last is what the feed holds: [`fill`] publishes it
+/// before the first writer without the lock, each change here after.) It
+/// waited for every write of the heap in flight, whose ever, with the title's
+/// render thread idle until the flip was over.
 fn cards_own_into(lock: &'static Mutex<Feed>, flight: &'static WritesInFlight, unlocked: impl FnOnce() -> bool, joined: Vec<(usize, usize)>) {
     let unlocked = {
         let mut feed = Held(lock.lock().unwrap_or_else(|e| e.into_inner()));
+        if feed.cards_own == joined && same_cards_pass() {
+            return;
+        }
         // Asked under the lock, where the first fill decides it: a change
         // that waited for that fill's lock sees what it decided.
         let unlocked = unlocked();
@@ -3779,7 +3880,7 @@ pub(crate) fn line(frames: f64) {
         Event::Layer,
     ]
     .map(e);
-    tracing::debug!(
+    let said = || format!(
         "the fed graphics heap per frame: ranges taken (MB), copied or written in place, at cache write-backs {:.1} ({:.2}), the frame heaps' flip \
          {:.1} ({:.2}), transient releases {:.1} ({:.2}), transient kicks {:.1} ({:.2}), retired transient pages still held at an \
          enqueue {:.1} ({:.2}), the material constants {:.1} \
@@ -3812,6 +3913,12 @@ pub(crate) fn line(frames: f64) {
         n(c[HELD_NS]) / 1e3,
         n(c[FAULTED]),
     );
+    // (Which announcement carries the bytes, beside `crate::betweenruns`' line.)
+    if crate::phasestats::on() {
+        tracing::info!("{}", said());
+    } else {
+        tracing::debug!("{}", said());
+    }
     lie_line(frames);
 }
 
@@ -5773,6 +5880,102 @@ mod tests {
         cards_own_into(&LOCK, &FLIGHT, || false, Vec::new());
         drop(held);
         cards_published(&[]);
+    }
+
+    /// A flip's ranges left to a thread: the flip goes on at once, a
+    /// submission's lists wait until all of them have landed, and what landed
+    /// is what the flip told of, the card's own left out.
+    #[test]
+    fn the_flips_ranges_written_beside_are_there_before_the_lists() {
+        static FLIGHT: WritesInFlight = WritesInFlight::new();
+        static AT: AtomicBool = AtomicBool::new(false);
+        static GO: AtomicBool = AtomicBool::new(false);
+        static MET_IT: AtomicBool = AtomicBool::new(false);
+        let _counted = counted();
+        let title: &'static [u8] = leaked(3 * 8192, |i| (i * 7 + i / 256 + 1) as u8);
+        let (card, bytes) = a_card(3 * 8192);
+        let start = title.as_ptr() as usize;
+        let own = [(start + 9000, start + 9100)];
+        let (writer, work) = std::sync::mpsc::channel::<Work>();
+        let serving = std::thread::spawn(move || work.into_iter().for_each(|work| work()));
+        let ranges = [(start + 100, start + 8000), (start + 8192, start + 16000), (start + 20000, start + 20001)];
+        leave_to(&writer, &FLIGHT, ranges.into_iter(), move |guard, from, to| {
+            stopped(&AT, &GO);
+            write_unlocked(card, guard, None, None, false, &own, start, from, to, Event::Flip);
+        });
+        // (The flip is back here, with nothing written.)
+        assert!(until(|| AT.load(Ordering::SeqCst)));
+        assert!(bytes.iter().all(|&b| b == 0xAA));
+        let lists = std::thread::spawn(|| {
+            lists_met(&FLIGHT, true, true);
+            MET_IT.store(true, Ordering::SeqCst);
+        });
+        assert!(until(|| FLIGHT.waiters.load(Ordering::SeqCst) == 1), "the lists wait");
+        assert!(!MET_IT.load(Ordering::SeqCst));
+        GO.store(true, Ordering::SeqCst);
+        lists.join().unwrap();
+        let landed = |i: usize| ranges.iter().any(|&(a, b)| (a..b).contains(&(start + i))) && !(own[0].0..own[0].1).contains(&(start + i));
+        for (i, &byte) in bytes.iter().enumerate() {
+            assert_eq!(byte, if landed(i) { title[i] } else { 0xAA }, "byte {i}");
+        }
+        assert!(!FLIGHT.any(0) && !FLIGHT.any(1));
+        // With its thread gone the flip writes them itself.
+        drop(writer);
+        serving.join().unwrap();
+        let (gone, _) = std::sync::mpsc::channel::<Work>();
+        static HERE: AtomicUsize = AtomicUsize::new(0);
+        leave_to(&gone, &FLIGHT, [(1, 2), (3, 4)].into_iter(), |guard, _, _| {
+            drop(guard);
+            HERE.fetch_add(1, Ordering::SeqCst);
+        });
+        assert_eq!(HERE.load(Ordering::SeqCst), 2);
+        assert!(!FLIGHT.any(0) && !FLIGHT.any(1));
+    }
+
+    /// The ranges told again as they are: the flip goes on with a write in
+    /// flight, publishes nothing, and writers go on by the same ranges. Other
+    /// ranges still wait for it, and so do the same ones as it was before.
+    #[test]
+    fn the_same_ranges_told_again_wait_for_nobody() {
+        static LOCK: Mutex<Feed> = Mutex::new(Feed::empty());
+        static FLIGHT: WritesInFlight = WritesInFlight::new();
+        static DONE: AtomicUsize = AtomicUsize::new(0);
+        let _counted = counted();
+        SAME_CARDS_PASS.set(Some(true));
+        let own = vec![(64, 128), (256, 512)];
+        cards_own_into(&LOCK, &FLIGHT, || true, own.clone());
+        let (generation, epoch) = (CARDS_GEN.load(Ordering::SeqCst), FLIGHT.epoch.load(Ordering::SeqCst));
+        let writing = FLIGHT.enter();
+        for _ in 0..3 {
+            cards_own_into(&LOCK, &FLIGHT, || true, own.clone());
+        }
+        assert_eq!(CARDS_GEN.load(Ordering::SeqCst), generation, "nothing published");
+        assert_eq!(FLIGHT.epoch.load(Ordering::SeqCst), epoch, "nothing waited for");
+        assert_eq!(with_cards_own_here(|own| own.to_vec()), own);
+        // Another range, then the same one as before the switch: each on a
+        // thread of its own, which the write in flight holds.
+        let changed = own.clone();
+        let waits = |same: bool, ranges: Vec<(usize, usize)>| {
+            std::thread::spawn(move || {
+                SAME_CARDS_PASS.set(Some(same));
+                cards_own_into(&LOCK, &FLIGHT, || true, ranges);
+                DONE.fetch_add(1, Ordering::SeqCst);
+            })
+        };
+        let first = waits(true, vec![(64, 128)]);
+        assert!(until(|| FLIGHT.waiters.load(Ordering::SeqCst) == 1), "a change waits");
+        assert_eq!((DONE.load(Ordering::SeqCst), LOCK.lock().unwrap().cards_own.clone()), (0, vec![(64, 128)]));
+        drop(writing);
+        first.join().unwrap();
+        let writing = FLIGHT.enter();
+        let again = waits(false, vec![(64, 128)]);
+        assert!(until(|| FLIGHT.waiters.load(Ordering::SeqCst) == 1), "off: the same ranges wait too");
+        assert_eq!(DONE.load(Ordering::SeqCst), 1);
+        drop(writing);
+        again.join().unwrap();
+        assert_ne!(with_cards_own_here(|own| own.to_vec()), changed);
+        cards_published(&[]);
+        SAME_CARDS_PASS.set(None);
     }
 
     /// Writes leave the lock only where the heap is written in place, it

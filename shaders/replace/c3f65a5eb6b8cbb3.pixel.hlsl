@@ -134,7 +134,9 @@ void frag_main()
     uint _58 = uint(gl_FragCoord.x);
     uint _59 = TEXCOORD_3 * 136u;
     uint _61 = _59 + 12u;
-    uint _74 = asuint(asfloat(_27.Load<uint>((((_55 >> 5u) << 2u) >> 2u) * 4 + 0)));
+    // B +0 and +32 are adjacent entries in the host slot list.
+    uint2 recordSlots = _27.Load2((_55 >> 5u) << 2u);
+    uint _74 = recordSlots.x;
     bool _78 = (_74 >> 31u) != 0u;
     uint _92 = _78 ? (_74 << 4u) : asuint(asfloat(_31.Load<uint>(((min(_74, 2097151u) << 2u) >> 2u) * 4 + 0)));
     uint _93 = _61 + _92;
@@ -159,7 +161,7 @@ void frag_main()
     uint _169 = _166 ? (_164 << 4u) : 0u;
     uint _170 = min((_166 ? HEAP_VIEW_SLOT : _164), NULL_SLOT);
     uint _189 = asuint(asfloat(heap_bab(_170).Load<uint>((min((_169 + ((_153 + 12u) & 4294967292u)), 2147483584u) >> 2u) * 4 + 0)));
-    uint _199 = asuint(asfloat(_27.Load<uint>(((((_55 + 32u) >> 5u) << 2u) >> 2u) * 4 + 0)));
+    uint _199 = recordSlots.y;
     bool _201 = (_199 >> 31u) != 0u;
     uint _204 = min((_201 ? HEAP_VIEW_SLOT : _199), NULL_SLOT);
     uint _214 = _201 ? (_199 << 4u) : asuint(asfloat(_31.Load<uint>(((min(_199, 2097151u) << 2u) >> 2u) * 4 + 0)));
@@ -237,9 +239,11 @@ void frag_main()
             uint _3671;
             if (_314 <= _313)
             {
-                uint slot_b60 = min(asuint(asfloat(_27.Load<uint>(((((_55 + 96u) >> 5u) << 2u) >> 2u) * 4 + 0))), NULL_SLOT);
-                uint slot_b80 = min(asuint(asfloat(_27.Load<uint>(((((_55 + 128u) >> 5u) << 2u) >> 2u) * 4 + 0))), NULL_SLOT);
-                uint slot_b40 = min(asuint(asfloat(_27.Load<uint>(((((_55 + 64u) >> 5u) << 2u) >> 2u) * 4 + 0))), NULL_SLOT);
+                // Type 0 never writes B +64. Leave that slot separate for dead-code elimination.
+                uint2 writeSlots = min(_27.Load2(((_55 + 96u) >> 5u) << 2u), NULL_SLOT);
+                uint slot_b60 = writeSlots.x;
+                uint slot_b80 = writeSlots.y;
+                uint slot_b40 = min(_27.Load(((_55 + 64u) >> 5u) << 2u), NULL_SLOT);
                 uint _316 = _59 + _92;
                 uint _320 = min(((_316 < _92) ? _59 : _316), 2147483584u) >> 2u;
                 float3 _332 = asfloat(heap_bab(_96).Load3(_320 * 4));
@@ -1037,9 +1041,10 @@ void frag_main()
             uint _2021 = uint(min(31.0f, _2006));
             if (_2021 <= _2020)
             {
-                uint slot_b60 = min(asuint(asfloat(_27.Load<uint>(((((_55 + 96u) >> 5u) << 2u) >> 2u) * 4 + 0))), NULL_SLOT);
-                uint slot_b80 = min(asuint(asfloat(_27.Load<uint>(((((_55 + 128u) >> 5u) << 2u) >> 2u) * 4 + 0))), NULL_SLOT);
-                uint slot_b40 = min(asuint(asfloat(_27.Load<uint>(((((_55 + 64u) >> 5u) << 2u) >> 2u) * 4 + 0))), NULL_SLOT);
+                uint3 writeSlots = min(_27.Load3(((_55 + 64u) >> 5u) << 2u), NULL_SLOT);
+                uint slot_b40 = writeSlots.x;
+                uint slot_b60 = writeSlots.y;
+                uint slot_b80 = writeSlots.z;
                 uint _2023 = _1973 * 136u;
                 uint _2024 = _2023 + _92;
                 uint _2028 = min(((_2024 < _92) ? _2023 : _2024), 2147483584u) >> 2u;

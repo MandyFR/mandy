@@ -96,6 +96,16 @@ pub fn cache_dir_at(dir: &Path) -> Result<PathBuf> {
     Ok(dir)
 }
 
+/// Writes a file in `dir`, which is made if it is not there, and takes it away: whether the folder takes one, which
+/// only a write tells (read only, a full drive, an antivirus).
+pub fn try_write(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let file = dir.join(format!(".write-test-{}", std::process::id()));
+    let written = std::fs::write(&file, b"whether this folder takes files; safe to delete\n");
+    let _ = std::fs::remove_file(&file);
+    written
+}
+
 /// `%LOCALAPPDATA%/leonida/<name>` (elsewhere the XDG or home cache).
 fn default_dir(name: &str) -> Result<PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA")

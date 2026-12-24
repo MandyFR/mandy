@@ -172,10 +172,29 @@ impl Marks {
     }
 }
 
+/// `LEONIDA_SKIP_TITLE_CLWB` (on; `0` turns it off): the title's loop over the
+/// cache lines of a range it hands to the card is not run while the heap is
+/// fed ([`written_back`]).
+fn skips_the_loop() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| leonida_core::switch::on_by_default("LEONIDA_SKIP_TITLE_CLWB"))
+}
+
+/// What `xmem_cache_writeback_range(address, len)` returns: the address of the
+/// range's last byte, made by its first instruction, with no carry noticed.
+const fn last_byte(address: usize, len: usize) -> u64 {
+    address.wrapping_add(len).wrapping_sub(1) as u64
+}
+
 /// In place of `xmem_cache_writeback_range(address, len)`: the range is
 /// final; a range from the current base of a heap the job writes back is
 /// the job's (no other writer starts there), and its end is that heap's
-/// mark. Then the function.
+/// mark. Then the function, unless [`skips_the_loop`]: it does nothing but
+/// write each cache line of the range back to memory, which hands the
+/// processor's lines to the console's card. Here the range is ordinary memory
+/// whose bytes the feed was just told of: no later read finds anything else,
+/// nothing waits for the loop, and it passes over three frame heaps and the
+/// pool's region at every frame.
 extern "system" fn written_back(address: usize, len: usize) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize, usize) -> u64 = unsafe { original(WRITEBACK) };
@@ -193,6 +212,10 @@ extern "system" fn written_back(address: usize, len: usize) -> u64 {
             if base != 0 && base == address {
                 MARKS.job_wrote(i, base, address + len);
             }
+        }
+        // (Asked again: a range the feed cannot take turns it off for good.)
+        if skips_the_loop() && heapfeed::on() {
+            return last_byte(address, len);
         }
     }
     original(address, len)
@@ -214,7 +237,7 @@ extern "system" fn flipping() -> u64 {
         // SAFETY: the table's globals of this image; the flip runs on the
         // update thread with the render thread idle, so each heap's base and
         // cursors are those of the ending frame.
-        unsafe { flip_ranges(t, *image) };
+        leonida_gpu::betweenruns::at_flip(|| unsafe { flip_ranges(t, *image) });
         let flips = FLIPS.fetch_add(1, Ordering::Relaxed) + 1;
         if flips % FLIPS_PER_LINE == 0 {
             print_seen();
@@ -236,9 +259,10 @@ const FRAME_HEAP_BUFFERS: [[&str; 3]; 6] = [
 
 /// # Safety
 /// `t` is the table of the image at `image`, whose frame heaps and pool are
-/// laid out.
-unsafe fn flip_ranges(t: &HeapEvents, image: usize) {
+/// laid out. The answer: the bytes of the frame heaps told of here.
+unsafe fn flip_ranges(t: &HeapEvents, image: usize) -> u64 {
     let f = &t.frame_heaps;
+    let mut told = Vec::with_capacity(f.written_back.len());
     for (i, &heap) in f.written_back.iter().enumerate() {
         // SAFETY: by the contract, eight bytes per heap each; the state's
         // low dword is the bottom cursor.
@@ -251,9 +275,10 @@ unsafe fn flip_ranges(t: &HeapEvents, image: usize) {
         let start = MARKS.job_end(i, base).unwrap_or(base);
         let end = base + (state as u32) as usize;
         if base != 0 && end > start {
-            heapfeed::written(start, end - start, Event::Flip);
+            told.push((start, end - start));
         }
     }
+    heapfeed::written_at_flip(&told);
     let mut cards = Vec::with_capacity(f.cards.len() * f.buffer_slots);
     for &heap in &f.cards {
         // SAFETY: by the contract, a u32 per heap each and the heap's
@@ -297,6 +322,7 @@ unsafe fn flip_ranges(t: &HeapEvents, image: usize) {
     let (pool, bytes) = unsafe { (global::<usize>(image + tp.pool_base), global::<u64>(image + tp.pool_size) as usize) };
     heapfeed::transient_pool((pool, pool + bytes));
     heapfeed::flipped();
+    told.iter().map(|r| r.1 as u64).sum()
 }
 
 /// The line of what the detours saw ([`SEEN`]).
@@ -1625,7 +1651,7 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
     for (name, f, hook, row) in detours {
         // SAFETY: the table is for this exact image (its hash), mapped at
         // `base`, and no title code runs yet.
-        match unsafe { leonida_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, &ORIGINALS[row]) } {
+        match unsafe { leonida_loader::detour(base + f.rva, &f.entry, f.rip_relative, hook, &ORIGINALS[row]) } {
             Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (heap events)", f.rva),
             Err(e) => {
                 tracing::warn!(
@@ -1644,7 +1670,7 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
         let f = &e.hit_record;
         // SAFETY: as above.
         match unsafe {
-            leonida_loader::detour(base + f.rva, f.entry, f.rip_relative, hit_record_built as *const () as usize, &ORIGINALS[HIT_RECORD])
+            leonida_loader::detour(base + f.rva, &f.entry, f.rip_relative, hit_record_built as *const () as usize, &ORIGINALS[HIT_RECORD])
         } {
             Ok(()) => tracing::debug!("hook: the hit records' builder at title+{:#x} (material tables' slots)", f.rva),
             Err(e) => tracing::debug!("hook: the hit records' builder at title+{:#x} not placed: {e}", f.rva),
@@ -1662,6 +1688,15 @@ mod tests {
     thread_local! {
         static WRITTEN: RefCell<Vec<(usize, usize, Event)>> = const { RefCell::new(Vec::new()) };
         static TOOK: RefCell<Vec<(u64, u64)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    #[test]
+    fn the_loop_left_out_returns_what_it_returned() {
+        assert_eq!(last_byte(0x2_4000_0000, 0x1000), 0x2_4000_0FFF);
+        assert_eq!(last_byte(0x2_4000_003F, 2), 0x2_4000_0040);
+        // No bytes: the one before the address.
+        assert_eq!(last_byte(0x2_4000_0040, 0), 0x2_4000_003F);
+        assert_eq!([last_byte(0, 0), last_byte(usize::MAX, 2)], [u64::MAX, 0]);
     }
 
     fn write(address: usize, len: usize, event: Event) {

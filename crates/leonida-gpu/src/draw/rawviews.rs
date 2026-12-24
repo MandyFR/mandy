@@ -12,11 +12,46 @@ use windows::core::Interface;
 
 use super::{HeldResource, State};
 
-static TABLE_CONST_RAW_HITS: AtomicU64 = AtomicU64::new(0);
-static TABLE_CONST_RAW_MADE: AtomicU64 = AtomicU64::new(0);
+pub(crate) static TABLE_CONST_RAW_HITS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static TABLE_CONST_RAW_MADE: AtomicU64 = AtomicU64::new(0);
+
+/// Constants of the title's tables a list fills on the processor.
+pub(crate) static CONSTANTS_FILLED: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub(super) fn constants_filled() {
+    crate::counts::add(crate::counts::Of::ConstantsFilled);
+}
+
+/// Where the constants of the title's tables were read, a frame: every copy the
+/// card makes of them for not lying on 256 bytes is in it. (A diagnostics build
+/// says the same counts with its own lines, by their reasons.)
+#[cfg(not(feature = "diagnostics"))]
+fn constants_line(frames: f64) {
+    use crate::host::{CARD_CONSTANTS, CONSTANTS_IN_PLACE, FILL_LATE};
+    let take = |count: &AtomicU64| count.swap(0, Ordering::Relaxed) as f64 / frames;
+    let card: [f64; 12] = std::array::from_fn(|i| take(&CARD_CONSTANTS[i]));
+    let [in_place, filled] = [&CONSTANTS_IN_PLACE, &CONSTANTS_FILLED].map(take);
+    let [fills, preludes] = [0, 5].map(|i| take(&FILL_LATE[i]));
+    if in_place + filled + card[0] + card[3] != 0.0 {
+        tracing::info!(
+            "constants of the title's tables, per frame over {frames:.0} frames: {in_place:.1} read in the fed heap where \
+             they lie, {:.1} where they lie in a buffer on the card, {:.1} filled on the processor; copied on the card, a \
+             barrier or more each: {:.1} in their list, {:.1} root views in theirs, {fills:.1} in {preludes:.1} preludes",
+            card[0] + card[3],
+            filled + card[9],
+            card[1] + card[2] + card[4] + card[5],
+            card[6],
+        );
+    }
+}
 
 /// Views found and made, a frame, with the logged report.
 pub(crate) fn line(frames: f64) {
+    #[cfg(not(feature = "diagnostics"))]
+    if frames > 0.0 {
+        constants_line(frames);
+    }
     let hits = TABLE_CONST_RAW_HITS.swap(0, Ordering::Relaxed);
     let made = TABLE_CONST_RAW_MADE.swap(0, Ordering::Relaxed);
     if frames > 0.0 && hits + made != 0 {
@@ -27,6 +62,8 @@ pub(crate) fn line(frames: f64) {
             made as f64 / frames,
         );
     }
+    crate::descriptor::host::memo_line(frames);
+    crate::shadow::asks_line(frames);
 }
 
 /// Only the pointer index is bounded. The owning references in `State::held`
@@ -95,11 +132,11 @@ impl State {
         make: impl FnOnce(&mut Self) -> Option<u32>,
     ) -> Option<(u32, bool)> {
         if let Some(&slot) = self.table_const_raw_srv.get(&key) {
-            TABLE_CONST_RAW_HITS.fetch_add(1, Ordering::Relaxed);
+            crate::counts::add(crate::counts::Of::RawAgain);
             return Some((slot, false));
         }
         let slot = make(self)?;
-        TABLE_CONST_RAW_MADE.fetch_add(1, Ordering::Relaxed);
+        crate::counts::add(crate::counts::Of::RawMade);
         self.table_const_raw_srv.insert(key, slot);
         Some((slot, true))
     }

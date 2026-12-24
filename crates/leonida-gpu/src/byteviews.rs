@@ -98,6 +98,10 @@ fn by_offset(device: &ID3D12Device) -> Option<&'static ByOffset> {
                 "buffer views by byte offset (ID3D12Device15, D3D12_OPTIONS22): without them a view ending past a \
                  buffer's first 4 GiB is refused by Microsoft's runtime, which removes the device"
             );
+            // (asked only where the runtime has the interface: without it the driver is not what lacks them)
+            if device15.is_some() {
+                crate::radeon::say(supported);
+            }
             let device = device15.filter(|_| supported)?;
             // `ID3D12Device15` adds RegisterTrimNotificationCallback,
             // UnregisterTrimNotificationCallback and then

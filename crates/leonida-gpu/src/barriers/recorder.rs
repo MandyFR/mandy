@@ -35,13 +35,17 @@
 //! ([`Recorder::note`]); [`Recorder::deref`] and [`Recorder::raw`] give the
 //! list itself, so they have what is noted made and end the noting for the
 //! list. A call made often on a title list wants a method of its own here.
+//!
+//! On a list with a pipeline for it ([`Recorder::rest`], `crate::meshrest`:
+//! Intel cards), a mesh pipeline is taken off the list before anything but
+//! state is recorded behind its dispatches, and put back before the next.
 
 #![allow(non_snake_case)] // the D3D12 methods passed on keep their names
 
 use std::ffi::c_void;
 use std::ops::Deref;
 use std::panic::Location;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use windows::Win32::Foundation::RECT;
@@ -57,6 +61,7 @@ use super::{
     SYNC_COMPUTE_SHADING, SYNC_COPY, SYNC_COPY_RTAS, SYNC_NON_PIXEL_SHADING, SYNC_NONE, SYNC_PIXEL_SHADING,
     SYNC_VERTEX_SHADING, Texture, record, stages,
 };
+use super::twins::TwinSyncTracker;
 use crate::deferrec::{self, Arg, Chunk, Command, Pipe, Stream};
 #[allow(unused_imports)] // named in the documentation
 use crate::host::HostList;
@@ -444,7 +449,35 @@ pub(crate) struct Recorder {
     /// What notes the calls on a list of the title's for a thread of ours
     /// (`LEONIDA_DEFERRED_RECORD`); none on any other, or with the switch off.
     stream: Option<Arc<Stream>>,
+    /// What takes a mesh pipeline's place on the list (`crate::meshrest`);
+    /// none on every card but Intel's, and then `mesh` stays [`NO_MESH`].
+    rest: Option<ID3D12PipelineState>,
+    /// Whether a mesh pipeline is the list's, and on it or taken off.
+    mesh: AtomicU8,
+    /// That mesh pipeline.
+    mesh_pipeline: Mutex<Option<ID3D12PipelineState>>,
+    /// Whether the pairs of `twins` still are equal ([`EQUAL`]), and whether
+    /// those of them that are held are ([`HELD`]): any command that may write a
+    /// texture ends both ([`Recorder::textures_written`]), a draw or dispatch of
+    /// the title's the first alone ([`Recorder::twins_held_on`]).
+    equal: AtomicU8,
+    /// The depth textures and twins the list's copies made equal (`super::twins`).
+    twins: Mutex<TwinSyncTracker>,
 }
+
+/// [`Recorder::equal`]: every pair of [`Recorder::twins`] is equal.
+const EQUAL: u8 = 1;
+/// [`Recorder::equal`]: the held pairs of [`Recorder::twins`] are equal
+/// (`super::twins`, `LEONIDA_TWIN_READ_HOLD`), whatever the others are.
+const HELD: u8 = 2;
+
+/// [`Recorder::mesh`]: the pipeline last set is no mesh pipeline, or the list
+/// has no [`Recorder::rest`].
+const NO_MESH: u8 = 0;
+/// It is one, and on the list.
+const MESH_ON: u8 = 1;
+/// It is one, and [`Recorder::rest`] is on the list in its place.
+const MESH_OFF: u8 = 2;
 
 /// The D3D12 list with nothing owed: what is owed is recorded first, and
 /// calls are made directly from here.
@@ -486,13 +519,16 @@ macro_rules! state {
     };
 }
 
-/// Calls that record work: what is owed goes first.
+/// Calls that record work: what is owed goes first, and no mesh pipeline stays
+/// on the list ([`Recorder::leave_mesh`]).
 macro_rules! work {
     ($($name:ident($($arg:ident: $kind:ty),*) => |$chunk:ident| $command:expr;)*) => {
         $(
             #[inline]
             pub(crate) unsafe fn $name(&self, $($arg: $kind),*) {
                 self.settle();
+                self.leave_mesh();
+                self.textures_written();
                 if self.note(|$chunk| $command) {
                     return;
                 }
@@ -607,7 +643,19 @@ unsafe impl Send for Pending {}
 
 impl Recorder {
     pub(crate) fn new(raw: ID3D12GraphicsCommandList, list7: ID3D12GraphicsCommandList7) -> Recorder {
-        Recorder { raw, list7, armed: AtomicBool::new(false), pending: Mutex::default(), stream: None }
+        crate::standing::made(&list7);
+        Recorder {
+            raw,
+            list7,
+            armed: AtomicBool::new(false),
+            pending: Mutex::default(),
+            stream: None,
+            rest: crate::meshrest::pipeline(),
+            mesh: AtomicU8::new(NO_MESH),
+            mesh_pipeline: Mutex::default(),
+            equal: AtomicU8::new(0),
+            twins: Mutex::default(),
+        }
     }
 
     /// The list is one of the title's: with `LEONIDA_DEFERRED_RECORD`, its
@@ -628,6 +676,7 @@ impl Recorder {
 
     /// The list was opened.
     pub(crate) fn opened(&self) {
+        crate::standing::begins(&self.list7);
         if let Some(stream) = &self.stream {
             stream.begin();
         }
@@ -662,6 +711,7 @@ impl Recorder {
     /// [`Recorder::finished`].
     pub(crate) fn close(&self, closer: impl FnOnce() -> Option<crate::allocators::Closer>) -> windows::core::Result<bool> {
         self.settle();
+        self.leave_mesh();
         if let Some(stream) = &self.stream {
             if stream.closes_later() {
                 stream.close(closer());
@@ -669,6 +719,7 @@ impl Recorder {
             }
             self.joined(stream.join());
         }
+        crate::standing::ends(&self.list7);
         // SAFETY: our open list, with nothing left to make.
         unsafe { self.raw.Close() }.map(|()| false)
     }
@@ -711,6 +762,11 @@ impl Recorder {
         self.raw.as_raw() as usize
     }
 
+    /// How the card stood to the list, for a report on a lost device ([`crate::standing`]).
+    pub(crate) fn stood(&self) -> &'static str {
+        crate::standing::said(&self.list7)
+    }
+
     /// Commands of the closed list no thread has begun on.
     pub(crate) fn waiting(&self) -> usize {
         self.stream.as_ref().map_or(0, |s| s.waiting())
@@ -729,6 +785,8 @@ impl Recorder {
     #[inline]
     #[track_caller]
     pub(crate) fn raw(&self) -> &ID3D12GraphicsCommandList {
+        self.leave_mesh();
+        self.textures_written();
         if let Some(stream) = &self.stream {
             stream.native(Location::caller());
         }
@@ -737,6 +795,8 @@ impl Recorder {
 
     /// One `Barrier` call, made or noted.
     fn emit(&self, globals: &[Global], textures: &[Texture]) {
+        self.leave_mesh();
+        self.discarded(textures);
         let noted = self.note(|_| match (globals, textures) {
             ([one], []) => Command::Global(*one),
             _ => Command::Barriers(Box::new(deferrec::Enhanced::new(globals, textures))),
@@ -756,8 +816,250 @@ impl Recorder {
         if self.armed.swap(false, Ordering::Relaxed) {
             self.pending().clear();
         }
+        self.no_mesh();
+        self.textures_written();
         if let Some(stream) = &self.stream {
             self.joined(stream.clear());
+        }
+    }
+
+    /// Binds a pipeline, whatever it is of.
+    #[inline]
+    unsafe fn set_pipeline(&self, pipeline: &ID3D12PipelineState) {
+        if !self.note(|_| Command::Pipeline(pipeline.clone())) {
+            // SAFETY: the caller's.
+            unsafe { self.raw.SetPipelineState(pipeline) }
+        }
+    }
+
+    /// `SetPipelineState` for any pipeline but a mesh one.
+    #[inline]
+    pub(crate) unsafe fn SetPipelineState(&self, pipeline: &ID3D12PipelineState) {
+        self.no_mesh();
+        // SAFETY: the caller's.
+        unsafe { self.set_pipeline(pipeline) }
+    }
+
+    /// `SetPipelineState` for a mesh pipeline: on a list with a
+    /// [`Recorder::rest`] it is on the list for its own dispatches alone.
+    #[inline]
+    pub(crate) unsafe fn set_mesh_pipeline(&self, pipeline: &ID3D12PipelineState) {
+        // SAFETY: the caller's.
+        unsafe { self.set_pipeline(pipeline) }
+        if self.rest.is_some() {
+            *self.mesh_pipeline.lock().unwrap_or_else(|e| e.into_inner()) = Some(pipeline.clone());
+            self.mesh.store(MESH_ON, Ordering::Relaxed);
+            crate::meshrest::bound();
+        }
+    }
+
+    /// The pipeline the list has is no mesh pipeline from here on.
+    #[inline]
+    fn no_mesh(&self) {
+        if self.mesh.load(Ordering::Relaxed) != NO_MESH {
+            self.mesh.store(NO_MESH, Ordering::Relaxed);
+            *self.mesh_pipeline.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+
+    /// Ahead of anything but state and a mesh pipeline's own dispatches: a mesh
+    /// pipeline on the list is taken off it. Nothing on a list with no
+    /// [`Recorder::rest`].
+    #[inline]
+    fn leave_mesh(&self) {
+        if self.mesh.load(Ordering::Relaxed) == MESH_ON {
+            self.take_mesh_off();
+        }
+    }
+
+    #[cold]
+    fn take_mesh_off(&self) {
+        if let Some(rest) = &self.rest {
+            self.mesh.store(MESH_OFF, Ordering::Relaxed);
+            // SAFETY: an open list, as for the call that follows; the pipeline lives with the list.
+            unsafe { self.set_pipeline(rest) };
+            crate::meshrest::rested();
+        }
+    }
+
+    /// Ahead of a mesh pipeline's dispatch, with nothing left to record before
+    /// it: the pipeline is put back on the list where it was taken off.
+    #[inline]
+    fn back_to_mesh(&self) {
+        if self.mesh.load(Ordering::Relaxed) == MESH_OFF {
+            let pipeline = self.mesh_pipeline.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some(pipeline) = pipeline {
+                self.mesh.store(MESH_ON, Ordering::Relaxed);
+                // SAFETY: as `take_mesh_off`.
+                unsafe { self.set_pipeline(&pipeline) };
+            }
+        }
+    }
+
+    /// Ahead of an indirect execution of mesh dispatches, which looks to
+    /// [`Recorder::ExecuteIndirect`] as any other: what is owed is recorded, and
+    /// the mesh pipeline is on the list.
+    #[inline]
+    pub(crate) fn before_mesh_indirect(&self) {
+        self.settle();
+        self.back_to_mesh();
+    }
+
+    /// With a mesh pipeline on the list ([`Recorder::before_mesh_indirect`]) it
+    /// is that pipeline's own, and the pipeline stays.
+    #[inline]
+    pub(crate) unsafe fn ExecuteIndirect(
+        &self,
+        signature: &ID3D12CommandSignature,
+        most: u32,
+        args: &ID3D12Resource,
+        at: u64,
+        count: Option<&ID3D12Resource>,
+        count_at: u64,
+    ) {
+        self.settle();
+        self.textures_written();
+        let noted = self.note(|_| Command::Indirect {
+            signature: signature.clone(),
+            most,
+            args: args.clone(),
+            at,
+            count: count.cloned(),
+            count_at,
+        });
+        if !noted {
+            // SAFETY: the caller's.
+            unsafe { self.raw.ExecuteIndirect(signature, most, args, at, count, count_at) }
+        }
+    }
+
+    /// A command that may write a texture is recorded: no depth texture is known
+    /// to equal its twin from here (`super::twins`).
+    #[inline]
+    pub(super) fn textures_written(&self) {
+        if self.equal.load(Ordering::Relaxed) != 0 {
+            self.equal.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// The barriers `textures` are recorded, or put off: as for a write, where one of them
+    /// leaves a texture with nothing known in it.
+    #[inline]
+    pub(super) fn discarded(&self, textures: &[Texture]) {
+        if self.equal.load(Ordering::Relaxed) != 0 && textures.iter().any(super::discards) {
+            self.textures_written();
+        }
+    }
+
+    /// A call of the title's has the barriers `textures`: a held pair whose depth
+    /// texture one of them names is held no longer, wherever that leaves it (it
+    /// stays equal as the pairs that are not held do). Not for barriers of the
+    /// layer's own, which say nothing of what the title may write, and not from
+    /// [`Recorder::emit`]: it locks the pairs, which a copy between two has while
+    /// it records.
+    #[inline]
+    pub(super) fn named(&self, textures: &[Texture]) {
+        if self.twins_held() {
+            self.let_go(textures);
+        }
+    }
+
+    #[cold]
+    fn let_go(&self, textures: &[Texture]) {
+        let mut twins = self.twins();
+        let mut any = false;
+        for texture in textures {
+            any |= twins.let_go(texture.resource as usize);
+        }
+        if any {
+            self.twins_are(&twins);
+        }
+    }
+
+    /// Runs `f`, whose commands write no texture: what was equal stays so.
+    #[inline]
+    pub(crate) fn keeping<R>(&self, f: impl FnOnce() -> R) -> R {
+        let equal = self.equal.load(Ordering::Relaxed);
+        let result = f();
+        self.equal.store(equal, Ordering::Relaxed);
+        result
+    }
+
+    /// Whether every pair of the list's is known to be equal here. Where not,
+    /// the held ones may still be ([`Recorder::twins_held`]).
+    #[inline]
+    pub(crate) fn twins_equal(&self) -> bool {
+        self.equal.load(Ordering::Relaxed) & EQUAL != 0
+    }
+
+    /// The commands since [`Recorder::twins_equal`] said so wrote no texture.
+    #[inline]
+    pub(crate) fn twins_kept(&self) {
+        self.equal.fetch_or(EQUAL, Ordering::Relaxed);
+    }
+
+    /// Whether a held pair is known to be equal here (`super::twins`): asked
+    /// ahead of a draw or dispatch of the title's.
+    #[inline]
+    pub(crate) fn twins_held(&self) -> bool {
+        self.equal.load(Ordering::Relaxed) & HELD != 0
+    }
+
+    /// Since [`Recorder::twins_held`] said so, nothing was recorded but draws and
+    /// dispatches of the title's, with its own shaders: the held pairs are still
+    /// equal, and they alone.
+    #[inline]
+    pub(crate) fn twins_held_on(&self) {
+        self.equal.fetch_or(HELD, Ordering::Relaxed);
+    }
+
+    /// Nothing is held from here: what follows may write what the title's
+    /// barriers hold for reads (a shader of ours in place of the title's).
+    #[inline]
+    pub(crate) fn twins_let_go(&self) {
+        if self.twins_held() {
+            self.equal.fetch_and(!HELD, Ordering::Relaxed);
+        }
+    }
+
+    /// The pairs that are equal at this point, to be looked at or changed;
+    /// [`Recorder::twins_are`] follows a change.
+    pub(crate) fn twins(&self) -> MutexGuard<'_, TwinSyncTracker> {
+        let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+        match self.equal.load(Ordering::Relaxed) {
+            0 => twins.clear(),
+            HELD => twins.keep_held(),
+            EQUAL => twins.let_go_all(),
+            _ => {}
+        }
+        twins
+    }
+
+    /// The pairs that are equal now, behind the commands that made them so.
+    pub(crate) fn twins_are(&self, twins: &TwinSyncTracker) {
+        let held = if twins.holds() { HELD } else { 0 };
+        self.equal.store(if twins.is_empty() { 0 } else { EQUAL | held }, Ordering::Relaxed);
+    }
+
+    /// The title's command that follows writes the texture `raw`.
+    #[inline]
+    pub(crate) fn texture_written(&self, raw: usize) {
+        if self.equal.load(Ordering::Relaxed) != 0 {
+            let mut twins = self.twins();
+            twins.invalidate_resource(raw);
+            self.twins_are(&twins);
+        }
+    }
+
+    /// The title's barriers left the subresources of `within` in a layout that
+    /// holds reads alone: the pair that is equal there is held
+    /// ([`TwinSyncTracker::hold`]).
+    pub(crate) fn twins_hold(&self, within: super::twins::TwinSync) {
+        if self.equal.load(Ordering::Relaxed) != 0 {
+            let mut twins = self.twins();
+            if twins.hold(within) {
+                self.twins_are(&twins);
+            }
         }
     }
 
@@ -788,6 +1090,8 @@ impl Recorder {
     /// ([`Pending::settle_for_dispatch`]).
     #[inline]
     pub(crate) unsafe fn Dispatch(&self, x: u32, y: u32, z: u32) {
+        self.leave_mesh();
+        self.textures_written();
         if self.armed.load(Ordering::Relaxed) {
             if crate::perf_flags::dispatch_scopes() {
                 self.settle_for_dispatch();
@@ -823,6 +1127,7 @@ impl Recorder {
     /// may not be one call ([`Pending::joins`]), and at once where a texture
     /// barrier is not [`plain`].
     pub(super) fn owe(&self, globals: &[Global], textures: &[Texture]) {
+        self.discarded(textures);
         if !textures.iter().all(plain) {
             self.barrier(globals, textures);
             return;
@@ -936,9 +1241,6 @@ impl Recorder {
         SetGraphicsRootShaderResourceView(param: u32, address: u64) => |_c| Command::View(Pipe::Graphics, Arg::Srv, param, address);
         SetComputeRootUnorderedAccessView(param: u32, address: u64) => |_c| Command::View(Pipe::Compute, Arg::Uav, param, address);
         SetGraphicsRootUnorderedAccessView(param: u32, address: u64) => |_c| Command::View(Pipe::Graphics, Arg::Uav, param, address);
-        SetPipelineState(pipeline: &ID3D12PipelineState) => |_c| Command::Pipeline(pipeline.clone());
-        SetComputeRootSignature(root: &ID3D12RootSignature) => |_c| Command::Root(Pipe::Compute, root.clone());
-        SetGraphicsRootSignature(root: &ID3D12RootSignature) => |_c| Command::Root(Pipe::Graphics, root.clone());
         SetMarker(metadata: u32, data: Option<*const c_void>, size: u32) => |c| {
             let bytes = data.map_or((std::ptr::NonNull::dangling().as_ptr(), 0), |d| (d.cast_mut().cast::<u8>(), size));
             Command::Marker(metadata, unsafe { c.stash_raw(bytes.0, bytes.1 as usize, bytes.1) }, bytes.1)
@@ -957,14 +1259,6 @@ impl Recorder {
         DrawIndexedInstanced(count: u32, instances: u32, first: u32, base: i32, first_instance: u32) => |_c| {
             Command::DrawIndexed(count, instances, first, base, first_instance)
         };
-        ExecuteIndirect(
-            signature: &ID3D12CommandSignature,
-            most: u32,
-            args: &ID3D12Resource,
-            at: u64,
-            count: Option<&ID3D12Resource>,
-            count_at: u64
-        ) => |_c| Command::Indirect { signature: signature.clone(), most, args: args.clone(), at, count: count.cloned(), count_at };
         ResourceBarrier(barriers: &[D3D12_RESOURCE_BARRIER]) => |_c| {
             Command::Legacy(Box::new(deferrec::OwnedBarriers::new(barriers)))
         };
@@ -991,9 +1285,29 @@ impl Recorder {
         };
     }
 
+    /// (The three below: state, but of what follows a mesh pipeline's run.)
+    #[inline]
+    pub(crate) unsafe fn SetComputeRootSignature(&self, root: &ID3D12RootSignature) {
+        self.leave_mesh();
+        if !self.note(|_| Command::Root(Pipe::Compute, root.clone())) {
+            // SAFETY: the caller's.
+            unsafe { self.raw.SetComputeRootSignature(root) }
+        }
+    }
+
+    #[inline]
+    pub(crate) unsafe fn SetGraphicsRootSignature(&self, root: &ID3D12RootSignature) {
+        self.leave_mesh();
+        if !self.note(|_| Command::Root(Pipe::Graphics, root.clone())) {
+            // SAFETY: the caller's.
+            unsafe { self.raw.SetGraphicsRootSignature(root) }
+        }
+    }
+
     /// The descriptor heaps: one of views, one of samplers, or one of them.
     #[inline]
     pub(crate) unsafe fn SetDescriptorHeaps(&self, heaps: &[Option<ID3D12DescriptorHeap>]) {
+        self.leave_mesh();
         debug_assert!(heaps.len() <= 2, "a list has one heap of each shader-visible kind");
         let noted = self.note(|_| {
             let mut two = [None, None];
@@ -1010,6 +1324,8 @@ impl Recorder {
     #[inline]
     pub(crate) unsafe fn DispatchMesh(&self, x: u32, y: u32, z: u32) {
         self.settle();
+        self.back_to_mesh();
+        self.textures_written();
         if !self.note(|_| Command::Mesh(x, y, z)) {
             // SAFETY: the caller's.
             unsafe { self.list7.DispatchMesh(x, y, z) }
@@ -1019,6 +1335,8 @@ impl Recorder {
     /// `WriteBufferImmediate` in its default mode.
     pub(crate) unsafe fn write_immediate(&self, writes: &[D3D12_WRITEBUFFERIMMEDIATE_PARAMETER]) {
         self.settle();
+        self.leave_mesh();
+        self.textures_written();
         if !self.note(|c| Command::Immediate(c.stash(writes))) {
             // SAFETY: the caller's.
             unsafe { self.list7.WriteBufferImmediate(writes.len() as u32, writes.as_ptr(), None) }
@@ -1063,12 +1381,16 @@ impl Recorder {
     /// are made directly, and the caller makes it.
     pub(crate) fn note_clear_colour(&self, clear: impl FnOnce() -> deferrec::ClearColour) -> bool {
         self.settle();
+        self.leave_mesh();
+        self.textures_written();
         self.note(|_| Command::ClearColour(Box::new(clear())))
     }
 
     /// [`Recorder::note_clear_colour`] for a depth target.
     pub(crate) fn note_clear_depth(&self, clear: impl FnOnce() -> deferrec::ClearDepth) -> bool {
         self.settle();
+        self.leave_mesh();
+        self.textures_written();
         self.note(|_| Command::ClearDepth(Box::new(clear())))
     }
 }
@@ -1658,6 +1980,7 @@ mod device_tests {
     #[ignore = "requires D3D12 ray tracing and dxc.exe (device test)"]
     fn rays_meet_the_triangles_of_builds_run_beside_each_other() {
         let rays = rays().expect("dxc.exe of a Windows SDK, or the DXC variable");
+        let _one = crate::cardwrite::tests::one_device_test();
         let mut judged = 0;
         for (name, nvidia, device, root) in devices() {
             let tier = crate::host::raytracing_tier(&device).unwrap_or(0);
@@ -1784,6 +2107,7 @@ mod device_dispatch_tests {
     #[test]
     #[ignore = "requires D3D12 (device test)"]
     fn draws_behind_dispatches_in_a_row_read_what_the_first_one_wrote() {
+        let _one = crate::cardwrite::tests::one_device_test();
         for (name, _, device, root) in devices() {
             let (early, wrong) = (wrong_draws(&device, &root, false, false), wrong_draws(&device, &root, true, false));
             eprintln!(

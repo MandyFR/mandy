@@ -14,9 +14,16 @@
 //! and the state of the locks it can look at without waiting (the guards'
 //! and the journal's: held or free, and the thread that last took each).
 //! One run stopped for 4 min 30 s with nothing said; this says who waits for
-//! whom.
+//! whom. A shorter one gets a single line ([`freeze`]), a wait of a tenth of a
+//! second for a lock the frame needs another ([`held`]), and from the first
+//! report on the device is asked whether it is still there ([`lost`]).
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+
+pub(crate) mod feed;
+mod freeze;
+mod frozen;
+pub mod held;
 
 /// What a thread is doing, as noted in its slot.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -49,11 +56,18 @@ pub(crate) enum Doing {
     PipelineWait,
     /// Making a pipeline on this thread (a draw or dispatch waits for it).
     PipelineMake,
+    /// In a call of the card's driver that takes work or memory ([`in_driver`]).
+    DriverCall,
+    /// Waiting for the mip handles' lock, the texture registry's, or that of
+    /// the storage reads ([`held`]).
+    HandlesLock,
+    TexturesLock,
+    ReadsLock,
 }
 
 impl Doing {
     fn from(n: u32) -> Doing {
-        const ALL: [Doing; 12] = [
+        const ALL: [Doing; 16] = [
             Doing::Nothing,
             Doing::Idle,
             Doing::GuardsLock,
@@ -66,6 +80,10 @@ impl Doing {
             Doing::WideWait,
             Doing::PipelineWait,
             Doing::PipelineMake,
+            Doing::DriverCall,
+            Doing::HandlesLock,
+            Doing::TexturesLock,
+            Doing::ReadsLock,
         ];
         ALL.get(n as usize).copied().unwrap_or(Doing::Nothing)
     }
@@ -91,16 +109,20 @@ struct Slot {
     counts: [AtomicU64; 2],
 }
 
-static SLOT: [Slot; SLOTS] = [const {
-    Slot {
-        thread: AtomicU32::new(0),
-        what: AtomicU32::new(0),
-        arg: AtomicU64::new(0),
-        since: AtomicU64::new(0),
-        #[cfg(feature = "diagnostics")]
-        counts: [const { AtomicU64::new(0) }; 2],
+impl Slot {
+    const fn free() -> Slot {
+        Slot {
+            thread: AtomicU32::new(0),
+            what: AtomicU32::new(0),
+            arg: AtomicU64::new(0),
+            since: AtomicU64::new(0),
+            #[cfg(feature = "diagnostics")]
+            counts: [const { AtomicU64::new(0) }; 2],
+        }
     }
-}; SLOTS];
+}
+
+static SLOT: [Slot; SLOTS] = [const { Slot::free() }; SLOTS];
 
 /// The process's clock in milliseconds ([`now_ms`]) as the thread that
 /// watches for stalls last read it (every 100 ms): what a note stores,
@@ -176,17 +198,49 @@ fn zone(what: Doing) -> leonida_tracy::Zone {
         Doing::WideWait => at!("wait: the other threads' refresh jobs"),
         Doing::PipelineWait => at!("pipeline: wait for another thread's"),
         Doing::PipelineMake => at!("pipeline: make here"),
+        Doing::DriverCall => at!("host call: the card's driver"),
+        Doing::HandlesLock => at!("wait: the mip handles' lock"),
+        Doing::TexturesLock => at!("wait: the texture registry's lock"),
+        Doing::ReadsLock => at!("wait: the storage reads' lock"),
     })
 }
 
 impl Drop for Noted {
     fn drop(&mut self) {
-        if let (Some((what, arg, since)), Some(s)) = (self.before, slot()) {
-            s.what.store(what, Relaxed);
-            s.arg.store(arg, Relaxed);
-            s.since.store(since, Relaxed);
-        }
+        put_back(self.before);
     }
+}
+
+/// This thread's slot has again what it had `before`.
+fn put_back(before: Option<(u32, u64, u64)>) {
+    if let (Some((what, arg, since)), Some(s)) = (before, slot()) {
+        s.what.store(what, Relaxed);
+        s.arg.store(arg, Relaxed);
+        s.since.store(since, Relaxed);
+    }
+}
+
+/// What [`in_driver`] returns: puts the slot back as it was when dropped.
+#[must_use]
+pub(crate) struct InDriver(Option<(u32, u64, u64)>);
+
+impl Drop for InDriver {
+    fn drop(&mut self) {
+        put_back(self.0);
+    }
+}
+
+/// Notes that this thread is in a call of the card's driver that takes work or
+/// memory, until what this returns is dropped: such a call can stand for seconds
+/// while the driver makes room on the card ([`feed`]). As [`doing`], without the
+/// profiler's zone and the count of a wait: the callers have theirs.
+pub(crate) fn in_driver() -> InDriver {
+    let Some(s) = slot() else { return InDriver(None) };
+    let before = (s.what.load(Relaxed), s.arg.load(Relaxed), s.since.load(Relaxed));
+    s.arg.store(0, Relaxed);
+    s.since.store(coarse(), Relaxed);
+    s.what.store(Doing::DriverCall as u32, Relaxed);
+    InDriver(Some(before))
 }
 
 /// Notes in this thread's slot that it is doing `what` (at `arg`) until
@@ -254,9 +308,134 @@ fn parse_stall_s(value: Option<&str>) -> u64 {
     value.and_then(|v| v.trim().parse().ok()).unwrap_or(20)
 }
 
+/// The seconds the longest wait for the card under way has stood, from 5 s on: for the report of a crash, which may
+/// neither lock nor wait. A title that waits on the card ends itself after some 30 s, and its report said nothing of
+/// the card. Adapted from a GPL-3.0-or-later port (docs/credits.md).
+pub fn card_wait() -> Option<u64> {
+    card_wait_in(&SLOT[..(TAKEN.load(Relaxed) as usize).min(SLOTS)], now_ms())
+}
+
+fn card_wait_in(slots: &[Slot], now: u64) -> Option<u64> {
+    longest_in(slots, now, &[Doing::CardWait])
+}
+
+/// Whether the card, or its driver in a call of ours, has held a thread for five seconds: what the player is told of
+/// ([`frozen`]). The driver too, as the title's watchdog is fed for that ([`feed`]): the picture stood for two minutes
+/// and a half where the title had ended after 30 s, with nothing said.
+fn card_holds(slots: &[Slot], now: u64) -> bool {
+    longest_in(slots, now, &[Doing::CardWait, Doing::DriverCall]).is_some()
+}
+
+/// The seconds the longest of `what` under way has stood at `now`, from 5 s on.
+fn longest_in(slots: &[Slot], now: u64, what: &[Doing]) -> Option<u64> {
+    let stand = slots.iter().filter(|s| what.iter().any(|&w| s.what.load(Relaxed) == w as u32));
+    stand.map(|s| now.saturating_sub(s.since.load(Relaxed)) / 1000).max().filter(|&s| s >= 5)
+}
+
+/// Whether the device is asked now if it is still there, `s` seconds into a frame that does not end, a report of which
+/// is due after `report` seconds, the device last asked at `asked`: once a second from the first report on, and before
+/// it, for a log that stands would keep this thread. The loss can show only later, and the title ends the run itself
+/// after some 30 s, with a report that knows nothing of it.
+fn ask_the_device(report: u64, s: u64, asked: u64) -> bool {
+    s >= report && s > asked
+}
+
+/// Ends the run as the card's failure it is, if the device is lost: no other thread may find it, all of them held
+/// inside the driver. Never makes the device to ask it. Adapted from a GPL-3.0-or-later port (docs/credits.md).
+fn lost(s: u64, frame: u64) {
+    let Some(host) = crate::host::host_if_initialized() else { return };
+    if crate::host::removal::gone(host) {
+        crate::host::removal::fail_in_flight(format!(
+            "host GPU device removed while no frame began for {s} s (frame {frame}), submissions started {}, finished {}",
+            crate::host::started(),
+            crate::host::finished()
+        ));
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::parse_stall_s;
+    use super::*;
+
+    #[test]
+    fn the_crash_report_has_the_longest_wait_for_the_card_from_five_seconds_on() {
+        let slots = [Slot::free(), Slot::free(), Slot::free()];
+        let note = |i: usize, what: Doing, since: u64| {
+            slots[i].what.store(what as u32, Relaxed);
+            slots[i].since.store(since, Relaxed);
+        };
+        assert_eq!(card_wait_in(&slots, 90_000), None);
+        note(0, Doing::PipelineWait, 1_000);
+        note(1, Doing::CardWait, 85_100);
+        assert_eq!(card_wait_in(&slots, 90_000), None, "4.9 s, and a pipeline's");
+        note(2, Doing::CardWait, 63_000);
+        assert_eq!(card_wait_in(&slots, 90_000), Some(27));
+        note(2, Doing::Nothing, 0);
+        assert_eq!(card_wait_in(&slots, 90_100), Some(5));
+        // The clock a note takes is a tenth of a second behind, never ahead by more.
+        note(1, Doing::CardWait, 90_200);
+        assert_eq!(card_wait_in(&slots, 90_100), None);
+        // The player is told of a call that stands in the driver too; the report's line is of the card alone.
+        assert!(!card_holds(&slots, 90_100));
+        note(2, Doing::DriverCall, 85_100);
+        assert!(card_holds(&slots, 90_100) && !card_holds(&slots, 90_099));
+        assert_eq!(card_wait_in(&slots, 90_100), None);
+        note(2, Doing::PipelineMake, 1_000);
+        assert!(!card_holds(&slots, 90_100), "a long pipeline is no card that stands");
+    }
+
+    /// In a process of its own, a device of the card taken away: the stall thread's look and a thread whose copy is
+    /// refused find it at the same moment, one of them reports it, once, with the reason the system gives.
+    #[test]
+    #[ignore = "GPU: needs a D3D12 device, and removes its own; run only when no game is running"]
+    fn a_lost_device_is_reported_once_from_a_stall() {
+        use windows::Win32::Graphics::Direct3D12::ID3D12Device5;
+        use windows::core::Interface;
+        const CHILD: &str = "LEONIDA_TEST_LOST_DEVICE";
+        if std::env::var_os(CHILD).is_some() {
+            crate::host::on_failure(|what| {
+                eprintln!("reported: {what}");
+                std::process::exit(41)
+            });
+            crate::ending::prepare(|what| eprintln!("noted: {what}"));
+            lost(20, 7);
+            let host = crate::host::host().expect("a D3D12 device");
+            lost(21, 7);
+            eprintln!("still there");
+            // SAFETY: this process's own device, which nothing else uses.
+            unsafe { host.device.cast::<ID3D12Device5>().expect("a device that can be removed").RemoveDevice() };
+            let copy = std::thread::spawn(|| crate::host::fail(format_args!("a copy could not be sent")));
+            lost(22, 7);
+            let _ = copy.join();
+            unreachable!("the run goes on without its device");
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "stall::tests::a_lost_device_is_reported_once_from_a_stall", "--ignored", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stderr);
+        println!("{said}");
+        assert_eq!(out.status.code(), Some(41), "{said}");
+        for (what, times) in [("still there", 1), ("noted: ", 1), ("reported: ", 1), ("; device removed: ", 1)] {
+            assert_eq!(said.matches(what).count(), times, "{what}: {said}");
+        }
+        assert!(said.find("still there") < said.find("noted: ") && said.find("noted: ") < said.find("reported: "), "{said}");
+    }
+
+    #[test]
+    fn the_device_is_asked_each_second_between_the_first_report_and_the_titles_own_end() {
+        // The watching thread's looks, ten a second, with the first report at 20 s and the title's end at 30.
+        let (mut asked, mut at) = (0, Vec::new());
+        for look in 0..=300 {
+            let s = look / 10;
+            if ask_the_device(20, s, asked) {
+                asked = s;
+                at.push(s);
+            }
+        }
+        assert_eq!(at, (20..=30).collect::<Vec<_>>());
+    }
 
     #[test]
     fn parse_stall_s_reads_a_padded_number_and_defaults_to_20() {
@@ -283,19 +462,39 @@ pub(crate) fn start() {
             // Said at the time, and once more at three times it (what
             // moved between the two tells a slow wait from a stuck one).
             let mut said = 0;
+            // The second of the stall the device was last asked at.
+            let mut asked = 0;
+            let mut freeze = freeze::Freeze::default();
+            let mut frozen = frozen::Frozen::default();
+            let mut held = held::Waits::default();
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 COARSE.store(now_ms(), Relaxed);
                 crate::host::tick();
+                if let Some(text) = NOTICES.get().and_then(|take| take()) {
+                    tracing::warn!("{text}");
+                }
+                held.look();
                 let now = crate::frame::current();
+                let ms = since.elapsed().as_millis() as u64;
+                frozen.look(now == frame && card_holds(&SLOT[..(TAKEN.load(Relaxed) as usize).min(SLOTS)], now_ms()));
                 if now != frame {
-                    (frame, since, said) = (now, std::time::Instant::now(), 0);
+                    if let Some(line) = freeze.ended(frame, ms) {
+                        tracing::warn!("{line}");
+                    }
+                    (frame, since, said, asked) = (now, std::time::Instant::now(), 0, 0);
                     continue;
                 }
-                let s = since.elapsed().as_secs();
+                freeze.look(ms);
+                let s = ms / 1000;
+                if ask_the_device(after_s(), s, asked) {
+                    asked = s;
+                    lost(s, frame);
+                }
                 if (said == 0 && s >= after_s()) || (said == 1 && s >= 3 * after_s()) {
                     said += 1;
                     say(&format!("no frame begun for {s} s (frame {frame})"));
+                    tracing::warn!("{}", freeze.lasts(frame, ms));
                     if said == 2 {
                         stacks("still no frame");
                     }
@@ -308,6 +507,14 @@ pub(crate) fn start() {
 /// What prints every thread's stack (`leonida_loader::dump_stacks`,
 /// [`stacks_with`]).
 static STACKS: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// What has something to say now and then, and may not where it finds out ([`notices_from`]).
+static NOTICES: std::sync::OnceLock<fn() -> Option<String>> = std::sync::OnceLock::new();
+
+/// Keeps `take`, asked at each look of the stall thread.
+pub(crate) fn notices_from(take: fn() -> Option<String>) {
+    let _ = NOTICES.set(take);
+}
 
 /// Keeps `dump` for [`stacks`].
 pub(crate) fn stacks_with(dump: fn()) {

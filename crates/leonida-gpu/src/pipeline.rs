@@ -386,6 +386,39 @@ impl Shader {
         })
     }
 
+    /// A program whose translation is `translated`, made already.
+    fn with_translation(stage: &'static str, hash: String, container: Vec<u8>, translated: Translated) -> Shader {
+        Shader {
+            stage,
+            hash,
+            container,
+            translated: OnceLock::from(Some(translated)),
+            quad: OnceLock::new(),
+            unpacked: OnceLock::new(),
+            quad_unpacked: OnceLock::new(),
+        }
+    }
+
+    /// This program run as translated where its code is a replacement's ([`refused`]). None where it does not
+    /// translate (its replacement's interface is the console layout's, [`untranslated`]).
+    fn own(&self) -> Option<Arc<Shader>> {
+        match translate(&self.container, Form::Plain) {
+            Ok(translated) => {
+                let (hash, container) = (self.hash.clone(), self.container.clone());
+                Some(Arc::new(Shader::with_translation(self.stage, hash, container, translated)))
+            }
+            Err(e) => {
+                tracing::warn!(
+                    stage = self.stage,
+                    hash = %self.hash,
+                    error = %e,
+                    "shader replacement refused by the driver, and the program has no translation to run in its place"
+                );
+                None
+            }
+        }
+    }
+
     /// Its program's translation in the form `form`.
     pub(crate) fn translation(&self, form: Form) -> Option<&Translated> {
         match form {
@@ -464,8 +497,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
             return None;
         }
     };
-    let translated = OnceLock::new();
-    let _ = translated.set(Some(Translated {
+    let translated = Translated {
         host,
         used: Vec::new(),
         stores: false,
@@ -473,17 +505,9 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         stores_images: false,
         threads: None,
         replaced: false,
-    }));
-    Some(Arc::new(Shader {
-        stage: "pixel",
-        // (not a program's hash: nothing is found by it)
-        hash: format!("{}-quad-mask", first.hash),
-        container: Vec::new(),
-        translated,
-        quad: OnceLock::new(),
-        unpacked: OnceLock::new(),
-        quad_unpacked: OnceLock::new(),
-    }))
+    };
+    // (not a program's hash: nothing is found by it)
+    Some(Arc::new(Shader::with_translation("pixel", format!("{}-quad-mask", first.hash), Vec::new(), translated)))
 }
 
 /// For a program that does not translate, what its replacement binds when
@@ -666,6 +690,33 @@ fn pipeline<'a>(this: This) -> &'a Pipeline {
     unsafe { &*this.cast::<Pipeline>() }
 }
 
+/// Whether the title's pipeline at `at` tests or writes stencil, by the
+/// description the title made it of. False for a compute pipeline.
+///
+/// # Safety
+/// `at` is a pipeline the layer gave the title, alive.
+pub unsafe fn uses_stencil(at: usize) -> bool {
+    pipeline(at as This).host.graphics.as_ref().is_some_and(|g| g.depth.StencilEnable.as_bool())
+}
+
+/// Whether the title's pipeline at `at` blends by the list's blend factor, by the
+/// description the title made it of. False for a compute pipeline.
+///
+/// # Safety
+/// As [`uses_stencil`].
+pub unsafe fn uses_blend_factor(at: usize) -> bool {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_BLEND_ALPHA_FACTOR, D3D12_BLEND_BLEND_FACTOR, D3D12_BLEND_INV_ALPHA_FACTOR, D3D12_BLEND_INV_BLEND_FACTOR,
+    };
+    const FACTORS: [i32; 4] =
+        [D3D12_BLEND_BLEND_FACTOR.0, D3D12_BLEND_INV_BLEND_FACTOR.0, D3D12_BLEND_ALPHA_FACTOR.0, D3D12_BLEND_INV_ALPHA_FACTOR.0];
+    pipeline(at as This).host.graphics.as_ref().is_some_and(|g| {
+        g.blend.RenderTarget.iter().any(|t| {
+            t.BlendEnable.as_bool() && [t.SrcBlend, t.DestBlend, t.SrcBlendAlpha, t.DestBlendAlpha].iter().any(|b| FACTORS.contains(&b.0))
+        })
+    })
+}
+
 /// List method: logs each pipeline's shaders the first time a list binds
 /// it, so a run lists the shaders its frames need first.
 pub(crate) fn bound(this: This) {
@@ -743,6 +794,12 @@ pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
 /// Host pipelines queued and not made yet.
 pub(crate) fn making() -> u64 {
     make::waiting()
+}
+
+/// Whether pipelines wait to be made: those the title created, or those made ahead of it (`make::from_the_book`). What the
+/// opening film hides at a start with new shaders (`leonida_hle::modules::bink`).
+pub fn still_making() -> bool {
+    making() != 0
 }
 
 /// Pipelines the driver really compiled (a making of 20 ms or more) in about
@@ -1126,10 +1183,14 @@ static FUNCTIONS: Table<24> = {
     Table(f)
 };
 
+/// How many workers prepare pipelines while the PC's memory changes, and the look at it they share.
+mod admission;
 mod blobs;
 mod compiler_guard;
 pub(crate) use blobs::BlobScope;
+pub(crate) mod first_bind;
 mod guard;
+pub(crate) mod headroom;
 pub(crate) mod host;
 /// Leonida (this base): Mandy's book. Not reached here: `each_container`, `read_container` and `stage_name`
 /// (Mandy's `deserialized_graphics`, not ported), `recipes` and `recipe_batches` (her in-game prefetch and
@@ -1147,11 +1208,13 @@ mod make;
 mod no_dxil;
 /// Leonida (this base): what the first start and the precompile ask of this base beside Mandy's book.
 pub mod precompile;
+mod refused;
 pub(crate) mod samplers;
 /// Leonida (this base): Mandy's tags. Not reached here: the run's notes (`note_drawn`, `note_compiled`,
 /// `note_presented`, `Run`'s), which the tags' point 6 hooks in.
 #[allow(dead_code)]
 pub mod tags;
+mod vignette;
 mod vkd3d;
 
 /// The pipeline makings' part of the report when the host device is
@@ -1165,6 +1228,12 @@ pub(crate) fn removal_note() -> String {
 /// (`crate::stall`).
 pub fn stacks_at_stall(dump: fn()) {
     crate::stall::stacks_with(dump);
+}
+
+/// Has the stall observer ask `take` for something to log at each of its looks, ten times a second
+/// (`crate::stall`): for code that runs where it may not log.
+pub fn notices_from(take: fn() -> Option<String>) {
+    crate::stall::notices_from(take);
 }
 
 pub use make::configure_graphics_pipeline_residency;
@@ -1193,6 +1262,11 @@ pub fn render_phases_built() {
 /// pipelines know it is in play (`make::ingame_tick`).
 pub fn ingame_tick() {
     make::ingame_tick();
+}
+
+/// Whether the title is in play: neither its main menu nor a loading screen (`make::in_play`).
+pub fn in_play() -> bool {
+    make::in_play()
 }
 
 /// Sets what places the calling pipeline worker on a hybrid processor's efficiency cores in play (`true`) or

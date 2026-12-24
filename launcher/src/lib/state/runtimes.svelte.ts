@@ -6,6 +6,7 @@ import { t, tBackend } from '../i18n/index.svelte'
 import { autoInstallIds } from '../settings/rules'
 import type { Notify } from './notify'
 import { messageOf } from '../util'
+import { refusal } from './refusal'
 
 export interface RuntimesDeps {
   commands: Pick<Commands, 'runtimeStatus' | 'installRuntimes' | 'importRuntime'> &
@@ -244,7 +245,7 @@ export class RuntimesStore {
       this.#deps.notify({ tone: 'info', title: t(notices.done) })
     } catch (error) {
       failed = true
-      this.#deps.notify({ tone: 'error', title: t(notices.failed), body: messageOf(error) })
+      this.#deps.notify({ tone: 'error', title: t(notices.failed), body: refusal(error) })
     } finally {
       unlisten?.()
       this.#busy = false

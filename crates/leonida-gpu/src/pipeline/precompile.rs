@@ -33,6 +33,26 @@ pub fn blobs_kept() -> Option<bool> {
     blobs_dir().map(|dir| holds_blobs(&dir))
 }
 
+/// Leonida: what one of this device's blobs takes on the disk (after the device), by those of one folder of them; `None`
+/// with fewer than a hundred there.
+pub fn blob_bytes() -> Option<u64> {
+    mean_bytes(&blobs_dir()?)
+}
+
+fn mean_bytes(dir: &Path) -> Option<u64> {
+    /// The disk gives whole clusters.
+    const CLUSTER: u64 = 4096;
+    let folder = std::fs::read_dir(dir).ok()?.flatten().find(|e| e.path().is_dir())?;
+    let sizes = std::fs::read_dir(folder.path()).ok()?.flatten().filter_map(|e| Some(e.metadata().ok()?.len()));
+    let (files, bytes) = sizes.fold((0, 0), |(files, bytes), len| (files + 1, bytes + len.next_multiple_of(CLUSTER)));
+    (files >= 100).then(|| bytes / files)
+}
+
+/// Leonida: how many translations this translator has in the cache (after the device).
+pub fn translations_kept() -> usize {
+    crate::shader_cache::kept()
+}
+
 /// Before the precompile of a new version, begun at `since` (seconds since 1970): this process and its processes date
 /// the blobs they look at, for [`remove_unnamed_blobs`]. Nothing with `LEONIDA_CACHE_CLEANUP=0`.
 pub fn date_blobs_looked_at(since: u64) -> bool {
@@ -104,9 +124,112 @@ pub fn compile_memory_cap() -> usize {
     super::make::compile_memory_cap()
 }
 
+/// The memory's say over a precompile's processes, or the store's threads (`super::admission`): how many begin other
+/// pipelines while the PC is short of it. With `LEONIDA_PIPELINE_RECOVERY=0` all do, as before.
+pub struct Memory {
+    gate: Option<std::sync::Mutex<super::admission::Gate>>,
+    /// The workers there, in the order they came ([`Memory::worker`]): the first of them is never held.
+    there: std::sync::Mutex<Vec<u64>>,
+}
+
+/// One of a [`Memory`]'s workers, until it is dropped: the others then move up, so that one is always first.
+pub struct Worker<'a> {
+    memory: &'a Memory,
+    number: u64,
+}
+
+impl Drop for Worker<'_> {
+    fn drop(&mut self) {
+        self.memory.there.lock().unwrap_or_else(|e| e.into_inner()).retain(|&n| n != self.number);
+    }
+}
+
+impl Memory {
+    /// For `workers` at once; `asked`: that number was asked for (only a real shortage holds some back then).
+    /// Returns how many may begin now too.
+    pub fn new(workers: usize, asked: bool) -> (Memory, usize) {
+        use super::admission::{Fit, Gate, on};
+        let (gate, first) = if on() {
+            let mut gate = Gate::new();
+            let first = gate.opened((!asked).then(Fit::now), workers);
+            (Some(std::sync::Mutex::new(gate)), first)
+        } else {
+            (None, workers)
+        };
+        (Memory { gate, there: std::sync::Mutex::default() }, first)
+    }
+
+    /// A worker comes.
+    pub fn worker(&self) -> Worker<'_> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let number = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.there.lock().unwrap_or_else(|e| e.into_inner()).push(number);
+        Worker { memory: self, number }
+    }
+}
+
+impl Worker<'_> {
+    /// How many of the workers there came before it.
+    fn place(&self) -> usize {
+        let there = self.memory.there.lock().unwrap_or_else(|e| e.into_inner());
+        there.iter().position(|&n| n == self.number).unwrap_or(0)
+    }
+
+    /// Returns once this worker may begin more: at once where there is memory for it, or where nothing is left to do
+    /// (`left`). `said` is told each change of how many may.
+    pub fn wait(&self, left: impl Fn() -> bool, said: impl Fn(&str)) {
+        use super::headroom;
+        let Some(gate) = &self.memory.gate else { return };
+        while left() {
+            let (holds, change) = gate.lock().unwrap_or_else(|e| e.into_inner()).holds(
+                self.place(),
+                || headroom::sample(headroom::MAX_AGE),
+                std::time::Instant::now(),
+            );
+            if let Some(c) = change {
+                let gb = |mb: Option<u64>| mb.map_or("?".to_owned(), |mb| format!("{:.1}", mb as f64 / 1024.0));
+                said(&format!(
+                    "{} of {} make pipelines now: {} ({} GB of RAM and {} GB of commit free; LEONIDA_PIPELINE_RECOVERY)",
+                    c.workers,
+                    c.of,
+                    c.cause.name(),
+                    gb(c.phys_mb),
+                    gb(c.commit_mb)
+                ));
+            }
+            if !holds {
+                return;
+            }
+            std::thread::sleep(super::admission::LOOK);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The first worker goes on whatever the memory; one held back stops waiting once nothing is left to do.
+    #[test]
+    fn the_first_of_a_precompile_never_waits_and_the_others_never_past_the_end() {
+        let (memory, first) = Memory::new(4, true);
+        assert_eq!(first, 4, "a number asked for is kept");
+        let [one, two, three] = [memory.worker(), memory.worker(), memory.worker()];
+        assert_eq!([one.place(), two.place(), three.place()], [0, 1, 2]);
+        one.wait(|| true, |said| panic!("{said}"));
+        for worker in [&one, &two, &three] {
+            worker.wait(|| false, |said| panic!("{said}"));
+        }
+        let looks = std::cell::Cell::new(0);
+        three.wait(|| looks.replace(looks.get() + 1) < 3, |_| ());
+        assert!((1..=4).contains(&looks.get()));
+        // The first goes (its processes did not start): the next is first, and never waits either.
+        drop(one);
+        assert_eq!([two.place(), three.place(), memory.worker().place()], [0, 1, 2]);
+        two.wait(|| true, |said| panic!("{said}"));
+        let (_, first) = Memory::new(4, false);
+        assert!((2..=4).contains(&first));
+    }
 
     /// A blobs folder holds blobs once one is written in its folder of two hex digits; the list of names alone, or
     /// an empty or missing folder, is none.
@@ -122,6 +245,18 @@ mod tests {
         std::fs::create_dir_all(blobs.join("0f")).unwrap();
         std::fs::write(blobs.join("0f").join("0f1e2d3c4b5a69788796a5b4c3d2e1f0.pso"), b"LEONPSO1").unwrap();
         assert!(holds_blobs(&blobs));
+    }
+
+    #[test]
+    fn a_blobs_size_is_that_of_those_there() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(mean_bytes(dir.path()), None);
+        let fan = dir.path().join("0f");
+        std::fs::create_dir_all(&fan).unwrap();
+        (0..99).for_each(|n| std::fs::write(fan.join(format!("{n}.pso")), [0; 5000]).unwrap());
+        assert_eq!(mean_bytes(dir.path()), None, "too few to say");
+        std::fs::write(fan.join("99.pso"), [0; 5000]).unwrap();
+        assert_eq!(mean_bytes(dir.path()), Some(8192));
     }
 
     /// The naming hash is the hash of the source files that name the blobs besides the translation, as they are on

@@ -2,14 +2,18 @@
 //! triggers as the title gets them, so the keyboard's movement keys count as the player bound them, and the keys and
 //! buttons that only the flight reads (up, down, faster).
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 /// The left stick (right, up), then the left and right triggers.
 static AXES: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+/// What is held is for a menu of the title's.
+static ELSEWHERE: AtomicBool = AtomicBool::new(false);
 
 /// Told by the runtime at each read of the host's pads and keys (`leonida-hle`, `gameinput`): what the title gets, the
-/// strongest of every pad; nothing while a settings menu has the input.
-pub fn set_axes(axes: [f32; 4]) {
+/// strongest of every pad; nothing while a settings menu has the input. `elsewhere`: the title's pause menu or map is
+/// open, behind which the world goes on with a friend in the session: nobody asks to go anywhere then.
+pub fn set_axes(axes: [f32; 4], elsewhere: bool) {
+    ELSEWHERE.store(elsewhere, Ordering::Relaxed);
     for (held, now) in AXES.iter().zip(axes) {
         held.store(now.to_bits(), Ordering::Relaxed);
     }
@@ -41,6 +45,9 @@ fn wish_of([x, y, brake, gas]: [f32; 4], driving: bool, up: bool, down: bool, fa
 
 /// What is asked now; `driving`: the player is in a vehicle.
 pub fn wish(driving: bool) -> Wish {
+    if ELSEWHERE.load(Ordering::Relaxed) {
+        return Wish::default();
+    }
     let axes = [0, 1, 2, 3].map(|i| f32::from_bits(AXES[i].load(Ordering::Relaxed)));
     // With the menu open its buttons are the menu's, and the keys type while it searches.
     let pad = if crate::is_open() { 0 } else { crate::host_pad_buttons().unwrap_or(0) };
@@ -60,6 +67,15 @@ pub fn wish(driving: bool) -> Wish {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_a_menu_of_the_titles_is_given_flies_nobody() {
+        set_axes([0.0, 1.0, 0.0, 0.0], true);
+        assert_eq!(wish(false), Wish::default());
+        set_axes([0.0, 1.0, 0.0, 0.0], false);
+        assert_eq!(wish(false).ahead, 1.0);
+        set_axes([0.0; 4], false);
+    }
 
     #[test]
     fn the_pedals_count_in_a_vehicle_alone_and_a_stick_at_rest_is_nothing() {

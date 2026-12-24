@@ -11,7 +11,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 /// `Some` for `1`, `on`, `true` or `yes`, and for `0`, `off`, `false` or `no`.
-fn switch_word(value: Option<&str>) -> Option<bool> {
+pub(super) fn switch_word(value: Option<&str>) -> Option<bool> {
     match value?.trim().to_ascii_lowercase().as_str() {
         "1" | "on" | "true" | "yes" => Some(true),
         "0" | "off" | "false" | "no" => Some(false),
@@ -46,24 +46,16 @@ mod switches {
         ($($name:ident)*) => { thread_local! { $(pub(super) static $name: Cell<Option<bool>> = const { Cell::new(None) };)* } };
     }
     cells! {
-        bounded_loops_enabled flm3_enabled flm_fmad_enabled legacy_mul_zero_sign_enabled sink_lca shader_d2
+        bounded_loops_enabled flm_fmad_enabled legacy_mul_zero_sign_enabled sink_lca shader_d2
         mesh_workgroup_fold_enabled mesh_workgroup_fold_v2_enabled mesh_fold_dyn_enabled native_f16_asked
         native_f16_ext_enabled demand_sink_enabled uniform_viewid_enabled pressure_hoist_enabled
-        pressure_v2_enabled f16_intrinsic joined_scans
+        pressure_v2_enabled f16_intrinsic joined_scans work_gates wave_scans
     }
 }
 
 switch!(
     /// `LEONIDA_BOUNDED_LOOPS`: the iteration guard of a loop proved to end is left out.
     bounded_loops_enabled, with_bounded_loops, "LEONIDA_BOUNDED_LOOPS", true
-);
-switch!(
-    /// `LEONIDA_FLM3`: not exact. The zero test of the console's legacy multiply (`0 * x = 0`) is
-    /// left out where no infinity or NaN is seen to reach it, with inputs, constants, textures and
-    /// buffers supposed finite; the programs of `by_hash::sound_legacy_muls` keep it unless bounds
-    /// prove it useless. (Off in the unit tests, which compare exact forms, but where one
-    /// asks for it.)
-    flm3_enabled, with_flm3, "LEONIDA_FLM3", !cfg!(test)
 );
 switch!(
     /// `LEONIDA_FLM_FMAD`: the bounds of [`with_sound_legacy_muls`] for every program.
@@ -133,11 +125,115 @@ switch!(
     /// (`lower::guard_exits`, `lower::scan_blocks`, `lower::group_derived`).
     joined_scans, with_joined_scans, "LEONIDA_JOINED_SCANS", true
 );
+switch!(
+    /// `LEONIDA_WORK_GATES`: work for one side of a select goes behind a branch the wave takes together.
+    /// Unset: on NVIDIA's cards, whose driver took every program of the corpus it changes.
+    work_gates, with_work_gates, "LEONIDA_WORK_GATES", super::host_nvidia()
+);
+switch!(
+    /// `LEONIDA_WAVE_SCANS`: the sums [`joined_scans`] sends through group memory are the wave's own
+    /// operations behind a wait of the whole group, which brings a wave's lanes together again.
+    /// Unset: on NVIDIA's cards, where that was measured and checked.
+    wave_scans, with_wave_scans, "LEONIDA_WAVE_SCANS", super::host_nvidia()
+);
+
+/// What the translation supposes of the console's 32-bit floats: `LEONIDA_FAST_MATH`, and
+/// `LEONIDA_FLM3` as it was before that one. Not exact but for [`FastMath::Exact`]:
+/// `docs/shader_passes.md` says what each supposes and what it can show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FastMath {
+    /// Nothing: the console's legacy multiply keeps its zero test (`0 * x = 0`) but where the
+    /// factors prove it useless ([`super::lmul`]).
+    Exact,
+    /// The zero test goes where no infinity or NaN is seen to reach the multiply, with inputs,
+    /// constants, textures and buffers supposed finite.
+    Flm3,
+    /// The host's own arithmetic (`bitcode/opt/fast_math.rs`): the zero test goes where neither
+    /// factor comes right from an operation that makes an infinity, sums and products may be
+    /// reordered and fused, and maxima, minima, medians, sines and the narrowing to 16 bits are
+    /// the card's instructions as they come; but for what the position, the depth and the tests
+    /// for an infinity or a NaN are computed from.
+    Full,
+}
+
+/// The mode with neither switch set: [`FastMath::Full`] on NVIDIA's cards, the ones it was played
+/// on; [`FastMath::Flm3`] on the others that take fast maths ([`fast_math_card`]).
+fn card_default(takes_it: bool, nvidia: bool) -> FastMath {
+    match (takes_it, nvidia) {
+        (false, _) => FastMath::Exact,
+        (true, true) => FastMath::Full,
+        (true, false) => FastMath::Flm3,
+    }
+}
+
+/// Whether the host card takes fast maths by default: NVIDIA's, Intel's and the Radeon RX 9000;
+/// not the other Radeons, where an infinity or a NaN spreads through the indirect lighting.
+pub fn fast_math_card() -> bool {
+    // amd-only: begin
+    if super::amd::host_amd() && !super::amd::host_rx_9000() {
+        return false;
+    }
+    // amd-only: end
+    true
+}
+
+/// The mode the switches ask for: `LEONIDA_FAST_MATH` (`flm3`, `full`, or an off word or `exact`), else
+/// `LEONIDA_FLM3` (on or off), else `None`.
+fn fast_math_asked(mode: Option<&str>, flm3: Option<&str>) -> Option<FastMath> {
+    let word = mode.map(|v| v.trim().to_ascii_lowercase());
+    match word.as_deref() {
+        Some("flm3") => return Some(FastMath::Flm3),
+        Some("full") => return Some(FastMath::Full),
+        Some("exact") => return Some(FastMath::Exact),
+        Some(w) if switch_word(Some(w)) == Some(false) => return Some(FastMath::Exact),
+        _ => {}
+    }
+    switch_word(flm3).map(|on| if on { FastMath::Flm3 } else { FastMath::Exact })
+}
+
+thread_local! {
+    /// The mode [`with_fast_math`] set on this thread.
+    static FAST_MATH: Cell<Option<FastMath>> = const { Cell::new(None) };
+}
+
+/// The mode the program being translated takes: what the switches ask for, else the card's
+/// ([`fast_math_card`]). The host is asked at each call (it is known before the first
+/// translation, not before the first question). The unit tests of this crate compare exact forms:
+/// exact there, but where one asks for a mode.
+pub fn fast_math() -> FastMath {
+    if let Some(mode) = FAST_MATH.get() {
+        return mode;
+    }
+    static ASKED: OnceLock<Option<FastMath>> = OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        let var = |name| std::env::var(name).ok();
+        fast_math_asked(var("LEONIDA_FAST_MATH").as_deref(), var("LEONIDA_FLM3").as_deref())
+    });
+    asked.unwrap_or_else(|| card_default(!cfg!(test) && fast_math_card(), super::host_nvidia()))
+}
+
+/// Runs `f` with the translations of this thread in `mode`.
+pub fn with_fast_math<R>(mode: FastMath, f: impl FnOnce() -> R) -> R {
+    crate::ir::scoped(&FAST_MATH, Some(mode), f)
+}
+
+/// Whether the zero test of the legacy multiply goes where nothing not finite is seen to reach
+/// it ([`FastMath::Flm3`]); the programs of `by_hash::sound_legacy_muls` keep it unless bounds
+/// prove it useless.
+pub(crate) fn flm3_enabled() -> bool {
+    fast_math() == FastMath::Flm3
+}
+
+/// Whether the program being translated takes the host's own arithmetic ([`FastMath::Full`]).
+pub(crate) fn full_fast_math() -> bool {
+    fast_math() == FastMath::Full
+}
 
 /// The variables of this module, for [`crate::SWITCHES`].
 #[cfg(test)]
-pub(crate) const NAMES: [&str; 17] = [
+pub(crate) const NAMES: [&str; 20] = [
     "LEONIDA_BOUNDED_LOOPS",
+    "LEONIDA_FAST_MATH",
     "LEONIDA_FLM3",
     "LEONIDA_FLM_FMAD",
     "LEONIDA_LEGACY_MUL_ZERO_SIGN",
@@ -154,12 +250,25 @@ pub(crate) const NAMES: [&str; 17] = [
     "LEONIDA_PRESSURE_V2",
     "LEONIDA_F16_INTRINSIC",
     "LEONIDA_JOINED_SCANS",
+    "LEONIDA_WORK_GATES",
+    "LEONIDA_WAVE_SCANS",
 ];
 
 /// Runs `f` with legacy multiplies translated soundly when `on`: zero tests left out only over
-/// operands bounded away from overflow, and +0 kept for a zero factor of either sign.
+/// operands bounded away from overflow, and +0 kept for a zero factor of either sign. None of
+/// [`FastMath::Full`] in such a program: its infinities are values it computes with.
 pub(crate) fn with_sound_legacy_muls<R>(on: bool, f: impl FnOnce() -> R) -> R {
-    if on { with_flm_fmad(true, || with_legacy_mul_zero_sign(true, f)) } else { f() }
+    if !on {
+        return f();
+    }
+    let sound = || with_flm_fmad(true, || with_legacy_mul_zero_sign(true, f));
+    if full_fast_math() { with_fast_math(FastMath::Flm3, sound) } else { sound() }
+}
+
+/// Runs `f` without [`FastMath::Full`] when `on`: as [`FastMath::Flm3`] instead
+/// (`by_hash::own_rounding`).
+pub(crate) fn with_own_rounding<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    if on && full_fast_math() { with_fast_math(FastMath::Flm3, f) } else { f() }
 }
 
 /// Whether the host has native 16-bit shader operations (`D3D12_OPTIONS4`): 0 not said (a tool
@@ -216,10 +325,96 @@ pub(crate) fn demand_sink_exit_loads_on() -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// Full fast maths on NVIDIA's cards alone, none on a card that takes none.
+    #[test]
+    fn full_fast_maths_are_the_default_of_nvidias_cards_alone() {
+        use super::{FastMath, card_default};
+        assert_eq!(card_default(true, true), FastMath::Full);
+        assert_eq!(card_default(true, false), FastMath::Flm3);
+        assert_eq!(card_default(false, false), FastMath::Exact);
+        assert_eq!(card_default(false, true), FastMath::Exact);
+    }
+
     #[test]
     fn every_switch_is_part_of_the_translations_key() {
         for name in super::NAMES {
             assert!(crate::SWITCHES.contains(&name), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_fast_math_switches_read_as_documented() {
+        use super::FastMath::{Exact, Flm3, Full};
+        for (mode, flm3, want) in [
+            (None, None, None),
+            (Some("flm3"), None, Some(Flm3)),
+            (Some(" FLM3 "), Some("0"), Some(Flm3)),
+            (Some("full"), None, Some(Full)),
+            (Some(" Full"), Some("1"), Some(Full)),
+            (Some("0"), Some("1"), Some(Exact)),
+            (Some("off"), None, Some(Exact)),
+            (Some("exact"), None, Some(Exact)),
+            // No mode: as unset, so `LEONIDA_FLM3` says.
+            (Some("maybe"), None, None),
+            (Some(""), Some("0"), Some(Exact)),
+            (None, Some("1"), Some(Flm3)),
+            (None, Some("on"), Some(Flm3)),
+            (None, Some("0"), Some(Exact)),
+            (None, Some("maybe"), None),
+        ] {
+            assert_eq!(super::fast_math_asked(mode, flm3), want, "{mode:?}, {flm3:?}");
+        }
+    }
+
+    // amd-only: begin
+    /// NVIDIA's and Intel's cards and the Radeon RX 9000 take fast maths; the other Radeons do not.
+    #[test]
+    fn a_radeon_before_the_rx_9000_takes_no_fast_maths() {
+        use crate::emit::amd::{TEST_HOST_AMD, TEST_HOST_RX_9000};
+        for (amd, rx_9000, want) in [(false, false, true), (true, false, false), (true, true, true)] {
+            TEST_HOST_AMD.set(Some(amd));
+            TEST_HOST_RX_9000.set(Some(rx_9000));
+            assert_eq!(super::fast_math_card(), want, "AMD {amd}, RX 9000 {rx_9000}");
+        }
+        TEST_HOST_AMD.set(None);
+        TEST_HOST_RX_9000.set(None);
+    }
+    // amd-only: end
+
+    #[test]
+    fn a_mode_set_on_a_thread_ends_with_its_closure() {
+        use super::{FastMath, fast_math, with_fast_math};
+        let before = fast_math();
+        with_fast_math(FastMath::Flm3, || {
+            assert!(super::flm3_enabled());
+            with_fast_math(FastMath::Exact, || assert!(!super::flm3_enabled()));
+            assert_eq!(fast_math(), FastMath::Flm3);
+        });
+        assert_eq!(fast_math(), before);
+    }
+
+    /// The programs that compute with infinities keep the sound products of `flm3` in `full`, and
+    /// exact ones in `0`.
+    #[test]
+    fn a_program_of_sound_products_takes_no_full_fast_maths() {
+        use super::{FastMath, fast_math, with_fast_math, with_sound_legacy_muls};
+        for (mode, want) in [
+            (FastMath::Full, FastMath::Flm3),
+            (FastMath::Flm3, FastMath::Flm3),
+            (FastMath::Exact, FastMath::Exact),
+        ] {
+            with_fast_math(mode, || {
+                with_sound_legacy_muls(true, || {
+                    assert_eq!(fast_math(), want, "{mode:?}");
+                    assert!(super::flm_fmad_enabled() && super::legacy_mul_zero_sign_enabled());
+                });
+                with_sound_legacy_muls(false, || assert_eq!(fast_math(), mode));
+                super::with_own_rounding(true, || {
+                    assert_eq!(fast_math(), want, "{mode:?}");
+                    assert!(!super::flm_fmad_enabled());
+                });
+                super::with_own_rounding(false, || assert_eq!(fast_math(), mode));
+            });
         }
     }
 }

@@ -2,10 +2,31 @@
 
 HLSL of our own for title programs whose translation is the wrong shape: written by hand, or made from
 the translation (below, "From a translation"). Each file here,
-`<hash>.<stage>.hlsl`, compiles to `target/shader-replace/<hash>.<stage>.dxil`; a run with
-`LEONIDA_SHADER_REPLACE=<folder, as a Windows path>` uses the compiled container in place of the translator's code for
-that program. Without the variable no shader is replaced, and no release holds these files. Seven of them write the
-shadows in a form the translations no longer read. The mechanism and what it checks: `crates/leonida-gpu/src/shader_replace.rs`.
+`<hash>.<stage>.hlsl`, compiles to `target/shader-replace/<hash>.<stage>.dxil`; every run uses the compiled
+container in place of the translator's code for that program. The layer reads `shader-replace` beside the executable
+(a release ships the compiled folder there; a source build's `target\release\leonida.exe` takes
+`target\shader-replace`), `LEONIDA_SHADER_REPLACE=<folder, as a Windows path>` names another and
+`LEONIDA_SHADER_REPLACE=0` reads none. The mechanism and what it checks: `crates/leonida-gpu/src/shader_replace.rs`.
+
+The sources come from another port's set (`docs/credits.md`), renamed to this layer's macros and with their heap slots
+written through `view_heap_layout.hlsli` (below). Some of them are kept but not compiled:
+
+- **Retired** (`crates/leonida-gpu/src/retired_shaders.rs`): found to break the picture. The loader also skips their
+  files by name in any folder, so an older package's copy is not taken.
+
+Some have **promoted bindings** (a `.cbvs`, `.srvs`, `.tsrvs` or `.tuavs` beside the source): root views at
+`b/t128+ space1` and one-descriptor table views in `space2`, bound at each draw or dispatch
+(`shader_replace::Promoted`). The last number of a `.srvs` line is the bytes the program reads at most: no more are
+brought up to date for it, so a source that reads further needs a larger one.
+
+The seven programs of the local shadow atlas (`002e93a6cc2aa355`, `07c93bfb77fecebb`, `0e64f14fae060d04`,
+`96ccb14ef981fd85`, `b1eb5db361c10621`, `c07823591d4c66c0`, `dbdbf36298727135`) write and read the atlas byte as the
+translations do, `round(63 sqrt(v)) << 2 | min(class, 3)`. The build writes `shadow-atlas-layout` beside them; a folder
+without it (a package before this one, whose files wrote `min(class, 3) << 6 | ...`) keeps their translations.
+
+Compute replacements that declare `[WaveSize(32)]` are not used on a host whose widest wave is narrower, and
+`0aa7934094794dbf` (the character rig's formulas) only on AMD under Wine or Proton with waves of 64
+(`shader_replace::host_allows`); a test keeps the list in step with these sources.
 
 - `<hash>`: the program's 16 lower-case hex digits as the layer's log prints them (`hash=` in "first bind",
   "shader translated").
@@ -25,11 +46,23 @@ the entire `target/shader-replace/` tree, including the subdirectory and the bin
 Both layouts keep the layer's fixed-size slot shift and stride arrays. Their bounds are independent of
 the descriptor heap layout.
 
+## What we add to a title's program
+
+Where a source does something the title's program does not, it has a switch for it: `#ifndef LEONIDA_STEADY_<what>`, 1 there,
+with what it had before under `#else` where that is other lines. The build compiles it a second time with the switch 0, into
+a folder of its own (`crates/leonida-gpu/src/title_forms.rs` names both), and the loader takes that one with the variable of
+the switch's name at `0`: what is compared is the program with and without the change, not the replacement and the
+translation. Nothing the program is bound to stands within such an `#if`. With a folder that has no such build the program
+runs as if the switch were on, and the log says so.
+
 ## The one rule: you replace the code, not the interface
 
 The translation of the program still runs, and the host builds its root signature, fills its user data and
 binds its views from **the translation's** binding interface. A replacement may bind any part of that
-interface and nothing else. So:
+interface and nothing else. A program with a file here is translated in the form this folder is written for, and its
+stages are given lists in it (`emit::replaced`): the lists of its tables through `t252`, each word the slot alone, the
+shifts from `t253`. The other programs may read them otherwise (`LEONIDA_PACKED_SHIFTS`, `LEONIDA_ROOT_TABLES`), so a
+file made "From a translation" starts from one printed with the file's name in the folder, or with both at `0`. So:
 
 - A program the translator refuses has no translation to take the interface from. Its replacement brings an
   `.interface` file, and the interface is made from the console layout and that file (below, "A program that

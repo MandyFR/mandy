@@ -152,6 +152,13 @@ pub(crate) struct Figures {
 }
 
 impl Figures {
+    /// These with the target brought down to `most`, where it is higher ([`aim`]):
+    /// by the budget, which all that gives memory back goes by.
+    fn aimed(self, most: u64) -> Figures {
+        let budget = most.saturating_add((most / 15).max(MARGIN_LEAST));
+        Figures { budget: self.budget.min(budget), ..self }
+    }
+
     /// What the layer aims to stay under: the budget less a sixteenth of
     /// it, at least [`MARGIN_LEAST`].
     pub(crate) fn target(&self) -> u64 {
@@ -367,6 +374,22 @@ fn margin_said(system: u64, physical: u64, small: bool, margin: u64) -> String {
     }
 }
 
+/// The use of the card the layer is asked to come down to, in bytes; `u64::MAX`: none
+/// asked.
+static AIM: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Asks the layer to come down to `most` bytes of the card, where it aims for more, so
+/// that something larger finds room (`crate::roomfirst::ask`); `None`: its own aim
+/// again. From the next frame's figures on.
+pub(crate) fn aim(most: Option<u64>) {
+    AIM.store(most.unwrap_or(u64::MAX), Relaxed);
+}
+
+/// Whether [`aim`] asks for room now.
+pub(crate) fn aims_lower() -> bool {
+    AIM.load(Relaxed) != u64::MAX
+}
+
 /// The figures for the system's `system` budget and `used` bytes, with the
 /// launch's `asked` budget (0: none), on a card found `small` with a margin
 /// of `margin` bytes: the planned budget ([`planned`]), or the launch's
@@ -403,14 +426,21 @@ static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, 
 /// or no host is made yet (the frame line's telemetry asks too, and must
 /// not make one).
 fn look() -> (Option<Figures>, u64) {
+    let (figures, heaps, _) = look_seen();
+    (figures, heaps)
+}
+
+/// [`look`], and the look the answer is from: its frame and time (`None`
+/// where no look was kept).
+fn look_seen() -> (Option<Figures>, u64, Option<(u64, Instant)>) {
     // Before the look is kept: a later caller with a host gets its own.
     let Some(host) = crate::host::host_if_initialized() else {
-        return (None, 0);
+        return (None, 0, None);
     };
     let frame = crate::frame::current();
     let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
-        return (l.figures, l.heaps);
+    if still_held(l.frame, l.at, frame, Instant::now()) {
+        return (l.figures, l.heaps, l.at.map(|at| (l.frame, at)));
     }
     let asked = ASKED.load(Relaxed);
     l.figures = host.video_memory().map(|[system, used, ..]| {
@@ -421,6 +451,7 @@ fn look() -> (Option<Figures>, u64) {
             small(system, || host.adapter_memory()),
             margin(),
         )
+        .aimed(AIM.load(Relaxed))
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     PLACED_SINCE.store(0, Relaxed);
@@ -429,13 +460,71 @@ fn look() -> (Option<Figures>, u64) {
     if l.figures.is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
     }
-    (l.figures, l.heaps)
+    let looked = (l.figures, l.heaps, l.at.map(|at| (l.frame, at)));
+    drop(l);
+    if let Some(f) = looked.0 {
+        reserve::look(host, f.budget);
+    }
+    looked
+}
+
+pub(crate) mod placeline;
+mod reserve;
+
+/// Whether a look made in frame `looked` at `at` still holds in `frame` at
+/// `now`: the same frame, and less than [`HELD`] since.
+fn still_held(looked: u64, at: Option<Instant>, frame: u64, now: Instant) -> bool {
+    looked == frame && at.is_some_and(|at| now.saturating_duration_since(at) < HELD)
+}
+
+/// A thread's copy of the last look it got ([`figures`]): its frame, its
+/// time and its figures. Plain data, no destructor.
+#[derive(Clone, Copy)]
+struct Seen {
+    frame: u64,
+    at: Option<Instant>,
+    figures: Option<Figures>,
+}
+
+thread_local! {
+    static SEEN: std::cell::Cell<Seen> = const { std::cell::Cell::new(Seen { frame: 0, at: None, figures: None }) };
+}
+
+/// `LEONIDA_FIGURES_PER_THREAD` (on unless `0`, `off`, `false`, `no`): each
+/// thread keeps the figures of the last look it got and uses them again
+/// while that look holds (the same frame, under [`HELD`]), as [`look`]
+/// would give them, without taking [`LOOK`]'s lock. Submission, streaming,
+/// the mip worker and the draws ask for the figures many times a frame;
+/// they all queued on that one lock for the same answer.
+fn figures_per_thread() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LEONIDA_FIGURES_PER_THREAD").is_ok_and(|v| {
+            ["0", "off", "false", "no"].iter().any(|w| v.trim().eq_ignore_ascii_case(w))
+        });
+        tracing::info!(on, "card memory: figures kept by each thread while the frame's look holds (LEONIDA_FIGURES_PER_THREAD)");
+        on
+    })
 }
 
 /// The card's memory as the layer goes by it this frame; `None`: the
 /// system reports no figures.
 pub(crate) fn figures() -> Option<Figures> {
-    look().0
+    if !figures_per_thread() {
+        return look().0;
+    }
+    let frame = crate::frame::current();
+    if let Ok(seen) = SEEN.try_with(std::cell::Cell::get)
+        && seen.figures.is_some()
+        && still_held(seen.frame, seen.at, frame, Instant::now())
+    {
+        return seen.figures;
+    }
+    let (figures, _, seen) = look_seen();
+    if let Some((frame, at)) = seen {
+        let _ = SEEN.try_with(|s| s.set(Seen { frame, at: Some(at), figures }));
+    }
+    figures
 }
 
 /// The figures of the last look, if it is under a second old, without
@@ -446,6 +535,18 @@ pub(crate) fn figures_held() -> Option<Figures> {
     let l = LOOK.try_lock().ok()?;
     l.at.filter(|at| at.elapsed() < Duration::from_secs(1))?;
     l.figures
+}
+
+/// The figures of the last look, however old, without asking the system and
+/// without waiting: `None` while another thread looks.
+pub(crate) fn figures_last() -> Option<Figures> {
+    LOOK.try_lock().ok()?.figures
+}
+
+/// Whether the card is under its target, by a look of less than a second ago and without waiting: no where that is
+/// not known just now. For a choice that may ask for more of its memory (`apps/leonida` `stream_speed.rs`).
+pub fn has_room() -> bool {
+    figures_held().is_some_and(|f| f.used <= f.target())
 }
 
 /// The texture detail the player asked for (`leonida_game` `settings.rs`
@@ -567,11 +668,7 @@ fn a_growth_counts_the_copies_placed_since_the_look() {
 /// as they are past the line without it, and hold the same bytes.
 pub(crate) fn may_place(bytes: u64) -> bool {
     let Some(f) = figures() else { return true };
-    let cap = f.budget / 10 * 8;
-    let cap = copy_reserve().map_or(cap, |asked| {
-        copy_placement_cap(f.unplanned, crate::dlssfg::generated_each() > 0, asked).min(cap)
-    });
-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= cap;
+    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= copies_line(&f);
     if may {
         PLACED_SINCE.fetch_add(bytes, Relaxed);
     }
@@ -579,6 +676,20 @@ pub(crate) fn may_place(bytes: u64) -> bool {
     ADMITTED[i].fetch_add(1, Relaxed);
     ADMITTED[i + 1].fetch_add(bytes, Relaxed);
     may
+}
+
+/// The use [`may_place`] lets copies take the card to, by `f`.
+fn copies_line(f: &Figures) -> u64 {
+    let cap = f.budget / 10 * 8;
+    copy_reserve().map_or(cap, |asked| {
+        copy_placement_cap(f.unplanned, crate::dlssfg::generated_each() > 0, asked).min(cap)
+    })
+}
+
+/// The bytes [`may_place`] would let onto the card now; none with no figures
+/// (nothing is refused then).
+fn placement_room() -> u64 {
+    figures().map_or(0, |f| copies_line(&f).saturating_sub(f.used + PLACED_SINCE.load(Relaxed)))
 }
 
 /// Copies admitted in the card's memory since the start and their bytes, then
@@ -761,7 +872,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \
          is with the required){heaps}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
          it ({} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
-         placed {} on 4 KiB, {} MB less than at 64 KiB{}",
+         placed {} on 4 KiB, {} MB less than at 64 KiB{}{}",
         mb(f.target()),
         mb(f.budget),
         budget_why(&f),
@@ -784,13 +895,16 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         } else {
             String::new()
         },
+        placeline::said(),
     )
 }
 
 /// Why the line's budget is not the system's: the launch's, or a small
 /// card's margin; nothing where it is the system's.
 fn budget_why(f: &Figures) -> String {
-    if f.budget < f.system.saturating_sub(f.margin) {
+    if aims_lower() {
+        " (asked down for a larger render size)".to_owned()
+    } else if f.budget < f.system.saturating_sub(f.margin) {
         " (--card-budget)".to_owned()
     } else if f.margin > 0 {
         format!(
@@ -1001,8 +1115,8 @@ pub(crate) fn heap_defaults() -> HeapDefaults {
                 CardSaid::NotKnown => "not known",
             },
             "placed heaps: texture heap size and spare trim (LEONIDA_TEXHEAP_BLOCK_MB, LEONIDA_HEAP_SPARE_TRIM; \
-             32 MB and the card's spare by default on discrete cards of 2 to 8.5 GiB, the PC memory's spares only \
-             with LEONIDA_HEAP_SPARE_TRIM=1)"
+             32 MB and the card's spare by default on discrete cards of 2 to 8.5 GiB, the PC memory's spares as \
+             LEONIDA_RAM_RELIEF says)"
         );
         d
     })
@@ -1366,6 +1480,20 @@ mod margin_tests {
         );
     }
 
+    /// Asked down for something larger, the layer aims for that and no less, and for no
+    /// more than it did.
+    #[test]
+    fn an_aim_brings_the_target_down_to_it_and_never_up() {
+        let own = figures_of(7_189 * MB, 6_602 * MB, 0, true, 512 * MB);
+        assert_eq!(own.target() / MB, 6_259);
+        for most in [6_200, 5_556, 3_000, 1_000] {
+            let f = own.aimed(most * MB);
+            assert!(f.target().abs_diff(most * MB) <= MB, "{most}: {}", f.target() / MB);
+            assert_eq!((f.unplanned, f.system, f.margin, f.used), (own.unplanned, own.system, own.margin, own.used));
+        }
+        assert_eq!([6_300 * MB, u64::MAX].map(|most| own.aimed(most).target()), [own.target(); 2]);
+    }
+
     #[test]
     fn the_line_says_why_the_budget_is_not_the_systems() {
         let f = |budget: u64, system: u64, margin: u64| Figures {
@@ -1448,5 +1576,23 @@ mod tests {
         for auto in [None, Some(""), Some("   "), Some("auto"), Some("maybe")] {
             assert_eq!(parse_alias_share_override(auto.map(OsStr::new)), None, "{auto:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod per_thread_tests {
+    use super::{HELD, still_held};
+    use std::time::Instant;
+
+    #[test]
+    fn a_kept_look_holds_for_its_frame_and_under_held_only() {
+        let at = Instant::now();
+        assert!(!still_held(7, None, 7, at));
+        assert!(still_held(7, Some(at), 7, at));
+        assert!(still_held(7, Some(at), 7, at + HELD / 2));
+        assert!(!still_held(7, Some(at), 7, at + HELD));
+        assert!(!still_held(7, Some(at), 8, at));
+        // A clock read before the look (another thread's) still holds.
+        assert!(still_held(7, Some(at + HELD), 7, at));
     }
 }

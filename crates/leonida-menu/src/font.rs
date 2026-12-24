@@ -16,6 +16,10 @@ pub enum Face {
     Mono,
     /// The signs before the trainer's items (`crate::icons`).
     Icons,
+    /// Leonida: thin strokes, for the large figures of a mod's dash.
+    Light,
+    /// Leonida: thin strokes in the squarer shapes of a road sign's letters.
+    Digital,
 }
 
 /// Characters past ASCII the styled F1 menu and F3 panel use (separators,
@@ -131,7 +135,7 @@ impl FontSource for Dots {
     fn atlas(&self, face: Face, px: u32) -> Atlas {
         // Seven dots of letter and two below, in an em of ten.
         let dot = (px / 10).max(1);
-        let bold = face != Face::Body;
+        let bold = !matches!(face, Face::Body | Face::Light | Face::Digital);
         let glyphs = (32u8..=126)
             .map(|c| {
                 let rows = dots(c);

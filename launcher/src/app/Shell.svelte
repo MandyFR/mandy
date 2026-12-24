@@ -2,15 +2,22 @@
   import { untrack } from 'svelte'
   import type { SettingsTabId } from '../lib/settings/layout'
   import { provideNavigate, provideStores } from '../lib/state/context'
+  import { sayHdrLeftOff } from '../lib/state/hdrLeftOff'
   import { offerSaves } from '../lib/state/savesOffer'
   import { takeFirstSetupVisit } from '../lib/state/setupSeen'
   import type { Stores } from '../lib/state/stores'
   import { zoomFor } from '../lib/state/zoom'
+  import { dueNews, latestNews, type News } from '../lib/news'
   import { withViewTransition } from '../lib/ui/viewTransition'
   import Intro from './Intro.svelte'
+  import GivenZipPrompt from './GivenZipPrompt.svelte'
+  import MessagePrompt from './MessagePrompt.svelte'
+  import NewsDialog from './NewsDialog.svelte'
   import NoticeHost from './NoticeHost.svelte'
   import PagePanel from './PagePanel.svelte'
+  import PlayBar from './PlayBar.svelte'
   import type { Page } from './routes'
+  import ReportDialog from './ReportDialog.svelte'
   import Scene from './Scene.svelte'
   import SelfInstallPrompt from './SelfInstallPrompt.svelte'
   import ShortcutsPrompt from './ShortcutsPrompt.svelte'
@@ -39,6 +46,24 @@
     settingsTab = tab
     if (stores.motion.animate) withViewTransition(() => (page = next)).catch(() => {})
     else page = next
+  }
+
+  // What the launcher has to say by itself comes one thing at a time, and never over a start, a game or an update: the
+  // team's message, then once after an update the version's news (`newsSeen`), which wait for the message to be known.
+  const latest = $derived(latestNews(stores.version))
+  let reopened = $state.raw<News | null>(null)
+  const quiet = $derived(!stores.run.active && stores.update.state.kind !== 'installing')
+  const message = $derived(quiet ? stores.message.current : null)
+  const due = $derived(
+    quiet && stores.message.settled && stores.screen !== 'first-run'
+      ? dueNews(stores.version, stores.settings.config.newsSeen ?? '')
+      : null,
+  )
+  const news = $derived(reopened ?? due)
+
+  function closeNews(): void {
+    reopened = null
+    stores.settings.markNewsSeen(stores.version)
   }
 
   // Pages go to another page through the same function as the tabs.
@@ -74,6 +99,20 @@
     })
   })
 
+  // HDR that the change of 2.2.0 left off is said once the intro is over.
+  let hdrSaid = false
+  $effect(() => {
+    if (hdrSaid || introing) return
+    hdrSaid = true
+    untrack(() =>
+      sayHdrLeftOff({
+        settings: stores.settings,
+        notices: stores.notices,
+        open: () => navigate('settings', 'display'),
+      }),
+    )
+  })
+
   // The start after an install removes the old copy (or says what to delete by hand).
   // svelte-ignore state_referenced_locally
   void stores.selfInstall.finish()
@@ -93,6 +132,20 @@
     const root = document.documentElement
     root.dataset.motion = stores.motion.animate ? 'on' : 'off'
     return () => delete root.dataset.motion
+  })
+
+  // A Mandy zip dropped anywhere on the window.
+  $effect(() => {
+    let gone = false
+    let unlisten: (() => void) | undefined
+    void stores.window
+      .onFiles((drag) => stores.givenZip.drag(drag))
+      .then((stop) => (gone ? stop() : (unlisten = stop)))
+      .catch(() => {})
+    return () => {
+      gone = true
+      unlisten?.()
+    }
   })
 
   $effect(() => {
@@ -120,7 +173,8 @@
 >
   <Scene {page} animate={stores.motion.animate} dim={playing} {introing} />
   <PagePanel {page} {settingsTab} {introing} {uiin} />
-  <TopBar {page} onnavigate={navigate} {introing} {uiin} />
+  {#if page !== 'play'}<PlayBar />{/if}
+  <TopBar {page} onnavigate={navigate} onnews={latest ? () => (reopened = latest) : undefined} {introing} {uiin} />
   <NoticeHost />
   <!-- A launcher run from where the release was unpacked installs itself first, before anything else is asked. -->
   {#if !introing && stores.selfInstall.shown}
@@ -128,7 +182,15 @@
   {:else if !introing && !stores.settings.config.shortcutsAsked}
     <!-- The first start asks once whether to make the shortcuts, after the intro (`shortcutsAsked` in config.json). -->
     <ShortcutsPrompt />
+  {:else if !introing && stores.report.open}
+    <!-- The player asked for it: before what the launcher says by itself. -->
+    <ReportDialog />
+  {:else if !introing && message && !reopened}
+    <MessagePrompt {message} />
+  {:else if !introing && news}
+    <NewsDialog {news} updated={!reopened} onclose={closeNews} />
   {/if}
+  {#if !introing}<GivenZipPrompt />{/if}
   {#if introing}
     <Intro onuiin={() => (uiin = true)} onend={endIntro} />
   {/if}

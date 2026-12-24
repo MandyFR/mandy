@@ -257,7 +257,7 @@ pub fn install(blake3_hex: &str, base: usize) {
     SCALE.store(scale.unwrap_or(1), Ordering::Relaxed);
     // SAFETY: the table is for this exact image (its hash), mapped at `base`; the call's bytes
     // are compared by `call_site`; the hook has the lookup's signature; no title code runs yet.
-    match unsafe { leonida_loader::call_site(base + p.size_lookup.rva, &p.size_lookup.bytes, size_looked_up as *const () as usize) } {
+    match unsafe { leonida_loader::call_site(base + p.size_lookup.rva, &p.size_lookup.bytes(), size_looked_up as *const () as usize) } {
         Ok(()) => tracing::debug!(
             "hook: the job pool's size lookup at title+{:#x} (scale {})",
             p.size_lookup.rva,

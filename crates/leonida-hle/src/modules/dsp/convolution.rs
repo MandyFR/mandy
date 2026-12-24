@@ -193,6 +193,30 @@ impl ConvolutionState {
         })
     }
 
+    pub(super) fn partitions(&self) -> usize {
+        self.num_partitions
+    }
+
+    /// The loudest sample of the response, each partition taken back to
+    /// samples by the inverse that undoes an unscaled transform: half of
+    /// [`IFFT_SCALE`], so a response of one full-scale sample made that way
+    /// gives 1, and is heard at 2.
+    pub(super) fn loudest(&self) -> f32 {
+        let plan = fft_plan();
+        let mut buf = Box::new(Spectrum::ZERO);
+        let mut most = 0.0f32;
+        for partition in &self.ir_partitions {
+            (*buf).clone_from(partition);
+            c2r_pack(&mut buf, plan);
+            bit_reverse_swap(&mut buf, plan);
+            fft1024::<true, false>(&mut buf, plan);
+            for &s in buf.re.iter().chain(&buf.im) {
+                most = most.max(s.abs());
+            }
+        }
+        most * IFFT_SCALE / 2.0
+    }
+
     pub(super) fn process(&mut self, input: &[f32], output: &mut [f32], gains: [f32; 2]) {
         let input: &[f32; BLOCK_SIZE] = input[..BLOCK_SIZE].try_into().unwrap();
         let output: &mut [f32; BLOCK_SIZE] = (&mut output[..BLOCK_SIZE]).try_into().unwrap();
@@ -264,6 +288,22 @@ mod tests {
 
     use super::*;
     use crate::modules::dsp::test_desc;
+
+    #[test]
+    fn the_loudest_sample_is_the_one_the_spectra_were_made_of() {
+        // Two partitions: the spectra of -0.5 at sample 7 and of 0.25 at sample 1500, unscaled.
+        let mut ir = Vec::with_capacity(2 * FFT_SIZE);
+        for (at, value) in [(7usize, -0.5f32), (1500, 0.25)] {
+            for bin in 0..HALF_BINS {
+                let angle = -2.0 * std::f64::consts::PI * ((bin * at) % FFT_SIZE) as f64 / FFT_SIZE as f64;
+                ir.extend([value * angle.cos() as f32, value * angle.sin() as f32]);
+            }
+        }
+        let conv = ConvolutionState::from_desc(&test_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir)).expect("a response");
+        assert_eq!(conv.partitions(), 2);
+        // (The top bin is not among those given.)
+        assert!((conv.loudest() - 0.5).abs() < 1e-3, "{}", conv.loudest());
+    }
 
     #[test]
     fn convolution_bin_scale_and_gain_ramp() {

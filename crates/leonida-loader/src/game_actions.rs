@@ -11,8 +11,10 @@
 //! Every place is named by a short pattern of its bytes (`??`: any byte, for what another build changes) that
 //! must be in the image's code exactly once, never by an address. What a place gives (a function, a global a
 //! displacement in it points at, a number in it) is read from the mapped image. Nothing of the title is here but
-//! those patterns.
+//! those patterns; a place added since is a [`Shape`] instead ([`SHAPED`]), which keeps no byte of it.
 #![cfg_attr(not(windows), allow(dead_code))]
+
+use leonida_core::title_code::{Shape, call_bytes};
 
 use crate::pattern::Pattern;
 
@@ -82,10 +84,17 @@ pub enum Site {
     /// that is the player is taken out of a vehicle, and with what the title's own "the vehicle this ped is in"
     /// gives when the player's ped is set (`docs/gameinput.md`).
     PlayerVehicle,
+    /// A vehicle's transmission component from its entity id: `(id: u32) -> pointer or null`. Its gearbox is at
+    /// 10h: gear count +E4h, current gear +D4h, reverse gear +F4h (-1: none), first forward gear +F8h (from the
+    /// component, the 10h counted; read by ViceHook, 0x000NULL/vicehook src/gamefields.cpp, MIT).
+    VehTransmission,
+    /// A vehicle's drive component from its entity id: `(id: u32) -> pointer or null`. The engine is the object it
+    /// points to at +F0h: speed +34h, redline +70h, idle +74h (floats, radians a second).
+    VehDrive,
 }
 
 /// How many [`Site`]s there are.
-pub const SITES: usize = Site::PlayerVehicle as usize + 1;
+pub const SITES: usize = Site::VehDrive as usize + 1;
 
 /// The queue the title's own cheats are deferred to (`mov ecx, 4` in the pattern of [`Site::Defer`], whose
 /// stores are the closure's four words).
@@ -229,6 +238,35 @@ const PLACES: &[Place] = &[
     },
 ];
 
+/// A place in the title's code known by its shape: where its fixed bytes are and their hash.
+#[derive(Clone, Copy)]
+struct Shaped {
+    what: &'static str,
+    shape: Shape,
+    takes: &'static [(Site, Take)],
+}
+
+/// Where the fixed bytes of the getter of a vehicle's component are. It takes the entity id (its kind, checked,
+/// then its index), finds the component's number there and gives its place in the array of its kind; what the
+/// getters of the other components and kinds of entity share is left open.
+const GETTER_FIXED: &[(usize, usize)] = &[(0, 14), (34, 7), (47, 2), (56, 16)];
+
+/// The places known by their shapes. The two getters differ by the component's slot and by where its array is.
+const SHAPED: &[Shaped] = &[
+    Shaped {
+        // ViceHook's veh_trans.
+        what: "the getter of a vehicle's transmission component",
+        shape: Shape::new(72, GETTER_FIXED, 0x9715_83db_7440_0848, (56, 0xb37e)),
+        takes: &[(Site::VehTransmission, Take::At(0))],
+    },
+    Shaped {
+        // ViceHook's veh_drive.
+        what: "the getter of a vehicle's drive component",
+        shape: Shape::new(72, GETTER_FIXED, 0x0131_4132_54f8_c4de, (56, 0x9cce)),
+        takes: &[(Site::VehDrive, Take::At(0))],
+    },
+];
+
 /// What was found: each [`Site`]'s offset in the image (or its number), `None` for what this executable does
 /// not have.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -239,6 +277,13 @@ pub struct Sites {
 }
 
 impl Sites {
+    /// The sites of a made-up title, for the tests of what goes by them.
+    pub fn of(all: &[(Site, usize)]) -> Sites {
+        let mut sites = Sites::default();
+        all.iter().for_each(|(site, at)| sites.found[*site as usize] = Some(*at));
+        sites
+    }
+
     /// The site's offset in the image, or its number.
     pub fn get(&self, site: Site) -> Option<usize> {
         self.found[site as usize]
@@ -255,11 +300,15 @@ impl Sites {
     }
 }
 
-/// Where the pattern is in `code` (offset in the image, bytes), if it is there exactly once.
-fn once(pattern: &Pattern, code: &[(usize, &[u8])]) -> Result<(usize, usize), &'static str> {
+/// Where what `find` looks for (at most so many offsets in the bytes it is given) is in `code` (offset in the
+/// image, bytes), if it is there exactly once: the section and the offset in the image.
+fn once(
+    find: impl Fn(&[u8], usize) -> Vec<usize>,
+    code: &[(usize, &[u8])],
+) -> Result<(usize, usize), &'static str> {
     let mut found = None;
     for (section, &(start, bytes)) in code.iter().enumerate() {
-        for offset in pattern.find(bytes, 2) {
+        for offset in find(bytes, 2) {
             if found.is_some() {
                 return Err("is there more than once");
             }
@@ -279,63 +328,80 @@ pub fn resolve(code: &[(usize, &[u8])], image_size: usize) -> Sites {
 /// [`resolve`] for the places that give one of `wanted` only (all of them with `None`): each place is a pass
 /// over the image's code, and whoever needs two sites need not pay for all.
 pub fn resolve_some(code: &[(usize, &[u8])], image_size: usize, wanted: Option<&[Site]>) -> Sites {
+    resolve_in(SHAPED, code, image_size, wanted)
+}
+
+/// [`resolve_some`] with `shaped` for the places known by their shapes.
+fn resolve_in(shaped: &[Shaped], code: &[(usize, &[u8])], image_size: usize, wanted: Option<&[Site]>) -> Sites {
     let mut sites = Sites::default();
-    for place in PLACES {
-        if wanted.is_some_and(|wanted| !place.takes.iter().any(|(site, _)| wanted.contains(site))) {
-            continue;
-        }
+    let asked = |takes: &[(Site, Take)]| {
+        wanted.is_none_or(|wanted| takes.iter().any(|(site, _)| wanted.contains(site)))
+    };
+    for place in PLACES.iter().filter(|p| asked(p.takes)) {
         let Some(pattern) = Pattern::parse(place.pattern) else {
             sites
                 .missing
                 .push(format!("{}: its pattern does not read", place.what));
             continue;
         };
-        let (section, at) = match once(&pattern, code) {
-            Ok(found) => found,
-            Err(why) => {
-                sites
-                    .missing
-                    .push(format!("{}: its code {why} in this executable", place.what));
-                continue;
-            }
-        };
-        let (start, bytes) = code[section];
-        let here = &bytes[at - start..];
-        let u32_at = |offset: usize| -> Option<u32> {
-            Some(u32::from_le_bytes(
-                here.get(offset..offset + 4)?.try_into().ok()?,
-            ))
-        };
-        let taken: Option<Vec<(Site, usize)>> = place
-            .takes
-            .iter()
-            .map(|&(site, take)| {
-                let value = match take {
-                    Take::At(offset) => at + offset,
-                    Take::Back(offset) => at
-                        .checked_sub(offset)
-                        .filter(|start| start.is_multiple_of(16))?,
-                    Take::Rel { at: disp, next } => {
-                        let target = (at + next) as i64 + i64::from(u32_at(disp)? as i32);
-                        usize::try_from(target)
-                            .ok()
-                            .filter(|t| *t > 0 && *t < image_size)?
-                    }
-                    Take::Number(offset) => u32_at(offset)? as usize,
-                };
-                Some((site, value))
-            })
-            .collect();
-        match taken {
-            Some(taken) => taken
-                .into_iter()
-                .for_each(|(site, value)| sites.found[site as usize] = Some(value)),
-            None => sites
-                .missing
-                .push(format!("{}: it does not lead where it should", place.what)),
-        }
+        let found = once(|bytes, limit| pattern.find(bytes, limit), code);
+        take(&mut sites, place.what, place.takes, found, code, image_size);
+    }
+    for place in shaped.iter().filter(|p| asked(p.takes)) {
+        let found = once(|bytes, limit| place.shape.find(bytes, limit), code);
+        take(&mut sites, place.what, place.takes, found, code, image_size);
     }
     sites
+}
+
+/// Puts in `sites` what the place `what`, `found` in `code`, gives, or why it gives nothing.
+fn take(
+    sites: &mut Sites,
+    what: &str,
+    takes: &[(Site, Take)],
+    found: Result<(usize, usize), &'static str>,
+    code: &[(usize, &[u8])],
+    image_size: usize,
+) {
+    let (section, at) = match found {
+        Ok(found) => found,
+        Err(why) => {
+            sites.missing.push(format!("{what}: its code {why} in this executable"));
+            return;
+        }
+    };
+    let (start, bytes) = code[section];
+    let here = &bytes[at - start..];
+    let u32_at = |offset: usize| -> Option<u32> {
+        Some(u32::from_le_bytes(
+            here.get(offset..offset + 4)?.try_into().ok()?,
+        ))
+    };
+    let taken: Option<Vec<(Site, usize)>> = takes
+        .iter()
+        .map(|&(site, take)| {
+            let value = match take {
+                Take::At(offset) => at + offset,
+                Take::Back(offset) => at
+                    .checked_sub(offset)
+                    .filter(|start| start.is_multiple_of(16))?,
+                Take::Rel { at: disp, next } => {
+                    let target = (at + next) as i64 + i64::from(u32_at(disp)? as i32);
+                    usize::try_from(target)
+                        .ok()
+                        .filter(|t| *t > 0 && *t < image_size)?
+                }
+                Take::Number(offset) => u32_at(offset)? as usize,
+            };
+            Some((site, value))
+        })
+        .collect();
+    match taken {
+        Some(taken) => taken
+            .into_iter()
+            .for_each(|(site, value)| sites.found[site as usize] = Some(value)),
+        None => sites.missing.push(format!("{what}: it does not lead where it should")),
+    }
 }
 
 /// The sites (those of `wanted`, or all with `None`) of the image mapped at `base`. Reads the image's code and
@@ -398,9 +464,83 @@ pub unsafe fn install(
     }
 }
 
+/// [`install`] while the title runs, for a hook asked for by the player (F1, Online): only the
+/// cheat update and the deferred call are looked for, and the call changes in one exchange
+/// ([`crate::detour::call_site_live`]). `found` gets where the two functions are, before it does.
+///
+/// # Safety
+/// `base` is the mapped image `info` describes, no other thread writes its code now, and `hook`
+/// may be called from the title's threads and stays valid for the process.
+#[cfg(windows)]
+pub unsafe fn install_live(
+    base: usize,
+    info: &leonida_pe::ImageInfo,
+    hook: usize,
+    found: impl FnOnce(usize, usize),
+) -> Result<(), String> {
+    // SAFETY: forwarded from this function's contract.
+    let sites = unsafe { find(base, info, Some(&[Site::HookCall, Site::Defer])) };
+    let (Some(call), Some(update), Some(defer)) =
+        (sites.get(Site::HookCall), sites.get(Site::CheatsUpdate), sites.get(Site::Defer))
+    else {
+        return Err("the title's cheat update or its deferred call was not found".into());
+    };
+    found(base + update, base + defer);
+    // SAFETY: forwarded from this function's contract; the call is the one to the update, as in `install`.
+    unsafe { crate::detour::call_site_live(base + call, &call_bytes(call, update), hook) }
+        .map_err(|e| format!("the call could not be rewritten: {e:?}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Code of ours for the shaped place `i`: as long as the title's, its fixed bytes where they are there.
+    /// Those that may be anything are zero.
+    fn ours(i: usize) -> Vec<u8> {
+        let shape = SHAPED[i].shape;
+        let mut code = vec![0; shape.length()];
+        for &(at, many) in shape.fixed() {
+            for (k, byte) in code[at..at + many].iter_mut().enumerate() {
+                *byte = (at + 3 * k + 1 + 7 * i) as u8 | 0x80;
+            }
+        }
+        code
+    }
+
+    /// [`SHAPED`] with [`ours`] in the place of the title's code.
+    fn shaped() -> Vec<Shaped> {
+        let first = |fixed: &[(usize, usize)]| fixed.iter().find(|f| f.1 >= 8).unwrap().0;
+        SHAPED
+            .iter()
+            .enumerate()
+            .map(|(i, place)| {
+                let fixed = place.shape.fixed();
+                Shaped { shape: Shape::of(&ours(i), fixed, first(fixed)), ..*place }
+            })
+            .collect()
+    }
+
+    /// The code in [`image`] of place `i`: those of [`PLACES`], then those of [`SHAPED`].
+    fn bytes_at(i: usize) -> Vec<u8> {
+        match PLACES.get(i) {
+            Some(place) => bytes_of(place.pattern, &[]),
+            None => ours(i - PLACES.len()),
+        }
+    }
+
+    fn takes(i: usize) -> &'static [(Site, Take)] {
+        PLACES.get(i).map_or_else(|| SHAPED[i - PLACES.len()].takes, |p| p.takes)
+    }
+
+    /// The searches of this module, for the made-up image.
+    fn resolve_some(code: &[(usize, &[u8])], image_size: usize, wanted: Option<&[Site]>) -> Sites {
+        resolve_in(&shaped(), code, image_size, wanted)
+    }
+
+    fn resolve(code: &[(usize, &[u8])], image_size: usize) -> Sites {
+        resolve_some(code, image_size, None)
+    }
 
     /// A pattern's bytes with its `??` filled from `fill`, in order (zero when `fill` runs out).
     fn bytes_of(pattern: &str, fill: &[u8]) -> Vec<u8> {
@@ -413,7 +553,7 @@ mod tests {
 
     /// Where place `i` is in [`image`]: 0x400 apart, each as far into its function as its pattern says.
     fn place_at(i: usize) -> usize {
-        let back = PLACES[i].takes.iter().find_map(|t| match t.1 {
+        let back = takes(i).iter().find_map(|t| match t.1 {
             Take::Back(offset) => Some(offset),
             _ => None,
         });
@@ -422,17 +562,17 @@ mod tests {
 
     /// The place that takes `site`.
     fn place_of(site: Site) -> usize {
-        PLACES
-            .iter()
-            .position(|p| p.takes.iter().any(|t| t.0 == site))
+        (0..PLACES.len() + SHAPED.len())
+            .position(|i| takes(i).iter().any(|t| t.0 == site))
             .unwrap()
     }
 
     /// Code with every place in it, the wildcards zero.
     fn image() -> Vec<u8> {
-        let mut code = vec![0xCCu8; 0x1000 + PLACES.len() * 0x400];
-        for (i, place) in PLACES.iter().enumerate() {
-            let bytes = bytes_of(place.pattern, &[]);
+        let places = PLACES.len() + SHAPED.len();
+        let mut code = vec![0xCCu8; 0x1000 + places * 0x400];
+        for i in 0..places {
+            let bytes = bytes_at(i);
             code[place_at(i)..][..bytes.len()].copy_from_slice(&bytes);
         }
         code
@@ -483,6 +623,15 @@ mod tests {
                     }
                     Take::Number(at) => assert!(at + 4 <= tokens.len(), "{site:?}"),
                 }
+            }
+        }
+        for place in SHAPED {
+            let fixed: usize = place.shape.fixed().iter().map(|f| f.1).sum();
+            assert!((16..=40).contains(&fixed), "{}: {fixed}", place.what);
+            for &(site, take) in place.takes {
+                assert!(!seen.contains(&site), "{site:?} twice");
+                seen.push(site);
+                assert!(matches!(take, Take::At(offset) if offset < place.shape.length()), "{site:?}");
             }
         }
         assert_eq!(seen.len(), SITES, "every site is taken somewhere");
@@ -546,6 +695,32 @@ mod tests {
             Some(at(Site::PlayerVehicle) + 16)
         );
         assert_eq!(sites.count(), SITES);
+    }
+
+    #[test]
+    fn a_shaped_place_is_found_by_its_fixed_bytes_only() {
+        let sites = [Site::VehTransmission, Site::VehDrive];
+        for (i, site) in sites.into_iter().enumerate() {
+            let at = place_at(place_of(site));
+            for byte in 0..SHAPED[i].shape.length() {
+                let fixed = SHAPED[i].shape.fixed().iter().any(|&(from, many)| (from..from + many).contains(&byte));
+                let mut code = image();
+                code[at + byte] ^= 0x41;
+                let found = resolve_some(&[(0x1000, &code[..])], 0x10_0000, Some(&sites));
+                assert_eq!(found.get(site), (!fixed).then_some(0x1000 + at), "{site:?}, byte {byte}");
+                assert_eq!(found.missing.len(), usize::from(fixed), "{:?}", found.missing);
+                assert!(found.get(sites[1 - i]).is_some());
+            }
+            // Twice in the code, it names neither.
+            let mut code = image();
+            code.extend(ours(i));
+            let found = resolve_some(&[(0x1000, &code[..])], 0x10_0000, Some(&[site]));
+            assert_eq!((found.get(site), found.missing.len()), (None, 1));
+        }
+        // The title's own are not in code of ours.
+        let code = image();
+        let found = super::resolve_some(&[(0x1000, &code[..])], 0x10_0000, Some(&sites));
+        assert_eq!((found.count(), found.missing.len()), (0, 2), "{:?}", found.missing);
     }
 
     #[test]
@@ -751,7 +926,7 @@ mod tests {
                 )
             })
             .collect();
-        let sites = resolve(&code, info.size_of_image as usize);
+        let sites = super::resolve(&code, info.size_of_image as usize);
         assert!(sites.missing.is_empty(), "{:?}", sites.missing);
         // Where each thing lies: functions in code, globals behind it.
         let in_code = |rva: usize| {
@@ -767,6 +942,8 @@ mod tests {
             Site::ClockSet,
             Site::WeatherForce,
             Site::WeatherClear,
+            Site::VehTransmission,
+            Site::VehDrive,
         ] {
             assert!(in_code(sites.get(site).unwrap()), "{site:?}");
         }

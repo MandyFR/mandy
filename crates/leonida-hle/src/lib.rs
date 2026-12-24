@@ -32,13 +32,20 @@ pub mod firstperson;
 mod host;
 pub mod mousehook;
 pub mod modules;
+pub mod online;
+mod online_hud;
 pub mod inputnames;
+#[cfg(windows)]
+mod rear_speakers;
 mod registry;
 pub mod rainrange;
 pub mod runtime;
+pub mod mapmark;
 pub mod mapmouse;
 pub mod memcheck;
+pub mod population;
 pub mod settings;
+pub mod sound_log;
 pub mod spatial_fallback;
 pub mod vehicle;
 

@@ -3,10 +3,12 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
 import type { Config, Definition } from '../backend/types'
 import { i18n, t } from '../i18n/index.svelte'
-import { SETTINGS_LAYOUT, type LayoutRow, type SettingsTabId } from '../settings/layout'
+import { NOT_LISTED, SETTINGS_LAYOUT, type LayoutRow, type SettingsTabId } from '../settings/layout'
 import { TEST_LAUNCH, testConfig } from './fixtures/testConfig'
 import {
+  advancedSections,
   definitionRow,
+  hasPlace,
   rowState,
   searchRows,
   settingChoices,
@@ -56,13 +58,13 @@ describe('tabModifiedCount', () => {
   test('every tab counts exactly the rows its markers show as changed', () => {
     const config = testConfig()
     config.launch.console = 'series-s'
-    config.launch.skipIntro = false
     config.launch.subrenderWorkers = 6
     const ctx = context({
       config,
-      values: { upscaler: 'dlss', frame_rate: '60' },
+      values: { upscaler: 'dlss', frame_rate: '60', 'menu_style.skip_intro': '1' },
       app: { language: 'fr', theme: 'ocean', uiSize: 1.15 },
     })
+    expect(rowState(row('skipIntro'), ctx)).toMatchObject({ value: true, isDefault: false })
     for (const tab of TABS) {
       const marked = SETTINGS_LAYOUT[tab]
         .flatMap((section) => section.rows)
@@ -74,7 +76,7 @@ describe('tabModifiedCount', () => {
   test('the window’s own rows (language, theme, interface size) are not counted: they apply at once and Reset leaves them', () => {
     const ctx = context({ app: { language: 'fr', theme: 'ocean', uiSize: 1.15 } })
     expect(rowState(row('language'), ctx).isDefault).toBe(false)
-    expect(tabModifiedCount('paths', ctx)).toBe(0)
+    expect(tabModifiedCount('launcher', ctx)).toBe(0)
   })
 
   test('nothing changed counts nothing on any tab', () => {
@@ -89,8 +91,9 @@ describe('tabModifiedCount', () => {
       config,
       values: { frame_rate: '60', gamma: 'default', motion_blur: 'off', upscaler: 'dlss' },
     })
-    expect(tabModifiedCount('graphics', ctx)).toBe(4)
-    expect(tabModifiedCount('upscaling', ctx)).toBe(1)
+    // The console, motion blur and the upscaler; then the resolution and the frame-rate cap.
+    expect(tabModifiedCount('image', ctx)).toBe(3)
+    expect(tabModifiedCount('display', ctx)).toBe(2)
   })
 
   test('the Advanced tab adds the definitions no row shows (not the launch-only ones) and counts a raw options text once', () => {
@@ -114,6 +117,27 @@ describe('tabModifiedCount', () => {
     const config = testConfig()
     config.launch.advanced = '  \n '
     expect(tabModifiedCount('advanced', context({ config }))).toBe(0)
+  })
+})
+
+describe('a row that does nothing for now has no place', () => {
+  const at = (advanced: string, values: Record<string, string> = {}) => {
+    const config = testConfig()
+    return context({ config: { ...config, launch: { ...config.launch, advanced } }, values })
+  }
+
+  test('the sync interval only shows without a frame-rate cap', () => {
+    for (const frame_rate of ['default', '30', 'unlimited'])
+      expect(hasPlace(row('sync_interval'), at('', { frame_rate }))).toBe(false)
+    expect(hasPlace(row('sync_interval'), at('LEONIDA_FRAME_RATE=60'))).toBe(false)
+    expect(hasPlace(row('sync_interval'), at('LEONIDA_FRAME_RATE=0'))).toBe(true)
+    expect(hasPlace(row('frame_rate'), at(''))).toBe(true)
+  })
+
+  test('nor is it counted as changed', () => {
+    const values = { sync_interval: '2' }
+    expect(tabModifiedCount('display', at('', values))).toBe(0)
+    expect(tabModifiedCount('display', at('LEONIDA_FRAME_RATE=0', values))).toBe(1)
   })
 })
 
@@ -220,10 +244,10 @@ describe('searchRows', () => {
 
   test('spans every tab, in nav order, with only the tabs that have a hit', () => {
     const hits = find('frame')
-    expect(hits.map((h) => h.tab)).toEqual(['graphics', 'upscaling', 'advanced'])
-    expect(hits.find((h) => h.tab === 'graphics')!.rows.map((r) => r.id)).toEqual(['frame_rate'])
-    expect(hits.find((h) => h.tab === 'upscaling')!.rows.map((r) => r.id)).toContain('frame_generation')
-    expect(hits.find((h) => h.tab === 'advanced')!.rows.map((r) => r.id)).toEqual(['sync_interval'])
+    expect(hits.map((h) => h.tab)).toEqual(['image', 'display', 'advanced'])
+    expect(hits.find((h) => h.tab === 'image')!.rows.map((r) => r.id)).toContain('frame_generation')
+    expect(hits.find((h) => h.tab === 'display')!.rows.map((r) => r.id)).toEqual(['frame_rate', 'sync_interval'])
+    expect(hits.find((h) => h.tab === 'advanced')!.rows.map((r) => r.id)).toEqual(['workers'])
     expect(find('zzzzz')).toEqual([])
   })
 
@@ -233,9 +257,53 @@ describe('searchRows', () => {
   })
 })
 
+describe('advancedSections', () => {
+  const rust = readFileSync(join(process.cwd(), '..', 'crates', 'leonida-game', 'src', 'settings.rs'), 'utf8')
+  const list = rust.slice(rust.indexOf('pub const SETTINGS'))
+  const def = (key: string, more: Partial<Definition> = {}): Definition => ({
+    key,
+    label: key,
+    description: '',
+    choices: [],
+    defaultDetail: null,
+    advanced: false,
+    launchOnly: key === 'resolution',
+    ...more,
+  })
+  const definitions = [...list.matchAll(/^ {8}key: "([a-z0-9_]+)",/gm)].map((m) => def(m[1]!))
+  const keysOf = (sections: readonly { rows: LayoutRow[] }[]) =>
+    sections.flatMap(({ rows }) => rows.flatMap(({ source }) => (source.kind === 'setting' ? [source.key] : [])))
+
+  test('every setting of the game is on one page, once: the headings lose none', () => {
+    const others = TABS.filter((tab) => tab !== 'advanced').flatMap((tab) => keysOf(SETTINGS_LAYOUT[tab]))
+    const shown = [...others, ...keysOf(advancedSections(definitions))]
+    // Resolution is a launch option's row; DLSS 5's and the picture preset have theirs elsewhere (NOT_LISTED).
+    const all = definitions.map((d) => d.key).filter((key) => key !== 'resolution' && !NOT_LISTED.has(key))
+    expect(all.length).toBeGreaterThan(50)
+    expect([...shown].sort()).toEqual([...all].sort())
+  })
+
+  test('none is without a heading today; one a newer game has comes last, and an empty heading is not shown', () => {
+    expect(advancedSections(definitions).map((s) => s.id)).toEqual(SETTINGS_LAYOUT.advanced.map((s) => s.id))
+    const later = advancedSections([...definitions, def('brand_new_key')])
+    expect(later.at(-1)).toMatchObject({ id: 'other', rows: [{ id: 'brand_new_key' }] })
+    const without = advancedSections(definitions.filter((d) => d.key !== 'frame_pacer'))
+    expect(without.map((s) => s.id)).not.toContain('smooth')
+  })
+
+  test('the untested ones keep to their fold', () => {
+    const sections = advancedSections([def('water_quality', { advanced: true })])
+    expect(keysOf(sections)).toEqual(['scaling_mode', 'taa'])
+  })
+})
+
 describe('untestedGroups', () => {
   const rust = readFileSync(join(process.cwd(), '..', 'crates', 'leonida-game', 'src', 'settings.rs'), 'utf8')
-  const untestedKeys = [...rust.matchAll(/^\s*untested\("([a-z0-9_]+)",/gm)].map((m) => m[1]!)
+  // The first argument, spelled out or a constant of that file.
+  const named = new Map([...rust.matchAll(/^pub const (\w+): &str = "([a-z0-9_]+)";/gm)].map((m) => [m[1]!, m[2]!]))
+  const untestedKeys = [...rust.matchAll(/^\s*untested\((?:"([a-z0-9_]+)"|([A-Z_]+)),/gm)].map(
+    (m) => m[1] ?? named.get(m[2]!)!,
+  )
   const def = (key: string, advanced = true): Definition => ({
     key,
     label: key,
@@ -293,26 +361,38 @@ describe('untestedGroups', () => {
 })
 
 describe('definitionRow', () => {
-  const def = (key: string, choices: string[]): Definition => ({
+  const def = (key: string, choices: string[], defaultDetail: string | null = null): Definition => ({
     key,
     label: key,
     description: '',
     choices,
-    defaultDetail: null,
+    defaultDetail,
     advanced: true,
     launchOnly: false,
   })
 
-  test('is a setting row with the ids of its key; a switch-like definition is segmented, any other a select', () => {
+  test('is a setting row with the ids of its key, and the control its choices ask for', () => {
     expect(definitionRow(def('water_quality', ['low', 'medium', 'high', 'ultra']))).toEqual({
       id: 'water_quality',
       source: { kind: 'setting', key: 'water_quality' },
-      control: 'select',
+      control: 'stepper',
       label: 'setting.water_quality.label',
       hint: 'setting.water_quality.hint',
     })
+    // On and Off with the title's own default, not known here: "Auto" is a third answer. Known, a switch tells the truth.
     expect(definitionRow(def('map_msaa', ['off', 'on'])).control).toBe('segmented')
-    expect(definitionRow(def('hud_placement', ['centered', 'screen edges'])).control).toBe('select')
+    expect(definitionRow(def('first_person', ['off', 'on'], 'off')).control).toBe('switch')
+    // Steps only for choices that go one way.
+    const control = (...choices: string[]) => definitionRow(def('x', choices)).control
+    expect(control('centered', 'screen edges')).toBe('select')
+    expect(control('off', 'low', 'high')).toBe('stepper')
+    expect(control('off', '0.5', '1', '1.5')).toBe('stepper')
+    expect(control('-2.0', '-0.5', '0.0', '+1.0')).toBe('stepper')
+    expect(control('low', 'ultra', 'medium')).toBe('select')
+    expect(control('1', '3', '2')).toBe('select')
+    expect(control('low', 'high')).toBe('select')
+    expect(control('1x', '2x', 'auto')).toBe('select')
+    expect(control(...Array.from({ length: 14 }, (_, i) => String(i)))).toBe('select')
   })
 
   test('searchRows takes extra rows for a tab, after the layout rows of that tab', () => {
@@ -408,7 +488,7 @@ describe('the choices and sliders of a setting row', () => {
     expect(settingSliderValue(row('gamma'), 'default', gamma)).toBe(15)
     expect(settingSliderValue(row('gamma'), '0', gamma)).toBe(0)
     // no definition and no default to read: the left end of the slider
-    expect(settingSliderValue(row('motion_blur_limit'), 'default', undefined)).toBe(4)
+    expect(settingSliderValue(row('gamma'), 'default', undefined)).toBe(0)
   })
 
   test('settingSliderText writes the step that was chosen: the nearest value of the definition, the lower on a tie, never default', () => {
@@ -442,9 +522,7 @@ describe('slider defaults read from the Rust wording', () => {
   const sliders = rows.filter((r) => r.control === 'slider' && r.source.kind === 'setting')
 
   test('every slider over a title field says its default as "default of N" or "default is N"', () => {
-    expect(sliders.map((r) => r.id)).toEqual(
-      expect.arrayContaining(['gamma', 'motion_blur_limit', 'motion_blur_scale']),
-    )
+    expect(sliders.map((r) => r.id)).toEqual(['gamma'])
     for (const slider of sliders) {
       const key = slider.source.kind === 'setting' ? slider.source.key : ''
       const { about, field } = rustSetting(key)

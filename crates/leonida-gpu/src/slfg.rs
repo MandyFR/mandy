@@ -380,8 +380,7 @@ fn load_and_init() -> Result<(), String> {
     let loaded = load(&path)?;
     let _ = SL.set(loaded);
     let sl = SL.get().ok_or("Streamline was loaded twice")?;
-    let dlss_dir = crate::dlss::model_folder().map(PathBuf::from).filter(|d| d.is_dir());
-    let search_dirs = plugin_search_paths(&dir, dlss_dir.as_deref());
+    let search_dirs = plugin_search_paths(&dir, &ngx_folders());
     let wide_dirs: Vec<Vec<u16>> = search_dirs.iter().map(|p| wide(p)).collect();
     let paths: Vec<*const u16> = wide_dirs.iter().map(|w| w.as_ptr()).collect();
     let log_dir = std::env::var_os("LEONIDA_STREAMLINE_LOG").filter(|v| !v.is_empty() && v != "0").map(PathBuf::from);
@@ -596,22 +595,35 @@ fn wide(path: &Path) -> Vec<u16> {
 
 /// Plugin and NGX feature search folders passed to `slInit`: Streamline's own
 /// folder always comes first (so Streamline loads its plugins from there),
-/// followed by the DLSS model folder (`LEONIDA_DLSS_PATH` / `<exe>\dlss`) when
-/// distinct. Streamline's `sl.common` forwards all `paths_to_plugins` entries
+/// followed by those of [`ngx_folders`] that are distinct. Streamline's `sl.common` forwards all `paths_to_plugins` entries
 /// to `NVSDK_NGX_FeatureCommonInfo::PathListInfo` on `slSetD3DDevice`, so
 /// omitting the DLSS folder causes leonida's subsequent NGX DLSS Super Resolution
 /// init to fail with `0xBAD00004` (`FeatureNotFound`) unless `nvngx_dlss.dll`
-/// is duplicated into `<exe>\streamline` (issue #1080).
-fn plugin_search_paths(streamline_dir: &Path, dlss_dir: Option<&Path>) -> Vec<PathBuf> {
-    let primary = std::path::absolute(streamline_dir).unwrap_or_else(|_| streamline_dir.to_path_buf());
-    let mut dirs = vec![primary.clone()];
-    if let Some(dlss) = dlss_dir {
-        let secondary = std::path::absolute(dlss).unwrap_or_else(|_| dlss.to_path_buf());
-        if !same_path(&primary, &secondary) {
-            dirs.push(secondary);
+/// is duplicated into `<exe>\streamline` (issue #1080). A feature whose own
+/// folder is left out is refused the same way (DLSS 5: `0xBAD0000B`, #3857).
+fn plugin_search_paths(streamline_dir: &Path, ngx_dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for dir in std::iter::once(streamline_dir).chain(ngx_dirs.iter().map(PathBuf::as_path)) {
+        let dir = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
+        if !dirs.iter().any(|known| same_path(known, &dir)) {
+            dirs.push(dir);
         }
     }
     dirs
+}
+
+/// The folders leonida's own NGX init names (`dlss.rs`), in its order: the
+/// DLSS model folder (`LEONIDA_DLSS_PATH` / `<exe>\dlss`), DLSS 5's
+/// (`LEONIDA_DLSS_NR_DIR`), Frame Warp's. Streamline starts NGX before that
+/// init, so it is given them too. Never the DLSS 5 compatibility build's
+/// folder, which NGX must not search.
+fn ngx_folders() -> Vec<PathBuf> {
+    [crate::dlss::model_folder(), crate::dlssnr::folder(), crate::framewarp::folder()]
+        .into_iter()
+        .flatten()
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_dir())
+        .collect()
 }
 
 fn same_path(a: &Path, b: &Path) -> bool {
@@ -726,8 +738,7 @@ fn log_version(sl: &Sl, feature: u32, name: &str) {
 /// Streamline takes NVIDIA's own copies (`ProgramData\NVIDIA\NGX\models`,
 /// put there by the driver's updates) over those of its folder.
 fn log_plugins() {
-    let dlss = crate::dlss::model_folder().map(PathBuf::from);
-    let ours = plugin_search_paths(&dir().unwrap_or_default(), dlss.as_deref());
+    let ours = plugin_search_paths(&dir().unwrap_or_default(), &ngx_folders());
     for name in PLUGINS {
         let Some(path) = crate::dlssfg::loaded_from(name) else { continue };
         let version = crate::dlssfg::file_version_at(&path).map(|[a, b, c, d]| format!("{a}.{b}.{c}.{d}"));
@@ -897,12 +908,36 @@ pub(crate) fn swap_chain_made(proxied: bool, error: Option<&windows::core::Error
     SWAP_CHAIN_PROXIED.store(proxied, Release);
     if proxied {
         tracing::info!(buffers = buffers(), "Streamline: our swap chain is Streamline's proxy; DLSS Frame Generation runs on its presents");
+        warn_of_rtss();
         read_most();
     } else {
         FG_READY.store(false, Release);
         let error = error.map(|e| e.to_string()).unwrap_or_default();
         fell_back(Fallback::Failed(format!("the swap chain could not be made through its proxy: {error}")));
     }
+}
+
+/// RivaTuner Statistics Server's overlay hooks the presents DLSS-G makes, and
+/// can end the game there, with a fault that names NVIDIA's driver or
+/// Streamline and not the overlay: said once, where its module is in this
+/// process as the swap chain is made or frame generation is first on. Adapted
+/// from a GPL-3.0-or-later port (docs/credits.md).
+fn warn_of_rtss() {
+    if !rtss_loaded(|name| {
+        // SAFETY: a module looked up by its name, null-terminated.
+        unsafe { windows::Win32::System::LibraryLoader::GetModuleHandleW(name) }.is_ok()
+    }) {
+        return;
+    }
+    once!(
+        warn,
+        "Streamline: RivaTuner Statistics Server (RTSSHooks64.dll) is in the game with DLSS Frame Generation; if the game crashes, close RTSS, or set its Application detection level to None for leonida.exe, and start again (MSI Afterburner can stay, without its overlay)"
+    );
+}
+
+/// Whether the overlay's module is `there`.
+fn rtss_loaded(there: impl Fn(windows::core::PCWSTR) -> bool) -> bool {
+    there(windows::core::w!("RTSSHooks64.dll"))
 }
 
 /// Asks DLSS-G, before any frame is generated, for the most it generates, for
@@ -973,9 +1008,15 @@ static REFLEX_MODE: AtomicU32 = AtomicU32::new(u32::MAX);
 /// microseconds; 0 none.
 static CAP_US: AtomicU32 = AtomicU32::new(0);
 
-/// The shown-frame cap (`LEONIDA_FG_FRAME_CAP`) kept to the multiplier
-/// DLSS-G was switched to: Reflex's frame limit given again when it changes.
-/// Off (the default), nothing is done.
+/// Reflex's frame limit for the shown-frame cap, in microseconds; 0 none.
+pub(crate) fn frame_limit_us() -> u32 {
+    CAP_US.load(Relaxed)
+}
+
+/// The shown-frame cap (`LEONIDA_FG_FRAME_CAP`) given to Reflex: its frame
+/// limit, again where it changes (the screen's refresh with `auto`, or a
+/// multiplier too high for the cap, [`crate::fgcap::interval_us`]). Off (the
+/// default), nothing is done.
 fn keep_cap(hwnd: windows::Win32::Foundation::HWND, multiplier: u32) {
     let request = crate::fgcap::request();
     if request == crate::fgcap::Request::Off {
@@ -992,7 +1033,8 @@ fn keep_cap(hwnd: windows::Win32::Foundation::HWND, multiplier: u32) {
         multiplier,
         refresh_hz = refresh.map(|r| r / 1000),
         frame_limit_us = us,
-        base_fps = if us == 0 { 0.0 } else { 1e6 / f64::from(us) },
+        shown_fps = if us == 0 { 0.0 } else { 1e6 / f64::from(us) },
+        own_fps = if us == 0 { 0.0 } else { 1e6 / f64::from(us) / f64::from(multiplier.max(1)) },
         result = abi::result_name(code),
         "Streamline: Reflex frame limit for the shown-frame cap (LEONIDA_FG_FRAME_CAP)"
     );
@@ -1123,6 +1165,14 @@ struct State {
     /// Presents in a row without tags while frame generation was asked for
     /// ([`grace_hold`]).
     untagged_streak: u32,
+    /// DLSS-G was on since its resources were last freed: it may hold them
+    /// while it is off ([`let_go`]).
+    holds: bool,
+    /// The typed formats of the last tagged frame, with `LEONIDA_FG_FORMATS`
+    /// ([`typed_formats`], `crate::dlssfg::gives_formats`), and those of the
+    /// options DLSS-G was last given.
+    formats: Option<Formats>,
+    formats_given: Option<Formats>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -1376,6 +1426,7 @@ pub(crate) fn hudless_target(device: &ID3D12Device, size: [u32; 2], format: DXGI
         once!(warn, width = size[0], height = size[1], "Streamline: no HUD-less picture of ours (no texture); frames are tagged without it");
         return None;
     };
+    crate::hostmem::committed(crate::hostmem::Pool::FrameGen, &heap, &texture);
     tracing::info!(width = size[0], height = size[1], format = format.0, "Streamline: a HUD-less picture of ours made; it is tagged with each frame");
     if let Some((old, _, _)) = made.replace((texture.clone(), size, format.0)) {
         // Lists in flight may still read the one made before.
@@ -1498,11 +1549,20 @@ fn tag_frame(
             once!(warn, "Streamline: slSetTagForFrame: {} ({code})", abi::result_name(code));
             return false;
         }
+        let hudless_format = hudless.as_ref().map_or(0, |h| h.native_format);
+        if !crate::dlssfg::gives_formats() {
+            state.formats = None;
+        } else if hudless_format != 0 {
+            state.formats = Some(typed_formats(hudless_format, vectors.native_format, depth.native_format));
+        }
         once!(
             info,
             render = ?f.render,
             motion_vectors = ?f.vectors_size,
             back_buffer = ?size,
+            depth_format = depth.native_format,
+            motion_vectors_format = vectors.native_format,
+            hudless_format,
             camera = f.has_camera(),
             near = constants.camera_near,
             far = constants.camera_far,
@@ -1564,6 +1624,8 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], plain: bool) {
     if idle(wanted, state) {
         // (A frame's inputs left from when it was on are of no later frame.)
         let _ = crate::dlssfg::for_streamline(false);
+        // Turned off while DLSS-G was off for a frame or a menu already.
+        let_go(functions, state);
         return;
     }
     state.aside = false;
@@ -1611,8 +1673,7 @@ pub(crate) fn stand_aside() {
     if state.native_most != 0
         && let Some(set_options) = FUNCTIONS.get().and_then(|f| f.dlssg_set_options)
     {
-        let mut options = options(false, 1);
-        options.flags &= !abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
+        let options = options(false, 1, false);
         let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
         // SAFETY: filled options for viewport 0, on the presenting thread.
         let code = unsafe { set_options(&viewport, &options) };
@@ -1622,6 +1683,7 @@ pub(crate) fn stand_aside() {
         tracing::info!(result = abi::result_name(code), "Streamline: DLSS Frame Generation off, its resources freed; another generator has the presents");
     }
     state.on = false;
+    state.holds = false;
     state.generated = 0;
     state.prepared = None;
     state.previous_sizes = None;
@@ -1708,16 +1770,82 @@ fn kept_limit(swapchain_buffers: u32) -> usize {
 }
 
 /// DLSS-G's options: on with `count` frames generated to each of the
-/// title's, or off, its resources kept while off (it comes back without a
-/// stall); the back buffers, sizes and formats left to DLSS-G, the
-/// presenting queue blocked while it works (no parallel queue), no error
-/// callback. Adapted from skuza-oss/vodka (`streamline::dlssg`),
+/// title's, or off, its resources kept while off where `keep` says so (it
+/// comes back without a stall); the back buffers, sizes and formats left to
+/// DLSS-G, the presenting queue blocked while it works (no parallel queue), no
+/// error callback. Adapted from skuza-oss/vodka (`streamline::dlssg`),
 /// GPL-3.0-or-later.
-fn options(on: bool, count: u32) -> abi::DlssgOptions {
+fn options(on: bool, count: u32, keep: bool) -> abi::DlssgOptions {
     let mut options = abi::DlssgOptions::new(if on { abi::DLSSG_ON } else { abi::DLSSG_OFF });
     options.num_frames_to_generate = count.max(1);
-    options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
+    options.flags = if keep { abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF } else { 0 };
     options
+}
+
+/// Frees what DLSS-G holds while it is off, once frame generation is no longer
+/// asked for: some 490 MB of the card's memory at 1440p and 725 at 4K by
+/// NVIDIA's guide. A menu, a load or a frame without tags keeps it, so that it
+/// comes back without a stall. As a GPL-3.0-or-later port does
+/// (docs/credits.md).
+fn let_go(functions: &Functions, state: &mut State) {
+    if !std::mem::take(&mut state.holds) {
+        return;
+    }
+    let Some(set_options) = functions.dlssg_set_options else { return };
+    let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
+    // SAFETY: filled options for viewport 0, on the presenting thread.
+    let code = unsafe { set_options(&viewport, &options(false, 1, false)) };
+    tracing::info!(result = abi::result_name(code), "Streamline: DLSS Frame Generation is no longer asked for, its resources freed");
+}
+
+/// The formats of DLSS-G's options: the swap chain's, the motion vectors' and
+/// the depth's, as DXGI numbers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Formats {
+    colour: u32,
+    vectors: u32,
+    depth: u32,
+}
+
+/// The textures' formats as DLSS-G's options take them: a typeless one as the
+/// typed one it is read as, any other as it is. Adapted from a GPL-3.0-or-later
+/// port (docs/credits.md).
+fn typed_formats(colour: u32, vectors: u32, depth: u32) -> Formats {
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    let typed = |format: u32, pairs: &[(DXGI_FORMAT, DXGI_FORMAT)]| {
+        pairs.iter().find(|(typeless, _)| typeless.0 as u32 == format).map_or(format, |(_, typed)| typed.0 as u32)
+    };
+    Formats {
+        colour: typed(
+            colour,
+            &[
+                (DXGI_FORMAT_R16G16B16A16_TYPELESS, DXGI_FORMAT_R16G16B16A16_FLOAT),
+                (DXGI_FORMAT_R10G10B10A2_TYPELESS, DXGI_FORMAT_R10G10B10A2_UNORM),
+                (DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM),
+                (DXGI_FORMAT_B8G8R8A8_TYPELESS, DXGI_FORMAT_B8G8R8A8_UNORM),
+            ],
+        ),
+        vectors: typed(
+            vectors,
+            &[
+                (DXGI_FORMAT_R16G16_TYPELESS, DXGI_FORMAT_R16G16_FLOAT),
+                (DXGI_FORMAT_R32G32_TYPELESS, DXGI_FORMAT_R32G32_FLOAT),
+                (DXGI_FORMAT_R16G16B16A16_TYPELESS, DXGI_FORMAT_R16G16B16A16_FLOAT),
+                (DXGI_FORMAT_R32G32B32A32_TYPELESS, DXGI_FORMAT_R32G32B32A32_FLOAT),
+            ],
+        ),
+        depth: typed(
+            depth,
+            &[
+                (DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_FLOAT),
+                (DXGI_FORMAT_R16_TYPELESS, DXGI_FORMAT_D16_UNORM),
+                (DXGI_FORMAT_R24G8_TYPELESS, DXGI_FORMAT_D24_UNORM_S8_UINT),
+                (DXGI_FORMAT_R24_UNORM_X8_TYPELESS, DXGI_FORMAT_D24_UNORM_S8_UINT),
+                (DXGI_FORMAT_R32G8X24_TYPELESS, DXGI_FORMAT_D32_FLOAT_S8X24_UINT),
+                (DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS, DXGI_FORMAT_D32_FLOAT_S8X24_UINT),
+            ],
+        ),
+    }
 }
 
 fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32) {
@@ -1726,7 +1854,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32) {
     let on = on && wanted != 0;
     if on && state.native_most == 0 {
         crate::mfg::try_unlock_loaded_providers();
-        let options = options(true, 1);
+        let options = options(true, 1, true);
         let mut s = abi::DlssgState::default();
         // SAFETY: a structure to fill, options informing the estimate.
         let code = functions.dlssg_get_state.map_or(-1, |get| unsafe { get(&viewport, &mut s, &options) });
@@ -1744,29 +1872,41 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32) {
         }
     }
     let generated = if on { wanted.min(state.most.max(1)) } else { 0 };
-    if on == state.on && generated == state.generated {
+    let formats = state.formats;
+    if on == state.on && generated == state.generated && (!on || formats == state.formats_given) {
         return;
     }
     if on {
         crate::mfg::try_unlock_loaded_providers();
     }
+    // No longer asked for: off for good, nothing kept.
+    let keep = wanted != 0;
     let try_set = |enable: bool, gen_count: u32| -> i32 {
-        let options = options(enable, gen_count);
+        let mut options = options(enable, gen_count, keep);
+        if let Some(f) = formats {
+            options.color_buffer_format = f.colour;
+            options.hud_less_buffer_format = f.colour;
+            options.mvec_buffer_format = f.vectors;
+            options.depth_buffer_format = f.depth;
+        }
         // SAFETY: filled options for viewport 0, on the presenting thread.
         unsafe { set_options(&viewport, &options) }
     };
     let was_on = state.on;
     let code = try_set(on, generated);
-    tracing::info!(on, times = if on { generated + 1 } else { 1 }, code, result = abi::result_name(code), "Streamline: DLSS Frame Generation switched");
+    tracing::info!(on, times = if on { generated + 1 } else { 1 }, kept = on || keep, ?formats, code, result = abi::result_name(code), "Streamline: DLSS Frame Generation switched");
     if code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM {
         if on != was_on {
             if on { &SWITCHED_ON } else { &SWITCHED_OFF }.fetch_add(1, Relaxed);
         }
         if on && !was_on {
             crate::mfg::try_unlock_loaded_providers();
+            warn_of_rtss();
         }
         state.on = on;
         state.generated = generated;
+        state.formats_given = formats;
+        state.holds = on || (state.holds && keep);
         if on && !crate::mfg::gate_patched() {
             crate::mfg::try_unlock_loaded_providers();
             let unlocked = most_taken(state.native_most.max(1));
@@ -1806,6 +1946,8 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32) {
                     SWITCHED_ON.fetch_add(1, Relaxed);
                 }
                 state.on = true;
+                state.holds = true;
+                state.formats_given = formats;
                 state.generated = fallback;
                 state.most = state.most.min(fallback);
                 MOST.store(state.most, Relaxed);
@@ -2196,7 +2338,7 @@ pub(crate) fn resizing() {
     let Some(set_options) = FUNCTIONS.get().and_then(|f| f.dlssg_set_options) else { return };
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(s) = state.as_mut().filter(|s| s.on) {
-        let options = options(false, 1);
+        let options = options(false, 1, true);
         let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
         // SAFETY: filled options.
         unsafe { set_options(&viewport, &options) };
@@ -2450,7 +2592,7 @@ mod tests {
     fn plugin_search_paths_includes_distinct_dlss_folder_second() {
         let sl = Path::new(r"C:\Leonida\bin\streamline");
         let dlss = Path::new(r"C:\Leonida\bin\dlss");
-        let paths = plugin_search_paths(sl, Some(dlss));
+        let paths = plugin_search_paths(sl, &[dlss.to_path_buf()]);
         assert_eq!(paths.len(), 2);
         assert!(same_path(&paths[0], sl));
         assert!(same_path(&paths[1], dlss));
@@ -2460,8 +2602,27 @@ mod tests {
     fn plugin_search_paths_deduplicates_same_folder_and_omits_none() {
         let sl = Path::new(r"C:\Leonida\bin\streamline");
         let sl_variant = Path::new(r"c:/leonida/bin/streamline/");
-        assert_eq!(plugin_search_paths(sl, Some(sl_variant)).len(), 1);
-        assert_eq!(plugin_search_paths(sl, None).len(), 1);
+        assert_eq!(plugin_search_paths(sl, &[sl_variant.to_path_buf()]).len(), 1);
+        assert_eq!(plugin_search_paths(sl, &[]).len(), 1);
+    }
+
+    /// Streamline starts NGX first: DLSS 5's folder has to be among its
+    /// folders, or NGX refuses the feature though the DLL is there (#3857).
+    #[test]
+    fn plugin_search_paths_keeps_every_ngx_folder_once_and_in_order() {
+        let sl = Path::new(r"C:\Leonida\bin\streamline");
+        let given = [
+            r"C:\Leonida\bin\dlss",
+            r"C:\Leonida\bin\dlssnr",
+            r"c:/leonida/bin/dlss/",
+            r"C:\Leonida\bin\latewarp",
+        ];
+        let paths = plugin_search_paths(sl, &given.map(PathBuf::from));
+        let expected = [r"C:\Leonida\bin\streamline", given[0], given[1], given[3]];
+        assert_eq!(paths.len(), expected.len(), "{paths:?}");
+        for (path, expected) in paths.iter().zip(expected) {
+            assert!(same_path(path, Path::new(expected)), "{path:?} for {expected}");
+        }
     }
 
     /// DLSS-G took the options and shows one frame a present: off for one
@@ -2530,6 +2691,103 @@ mod tests {
         present_step(&functions, &mut state, true, None, 1, true);
         present_step(&functions, &mut state, true, None, 1, true);
         assert_eq!(*ASKED.lock().unwrap(), [on, off, on, off, on]);
+    }
+
+    /// `slDLSSGSetOptions` as the next test sees it: the mode and the flags
+    /// asked, in order.
+    static FLAGS: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
+
+    unsafe extern "C" fn record_flags(_: *const abi::ViewportHandle, options: *const abi::DlssgOptions) -> i32 {
+        // SAFETY: the options of the call.
+        let options = unsafe { &*options };
+        FLAGS.lock().unwrap().push((options.mode, options.flags));
+        abi::RESULT_OK
+    }
+
+    /// Off for a menu, a load or a cycle DLSS-G keeps its resources; turned off
+    /// by the player it frees them, once, though it was off already.
+    #[test]
+    fn its_resources_go_only_when_frame_generation_is_no_longer_asked_for() {
+        let functions = Functions { dlssg_set_options: Some(record_flags), ..Default::default() };
+        let new = || State { native_most: 1, most: 1, stepped_down: true, ..Default::default() };
+        let kept = (abi::DLSSG_OFF, abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF);
+        let (freed, on) = ((abi::DLSSG_OFF, 0), (abi::DLSSG_ON, abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF));
+        let taken = || std::mem::take(&mut *FLAGS.lock().unwrap());
+        // Never on: nothing to free.
+        let mut state = new();
+        let_go(&functions, &mut state);
+        assert_eq!(taken(), []);
+        // On, then turned off.
+        present_step(&functions, &mut state, true, None, 1, true);
+        assert!(state.holds);
+        present_step(&functions, &mut state, false, None, 0, true);
+        let_go(&functions, &mut state);
+        assert_eq!(taken(), [on, freed]);
+        assert!(!state.holds && !state.on);
+        // On, a menu (no tags), turned off in it: freed at the next present.
+        present_step(&functions, &mut state, true, None, 1, true);
+        present_step(&functions, &mut state, false, None, 1, true);
+        assert!(state.holds && !state.on);
+        let_go(&functions, &mut state);
+        let_go(&functions, &mut state);
+        assert_eq!(taken(), [on, kept, freed]);
+        // And on again.
+        present_step(&functions, &mut state, true, None, 1, true);
+        assert_eq!(taken(), [on]);
+        assert!(state.holds);
+    }
+
+    #[test]
+    fn the_options_formats_are_typed_and_a_change_is_given() {
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let n = |f: DXGI_FORMAT| f.0 as u32;
+        let f = typed_formats(n(DXGI_FORMAT_R8G8B8A8_TYPELESS), n(DXGI_FORMAT_R16G16_TYPELESS), n(DXGI_FORMAT_R32_TYPELESS));
+        assert_eq!(f, Formats { colour: n(DXGI_FORMAT_R8G8B8A8_UNORM), vectors: n(DXGI_FORMAT_R16G16_FLOAT), depth: n(DXGI_FORMAT_R32_FLOAT) });
+        // A typed one stays: SDR in sRGB, HDR10, scRGB.
+        for colour in [DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT] {
+            let f = typed_formats(n(colour), n(DXGI_FORMAT_R16G16B16A16_FLOAT), n(DXGI_FORMAT_D32_FLOAT));
+            assert_eq!([f.colour, f.vectors, f.depth], [n(colour), n(DXGI_FORMAT_R16G16B16A16_FLOAT), n(DXGI_FORMAT_D32_FLOAT)]);
+        }
+        for (raw, typed) in [
+            (DXGI_FORMAT_R24G8_TYPELESS, DXGI_FORMAT_D24_UNORM_S8_UINT),
+            (DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS, DXGI_FORMAT_D32_FLOAT_S8X24_UINT),
+            (DXGI_FORMAT_R16_TYPELESS, DXGI_FORMAT_D16_UNORM),
+        ] {
+            assert_eq!(typed_formats(28, 34, n(raw)).depth, n(typed));
+        }
+        // Given with the options, once, and again when they change (HDR
+        // turned on); without them nothing is given twice.
+        static GIVEN: Mutex<Vec<[u32; 4]>> = Mutex::new(Vec::new());
+        unsafe extern "C" fn record(_: *const abi::ViewportHandle, options: *const abi::DlssgOptions) -> i32 {
+            // SAFETY: the options of the call.
+            let o = unsafe { &*options };
+            GIVEN.lock().unwrap().push([o.color_buffer_format, o.mvec_buffer_format, o.depth_buffer_format, o.hud_less_buffer_format]);
+            abi::RESULT_OK
+        }
+        let functions = Functions { dlssg_set_options: Some(record), ..Default::default() };
+        let mut state = State { native_most: 1, most: 1, stepped_down: true, ..Default::default() };
+        for _ in 0..3 {
+            present_step(&functions, &mut state, true, None, 1, true);
+        }
+        assert_eq!(std::mem::take(&mut *GIVEN.lock().unwrap()), [[0; 4]]);
+        for colour in [28, 28, 10, 10] {
+            state.formats = Some(typed_formats(colour, 34, 41));
+            present_step(&functions, &mut state, true, None, 1, true);
+        }
+        assert_eq!(*GIVEN.lock().unwrap(), [[28, 34, 41, 28], [10, 34, 41, 10]]);
+    }
+
+    #[test]
+    fn the_overlay_is_looked_for_by_its_own_module() {
+        let asked = std::cell::RefCell::new(Vec::new());
+        // SAFETY: a literal of the function's.
+        let name = |n: windows::core::PCWSTR| unsafe { n.to_string() }.unwrap();
+        assert!(!rtss_loaded(|n| {
+            asked.borrow_mut().push(name(n));
+            false
+        }));
+        assert!(rtss_loaded(|_| true));
+        assert_eq!(*asked.borrow(), ["RTSSHooks64.dll"]);
     }
 
     #[test]

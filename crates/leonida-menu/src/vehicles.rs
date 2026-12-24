@@ -6,8 +6,14 @@
 //! from `nativedb/db/1794606036/names/vehicles.tsv` of modpapi/scripthook-vi's native database
 //! (CC BY 4.0; "GTA VI NativeDB from ScriptHook VI"), build 1.0.2.1.
 //! Left out: the entries of that table that are not vehicles (animations, clothes, voice lines)
-//! and the damaged and broken models of the bus. Where the table's name is a stray text (a line of
+//! and the damaged and broken models of the bus. So are the six ([`SOLD`]) the public pages name among what a paid edition of
+//! the title, or an order ahead of its release, brings: whether the title has one of its own beside them is not known, and
+//! nothing here gives what is sold. Where the table's name is a stray text (a line of
 //! dialogue, a user name) the name here is the model's own.
+
+/// The models no page offers, for they are sold or were a gift for an order ahead.
+#[cfg(test)]
+const SOLD: [&str; 6] = ["cheetah2", "dominatorbuggy", "stanier55", "squalo", "enduro", "kayak"];
 
 /// One model: the menu item's id, the model's name, the label shown, and the model's key.
 pub struct Vehicle {
@@ -76,25 +82,47 @@ pub fn find(id: &str) -> Option<&'static Vehicle> {
     all().find(|v| v.id == id)
 }
 
-/// The categories whose vehicles are stood ahead of the player once spawned: road vehicles of a car's size or
-/// less. The others (buses, trucks, planes, boats, trains, trailers...) keep the place the title's spawn gives.
-const STANDING: [&str; 3] = ["go.spawn.bicycles", "go.spawn.cars", "go.spawn.motorcycles"];
+/// How far ahead of the player the middle of a vehicle is stood once spawned, in metres, by the start of its
+/// category's or group's id (the first that fits): half its length, and room to walk around it. Boats and trains
+/// are in none: they keep the place the title's spawn gives, water and rails being the title's to find.
+const ROOM: [(&str, f32); 13] = [
+    ("go.spawn.bicycles", 4.0),
+    ("go.spawn.motorcycles", 4.0),
+    ("go.spawn.cars.motorhomes", 7.0),
+    ("go.spawn.cars", 4.0),
+    ("go.spawn.utility", 4.0),
+    ("go.spawn.emergency", 8.0),
+    ("go.spawn.military", 8.0),
+    ("go.spawn.buses", 10.0),
+    ("go.spawn.trucks", 10.0),
+    ("go.spawn.trailers", 10.0),
+    ("go.spawn.helicopters.drones", 4.0),
+    ("go.spawn.helicopters", 11.0),
+    ("go.spawn.planes", 14.0),
+];
 
-/// The groups of those categories too long to stand 4 m ahead (7 to 8 m): they keep the title's place.
-const TOO_LONG: [&str; 1] = ["go.spawn.cars.motorhomes"];
+/// The models unlike the others of their group: long vans (a camper, a box van, a food van), and those that keep
+/// the title's place (a boat among the emergency vehicles, the two airliners, some 70 m long).
+const ROOM_OF_MODEL: [(&str, Option<f32>); 6] = [
+    ("journey", Some(7.0)),
+    ("boxville", Some(7.0)),
+    ("taco", Some(7.0)),
+    ("coastguard", None),
+    ("jet", None),
+    ("jet2", None),
+];
 
-/// The models of other groups as long (Vans: a camper, a box van, a food van): they keep the title's place too.
-const TOO_LONG_MODELS: [&str; 3] = ["journey", "boxville", "taco"];
-
-/// Whether the vehicle behind a menu item's id is stood ahead of the player once spawned.
-pub fn stands(id: &str) -> bool {
-    CATEGORIES
+/// How far ahead of the player the vehicle behind a menu item's id is stood once spawned, in metres; `None` to
+/// leave it where the title puts it.
+pub fn room(id: &str) -> Option<f32> {
+    let (group, vehicle) = CATEGORIES
         .iter()
-        .filter(|c| STANDING.contains(&c.id))
         .flat_map(|c| c.groups)
-        .filter(|g| !TOO_LONG.contains(&g.id))
-        .flat_map(|g| g.vehicles)
-        .any(|v| v.id == id && !TOO_LONG_MODELS.contains(&v.model))
+        .find_map(|g| Some((g.id, g.vehicles.iter().find(|v| v.id == id)?)))?;
+    match ROOM_OF_MODEL.iter().find(|(model, _)| *model == vehicle.model) {
+        Some((_, room)) => *room,
+        None => ROOM.iter().find(|(start, _)| group.starts_with(start)).map(|(_, room)| *room),
+    }
 }
 
 /// The pages the categories take in the menu: one each, and one a group where there are several.
@@ -152,7 +180,6 @@ pub const CATEGORIES: &[Category] = &[
                 title: "Fishing and small boats",
                 help: SPAWN_HELP,
                 vehicles: &[
-                    v!("kayak", "Crest Kayak", 0x590417B30B283C70),
                     v!("dinghy", "Dingus Como", 0xCA0D7CD291657C2A),
                     v!("pontoon", "Hulls Pontoon", 0x786497C08FD081F8),
                     v!("seacab", "Hulls Seacab", 0x00408EADCA42BEF4),
@@ -193,7 +220,6 @@ pub const CATEGORIES: &[Category] = &[
                     v!("fortune", "Rugger Fortune", 0x14B868D41CBF2B96),
                     v!("hemming", "Rugger Hemming", 0x743D62FABE07D567),
                     v!("rhode", "Rugger Rhode", 0x9B5FFA9D722EF2D7),
-                    v!("squalo", "Shitzu Squalo", 0x1894B0C683E7E218),
                     v!("speeder700gt", "Speeder 700 GT", 0xEED924E131E0F119),
                 ],
             },
@@ -262,7 +288,6 @@ pub const CATEGORIES: &[Category] = &[
                     v!("sentinelclassic2", "'85 Übermacht Sentinel", 0x4956E53AFB9AE09A),
                     v!("ganado", "'70 Vapid Ganado", 0x65A46D35B8A9CFAD),
                     v!("hustler", "'32 Vapid Hustler", 0x2F81C06CC0A606B0),
-                    v!("stanier55", "'55 Vapid Stanier", 0xE5735C4129014981),
                 ],
             },
             Group {
@@ -330,7 +355,6 @@ pub const CATEGORIES: &[Category] = &[
                     v!("wastelander", "HVY Wastelander", 0x37BBC46694970469),
                     v!("outlaw", "Mer-Can Outlaw", 0x047F7E807B407545),
                     v!("swamp", "Swamp Airboat", 0x1064EA864C37F874),
-                    v!("dominatorbuggy", "'67 Vapid Dominator Buggy", 0x10B562DEC1E138AA),
                     v!("riataclassic", "'70 Vapid Riata", 0xFD9FB6022CD2E727),
                     v!("riata", "Vapid Riata", 0x1798B68C10F9C5D6),
                     v!("sandking_4dr", "Vapid Sandking XL", 0x5414B212485DF7C9),
@@ -424,7 +448,6 @@ pub const CATEGORIES: &[Category] = &[
                 help: SPAWN_HELP,
                 vehicles: &[
                     v!("zorrusso", "Granforma Zorrusso", 0xE2DB600C92AC9F01),
-                    v!("cheetah2", "'95 Grotti Cheetah", 0xA7F6AF9F0637077C),
                     v!("italirsx", "Grotti Itali RSX", 0xFC18EF4CCE88602D),
                     v!("infernus2", "'96 Pegassi Infernus", 0x541613F9417C82BA),
                     v!("tempesta", "Pegassi Tempesta", 0xC5DFEB180225A12A),
@@ -575,7 +598,6 @@ pub const CATEGORIES: &[Category] = &[
                 title: "Dirt bikes",
                 help: SPAWN_HELP,
                 vehicles: &[
-                    v!("enduro", "'72 Dinka Enduro", 0xC63881012176A9D4),
                     v!("manchez", "Maibatsu Manchez", 0x502184DCCEADEC47),
                     v!("sanchez", "Maibatsu Sanchez", 0x10D323D555AC74DB),
                 ],
@@ -811,6 +833,18 @@ pub fn sort_key(label: &str) -> String {
 mod tests {
     use super::*;
 
+    /// What a paid edition or an order ahead brings: no page has it, no search finds it, no id makes it.
+    #[test]
+    fn what_is_sold_is_not_offered() {
+        for model in SOLD {
+            assert!(all().all(|v| v.model != model), "{model}");
+            assert!(find(&format!("spawn.v.{model}")).is_none(), "{model}");
+        }
+        for name in ["Dominator Buggy", "Squalo", "Enduro", "Kayak"] {
+            assert!(search(name).is_empty(), "{name}");
+        }
+    }
+
     #[test]
     fn every_list_is_in_alphabetical_order() {
         let sorted = |keys: Vec<String>, what: &str| {
@@ -879,25 +913,22 @@ mod tests {
     }
 
     #[test]
-    fn only_small_road_vehicles_are_stood() {
-        let first = |cat: &str| CATEGORIES.iter().find(|c| c.id == cat).unwrap().groups[0].vehicles[0].id;
-        for cat in STANDING {
-            assert!(CATEGORIES.iter().any(|c| c.id == cat), "{cat}");
-            assert!(stands(first(cat)), "{cat}");
+    fn every_vehicle_is_stood_but_those_the_title_finds_a_place_for() {
+        for c in CATEGORIES {
+            for v in c.groups.iter().flat_map(|g| g.vehicles) {
+                let own = ["go.spawn.boats", "go.spawn.trains"].contains(&c.id) || ["coastguard", "jet", "jet2"].contains(&v.model);
+                assert_eq!(room(v.id).is_none(), own, "{}", v.id);
+            }
         }
-        for cat in ["go.spawn.buses", "go.spawn.planes", "go.spawn.trains", "go.spawn.trailers", "go.spawn.boats"] {
-            assert!(!stands(first(cat)), "{cat}");
+        for (id, metres) in [("devanity", 4.0), ("speedo", 4.0), ("journey", 7.0), ("coach", 10.0), ("rhino", 8.0), ("dzy80", 4.0), ("cargobob", 11.0), ("lazer", 14.0)] {
+            assert_eq!(room(&format!("spawn.v.{id}")), Some(metres), "{id}");
         }
-        assert!(!stands("spawn.v.nothing") && !stands("go.spawn.cars"));
-        let group = |id: &str| CATEGORIES.iter().flat_map(|c| c.groups).find(|g| g.id == id).unwrap();
-        for g in TOO_LONG {
-            assert!(group(g).vehicles.iter().all(|v| !stands(v.id)), "{g} is too long");
+        assert!(room("spawn.v.nothing").is_none() && room("go.spawn.cars").is_none());
+        for (start, _) in ROOM {
+            assert!(CATEGORIES.iter().flat_map(|c| c.groups).any(|g| g.id.starts_with(start)), "{start}");
         }
-        for model in TOO_LONG_MODELS {
+        for (model, _) in ROOM_OF_MODEL {
             assert!(all().any(|v| v.model == model), "{model} is a model of the menu");
-            assert!(!stands(&format!("spawn.v.{model}")), "{model} is too long");
         }
-        assert!(stands("spawn.v.speedo"), "the other vans are stood");
-        assert!(stands("spawn.v.devanity"));
     }
 }

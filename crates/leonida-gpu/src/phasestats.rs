@@ -29,7 +29,7 @@ pub fn on() -> bool {
 }
 
 /// Nanoseconds since the counters' first clock read.
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     static START: OnceLock<std::time::Instant> = OnceLock::new();
     START.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64
 }
@@ -258,6 +258,7 @@ pub fn job_start(id: u32) -> Option<Job> {
     }
     let outermost = DEPTH.replace(DEPTH.get() + 1) == 0;
     if outermost {
+        crate::betweenruns::job(true);
         let alone = step_shared(&ALL_BUSY, at, true);
         if alone != 0 {
             ALL_ALONE.fetch_add(alone, Ordering::Relaxed);
@@ -266,6 +267,7 @@ pub fn job_start(id: u32) -> Option<Job> {
     let phase = PHASE.replace(slot as u16 + 1);
     let draws = DRAWS.replace(0);
     let work = crate::phasework::job_start(slot);
+    crate::phasedelay::begins(slot);
     Some(Job { slot: slot as u16, at, phase, draws, outermost, work })
 }
 
@@ -289,6 +291,7 @@ pub fn job_end(job: Option<Job>) {
     }
     DEPTH.set(DEPTH.get().saturating_sub(1));
     if job.outermost {
+        crate::betweenruns::job(false);
         OWN.set(OWN.get() + took);
         ALL_JOBS.fetch_add(took, Ordering::Relaxed);
         let alone = step_shared(&ALL_BUSY, end, false);
@@ -387,7 +390,11 @@ pub fn run_start() -> Option<Run> {
         return None;
     }
     FRAME_END.run_started();
-    Some(Run { at: now(), own: OWN.get() })
+    let at = now();
+    crate::betweenruns::run_started(at);
+    crate::phasedelay::frame(at);
+    crate::phasedelay::begins(crate::phasedelay::RUN);
+    Some(Run { at, own: OWN.get() })
 }
 
 /// The render thread's wait in a run: its time less that of its own jobs.
@@ -399,7 +406,9 @@ pub(crate) const fn run_wait(took: u64, own: u64) -> u64 {
 /// into the line's.
 pub fn run_end(run: Option<Run>) {
     let Some(run) = run else { return };
-    let took = now().saturating_sub(run.at);
+    let ended = now();
+    crate::betweenruns::run_ended(ended);
+    let took = ended.saturating_sub(run.at);
     let wait = run_wait(took, OWN.get().wrapping_sub(run.own));
     RUN[0].fetch_add(took, Ordering::Relaxed);
     RUN[1].fetch_add(wait, Ordering::Relaxed);
@@ -418,25 +427,30 @@ pub(crate) fn frame() {
 }
 
 /// Whether a present ends the frame: not when a `frame_run_render_phases`
-/// started since the last present, whose end folds the frame (so a frame
-/// both paths see is folded once).
+/// started since the present before the last, whose end folds the frame (so a
+/// frame both paths see is folded once). Two presents, as the title presents
+/// on another thread than the one that runs the phases: the present of a frame
+/// often comes when the next one's phases have begun, two then fall between
+/// two starts, and one frame in eight was counted twice (every figure of the
+/// line an eighth too low).
 pub(crate) struct FrameEnd {
-    run_since_present: std::sync::atomic::AtomicBool,
+    /// The presents to come that fold nothing.
+    after_run: std::sync::atomic::AtomicU32,
 }
 
 impl FrameEnd {
     pub(crate) const fn new() -> Self {
-        Self { run_since_present: std::sync::atomic::AtomicBool::new(false) }
+        Self { after_run: std::sync::atomic::AtomicU32::new(0) }
     }
 
     /// At the start of `frame_run_render_phases`.
     pub(crate) fn run_started(&self) {
-        self.run_since_present.store(true, Ordering::Relaxed);
+        self.after_run.store(2, Ordering::Relaxed);
     }
 
     /// At a present: whether it folds the frame.
     pub(crate) fn present_folds(&self) -> bool {
-        !self.run_since_present.swap(false, Ordering::Relaxed)
+        self.after_run.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_err()
     }
 }
 
@@ -596,6 +610,7 @@ pub(crate) fn report() {
         return;
     }
     tracing::info!("{}", text(&totals, &passes, &phases));
+    crate::betweenruns::report(frames);
     crate::phasework::report(frames);
     crate::deferrec::report(frames);
     crate::draw::constonce::report(frames);
@@ -647,13 +662,17 @@ mod tests {
         assert_eq!(folds_of("rprprp"), 3);
         // A present while the run is under way does not fold it a second time.
         assert_eq!(folds_of("spe"), 1);
+        // Presents that come late, two between two starts.
+        assert_eq!(folds_of("rspperrpp"), 4);
+        assert_eq!(folds_of("sepsesppeseppsepp"), 5);
     }
 
     #[test]
     fn presents_alone_count_frames() {
         assert_eq!(folds_of("ppp"), 3);
-        // Loading ran the phases, then the title stopped calling them.
-        assert_eq!(folds_of("rprpppp"), 5);
+        // Loading ran the phases, then the title stopped calling them: from
+        // the second present without.
+        assert_eq!(folds_of("rprpppp"), 4);
     }
 
     #[test]

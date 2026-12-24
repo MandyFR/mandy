@@ -5,7 +5,10 @@ import {
   advancedWrongParts,
   applyMfgDefault,
   autoInstallIds,
+  dittoMissing,
   dlssFgStackState,
+  offeredWithDitto,
+  rayReconstructionWanting,
   runtimeNeeded,
   streamlineWanting,
   getFieldDimState,
@@ -35,17 +38,16 @@ import {
 const defaultLaunch: LaunchOptions = {
   console: 'series-s',
   resolution: 'default',
-  skipIntro: true,
   streamBudget: null,
   cardBudget: null,
   dlssPreset: 'default',
-  textureSharpness: 'default',
   subrenderWorkers: 8,
   dstorageCacheGb: null,
   useMfgUnlocker: false,
   mfgUnlocker: '',
   displayMode: 'default',
-  hdr: 'off',
+  gameDisplay: 'last',
+  gameDisplayName: '',
   advanced: '',
 }
 
@@ -92,10 +94,10 @@ describe('isTitleModified / isLaunchModified / isFieldModified', () => {
     expect(isFieldModified(state({}, {}, [def('gamma')]), 'gamma')).toBe(false)
   })
   test('a launch-only definition, or no definition, falls to the launch options', () => {
-    expect(isFieldModified(state({ textureSharpness: 'auto' }), 'textureSharpness')).toBe(true)
-    expect(
-      isFieldModified(state({ skipIntro: false }, {}, [def('skipIntro', { launchOnly: true })]), 'skipIntro'),
-    ).toBe(true)
+    expect(isFieldModified(state({ dlssPreset: 'K' }), 'dlssPreset')).toBe(true)
+    expect(isFieldModified(state({ console: 'series-x' }, {}, [def('console', { launchOnly: true })]), 'console')).toBe(
+      true,
+    )
   })
 })
 
@@ -138,6 +140,66 @@ describe('dlssFgStackState', () => {
     expect(result.streamlineReady).toBe(false)
     expect(result.mfgReady).toBe(true)
     expect(result.missingIds).toEqual(['dlss', 'streamline'])
+  })
+})
+
+describe('DittoSR, which no package brings', () => {
+  const both = [
+    ['upscaler', 'dittosr'],
+    ['frame_generator', 'ditto'],
+  ] as const
+
+  test.each(both)('%s offers it while its file is there, or to who has chosen it', (key, ditto) => {
+    expect(offeredWithDitto(key, ditto, 'default', true)).toBe(true)
+    for (const found of [false, null]) {
+      expect(offeredWithDitto(key, ditto, 'default', found)).toBe(false)
+      expect(offeredWithDitto(key, ditto, 'dlss', found)).toBe(false)
+      expect(offeredWithDitto(key, ditto, ditto, found)).toBe(true)
+      for (const other of ['default', 'dlss', 'fsr']) expect(offeredWithDitto(key, other, 'default', found)).toBe(true)
+    }
+  })
+
+  test.each(both)('%s says that its file is missing to who has chosen it, once that is known', (key, ditto) => {
+    expect(dittoMissing(key, ditto, false)).toMatch(/^settings\.upscaling\.ditto\.no_/)
+    expect(dittoMissing(key, ditto, true)).toBeNull()
+    expect(dittoMissing(key, ditto, null)).toBeNull()
+    expect(dittoMissing(key, 'dlss', false)).toBeNull()
+  })
+
+  test('another setting has nothing to do with it', () => {
+    expect(offeredWithDitto('upscaler_mode', 'quality', 'default', false)).toBe(true)
+    expect(dittoMissing('upscaler_mode', 'dittosr', false)).toBeNull()
+  })
+})
+
+describe('rayReconstructionWanting', () => {
+  const packages = (status: Package['status']): Package[] => [
+    { id: 'dlss-rr', title: '', detail: '', folder: 'dlss', status, missing: [], mismatched: [] },
+  ]
+  const rtx = { gpu: 'NVIDIA GeForce RTX 2070 SUPER' }
+  const on = { dlss_rr: 'on' }
+
+  test('on, with DLSS as the upscaler (chosen or by default), on an RTX without its file', () => {
+    expect(rayReconstructionWanting(on, rtx, packages('Missing'))).toBe(true)
+    expect(rayReconstructionWanting({ ...on, upscaler: 'dlss' }, rtx, packages('Missing'))).toBe(true)
+  })
+
+  test('not once the file is there, nor off, nor with another upscaler', () => {
+    expect(rayReconstructionWanting(on, rtx, packages('Verified'))).toBe(false)
+    expect(rayReconstructionWanting(on, rtx, packages('Installed'))).toBe(false)
+    expect(rayReconstructionWanting(on, rtx, [])).toBe(false)
+    expect(rayReconstructionWanting({}, rtx, packages('Missing'))).toBe(false)
+    expect(rayReconstructionWanting({ dlss_rr: 'off' }, rtx, packages('Missing'))).toBe(false)
+    for (const upscaler of ['off', 'fsr', 'dittosr']) {
+      expect(rayReconstructionWanting({ ...on, upscaler }, rtx, packages('Missing')), upscaler).toBe(false)
+    }
+  })
+
+  test('never on a card without it', () => {
+    for (const gpu of ['NVIDIA GeForce GTX 1660', 'AMD Radeon RX 7900 XTX', 'Intel(R) Arc(TM) B580 Graphics', null]) {
+      expect(rayReconstructionWanting(on, { gpu }, packages('Missing')), String(gpu)).toBe(false)
+    }
+    expect(rayReconstructionWanting(on, null, packages('Missing'))).toBe(false)
   })
 })
 
@@ -409,11 +471,11 @@ describe('applyMfgDefault (once per PC)', () => {
 })
 
 describe('runtimeNeeded (the one rule for the packages a card uses)', () => {
-  const ids = ['agility', 'sdl', 'fsr', 'dlss', 'streamline', 'mfg']
+  const ids = ['agility', 'sdl', 'fsr', 'dlss', 'streamline', 'mfg', 'dlss-rr']
   const needed = (name: string | null) => ids.filter((id) => runtimeNeeded(id, name === null ? null : gpu(name)))
 
   test('an RTX 4070 uses all but the MFG Unlocker', () => {
-    expect(needed('NVIDIA GeForce RTX 4070')).toEqual(['agility', 'sdl', 'fsr', 'dlss', 'streamline'])
+    expect(needed('NVIDIA GeForce RTX 4070')).toEqual(['agility', 'sdl', 'fsr', 'dlss', 'streamline', 'dlss-rr'])
   })
   test('an RTX 3090 uses all of them', () => {
     expect(needed('NVIDIA GeForce RTX 3090')).toEqual(ids)
@@ -421,8 +483,30 @@ describe('runtimeNeeded (the one rule for the packages a card uses)', () => {
   test('an AMD card uses no DLSS, Streamline or MFG package', () => {
     expect(needed('AMD Radeon RX 7900 XTX')).toEqual(['agility', 'sdl', 'fsr'])
   })
-  test('a card not known yet counts as NVIDIA without the MFG Unlocker', () => {
+  test('a card not known yet counts as NVIDIA, without the MFG Unlocker and Ray Reconstruction', () => {
     expect(needed(null)).toEqual(['agility', 'sdl', 'fsr', 'dlss', 'streamline'])
+  })
+  test('Ray Reconstruction is for RTX cards of any series, by their name or the series their number gives', () => {
+    for (const name of [
+      'NVIDIA GeForce RTX 2060',
+      'NVIDIA GeForce RTX 4070 Laptop GPU',
+      'NVIDIA GeForce RTX 5090',
+      'NVIDIA RTX A4000',
+      'Quadro RTX 5000',
+      'NVIDIA TITAN RTX',
+    ]) {
+      expect(runtimeNeeded('dlss-rr', gpu(name)), name).toBe(true)
+    }
+    for (const name of ['NVIDIA GeForce GTX 1080 Ti', 'NVIDIA GeForce GTX 1650', 'NVIDIA Quadro P2000', 'TITAN Xp']) {
+      expect(runtimeNeeded('dlss-rr', gpu(name)), name).toBe(false)
+      expect(runtimeNeeded('dlss', gpu(name)), name).toBe(true)
+    }
+    for (const name of ['AMD Radeon RX 9070 XT', 'Intel(R) Arc(TM) A770 Graphics']) {
+      expect(runtimeNeeded('dlss-rr', gpu(name)), name).toBe(false)
+    }
+    expect(runtimeNeeded('dlss-rr', { gpu: '1wtIRo5E UdiDAR', vendor: 0x10de, series: 30 })).toBe(true)
+    expect(runtimeNeeded('dlss-rr', { gpu: '1wtIRo5E UdiDAR', vendor: 0x10de, series: null })).toBe(false)
+    expect(runtimeNeeded('dlss-rr', { gpu: 'NVIDIA GeForce RTX 4070', vendor: 0x1002 })).toBe(false)
   })
 })
 
@@ -437,7 +521,7 @@ describe('autoInstallIds (legacy autoInstallRuntimes)', () => {
     mismatched: [],
   })
   // runtimes.rs's packages, all missing.
-  const all = ['agility', 'sdl', 'dlss', 'fsr', 'streamline', 'mfg'].map((id) => pkg(id))
+  const all = ['agility', 'sdl', 'dlss', 'fsr', 'streamline', 'mfg', 'dlss-rr'].map((id) => pkg(id))
 
   test('an RTX 30 gets every missing package, the MFG Unlocker included', () => {
     expect(autoInstallIds(all, gpu('NVIDIA GeForce RTX 3090'))).toEqual([
@@ -447,18 +531,25 @@ describe('autoInstallIds (legacy autoInstallRuntimes)', () => {
       'fsr',
       'streamline',
       'mfg',
+      'dlss-rr',
     ])
   })
 
   test('an RTX 40 gets the NVIDIA packages but not the MFG Unlocker', () => {
-    expect(autoInstallIds(all, gpu('NVIDIA GeForce RTX 4070'))).toEqual(['agility', 'sdl', 'dlss', 'fsr', 'streamline'])
+    const expected = ['agility', 'sdl', 'dlss', 'fsr', 'streamline', 'dlss-rr']
+    expect(autoInstallIds(all, gpu('NVIDIA GeForce RTX 4070'))).toEqual(expected)
+  })
+
+  test('a GTX gets neither the MFG Unlocker nor Ray Reconstruction', () => {
+    const expected = ['agility', 'sdl', 'dlss', 'fsr', 'streamline']
+    expect(autoInstallIds(all, gpu('NVIDIA GeForce GTX 1650'))).toEqual(expected)
   })
 
   test('a card that is not NVIDIA gets no DLSS, Streamline or MFG package', () => {
     expect(autoInstallIds(all, gpu('AMD Radeon RX 7900 XTX'))).toEqual(['agility', 'sdl', 'fsr'])
   })
 
-  test('a card not known yet counts as NVIDIA, but the MFG Unlocker waits for an RTX 20/30 name', () => {
+  test('a card not known yet counts as NVIDIA, but the MFG Unlocker and Ray Reconstruction wait for an RTX name', () => {
     const expected = ['agility', 'sdl', 'dlss', 'fsr', 'streamline']
     expect(autoInstallIds(all, null)).toEqual(expected)
     expect(autoInstallIds(all, gpu(null))).toEqual(expected)
@@ -686,7 +777,7 @@ describe("the F1 menu file under the launcher's defaults", () => {
     expect(f1Choice('displayMode', launch({ displayMode: 'borderless' }), launch(), values)).toBeNull()
     expect(f1Choice('streamBudget', launch({ streamBudget: 3000 }), launch(), values)).toBeNull()
     expect(f1Choice('displayMode', launch(), launch(), { taa: 'on' })).toBeNull()
-    expect(f1Choice('hdr' as keyof LaunchOptions, launch(), launch(), values)).toBeNull()
+    expect(f1Choice('dlssPreset', launch(), launch(), values)).toBeNull()
   })
 
   test('the MFG Unlocker shows on when the launcher or the F1 menu has it on', () => {

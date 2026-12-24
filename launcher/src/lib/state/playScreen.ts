@@ -22,7 +22,8 @@ export type UpdateState =
   | { kind: 'up-to-date' }
   | { kind: 'available'; info: UpdateInfo }
   | { kind: 'installing'; progress: UpdateProgress | null }
-  | { kind: 'failed'; message: string }
+  /** `silent`: Mandy's sites do not answer, which is no failure of anything. */
+  | { kind: 'failed'; message: string; silent?: true }
 
 /**
  * Which PLAY screen to show: a run in progress first, then setup, a failure, an update, the pipelines' state. The

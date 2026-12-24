@@ -5,6 +5,8 @@ export interface StoreNotice {
   body?: string
   /** A notice with a key replaces the one on screen with the same key (a refusal said again is not stacked). */
   key?: string
+  /** Its buttons. Such a notice waits for the player. */
+  actions?: { label: string; onclick: () => void }[]
 }
 
 export type Notify = (notice: StoreNotice) => void

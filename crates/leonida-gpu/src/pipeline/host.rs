@@ -41,6 +41,10 @@ pub(crate) struct GraphicsState {
     pub(crate) targets: D3D12_RT_FORMAT_ARRAY,
     pub(super) depth_format: DXGI_FORMAT,
     pub(super) samples: DXGI_SAMPLE_DESC,
+    /// The depth bias the title's stream asks for, in steps of its own depth format.
+    pub(super) title_bias: i32,
+    /// The title's own depth format, before [`crate::resource::pc_format`].
+    pub(super) title_depth: u32,
 }
 
 // SAFETY: `inputs`'s `SemanticName` pointers reference the `CString` heap buffers owned by
@@ -101,8 +105,33 @@ impl Default for GraphicsState {
                 Count: 1,
                 Quality: 0,
             },
+            title_bias: 0,
+            title_depth: 0,
         }
     }
+}
+
+/// The console's 16-bit depth with stencil, hosted with 24 bits of depth.
+const DEPTH_16_STENCIL: u32 = 118;
+
+/// The depth bias the host needs for `bias` steps of the title's depth format `title`. A step of a
+/// UNORM depth buffer is its smallest one, so a step of 16 bits is 256 steps of the 24 bits that
+/// stand in for it: left as it is, the title's bias would be 256 times too weak and its shadow maps
+/// would shadow the very surfaces that cast into them. The slope-scaled bias and the clamp are not
+/// counted in steps, and stay as they are.
+fn host_bias(title: u32, bias: i32, scaled: bool) -> i32 {
+    if scaled && title == DEPTH_16_STENCIL { bias.saturating_mul(1 << 8) } else { bias }
+}
+
+/// Whether [`host_bias`] rescales (`LEONIDA_DEPTH16_BIAS`, on; `0` leaves the title's number).
+fn depth16_bias() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let (on, set) = crate::perf_flags::default_on("LEONIDA_DEPTH16_BIAS");
+        let source = crate::perf_flags::source(set);
+        tracing::info!(on, source, "pipelines: 16-bit depth bias in 24-bit steps (LEONIDA_DEPTH16_BIAS)");
+        on
+    })
 }
 
 /// Integer render target formats: D3D12 cannot blend into them.
@@ -140,15 +169,45 @@ fn integer_format(f: DXGI_FORMAT) -> bool {
 /// integer format is not supported"), and its draws are lost. With one
 /// description for every target, each target gets its own copy so the
 /// others keep theirs.
+///
+/// `LEONIDA_MASKED_BLEND`: a target the title masks whole (write mask 0) is
+/// written with what is there instead ([`KEPT`]), the same picture. Intel's
+/// compiler (`igc-default64.dll`) drops such an output while it compiles a
+/// pixel program that discards, then reads it, and ends the process. By default
+/// on an Intel card on Windows that is not of the A series: there it was not
+/// needed, and pipelines were made again in play for it.
+// (The masked targets adapted: see docs/credits.md.)
 fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D12_BLEND_DESC {
+    static KEEPS: OnceLock<bool> = OnceLock::new();
+    let keeps = *KEEPS.get_or_init(|| crate::arc::switch("LEONIDA_MASKED_BLEND", crate::arc::Card::careful));
+    host_blend_for(blend, targets, keeps)
+}
+
+/// All channels written with nothing of the source and all of the target.
+const KEPT: D3D12_RENDER_TARGET_BLEND_DESC = D3D12_RENDER_TARGET_BLEND_DESC {
+    BlendEnable: windows::core::BOOL(1),
+    LogicOpEnable: windows::core::BOOL(0),
+    SrcBlend: D3D12_BLEND_ZERO,
+    DestBlend: D3D12_BLEND_ONE,
+    BlendOp: D3D12_BLEND_OP_ADD,
+    SrcBlendAlpha: D3D12_BLEND_ZERO,
+    DestBlendAlpha: D3D12_BLEND_ONE,
+    BlendOpAlpha: D3D12_BLEND_OP_ADD,
+    LogicOp: D3D12_LOGIC_OP_NOOP,
+    RenderTargetWriteMask: D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8,
+};
+
+/// [`host_blend`], masked targets written with what is there or not (`keeps`).
+fn host_blend_for(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY, keeps: bool) -> D3D12_BLEND_DESC {
     let count = (targets.NumRenderTargets as usize).min(8);
     let per_target = blend.IndependentBlendEnable.as_bool();
-    let blends = |i: usize| {
-        blend.RenderTarget[if per_target { i } else { 0 }]
-            .BlendEnable
-            .as_bool()
+    let own = |i: usize| blend.RenderTarget[if per_target { i } else { 0 }];
+    // (An unbound slot, of format 0, blends nothing; an integer target may not blend.)
+    let masked = |i: usize| {
+        let format = targets.RTFormats[i];
+        keeps && format != DXGI_FORMAT_UNKNOWN && !integer_format(format) && own(i).RenderTargetWriteMask == 0
     };
-    if !(0..count).any(|i| integer_format(targets.RTFormats[i]) && blends(i)) {
+    if !(0..count).any(|i| masked(i) || integer_format(targets.RTFormats[i]) && own(i).BlendEnable.as_bool()) {
         return *blend;
     }
     let mut host = *blend;
@@ -157,7 +216,9 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
         host.RenderTarget = [blend.RenderTarget[0]; 8];
     }
     for i in 0..count {
-        if integer_format(targets.RTFormats[i]) {
+        if masked(i) {
+            host.RenderTarget[i] = KEPT;
+        } else if integer_format(targets.RTFormats[i]) {
             host.RenderTarget[i].BlendEnable = false.into();
         }
     }
@@ -165,6 +226,16 @@ fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D1
 }
 
 impl GraphicsState {
+    /// Sets the host's depth bias from what the stream gave so far: its rasterizer state and its
+    /// depth format come in either order.
+    fn set_bias(&mut self) {
+        self.rasterizer.DepthBias = if self.title_bias == 0 {
+            0
+        } else {
+            crate::depth16::bias(self.title_depth, host_bias(self.title_depth, self.title_bias, depth16_bias()))
+        };
+    }
+
     /// Whether a draw can set the quad sample mask with this pipeline (the
     /// title's dithered fade-in, `super::quad_pipeline`): depth-tested,
     /// depth format 20, triangles, one sample. Every quad mask variant seen
@@ -186,7 +257,11 @@ impl GraphicsState {
             match kind {
                 8 => self.blend = data.cast::<D3D12_BLEND_DESC>().read_unaligned(),
                 9 => self.sample_mask = data.cast::<u32>().read_unaligned(),
-                10 => self.rasterizer = data.cast::<D3D12_RASTERIZER_DESC>().read_unaligned(),
+                10 => {
+                    self.rasterizer = data.cast::<D3D12_RASTERIZER_DESC>().read_unaligned();
+                    self.title_bias = self.rasterizer.DepthBias;
+                    self.set_bias();
+                }
                 11 => {
                     self.depth = data.cast::<D3D12_DEPTH_STENCIL_DESC>().read_unaligned();
                     self.depth_bounds = false;
@@ -248,7 +323,9 @@ impl GraphicsState {
                 }
                 16 => {
                     let f = data.cast::<u32>().read_unaligned();
-                    self.depth_format = DXGI_FORMAT(crate::resource::pc_format(f) as i32);
+                    self.depth_format = DXGI_FORMAT(crate::depth16::depth(crate::resource::pc_format(f)) as i32);
+                    self.title_depth = f;
+                    self.set_bias();
                 }
                 17 => self.samples = data.cast::<DXGI_SAMPLE_DESC>().read_unaligned(),
                 _ => return false,
@@ -409,6 +486,22 @@ pub(crate) struct Stage {
     pub(crate) form: Form,
     /// What a bind reads of the stage's program ([`Plan`]).
     pub(crate) plan: Plan,
+    /// The bindings its replacement declares beyond the translation's interface
+    /// (`crate::shader_replace::Promoted`) and where they go; none for a translation.
+    pub(crate) promoted: Option<PromotedPlan>,
+}
+
+/// Where a stage's promoted bindings (`crate::shader_replace::Promoted`) go: each root view at a
+/// root parameter of its own, and every table view at its place in one descriptor table, in
+/// the order of `views` (so that a program with tens of them takes one dword of the root
+/// signature's 64). The draw fills them at each bind (`crate::draw`).
+pub(crate) struct PromotedPlan {
+    pub(crate) promoted: &'static crate::shader_replace::Promoted,
+    /// The root parameters of `promoted.cbvs` and `promoted.srvs`, in their order.
+    pub(crate) cbvs: Vec<u32>,
+    pub(crate) srvs: Vec<u32>,
+    /// The root parameter of the table of `promoted.tables`, where there are any.
+    pub(crate) table: Option<u32>,
 }
 
 /// What a bind of a stage reads of its program alone, laid out once when
@@ -418,6 +511,12 @@ pub(crate) struct Plan {
     pub(crate) lists: bool,
     /// It reads some through root constant buffers, which lie on 256 bytes.
     pub(crate) table_lists: bool,
+    /// A stage of its pipeline does ([`Plan::table_lists`]): this one's lists are put on 256 bytes
+    /// too, so that the stage after it finds those of the tables they share where it can read them.
+    pub(crate) aligned_lists: bool,
+    /// Its program has a replacement, so it takes a list's words as slots alone, whether the
+    /// replacement runs or the translation does (`leonida_shader::emit::plain_words`).
+    pub(crate) plain_words: bool,
     /// It reads title memory by address (`t<SLOT_MEMORY>`); it traces a
     /// host structure (a structure view's root SRV).
     pub(crate) memory: bool,
@@ -460,13 +559,12 @@ pub(crate) struct TablePlan {
     pub(crate) every_slot: bool,
     /// The constant views in the table the shader reads (`constant_reads`):
     /// dword of the view, end of its reads at fixed offsets, reads at
-    /// computed ones. Diagnostics builds.
-    #[cfg(feature = "diagnostics")]
+    /// computed ones (`crate::draw`'s `constend`).
     pub(crate) constant_reads: Vec<(u32, u32, u32)>,
 }
 
 impl Plan {
-    fn of(t: &Translated) -> Plan {
+    fn of(t: &Translated, plain_words: bool) -> Plan {
         use leonida_shader::RootType;
         use leonida_shader::emit::{SLOT_MEMORY, SLOT_TABLES, USER_VIEW_BIAS, sites};
         let host = &t.host;
@@ -532,7 +630,6 @@ impl Plan {
                         bits
                     },
                     every_slot: host.slot_views.contains(&(slot, leonida_shader::emit::EVERY_ENTRY)),
-                    #[cfg(feature = "diagnostics")]
                     constant_reads: host
                         .constant_reads
                         .iter()
@@ -545,6 +642,8 @@ impl Plan {
         Plan {
             lists: host.root_srvs.contains(&SLOT_TABLES) || !host.table_lists.is_empty() || !host.root_constants.is_empty(),
             table_lists: !host.table_lists.is_empty(),
+            aligned_lists: !host.table_lists.is_empty(),
+            plain_words,
             memory: host.root_srvs.contains(&SLOT_MEMORY),
             structures: host.root_srvs.iter().any(|&s| sites::is_rtas_slot(s)),
             biased,
@@ -654,9 +753,24 @@ pub(crate) struct HostPipeline {
     /// A quad mask variant (`super::quad_pipeline`) of a title pipeline with
     /// no pixel stage, which it was given (`super::quad_mask_stage`).
     pub(crate) quad_stage: bool,
+    /// A program of the hair resolve, whose table names the hair's colour
+    /// textures (`crate::hairtables`).
+    pub(crate) hair_resolve: bool,
+    /// The pixel shader of the distant buildings' lit windows is in it
+    /// (`crate::barriers::is_far_windows`).
+    pub(crate) far_windows: bool,
+    /// The step of the exposure its program is, if it is one.
+    pub(crate) exposure: Option<crate::barriers::exposure::Step>,
+    /// Whether a thread has bound it yet ([`super::first_bind`]).
+    pub(crate) first_bind: super::first_bind::FirstBind,
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
+}
+
+/// Whether one of `stages` is the distant windows' pixel shader.
+fn draws_far_windows(stages: &[Stage]) -> bool {
+    stages.iter().any(|s| crate::barriers::is_far_windows(s.shader.stage, &s.shader.hash))
 }
 
 /// How [`with_rect_fallback`] ended.
@@ -716,8 +830,24 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
 impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader. With `quad`, the quad mask
-    /// variant of the graphics one (`super::quad_pipeline`).
+    /// variant of the graphics one (`super::quad_pipeline`). Where the driver refuses it with a
+    /// replacement program, it is made once more as translated (`super::refused`).
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<HostPipeline> {
+        super::refused::with_translations(
+            shaders,
+            |shaders, refused| HostPipeline::attempt(shaders, g, quad, refused),
+            super::library::naming,
+        )
+    }
+
+    /// [`HostPipeline::new`] with the programs as given, the driver's error in `refused` where it
+    /// refuses the root signature or the pipeline.
+    fn attempt(
+        shaders: &[Arc<Shader>],
+        g: Option<&GraphicsState>,
+        quad: bool,
+        refused: &mut Option<windows::core::Error>,
+    ) -> Option<HostPipeline> {
         let _zone = leonida_tracy::zone!("host pipeline", "{shaders:?}");
         // For the report when the host device is removed: what this thread
         // has on disk from here on.
@@ -787,6 +917,8 @@ impl HostPipeline {
         // The ranges table parameters point at, alive until the root
         // signature is made.
         let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
+        // The several ranges of a table of promoted views (`promoted_params`), alive as long.
+        let mut range_lists: Vec<Box<[D3D12_DESCRIPTOR_RANGE1]>> = Vec::new();
         let mut samplers = Vec::new();
         let mut bound = Vec::new();
         // Where the driver keeps the static samplers (`super::samplers`).
@@ -822,7 +954,8 @@ impl HostPipeline {
                         && u64::from_str_radix(&shader.hash, 16).is_ok_and(leonida_shader::emit::sites::heap_views)
                 },
                 form,
-                plan: Plan::of(translated),
+                plan: Plan::of(translated, u64::from_str_radix(&shader.hash, 16).is_ok_and(leonida_shader::emit::plain_words)),
+                promoted: None,
             };
             let dwords = t.user_data_dwords();
             if dwords > 0 && stage.user_data.is_none() {
@@ -927,6 +1060,12 @@ impl HostPipeline {
                     });
                 }
             }
+            // The bindings its replacement declares beyond the translation's (none for a translation).
+            if translated.replaced
+                && let Some(promoted) = crate::shader_replace::promoted(&shader.hash, shader.stage)
+            {
+                stage.promoted = Some(promoted_params(promoted, visibility, &mut params, &mut range_lists));
+            }
             places.extend(super::samplers::places(&host.device, &t.static_samplers));
             for (n, s) in t.static_samplers.iter().enumerate() {
                 samplers.push(D3D12_STATIC_SAMPLER_DESC {
@@ -947,6 +1086,9 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
+        if bound.iter().any(|s| s.plan.table_lists) {
+            bound.iter_mut().for_each(|s| s.plan.aligned_lists = true);
+        }
         let denied = if amd_root && compute.is_none() {
             let visible: Vec<D3D12_SHADER_VISIBILITY> = stages.iter().map(|s| s.1).collect();
             denied_stages(&visible)
@@ -957,6 +1099,7 @@ impl HostPipeline {
             Ok(root) => root,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host root signature: refused");
+                *refused = Some(e);
                 return None;
             }
         };
@@ -1001,6 +1144,7 @@ impl HostPipeline {
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
                     host.log_messages();
+                    *refused = Some(e);
                     return None;
                 }
             };
@@ -1008,6 +1152,10 @@ impl HostPipeline {
             crate::host::name(&pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
                 compute: true,
+                hair_resolve: bound.first().is_some_and(|s| crate::hairtables::resolves(&s.shader.hash)),
+                far_windows: false,
+                exposure: bound.first().and_then(|s| crate::barriers::exposure::step(&s.shader.hash)),
+                first_bind: Default::default(),
                 mesh: false,
                 pso,
                 root,
@@ -1058,6 +1206,7 @@ impl HostPipeline {
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline: refused");
                     host.log_messages();
+                    *refused = Some(e);
                     return None;
                 }
             };
@@ -1065,6 +1214,10 @@ impl HostPipeline {
             crate::host::name(&pso, || format!("{shaders:?}"));
             return Some(HostPipeline {
                 compute: false,
+                hair_resolve: false,
+                far_windows: draws_far_windows(&bound),
+                exposure: None,
+                first_bind: Default::default(),
                 mesh: true,
                 pso,
                 root,
@@ -1175,6 +1328,7 @@ impl HostPipeline {
             Fallback::Refused(e) => {
                 tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
                 host.log_messages();
+                *refused = Some(e);
                 return None;
             }
         };
@@ -1192,6 +1346,10 @@ impl HostPipeline {
         );
         Some(HostPipeline {
             compute: false,
+            hair_resolve: false,
+            far_windows: draws_far_windows(&bound),
+            exposure: None,
+            first_bind: Default::default(),
             mesh: false,
             pso,
             root,
@@ -1505,6 +1663,67 @@ fn amd_root() -> bool {
             leonida_shader::emit::host_amd(),
         )
     })
+}
+
+/// Adds to `params` (and to `lists`, the ranges its table points at, alive until the root
+/// signature is made) the root parameters of a stage's promoted bindings `promoted`, seen by `visibility`:
+/// a root CBV `b<reg> space1` and a root SRV `t<reg> space1` each, and one descriptor table of
+/// every table view (`t/u<reg>` in `shader_replace::PROMOTED_TABLE_SPACE`), one descriptor
+/// each, at its place in `promoted.tables`. Descriptors and data are volatile, as for the
+/// translation's own views: the draw makes them anew at each bind.
+fn promoted_params(
+    promoted: &'static crate::shader_replace::Promoted,
+    visibility: D3D12_SHADER_VISIBILITY,
+    params: &mut Vec<D3D12_ROOT_PARAMETER1>,
+    lists: &mut Vec<Box<[D3D12_DESCRIPTOR_RANGE1]>>,
+) -> PromotedPlan {
+    let mut root = |kind: D3D12_ROOT_PARAMETER_TYPE, reg: u8| {
+        params.push(D3D12_ROOT_PARAMETER1 {
+            ParameterType: kind,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                    ShaderRegister: u32::from(reg),
+                    RegisterSpace: ROOT_CBV_SPACE,
+                    Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                },
+            },
+            ShaderVisibility: visibility,
+        });
+        params.len() as u32 - 1
+    };
+    let cbvs = promoted.cbvs.iter().map(|v| root(D3D12_ROOT_PARAMETER_TYPE_CBV, v.reg)).collect();
+    let srvs = promoted.srvs.iter().map(|v| root(D3D12_ROOT_PARAMETER_TYPE_SRV, v.reg)).collect();
+    let table = (!promoted.tables.is_empty()).then(|| {
+        // One range a view: the table's descriptors in the order of `tables`, each at its own
+        // register.
+        let list: Box<[D3D12_DESCRIPTOR_RANGE1]> = promoted
+            .tables
+            .iter()
+            .enumerate()
+            .map(|(at, view)| D3D12_DESCRIPTOR_RANGE1 {
+                RangeType: if view.uav { D3D12_DESCRIPTOR_RANGE_TYPE_UAV } else { D3D12_DESCRIPTOR_RANGE_TYPE_SRV },
+                NumDescriptors: 1,
+                BaseShaderRegister: u32::from(view.reg),
+                RegisterSpace: crate::shader_replace::PROMOTED_TABLE_SPACE,
+                Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
+                OffsetInDescriptorsFromTableStart: at as u32,
+            })
+            .collect();
+        params.push(D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                    NumDescriptorRanges: list.len() as u32,
+                    pDescriptorRanges: list.as_ptr(),
+                },
+            },
+            ShaderVisibility: visibility,
+        });
+        // (the boxed slice stays where it is while `lists` grows)
+        lists.push(list);
+        params.len() as u32 - 1
+    });
+    PromotedPlan { promoted, cbvs, srvs, table }
 }
 
 /// The root parameter of a stage's `dwords` of user data.

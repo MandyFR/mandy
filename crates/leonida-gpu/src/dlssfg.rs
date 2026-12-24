@@ -330,6 +330,11 @@ pub fn ask_generator(which: Option<u32>) {
     ASKED_GENERATOR.store(named_generator(which), Relaxed);
 }
 
+/// Leonida: the generator taken when none is asked for (1 DLSS, 2 FSR), so that the settings menu names it.
+pub fn by_default() -> u32 {
+    if matches!(choose(0, can), Generator::Fsr) { 2 } else { 1 }
+}
+
 /// The number [`ask_generator`] keeps for `which`.
 fn named_generator(which: Option<u32>) -> u32 {
     match which {
@@ -443,6 +448,12 @@ fn streamline_has(live: bool, gave_up: bool, named: u32) -> bool {
     live && !gave_up && named <= 1
 }
 
+/// For the settings menu: Streamline generates in this run, and the count asked for is one that leonida's own path makes on
+/// this card, from the next start on (`crate::slfg` `past_2x_is_own`).
+pub fn count_waits_for_start() -> bool {
+    left_to_streamline() && crate::slfg::past_2x_is_own(asked())
+}
+
 /// The frames asked of Streamline to each of the title's: 0 where they are
 /// not its to generate.
 pub(crate) fn streamline_count() -> u32 {
@@ -536,6 +547,21 @@ pub fn generated_each() -> u32 {
 /// frame's inputs and the colour without the interface to take up again.
 pub(crate) fn armed() -> bool {
     generated_each() != 0 || PAUSED_EACH.load(Relaxed) != 0
+}
+
+/// A generator of the layer's or Streamline's runs, paused or not, or can run
+/// for what is asked of it. One asked for that cannot, or while the layer
+/// upscales nothing, is none: the frame clock still paces the title's own
+/// frames then (`crate::frame`).
+pub(crate) fn generator_effective() -> bool {
+    running().is_some()
+        || (asked() != 0 && crate::dlss::on() && (streamline_count() != 0 || wanted().1 != 0))
+}
+
+/// A generator of the layer's or Streamline's runs, or is asked for and can,
+/// also before the present that starts it.
+pub(crate) fn runs_or_is_wanted() -> bool {
+    running().is_some() || (asked() != 0 && (streamline_count() != 0 || wanted().1 != 0))
 }
 
 /// The generator that generates now.
@@ -1229,9 +1255,11 @@ struct Inputs {
 /// the pairs it reads ([`pick_copies`]), up to [`MOST_COPIES`].
 static COPIES: Mutex<Vec<Arc<InputCopies>>> = Mutex::new(Vec::new());
 
-/// The most pairs of copies kept apart for Intel's swap chain: the two it
-/// keeps (`crate::xefg`), the one a list of ours names until it has run, and
-/// the one the next dispatch writes.
+/// The most pairs of copies kept apart for Intel's swap chain. With the
+/// title's frames under way the pairs of the last four frames are often all
+/// held (the two Intel's swap chain keeps, `crate::xefg`, let go only once the
+/// card has run what was submitted then; the lists still to run); the next
+/// dispatch then writes the one given the longest ago ([`pick_copies`]).
 const MOST_COPIES: usize = 4;
 
 /// Inputs by the title list their dispatch was recorded into, until that
@@ -1266,9 +1294,9 @@ static UNSUBMITTED: AtomicU64 = AtomicU64::new(0);
 /// Since the start; by generator.
 static FEATURES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static COPIES_MADE: AtomicU64 = AtomicU64::new(0);
-/// Frames given no inputs since the start: every pair of copies still read
-/// by Intel's swap chain ([`pick_copies`]).
-static COPIES_REFUSED: AtomicU64 = AtomicU64::new(0);
+/// Frames since the start whose dispatch found every pair of copies held and
+/// wrote the one given the longest ago ([`pick_copies`]).
+static COPIES_OLDEST: AtomicU64 = AtomicU64::new(0);
 /// Features made anew after a `PlatformError` ([`remakes_after`]), since the start.
 static PLATFORM_REMADE: AtomicU64 = AtomicU64::new(0);
 
@@ -1409,16 +1437,9 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
     let keys = [depth_key, vectors_key];
     match pick_copies(&mut set, |c| c.made_for == keys, crate::xefg::keeps_inputs(), MOST_COPIES) {
         Picked::Reused(copies) => return Some(copies),
-        Picked::Full => {
-            COPIES_REFUSED.fetch_add(1, Relaxed);
-            static SAID: AtomicBool = AtomicBool::new(false);
-            if !SAID.swap(true, Relaxed) {
-                tracing::warn!(
-                    "frame generation: every pair of input copies is still read by Intel's swap chain; this frame \
-                     gives it no inputs (said once; counted)"
-                );
-            }
-            return None;
+        Picked::Oldest(copies) => {
+            COPIES_OLDEST.fetch_add(1, Relaxed);
+            return Some(copies);
         }
         Picked::Make => {}
     }
@@ -1448,10 +1469,10 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
 enum Picked<T> {
     /// A pair that fits, free to be written.
     Reused(Arc<T>),
+    /// All are held and there is no room for another: the one given the longest ago.
+    Oldest(Arc<T>),
     /// None: one is to be made, and pushed.
     Make,
-    /// None, and no room for another.
-    Full,
 }
 
 /// Of `set`, our pairs of copies, one that `fits` the title's textures.
@@ -1460,15 +1481,24 @@ enum Picked<T> {
 /// in the graphics queue's order); else none is left, to make the one.
 /// `apart` (Intel's swap chain may read a pair after the list that tagged it
 /// has run, `crate::xefg::keeps_inputs`): only one nobody else holds, else
-/// one is made while there are fewer than `most`.
+/// one is made while there are fewer than `most`, else the one given the
+/// longest ago (`set` is kept in the order they were given in). That one is
+/// written behind the reads of the frame that named it, `most` presents ago:
+/// they are in lists submitted to the same queue before this frame's. A
+/// holder counts until the card has run its list, so with some frames under
+/// way every pair is held at once; a frame left without inputs for that
+/// turned the generation off and on again several times a second.
 fn pick_copies<T>(set: &mut Vec<Arc<T>>, fits: impl Fn(&T) -> bool, apart: bool, most: usize) -> Picked<T> {
     set.retain(|c| fits(c));
     let free = set.iter().position(|c| !apart || Arc::strong_count(c) == 1);
-    match free {
-        Some(at) => Picked::Reused(set[at].clone()),
-        None if apart && set.len() >= most => Picked::Full,
-        None => Picked::Make,
-    }
+    let at = match free {
+        Some(at) => at,
+        None if apart && !set.is_empty() && set.len() >= most => 0,
+        None => return Picked::Make,
+    };
+    let given = set.remove(at);
+    set.push(given.clone());
+    if free.is_some() { Picked::Reused(given) } else { Picked::Oldest(given) }
 }
 
 /// What the card's time in [`dispatched`]'s copies goes under
@@ -1605,12 +1635,10 @@ fn mul(a: &M4, b: &M4) -> M4 {
 }
 
 /// The title's camera for a dispatch of `planes`, `fov` (radians) and depth
-/// direction, as DLSS Ray Reconstruction takes it (`crate::rr`): world to
-/// view and view to clip, row vectors; `None` without a matching record.
-pub(crate) fn camera_matrices(planes: [f32; 2], fov: f32, depth_inverted: bool) -> Option<[[[f32; 4]; 4]; 2]> {
+/// direction (`crate::rr`); `None` without a matching record.
+pub(crate) fn title_view(planes: [f32; 2], fov: f32, depth_inverted: bool) -> Option<View> {
     let camera = CAMERA_SOURCE.get().and_then(|read| read())?;
-    let view = View::of_dispatch(&camera, planes, fov, depth_inverted)?;
-    Some([single(&view.from_world), single(&view.to_clip)])
+    View::of_dispatch(&camera, planes, fov, depth_inverted)
 }
 
 fn single(m: &M4) -> [[f32; 4]; 4] {
@@ -1635,6 +1663,12 @@ pub(crate) struct View {
 }
 
 impl View {
+    /// As DLSS Ray Reconstruction takes it: world to view and view to clip,
+    /// row vectors.
+    pub(crate) fn matrices(&self) -> [[[f32; 4]; 4]; 2] {
+        [single(&self.from_world), single(&self.to_clip)]
+    }
+
     /// From the title's camera, if it is one: finite, its axes of length
     /// one and at right angles, and its projection the one the dispatch
     /// names.
@@ -1644,7 +1678,7 @@ impl View {
 
     /// [`View::of`], from what it reads of the dispatch: its two planes, its
     /// field of view in radians and whether its depth is inverted.
-    fn of_dispatch(camera: &Camera, planes: [f32; 2], dispatch_fov: f32, depth_inverted: bool) -> Option<View> {
+    pub(crate) fn of_dispatch(camera: &Camera, planes: [f32; 2], dispatch_fov: f32, depth_inverted: bool) -> Option<View> {
         let m = camera.matrix;
         let axis = |i: usize| [f64::from(m[i][0]), f64::from(m[i][1]), f64::from(m[i][2])];
         let (right, up, back, at) = (axis(0), axis(1), axis(2), axis(3));
@@ -2002,7 +2036,10 @@ fn the_sets_are_bounded_by_what_they_take() {
 enum Next {
     /// Nothing waits: until told.
     Idle,
+    /// A picture is due then.
     Wait(Duration),
+    /// The card has not made them yet: look again then.
+    Look(Duration),
     /// Something was shown: look again.
     Again,
 }
@@ -2365,7 +2402,7 @@ impl Presenting {
         }
         let made = made_batches(side.batches.iter().map(|b| b.made), finished);
         if made == 0 {
-            return Next::Wait(Duration::from_micros(500));
+            return Next::Look(Duration::from_micros(500));
         }
         if made > 2 {
             // Too far behind: this frame's generated pictures are let go.
@@ -2870,7 +2907,11 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     map.set_u32(c"DLSSG.Reset", u32::from(e.reset && index == 1));
     map.set_u32(c"DLSSG.NotRenderingGameFrames", 0);
     map.set_u32(c"DLSSG.OrthoProjection", 0);
-    map.set_u32(c"DLSSG.MvecDilated", 0);
+    map.set_u32(c"DLSSG.MvecDilated", u32::from(vectors_dilated()));
+    if let Some(metres) = separation_metres() {
+        // (Unset, NGX keeps its own, as before.)
+        map.set_f32(c"DLSSG.MinRelativeLinearDepthObjectSeparation", object_separation(Some(metres), view.near));
+    }
     map.set_u32(c"DLSSG.MvecJittered", u32::from(inputs.vectors_jittered));
     map.set_u32(c"DLSSG.MenuDetectionEnabled", 0);
     // The title's textures may be larger than the part a frame uses.
@@ -2886,6 +2927,164 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     // SAFETY: an open list of ours, a live feature and its map; the
     // matrices the map points to live until the call returns.
     unsafe { (ngx.evaluate)(list.as_raw(), e.feature.handle as *const c_void, map.params, std::ptr::null()) }
+}
+
+/// What a comparison of the generated frames changes while the game runs
+/// (`apps/leonida` `game_actions`, the commands `fgsep`, `fgdilated` and
+/// `fgformats` of a test): two settings filmed in one run, turn by turn, are
+/// compared at the same place and light; two runs are not.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Compared {
+    /// In place of `LEONIDA_FG_SEPARATION`, in metres; none: DLSS-G's own.
+    Separation(Option<f32>),
+    /// In place of `LEONIDA_FG_DILATED`.
+    Dilated(bool),
+    /// In place of `LEONIDA_FG_FORMATS`.
+    Formats(bool),
+}
+
+impl Compared {
+    /// The separation `metres` asks for: 0 for DLSS-G's own, else as
+    /// `LEONIDA_FG_SEPARATION`.
+    pub fn separation(metres: f32) -> Option<Compared> {
+        if metres == 0.0 {
+            return Some(Compared::Separation(None));
+        }
+        (0.05..=100.0).contains(&metres).then_some(Compared::Separation(Some(metres)))
+    }
+}
+
+/// [`Compared::Separation`] as last asked: its bits, 0 for DLSS-G's own.
+static SEPARATION_ASKED: AtomicU32 = AtomicU32::new(NOT_ASKED);
+/// [`Compared::Dilated`] and [`Compared::Formats`] as last asked, 0 or 1.
+static DILATED_ASKED: AtomicU32 = AtomicU32::new(NOT_ASKED);
+static FORMATS_ASKED: AtomicU32 = AtomicU32::new(NOT_ASKED);
+/// The environment decides (as a distance's bits: not a number).
+const NOT_ASKED: u32 = u32::MAX;
+
+/// Takes `what` from the next frame given to DLSS-G on.
+pub fn compare(what: Compared) {
+    match what {
+        Compared::Separation(metres) => SEPARATION_ASKED.store(metres.map_or(0, f32::to_bits), Relaxed),
+        Compared::Dilated(on) => DILATED_ASKED.store(u32::from(on), Relaxed),
+        Compared::Formats(on) => FORMATS_ASKED.store(u32::from(on), Relaxed),
+    }
+    tracing::info!(?what, "frame generation: a test asks for another setting");
+}
+
+fn asked_or(asked: &AtomicU32, otherwise: impl FnOnce() -> bool) -> bool {
+    match asked.load(Relaxed) {
+        NOT_ASKED => otherwise(),
+        on => on != 0,
+    }
+}
+
+/// `LEONIDA_FG_FORMATS=1` (off unless asked), or a test's answer: DLSS-G's
+/// options name the formats of the frame's textures (`crate::slfg`).
+pub(crate) fn gives_formats() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    asked_or(&FORMATS_ASKED, || *ON.get_or_init(|| leonida_core::switch::on("LEONIDA_FG_FORMATS")))
+}
+
+/// `LEONIDA_FG_SEPARATION`, or a test's answer ([`Compared`]): how far apart in
+/// depth, in metres, two pixels side by side are for DLSS-G to take them for
+/// two objects, not one surface. None: DLSS-G's own ([`SEPARATION`]).
+fn separation_metres() -> Option<f32> {
+    static METRES: OnceLock<Option<f32>> = OnceLock::new();
+    match SEPARATION_ASKED.load(Relaxed) {
+        NOT_ASKED => {}
+        0 => return None,
+        bits => return Some(f32::from_bits(bits)),
+    }
+    *METRES.get_or_init(|| {
+        let value = std::env::var("LEONIDA_FG_SEPARATION").ok()?;
+        let metres = separation_from(&value);
+        match metres {
+            Some(metres) => tracing::info!(metres, "frame generation: depth between two objects given to DLSS-G (LEONIDA_FG_SEPARATION)"),
+            None if value.trim().is_empty() => {}
+            None => tracing::warn!("LEONIDA_FG_SEPARATION: {value:?} is not a distance from 0.05 to 100 metres; DLSS-G keeps its own"),
+        }
+        metres
+    })
+}
+
+fn separation_from(value: &str) -> Option<f32> {
+    value.trim().parse::<f32>().ok().filter(|metres| (0.05..=100.0).contains(metres))
+}
+
+/// DLSS-G's default `minRelativeLinearDepthObjectSeparation`, in its unit: the
+/// inverse of the depth value (of one less it, not inverted), which is the
+/// distance over the near plane's. At the title's near plane on foot, 0.15 m,
+/// it is 6 m: a character and what is less than 6 m behind are one surface.
+const SEPARATION: f32 = 40.0;
+
+/// `metres` in that unit for a camera whose near plane is at `near`.
+fn object_separation(metres: Option<f32>, near: f32) -> f32 {
+    match metres {
+        Some(metres) if near.is_finite() && near > 0.0 => metres / near,
+        _ => SEPARATION,
+    }
+}
+
+/// `LEONIDA_FG_DILATED=1`: DLSS-G is told the motion vectors are dilated
+/// already, so it does not widen the nearer object's vectors by a pixel of
+/// the render size itself. The title's are not (its G-buffer's own, as given
+/// to DLSS), so off is right by the guide; for comparing the outline of a
+/// moving character.
+fn vectors_dilated() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    asked_or(&DILATED_ASKED, || {
+        *ON.get_or_init(|| {
+            let on = leonida_core::switch::on("LEONIDA_FG_DILATED");
+            if on {
+                tracing::info!("frame generation: DLSS-G is told the motion vectors are dilated already (LEONIDA_FG_DILATED)");
+            }
+            on
+        })
+    })
+}
+
+/// The settings of a test go before the environment's, each until the next,
+/// and a distance NVIDIA's field has no use for is refused.
+#[cfg(test)]
+#[test]
+fn a_tests_setting_goes_before_the_environments() {
+    let asked = AtomicU32::new(NOT_ASKED);
+    assert!(asked_or(&asked, || true) && !asked_or(&asked, || false));
+    asked.store(0, Relaxed);
+    assert!(!asked_or(&asked, || true));
+    asked.store(1, Relaxed);
+    assert!(asked_or(&asked, || false));
+    // (None of the distances taken has the bits of "not asked" or of 0.)
+    for (metres, setting) in [
+        (0.0, Some(Compared::Separation(None))),
+        (0.05, Some(Compared::Separation(Some(0.05)))),
+        (100.0, Some(Compared::Separation(Some(100.0)))),
+        (0.01, None),
+        (101.0, None),
+        (-1.0, None),
+        (f32::NAN, None),
+    ] {
+        assert_eq!(Compared::separation(metres), setting, "{metres}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn object_separation_is_in_metres_and_dlss_gs_own_unless_asked() {
+    assert_eq!(object_separation(None, 0.15), 40.0);
+    // DLSS-G's own is 6 m on foot.
+    assert!((object_separation(Some(6.0), 0.15) - 40.0).abs() < 1e-3);
+    assert!((object_separation(Some(0.6), 0.15) - 4.0).abs() < 1e-3);
+    // The same distance whatever the near plane.
+    assert!((object_separation(Some(0.6), 0.3) - 2.0).abs() < 1e-3);
+    for near in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+        assert_eq!(object_separation(Some(1.0), near), 40.0);
+    }
+    assert_eq!(separation_from(" 0.8 "), Some(0.8));
+    for refused in ["", "0", "-1", "101", "NaN", "inf", "near"] {
+        assert_eq!(separation_from(refused), None, "{refused:?}");
+    }
 }
 
 /// Why a generation failed where NGX's evaluation returned the failure
@@ -3350,10 +3549,7 @@ fn switch(
                 return 0;
             };
             *presenting = Some(made);
-            static PACER: Once = Once::new();
-            PACER.call_once(|| {
-                let _ = std::thread::Builder::new().name("leonida-frame-pacer".into()).spawn(pacer);
-            });
+            start_pacer();
         }
     }
     GENERATED_EACH.store(wanted, Relaxed);
@@ -3454,6 +3650,81 @@ fn idle(p: &mut Presenting, each: u32, has_inputs: bool) {
         p.anew = true;
         p.earlier = None;
     }
+}
+
+/// The title's frames with inputs FSR's frame generation is held back for on an AMD card ([`fsr_held`]).
+const FSR_HOLD_RADEON: u32 = 120;
+
+/// The title's frames in a row without inputs and out of play ([`crate::pipeline::in_play`]) after which the next ones
+/// with inputs are held back again: a loading screen. Its map and pause screens come without inputs too, in play.
+const FSR_HOLD_GAP: u32 = 30;
+
+/// `LEONIDA_FSR_FG_HOLD_FRAMES`: that many frames on any card (`0`: none); unset, or no number,
+/// [`FSR_HOLD_RADEON`] on an AMD card on Windows (`radeon`) and none on any other.
+fn fsr_hold_frames(asked: Option<&str>, radeon: bool) -> u32 {
+    asked.and_then(|v| v.trim().parse().ok()).unwrap_or(if radeon { FSR_HOLD_RADEON } else { 0 })
+}
+
+/// Where [`fsr_held`] stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FsrHold {
+    /// The title's frames without inputs and out of play since the last one with inputs.
+    loading: u32,
+    /// The frames with inputs still to hold back.
+    left: u32,
+}
+
+impl FsrHold {
+    /// At the start: the first `frames` with inputs are held back.
+    const fn new(frames: u32) -> FsrHold {
+        FsrHold { loading: 0, left: frames }
+    }
+
+    /// A frame of the title's, with inputs or not, in play or not: whether it is held back. After more than
+    /// [`FSR_HOLD_GAP`] of a loading screen's the next `frames` with inputs are again.
+    fn step(&mut self, has_inputs: bool, in_play: bool, frames: u32) -> bool {
+        if !has_inputs {
+            self.loading = self.loading.saturating_add(u32::from(!in_play));
+            if self.loading > FSR_HOLD_GAP {
+                self.left = frames;
+            }
+            return false;
+        }
+        self.loading = 0;
+        let held = self.left > 0;
+        self.left = self.left.saturating_sub(1);
+        held
+    }
+}
+
+/// Whether FSR's frame generation leaves this frame of the title's alone: neither a context made nor a frame
+/// generated, the frame presented as it is, in the first frames with inputs after the start and after a loading
+/// screen ([`fsr_hold_frames`]). On RX 6000 and RX 9000 cards another port saw the card stop about 40 ms after the
+/// world's first frame with it on, while the world's textures and structures are still made; about two seconds later
+/// it runs as ever. Every picture of the title's is shown meanwhile. Not for the other generators.
+// Adapted: see docs/credits.md.
+fn fsr_held(generator: Generator, has_inputs: bool) -> bool {
+    if generator != Generator::Fsr {
+        return false;
+    }
+    static FRAMES: OnceLock<u32> = OnceLock::new();
+    let frames = *FRAMES.get_or_init(|| {
+        let asked = std::env::var("LEONIDA_FSR_FG_HOLD_FRAMES").ok();
+        let frames = fsr_hold_frames(asked.as_deref(), crate::radeon::on_windows().is_some());
+        if frames > 0 {
+            tracing::info!(
+                frames,
+                "FSR frame generation: held back for the first frames of the world and after each loading screen \
+                 (LEONIDA_FSR_FG_HOLD_FRAMES=0: not)"
+            );
+        }
+        frames
+    });
+    if frames == 0 {
+        return false;
+    }
+    static HOLD: Mutex<Option<FsrHold>> = Mutex::new(None);
+    held(&HOLD).get_or_insert(FsrHold::new(frames)).step(has_inputs, has_inputs || crate::pipeline::in_play(), frames)
 }
 
 /// NGX's `PlatformError`.
@@ -3566,9 +3837,13 @@ pub(crate) fn present(
     }
     let Some(inputs) = inputs else {
         idle(p, each, false);
+        fsr_held(generator, false);
         return aside(p, &NO_INPUTS);
     };
     idle(p, each, true);
+    if fsr_held(generator, true) {
+        return aside(p, &STEPPED_ASIDE);
+    }
     let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
@@ -3865,7 +4140,7 @@ pub(crate) fn present(
         if p.show.is_some() {
             p.to_show(VecDeque::from([Shown::Kept]));
             drop(presenting);
-            WAITING.notify_one();
+            crate::fgclock::wake(&WAITING);
             return true;
         }
         p.show(host, Shown::Kept);
@@ -3876,13 +4151,25 @@ pub(crate) fn present(
     p.anew = false;
     p.earlier = Some(view);
     RESETS.fetch_add(u64::from(reset), Relaxed);
+    // The generator was told to start over and may have left the generated
+    // pictures as they were: an older frame's. The title's own, once.
+    if left_generated(reset, reset_shows_kept()) {
+        if p.show.is_some() {
+            p.to_show(VecDeque::from([Shown::Kept]));
+            drop(presenting);
+            crate::fgclock::wake(&WAITING);
+            return true;
+        }
+        p.show(host, Shown::Kept);
+        return true;
+    }
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
     crate::host::frames_generated();
     if p.show.is_some() {
         // Each at its step behind the last one shown ([`Presenting::show_next`]).
         p.to_show((0..each as usize).map(Shown::Generated).chain([Shown::Kept]).collect());
         drop(presenting);
-        WAITING.notify_one();
+        crate::fgclock::wake(&WAITING);
         return true;
     }
     // The first generated frame now; the others and the title's own at
@@ -3896,7 +4183,7 @@ pub(crate) fn present(
     }
     p.waiting.push_back((now + step * each, Shown::Kept));
     drop(presenting);
-    WAITING.notify_one();
+    crate::fgclock::wake(&WAITING);
     true
 }
 
@@ -3927,6 +4214,22 @@ pub(crate) fn swap_chain_goes() {
     RUNNING.store(0, Relaxed);
 }
 
+/// `LEONIDA_FG_RESET_KEPT` (on unless `0` or an off word): a frame whose
+/// history starts anew shows the title's own picture, not the generated ones.
+fn reset_shows_kept() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| leonida_core::switch::on_by_default("LEONIDA_FG_RESET_KEPT"))
+}
+
+/// Whether a frame's generated pictures are left out: its history starts
+/// anew (`reset`: a camera cut, a frame that skipped generation, a hitch, the
+/// title's own reset) and [`reset_shows_kept`]. Nothing lies between two
+/// pictures a cut parts, and the generator may write nothing at all.
+/// Adapted from a GPL-3.0-or-later port (docs/credits.md).
+fn left_generated(reset: bool, on: bool) -> bool {
+    reset && on
+}
+
 /// Whether the steps between shown pictures start when the card has made
 /// the first generated one (`LEONIDA_FG_PACE_MADE`, on unless `0`) or at the
 /// title's present, as before.
@@ -3952,9 +4255,37 @@ fn anchor_wait_cap(interval: Duration, each: u32) -> Duration {
     slot.saturating_sub(margin)
 }
 
-/// The thread that shows the pictures that wait, each at its time.
+/// Starts [`pacer`], once.
+pub(crate) fn start_pacer() {
+    static PACER: Once = Once::new();
+    PACER.call_once(|| {
+        let work = crate::ending::waited_for(pacer);
+        let _ = std::thread::Builder::new().name("leonida-frame-pacer".into()).spawn(work);
+    });
+}
+
+/// The calling thread, [`pacer`]'s, goes before the title's threads: above normal.
+///
+/// It sleeps on a timer ([`crate::fgclock`]). Windows lifts a thread it wakes by an
+/// event for a moment, as the title's threads wake one another
+/// (`LEONIDA_PRIORITY_BOOST`), and one it wakes by a timer not at all: at normal it
+/// came after them where the processor is busy, and each picture late. It has little
+/// to do: for each picture, half a millisecond at most of waiting awake, a short list
+/// and its present. Not under Wine, where a priority is its server's to change.
+fn first_in_turn() {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+    if !crate::host::on_wine() {
+        // SAFETY: the calling thread's own priority.
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+    }
+}
+
+/// The thread that shows the pictures that wait, each at its time
+/// ([`crate::fgclock`]).
 fn pacer() {
+    use crate::fgclock::End;
     crate::host::frame_thread();
+    first_in_turn();
     let Some(host) = crate::host::host() else { return };
     let mut presenting = held(&PRESENTING);
     loop {
@@ -3967,7 +4298,8 @@ fn pacer() {
             presenting = match p.show_next(host) {
                 Next::Again => presenting,
                 Next::Idle => WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner()),
-                Next::Wait(time) => WAITING.wait_timeout(presenting, time).unwrap_or_else(|e| e.into_inner()).0,
+                Next::Wait(time) => crate::fgclock::wait(&PRESENTING, presenting, &WAITING, time, End::Sharp),
+                Next::Look(time) => crate::fgclock::wait(&PRESENTING, presenting, &WAITING, time, End::Loose),
             };
             continue;
         }
@@ -3993,10 +4325,8 @@ fn pacer() {
                     *at += shift;
                 }
             } else {
-                presenting = WAITING
-                    .wait_timeout(presenting, Duration::from_micros(500))
-                    .unwrap_or_else(|e| e.into_inner())
-                    .0;
+                presenting =
+                    crate::fgclock::wait(&PRESENTING, presenting, &WAITING, Duration::from_micros(500), End::Loose);
                 continue;
             }
         }
@@ -4006,7 +4336,7 @@ fn pacer() {
             Some(at) => {
                 let now = Instant::now();
                 if at > now {
-                    WAITING.wait_timeout(presenting, at - now).unwrap_or_else(|e| e.into_inner()).0
+                    crate::fgclock::wait(&PRESENTING, presenting, &WAITING, at - now, End::Sharp)
                 } else {
                     if let Some(p) = presenting.as_mut()
                         && let Some((shown, skipped)) = take_due(&mut p.waiting, now)
@@ -4053,7 +4383,7 @@ pub(crate) fn report(frames: f64) {
          for no submitted dispatch, {:.2} for no camera, {:.2} read back at once, {:.2} failed with DLSS and \
          {:.2} with FSR (generation, feature or list), {:.2} resets, {:.2} of its own pictures shown late (the \
          next frame was there), {:.2} generated pictures let go; {} inputs of lists never submitted; since the \
-         start {} DLSS features and {} FSR contexts made, {} input copy pairs ({} frames refused one), {} DLSS \
+         start {} DLSS features and {} FSR contexts made, {} input copy pairs ({} frames wrote one still held), {} DLSS \
          features made anew after a PlatformError",
         match (running(), generated_each()) {
             (Some(generator), n) if n != 0 => format!("{} {}x", generator.name(), n + 1),
@@ -4076,7 +4406,7 @@ pub(crate) fn report(frames: f64) {
         FEATURES[dlss].load(Relaxed),
         FEATURES[fsr].load(Relaxed),
         COPIES_MADE.load(Relaxed),
-        COPIES_REFUSED.load(Relaxed),
+        COPIES_OLDEST.load(Relaxed),
         PLATFORM_REMADE.load(Relaxed),
     );
 }
@@ -4486,9 +4816,9 @@ impl ForStreamline {
             motion_vectors_3d: abi::FALSE,
             reset: abi::boolean(reset),
             orthographic_projection: abi::FALSE,
-            motion_vectors_dilated: abi::FALSE,
+            motion_vectors_dilated: abi::boolean(vectors_dilated()),
             motion_vectors_jittered: abi::boolean(self.vectors_jittered),
-            min_relative_linear_depth_object_separation: 40.0,
+            min_relative_linear_depth_object_separation: object_separation(separation_metres(), camera.near),
         }
     }
 }
@@ -4618,6 +4948,20 @@ mod pacing_tests {
         assert_eq!(clamp_step(Duration::from_millis(250)), Duration::from_millis(160));
     }
 
+    /// The thread that spaces the pictures is above the title's, which are at normal at most.
+    #[test]
+    fn the_pictures_come_before_the_titles_threads() {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+        std::thread::spawn(|| {
+            super::first_in_turn();
+            // SAFETY: the pseudo-handle is the calling thread's.
+            let priority = unsafe { GetThreadPriority(GetCurrentThread()) };
+            assert_eq!(priority, if crate::host::on_wine() { 0 } else { THREAD_PRIORITY_ABOVE_NORMAL });
+        })
+        .join()
+        .unwrap();
+    }
+
     #[test]
     fn anchor_wait_cap_keeps_kept_before_next_present() {
         // 15 FPS (~66.7 ms), 30 FPS (~33.3 ms), 60 FPS (~16.7 ms), and clamped 160 ms.
@@ -4695,8 +5039,54 @@ mod held_tests {
 }
 
 #[cfg(test)]
+mod fsr_hold_tests {
+    use super::{FSR_HOLD_GAP, FSR_HOLD_RADEON, FsrHold, fsr_hold_frames};
+
+    #[test]
+    fn only_a_radeon_is_held_back_unless_asked() {
+        assert_eq!(fsr_hold_frames(None, true), FSR_HOLD_RADEON);
+        assert_eq!(fsr_hold_frames(None, false), 0, "an NVIDIA or Intel card, or Wine: as before");
+        assert_eq!(fsr_hold_frames(Some("0"), true), 0);
+        assert_eq!(fsr_hold_frames(Some(" 30 "), false), 30);
+        assert_eq!(fsr_hold_frames(Some("on"), true), FSR_HOLD_RADEON);
+        assert_eq!(fsr_hold_frames(Some("on"), false), 0);
+    }
+
+    #[test]
+    fn the_first_frames_are_held_back_and_those_after_a_loading_screen() {
+        let mut hold = FsrHold::new(3);
+        let run = |hold: &mut FsrHold, inputs: bool, in_play: bool, n: u32| {
+            (0..n).filter(|_| hold.step(inputs, in_play, 3)).count()
+        };
+        // Menus without inputs before the world, then its first frames.
+        assert_eq!(run(&mut hold, false, false, 500), 0);
+        assert_eq!(run(&mut hold, true, true, 100), 3);
+        // The map or a pause, however long: the title is in play.
+        assert_eq!(run(&mut hold, false, true, 5000), 0);
+        assert_eq!(run(&mut hold, true, true, 100), 0);
+        // A loading screen.
+        assert_eq!(run(&mut hold, false, false, FSR_HOLD_GAP + 1), 0);
+        assert_eq!(run(&mut hold, true, true, 100), 3);
+        // A few frames without inputs hold nothing back.
+        assert_eq!(run(&mut hold, false, false, FSR_HOLD_GAP), 0);
+        assert_eq!(run(&mut hold, true, true, 10), 0);
+    }
+
+    /// The hold is asked at both kinds of frame, and before anything of the generator's is made.
+    #[test]
+    fn a_frame_held_back_makes_no_context() {
+        let text = include_str!("dlssfg.rs").replace("\r\n", "\n");
+        let present = &text[text.find("pub(crate) fn present(\n    host: &Host,").expect("present")..];
+        let at = |what: &str| present.find(what).unwrap_or_else(|| panic!("no `{what}`"));
+        assert!(at("fsr_held(generator, false);") < at("if fsr_held(generator, true) {"));
+        assert!(at("if fsr_held(generator, true) {") < at("p.pictures_for("));
+        assert!(at("p.pictures_for(") < at("make_feature(list, wanted)"));
+    }
+}
+
+#[cfg(test)]
 mod pause_and_remake_tests {
-    use super::{Picked, idle_step, pick_copies, remakes_after};
+    use super::{Picked, idle_step, left_generated, pick_copies, remakes_after};
     use std::sync::Arc;
 
     /// Pauses at the third frame in a row without inputs, stays paused
@@ -4713,6 +5103,15 @@ mod pause_and_remake_tests {
         // Frames with inputs between gaps start the count again.
         assert_eq!(idle_step(false, 2, true, 3), (0, false));
         assert_eq!(idle_step(true, u32::MAX, false, 3), (u32::MAX, true));
+    }
+
+    /// A frame whose history starts anew shows none of the generated pictures, which may be an
+    /// older frame's; every other one shows them all.
+    #[test]
+    fn a_reset_frame_leaves_out_the_generated_pictures() {
+        assert!(left_generated(true, true));
+        assert!(!left_generated(false, true), "no reset: all of them are shown");
+        assert!(!left_generated(true, false), "switched off: as before");
     }
 
     /// Only a PlatformError is answered by a feature made anew, once until an
@@ -4736,8 +5135,8 @@ mod pause_and_remake_tests {
         assert!(set.is_empty(), "the pair of another size is let go");
     }
 
-    /// With Intel's swap chain: a pair still held elsewhere is not written;
-    /// pairs are made up to the most, then the frame gets none.
+    /// With Intel's swap chain: a pair still held elsewhere is not written
+    /// while another can be had; pairs are made up to the most.
     #[test]
     fn a_pair_still_read_is_not_written_when_kept_apart() {
         let mut set: Vec<Arc<u32>> = Vec::new();
@@ -4748,12 +5147,41 @@ mod pause_and_remake_tests {
             set.push(made.clone());
             holders.push(made);
         }
-        assert!(matches!(pick_copies(&mut set, |&c| c == 7, true, 4), Picked::Full));
-        let freed = holders.remove(1);
-        drop(freed);
+        let freed = Arc::as_ptr(&holders.remove(1));
         match pick_copies(&mut set, |&c| c == 7, true, 4) {
-            Picked::Reused(c) => assert!(Arc::ptr_eq(&c, &set[1]), "the one nobody else holds"),
+            Picked::Reused(c) => assert_eq!(Arc::as_ptr(&c), freed, "the one nobody else holds"),
             _ => panic!("a free pair is reused"),
+        }
+    }
+
+    /// The frames of a run with Intel's swap chain: `held` pairs of the last frames always held (what it keeps, and
+    /// the lists the card has not run yet). Every frame gets a pair (none left the generation without inputs, off and
+    /// on again), a pair is not written before `most` other frames were given theirs, and no more than `most` are made.
+    #[test]
+    fn every_frame_gets_a_pair_however_many_frames_are_under_way() {
+        for held in 0..12usize {
+            let mut set: Vec<Arc<u32>> = Vec::new();
+            let mut under_way = std::collections::VecDeque::new();
+            let (mut made, mut last) = (0, std::collections::HashMap::new());
+            for frame in 0..200usize {
+                let pair = match pick_copies(&mut set, |_| true, true, 4) {
+                    Picked::Reused(c) | Picked::Oldest(c) => c,
+                    Picked::Make => {
+                        made += 1;
+                        let c = Arc::new(made);
+                        set.push(c.clone());
+                        c
+                    }
+                };
+                if let Some(before) = last.insert(*pair, frame) {
+                    assert!(frame - before >= held.min(3) + 1, "{held} held: frame {frame} writes frame {before}'s");
+                }
+                under_way.push_back(pair);
+                while under_way.len() > held {
+                    under_way.pop_front();
+                }
+            }
+            assert_eq!(made as usize, (held + 1).min(4), "{held} held");
         }
     }
 }

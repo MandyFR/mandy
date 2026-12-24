@@ -96,7 +96,7 @@
 //! instance array).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
@@ -110,6 +110,9 @@ use crate::host::{HostList, host, transition};
 use crate::sparse::{Class, Span, Sparse};
 
 mod compact;
+pub(crate) mod gathers;
+mod hold;
+mod nothing;
 
 pub(crate) mod opt;
 
@@ -167,9 +170,11 @@ struct Ready {
     /// [`FLOATS`], made only with [`sanitize_float`].
     floats: Option<Pass>,
     /// The empty top level (built and run before anything could bind it),
-    /// and its cached GPU virtual address.
+    /// and its cached GPU virtual address; and the bottom level its one
+    /// instance names, where it has one ([`nothing`]), held for as long.
     empty: ID3D12Resource,
     empty_gpu: u64,
+    _far: Option<ID3D12Resource>,
     /// The sites' counters (`leonida_shader::emit::sites::RT_COUNTS` dwords), then the
     /// instance misses: written by shaders, read here in diagnostics builds only
     /// ([`make_counts`]), plus its cached GPU address.
@@ -227,6 +232,39 @@ fn made() -> Option<&'static Ready> {
     READY.get().and_then(Option::as_ref)
 }
 
+/// The title has asked for a structure, and one of its structures' builds has gone into a list: for the whole run (the
+/// counts of the reports are taken back to 0).
+static ASKED: AtomicBool = AtomicBool::new(false);
+static BUILT: AtomicBool = AtomicBool::new(false);
+
+/// Sets `flag` once: written the first time alone.
+fn once(flag: &AtomicBool) {
+    if !flag.load(Ordering::Relaxed) {
+        flag.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Where the title's ray tracing stands, for the player (`crate::rt_notice`).
+pub(crate) fn stands() -> Stands {
+    Stands {
+        hooked: crate::bvh::hooked(),
+        started: READY.get().map(Option::is_some),
+        asked: ASKED.load(Ordering::Relaxed),
+        built: BUILT.load(Ordering::Relaxed),
+    }
+}
+
+/// [`stands`]' answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Stands {
+    /// The title's calls for structures come here.
+    pub(crate) hooked: bool,
+    /// Host ray tracing was made ([`ready`]) or could not be; none before the title's first call.
+    pub(crate) started: Option<bool>,
+    pub(crate) asked: bool,
+    pub(crate) built: bool,
+}
+
 /// Whether host ray tracing runs: the title's structures are made on the
 /// card (for the F3 panel, `crate::overlay::panel`).
 pub(crate) fn running() -> bool {
@@ -260,7 +298,10 @@ fn make_ready() -> Option<Ready> {
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
     let (counts, data) = make_counts(host)?;
     crate::host::name(&counts, || "host ray tracing counts".into());
-    let empty = make_empty(host, &device)?;
+    let (empty, far) = match nothing::make(host, &device, nothing::far_wanted()) {
+        Some((top, far)) => (top, Some(far)),
+        None => (make_empty(host, &device, empty_apart())?, None),
+    };
     // SAFETY: live buffers owned by `Ready` for the process lifetime.
     let empty_gpu = unsafe { empty.GetGPUVirtualAddress() };
     let counts_gpu = unsafe { counts.GetGPUVirtualAddress() };
@@ -271,6 +312,7 @@ fn make_ready() -> Option<Ready> {
         floats,
         empty,
         empty_gpu,
+        _far: far,
         counts,
         counts_gpu,
         #[cfg(feature = "diagnostics")]
@@ -556,7 +598,11 @@ const X_ARRAYS_MOVED: usize = 9;
 static POS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 
 /// The empty top level, built on a list of ours and run now.
-fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Option<ID3D12Resource> {
+///
+/// Every query that finds no top level of the title's walks this one, from the first frame of the world on. `apart`
+/// ([`empty_apart`]): it and its scratch memory are buffers of their own, not places in a heap of ours, and it stands
+/// built, behind a barrier, when this returns.
+fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5, apart: bool) -> Option<ID3D12Resource> {
     let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
         Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
         DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
@@ -565,13 +611,19 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
     let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
     // SAFETY: plain inputs, no descriptions.
     unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
-    let structure = buffer(
+    let kind = (!apart).then_some(crate::heaps::Kind::Card);
+    let structure = buffer_in(
+        kind,
         info.ResultDataMaxSizeInBytes,
         D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
         "ray tracing structure",
     )?;
-    let scratch =
-        buffer(info.ScratchDataSizeInBytes.max(256), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch")?;
+    let scratch = buffer_in(
+        kind,
+        info.ScratchDataSizeInBytes.max(256),
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        "ray tracing scratch",
+    )?;
     crate::host::name(&structure, || "host ray tracing: the empty top level".into());
     let list = host.new_list().ok()?;
     let l4 = list.list.cast::<ID3D12GraphicsCommandList4>().ok()?;
@@ -584,11 +636,27 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
             ScratchAccelerationStructureData: scratch.GetGPUVirtualAddress(),
         };
         l4.BuildRaytracingAccelerationStructure(&desc, None);
+        if apart {
+            list.list.ResourceBarrier(&[uav_barrier()]);
+        }
     }
     list.keep(&scratch);
+    if apart {
+        list.keep(&structure);
+    }
     list.close();
     host.execute(&[&list]);
+    if apart {
+        crate::host::settle_for_fence();
+    }
     Some(structure)
+}
+
+/// `LEONIDA_RT_EMPTY_APART`: whether [`make_empty`] keeps the empty top level apart. By default on an Intel card on
+/// Windows: with others, one of the changes behind which an Arc B580 no longer stopped.
+// Adapted: see docs/credits.md.
+fn empty_apart() -> bool {
+    crate::arc::switch("LEONIDA_RT_EMPTY_APART", crate::arc::any)
 }
 
 /// A device-local buffer that shaders may write, starting in `state`; `what` it is for, as
@@ -1664,6 +1732,10 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         });
         return None;
     };
+    if hold::held() {
+        count(hash, P_DROPPED);
+        return None;
+    }
     list.note_rt_read();
     let pool = ready.copies.gpu;
     if let Some(title) = title
@@ -1690,8 +1762,8 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         count(hash, P_BOUND_HOST);
         return Some((s.gpu, array));
     }
-    // A top level in the title's structure memory that no build has made yet: on an AMD
-    // card the dispatch is dropped until one has ([`drop_unbuilt`]), not given the empty one.
+    // A top level in the title's structure memory that no build has made yet: on an AMD or
+    // Intel card the dispatch is dropped until one has ([`drop_unbuilt`]), not given the empty one.
     if drop_unbuilt()
         && let Some(t) = title.filter(|&t| t != 0 && in_structure_memory(t))
     {
@@ -1717,17 +1789,36 @@ fn in_structure_memory(at: u64) -> bool {
 /// On an AMD card by default: there such a dispatch (the empty top level traced while the
 /// title's first builds were not recorded yet, with a cold driver cache, or a walk of node
 /// memory no build writes) could run without end and remove the device (`0x887A0006`), other
-/// ports found. Elsewhere it runs as before: the empty top level, or the walks. Ray tracing
-/// stays on either way: only those dispatches wait, and what they would trace is not there.
+/// ports found; and on an Intel card, where one found the same as the world is entered
+/// (docs/credits.md). Elsewhere it runs as before: the empty top level, or the walks. Ray
+/// tracing stays on either way: only those dispatches wait, and what they would trace is not
+/// there.
 /// `LEONIDA_DROP_UNBUILT_RT` `0` or `1` says otherwise on any card.
 fn drop_unbuilt() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         leonida_shader::emit::amd::form_on(
             leonida_shader::emit::amd::switch_word(std::env::var("LEONIDA_DROP_UNBUILT_RT").ok().as_deref()),
-            leonida_shader::emit::host_amd(),
+            drops_unbuilt_by_default(leonida_shader::emit::host_amd(), crate::xefg::host_vendor()),
         )
     })
+}
+
+/// [`drop_unbuilt`]'s default: an AMD card (`amd`) or an Intel one, by its PCI vendor.
+fn drops_unbuilt_by_default(amd: bool, vendor: Option<u32>) -> bool {
+    amd || vendor == Some(0x8086)
+}
+
+#[cfg(test)]
+mod drop_unbuilt_tests {
+    #[test]
+    fn dispatches_over_nothing_built_are_dropped_on_amd_and_intel_cards_by_default() {
+        use super::drops_unbuilt_by_default as by_default;
+        assert!(by_default(true, Some(0x1002)));
+        assert!(by_default(false, Some(0x8086)));
+        assert!(!by_default(false, Some(0x10de)), "an NVIDIA card runs them, as before");
+        assert!(!by_default(false, None));
+    }
 }
 
 /// A dispatch of the program `hash` dropped by [`drop_unbuilt`] (over the top level `title`,
@@ -2378,6 +2469,39 @@ fn placed(dest: u64, need: u64, what: &'static str) -> Option<(ID3D12Resource, O
     }
 }
 
+/// Whether the bottom level at `dest`, which the title updates but which takes no update (it was built from checked
+/// vertices, [`built_updatable`]), stays as it is: when the full build in the update's place (`need` bytes) does not
+/// fit the range, as the title allocated it at the compacted size. Refused, its record ended, and the thing was in no
+/// ray traced shadow, reflection or light from its first update on. Now it is there, in the shape it was built in.
+/// (Never a top level: one that stays names bottom levels that are gone. Players' logs also have such updates where
+/// nothing may have stood, some from before vertices were checked: the refusal's line says which it is.)
+fn stands_on(dest: u64, top: bool, need: u64) -> bool {
+    let there = map_read().as_ref().is_some_and(|m| m.get(&dest).is_some_and(|s| !s.top));
+    // (The map's lock is let go: the range is asked under one of the title's.)
+    let stays = left_standing(top, there, need, || range_at(dest).map_or(0, |(_, range, _)| range));
+    if stays {
+        static KEPT: AtomicU64 = AtomicU64::new(0);
+        if KEPT.fetch_add(1, Ordering::Relaxed) == 0 {
+            tracing::info!(
+                at = format_args!("{dest:#x}"),
+                host = need,
+                "host ray tracing: a structure that takes no update, and has no room to be built again, stays as it was \
+                 built (said once)"
+            );
+        }
+    }
+    stays
+}
+
+/// The choice of [`stands_on`]: `there`, a bottom level stands at the destination; `range`, the bytes the title gave it
+/// (0: not known).
+fn left_standing(top: bool, there: bool, need: u64, range: impl FnOnce() -> u64) -> bool {
+    !top && there && {
+        let range = range();
+        range != 0 && need > range
+    }
+}
+
 /// D3D12's (and the title's build descriptions') `PERFORM_UPDATE` build flag.
 const PERFORM_UPDATE: u32 = 0x20;
 
@@ -2721,7 +2845,7 @@ impl Drop for Remake {
 /// (an in-place rebuild changes what a top level holds). False before [`Ready`] is made: the
 /// dispatch is dropped (counted for `hash`).
 pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
-    if made().is_none() {
+    if made().is_none() || hold::held() {
         count(hash, P_DROPPED);
         return false;
     }
@@ -2847,7 +2971,7 @@ pub(crate) fn walks_bound(hash: &str) {
 /// builds a structure. The first of each program is said once; diagnostics builds count the
 /// dispatches by program for the report.
 ///
-/// False: the dispatch is dropped ([`drop_unbuilt`]), on an AMD card by default.
+/// False: the dispatch is dropped ([`drop_unbuilt`]), on an AMD or Intel card by default.
 pub(crate) fn walks_unbuilt(hash: &str) -> bool {
     let run = !drop_unbuilt();
     if !run {
@@ -2980,6 +3104,9 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     let _work = crate::phasework::enter(crate::phasework::Kind::Structures);
     let Some(ready) = ready() else { return };
     C[C_CALL_BUILDS].fetch_add(1, Ordering::Relaxed);
+    if count != 0 {
+        once(&ASKED);
+    }
     let count = u64::from(count.min(4096));
     // The call's descriptions, in one read with `LEONIDA_RT_ONE_READ` ([`Records`]).
     let records = Records::read(descs as u64, count);
@@ -3011,9 +3138,20 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
                 .flatten();
             let (need, what) = match standing {
                 Some(size) => (size, "an update"),
-                None if job.flags & 0x20 != 0 => (job.info.ResultDataMaxSizeInBytes, "an update with no structure, a full build"),
+                None if job.flags & 0x20 != 0 => {
+                    let there = map_read().as_ref().is_some_and(|m| m.contains_key(&dest));
+                    let what = if there {
+                        "an update the structure there does not take, a full build"
+                    } else {
+                        "an update with no structure, a full build"
+                    };
+                    (job.info.ResultDataMaxSizeInBytes, what)
+                }
                 None => (job.info.ResultDataMaxSizeInBytes, "a build"),
             };
+            if standing.is_none() && job.flags & 0x20 != 0 && stands_on(dest, job.top, need) {
+                continue;
+            }
             let Some((block, span, capacity)) = placed(dest, need, what) else { continue };
             let all = ordered.as_ref().map_or((&scratches[..], false), |o| (&o[..], true));
             let Some(scratch) = title_scratch(dest, scratches[i as usize], all) else { continue };
@@ -3169,6 +3307,9 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
     let _work = crate::phasework::enter(crate::phasework::Kind::Structures);
     let Some(ready) = ready() else { return };
     C[C_CALL_REHYDRATES].fetch_add(1, Ordering::Relaxed);
+    if count != 0 {
+        once(&ASKED);
+    }
     #[cfg(not(feature = "diagnostics"))]
     let _ = cpu;
     let mut jobs = Vec::new();
@@ -4885,6 +5026,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             });
             let _work = crate::phasework::enter(crate::phasework::Kind::CardBuild);
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
+            once(&BUILT);
         }
         match &batch {
             Some(batch) => l.list.rt_batch_done(&memory, batch.top),
@@ -7056,6 +7198,13 @@ mod live_parts_tests {
     /// A structure built from checked positions is never updated in place.
     #[test]
     fn checked_positions_are_never_updated() {
+        // One of the sizes in the players' logs: the full build does not fit the compacted size.
+        use super::left_standing;
+        assert!(left_standing(false, true, 5_029_504, || 3_289_088));
+        assert!(!left_standing(false, true, 5_029_504, || 5_029_504), "it fits: built in full");
+        assert!(!left_standing(false, false, 5_029_504, || 3_289_088), "nothing stands there");
+        assert!(!left_standing(false, true, 5_029_504, || 0), "no range known: refused as before");
+        assert!(!left_standing(true, true, 5_029_504, || panic!("a top level is never left")));
         use super::built_updatable;
         assert!(built_updatable(0x1, false));
         assert!(!built_updatable(0x1, true));

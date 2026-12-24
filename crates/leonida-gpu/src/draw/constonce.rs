@@ -57,7 +57,7 @@ pub(crate) fn report(frames: u64) {
 }
 
 /// What the places were filled under: the host list and its refresh key.
-type Key = (usize, (u64, u64));
+pub(super) type Key = (usize, (u64, u64));
 
 /// Places of a list's tables' constants, by title address and bytes, while
 /// their key stands: `B` the buffer they are in.
@@ -89,13 +89,13 @@ impl<B: Clone> Places<B> {
 
     /// The place of `size` bytes of title memory at `address` filled under
     /// `key`, if one was.
-    fn find_at(&mut self, key: Key, address: u64, size: u32) -> Option<(B, u64)> {
+    pub(super) fn find_at(&mut self, key: Key, address: u64, size: u32) -> Option<(B, u64)> {
         self.at(key);
         self.places.get(&(address, size)).cloned()
     }
 
     /// Notes the place a fill of `size` bytes at `address` made under `key`.
-    fn note_at(&mut self, key: Key, address: u64, size: u32, buffer: &B, offset: u64) {
+    pub(super) fn note_at(&mut self, key: Key, address: u64, size: u32, buffer: &B, offset: u64) {
         self.at(key);
         self.places.insert((address, size), (buffer.clone(), offset));
     }
@@ -123,7 +123,7 @@ impl ConstantsOnce {
     }
 }
 
-fn key_of(list: &HostList) -> Key {
+pub(super) fn key_of(list: &HostList) -> Key {
     (std::ptr::from_ref(list) as usize, list.refresh_key())
 }
 

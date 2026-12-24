@@ -1,6 +1,6 @@
 # Recommended settings for this PC
 
-`leonida recommend` and the F1 menu's **Recommended settings** row (Display tab, Menu section) read this PC and
+`leonida recommend` and the F1 menu's **Recommended for your PC** row (the first of the Picture tab) read this PC and
 propose the settings that players with the same hardware report as working best. Nothing changes unless the player
 says yes: the command prints JSON and writes only with `--apply`; the menu shows the review (current value, proposed
 value, reason) and writes only on **Apply**, the cursor starting on **Cancel**.
@@ -68,9 +68,9 @@ kept) and notes `recommend_prompt = done`; `--decline` only notes `recommend_pro
 
 ## The PS5 Pro preset
 
-"PS5 Pro" in the launcher (beside Series S and Series X) and in F1 (Display, *Picture preset*) is the Series X console
+"PS5 Pro" in the launcher (beside Series S and Series X) and in F1 (Picture, *Graphics preset*) is the Series X console
 with `picture_preset = ps5-pro` in `settings.ini`. It is **not measured on a PS5 Pro and not read from the title's
-data**: its values are another project's preset of that name ([credits.md](credits.md)). The table is `PS5_PRO` in
+data**: its values are another project's preset of that name, all but one ([credits.md](credits.md)). The table is `PS5_PRO` in
 `crates/leonida-game/src/settings.rs`.
 
 - It fills the options left at `default` and writes none of them, so a value of the player's always wins and leaving
@@ -91,7 +91,8 @@ picture alone.
 | Option | Value | Series X's own, where it is known |
 | --- | --- | --- |
 | `bvh_quality` | ultra | high |
-| `rt_lod_light_shadows`, `shadow_long_shadows`, `volumetrics_raymarch_resolution_unclamped` | on | off |
+| `rt_lod_light_shadows`, `shadow_long_shadows` | on | off |
+| `volumetrics_raymarch_resolution_unclamped` | not set: the console's own (on in the other project's preset) | off |
 | `map_msaa` | on | off; never checked in a run on this layer |
 | `directional_screen_space_shadow_quality` | 2 | 0; reported to break the picture above it |
 | `async_compute_enabled` | on | on |

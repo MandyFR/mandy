@@ -3,29 +3,42 @@
   "mods": [
     {
       "id": "vicehook",
-      "name": "ViceHook + ViceMenu",
+      "name": "ViceHook",
       "author": "0x000NULL",
       "kind": "menu",
-      "version": "v0.6.1",
+      "version": "v0.31.0",
       "repo": "https://github.com/0x000NULL/vicehook",
-      "description": {
-        "en": "A script hook that loads the .asi plugins beside it, with ViceMenu, a cheat menu on F4 (the same key as Mandy's trainer). Several mods below run on it.",
-        "fr": "Un script hook qui charge les plugins .asi posés à côté de lui, avec ViceMenu, un menu de triche sur F4 (la même touche que le trainer de Mandy). Plusieurs mods plus bas tournent dessus.",
-        "de": "Ein Script-Hook, der die .asi-Plugins neben sich lädt, dazu ViceMenu, ein Cheat-Menü auf F4 (dieselbe Taste wie Mandys Trainer). Mehrere Mods weiter unten laufen darauf.",
-        "es": "Un script hook que carga los plugins .asi que tiene al lado, con ViceMenu, un menú de trucos en F4 (la misma tecla que el trainer de Mandy). Varios mods de abajo funcionan sobre él.",
-        "pt": "Um script hook que carrega os plugins .asi ao lado dele, com o ViceMenu, um menu de trapaças no F4 (a mesma tecla do trainer do Mandy). Vários mods abaixo rodam sobre ele.",
-        "ru": "Script hook, который загружает плагины .asi, лежащие рядом с ним, вместе с ViceMenu — чит-меню на F4 (та же клавиша, что у трейнера Mandy). На нём работают несколько модов ниже."
+      "licence": "MIT",
+      "pitch": {
+        "en": "The base many mods here need, with a cheat menu",
+        "fr": "La base de beaucoup de mods d’ici, avec un menu de triche",
+        "de": "Die Basis vieler Mods hier, mit einem Cheat-Menü",
+        "es": "La base de muchos mods de aquí, con un menú de trucos",
+        "pt": "A base de muitos mods daqui, com um menu de trapaças",
+        "ru": "Основа для многих модов отсюда, с чит-меню"
       },
+      "description": {
+        "en": "A script hook: it loads the .asi plugins and the scripts beside it, and several mods of this page run on it. It comes with ViceMenu, a cheat menu on F4. Insert loads its plugins again.",
+        "fr": "Un script hook : il charge les plugins .asi et les scripts posés à côté de lui, et plusieurs mods de cette page tournent dessus. Il vient avec ViceMenu, un menu de triche sur F4. Inser recharge ses plugins.",
+        "de": "Ein Script-Hook: Er lädt die .asi-Plugins und Skripte neben sich, und mehrere Mods dieser Seite laufen darauf. Dabei ist ViceMenu, ein Cheat-Menü auf F4. Einfg lädt die Plugins neu.",
+        "es": "Un script hook: carga los plugins .asi y los scripts que tiene al lado, y varios mods de esta página funcionan sobre él. Viene con ViceMenu, un menú de trucos en F4. Insert vuelve a cargar sus plugins.",
+        "pt": "Um script hook: ele carrega os plugins .asi e os scripts ao lado dele, e vários mods desta página rodam sobre ele. Vem com o ViceMenu, um menu de trapaças no F4. Insert recarrega os plugins.",
+        "ru": "Скрипт-хук: загружает плагины .asi и скрипты рядом с собой, на нём работают несколько модов с этой страницы. В комплекте ViceMenu, чит-меню на F4. Insert загружает плагины заново."
+      },
+      "key": "F4",
+      "keys": ["F4", "Insert"],
+      "tried": "2.2.0",
       "needs": [],
       "assets": [
         {
-          "name": "ViceHook-0.6.1-windows-x64.zip",
-          "url": "https://github.com/0x000NULL/vicehook/releases/download/v0.6.1/ViceHook-0.6.1-windows-x64.zip",
-          "size": 1078342,
-          "sha256": "cb56e6d23a53651a406c8c777b998da8b4ca7d3501dace068b5763c99a2cbc5c",
+          "name": "ViceHook-0.31.0-windows-x64.zip",
+          "url": "https://github.com/0x000NULL/vicehook/releases/download/v0.31.0/ViceHook-0.31.0-windows-x64.zip",
+          "size": 16602907,
+          "sha256": "f28c4b142b94ff1127463a40ebeed7840bb9ad4f5985aed4bb51d05098b0f367",
           "files": [
             { "from": "ViceHook.dll", "to": "ViceHook.dll" },
-            { "from": "ViceMenu.asi", "to": "ViceMenu.asi" }
+            { "from": "ViceMenu.asi", "to": "ViceMenu.asi" },
+            { "from": "ViceLuau.asi", "to": "ViceLuau.asi" }
           ]
         }
       ]
@@ -37,15 +50,24 @@
       "kind": "menu",
       "version": "v0.13.0",
       "repo": "https://github.com/KillianG/gta6-cheat-menu",
-      "withdrawn": true,
+      "licence": "MIT",
+      "pitch": {
+        "en": "No longer offered here",
+        "fr": "N’est plus proposé ici",
+        "de": "Wird hier nicht mehr angeboten",
+        "es": "Ya no se ofrece aquí",
+        "pt": "Não é mais oferecido aqui",
+        "ru": "Больше здесь не предлагается"
+      },
       "description": {
         "en": "No longer offered here: the game can stop as it starts with this mod. Remove it if that happens to you.",
         "fr": "N’est plus proposé ici : avec ce mod, le jeu peut s’arrêter dès le démarrage. Retire-le si ça t’arrive.",
-        "de": "Wird hier nicht mehr angeboten: Mit dieser Mod kann das Spiel schon beim Start abbrechen. Entferne sie, wenn das bei dir passiert.",
+        "de": "Wird hier nicht mehr angeboten: Mit dieser Mod kann das Spiel schon beim Start abbrechen. Entfernen Sie sie, wenn das bei Ihnen passiert.",
         "es": "Ya no se ofrece aquí: con este mod el juego puede cerrarse al arrancar. Quítalo si te ocurre.",
         "pt": "Já não é oferecido aqui: com este mod o jogo pode fechar ao iniciar. Remova-o se isso acontecer com você.",
         "ru": "Здесь больше не предлагается: с этим модом игра может закрыться при запуске. Если это происходит у вас, удалите его."
       },
+      "withdrawn": true,
       "needs": [],
       "assets": [
         {
@@ -67,15 +89,29 @@
       "kind": "menu",
       "version": "v0.2.1",
       "repo": "https://github.com/Raxu14/palmline",
-      "description": {
-        "en": "A trainer that opens over the game with F8. Two files: a small loader and its core in a palmline folder.",
-        "fr": "Un trainer qui s’ouvre par-dessus le jeu avec F8. Deux fichiers : un petit chargeur et son cœur dans un dossier palmline.",
-        "de": "Ein Trainer, der sich mit F8 über dem Spiel öffnet. Zwei Dateien: ein kleiner Lader und sein Kern in einem Ordner palmline.",
-        "es": "Un trainer que se abre sobre el juego con F8. Dos archivos: un pequeño cargador y su núcleo en una carpeta palmline.",
-        "pt": "Um trainer que abre por cima do jogo com F8. Dois arquivos: um pequeno carregador e o núcleo numa pasta palmline.",
-        "ru": "Трейнер, который открывается поверх игры по F8. Два файла: небольшой загрузчик и его ядро в папке palmline."
+      "licence": "GPL-3.0",
+      "pitch": {
+        "en": "A cheat menu over the game, with search",
+        "fr": "Un menu de triche par-dessus le jeu, avec recherche",
+        "de": "Ein Cheat-Menü über dem Spiel, mit Suche",
+        "es": "Un menú de trucos sobre el juego, con búsqueda",
+        "pt": "Um menu de trapaças sobre o jogo, com busca",
+        "ru": "Чит-меню поверх игры, с поиском"
       },
+      "description": {
+        "en": "A trainer that opens over the game with F9. F10 acts on what it offers, Delete is its first-person view (its own keys, F8, F6 and F5, are Mandy's; if you had it already, it keeps them). Two files: a small loader and its core in a palmline folder.",
+        "fr": "Un trainer qui s’ouvre par-dessus le jeu avec F9. F10 agit sur ce qu’il propose, Suppr est sa vue à la première personne (ses touches d’origine, F8, F6 et F5, servent à Mandy ; si tu l’avais déjà, il les garde). Deux fichiers : un petit chargeur et son cœur dans un dossier palmline.",
+        "de": "Ein Trainer, der sich mit F9 über dem Spiel öffnet. F10 führt aus, was er anbietet, Entf ist seine Egoperspektive (die eigenen Tasten F8, F6 und F5 gehören Mandy; hatten Sie die Mod schon, behält sie diese). Zwei Dateien: ein kleiner Lader und sein Kern in einem Ordner palmline.",
+        "es": "Un trainer que se abre sobre el juego con F9. F10 actúa sobre lo que propone, Supr es su vista en primera persona (sus teclas de origen, F8, F6 y F5, son de Mandy; si ya lo tenías, las conserva). Dos archivos: un pequeño cargador y su núcleo en una carpeta palmline.",
+        "pt": "Um trainer que abre por cima do jogo com F9. F10 age sobre o que ele propõe, Delete é a visão em primeira pessoa dele (as teclas originais, F8, F6 e F5, são do Mandy; se você já o tinha, ele as mantém). Dois arquivos: um pequeno carregador e o núcleo numa pasta palmline.",
+        "ru": "Трейнер, который открывается поверх игры по F9. F10 выполняет предложенное, Delete включает его вид от первого лица (родные клавиши F8, F6 и F5 заняты Mandy; если мод уже был у вас, они останутся). Два файла: небольшой загрузчик и его ядро в папке palmline."
+      },
+      "key": "F9",
+      "keys": ["F9", "F10", "Delete"],
       "needs": [],
+      "settings": [
+        { "to": "palmline/settings.txt", "text": "# Written by Mandy's launcher: F8, F6 and F5 are keys of Mandy. F9 opens it, F10 acts on a prompt, Delete is its first person.\nkey_open=78\nkey_act=79\nkey_fp=2e\n" }
+      ],
       "assets": [
         {
           "name": "palmline.dll",
@@ -98,23 +134,38 @@
       "name": "VImenu",
       "author": "PEVsufferer",
       "kind": "menu",
-      "version": "v1.1.0",
+      "version": "v1.2.2",
       "repo": "https://github.com/PEVsufferer/VImenu",
-      "description": {
-        "en": "A single-player trainer in one .asi file: god mode, super jump, weapons, weather, time and teleports, with mouse, keyboard or pad.",
-        "fr": "Un trainer solo en un seul fichier .asi : invincibilité, super saut, armes, météo, heure et téléportations, à la souris, au clavier ou à la manette.",
-        "de": "Ein Einzelspieler-Trainer in einer einzigen .asi-Datei: Unverwundbarkeit, Supersprung, Waffen, Wetter, Uhrzeit und Teleports, mit Maus, Tastatur oder Controller.",
-        "es": "Un trainer para un jugador en un solo archivo .asi: invencibilidad, súper salto, armas, clima, hora y teletransportes, con ratón, teclado o mando.",
-        "pt": "Um trainer single-player em um único arquivo .asi: invencibilidade, super pulo, armas, clima, horário e teletransportes, com mouse, teclado ou controle.",
-        "ru": "Трейнер для одиночной игры в одном файле .asi: неуязвимость, суперпрыжок, оружие, погода, время и телепорты — с мыши, клавиатуры или геймпада."
+      "licence": "GPL-3.0",
+      "pitch": {
+        "en": "God mode, super jump, weather, teleports",
+        "fr": "Invincibilité, super saut, météo, téléportations",
+        "de": "Unverwundbarkeit, Supersprung, Wetter, Teleports",
+        "es": "Invencibilidad, supersalto, clima, teletransporte",
+        "pt": "Invencibilidade, superpulo, clima, teletransporte",
+        "ru": "Неуязвимость, суперпрыжок, погода, телепорты"
       },
+      "description": {
+        "en": "A single-player trainer in one .asi file: god mode, super jump, weapons, weather, time and teleports, with mouse, keyboard or controller. F10 opens it (F7 is a key of Mandy; if you had it already, it stays on F7).",
+        "fr": "Un trainer solo en un seul fichier .asi : invincibilité, super saut, armes, météo, heure et téléportations, à la souris, au clavier ou à la manette. F10 l’ouvre (F7 sert à Mandy ; si tu l’avais déjà, il reste sur F7).",
+        "de": "Ein Einzelspieler-Trainer in einer einzigen .asi-Datei: Unverwundbarkeit, Supersprung, Waffen, Wetter, Uhrzeit und Teleports, mit Maus, Tastatur oder Controller. F10 öffnet ihn (F7 gehört Mandy; hatten Sie die Mod schon, bleibt es bei F7).",
+        "es": "Un trainer para un jugador en un solo archivo .asi: invencibilidad, supersalto, armas, clima, hora y teletransportes, con ratón, teclado o mando. F10 lo abre (F7 es de Mandy; si ya lo tenías, sigue en F7).",
+        "pt": "Um trainer para um jogador em um único arquivo .asi: invencibilidade, superpulo, armas, clima, horário e teletransportes, com mouse, teclado ou controle. F10 o abre (F7 é do Mandy; se você já o tinha, continua no F7).",
+        "ru": "Трейнер для одиночной игры в одном файле .asi: неуязвимость, суперпрыжок, оружие, погода, время и телепорты — с мыши, клавиатуры или геймпада. Открывается по F10 (F7 занята Mandy; если мод уже был у вас, останется F7)."
+      },
+      "key": "F10",
+      "keys": ["F10"],
+      "tried": "2.2.0",
       "needs": [],
+      "settings": [
+        { "to": "VImenu.ini", "text": "; Written by Mandy's launcher: F7 is the key of Mandy's first person. 0x79 is F10.\n[controls]\nkey_toggle_menu=0x79\n" }
+      ],
       "assets": [
         {
-          "name": "VImenu-v1.1.0-win64.zip",
-          "url": "https://github.com/PEVsufferer/VImenu/releases/download/v1.1.0/VImenu-v1.1.0-win64.zip",
-          "size": 595029,
-          "sha256": "56b82edab4f63a9b2bc170055aa02bf35105364151a8d93f576173d801f2abbe",
+          "name": "VImenu-v1.2.2-win64.zip",
+          "url": "https://github.com/PEVsufferer/VImenu/releases/download/v1.2.2/VImenu-v1.2.2-win64.zip",
+          "size": 766710,
+          "sha256": "c63da97d56bda4651dc261c3b7d446a6fa2e3b65c34022913cb96caa8184a57f",
           "files": [{ "from": "VImenu.asi", "to": "VImenu.asi" }]
         }
       ]
@@ -125,14 +176,24 @@
       "author": "reqlay",
       "kind": "camera",
       "version": "v0.5.0",
+      "latest": "v0.6.3",
       "repo": "https://github.com/reqlay/fp-drivecam",
+      "licence": "MIT",
+      "pitch": {
+        "en": "Makes the first-person view move with the road",
+        "fr": "Fait bouger la vue à la première personne avec la route",
+        "de": "Die Egoperspektive bewegt sich mit der Straße",
+        "es": "Hace que la vista en primera persona siga la carretera",
+        "pt": "Faz a visão em primeira pessoa mexer com a estrada",
+        "ru": "Вид от первого лица движется вместе с дорогой"
+      },
       "description": {
-        "en": "A camera from the driver's seat while you drive. One DLL in the mods folder.",
-        "fr": "Une caméra depuis le siège du conducteur quand vous conduisez. Une seule DLL dans le dossier des mods.",
-        "de": "Eine Kamera vom Fahrersitz aus, während du fährst. Eine einzige DLL im Mod-Ordner.",
-        "es": "Una cámara desde el asiento del conductor mientras conduces. Una sola DLL en la carpeta de mods.",
-        "pt": "Uma câmera do banco do motorista enquanto você dirige. Uma única DLL na pasta de mods.",
-        "ru": "Камера с места водителя во время езды. Одна DLL в папке модов."
+        "en": "Turn on Mandy's first person in F1 first: this mod makes it move with the road, in turns, over bumps, when you brake or land. Without it, it does nothing. One DLL in the mods folder.",
+        "fr": "Allume d’abord la première personne de Mandy dans F1 : ce mod la fait bouger avec la route, dans les virages, sur les bosses, quand tu freines ou retombes. Sans elle, il ne fait rien. Une seule DLL dans le dossier des mods.",
+        "de": "Schalten Sie zuerst in F1 Mandys Egoperspektive ein: Diese Mod bewegt sie mit der Straße, in Kurven, über Unebenheiten, beim Bremsen und Aufkommen. Ohne sie bewirkt die Mod nichts. Eine einzige DLL im Mod-Ordner.",
+        "es": "Activa primero la primera persona de Mandy en F1: este mod la mueve con la carretera, en las curvas, los baches, al frenar o al caer. Sin ella no hace nada. Una sola DLL en la carpeta de mods.",
+        "pt": "Ative primeiro a primeira pessoa do Mandy no F1: este mod a faz mexer com a estrada, nas curvas, nos solavancos, ao frear ou ao cair. Sem ela, ele não faz nada. Uma única DLL na pasta de mods.",
+        "ru": "Сначала включите в F1 вид от первого лица Mandy: этот мод заставляет его двигаться вместе с дорогой — в поворотах, на ухабах, при торможении и приземлении. Без него мод ничего не делает. Одна DLL в папке модов."
       },
       "needs": [],
       "assets": [
@@ -150,23 +211,35 @@
       "name": "ViceCam",
       "author": "PEVsufferer",
       "kind": "camera",
-      "version": "v1.1.0",
+      "version": "v1.2.2",
       "repo": "https://github.com/PEVsufferer/ViceCam",
-      "description": {
-        "en": "A free camera with saved waypoints and a benchmark route, moved with pad, keyboard and mouse at once.",
-        "fr": "Une caméra libre avec des points de passage enregistrés et un parcours de benchmark, pilotée à la manette, au clavier et à la souris en même temps.",
-        "de": "Eine freie Kamera mit gespeicherten Wegpunkten und einer Benchmark-Route, gleichzeitig mit Controller, Tastatur und Maus steuerbar.",
-        "es": "Una cámara libre con puntos de paso guardados y un recorrido de benchmark, manejada con mando, teclado y ratón a la vez.",
-        "pt": "Uma câmera livre com pontos de passagem salvos e um percurso de benchmark, controlada por controle, teclado e mouse ao mesmo tempo.",
-        "ru": "Свободная камера с сохраняемыми точками маршрута и трассой для бенчмарка; управляется геймпадом, клавиатурой и мышью одновременно."
+      "licence": "GPL-3.0",
+      "pitch": {
+        "en": "Fly around with a free camera",
+        "fr": "Promène une caméra libre où tu veux",
+        "de": "Mit einer freien Kamera überallhin fliegen",
+        "es": "Vuela con una cámara libre",
+        "pt": "Voe por aí com uma câmera livre",
+        "ru": "Свободная камера: летайте где угодно"
       },
+      "description": {
+        "en": "A free camera with saved waypoints and a benchmark route, moved with pad, keyboard and mouse at once. F12 turns it on, F11 opens its menu.",
+        "fr": "Une caméra libre avec des points de passage enregistrés et un parcours de benchmark, pilotée à la manette, au clavier et à la souris en même temps. F12 l’active, F11 ouvre son menu.",
+        "de": "Eine freie Kamera mit gespeicherten Wegpunkten und einer Benchmark-Route, gleichzeitig mit Controller, Tastatur und Maus steuerbar. F12 schaltet sie ein, F11 öffnet ihr Menü.",
+        "es": "Una cámara libre con puntos de paso guardados y un recorrido de benchmark, manejada con mando, teclado y ratón a la vez. F12 la activa, F11 abre su menú.",
+        "pt": "Uma câmera livre com pontos de passagem salvos e um percurso de benchmark, controlada por controle, teclado e mouse ao mesmo tempo. F12 a liga, F11 abre o menu dela.",
+        "ru": "Свободная камера с сохраняемыми точками маршрута и трассой для бенчмарка; управляется геймпадом, клавиатурой и мышью одновременно. F12 включает её, F11 открывает её меню."
+      },
+      "key": "F12, F11",
+      "keys": ["F12", "F11"],
+      "tried": "2.2.0",
       "needs": [],
       "assets": [
         {
-          "name": "ViceCam-v1.1.0-win64.zip",
-          "url": "https://github.com/PEVsufferer/ViceCam/releases/download/v1.1.0/ViceCam-v1.1.0-win64.zip",
-          "size": 556765,
-          "sha256": "0e02ff9475f79a728328038aba61d53d49a5e004f0c9b384136485433b63d652",
+          "name": "ViceCam-v1.2.2-win64.zip",
+          "url": "https://github.com/PEVsufferer/ViceCam/releases/download/v1.2.2/ViceCam-v1.2.2-win64.zip",
+          "size": 673242,
+          "sha256": "bfa25ac0118c9a4909f0b4aa55bf88b07ca5e9b40f53f12ddc0399254012cfb7",
           "files": [{ "from": "ViceCam.asi", "to": "ViceCam.asi" }]
         }
       ]
@@ -176,23 +249,35 @@
       "name": "ViceMon",
       "author": "PEVsufferer",
       "kind": "picture",
-      "version": "v1.1.0",
+      "version": "v1.2.1",
       "repo": "https://github.com/PEVsufferer/ViceMon",
-      "description": {
-        "en": "An overlay with frame rate, frame times, lows and video memory use, which can also record benchmark logs.",
-        "fr": "Un affichage par-dessus le jeu des images par seconde, des temps d’image, des minimums et de la mémoire vidéo, qui peut aussi enregistrer des journaux de benchmark.",
-        "de": "Ein Overlay mit Bildrate, Frame-Zeiten, Tiefstwerten und Grafikspeicher, das auch Benchmark-Protokolle aufzeichnen kann.",
-        "es": "Una superposición con fotogramas por segundo, tiempos de fotograma, mínimos y memoria de vídeo, que también puede grabar registros de benchmark.",
-        "pt": "Uma sobreposição com quadros por segundo, tempos de quadro, mínimos e memória de vídeo, que também pode gravar registros de benchmark.",
-        "ru": "Оверлей с частотой кадров, временем кадра, просадками и расходом видеопамяти; умеет и записывать журналы бенчмарков."
+      "licence": "GPL-3.0",
+      "pitch": {
+        "en": "Frame rate, lows and video memory on screen",
+        "fr": "Images par seconde, minimums et mémoire vidéo à l’écran",
+        "de": "Bildrate, Tiefstwerte und Grafikspeicher im Bild",
+        "es": "Fotogramas, mínimos y memoria de vídeo en pantalla",
+        "pt": "Quadros por segundo, mínimos e memória de vídeo na tela",
+        "ru": "Частота кадров, просадки и видеопамять на экране"
       },
+      "description": {
+        "en": "An overlay with frame rate, frame times, lows and video memory use, changed with Ctrl+Shift+M, which can also record benchmark logs. It sits at the bottom right, over Mandy's speedometer: Ctrl+Shift+C moves it to another corner. Mandy's own F3 already shows most of this.",
+        "fr": "Un affichage par-dessus le jeu des images par seconde, des temps d’image, des minimums et de la mémoire vidéo, qu’on change avec Ctrl+Maj+M et qui peut aussi enregistrer des journaux de benchmark. Il se pose en bas à droite, sur le compteur de vitesse de Mandy : Ctrl+Maj+C le change de coin. Le F3 de Mandy montre déjà presque tout ça.",
+        "de": "Ein Overlay mit Bildrate, Frame-Zeiten, Tiefstwerten und Grafikspeicher, umgeschaltet mit Strg+Umschalt+M, das auch Benchmark-Protokolle aufzeichnen kann. Es liegt unten rechts, über Mandys Tacho: Strg+Umschalt+C schiebt es in eine andere Ecke. Mandys F3 zeigt das meiste davon schon.",
+        "es": "Una superposición con fotogramas por segundo, tiempos de fotograma, mínimos y memoria de vídeo, que se cambia con Ctrl+Mayús+M y también puede grabar registros de benchmark. Se pone abajo a la derecha, sobre el velocímetro de Mandy: Ctrl+Mayús+C lo cambia de esquina. El F3 de Mandy ya muestra casi todo esto.",
+        "pt": "Uma sobreposição com quadros por segundo, tempos de quadro, mínimos e memória de vídeo, trocada com Ctrl+Shift+M, que também pode gravar registros de benchmark. Ela fica embaixo à direita, sobre o velocímetro do Mandy: Ctrl+Shift+C muda de canto. O F3 do Mandy já mostra quase tudo isso.",
+        "ru": "Оверлей с частотой кадров, временем кадра, просадками и расходом видеопамяти, переключается по Ctrl+Shift+M; умеет и записывать журналы бенчмарков. Он стоит справа внизу, поверх спидометра Mandy: Ctrl+Shift+C переносит его в другой угол. F3 в Mandy уже показывает почти всё это."
+      },
+      "key": "Ctrl + Shift + M",
+      "keys": ["Ctrl+Shift+M", "Ctrl+Shift+B", "Ctrl+Shift+R", "Ctrl+Shift+C"],
+      "tried": "2.2.0",
       "needs": [],
       "assets": [
         {
-          "name": "ViceMon-v1.1.0-win64.zip",
-          "url": "https://github.com/PEVsufferer/ViceMon/releases/download/v1.1.0/ViceMon-v1.1.0-win64.zip",
-          "size": 496148,
-          "sha256": "bd2802b2c6d72ed215ddce983c8f14717ee838143564267df313eec20ad77525",
+          "name": "ViceMon-v1.2.1-win64.zip",
+          "url": "https://github.com/PEVsufferer/ViceMon/releases/download/v1.2.1/ViceMon-v1.2.1-win64.zip",
+          "size": 616680,
+          "sha256": "597e016c42fbf5bef25f0921499863a1a0424141b89bdd879b88292e741189a5",
           "files": [{ "from": "ViceMon.asi", "to": "ViceMon.asi" }]
         }
       ]
@@ -201,17 +286,29 @@
       "id": "vice-native-els",
       "name": "ViceNativeELS",
       "author": "paulohenriquekavasouza",
-      "kind": "scripts",
+      "kind": "driving",
       "version": "v1.0.0",
+      "latest": "v1.1.1",
       "repo": "https://github.com/paulohenriquekavasouza/vicenativeels",
-      "description": {
-        "en": "Emergency lighting patterns for police cars, ambulances and fire trucks. A ViceHook plugin: it needs ViceHook.dll in the mods folder.",
-        "fr": "Des séquences de gyrophares pour les voitures de police, ambulances et camions de pompiers. Un plugin ViceHook : il lui faut ViceHook.dll dans le dossier des mods.",
-        "de": "Blaulicht-Muster für Polizeiautos, Krankenwagen und Feuerwehr. Ein ViceHook-Plugin: es braucht ViceHook.dll im Mod-Ordner.",
-        "es": "Secuencias de luces de emergencia para coches de policía, ambulancias y bomberos. Un plugin de ViceHook: necesita ViceHook.dll en la carpeta de mods.",
-        "pt": "Padrões de luzes de emergência para viaturas, ambulâncias e bombeiros. Um plugin do ViceHook: precisa do ViceHook.dll na pasta de mods.",
-        "ru": "Режимы проблесковых маячков для полицейских машин, скорой помощи и пожарных. Плагин ViceHook: нужен ViceHook.dll в папке модов."
+      "licence": "MIT",
+      "pitch": {
+        "en": "Emergency lights and siren, by hand",
+        "fr": "Gyrophares et sirène, commandés à la main",
+        "de": "Blaulicht und Sirene von Hand steuern",
+        "es": "Luces de emergencia y sirena, a mano",
+        "pt": "Luzes de emergência e sirene, na mão",
+        "ru": "Мигалки и сирена под вашим управлением"
       },
+      "description": {
+        "en": "In a police car, an ambulance or a fire truck: J turns the lights on, K the siren, L changes the pattern, I sounds it for a moment, U changes its tone. Hold O to wind the siren up by hand, Y for the horn. A plugin for ViceHook.",
+        "fr": "Dans une voiture de police, une ambulance ou un camion de pompiers : J allume les gyrophares, K la sirène, L change de séquence, I la fait sonner un instant, U change de son. Tiens O pour la faire monter à la main, Y pour le klaxon. Un plugin pour ViceHook.",
+        "de": "Im Polizeiauto, Krankenwagen oder Feuerwehrauto: J schaltet das Blaulicht ein, K die Sirene, L wechselt das Muster, I lässt sie kurz ertönen, U wechselt den Ton. O gedrückt halten zieht die Sirene von Hand hoch, Y hupt. Ein Plugin für ViceHook.",
+        "es": "En un coche de policía, una ambulancia o un camión de bomberos: J enciende las luces, K la sirena, L cambia la secuencia, I la hace sonar un momento, U cambia el tono. Mantén O para subirla a mano, Y para la bocina. Un plugin para ViceHook.",
+        "pt": "Numa viatura, ambulância ou caminhão de bombeiros: J liga as luzes, K a sirene, L muda a sequência, I a faz soar por um instante, U muda o som. Segure O para subir a sirene na mão, Y para a buzina. Um plugin para o ViceHook.",
+        "ru": "В полицейской машине, скорой или пожарной: J включает маячки, K — сирену, L меняет режим, I даёт короткий сигнал, U меняет звук. Удерживайте O, чтобы раскрутить сирену вручную, Y — для гудка. Плагин для ViceHook."
+      },
+      "key": "J, K, L, I, U, O, Y",
+      "keys": ["J", "K", "L", "I", "U", "O", "Y"],
       "needs": ["ViceHook.dll"],
       "assets": [
         {
@@ -230,15 +327,29 @@
       "kind": "world",
       "version": "v1.0.2",
       "repo": "https://github.com/TheImZguy/IMZMapEditor",
-      "description": {
-        "en": "Places props, vehicles and characters in the world and saves them as maps that can load at every start. A ViceHook plugin.",
-        "fr": "Place des objets, des véhicules et des personnages dans le monde et les enregistre en cartes qui peuvent se charger à chaque démarrage. Un plugin ViceHook.",
-        "de": "Platziert Objekte, Fahrzeuge und Figuren in der Welt und speichert sie als Karten, die bei jedem Start geladen werden können. Ein ViceHook-Plugin.",
-        "es": "Coloca objetos, vehículos y personajes en el mundo y los guarda como mapas que pueden cargarse en cada inicio. Un plugin de ViceHook.",
-        "pt": "Coloca objetos, veículos e personagens no mundo e os salva como mapas que podem carregar a cada início. Um plugin do ViceHook.",
-        "ru": "Расставляет в мире объекты, транспорт и персонажей и сохраняет их как карты, которые могут загружаться при каждом запуске. Плагин ViceHook."
+      "licence": "MIT",
+      "pitch": {
+        "en": "Build your own places in the city",
+        "fr": "Construis tes propres lieux dans la ville",
+        "de": "Eigene Orte in der Stadt bauen",
+        "es": "Construye tus propios lugares en la ciudad",
+        "pt": "Construa seus próprios lugares na cidade",
+        "ru": "Стройте в городе свои места"
       },
+      "description": {
+        "en": "Places props, vehicles and characters in the world and saves them as maps that can load at every start. F2 opens it (F1 is Mandy's menu; if you had it already, it stays on F1: change it in its settings). A plugin for ViceHook.",
+        "fr": "Place des objets, des véhicules et des personnages dans le monde et les enregistre en cartes qui peuvent se charger à chaque démarrage. F2 l’ouvre (F1 est le menu de Mandy ; si tu l’avais déjà, il reste sur F1 : change-la dans ses réglages). Un plugin pour ViceHook.",
+        "de": "Platziert Objekte, Fahrzeuge und Figuren in der Welt und speichert sie als Karten, die bei jedem Start geladen werden können. F2 öffnet den Editor (F1 ist Mandys Menü; hatten Sie die Mod schon, bleibt es bei F1: Ändern Sie das in ihren Einstellungen). Ein Plugin für ViceHook.",
+        "es": "Coloca objetos, vehículos y personajes en el mundo y los guarda como mapas que pueden cargarse en cada inicio. F2 lo abre (F1 es el menú de Mandy; si ya lo tenías, sigue en F1: cámbiala en sus ajustes). Un plugin para ViceHook.",
+        "pt": "Coloca objetos, veículos e personagens no mundo e os salva como mapas que podem carregar a cada início. F2 o abre (F1 é o menu do Mandy; se você já o tinha, continua no F1: mude nas configurações dele). Um plugin para o ViceHook.",
+        "ru": "Расставляет в мире объекты, транспорт и персонажей и сохраняет их как карты, которые могут загружаться при каждом запуске. Открывается по F2 (F1 — меню Mandy; если мод уже был у вас, останется F1: смените её в его настройках). Плагин для ViceHook."
+      },
+      "key": "F2",
+      "keys": ["F2"],
       "needs": ["ViceHook.dll"],
+      "settings": [
+        { "to": "IMZMapEditor/settings.ini", "text": "# Written by Mandy's launcher: F1 is the key of Mandy's own menu.\neditor_key=F2\n" }
+      ],
       "assets": [
         {
           "name": "IMZMapEditor-v1.0.2.zip",
@@ -247,7 +358,7 @@
           "sha256": "af7c5bb0e35dcda178db5151721158d3e5fc57b175d43af65a232249b40fffca",
           "files": [
             { "from": "IMZMapEditor.asi", "to": "IMZMapEditor.asi" },
-            { "from": "data/", "to": "IMZMapEditor/" }
+            { "from": "IMZMapEditor/", "to": "IMZMapEditor/" }
           ]
         }
       ]
@@ -256,18 +367,33 @@
       "id": "persistent-bodyguards",
       "name": "Persistent Bodyguards",
       "author": "affifuddin-hazam",
-      "kind": "scripts",
+      "kind": "world",
       "version": "v1.0.2",
+      "latest": "v1.2.0",
       "repo": "https://github.com/affifuddin-hazam/persistent-bodyguard",
-      "description": {
-        "en": "Bodyguards that follow you, fight for you and stay with you between areas, opened on F3. A ViceHook plugin.",
-        "fr": "Des gardes du corps qui vous suivent, se battent pour vous et restent avec vous d’une zone à l’autre, sur F3. Un plugin ViceHook.",
-        "de": "Leibwächter, die dir folgen, für dich kämpfen und zwischen Gebieten bei dir bleiben, auf F3. Ein ViceHook-Plugin.",
-        "es": "Guardaespaldas que te siguen, luchan por ti y se quedan contigo entre zonas, en F3. Un plugin de ViceHook.",
-        "pt": "Guarda-costas que seguem você, lutam por você e ficam com você entre áreas, no F3. Um plugin do ViceHook.",
-        "ru": "Телохранители, которые следуют за вами, сражаются за вас и остаются рядом при переходе между районами; открывается по F3. Плагин ViceHook."
+      "licence": "GPL-3.0",
+      "pitch": {
+        "en": "Bodyguards who follow you and fight for you",
+        "fr": "Des gardes du corps qui te suivent et te défendent",
+        "de": "Leibwächter, die folgen und kämpfen",
+        "es": "Guardaespaldas que te siguen y te defienden",
+        "pt": "Guarda-costas que seguem e defendem você",
+        "ru": "Телохранители, которые идут за вами и защищают"
       },
+      "description": {
+        "en": "Bodyguards that follow you, fight for you and stay with you between areas. F9 opens their menu (F3 is Mandy's performance panel; if you had them already, it stays on F3: change it in PersistentBodyguards.ini). Aim at a guard, and T, G, Y and H give orders. A plugin for ViceHook.",
+        "fr": "Des gardes du corps qui te suivent, se battent pour toi et restent avec toi d’une zone à l’autre. F9 ouvre leur menu (F3 est le panneau de performances de Mandy ; si tu les avais déjà, il reste sur F3 : change-la dans PersistentBodyguards.ini). Vise un garde : T, G, Y et H lui donnent des ordres. Un plugin pour ViceHook.",
+        "de": "Leibwächter, die Ihnen folgen, für Sie kämpfen und zwischen Gebieten bei Ihnen bleiben. F9 öffnet ihr Menü (F3 ist Mandys Leistungsanzeige; hatten Sie die Mod schon, bleibt es bei F3: Ändern Sie das in PersistentBodyguards.ini). Zielen Sie auf einen Leibwächter, geben T, G, Y und H Befehle. Ein Plugin für ViceHook.",
+        "es": "Guardaespaldas que te siguen, luchan por ti y se quedan contigo entre zonas. F9 abre su menú (F3 es el panel de rendimiento de Mandy; si ya los tenías, sigue en F3: cámbiala en PersistentBodyguards.ini). Apunta a un guardaespaldas y T, G, Y y H le dan órdenes. Un plugin para ViceHook.",
+        "pt": "Guarda-costas que seguem você, lutam por você e ficam com você entre áreas. F9 abre o menu deles (F3 é o painel de desempenho do Mandy; se você já os tinha, continua no F3: mude em PersistentBodyguards.ini). Mire num guarda-costas, e T, G, Y e H dão ordens a ele. Um plugin para o ViceHook.",
+        "ru": "Телохранители, которые следуют за вами, сражаются за вас и остаются рядом при переходе между районами. Меню открывается по F9 (F3 — панель производительности Mandy; если мод уже был у вас, останется F3: смените её в PersistentBodyguards.ini). Наведите прицел на телохранителя: T, G, Y и H отдают приказы. Плагин для ViceHook."
+      },
+      "key": "F9",
+      "keys": ["F9", "T", "G", "Y", "H"],
       "needs": ["ViceHook.dll"],
+      "settings": [
+        { "to": "PersistentBodyguards/PersistentBodyguards.ini", "text": "; Written by Mandy's launcher: F3 is the key of Mandy's performance panel.\nmenu = F9\n" }
+      ],
       "assets": [
         {
           "name": "PersistentBodyguard-v1.0.2.zip",
@@ -282,18 +408,31 @@
       "id": "spotify-radio",
       "name": "Spotify radio",
       "author": "c4k3ss",
-      "kind": "scripts",
+      "kind": "sound",
       "version": "v0.3.1",
+      "latest": "v0.3.3",
       "repo": "https://github.com/c4k3ss/GTA-VI-Spotify-Radio",
+      "licence": "MIT",
+      "pitch": {
+        "en": "Your Spotify as a station of the car radio",
+        "fr": "Ton Spotify comme une station de l’autoradio",
+        "de": "Ihr Spotify als Sender im Autoradio",
+        "es": "Tu Spotify como una emisora de la radio",
+        "pt": "Seu Spotify como uma estação do rádio",
+        "ru": "Ваш Spotify как станция автомагнитолы"
+      },
       "description": {
         "en": "Plays what your Spotify app plays as a station of the car radio. Needs Windows 11 and the Spotify desktop app.",
-        "fr": "Joue ce que joue votre application Spotify comme une station de l’autoradio. Il faut Windows 11 et l’application Spotify pour PC.",
-        "de": "Spielt, was deine Spotify-App spielt, als Sender im Autoradio. Braucht Windows 11 und die Spotify-Desktop-App.",
+        "fr": "Joue ce que joue ton application Spotify comme une station de l’autoradio. Il faut Windows 11 et l’application Spotify pour PC.",
+        "de": "Spielt, was Ihre Spotify-App spielt, als Sender im Autoradio. Braucht Windows 11 und die Spotify-Desktop-App.",
         "es": "Reproduce lo que suena en tu aplicación de Spotify como una emisora de la radio del coche. Necesita Windows 11 y la aplicación de escritorio de Spotify.",
         "pt": "Toca o que o seu app do Spotify está tocando como uma estação do rádio do carro. Precisa do Windows 11 e do app do Spotify para PC.",
         "ru": "Проигрывает то, что играет в вашем приложении Spotify, как станцию автомобильного радио. Нужны Windows 11 и приложение Spotify для ПК."
       },
       "needs": [],
+      "settings": [
+        { "to": "vi_radio.toml", "text": "# Written by Mandy's launcher: it is the launcher that updates this mod, after its new files were checked.\nauto_update = false\n" }
+      ],
       "assets": [
         {
           "name": "vi_radio.asi",
@@ -308,17 +447,27 @@
       "id": "viceradio",
       "name": "ViceRadio",
       "author": "Ember-ReD",
-      "kind": "scripts",
+      "kind": "sound",
       "version": "v2.0.0",
       "repo": "https://github.com/Ember-ReD/ViceRadio",
-      "description": {
-        "en": "Adds your own stations to the radio wheel, playing your music files through the game's sound: by default one station with your Windows Music folder. A ViceHook plugin: it needs ViceHook.dll in the mods folder.",
-        "fr": "Ajoute vos propres stations à la roue des radios, qui jouent vos fichiers de musique par le son du jeu : par défaut une station avec votre dossier Musique de Windows. Un plugin ViceHook : il lui faut ViceHook.dll dans le dossier des mods.",
-        "de": "Fügt dem Radiorad eigene Sender hinzu, die deine Musikdateien über den Spielsound abspielen: standardmäßig ein Sender mit deinem Windows-Ordner Musik. Ein ViceHook-Plugin: es braucht ViceHook.dll im Mod-Ordner.",
-        "es": "Añade tus propias emisoras a la rueda de radios, que suenan con tus archivos de música a través del sonido del juego: por defecto una emisora con tu carpeta Música de Windows. Un plugin de ViceHook: necesita ViceHook.dll en la carpeta de mods.",
-        "pt": "Adiciona suas próprias estações à roda de rádios, tocando seus arquivos de música pelo som do jogo: por padrão uma estação com a sua pasta Músicas do Windows. Um plugin do ViceHook: precisa do ViceHook.dll na pasta de mods.",
-        "ru": "Добавляет в колесо радио ваши собственные станции, которые проигрывают ваши музыкальные файлы через звук игры: по умолчанию одна станция с вашей папкой «Музыка» в Windows. Плагин ViceHook: нужен ViceHook.dll в папке модов."
+      "licence": "",
+      "pitch": {
+        "en": "No longer offered here",
+        "fr": "N’est plus proposé ici",
+        "de": "Wird hier nicht mehr angeboten",
+        "es": "Ya no se ofrece aquí",
+        "pt": "Não é mais oferecido aqui",
+        "ru": "Больше здесь не предлагается"
       },
+      "description": {
+        "en": "No longer offered here: its author took its page down. The copy you have keeps its files; Remove deletes them.",
+        "fr": "N’est plus proposé ici : son auteur a retiré sa page. La copie que tu as garde ses fichiers ; Retirer les supprime.",
+        "de": "Wird hier nicht mehr angeboten: Der Autor hat die Seite entfernt. Ihre Kopie behält ihre Dateien; Entfernen löscht sie.",
+        "es": "Ya no se ofrece aquí: su autor retiró la página. La copia que tienes conserva sus archivos; Quitar los borra.",
+        "pt": "Já não é oferecido aqui: o autor tirou a página do ar. A cópia que você tem mantém os arquivos; Remover os apaga.",
+        "ru": "Здесь больше не предлагается: автор убрал его страницу. Файлы вашей копии остаются; кнопка «Удалить» стирает их."
+      },
+      "withdrawn": true,
       "needs": ["ViceHook.dll"],
       "assets": [
         {
@@ -334,17 +483,29 @@
       "id": "sumonoir-achievements",
       "name": "SumoNoir Achievements",
       "author": "Sumo1433",
-      "kind": "scripts",
+      "kind": "comfort",
       "version": "v3.1.1",
       "repo": "https://github.com/Sumo1433/SumoNoir-Achievements",
-      "description": {
-        "en": "Achievements with a notice and a sound when you earn one, and a list on F11. Kept on this PC.",
-        "fr": "Des succès avec une notification et un son quand vous en gagnez un, et une liste sur F11. Gardés sur ce PC.",
-        "de": "Erfolge mit Hinweis und Ton, wenn du einen erreichst, und einer Liste auf F11. Bleiben auf diesem PC.",
-        "es": "Logros con un aviso y un sonido cuando ganas uno, y una lista en F11. Se guardan en este PC.",
-        "pt": "Conquistas com um aviso e um som quando você ganha uma, e uma lista no F11. Ficam neste PC.",
-        "ru": "Достижения с уведомлением и звуком при получении и списком на F11. Хранятся на этом ПК."
+      "licence": "MIT",
+      "pitch": {
+        "en": "No longer offered here",
+        "fr": "N’est plus proposé ici",
+        "de": "Wird hier nicht mehr angeboten",
+        "es": "Ya no se ofrece aquí",
+        "pt": "Não é mais oferecido aqui",
+        "ru": "Больше здесь не предлагается"
       },
+      "description": {
+        "en": "No longer offered here: the pictures of its achievements belong to the rights holders of the game, as its own licence says. The copy you have keeps working; Remove takes it away.",
+        "fr": "N’est plus proposé ici : les images de ses succès appartiennent aux ayants droit du jeu, sa propre licence le dit. La copie que tu as continue de marcher ; Retirer l’enlève.",
+        "de": "Wird hier nicht mehr angeboten: Die Bilder der Erfolge gehören den Rechteinhabern des Spiels, wie die Lizenz der Mod selbst sagt. Ihre Kopie läuft weiter; Entfernen löscht sie.",
+        "es": "Ya no se ofrece aquí: las imágenes de sus logros pertenecen a los titulares de los derechos del juego, como dice su propia licencia. La copia que tienes sigue funcionando; Quitar la elimina.",
+        "pt": "Não é mais oferecido aqui: as imagens das conquistas pertencem aos detentores dos direitos do jogo, como diz a própria licença dele. A cópia que você tem continua funcionando; Remover a apaga.",
+        "ru": "Больше здесь не предлагается: картинки его достижений принадлежат правообладателям игры, так сказано в его же лицензии. Ваша копия продолжит работать; «Удалить» её уберёт."
+      },
+      "key": "F11",
+      "keys": ["F11"],
+      "withdrawn": true,
       "needs": [],
       "assets": [
         {
@@ -360,18 +521,33 @@
       "id": "local-achievements",
       "name": "Local Achievements",
       "author": "Kindeeer",
-      "kind": "scripts",
+      "kind": "comfort",
       "version": "v1.0.0",
+      "latest": "v4.2.0",
       "repo": "https://github.com/Kindeeer/local-achievements",
-      "description": {
-        "en": "Achievements kept on your PC only, with a notice when one unlocks and the full list on F7. No account and no network.",
-        "fr": "Des succès gardés sur votre PC uniquement, avec une notification quand l’un se débloque et la liste complète sur F7. Sans compte ni réseau.",
-        "de": "Erfolge, die nur auf deinem PC bleiben, mit Hinweis beim Freischalten und der ganzen Liste auf F7. Kein Konto, kein Netzwerk.",
-        "es": "Logros guardados solo en tu PC, con un aviso cuando se desbloquea uno y la lista completa en F7. Sin cuenta y sin red.",
-        "pt": "Conquistas guardadas só no seu PC, com um aviso quando uma é desbloqueada e a lista completa no F7. Sem conta e sem rede.",
-        "ru": "Достижения, которые хранятся только на вашем ПК, с уведомлением при открытии и полным списком на F7. Без учётной записи и без сети."
+      "licence": "GPL-3.0",
+      "pitch": {
+        "en": "Achievements kept on your PC only",
+        "fr": "Des succès gardés sur ton PC seulement",
+        "de": "Erfolge, die nur auf Ihrem PC bleiben",
+        "es": "Logros guardados solo en tu PC",
+        "pt": "Conquistas guardadas só no seu PC",
+        "ru": "Достижения, которые хранятся только на вашем ПК"
       },
+      "description": {
+        "en": "Achievements kept on your PC only, with a notice when one unlocks. The End key opens the full list (F7 is a key of Mandy; if you had it already, the list stays on F7). No account and no network.",
+        "fr": "Des succès gardés sur ton PC uniquement, avec une notification quand l’un se débloque. La touche Fin ouvre la liste complète (F7 sert à Mandy ; si tu l’avais déjà, la liste reste sur F7). Sans compte ni réseau.",
+        "de": "Erfolge, die nur auf Ihrem PC bleiben, mit Hinweis beim Freischalten. Die Taste Ende öffnet die ganze Liste (F7 gehört Mandy; hatten Sie die Mod schon, bleibt die Liste auf F7). Kein Konto, kein Netzwerk.",
+        "es": "Logros guardados solo en tu PC, con un aviso cuando se desbloquea uno. La tecla Fin abre la lista completa (F7 es de Mandy; si ya lo tenías, la lista sigue en F7). Sin cuenta y sin red.",
+        "pt": "Conquistas guardadas só no seu PC, com um aviso quando uma é desbloqueada. A tecla End abre a lista completa (F7 é do Mandy; se você já o tinha, a lista continua no F7). Sem conta e sem rede.",
+        "ru": "Достижения, которые хранятся только на вашем ПК, с уведомлением при открытии. Клавиша End открывает полный список (F7 занята Mandy; если мод уже был у вас, список останется на F7). Без учётной записи и без сети."
+      },
+      "key": "End",
+      "keys": ["End"],
       "needs": [],
+      "settings": [
+        { "to": "local-achievements/achievements.ini", "text": "; Written by Mandy's launcher: F7 is the key of Mandy's first person.\nkey = End\n" }
+      ],
       "assets": [
         {
           "name": "local-achievements-1.0.0.zip",
@@ -386,16 +562,26 @@
       "id": "french-touch",
       "name": "French Touch",
       "author": "frenchievi",
-      "kind": "scripts",
+      "kind": "sound",
       "version": "v0.3.0",
+      "latest": "v0.6.2",
       "repo": "https://github.com/frenchievi/french-touch",
+      "licence": "GPL-3.0",
+      "pitch": {
+        "en": "The first scene dubbed in French, by fans",
+        "fr": "La première scène doublée en français, par des fans",
+        "de": "Die erste Szene auf Französisch, von Fans gesprochen",
+        "es": "La primera escena doblada al francés, por fans",
+        "pt": "A primeira cena dublada em francês, por fãs",
+        "ru": "Первая сцена на французском, озвучка фанатов"
+      },
       "description": {
-        "en": "A French fan dub of the story's scenes, with French subtitles for them, mixed in as the game reads its own files: nothing on disk is changed. It follows the story from the start, so it is heard in a new game.",
-        "fr": "Un doublage français fait par des fans pour les scènes de l’histoire, avec leurs sous-titres en français, glissé dans les fichiers du jeu au moment où il les lit : rien n’est modifié sur le disque. Il suit l’histoire depuis le début, donc il s’entend dans une nouvelle partie.",
-        "de": "Eine französische Fan-Synchronisation der Story-Szenen, mit französischen Untertiteln dazu, eingemischt, während das Spiel seine eigenen Dateien liest: auf der Festplatte wird nichts geändert. Sie folgt der Story von Anfang an und ist daher in einem neuen Spiel zu hören.",
-        "es": "Un doblaje francés hecho por fans para las escenas de la historia, con sus subtítulos en francés, mezclado mientras el juego lee sus propios archivos: no se cambia nada en el disco. Sigue la historia desde el principio, así que se oye en una partida nueva.",
-        "pt": "Uma dublagem francesa feita por fãs para as cenas da história, com legendas em francês, misturada enquanto o jogo lê os próprios arquivos: nada é alterado no disco. Ela segue a história desde o início, então é ouvida num jogo novo.",
-        "ru": "Французский фанатский дубляж сюжетных сцен с французскими субтитрами к ним; подмешивается, когда игра читает свои файлы: на диске ничего не меняется. Он следует за сюжетом с самого начала, поэтому слышен в новой игре."
+        "en": "A French dub by fans, with its French subtitles. This version dubs the first scene, less than four minutes; the rest of the game stays in English. Start a new game to hear it. Nothing on disk is changed: it is mixed in as the game reads its own files.",
+        "fr": "Un doublage français fait par des fans, avec ses sous-titres. Cette version double la première scène, moins de quatre minutes ; le reste du jeu reste en anglais. Commence une nouvelle partie pour l’entendre. Rien n’est modifié sur le disque : il se glisse dans les fichiers du jeu au moment où il les lit.",
+        "de": "Eine französische Fan-Synchronisation mit französischen Untertiteln. Diese Version spricht die erste Szene, weniger als vier Minuten; der Rest des Spiels bleibt englisch. Zu hören in einem neuen Spiel. Auf der Festplatte wird nichts geändert: Sie wird eingemischt, während das Spiel seine eigenen Dateien liest.",
+        "es": "Un doblaje francés hecho por fans, con sus subtítulos en francés. Esta versión dobla la primera escena, menos de cuatro minutos; el resto del juego sigue en inglés. Empieza una partida nueva para oírlo. No se cambia nada en el disco: se mezcla mientras el juego lee sus propios archivos.",
+        "pt": "Uma dublagem francesa feita por fãs, com legendas em francês. Esta versão dubla a primeira cena, menos de quatro minutos; o resto do jogo continua em inglês. Comece um jogo novo para ouvir. Nada é alterado no disco: ela é misturada enquanto o jogo lê os próprios arquivos.",
+        "ru": "Французский фанатский дубляж с французскими субтитрами. В этой версии озвучена первая сцена, меньше четырёх минут; остальная игра остаётся на английском. Чтобы услышать его, начните новую игру. На диске ничего не меняется: озвучка подмешивается, когда игра читает свои файлы."
       },
       "needs": [],
       "assets": [
@@ -405,6 +591,591 @@
           "size": 3691769,
           "sha256": "ba39da16d362340ab3edfaf0282303c3b095d2b96b6a7c8f0cbc7548dfc27d47",
           "files": [{ "from": "mods/", "to": "" }]
+        }
+      ]
+    },
+    {
+      "id": "x3gps",
+      "name": "x3GPS",
+      "author": "Alexr03",
+      "kind": "driving",
+      "version": "v0.3.2",
+      "repo": "https://github.com/Alexr03/x3GPS",
+      "licence": "MIT",
+      "pitch": {
+        "en": "A GPS that takes sensible routes, with arrows on the road",
+        "fr": "Un GPS aux trajets logiques, avec des flèches sur la route",
+        "de": "Ein Navi mit sinnvollen Routen und Pfeilen auf der Straße",
+        "es": "Un GPS con rutas lógicas y flechas en la calzada",
+        "pt": "Um GPS com rotas lógicas e setas na pista",
+        "ru": "Навигатор с разумными маршрутами и стрелками на дороге"
+      },
+      "description": {
+        "en": "Makes the GPS take sensible routes: one-way streets both ways, the right side of the road, the shortest way. It also lays arrows on the road and sets the minimap's zoom. Its menu opens with Home.",
+        "fr": "Fait prendre au GPS des trajets logiques : sens interdits permis, bon côté de la rue, chemin le plus court. Il pose aussi des flèches sur la route et règle le zoom de la mini-carte. Son menu s’ouvre avec la touche Origine (Home).",
+        "de": "Lässt das GPS sinnvolle Routen nehmen: Einbahnstraßen in beide Richtungen, die richtige Straßenseite, der kürzeste Weg. Dazu Pfeile auf der Straße und der Zoom der Minikarte. Das Menü öffnet sich mit Pos1.",
+        "es": "Hace que el GPS tome rutas lógicas: calles de sentido único en ambos sentidos, el lado correcto de la calle, el camino más corto. También pone flechas en la carretera y ajusta el zoom del minimapa. Su menú se abre con Inicio.",
+        "pt": "Faz o GPS escolher rotas com sentido: ruas de mão única nos dois sentidos, o lado certo da rua, o caminho mais curto. Também põe setas na pista e ajusta o zoom do minimapa. O menu abre com Home.",
+        "ru": "Навигатор строит разумные маршруты: можно против одностороннего движения, к нужной стороне улицы, кратчайшим путём. Ещё он кладёт стрелки на дорогу и меняет масштаб мини-карты. Меню открывается клавишей Home."
+      },
+      "key": "Home",
+      "keys": ["Home"],
+      "tried": "2.2.0",
+      "needs": [],
+      "assets": [
+        {
+          "name": "x3GPS-v0.3.2.zip",
+          "url": "https://github.com/Alexr03/x3GPS/releases/download/v0.3.2/x3GPS-v0.3.2.zip",
+          "size": 155748,
+          "sha256": "f2b1ca49905ea244f24c0a1882f06dde471fd8f7a827b37ad6ed7d8d778bf580",
+          "files": [{ "from": "x3GPS.dll", "to": "x3GPS.dll" }]
+        }
+      ]
+    },
+    {
+      "id": "garage",
+      "name": "Garage",
+      "author": "0x000NULL",
+      "kind": "driving",
+      "version": "v0.31.0",
+      "repo": "https://github.com/0x000NULL/vicehook",
+      "licence": "MIT",
+      "pitch": {
+        "en": "Keep the cars you like and call them back",
+        "fr": "Garde les voitures que tu aimes et rappelle-les",
+        "de": "Lieblingsautos behalten und zurückholen",
+        "es": "Guarda los coches que te gustan y recupéralos",
+        "pt": "Guarde os carros de que gosta e chame de volta",
+        "ru": "Сохраняйте любимые машины и вызывайте их снова"
+      },
+      "description": {
+        "en": "Keeps the vehicles you like under a name, with all their parts, and brings them back when you ask; your last car can wait where you left it. In ViceMenu under Lua mods; F11 calls your favourite. It needs ViceHook with ViceMenu.",
+        "fr": "Garde les véhicules que tu aimes sous un nom, avec toutes leurs pièces, et les ramène quand tu le demandes ; ta dernière voiture peut t’attendre là où tu l’as laissée. Dans ViceMenu, sous Lua mods ; F11 appelle ton favori. Il lui faut ViceHook avec ViceMenu.",
+        "de": "Merkt sich Fahrzeuge, die Ihnen gefallen, unter einem Namen mit allen Teilen und bringt sie auf Wunsch zurück; Ihr letztes Auto kann dort warten, wo Sie es abgestellt haben. In ViceMenu unter Lua mods; F11 ruft Ihren Favoriten. Braucht ViceHook mit ViceMenu.",
+        "es": "Guarda con un nombre los vehículos que te gustan, con todas sus piezas, y los trae cuando los pides; tu último coche puede esperarte donde lo dejaste. En ViceMenu, en Lua mods; F11 llama a tu favorito. Necesita ViceHook con ViceMenu.",
+        "pt": "Guarda com um nome os veículos de que você gosta, com todas as peças, e os traz de volta quando você pede; seu último carro pode esperar onde você o deixou. No ViceMenu, em Lua mods; F11 chama o favorito. Precisa do ViceHook com o ViceMenu.",
+        "ru": "Хранит понравившиеся машины под именем, со всеми деталями, и возвращает их по запросу; последняя машина может ждать там, где вы её оставили. В ViceMenu, раздел Lua mods; F11 вызывает любимую. Нужен ViceHook с ViceMenu."
+      },
+      "key": "F11",
+      "keys": ["F11"],
+      "tried": "2.2.0",
+      "needs": ["ViceHook.dll", "ViceMenu.asi"],
+      "assets": [
+        {
+          "name": "garage-1.2.0.zip",
+          "url": "https://github.com/0x000NULL/vicehook/releases/download/v0.31.0/garage-1.2.0.zip",
+          "size": 9315,
+          "sha256": "8c810c01901d716ac26b7254f3e61049bde9d92ab59d8747fe49d3fd74af710a",
+          "files": [{ "from": "scripts/garage/", "to": "scripts/garage/" }]
+        }
+      ]
+    },
+    {
+      "id": "no-more-forced-walk",
+      "name": "NoMoreForcedWalk",
+      "author": "KRTBRT",
+      "kind": "comfort",
+      "version": "v1.1.0",
+      "repo": "https://github.com/KRTBRT/NoMoreForcedWalk",
+      "licence": "MIT",
+      "pitch": {
+        "en": "Run where the game makes you walk",
+        "fr": "Cours là où le jeu t’oblige à marcher",
+        "de": "Rennen, wo das Spiel nur Gehen erlaubt",
+        "es": "Corre donde el juego te obliga a caminar",
+        "pt": "Corra onde o jogo obriga você a andar",
+        "ru": "Бегайте там, где игра заставляет идти шагом"
+      },
+      "description": {
+        "en": "Lets you run and sprint in hotels, shops and the other places where the game only lets you walk. Walks that belong to a mission stay as they are. A plugin for ViceHook.",
+        "fr": "Te laisse courir et sprinter dans les hôtels, les magasins et les autres lieux où le jeu t’oblige à marcher. Les marches qui font partie d’une mission ne changent pas. Un plugin pour ViceHook.",
+        "de": "Lässt Sie in Hotels, Läden und an anderen Orten rennen und sprinten, wo das Spiel Sie nur gehen lässt. Geh-Szenen einer Mission bleiben, wie sie sind. Ein Plugin für ViceHook.",
+        "es": "Te deja correr y esprintar en hoteles, tiendas y otros lugares donde el juego solo te deja andar. Los paseos que forman parte de una misión no cambian. Un plugin para ViceHook.",
+        "pt": "Deixa você correr em hotéis, lojas e outros lugares onde o jogo só deixa andar. As caminhadas que fazem parte de uma missão ficam como são. Um plugin para o ViceHook.",
+        "ru": "Позволяет бегать в отелях, магазинах и других местах, где игра даёт только ходить шагом. Прогулки, которые входят в миссию, остаются как есть. Плагин для ViceHook."
+      },
+      "waits": "source",
+      "needs": ["ViceHook.dll"],
+      "assets": [
+        {
+          "name": "NoMoreForcedWalk-1.1.0.zip",
+          "url": "https://github.com/KRTBRT/NoMoreForcedWalk/releases/download/v1.1.0/NoMoreForcedWalk-1.1.0.zip",
+          "size": 77612,
+          "sha256": "pending",
+          "files": [{ "from": "NoMoreForcedWalk.asi", "to": "NoMoreForcedWalk.asi" }]
+        }
+      ]
+    },
+    {
+      "id": "cop-blips",
+      "name": "VI-CopBlips",
+      "author": "IkBrian",
+      "kind": "driving",
+      "version": "v1.1.0",
+      "repo": "https://github.com/IkBrian/VI-CopBlips",
+      "licence": "MIT",
+      "pitch": {
+        "en": "The police near you on the minimap",
+        "fr": "La police proche de toi sur la mini-carte",
+        "de": "Die Polizei in der Nähe auf der Minikarte",
+        "es": "La policía cercana en el minimapa",
+        "pt": "A polícia por perto no minimapa",
+        "ru": "Полиция рядом с вами на мини-карте"
+      },
+      "description": {
+        "en": "Shows the police near you on the minimap: dots that flash red and blue, with a bigger one for a patrol car. A plugin for ViceHook, with nothing to set.",
+        "fr": "Montre la police proche de toi sur la mini-carte : des points qui clignotent en rouge et bleu, un plus gros pour une voiture de patrouille. Un plugin pour ViceHook, sans rien à régler.",
+        "de": "Zeigt die Polizei in Ihrer Nähe auf der Minikarte: Punkte, die rot und blau blinken, ein größerer für einen Streifenwagen. Ein Plugin für ViceHook, ohne Einstellungen.",
+        "es": "Muestra en el minimapa a la policía que tienes cerca: puntos que parpadean en rojo y azul, uno más grande para un coche patrulla. Un plugin para ViceHook, sin nada que ajustar.",
+        "pt": "Mostra no minimapa a polícia perto de você: pontos que piscam em vermelho e azul, um maior para uma viatura. Um plugin para o ViceHook, sem nada para ajustar.",
+        "ru": "Показывает на мини-карте полицию рядом с вами: точки мигают красным и синим, для патрульной машины точка крупнее. Плагин для ViceHook, настраивать нечего."
+      },
+      "waits": "source",
+      "needs": ["ViceHook.dll"],
+      "assets": [
+        {
+          "name": "VI-CopBlips.asi",
+          "url": "https://github.com/IkBrian/VI-CopBlips/releases/download/v1.1.0/VI-CopBlips.asi",
+          "size": 146944,
+          "sha256": "pending",
+          "to": "VI-CopBlips.asi"
+        }
+      ]
+    },
+    {
+      "id": "volume-tiers",
+      "name": "VolumeTiers",
+      "author": "realdegrees",
+      "kind": "sound",
+      "version": "v1.0.0",
+      "repo": "https://github.com/realdegrees/VolumeTiers",
+      "licence": "MIT",
+      "pitch": {
+        "en": "Three volumes for the car radio",
+        "fr": "Trois volumes pour l’autoradio",
+        "de": "Drei Lautstärken für das Autoradio",
+        "es": "Tres volúmenes para la radio del coche",
+        "pt": "Três volumes para o rádio do carro",
+        "ru": "Три уровня громкости для автомагнитолы"
+      },
+      "description": {
+        "en": "Adds the game's own Volume button (low, medium, high) to the radio wheel in cars and with headphones, where the game leaves it out. A plugin for ViceHook.",
+        "fr": "Ajoute le bouton Volume du jeu (faible, moyen, fort) à la roue des radios en voiture et au casque, là où le jeu ne le propose pas. Un plugin pour ViceHook.",
+        "de": "Fügt dem Radiorad im Auto und mit Kopfhörern die spieleigene Lautstärketaste (leise, mittel, laut) hinzu, wo das Spiel sie weglässt. Ein Plugin für ViceHook.",
+        "es": "Añade el botón de volumen del propio juego (bajo, medio, alto) a la rueda de radios en el coche y con auriculares, donde el juego no lo ofrece. Un plugin para ViceHook.",
+        "pt": "Adiciona o botão de volume do próprio jogo (baixo, médio, alto) à roda de rádios no carro e com fones, onde o jogo não o oferece. Um plugin para o ViceHook.",
+        "ru": "Добавляет игровую кнопку громкости (тихо, средне, громко) в колесо радио в машине и в наушниках, где игра её не даёт. Плагин для ViceHook."
+      },
+      "waits": "source",
+      "needs": ["ViceHook.dll"],
+      "assets": [
+        {
+          "name": "VolumeTiers.asi",
+          "url": "https://github.com/realdegrees/VolumeTiers/releases/download/v1.0.0/VolumeTiers.asi",
+          "size": 121344,
+          "sha256": "pending",
+          "to": "VolumeTiers.asi"
+        }
+      ]
+    },
+    {
+      "id": "nofilter",
+      "name": "No Filter",
+      "author": "keiranross",
+      "kind": "picture",
+      "version": "v1.2.0",
+      "repo": "https://github.com/keiranross/nofilter",
+      "licence": "GPL-3.0",
+      "pitch": {
+        "en": "The city without its warm tint nor dark edges",
+        "fr": "La ville sans teinte chaude ni bords sombres",
+        "de": "Die Stadt ohne warmen Farbstich und dunkle Ränder",
+        "es": "La ciudad sin tinte cálido ni bordes oscuros",
+        "pt": "A cidade sem tom quente nem bordas escuras",
+        "ru": "Город без тёплого оттенка и тёмных краёв"
+      },
+      "description": {
+        "en": "Takes off the game's warm tint and its dark edges (Mandy's F1 can take off the edges by itself). U shows the game's own picture to compare; the choices are at the top of scripts\\nofilter.luau. A script for ViceHook.",
+        "fr": "Enlève la teinte chaude du jeu et ses bords sombres (le F1 de Mandy sait déjà enlever les bords). U montre l’image du jeu pour comparer ; les choix sont en haut de scripts\\nofilter.luau. Un script pour ViceHook.",
+        "de": "Nimmt den warmen Farbton und die dunklen Ränder des Spiels weg (die Ränder kann auch Mandys F1 entfernen). U zeigt zum Vergleich das Bild des Spiels; die Einstellungen stehen oben in scripts\\nofilter.luau. Ein Skript für ViceHook.",
+        "es": "Quita el tono cálido del juego y sus bordes oscuros (el F1 de Mandy ya puede quitar los bordes). U muestra la imagen del juego para comparar; las opciones están al principio de scripts\\nofilter.luau. Un script para ViceHook.",
+        "pt": "Tira o tom quente do jogo e as bordas escuras (o F1 do Mandy já consegue tirar as bordas). U mostra a imagem do jogo para comparar; as opções ficam no começo de scripts\\nofilter.luau. Um script para o ViceHook.",
+        "ru": "Убирает тёплый оттенок игры и тёмные края (края умеет убирать и F1 в Mandy). U показывает картинку игры для сравнения; настройки — в начале scripts\\nofilter.luau. Скрипт для ViceHook."
+      },
+      "key": "U",
+      "keys": ["U"],
+      "tried": "2.2.0",
+      "needs": ["ViceHook.dll", "ViceLuau.asi"],
+      "assets": [
+        {
+          "name": "nofilter.luau",
+          "url": "https://github.com/keiranross/nofilter/releases/download/v1.2.0/nofilter.luau",
+          "size": 12949,
+          "sha256": "6e7ef3c4aba4f4e163f59cda0ee1a5ab49bef0a8e571a582aec1d8a4f8ce3494",
+          "to": "scripts/nofilter.luau"
+        }
+      ]
+    },
+    {
+      "id": "x3inferno",
+      "name": "x3Inferno",
+      "author": "Alexr03",
+      "kind": "world",
+      "version": "v0.1.0",
+      "repo": "https://github.com/Alexr03/x3Inferno",
+      "licence": "MIT",
+      "pitch": {
+        "en": "A crashed plane burns and smokes for minutes",
+        "fr": "Un avion écrasé brûle et fume pendant des minutes",
+        "de": "Abgestürzte Flugzeuge brennen und qualmen minutenlang",
+        "es": "Un avión estrellado arde y humea durante minutos",
+        "pt": "Um avião que cai queima e solta fumaça por minutos",
+        "ru": "Упавший самолёт горит и дымит несколько минут"
+      },
+      "description": {
+        "en": "A plane or a helicopter that crashes leaves a fire on the ground and a column of black smoke seen from far away, in place of a fireball gone in two seconds. How long and how large is set in its menu, on F2 (set by the launcher); its last line blows up a plane near you, to see it.",
+        "fr": "Un avion ou un hélicoptère qui s’écrase laisse un feu au sol et une colonne de fumée noire visible de loin, au lieu d’une boule de feu de deux secondes. La durée et la taille se règlent dans son menu, avec F2 (mise par le launcher) ; sa dernière ligne fait exploser un avion près de toi, pour voir l’effet.",
+        "de": "Ein abgestürztes Flugzeug oder ein Hubschrauber hinterlässt ein Feuer am Boden und eine schwarze, weithin sichtbare Rauchsäule statt eines Feuerballs von zwei Sekunden. Dauer und Größe stellen Sie im Menü ein, mit F2 (vom Launcher gesetzt); die letzte Zeile sprengt ein Flugzeug in Ihrer Nähe, zum Ansehen.",
+        "es": "Un avión o un helicóptero que se estrella deja fuego en el suelo y una columna de humo negro que se ve de lejos, en vez de una bola de fuego de dos segundos. La duración y el tamaño se ajustan en su menú, con F2 (puesta por el launcher); la última línea hace explotar un avión cerca de ti, para verlo.",
+        "pt": "Um avião ou helicóptero que cai deixa fogo no chão e uma coluna de fumaça preta vista de longe, no lugar de uma bola de fogo de dois segundos. A duração e o tamanho são ajustados no menu dele, com F2 (definida pelo launcher); a última linha explode um avião perto de você, para ver o efeito.",
+        "ru": "Упавший самолёт или вертолёт оставляет пожар на земле и столб чёрного дыма, видный издалека, вместо огненного шара на две секунды. Длительность и размер настраиваются в его меню по F2 (её поставил лаунчер); последняя строка взрывает самолёт рядом с вами: посмотреть, как это выглядит."
+      },
+      "key": "F2",
+      "keys": ["F2"],
+      "waits": "trial",
+      "needs": [],
+      "settings": [
+        { "to": "x3inferno.ini", "text": "; Written by Mandy's launcher: Insert is the key that loads ViceHook's plugins again. 113 is F2.\n[x3inferno]\nopen_key = 113\n" }
+      ],
+      "assets": [
+        {
+          "name": "x3Inferno-v0.1.0.zip",
+          "url": "https://github.com/Alexr03/x3Inferno/releases/download/v0.1.0/x3Inferno-v0.1.0.zip",
+          "size": 120228,
+          "sha256": "pending",
+          "files": [{ "from": "x3Inferno.dll", "to": "x3Inferno.dll" }]
+        }
+      ]
+    },
+    {
+      "id": "vi-presence",
+      "name": "VI-Presence",
+      "author": "IkBrian",
+      "kind": "comfort",
+      "version": "v1.6.0",
+      "repo": "https://github.com/IkBrian/VI-Presence",
+      "licence": "MIT",
+      "pitch": {
+        "en": "Shows on Discord where you are and what you drive",
+        "fr": "Montre sur Discord où tu es et ce que tu conduis",
+        "de": "Zeigt auf Discord, wo Sie sind und was Sie fahren",
+        "es": "Muestra en Discord dónde estás y qué conduces",
+        "pt": "Mostra no Discord onde você está e o que dirige",
+        "ru": "Показывает в Discord, где вы и на чём едете"
+      },
+      "description": {
+        "en": "Your Discord profile shows the part of the city you are in, your vehicle, the weather or the mission. F12 opens its settings: you choose what is shown, and one style never tells where you are. It also puts a button to its own page on your profile; empty Button1Label in VI-Presence.ini to take it away. It only reads the game, and asks GitHub once per start whether a newer version is out.",
+        "fr": "Ton profil Discord montre le quartier où tu es, ton véhicule, la météo ou la mission. F12 ouvre ses réglages : tu choisis ce qui s’affiche, et un style ne dit jamais où tu es. Il pose aussi sur ton profil un bouton vers sa propre page ; vide Button1Label dans VI-Presence.ini pour l’enlever. Il ne fait que lire le jeu, et demande à GitHub une fois par démarrage s’il existe une version plus récente.",
+        "de": "Ihr Discord-Profil zeigt den Stadtteil, Ihr Fahrzeug, das Wetter oder die Mission. F12 öffnet die Einstellungen: Sie wählen, was angezeigt wird, und ein Stil verrät nie, wo Sie sind. Die Mod setzt auch einen Knopf zu ihrer eigenen Seite in Ihr Profil; leeren Sie Button1Label in VI-Presence.ini, um ihn zu entfernen. Sie liest das Spiel nur und fragt GitHub einmal pro Start nach einer neueren Version.",
+        "es": "Tu perfil de Discord muestra el barrio donde estás, tu vehículo, el clima o la misión. F12 abre sus ajustes: tú eliges qué se muestra, y un estilo nunca dice dónde estás. También pone en tu perfil un botón hacia su propia página; vacía Button1Label en VI-Presence.ini para quitarlo. Solo lee el juego, y pregunta a GitHub una vez por inicio si hay una versión más reciente.",
+        "pt": "Seu perfil do Discord mostra o bairro onde você está, seu veículo, o clima ou a missão. F12 abre as configurações: você escolhe o que aparece, e um estilo nunca diz onde você está. Ele também põe no seu perfil um botão para a própria página; esvazie Button1Label em VI-Presence.ini para tirá-lo. Ele só lê o jogo, e pergunta ao GitHub uma vez por início se há uma versão mais nova.",
+        "ru": "В профиле Discord видны район, ваш транспорт, погода или задание. F12 открывает настройки: вы сами выбираете, что показывать, а один из стилей никогда не выдаёт, где вы. Ещё мод добавляет в профиль кнопку на свою страницу; очистите Button1Label в VI-Presence.ini, чтобы её убрать. Он только читает игру и раз за запуск спрашивает у GitHub, нет ли новой версии."
+      },
+      "key": "F12",
+      "keys": ["F12"],
+      "waits": "trial",
+      "needs": [],
+      "assets": [
+        {
+          "name": "VI-Presence.dll",
+          "url": "https://github.com/IkBrian/VI-Presence/releases/download/v1.6.0/VI-Presence.dll",
+          "size": 1990656,
+          "sha256": "pending",
+          "to": "VI-Presence.dll"
+        }
+      ]
+    },
+    {
+      "id": "gyro-aim",
+      "name": "gVIro Aim",
+      "author": "SixEyedVixen",
+      "kind": "comfort",
+      "version": "v0.3.0",
+      "repo": "https://github.com/SixEyedVixen/gVIro-Aim",
+      "licence": "GPL-3.0",
+      "pitch": {
+        "en": "Aim by moving your controller",
+        "fr": "Vise en bougeant ta manette",
+        "de": "Zielen durch Bewegen des Controllers",
+        "es": "Apunta moviendo el mando",
+        "pt": "Mire movendo o controle",
+        "ru": "Целитесь, наклоняя геймпад"
+      },
+      "description": {
+        "en": "Aim by tilting a controller that has motion sensors: DualSense, DualShock 4, Switch Pro and others. It works while you aim. It can also steer a car, but only with a controller the PC sees as an Xbox one (Steam Input or DS4Windows do that). The End key opens its settings (set by the launcher).",
+        "fr": "Vise en inclinant une manette à capteurs de mouvement : DualSense, DualShock 4, Switch Pro et d’autres. Ça marche pendant que tu vises. Elle peut aussi servir de volant, mais seulement si le PC la voit comme une manette Xbox (Steam Input ou DS4Windows le font). Fin ouvre ses réglages (touche mise par le launcher).",
+        "de": "Zielen Sie, indem Sie einen Controller mit Bewegungssensoren neigen: DualSense, DualShock 4, Switch Pro und andere. Es wirkt, während Sie zielen. Er kann im Auto auch lenken, aber nur, wenn der PC ihn als Xbox-Controller sieht (Steam Input oder DS4Windows machen das). Ende öffnet die Einstellungen (vom Launcher gesetzt).",
+        "es": "Apunta inclinando un mando con sensores de movimiento: DualSense, DualShock 4, Switch Pro y otros. Funciona mientras apuntas. También puede servir de volante, pero solo si el PC lo ve como un mando de Xbox (Steam Input o DS4Windows lo hacen). Fin abre sus ajustes (tecla puesta por el launcher).",
+        "pt": "Mire inclinando um controle com sensores de movimento: DualSense, DualShock 4, Switch Pro e outros. Funciona enquanto você mira. Também pode servir de volante, mas só se o PC o vê como um controle de Xbox (Steam Input ou DS4Windows fazem isso). End abre as configurações (tecla definida pelo launcher).",
+        "ru": "Целитесь, наклоняя геймпад с датчиками движения: DualSense, DualShock 4, Switch Pro и другие. Работает во время прицеливания. В машине он может заменить руль, но только если ПК видит его как геймпад Xbox (это делают Steam Input или DS4Windows). Настройки открывает End (её поставил лаунчер)."
+      },
+      "key": "End",
+      "keys": ["End"],
+      "waits": "trial",
+      "needs": [],
+      "settings": [
+        { "to": "GyroAim.ini", "text": "# Written by Mandy's launcher: F4 is the key of Mandy's own trainer, and it is the launcher that updates this mod.\nmenu_key = End\ncheck_updates = false\n" }
+      ],
+      "assets": [
+        {
+          "name": "GyroAim-v0.3.0-win64.zip",
+          "url": "https://github.com/SixEyedVixen/gVIro-Aim/releases/download/v0.3.0/GyroAim-v0.3.0-win64.zip",
+          "size": 349161,
+          "sha256": "pending",
+          "files": [{ "from": "GyroAim.dll", "to": "GyroAim.dll" }]
+        }
+      ]
+    },
+    {
+      "id": "damage-received",
+      "name": "Damage Received Modifier",
+      "author": "Senescento",
+      "kind": "comfort",
+      "version": "1.0.0",
+      "repo": "https://github.com/Senescento/VI-DamageReceivedModifier",
+      "licence": "MIT",
+      "pitch": {
+        "en": "Hits hurt more, for a harder game",
+        "fr": "Les coups font plus mal, pour un jeu plus dur",
+        "de": "Treffer schmerzen mehr, für ein schwereres Spiel",
+        "es": "Los golpes duelen más, para un juego más difícil",
+        "pt": "Os golpes doem mais, para um jogo mais difícil",
+        "ru": "Удары больнее, а игра сложнее"
+      },
+      "description": {
+        "en": "Bullets, crashes and falls hurt you more, each by its own percentage: the game gets harder and nothing else changes. Page Up turns it on and off, Page Down keeps the extra damage from killing you. All of it is set in DamageReceivedModifier.ini. A plugin for ViceHook.",
+        "fr": "Les balles, les accidents et les chutes te font plus mal, chacun avec son pourcentage : le jeu devient plus dur et rien d’autre ne change. Page précédente l’allume ou l’éteint, Page suivante empêche ces dégâts en plus de te tuer. Tout se règle dans DamageReceivedModifier.ini. Un plugin pour ViceHook.",
+        "de": "Kugeln, Unfälle und Stürze schmerzen mehr, jeweils mit eigenem Prozentsatz: Das Spiel wird schwerer, sonst ändert sich nichts. Bild auf schaltet es ein und aus, Bild ab verhindert, dass der zusätzliche Schaden Sie tötet. Alles steht in DamageReceivedModifier.ini. Ein Plugin für ViceHook.",
+        "es": "Las balas, los choques y las caídas te hacen más daño, cada uno con su porcentaje: el juego es más difícil y nada más cambia. Re Pág lo activa y lo desactiva, Av Pág evita que ese daño extra te mate. Todo se ajusta en DamageReceivedModifier.ini. Un plugin para ViceHook.",
+        "pt": "Balas, batidas e quedas machucam mais, cada uma com sua porcentagem: o jogo fica mais difícil e nada mais muda. Page Up liga e desliga, Page Down impede que o dano extra mate você. Tudo é ajustado em DamageReceivedModifier.ini. Um plugin para o ViceHook.",
+        "ru": "Пули, аварии и падения ранят сильнее, у каждого свой процент: игра становится сложнее, а остальное не меняется. Page Up включает и выключает мод, Page Down не даёт добавочному урону вас убить. Всё настраивается в DamageReceivedModifier.ini. Плагин для ViceHook."
+      },
+      "key": "PageUp",
+      "keys": ["PageUp", "PageDown"],
+      "waits": "source",
+      "needs": ["ViceHook.dll"],
+      "assets": [
+        {
+          "name": "VI-DamageReceivedModifier.1.0.0.zip",
+          "url": "https://github.com/Senescento/VI-DamageReceivedModifier/releases/download/1.0.0/VI-DamageReceivedModifier.1.0.0.zip",
+          "size": 92529,
+          "sha256": "pending",
+          "files": [
+            { "from": "DamageReceivedModifier.asi", "to": "DamageReceivedModifier.asi" },
+            { "from": "DamageReceivedModifier.ini", "to": "DamageReceivedModifier.ini" }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "vi-sealevel",
+      "name": "VI-SeaLevel",
+      "author": "IkBrian",
+      "kind": "world",
+      "version": "v1.0.0",
+      "repo": "https://github.com/IkBrian/VI-SeaLevel",
+      "licence": "MIT",
+      "pitch": {
+        "en": "Flood the streets, or drain the sea and walk its bed",
+        "fr": "Inonde les rues, ou vide la mer pour marcher au fond",
+        "de": "Straßen fluten oder auf dem Meeresgrund gehen",
+        "es": "Inunda las calles, o vacía el mar y camina por el fondo",
+        "pt": "Inunde as ruas, ou esvazie o mar e ande pelo fundo",
+        "ru": "Затопите улицы или осушите море и пройдитесь по дну"
+      },
+      "description": {
+        "en": "Raise the sea until the streets are under water, or lower it to walk on the seabed. The water can creep up like a real flood. F9 opens its menu (set by the launcher). Nothing goes into your save: set the normal level and all is as before. Only the area around you floods.",
+        "fr": "Monte la mer jusqu’à noyer les rues, ou descends-la pour marcher sur le fond. L’eau peut grimper peu à peu, comme une vraie crue. F9 ouvre son menu (touche mise par le launcher). Rien n’entre dans ta sauvegarde : remets le niveau normal et tout redevient comme avant. Seule la zone autour de toi est inondée.",
+        "de": "Heben Sie das Meer, bis die Straßen unter Wasser stehen, oder senken Sie es und gehen Sie über den Meeresgrund. Das Wasser kann langsam steigen wie bei einer echten Flut. F9 öffnet das Menü (vom Launcher gesetzt). Nichts landet im Spielstand: Normaler Pegel, und alles ist wie vorher. Nur Ihre Umgebung wird geflutet.",
+        "es": "Sube el mar hasta cubrir las calles, o bájalo para caminar por el fondo. El agua puede subir poco a poco, como una crecida de verdad. F9 abre su menú (tecla puesta por el launcher). Nada entra en tu partida: vuelve al nivel normal y todo queda como antes. Solo se inunda la zona que te rodea.",
+        "pt": "Suba o mar até cobrir as ruas, ou baixe-o para andar pelo fundo. A água pode subir aos poucos, como uma enchente de verdade. F9 abre o menu (tecla definida pelo launcher). Nada entra no seu save: volte ao nível normal e tudo fica como antes. Só a área ao seu redor é inundada.",
+        "ru": "Поднимите море, пока улицы не уйдут под воду, или опустите и гуляйте по дну. Вода может прибывать понемногу, как при настоящем наводнении. Меню открывает F9 (её поставил лаунчер). В сохранение ничего не попадает: верните обычный уровень, и всё станет как раньше. Затапливается только местность вокруг вас."
+      },
+      "key": "F9",
+      "keys": ["F9"],
+      "waits": "source",
+      "needs": [],
+      "settings": [
+        { "to": "VI-SeaLevel.ini", "text": "; Written by Mandy's launcher: F8 is a key of Mandy.\nmenu_key = F9\n" }
+      ],
+      "assets": [
+        {
+          "name": "VI-SeaLevel.dll",
+          "url": "https://github.com/IkBrian/VI-SeaLevel/releases/download/v1.0.0/VI-SeaLevel.dll",
+          "size": 1888256,
+          "sha256": "pending",
+          "to": "VI-SeaLevel.dll"
+        }
+      ]
+    },
+    {
+      "id": "radio-wheel",
+      "name": "Radio Wheel",
+      "author": "qub3d2",
+      "kind": "sound",
+      "version": "v0.12.1",
+      "repo": "https://github.com/qub3d2/gta6-radio-wheel",
+      "licence": "MIT",
+      "pitch": {
+        "en": "Every station on one wheel, with the song playing",
+        "fr": "Toutes les radios sur une roue, avec le titre en cours",
+        "de": "Alle Sender auf einem Rad, mit dem laufenden Titel",
+        "es": "Todas las emisoras en una rueda, con la canción actual",
+        "pt": "Todas as estações numa roda, com a música atual",
+        "ru": "Все станции на одном колесе, с названием песни"
+      },
+      "description": {
+        "en": "Hold N (set by the launcher), or D-pad Left on a controller, point at a station and let go: they are all on one wheel, with the song and the artist. You can order them, keep favorites and go on with your podcasts. The game's logos do not come with it: named badges take their place. A plugin for ViceHook.",
+        "fr": "Maintiens N (mise par le launcher), ou la croix à gauche sur la manette, montre une station et relâche : elles sont toutes sur une roue, avec le titre et l’artiste. Tu peux les ranger, garder tes préférées et reprendre tes podcasts. Les logos du jeu ne sont pas fournis : des pastilles avec le nom les remplacent. Un plugin pour ViceHook.",
+        "de": "Halten Sie N (vom Launcher gesetzt) oder das Steuerkreuz links gedrückt, zeigen Sie auf einen Sender und lassen Sie los: Alle liegen auf einem Rad, mit Titel und Interpret. Sie können sie ordnen, Favoriten merken und Podcasts fortsetzen. Die Logos des Spiels sind nicht dabei: Plaketten mit Namen ersetzen sie. Ein Plugin für ViceHook.",
+        "es": "Mantén N (puesta por el launcher), o la cruceta a la izquierda en el mando, señala una emisora y suelta: están todas en una rueda, con la canción y el artista. Puedes ordenarlas, guardar favoritas y seguir tus podcasts. Los logos del juego no vienen incluidos: los sustituyen insignias con el nombre. Un plugin para ViceHook.",
+        "pt": "Segure N (definida pelo launcher), ou o direcional para a esquerda no controle, aponte uma estação e solte: todas ficam numa roda, com a música e o artista. Você pode ordenar, guardar favoritas e continuar seus podcasts. Os logos do jogo não vêm junto: emblemas com o nome ficam no lugar. Um plugin para o ViceHook.",
+        "ru": "Удерживайте N (её поставил лаунчер) или крестовину влево, укажите станцию и отпустите: все они на одном колесе, с песней и исполнителем. Их можно расставить по порядку, отметить любимые и дослушать подкасты. Логотипов игры в комплекте нет: вместо них значки с названием. Плагин для ViceHook."
+      },
+      "key": "N",
+      "keys": ["N"],
+      "waits": "source",
+      "needs": ["ViceHook.dll"],
+      "settings": [
+        { "to": "RadioWheel.ini", "text": "; Written by Mandy's launcher: Z is a control of the game, and forward on an AZERTY keyboard.\n[RadioWheel]\nKey=N\n" }
+      ],
+      "assets": [
+        {
+          "name": "RadioWheel-v0.12.1.zip",
+          "url": "https://github.com/qub3d2/gta6-radio-wheel/releases/download/v0.12.1/RadioWheel-v0.12.1.zip",
+          "size": 331423,
+          "sha256": "pending",
+          "files": [
+            { "from": "RadioWheel.asi", "to": "RadioWheel.asi" },
+            { "from": "RadioWheel/", "to": "RadioWheel/" }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "shiftworks",
+      "name": "Leonida ShiftWorks",
+      "author": "CarbonatedSnot",
+      "kind": "driving",
+      "version": "v0.9.2",
+      "repo": "https://github.com/CarbonatedSnot/Leonida-Shiftworks",
+      "licence": "MIT",
+      "pitch": {
+        "en": "Shift gears yourself, clutch included",
+        "fr": "Passe les vitesses toi-même, embrayage compris",
+        "de": "Selbst schalten, mit Kupplung",
+        "es": "Cambia de marcha tú mismo, con embrague",
+        "pt": "Troque as marchas você mesmo, com embreagem",
+        "ru": "Переключайте передачи сами, со сцеплением"
+      },
+      "description": {
+        "en": "A manual gearbox: gears, clutch, reverse, and an engine that stalls when you get it wrong. M, or L3 on a controller, takes over in a car. On the keyboard it also reads T, G, R, F6, F8, Delete and Page Up / Page Down: change them in its settings (F6), or play it with a controller. For those who love to drive: read its page first. A plugin for ViceHook.",
+        "fr": "Une boîte manuelle : rapports, embrayage, marche arrière, et un moteur qui cale quand tu te rates. M, ou L3 sur la manette, prend la main dans une voiture. Au clavier, il prend aussi T, G, R, F6, F8, Suppr et Page préc. / Page suiv. : change-les dans ses réglages (F6), ou joue à la manette. Pour ceux qui aiment conduire : lis d’abord sa page. Un plugin pour ViceHook.",
+        "de": "Ein Schaltgetriebe: Gänge, Kupplung, Rückwärtsgang und ein Motor, der bei Fehlern abstirbt. M oder L3 am Controller übernimmt im Auto. Auf der Tastatur liest die Mod auch T, G, R, F6, F8, Entf und Bild auf / Bild ab: Ändern Sie sie in ihren Einstellungen (F6) oder spielen Sie mit Controller. Für alle, die gern fahren: Lesen Sie zuerst ihre Seite. Ein Plugin für ViceHook.",
+        "es": "Una caja manual: marchas, embrague, marcha atrás y un motor que se cala si te equivocas. M, o L3 en el mando, toma el control en un coche. En el teclado también usa T, G, R, F6, F8, Supr y Re Pág / Av Pág: cámbialas en sus ajustes (F6) o juega con mando. Para quien disfruta conduciendo: lee antes su página. Un plugin para ViceHook.",
+        "pt": "Um câmbio manual: marchas, embreagem, ré e um motor que morre quando você erra. M, ou L3 no controle, assume num carro. No teclado ele também usa T, G, R, F6, F8, Delete e Page Up / Page Down: mude-as nas configurações dele (F6) ou jogue com controle. Para quem gosta de dirigir: leia antes a página dele. Um plugin para o ViceHook.",
+        "ru": "Механическая коробка: передачи, сцепление, задний ход и мотор, который глохнет при ошибке. M или L3 на геймпаде включает её в машине. На клавиатуре мод читает ещё T, G, R, F6, F8, Delete и Page Up / Page Down: смените их в его настройках (F6) или играйте на геймпаде. Для тех, кто любит водить: сначала прочтите страницу мода. Плагин для ViceHook."
+      },
+      "key": "M, F6",
+      "keys": ["M", "T", "G", "R", "Ctrl", "F6", "F8", "Home", "Delete", "PageUp", "PageDown"],
+      "waits": "source",
+      "needs": ["ViceHook.dll"],
+      "assets": [
+        {
+          "name": "ShiftWorks.asi",
+          "url": "https://github.com/CarbonatedSnot/Leonida-Shiftworks/releases/download/v0.9.2/ShiftWorks.asi",
+          "size": 419840,
+          "sha256": "pending",
+          "to": "ShiftWorks.asi"
+        }
+      ]
+    },
+    {
+      "id": "simple-camera",
+      "name": "Simple Camera",
+      "author": "crxhvrd",
+      "kind": "camera",
+      "version": "v0.5.1",
+      "repo": "https://github.com/crxhvrd/simplecameraVI",
+      "licence": "MIT",
+      "pitch": {
+        "en": "Film your scenes: free camera, slow motion, set paths",
+        "fr": "Filme tes scènes : caméra libre, ralenti, trajets réglés",
+        "de": "Szenen filmen: freie Kamera, Zeitlupe, feste Fahrten",
+        "es": "Graba tus escenas: cámara libre, cámara lenta, recorridos",
+        "pt": "Filme suas cenas: câmera livre, câmera lenta, trajetos",
+        "ru": "Снимайте сцены: свободная камера, замедление, пролёты"
+      },
+      "description": {
+        "en": "A free camera for pictures and films: slow motion, the hour and the weather you want, points the camera passes through, and a car that drives your lap again before the lens. The Delete key opens its menu (set by the launcher). It can also use an Android phone as a camera, which opens a port on your PC (8790): the launcher leaves that off, its menu turns it on. A plugin for ViceHook.",
+        "fr": "Une caméra libre pour les photos et les films : ralenti, heure et météo de ton choix, points par lesquels la caméra passe, et une voiture qui refait ton trajet devant l’objectif. Suppr ouvre son menu (touche mise par le launcher). Elle peut aussi se servir d’un téléphone Android comme caméra, ce qui ouvre un port sur ton PC (8790) : le launcher laisse ça éteint, son menu l’allume. Un plugin pour ViceHook.",
+        "de": "Eine freie Kamera für Fotos und Filme: Zeitlupe, Uhrzeit und Wetter nach Wahl, Punkte, die die Kamera abfährt, und ein Auto, das Ihre Fahrt vor der Linse wiederholt. Entf öffnet das Menü (vom Launcher gesetzt). Ein Android-Telefon kann als Kamera dienen, was einen Port auf Ihrem PC öffnet (8790): Der Launcher lässt das aus, das Menü schaltet es ein. Ein Plugin für ViceHook.",
+        "es": "Una cámara libre para fotos y vídeos: cámara lenta, la hora y el clima que quieras, puntos por los que pasa la cámara, y un coche que repite tu recorrido ante el objetivo. Supr abre su menú (tecla puesta por el launcher). También puede usar un teléfono Android como cámara, lo que abre un puerto en tu PC (8790): el launcher lo deja apagado, su menú lo enciende. Un plugin para ViceHook.",
+        "pt": "Uma câmera livre para fotos e filmes: câmera lenta, a hora e o clima que você quiser, pontos por onde a câmera passa, e um carro que refaz seu trajeto diante da lente. Delete abre o menu (tecla definida pelo launcher). Ela também pode usar um telefone Android como câmera, o que abre uma porta no seu PC (8790): o launcher deixa isso desligado, o menu dela liga. Um plugin para o ViceHook.",
+        "ru": "Свободная камера для снимков и видео: замедление, нужные время и погода, точки, через которые проходит камера, и машина, повторяющая ваш путь перед объективом. Меню открывает Delete (её поставил лаунчер). Камерой может служить и телефон на Android, но это открывает на ПК порт (8790): лаунчер оставляет это выключенным, включается в меню мода. Плагин для ViceHook."
+      },
+      "key": "Delete",
+      "keys": ["Delete"],
+      "waits": "source",
+      "needs": ["ViceHook.dll"],
+      "settings": [
+        { "to": "SimpleCamera.ini", "text": "; Written by Mandy's launcher: F1 is the key of Mandy's own menu. 0x2E is Delete.\n[Keys]\nMenuKey=0x2E\n; The phone camera opens a port on this PC (8790) as soon as it is on.\n[Phone]\nEnabled=0\n" }
+      ],
+      "assets": [
+        {
+          "name": "SimpleCamera_0.5.1.zip",
+          "url": "https://github.com/crxhvrd/simplecameraVI/releases/download/v0.5.1/SimpleCamera_0.5.1.zip",
+          "size": 866412,
+          "sha256": "pending",
+          "files": [{ "from": "ViceHook/SimpleCamera.asi", "to": "SimpleCamera.asi" }]
+        }
+      ]
+    },
+    {
+      "id": "companion-pets",
+      "name": "Companion Pets: K9",
+      "author": "alborlin, Kadir Ates",
+      "kind": "world",
+      "version": "v1.3.0",
+      "repo": "https://github.com/alborlin/gta6-companion-pets",
+      "licence": "MIT",
+      "pitch": {
+        "en": "A dog that follows you, defends you and rides along",
+        "fr": "Un chien qui te suit, te défend et monte en voiture",
+        "de": "Ein Hund, der folgt, verteidigt und mitfährt",
+        "es": "Un perro que te sigue, te defiende y viaja contigo",
+        "pt": "Um cachorro que segue, defende e anda de carro com você",
+        "ru": "Собака, которая идёт за вами, защищает и ездит рядом"
+      },
+      "description": {
+        "en": "Adopt a dog: it follows you, defends you, fetches a disc, rides beside you and sleeps near your bed. F6 opens its menu, and the number pad gives the orders, so the keyboard needs one. Save before a mission: it may go for your allies. Made by alborlin from Kadir Ates's Companion Pets.",
+        "fr": "Adopte un chien : il te suit, te défend, rapporte un disque, monte à côté de toi et dort près de ton lit. F6 ouvre son menu, et le pavé numérique donne les ordres : il faut un clavier qui en a un. Sauvegarde avant une mission : il peut s’en prendre à tes alliés. Fait par alborlin, d’après Companion Pets de Kadir Ates.",
+        "de": "Adoptieren Sie einen Hund: Er folgt Ihnen, verteidigt Sie, apportiert eine Scheibe, fährt neben Ihnen mit und schläft an Ihrem Bett. F6 öffnet das Menü, Befehle gibt der Ziffernblock, die Tastatur braucht also einen. Speichern Sie vor einer Mission: Er kann Verbündete angreifen. Von alborlin, nach Companion Pets von Kadir Ates.",
+        "es": "Adopta un perro: te sigue, te defiende, te trae un disco, viaja a tu lado y duerme junto a tu cama. F6 abre su menú, y el teclado numérico da las órdenes: tu teclado debe tener uno. Guarda antes de una misión: puede atacar a tus aliados. Hecho por alborlin, a partir de Companion Pets de Kadir Ates.",
+        "pt": "Adote um cachorro: ele segue você, defende, traz um disco, anda ao seu lado no carro e dorme perto da sua cama. F6 abre o menu, e o teclado numérico dá as ordens: o seu teclado precisa ter um. Salve antes de uma missão: ele pode atacar seus aliados. Feito por alborlin, a partir do Companion Pets de Kadir Ates.",
+        "ru": "Заведите собаку: она ходит за вами, защищает, приносит диск, ездит рядом и спит у кровати. F6 открывает меню, а команды отдаются с цифрового блока, он должен быть на клавиатуре. Сохранитесь перед заданием: она может напасть на союзников. Автор — alborlin, на основе Companion Pets от Kadir Ates."
+      },
+      "key": "F6",
+      "keys": ["F6", "Mouse4", "Mouse5"],
+      "waits": "source",
+      "needs": [],
+      "assets": [
+        {
+          "name": "companion-pets.dll",
+          "url": "https://github.com/alborlin/gta6-companion-pets/releases/download/v1.3.0/companion-pets.dll",
+          "size": 854528,
+          "sha256": "pending",
+          "to": "companion-pets.dll"
         }
       ]
     }

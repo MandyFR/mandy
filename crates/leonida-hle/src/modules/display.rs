@@ -57,9 +57,10 @@ pub const INTERFACES: &[Interface] = &[
 
 type This = *const Object;
 
-/// 1: enabled (HDR10 when `LEONIDA_HDR=1` and the display is in HDR), 2: disabled (SDR).
+/// 1: enabled (HDR10 when `LEONIDA_HDR=1` and the display is in HDR), 2: disabled (SDR), which it also is once the swap
+/// chain has refused HDR10.
 extern "system" fn try_enable_hdr(_: This, preference: u32, info: *mut c_void) -> u32 {
-    if let Some([min, max, max_full]) = leonida_gpu::hdr::display_info() {
+    if let Some([min, max, max_full]) = leonida_gpu::hdr::title_display_info() {
         if !info.is_null() {
             // XDisplayHdrModeInfo: { f32 minToneMapLuminance, maxToneMapLuminance, maxFullFrameToneMapLuminance }
             // SAFETY: title-provided out struct of 3 f32s.
@@ -71,9 +72,18 @@ extern "system" fn try_enable_hdr(_: This, preference: u32, info: *mut c_void) -
         tracing::info!(preference, min, max, max_full, "HDR mode: enabled (HDR10)");
         return 1;
     }
+    if !info.is_null() {
+        // SAFETY: title-provided out struct of 3 f32s.
+        unsafe { info.cast::<[f32; 3]>().write(SDR_RANGE) };
+    }
     tracing::debug!(preference, "HDR mode: disabled (SDR presentation)");
     2
 }
+
+/// What `XDisplayHdrModeInfo` holds when HDR is declined, `[min, max, max full frame]` in nits:
+/// an SDR display's range, chosen and not measured. The title's memory was left as it was, so its
+/// tone mapping could read what stood there. Adapted from a GPL-3.0-or-later port (docs/credits.md).
+const SDR_RANGE: [f32; 3] = [0.0, 100.0, 100.0];
 
 /// Nothing launches URIs for the title: no store, browser or console app
 /// exists here, and the console's are online services.
@@ -167,3 +177,19 @@ static CAPTURE_VTABLE: Methods<6> = Methods([
     missing::<4> as *const (),    // 0x20 diagnostic clip
     take_screenshot as *const (), // 0x28
 ]);
+
+#[cfg(test)]
+mod sdr_tests {
+    use super::{SDR_RANGE, try_enable_hdr};
+
+    #[test]
+    fn declined_hdr_gives_the_title_an_sdr_range() {
+        if leonida_gpu::hdr::display_info().is_some() {
+            return; // LEONIDA_HDR=1 on an HDR display: the other way.
+        }
+        let mut out = [-1.0f32; 3];
+        assert_eq!(try_enable_hdr(std::ptr::null(), 1, out.as_mut_ptr().cast()), 2);
+        assert_eq!(out, SDR_RANGE);
+        assert_eq!(try_enable_hdr(std::ptr::null(), 1, std::ptr::null_mut()), 2);
+    }
+}

@@ -344,6 +344,45 @@ pub(crate) fn efficiency_processors() -> usize {
     })
 }
 
+/// The CPU sets of the efficiency cores the storage workers are given in play (`dstorage`,
+/// `LEONIDA_STORAGE_ECORES`): those of [`beside`] within the process's processors. None where there are none, or
+/// where the host has no CPU sets. Read once.
+fn storage_sets() -> Option<&'static [u32]> {
+    static SETS: OnceLock<Option<Vec<u32>>> = OnceLock::new();
+    SETS.get_or_init(|| {
+        let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+        let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
+        let (mut allowed, mut system) = (0usize, 0usize);
+        if get(process, &mut allowed, &mut system) == 0 {
+            return None;
+        }
+        let cores = beside(&classed_cores().ok()?, &third_level(u64::MAX), allowed as u64)?;
+        let sets = cpu_sets_of(cores).filter(|sets| sets.len() == cores.count_ones() as usize)?;
+        tracing::info!(efficiency_cores = listed(cores), "thread placement: the storage workers' in play (LEONIDA_STORAGE_ECORES)");
+        Some(sets)
+    })
+    .as_deref()
+}
+
+/// Of `cores` (class, processors) within `allowed`, a hybrid processor's efficiency cores that share a third-level
+/// cache (`caches`: size, processors) with its performance cores ([`slower_cores`]): those of a Core Ultra's system
+/// die share none, and are far slower. None with fewer than 4 of them.
+fn beside(cores: &[(u8, u64)], caches: &[(u64, u64)], allowed: u64) -> Option<u64> {
+    let near = slower_cores(cores, allowed)? & !low_power(cores, caches);
+    (near.count_ones() >= 4).then_some(near)
+}
+
+/// Whether [`storage_worker`] does anything here.
+pub(crate) fn has_storage_cores() -> bool {
+    storage_sets().is_some()
+}
+
+/// Has the calling storage worker prefer the efficiency cores (`slow`; CPU sets, no mask), or any core again.
+pub(crate) fn storage_worker(slow: bool) {
+    let Some(sets) = storage_sets() else { return };
+    select(current_thread(), if slow { sets } else { &[] });
+}
+
 /// `LEONIDA_PIPELINE_ECORES`: on unless `0`, `off` or `false`.
 fn ecores_on(value: Option<&str>) -> bool {
     !matches!(value.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("0" | "off" | "false"))
@@ -400,6 +439,23 @@ pub fn effective_frame_threads() -> usize {
     bound_to()
         .map(|m| m.count_ones() as usize)
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(8, |n| n.get()))
+}
+
+/// Whether the title's threads, the ones that make its sound and the layer's all share few processors of one kind: 16
+/// logical ones or fewer, with cores of one class. More processors leave the sound's threads room, and a hybrid
+/// processor has slower cores that take the background work. Read once; false where the host does not describe its
+/// cores.
+pub fn few_like_cores() -> bool {
+    static FEW: OnceLock<bool> = OnceLock::new();
+    *FEW.get_or_init(|| {
+        let logical = std::thread::available_parallelism().map_or(0, |n| n.get());
+        classed_cores().is_ok_and(|cores| few_alike(logical, &cores))
+    })
+}
+
+/// [`few_like_cores`] of a host with `logical` processors and these `cores` (class, processors).
+fn few_alike(logical: usize, cores: &[(u8, u64)]) -> bool {
+    (1..=16).contains(&logical) && !cores.is_empty() && !hybrid(cores)
 }
 
 /// The processors a recording thread may run on while it records a phase the frame does not wait for
@@ -635,10 +691,64 @@ fn prefer(thread: *mut c_void) {
     let Some(mask) = preferred() else { return };
     static IDS: OnceLock<Option<Vec<u32>>> = OnceLock::new();
     let Some(ids) = IDS.get_or_init(|| cpu_sets_of(mask)) else { return };
+    select(thread, ids);
+}
+
+/// The processors of `cores` (class, processors) of the fastest class within
+/// `allowed`; `None` where all are of one class, or none of them is allowed.
+fn fastest_of(cores: &[(u8, u64)], allowed: u64) -> Option<u64> {
+    let fastest = cores.iter().map(|core| core.0).max()?;
+    if cores.iter().all(|core| core.0 == fastest) {
+        return None;
+    }
+    let fast = cores.iter().filter(|core| core.0 == fastest).fold(0u64, |all, core| all | core.1) & allowed;
+    (fast != 0).then_some(fast)
+}
+
+/// [`fastest_of`] this processor for this process. Read once.
+fn fastest() -> Option<u64> {
+    static FASTEST: OnceLock<Option<u64>> = OnceLock::new();
+    *FASTEST.get_or_init(|| {
+        let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+        let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
+        let (mut allowed, mut system) = (0usize, 0usize);
+        if get(process, &mut allowed, &mut system) == 0 {
+            return None;
+        }
+        fastest_of(&classed_cores().ok()?, allowed as u64)
+    })
+}
+
+/// Whether the calling thread is on one of a hybrid processor's slower cores
+/// now; `None` where the processor has one kind of core.
+pub fn on_a_slower_core() -> Option<bool> {
+    let fast = fastest()?;
+    let now = host!("kernel32.dll", "GetCurrentProcessorNumber": extern "system" fn() -> u32)();
+    Some(now >= 64 || fast & 1 << now == 0)
+}
+
+/// Called first by a thread of the layer's that does alone, once a frame, what
+/// one of the title's own threads did, and is waited for: bound as the frame
+/// threads are where the title's threads are (`LEONIDA_CORES`); else a hybrid
+/// processor's fastest cores as a preference (CPU sets, no mask): woken for a few
+/// milliseconds a frame, such a thread may be put on a slower one
+/// ([`on_a_slower_core`]).
+pub fn short_and_waited_for() {
+    if bound_to().is_some() {
+        return frame_thread();
+    }
+    if let Some(ids) = fastest().and_then(cpu_sets_of).filter(|ids| !ids.is_empty()) {
+        select(current_thread(), &ids);
+    }
+}
+
+/// Gives `thread` the CPU sets `ids`, or with none of them its process's again.
+fn select(thread: *mut c_void, ids: &[u32]) {
     let Some(set) = crate::host::function("kernel32.dll", "SetThreadSelectedCpuSets") else { return };
     // SAFETY: the host exports it with this signature.
     let set: extern "system" fn(*mut c_void, *const u32, u32) -> i32 = unsafe { std::mem::transmute(set) };
-    if set(thread, ids.as_ptr(), ids.len() as u32) == 0 && BOUND_THREADS[2].fetch_add(1, Relaxed) == 0 {
+    let list = if ids.is_empty() { std::ptr::null() } else { ids.as_ptr() };
+    if set(thread, list, ids.len() as u32) == 0 && BOUND_THREADS[2].fetch_add(1, Relaxed) == 0 {
         tracing::warn!(
             error = %std::io::Error::last_os_error(),
             "thread placement: the host refused a thread's CPU sets; it runs where the host puts it"
@@ -779,8 +889,9 @@ fn resume_created_thread(
 }
 
 /// A title image's new thread, bound where the title's threads run (the
-/// module's text) before it runs: created suspended, bound, then let go
-/// unless the title asked for it suspended.
+/// module's text) and with nothing known of its id
+/// (`super::kernel::forget_thread`) before it runs: created suspended, bound,
+/// then let go unless the title asked for it suspended.
 pub extern "system" fn CreateThread(
     attributes: *const c_void,
     stack: usize,
@@ -790,12 +901,21 @@ pub extern "system" fn CreateThread(
     id: *mut u32,
 ) -> *mut c_void {
     let create = host!("kernel32.dll", "CreateThread": extern "system" fn(*const c_void, usize, *const c_void, *mut c_void, u32, *mut u32) -> *mut c_void);
-    if bound_to().is_none() && preferred().is_none() {
+    let fresh = super::kernel::fresh_thread_ids();
+    if !fresh && bound_to().is_none() && preferred().is_none() {
         return create(attributes, stack, start, parameter, flags, id);
     }
-    let thread = create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, id);
+    let mut new = 0;
+    let thread = create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, &mut new);
     if thread.is_null() {
         return thread;
+    }
+    if fresh {
+        super::kernel::forget_thread(new);
+    }
+    if !id.is_null() {
+        // SAFETY: the title's own room for the id.
+        unsafe { id.write_unaligned(new) };
     }
     bind(thread, Side::Title);
     if !resume_created_thread(
@@ -944,6 +1064,65 @@ pub extern "system" fn SetThreadGroupAffinity(
     }
 }
 
+/// Whether the title's calls that turn the host's wake boost off are answered
+/// and not passed on (`LEONIDA_PRIORITY_BOOST`, read once; on unless it is
+/// `0`). The title turns the boost off for its whole process at its start, the
+/// layer's threads with it: a thread woken from a wait (a fence, an event)
+/// then waits for its turn at its base priority, where any other Windows
+/// program's runs at once. On a processor that other programs kept busy the
+/// frame rate was then some 70 % of what it is with the boost (one PC;
+/// figures: `docs/environment-variables.md`). A call that asks the boost on is
+/// always passed on.
+///
+/// For the whole process, not for a list of its threads: the threads wait for
+/// each other's locks, and one that holds a lock and has no boost would be
+/// passed by those that wait for it. No boost takes a thread past the sound's
+/// mixer, which is time critical: at the top of the class already.
+/// Adapted from a GPL-3.0-or-later port (docs/credits.md).
+fn boost_kept() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| boost_kept_from(std::env::var_os(BOOST).as_deref()))
+}
+
+const BOOST: &str = "LEONIDA_PRIORITY_BOOST";
+
+/// [`boost_kept`] for the variable's value: on where it is not given or empty.
+fn boost_kept_from(value: Option<&std::ffi::OsStr>) -> bool {
+    let given = value.filter(|v| !v.to_string_lossy().trim().is_empty());
+    given.is_none_or(|v| leonida_core::switch::value_on(BOOST, Some(v)))
+}
+
+/// A title call that asks the wake boost of `what` off (`disable`) or on, with
+/// the switch at `kept`: an ask to turn it off is answered as done while it is
+/// kept, any other goes to the host by `pass`. The first few calls are said.
+fn boost_call(what: &str, disable: i32, kept: bool, pass: impl FnOnce() -> i32) -> i32 {
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    let answered = disable != 0 && kept;
+    if CALLS.fetch_add(1, Relaxed) < 4 {
+        tracing::info!(
+            what,
+            disable,
+            answered,
+            "thread placement: the title's ask about the wake boost (LEONIDA_PRIORITY_BOOST=0 passes it on)"
+        );
+    }
+    if answered { 1 } else { pass() }
+}
+
+/// The title's `SetProcessPriorityBoost` ([`boost_kept`]).
+pub extern "system" fn SetProcessPriorityBoost(process: *mut c_void, disable: i32) -> i32 {
+    boost_call("process", disable, boost_kept(), || {
+        host!("kernel32.dll", "SetProcessPriorityBoost": extern "system" fn(*mut c_void, i32) -> i32)(process, disable)
+    })
+}
+
+/// The title's `SetThreadPriorityBoost` ([`boost_kept`]).
+pub extern "system" fn SetThreadPriorityBoost(thread: *mut c_void, disable: i32) -> i32 {
+    boost_call("thread", disable, boost_kept(), || {
+        host!("kernel32.dll", "SetThreadPriorityBoost": extern "system" fn(*mut c_void, i32) -> i32)(thread, disable)
+    })
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "placement",
@@ -953,7 +1132,13 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-processtopology-*",
             "api-ms-win-core-processthreads-*",
         ],
-        exports: vec![hle_export!(SetThreadGroupAffinity), hle_export!(SetThreadAffinityMask), hle_export!(CreateThread)],
+        exports: vec![
+            hle_export!(SetThreadGroupAffinity),
+            hle_export!(SetThreadAffinityMask),
+            hle_export!(CreateThread),
+            hle_export!(SetProcessPriorityBoost),
+            hle_export!(SetThreadPriorityBoost),
+        ],
     }
 }
 
@@ -965,6 +1150,160 @@ mod tests {
     };
     use std::ffi::c_void;
     use std::ffi::OsStr;
+
+    /// The fastest class of a hybrid processor, within what the process has;
+    /// nothing on one whose cores are alike.
+    #[test]
+    fn the_fastest_cores_are_told_only_where_there_are_slower_ones() {
+        use super::fastest_of;
+        // Core Ultra 7 155H: performance cores 0-1 and 10-19 (class 2), the
+        // others of class 1.
+        let pairs = [0b11u64].into_iter().chain((0..5).map(|i| 0b11u64 << (10 + 2 * i))).map(|mask| (2u8, mask));
+        let ones = (2..10).chain(20..22).map(|i| (1u8, 1u64 << i));
+        let ultra: Vec<_> = pairs.chain(ones).collect();
+        assert_eq!(fastest_of(&ultra, u64::MAX), Some(0xF_FC03));
+        assert_eq!(fastest_of(&ultra, 0xFFF), Some(0xC03), "within the process's");
+        assert_eq!(fastest_of(&ultra, 0x3FC), None, "none of them the process's");
+        assert_eq!(fastest_of(&[(0, 0b11), (0, 0b1100)], u64::MAX), None);
+        assert_eq!(fastest_of(&[], u64::MAX), None);
+    }
+
+    /// The storage workers' cores: a Core Ultra 7 155H's eight efficiency cores, not the two of its system die, which
+    /// are of the same class under no cache of the others'.
+    #[test]
+    fn the_storage_workers_cores_are_the_efficiency_cores_beside_the_fast_ones() {
+        use super::beside;
+        let pairs = [0b11u64].into_iter().chain((0..5).map(|i| 0b11u64 << (10 + 2 * i))).map(|mask| (2u8, mask));
+        let ones = (2..10).chain(20..22).map(|i| (1u8, 1u64 << i));
+        let ultra: Vec<_> = pairs.chain(ones).collect();
+        let cache = [(24 << 20, 0xF_FFFFu64)];
+        assert_eq!(beside(&ultra, &cache, u64::MAX), Some(0x3FC));
+        assert_eq!(beside(&ultra, &cache, 0xF_FC3F), Some(0x3C), "within the process's");
+        assert_eq!(beside(&ultra, &cache, 0xF_FC1F), None, "three of them");
+        assert_eq!(beside(&[(0, 0b11), (0, 0b1100)], &cache, u64::MAX), None, "cores all alike");
+    }
+
+    /// On this processor, where it has such cores: a worker is given their CPU sets and runs on one of them, and has
+    /// none of its own after.
+    #[test]
+    fn a_storage_worker_runs_on_the_efficiency_cores_and_on_any_again() {
+        use super::{current_thread, has_storage_cores, on_a_slower_core, storage_sets, storage_worker};
+        if !has_storage_cores() {
+            return;
+        }
+        let get = crate::host::function("kernel32.dll", "GetThreadSelectedCpuSets").expect("a host with CPU sets");
+        // SAFETY: the host exports it with this signature.
+        let get: extern "system" fn(*mut c_void, *mut u32, u32, *mut u32) -> i32 = unsafe { std::mem::transmute(get) };
+        let own = move || {
+            let (mut sets, mut n) = ([0u32; 64], 0u32);
+            assert_ne!(get(current_thread(), sets.as_mut_ptr(), 64, &mut n), 0);
+            sets[..n as usize].to_vec()
+        };
+        std::thread::spawn(move || {
+            assert!(own().is_empty());
+            storage_worker(true);
+            assert_eq!(own(), storage_sets().unwrap());
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            assert_eq!(on_a_slower_core(), Some(true));
+            storage_worker(false);
+            assert!(own().is_empty());
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn few_like_cores_are_sixteen_processors_of_one_class_at_most() {
+        use super::few_alike;
+        let of = |cores: usize, class: u8| vec![(class, 0b11u64); cores];
+        // 6 and 8 cores with two threads each, 8 without.
+        assert!(few_alike(12, &of(6, 0)) && few_alike(16, &of(8, 0)) && few_alike(8, &of(8, 0)));
+        assert!(!few_alike(24, &of(12, 0)) && !few_alike(32, &of(16, 0)));
+        // 6 fast cores and 4 slower ones: 16 processors of two kinds.
+        let mixed: Vec<_> = of(6, 1).into_iter().chain(of(4, 0)).collect();
+        assert!(!few_alike(16, &mixed));
+        assert!(!few_alike(0, &of(8, 0)) && !few_alike(8, &[]));
+    }
+
+    /// The wake boost is kept unless the player says not to.
+    #[test]
+    fn the_wake_boost_is_kept_unless_the_player_says_not_to() {
+        use super::boost_kept_from;
+        let kept = |value: &str| boost_kept_from(Some(std::ffi::OsStr::new(value)));
+        assert!(boost_kept_from(None) && kept("") && kept(" "), "not given: kept");
+        assert!(kept("1") && kept("on"));
+        assert!(["0", "0 ", "off", "false", "no"].iter().all(|value| !kept(value)));
+    }
+
+    /// An ask to turn the boost off is answered as done and the host is not asked; one that turns it on always
+    /// reaches the host, and with the switch at 0 both do. What the host answers is the title's answer.
+    #[test]
+    fn only_an_ask_to_turn_the_boost_off_stays_here() {
+        let asked = |disable, kept| {
+            let mut passed = false;
+            let answer = super::boost_call("test", disable, kept, || {
+                passed = true;
+                7
+            });
+            (answer, passed)
+        };
+        assert_eq!(asked(1, true), (1, false), "answered, not passed on");
+        assert_eq!(asked(0, true), (7, true), "an ask to turn it on goes through");
+        assert_eq!([asked(1, false), asked(0, false)], [(7, true); 2], "the switch at 0: all go through");
+    }
+
+    /// One at a time for the two tests below: with the switch at 0 the first turns the whole process's boost off.
+    fn boosts() -> std::sync::MutexGuard<'static, ()> {
+        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        ONE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The title's own call, for its process, by what Windows then says of the process.
+    #[test]
+    fn the_processs_boost_stays_on_through_the_titles_ask() {
+        use super::{SetProcessPriorityBoost, boost_kept, host};
+        let _one = boosts();
+        let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+        let get = host!("kernel32.dll", "GetProcessPriorityBoost": extern "system" fn(*mut c_void, *mut i32) -> i32);
+        let is_off = || {
+            let mut off = -1;
+            assert_ne!(get(process, &mut off), 0);
+            off != 0
+        };
+        assert!(!is_off(), "a new process has it");
+        assert_eq!(SetProcessPriorityBoost(process, 1), 1);
+        assert_eq!(is_off(), !boost_kept());
+        assert_ne!(SetProcessPriorityBoost(process, 0), 0);
+        assert!(!is_off());
+    }
+
+    /// The same on a thread of its own, by what Windows then says of it.
+    #[test]
+    fn a_threads_boost_stays_on_through_the_titles_ask() {
+        use super::{SetThreadPriorityBoost, boost_call, boost_kept, current_thread, host};
+        let _one = boosts();
+        std::thread::spawn(|| {
+            let set = host!("kernel32.dll", "SetThreadPriorityBoost": extern "system" fn(*mut c_void, i32) -> i32);
+            let get = host!("kernel32.dll", "GetThreadPriorityBoost": extern "system" fn(*mut c_void, *mut i32) -> i32);
+            let is_off = || {
+                let mut off = -1;
+                assert_ne!(get(current_thread(), &mut off), 0);
+                off != 0
+            };
+            let ask = |disable, kept| boost_call("test", disable, kept, || set(current_thread(), disable));
+            assert!(!is_off(), "a new thread has it");
+            assert_eq!((ask(1, true), is_off()), (1, false));
+            assert_ne!(ask(1, false), 0);
+            assert!(is_off());
+            assert_ne!(ask(0, true), 0);
+            assert!(!is_off());
+            // The title's own call, by the switch as this process has it.
+            assert_ne!(SetThreadPriorityBoost(current_thread(), 1), 0);
+            assert_eq!(is_off(), !boost_kept());
+        })
+        .join()
+        .unwrap();
+    }
 
     /// Only `GenuineIntel` with CPUID's hybrid bit and cores of two classes
     /// or more: an AMD processor, or an Intel one of one kind, changes nothing.

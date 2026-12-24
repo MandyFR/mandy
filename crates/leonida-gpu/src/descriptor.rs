@@ -144,6 +144,19 @@ pub(crate) fn test_view_heap() -> Box<Heap> {
         start: 0, memory: None, host: Default::default(), pending: Default::default() })
 }
 
+/// `heap` is one of the title's, for the life of the process.
+#[cfg(test)]
+pub(crate) fn test_shader_visible(heap: &'static Heap) {
+    shader_heaps_change(|heaps| heaps.push((0, 0, std::ptr::from_ref(heap) as usize)));
+}
+
+/// [`unmake_reset_views`] of `heap` alone, which is in no list: the slots made
+/// null and those left.
+#[cfg(test)]
+pub(crate) fn unmake_reset_views_in(heap: &Heap, keys: &std::collections::HashSet<u64>) -> (u32, u32) {
+    heap.host().expect("a host heap").unmake_reset_views(0, 32, keys, &mut Default::default())
+}
+
 /// Shader-visible heaps by address range, for mirroring descriptor writes:
 /// start, end, heap. Changed when a heap is made or dropped, and held by
 /// [`release_dynamic`] over its use of one.
@@ -333,8 +346,9 @@ pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Dire
 /// queues settled. The list of heaps is held, so none goes meanwhile.
 pub(crate) fn unmake_reset_views(keys: &std::collections::HashSet<u64>) -> u32 {
     let Some(step) = increment(VIEWS_KIND).map(u64::from) else { return 0 };
+    let began = std::time::Instant::now();
     let mut retry = std::collections::HashSet::new();
-    let mut cleared = 0;
+    let (mut cleared, mut left) = (0, 0);
     {
         let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
         for &(start, _, heap) in heaps.iter() {
@@ -343,12 +357,75 @@ pub(crate) fn unmake_reset_views(keys: &std::collections::HashSet<u64>) -> u32 {
             if heap.desc.kind == VIEWS_KIND
                 && let Some(Some(host)) = heap.host.get()
             {
-                cleared += host.unmake_reset_views(start, step, keys, &mut retry);
+                let (done, not_yet) = host.unmake_reset_views(start, step, keys, &mut retry);
+                (cleared, left) = (cleared + done, left + not_yet);
             }
         }
     }
-    crate::poolheap::retry_views(retry);
+    crate::poolheap::retry_views(retry, cleared);
+    crate::poolheap::tried(cleared, left, began.elapsed());
     cleared
+}
+
+/// What keeps heaps of the alias pool alive among the title's view slots
+/// ([`holders`]).
+#[derive(Default)]
+pub(crate) struct Holders {
+    /// The views that expired of slots still made from them.
+    pub(crate) expired: std::collections::HashSet<u64>,
+    /// Slots of views of objects that live, of views by address, those made from
+    /// no view of the title's (dynamic slots too), and slots in use when asked.
+    pub(crate) live: usize,
+    pub(crate) placed: usize,
+    pub(crate) other: usize,
+    pub(crate) busy: usize,
+}
+
+impl Holders {
+    /// A slot made from the view numbered `key` (0: none) holds one of the heaps;
+    /// `expired` asks whether an object's view is.
+    fn note(&mut self, key: u64, expired: impl FnOnce(u32, u32) -> bool) {
+        let (i, generation) = (key as u32, (key >> 32) as u32);
+        match generation {
+            0 => self.other += 1,
+            g if g >> KIND_SHIFT != 0 => self.placed += 1,
+            g if expired(i, g) => {
+                self.expired.insert(key);
+            }
+            _ => self.live += 1,
+        }
+    }
+}
+
+/// The view slots that hold a resource lying in one of the heaps at the addresses
+/// `of` (`crate::poolheap::held_heap`). Asks every slot of every heap of views,
+/// each lock for a moment and never waited for: not for a frame's thread.
+pub(crate) fn holders(of: &std::collections::HashSet<usize>) -> Holders {
+    let mut out = Holders::default();
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: registered heaps are live (removed when dropped).
+        let views = unsafe { &*(at as *const Heap) };
+        if views.desc.kind == VIEWS_KIND
+            && let Some(Some(host)) = views.host.get()
+        {
+            host.holders(of, &mut out);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+#[test]
+fn only_slots_of_objects_whose_view_expired_are_looked_for_again() {
+    let mut out = Holders::default();
+    let old = 1u64 << 32 | 11;
+    out.note(old, |i, generation| (i, generation) == (11, 1));
+    out.note(2u64 << 32 | 11, |_, _| false);
+    out.note(u64::from(PLACED) << (KIND_SHIFT + 32), |_, _| panic!("no object's"));
+    out.note(0, |_, _| panic!("no view's"));
+    assert_eq!((out.live, out.placed, out.other), (1, 1, 1));
+    assert_eq!(out.expired, std::collections::HashSet::from([old]));
 }
 
 /// The views of `resource` about to expire in [`forget`], as the slots made
@@ -395,7 +472,43 @@ impl Drop for Heap {
             crate::draw::forget_heap(host);
             crate::memory::forget_heap(host);
         }
+        // What its slots show goes with it, and a submission in flight may
+        // still read that (the heap itself its lists keep).
+        if heap_retired()
+            && let Some(Some(host)) = self.host.take()
+        {
+            crate::host::retire(host);
+        }
     }
+}
+
+/// `LEONIDA_HEAP_RETIRE`: a view heap the title lets go of keeps its host heap,
+/// and with it what the slots show, until the submissions running then have
+/// finished, instead of going at once. On an AMD or Intel card on Windows by
+/// default: other ports do so there, after cards stopped by a read of memory
+/// already given back; `0` or `1` says otherwise on any card.
+// Adapted: see docs/credits.md.
+fn heap_retired() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let card = crate::radeon::on_windows().is_some() || crate::arc::on_windows().is_some();
+        heap_retired_for(std::env::var("LEONIDA_HEAP_RETIRE").ok().as_deref(), card)
+    })
+}
+
+/// [`heap_retired`] with the switch saying `asked`, on an AMD or Intel card on
+/// Windows (`card`) or another.
+fn heap_retired_for(asked: Option<&str>, card: bool) -> bool {
+    leonida_shader::emit::amd::switch_word(asked).unwrap_or(card)
+}
+
+#[cfg(test)]
+#[test]
+fn a_heap_let_go_waits_for_a_radeon_or_an_arc_and_for_no_other_unless_asked() {
+    assert!(heap_retired_for(None, true));
+    assert!(!heap_retired_for(None, false), "an NVIDIA card, or Wine: at once, as before");
+    assert!(!heap_retired_for(Some("0"), true));
+    assert!(heap_retired_for(Some("1"), false));
 }
 
 /// Bytes per descriptor, by heap type (views, samplers, render targets,
@@ -461,7 +574,7 @@ impl RtvRecord {
             ]
         };
         // A target or depth view: of a target, in its stand-in format.
-        words[0] = crate::resource::target_format(crate::resource::pc_format(words[0]));
+        words[0] = crate::depth16::depth(crate::resource::target_format(crate::resource::pc_format(words[0])));
         // SAFETY: both host view descriptions are 24 bytes in this layout.
         Some(unsafe { (&raw const words).cast::<T>().read_unaligned() })
     }
@@ -594,7 +707,7 @@ static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
     ownerless: std::collections::VecDeque::new(),
     shapes: 0,
 });
-const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
+pub(crate) const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
 /// A record is the tag and two words, `i` and `generation` (the host keeps
 /// them as one 64-bit key per slot). The top two bits of `generation` say
@@ -834,13 +947,17 @@ fn normalize_placed_desc(unordered: bool, desc: &[u32; 16]) -> [u32; 16] {
 
 /// A placed view's shape and its address.
 fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, u64) {
-    let resource = crate::resource::placed_desc_key(resource);
-    let desc = normalize_placed_desc(unordered, desc);
+    shape_of_key(unordered, &crate::resource::placed_desc_key(resource), &normalize_placed_desc(unordered, desc))
+}
+
+/// [`shape_of`] of a view whose descriptions are without their padding
+/// already, as the title's creates make them.
+fn shape_of_key(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, u64) {
     let mut rest = [0u32; 14];
     rest[..10].copy_from_slice(&desc[..10]);
     rest[10..].copy_from_slice(&desc[12..]);
     (
-        (unordered, resource, rest),
+        (unordered, *resource, rest),
         u64::from(desc[10]) | u64::from(desc[11]) << 32,
     )
 }
@@ -1045,23 +1162,32 @@ fn words_for(view: View) -> [u32; 2] {
             }
         }
         View::Placed(unordered, resource, desc) => {
-            let (shape, address) = shape_of(*unordered, resource, desc);
-            if crate::mips::is_handle(address)
-                && let Some(shape) = shape_number(shape)
-            {
-                return mip_words(shape, address);
-            }
-            if address >> PLACED_ADDRESS_BITS == 0
-                && let Some(shape) = shape_number(shape)
-            {
-                #[cfg(feature = "diagnostics")]
-                NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                return placed_words(shape, address);
+            if let Some(words) = shape_words(shape_of(*unordered, resource, desc)) {
+                return words;
             }
         }
         _ => {}
     }
     VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry(view)
+}
+
+/// The record words that name a view of placed memory, or of a mip handle,
+/// whole, by its shape and its address; `None` where they cannot (an address
+/// past 40 bits, the shapes full).
+fn shape_words((shape, address): (Shape, u64)) -> Option<[u32; 2]> {
+    if crate::mips::is_handle(address)
+        && let Some(shape) = shape_number(shape)
+    {
+        return Some(mip_words(shape, address));
+    }
+    if address >> PLACED_ADDRESS_BITS == 0
+        && let Some(shape) = shape_number(shape)
+    {
+        #[cfg(feature = "diagnostics")]
+        NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return Some(placed_words(shape, address));
+    }
+    None
 }
 
 /// For the memory line: the distinct views kept ([`Views`]), those of them
@@ -1117,11 +1243,9 @@ impl View {
     /// view is left null until the texture is first used.
     fn waiting_texture(&self) -> Option<usize> {
         match *self {
-            View::Shader(r, _) | View::Unordered(r, _, _)
-                if crate::resource::host_waits(r as This) =>
-            {
-                Some(r)
-            }
+            View::Shader(r, _) if crate::resource::host_waits(r as This) => Some(r),
+            // Of a depth texture, for its colour twin too.
+            View::Unordered(r, _, _) if crate::resource::host_waits(r as This) || crate::resource::twin_waits(r as This) => Some(r),
             _ => None,
         }
     }
@@ -1225,10 +1349,10 @@ fn wait_for(resource: usize, handle: u64) {
         }
         slots.len() > MOST
     };
-    if many {
+    if many && crate::resource::host_waits(resource as This) {
         // Makes it, and notes it made.
         let _ = crate::resource::host_copy(resource as This);
-    } else if !crate::resource::host_waits(resource as This) {
+    } else if !(crate::resource::host_waits(resource as This) || crate::resource::twin_waits(resource as This)) {
         // Made by another thread since the slot was looked at: that making
         // may have been taken by `make_waiting` before this slot was noted.
         texture_made(resource);
@@ -1239,11 +1363,15 @@ fn wait_for(resource: usize, handle: u64) {
 /// textures made since the last call. Called before a submission runs, by
 /// the thread that submits: a slot is read when a list runs.
 pub(crate) fn make_waiting() {
+    // The textures the host had no room for a moment ago: each making notes
+    // its texture made, for the slots below.
+    crate::resource::ask_refused_again();
     // The copies a drain left to this submission ([`stated_late`]), first:
     // each making notes its texture made, for the slots below.
     let stated = std::mem::take(&mut *STATED_LATE.lock().unwrap_or_else(|e| e.into_inner()));
     for resource in stated {
-        crate::resource::host_copy_stated(resource as This);
+        // (This thread submits: it makes no room for them in a frame reset.)
+        crate::roomfirst::apart(|| crate::resource::host_copy_stated(resource as This));
     }
     let made = std::mem::take(&mut *MADE_LATE.lock().unwrap_or_else(|e| e.into_inner()));
     for resource in made {
@@ -1261,6 +1389,11 @@ pub(crate) fn make_waiting() {
                 continue;
             };
             let same = match view(handle) {
+                // Its host copy alone was made: it waits for the twin.
+                Some(View::Unordered(r, _, _)) if r == resource && crate::resource::twin_waits(r as This) => {
+                    wait_for(r, handle);
+                    continue;
+                }
                 Some(View::Shader(r, _) | View::Unordered(r, _, _)) => r == resource,
                 _ => false,
             };
@@ -1348,6 +1481,19 @@ const STRIPE_PARKED: u64 = 1 << 16;
 const STRIPE_WRITERS: u64 = STRIPE_PARKED - 1;
 const STRIPE_DONE: u64 = STRIPE_PARKED << 1;
 
+/// With `LEONIDA_DESCRIPTOR_COARSE_STRIPES`, the slots in a row that share a
+/// stripe of the 4,096, as a power of two: a table read whole
+/// ([`read_records_batch`]) then loads one word for eight of its slots, and
+/// views copied in a row ([`copy_slots`]) are counted as one write by eight.
+/// A reader waits for a write of any of the eight. (After an idea of a
+/// GPL-3.0 port, see docs/credits.md.)
+const COARSE_SHIFT: u32 = 3;
+
+/// How many slots in a row share a stripe, as a power of two.
+fn stripe_shift(wide: bool) -> u32 {
+    if wide && crate::perf_flags::coarse_stripes() { COARSE_SHIFT } else { 0 }
+}
+
 /// The stripe of the record at `handle`: by its 32-byte slot.
 fn stripe(handle: u64) -> &'static std::sync::atomic::AtomicU64 {
     stripe_in(handle, crate::perf_flags::descriptor_read_park())
@@ -1359,7 +1505,11 @@ fn stripe(handle: u64) -> &'static std::sync::atomic::AtomicU64 {
 /// does not share one either. (Adapted from VODKA v0.6.2,
 /// GPL-3.0-or-later.)
 fn stripe_in(handle: u64, wide: bool) -> &'static std::sync::atomic::AtomicU64 {
-    let slot = (handle >> 5) as usize;
+    stripe_by(handle, wide, stripe_shift(wide))
+}
+
+fn stripe_by(handle: u64, wide: bool, shift: u32) -> &'static std::sync::atomic::AtomicU64 {
+    let slot = (handle >> (5 + shift)) as usize;
     let i = if wide { (slot ^ (slot >> 12) ^ (slot >> 24)) % STRIPES } else { slot % NARROW_STRIPES };
     &STRIPE[i].0
 }
@@ -1911,7 +2061,7 @@ fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
 /// Device method.
 pub(crate) extern "system" fn create_cbv(_: This, desc: *const [u32; 4], handle: u64) {
     let _zone = leonida_tracy::zone_fine!("views: the title creates a view");
-    let _work = crate::phasework::enter(crate::phasework::Kind::Views);
+    let _work = crate::phasework::enter(crate::phasework::Kind::ViewsConstant);
     if let Some([lo, hi, size, _]) = words(desc) {
         let address = u64::from(lo) | u64::from(hi) << 32;
         record(handle, View::Constant(address, size));
@@ -1954,8 +2104,12 @@ pub(crate) extern "system" fn create_placed_srv(
     handle: u64,
 ) {
     let _zone = leonida_tracy::zone_fine!("views: the title creates a view");
-    let _work = crate::phasework::enter(crate::phasework::Kind::Views);
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+        let _work = crate::phasework::enter(if resource[0] == stage::BUFFER {
+            crate::phasework::Kind::ViewsPlaced
+        } else {
+            crate::phasework::Kind::ViewsTexture
+        });
         let resource = crate::resource::placed_desc_key(&resource);
         let desc = normalize_placed_desc(false, &desc);
         // A mip handle where the address was: the view of the handle's
@@ -1974,6 +2128,7 @@ pub(crate) extern "system" fn create_placed_srv(
             }
             return;
         }
+        #[cfg(feature = "diagnostics")]
         crate::texevents::left(&view);
         placed_record(handle, view);
     }
@@ -2045,7 +2200,7 @@ pub(crate) extern "system" fn create_placed_uav(
     handle: u64,
 ) {
     let _zone = leonida_tracy::zone_fine!("views: the title creates a view");
-    let _work = crate::phasework::enter(crate::phasework::Kind::Views);
+    let _work = crate::phasework::enter(crate::phasework::Kind::ViewsPlaced);
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
         let resource = crate::resource::placed_desc_key(&resource);
         let desc = normalize_placed_desc(true, &desc);
@@ -2061,9 +2216,13 @@ fn placed_record(handle: u64, view: View) {
     if handle == 0 {
         return;
     }
-    let host = view.clone();
-    let [i, generation] = words_for(view);
-    let carried = stage::carry(&host, i, generation);
+    // (Its descriptions are without their padding: [`normalize_placed_desc`].)
+    let words = match &view {
+        View::Placed(unordered, resource, desc) => shape_words(shape_of_key(*unordered, resource, desc)),
+        _ => None,
+    };
+    let [i, generation] = words.unwrap_or_else(|| words_for(view.clone()));
+    let carried = stage::carry(&view, i, generation);
     write_words(handle, i, generation, Some(carried));
     // With the padding normalized ([`normalize_placed_desc`]) a view of a
     // texture placed where one of the same shape was gets the record that
@@ -2098,7 +2257,7 @@ pub(crate) extern "system" fn create_sampler_x(_: This, desc: *const [u32; 27], 
 /// Device method: `count` descriptors of `kind` from `src` to `dst`.
 pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u64, kind: u32) {
     let _zone = leonida_tracy::zone_fine!("views: the title copies views");
-    let _work = crate::phasework::enter(crate::phasework::Kind::Views);
+    let _work = crate::phasework::enter(crate::phasework::Kind::ViewsCopied);
     let step = u64::from(increment(kind).unwrap_or(0));
     let len = u64::from(count) * step;
     if dst != 0 && src != 0 {
@@ -2106,12 +2265,11 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         // the last slot back where the destination overlaps the source past
         // its start, as a copy of the whole range would.
         let back = dst > src && dst < src + len;
-        for k in 0..u64::from(count) {
-            let at = (if back { u64::from(count) - 1 - k } else { k }) * step;
-            let _writing = writing(dst + at);
+        let shift = if kind == VIEWS_KIND { stripe_shift(crate::perf_flags::descriptor_read_park()) } else { 0 };
+        copy_slots(dst, count, step, back, shift, writing, |at| {
             // SAFETY: both ranges are descriptor slots the title owns.
             unsafe { std::ptr::copy((src + at) as *const u8, (dst + at) as *mut u8, step as usize) };
-        }
+        });
         for i in 0..u64::from(count) {
             mirror(dst + i * step, host::By::Write);
         }
@@ -2119,6 +2277,28 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         if kind == VIEWS_KIND {
             crate::tablefill::written(dst, len);
         }
+    }
+}
+
+/// Copies `count` slots of `step` bytes to `dst`, one after the other (from the
+/// last on, `back`): `copy` is given each one's offset. The slots in a row of
+/// one stripe, `1 << shift` of them, are one write of it: `write` is given the
+/// first, and what it gives is kept until the last is copied.
+#[inline]
+fn copy_slots<W>(dst: u64, count: u32, step: u64, back: bool, shift: u32, write: impl Fn(u64) -> W, mut copy: impl FnMut(u64)) {
+    let together = 1u32 << shift;
+    let mut done = 0;
+    while done < count {
+        let slot = |n: u32| if back { count - 1 - n } else { n };
+        let first = dst + u64::from(slot(done)) * step;
+        // This one's place among the slots of its stripe.
+        let place = (first >> 5) as u32 & (together - 1);
+        let to = count.min(done + if back { place + 1 } else { together - place });
+        let _writing = write(first);
+        for n in done..to {
+            copy(u64::from(slot(n)) * step);
+        }
+        done = to;
     }
 }
 
@@ -2136,7 +2316,7 @@ pub(crate) extern "system" fn copy(
     kind: u32,
 ) {
     let _zone = leonida_tracy::zone_fine!("views: the title copies views");
-    let _work = crate::phasework::enter(crate::phasework::Kind::Views);
+    let _work = crate::phasework::enter(crate::phasework::Kind::ViewsCopied);
     let Some(step) = increment(kind) else {
         return;
     };
@@ -2442,9 +2622,161 @@ mod stream_tests {
         let base = 0x1234_0000;
         assert!(std::ptr::eq(stripe_in(base, false), stripe_in(base + 2048, false)));
         for step in [32, 2048, 4096, 131_072, 1_048_576] {
-            assert!(!std::ptr::eq(stripe_in(base, true), stripe_in(base + step, true)), "{step}");
+            assert!(!std::ptr::eq(stripe_by(base, true, 0), stripe_by(base + step, true, 0)), "{step}");
         }
         assert!(std::ptr::eq(stripe_in(base, true), stripe_in(base + 16, true)));
+        // Eight slots in a row together, and no ninth.
+        for step in [256, 2048, 4096, 131_072, 1_048_576] {
+            assert!(!std::ptr::eq(stripe_by(base, true, COARSE_SHIFT), stripe_by(base + step, true, COARSE_SHIFT)), "{step}");
+        }
+        assert!((1..8).all(|n| std::ptr::eq(stripe_by(base, true, COARSE_SHIFT), stripe_by(base + n * 32, true, COARSE_SHIFT))));
+    }
+
+    #[test]
+    fn slots_of_one_stripe_are_copied_as_one_write_of_it() {
+        for shift in [0, COARSE_SHIFT] {
+            for back in [false, true] {
+                // (A heap need not begin at an aligned address.)
+                for dst in (0..8).map(|n| 0x1230_0007u64 + n * 32) {
+                    for count in 0..=33u32 {
+                        let writes = std::cell::RefCell::new(Vec::new());
+                        let mut order = Vec::new();
+                        let of = |handle: u64| stripe_by(handle, true, shift).as_ptr();
+                        copy_slots(dst, count, 32, back, shift, |first| writes.borrow_mut().push(of(first)), |at| {
+                            assert_eq!(writes.borrow().last(), Some(&of(dst + at)), "its stripe has a write under way");
+                            order.push((at / 32) as u32);
+                        });
+                        let mut expected: Vec<u32> = (0..count).collect();
+                        if back {
+                            expected.reverse();
+                        }
+                        assert_eq!(order, expected);
+                        let mut stripes = writes.into_inner();
+                        let all = stripes.len();
+                        stripes.sort_unstable();
+                        stripes.dedup();
+                        assert_eq!(stripes.len(), all, "one write of each");
+                        assert!(all <= count.div_ceil(1 << shift) as usize + 1);
+                    }
+                }
+            }
+        }
+    }
+
+    /// A view of placed memory gets the same record words from its
+    /// descriptions as they are and without their padding, and what the
+    /// title's creates pass on is without it already.
+    #[test]
+    fn a_placed_view_is_named_the_same_with_its_padding_and_without() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 16) as u32
+        };
+        for round in 0..2000u32 {
+            let unordered = round % 5 == 0;
+            let mut resource: [u32; 14] = std::array::from_fn(|_| next());
+            resource[0] = 1 + round % 4;
+            let mut desc: [u32; 16] = std::array::from_fn(|_| next());
+            desc[1] = round % 13;
+            desc[11] &= 0xff;
+            let key = (crate::resource::placed_desc_key(&resource), normalize_placed_desc(unordered, &desc));
+            let whole = shape_of(unordered, &resource, &desc);
+            assert_eq!(whole, shape_of_key(unordered, &key.0, &key.1));
+            assert_eq!(whole, shape_of(unordered, &key.0, &key.1), "taken away twice, the padding is gone once");
+        }
+    }
+
+    /// The title's create of a view of placed memory into a record no heap of
+    /// the card's holds, as it fills its tables: 16 shapes at addresses that
+    /// move.
+    /// `cargo test --release -p leonida-gpu --lib bench_a_placed_views_record -- --ignored --nocapture`
+    #[test]
+    #[ignore = "micro-bench"]
+    fn bench_a_placed_views_record() {
+        #[repr(align(32))]
+        struct Slots([[u32; 8]; 512]);
+        let slots: Vec<u64> = (0..8).map(|_| Box::leak(Box::new(Slots([[0; 8]; 512]))).0.as_mut_ptr() as u64).collect();
+        let shape = |i: usize| {
+            let mut resource = [0u32; 14];
+            (resource[0], resource[4], resource[6], resource[7]) = (1, 0x1_0000 * (1 + i as u32 % 16), 1, 1);
+            let mut desc = [0u32; 16];
+            (desc[1], desc[2], desc[6], desc[7]) = (1, 0x1688, 16, 16);
+            desc[10] = 0x4000_0000 + (i as u32 % 4096) * 256;
+            (resource, desc)
+        };
+        let handle = |thread: usize, i: usize| slots[thread] + (i % 512) as u64 * 32;
+        // The words by the descriptions gone through once more, as every
+        // create took them, then the create as it is.
+        crate::benchtool::compare(
+            "a placed view's words",
+            60_000,
+            |_, i| {
+                let (resource, desc) = shape(i);
+                let view = View::Placed(false, resource, desc);
+                std::hint::black_box((words_for(view.clone()), view));
+            },
+            |_, i| {
+                let (resource, desc) = shape(i);
+                std::hint::black_box(shape_words(shape_of_key(false, &resource, &desc)));
+            },
+        );
+        for threads in [1, 4, 8] {
+            let ns = crate::benchtool::best_ns(threads, 60_000, 12, |thread, i| {
+                let (resource, desc) = shape(i);
+                create_placed_srv(std::ptr::null(), &resource, &desc, handle(thread, i));
+            });
+            println!("the title's create of one, {threads} threads: {ns:.0} ns");
+        }
+    }
+
+    /// `cargo test --release -p leonida-gpu --lib bench_views_copied_and_read_in_a_row -- --ignored --nocapture`
+    #[test]
+    #[ignore = "micro-bench"]
+    fn bench_views_copied_and_read_in_a_row() {
+        const SLOTS: usize = 80_000;
+        const TABLE: usize = 19;
+        let heap = vec![[1u64; 4]; SLOTS];
+        let mut other = vec![[2u64; 4]; SLOTS];
+        let (src, dst) = (heap.as_ptr() as u64, other.as_mut_ptr() as u64);
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let at: Vec<u64> = (0..4_000)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 8) % (SLOTS - 64) as u64 * 32
+            })
+            .collect();
+        for shift in [0, COARSE_SHIFT] {
+            let mut best = [f64::MAX; 2];
+            for _ in 0..200 {
+                let began = std::time::Instant::now();
+                for &at in &at {
+                    let write = |first| writing_in(stripe_by(first, true, shift));
+                    copy_slots(dst + at, TABLE as u32, 32, false, shift, write, |o| {
+                        // SAFETY: the test's two arrays.
+                        unsafe { std::ptr::copy((src + at + o) as *const u8, (dst + at + o) as *mut u8, 32) };
+                    });
+                }
+                best[0] = best[0].min(began.elapsed().as_nanos() as f64 / at.len() as f64);
+                let began = std::time::Instant::now();
+                let mut sum = 0u64;
+                for &at in &at {
+                    for n in 0..TABLE as u64 {
+                        let handle = dst + at + n * 32 * 3 % (64 * 32);
+                        let word = stripe_by(handle, true, shift);
+                        let before = word.load(std::sync::atomic::Ordering::Acquire);
+                        sum = sum.wrapping_add(u64::from(read_words::<8>(handle)[0]) + before);
+                    }
+                }
+                std::hint::black_box(sum);
+                best[1] = best[1].min(began.elapsed().as_nanos() as f64 / at.len() as f64);
+            }
+            println!("stripes of {}: {TABLE} views copied in {:.0} ns, a table of {TABLE} read in {:.0} ns", 1 << shift, best[0], best[1]);
+        }
     }
 
     /// Readers that park on a stripe stay asleep while one of two writes is
