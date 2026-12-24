@@ -47653,6 +47653,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     let max_ws_slots = (max_ws_vehs + max_ws_peds).max(16);
     // Leonida: what is on the host's last list stays, and what is not goes.
     if let Ok(mut ws) = COOP_WORLD_SYNC_ENTS.try_lock() {
+        hold_what_is_not_heard_of(&mut ws, crate::coop::leonida_held_by_ms());
         keep_what_is_named(&mut ws, now_ws);
         keep_the_pinned(&mut ws, now_ws, now_mono_ms);
         dress_the_hosts_cars(base, rvas, &ws, pos, [local_veh, last_local_veh_opt.map_or(0, |(p, _)| p)]);
@@ -57256,6 +57257,7 @@ include!("../leonida_deeds.rs");
 include!("../leonida_parked.rs");
 include!("../leonida_handles.rs");
 include!("../leonida_far.rs");
+include!("../leonida_back.rs");
 include!("../leonida_eye.rs");
 include!("../leonida_teller.rs");
 include!("../leonida_all.rs");

@@ -244,6 +244,11 @@ pub fn run_all() -> bool {
 }
 
 fn run_case(case: &Case) -> Result<String, String> {
+    run_case_late(case, Duration::ZERO)
+}
+
+/// With a host that says nothing before that long.
+fn run_case_late(case: &Case, late: Duration) -> Result<String, String> {
     let plays = match case.scenario {
         Scenario::Race => Plays::Race,
         Scenario::Far => Plays::Visits,
@@ -253,7 +258,8 @@ fn run_case(case: &Case) -> Result<String, String> {
         _ => Plays::Nothing,
     };
     let secret = Secret::random();
-    let host = host_with(&secret, plays)?;
+    let kept = secret.clone().ok_or("Windows ne donne pas de nombres au hasard")?;
+    let host = SimHost::start_late(plays, kept, late).map_err(|e| format!("hôte simulé : {e}"))?;
     let config = Config {
         to: host.addr,
         secret,
@@ -742,4 +748,20 @@ fn no_host() -> Result<String, String> {
     let players = run(&config, false).map_err(|e| format!("faux joueur : {e}"))?;
     ensure(!players[0].met_host(), "succès annoncé sans hôte")?;
     Ok(players[0].verdict())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A host that is met three seconds late, as on a PC with too much to do, has the whole of each scenario all the same: its
+    /// end was cut off.
+    #[test]
+    fn a_host_that_is_met_late_sees_the_end_too() {
+        let whole = ["objets", "chat", "hauteur"].map(|title| CASES.iter().find(|c| c.title == title).unwrap());
+        let went = std::thread::scope(|on| {
+            whole.map(|case| on.spawn(move || run_case_late(case, Duration::from_secs(3)))).map(|t| t.join().unwrap())
+        });
+        assert!(went.iter().all(Result::is_ok), "{went:?}");
+    }
 }

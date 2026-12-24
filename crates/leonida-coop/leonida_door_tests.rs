@@ -1884,7 +1884,8 @@ fn direct_an_older_friend_gets_the_streets_as_before_and_a_newer_one_their_own()
     leonida_say_riders(Vec::new());
     go(&mut [&mut older, &mut newer], 500);
     assert_eq!(hears(&newer), vec![Riders { net_id: 9, all: Vec::new() }; 3]);
-    assert!(leonida_own_riders().is_empty());
+    // (It is kept in mind for as long as a guest may be cut off, and said now and then.)
+    assert!(leonida_own_riders().iter().all(|car| car.all.is_empty()));
     // And who is dead in them, the same way; with nobody dead that is said now and then, for them to know that it is.
     use menyoo_mp_proto::riders::DeadRidersPacket;
     let dead = |pal: &Pal| -> Vec<Vec<(u32, u16)>> { pal.heard.iter().filter_map(|(_, p)| DeadRidersPacket::decode(p)).map(|p| p.cars).collect() };
@@ -1897,7 +1898,7 @@ fn direct_an_older_friend_gets_the_streets_as_before_and_a_newer_one_their_own()
     assert_eq!((said, of_kind(&older, PKT_RIDERS)), ([vec![vec![(9, 0b101)]; 3], vec![vec![(9, 0)]; 3]].concat(), 0));
     newer.heard.clear();
     go(&mut [&mut older, &mut newer], 3_100);
-    assert_eq!(dead(&newer), [vec![]], "once in three seconds");
+    assert_eq!(dead(&newer), [vec![(9, 0)]], "once in three seconds, and for a while that they are not any more");
     // Who is hurt goes as that of somebody on foot does, by a number of their own, until they are well.
     let hurt = |pal: &Pal| pal.heard.iter().filter_map(|(_, p)| match CoopEvent::decode(p)?.kind {
         CoopEventKind::WorldNpcCombatState { net_ent_id, health_pct, .. } => Some((net_ent_id, health_pct)),

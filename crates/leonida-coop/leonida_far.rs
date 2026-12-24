@@ -251,6 +251,9 @@ struct ToldOf {
     state: SeenState,
     state_ms: u64,
     lean: LeanTold,
+    /// When its harm, or that it is whole, was said last; and that it is to be said again as it is (`leonida_back.rs`).
+    harm_ms: u64,
+    harm_again: bool,
 }
 
 /// One guest's list.
@@ -268,6 +271,9 @@ struct View {
     whole: Option<[f32; 4]>,
     /// For a guest that takes all: where what stands is the host's.
     stands: Option<([i32; 2], u16)>,
+    /// How often they were back after their line was cut, and when they were told all again for it (`leonida_back.rs`).
+    back: u32,
+    back_ms: u64,
 }
 
 #[derive(Debug, Default)]
@@ -426,6 +432,8 @@ impl Views {
                 state: SeenState::default(),
                 state_ms: 0,
                 lean: LeanTold::default(),
+                harm_ms: 0,
+                harm_again: false,
             };
             let one = view.told.entry(t.number).or_insert(new);
             // (The title gave the number to another meanwhile.)
@@ -441,6 +449,7 @@ impl Views {
         let now_ms = picture.now_ms;
         let mut news = crate::coop::StreetNews { read_ms: Some(picture.at_ms), ..Default::default() };
         let Some(i) = self.of.iter().position(|v| v.guest == guest.id) else { return news };
+        self.of[i].tells_who_is_back(now_ms);
         let mut told = std::mem::take(&mut self.of[i].told);
         // (A whole street does not come at one picture; the nearest first.)
         let new = told.iter().filter(|(_, one)| one.word.is_none());
@@ -486,13 +495,14 @@ impl Views {
             if word.is_veh {
                 let harm = state.harm.steady_state();
                 let worth = harm.has_any_damage() || harm.doors_open_mask != 0 || harm.lights_state_mask & LAMPS_ON != 0;
-                if harm != one.state.harm && (worth || !first) && news.harm.len() < HARM_AT_ONCE {
+                let is_new = harm != one.state.harm && (worth || !first);
+                if (is_new || one.harm_again) && news.harm.len() < HARM_AT_ONCE {
                     let mut said = harm;
-                    if one.state.harm.has_any_damage() && !harm.has_any_damage() {
+                    if (one.state.harm.has_any_damage() || one.harm_again) && !harm.has_any_damage() {
                         said.damage_flags |= crate::coop::VEH_DMG_FLAG_REPAIRED;
                     }
                     news.harm.push((*number, said));
-                    one.state.harm = harm;
+                    (one.state.harm, one.harm_ms, one.harm_again) = (harm, now_ms.max(1), false);
                 }
             } else if (one.state_ms == 0 || state != one.state || now_ms.saturating_sub(one.state_ms) >= STATE_AGAIN_MS * if far { 4 } else { 1 })
                 && news.states.len() < STATES_AT_ONCE
@@ -581,8 +591,9 @@ impl Views {
         if news.named.is_some() {
             view.named_ms = 0;
         }
+        // (Made nothing of, what was repaired was not said to be.)
         for (number, _) in &news.harm {
-            view.told.get_mut(number).into_iter().for_each(|one| one.state.harm = Default::default());
+            view.told.get_mut(number).into_iter().for_each(|one| one.harm_again = true);
         }
     }
 }

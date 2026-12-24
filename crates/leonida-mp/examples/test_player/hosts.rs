@@ -408,6 +408,11 @@ impl Host {
 
     fn receive(&mut self, now: Instant) {
         let ms = self.ms(now);
+        match self.line.changed(now) {
+            Some(true) => say("la ligne est coupée : plus rien ne part ni n'arrive"),
+            Some(false) => say("la ligne est revenue"),
+            None => {}
+        }
         for _ in 0..256 {
             let (bytes, src) = match self.line.recv_from(now) {
                 Ok(got) => got,
@@ -1076,7 +1081,7 @@ mod tests {
             secret: Secret::random().unwrap(),
             seconds,
             frames: 28,
-            line: Quality { ping_ms: 20, jitter_ms: 5, loss_pct: 2 },
+            line: Quality { ping_ms: 20, jitter_ms: 5, loss_pct: 2, cut_s: 0 },
             people: Some(0xAB),
             aircraft: 7,
             parked: 0,

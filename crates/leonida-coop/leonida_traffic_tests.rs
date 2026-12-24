@@ -77,6 +77,60 @@ fn traffic(s: &mut Session, net: Net, fps: [f64; 2], drives: bool) -> [([f32; 2]
     })
 }
 
+/// The line is cut for fifteen seconds, and once for good. The host's streets are the host's for as long as the host is there,
+/// and stand; then they are the guest's own at once. (They were the guest's own after ten seconds, and the host's again.)
+#[test]
+fn the_hosts_streets_wait_while_the_line_is_cut() {
+    let mut s = Session::of(1, 7, |_| {
+        let mut engine = this_program();
+        engine.env("MANDY_DUO_EVERY", "1");
+        engine
+    });
+    s.net = FRIENDS;
+    let from = s.t;
+    let plays = |i: usize, t: u64| {
+        let mut me = standing(i);
+        if i == 0 {
+            me.cars = vec![town_car(1, t - from), street_car(3, 8_000)];
+        }
+        Some(me)
+    };
+    let mut was = None;
+    s.run(5_000, plays, |i, t, seen| {
+        if i == 1 && t - from > 2_500 {
+            assert_eq!((seen.theirs, seen.cars.len()), ([true, true, false], 2));
+        }
+    });
+    s.cut = Some(1);
+    s.run(15_000, plays, |i, t, seen| {
+        if i == 1 {
+            assert_eq!(seen.theirs, [true, true, false], "{} ms after it was cut", t - from - 5_000);
+            let there = seen.cars.iter().find(|c| c.0 == 1).unwrap().1;
+            // (It goes on for a moment, and stands.)
+            if t - from > 8_000 {
+                assert!(dist3(*was.get_or_insert(there), there) < 0.05);
+            }
+        }
+    });
+    s.cut = None;
+    s.run(3_000, plays, |i, t, seen| {
+        if i == 1 {
+            assert_eq!(seen.theirs, [true, true, false], "{} ms after it is back", t - from - 20_000);
+            if t - from > 20_500 {
+                let is = seen.cars.iter().find(|c| c.0 == 1).unwrap().1;
+                assert!(off_its_way(is, t - from, |t| town_car(1, t).1) < 0.5, "it is where it is again");
+            }
+        }
+    });
+    s.cut = Some(1);
+    s.run(23_000, plays, |i, t, seen| {
+        let cut = t - from - 23_000;
+        if i == 1 && (cut < 19_000 || cut > 21_500) {
+            assert_eq!(seen.theirs[..2], [cut < 19_000; 2], "{cut} ms after it was cut for good");
+        }
+    });
+}
+
 /// A guest sits in their car, the host's cars drive and stand beside it. (Whatever was within 2.6 m was not heard of.)
 #[test]
 fn the_hosts_cars_beside_a_guests_own_are_heard_of() {

@@ -1195,6 +1195,8 @@ pub(crate) mod fake_title {
             }
         }
         DID.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        // (The next test's cars have the addresses and numbers of this one's: a car its player had left was spared there.)
+        super::LEFT.lock().unwrap_or_else(|e| e.into_inner()).clear();
         *GROUND.lock().unwrap_or_else(|e| e.into_inner()) = None;
         KEEPS.store(false, Ordering::SeqCst);
         LATER.store(false, Ordering::SeqCst);

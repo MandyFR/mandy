@@ -181,7 +181,7 @@ fn duo_engine() {
     DOORS.store(true, Ordering::Relaxed);
     let mut bodies: Vec<Body> = Vec::new();
     let mut streets: Vec<(u32, StreetWay, WorldSyncJitterSlot, Option<Body>)> = Vec::new();
-    let (mut tick, mut last_ms, mut looked_ms, mut told_ms) = (0u64, 0u64, 0u64, 0u64);
+    let (mut tick, mut last_ms, mut looked_ms, mut told_ms, mut named_ms) = (0u64, 0u64, 0u64, 0u64, 0u64);
     let mut claimed: Option<u64> = None;
     let mut two_cars = 0u8;
     while let Ok(mut m) = Hear::from(&mut to) {
@@ -319,7 +319,10 @@ fn duo_engine() {
         if let Some(every) = every.filter(|_| !cars.is_empty()) {
             if is_due(ms - told_ms, every, 0.02) {
                 told_ms = ms;
-                let news = StreetNews { cars: cars.clone(), ..StreetNews::default() };
+                // (And once a second which there are, by number.)
+                let named = (ms - named_ms >= 1_000).then(|| (cars.iter().map(|c| c.net_id).collect(), Vec::new(), true));
+                named_ms = if named.is_some() { ms } else { named_ms };
+                let news = StreetNews { cars: cars.clone(), named, reach: [500.0; 4], ..StreetNews::default() };
                 for p in &did.peers {
                     leonida_tell_streets(p.peer_id, &news);
                 }
@@ -475,6 +478,8 @@ fn duo_engine() {
         for id in &streets {
             say.n(u64::from(*id));
         }
+        let marks = [leonida_streets_are_the_hosts(), leonida_named_by_the_host(), did.world_sync_clear];
+        say.n(marks.iter().rev().fold(0, |all, one| all * 2 + u64::from(*one)));
         if say.send(&mut to).is_err() {
             break;
         }
@@ -573,6 +578,8 @@ struct Seen {
     alight: Vec<u32>,
     /// The others' smoke and gas: whose, where, and how long it goes on.
     clouds: Vec<(u32, [f32; 3], f32)>,
+    /// Whether the streets are the host's, whether it says by number what there is in them, and whether all went at once.
+    theirs: [bool; 3],
     /// What burns in the host's streets.
     streets: Vec<u32>,
 }
@@ -772,6 +779,8 @@ impl Engine {
         seen.clouds = (0..clouds).map(|_| (m.n() as u32, m.v(), m.f())).collect();
         let streets = if m.is_over() { 0 } else { m.n() };
         seen.streets = (0..streets).map(|_| m.n() as u32).collect();
+        let theirs = if m.is_over() { 0 } else { m.n() };
+        seen.theirs = std::array::from_fn(|i| theirs >> i & 1 != 0);
         (seen, sent)
     }
 }
