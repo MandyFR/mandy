@@ -75,6 +75,7 @@ fn come_and_go() -> std::sync::MutexGuard<'static, Vec<ComesAndGoes>> {
 /// One of the host's stands here now.
 fn host_thing_made(is_veh: bool, net_id: u32) {
     crate::meter::made(is_veh, net_id);
+    count_after_a_jump(0, 1);
     now_stands(&mut come_and_go(), (is_veh, net_id), hook_monotonic_ms());
 }
 

@@ -31737,6 +31737,7 @@ fn despawn_any_entities(
             if !may_be_taken(base, rvas, ptr, number) {
                 continue;
             }
+            count_after_a_jump(1, 0);
             let _ = call_damage_proof(base, rvas, ptr, false);
             if let Some(del_veh) = delete_veh_helper {
                 // Exact engine `DELETE_VEHICLE` helper: sets pop_type=5, clears seated occupants,
@@ -31765,6 +31766,7 @@ fn despawn_any_entities(
             if !can_go_as(base, rvas, ptr, number) {
                 continue;
             }
+            count_after_a_jump(1, 0);
             if let Some(dp) = destroy_ped_def {
                 dp(ptr);
             } else if let Some(d) = destroy_fallback {
@@ -36727,7 +36729,10 @@ fn take_own_streets_away(
         192,
     );
     note_seen(rvas, nearby_peds.iter().map(|p| p.1), tick); // Leonida.
+    // Leonida: so many go at one look, who sits in the cars among them (`leonida_jump.rs`); the other cars the next time.
+    let at_once = cars_at_once + people_at_once;
     if !culled_vehs.is_empty() {
+        let mut sit: Vec<(u64, u64)> = Vec::new();
         for &(_, pp) in &nearby_peds {
             if is_mission_entity(base, rvas, pp) || to_cull.contains(&pp) || stays_with_the_guest(base, rvas, pp) {
                 continue;
@@ -36735,13 +36740,16 @@ fn take_own_streets_away(
             if let Some(pv) = read_ped_vehicle_ptr(base, rvas, pp)
                 && culled_vehs.contains(&pv)
             {
-                to_cull.push(pp);
+                sit.push((pv, pp));
             }
         }
+        culled_vehs.truncate(cars_that_go(culled_vehs.iter().map(|v| sit.iter().filter(|s| s.0 == *v).count()), at_once));
+        to_cull.retain(|v| culled_vehs.contains(v));
+        to_cull.extend(sit.iter().filter(|s| culled_vehs.contains(&s.0)).map(|s| s.1));
     }
     let mut ped_culled = 0usize;
     for (dist, pp) in nearby_peds {
-        if ped_culled >= people_at_once {
+        if ped_culled >= people_at_once || to_cull.len() >= at_once {
             break;
         }
         if dist < 3.0
@@ -42701,6 +42709,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         }
     }
 
+    note_where(local_frame.pos); // Leonida: whether that is far off all at once (`leonida_jump.rs`).
     now_in("online: the doors around"); // Leonida: so below, before each part.
     look_at_doors(base, rvas, local_frame.pos);
     now_in("online: the packets");
@@ -48366,7 +48375,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     }
     // Continuous Priority-0 spawn retry pass for unspawned (`ent_ptr == 0`) world-sync slots:
     // Named Story companions & mission actors spawn FIRST, retrying every 6 ticks while models stream!
-    if COOP_DIAG_WORLD_SYNC_ENTS.load(Ordering::Relaxed) > 0 && !spawn_and_bridge_suspended {
+    // Leonida: once the streets there had their time (`leonida_jump.rs`).
+    if the_hosts_may_come(spawn_and_bridge_suspended) {
         let claimed_guest_veh_ids: Vec<u32> = COOP_GUEST_CLAIMED_WS_VEHS
             .try_lock()
             .map(|mut gc| {
@@ -57676,6 +57686,7 @@ include!("../leonida_share_weapons.rs");
 include!("../leonida_share_people.rs");
 include!("../leonida_seats.rs");
 include!("../leonida_way_out.rs");
+include!("../leonida_jump.rs");
 include!("../leonida_model.rs");
 include!("../leonida_proxy.rs");
 include!("../leonida_height.rs");
