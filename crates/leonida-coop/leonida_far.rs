@@ -1388,6 +1388,36 @@ mod leonida_far_tests {
         crate::coop::leonida_forget_named_for_tests();
     }
 
+    /// The host dies and is put back in the world: the passers-by the eye still knows lose their parts one after the other
+    /// while they are read. (The tests' title ends as the real one did, if it is asked to make one a part.)
+    #[test]
+    fn a_passer_by_whose_parts_are_gone_is_read_without_the_title_making_one() {
+        let t = title();
+        let me = t.player(HOST);
+        let people: Vec<u64> = (1..=6).map(|i| t.make(Kind::Ped, from_host(5.0 * i as f32, 0.0))).collect();
+        people.iter().for_each(|one| fake_title::set_model(*one, 13));
+        let not = NotTold { vehicles: &[], people: &[me], places: &[], models: &[], own_model: 5, driven: &[] };
+        let guest = crate::coop::FarGuest { id: 9, at: HOST, room: 600, all: None };
+        let mut side = HostSide::new();
+        let mut look = |ms: u64| {
+            for (i, one) in people.iter().enumerate() {
+                fake_title::set_place(*one, from_host(5.0 * (i + 1) as f32 + (ms % 1_000) as f32 / 500.0, 0.0));
+            }
+            side.look(&t.table, HOST, &not, &[guest], ms).places.len()
+        };
+        let read = (1_000..4_000).step_by(100).map(&mut look).max();
+        assert_eq!(read, Some(people.len()));
+        people.iter().for_each(|one| fake_title::take_parts(*one));
+        (4_000..4_300).step_by(100).for_each(|ms| _ = look(ms));
+        // Nor is anything else asked that has the title make one: who they are with, to seat them, to take them out.
+        let car = t.make(Kind::Vehicle, from_host(3.0, 0.0));
+        for one in &people {
+            assert_eq!(read_ped_vehicle_ptr(BASE, &t.table, *one), None);
+            assert!(!warp_any_ped_into_vehicle(BASE, &t.table, *one, car, 0));
+            detach_ped_from_vehicle(BASE, &t.table, *one);
+        }
+    }
+
     /// A street of the host's by the tests' title, for one guest: what is said of it in a minute.
     #[test]
     fn a_parked_car_is_said_three_times_and_then_rarely() {

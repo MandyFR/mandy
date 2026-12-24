@@ -33,14 +33,31 @@ fn name_of_vehicle(base: u64, rvas: &RvaTable, veh: u64) -> Option<u32> {
     Some(mark & GIVEN | u32::try_from(place).ok()?)
 }
 
+/// The part of a character with the vehicle they are in; `None` for who has none, and so is in none.
+///
+/// It is looked up by their number. The title's call that the engine asked it of (`0x1b61240`) does the same first, and
+/// makes the part for who has none: each passer-by who was looked at got one, and to make it the title goes by another of
+/// theirs (`0x4e59150`) without a look at whether it is there. One of the host's street had it no more, after the host had
+/// died and was put back in the world, and the game ended as it was read how fast they go.
 fn seat_part_of(base: u64, rvas: &RvaTable, ped: u64) -> Option<u64> {
-    if rvas.fn_get_ped_seat_warp_comp == 0 {
+    let number = entity_number(rvas, ped);
+    if rvas.fn_get_ped_flags_comp == 0 || number == 0 {
         return None;
     }
-    // SAFETY: the title's own look-up, as everywhere above, for a character in its table.
-    let part: extern "system" fn(u64) -> u64 =
-        unsafe { std::mem::transmute((base + rvas.fn_get_ped_seat_warp_comp) as usize) };
-    Some(part(ped)).filter(|part| *part > 0x10000)
+    // SAFETY: the title's own look-up by number, that only reads its tables and answers 0 for none.
+    let part: extern "system" fn(u32) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_ped_flags_comp) as usize) };
+    Some(part(number)).filter(|part| *part > 0x10000)
+}
+
+/// Whether the title can give a character a part they have not: it goes by this one of theirs then, without a look.
+fn can_be_given_parts(base: u64, rvas: &RvaTable, ped: u64) -> bool {
+    rvas.fn_get_ped_player_comp == 0 || {
+        // SAFETY: as above.
+        let part: extern "system" fn(u32) -> u64 =
+            unsafe { std::mem::transmute((base + rvas.fn_get_ped_player_comp) as usize) };
+        part(entity_number(rvas, ped)) > 0x10000
+    }
 }
 
 /// Whether the title can take this character out of the vehicle they are in, right now. No for one who is in none: it would
@@ -318,5 +335,23 @@ mod leonida_way_out_tests {
         fake_title::give_seating_part(driver);
         take_who_waited(BASE, &t.table);
         assert!(!t.live(car) && !t.live(driver));
+    }
+
+    /// `LEONIDA_TITLE_EXE`: the title's own program, which is only read. Its call that makes the part looks it up first, by
+    /// the very look-up that is asked here.
+    #[test]
+    #[ignore = "reads the player's own copy of the title"]
+    fn the_title_looks_the_part_up_where_the_table_says() {
+        let Some(path) = std::env::var_os("LEONIDA_TITLE_EXE") else {
+            println!("SKIP: LEONIDA_TITLE_EXE is not set");
+            return;
+        };
+        let file = std::fs::read(path).expect("the title's executable");
+        let table = RvaTable::leonida_embedded();
+        let at = table.fn_get_ped_seat_warp_comp;
+        let code = place_hook_tests::bytes_in_file::<0x16>(&file, at).expect("the call");
+        assert_eq!(code[0x11], 0xE8);
+        let way = i32::from_le_bytes(code[0x12..].try_into().unwrap());
+        assert_eq!((at + 0x16).wrapping_add_signed(i64::from(way)), table.fn_get_ped_flags_comp);
     }
 }

@@ -12111,12 +12111,12 @@ fn detach_ped_from_vehicle(base: u64, rvas: &RvaTable, ped: u64) {
     if ped < 0x10000 {
         return;
     }
-    if rvas.fn_get_ped_seat_warp_comp != 0 && rvas.fn_ped_detach_from_vehicle != 0 {
-        let get_comp: extern "system" fn(u64) -> u64 =
-            unsafe { std::mem::transmute((base + rvas.fn_get_ped_seat_warp_comp) as usize) };
-        let comp = get_comp(ped);
+    // Leonida: who has no such part is in no vehicle, and none is made for them.
+    if rvas.fn_ped_detach_from_vehicle != 0
+        && let Some(comp) = seat_part_of(base, rvas, ped)
+    {
         // Leonida: only who the title can take out now (`leonida_way_out.rs`).
-        if comp > 0x10000 && can_be_taken_out(base, rvas, ped) {
+        if can_be_taken_out(base, rvas, ped) {
             let detach: extern "system" fn(u64, u64) =
                 unsafe { std::mem::transmute((base + rvas.fn_ped_detach_from_vehicle) as usize) };
             detach(comp, 0x0000_0004_0000_0000u64);
@@ -17354,18 +17354,13 @@ fn finish_ped_spawn_now(
     Some(new_ped)
 }
 
-/// Reads the live `CVehicle*` pointer that ANY ped (`CPed*`) is currently seated inside via
-/// verified `fn_get_ped_seat_warp_comp(ped)` (`[comp + 0x10] & 0x20 != 0` -> `[comp + 0x898]`).
+/// Reads the live `CVehicle*` pointer that ANY ped (`CPed*`) is currently seated inside
+/// (`[comp + 0x10] & 0x20 != 0` -> `[comp + 0x898]`). Leonida: the part is looked up and never made (`leonida_way_out.rs`).
 fn read_ped_vehicle_ptr(base: u64, rvas: &RvaTable, ped: u64) -> Option<u64> {
-    if ped <= 0x10000 || rvas.fn_get_ped_seat_warp_comp == 0 {
+    if ped <= 0x10000 {
         return None;
     }
-    let get_comp: extern "system" fn(u64) -> u64 =
-        unsafe { std::mem::transmute((base + rvas.fn_get_ped_seat_warp_comp) as usize) };
-    let comp = get_comp(ped);
-    if comp <= 0x10000 {
-        return None;
-    }
+    let comp = seat_part_of(base, rvas, ped)?;
     let flags = trainer::safe_read::<u8>((comp + 0x10) as usize)?;
     if (flags & 0x20) == 0 {
         return None;
@@ -49513,6 +49508,10 @@ fn play_ped_pain_real(base: u64, rvas: &RvaTable, ped: u64, pain_id: u32) -> boo
         return false;
     }
     let pid = pain_id.min(13);
+    // Leonida: the title makes that part for who has none, as it does that of their seat.
+    if !can_be_given_parts(base, rvas, ped) {
+        return false;
+    }
     if rvas.fn_get_ped_pain_comp != 0
         && rvas.fn_pain_params_init != 0
         && rvas.fn_play_pain_direct != 0
