@@ -28,8 +28,9 @@ fn control_of(s: &State, item: Item) -> Control {
 }
 
 /// A row as the painter takes it: `choosing`, the value the cursor is on while
-/// one is chosen from its list (Enter takes it, back leaves it).
-fn setting_of(s: &State, item: Item, choosing: Option<usize>) -> Setting {
+/// one is chosen from its list (Enter takes it, back leaves it); `said`: when a change of it
+/// applies, where its section's heading says so ([`look::same_for_all`]).
+fn setting_of(s: &State, item: Item, choosing: Option<usize>, said: Option<look::Applies>) -> Setting {
     let label = look::label(s, item);
     let Some(c) = choices::of(s, item) else {
         let shown = look::action(s, item).unwrap_or_default();
@@ -56,6 +57,7 @@ fn setting_of(s: &State, item: Item, choosing: Option<usize>) -> Setting {
         control: c.control,
         changed: c.changed(),
         disabled: look::dimmed(s, item, &c),
+        under: look::under(s, item, said),
         values: c.list.into_iter().map(|x| x.name).collect(),
     }
 }
@@ -91,8 +93,10 @@ pub(super) fn menu_view(s: &State) -> MenuView {
     let mut selected = None;
     let mut row = 0;
     for section in &tabs[v.tab].sections {
+        // When a change of its rows applies: once in the heading where it is the same for all of them, else on each.
+        let said = look::same_for_all(s, section).filter(|_| !section.title.is_empty());
         if !section.title.is_empty() {
-            entries.push(Entry::Group(t(section.title)));
+            entries.push(Entry::Group(t(section.title), said.map_or_else(String::new, |a| t(a.key()))));
         }
         for &item in &section.items {
             let picked = row == v.picked;
@@ -100,7 +104,7 @@ pub(super) fn menu_view(s: &State) -> MenuView {
                 selected = Some(entries.len());
             }
             let choosing = v.detail.as_ref().and_then(|d| d.chosen).filter(|_| picked);
-            entries.push(Entry::Setting(setting_of(s, item, choosing)));
+            entries.push(Entry::Setting(setting_of(s, item, choosing, said)));
             row += 1;
         }
     }
@@ -161,9 +165,11 @@ fn texts(v: &MenuView, lookup: impl Fn(&str) -> Option<&'static str>) -> Vec<&st
     texts.extend(v.note.iter().map(|n| n.0.as_str()));
     for e in &v.entries {
         match e {
-            Entry::Group(text) | Entry::Text(text) => texts.push(text),
+            Entry::Group(text, all) => texts.extend([text.as_str(), all.as_str()]),
+            Entry::Text(text) => texts.push(text),
             Entry::Setting(set) => {
                 texts.extend([set.label.as_str(), set.shown.as_str()]);
+                texts.extend(set.under.iter().map(|u| u.0.as_str()));
                 texts.extend(set.values.iter().map(String::as_str));
             }
         }
@@ -733,7 +739,7 @@ pub(super) mod tests {
             assert_eq!(v.pages.len(), n);
             // (The Online tab's pages are too short for one.)
             let online = look::tabs(&s)[tab].name == super::super::online::TAB;
-            assert_eq!(matches!(v.entries.first(), Some(Entry::Group(_))), !online, "tab {tab} opens on a heading");
+            assert_eq!(matches!(v.entries.first(), Some(Entry::Group(..))), !online, "tab {tab} opens on a heading");
             labels.extend(cards(&v).iter().map(|c| c.label.clone()));
         }
         for def in SETTINGS
@@ -1413,6 +1419,98 @@ pub(super) mod tests {
         assert_eq!(look::waiting(&s), before + 1);
     }
 
+    /// Every value says when a change of it applies, once: in its section's heading where all of its rows are alike, else
+    /// under its name, and as the card on the right says it.
+    #[test]
+    fn every_value_says_when_a_change_applies() {
+        let mut s = state(None);
+        s.live = true;
+        let word = |key: &str| leonida_core::i18n::text(key).to_owned();
+        let (now, next) = (word("look.fact.now"), word("look.fact.next_start"));
+        let (mut in_headings, mut on_rows) = (0, 0);
+        for tab in 0..look::tabs(&s).len() {
+            if look::tabs(&s)[tab].name == super::super::online::TAB {
+                continue;
+            }
+            for row in 0..look::rows(&look::tabs(&s)[tab]).len() {
+                look::select(&mut s, tab, row);
+                let v = menu_view(&s);
+                let at = v.selected.expect("its entry");
+                let heading = v.entries[..at].iter().rev().find_map(|e| match e {
+                    Entry::Group(_, all) => Some(all.clone()),
+                    _ => None,
+                });
+                let Entry::Setting(card) = &v.entries[at] else { panic!("no card") };
+                let item = look::rows(&look::tabs(&s)[tab])[row];
+                let applies = word("look.fact.applies");
+                let told = v.detail.expect("its card").facts.into_iter().find(|f| f.0 == applies).map(|f| f.1);
+                let under = card.under.as_ref().map(|u| u.0.clone());
+                if under.as_ref().is_some_and(|u| *u != now && *u != next) {
+                    // (Keyboard driving, whose state is the process's.)
+                    assert!(item == Item::KeyboardDriving && mouse_waits(), "{item:?}");
+                    continue;
+                }
+                let heading = heading.filter(|h| !h.is_empty());
+                assert!(under.is_none() || heading.is_none(), "{item:?} says it twice");
+                in_headings += usize::from(heading.is_some());
+                on_rows += usize::from(under.is_some());
+                // (A button, such as the one that starts the game again, says nothing of its own.)
+                if told.is_some() {
+                    assert_eq!(under.or(heading), told, "{item:?}");
+                } else {
+                    assert_eq!(under, None, "{item:?}");
+                }
+            }
+        }
+        assert!(in_headings > 50 && on_rows > 10, "{in_headings} {on_rows}");
+    }
+
+    /// A value that waits says what the game runs with now, on its row, until it is back or the game starts again.
+    #[test]
+    fn a_row_that_waits_says_what_runs_now() {
+        let mut s = state(None);
+        s.live = true;
+        let o = go_to(&mut s, "resolution");
+        let runs = |now: &str| leonida_core::i18n::format("look.under.waits", &[&now]);
+        s.opts[o].auto = Some(leonida_game::settings::size(2560, 1440));
+        let chosen = s.opts[o].def.choices.iter().position(|c| c.text == "1920x1080");
+        s.opts[o].wanted = chosen;
+        assert_eq!(card_of(&s, o).under, Some((runs("2560 \u{d7} 1440"), leonida_menu::settings::Tone::Warn)));
+        s.opts[o].running = chosen;
+        assert_ne!(card_of(&s, o).under.map(|u| u.1), Some(leonida_menu::settings::Tone::Warn));
+        // One the layer reads at its start, whatever changed it.
+        let budget = super::super::extra::start("stream_budget").unwrap();
+        super::super::extra::set(&mut s, budget, 2);
+        let row = |s: &State| look::under(s, Item::Start(budget), None).unwrap();
+        assert_eq!(row(&s).0, runs(leonida_core::i18n::text("menu.choice.auto")));
+        super::super::extra::set(&mut s, budget, 0);
+        assert_eq!(row(&s).0, leonida_core::i18n::text("look.fact.next_start"));
+    }
+
+    /// What takes the running game a moment is said as the value is picked, and only then.
+    #[test]
+    fn a_change_that_takes_a_moment_says_so_once() {
+        let mut s = state(None);
+        s.live = true;
+        let pick = |s: &mut State, key: &str, to: usize| {
+            let o = go_to(s, key);
+            look::set_to(s, Item::Opt(o), to);
+            s.menu.note.clone()
+        };
+        let said = |key: &str| Some(leonida_core::i18n::text(key).to_owned());
+        assert_eq!(pick(&mut s, "texture_detail", 0), said("look.moment.textures"));
+        assert_eq!(pick(&mut s, "object_detail_distance", 1), said("look.moment.distance"));
+        assert_eq!(pick(&mut s, "motion_blur", 1), said("look.moment.remade"), "by the title's frame reset");
+        assert_eq!(pick(&mut s, "color_contrast", 1), None, "seen at once");
+        assert_eq!(pick(&mut s, "texture_sharpness", 0), None, "nothing happens before the next start");
+        let o = go_to(&mut s, "texture_detail");
+        assert_eq!(s.menu.note, None, "gone with the next step");
+        look::act_on(&mut s, menu::RESET);
+        assert_eq!((s.opts[o].wanted, s.menu.note.clone()), (None, said("look.moment.textures")));
+        look::act_on(&mut s, menu::RESET);
+        assert_eq!(s.menu.note, None, "it was at its default");
+    }
+
     /// Whether keyboard driving already differs from the run's (its state is the process's, not the test's).
     fn mouse_waits() -> bool {
         crate::modules::gameinput::mouse::keyboard_driving_wanted() != crate::vehicle::keyboard_driving()
@@ -1607,22 +1705,10 @@ pub(super) mod tests {
         }
     }
 
-    /// Writes every tab of the menu in French, the function keys, the last one's end, a value being picked, the question before a reset,
-    /// the menu at 140 % and on a 1280 x 720 output, and two tabs in English, Russian and Chinese, as PNGs into the
-    /// folder `LEONIDA_F1_SHOTS` names (with a prefix from `LEONIDA_F1_SHOTS_TAG`):
-    /// `cargo test -p leonida-hle --lib f1_previews -- --ignored`.
-    #[test]
-    #[ignore = "writes PNG previews of the menu: set LEONIDA_F1_SHOTS to a folder"]
-    fn f1_previews() {
-        let Some(dir) = std::env::var_os("LEONIDA_F1_SHOTS") else {
-            return;
-        };
-        let dir = std::path::PathBuf::from(dir);
-        let tag = std::env::var("LEONIDA_F1_SHOTS_TAG").unwrap_or_else(|_| "f1".to_owned());
-        std::fs::create_dir_all(&dir).expect("the folder");
-        leonida_menu::i18n::set_host(leonida_core::i18n::lookup);
+    /// The menu with sample values where the title's own would be read from a run, and a few changes so that their dots
+    /// show.
+    fn sampled() -> State {
         let mut s = state(None);
-        // Sample values where the title's own would be read from a run, and a few changes so that their dots show.
         for o in &mut s.opts {
             let n = o.def.choices.len();
             o.title = match o.def.key {
@@ -1639,6 +1725,24 @@ pub(super) mod tests {
             let o = s.opts.iter().position(|o| o.def.key == key).unwrap();
             (s.opts[o].wanted, s.opts[o].running) = (Some(value), Some(value));
         }
+        s
+    }
+
+    /// Writes every tab of the menu in French, the function keys, the last one's end, a value being picked, the question before a reset,
+    /// the menu at 140 % and on a 1280 x 720 output, and two tabs in English, Russian and Chinese, as PNGs into the
+    /// folder `LEONIDA_F1_SHOTS` names (with a prefix from `LEONIDA_F1_SHOTS_TAG`):
+    /// `cargo test -p leonida-hle --lib f1_previews -- --ignored`.
+    #[test]
+    #[ignore = "writes PNG previews of the menu: set LEONIDA_F1_SHOTS to a folder"]
+    fn f1_previews() {
+        let Some(dir) = std::env::var_os("LEONIDA_F1_SHOTS") else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        let tag = std::env::var("LEONIDA_F1_SHOTS_TAG").unwrap_or_else(|_| "f1".to_owned());
+        std::fs::create_dir_all(&dir).expect("the folder");
+        leonida_menu::i18n::set_host(leonida_core::i18n::lookup);
+        let mut s = sampled();
         let full = (1920, 1080);
         let file = |name: &str| dir.join(format!("{tag}-{name}.png"));
         let tabs = look::tabs(&s).len();
@@ -1676,6 +1780,50 @@ pub(super) mod tests {
             write_preview(&s, full, 1.0, &file(&format!("{lang}-picture")));
             look::select(&mut s, 1, 3);
             write_preview(&s, full, 1.0, &file(&format!("{lang}-quality")));
+        }
+    }
+
+    /// Writes the tabs that say when a change applies, as they are while the game runs on a card whose upscaler can change
+    /// in play, then after a change of each sort, as PNGs into the folder `LEONIDA_F1_SHOTS` names (with a prefix from
+    /// `LEONIDA_F1_SHOTS_TAG`): `cargo test -p leonida-hle --lib live_previews -- --ignored`, alone (what it says of the
+    /// upscaler is the process's). `LEONIDA_F1_SHOTS_LANGS=fr,de` for some of the languages.
+    #[test]
+    #[ignore = "writes PNG previews of when settings apply: set LEONIDA_F1_SHOTS to a folder"]
+    fn live_previews() {
+        let Some(dir) = std::env::var_os("LEONIDA_F1_SHOTS").map(std::path::PathBuf::from) else {
+            return;
+        };
+        let tag = std::env::var("LEONIDA_F1_SHOTS_TAG").unwrap_or_else(|_| "live".to_owned());
+        let langs = std::env::var("LEONIDA_F1_SHOTS_LANGS").unwrap_or_else(|_| "fr".to_owned());
+        std::fs::create_dir_all(&dir).expect("the folder");
+        leonida_menu::i18n::set_host(leonida_core::i18n::lookup);
+        // (Never called here: only whether there is one is asked.)
+        leonida_gpu::dlss::reset_hooked(1);
+        leonida_gpu::dlss::render_thread_hooked();
+        leonida_gpu::cardmem::texture_drop_placed();
+        for lang in langs.split(',') {
+            leonida_core::i18n::set_language(Some(lang));
+            let mut s = sampled();
+            s.live = true;
+            let shot = |s: &State, name: &str| {
+                write_preview(s, (1920, 1080), 1.0, &dir.join(format!("{tag}-{lang}-{name}.png")));
+            };
+            for (key, name) in [
+                ("upscaler_mode", "picture"), ("texture_detail", "quality"), ("water_quality", "quality-2"),
+                ("resolution", "display"), ("frame_generator", "advanced"),
+            ] {
+                go_to(&mut s, key);
+                shot(&s, name);
+            }
+            for (key, to, name) in [
+                ("upscaler_mode", 4, "changed-mode"), ("texture_detail", 0, "changed-textures"),
+                ("object_detail_distance", 5, "changed-distance"), ("texture_sharpness", 2, "changed-waits"),
+                ("resolution", 2, "changed-size"),
+            ] {
+                let o = go_to(&mut s, key);
+                look::set_to(&mut s, Item::Opt(o), to);
+                shot(&s, name);
+            }
         }
     }
 }

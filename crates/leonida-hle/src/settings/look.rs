@@ -480,6 +480,7 @@ fn set_raw(s: &mut State, item: Item, raw: usize) {
             if menu::index(s.opts[o].wanted) != raw && menu::offered(s, o, menu::pick(raw)) {
                 menu::player_picked(s, o);
                 menu::change(s, o, menu::pick(raw));
+                say_moment(s, o);
             }
         }
         Item::Layout => {
@@ -498,13 +499,7 @@ fn set_raw(s: &mut State, item: Item, raw: usize) {
             }
         }
         Item::Start(i) if super::extra::STARTS[i].key == "graphics_preset" => super::extra::toggle_performance_preset(s),
-        Item::Start(i) => {
-            let was = super::extra::current(s, i);
-            super::extra::set(s, i, raw);
-            if !start_is_live(super::extra::STARTS[i].key) {
-                s.menu.look.started_with.entry(i).or_insert(was);
-            }
-        }
+        Item::Start(i) => super::extra::set(s, i, raw),
         Item::Look => super::looks::take(s, raw),
         Item::See => menu::set_see(s, menu::SEES[raw]),
         Item::MenuSize => menu::set_menu_size(s, menu::SIZES[raw]),
@@ -709,7 +704,13 @@ fn reset_row(s: &mut State, item: Item) {
         return;
     }
     match item {
-        Item::Opt(o) => menu::change(s, o, None),
+        Item::Opt(o) => {
+            let was = s.opts[o].wanted;
+            menu::change(s, o, None);
+            if s.opts[o].wanted != was {
+                say_moment(s, o);
+            }
+        }
         Item::Start(i) if super::extra::STARTS[i].key == "graphics_preset" => {
             if super::extra::performance_backup_available(s) {
                 super::extra::restore_performance_preset(s);
@@ -921,11 +922,16 @@ pub(super) fn act_on(s: &mut State, act: u32) {
 
 /// Whether a start option (`super::extra::STARTS`) takes effect at once
 /// rather than at the next start.
-pub(super) fn start_is_live(key: &str) -> bool {
+pub(super) fn start_is_live(s: &State, key: &str) -> bool {
+    // (The performance mode is as live as the options it sets.)
+    if key == "graphics_preset" {
+        return !super::extra::PERFORMANCE_SETTINGS
+            .iter()
+            .any(|(key, _)| opt_of(s, key).is_some_and(|o| matches!(o.when(s.live), When::Start(_))));
+    }
     matches!(
         key,
-        "display_mode" | "graphics_preset" | "ds_trigger_strength" | "ds_lightbar" | "sensitivity" | "invert_y" | "wheel_invert"
-            | "gas_rise_ms"
+        "display_mode" | "ds_trigger_strength" | "ds_lightbar" | "sensitivity" | "invert_y" | "wheel_invert" | "gas_rise_ms"
     )
         || super::extra::pad_option(key).is_some()
         || (key == "ds_haptics" && crate::modules::gameinput::dualsense_haptics_live())
@@ -1013,8 +1019,8 @@ fn about(s: &State, item: Item) -> String {
 /// row that has no value.
 fn at_next_start(s: &State, item: Item) -> Option<bool> {
     Some(match item {
-        Item::Opt(o) => matches!(s.opts[o].when(s.live), When::Start(_)) || waits_for_room(s.opts[o].def.target),
-        Item::Start(i) => !start_is_live(super::extra::STARTS[i].key),
+        Item::Opt(o) => matches!(s.opts[o].when(s.live), When::Start(_)) || given_and_waits(&s.opts[o]),
+        Item::Start(i) => !start_is_live(s, super::extra::STARTS[i].key),
         Item::Console | Item::Heap | Item::KeyboardDriving => true,
         Item::Look | Item::See | Item::MenuSize | Item::MenuOpacity | Item::Layout | Item::Bind(_) => false,
         Item::Export | Item::Import | Item::Recommend | Item::Restart | Item::KeyReset | Item::Online(_) => return None,
@@ -1031,6 +1037,120 @@ fn waits_for_room(target: Target) -> bool {
     }
 }
 
+/// Whether the value an option that takes effect at once was given is one this run cannot have, so that it waits for the
+/// next start all the same: the card has no room for it, Intel's frame generation or another in its place (its swap chain
+/// is made at the start), more frames than Streamline makes on this card, or traced lamp shadows on the other side of
+/// what the title made their scene for (`super::LocalPool`).
+fn given_and_waits(opt: &super::Opt) -> bool {
+    match opt.def.target {
+        Target::Upscaler | Target::UpscalerScale => waits_for_room(opt.def.target),
+        Target::FrameGenerator => leonida_gpu::xefg::waits_for_start(),
+        Target::FrameGeneration => leonida_gpu::dlssfg::count_waits_for_start(),
+        _ => opt.def.key == "rt_local_shadows" && {
+            let asked = opt.wanted.map(|i| opt.def.choices[i].value);
+            super::within_local_pool(opt.def.key, asked, super::LocalPool::now()) != asked
+        },
+    }
+}
+
+/// When a change of a row applies: in the running game, or at the next start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Applies {
+    Now,
+    NextStart,
+}
+
+impl Applies {
+    /// Its words, those of the card on the right too.
+    pub(super) fn key(self) -> &'static str {
+        match self {
+            Applies::Now => "look.fact.now",
+            Applies::NextStart => "look.fact.next_start",
+        }
+    }
+}
+
+/// When a change of the row applies in this run ([`at_next_start`]); none for a row without a value or with one that
+/// cannot be changed here.
+fn applies(s: &State, item: Item) -> Option<Applies> {
+    let later = at_next_start(s, item).filter(|_| !fixed(s, item))?;
+    Some(if later { Applies::NextStart } else { Applies::Now })
+}
+
+/// When a change applies, where that is one answer for every row of the section that has one.
+pub(super) fn same_for_all(s: &State, section: &Section) -> Option<Applies> {
+    let mut each = section.items.iter().filter_map(|&item| applies(s, item));
+    let first = each.next()?;
+    each.all(|a| a == first).then_some(first)
+}
+
+/// What stands under a row's name: that its value waits for the next start, with the one the game runs with now; else when
+/// a change applies, unless the heading says it (`said`).
+pub(super) fn under(s: &State, item: Item, said: Option<Applies>) -> Option<(String, Tone)> {
+    if waits(s, item) {
+        let words = match running_name(s, item) {
+            Some(now) => leonida_core::i18n::format("look.under.waits", &[&now]),
+            None => t(Applies::NextStart.key()).to_owned(),
+        };
+        return Some((words, Tone::Warn));
+    }
+    let when = applies(s, item).filter(|when| said != Some(*when))?;
+    Some((t(when.key()).to_owned(), Tone::Info))
+}
+
+/// The name of the value this run has while the row's own waits ([`waits`]); none where it is not known.
+fn running_name(s: &State, item: Item) -> Option<String> {
+    match item {
+        Item::Opt(o) => {
+            let opt = &s.opts[o];
+            if let (Target::OutputSize { .. }, Some((w, h))) = (opt.def.target, super::FALLEN_BACK.get()) {
+                return Some(format!("{w} \u{d7} {h}"));
+            }
+            // (Given and not taken: what runs is not the option's to say.)
+            (!given_and_waits(opt)).then(|| choices::named(opt, opt.running))
+        }
+        Item::Start(i) => {
+            let was = *s.menu.look.started_with.get(&i)?;
+            let c = choices::of(s, item)?;
+            c.list.into_iter().find(|c| c.raw == was).map(|c| c.name)
+        }
+        Item::Console => {
+            let pro = pro(s).is_some_and(|o| s.opts[o].running.is_some());
+            Some(match crate::console::current() {
+                crate::console::Console::SeriesS => "Series S",
+                _ if pro => "PS5 Pro",
+                _ => "Series X",
+            }
+            .to_owned())
+        }
+        Item::Heap => super::extra::heap().flatten().map(|mb| format!("{mb} MB")),
+        Item::KeyboardDriving => {
+            Some(t(if crate::vehicle::keyboard_driving() { "menu.choice.on" } else { "menu.choice.off" }).to_owned())
+        }
+        _ => None,
+    }
+}
+
+/// Said once at the foot, as a value is picked that the running game takes a moment for: the title makes its picture anew,
+/// or goes over what it has loaded.
+fn say_moment(s: &mut State, o: usize) {
+    let opt = &s.opts[o];
+    let key = match opt.when(s.live) {
+        When::Start(_) => return,
+        _ if unused(s, opt) || opt.env.is_some() => return,
+        When::Reset => REMADE,
+        When::Now if opt.def.target == Target::TextureDetail => "look.moment.textures",
+        When::Now if opt.def.key == leonida_game::settings::OBJECT_DISTANCE => "look.moment.distance",
+        When::Now => return,
+    };
+    if s.menu.note.is_none() {
+        s.menu.note = Some(t(key).to_owned());
+    }
+}
+
+/// What is said of a change that comes by the title's frame reset.
+const REMADE: &str = "look.moment.remade";
+
 /// Whether the row's value is not the one this run has: it waits for the next
 /// start.
 fn waits(s: &State, item: Item) -> bool {
@@ -1038,8 +1158,7 @@ fn waits(s: &State, item: Item) -> bool {
         Item::Opt(o) => {
             let opt = &s.opts[o];
             opt.env.is_none()
-                && (opt.wanted != opt.running && matches!(opt.when(s.live), When::Start(_))
-                    || waits_for_room(opt.def.target))
+                && (opt.wanted != opt.running && matches!(opt.when(s.live), When::Start(_)) || given_and_waits(opt))
         }
         Item::Start(i) => s.menu.look.started_with.get(&i).is_some_and(|&was| was != super::extra::current(s, i)),
         Item::Console => {
@@ -1233,7 +1352,9 @@ pub(super) fn view(s: &State) -> View {
     });
     // What waits for the next start is none of the Online tab's.
     let waits = if tabs[tab].name == super::online::TAB { 0 } else { waiting(s) };
-    let foot_note = s.menu.note.clone().or_else(|| match waits {
+    // (The card turned out to have no room for it: no picture is made anew, and the row says that it waits.)
+    let note = s.menu.note.clone().filter(|n| n != t(REMADE) || leonida_gpu::dlss::waits_for_room().is_none());
+    let foot_note = note.or_else(|| match waits {
         0 => None,
         1 => Some(t("look.waiting.one").to_owned()),
         n => Some(leonida_core::i18n::format("look.waiting.many", &[&n])),

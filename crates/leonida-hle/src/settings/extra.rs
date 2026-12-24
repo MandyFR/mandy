@@ -1127,9 +1127,14 @@ pub fn set_by_menu(var: &'static str) {
     SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).push(var);
 }
 
-/// A start option set to its value `to` and kept.
+/// A start option set to its value `to` and kept. What it was at the start is noted where it waits for the next one
+/// (`look::Place::started_with`), by whatever it is changed: its row, an import, the recommended settings.
 pub(super) fn set(s: &mut State, i: usize, to: usize) {
     let o = &STARTS[i];
+    if !super::look::start_is_live(s, o.key) {
+        let was = current(s, i);
+        s.menu.look.started_with.entry(i).or_insert(was);
+    }
     let value = o.values[to].0;
     match o.store {
         Store::Menu => menu::set_value(s, o.key, (to != 0 && !value.is_empty()).then_some(value)),
@@ -1209,7 +1214,7 @@ pub(super) fn alt_enter_switched(s: &mut State, borderless: bool) {
     println!("settings       Alt+Enter: display_mode -> {} (kept for the next start)", name(o.values[to].1));
 }
 
-const PERFORMANCE_SETTINGS: &[(&str, &str)] = &[
+pub(super) const PERFORMANCE_SETTINGS: &[(&str, &str)] = &[
     ("upscaler_mode", "ultra performance"),
     ("texture_detail", "2 levels down"),
 ];

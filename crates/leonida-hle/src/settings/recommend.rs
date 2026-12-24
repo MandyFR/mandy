@@ -1071,7 +1071,7 @@ pub(super) fn card_view(r: &Review, pad: bool) -> leonida_menu::settings::MenuVi
     use leonida_menu::settings::{
         ButtonKind, Control, Detail, Device, Entry, MenuView, Setting, Tone as CardTone,
     };
-    let mut entries = vec![Entry::Group(t("recommend.changes").to_owned())];
+    let mut entries = vec![Entry::Group(t("recommend.changes").to_owned(), String::new())];
     for c in &r.changes {
         let (from, to) = (
             shown(c.line.place, c.line.key, &c.from),

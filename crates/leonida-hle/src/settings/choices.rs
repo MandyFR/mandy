@@ -123,9 +123,19 @@ pub(super) fn default_value(opt: &Opt) -> Option<f64> {
     }
 }
 
+/// The name of `pick` among an option's values, as its row shows it.
+pub(super) fn named(opt: &Opt, pick: super::Pick) -> String {
+    of_pick(opt, pick).shown().to_owned()
+}
+
 /// An option's values. The one that is its default is taken by leaving the option at its default, so that the settings
 /// file says nothing of it.
 fn of_option(opt: &Opt) -> Choices {
+    of_pick(opt, opt.wanted)
+}
+
+/// [`of_option`], as it is with the option at `pick`.
+fn of_pick(opt: &Opt, pick: super::Pick) -> Choices {
     let offered = opt.shown();
     let all = &opt.def.choices[..offered];
     let default = default_value(opt);
@@ -154,7 +164,7 @@ fn of_option(opt: &Opt) -> Choices {
     }
     let auto = usize::from(same.is_none() && !(numbers && default.is_some()));
     let list: Vec<Choice> = list.into_iter().map(|(c, _)| c).collect();
-    let wanted = match opt.wanted {
+    let wanted = match pick {
         Some(i) if same == Some(i) => 0,
         pick => menu::index(pick),
     };
