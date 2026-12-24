@@ -64,6 +64,7 @@ fn note_a_told_blast(base: u64, rvas: &RvaTable, character: u64, at: [f32; 3]) {
         told.push((character, now_ms));
     }
     take_from_the_air(base, rvas, character);
+    note_a_blast_of_theirs(at, hook_monotonic_ms());
     if let Some(peer) = player_of(character) {
         thrown_bursts(base, rvas, peer, at);
     }
@@ -118,6 +119,50 @@ fn blast_id(reader: &mut trainer::FastSafeReader, blast: u64) -> u64 {
     const BORN: u64 = 0x1A68;
     let born = reader.read::<u32>((blast + BORN) as usize).unwrap_or(0);
     blast ^ u64::from(born).rotate_left(40)
+}
+
+/// Those of this game that could not be told at once, the session being busy: again at the next update, so many times.
+static BLASTS_WAITING: Mutex<Vec<([f32; 3], i32, u8)>> = Mutex::new(Vec::new());
+const BLAST_TOLD_WITHIN: u8 = 3;
+
+fn tell_a_blast(at: [f32; 3], kind: i32) {
+    if crate::coop::report_local_explosion(at, kind, 1.0) {
+        count_a_blast(BLASTS_TOLD, kind);
+    } else if crate::coop::is_active() {
+        BLASTS_WAITING.lock().unwrap_or_else(|e| e.into_inner()).push((at, kind, BLAST_TOLD_WITHIN));
+    }
+}
+
+fn tell_the_blasts_that_wait() {
+    BLASTS_WAITING.lock().unwrap_or_else(|e| e.into_inner()).retain_mut(|(at, kind, left)| {
+        *left -= 1;
+        let told = crate::coop::report_local_explosion(*at, *kind, 1.0);
+        if told {
+            count_a_blast(BLASTS_TOLD, *kind);
+        } else if *left == 0 {
+            count_a_blast(BLASTS_KEPT, *kind);
+        }
+        !told && *left > 0
+    });
+}
+
+/// For the log: this game's that the others were told of, those they were not (a friend's was there), and the others' that
+/// were made here.
+const BLASTS_TOLD: usize = 0;
+const BLASTS_KEPT: usize = 1;
+const BLASTS_MADE: usize = 2;
+
+fn count_a_blast(which: usize, kind: i32) {
+    static SO_FAR: Mutex<[u32; 3]> = Mutex::new([0; 3]);
+    let mut so_far = SO_FAR.lock().unwrap_or_else(|e| e.into_inner());
+    so_far[which] += 1;
+    let (now, all) = (["told to the others", "of this game's not told", "of the others' made here"][which], *so_far);
+    let kind = kind & !OF_A_VEHICLE;
+    tracing::info!(
+        target: "leonida_coop::meter",
+        "online: an explosion of kind {kind} {now}; so far {} told, {} not, {} of the others' made here",
+        all[0], all[1], all[2]
+    );
 }
 
 /// The characters that stand for the others here, by address, for what the title does in their name; and whose each is.
@@ -265,7 +310,7 @@ mod leonida_blasts_tests {
         assert!(is_theirs_to_find(base, &table, 0xB077), "a bottle");
         assert!(!is_theirs_to_find(base, &table, 0x6370), "a pistol");
         assert!(!is_theirs_to_find(base, &table, 0));
-        // Their character fires a rocket to be seen doing it, and throws no bottle of its own.
+        // Their character fires a rocket to be seen doing it, and no smoke; a bottle it throws, for the same.
         let fires = |weapon| flags_for_character(base, &table, crate::coop::ACT_FIRE, weapon) & crate::coop::ACT_FIRE != 0;
         assert!(leaves_fire_or_smoke(base, &table, 0xB077) && !leaves_fire_or_smoke(base, &table, 0x6370));
         assert!(!fires(0xB077) && fires(0x60C4) && !fires(0x6370));
@@ -286,7 +331,8 @@ mod leonida_blasts_tests {
         let mut told = |by: u64, m: f32| {
             let mut blast = vec![0u8; 0x1B00];
             blast[0x08..0x10].copy_from_slice(&by.to_le_bytes());
-            for (at, v) in [(0x60, 200.0 + m), (0x64, 100.0), (0x68, 20.0), (0x110C, 1.0f32)] {
+            // (Nothing at 0x110C, how long it is to last: the title gives a grenade, a bottle or a rocket no time.)
+            for (at, v) in [(0x60, 200.0 + m), (0x64, 100.0), (0x68, 20.0f32)] {
                 blast[at..at + 4].copy_from_slice(&v.to_le_bytes());
             }
             slots[all.len()] = blast.as_ptr() as u64;
@@ -323,7 +369,6 @@ mod leonida_blasts_tests {
         let table = RvaTable { g_active_explosions: slots.as_ptr() as u64 - base, ..RvaTable::default() };
         let mut born = |ms: u32, x: f32| {
             blast[0x60..0x64].copy_from_slice(&x.to_le_bytes());
-            blast[0x110C..0x1110].copy_from_slice(&1.0f32.to_le_bytes());
             blast[0x1A68..0x1A6C].copy_from_slice(&ms.to_le_bytes());
         };
         let _alone = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());

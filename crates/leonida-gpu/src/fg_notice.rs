@@ -143,12 +143,13 @@ pub(crate) fn second() {
 }
 
 /// The notices' second. Nothing of this one while the low-commit warning,
-/// the full disk's or the ray tracing notice, whose turn it is first, is on the
+/// the full disk's, the ray tracing or the streaming budget's notice, whose turn it is first, is on the
 /// screen: the overlay has one place. Whether one of those is.
 fn notices() -> bool {
     let mut busy = crate::low_commit::on_screen();
     busy |= crate::disk::second(busy || on_screen());
     busy |= crate::rt_notice::second(busy || on_screen());
+    busy |= crate::budget_notice::second(busy || on_screen());
     if !wanted() {
         return busy;
     }

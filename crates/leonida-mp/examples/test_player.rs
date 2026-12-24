@@ -155,9 +155,10 @@ Faux joueur de test pour le multijoueur.
                       objets     fait apparaître une voiture à 2 s et un objet à 4 s près de
                                  l'hôte, les redit chaque seconde, les enlève 4 s avant la fin
                       lance      à 4 m de l'hôte, lance un cocktail molotov 8 m devant lui (à 4 s, il éclate
-                                 à 5 s, 5 feux puis 6, tous éteints à 20 s), une grenade 12 m devant (à
-                                 22 s, éclate à 25 s), une bombe collante 10 m devant (à 30 s, éclate à
-                                 35 s) ; un tour de 40 s, recommencé. L'objet qui vole a le modèle du
+                                 à 5 s : 12 feux, un seul après 1 s, éteint à 15 s), une grenade 12 m
+                                 devant (à 22 s, éclate à 25 s), une bombe collante 10 m devant (à 30 s,
+                                 éclate à 35 s) ; vise l'endroit 1,2 s avant et fait le geste ; un tour
+                                 de 40 s, recommencé. L'objet qui vole a le modèle du
                                  dernier que l'hôte a lancé : lancez-en un d'abord, ou --objet 0xCLE
                       brule      marche puis court en cercle à 4 m de l'hôte, et brûle de 4 s à 12 s :
                                  son personnage doit être en flammes chez l'hôte, et continuer son

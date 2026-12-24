@@ -764,6 +764,12 @@ impl Player {
         if fights {
             state.action_flags |= ACT_MELEE;
         }
+        if self.scenario == Scenario::Throw
+            && let Some((weapon, does, to)) = self.throws.arm(t, (host_pos, host_looks))
+        {
+            (state.weapon_hash, state.aim_pos) = (weapon, to);
+            state.action_flags |= does;
+        }
         if self.wears.as_the_host() {
             // Of the same person: a piece made for the other's body is not in the game for this one.
             (state.ped_model, state.protag_slot) = (host_model, host_slot);

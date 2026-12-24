@@ -119,10 +119,11 @@ fn step_the_air(base: u64, rvas: &RvaTable, me: [f32; 3], now_ms: u64) {
         let Some((_, _, _, at)) = trainer::read_entity_basis_and_pos(f.object, rvas) else { continue };
         let known = seen.iter().find(|s| (s.0, s.1) == (f.object, number)).copied();
         let one @ (_, _, from, since) = known.unwrap_or((f.object, number, at, now_ms));
-        // (Not beside the picture of the one their player threw.)
+        // (Not beside the picture of the one their player threw; and never one that would burst into flames or smoke.)
         let over = now_ms.saturating_sub(since) >= SEEN_FOR_MS
             || length(minus(at, from)) >= SEEN_FOR_M
-            || is_pictured(*peer);
+            || is_pictured(*peer)
+            || leaves_fire_or_smoke(base, rvas, f.weapon);
         if over || length(minus(at, me)) <= TOO_NEAR_M {
             take_away(base, rvas, f.object);
         } else {
@@ -184,6 +185,15 @@ pub(crate) mod fake_air {
             assert!(trainer::safe_write::<u32>((one + FLIES_WEAPON) as usize, weapon));
             i
         }
+    }
+
+    /// The same while it is still in the hand, drawn back.
+    pub(crate) fn draws_back(object: u64, by: u32, weapon: u32) -> usize {
+        let i = throws(object, by, weapon);
+        // SAFETY: as above.
+        let one = unsafe { &raw mut (*air()).things[i] as u64 };
+        assert!(trainer::safe_write::<u32>((one + FLIES_MARKS) as usize, 0));
+        i
     }
 
     pub(crate) fn is_over(i: usize) {

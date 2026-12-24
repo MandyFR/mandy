@@ -20,6 +20,7 @@
 mod ab;
 mod submitzones;
 mod submitpath;
+mod budget_notice;
 mod buswrite;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]

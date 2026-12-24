@@ -58,6 +58,10 @@ pub struct Reach {
     /// The same of its heading: its turning speed changes by no more than this, in degrees/s². 0: what was foreseen wrong
     /// of it only fades, and nothing is foreseen of how its turning changes.
     pub hardest_turn: f32,
+    /// Who is not heard of any more slows down to a third in this time, once that is late: what comes next is as a rule
+    /// that they went on, for it was their game that stood still, or the line, and not they. 0: as before, they stand when
+    /// their game does.
+    pub slows_ms: f32,
 }
 
 /// Somebody on foot stops and turns on the spot: what is foreseen too far slides.
@@ -69,6 +73,7 @@ pub const ON_FOOT: Reach = Reach {
     jolt_m: 0.09,
     jump_m: 6.0,
     hardest_turn: 0.0,
+    slows_ms: 160.0,
 };
 /// A vehicle changes its way slowly, and covers a lot of it.
 pub const IN_VEHICLE: Reach = Reach {
@@ -79,15 +84,28 @@ pub const IN_VEHICLE: Reach = Reach {
     jolt_m: 0.06,
     jump_m: 12.0,
     hardest_turn: 2_500.0,
+    slows_ms: 300.0,
 };
 
 /// The places kept: half a second of a PC at 30 frames a second.
 const KNOWN: usize = 16;
 /// The most a player is shown late.
 const LATE_MOST_MS: f32 = 350.0;
-/// Past the time a packet was due, a player is believed to go on this much longer, and then to slow down over this.
+/// Past the time a packet was due, a player is believed to go on this much longer, and then to slow down.
 const OVERDUE_MS: f32 = 40.0;
-const SLOWS_MS: f32 = 80.0;
+const SLOWED_MS: f32 = 80.0;
+/// A game that stands still says that its player stands, where it will have them next. Faster than this, in m/s, they do
+/// not, from one word to the next at least this much later, in ms: they were going, and will be again.
+const HALTS_FROM: f32 = 2.0;
+const HALT_AFTER_MS: i32 = 45;
+/// It says so again after a quarter of a second. Said again sooner than this, in ms, it is by a game that goes on.
+const HALT_AGAIN_MS: i32 = 180;
+/// After this long it is a loading, and nobody goes anywhere: they are shown where they will be.
+const LONG_HALT_MS: i32 = 600;
+/// What was shown too far of one whose game stood still is made good over this, for so long after, in ms: they stopped dead
+/// in the middle of the street for it, and set off again.
+const RESUMES_OVER_MS: f32 = 300.0;
+const RESUMED_FOR_MS: i32 = 1_500;
 /// How far back the speed is looked at to see how it changes, in ms.
 const PULL_OVER_MS: (i32, i32) = (45, 260);
 /// How far back it is looked at how fast one turns, and before that how fast they did, in ms.
@@ -139,6 +157,10 @@ pub struct Course {
     turned: [f32; 3],
     /// They ran into something at this moment of theirs: that is no wrong guess to be made good gently.
     crashed: Option<u32>,
+    /// Their game stands still: where it will have them next, when it said so first, and last.
+    halted: Option<([f32; 3], u32, u32)>,
+    /// The first place after a silence.
+    resumed: Option<u32>,
     /// The moment of theirs shown last, and when that was.
     shown: Option<(u32, u32)>,
     /// How long their packets took at the most, in this span of time and each of those before it, and when it began.
@@ -178,6 +200,8 @@ impl Course {
             step_ms: 0.0,
             turned: [0.0; 3],
             crashed: None,
+            halted: None,
+            resumed: None,
             shown: None,
             took_ms: [0.0; TOOK_SPANS],
             span_ms: 0,
@@ -255,7 +279,27 @@ impl Course {
         {
             return;
         }
-        let before = self.shown.and_then(|(at, _)| self.right_at(at));
+        if reach.slows_ms > 0.0 && self.is_of_a_halt(&place) {
+            let first = self.halted.map_or(place.stamp_ms, |h| h.1);
+            self.halted = Some((place.pos, first, place.stamp_ms));
+            return;
+        }
+        let before = self.shown.and_then(|(at, _)| self.foreseen_at(at, reach));
+        // (For the first place that is newer: one that was late is none.)
+        if self.newest().is_none_or(|last| since(place.stamp_ms, last.stamp_ms) > 0) {
+            let silent = self.newest().map_or(0, |last| since(place.stamp_ms, last.stamp_ms)) as f32;
+            let goes = place.vel != [0.0; 3];
+            let halted = self.halted.take().is_some();
+            // (Who stood is heard of seldom: that is no silence.)
+            let went = self.newest().is_some_and(|last| vec3_len(last.vel) > HALTS_FROM);
+            if halted || went && reach.slows_ms > 0.0 && silent > self.due_ms() + OVERDUE_MS {
+                self.resumed = goes.then_some(place.stamp_ms);
+            }
+            // (Their game goes on, and they stand: it was a wall.)
+            if halted && !goes && self.newest().is_some_and(|last| vec3_len(last.vel) > CRASH_MPS) {
+                self.crashed = Some(place.stamp_ms);
+            }
+        }
         if let Some(last) = self.newest() {
             let step = since(place.stamp_ms, last.stamp_ms);
             // (Who stands says so less often: it says nothing of how far apart their places are when they go.)
@@ -282,7 +326,7 @@ impl Course {
         let (Some((at, _)), Some(before)) = (self.shown, before) else {
             return;
         };
-        let Some(right) = self.right_at(at) else {
+        let Some(right) = self.foreseen_at(at, reach) else {
             return;
         };
         let turns = [
@@ -298,6 +342,18 @@ impl Course {
             // loop looks the other way, and stands on its head - has the rest of it at once as well.)
             self.turned = if self.turned[0].abs() > TURN_JUMP_DEG { [0.0; 3] } else { [0.0, self.turned[1], self.turned[2]] };
         }
+    }
+
+    /// Whether `place` is the word of a game that stands still, and not of a player who does.
+    fn is_of_a_halt(&self, place: &PoseSnapshot) -> bool {
+        if place.vel != [0.0; 3] || place.yaw_rate_deg_s != 0.0 {
+            return false;
+        }
+        let goes = |last: &PoseSnapshot| {
+            vec3_len(last.vel) > HALTS_FROM && since(place.stamp_ms, last.stamp_ms) >= HALT_AFTER_MS
+        };
+        let again = |h: ([f32; 3], u32, u32)| (0..HALT_AGAIN_MS).contains(&since(place.stamp_ms, h.2));
+        self.newest().is_some_and(goes) && !self.halted.is_some_and(again)
     }
 
     /// Puts a place among the known, by its time; false when it is too old to be of use, or known already.
@@ -388,16 +444,21 @@ impl Course {
     }
 
     /// Where they were, or are, at `at` of this PC's time, as far as that is known.
-    fn right_at(&self, at: u32) -> Option<EvaluatedPose> {
-        self.right_and_turning_at(at).map(|r| r.0)
+    fn foreseen_at(&self, at: u32, reach: &Reach) -> Option<EvaluatedPose> {
+        self.right_and_turning_at(at, reach).map(|r| r.0)
     }
 
     /// The same, and how fast they turn, in degrees a second, and how that changes.
-    fn right_and_turning_at(&self, at: u32) -> Option<(EvaluatedPose, (f32, f32))> {
+    fn right_and_turning_at(&self, at: u32, reach: &Reach) -> Option<(EvaluatedPose, (f32, f32))> {
         let last = *self.newest()?;
         let ahead = since(at, last.stamp_ms);
+        if let Some((pos, first, _)) = self.halted
+            && since(at, first) > LONG_HALT_MS
+        {
+            return Some((pose(&PoseSnapshot { pos, vel: [0.0; 3], ..last }), (0.0, 0.0)));
+        }
         if ahead > 0 {
-            return Some(self.foreseen(&last, ahead as f32));
+            return Some(self.foreseen(&last, ahead as f32, reach.slows_ms));
         }
         let first = self.known[0];
         let pair = self.known[..self.len]
@@ -423,12 +484,13 @@ impl Course {
     }
 
     /// `last`, carried on by `ahead` ms, and how fast it turns there.
-    fn foreseen(&self, last: &PoseSnapshot, ahead: f32) -> (EvaluatedPose, (f32, f32)) {
+    fn foreseen(&self, last: &PoseSnapshot, ahead: f32, slows_ms: f32) -> (EvaluatedPose, (f32, f32)) {
         // While the next packet is only as late as they are; then ever slower.
+        let slows_ms = if slows_ms > 0.0 { slows_ms } else { SLOWED_MS };
         let sure = self.due_ms() + OVERDUE_MS;
         let over = (ahead - sure).max(0.0);
-        let goes_on = fades(over, SLOWS_MS);
-        let s = (ahead.min(sure) + SLOWS_MS * (1.0 - goes_on)) * 0.001;
+        let goes_on = fades(over, slows_ms);
+        let s = (ahead.min(sure) + slows_ms * (1.0 - goes_on)) * 0.001;
         // Who brakes stands at the end, and does not come back.
         let (v, a) = (last.vel, self.pull);
         let along = v[0] * a[0] + v[1] * a[1];
@@ -472,7 +534,7 @@ impl Course {
             self.late_ms + (want - self.late_ms).clamp(-turn, turn)
         });
         let at = now_ms.wrapping_sub(self.late_ms as u32);
-        let (right, turns) = self.right_and_turning_at(at)?;
+        let (right, turns) = self.right_and_turning_at(at, reach)?;
         self.shown = Some((at, now_ms));
         self.step_ms = dt.unwrap_or(0.0);
         let was = self.drawn;
@@ -481,7 +543,9 @@ impl Course {
             Some(dt) if dt < UNSEEN_MS => {
                 let crashed = self.crashed.is_some_and(|t| since(at, t) < CRASH_MS);
                 let hardest = if crashed { CRASH_MPSS } else { reach.hardest };
-                let next = goes_on(was, &right, dt, &Reach { hardest, ..*reach });
+                let resumes = !crashed && self.resumed.is_some_and(|t| since(at, t) < RESUMED_FOR_MS);
+                let fade_ms = if resumes { RESUMES_OVER_MS.max(reach.fade_ms) } else { reach.fade_ms };
+                let next = goes_on(was, &right, dt, &Reach { hardest, fade_ms, ..*reach });
                 self.jumps += u32::from(next.is_none());
                 next.unwrap_or((right.pos, right.vel))
             }
@@ -522,7 +586,7 @@ impl Course {
     /// They were held at `pos` until the last look, and go from there to where they are: where they are drawn now, and
     /// the speed to add to theirs ([`Shown::mends`]).
     pub fn goes_from(&mut self, pos: [f32; 3], reach: &Reach) -> ([f32; 3], [f32; 3]) {
-        let right = self.shown.and_then(|(at, _)| self.right_at(at));
+        let right = self.shown.and_then(|(at, _)| self.foreseen_at(at, reach));
         let Some(right) = right else {
             return (pos, [0.0; 3]);
         };
@@ -899,6 +963,7 @@ mod tests {
         });
         packets.sort_by_key(|p| p.stamp_ms);
         for (every, jolt) in [(16u32, 0.03), (36, 0.065), (66, 0.065)] {
+            let mut slowest = 22.0f32;
             let mut course = Course::new();
             let (mut was, mut went) = (None, None::<f32>);
             for now in (0..3_000u32).step_by(every as usize) {
@@ -922,14 +987,41 @@ mod tests {
                     );
                 }
                 (was, went) = (Some(x), step);
-                if now > 2_200 {
+                slowest = slowest.min(step.map_or(22.0, |s| s * 1_000.0 / every as f32));
+                if now > 2_500 {
                     assert!(
                         (x - drives(now).pos[0]).abs() < 0.15,
                         "{x} m at {now} of {every}"
                     );
                 }
             }
+            // (It stood still in the middle of the street, and set off again as from a light.)
+            assert!(slowest > 8.0, "{slowest} m/s at the slowest, of 22");
             assert_eq!(course.take_jumps(), 0);
+        }
+    }
+
+    /// Who is in a loading is shown where they will be; and who stands at last, and says so again and again, stands.
+    #[test]
+    fn a_long_halt_and_a_true_stop_end_where_they_do() {
+        for (every, ends) in [(250u32, 22.0 * 0.82), (33, 22.0 * 0.82)] {
+            let mut course = Course::new();
+            for t in (0..=720u32).step_by(36) {
+                course.hear(at(t, 22.0, 0.0), t + 20, &IN_VEHICLE);
+                course.look(t + 20, &IN_VEHICLE, 0.0);
+            }
+            let stands = PoseSnapshot { vel: [0.0; 3], ..at(820, 22.0, 0.0) };
+            let mut x = 0.0;
+            for now in (740..5_000u32).step_by(16) {
+                if now >= 840 && (now - 840) % every < 16 {
+                    course.hear(PoseSnapshot { stamp_ms: now - 20, ..stands }, now, &IN_VEHICLE);
+                }
+                x = course.look(now, &IN_VEHICLE, 0.0).unwrap().pose.pos[0];
+                if every == 33 && now > 1_400 {
+                    assert!((x - ends).abs() < 0.1, "{x} m at {now}, and they stand at {ends}");
+                }
+            }
+            assert!((x - ends).abs() < 0.05, "{x} m, and they are at {ends}");
         }
     }
 
@@ -941,7 +1033,7 @@ mod tests {
         }
         // 0.24 m/s left at 720 ms: at a stand 30 ms later, at 2.25 m.
         for ahead in [30, 60, 90] {
-            let seen = course.right_at(720 + ahead).unwrap();
+            let seen = course.foreseen_at(720 + ahead, &IN_VEHICLE).unwrap();
             assert!((seen.pos[0] - 2.25).abs() < 0.01, "{:?}", seen.pos);
         }
     }
@@ -952,11 +1044,11 @@ mod tests {
         for t in (0..=360u32).step_by(36) {
             course.hear(at(t, 30.0, 0.0), t + 10, &IN_VEHICLE);
         }
-        let far = |t: u32| course.right_at(t).unwrap();
-        // Due after 64 ms; from 104 on they slow down, 2.4 m further at the most.
+        let far = |t: u32| course.foreseen_at(t, &IN_VEHICLE).unwrap();
+        // Due after 64 ms; from 104 on they slow down, 9 m further at the most.
         assert!((far(460).pos[0] - 30.0 * 0.46).abs() < 0.01);
         assert!(
-            (far(5_000).pos[0] - 30.0 * (0.360 + 0.104 + 0.080)).abs() < 0.05,
+            (far(5_000).pos[0] - 30.0 * (0.360 + 0.104 + 0.300)).abs() < 0.05,
             "{:?}",
             far(5_000).pos
         );
@@ -998,7 +1090,7 @@ mod tests {
             b.hear(at((t + 30).min(870), 25.0, 2.0), t + 50, &IN_VEHICLE);
             b.hear(at(t, 25.0, 2.0), t + 50, &IN_VEHICLE);
         }
-        let (a, b) = (a.right_at(900).unwrap(), b.right_at(900).unwrap());
+        let (a, b) = (a.foreseen_at(900, &IN_VEHICLE).unwrap(), b.foreseen_at(900, &IN_VEHICLE).unwrap());
         assert!(vec3_dist(a.pos, b.pos) < 0.01, "{:?} {:?}", a.pos, b.pos);
     }
 
