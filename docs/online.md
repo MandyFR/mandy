@@ -370,8 +370,8 @@ it, and the guest's title puts the same together, by the calls that dress the ot
 first and then the nearest, 25 loading at a time and 120 at the most; for who rides as well as for who walks. Nobody is seen
 before they are dressed, for 0.9 s at the longest, unless they are within 12 m. A piece a game does not have is left out, and
 with fewer than three in four they stay as they were made. Both logs say every ten seconds how many there are
-(`crates/leonida-coop/leonida_clothes.rs`, `crates/leonida-mp/src/clothes.rs`; `LEONIDA_ONLINE_CLOTHES=0`: an outfit by
-chance, as before).
+(`crates/leonida-coop/leonida_clothes.rs`, `crates/leonida-mp/src/clothes.rs`). This is off until it was seen in the game:
+`LEONIDA_ONLINE_CLOTHES=1` on both PCs turns it on. Without it on either they wear an outfit by chance, as before.
 
 **They do what they do at the host's.** Who sits on a bench, leans on a wall or sells something does what the title calls a
 scenario: a kind of it, by its key, at a point of the map. The host's game looks at its people twice a second and says who

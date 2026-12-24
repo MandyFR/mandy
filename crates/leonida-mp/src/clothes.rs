@@ -22,12 +22,18 @@ const HEAD: usize = 13;
 /// Of one person, without their lists.
 const EACH: usize = 20;
 /// The most pieces of one outfit, lists of each sort, and values in one of them.
+///
+/// That a list has no more than 32 values, and no key comes twice, is what the title has room for. Each of its readers
+/// (`0x3e48270`, `0x3e48440`, `0x3e48610`, `0x27a90c0`) is asked for ONE key and has a place on its stack for that key alone,
+/// of 32, 64 or 128 values by who asks, emptied before the next outfit. A list that is longer is copied to nowhere, and the
+/// game is gone; and the title puts a list behind the one of the same key that it has.
 pub const PIECES_MOST: usize = 100;
 pub const LISTS_MOST: usize = 64;
 pub const VALUES_MOST: usize = 32;
-/// The most values in all lists of one sort. The title adds a list to the one of the same key that it has, and reads what
-/// that comes to into a place on its stack: 128 at the most, and 32 for most keys. With one more it writes past or to nowhere,
-/// and is gone. So no key comes twice, and all of a sort are no more than the largest of these places takes.
+/// The most values in all lists of one sort: a bound for what a packet may bring, and none of the title's, which has its room
+/// key by key (above). So the list that the title puts on every recipe by itself, under a key of its own, does not count
+/// here: with it there may be 129, each key in its own place. Under that same key the guest's side gives the title no more
+/// than makes 32 with what is there.
 pub const VALUES_IN_ALL: usize = 128;
 /// A packet is not longer than this, nor one person in it.
 const BYTES_MOST: usize = 1_120;
@@ -53,7 +59,7 @@ pub struct Clothes {
     pub numbers: Vec<List>,
 }
 
-/// Whether the title has room for these: no key twice, and not too many values.
+/// Whether these may be put into a recipe: no key twice, and not too many values.
 fn has_room_for(lists: &[List]) -> bool {
     let is_new = |i: usize| lists[..i].iter().all(|before| before.0 != lists[i].0);
     lists.iter().map(|list| list.1.len()).sum::<usize>() <= VALUES_IN_ALL && (0..lists.len()).all(is_new)

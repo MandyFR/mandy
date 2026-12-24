@@ -2877,7 +2877,7 @@ struct CoopRemoteDonorPin {
     fallback_tok: u32,
     look_req: Option<Box<StreamReq24>>,
     look_resolved: bool,
-    ticks_left: u8,
+    until_ms: u64, // Leonida: a time, and not so many updates (`leonida_donor.rs`).
 }
 
 static COOP_REMOTE_DONOR_PINS: Mutex<Vec<CoopRemoteDonorPin>> = Mutex::new(Vec::new());
@@ -34278,8 +34278,7 @@ fn ensure_coop_remote_donor_streamed(
             let is_loaded: extern "system" fn(*const StreamReq24) -> u8 =
                 unsafe { std::mem::transmute((base + rvas.fn_is_stream_req_loaded) as usize) };
             let loaded = is_loaded(req.as_ref() as *const StreamReq24) != 0;
-            if !loaded && pin.ticks_left > 0 {
-                pin.ticks_left = pin.ticks_left.saturating_sub(1);
+            if !loaded && hook_monotonic_ms() < pin.until_ms {
                 return false;
             }
             if loaded && !pin.look_resolved {
@@ -34293,11 +34292,6 @@ fn ensure_coop_remote_donor_streamed(
                         req.look = resolved;
                     }
                 }
-                if rvas.fn_pin_outfit_record != 0 && req.look.look_id != 0 {
-                    let pin_fn: extern "system" fn(*const Appearance12) =
-                        unsafe { std::mem::transmute((base + rvas.fn_pin_outfit_record) as usize) };
-                    pin_fn(&req.look);
-                }
                 pin.look_resolved = true;
             }
             return true;
@@ -34305,8 +34299,7 @@ fn ensure_coop_remote_donor_streamed(
         if pin.fallback_tok != 0 && rvas.fn_has_model_loaded != 0 {
             let has_loaded: extern "system" fn(*const u32) -> u8 =
                 unsafe { std::mem::transmute((base + rvas.fn_has_model_loaded) as usize) };
-            if has_loaded(&pin.fallback_tok) == 0 && pin.ticks_left > 0 {
-                pin.ticks_left = pin.ticks_left.saturating_sub(1);
+            if has_loaded(&pin.fallback_tok) == 0 && hook_monotonic_ms() < pin.until_ms {
                 return false;
             }
         }
@@ -34356,11 +34349,8 @@ fn ensure_coop_remote_donor_streamed(
             1,
             &mut out_16,
         );
-        if rvas.fn_pin_outfit_record != 0 {
-            let pin_fn: extern "system" fn(*const Appearance12) =
-                unsafe { std::mem::transmute((base + rvas.fn_pin_outfit_record) as usize) };
-            pin_fn(&donor_look);
-        }
+        // Leonida: and that is all. Here the title was made to load it at once, with everything else that was asked for,
+        // while the game stood still (`leonida_donor.rs`).
         if rvas.fn_is_stream_req_loaded != 0 {
             let is_loaded: extern "system" fn(*const StreamReq24) -> u8 =
                 unsafe { std::mem::transmute((base + rvas.fn_is_stream_req_loaded) as usize) };
@@ -34374,11 +34364,6 @@ fn ensure_coop_remote_donor_streamed(
                     if resolved.look_id != 0 {
                         req.look = resolved;
                     }
-                }
-                if rvas.fn_pin_outfit_record != 0 && req.look.look_id != 0 {
-                    let pin_fn: extern "system" fn(*const Appearance12) =
-                        unsafe { std::mem::transmute((base + rvas.fn_pin_outfit_record) as usize) };
-                    pin_fn(&req.look);
                 }
                 look_resolved = true;
             } else {
@@ -34425,7 +34410,7 @@ fn ensure_coop_remote_donor_streamed(
             fallback_tok,
             look_req,
             look_resolved,
-            ticks_left: 90,
+            until_ms: hook_monotonic_ms() + DONOR_AWAITED_MS,
         });
         drop(pins);
         for mut tok in old_toks {
@@ -57240,6 +57225,7 @@ include!("../leonida_taken.rs");
 include!("../leonida_wears.rs");
 include!("../leonida_in_hand.rs");
 include!("../leonida_clothes.rs");
+include!("../leonida_donor.rs");
 include!("../leonida_busy.rs");
 include!("../leonida_strides.rs");
 include!("../leonida_numbers.rs");
