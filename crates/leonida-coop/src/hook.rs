@@ -31281,6 +31281,11 @@ fn despawn_any_entities(
     // of a vehicle being destroyed; NEVER destroy a vehicle while `local_ped` is seated or mid-exit!
     let mut skip_destroy_vehs: Vec<u64> = Vec::new();
     for &(ptr, number) in &numbered {
+        // Leonida: one made for the session that the player is in goes once they are out of it (`leonida_way_out.rs`):
+        // nobody asked for it again, and it stood there until the game was closed.
+        if ptr == local_veh && made_here(rvas, ptr) {
+            is_taken_later(ptr, number);
+        }
         if ptr <= 0x10000
             || ptr == local_ped
             || ptr == local_veh
@@ -31336,6 +31341,9 @@ fn despawn_any_entities(
                 detach_ped_from_vehicle(base, rvas, local_ped);
                 if !skip_destroy_vehs.contains(&ptr) {
                     skip_destroy_vehs.push(ptr);
+                }
+                if made_here(rvas, ptr) {
+                    is_taken_later(ptr, number); // Leonida: as above.
                 }
             }
             for &peer_ped in active_peer_peds {
