@@ -135,6 +135,7 @@ pub mod frame;
 mod finals;
 pub mod cardzones;
 pub mod phaseorder;
+mod phasedelay;
 pub mod phasestats;
 pub mod phasework;
 mod fillclose;
