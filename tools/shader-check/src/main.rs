@@ -295,13 +295,19 @@ fn wide_heap(device: &ID3D12Device) -> bool {
     unsafe { device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&desc) }.is_ok()
 }
 
+include!("../../../crates/leonida-gpu/src/title_forms.rs");
+
 /// The shaders Mandy may take on such a card, sorted: the folder's own always, as it takes those on every card as long as one
 /// of them has no variant for the large heap (`missing_wide_variants`); those variants on a card that holds that heap; the raw
-/// ones; NVIDIA's own.
+/// ones; NVIDIA's own; and the same of the builds without what we add to a program, which a variable takes ([`TITLE_FORMS`]).
 fn files(folder: &Path, wide: bool, nvidia: bool) -> Vec<String> {
     let mut found = Vec::new();
-    for (within, taken) in [("", true), ("heap-2097152/", wide), ("raw/", true), ("nvidia-od/", nvidia)] {
-        let entries = std::fs::read_dir(folder.join(within)).into_iter().flatten().flatten();
+    let own = [("", true), ("heap-2097152/", wide), ("raw/", true), ("nvidia-od/", nvidia)].map(|(at, taken)| (at.to_owned(), taken));
+    let titles = TITLE_FORMS.iter().flat_map(|(_, title)| {
+        [("", true), ("heap-2097152/", wide), ("nvidia-od/", nvidia)].map(|(at, taken)| (format!("{title}/{at}"), taken))
+    });
+    for (within, taken) in own.into_iter().chain(titles) {
+        let entries = std::fs::read_dir(folder.join(&within)).into_iter().flatten().flatten();
         let names = entries.filter_map(|e| e.file_name().into_string().ok()).filter(|n| n.ends_with(".dxil"));
         found.extend(names.filter(|_| taken).map(|n| format!("{within}{n}")));
     }
@@ -464,6 +470,14 @@ mod tests {
         assert_eq!(files(&folder, false, false), [own.clone(), raw.clone()]);
         assert_eq!(files(&folder, true, false), [own, all, raw]);
         assert_eq!(files(&folder, true, true).len(), 4);
+        for (n, (_, title)) in TITLE_FORMS.iter().enumerate() {
+            for within in ["", "heap-2097152", "nvidia-od"] {
+                std::fs::create_dir_all(folder.join(title).join(within)).unwrap();
+                std::fs::write(folder.join(title).join(within).join("a.compute.dxil"), "").unwrap();
+            }
+            let own = format!("{title}/a.compute.dxil");
+            assert!(files(&folder, false, false).contains(&own) && files(&folder, true, true).len() == 4 + 3 * (n + 1));
+        }
         std::fs::remove_dir_all(&folder).unwrap();
     }
 }
