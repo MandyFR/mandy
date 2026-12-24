@@ -264,11 +264,15 @@ fn cars_of_others(base: u64, rvas: &RvaTable, center: [f32; 3], metres: f32, tra
         .collect()
 }
 
-/// Whether the only one in this car is the driver made here for the host's traffic: a player who takes it on the host's
-/// side has it here too, with that driver gone.
+/// Whether nobody is in this car but the driver made here for the host's traffic, and passengers made with them: a player who
+/// takes it on the host's side has it here too, with those gone.
 fn only_traffics_driver_in(base: u64, rvas: &RvaTable, veh: u64) -> bool {
     let driver = COOP_WS_DRIVER_PEDS.try_lock().ok().and_then(|d| d.iter().find(|d| d.1 == veh).map(|d| d.2));
-    driver.is_some_and(|d| d > 0x10000 && !coop_vehicle_has_other_occupant(base, rvas, veh, d))
+    let theirs = |d: u64| {
+        let sits = |seat| read_veh_seat_ped_safe(base, rvas, veh, seat);
+        (0..read_veh_max_seats(base, rvas, veh)).filter_map(sits).all(|ped| ped == d || is_a_passenger(ped))
+    };
+    driver.is_some_and(|d| d > 0x10000 && theirs(d))
 }
 
 #[cfg(test)]

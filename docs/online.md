@@ -292,9 +292,17 @@ with its bow up, a car on its side or its roof (`crates/leonida-coop/leonida_lea
 What stands on its wheels is told by its heading alone: the slope and the springs are the guest's own game's. A car that
 was knocked over at the guest's alone is put as the host's is after half a second.
 
-**Who sits at the wheel**: the 44 nearest of the host's cars that drive, within 130 m, have a driver at the guest's, as many
-as drive within 150 m in a busy street; fewer when the guest's game labours or has little room for people. They are not the
-host's very people, but some of those around, and not the same for every car (`leonida_drivers.rs`).
+**Who sits in the cars**: every car of the host's that goes has a driver at the guest's, as far off as the car is told of,
+the nearest first and before the passers-by; there are fewer only when the guest's game labours or has little room for people
+(no more are made with 325 entities held by scripts). The host says who sits in which seat, by model and clothes, half a
+second after it changed at the latest, passengers too, who are there within 120 m; of a host that does not say it, a driver is
+one of the people around, and not the same for every car. An animal is none of them: the title has no seat for one, and says
+nothing when it is asked. A driver the title refuses is asked for again, another one after four tries, and one who fell out of
+the seat is put back unless a player stands at the car. A car that was just made, more than 12 m from the player, is not seen
+before its driver is in it, for two and a half seconds at the most. Every ten seconds the guest's log says how many of the
+cars that go have a driver, how far off, and why the title refused some (`crates/leonida-coop/leonida_drivers.rs`,
+`leonida_seats.rs`, `leonida_riders_net.rs`, `crates/leonida-mp/src/riders.rs`). A passenger here cannot be hurt: only the
+driver is told of as somebody a guest can harm.
 
 **Blows, and who goes down by them**: each move of a player's fight is made again by the character that stands for them, by
 the title's own number of it, and so is each move of the host's people around the players, theirs when they are struck among

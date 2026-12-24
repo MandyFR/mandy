@@ -25,6 +25,8 @@ pub const MODEL_RETRY: u64 = 3600;
 pub const MAKE_WAIT: u64 = 1800;
 /// Updates a character may wait for the engine to take it, and an order for the engine to ask again.
 pub const KEEP: u64 = 600;
+/// The same for who sits in a car, whose order is made anew at each update.
+pub const RIDER_KEEP: u64 = 4;
 /// Updates a refused order is not taken again.
 pub const REFUSED_PAUSE: u64 = 120;
 /// How many updates apart the application's last drain may be for it to count as there.
@@ -34,6 +36,8 @@ const ASYNC_FRESH: u64 = 3;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Rank {
     Player,
+    /// Who sits in a car: it goes by empty until they come.
+    Rider,
     Passerby,
 }
 
@@ -139,6 +143,8 @@ impl Queue {
         let mut gone = Vec::new();
         self.entries.retain(|e| {
             let keep = match e.stage {
+                // (A car that is not there any more has nobody asking for who sits in it.)
+                Stage::Queued if e.order.rank == Rank::Rider => now - e.last <= RIDER_KEEP,
                 Stage::Queued => now - e.last <= KEEP,
                 Stage::Asked { id } => {
                     let late = now - e.since >= MAKE_WAIT;
@@ -208,6 +214,11 @@ impl Queue {
                 Poll::Pending
             }
         }
+    }
+
+    /// The one of `key`, if it waits to be made, is somebody who sits in a car.
+    pub fn before_the_passersby(&mut self, key: u64) {
+        self.entries.iter_mut().filter(|e| e.order.key == key).for_each(|e| e.order.rank = Rank::Rider);
     }
 
     /// The player is gone (or the passer-by): what they waited for is not made, or removed.
@@ -391,6 +402,11 @@ impl Queue {
         self.async_at = Some(self.now);
     }
 
+    #[cfg(test)]
+    fn forget_the_drain(&mut self) {
+        self.async_at = None;
+    }
+
     /// Whether the application's drain was here a moment ago.
     pub fn async_there(&self) -> bool {
         self.async_at.is_some_and(|at| self.now - at <= ASYNC_FRESH)
@@ -467,6 +483,16 @@ pub fn poll(order: Order) -> Poll {
     let out = q.poll(order);
     flush(&mut q);
     out
+}
+
+/// The application's drain was never there, for the next test.
+#[cfg(test)]
+pub fn nobody_drains() {
+    queue().forget_the_drain();
+}
+
+pub fn before_the_passersby(key: u64) {
+    queue().before_the_passersby(key);
 }
 
 pub fn cancel(key: u64) {
