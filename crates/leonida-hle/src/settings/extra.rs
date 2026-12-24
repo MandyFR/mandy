@@ -6,7 +6,7 @@
 //! shader heap (read at the start, set by `leonida nv-profile` as
 //! Administrator).
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::State;
 use crate::modules::gameinput::mouse;
@@ -1061,7 +1061,7 @@ pub(super) fn kept(s: &State, i: usize) -> String {
 
 /// The name of what [`kept`] said.
 pub(super) fn name_of_kept(i: usize, kept: &str) -> String {
-    STARTS[i].values.iter().find(|(v, _)| *v == kept).map_or(kept, |v| name(v.1)).to_owned()
+    super::choices::figure(STARTS[i].values.iter().find(|(v, _)| *v == kept).map_or(kept, |v| name(v.1)).to_owned())
 }
 
 /// The memory budget a start option asks for, in MB, whoever set it; none where it asks for none.
@@ -1114,7 +1114,7 @@ pub(super) fn fixed_text(i: usize) -> Option<String> {
     let o = &STARTS[i];
     let first = o.first.filter(|_| o.store == Store::Menu && fixed(i))?;
     let said = if first.starts_with("--") { given(first, std::env::args())? } else { std::env::var(first).ok()? };
-    Some(text_of(o, said.trim()))
+    Some(super::choices::figure(text_of(o, said.trim())))
 }
 
 /// The value of `option` on a command line (`--option=value` or `--option value`).
@@ -1414,29 +1414,109 @@ pub(super) fn heap() -> Option<Option<u32>> {
 /// The sizes `leonida nv-profile` sets.
 pub(super) const HEAPS: [u32; 2] = [1024, 2048];
 
-/// The heap's size asked of `leonida nv-profile` in this run, if any.
-static ASKED: Mutex<Option<u32>> = Mutex::new(None);
-
-pub(super) fn asked() -> Option<u32> {
-    *ASKED.lock().unwrap_or_else(|e| e.into_inner())
+/// What became of a size asked of Windows for the shader heap ([`ask_heap`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Answer {
+    /// The driver has it, for the next start.
+    Set,
+    /// The player said no to Windows.
+    Refused,
+    /// It could not be asked for, or the driver did not take it.
+    Failed,
 }
 
-#[link(name = "shell32")]
-unsafe extern "system" {
-    fn ShellExecuteW(
-        hwnd: *mut std::ffi::c_void,
-        verb: *const u16,
-        file: *const u16,
-        params: *const u16,
-        dir: *const u16,
-        show: i32,
-    ) -> isize;
+/// How the asking for the shader heap stands.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(super) struct HeapTold {
+    /// The size the driver was given in this run, if any.
+    pub(super) set: Option<u32>,
+    /// The size Windows asks the player about right now.
+    pub(super) waiting: Option<u32>,
+    /// What became of the last one asked for.
+    pub(super) last: Option<Answer>,
 }
 
-/// Runs `leonida nv-profile --mb <mb>` as Administrator (Windows asks first)
-/// for leonida.exe and the title's executable. True if it was started.
-pub(super) fn set_heap(mb: u32) -> bool {
-    let Ok(exe) = std::env::current_exe() else { return false };
+/// The menu's side of the asking: told by the thread that asks, which nothing waits for. The lock is never held while
+/// Windows does.
+#[derive(Default)]
+pub(super) struct HeapAsk {
+    told: Arc<Mutex<HeapTold>>,
+    /// Who answers instead of Windows: no test asks for real.
+    #[cfg(test)]
+    pub(super) answers: Option<Arc<dyn Fn(u32) -> Answer + Send + Sync>>,
+}
+
+impl HeapAsk {
+    fn lock(told: &Mutex<HeapTold>) -> MutexGuard<'_, HeapTold> {
+        told.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(super) fn told(&self) -> HeapTold {
+        *Self::lock(&self.told)
+    }
+
+    /// What became of the last one is said no longer: another is about to be asked for.
+    pub(super) fn forget_last(&self) {
+        Self::lock(&self.told).last = None;
+    }
+
+    #[cfg(test)]
+    pub(super) fn tell(&self, told: HeapTold) {
+        *Self::lock(&self.told) = told;
+    }
+}
+
+/// Asks for a heap of `mb` MiB on a thread of its own, one at a time: Windows has the player consent to it first, which
+/// takes as long as they like, and the menu, the game's keys and its window go on meanwhile. The thread holds nothing and
+/// nobody waits for it, so the menu can be shut and the game ended before the player has answered.
+pub(super) fn ask_heap(s: &State, mb: u32) {
+    let ask = &s.menu.heap;
+    {
+        let mut told = HeapAsk::lock(&ask.told);
+        if told.waiting.is_some() {
+            return;
+        }
+        (told.waiting, told.last) = (Some(mb), None);
+    }
+    println!("settings       menu: shader heap {mb} MiB: asked for as Administrator");
+    let told = Arc::clone(&ask.told);
+    #[cfg(test)]
+    let answers = ask.answers.clone();
+    // (Of the window the key was pressed in, so that Windows asks in front of it.)
+    #[cfg(not(test))]
+    let owner = super::share::game_window();
+    let begun = std::thread::Builder::new().name("leonida-heap-ask".into()).spawn(move || {
+        let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            #[cfg(test)]
+            return answers.map_or(Answer::Refused, |answer| answer(mb));
+            #[cfg(not(test))]
+            as_administrator(mb, owner)
+        }))
+        .unwrap_or(Answer::Failed);
+        println!(
+            "settings       menu: shader heap {mb} MiB {}",
+            match answer {
+                Answer::Set => "set for the next start",
+                Answer::Refused => "not set (refused)",
+                Answer::Failed => "not set (it failed)",
+            }
+        );
+        let mut told = HeapAsk::lock(&told);
+        (told.waiting, told.last) = (None, Some(answer));
+        if answer == Answer::Set {
+            told.set = Some(mb);
+        }
+    });
+    if let Err(e) = begun {
+        println!("settings       menu: shader heap {mb} MiB not asked for ({e})");
+        let mut told = HeapAsk::lock(&ask.told);
+        (told.waiting, told.last) = (None, Some(Answer::Failed));
+    }
+}
+
+/// `leonida nv-profile`'s arguments for a heap of `mb` MiB, for leonida.exe and the title's executable.
+#[cfg(all(windows, not(test)))]
+fn heap_arguments(mb: u32) -> String {
     let mut params = format!("nv-profile --mb {mb}");
     // `leonida run <title exe> ...`: the title's executable by its name.
     if let Some(title) = std::env::args().nth(2).as_deref().and_then(|a| std::path::Path::new(a).file_name().map(|n| n.to_string_lossy().into_owned()))
@@ -1444,16 +1524,107 @@ pub(super) fn set_heap(mb: u32) -> bool {
     {
         params.push_str(&format!(" --exe \"{title}\""));
     }
-    let wide = |t: &str| t.encode_utf16().chain([0]).collect::<Vec<u16>>();
-    let (verb, file, params) = (wide("runas"), wide(&exe.to_string_lossy()), wide(&params));
-    // SAFETY: zero-ended strings that live through the call; no window.
-    let r = unsafe { ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), file.as_ptr(), params.as_ptr(), std::ptr::null(), 0) };
-    let started = r > 32;
-    if started {
-        *ASKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(mb);
+    params
+}
+
+/// Runs `leonida nv-profile --mb <mb>` as Administrator and waits for the player's answer to Windows, then for it to end.
+/// On a thread of its own, with nothing locked.
+///
+/// `owner` is the game's window, 0 for none: Windows asks in front of it if it is in front, and else leaves the question
+/// in the taskbar. The Shell sends that window a `WM_NOTIFY` as it begins and as it ends, and waits for its thread to take
+/// them (measured with the verb "open": a window whose thread takes no message holds the call up). So this is only for a
+/// thread that holds nothing the window's procedure wants, the menu's lock first.
+#[cfg(all(windows, not(test)))]
+fn as_administrator(mb: u32, owner: isize) -> Answer {
+    use std::ffi::c_void;
+    use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize};
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, GetLastError, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+
+    /// `SHELLEXECUTEINFOW`.
+    #[repr(C)]
+    struct Execute {
+        size: u32,
+        mask: u32,
+        hwnd: *mut c_void,
+        verb: *const u16,
+        file: *const u16,
+        params: *const u16,
+        dir: *const u16,
+        show: i32,
+        instance: *mut c_void,
+        id_list: *mut c_void,
+        class: *const u16,
+        class_key: *mut c_void,
+        hot_key: u32,
+        icon: *mut c_void,
+        process: *mut c_void,
     }
-    println!("settings       menu: shader heap {mb} MiB {}", if started { "asked as Administrator" } else { "not asked (refused)" });
-    started
+    const _: () = assert!(size_of::<Execute>() == 112);
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn ShellExecuteExW(what: *mut Execute) -> i32;
+    }
+    /// The process is given back; the call is over when it returns; what fails is for the menu to say.
+    const NO_CLOSE_PROCESS: u32 = 0x40;
+    const NO_ASYNC: u32 = 0x100;
+    const NO_UI: u32 = 0x400;
+    /// Far longer than the driver takes for it.
+    const ENDS_WITHIN_MS: u32 = 60_000;
+
+    let Ok(exe) = std::env::current_exe() else { return Answer::Failed };
+    let wide = |t: &str| t.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let (verb, file, params) = (wide("runas"), wide(&exe.to_string_lossy()), wide(&heap_arguments(mb)));
+    let mut what = Execute {
+        size: size_of::<Execute>() as u32,
+        mask: NO_CLOSE_PROCESS | NO_ASYNC | NO_UI,
+        hwnd: owner as *mut c_void,
+        verb: verb.as_ptr(),
+        file: file.as_ptr(),
+        params: params.as_ptr(),
+        dir: std::ptr::null(),
+        // Hidden: it has nothing to show.
+        show: 0,
+        instance: std::ptr::null_mut(),
+        id_list: std::ptr::null_mut(),
+        class: std::ptr::null(),
+        class_key: std::ptr::null_mut(),
+        hot_key: 0,
+        icon: std::ptr::null_mut(),
+        process: std::ptr::null_mut(),
+    };
+    // SAFETY: the Shell wants COM on the thread, begun and ended here; zero-ended strings that live through the call; the
+    // process's handle, if any, is this thread's to close.
+    unsafe {
+        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        let started = ShellExecuteExW(&mut what) != 0;
+        let error = if started { 0 } else { GetLastError() };
+        if com.is_ok() {
+            CoUninitialize();
+        }
+        if !started {
+            println!("settings       menu: shader heap: not started (error {error})");
+            return if error == ERROR_CANCELLED { Answer::Refused } else { Answer::Failed };
+        }
+        if what.process.is_null() {
+            return Answer::Set;
+        }
+        let mut code = 0;
+        let ended = WaitForSingleObject(what.process, ENDS_WITHIN_MS) == WAIT_OBJECT_0
+            && GetExitCodeProcess(what.process, &mut code) != 0;
+        CloseHandle(what.process);
+        // (Not over by then: it was started, and the next start reads what the driver has.)
+        if ended && code != 0 {
+            println!("settings       menu: shader heap: `leonida nv-profile` ended with {code}");
+            return Answer::Failed;
+        }
+        Answer::Set
+    }
+}
+
+#[cfg(all(not(windows), not(test)))]
+fn as_administrator(_mb: u32, _owner: isize) -> Answer {
+    Answer::Failed
 }
 
 #[cfg(test)]

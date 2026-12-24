@@ -61,7 +61,16 @@ fn t(key: &str) -> &str {
 pub(super) fn percent(share: f64) -> String {
     let n = (share * 1000.0).round() / 10.0;
     let spaced = matches!(leonida_core::i18n::language(), "fr" | "de" | "es" | "ru");
-    format!("{n}{}%", if spaced { "\u{a0}" } else { "" })
+    figure(format!("{n}{}%", if spaced { "\u{a0}" } else { "" }))
+}
+
+/// A value's name: a figure is written as the language writes it. (Another name may have a point of its own.)
+pub(super) fn figure(name: String) -> String {
+    if name.trim_start_matches(['+', '-']).starts_with(|c: char| c.is_ascii_digit()) {
+        leonida_core::i18n::decimal(&name)
+    } else {
+        name
+    }
 }
 
 /// Whether the option's numbers are parts of a whole, shown as percents.
@@ -92,11 +101,11 @@ pub(super) fn name_of(opt: &Opt, i: usize) -> String {
     match opt.def.target {
         Target::OutputSize { .. } => c.text.replacen('x', " \u{d7} ", 1),
         Target::Color(leonida_game::settings::Color::Warmth) if c.value > 0.0 => format!("+{}", percent(c.value)),
-        Target::FirstPersonFov | Target::FrameWarpReach => format!("{}\u{b0}", c.text),
+        Target::FirstPersonFov | Target::FrameWarpReach => figure(format!("{}\u{b0}", c.text)),
         _ if matches!(opt.def.key, "hdr_peak_brightness" | "hdr_paper_white") => format!("{} nits", c.text),
         // (Following another one is no amount.)
         _ if in_percents(opt) && c.text != "auto" => percent(c.value),
-        target => super::display_choice(target, c.text),
+        target => figure(super::display_choice(target, c.text)),
     }
 }
 
@@ -147,7 +156,7 @@ fn of_pick(opt: &Opt, pick: super::Pick) -> Choices {
         let known = default.filter(|_| numbers);
         let name = match known {
             Some(v) if in_percents(opt) => percent(v),
-            Some(v) => opt.number(v),
+            Some(v) => figure(opt.number(v)),
             None if opt.def.target == Target::PicturePreset => t("menu.choice.off").to_owned(),
             None => t("menu.choice.auto").to_owned(),
         };
@@ -204,14 +213,14 @@ pub(super) fn of_start_from(s: &State, i: usize, least: u64) -> Choices {
     let offered = extra::offered(i, least);
     let by_hand = extra::by_hand(s, i);
     let mut now = by_hand.as_ref().map_or_else(|| extra::current(s, i), |own| own.0);
-    let mut own = by_hand.map(|own| own.1);
+    let mut own = by_hand.map(|own| figure(own.1));
     if !offered.contains(&now) {
-        own = own.or_else(|| Some(extra::name(o.values[now].1).to_owned()));
+        own = own.or_else(|| Some(figure(extra::name(o.values[now].1).to_owned())));
         // (The lowest offered: the way on from it is up, or back to the default.)
         now = offered.iter().copied().find(|&raw| raw > now).unwrap_or(0);
     }
     let mut list: Vec<Choice> =
-        offered.into_iter().map(|raw| Choice { raw, name: extra::name(o.values[raw].1).to_owned() }).collect();
+        offered.into_iter().map(|raw| Choice { raw, name: figure(extra::name(o.values[raw].1).to_owned()) }).collect();
     let value = |c: &Choice| o.values[c.raw].0;
     let numbers = o.values.iter().all(|v| v.0.parse::<f64>().is_ok());
     let mut control = Control::Choice;
@@ -264,7 +273,7 @@ pub(super) fn of(s: &State, item: Item) -> Option<Choices> {
         Item::MenuOpacity => steps(&menu::OPACITIES, menu::menu_opacity(s), menu::OPACITY_DEFAULT),
         Item::Heap => {
             // The driver's own size first while it is what it has: it cannot be asked for here.
-            let now = extra::asked().or(extra::heap().flatten());
+            let now = s.menu.heap.told().set.or(extra::heap().flatten());
             let mut list: Vec<Choice> = Vec::new();
             if now.is_none() {
                 list.push(Choice { raw: extra::HEAPS.len(), name: t("menu.choice.auto").to_owned() });

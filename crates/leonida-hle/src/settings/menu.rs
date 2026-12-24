@@ -133,6 +133,8 @@ pub(super) struct Menu {
     unwritten: bool,
     /// Where the cursor is.
     pub(super) look: super::look::Place,
+    /// NVIDIA's shader heap, which Windows asks the player about.
+    pub(super) heap: super::extra::HeapAsk,
     /// Clicks and wheel turns the window took for the cards, made at the
     /// next poll (where the keys act).
     mouse: Vec<(MouseAct, super::cards::Pointed)>,
@@ -264,8 +266,8 @@ pub enum MouseAct {
 /// 1), while the menu is open: true if the menu took it
 /// (the title is then not to get it). From the window's procedure: a move
 /// only lights what it is over; a click or a wheel turn is made at the next
-/// poll, as a key is (a change can wait on the system, as the heap's
-/// elevation does, and the window must keep answering).
+/// poll, as a key is (a change writes files, and the window must keep
+/// answering).
 pub fn mouse(act: MouseAct, fx: f32, fy: f32) -> bool {
     let mut guard = super::state();
     let Some(s) = guard.as_mut() else {
@@ -742,7 +744,7 @@ pub(super) fn start_rebind(s: &mut State, control: usize) {
         wait_release: Some(Instant::now() + SWALLOW_MAX),
         modifier: None,
     });
-    s.menu.note = Some(leonida_core::i18n::text("look.key.press").to_owned());
+    s.menu.note = Some(leonida_core::i18n::format("look.key.press", &[&super::look::back_key(s)]));
 }
 
 /// The key `vk` bound to `control`: Escape leaves it as it was, Delete
@@ -822,12 +824,10 @@ pub(super) fn change_all(s: &mut State, to: &[(usize, Pick)]) {
         if opt.wanted == to {
             continue;
         }
-        // Neural rendering is not turned on where it cannot run: why, instead.
-        if to.is_some()
-            && neural_on(opt.def) == to
-            && let Some(why) = leonida_gpu::dlssnr::missing()
-        {
-            s.menu.note = Some(why.to_owned());
+        // Neural rendering is not turned on where it cannot run. (Why is a long story, which its card tells: the foot
+        // has room for a short one.)
+        if to.is_some() && neural_on(opt.def) == to && leonida_gpu::dlssnr::missing().is_some() {
+            s.menu.note = Some(leonida_core::i18n::text("look.idle.card").to_owned());
             continue;
         }
         changed.push((o, to, opt.text(opt.wanted)));
@@ -1132,6 +1132,76 @@ mod dialog_cap_tests {
             assert!(!s.menu.open, "a held key opened the menu: {action:#x}");
             assert!(s.menu.dialog_release.is_none());
         }
+    }
+
+    /// While Windows asks the player for the shader heap (as long as they like, its window perhaps behind the game's), the
+    /// menu answers every key: nothing waits for the answer, and one question is asked at a time. The menu shut, the title
+    /// has its keys.
+    #[test]
+    fn the_menu_answers_while_windows_waits_for_the_player() {
+        use super::super::extra::{Answer, HeapTold};
+        use super::super::look::{self, Item};
+        use std::sync::{Arc, Mutex, mpsc};
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        // Windows: says what it was asked for, and answers when told to, or after a while on this thread's behalf.
+        const PATIENCE: Duration = Duration::from_secs(3);
+        let (asked, was_asked) = mpsc::channel::<u32>();
+        let (answer, answers) = mpsc::channel::<Answer>();
+        let answers = Mutex::new(answers);
+        let mut menu = Menu { open: true, ..Menu::default() };
+        menu.heap.answers = Some(Arc::new(move |mb| {
+            let _ = asked.send(mb);
+            answers.lock().unwrap().recv_timeout(PATIENCE).unwrap_or(Answer::Failed)
+        }));
+        install(menu);
+        let told = || super::super::state().as_ref().unwrap().menu.heap.told();
+        let place = || {
+            let guard = super::super::state();
+            let look = &guard.as_ref().unwrap().menu.look;
+            (look.tab, look.row[look.tab], look.choosing)
+        };
+        let press = |action: u32| {
+            let from = Instant::now();
+            let title_has_none = input_with_state(action, 0, &[]);
+            input_with_state(0, 0, &[]);
+            assert!(from.elapsed() < PATIENCE / 3, "a key waited {:?}", from.elapsed());
+            title_has_none
+        };
+        {
+            let mut guard = super::super::state();
+            let s = guard.as_mut().unwrap();
+            let tab = look::tabs(s).iter().position(|t| look::rows(t).contains(&Item::Heap)).unwrap();
+            let row = look::rows(&look::tabs(s)[tab]).iter().position(|i| *i == Item::Heap).unwrap();
+            look::select(s, tab, row);
+        }
+        let (tab, row, _) = place();
+        // The first press says what is to come; the second does it.
+        press(CONFIRM);
+        assert!(was_asked.try_recv().is_err(), "asked at the first press");
+        press(CONFIRM);
+        assert_eq!(was_asked.recv_timeout(PATIENCE), Ok(1024));
+        assert_eq!(told(), HeapTold { set: None, waiting: Some(1024), last: None });
+        // The menu goes on, and asks for nothing more.
+        press(DOWN);
+        assert_eq!(place(), (tab, row + 1, None));
+        press(UP);
+        for _ in 0..2 {
+            press(CONFIRM);
+            press(RIGHT);
+        }
+        assert_eq!(place(), (tab, row, None));
+        press(TOGGLE);
+        assert!(!is_open() && !super::super::state().as_ref().unwrap().menu.open);
+        assert!(!input_with_state(0, 0, &[]), "the title has its keys");
+        assert!(was_asked.try_recv().is_err(), "two at once");
+        // The player says yes: said by the row, whenever that is.
+        answer.send(Answer::Set).unwrap();
+        let until = Instant::now() + PATIENCE;
+        while told().waiting.is_some() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(told(), HeapTold { set: Some(1024), waiting: None, last: Some(Answer::Set) });
+        take_state();
     }
 
     /// Opened with LB + RB + View (a pad's chord), View and LB let go

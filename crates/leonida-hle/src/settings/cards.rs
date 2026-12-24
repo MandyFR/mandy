@@ -478,7 +478,15 @@ fn mouse_on(s: &mut State, act: MouseAct, hit: Option<Hit>, spot: Option<Spot>) 
                         look::set_to(s, Item::Layout, value);
                     } else {
                         s.menu.look.choosing = Some(value);
-                        s.menu.note = Some(leonida_core::i18n::text("look.layout.again").to_owned());
+                        s.menu.note = Some(leonida_core::i18n::format("look.layout.again", &[&look::confirm_key(s)]));
+                    }
+                }
+                // Windows asks the player for a size of the shader heap: the same. (Not by a double click.)
+                Some(Hit::Choice { value, .. }) if item == Some(Item::Heap) => {
+                    if was_on == Some(row) && was_choosing == Some(value) && !look::just_lit(s) {
+                        look::set_to(s, Item::Heap, value);
+                    } else {
+                        look::light_heap(s, value);
                     }
                 }
                 Some(Hit::Choice { value, .. } | Hit::Slide { value, .. }) => {
@@ -690,7 +698,7 @@ pub(super) fn show(s: &State) -> bool {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use super::super::{Opt, State, file, menu};
+    use super::super::{Opt, State, extra, file, menu};
     use super::*;
     use leonida_game::settings::{Page, SETTINGS};
 
@@ -1782,6 +1790,131 @@ pub(super) mod tests {
         assert_eq!(s.menu.note.as_deref(), Some(leonida_core::i18n::text("look.restart.again")));
     }
 
+    /// The shader heap's row picked, with what counts the times Windows is asked, which the player refuses.
+    fn on_the_heap() -> (State, usize, Arc<Mutex<Vec<u32>>>) {
+        let mut s = state(None);
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let count = Arc::clone(&asked);
+        s.menu.heap.answers = Some(Arc::new(move |mb| {
+            count.lock().unwrap().push(mb);
+            extra::Answer::Refused
+        }));
+        let tab = look::tabs(&s).iter().position(|t| look::rows(t).contains(&Item::Heap)).unwrap();
+        let row = look::rows(&look::tabs(&s)[tab]).iter().position(|&i| i == Item::Heap).unwrap();
+        look::select(&mut s, tab, row);
+        let entry = entry_of(&menu_view(&s), row);
+        (s, entry, asked)
+    }
+
+    /// Until the player has answered Windows.
+    fn answered(s: &State) -> extra::HeapTold {
+        for _ in 0..600 {
+            if s.menu.heap.told().waiting.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        s.menu.heap.told()
+    }
+
+    /// Windows is asked for a size of the shader heap by Enter on one that is lit, and by nothing else: not by going from
+    /// one to the other, nor by the row's default or the page's.
+    #[test]
+    fn going_over_the_shader_heaps_sizes_asks_windows_nothing() {
+        use super::super::menu::{BACK, CONFIRM, DOWN, LEFT, RESET, RESET_ALL, RIGHT, UP};
+        let (mut s, _, asked) = on_the_heap();
+        let at = |s: &State| (s.menu.look.tab, s.menu.look.row[s.menu.look.tab]);
+        let place = at(&s);
+        let sizes = look::values_of(&s, &Item::Heap).unwrap().0;
+        for act in [RIGHT, RIGHT, LEFT, LEFT, LEFT, UP, DOWN, RIGHT, BACK, LEFT, RIGHT, BACK, RESET, RESET_ALL, CONFIRM, CONFIRM, RIGHT] {
+            look::act_on(&mut s, act);
+            assert_eq!(at(&s), place, "{act:#x}");
+        }
+        for notches in [1, -1, -1, 1] {
+            look::wheel(&mut s, notches);
+        }
+        assert!(s.menu.look.choosing.is_some_and(|k| k < sizes));
+        look::act_on(&mut s, BACK);
+        assert!(s.menu.look.choosing.is_none());
+        assert_eq!((answered(&s), asked.lock().unwrap().len()), (extra::HeapTold::default(), 0));
+        // Lit, it says what comes and of which size; the one the driver has says nothing.
+        let name = |mb: u32| leonida_core::i18n::format("look.heap.again", &[&format!("{mb} MB")]);
+        look::act_on(&mut s, RIGHT);
+        assert_eq!(s.menu.note, Some(name(1024)));
+        look::act_on(&mut s, RIGHT);
+        assert_eq!(s.menu.note, Some(name(2048)));
+        look::act_on(&mut s, RIGHT);
+        assert_eq!((s.menu.look.choosing, &s.menu.note), (Some(0), &None), "Auto");
+        look::act_on(&mut s, LEFT);
+        look::act_on(&mut s, CONFIRM);
+        assert_eq!(answered(&s).last, Some(extra::Answer::Refused));
+        assert_eq!(*asked.lock().unwrap(), [2048]);
+        assert_eq!(s.menu.look.choosing, None);
+    }
+
+    /// A click on a size lights it, a double click no more than that; the next one asks Windows.
+    #[test]
+    fn a_double_click_on_a_shader_heaps_size_only_lights_it() {
+        let (mut s, entry, asked) = on_the_heap();
+        let click = |s: &mut State, value: usize| {
+            mouse_on(s, MouseAct::Click, Some(Hit::Choice { entry, value }), None);
+        };
+        click(&mut s, 0);
+        assert_eq!((s.menu.look.choosing, s.menu.note.clone()), (None, None), "the one it has");
+        click(&mut s, 2);
+        click(&mut s, 2);
+        assert_eq!((s.menu.look.choosing, asked.lock().unwrap().len()), (Some(2), 0));
+        assert_eq!(s.menu.note, Some(leonida_core::i18n::format("look.heap.again", &[&"2048 MB"])));
+        s.menu.look.lit = None;
+        click(&mut s, 1);
+        s.menu.look.lit = None;
+        assert_eq!((s.menu.look.choosing, asked.lock().unwrap().len()), (Some(1), 0), "another");
+        click(&mut s, 1);
+        assert_eq!(answered(&s).last, Some(extra::Answer::Refused));
+        assert_eq!(*asked.lock().unwrap(), [1024]);
+    }
+
+    /// How the asking stands is under the row's name and in the card: that Windows asks, then that nothing has changed, or
+    /// that it waits for the next start as any other value does.
+    #[test]
+    fn the_shader_heaps_row_says_what_became_of_the_asking() {
+        use extra::{Answer, HeapTold};
+        let t = |key: &str| leonida_core::i18n::text(key).to_owned();
+        let (mut s, entry, _) = on_the_heap();
+        let waiting = look::waiting(&s);
+        let seen = |s: &State| {
+            let v = menu_view(s);
+            let Entry::Setting(row) = &v.entries[entry] else { panic!("a row") };
+            let card: Vec<String> = v.detail.as_ref().unwrap().status.iter().map(|(text, _)| text.clone()).collect();
+            (row.under.as_ref().map(|u| u.0.clone()), row.shown.clone(), card)
+        };
+        let auto = t("menu.choice.auto");
+        for (told, words, shown) in [
+            (HeapTold { waiting: Some(2048), ..Default::default() }, t("look.heap.asking"), &auto),
+            (HeapTold { last: Some(Answer::Refused), ..Default::default() }, t("look.heap.refused"), &auto),
+            (HeapTold { last: Some(Answer::Failed), ..Default::default() }, t("look.heap.failed"), &auto),
+            (HeapTold { set: Some(1024), waiting: Some(2048), last: None }, t("look.heap.asking"), &"1024 MB".to_owned()),
+            (HeapTold { set: Some(1024), waiting: None, last: Some(Answer::Refused) }, t("look.heap.refused"), &"1024 MB".to_owned()),
+        ] {
+            s.menu.heap.tell(told);
+            let (under, value, card) = seen(&s);
+            assert_eq!((under.as_ref(), &value), (Some(&words), shown), "{told:?}");
+            assert!(card.contains(&words), "{told:?}: {card:?}");
+            assert_eq!(card.contains(&t("look.heap.asking.where")), told.waiting.is_some());
+            assert_eq!(card.contains(&t("look.heap.admin")), told.waiting.is_none());
+        }
+        // Set: the words of what waits, and counted with it at the foot.
+        assert_eq!(look::waiting(&s), waiting + 1);
+        s.menu.heap.tell(HeapTold { set: Some(2048), waiting: None, last: Some(Answer::Set) });
+        let (under, value, card) = seen(&s);
+        assert_eq!((under, value.as_str()), (Some(t(look::Applies::NextStart.key())), "2048 MB"));
+        assert!(card.contains(&t("look.status.waits")));
+        // A size lit anew: what became of the last one is over.
+        s.menu.heap.tell(HeapTold { last: Some(Answer::Refused), ..Default::default() });
+        look::light_heap(&mut s, 1);
+        assert_eq!(s.menu.heap.told(), HeapTold::default());
+    }
+
     /// The names of all the pages side by side in every language, with the letters the player sees: none is left off the
     /// strip, whichever is shown.
     #[test]
@@ -2015,7 +2148,8 @@ pub(super) mod tests {
         }
     }
 
-    /// Writes every page of the menu but the Online one, a screenful after the other, as the player sees them in the
+    /// Writes every page of the menu but the Online one, a screenful after the other (with `LEONIDA_F1_SHOTS_OPEN` set, the
+    /// rows that open others open), as the player sees them in the
     /// running game, in French and English, on a 1920 x 1080 and a 1280 x 720 output, with the mouse and with the pad, as
     /// PNGs into the folder `LEONIDA_F1_SHOTS` names (with a prefix from `LEONIDA_F1_SHOTS_TAG`):
     /// `cargo test -p leonida-hle --lib page_previews -- --ignored`, alone (it changes the language).
@@ -2038,6 +2172,9 @@ pub(super) mod tests {
             leonida_core::i18n::set_language(Some(lang));
             let mut s = sampled();
             s.live = true;
+            if std::env::var_os("LEONIDA_F1_SHOTS_OPEN").is_some() {
+                look::open_all(&mut s);
+            }
             for tab in 0..look::tabs(&s).len() {
                 let name = look::tabs(&s)[tab].name;
                 if name == super::super::online::TAB {
@@ -2075,6 +2212,55 @@ pub(super) mod tests {
         }
     }
 
+    /// What the menu says at its foot, but for the errors of Windows and the names of files and keys.
+    fn notes(s: &State) -> Vec<String> {
+        use leonida_core::i18n::format;
+        let plain = [
+            "look.console.cli", "look.heap.asking", "look.idle.card", "look.key.cancelled", "look.key.function_only",
+            "look.key.never_none", "look.moment.distance", "look.moment.remade", "look.moment.textures",
+            "look.preset.performance.applied", "look.preset.performance.fixed", "look.preset.performance.no_backup",
+            "look.preset.performance.restored", "look.restart.again", "look.restart.failed", "look.start.fixed",
+            "look.style_reset.again", "look.style_reset.done", "share.cancelled", "share.choose", "share.dialog_busy",
+        ];
+        let mut out: Vec<String> = plain.iter().map(|key| leonida_core::i18n::text(key).to_owned()).collect();
+        out.push(format("look.heap.again", &[&"2048 MB"]));
+        out.push(format("look.key.press", &[&look::back_key(s)]));
+        out.push(format("look.key.taken", &[&"F10"]));
+        out.push(format("look.key_reset.again", &[&look::confirm_key(s)]));
+        out.push(format("look.layout.again", &[&look::confirm_key(s)]));
+        out.push(format("look.waiting.many", &[&12]));
+        out.push(format("menu.note.fixed_by_env", &[&"LEONIDA_FRAME_GENERATION"]));
+        out.push(format("recommend.applied", &[&12]));
+        out.push(format("share.imported", &[&120, &12, &3]));
+        out
+    }
+
+    /// With a pad in hand its buttons are named, by the card and at the foot; with the keyboard, its keys.
+    #[test]
+    fn the_words_name_the_buttons_of_the_pad_in_hand() {
+        let mut s = state(None);
+        let tab = look::tabs(&s).iter().position(|t| look::rows(t).contains(&Item::KeyReset)).unwrap();
+        let rows = look::rows(&look::tabs(&s)[tab]);
+        let reset = rows.iter().position(|i| *i == Item::KeyReset).unwrap();
+        let key = |s: &State| rows.iter().position(|i| matches!(i, Item::Bind(_)) && look::label(s, *i) == t("look.key.jump")).unwrap();
+        fn t(key: &str) -> &'static str {
+            leonida_core::i18n::lookup(key).unwrap()
+        }
+        for (pad, enter, esc) in [(false, t("look.key.enter"), t("look.key.escape")), (true, "A", "B")] {
+            s.menu.look.pad = pad;
+            let row = key(&s);
+            look::select(&mut s, tab, row);
+            assert_eq!(look::view(&s).detail.unwrap().text, leonida_core::i18n::format("look.key.about", &[&enter]));
+            menu::start_rebind(&mut s, 0);
+            assert_eq!(s.menu.note, Some(leonida_core::i18n::format("look.key.press", &[&esc])));
+            s.menu.rebind = None;
+            look::select(&mut s, tab, reset);
+            look::act_on(&mut s, menu::CONFIRM);
+            assert_eq!(s.menu.note, Some(leonida_core::i18n::format("look.key_reset.again", &[&enter])));
+        }
+        crate::modules::gameinput::mouse::set_capturing_rebind(false);
+    }
+
     /// Every heading, name, quiet word and sentence of the menu is whole in every language, none cut to its room, with every
     /// row open and the values that make rows idle: `cargo test -p leonida-hle --lib every_text_is_whole -- --ignored`,
     /// alone (it changes the language).
@@ -2093,7 +2279,16 @@ pub(super) mod tests {
             let scale = scale_at(1920, 1080, 1.0);
             let px = |v: f32| (v * scale).round() as u32;
             let mut fonts = Type::new(font_source());
-            for tab in 0..look::tabs(&s).len() {
+            // (The shader heap's once more for each way the asking stands.)
+            let heap = look::tabs(&s).iter().position(|t| look::rows(t).contains(&Item::Heap)).unwrap();
+            let stands = [
+                extra::HeapTold { waiting: Some(2048), ..Default::default() },
+                extra::HeapTold { last: Some(extra::Answer::Refused), ..Default::default() },
+                extra::HeapTold { last: Some(extra::Answer::Failed), ..Default::default() },
+            ];
+            let tabs = (0..look::tabs(&s).len()).map(|tab| (tab, extra::HeapTold::default()));
+            for (tab, told) in tabs.chain(stands.map(|told| (heap, told))).collect::<Vec<_>>() {
+                s.menu.heap.tell(told);
                 if look::tabs(&s)[tab].name == super::super::online::TAB {
                     continue;
                 }
@@ -2154,6 +2349,20 @@ pub(super) mod tests {
                 let long = said.into_iter().filter(|(text, wide, most)| leonida_menu::style::wrap(hint, text, *wide).len() > *most);
                 cut.extend(long.map(|(text, ..)| format!("{lang} card: {text}")));
             }
+            // What the foot says, beside its keys (or the pad's buttons) and its button.
+            s.menu.heap.tell(extra::HeapTold::default());
+            for pad in [false, true] {
+                s.menu.look.pad = pad;
+                let (v, notes) = (menu_view(&s), notes(&s));
+                for text in texts(&v, leonida_core::i18n::lookup).into_iter().chain(notes.iter().map(String::as_str)) {
+                    fonts.want(text);
+                }
+                let (_, foot, _) = leonida_menu::settings::paint_scaled(&v, scale, &mut fonts);
+                let hint = fonts.atlas(Face::Body, px(size::HINT_PX));
+                let room = foot.buttons_left - foot.hints_end - 20.0 * scale;
+                let long = notes.into_iter().filter(|note| hint.measure(note) as f32 > room);
+                cut.extend(long.map(|note| format!("{lang} foot{}: {note}", if pad { ", pad" } else { "" })));
+            }
         }
         cut.sort_unstable();
         cut.dedup();
@@ -2202,6 +2411,21 @@ pub(super) mod tests {
             shot(&s, "budget");
             super::super::extra::A_CARDS.store(0, std::sync::atomic::Ordering::Relaxed);
             super::super::menu::set_value(&mut s, "stream_budget", None);
+            // The shader heap, on that row: a size lit with a pad in hand, then how the asking stands.
+            s.menu.look.pad = true;
+            look::act_on(&mut s, menu::RIGHT);
+            shot(&s, "heap-lit");
+            look::act_on(&mut s, menu::BACK);
+            s.menu.look.pad = false;
+            for (told, name) in [
+                (extra::HeapTold { waiting: Some(1024), ..Default::default() }, "heap-asking"),
+                (extra::HeapTold { last: Some(extra::Answer::Refused), ..Default::default() }, "heap-refused"),
+                (extra::HeapTold { set: Some(1024), ..Default::default() }, "heap-set"),
+            ] {
+                s.menu.heap.tell(told);
+                shot(&s, name);
+            }
+            s.menu.heap.tell(extra::HeapTold::default());
             for (key, to, name) in [
                 ("upscaler_mode", 4, "changed-mode"), ("texture_detail", 0, "changed-textures"),
                 ("object_detail_distance", 5, "changed-distance"), ("texture_sharpness", 2, "changed-waits"),

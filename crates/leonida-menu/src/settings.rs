@@ -1058,10 +1058,10 @@ fn paint_memory(c: &mut Canvas, f: &Fonts, s: f32, live: &Live, b: Rect) -> f32 
         c.text_right(f.hint, right, base, f.tr("No figures yet"), ink::SUB);
         return b.y1;
     };
-    let gb = |mb: u64| mb as f32 / 1024.0;
-    let of = format!(" / {:.1} {}", gb(budget), f.tr("GB"));
+    let gb = |mb: u64| format!("{:.1}", mb as f32 / 1024.0).replace('.', f.tr("."));
+    let of = format!(" / {} {}", gb(budget), f.tr("GB"));
     let x = c.text_right(f.control, right, base, &of, ink::MUTED);
-    c.text_right(f.control_on, x, base, &format!("{:.1}", gb(used)), ink::TEXT);
+    c.text_right(f.control_on, x, base, &gb(used), ink::TEXT);
     let share = used as f32 / budget as f32;
     let tall = (RANGE_H * s).round().max(3.0);
     let track = Rect::new(left, (b.y1 - 18.0 * s).round(), right - left, tall);

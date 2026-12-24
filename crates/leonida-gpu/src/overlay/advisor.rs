@@ -150,8 +150,8 @@ impl Usage {
         i18n::format(
             key,
             &[
-                &format!("{:.1}", gb(self.used)),
-                &format!("{:.1}", gb(self.budget)),
+                &i18n::decimal(&format!("{:.1}", gb(self.used))),
+                &i18n::decimal(&format!("{:.1}", gb(self.budget))),
             ],
         )
     }
@@ -416,7 +416,7 @@ fn vram_said(usage: Option<Usage>) -> String {
 }
 
 fn ram_said(left: u64) -> String {
-    i18n::format("alert.ram", &[&format!("{:.1}", gb(left))])
+    i18n::format("alert.ram", &[&i18n::decimal(&format!("{:.1}", gb(left)))])
 }
 
 /// The problems an alert is raised for, highest priority first.

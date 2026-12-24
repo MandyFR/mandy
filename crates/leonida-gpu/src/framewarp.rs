@@ -486,7 +486,7 @@ fn lacks() -> Option<Lacks> {
 
 /// For the settings menu: whether it runs, or why not.
 pub fn status() -> String {
-    use leonida_core::i18n::{format, text};
+    use leonida_core::i18n::{decimal, format, text};
     match lacks() {
         Some(Lacks::Dll) => return text("status.frame_warp_no_dll").to_owned(),
         Some(Lacks::Ngx) => return text("status.frame_warp_needs_ngx").to_owned(),
@@ -500,8 +500,8 @@ pub fn status() -> String {
     }
     let key = match State::from_u8(STATE.load(Relaxed)) {
         State::Active => {
-            let age = format!("{:.1}", f64::from(LAST_AGE_MS_X10.load(Relaxed)) / 10.0);
-            let deg = format!("{:.2}", f64::from(LAST_DEG_X100.load(Relaxed)) / 100.0);
+            let age = decimal(&format!("{:.1}", f64::from(LAST_AGE_MS_X10.load(Relaxed)) / 10.0));
+            let deg = decimal(&format!("{:.2}", f64::from(LAST_DEG_X100.load(Relaxed)) / 100.0));
             return format("status.frame_warp_active", &[&age, &deg]);
         }
         State::Ready | State::NoInput | State::Cut | State::NoField => "status.frame_warp_ready",

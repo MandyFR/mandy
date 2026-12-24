@@ -630,10 +630,10 @@ pub(super) fn start_picker(start: Option<PathBuf>) -> bool {
     true
 }
 
-/// The window the dialog belongs to: the foreground window if it is ours (the
+/// The window a dialog of Windows' belongs to: the foreground window if it is ours (the
 /// menu was just used in it), else none.
 #[cfg(windows)]
-fn game_window() -> isize {
+pub(super) fn game_window() -> isize {
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
     // SAFETY: plain queries; the handle is only passed on.
@@ -649,7 +649,7 @@ fn game_window() -> isize {
 }
 
 #[cfg(not(windows))]
-fn game_window() -> isize {
+pub(super) fn game_window() -> isize {
     0
 }
 
