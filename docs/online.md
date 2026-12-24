@@ -364,6 +364,14 @@ with fewer than three in four they stay as they were made. Both logs say every t
 (`crates/leonida-coop/leonida_clothes.rs`, `crates/leonida-mp/src/clothes.rs`; `LEONIDA_ONLINE_CLOTHES=0`: an outfit by
 chance, as before).
 
+**They do what they do at the host's.** Who sits on a bench, leans on a wall or sells something does what the title calls a
+scenario: a kind of it, by its key, at a point of the map. The host's game looks at its people twice a second and says who
+is at one, which, where and turned which way, when it changes; the guest's title gives those within 40 m the same, by the
+call its scripts make, and nobody moves them until the host says that it is over or theirs goes. One that does not begin
+within three seconds stands there as before. Read in the title, and to be seen in the game: both logs say every ten seconds
+how many are at it (`crates/leonida-coop/leonida_busy.rs`, `crates/leonida-mp/src/busy.rs`; `LEONIDA_ONLINE_BUSY=0`: they
+stand there).
+
 **What you take is as your own game made it.** A copy of a friend's vehicle, or of one of the host's streets, can have parts
 and paints you do not have, and some come with an edition of the game. From the moment you have its wheel it has what your
 game gave it when it was made, its own kit, plate and lights included, and nothing of your friend's: only the colour its

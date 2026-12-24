@@ -47131,6 +47131,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         step_far_streets(base, rvas, pos, &not);
         step_what_they_look_like(base, rvas, pos); // Leonida: and whom a guest has to do with (`leonida_dress.rs`).
         say_who_rides(base, rvas, pos, &not, ped);
+        say_what_they_do(base, rvas);
         look_for_a_friends_shock(base, rvas, &peer_exclusions, pos, now_mono_ms);
     }
     if crate::coop::is_world_sync_authority()
@@ -47663,6 +47664,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         keep_the_pinned(&mut ws, now_ws, now_mono_ms);
         dress_the_hosts_cars(base, rvas, &ws, pos, [local_veh, last_local_veh_opt.map_or(0, |(p, _)| p)]);
         clothe_the_hosts_people(base, rvas, &mut ws, pos); // (`leonida_clothes.rs`)
+        occupy_the_hosts_people(base, rvas, &ws, pos); // (`leonida_busy.rs`)
     }
     if let Some(ents) = actions.world_sync_entities {
         let mut stale_ptrs: Vec<u64> = Vec::new();
@@ -48803,8 +48805,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     // `v4.1.5` (#1606 #3): Drive moving world-sync NPCs through real animated
                     // `TASK_GO_STRAIGHT_TO_COORD` via isolated `COOP_WS_NPC_LOCO_STATE`!
                     apply_coop_ped_clone_reset_flags(base, rvas, slot.ent_ptr);
-                    if makes_a_move(slot.ent_ptr, now_mono_ms) {
-                        continue; // Leonida: in the middle of a fight.
+                    if makes_a_move(slot.ent_ptr, now_mono_ms) || is_busy_here(slot.ent_ptr) {
+                        continue; // Leonida: in the middle of a fight, or at something where they stand.
                     }
                     if !drive_world_sync_npc_locomotion(
                         base,
@@ -57284,6 +57286,7 @@ include!("../leonida_dress.rs");
 include!("../leonida_taken.rs");
 include!("../leonida_wears.rs");
 include!("../leonida_clothes.rs");
+include!("../leonida_busy.rs");
 #[cfg(test)]
 include!("../leonida_fake_title.rs");
 include!("../leonida_fake_fires.rs");

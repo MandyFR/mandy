@@ -54,6 +54,7 @@ fn packet_speaker(packet: &MycpPacket) -> u32 {
         MycpPacket::Pins(p) => p.peer_id,
         MycpPacket::Cars(p) => p.host_peer_id,
         MycpPacket::Clothes(p) => p.host_peer_id,
+        MycpPacket::Busy(p) => p.host_peer_id,
         MycpPacket::Asks(p) => p.peer_id,
         MycpPacket::Heard(p) => p.peer_id,
         MycpPacket::Able(p) => p.peer_id,

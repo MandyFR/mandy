@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use leonida_mp::cars::{ASKS_MOST, LookOf, AsksPacket, CarLook, CarsPacket, PLAYERS_OWN};
+use leonida_mp::busy::{Busy, BusyPacket};
 use leonida_mp::clothes::{Clothes, ClothesPacket};
 
 use crate::streets::Seen;
@@ -20,8 +21,10 @@ pub struct Looks {
     asked_last: Option<Instant>,
     heard: BTreeMap<u32, CarLook>,
     worn: BTreeMap<u32, Clothes>,
+    busy: BTreeMap<u32, Busy>,
     told: Option<Instant>,
     told_worn: Option<Instant>,
+    told_busy: Option<Instant>,
 }
 
 impl Looks {
@@ -60,6 +63,17 @@ impl Looks {
             together.iter().map(|one| one.pieces.len()).max().unwrap_or(0),
             sum(|one| one.keys.len() + one.numbers.len()),
         ))
+    }
+
+    pub fn heard_busy(&mut self, packet: &BusyPacket, now: Instant) -> Option<String> {
+        self.busy.extend(packet.people.iter().map(|one| (one.net_id, *one)));
+        self.busy.retain(|_, one| one.kind != 0);
+        if self.busy.is_empty() || self.told_busy.is_some_and(|at| now.duration_since(at) < TOLD_EVERY) {
+            return None;
+        }
+        self.told_busy = Some(now);
+        let kinds: std::collections::BTreeSet<u32> = self.busy.values().map(|one| one.kind).collect();
+        Some(format!("activités : {} passants occupés, de {} sortes", self.busy.len(), kinds.len()))
     }
 
     pub fn heard(&mut self, packet: &CarsPacket, seen: usize, now: Instant) -> Option<String> {
@@ -111,6 +125,9 @@ mod tests {
         let line = looks.heard_clothes(&ClothesPacket { host_peer_id: 1, people: vec![one] }, now);
         assert!(line.is_some_and(|line| line.contains("1 passants dits, 0 avec une clé, 1 composées de 2 pièces (2 au plus) et 0 listes")));
         assert_eq!(asks(&mut looks, 300), None);
+        let busy = |kind: u32| BusyPacket { host_peer_id: 1, at_ms: 0, people: vec![Busy { net_id: 7, kind, ..Busy::default() }] };
+        assert_eq!(looks.heard_busy(&busy(5), now).as_deref(), Some("activités : 1 passants occupés, de 1 sortes"));
+        assert!(looks.heard_busy(&busy(0), now + TOLD_EVERY).is_none() && looks.busy.is_empty());
         let own = CarLook { net_id: PLAYERS_OWN, model: 3, items: vec![1, 2], ..CarLook::default() };
         assert!(like_the_guests(&first, Some(&own), 4, 1).is_empty() && like_the_guests(&first, None, 3, 1).is_empty());
         let said = like_the_guests(&AsksPacket { all: vec![LookOf::itself(5)], ..first }, Some(&own), 3, 1);

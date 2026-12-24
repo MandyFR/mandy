@@ -245,6 +245,10 @@ fn check_mycp(p: &MycpPacket) {
             assert!(c.cars.iter().all(|car| car.net_id != 0 && car.items.len() <= ITEMS_MOST && !car.items.contains(&0)));
         }
         MycpPacket::Asks(a) => assert!(a.peer_id != 0 && a.all.len() <= leonida_mp::cars::ASKS_MOST),
+        MycpPacket::Busy(b) => {
+            assert!(b.host_peer_id != 0 && (1..=leonida_mp::busy::BUSY_MOST).contains(&b.people.len()));
+            assert!(b.people.iter().all(|one| one.net_id != 0 && one.turned.is_finite() && one.at.iter().all(|v| v.abs() < 20_000.0)));
+        }
         MycpPacket::Clothes(c) => {
             use leonida_mp::clothes::{LISTS_MOST, PEOPLE_MOST, PIECES_MOST, VALUES_MOST};
             assert!(c.host_peer_id != 0 && (1..=PEOPLE_MOST).contains(&c.people.len()));
@@ -420,7 +424,7 @@ fn headers() -> Vec<Vec<u8>> {
         v.push(h);
     }
     // And those that only it has besides.
-    for kind in [leonida_mp::time::PKT_TIME, leonida_mp::sure::PKT_SURE, leonida_mp::looks::PKT_LOOKS, leonida_mp::lives::PKT_LIVES, leonida_mp::burns::PKT_BURNS, leonida_mp::turned::PKT_TURNED, leonida_mp::named::PKT_NAMED, leonida_mp::blows::PKT_BLOWS, leonida_mp::holds::PKT_HOLDS, leonida_mp::heard::PKT_HEARD, leonida_mp::cars::PKT_CARS, leonida_mp::cars::PKT_ASKS, leonida_mp::clothes::PKT_CLOTHES, leonida_mp::pins::PKT_PINS, leonida_mp::riders::PKT_RIDERS, leonida_mp::able::PKT_ABLE] {
+    for kind in [leonida_mp::time::PKT_TIME, leonida_mp::sure::PKT_SURE, leonida_mp::looks::PKT_LOOKS, leonida_mp::lives::PKT_LIVES, leonida_mp::burns::PKT_BURNS, leonida_mp::turned::PKT_TURNED, leonida_mp::named::PKT_NAMED, leonida_mp::blows::PKT_BLOWS, leonida_mp::holds::PKT_HOLDS, leonida_mp::heard::PKT_HEARD, leonida_mp::cars::PKT_CARS, leonida_mp::cars::PKT_ASKS, leonida_mp::clothes::PKT_CLOTHES, leonida_mp::busy::PKT_BUSY, leonida_mp::pins::PKT_PINS, leonida_mp::riders::PKT_RIDERS, leonida_mp::able::PKT_ABLE] {
         let mut h = COOP_MAGIC.to_vec();
         h.extend([COOP_PROTO_VER, kind, b'M', 1, 9, 0, 0, 0, 7, 0, 0, 0]);
         v.push(h);

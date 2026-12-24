@@ -172,6 +172,8 @@ pub fn leonida_over() {
     forget_pins();
     forget_car_looks();
     forget_clothes();
+    forget_busy();
+    crate::hook::leonida_forget_occupations();
     crate::hook::leonida_forget_looks();
     forget_heard();
     forget_able();

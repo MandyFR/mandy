@@ -109,7 +109,7 @@ mod tests {
     #[test]
     fn each_packet_of_leonidas_has_a_number_of_its_own() {
         use crate::{
-            able, blows, burns, cars, clothes, doors, heard, holds, lives, looks, named, pins, riders, share, sure, time,
+            able, blows, burns, busy, cars, clothes, doors, heard, holds, lives, looks, named, pins, riders, share, sure, time,
         };
         let all = [
             sure::PKT_SURE,
@@ -128,6 +128,7 @@ mod tests {
             cars::PKT_CARS,
             cars::PKT_ASKS,
             clothes::PKT_CLOTHES,
+            busy::PKT_BUSY,
             pins::PKT_PINS,
             heard::PKT_HEARD,
             able::PKT_ABLE,

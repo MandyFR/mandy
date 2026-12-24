@@ -610,6 +610,9 @@ impl Player {
             MycpPacket::WorldSync(_) | MycpPacket::Named(_) => {
                 self.news.extend(self.streets.heard(&packet, bytes.len(), self.pos.unwrap_or_default(), now));
             }
+            MycpPacket::Busy(p) if self.host_id == Some(p.host_peer_id) => {
+                self.news.extend(self.looks.heard_busy(&p, now));
+            }
             MycpPacket::Clothes(p) if self.host_id == Some(p.host_peer_id) => {
                 self.news.extend(self.looks.heard_clothes(&p, now));
             }
