@@ -55,13 +55,14 @@ fn switched(name: &str, value: &str) -> bool {
 /// end of its step.
 pub fn leonida_creation_next() -> Option<crate::creation::Order> {
     let (base, rvas) = leonida_attached()?;
-    crate::creation::next_async(|order| coop_order_model_ready(base, &rvas, order) && has_a_place_for(base, &rvas, order.rank))
+    look_for_room_for_people(base, &rvas);
+    crate::creation::next_async(|order| coop_order_model_ready(base, &rvas, order))
 }
 
 /// The engine's own creation of the next character, where the application does not drain the queue.
 fn step_direct_creation(base: u64, rvas: &RvaTable) {
-    let ready = |order: &crate::creation::Order| coop_order_model_ready(base, rvas, order) && has_a_place_for(base, rvas, order.rank);
-    let Some(order) = crate::creation::next_direct(ready) else {
+    look_for_room_for_people(base, rvas);
+    let Some(order) = crate::creation::next_direct(|order| coop_order_model_ready(base, rvas, order)) else {
         return;
     };
     note_made_at_once("the application asks the title for none");

@@ -42,7 +42,8 @@ fn make_person(title: &Title<'_>, uid: u32, thing: &Thing) -> Make {
         model: thing.model,
         place: thing.pos,
         heading: thing.turn[0],
-        rank: crate::creation::Rank::Passerby,
+        // (It is there because a player had it made: it does not wait for a place behind the street.)
+        rank: if places_are_shared_out() { crate::creation::Rank::Pinned } else { crate::creation::Rank::Passerby },
     };
     match made_for(title.base, title.rvas, order) {
         crate::creation::Poll::Pending => Make::InLine,

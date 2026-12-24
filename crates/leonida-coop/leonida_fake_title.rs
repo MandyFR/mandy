@@ -1281,7 +1281,7 @@ pub(crate) mod fake_title {
             }
         }
         DID.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        HAVE_A_PLACE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        HAVE_A_PLACE.iter().for_each(|have| have.lock().unwrap_or_else(|e| e.into_inner()).clear());
         (0..2).for_each(|which| set_places(which, 0, 0));
         // (The next test's cars have the addresses and numbers of this one's: a car its player had left was spared there.)
         super::LEFT.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -1344,8 +1344,8 @@ pub(crate) mod fake_title {
     /// The title's tables of the places that what it is asked for takes, of vehicles and of people: the address of each, and in
     /// it how many places there are and how many are taken.
     static PLACES: [[AtomicU64; 9]; 2] = [const { [const { AtomicU64::new(0) }; 9] }; 2];
-    /// Which vehicles have one.
-    static HAVE_A_PLACE: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+    /// Which vehicles and which people have one.
+    static HAVE_A_PLACE: [Mutex<Vec<u64>>; 2] = [const { Mutex::new(Vec::new()) }; 2];
 
     /// `which`: 0 of vehicles, 1 of people.
     pub(crate) fn set_places(which: usize, taken: u32, room: u32) {
@@ -1353,12 +1353,17 @@ pub(crate) mod fake_title {
         PLACES[which][1 + 5].store(u64::from(taken), Ordering::SeqCst);
     }
 
-    /// How many places vehicles have taken, and how many are there. (One that is gone has none any more.)
-    pub(crate) fn places_of_vehicles() -> (u32, u32) {
-        let mut have = HAVE_A_PLACE.lock().unwrap_or_else(|e| e.into_inner());
-        have.retain(|vehicle| at::<u32>(flag(*vehicle), 0) != 0);
-        PLACES[0][1 + 5].store(have.len() as u64, Ordering::SeqCst);
-        (have.len() as u32, PLACES[0][1 + 2].load(Ordering::SeqCst) as u32)
+    /// How many places are taken by what it was asked for, and how many there are. (One that is gone has none any more.)
+    pub(crate) fn places_taken(which: usize) -> (u32, u32) {
+        let mut have = HAVE_A_PLACE[which].lock().unwrap_or_else(|e| e.into_inner());
+        have.retain(|one| at::<u32>(flag(*one), 0) != 0);
+        PLACES[which][1 + 5].store(have.len() as u64, Ordering::SeqCst);
+        (have.len() as u32, PLACES[which][1 + 2].load(Ordering::SeqCst) as u32)
+    }
+
+    fn takes_a_place(which: usize, entity: u64) -> u64 {
+        HAVE_A_PLACE[which].lock().unwrap_or_else(|e| e.into_inner()).push(entity);
+        entity
     }
 
     /// How many vehicles it was asked for and has not made.
@@ -1558,7 +1563,7 @@ pub(crate) mod fake_title {
 
     extern "system" fn makes_a_character(params: *mut u8) -> u64 {
         // SAFETY: as [`begins_a_character`] left it.
-        made(Kind::Ped, unsafe { params.add(0x100).cast::<[f32; 3]>().read_unaligned() })
+        takes_a_place(1, made(Kind::Ped, unsafe { params.add(0x100).cast::<[f32; 3]>().read_unaligned() }))
     }
 
     /// The vehicles it was asked for and has not made yet: what for, whom to call back, and what was asked.
@@ -1588,7 +1593,7 @@ pub(crate) mod fake_title {
     /// one that stays (6). (That is how `0x2363cb0`, `0xe44300` and `0x4d4da0` do it.)
     pub(crate) fn finishes_vehicles() {
         // (With a table of places: while ten are left, and the rest waits its turn, in the order they were asked for.)
-        let (taken, places) = places_of_vehicles();
+        let (taken, places) = places_taken(0);
         let asked = {
             let mut all = VEHICLES_ASKED.lock().unwrap_or_else(|e| e.into_inner());
             let n = if places == 0 { all.len() } else { all.len().min(places.saturating_sub(taken + 10) as usize) };
@@ -1598,8 +1603,7 @@ pub(crate) mod fake_title {
         for (what_for, call, params) in asked {
             let word = |at: usize| <[u8; 4]>::try_from(&params[at..at + 4]).unwrap();
             let row = |i: usize| -> [f32; 3] { std::array::from_fn(|k| f32::from_le_bytes(word(0x650 + 16 * i + 4 * k))) };
-            let vehicle = made(Kind::Vehicle, row(3));
-            HAVE_A_PLACE.lock().unwrap_or_else(|e| e.into_inner()).push(vehicle);
+            let vehicle = takes_a_place(0, made(Kind::Vehicle, row(3)));
             (0..3).for_each(|i| put(vehicle, RIGHT + 0x10 * i, row(i)));
             set_kind(vehicle, u32::from_le_bytes(word(0x638)));
             set_model(vehicle, 11);
@@ -1735,7 +1739,7 @@ pub(crate) mod fake_title {
 
         /// What it is asked for takes places in tables of so many, one for vehicles and one for people.
         pub(crate) fn has_places(&mut self, vehicles: u32, people: u32) {
-            HAVE_A_PLACE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            HAVE_A_PLACE.iter().for_each(|have| have.lock().unwrap_or_else(|e| e.into_inner()).clear());
             for (which, (name, room)) in [("places_vehicles_a", vehicles), ("places_people_a", people)].into_iter().enumerate() {
                 set_places(which, 0, room);
                 PLACES[which][0].store(&raw const PLACES[which][1] as u64, Ordering::SeqCst);

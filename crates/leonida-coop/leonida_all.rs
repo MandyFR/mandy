@@ -344,7 +344,12 @@ fn let_go_of_the_far(
             let is_near = away <= TABLE_NEAR_M || players.iter().any(|p| near(*p, s.target_pos, TABLE_NEAR_M));
             // (For a place alone, before anything is too much, nothing goes before the player's eyes: `leonida_places.rs`.)
             let is_looked_at = too_many == 0 && away <= SEEN_STAYS_M && in_sight(s.target_pos);
-            if s.is_mission || !stands || is_near || is_looked_at || mine.contains(&s.ent_ptr) || is_pinned(s.net_id) {
+            // (And somebody who walks, if nobody sees it: two hundred of them had all the places, and nobody was at a wheel.)
+            let walks_off = !s.is_veh && give_up > 0 && !in_sight(s.target_pos);
+            if s.is_mission || !(stands || walks_off) || is_near || is_looked_at || mine.contains(&s.ent_ptr) || is_pinned(s.net_id) {
+                continue;
+            }
+            if places_are_shared_out() && a_mission_has_it(rvas, s.ent_ptr) {
                 continue;
             }
             let used = if s.is_veh {
@@ -362,6 +367,7 @@ fn let_go_of_the_far(
             gave_up_their_places(which, may.len().min(over));
         }
         for (_, i) in may.into_iter().take(over) {
+            gives_up_its_place(rvas, which, slots[i].ent_ptr);
             crate::meter::went(slots[i].is_veh, slots[i].net_id, crate::meter::Why::NoRoom);
             gone.push(std::mem::take(&mut slots[i].ent_ptr));
         }

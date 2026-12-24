@@ -14,11 +14,13 @@
 // (These are not the two tables of 700 vehicles and 600 people that `leonida_all.rs` looks after, nor that of what scripts
 // hold: that one had 39 to 47 of 400 all that time.)
 
-/// The tables a vehicle takes a place in, and those of somebody: by what each goes by in the table of addresses.
+/// The tables a vehicle takes a place in, and those of somebody: by what each goes by in the table of addresses. (The title
+/// asks each of them for its places itself, whatever has them: `0x184a6bb` to `0x184a717`, and `0x8ac850`. But for `a` and `g`,
+/// which only some vehicles take one in.)
 const PLACES_OF: [&[&str]; 2] = [
     &[
         "places_vehicles_a", "places_vehicles_b", "places_vehicles_c", "places_vehicles_d", "places_vehicles_e",
-        "places_vehicles_f", "places_vehicles_g", "places_vehicles_h", "places_vehicles_i",
+        "places_vehicles_f", "places_vehicles_g", "places_vehicles_h", "places_vehicles_i", "places_vehicles_j",
     ],
     &["places_people_a", "places_people_b"],
 ];
@@ -36,10 +38,15 @@ const PLACES_FOR_THE_FAR_AGAIN: i32 = 54;
 /// What goes has its place up to here, in metres. Farther off it is a dot, and waits with what stands.
 const GOES_WITHIN_M: f32 = 300.0;
 
+/// A table with fewer places than this is none of these, nor is one with more; nor one that has more taken than there are.
+const TABLES_HAVE: std::ops::RangeInclusive<u32> = 64..=20_000;
+/// What was given up has its place for some updates more, until the title has taken it away; after this long it stays.
+const LEAVES_WITHIN_MS: u64 = 5_000;
 /// What the camera looks at stays up to here, in metres, though something waits for its place.
 const SEEN_STAYS_M: f32 = 120.0;
 
-/// `LEONIDA_ONLINE_PLACES=0`: first come, first served, and the rest waits in the title's queue, as before.
+/// `LEONIDA_ONLINE_PLACES=0`: first come, first served, and the rest waits in the title's queue, as before. (Only the line of
+/// the log is longer.)
 fn places_are_shared_out() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     stays_on(&ON, "LEONIDA_ONLINE_PLACES")
@@ -57,12 +64,49 @@ struct Fullest {
 
 /// `which`: 0 of vehicles, 1 of people. `None`: none of them can be read, and nothing is known.
 fn fullest_table(base: u64, rvas: &RvaTable, which: usize) -> Option<Fullest> {
-    let of = |name: &&str| {
+    static SAID: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+    let of = |(i, name): (usize, &&str)| {
         let (taken, room) = census_room(base, rvas, rvas.leonida_rva(name));
         let letter = name.chars().next_back()?;
-        (room != 0).then_some(Fullest { left: room as i32 - taken as i32, taken, room, letter })
+        if room == 0 && taken == 0 {
+            return None;
+        }
+        if !TABLES_HAVE.contains(&room) || taken > room {
+            // (It would close the street for good: it is left out, and the log has it once.)
+            if SAID[which].fetch_or(1 << i, Ordering::Relaxed) & 1 << i == 0 {
+                let sort = ["vehicles", "people"][which];
+                tracing::warn!("online: the title's table of places for {sort} ({letter}) makes no sense, {taken} of {room}: it is left out");
+            }
+            return None;
+        }
+        Some(Fullest { left: room as i32 - taken as i32, taken, room, letter })
     };
-    PLACES_OF[which].iter().filter_map(of).min_by_key(|table| table.left)
+    PLACES_OF[which].iter().enumerate().filter_map(of).min_by_key(|table| table.left)
+}
+
+/// What was given up and is not gone yet, of vehicles and of people: it has its place still, and nothing more is to go for that.
+static LEAVING: [Mutex<Vec<(u64, u32, u64)>>; 2] = [const { Mutex::new(Vec::new()) }; 2];
+
+/// It is about to be taken away, and its place is as good as free.
+fn gives_up_its_place(rvas: &RvaTable, which: usize, entity: u64) {
+    if places_are_shared_out() {
+        let one = (entity, entity_number(rvas, entity), hook_monotonic_ms());
+        LEAVING[which].lock().unwrap_or_else(|e| e.into_inner()).push(one);
+    }
+}
+
+fn how_many_leave(base: u64, rvas: &RvaTable, which: usize) -> usize {
+    let now_ms = hook_monotonic_ms();
+    let mut all = LEAVING[which].lock().unwrap_or_else(|e| e.into_inner());
+    all.retain(|&(entity, number, ms)| now_ms.saturating_sub(ms) < LEAVES_WITHIN_MS && still_stands(base, rvas, entity, number));
+    all.len()
+}
+
+/// Whether a mission of this game's own has taken one that was made for the session: the title marks it so then (7), and we
+/// never do. It is not given up.
+fn a_mission_has_it(rvas: &RvaTable, entity: u64) -> bool {
+    const A_MISSIONS: u32 = 7;
+    u32::from(read_entity_pop_type(entity, rvas)) == A_MISSIONS
 }
 
 /// How many askings wait in the title's own queue, of vehicles or of people. (Whoever's.)
@@ -73,13 +117,45 @@ fn askings_of_the_title(base: u64, rvas: &RvaTable, which: usize) -> Option<u32>
 }
 
 /// How many places are left for what is asked for from now on, read when it is to be asked for: the title's own take some
-/// too. Those asked for and not made yet have theirs.
+/// too. Those asked for and not made yet have theirs. Never with the queue of characters in hand, nor from what that calls:
+/// they are counted there.
 fn title_places_left(base: u64, rvas: &RvaTable, which: usize) -> i32 {
     let asked = match which {
         0 => COOP_VEH_INFLIGHT_MAP.lock().unwrap_or_else(|e| e.into_inner()).len(),
         _ => crate::creation::on_their_way(),
     };
     fullest_table(base, rvas, which).map_or(i32::MAX, |table| table.left - asked as i32)
+}
+
+/// For whom there is room at this update, of the people who wait to be made: at its beginning, and before the next is asked for.
+fn look_for_room_for_people(base: u64, rvas: &RvaTable) {
+    use crate::creation::Room;
+    let left = places_for_people(base, rvas);
+    let on_foot = left > PLACES_LAST_ON_FOOT;
+    crate::creation::room_is(if places_are_shared_out() {
+        Room { rider: left > PLACES_LAST, passenger: on_foot, passerby: on_foot, lately: true }
+    } else {
+        Room::ALL
+    });
+}
+
+/// How many places there are for people, for who sits in the host's cars and who is on foot.
+fn places_for_people(base: u64, rvas: &RvaTable) -> i32 {
+    if places_are_shared_out() { title_places_left(base, rvas, 1) } else { i32::MAX }
+}
+
+/// Of the drivers and passengers there would be, as many as there are places for with so many `left` and so many `here`: the
+/// passengers give theirs up for a driver, and before that no more of them come.
+fn riders_there_may_be(left: i32, (drivers, passengers): (usize, usize), here: (usize, usize)) -> (usize, usize) {
+    if left == i32::MAX {
+        return (drivers, passengers);
+    }
+    let over = |least: i32| (left - least).max(0) as usize;
+    let may_ride = match left {
+        ..PLACES_LAST_ON_FOOT => here.1.saturating_sub((PLACES_LAST_ON_FOOT - left) as usize),
+        _ => here.1 + over(PLACES_SHORT),
+    };
+    (drivers.min(here.0 + here.1 + over(PLACES_LAST)), passengers.min(may_ride))
 }
 
 /// What waits for a place, of vehicles and of people.
@@ -151,25 +227,13 @@ fn places_to_give_up(base: u64, rvas: &RvaTable, which: usize) -> usize {
     if !places_are_shared_out() {
         return 0;
     }
-    let left = title_places_left(base, rvas, which);
+    let left = title_places_left(base, rvas, which).saturating_add(how_many_leave(base, rvas, which) as i32);
     if left < PLACES_SHORT { (PLACES_ENOUGH - left) as usize } else { 0 }
 }
 
 /// So many did.
 fn gave_up_their_places(which: usize, n: usize) {
     PLACES_SAID[which][2].fetch_add(n as u32, Ordering::Relaxed);
-}
-
-/// Whether the title has a place for somebody of that rank, before it is asked: a player, whom one has to do with and who is
-/// of a mission are asked for however few there are.
-fn has_a_place_for(base: u64, rvas: &RvaTable, rank: crate::creation::Rank) -> bool {
-    use crate::creation::Rank;
-    let least = match rank {
-        Rank::Player | Rank::Pinned => return true,
-        Rank::Rider => PLACES_LAST,
-        Rank::Passerby => PLACES_LAST_ON_FOOT,
-    };
-    !places_are_shared_out() || title_places_left(base, rvas, 1) > least
 }
 
 /// For the log, once a line: which table of each is the fullest, how often something waited for it, and what waits now.
@@ -203,7 +267,7 @@ fn all_places(base: u64, rvas: &RvaTable) -> String {
 
 #[cfg(test)]
 mod leonida_places_tests {
-    use super::fake_title::{self, BASE, title};
+    use super::fake_title::{self, BASE, Kind, title};
     use super::*;
 
     const ME: [f32; 3] = [1_000.0, 1_000.0, 20.0];
@@ -213,83 +277,176 @@ mod leonida_places_tests {
         CoopWorldSyncSlot { last_vel: [0.0, goes, 0.0], ..slot }
     }
 
-    /// A guest's game for `updates`, as far as the host's cars are made and let go: what the engine asks for, what the title
-    /// makes of it, and what gives up its place.
-    fn goes_on(t: &fake_title::Title, slots: &mut [CoopWorldSyncSlot], ticks: std::ops::Range<u64>) {
-        for tick in ticks {
-            let holds = the_table(BASE, &t.table, slots, ME);
-            let waits = |s: &CoopWorldSyncSlot| s.ent_ptr <= 0x10000 && !waits_for_room(s, holds, ME);
-            let mut next: Vec<(u8, f32, usize)> = (slots.iter().enumerate().filter(|(_, s)| waits(s)))
-                .map(|(i, s)| (made_before(s, false, ME), on_the_map(s.target_pos, ME), i))
-                .collect();
-            next.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
-            let asks = |(_, _, i): &(u8, f32, usize)| {
-                let key = coop_world_sync_spawn_key(slots[*i].net_id);
-                request_coop_peer_vehicle_spawn(BASE, &t.table, key, 77, slots[*i].target_pos, 0.0, 0.0, 0.0, tick)
-            };
-            let _ = next.iter().filter(|one| asks(one)).take(2).count();
-            fake_title::finishes_vehicles();
-            for (key, veh) in COOP_SPAWNED_VEHS.lock().unwrap().drain(..) {
-                match slots.iter_mut().find(|s| s.net_id == coop_spawn_key_id32(key) && s.ent_ptr == 0) {
-                    Some(slot) => slot.ent_ptr = veh,
-                    None => fake_title::remove(veh),
+    /// A guest's game: its session's own steps, one update after the other, on the title of the tests, that has 150 places for
+    /// vehicles and as many for people and takes some updates to take one away.
+    struct Guest {
+        t: fake_title::Title,
+        me: u64,
+        slots: Vec<CoopWorldSyncSlot>,
+        tick: u64,
+        /// What was given up, and at which update the title is done with it; and how many there were.
+        leaves: Vec<(u64, u64)>,
+        gave_up: usize,
+    }
+
+    const TITLE_TAKES: u64 = 10;
+
+    impl Guest {
+        fn new(vehicles: bool) -> Self {
+            let mut t = title();
+            if vehicles {
+                t.makes_vehicles();
+            } else {
+                t.makes_characters();
+                t.seats_people(0);
+            }
+            t.has_places(150, 150);
+            let me = t.player(ME);
+            fake_title::set_model(me, 1);
+            leonida_drivers_tests::forget_all();
+            COOP_SPAWNED_VEHS.lock().unwrap().clear();
+            COOP_VEH_INFLIGHT_MAP.lock().unwrap().clear();
+            come_and_go().clear();
+            LEAVING.iter().for_each(|all| all.lock().unwrap().clear());
+            Self { t, me, slots: Vec::new(), tick: 0, leaves: Vec::new(), gave_up: 0 }
+        }
+
+        /// One of the host's cars that is here already, with somebody at its wheel there.
+        fn driven(&mut self, net_id: u32, away: f32) {
+            let slot = slot(net_id, away, 0.0, 12.0);
+            let ent_ptr = self.t.make(Kind::Vehicle, slot.target_pos);
+            fake_title::set_model(ent_ptr, 0xCA2);
+            self.t.seats(ent_ptr, 4);
+            self.slots.push(CoopWorldSyncSlot { ent_ptr, veh_flags: crate::coop::WORLD_ENT_FLAG_HAS_DRIVER, ..slot });
+        }
+
+        fn updates(&mut self, n: usize) {
+            for _ in 0..n {
+                self.tick += 1;
+                crate::creation::begin_update();
+                let over = self.leaves.iter().filter(|one| one.0 <= self.tick).map(|one| one.1).collect::<Vec<_>>();
+                self.leaves.retain(|one| one.0 > self.tick);
+                over.into_iter().for_each(fake_title::remove);
+                let _ = (fake_title::places_taken(0), fake_title::places_taken(1));
+                let now_ws = Instant::now();
+                self.slots.iter_mut().for_each(|s| s.last_rx_instant = now_ws);
+                let now = MakesNow {
+                    pos: ME,
+                    ped: self.me,
+                    vehicle: 0,
+                    last_veh: 0,
+                    peer_vehicles: &[],
+                    their_vehicles: &[],
+                    protected_zones: &[],
+                    claimed: &[],
+                    tick: self.tick,
+                    now_ws,
+                };
+                makes_the_hosts(BASE, &self.t.table, &mut self.slots, &now);
+                let now = GuestNow {
+                    player: ME,
+                    ped: self.me,
+                    vehicle: 0,
+                    own_model: 1,
+                    models: &[],
+                    others: &[self.me],
+                    tick: self.tick,
+                    now_ms: 33 * self.tick,
+                };
+                let mut gone = step_drivers(BASE, &self.t.table, &self.slots, &now);
+                step_direct_creation(BASE, &self.t.table);
+                fake_title::finishes_vehicles();
+                for (key, veh) in COOP_SPAWNED_VEHS.lock().unwrap().drain(..) {
+                    match self.slots.iter_mut().find(|s| s.net_id == coop_spawn_key_id32(key) && s.ent_ptr == 0) {
+                        Some(slot) => slot.ent_ptr = veh,
+                        None => gone.push(veh),
+                    }
+                }
+                if self.tick % 6 == 0 {
+                    let far = let_go_of_the_far(BASE, &self.t.table, &mut self.slots, &[], [0; 2], ME);
+                    self.gave_up += far.len();
+                    gone.extend(far);
+                }
+                for one in gone {
+                    fake_title::is_out(one);
+                    self.leaves.push((self.tick + TITLE_TAKES, one));
                 }
             }
-            if tick % 6 == 0 {
-                let_go_of_the_far(BASE, &t.table, slots, &[], [0; 2], ME).into_iter().for_each(fake_title::remove);
-            }
-            let _ = fake_title::places_of_vehicles();
+        }
+
+        fn here(&self, of: impl Fn(&CoopWorldSyncSlot) -> bool) -> usize {
+            self.slots.iter().filter(|s| of(s) && s.ent_ptr != 0).count()
+        }
+    }
+
+    impl Drop for Guest {
+        fn drop(&mut self) {
+            leonida_drivers_tests::forget_all();
         }
     }
 
     /// Three hundred parked cars are told first, as they are to a guest who comes, and then twenty that go by, and twenty more
-    /// once those are gone. How many of the first twenty and of the second are there, how many places are taken, and how many
-    /// askings wait in the title's queue.
-    fn a_street_goes_by(t: &fake_title::Title) -> ([usize; 2], u32, usize) {
-        COOP_SPAWNED_VEHS.lock().unwrap().clear();
-        COOP_VEH_INFLIGHT_MAP.lock().unwrap().clear();
-        let mut slots: Vec<_> = (0..300).map(|i| slot(1 + i, 10.0 + 1.9 * i as f32, if i % 2 == 0 { 6.0 } else { -6.0 }, 0.0)).collect();
-        goes_on(t, &mut slots, 1..400);
-        let mut there = [0; 2];
-        for (round, there) in there.iter_mut().enumerate() {
-            let first = 1_000 * (round as u32 + 1);
-            slots.extend((0..20).map(|i| slot(first + i, 20.0 + 12.0 * i as f32, 20.0, 12.0)));
-            let from = 400 * (round as u64 + 1);
-            goes_on(t, &mut slots, from..from + 400);
-            *there = slots.iter().filter(|s| s.net_id >= first && s.ent_ptr != 0).count();
-            slots.retain(|s| {
-                let (goes, veh) = (s.net_id >= 1_000, s.ent_ptr);
-                if goes && veh != 0 {
-                    fake_title::remove(veh);
+    /// once those are gone. How many of the first twenty and of the second are there, how many places are taken, how many
+    /// askings wait in the title's queue, and how many cars gave up their place.
+    fn a_street_goes_by() -> ([usize; 2], u32, usize, usize) {
+        let mut g = Guest::new(true);
+        g.slots = (0..300).map(|i| slot(1 + i, 10.0 + 1.9 * i as f32, if i % 2 == 0 { 6.0 } else { -6.0 }, 0.0)).collect();
+        g.updates(400);
+        let there = [1_000, 2_000].map(|first| {
+            g.slots.extend((0..20).map(|i| slot(first + i, 20.0 + 12.0 * i as f32, 20.0, 12.0)));
+            g.updates(400);
+            let there = g.here(|s| s.net_id >= first);
+            g.slots.retain(|s| {
+                if s.net_id >= 1_000 && s.ent_ptr != 0 {
+                    fake_title::remove(s.ent_ptr);
                 }
-                !goes
+                s.net_id < 1_000
             });
-        }
-        let near_ones = slots.iter().filter(|s| on_the_map(s.target_pos, ME) < TABLE_NEAR_M);
-        assert!(near_ones.clone().count() > 20 && near_ones.clone().all(|s| s.ent_ptr != 0), "what is near is there");
-        (there, fake_title::places_of_vehicles().0, fake_title::vehicles_asked_for())
+            there
+        });
+        let near = |s: &CoopWorldSyncSlot| on_the_map(s.target_pos, ME) < TABLE_NEAR_M;
+        assert!(g.here(near) > 20 && g.here(near) == g.slots.iter().filter(|s| near(s)).count(), "what is near is there");
+        (there, fake_title::places_taken(0).0, fake_title::vehicles_asked_for(), g.gave_up)
     }
 
     /// The street of a guest who has been there for a while: the parked cars came first and had all the places the title has,
     /// and of what went by nothing was made.
     #[test]
     fn what_goes_by_has_a_place_though_the_parked_cars_came_first() {
-        let mut t = title();
-        t.makes_vehicles();
-        t.has_places(150, 150);
-        let (there, taken, asked) = a_street_goes_by(&t);
+        let (there, taken, asked, gave_up) = a_street_goes_by();
         assert_eq!((there, asked), ([20; 2], 0), "and nothing waits in the title's queue");
-        assert!((90..=125).contains(&taken), "{taken} of 150: some are left to the title");
+        assert!((85..=125).contains(&taken), "{taken} of 150: some are left to the title");
+        // (Twenty come where there are fifteen places for them, and the title takes its time.)
+        assert!(gave_up <= 24, "{gave_up} went for them");
         SAY_NO.with_borrow_mut(|no| no.push("LEONIDA_ONLINE_PLACES"));
-        let mut t = {
-            drop(t);
-            title()
-        };
-        t.makes_vehicles();
-        t.has_places(150, 150);
-        let (there, taken, asked) = a_street_goes_by(&t);
+        let (there, taken, asked, _) = a_street_goes_by();
         SAY_NO.with_borrow_mut(Vec::clear);
         assert!(there[1] == 0 && taken == 140 && asked > 100, "before: {there:?} there, {taken} taken, {asked} asked for");
+    }
+
+    /// Two hundred people walk about when the guest comes, and then forty cars go by with somebody at the wheel and three
+    /// beside them. All forty are driven; who walks far off made room for it, and the passengers have what is left.
+    #[test]
+    fn who_walks_far_off_makes_room_for_who_sits_at_a_wheel() {
+        use crate::coop::{Rider, leonida_riders_for_tests as say};
+        let mut g = Guest::new(false);
+        g.slots = (0..200).map(|i| CoopWorldSyncSlot { is_veh: false, model_hash: 0xF00D, ..slot(1 + i, 10.0 + 1.5 * i as f32, 5.0, 1.4) }).collect();
+        g.updates(400);
+        let on_foot = g.here(|s| !s.is_veh);
+        assert!((105..=118).contains(&on_foot), "{on_foot}");
+        for i in 0..40 {
+            let net_id = 1_000 + i;
+            g.driven(net_id, 20.0 + 6.0 * i as f32);
+            say(net_id, (0..4).map(|seat| Rider { seat, model: 0xD21, outfit: 0 }).collect());
+        }
+        g.updates(600);
+        let seat = |s: &CoopWorldSyncSlot, seat| read_veh_seat_ped_safe(BASE, &g.t.table, s.ent_ptr, seat).is_some();
+        let at_a_wheel = g.slots.iter().filter(|s| s.is_veh && seat(s, 0)).count();
+        let (taken, ride) = (fake_title::places_taken(1).0, passengers().len());
+        assert_eq!(at_a_wheel, 40, "{ride} passengers, {} on foot, {taken} places taken", g.here(|s| !s.is_veh));
+        assert!(taken <= 125, "{taken} of 150");
+        let near = |s: &CoopWorldSyncSlot| !s.is_veh && on_the_map(s.target_pos, ME) < TABLE_NEAR_M;
+        assert_eq!(g.here(near), g.slots.iter().filter(|s| near(s)).count(), "nobody who is near went");
     }
 
     /// Nothing far off comes and goes: once it had to wait there have to be a good many places more.
@@ -328,6 +485,47 @@ mod leonida_places_tests {
         assert_eq!(who_waits_for_a_place(BASE, &t.table).far[0], false);
     }
 
+    /// While the title takes one away its place is taken still, and nothing more goes for it.
+    #[test]
+    fn what_is_on_its_way_out_is_not_missed_again() {
+        let mut g = Guest::new(true);
+        g.t.table.model_info_veh_type = 0x100;
+        for i in 0..40 {
+            let slot = slot(1 + i, 200.0 + 5.0 * i as f32, 0.0, 0.0);
+            let ent_ptr = g.t.make(Kind::Vehicle, slot.target_pos);
+            fake_title::set_model(ent_ptr, 11);
+            g.slots.push(CoopWorldSyncSlot { ent_ptr, ..slot });
+        }
+        // (A mission of the guest's own has taken the farthest.)
+        fake_title::set_kind(g.slots[39].ent_ptr, 7);
+        fake_title::set_places(0, 122, 150);
+        let mut looks = || let_go_of_the_far(BASE, &g.t.table, &mut g.slots, &[], [0; 2], ME);
+        let gone = [looks(), looks(), looks()];
+        assert_eq!(gone.each_ref().map(Vec::len), [6, 0, 0], "28 places are left, and then as good as 34");
+        assert!(g.slots[39].ent_ptr != 0 && g.slots[38].ent_ptr == 0, "but not the mission's");
+        gone.iter().flatten().for_each(|veh| fake_title::remove(*veh));
+        assert_eq!(how_many_leave(BASE, &g.t.table, 0), 0);
+        assert_eq!(places_to_give_up(BASE, &g.t.table, 0), 9, "gone, and as many are taken: by others");
+    }
+
+    /// A table that has more taken than there are, or too few places to be one of these, does not close the street.
+    #[test]
+    fn a_table_that_makes_no_sense_is_left_out() {
+        let mut t = title();
+        t.has_places(150, 150);
+        t.table.leonida_set_rva("places_vehicles_b", t.table.leonida_rva("places_people_a"));
+        let fullest = |a: (u32, u32), b: (u32, u32)| {
+            fake_title::set_places(0, a.0, a.1);
+            fake_title::set_places(1, b.0, b.1);
+            fullest_table(BASE, &t.table, 0).map(|table| (table.letter, table.left))
+        };
+        assert_eq!(fullest((100, 150), (170, 180)), Some(('b', 10)));
+        assert_eq!(fullest((100, 150), (181, 180)), Some(('a', 50)));
+        assert_eq!(fullest((100, 150), (30, 32)), Some(('a', 50)));
+        assert_eq!(fullest((100, 150), (5, 4_000_000_000)), Some(('a', 50)));
+        assert_eq!(fullest((9, 0), (9, 0)), None);
+    }
+
     /// Of two that stand as far off, the one behind the player goes; the one they look at stays, though a place is wanted. Farther
     /// on it goes as well.
     #[test]
@@ -357,23 +555,104 @@ mod leonida_places_tests {
         assert_eq!(slots.map(|s| s.ent_ptr != 0), [true, false, false, false]);
     }
 
-    /// Who sits at a wheel has a place after the passers-by have none any more, and a player has one always.
+    /// Somebody at a wheel and somebody on foot are made, by the application's way and by the engine's own: how many places the
+    /// title has is not asked with the queue in hand, for those it was asked for are counted there. It hung at the first of
+    /// them. (In a process of its own, that is ended if it does.)
+    #[test]
+    fn who_is_to_be_made_is_made_and_nothing_hangs() {
+        let mut run = std::process::Command::new(std::env::current_exe().expect("this test"))
+            .args(["--exact", "--ignored", "hook::leonida_places_tests::alone_who_is_to_be_made_is_made"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("run");
+        let until = Instant::now() + Duration::from_secs(20);
+        while run.try_wait().expect("run").is_none() {
+            if Instant::now() > until {
+                run.kill().expect("end");
+                panic!("it hangs");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let out = run.wait_with_output().expect("run");
+        let (said, why) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success() && said.contains("1 passed"), "{said}{why}");
+    }
+
+    #[test]
+    #[ignore = "run by the test above, alone in its process"]
+    fn alone_who_is_to_be_made_is_made() {
+        use crate::creation::{Order, Poll, Rank};
+        let mut t = title();
+        t.makes_characters();
+        t.has_places(150, 150);
+        t.player(ME);
+        leonida_attach(BASE, t.table.clone());
+        let order = |key: u64, rank| Order { key, model: 0xBEEF, place: ME, heading: 0.0, rank };
+        let (sits, walks) = (order(1, Rank::Rider), order(2, Rank::Passerby));
+        let asks = || [walks, sits].map(crate::creation::poll);
+        assert_eq!(asks(), [Poll::Pending; 2]);
+        for (id, one) in [(1, sits), (2, walks)] {
+            crate::creation::begin_update();
+            assert_eq!(leonida_creation_next(), Some(one));
+            crate::creation::asked(one.key, id);
+            crate::creation::made(id, t.make(fake_title::Kind::Ped, ME));
+        }
+        assert!(asks().iter().all(|one| matches!(one, Poll::Ready { direct: false, .. })));
+        // The engine's own way.
+        crate::creation::nobody_drains();
+        assert_eq!(asks(), [Poll::Pending; 2]);
+        for _ in 0..3 {
+            crate::creation::begin_update();
+            step_direct_creation(BASE, &t.table);
+        }
+        assert!(asks().iter().all(|one| matches!(one, Poll::Ready { direct: true, .. })));
+        // With no place left nobody is asked for, by either; and nobody else waits behind them (`leonida_share.rs`).
+        fake_title::set_places(1, 125, 150);
+        assert_eq!(asks(), [Poll::Pending; 2]);
+        for _ in 0..3 {
+            crate::creation::begin_update();
+            step_direct_creation(BASE, &t.table);
+            assert_eq!((leonida_creation_next(), crate::creation::queued()), (None, false));
+        }
+    }
+
+    /// Who sits at a wheel has a place after the passengers and the passers-by have none any more, and comes before them; a
+    /// player has one always. Whom there is none for does not keep others waiting.
     #[test]
     fn the_last_places_are_for_who_sits_at_a_wheel() {
-        use crate::creation::Rank;
+        use crate::creation::{Order, Rank};
         let mut t = title();
         t.has_places(150, 150);
         crate::creation::clear();
-        let has = |taken: u32| {
+        let order = |key: u64, rank| Order { key, model: 0xBEEF, place: ME, heading: 0.0, rank };
+        let all = [order(1, Rank::Passerby), order(2, Rank::Passenger), order(3, Rank::Rider), order(4, Rank::Pinned), order(5, Rank::Player)];
+        let comes = |taken: u32| {
+            crate::creation::clear();
+            all.iter().for_each(|one| _ = crate::creation::poll(*one));
             fake_title::set_places(1, taken, 150);
-            [Rank::Player, Rank::Pinned, Rank::Rider, Rank::Passerby].map(|rank| has_a_place_for(BASE, &t.table, rank))
+            look_for_room_for_people(BASE, &t.table);
+            let mut came = Vec::new();
+            for _ in 0..8 {
+                crate::creation::begin_update();
+                came.extend(crate::creation::next_async(|_| true).map(|one| one.key));
+            }
+            assert!(!crate::creation::queued(), "nobody waits behind who has no place");
+            came
         };
-        assert_eq!([has(120), has(121), has(124), has(125), has(150)], [
-            [true; 4],
-            [true, true, true, false],
-            [true, true, true, false],
-            [true, true, false, false],
-            [true, true, false, false],
-        ]);
+        assert_eq!(comes(120), [5, 4, 3, 2, 1]);
+        assert_eq!([comes(121), comes(124)], [[5, 4, 3]; 2]);
+        assert_eq!([comes(125), comes(150)], [[5, 4]; 2]);
+        // A passer-by nobody asks for any more is not made.
+        crate::creation::clear();
+        let _ = crate::creation::poll(all[0]);
+        fake_title::set_places(1, 0, 150);
+        (0..70).for_each(|_| crate::creation::begin_update());
+        look_for_room_for_people(BASE, &t.table);
+        assert_eq!((crate::creation::next_async(|_| true), crate::creation::queued()), (None, false));
+        crate::creation::clear();
+        // Forty would drive and eighty ride; ten and twenty do.
+        let may = |left| riders_there_may_be(left, (40, 80), (10, 20));
+        assert_eq!([i32::MAX, 100, 40, 33, 29, 27, 9].map(may), [(40, 80), (40, 80), (40, 27), (38, 20), (34, 20), (32, 18), (30, 0)]);
     }
 }

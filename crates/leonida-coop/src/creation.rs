@@ -29,8 +29,8 @@ pub const KEEP: u64 = 600;
 pub const RIDER_KEEP: u64 = 4;
 /// And one that is made and that nobody asks for any more, whose car went meanwhile: they stand in the road where it was.
 pub const RIDER_MADE_KEEP: u64 = 30;
-/// A passer-by is asked for every few updates for as long as they are to be made.
-const ASKED_LATELY: u64 = 60;
+/// A passer-by is asked for every six updates for as long as they are to be made.
+const ASKED_LATELY: u64 = 12;
 /// Updates a refused order is not taken again.
 pub const REFUSED_PAUSE: u64 = 120;
 /// How many updates apart the application's last drain may be for it to count as there.
@@ -42,9 +42,32 @@ const ASYNC_FRESH: u64 = 3;
 pub enum Rank {
     Player,
     Pinned,
-    /// Who sits in a car: it goes by empty until they come.
+    /// Who sits in a car: it goes by empty until they come. A passenger comes after all who are at a wheel.
     Rider,
+    Passenger,
     Passerby,
+}
+
+/// Which of those who wait are asked of the title now, by their rank. It has so many places for people (`leonida_places.rs`):
+/// whom there is none for waits here, and nobody else behind them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Room {
+    pub rider: bool,
+    pub passenger: bool,
+    pub passerby: bool,
+    /// A passer-by nobody asked for lately has gone far off meanwhile, and is not made.
+    pub lately: bool,
+}
+
+impl Room {
+    /// Everybody, in their order.
+    pub const ALL: Self = Self { rider: true, passenger: true, passerby: true, lately: false };
+}
+
+impl Default for Room {
+    fn default() -> Self {
+        Self::ALL
+    }
 }
 
 /// A character to make: `key` is the engine's spawn key (a remote player's, or a passer-by's), `model` the
@@ -134,6 +157,7 @@ pub struct Queue {
     removals: Vec<u64>,
     asked_at: Option<u64>,
     async_at: Option<u64>,
+    room: Room,
 }
 
 impl Queue {
@@ -148,6 +172,17 @@ impl Queue {
             removals: Vec::new(),
             asked_at: None,
             async_at: None,
+            room: Room::ALL,
+        }
+    }
+
+    /// Whether there is room for that one now.
+    fn may_come(&self, e: &Entry) -> bool {
+        match e.order.rank {
+            Rank::Player | Rank::Pinned => true,
+            Rank::Rider => self.room.rider,
+            Rank::Passenger => self.room.passenger,
+            Rank::Passerby => self.room.passerby && (!self.room.lately || self.now - e.last <= ASKED_LATELY),
         }
     }
 
@@ -160,7 +195,7 @@ impl Queue {
         self.entries.retain(|e| {
             let keep = match e.stage {
                 // (A car that is not there any more has nobody asking for who sits in it.)
-                Stage::Queued if e.order.rank == Rank::Rider => now - e.last <= RIDER_KEEP,
+                Stage::Queued if matches!(e.order.rank, Rank::Rider | Rank::Passenger) => now - e.last <= RIDER_KEEP,
                 Stage::Queued => now - e.last <= KEEP,
                 Stage::Asked { id } => {
                     let late = now - e.since >= MAKE_WAIT;
@@ -171,7 +206,8 @@ impl Queue {
                 }
                 Stage::Made { entity, .. } => {
                     let unasked = now - e.last.max(e.since);
-                    let late = now - e.since > KEEP || e.order.rank == Rank::Rider && unasked > RIDER_MADE_KEEP;
+                    let rides = matches!(e.order.rank, Rank::Rider | Rank::Passenger);
+                    let late = now - e.since > KEEP || rides && unasked > RIDER_MADE_KEEP;
                     if late {
                         gone.push(entity);
                     }
@@ -246,9 +282,10 @@ impl Queue {
         }
     }
 
-    /// The one of `key`, if it waits to be made, is somebody who sits in a car.
-    pub fn before_the_passersby(&mut self, key: u64) {
-        self.entries.iter_mut().filter(|e| e.order.key == key).for_each(|e| e.order.rank = Rank::Rider);
+    /// The one of `key`, if it waits to be made, is somebody who sits in a car, at its wheel or not.
+    pub fn before_the_passersby(&mut self, key: u64, at_the_wheel: bool) {
+        let rank = if at_the_wheel { Rank::Rider } else { Rank::Passenger };
+        self.entries.iter_mut().filter(|e| e.order.key == key).for_each(|e| e.order.rank = rank);
     }
 
     /// The one of `key`, if it waits to be made, is somebody of a mission's: they come as whom a player has to do with does.
@@ -285,10 +322,7 @@ impl Queue {
             .entries
             .iter()
             .enumerate()
-            .filter(|(_, e)| e.stage == Stage::Queued && now - e.since >= min_age)
-            // (A passer-by who has gone far off meanwhile, and waits for a place there, is not asked for any more.)
-            .filter(|(_, e)| e.order.rank != Rank::Passerby || now - e.last <= ASKED_LATELY)
-            .filter(|(_, e)| ready(&e.order))
+            .filter(|(_, e)| e.stage == Stage::Queued && now - e.since >= min_age && self.may_come(e) && ready(&e.order))
             .min_by_key(|(_, e)| (e.order.rank, e.seq))
             .map(|(i, _)| i)?;
         let e = &mut self.entries[i];
@@ -373,6 +407,7 @@ impl Queue {
         }
         self.waits.clear();
         self.paused.clear();
+        self.room = Room::ALL;
         keys.sort_unstable();
         keys.dedup();
         keys
@@ -433,7 +468,7 @@ impl Queue {
 
     /// Whether an order waits for the title to be asked (not one already asked).
     pub fn queued(&self) -> bool {
-        self.entries.iter().any(|e| e.stage == Stage::Queued)
+        self.entries.iter().any(|e| e.stage == Stage::Queued && self.may_come(e))
     }
 
     /// The application's drain looked here in this update.
@@ -534,8 +569,15 @@ pub fn nobody_drains() {
     queue().forget_the_drain();
 }
 
-pub fn before_the_passersby(key: u64) {
-    queue().before_the_passersby(key);
+pub fn before_the_passersby(key: u64, at_the_wheel: bool) {
+    queue().before_the_passersby(key, at_the_wheel);
+}
+
+/// For whom there is room from now on. (Found out before: it is not asked with the queue in hand.)
+pub fn room_is(room: Room) {
+    let mut q = queue();
+    q.room = room;
+    sync(&q);
 }
 
 pub fn is_of_a_mission(key: u64) {
@@ -577,7 +619,17 @@ pub fn on_their_way() -> usize {
     queue().entries.iter().filter(|e| matches!(e.stage, Stage::Asked { .. })).count()
 }
 
-/// Whether an order waits to be made. Lock-free.
+/// Whom the title is making, or has made and nobody has taken yet: in order.
+pub fn coming() -> Vec<u64> {
+    if !BUSY.load(Ordering::Acquire) {
+        return Vec::new();
+    }
+    let mut keys: Vec<u64> = queue().entries.iter().filter(|e| e.stage != Stage::Queued).map(|e| e.order.key).collect();
+    keys.sort_unstable();
+    keys
+}
+
+/// Whether an order waits to be made that the title can be asked for now. Lock-free.
 pub fn queued() -> bool {
     QUEUED.load(Ordering::Acquire)
 }
@@ -1047,7 +1099,7 @@ mod tests {
     #[test]
     fn who_was_made_for_a_car_that_went_goes_soon() {
         let mut q = queue_of(&[1, 2]);
-        q.before_the_passersby(1);
+        q.before_the_passersby(1, true);
         for _ in 0..2 {
             q.begin_update();
             let key = q.next(0, all).unwrap().key;
