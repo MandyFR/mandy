@@ -2,11 +2,12 @@
 
     python -I tools/shader-replace/ambient.py
 
-The title draws that light by chance in each pixel and frame and averages the frames (34fb51b8a0312e82). What the source
-does with it, both sides of `#if LEONIDA_STEADY_AMBIENT`, is read from it (`hlsl.py`) and run on a picture made here: a road
-seen from a car's height, a kerb beside it, and a car's side standing on it. The picture and the draw are made up: a pixel
-of the road has 0.4 or 1.6 of its light, each as often as the other. The title's draw is a blue noise, whose neighbours
-differ more than these do, so its mean over them is better than the figures here.
+The title draws that light by chance in each pixel and frame and averages the frames (screen_probes_resolve.hlsli, which
+34fb51b8a0312e82 and 2fc5d11ece80c884 include). What the source does with it, both sides of `#if LEONIDA_STEADY_AMBIENT`,
+is read from it (`hlsl.py`) and run on a picture made here: a road seen from a car's height, a kerb beside it, and a car's
+side standing on it. The picture and the draw are made up: a pixel of the road has 0.4 or 1.6 of its light, each as often as
+the other. The title's draw is a blue noise, whose neighbours differ more than these do, so its mean over them is better
+than the figures here.
 """
 
 import math
@@ -28,7 +29,7 @@ bits = hlsl.BUILT_IN["asuint"]
 
 
 def forms(text):
-    """The light of a pixel (before its exposure is taken off) as the source has it with the switch off, and on."""
+    """The light of a pixel (as the blend has it, its exposure in it) with the switch off, and on."""
     made = []
     for on in (False, True):
         p = hlsl.Program(text, SWITCH, on, ("finite_or", "decode_oct", "class_bits", "light_compress", "light_beside"), ("NEAR",))
@@ -58,6 +59,7 @@ class Picture:
         c, s = math.cos(self.PITCH), math.sin(self.PITCH)
         self.camera = [0.0, 0.0, 1.0, 0.0, self.TAN[0], 0.0, 0.0, 0.0, self.TAN[1] * s, c, 0.0, self.TAN[1] * c, -s]
         self.surfaces, self.skipped = {}, set()
+        self.exposure, self.bias = 1.0, 0
         for y in range(HEIGHT):
             for x in range(WIDTH):
                 self.surfaces[x, y] = self.surface(self.ray(x, y))
@@ -83,7 +85,7 @@ class Picture:
     def look(self, form, light, x, y, frames, before=None):
         """The pixel's light with `frames` of history, `before` the light of the last one."""
         program, function = form
-        name, z, normal, material = self.surfaces[x, y]
+        _, z, normal, material = self.surfaces[x, y]
         flags = program.names["f_class_bits"]
         program.names.update(
             depthTex=View(lambda x, y: V((self.depth(x, y), 0, 0, 0))),
@@ -93,10 +95,10 @@ class Picture:
             tileMaskTex=View(lambda x, y: V((int((x, y) in self.skipped), 0, 0, 0)), (WIDTH + 15) // 16, (HEIGHT + 15) // 16),
             camBuf=self)
         size = V((float(WIDTH), float(HEIGHT), 1 / WIDTH, 1 / HEIGHT))
-        old = before[x, y] if frames > 1 else 0.0
-        return function(pix=V((x, y)), maxCoord=V((WIDTH - 1.0, HEIGHT - 1.0)), expCur=V((1.0, 1.0)), N=V(normal),
+        old = before[x, y] * self.exposure if frames > 1 else 0.0
+        return function(pix=V((x, y)), maxCoord=V((WIDTH - 1.0, HEIGHT - 1.0)), expCur=V((self.exposure, 1 / self.exposure)), N=V(normal),
                         classBits=flags(material), linearZ=z, uv=V(((x + 0.5) / WIDTH, (y + 0.5) / HEIGHT)), screenParams=size,
-                        camBias=0, cam8=V(self.camera[2:6]), tileEnable=V((1, 1)), effHistCount=frames, didBlend=frames > 1,
+                        camBias=self.bias, cam8=V(self.camera[2:6]), tileEnable=V((1, 1)), effHistCount=frames, didBlend=frames > 1,
                         prevComp=V([math.sqrt(old) if old > 1 else old] * 3), blendFactor=1 - 1 / frames)[0]
 
     def depth(self, x, y):
@@ -115,10 +117,11 @@ class Picture:
 
     # (the camera's constants, by their place in bytes)
     def Load4(self, at):
-        return V(bits(v) for v in self.camera[at // 4:at // 4 + 4])
+        at = (at - self.bias) // 4   # (the view begins that many bytes before them)
+        return V(bits(v) for v in self.camera[at:at + 4])
 
     def Load3(self, at):
-        return V(bits(v) for v in self.camera[at // 4:at // 4 + 3])
+        return V(self.Load4(at)[:3])
 
 
 def road_patch(picture):
@@ -143,7 +146,7 @@ def grain(form, picture, patch, frames, seed=3):
 
 
 def main():
-    without, ours = forms(SOURCE.read_text(encoding="utf-8"))
+    without, ours = forms(hlsl.read(SOURCE))
     picture = Picture()
     patch = road_patch(picture)[::3]
     print(f"{len(patch)} pixels of road; the grain in parts of the light, and the light in parts of what it is")

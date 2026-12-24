@@ -324,8 +324,17 @@ def split_arguments(call):
     return parts
 
 
+def read(path):
+    """A source with what it includes in its place."""
+    out = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        m = re.match(r'#include "([^"]+)"', line)
+        out.append(read(path.parent / m[1]) if m else line)
+    return "\n".join(out)
+
+
 def side(text, switch, on):
-    """The source as the compiler sees it with `switch` on or off (these programs have no other condition)."""
+    """The source as the compiler sees it with `switch` on or off; the lines of any other condition are left out."""
     out, taken = [], [True]
     for line in text.splitlines():
         if line.startswith("#if"):

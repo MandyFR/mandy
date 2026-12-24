@@ -4,6 +4,6 @@
 /// the form to compare with is the replacement's own, not the translation's. No source has two of them. Shared by the
 /// loader (`shader_replace`) and `apps/leonida/build.rs`.
 const TITLE_FORMS: &[(&str, &str)] = &[
-    // 34fb51b8a0312e82: the indirect light's neighbours where a pixel's history is short.
+    // The resolves of the indirect light over time: a pixel's neighbours where its history is short.
     ("LEONIDA_STEADY_AMBIENT", "title-ambient"),
 ];

@@ -49,10 +49,11 @@ the descriptor heap layout.
 ## What we add to a title's program
 
 Where a source does something the title's program does not, it has a switch for it: `#ifndef LEONIDA_STEADY_<what>`, 1 there,
-and the lines from before under `#else`. The build compiles it a second time with the switch 0, into a folder of its own
-(`crates/leonida-gpu/src/title_forms.rs` names both), and the loader takes that one with the variable of the switch's name at
-`0`: what is compared is the program with and without the change, not the replacement and the translation. Nothing the
-program is bound to stands within such an `#if`.
+with what it had before under `#else` where that is other lines. The build compiles it a second time with the switch 0, into
+a folder of its own (`crates/leonida-gpu/src/title_forms.rs` names both), and the loader takes that one with the variable of
+the switch's name at `0`: what is compared is the program with and without the change, not the replacement and the
+translation. Nothing the program is bound to stands within such an `#if`. With a folder that has no such build the program
+runs as if the switch were on, and the log says so.
 
 ## The one rule: you replace the code, not the interface
 

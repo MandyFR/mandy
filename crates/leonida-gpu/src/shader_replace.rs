@@ -218,6 +218,9 @@ static WITHOUT: AtomicU64 = AtomicU64::new(0);
 /// folder is ([`folder_identity`]).
 static READ_IDENTITY: OnceLock<[u8; 32]> = OnceLock::new();
 
+/// The same of its builds without a switch that is off ([`title_identity`]), taken with it.
+static TITLE_IDENTITY: OnceLock<[u8; 32]> = OnceLock::new();
+
 /// What identifies the replacements this run uses, for the first start's id
 /// (`pipeline::precompile::replacements`, which the first start's naming
 /// takes): whether there are none (`LEONIDA_SHADER_REPLACE` unset or `0`, the
@@ -239,10 +242,9 @@ pub(crate) fn identity() -> [u8; 32] {
             hash.update(READ_IDENTITY.get().map_or(&[0u8; 32][..], |id| &id[..]));
             // Which build of the guarded sources is taken: the pipelines made from the other are not these.
             hash.update(&[u8::from(committed_guard())]);
-            for (switch, folder) in TITLE_FORMS {
-                if !steady(switch) {
-                    hash.update(folder.as_bytes());
-                }
+            // The builds without a switch only where it is off: a change of one makes no other card go over its list.
+            if TITLE_FORMS.iter().any(|(switch, _)| !steady(switch)) {
+                hash.update(TITLE_IDENTITY.get().map_or(&[0u8; 32][..], |id| &id[..]));
             }
         }
     }
@@ -253,26 +255,41 @@ pub(crate) fn identity() -> [u8; 32] {
 /// each by its path in the folder and its bytes, in sorted order; a file that
 /// does not read counts by its error's kind. Leonida (this base): not the
 /// folder's own path: the same files moved elsewhere, or the folder named in
-/// another spelling, name the pipelines' blobs as before.
+/// another spelling, name the pipelines' blobs as before. The builds without a switch of [`TITLE_FORMS`] have an
+/// identity of their own ([`TITLE_IDENTITY`]).
 fn folder_identity(dir: &Path) -> [u8; 32] {
+    identity_of(
+        dir,
+        &[
+            "",
+            "heap-2097152",
+            "nvidia-od",
+            "nvidia-od/heap-2097152",
+            "committed-unguarded",
+            "committed-unguarded/heap-2097152",
+        ],
+    )
+}
+
+/// [`folder_identity`] of the builds without a switch of [`TITLE_FORMS`], those of the switches `on` says are off: the
+/// ones this run takes.
+fn title_identity(dir: &Path, on: impl Fn(&str) -> bool) -> [u8; 32] {
+    let taken = TITLE_FORMS.iter().filter(|(switch, _)| !on(switch));
+    let subs: Vec<String> = taken
+        .flat_map(|(_, folder)| ["", "/heap-2097152", "/nvidia-od", "/nvidia-od/heap-2097152"].map(|sub| format!("{folder}{sub}")))
+        .collect();
+    identity_of(dir, &subs.iter().map(String::as_str).collect::<Vec<_>>())
+}
+
+/// [`folder_identity`] of the folders `subs` of `dir`.
+fn identity_of(dir: &Path, subs: &[&str]) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     let mut part = |bytes: &[u8]| {
         hash.update(&(bytes.len() as u64).to_le_bytes());
         hash.update(bytes);
     };
-    let own = [
-        "",
-        "heap-2097152",
-        "nvidia-od",
-        "nvidia-od/heap-2097152",
-        "committed-unguarded",
-        "committed-unguarded/heap-2097152",
-    ];
-    let titles = TITLE_FORMS.iter().flat_map(|(_, folder)| {
-        ["", "/heap-2097152", "/nvidia-od", "/nvidia-od/heap-2097152"].map(|sub| format!("{folder}{sub}"))
-    });
-    for sub in own.into_iter().map(str::to_owned).chain(titles) {
-        let at = if sub.is_empty() { dir.to_path_buf() } else { dir.join(&sub) };
+    for sub in subs {
+        let at = if sub.is_empty() { dir.to_path_buf() } else { dir.join(sub) };
         let Ok(entries) = std::fs::read_dir(&at) else {
             part(format!("{sub}: none").as_bytes());
             continue;
@@ -566,7 +583,7 @@ pub fn left_to_translation_named(hash: &str, strips: leonida_shader::emit::postf
 /// or 16) cannot make their pipelines, so there the translation runs. RDNA (32
 /// and 64) and NVIDIA (32) take them. A test keeps the list in step with the
 /// sources.
-const WAVE32_ONLY: [u64; 85] = [
+const WAVE32_ONLY: [u64; 86] = [
     0x002e_93a6_cc2a_a355,
     0x0273_7aba_304c_298a,
     0x07c9_3bfb_77fe_cebb,
@@ -584,6 +601,7 @@ const WAVE32_ONLY: [u64; 85] = [
     0x22f3_f0f7_4693_bff9,
     0x2561_af95_77c4_7289,
     0x2dc3_64df_5d32_78b8,
+    0x2fc5_d11e_ce80_c884,
     0x306e_8053_bb5c_7b83,
     0x32ed_072b_9f84_5048,
     0x34fb_51b8_a031_2e82,
@@ -754,6 +772,16 @@ fn steady_from(value: Option<&str>) -> bool {
     !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
+/// What to say of each switch of [`TITLE_FORMS`] that is off (`on`) while the folder has no build without it, of which
+/// `there` are the switches: the programs keep what was to go.
+fn without_title_forms(there: impl Iterator<Item = &'static str>, on: impl Fn(&str) -> bool) -> Vec<String> {
+    let there: Vec<&str> = there.collect();
+    let missing = TITLE_FORMS.iter().filter(|(switch, _)| !on(switch) && !there.contains(switch));
+    missing
+        .map(|(switch, folder)| format!("{switch} is off, but the folder has no {folder}/: the programs run as if it were on"))
+        .collect()
+}
+
 /// The build of `file` its switch of [`TITLE_FORMS`] takes: the one without what the switch adds where `on` says it is
 /// off and there is one; else `file`.
 fn pick_title_form(file: &File, on: impl Fn(&str) -> bool) -> &File {
@@ -808,11 +836,15 @@ pub fn open() -> Result<(), String> {
             tracing::info!(folder = %dir.display(), "shader replacements: the folder taken");
             // Before the files load: an edit while reading changes this, so it fails closed.
             let _ = READ_IDENTITY.set(folder_identity(&dir));
+            let _ = TITLE_IDENTITY.set(title_identity(&dir, steady));
             // The raw versions of the shadows' programs, only where they may be used.
             if crate::raw_shadows::mode() != crate::raw_shadows::Mode::Off {
                 let _ = RAW.set(read_raw(&Made::of(&dir), &dir.join("raw")));
             }
             let files = read(&dir).map(compact)?;
+            for why in without_title_forms(files.values().filter_map(|f| f.title.as_ref()).map(|t| t.0), steady) {
+                tracing::warn!(folder = %dir.display(), "shader replacements: {why}");
+            }
             // They take a table list's word as a slot alone, and their lists through one raw view.
             let programs = files.keys().map(|k| k.0).chain(RAW.get().into_iter().flat_map(|raw| raw.keys().copied()));
             keep_their_form(programs.map(|h| h.0).collect(), std::env::var("LEONIDA_REPLACE_OWN_FORM").ok().as_deref());
@@ -2201,7 +2233,12 @@ mod promoted_tests {
             sources += 1;
             let files: Vec<(&str, &str)> = files.iter().map(|(ext, text)| (*ext, text.as_str())).collect();
             let views = read(&files).unwrap_or_else(|e| panic!("{}: {e}", source.display()));
-            let text: String = std::fs::read_to_string(&source).unwrap().split_whitespace().collect();
+            let mut text = std::fs::read_to_string(&source).unwrap();
+            // (Two programs may share their body, in a file of its own.)
+            let within: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix("#include \"")?.strip_suffix('"')).collect();
+            let within: String = within.iter().map(|name| std::fs::read_to_string(dir.join(name)).unwrap()).collect();
+            text.push_str(&within);
+            let text: String = text.split_whitespace().collect();
             let roots = [('b', &views.cbvs), ('t', &views.srvs)].map(|(kind, of)| of.iter().map(move |v| (kind, v.reg, 1)));
             let tables = views.tables.iter().map(|t| (if t.uav { 'u' } else { 't' }, t.reg, 2));
             for (kind, reg, space) in roots.into_iter().flatten().chain(tables) {
@@ -2712,13 +2749,17 @@ mod tests {
                 }
             }
             std::fs::write(dir.path().join(format!("{both}.compute.cbvs")), "128 1 7\n").unwrap();
-            let mut id = super::folder_identity(dir.path());
+            let (everyones, off) = (super::folder_identity(dir.path()), |name: &str| name != switch);
+            let mut id = super::title_identity(dir.path(), off);
+            let on = super::title_identity(dir.path(), |_| true);
             for sub in within {
                 std::fs::write(dir.path().join(folder).join(sub).join(name(both)), &container).unwrap();
-                let with = super::folder_identity(dir.path());
-                assert_ne!(with, id, "{folder}/{sub} counts in the identity");
+                let with = super::title_identity(dir.path(), off);
+                assert_ne!(with, id, "{folder}/{sub} counts where it is taken");
                 id = with;
             }
+            assert_eq!(super::folder_identity(dir.path()), everyones, "and there alone");
+            assert_eq!(super::title_identity(dir.path(), |_| true), on, "and there alone");
             let files = super::read(dir.path()).unwrap();
             let taken = |hash: &str, on: bool| {
                 let file = super::pick_title_form(&files[&(hash.to_owned(), "compute")], |name| on || name != switch);
@@ -2736,6 +2777,11 @@ mod tests {
             std::fs::write(dir.path().join(super::MADE_LIST), list).unwrap();
             let files = super::read(dir.path()).unwrap();
             assert!(files.values().all(|f| f.title.is_none()), "an older package's are not taken");
+            // Which is said, where it is asked for alone.
+            let said = super::without_title_forms(std::iter::empty(), off);
+            assert!(said.len() == 1 && said[0].contains(switch) && said[0].contains(folder), "{said:?}");
+            assert!(super::without_title_forms(std::iter::once(switch), off).is_empty());
+            assert!(super::without_title_forms(std::iter::empty(), |_| true).is_empty());
         }
     }
 
@@ -2762,25 +2808,30 @@ mod tests {
             assert!(super::TITLE_FORMS.iter().any(|(known, _)| *known == switch), "{name}: {switch}");
             let at = lines.iter().position(|l| *l == format!("#ifndef {switch}")).unwrap();
             assert_eq!(lines[at + 1..at + 3], [&format!("#define {switch} 1")[..], "#endif"], "{name}");
-            let (mut depth, mut blocks) = (0, 0);
-            for line in &lines[at + 3..] {
+            // Its own lines and those of what it includes.
+            let mut rest: Vec<String> = lines[at + 3..].iter().map(|l| (*l).to_owned()).collect();
+            for within in lines.iter().filter_map(|l| l.strip_prefix("#include \"")?.strip_suffix('"')) {
+                rest.extend(std::fs::read_to_string(dir.join(within)).unwrap().lines().map(|l| l.trim_end().to_owned()));
+            }
+            // (Whether each open `#if` is of the switch.)
+            let (mut open, mut blocks) = (Vec::new(), 0);
+            for line in &rest {
                 if line.starts_with("#if") {
-                    assert_eq!((*line, depth), (&format!("#if {switch}")[..], 0), "{name}");
-                    depth += 1;
-                    blocks += 1;
+                    open.push(*line == format!("#if {switch}"));
+                    blocks += usize::from(open.ends_with(&[true]));
                 } else if line.starts_with("#endif") {
-                    depth -= 1;
-                } else if depth > 0 {
+                    open.pop().expect("an #if");
+                } else if open.contains(&true) {
                     let bound = ["register(", "[numthreads", "[WaveSize", "groupshared "].iter().any(|w| line.contains(w));
                     assert!(!bound, "{name}: {line}");
                 }
             }
-            assert!(depth == 0 && blocks > 0, "{name}");
+            assert!(open.is_empty() && blocks > 0, "{name}");
             found.push((switch.to_owned(), name));
         }
         found.sort();
         let named = |switch: &str| found.iter().filter(|(s, _)| s == switch).map(|(_, n)| &n[..16]).collect::<Vec<_>>();
-        assert_eq!(named("LEONIDA_STEADY_AMBIENT"), ["34fb51b8a0312e82"]);
+        assert_eq!(named("LEONIDA_STEADY_AMBIENT"), ["2fc5d11ece80c884", "34fb51b8a0312e82"]);
         assert!(super::TITLE_FORMS.iter().all(|(switch, _)| !named(switch).is_empty()));
     }
 
