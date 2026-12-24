@@ -54,7 +54,8 @@ fn say_heard(rt: &CoopRuntime, now_ms: u64) {
     let (peer_id, came, newest_ms) = (rt.local_peer_id, counts.came, counts.newest_ms);
     drop(counts);
     let late_ms = streets_age_ms().min(u32::from(u16::MAX)) as u16;
-    send_raw_to_all_locked(rt, &HeardPacket { peer_id, came, newest_ms, late_ms, drawn_ms: 0 }.encode());
+    let drawn_ms = leonida_streets_drawn_late_ms().min(u32::from(u16::MAX)) as u16;
+    send_raw_to_all_locked(rt, &HeardPacket { peer_id, came, newest_ms, late_ms, drawn_ms }.encode());
 }
 
 /// What the host keeps of one guest.

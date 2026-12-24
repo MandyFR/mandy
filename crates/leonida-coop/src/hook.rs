@@ -48842,15 +48842,32 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                         continue;
                     }
                 }
-                // Leonida: where it is now, like the players beside it (`leonida_course.rs`).
+                // Leonida: where it was a moment ago, on its true way (`leonida_path.rs`); or, as before and for who is about
+                // to touch it, where it is now.
                 let elapsed_s = now_ws.saturating_duration_since(slot.last_rx_instant).as_secs_f32();
-                let jitter_sample = COOP_WS_JITTER_SLOTS.try_lock().ok().and_then(|mut jslots| {
+                let path = crate::coop::leonida_true_paths().then(|| {
+                    let mine = my_vehicle.map_or((pos, vel, false), |(_, at, goes)| (at, goes, true));
+                    let (is_veh, flies) = (slot.is_veh, slot.is_veh && matches!(read_vehicle_type(slot.ent_ptr, rvas), Some(1 | 5 | 6)));
+                    crate::coop::leonida_street_seen(is_veh, slot.net_id, |at, goes, was| {
+                        is_veh && !flies && may_be_touched((at, goes), mine, was)
+                    })
+                });
+                let path = path.flatten();
+                if slot.is_veh && path.is_some() && near(slot.target_pos, pos, 300.0)
+                    && let Some((_, _, _, at)) = trainer::read_entity_basis_and_pos(slot.ent_ptr, rvas)
+                {
+                    let flies = matches!(read_vehicle_type(slot.ent_ptr, rvas), Some(1 | 5 | 6));
+                    crate::coop::leonida_street_body_is(slot.net_id, at, flies); // For the log.
+                }
+                let jitter_sample = COOP_WS_JITTER_SLOTS.try_lock().ok().filter(|_| path.is_none()).and_then(|mut jslots| {
                     jslots
                         .iter_mut()
                         .find(|x| x.0 == slot.is_veh && x.1 == slot.net_id)
                         .and_then(|x| x.2.look(now_ws_ms32))
                 });
-                let (pred_pos, pred_hdg, pred_vel) = if let Some(ev) = jitter_sample {
+                let (pred_pos, pred_hdg, pred_vel) = if let Some(is) = path {
+                    (is.pos, is.yaw_deg, is.vel)
+                } else if let Some(ev) = jitter_sample {
                     (ev.pos, ev.yaw_deg, ev.vel)
                 } else {
                     (
@@ -48968,6 +48985,9 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                         || stands_up_again(base, rvas, slot, (pred_pos, pred_hdg, pred_vel), now_mono_ms)
                     {
                         continue; // Leonida.
+                    }
+                    if path.is_some_and(|seen| keeps_to_its_path(base, rvas, slot.ent_ptr, &seen, lean, tick_dt_s, now_mono_ms)) {
+                        continue; // Leonida: along its true way (`leonida_follow.rs`).
                     }
                     // Preserve real suspension pitch & roll on slopes/ramps instead of flattening to `0.0, 0.0`!
                     let (cur_pos_opt, keep_pitch, keep_roll, yaw_err_deg) =
@@ -57537,6 +57557,7 @@ include!("../leonida_made.rs");
 include!("../leonida_removal.rs");
 include!("../leonida_streets.rs");
 include!("../leonida_beside.rs");
+include!("../leonida_follow.rs");
 include!("../leonida_money.rs");
 include!("../leonida_shots.rs");
 include!("../leonida_blasts.rs");

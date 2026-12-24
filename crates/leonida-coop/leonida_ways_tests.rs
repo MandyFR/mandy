@@ -118,6 +118,8 @@ enum Looked {
     /// The host's own vehicle, this far from the guest.
     Player(f32),
     Street,
+    /// One of the host's streets, that the guest drives beside.
+    Beside,
 }
 
 fn see_the_way(s: &mut Session, way: &Way, looked: Looked, net: Net, pictures: Pictures, guest_fps: f64) -> Vec<(Bit, WaySeen)> {
@@ -128,6 +130,7 @@ fn see_the_way(s: &mut Session, way: &Way, looked: Looked, net: Net, pictures: P
     // When each picture of the host's began, and how far its game was; what it reads is what the one before made.
     let mut played: Vec<(u64, f64)> = vec![(0, 0.0)];
     let mut standing_until = 0u64;
+    let mut looked_at = 0u64;
     let mut next_hitch = pictures.hitch_ms;
     let mut looks: Vec<(u64, [f32; 3])> = Vec::new();
     let mut busy = Dice(5);
@@ -137,7 +140,11 @@ fn see_the_way(s: &mut Session, way: &Way, looked: Looked, net: Net, pictures: P
         if i == 1 {
             let game = played.last().unwrap().1;
             let (pos, vel, yaw, _) = way.at(game);
-            let aside = if let Looked::Player(away) = looked { [0.0, 0.0, away] } else { [10.0, 0.0, 40.0] };
+            let aside = match looked {
+                Looked::Player(away) => [0.0, 0.0, away],
+                Looked::Street => [10.0, 0.0, 40.0],
+                Looked::Beside => [5.0, 0.0, 0.0],
+            };
             return Some(Me { pos: add(pos, aside), vel, yaw, in_vehicle: true, seat: 0, weapon: FIST, flags: ACT_IN_VEH, ..Me::default() });
         }
         if t < standing_until {
@@ -147,13 +154,15 @@ fn see_the_way(s: &mut Session, way: &Way, looked: Looked, net: Net, pictures: P
             (next_hitch, standing_until) = (t + pictures.hitch_ms, t + pictures.hitch_takes);
             return None;
         }
-        let (was_t, was) = *played.last().unwrap();
+        let (_, was) = *played.last().unwrap();
         let (pos, vel, yaw, turns) = way.at(was);
+        // (The title moves its world on by its own clock, which it looks at up to three milliseconds before this.)
         let began = t.saturating_sub((busy.part() * 3.0) as u64);
-        played.push((t, was + ((t - was_t) as f64).min(100.0)));
+        let passed = began.saturating_sub(std::mem::replace(&mut looked_at, began));
+        played.push((t, was + (passed as f64).min(100.0)));
         let mut me = Me { pos, vel, yaw, in_vehicle: true, seat: 0, weapon: FIST, flags: ACT_IN_VEH, ..Me::default() };
         (me.title_turns, me.title_ms, me.yaw_rate) = (Some(turns), (began + 400_000) as u32, turns);
-        if looked == Looked::Street {
+        if matches!(looked, Looked::Street | Looked::Beside) {
             me.pos[2] += 40.0;
             me.cars = vec![(1, pos, vel, yaw)];
         }
@@ -165,7 +174,7 @@ fn see_the_way(s: &mut Session, way: &Way, looked: Looked, net: Net, pictures: P
         }
         let is = match looked {
             Looked::Player(_) => seen.peers.iter().find(|p| p.id == id && p.in_vehicle).map(|p| p.drawn),
-            Looked::Street => seen.cars.first().map(|c| c.1),
+            Looked::Street | Looked::Beside => seen.cars.first().map(|c| c.1),
         };
         looks.extend(is.map(|is| (t - from, is)));
     });
@@ -239,6 +248,32 @@ fn a_hitch_of_a_friends_game_does_not_stop_their_car() {
     }
 }
 
+/// The host's car on its true way, a little late; beside a guest who drives, where it is now; and through the hitches of the
+/// host's game. (Of the way before, that carried the last place on: up to 0.25 m beside it and past where it stood; it was
+/// jolted 180 to 200 times a minute with the hitches, by up to 15 m/s.)
+#[test]
+fn the_hosts_cars_are_on_the_way_they_truly_took() {
+    let says_all = |_: usize| {
+        let mut engine = this_program();
+        engine.env("MANDY_DUO_EVERY", "1");
+        engine
+    };
+    for (looked, pictures, off_m, late_ms, jolts) in [
+        (Looked::Street, UNEVEN, 0.07, 60.0..170.0, 25.0),
+        (Looked::Street, HITCHES, 0.15, 60.0..190.0, 170.0),
+        (Looked::Beside, UNEVEN, 0.35, -10.0..10.0, 40.0),
+    ] {
+        let mut s = Session::of(1, 7, says_all);
+        s.dice = Dice(77);
+        for (bit, m) in see_the_way(&mut s, &Way::block(2), looked, LOSES, pictures, 60.0) {
+            let a_minute = m.jolts as f32 * 60.0 / m.secs;
+            assert!(m.off_m[1] < off_m && late_ms.contains(&m.late_ms), "{looked:?} {bit:?}: {m:?}");
+            // (How hard they are says it: in six seconds of a way one hitch more or less is twenty a minute.)
+            assert!(a_minute < jolts && m.jolt < 3.0, "{looked:?} {bit:?}: {a_minute} jolts a minute, {m:?}");
+        }
+    }
+}
+
 /// Whoever stands sets off at once at the others', and is no worse seen from 200 m: their place is said at every picture.
 #[test]
 fn a_place_is_said_as_often_at_rest_and_from_afar() {
@@ -278,7 +313,7 @@ fn duo_the_ways() {
     println!("ecart au vrai chemin en m (moyenne / pire), retard en ms, ecart a l'instant en m (moyenne / pire), sauts de plus de 10 cm par minute, a-coups de plus de 40 m/s2 par minute (le pire, en m/s)");
     let guest = std::env::var("MANDY_DUO_GUEST").ok().and_then(|v| v.parse().ok()).unwrap_or(60.0);
     let mut all = Vec::new();
-    for (looked, name) in [(Looked::Player(12.0), "joueur a 12 m"), (Looked::Player(45.0), "joueur a 45 m"), (Looked::Player(120.0), "joueur a 120 m"), (Looked::Street, "trafic")] {
+    for (looked, name) in [(Looked::Player(12.0), "joueur a 12 m"), (Looked::Player(45.0), "joueur a 45 m"), (Looked::Player(120.0), "joueur a 120 m"), (Looked::Street, "trafic"), (Looked::Beside, "trafic a cote")] {
         for (pictures, how) in [(EVEN, "60 images/s"), (UNEVEN, "20 a 40"), (SHORT_HITCHES, "20 a 40, des trous de 150 ms"), (HITCHES, "20 a 40 et des trous de 260 ms")] {
             for (n, way) in [Way::block(4), Way::flight(4)].into_iter().enumerate() {
                 all.push((looked, name, pictures, how, n, way));
@@ -293,7 +328,7 @@ fn duo_the_ways() {
         })).collect();
         runs.into_iter().map(|r| r.join().unwrap()).collect()
     });
-    done.sort_by_key(|d| (["joueur a 12 m", "joueur a 45 m", "joueur a 120 m", "trafic"].iter().position(|n| *n == d.0), d.1.len(), d.2));
+    done.sort_by_key(|d| (["joueur a 12 m", "joueur a 45 m", "joueur a 120 m", "trafic", "trafic a cote"].iter().position(|n| *n == d.0), d.1.len(), d.2));
     for (name, how, _, marks) in &done {
         for (bit, m) in marks {
             let bit = BITS.iter().find(|b| b.0 == *bit).unwrap().1;
