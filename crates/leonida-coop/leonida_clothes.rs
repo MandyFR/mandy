@@ -796,8 +796,10 @@ mod leonida_clothes_tests {
         put(at, RECIPE_DONE, 1u8);
         1
     }
-    extern "system" fn loads(_: *mut [u8; 32], outfit: *const [u8; 12], _: u8, on_sixteen: *const AlignedZero32, _: *const [u8; 32], _: *const [u8; 32]) {
-        assert_eq!(on_sixteen as usize % 16, 0, "the title reads it as a vector: this is where the game ended");
+    extern "system" fn loads(
+        made: *mut AlignedZero32, outfit: *const [u8; 12], _: u8, vector: *const AlignedZero32, a: *const AlignedZero32, b: *const AlignedZero32,
+    ) {
+        assert!([made.cast_const(), vector, a, b].iter().all(|at| *at as usize % 16 == 0), "this is where the game ended");
         // SAFETY: what the title is given.
         let outfit = unsafe { *outfit };
         ASKED.lock().unwrap().push((outfit[..8].try_into().unwrap(), finest(outfit[0x0a])));

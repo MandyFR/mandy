@@ -31,13 +31,16 @@ fn less_detail(left: u8, now: u8) -> Option<u8> {
 
 /// Has the title load an outfit: `(what is made of it, the outfit, 1, a vector, and thirty-two bytes twice)`, all of these
 /// nothing. The title reads the vector by an instruction that ends the game if it is not on sixteen bytes (`0x7a0e80`, at
-/// `0xb46b78`). It was sixteen bytes that lay wherever the program had put them: right in one build and not in the next.
-type LoadOutfit = extern "system" fn(*mut [u8; 32], *const [u8; 12], u8, *const AlignedZero32, *const [u8; 32], *const [u8; 32]);
+/// `0xb46b78`). It was sixteen bytes that lay wherever the program had put them: right in one build and not in the next. The
+/// others it copies as they come, and whoever has the copy may ask as much of it: they lie the same way.
+type LoadOutfit =
+    extern "system" fn(*mut AlignedZero32, *const [u8; 12], u8, *const AlignedZero32, *const AlignedZero32, *const AlignedZero32);
 
 fn load_outfit(base: u64, rvas: &RvaTable, outfit: &[u8; 12]) {
     // SAFETY: the title's own function by the table of its build, and all it reads is as it wants it, by its type.
     let load = unsafe { std::mem::transmute::<usize, LoadOutfit>((base + rvas.fn_request_metaped_handle_stream) as usize) };
-    load(&mut [0; 32], outfit, 1, &AlignedZero32::default(), &[0; 32], &[0; 32]);
+    let nothing = AlignedZero32::default();
+    load(&mut AlignedZero32::default(), outfit, 1, &nothing, &nothing, &nothing);
 }
 
 /// Puts on what the title has loaded, one outfit an update.
@@ -164,8 +167,10 @@ mod leonida_outfit_tests {
     extern "system" fn let_go(state: u32) {
         LET_GO.lock().unwrap().push(state);
     }
-    extern "system" fn ask(_: *mut [u8; 32], outfit: *const [u8; 12], _: u8, on_sixteen: *const AlignedZero32, _: *const [u8; 32], _: *const [u8; 32]) {
-        assert_eq!(on_sixteen as usize % 16, 0, "the title reads it as a vector: this is where the game ended");
+    extern "system" fn ask(
+        made: *mut AlignedZero32, outfit: *const [u8; 12], _: u8, vector: *const AlignedZero32, a: *const AlignedZero32, b: *const AlignedZero32,
+    ) {
+        assert!([made.cast_const(), vector, a, b].iter().all(|at| *at as usize % 16 == 0), "this is where the game ended");
         // SAFETY: as above.
         ASKED_FOR.lock().unwrap().push(unsafe { (*outfit)[0x0a] });
     }
@@ -226,11 +231,11 @@ mod leonida_outfit_tests {
     /// Wherever the program puts them: an address that is right by chance in this build says nothing of the next.
     #[test]
     fn what_the_title_reads_as_a_vector_is_on_sixteen_bytes_by_its_type() {
-        fn vector_of<T>(_: extern "system" fn(*mut [u8; 32], *const [u8; 12], u8, *const T, *const [u8; 32], *const [u8; 32])) -> usize {
-            std::mem::align_of::<T>()
+        fn all_of<A, B, C, D>(_: extern "system" fn(*mut A, *const [u8; 12], u8, *const B, *const C, *const D)) -> [usize; 4] {
+            [std::mem::align_of::<A>(), std::mem::align_of::<B>(), std::mem::align_of::<C>(), std::mem::align_of::<D>()]
         }
         let load: LoadOutfit = ask;
-        assert_eq!(vector_of(load), 16);
+        assert_eq!(all_of(load), [16; 4]);
     }
 
     #[test]
