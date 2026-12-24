@@ -84,18 +84,117 @@ fn note_a_told_blast(base: u64, rvas: &RvaTable, character: u64, at: [f32; 3]) {
     if character <= 0x10000 || !blasts_are_found_at_home() {
         return;
     }
-    let me = read_local_ped(base, rvas).and_then(|ped| trainer::read_entity_basis_and_pos(ped, rvas));
-    if me.is_some_and(|(_, _, _, me)| length(minus(me, at)) <= TOLD_WITHIN_M) {
-        let now_ms = hook_monotonic_ms();
-        let mut told = TOLD_BLASTS.lock().unwrap_or_else(|e| e.into_inner());
-        told.retain(|t| t.0 != character && now_ms.saturating_sub(t.1) < TOLD_FOR_MS);
-        told.push((character, now_ms));
-    }
+    may_hurt_me(base, rvas, character, at);
     take_from_the_air(base, rvas, character);
     note_a_blast_of_theirs(at, hook_monotonic_ms());
     if let Some(peer) = player_of(character) {
         thrown_bursts(base, rvas, peer, at);
     }
+}
+
+/// What explodes in the name of `character` near `at` hurts this player if they stand there: its player told of it.
+fn may_hurt_me(base: u64, rvas: &RvaTable, character: u64, at: [f32; 3]) {
+    let me = read_local_ped(base, rvas).and_then(|ped| trainer::read_entity_basis_and_pos(ped, rvas));
+    if character > 0x10000 && me.is_some_and(|(_, _, _, me)| length(minus(me, at)) <= TOLD_WITHIN_M) {
+        let now_ms = hook_monotonic_ms();
+        let mut told = TOLD_BLASTS.lock().unwrap_or_else(|e| e.into_inner());
+        told.retain(|t| t.0 != character && now_ms.saturating_sub(t.1) < TOLD_FOR_MS);
+        told.push((character, now_ms));
+    }
+}
+
+// ---- One that is in two games by itself ----
+//
+// A pump, a bottle of gas: it stands in every game, a friend's grenade is made in every game, and it blows up in each. The
+// friend tells of theirs all the same, for it may not have blown up here. There were two then, one in the other.
+
+/// The kinds that are a weapon's own: grenades, charges, bottles, rockets, shells. One is made as soon as it is told.
+fn is_a_weapons(kind: i32) -> bool {
+    (0..=5).contains(&kind)
+}
+
+/// One that was here just now.
+struct WasHere {
+    at: [f32; 3],
+    kind: i32,
+    ms: u64,
+    /// Who told of it, 0 if this game had it by itself; and whether it was found in the title's list since it was made.
+    of: u32,
+    found: bool,
+}
+
+static WERE_HERE: Mutex<Vec<WasHere>> = Mutex::new(Vec::new());
+/// One of the same kind this near, within this long, is that one.
+const SAME_THING_M: f32 = 0.5;
+const SAME_THING_MS: u64 = 1_000;
+/// The one made here for a friend is this near to where they had it.
+const MADE_AT_M: f32 = 1.5;
+/// A friend's waits this long for this game's own, which may come later.
+const WAITS_FOR_OURS_MS: u64 = 250;
+/// One that could not be made for so long, a scene being on, is over.
+const TOO_LATE_MS: u64 = 500;
+
+fn were_here(now_ms: u64) -> std::sync::MutexGuard<'static, Vec<WasHere>> {
+    let mut all = WERE_HERE.lock().unwrap_or_else(|e| e.into_inner());
+    all.retain(|w| now_ms.saturating_sub(w.ms) < SAME_THING_MS);
+    all
+}
+
+/// The title has a new explosion that is not this player's doing: the one just made for a friend, or this game's own.
+fn note_a_blast_here(at: [f32; 3], kind: i32, now_ms: u64) {
+    if is_a_weapons(kind) {
+        return;
+    }
+    let mut all = were_here(now_ms);
+    let made = |w: &&mut WasHere| w.of != 0 && !w.found && w.kind == kind && length(minus(w.at, at)) <= MADE_AT_M;
+    if let Some(it) = all.iter_mut().find(made) {
+        it.found = true;
+    } else {
+        all.push(WasHere { at, kind, ms: now_ms, of: 0, found: true });
+    }
+}
+
+/// The friends' explosions that wait for this game's own, and until when.
+static BLASTS_TO_COME: Mutex<Vec<(crate::coop::IncomingExplosionCmd, u64)>> = Mutex::new(Vec::new());
+
+/// Those of the friends' to be made at this update: `new` were told just now. `character`: what stands here for a player.
+fn blasts_to_make(
+    base: u64,
+    rvas: &RvaTable,
+    new: &[crate::coop::IncomingExplosionCmd],
+    character: impl Fn(u32) -> u64,
+    now_ms: u64,
+) -> Vec<crate::coop::IncomingExplosionCmd> {
+    // (A vehicle's is told as one: what stands here for it blows up.)
+    let waits = |kind: i32| kind & OF_A_VEHICLE == 0 && !is_a_weapons(kind);
+    let mut to_come = BLASTS_TO_COME.lock().unwrap_or_else(|e| e.into_inner());
+    for cmd in new {
+        if waits(cmd.explosion_tag) && blasts_are_found_at_home() {
+            // (By whichever of the two.)
+            may_hurt_me(base, rvas, character(cmd.peer_id), cmd.pos);
+        }
+        to_come.push((*cmd, now_ms + if waits(cmd.explosion_tag) { WAITS_FOR_OURS_MS } else { 0 }));
+    }
+    let mut due = Vec::new();
+    to_come.retain(|(cmd, due_ms)| {
+        let kind = cmd.explosion_tag;
+        let same = |w: &WasHere| w.of != cmd.peer_id && w.kind == kind && length(minus(w.at, cmd.pos)) <= SAME_THING_M;
+        if waits(kind) && were_here(now_ms).iter().any(same) {
+            count_a_blast(BLASTS_ONE, kind);
+            return false;
+        }
+        if now_ms < *due_ms {
+            return true;
+        }
+        if now_ms - due_ms < TOO_LATE_MS {
+            if waits(kind) {
+                were_here(now_ms).push(WasHere { at: cmd.pos, kind, ms: now_ms, of: cmd.peer_id, found: false });
+            }
+            due.push(*cmd);
+        }
+        false
+    });
+    due
 }
 
 /// Whether the friend `character` stands for told of an explosion near this player just now. The title asks on any thread;
@@ -165,6 +264,8 @@ fn tell_a_blast(at: [f32; 3], kind: i32) {
 fn forget_blasts() {
     BLASTS_WAITING.lock().unwrap_or_else(|e| e.into_inner()).clear();
     ASKED_FOR.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    BLASTS_TO_COME.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    WERE_HERE.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
 fn tell_the_blasts_that_wait() {
@@ -188,21 +289,23 @@ const fn blasts_are_made_within(streets_are_mine: bool) -> f32 {
 }
 
 /// For the log: this game's that the others were told of, those they were not (a friend's was there), and the others' that
-/// were made here.
+/// were made here, or had blown up here by themselves.
 const BLASTS_TOLD: usize = 0;
 const BLASTS_KEPT: usize = 1;
 const BLASTS_MADE: usize = 2;
+const BLASTS_ONE: usize = 3;
 
 fn count_a_blast(which: usize, kind: i32) {
-    static SO_FAR: Mutex<[u32; 3]> = Mutex::new([0; 3]);
+    static SO_FAR: Mutex<[u32; 4]> = Mutex::new([0; 4]);
     let mut so_far = SO_FAR.lock().unwrap_or_else(|e| e.into_inner());
     so_far[which] += 1;
-    let (now, all) = (["told to the others", "of this game's not told", "of the others' made here"][which], *so_far);
+    let what = ["told to the others", "of this game's not told", "of the others' made here", "of the others' was here already"];
+    let (now, all) = (what[which], *so_far);
     let kind = kind & !OF_A_VEHICLE;
     tracing::info!(
         target: "leonida_coop::meter",
-        "online: an explosion of kind {kind} {now}; so far {} told, {} not, {} of the others' made here",
-        all[0], all[1], all[2]
+        "online: an explosion of kind {kind} {now}; so far {} told, {} not, {} of the others' made here, {} here already",
+        all[0], all[1], all[2], all[3]
     );
 }
 
@@ -411,6 +514,53 @@ mod leonida_blasts_tests {
         assert_eq!([by_what_stands_here, by_the_tank, by_the_friends], [0, 1, 0]);
         // A guest 235 m away fires at one of the host's cars that far again.
         assert!(blasts_are_made_within(true) >= 2.0 * 235.0 && blasts_are_made_within(false) == 250.0);
+    }
+
+    /// A friend's grenade beside a pump: it is made here too, the pump blows up in both games, and they tell of theirs.
+    #[test]
+    fn a_pump_that_blows_up_in_both_games_does_so_once() {
+        const PUMP: i32 = 11;
+        const GRENADE: i32 = 0;
+        type Cmd = crate::coop::IncomingExplosionCmd;
+        let t = title();
+        let (_, friend) = (t.player([0.0; 3]), t.make(Kind::Ped, [30.0, 0.0, 0.0]));
+        let forget = || {
+            forget_blasts();
+            TOLD_BLASTS.lock().unwrap().clear();
+        };
+        let at = |x: f32| [x, 5.0, 0.0];
+        let tells = |peer_id, x: f32, kind| Cmd { peer_id, pos: at(x), explosion_tag: kind, dmg_scale: 1.0 };
+        let hears = |new: &[Cmd], now_ms| blasts_to_make(super::fake_title::BASE, &t.table, new, |_| friend, now_ms).len();
+        let later = |from: u64| (from..from + 2_000).step_by(16).map(|ms| hears(&[], ms)).sum::<usize>();
+        // This game's own came first; and then theirs did.
+        forget();
+        note_a_blast_here(at(10.2), PUMP, 1_000);
+        assert_eq!(hears(&[tells(7, 10.0, PUMP)], 1_090) + later(1_106), 0, "ours first");
+        forget();
+        assert_eq!(hears(&[tells(7, 10.0, PUMP)], 1_000), 0, "it waits");
+        assert!(is_told_blast(friend, hook_monotonic_ms()), "this game's own hurts who stands there");
+        note_a_blast_here(at(10.2), PUMP, 1_100);
+        assert_eq!(later(1_116), 0, "theirs first");
+        // It did not blow up here: a moment later theirs is made, once, and what is made is not taken for this game's own.
+        forget();
+        let one = [tells(7, 10.0, PUMP)];
+        let made: Vec<u64> =
+            (1_000..1_600u64).step_by(16).filter(|ms| hears(&one[..usize::from(*ms == 1_000)], *ms) == 1).collect();
+        assert!(made.len() == 1 && (1_250..1_270).contains(&made[0]), "{made:?}");
+        note_a_blast_here(at(10.0), PUMP, 1_300);
+        assert_eq!(hears(&one, 1_616) + later(1_632), 1, "another there");
+        // Two friends tell of one; and of two that are a car's length apart.
+        forget();
+        assert_eq!(hears(&[tells(7, 10.0, PUMP), tells(8, 10.1, PUMP)], 1_000) + later(1_016), 1);
+        forget();
+        assert_eq!(hears(&[tells(7, 10.0, PUMP), tells(8, 14.0, PUMP)], 1_000) + later(1_016), 2);
+        // A weapon's does not wait, whatever is there: their character's own rocket may have burst at that very place.
+        forget();
+        note_a_blast_here(at(10.0), GRENADE, 1_000);
+        assert_eq!(hears(&[tells(7, 10.0, GRENADE), tells(7, 10.0, 7 | OF_A_VEHICLE)], 1_010), 2);
+        // One that was told while a scene went on is over.
+        assert_eq!(hears(&[tells(7, 30.0, PUMP)], 2_000) + hears(&[], 9_000), 0);
+        forget();
     }
 
     /// The title's list of explosions, for a session of the tests; how many are told of one more.

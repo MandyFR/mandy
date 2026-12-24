@@ -39129,6 +39129,9 @@ fn scan_local_active_explosions_for_coop(
         let at = [epos4[0], epos4[1], epos4[2]];
         let whose = whose_blast(base, rvas, e_ptr, crate::coop::leonida_tells_harm_of());
         let by = made_by(base, rvas, &mut reader, e_ptr, at);
+        if by != MadeBy::Me && whose == Blast::Here {
+            note_a_blast_here(at, tag, hook_monotonic_ms());
+        }
         if by == MadeBy::Friend && matches!(whose, Blast::Theirs | Blast::Here) {
             continue;
         }
@@ -43805,7 +43808,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     // below (`P1-3`) so newly equipped peer weapons have loaded audio banks before firing!
     if !actions.cutscene_paused {
         let reach_m = blasts_are_made_within(crate::coop::is_world_sync_authority()); // Leonida.
-        for cmd in &actions.incoming_explosions {
+        let character = |peer: u32| actions.peers.iter().find(|p| p.peer_id == peer).map_or(0, |p| p.spawned_ped_ptr);
+        for cmd in &blasts_to_make(base, rvas, &actions.incoming_explosions, character, now_mono_ms) {
             let d2 = (cmd.pos[0] - pos[0]).powi(2)
                 + (cmd.pos[1] - pos[1]).powi(2)
                 + (cmd.pos[2] - pos[2]).powi(2);

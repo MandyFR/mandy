@@ -347,7 +347,8 @@ tank's nobody else heard. Those that one of the host's passers-by makes in a gue
 the host's game has that passer-by. A friend's are made within 250 m of you, and in the host's game within 500 m, since the
 host's cars are harmed there alone and a guest may be 235 m away. What nobody did, a pump or a script, the host alone tells
 of: each game has those by itself. The "Explosion" of the F1 menu is its player's. A car of a street that is not shared
-blows up untold.
+blows up untold. One that is no weapon's own - a pump beside which a grenade burst - waits a quarter of a second in the
+others' games for theirs to blow up by itself, and is made only where it did not.
 Where the players may shoot each other, each is hurt by them on their own PC, by what
 burns there and where they stand, and not on the PC of who threw it: nobody burns in a fire they do not see
 (`crates/leonida-coop/leonida_blasts.rs`; `LEONIDA_ONLINE_BLASTS=0`: as before). A round is still found by who fires it.
