@@ -185,6 +185,10 @@ fn copy_dir(from: &Path, to: &Path) -> std::io::Result<usize> {
             files += copy_dir(&at, &to)?;
         } else {
             std::fs::copy(&at, &to)?;
+            // On the disk before an older copy goes for it. (One that is read only cannot be opened for that.)
+            if let Ok(file) = std::fs::File::options().write(true).open(&to) {
+                file.sync_all()?;
+            }
             files += 1;
         }
     }

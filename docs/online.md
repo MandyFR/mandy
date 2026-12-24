@@ -673,7 +673,9 @@ for a round trip first. The game uses Menyoo's public relays.
 
 Nothing in a session writes a save by itself, but the game goes on saving as usual, and what happened stays: joining
 moves you next to the host, and what you spend, lose or do counts. So before each session the saves are copied to
-`online\saves-<date>` beside `settings.ini` (the five newest copies are kept). If the copy fails, the session does not
+`online\saves-<date>` beside `settings.ini`. No copy is made when the saves are byte for byte those of the newest one. The
+five newest copies are kept, and the last one of each of the seven last days on which one was made: eleven at the most,
+each as large as the `saves` folder (about 0.3 MB for one autosave). If the copy fails, the session does not
 start; if there is no save to copy yet, it starts and F1 says that there is no copy. To go back: close the game, and
 put the content of that folder in place of the `saves` folder beside `settings.ini`.
 

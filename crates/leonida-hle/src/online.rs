@@ -584,8 +584,11 @@ fn plain(reason: &str) -> String {
     }
 }
 
-/// How many copies of the saves are kept, the newest ones.
+/// How many copies of the saves are kept, the newest ones; and of how many days, the last one of each. A day is one on which
+/// a copy was made, so that who does not play for a week finds theirs. The newest is the last of its day, so eleven are kept
+/// at the most, of a few megabytes at the most each as the game saves today (256 MB each is all the title may save).
 const COPIES: usize = 5;
+const DAYS: usize = 7;
 
 /// Copies the title's saves to `<online>\saves-<date>`, before a session changes anything, and
 /// gives how many files: 0, no save was found.
@@ -593,57 +596,114 @@ fn keep_saves(online: &Path) -> std::io::Result<usize> {
     keep_copy(online, &now_text(), crate::modules::xgamesave::copy_saves)
 }
 
-/// [`keep_saves`] with what copies. A copy that failed on its way, or of nothing, is taken away: it
-/// would count as one of the [`COPIES`] and push a good one out.
+/// [`keep_saves`] with what copies. It is made beside the others and has its name once it is whole, and only then may it push
+/// an older one out. One like the newest there is is not kept: a player who tried to join five times had five copies of the
+/// same save, or of an evening's, and the good one of the day before was gone.
 fn keep_copy(
     online: &Path,
     now: &str,
     copy: impl FnOnce(&Path) -> std::io::Result<usize>,
 ) -> std::io::Result<usize> {
-    let to = online.join(format!("saves-{now}"));
-    let ours = !to.exists();
-    let copied = copy(&to);
-    if !matches!(copied, Ok(1..)) {
-        if ours && to.exists() {
-            let _ = std::fs::remove_dir_all(&to);
-        }
-        return copied;
+    use crate::modules::xgamesave::{RENAME_PATIENCE, rename_in_time};
+    let name = format!("saves-{now}");
+    let made = online.join(format!("{name}{UNDER_WAY}"));
+    for left in names_in(online).iter().filter(|n| n.strip_suffix(UNDER_WAY).is_some_and(is_a_copy)) {
+        let _ = std::fs::remove_dir_all(online.join(left));
     }
-    let files = copied?;
-    tracing::info!(
-        "online: {files} files of the saves copied to {}",
-        to.display()
-    );
-    for old in to_drop(copies(online), COPIES) {
-        let _ = std::fs::remove_dir_all(online.join(old));
+    let before = copies(online);
+    let kept = copy(&made).and_then(|files| {
+        let as_the_last = files > 0 && before.last().is_some_and(|last| same_files(&made, &online.join(last)).unwrap_or(false));
+        if files > 0 && !as_the_last {
+            // (On a thread of ours: [`connect`].)
+            rename_in_time(&made, &online.join(&name), RENAME_PATIENCE, |from, to| std::fs::rename(from, to))?;
+        }
+        Ok((files, as_the_last))
+    });
+    if made.exists() {
+        let _ = std::fs::remove_dir_all(&made);
+    }
+    let (files, as_the_last) = kept?;
+    if as_the_last {
+        tracing::info!("online: the saves are as in the copy {}: no other is made", before.last().map_or("", String::as_str));
+    } else if files > 0 {
+        let gone = to_drop(copies(online), &name);
+        gone.iter().for_each(|old| drop(std::fs::remove_dir_all(online.join(old))));
+        tracing::info!(
+            "online: {files} files of the saves copied to {}; copies kept: {}; let go of: {}",
+            online.join(&name).display(),
+            copies(online).join(", "),
+            if gone.is_empty() { "none".to_owned() } else { gone.join(", ") }
+        );
     }
     Ok(files)
 }
 
-fn copies(online: &Path) -> Vec<String> {
-    let Ok(all) = std::fs::read_dir(online) else {
-        return Vec::new();
-    };
-    all.flatten()
-        .filter(|e| e.path().is_dir())
-        .filter_map(|e| e.file_name().into_string().ok())
-        .collect()
+/// After the name of a copy that is being made.
+const UNDER_WAY: &str = ".new";
+
+fn names_in(online: &Path) -> Vec<String> {
+    let all = std::fs::read_dir(online).into_iter().flatten().flatten();
+    let mut names: Vec<String> = all.filter(|e| e.path().is_dir()).filter_map(|e| e.file_name().into_string().ok()).collect();
+    names.sort_unstable();
+    names
 }
 
-/// Of the folders of `online\`, the copies past the `keep` newest: only names [`keep_saves`]
-/// gives, `saves-` then a date whose order is that of the text.
-fn to_drop(names: Vec<String>, keep: usize) -> Vec<String> {
-    let dated = |n: &String| {
-        n.strip_prefix("saves-").is_some_and(|d| {
-            d.len() == 17
-                && d.bytes()
-                    .all(|b| b.is_ascii_digit() || b == b'-' || b == b'_')
-        })
-    };
-    let mut names: Vec<String> = names.into_iter().filter(dated).collect();
-    names.sort_unstable();
-    names.truncate(names.len().saturating_sub(keep));
-    names
+/// Whether a folder has a name [`keep_saves`] gives: `saves-` then a date, whose order is that of the text.
+fn is_a_copy(name: &str) -> bool {
+    let is_date = |d: &str| d.len() == 17 && d.bytes().all(|b| b.is_ascii_digit() || b == b'-' || b == b'_');
+    name.strip_prefix("saves-").is_some_and(is_date)
+}
+
+/// The copies there are, the oldest first.
+fn copies(online: &Path) -> Vec<String> {
+    let mut all = names_in(online);
+    all.retain(|name| is_a_copy(name));
+    all
+}
+
+/// Of the `copies`, oldest first, those that are not kept ([`COPIES`]); never `new`, whatever the PC's clock says.
+fn to_drop(copies: Vec<String>, new: &str) -> Vec<String> {
+    let day = |name: &str| name.get(..16).unwrap_or("").to_owned();
+    let mut days: Vec<String> = Vec::new();
+    let mut gone: Vec<String> = Vec::new();
+    for (i, name) in copies.into_iter().rev().enumerate() {
+        let is_the_last_of_its_day = days.last() != Some(&day(&name));
+        if is_the_last_of_its_day {
+            days.push(day(&name));
+        }
+        if i >= COPIES && !(is_the_last_of_its_day && days.len() <= DAYS) && name != new {
+            gone.push(name);
+        }
+    }
+    gone
+}
+
+/// Whether two folders hold the same files, byte for byte.
+fn same_files(one: &Path, other: &Path) -> std::io::Result<bool> {
+    let (mine, theirs) = (files_in(one)?, files_in(other)?);
+    if mine != theirs {
+        return Ok(false);
+    }
+    for (file, _) in mine {
+        if std::fs::read(one.join(&file))? != std::fs::read(other.join(&file))? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Every file under `dir`, by its path from there, with its size.
+fn files_in(dir: &Path) -> std::io::Result<Vec<(PathBuf, u64)>> {
+    let (mut found, mut left) = (Vec::new(), vec![PathBuf::new()]);
+    while let Some(at) = left.pop() {
+        for entry in std::fs::read_dir(dir.join(&at))? {
+            let entry = entry?;
+            let path = at.join(entry.file_name());
+            if entry.file_type()?.is_dir() { left.push(path) } else { found.push((path, entry.metadata()?.len())) }
+        }
+    }
+    found.sort_unstable();
+    Ok(found)
 }
 
 /// The PC's date and time as `2026-12-21_213005`.
@@ -1786,50 +1846,110 @@ mod tests {
         assert_eq!(plain("Something new"), t("online.err.other"), "its English is for the log");
     }
 
+    /// A folder for a test's copies; what writes one save there; and the days of the copies there are.
+    fn online_folder(of: &str) -> PathBuf {
+        let online = std::env::temp_dir().join(format!("leonida-{of}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&online);
+        online
+    }
+
+    fn writes(save: String) -> impl FnOnce(&Path) -> std::io::Result<usize> {
+        move |to| {
+            std::fs::create_dir_all(to.join("slot").join("v1"))?;
+            std::fs::write(to.join("slot").join("v1").join("0"), save)?;
+            Ok(1)
+        }
+    }
+
+    /// A copy that failed on its way or of nothing takes no good one's place, and nothing is left of it, nor of one that the
+    /// game's end cut short.
     #[test]
     fn a_copy_that_failed_or_of_nothing_is_not_one_of_those_kept() {
-        let online = std::env::temp_dir().join(format!("leonida-keep-copy-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&online);
-        let write = |to: &Path| {
-            std::fs::create_dir_all(to)?;
-            std::fs::write(to.join("0"), b"save")
-        };
-        let day = |n: usize| format!("2026-12-{n:02}_000000");
-        for n in 1..=COPIES {
-            assert_eq!(keep_copy(&online, &day(n), |to| write(to).map(|()| 1)).unwrap(), 1);
+        let online = online_folder("keep-copy");
+        let at = |hour: usize| format!("2026-12-20_{hour:02}0000");
+        for hour in 1..=COPIES {
+            assert_eq!(keep_copy(&online, &at(hour), writes(format!("save {hour}"))).unwrap(), 1);
         }
-        let all = || {
-            let mut all = copies(&online);
-            all.sort_unstable();
-            all
-        };
-        let good = all();
+        let good = names_in(&online);
         assert_eq!(good.len(), COPIES);
         // The disk is full after the first file; then no save at all, its folder made or not.
-        let full = || std::io::Error::other("the disk is full");
-        assert!(keep_copy(&online, &day(20), |to| write(to).and(Err(full()))).is_err());
+        let full = |to: &Path| writes("cut".to_owned())(to).and(Err(std::io::Error::other("the disk is full")));
+        assert!(keep_copy(&online, &at(20), full).is_err());
         let empty = |to: &Path| std::fs::create_dir_all(to).map(|()| 0);
-        assert_eq!(keep_copy(&online, &day(21), empty).unwrap(), 0);
-        assert_eq!(keep_copy(&online, &day(22), |_| Ok(0)).unwrap(), 0);
-        assert_eq!(all(), good);
-        // The next good one takes the oldest one's place.
-        assert_eq!(keep_copy(&online, &day(23), |to| write(to).map(|()| 1)).unwrap(), 1);
-        assert_eq!(all()[..COPIES - 1], good[1..]);
+        assert_eq!(keep_copy(&online, &at(21), empty).unwrap(), 0);
+        assert_eq!(keep_copy(&online, &at(21), |_| Ok(0)).unwrap(), 0);
+        assert_eq!(names_in(&online), good);
+        // The game ended in the middle of one; and while the next is made, none of the others has gone yet.
+        let cut = online.join(format!("saves-{}{UNDER_WAY}", at(22)));
+        writes("cut".to_owned())(&cut).unwrap();
+        let copy = |to: &Path| {
+            assert_eq!(copies(&online), good, "the older ones are there until this one is whole");
+            writes("save 23".to_owned())(to)
+        };
+        assert_eq!(keep_copy(&online, &at(23), copy).unwrap(), 1);
+        // The oldest one made room for it.
+        let now = names_in(&online);
+        assert_eq!((&now[..COPIES - 1], now.len()), (&good[1..], COPIES));
+        std::fs::remove_dir_all(&online).unwrap();
+    }
+
+    /// Five tries to join in an evening, the game saving between them, do not push out the copy of the day before.
+    #[test]
+    fn tries_to_join_do_not_push_out_the_copy_of_the_day_before() {
+        let online = online_folder("tries");
+        let read = |name: &str| std::fs::read(online.join(name).join("slot").join("v1").join("0")).unwrap();
+        for hour in ["080000", "210000"] {
+            keep_copy(&online, &format!("2026-12-20_{hour}"), writes(format!("the good one of {hour}"))).unwrap();
+        }
+        for minute in 0..COPIES + 3 {
+            keep_copy(&online, &format!("2026-12-21_21{minute:02}00"), writes(format!("spoiled {minute}"))).unwrap();
+        }
+        let after = copies(&online);
+        assert_eq!((after.len(), &*after[0]), (COPIES + 1, "saves-2026-12-20_210000"));
+        assert_eq!(read(&after[0]), b"the good one of 210000");
+        std::fs::remove_dir_all(&online).unwrap();
+    }
+
+    /// As long as nothing was saved no other copy is made, on whatever day: the files are read, their dates are not.
+    #[test]
+    fn saves_that_did_not_change_are_not_copied_again() {
+        let online = online_folder("unchanged");
+        let there = |now: &str, save: &str| {
+            assert_eq!(keep_copy(&online, now, writes(save.to_owned())).unwrap(), 1, "the session goes on with the copy there is");
+            names_in(&online)
+        };
+        for now in ["2026-12-20_210000", "2026-12-20_210100", "2026-12-21_080000"] {
+            assert_eq!(there(now, "one"), ["saves-2026-12-20_210000"]);
+        }
+        // As long as the one before, and another; then the first again, which is not the newest one's.
+        assert_eq!(there("2026-12-21_090000", "two").len(), 2);
+        assert_eq!(there("2026-12-21_100000", "one").len(), 3);
+        // A file more or less counts, a copy that lost one does not pass for whole.
+        std::fs::remove_file(online.join("saves-2026-12-21_100000").join("slot").join("v1").join("0")).unwrap();
+        assert_eq!(there("2026-12-21_110000", "one").len(), 4);
         std::fs::remove_dir_all(&online).unwrap();
     }
 
     #[test]
-    fn only_old_copies_of_the_saves_are_dropped() {
-        let names = [
-            "saves-2026-12-21_213005",
-            "saves-2026-12-20_080000",
-            "saves-mine",
-            "logs",
-            "saves-2026-12-22_000000",
-        ];
-        let names: Vec<String> = names.iter().map(|n| (*n).to_owned()).collect();
-        assert_eq!(to_drop(names.clone(), 2), ["saves-2026-12-20_080000"]);
-        assert!(to_drop(names, 5).is_empty());
+    fn five_copies_and_the_last_of_seven_days_are_kept() {
+        let names = |all: &[&str]| all.iter().map(|d| format!("saves-2026-{d}")).collect::<Vec<_>>();
+        // Two a day for ten days, with a week off in between; then a sixth on the last day.
+        let days = ["12-01", "12-02", "12-03", "12-04", "12-12", "12-13", "12-14", "12-15", "12-16", "12-17"];
+        let mut all: Vec<String> = days.iter().flat_map(|d| names(&[&format!("{d}_080000"), &format!("{d}_200000")])).collect();
+        all.extend((21..25).map(|m| format!("saves-2026-12-17_2100{m}")));
+        let new = all.last().unwrap().clone();
+        let gone = to_drop(all.clone(), &new);
+        all.retain(|name| !gone.contains(name));
+        let of_days = ["12-04_200000", "12-12_200000", "12-13_200000", "12-14_200000", "12-15_200000", "12-16_200000"];
+        let last_five = ["12-17_200000", "12-17_210021", "12-17_210022", "12-17_210023", "12-17_210024"];
+        assert_eq!(all, names(&[&of_days[..], &last_five[..]].concat()));
+        assert_eq!(all.len(), COPIES + DAYS - 1, "never more");
+        // The clock was ahead for a while: the one just made is not the one to go.
+        let ahead: Vec<String> = (1..=9).map(|d| format!("saves-2031-01-{d:02}_000000")).collect();
+        let new = "saves-2026-12-24_100000".to_owned();
+        assert!(!to_drop([vec![new.clone()], ahead].concat(), &new).contains(&new));
+        // Nothing else in the folder is a copy.
+        assert!(["saves-mine", "logs", "saves-2026-12-21_213005.new"].iter().all(|n| !is_a_copy(n)));
         let now = now_text();
         assert_eq!(now.len(), 17, "{now}");
     }
