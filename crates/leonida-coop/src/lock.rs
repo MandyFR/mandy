@@ -6,6 +6,10 @@
 //! not sent; and an update that did not get it saw a session with nobody in it. Now who asks waits until the other is
 //! done, for [`PATIENCE`] at the most - but not for itself: a call from a part that has the lock already is told no at
 //! once, as before.
+//!
+//! A thread of ours that nobody waits for has all the time there is ([`this_thread_can_wait`]): it is not told no because
+//! the session's step takes longer, and it lets who waits go first. The one that tells the host's street takes the lock for
+//! each packet, a few hundred times in a row with many guests, and who only asks now and then would seldom find it free.
 
 use std::cell::Cell;
 use std::ops::{Deref, DerefMut};
@@ -14,6 +18,15 @@ use std::sync::{LockResult, Mutex, MutexGuard, PoisonError, TryLockError, TryLoc
 use std::time::{Duration, Instant};
 
 const PATIENCE: Duration = Duration::from_millis(1);
+/// Of a thread that can wait; longer than this something is wrong.
+const LONG_PATIENCE: Duration = Duration::from_millis(500);
+
+thread_local!(static CAN_WAIT: Cell<bool> = const { Cell::new(false) });
+
+/// This thread is one of ours that does nothing else, and may wait for the session as long as it takes.
+pub(crate) fn this_thread_can_wait() {
+    CAN_WAIT.set(true);
+}
 
 /// A number of this thread, never 0: where its own byte is.
 fn me() -> usize {
@@ -21,10 +34,16 @@ fn me() -> usize {
     HERE.with(|here| std::ptr::from_ref(here) as usize)
 }
 
+/// A number with a line of the processor's memory to itself: who counts here does not slow down who asks for the lock.
+#[repr(align(64))]
+struct Apart(AtomicU32);
+
 pub(crate) struct Lock<T> {
     inside: Mutex<T>,
     /// Who has it (0: nobody).
     held_by: AtomicUsize,
+    /// How many wait for it now, of those that cannot for long.
+    wanted: Apart,
     /// How often it was waited for, and in vain.
     waited: AtomicU32,
     in_vain: AtomicU32,
@@ -40,6 +59,7 @@ impl<T> Lock<T> {
         Self {
             inside: Mutex::new(inside),
             held_by: AtomicUsize::new(0),
+            wanted: Apart(AtomicU32::new(0)),
             waited: AtomicU32::new(0),
             in_vain: AtomicU32::new(0),
         }
@@ -61,27 +81,52 @@ impl<T> Lock<T> {
     }
 
     pub(crate) fn try_lock(&self) -> TryLockResult<Held<'_, T>> {
+        if CAN_WAIT.get() {
+            return self.after_the_others();
+        }
+        let got = self.within(PATIENCE, || {
+            self.wanted.0.fetch_add(1, Ordering::Relaxed);
+        });
+        if got.1 {
+            self.wanted.0.fetch_sub(1, Ordering::Relaxed);
+        }
+        got.0
+    }
+
+    /// For a thread that can wait: whoever waits already has it first.
+    fn after_the_others(&self) -> TryLockResult<Held<'_, T>> {
+        let began = Instant::now();
+        while self.wanted.0.load(Ordering::Relaxed) != 0 && began.elapsed() < PATIENCE {
+            std::thread::yield_now();
+        }
+        self.within(LONG_PATIENCE, || {}).0
+    }
+
+    /// The lock, once whoever has it is done, if that is within `patience`; and whether it was waited for. `waits` is
+    /// called as that begins.
+    fn within(&self, patience: Duration, waits: impl Fn()) -> (TryLockResult<Held<'_, T>>, bool) {
         let mut began = None;
         loop {
             match self.inside.try_lock() {
-                Ok(guard) => return Ok(self.held(guard)),
+                Ok(guard) => return (Ok(self.held(guard)), began.is_some()),
                 Err(TryLockError::Poisoned(e)) => {
                     let guard = self.held(e.into_inner());
-                    return Err(TryLockError::Poisoned(PoisonError::new(guard)));
+                    return (Err(TryLockError::Poisoned(PoisonError::new(guard))), began.is_some());
                 }
                 Err(TryLockError::WouldBlock) => {}
             }
             // (Only this thread can have written its own number there.)
             if self.held_by.load(Ordering::Relaxed) == me() {
-                return Err(TryLockError::WouldBlock);
+                return (Err(TryLockError::WouldBlock), began.is_some());
             }
-            let began = began.get_or_insert_with(|| {
+            let since = began.get_or_insert_with(|| {
                 self.waited.fetch_add(1, Ordering::Relaxed);
+                waits();
                 Instant::now()
             });
-            if began.elapsed() >= PATIENCE {
+            if since.elapsed() >= patience {
                 self.in_vain.fetch_add(1, Ordering::Relaxed);
-                return Err(TryLockError::WouldBlock);
+                return (Err(TryLockError::WouldBlock), true);
             }
             for _ in 0..32 {
                 std::hint::spin_loop();
@@ -142,6 +187,57 @@ mod tests {
             }
         });
         assert_eq!(*COUNT.lock().unwrap(), 20_000);
+    }
+
+    /// A thread of ours lets go of the lock and takes it again at once, which another waits for: that one has it first.
+    #[test]
+    fn who_can_wait_lets_the_others_go_first() {
+        static LOCK: Lock<u32> = Lock::new(0);
+        const TIMES: u32 = 200;
+        let first = std::thread::scope(|on| {
+            let ours = on.spawn(|| {
+                this_thread_can_wait();
+                let mut first = 0;
+                let mut held = LOCK.try_lock().expect("it can wait");
+                for _ in 0..TIMES {
+                    while LOCK.wanted.0.load(Ordering::Relaxed) == 0 {
+                        std::thread::yield_now();
+                    }
+                    let was = *held;
+                    drop(held);
+                    held = LOCK.try_lock().expect("it can wait");
+                    first += u32::from(*held != was);
+                }
+                *held = u32::MAX;
+                first
+            });
+            // (Its own patience is over now and then, on a PC that does much else: it asks again.)
+            loop {
+                match LOCK.try_lock() {
+                    Ok(held) if *held == u32::MAX => break,
+                    Ok(mut held) => *held += 1,
+                    Err(_) => {}
+                }
+            }
+            ours.join().unwrap()
+        });
+        assert!(first > TIMES * 3 / 4, "{first} of {TIMES}");
+    }
+
+    /// Nor is it told no when another has the lock for longer than others wait.
+    #[test]
+    fn who_can_wait_does_so_for_longer_than_the_others() {
+        static LOCK: Lock<u32> = Lock::new(0);
+        let held = LOCK.lock().unwrap();
+        std::thread::scope(|on| {
+            let ours = on.spawn(|| {
+                this_thread_can_wait();
+                LOCK.try_lock().is_ok()
+            });
+            std::thread::sleep(Duration::from_millis(30));
+            drop(held);
+            assert!(ours.join().unwrap());
+        });
     }
 
     #[test]

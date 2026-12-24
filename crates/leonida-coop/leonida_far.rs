@@ -284,7 +284,42 @@ struct Views {
     bytes: usize,
     second_ms: u64,
     line: Line,
+    relay: RelayRoom,
     said_ms: u64,
+}
+
+/// A relay passes on so many packets of one player a second, 1,200 with Menyoo's, and drops all that come after them in
+/// that second, whatever they are: with five guests behind it the host stood still for the last part of every second at all
+/// of theirs, their hits and their list lost as well. So the streets have this many of them, and the players the rest; what
+/// there is no room for at one picture is not said late but as it is at the next, to each in turn.
+const RELAY_STREETS: f32 = 700.0;
+
+#[derive(Debug, Default)]
+struct RelayRoom {
+    left: f32,
+    ms: u64,
+    /// Whose turn it is, by their place among the guests: who had to wait first.
+    turn: usize,
+}
+
+impl RelayRoom {
+    /// Has each of `guests` told at a picture, and those of `by_relay` while there is room; `tell` gives the bytes it was.
+    fn each(&mut self, guests: &[crate::coop::FarGuest], by_relay: &[u32], now_ms: u64, mut tell: impl FnMut(&crate::coop::FarGuest) -> usize) {
+        let passed = now_ms.saturating_sub(self.ms).min(100) as f32 / 1_000.0;
+        (self.left, self.ms) = ((self.left + passed * RELAY_STREETS).min(RELAY_STREETS * 0.1), now_ms);
+        let mut waits = None;
+        for i in 0..guests.len() {
+            let at = (self.turn + i) % guests.len();
+            if !by_relay.contains(&guests[at].id) {
+                tell(&guests[at]);
+            } else if waits.is_none() && self.left > 0.0 {
+                self.left -= tell(&guests[at]).div_ceil(1_000) as f32;
+            } else {
+                waits.get_or_insert(at);
+            }
+        }
+        self.turn = waits.unwrap_or(self.turn);
+    }
 }
 
 static VIEWS: Mutex<Option<Views>> = Mutex::new(None);
@@ -504,13 +539,17 @@ impl Views {
         let began = Instant::now();
         self.take(picture);
         self.choose_in_time(picture, guests);
-        for guest in guests {
+        let mut relay = std::mem::take(&mut self.relay);
+        relay.each(guests, &crate::coop::leonida_by_relay(), picture.now_ms, |guest| {
             let news = self.news(guest, picture);
-            match crate::coop::leonida_tell_streets(guest.id, &news) {
+            let said = crate::coop::leonida_tell_streets(guest.id, &news);
+            match said {
                 Some(bytes) => self.bytes += bytes,
                 None => self.was_not_said(guest.id, &news),
             }
-        }
+            said.unwrap_or(0)
+        });
+        self.relay = relay;
         self.decided_us = self.decided_us * 0.98 + began.elapsed().as_micros() as f32 * 0.02;
     }
 
@@ -1173,6 +1212,30 @@ mod leonida_far_tests {
         views.line.now.rtt_ms = Some(140);
         pictures(&mut views, 300.0, 300, 310);
         assert!(views.slow > 2.0, "{}", views.slow);
+    }
+
+    /// Seven guests behind a relay that takes 1,200 packets a second, 420 of them the host's own places: none is told more
+    /// than there is room for, and all of them as often. Who is reached straight is told at every picture.
+    #[test]
+    fn the_streets_leave_the_players_their_room_at_a_relay() {
+        for (behind, every_ms, bytes) in [(7u32, 33u64, 8_300), (7, 16, 8_300), (3, 16, 8_300), (1, 16, 8_300), (7, 33, 90_000)] {
+            let guests: Vec<_> = (0..8).map(|id| crate::coop::FarGuest { id, at: HOST, room: 900, all: None }).collect();
+            let by_relay: Vec<u32> = (0..behind).collect();
+            let (mut relay, mut told) = (RelayRoom::default(), [0usize; 8]);
+            for i in 0..10_000 / every_ms {
+                relay.each(&guests, &by_relay, 5_000 + i * every_ms, |guest| {
+                    told[guest.id as usize] += 1;
+                    bytes
+                });
+            }
+            let pictures = (10_000 / every_ms) as usize;
+            assert!(told[behind as usize..].iter().all(|n| *n == pictures), "{told:?}");
+            let through = &told[..behind as usize];
+            let (packets, least, most) = (through.iter().sum::<usize>() * (bytes / 1_000 + 1) / 10, through.iter().min(), through.iter().max());
+            assert!(packets <= 780, "{packets} a second: {told:?}");
+            assert!(most.unwrap() - least.unwrap() <= 1, "each in turn: {told:?}");
+            assert!(behind > 1 || through[0] == pictures, "one is told of every picture: {told:?}");
+        }
     }
 
     #[test]
