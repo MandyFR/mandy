@@ -80,15 +80,17 @@ fn ping_shown(rt: &CoopRuntime) -> Option<u32> {
     if rt.mode == COOP_MODE_HOST { farthest().or(rt.last_rtt_ms) } else { rt.last_rtt_ms }
 }
 
+/// When the log had it last.
+static PINGS_SAID_MS: AtomicU64 = AtomicU64::new(0);
+
 /// Every ten seconds, for the log: how far each player is, and how often this one's place went to them.
 fn say_there_and_back(rt: &mut CoopRuntime, now_ms: u64) {
     const EVERY_MS: u64 = 10_000;
-    static SAID_MS: AtomicU64 = AtomicU64::new(0);
-    let passed = now_ms.saturating_sub(SAID_MS.load(Ordering::Relaxed));
+    let passed = now_ms.saturating_sub(PINGS_SAID_MS.load(Ordering::Relaxed));
     if passed < EVERY_MS {
         return;
     }
-    let is_first = SAID_MS.swap(now_ms.max(1), Ordering::Relaxed) == 0 || passed > 2 * EVERY_MS;
+    let is_first = PINGS_SAID_MS.swap(now_ms.max(1), Ordering::Relaxed) == 0 || passed > 2 * EVERY_MS;
     let said = there_and_back_of_each(rt, passed, now_ms);
     if !is_first && !said.is_empty() {
         tracing::info!(target: "leonida_coop::meter", "online, how far each is and how often they are told: {said}");

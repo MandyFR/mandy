@@ -2290,6 +2290,8 @@ fn direct_a_friend_who_does_not_say_the_time_is_not_known_and_told_as_often() {
     let mut older = Pal::comes(OTHER, host, Some(secret));
     assert!(until(&mut [&mut older], |p| p[0].hears_us() && there().len() == 1));
     older.heard.clear();
+    // (The log's own line, which counts anew, is not to fall into these two seconds.)
+    PINGS_SAID_MS.store(coop_now_ms(), Relaxed);
     COOP_RUNTIME.lock().unwrap().peers[0].ways.told = 0;
     let began = Instant::now();
     for i in 1..=120u64 {
