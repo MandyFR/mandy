@@ -1388,6 +1388,11 @@ impl HostHeap {
         held.map_or(0, |h| u32::from(h.load(std::sync::atomic::Ordering::Relaxed)))
     }
 
+    /// The table of shifts, for who looks at it after the heap may be gone (`crate::draw`, `shiftcheck`).
+    pub(crate) fn shifts(&self) -> Option<std::sync::Arc<Shifts>> {
+        self.shifts.as_ref().map(|s| s.1.clone())
+    }
+
     /// Host slot `index` now holds a view that begins `shift` bytes before
     /// the console's view it was made from (0: any view but a raw buffer
     /// view made so; see the field). Written with the slot's descriptor,
@@ -2938,6 +2943,11 @@ impl<B> Shifts<B> {
     fn new(buffer: B, card: *mut u32) -> Self {
         let held = (0..leonida_shader::emit::SLOT_STRIDES_COUNT).map(|_| std::sync::atomic::AtomicU8::new(0)).collect();
         Self { buffer, card, held }
+    }
+
+    /// The shift slot `index` holds; 0 past the table.
+    pub(crate) fn of(&self, index: u32) -> u32 {
+        self.held.get(index as usize).map_or(0, |h| u32::from(h.load(std::sync::atomic::Ordering::Relaxed)))
     }
 }
 
