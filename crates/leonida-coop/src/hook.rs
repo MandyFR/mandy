@@ -42394,6 +42394,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     }
     now_in("online: what the players ask of this game");
     crate::guard::keep(&mut actions); // Leonida: what no player may do to another's game.
+    hold_the_sky(base, rvas, &mut actions); // Leonida: not behind the loading screen (`leonida_give_back.rs`).
     take_shared(std::mem::take(&mut actions.shared));
     forget_what_another_has(
         rvas,
