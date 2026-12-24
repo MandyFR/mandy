@@ -282,7 +282,7 @@ fn look_mark(look: &crate::coop::CarLook) -> u64 {
 /// what each was told, with [`look_mark`] of it and when it was looked at last.
 #[derive(Debug, Default)]
 struct LooksTold {
-    due: std::collections::VecDeque<(u32, u32, u64)>,
+    due: std::collections::VecDeque<(u32, LookOf, u64)>,
     told: std::collections::BTreeMap<(u32, u32), (u64, u64)>,
     said_ms: u64,
     said: usize,
@@ -290,29 +290,63 @@ struct LooksTold {
     most: usize,
     nothing: usize,
     again: usize,
+    /// Of people: how many were told, with how many pieces, and of how many not all lists.
+    people: usize,
+    pieces: usize,
+    cut: usize,
     took_us: u128,
     takes: LookTakes,
+    /// How often each guest was back after their line was cut, and when they were told all again for it (`leonida_back.rs`).
+    backs: std::collections::BTreeMap<u32, (u32, u64)>,
+    /// What looks otherwise than a guest was told, and was said once since: when it is said again, to whom, and which. They
+    /// ask for none they have a word on.
+    twice: Vec<(u64, u32, u32)>,
+}
+
+/// So long after it changed.
+const SAID_TWICE_AFTER_MS: [u64; 2] = [250, 1_000];
+
+/// What a guest is told at one update.
+#[derive(Debug, Default)]
+struct LookAnswers {
+    cars: Vec<crate::coop::CarLook>,
+    people: Vec<Clothes>,
 }
 
 static LOOKS_TOLD: Mutex<Option<LooksTold>> = Mutex::new(None);
 
 impl LooksTold {
     /// Guest `id` asked for these. (One that was told already was lost on the way.)
-    fn asked(&mut self, id: u32, numbers: &[u32]) {
-        let mut due: std::collections::BTreeSet<u32> = self.due.iter().filter(|due| due.0 == id).map(|due| due.1).collect();
-        for number in numbers {
-            if !due.insert(*number) {
-                continue;
-            }
-            self.again += usize::from(self.told.remove(&(id, *number)).is_some());
-            self.due.push_back((id, *number, 0));
+    fn asked(&mut self, id: u32, all: &[LookOf]) {
+        let mut due: std::collections::BTreeSet<LookOf> = self.due.iter().filter(|due| due.0 == id).map(|due| due.1).collect();
+        for one in all.iter().filter(|one| due.insert(**one)) {
+            self.again += usize::from(one.seat.is_none() && self.told.remove(&(id, one.net_id)).is_some());
+            self.due.push_back((id, *one, 0));
+        }
+    }
+
+    /// Guest `id` may be back on the line: one that was sprayed meanwhile was told so once, and they ask for none they have a
+    /// word on.
+    fn who_is_back(&mut self, id: u32, now_ms: u64) {
+        let back = crate::coop::leonida_times_back(id);
+        let was = self.backs.get(&id).copied().unwrap_or_default();
+        if back != was.0 && (was.1 == 0 || now_ms.saturating_sub(was.1) >= ALL_AGAIN_MS) {
+            self.backs.insert(id, (back, now_ms.max(1)));
+            let told: Vec<LookOf> = self.told.keys().filter(|who| who.0 == id).map(|who| LookOf::itself(who.1)).collect();
+            self.asked(id, &told);
         }
     }
 
     /// What there is to tell guest `id` now: what they asked for, in the order they did; and of what they were told long ago,
     /// what looks otherwise since. As much of it as there is time for since `began`.
-    fn answers(&mut self, base: u64, rvas: &RvaTable, id: u32, now_ms: u64, began: Instant) -> Vec<crate::coop::CarLook> {
-        let mut looks: Vec<crate::coop::CarLook> = Vec::new();
+    fn answers(&mut self, base: u64, rvas: &RvaTable, id: u32, now_ms: u64, began: Instant) -> LookAnswers {
+        let mut answers = LookAnswers::default();
+        for (_, _, number) in self.twice.extract_if(.., |one| one.1 == id && now_ms >= one.0) {
+            let one = LookOf::itself(number);
+            if self.due.iter().all(|due| (due.0, due.1) != (id, one)) {
+                self.due.push_back((id, one, 0));
+            }
+        }
         let look_at = |number: u32, wait: bool| {
             // (It went or goes, or is no vehicle: nothing is told, and nothing more asked once it is off the list.)
             let (_, entity) = the_hosts_own(number).filter(|one| one.0)?;
@@ -326,16 +360,27 @@ impl LooksTold {
         let (mut waits, mut later) = (std::collections::VecDeque::new(), Vec::new());
         let mut first = true;
         while let Some(due) = self.due.pop_front() {
-            let (whose, number, since_ms) = due;
-            if whose != id || looks.len() >= LOOKS_SAID_AT_ONCE || !self.takes.has_time(began, first, LOOKS_SAID_US) {
+            let (whose, what, since_ms) = due;
+            let said = answers.cars.len() + answers.people.len();
+            if whose != id || said >= LOOKS_SAID_AT_ONCE || !self.takes.has_time(began, first, LOOKS_SAID_US) {
                 waits.push_back(due);
                 continue;
             }
             let one = Instant::now();
-            match look_at(number, since_ms == 0 || now_ms.saturating_sub(since_ms) < TITLE_SEES_WITHIN_MS) {
-                Some(Some(look)) => looks.push(look),
-                Some(None) => later.push((whose, number, if since_ms == 0 { now_ms.max(1) } else { since_ms })),
-                None => {}
+            let wait = since_ms == 0 || now_ms.saturating_sub(since_ms) < TITLE_SEES_WITHIN_MS;
+            let is_told = if what.seat.is_none() && the_hosts_own(what.net_id).is_some_and(|one| one.0) {
+                crate::coop::leonida_looks_are_told().then(|| look_at(what.net_id, wait)).flatten().map(|look| look.map(|look| answers.cars.push(look)))
+            } else {
+                let told = crate::coop::leonida_clothes_are_told().then(|| clothes_of(base, rvas, what)).flatten();
+                told.filter(|is| wait || is.is_some()).map(|is| {
+                    is.map(|(is, whole)| {
+                        self.cut += usize::from(!whole);
+                        answers.people.push(is);
+                    })
+                })
+            };
+            if is_told == Some(None) {
+                later.push((whose, what, if since_ms == 0 { now_ms.max(1) } else { since_ms }));
             }
             self.takes.took(one);
             first = false;
@@ -351,39 +396,57 @@ impl LooksTold {
             }
             first = false;
             match look_at(number, true) {
-                Some(Some(look)) if self.told.get(&(id, number)).is_some_and(|told| told.0 != look_mark(&look)) => looks.push(look),
+                Some(Some(look)) if self.told.get(&(id, number)).is_some_and(|told| told.0 != look_mark(&look)) => answers.cars.push(look),
                 Some(_) => self.told.get_mut(&(id, number)).into_iter().for_each(|told| told.1 = now_ms),
                 None => _ = self.told.remove(&(id, number)),
             }
         }
-        looks
+        answers
     }
 
     /// They went out to guest `id`, or did not, the session being in use: then they are due again.
     fn went_out(&mut self, id: u32, looks: &[crate::coop::CarLook], did: bool, now_ms: u64) {
         for look in looks {
             if !did {
-                self.due.push_front((id, look.net_id, 0));
+                self.due.push_front((id, LookOf::itself(look.net_id), 0));
                 continue;
             }
-            self.told.insert((id, look.net_id), (look_mark(look), now_ms));
+            let mark = look_mark(look);
+            let was = self.told.insert((id, look.net_id), (mark, now_ms));
+            if was.is_some_and(|was| was.0 != mark) {
+                self.twice.retain(|one| (one.1, one.2) != (id, look.net_id));
+                self.twice.extend(SAID_TWICE_AFTER_MS.map(|after| (now_ms + after, id, look.net_id)));
+            }
             (self.said, self.items, self.most) = (self.said + 1, self.items + look.items.len(), self.most.max(look.items.len()));
             self.nothing += usize::from(look.items.is_empty());
         }
     }
 
+    /// The same of its people.
+    fn clothes_went_out(&mut self, id: u32, people: &[Clothes], did: bool) {
+        for one in people {
+            if !did {
+                self.due.push_front((id, LookOf { net_id: one.net_id, seat: one.seat }, 0));
+                continue;
+            }
+            (self.people, self.pieces) = (self.people + usize::from(!one.pieces.is_empty()), self.pieces + one.pieces.len());
+        }
+    }
+
     /// A line every ten seconds.
     fn say(&mut self, now_ms: u64) {
-        if self.said == 0 || now_ms.saturating_sub(self.said_ms) < WORLD_SAID_MS {
+        if self.said + self.people == 0 || now_ms.saturating_sub(self.said_ms) < WORLD_SAID_MS {
             return;
         }
         tracing::info!(
             "online, what this game's vehicles look like: {} said, with {} items each ({} at most), {} of them with none; {} \
-             were asked for again, {} wait; {} us an update at most",
-            self.said, self.items / self.said, self.most, self.nothing, self.again, self.due.len(), self.took_us,
+             were asked for again, {} wait; of {} people an outfit put together, of {} pieces each, {} not with all its lists; \
+             {} us an update at most",
+            self.said, self.items / self.said.max(1), self.most, self.nothing, self.again, self.due.len(), self.people,
+            self.pieces / self.people.max(1), self.cut, self.took_us,
         );
         (self.said_ms, self.said, self.items, self.most) = (now_ms, 0, 0, 0);
-        (self.nothing, self.again, self.took_us) = (0, 0, 0);
+        (self.nothing, self.again, self.people, self.pieces, self.cut, self.took_us) = (0, 0, 0, 0, 0, 0);
     }
 }
 
@@ -392,8 +455,10 @@ impl LooksTold {
 fn step_what_they_look_like(base: u64, rvas: &RvaTable, host: [f32; 3]) {
     let now_ms = hook_monotonic_ms();
     hold_for_the_guests(base, rvas, host);
-    say_what_they_wear(base, rvas, now_ms);
-    if !crate::coop::leonida_looks_are_told() {
+    if crate::coop::leonida_clothes_are_told() {
+        say_what_they_wear(base, rvas, now_ms);
+    }
+    if !crate::coop::leonida_looks_are_told() && !crate::coop::leonida_clothes_are_told() {
         return;
     }
     let began = Instant::now();
@@ -402,12 +467,18 @@ fn step_what_they_look_like(base: u64, rvas: &RvaTable, host: [f32; 3]) {
     let guests = crate::coop::leonida_who_takes_looks();
     told.told.retain(|who, _| guests.iter().any(|g| g.0 == who.0));
     told.due.retain(|due| guests.iter().any(|g| g.0 == due.0));
+    told.twice.retain(|one| guests.iter().any(|g| g.0 == one.1));
     for (id, asked) in guests {
         told.asked(id, &asked);
-        let looks = told.answers(base, rvas, id, now_ms, began);
-        if !looks.is_empty() {
-            let did = crate::coop::leonida_tell_looks(id, &looks).is_some();
-            told.went_out(id, &looks, did, now_ms);
+        told.who_is_back(id, now_ms);
+        let answers = told.answers(base, rvas, id, now_ms, began);
+        if !answers.cars.is_empty() {
+            let did = crate::coop::leonida_tell_looks(id, &answers.cars).is_some();
+            told.went_out(id, &answers.cars, did, now_ms);
+        }
+        if !answers.people.is_empty() {
+            let did = crate::coop::leonida_tell_clothes(id, &answers.people).is_some();
+            told.clothes_went_out(id, &answers.people, did);
         }
     }
     told.took_us = told.took_us.max(began.elapsed().as_micros());
@@ -518,7 +589,7 @@ impl Wardrobe {
         unsaid.sort_by(|a, b| a.0.total_cmp(&b.0));
         self.asked.retain(|_, ms| now_ms.saturating_sub(*ms) < LOOK_ASKED_AGAIN_MS);
         self.asked.extend(unsaid.iter().map(|one| (one.1, now_ms)));
-        crate::coop::leonida_ask_looks(unsaid.into_iter().map(|one| one.1));
+        crate::coop::leonida_ask_looks(unsaid.into_iter().map(|one| LookOf::itself(one.1)));
     }
 
     /// Whether `kit` is one of that model's: a kit of another's has other parts.
@@ -1106,8 +1177,8 @@ mod leonida_dress_tests {
         fake_title::mark_going(cars[0]);
         fake_title::set_model(cars[1], 0);
         let mut told = LooksTold::default();
-        told.asked(9, &[0, 1, 2].map(|i| fake_title::number(cars[i])));
-        let mut said = |ms: u64| (0..5).flat_map(|_| told.answers(BASE, &t.table, 9, ms, Instant::now())).map(|look| look.net_id).collect::<Vec<_>>();
+        told.asked(9, &[0, 1, 2].map(|i| LookOf::itself(fake_title::number(cars[i]))));
+        let mut said = |ms: u64| (0..5).flat_map(|_| told.answers(BASE, &t.table, 9, ms, Instant::now()).cars).map(|look| look.net_id).collect::<Vec<_>>();
         assert_eq!(said(1_000), [fake_title::number(cars[2])]);
         fake_title::set_model(cars[1], MODEL);
         assert_eq!(said(1_100), [fake_title::number(cars[1])], "once it is all there");
@@ -1137,7 +1208,7 @@ mod leonida_dress_tests {
         let mut slots = [car(&t, 1, 90.0), car(&t, 2, 20.0), car(&t, 3, 30.0)];
         slots[2].ent_ptr = 0;
         (0..16).for_each(|_| update(&t, &slots));
-        assert_eq!(crate::coop::leonida_asked_for_tests(), [3, 1], "once, until it is time to ask again");
+        assert_eq!(crate::coop::leonida_asked_for_tests(), [3, 1].map(LookOf::itself), "once, until it is time to ask again");
         over();
     }
 
@@ -1153,11 +1224,11 @@ mod leonida_dress_tests {
         }
         let mut told = LooksTold::default();
         let mut step = |asked: &[u32], ms: u64| {
-            told.asked(9, asked);
+            told.asked(9, &asked.iter().map(|id| LookOf::itself(*id)).collect::<Vec<_>>());
             let mut all = Vec::new();
             // (As many updates as it takes: one of them does what there is time for.)
             for _ in 0..5 {
-                let looks = told.answers(BASE, &t.table, 9, ms, Instant::now());
+                let looks = told.answers(BASE, &t.table, 9, ms, Instant::now()).cars;
                 told.went_out(9, &looks, true, ms);
                 all.extend(looks);
             }
@@ -1173,22 +1244,59 @@ mod leonida_dress_tests {
         set_items(part_of(number(1)), &[0x177]);
         assert!(step(&[], 5_000).is_empty(), "it is not read all the time");
         assert_eq!(step(&[], 1_200 + LOOK_AGAIN_MS), [of(1, &[0x177])]);
+        // They ask for none they have a word on, and that one may be lost: it is said twice more, and no oftener.
+        assert!(step(&[], 11_400).is_empty());
+        assert_eq!([step(&[], 11_450), step(&[], 12_199), step(&[], 12_200)], [vec![of(1, &[0x177])], vec![], vec![of(1, &[0x177])]]);
+        assert!(step(&[], 13_000).is_empty());
         // One the title is at: said once that is over, and one it never sees to as it is.
         wait(part_of(number(0)), 0, 0x155);
-        assert!(step(&[number(0)], 12_000).is_empty());
+        assert!(step(&[number(0)], 14_000).is_empty());
         the_title_sees_to_it();
-        assert_eq!(step(&[], 12_100), [of(0, &[0x155])]);
+        assert_eq!(step(&[], 14_100), [of(0, &[0x155])]);
         wait(part_of(number(0)), 0, 0x166);
         assert!(step(&[number(0)], 40_000).is_empty());
         assert_eq!(step(&[], 40_000 + TITLE_SEES_WITHIN_MS), [of(0, &[0x155])]);
         // The session was in use, and nothing went out: it is due again. And one that is gone is not.
-        told.asked(9, &[number(3)]);
-        let looks = told.answers(BASE, &t.table, 9, 50_000, Instant::now());
+        told.asked(9, &[LookOf::itself(number(3))]);
+        let looks = told.answers(BASE, &t.table, 9, 50_000, Instant::now()).cars;
         told.went_out(9, &looks, false, 50_000);
-        assert_eq!(told.answers(BASE, &t.table, 9, 50_030, Instant::now()), looks);
+        assert_eq!(told.answers(BASE, &t.table, 9, 50_030, Instant::now()).cars, looks);
         fake_title::remove(cars[4]);
-        told.asked(9, &[number(4)]);
-        assert!(told.answers(BASE, &t.table, 9, 50_060, Instant::now()).is_empty() && told.due.is_empty());
+        told.asked(9, &[LookOf::itself(number(4))]);
+        assert!(told.answers(BASE, &t.table, 9, 50_060, Instant::now()).cars.is_empty() && told.due.is_empty());
+        over();
+    }
+
+    /// The word that one was sprayed is said once: lost with the line, it is said again when they are back.
+    #[test]
+    fn a_vehicle_that_was_sprayed_while_the_line_was_cut_is_told_again() {
+        const GUEST: u32 = 0x51A1_C010;
+        let t = street();
+        t.player(HERE);
+        let cars = the_hosts(&t, 2);
+        cars.iter().for_each(|car| _ = give_part(*car, &[0x100], 1, 1));
+        let numbers: Vec<u32> = cars.iter().map(|car| fake_title::number(*car)).collect();
+        let mut told = LooksTold::default();
+        let mut step = |asked: &[u32], ms: u64| {
+            told.asked(GUEST, &asked.iter().map(|id| LookOf::itself(*id)).collect::<Vec<_>>());
+            told.who_is_back(GUEST, ms);
+            let mut all = Vec::new();
+            for _ in 0..5 {
+                let looks = told.answers(BASE, &t.table, GUEST, ms, Instant::now()).cars;
+                told.went_out(GUEST, &looks, true, ms);
+                all.extend(looks);
+            }
+            all.iter().map(|look| (look.net_id, look.items.clone())).collect::<std::collections::BTreeMap<_, _>>()
+        };
+        assert_eq!(step(&numbers, 1_000).len(), 2);
+        set_items(part_of(numbers[0]), &[0x155]);
+        assert_eq!(step(&[], 1_000 + LOOK_AGAIN_MS).get(&numbers[0]), Some(&vec![0x155]), "said, and lost");
+        assert!([11_250, 12_000].iter().all(|ms| step(&[], *ms).len() == 1), "and twice more, lost as well");
+        assert!(step(&[], 13_000).is_empty());
+        crate::coop::leonida_back_for_tests(GUEST);
+        let again = step(&[], 14_000);
+        assert_eq!((again.len(), again.get(&numbers[0])), (2, Some(&vec![0x155])));
+        assert!(step(&[], 14_100).is_empty(), "once");
         over();
     }
 
@@ -1214,11 +1322,11 @@ mod leonida_dress_tests {
         let cars = the_hosts(&t, 300);
         cars.iter().for_each(|car| _ = give_part(*car, &keys, 1, 1));
         let mut told = LooksTold::default();
-        told.asked(9, &cars.iter().map(|car| fake_title::number(*car)).collect::<Vec<_>>());
+        told.asked(9, &cars.iter().map(|car| LookOf::itself(fake_title::number(*car))).collect::<Vec<_>>());
         let (mut steps, mut most, mut said) = (0, 0, 0);
         while said < 300 && steps < 400 {
             let began = Instant::now();
-            let looks = told.answers(BASE, &t.table, 9, 3_000, began);
+            let looks = told.answers(BASE, &t.table, 9, 3_000, began).cars;
             told.went_out(9, &looks, true, 3_000);
             (steps, most, said) = (steps + 1, most.max(began.elapsed().as_micros()), said + looks.len());
         }
@@ -1354,8 +1462,10 @@ mod leonida_dress_tests {
         /// The part with a vehicle's lamps, and what its light is drawn with.
         static LAMPS: [AtomicU64; 128] = [const { AtomicU64::new(0) }; 128];
         static DRAWN: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+        /// The title does not have them at the moment.
+        static NO_LAMPS: AtomicBool = AtomicBool::new(false);
         extern "system" fn lamps_of(_: u32) -> u64 {
-            LAMPS.as_ptr() as u64
+            if NO_LAMPS.load(Ordering::SeqCst) { 0 } else { LAMPS.as_ptr() as u64 }
         }
         extern "system" fn drawn_with(_: u64) -> u64 {
             DRAWN.as_ptr() as u64
@@ -1404,6 +1514,11 @@ mod leonida_dress_tests {
         (0..140).for_each(|_| update(&t, std::slice::from_ref(&slot)));
         assert!(apply_vehicle_neon_on(BASE, &t.table, veh, [0, 255, 0], 0b1111));
         assert_eq!((worn(veh), is()), (vec![0x1EE, 0x902], (*b"FRIEND 7", (Some([0, 255, 0]), 0b1111))));
+        // (At the first look its light cannot be put on: that is not the last word of it.)
+        NO_LAMPS.store(true, Ordering::SeqCst);
+        step_taken(BASE, &t.table, Some(veh), me);
+        NO_LAMPS.store(false, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(PLATE_AGAIN_MS + 20));
         for _ in 0..5 {
             step_taken(BASE, &t.table, Some(veh), me);
             the_title_sees_to_it();

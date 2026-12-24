@@ -16,10 +16,16 @@ const WHEELS_LEAN: f32 = 37.0;
 const LEANS_UNTIL: f32 = 0.7;
 /// It is said again when it is off by this much, in degrees, and anyway after this long.
 const LEAN_STEP: f32 = 1.0;
-const LEAN_AGAIN_MS: u64 = 1_000;
-/// That it is flat again is said so often, this far apart.
-const FLAT_TIMES: u8 = 3;
-const FLAT_AGAIN_MS: u64 = 280;
+const LEAN_AGAIN_MS: u64 = 250;
+/// That it is flat again is said once and a few times more ([`SAID_AGAIN_AFTER_MS`]).
+const FLAT_TIMES: u8 = 1 + SAID_AGAIN_AFTER_MS.len() as u8;
+
+/// How long after the last word that it is flat the next goes, `left` being how many are.
+fn flat_again_ms(left: u8) -> u64 {
+    let next = usize::from(FLAT_TIMES.saturating_sub(1 + left));
+    let after = |i: usize| SAID_AGAIN_AFTER_MS.get(i).copied().unwrap_or(0);
+    after(next) - if next == 0 { 0 } else { after(next - 1) }
+}
 
 /// How one of the host's is turned, its nose up and its roll in degrees, if it is not flat. `was`: it was not, lately.
 fn leans(sort: SeenSort, moves: bool, was: bool, [right, ahead, up]: [[f32; 3]; 3]) -> Option<[f32; 2]> {
@@ -52,7 +58,7 @@ impl LeanTold {
     fn says(&mut self, lean: Option<[f32; 2]>, now_ms: u64) -> Option<[f32; 2]> {
         let since = now_ms.saturating_sub(self.ms);
         let Some(lean) = lean else {
-            if self.flat_left == 0 || !self.leant() && since < FLAT_AGAIN_MS {
+            if self.flat_left == 0 || !self.leant() && since < flat_again_ms(self.flat_left) {
                 return None;
             }
             *self = Self { is: [0.0; 2], ms: now_ms, flat_left: self.flat_left - 1 };
@@ -138,16 +144,16 @@ mod leonida_leans_tests {
     }
 
     #[test]
-    fn a_lean_is_said_as_it_changes_and_flat_three_times() {
+    fn a_lean_is_said_as_it_changes_and_flat_a_few_times() {
         let mut told = LeanTold::default();
         assert!((0..50).all(|i| told.says(None, i * 100).is_none()), "nothing of what never leant");
         assert_eq!(told.says(Some([0.0, 20.0]), 5_000), Some([0.0, 20.0]));
         assert_eq!(told.says(Some([0.0, 20.4]), 5_100), None);
         assert_eq!(told.says(Some([0.0, 24.0]), 5_200), Some([0.0, 24.0]));
-        let again: Vec<u64> = (5_300..9_300).step_by(100).filter(|ms| told.says(Some([0.0, 24.0]), *ms).is_some()).collect();
-        assert_eq!(again, [6_200, 7_200, 8_200, 9_200]);
-        let flat: Vec<u64> = (9_300..14_000).step_by(100).filter(|ms| told.says(None, *ms) == Some([0.0; 2])).collect();
-        assert_eq!(flat, [9_300, 9_600, 9_900]);
+        let again: Vec<u64> = (5_250..6_250).step_by(50).filter(|ms| told.says(Some([0.0, 24.0]), *ms).is_some()).collect();
+        assert_eq!(again, [5_450, 5_700, 5_950, 6_200]);
+        let flat: Vec<u64> = (9_300..14_800).step_by(50).filter(|ms| told.says(None, *ms) == Some([0.0; 2])).collect();
+        assert_eq!(flat, [9_300, 9_350, 9_450, 9_650, 10_050, 10_800, 12_300]);
         // (Over the top: 179 and -179 are two degrees apart.)
         assert!(told.says(Some([0.0, 179.0]), 15_000).is_some() && told.says(Some([0.0, -180.0]), 15_100).is_some());
         assert_eq!(told.says(Some([0.0, 179.5]), 15_200), None);

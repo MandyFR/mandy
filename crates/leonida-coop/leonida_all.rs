@@ -504,7 +504,7 @@ mod leonida_all_tests {
         assert!(before.len() < 210, "{:?}", of_each(&things, &before));
     }
 
-    /// Two hundred and forty parked cars: a few at each picture, the nearest first, three times over and then rarely; and one that
+    /// Two hundred and forty parked cars: a few at each picture, the nearest first, a few times over and then rarely; and one that
     /// drives off is told at once.
     #[test]
     fn a_street_of_parked_cars_comes_a_few_at_a_time_and_is_said_once() {
@@ -531,7 +531,8 @@ mod leonida_all_tests {
             let number = fake_title::number(cars[car]);
             said.iter().filter(|s| (from..to).contains(&s.0)).flat_map(|s| &s.1).filter(|n| **n == number).count()
         };
-        assert!((100..240).step_by(7).all(|car| times(car, 0, 6_000) == 3 && times(car, 6_000, 39_990) <= 2));
+        let over = 1 + SAID_AGAIN_AFTER_MS.len();
+        assert!((100..240).step_by(7).all(|car| times(car, 0, 6_000) == over && times(car, 6_000, 39_990) <= 2));
         assert!(times(200, 39_990, 40_030) == 1, "it was put elsewhere");
     }
 
@@ -671,8 +672,8 @@ mod leonida_all_tests {
         for one in [near_car, far_car, walks, flies] {
             assert_eq!(of(one, 2_000, 4_000).len(), 80, "at each of eighty pictures");
         }
-        assert!(of(parked, 1_000, 9_000).len() <= 5);
-        assert_eq!(of(near_car, 4_000, 7_000), [(4_000, true), (4_200, true), (5_200, true)]);
+        assert!(of(parked, 1_000, 9_000).len() <= 9);
+        assert_eq!(of(near_car, 4_000, 7_000), [4_000, 4_050, 4_150, 4_350, 4_750, 5_500].map(|ms| (ms, true)));
         assert_eq!(of(near_car, 7_000, 7_050), [(7_000, false), (7_025, false)]);
         // The host's game labours: what is near goes on at every picture, what is far ten times a second.
         assert_eq!(of(near_car, 7_500, 8_500).len(), 40);
@@ -716,7 +717,7 @@ mod leonida_all_tests {
         for one in [drives, walks, far] {
             let of = |from: u64, to: u64| said.iter().filter(move |s| s.1 == fake_title::number(one) && (from..to).contains(&s.0));
             let stops: Vec<u64> = of(3_900, 6_000).filter(|s| s.3 == 0.0).map(|s| s.0).collect();
-            assert!((2..=3).contains(&stops.len()) && (4_150..4_350).contains(&stops[0]), "{stops:?}");
+            assert!((5..=6).contains(&stops.len()) && (4_150..4_350).contains(&stops[0]), "{stops:?}");
             let goes_on = of(6_000, 7_000).find(|s| s.3 != 0.0).unwrap().0;
             assert!(goes_on <= if one == far { 6_125 } else { 6_025 }, "{goes_on}");
             // After the three seconds: at the first picture, as fast as before.

@@ -40,6 +40,21 @@ fn made_here(rvas: &RvaTable, entity: u64) -> bool {
     made.iter().any(|(e, number)| *e == entity && entity_number(rvas, entity) == *number)
 }
 
+/// The character that was ordered, once it is made and all there. It is known by its number as well: one that went before
+/// anybody took it left its address to another, and a passer-by of this game's own would have become the friend.
+fn made_for(base: u64, rvas: &RvaTable, order: crate::creation::Order) -> crate::creation::Poll {
+    use crate::creation::Fit;
+    crate::creation::poll_when(order, |entity| {
+        if !trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, entity) || !made_here(rvas, entity) {
+            Fit::Gone
+        } else if is_at_rest(base, rvas, entity) {
+            Fit::Here
+        } else {
+            Fit::NotYet
+        }
+    })
+}
+
 /// Leaves of `ptrs`, which the engine is about to take away, only what the title made for the session. A vehicle of this
 /// world among them is no longer borrowed.
 fn keep_own(base: u64, rvas: &RvaTable, ptrs: &mut Vec<u64>) {

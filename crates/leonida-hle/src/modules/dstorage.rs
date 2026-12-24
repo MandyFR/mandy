@@ -38,6 +38,7 @@ use leonida_formats::bcpack_fast::{self, Fast};
 use leonida_gpu::mips::Destination;
 
 mod destinations;
+mod ecores;
 mod inflate_cache;
 pub mod oldest;
 mod realtime;
@@ -1121,6 +1122,7 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize) {
     let mut current = BELOW_NORMAL;
     let large = std::thread::available_parallelism().map_or(4, |n| n.get()) > 16;
     let shielded = shield::on();
+    let mut cores = ecores::Cores::new();
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start_for(burst, &scheduler.work) else {
@@ -1145,6 +1147,7 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize) {
                 current = priority;
             }
         }
+        cores.begin();
         if burst {
             let n = BURST_RUNS.fetch_add(1, Ordering::Relaxed) + 1;
             if n <= 8 || n.is_power_of_two() {
@@ -1176,6 +1179,7 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize) {
         // `Lanes::finish` publishes status completion.
         job.request.release_file();
         shield::end();
+        cores.end();
         lanes = scheduler.lock();
         let freed = lanes.finish(&job, result.map(drop));
         if wakes_starved(freed, exact_wake()) && std::mem::take(&mut lanes.starved) {
@@ -1189,6 +1193,7 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize) {
             drop(lanes);
             batches.say(past, ring_order);
             shield::say(past);
+            ecores::say(past);
             lanes = scheduler.lock();
         }
     }

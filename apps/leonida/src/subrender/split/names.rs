@@ -902,9 +902,16 @@ fn mark_of(i: usize) -> Option<u64> {
 
 /// The changes the title applies to its list ahead of a draw (`title+0x32520`):
 /// those that make it look for a pipeline by the depth, blend and raster state,
-/// if none is set at [`PIPELINE_AT`]; and the stencil value's.
+/// if none is set at [`PIPELINE_AT`]; the stencil value's; and the blend state's.
+///
+/// That one it looks up by its number a second time (`title+0x3332d`), for whether it
+/// takes the context's blend factor, with a pipeline set or without, and for other
+/// changes too, among them some it finds itself on the way.
 const KEY_CHANGES: u64 = 0x80FD_0000;
 const STENCIL_CHANGE: u64 = 1 << 25;
+const BLEND_CHANGE: u64 = 1 << 20;
+/// The title's number for no blend state, where it keeps the one applied.
+const NO_BLEND_STATE: u64 = 0x1FF;
 const PIPELINE_AT: usize = 0x1_2330;
 /// The pipeline applied to the list, as the title was given it.
 const APPLIED_PIPELINE_AT: usize = 0x3_2148;
@@ -1245,11 +1252,24 @@ fn inherited<T>(here: &Here, steps_of: u64, why: Why, of: impl Fn(&Kept) -> Opti
     None
 }
 
+/// What a pipeline takes of the list's state.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Takes {
+    pub(super) stencil: bool,
+    pub(super) factor: bool,
+}
+
 /// The title is about to apply the draw state of `context` to its list, of which
 /// `changes` say what changed since it last did (`apply`, its own function for it,
 /// which reads no other). What this piece did not set itself and is read now it has
-/// from the pieces before; and the stencil value, which is applied for every list
-/// anew, only once the pipeline in use has stencil (`stencil`).
+/// from the pieces before.
+///
+/// Two things the title reads whether or not the draw takes them. The stencil value
+/// is applied for every list anew: here only once the pipeline in use has stencil
+/// (`takes`). And the blend state is looked up by its number for its blend factor even
+/// where a pipeline is set, which has its own: so that the title finds a state there,
+/// it has the one the phase had at the cut the last time meanwhile; and if the pipeline
+/// does blend by the factor, the right one, and the factor is applied anew.
 ///
 /// # Safety
 /// The arguments of that function, on the piece's thread.
@@ -1258,7 +1278,7 @@ pub(super) unsafe fn state_applied(
     context: usize,
     changes: u64,
     apply: impl Fn(u64) -> u64,
-    stencil: impl Fn(usize) -> bool,
+    takes: impl Fn(usize) -> Takes,
 ) -> u64 {
     if !INHERITS.get() || context != CONTEXT.get() {
         return apply(changes);
@@ -1267,24 +1287,68 @@ pub(super) unsafe fn state_applied(
     let marked = |i: usize| unsafe { Some(field(context, STATE[i].at, STATE[i].len)) == mark_of(i) };
     // SAFETY: as above.
     let word = |at: usize| unsafe { ((context + at) as *const usize).read() };
-    if changes & KEY_CHANGES != 0 && word(PIPELINE_AT) == 0 {
+    let by_key = word(PIPELINE_AT) == 0;
+    let give_key = || {
         for i in [DEPTH_STATE, BLEND_STATE, RASTER_STATE].into_iter().filter(|&i| marked(i)) {
             // SAFETY: as above.
             unsafe { give_state(here, context, i) };
         }
+    };
+    if by_key && changes & KEY_CHANGES != 0 {
+        give_key();
     }
     // (That none is there now does not say that none comes: a pass may have one to put back.)
-    if !marked(STENCIL_VALUE) {
+    let (stencil, blend) = (marked(STENCIL_VALUE), marked(BLEND_STATE));
+    if !stencil && !blend {
         return apply(changes);
     }
-    let applied = apply(changes & !STENCIL_CHANGE);
-    let pipeline = word(APPLIED_PIPELINE_AT);
-    if pipeline != 0 && stencil(pipeline) {
+    let f = &STATE[BLEND_STATE];
+    if blend {
+        // SAFETY: as above.
+        unsafe { put(context, f.at, f.len, phase_of(here).state[steps::cut_of(here.phase, here.from)][BLEND_STATE].load(Relaxed)) };
+    }
+    // SAFETY: as above.
+    let mark_again = || unsafe { put(context, f.at, f.len, mark_of(BLEND_STATE).unwrap_or_default()) };
+    let applied = apply(if stencil { changes & !STENCIL_CHANGE } else { changes });
+    let takes = match word(APPLIED_PIPELINE_AT) {
+        0 => Takes::default(),
+        pipeline => takes(pipeline),
+    };
+    let mut again = 0;
+    if stencil && takes.stencil {
         // SAFETY: as above.
         unsafe { give_state(here, context, STENCIL_VALUE) };
-        apply(STENCIL_CHANGE);
+        again |= STENCIL_CHANGE;
+    }
+    let right = blend && takes.factor;
+    if right {
+        mark_again();
+        if by_key {
+            give_key();
+        } else {
+            // SAFETY: as above.
+            unsafe { give_state(here, context, BLEND_STATE) };
+        }
+        again |= BLEND_CHANGE;
+    }
+    if again != 0 {
+        apply(again);
+    }
+    if blend && !right {
+        mark_again();
+        // SAFETY: as above. (What was applied is none of the phase's: whatever a pass sets next is a change.)
+        unsafe { put(context, f.at + APPLIED, f.len, NO_BLEND_STATE) };
     }
     applied
+}
+
+/// Writes the `len` bytes of `value` at `at` in `context`.
+///
+/// # Safety
+/// `context` is this thread's; `at` is a field of its draw state that long, eight at most.
+unsafe fn put(context: usize, at: usize, len: usize, value: u64) {
+    // SAFETY: by contract.
+    unsafe { std::ptr::copy_nonoverlapping((&raw const value).cast::<u8>(), (context + at) as *mut u8, len) };
 }
 
 /// Puts what the pieces before left in field `i` in the place of its mark.
@@ -1298,8 +1362,8 @@ unsafe fn give_state(here: &Here, context: usize, i: usize) {
         phase.lost_one();
         phase.state[steps::cut_of(here.phase, here.from)][i].load(Relaxed)
     });
-    // SAFETY: by contract; at most the eight bytes of the value.
-    unsafe { std::ptr::copy_nonoverlapping((&raw const value).cast::<u8>(), (context + STATE[i].at) as *mut u8, STATE[i].len) };
+    // SAFETY: by contract.
+    unsafe { put(context, STATE[i].at, STATE[i].len, value) };
     let mut me = kept(here.phase, here.piece);
     // (No change of the piece's own: a later one asks further back.)
     me.state[1][i] = value;
@@ -1490,7 +1554,8 @@ pub(super) fn at_cut(here: &Here, cut: usize) {
     }
     let seen = phase.state_seen[cut].swap(true, Relaxed);
     for (i, (to, value)) in phase.state[cut].iter().zip(state).enumerate() {
-        if to.swap(value, Relaxed) != value && seen {
+        // (A piece that set none of its own may have the mark still, which is no state.)
+        if mark_of(i) != Some(value) && to.swap(value, Relaxed) != value && seen {
             phase.state_varies[cut].fetch_or(1 << i, Relaxed);
         }
     }

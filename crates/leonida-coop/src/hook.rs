@@ -2877,7 +2877,7 @@ struct CoopRemoteDonorPin {
     fallback_tok: u32,
     look_req: Option<Box<StreamReq24>>,
     look_resolved: bool,
-    ticks_left: u8,
+    until_ms: u64, // Leonida: a time, and not so many updates (`leonida_donor.rs`).
 }
 
 static COOP_REMOTE_DONOR_PINS: Mutex<Vec<CoopRemoteDonorPin>> = Mutex::new(Vec::new());
@@ -3064,7 +3064,8 @@ fn read_ped_health_inner(base: u64, rvas: &RvaTable, ped: u64, create: u8) -> Op
     }
     let get_hc: extern "system" fn(u64, u8) -> u64 =
         unsafe { std::mem::transmute((base + rvas.fn_get_ped_health_comp) as usize) };
-    let hc = get_hc(ped, create);
+    // Leonida: made for who has none only while they are all there (`leonida_whole.rs`); a mere reading asks nothing more.
+    let hc = get_hc(ped, if create == 0 { 0 } else { makes_their_health(base, rvas, ped) });
     if hc <= 0x10000 {
         return None;
     }
@@ -4901,11 +4902,9 @@ fn call_damage_proof(base: u64, rvas: &RvaTable, entity: u64, enable: bool) -> u
         if enable {
             return set_harm(base, rvas, entity, harms, true);
         }
+        // (What still waits to be turned on is not to be: there is no part to turn it off in.)
+        is_done_now(rvas, entity, Later::Harm { bits: harms, on: false });
         let comp = {
-            if ANY_DONE_LATER.load(Ordering::Acquire) && matches!(when(base, rvas, entity), When::Later) {
-                do_later(rvas, entity, Later::Harm { bits: harms, on: false });
-                return 0;
-            }
             let Some(ent_id) = trainer::safe_read::<u32>((entity + rvas.ped_entity_id) as usize)
             else {
                 return 0;
@@ -6948,6 +6947,10 @@ fn set_entity_velocity_native(base: u64, rvas: &RvaTable, ent: u64, vel: [f32; 3
     {
         return;
     }
+    // Leonida: the title's call follows the body, and looks for no more than whether there is any (`leonida_streets.rs`).
+    if !has_a_body(rvas, ent) {
+        return;
+    }
     let Some(ph_inst) = trainer::safe_read::<u64>((ent + rvas.entity_ph_inst) as usize) else {
         return;
     };
@@ -6994,6 +6997,9 @@ fn teleport_whole(
     reset_vel: bool,
 ) -> bool {
     let ent = whole.entity();
+    if its_body_leads_nowhere(rvas, ent) {
+        return false;
+    }
     let Some((orig_r, orig_f, orig_u, orig_pos)) = trainer::read_entity_basis_and_pos(ent, rvas) else {
         return false;
     };
@@ -7222,9 +7228,9 @@ fn read_entity_velocity_direct(base: u64, rvas: &RvaTable, ent_ptr: u64) -> Opti
         #[repr(C, align(16))]
         struct Align16Vel([f32; 4]);
         let mut out = Align16Vel([0.0; 4]);
-        let get_inner: extern "system" fn(u64, *mut [f32; 4]) =
+        let get_inner: extern "system" fn(u64, *mut Align16Vel) =
             unsafe { std::mem::transmute((base + rvas.fn_get_phys_velocity_inner) as usize) };
-        get_inner(phys, &mut out.0);
+        get_inner(phys, &mut out);
         let v = [out.0[0], out.0[1], out.0[2]];
         if v.iter().all(|c| c.is_finite() && c.abs() < 500.0) {
             return Some(v);
@@ -7265,31 +7271,31 @@ fn request_model_nonblocking(
     *token = 0;
     if rvas.fn_request_model_and_look_async != 0 {
         let zero_u32: u32 = 0;
-        let look_dummy = [0u8; 16];
+        let look_dummy = Align16Bytes([0; 16]);
         let mut zero_16 = Align16Bytes([0u8; 16]);
         // SAFETY: verified 8-arg pure async streaming enqueue (`strRequest` writes 2 bytes at `rcx`,
         // `look_dummy` is ignored when `use_look == 0`, `zero_16` is 16-byte aligned).
         let req_async: extern "system" fn(
             *mut u32,
             *const u32,
-            *const u8,
+            *const Align16Bytes,
             *const u32,
             u8,
             u8,
             u8,
-            *mut [u8; 16],
+            *mut Align16Bytes,
         ) = unsafe {
             std::mem::transmute((base + rvas.fn_request_model_and_look_async) as usize)
         };
         req_async(
             token as *mut u32,
             &model_id as *const u32,
-            look_dummy.as_ptr(),
+            &look_dummy,
             &zero_u32 as *const u32,
             9,
             1,
             0,
-            &mut zero_16.0,
+            &mut zero_16,
         );
         return true;
     }
@@ -7597,13 +7603,7 @@ fn claim_vehicle_personal_ptr(base: u64, rvas: &RvaTable, veh: u64, show_toast: 
     let _ = bypass_vehicle_immobilizer_ex(base, rvas, veh, true, true);
     let _ = disarm_vehicle_theft_alarm_and_tracker(base, rvas, veh, true);
     let veh_handle = get_entity_script_handle(base, rvas, veh);
-    if let Some(vh) = veh_handle.as_ref()
-        && rvas.fn_veh_set_lock_flag != 0
-    {
-        let unlock: extern "system" fn(*const trainer::ScriptHandle, u32) =
-            unsafe { std::mem::transmute((base + rvas.fn_veh_set_lock_flag) as usize) };
-        unlock(vh, u32::from(veh_lock_flag_arg(false)));
-    }
+    lock_vehicle(base, rvas, veh, false); // Leonida: (`leonida_whole.rs`).
     if let Some(local_ped) = read_local_ped(base, rvas)
         && let Some(local_ped_id) =
             trainer::safe_read::<u32>((local_ped + rvas.ped_entity_id) as usize)
@@ -8055,9 +8055,9 @@ fn finish_vehicle_spawn_now(
             }
         };
         let mut params = VehCreationParams::default();
-        let ctor: extern "system" fn(*mut u8) -> *mut u8 =
+        let ctor: extern "system" fn(*mut VehCreationParams) -> *mut u8 =
             unsafe { std::mem::transmute((base + rvas.fn_veh_params_ctor) as usize) };
-        let _ = ctor(params.0.as_mut_ptr());
+        let _ = ctor(&mut params);
         let ok_params = populate_coop_veh_params_3d(
             &mut params,
             rvas,
@@ -8070,33 +8070,33 @@ fn finish_vehicle_spawn_now(
         if ok_params {
             let req_seq = SP_VEH_REQ_SEQ.fetch_add(1, Ordering::AcqRel).max(1);
             let ctx_val: u64 = req_seq;
-            let cb_ok: [u64; 4] = [
+            let cb_ok = AlignedZero32([
                 &ctx_val as *const u64 as u64,
                 sp_on_veh_spawned as *const () as usize as u64,
                 coop_copy_u64_ctx as *const () as usize as u64,
                 coop_noop_cb as *const () as usize as u64,
-            ];
-            let cb_fail: [u64; 4] = [
+            ]);
+            let cb_fail = AlignedZero32([
                 &ctx_val as *const u64 as u64,
                 sp_on_veh_failed as *const () as usize as u64,
                 coop_copy_u64_ctx as *const () as usize as u64,
                 coop_noop_cb as *const () as usize as u64,
-            ];
-            let cb_3: [u64; 4] = [0u64; 4];
+            ]);
+            let cb_3 = TitleCallback::default();
             if is_manual_veh_spawn(post) {
                 log_veh_spawn_breadcrumb(&format!(
                     "invoke_direct_async hash64=0x{hash64:016X} mid=0x{mid:X} seq={req_seq} keep_prev={keep_prev}"
                 ));
             }
             let create_async: extern "system" fn(
-                *const [u64; 4],
-                *const [u64; 4],
-                *const u8,
-                *const [u64; 4],
+                *const TitleCallback,
+                *const TitleCallback,
+                *const VehCreationParams,
+                *const TitleCallback,
             ) -> i32 = unsafe {
                 std::mem::transmute((base + rvas.rainbo_veh_orig_target) as usize)
             };
-            let req_id = create_async(&cb_ok, &cb_fail, params.0.as_ptr(), &cb_3);
+            let req_id = create_async(&cb_ok, &cb_fail, &params, &cb_3);
             let dtor: extern "system" fn(*mut u8) =
                 unsafe { std::mem::transmute((base + rvas.fn_veh_params_dtor) as usize) };
             unsafe { dtor(params.0.as_mut_ptr().add(0x280)) };
@@ -11052,12 +11052,7 @@ fn apply_seatbelt(base: u64, rvas: &RvaTable, on: bool, loops: u64) {
     set_ped_config_flag(base, rvas, ped, 125, on);
     set_ped_config_flag(base, rvas, ped, 1107, on);
     if rvas.fn_set_ped_can_be_knocked_off_vehicle != 0 {
-        // SAFETY: verified 2-arg `SetPedCanBeKnockedOffVehicle(ped, state)` (`1=NEVER`, `0=DEFAULT`).
-        // Short-circuits BOTH motorbike/quadbike knock-off AND car windscreen fly-through cleanly!
-        let set_knockoff: extern "system" fn(u64, u32) = unsafe {
-            std::mem::transmute((base + rvas.fn_set_ped_can_be_knocked_off_vehicle) as usize)
-        };
-        set_knockoff(ped, if on { 1 } else { 0 });
+        holds_on(base, rvas, ped, on); // Leonida: (`leonida_whole.rs`).
     }
     if on && read_current_vehicle(base, rvas).is_some() {
         SEATBELT_FORCED_NO_RAGDOLL.store(true, Ordering::Relaxed);
@@ -11216,9 +11211,9 @@ fn force_equip_weapon_in_hand(base: u64, rvas: &RvaTable, ped: u64, hash32: u32)
     }
     // SAFETY: verified 7-arg `EquipPedWeapon(ped, hash32, bEquipNow=1, attachPoint=0, bSelectOnly=0, bSkipCanEquip=1, reason=0)`:
     // `bSelectOnly=0` invokes direct draw (`0x00532b80`, mode=0 instant in-hand draw) while `bSkipCanEquip=1` bypasses `CanEquipWeapon` inside safehouses!
-    let equip_fn: extern "system" fn(u64, u32, u8, i32, u8, u8, u32) =
-        unsafe { std::mem::transmute((base + rvas.fn_equip_ped_weapon) as usize) };
-    equip_fn(ped, hash32, 1, 0, 0, 1, 0);
+    // Leonida: of one who is all there (`leonida_whole.rs`).
+    let When::Now(whole) = when(base, rvas, ped) else { return false };
+    puts_in_hand(base, rvas, whole, hash32, 0);
     if !is_local || rvas.fn_get_ped_weapon_mgr == 0 {
         return true;
     }
@@ -11259,7 +11254,7 @@ fn force_equip_weapon_in_hand(base: u64, rvas: &RvaTable, ped: u64, hash32: u32)
         }
         clear_player_combat_disable_flags(base, rvas, ped);
         refresh_and_enable_local_weapon_selection(base, rvas, ped, true);
-        equip_fn(ped, hash32, 1, 0, 0, 1, 0);
+        puts_in_hand(base, rvas, whole, hash32, 0); // Leonida.
         let (c2, _, cc2, mc2, m2) = read_active_state();
         cur_opt = c2;
         cur_clip = cc2;
@@ -11282,12 +11277,12 @@ fn force_equip_weapon_in_hand(base: u64, rvas: &RvaTable, ped: u64, hash32: u32)
                 && rvas.fn_get_ped_wep_guid_at_attach != 0
                 && rvas.fn_inv_equip_item_with_guid != 0
             {
-                let mut guid = [0u8; 16];
-                let get_guid: extern "system" fn(u64, *mut [u8; 16], i32, u8) -> u8 = unsafe {
+                let mut guid = AlignedGuid([0; 16]);
+                let get_guid: extern "system" fn(u64, *mut AlignedGuid, i32, u8) -> u8 = unsafe {
                     std::mem::transmute((base + rvas.fn_get_ped_wep_guid_at_attach) as usize)
                 };
-                if get_guid(ped, &mut guid, 0, 0) != 0 && guid.iter().any(|&b| b != 0) {
-                    let equip_guid: extern "system" fn(u32, *const u8, u8, u32) -> u32 = unsafe {
+                if get_guid(ped, &mut guid, 0, 0) != 0 && guid.0.iter().any(|&b| b != 0) {
+                    let equip_guid: extern "system" fn(u32, *const AlignedGuid, u8, u32) -> u32 = unsafe {
                         std::mem::transmute((base + rvas.fn_inv_equip_item_with_guid) as usize)
                     };
                     let reason = if rvas.weapon_add_reason != 0 {
@@ -11295,7 +11290,7 @@ fn force_equip_weapon_in_hand(base: u64, rvas: &RvaTable, ped: u64, hash32: u32)
                     } else {
                         rvas.add_item_reason
                     };
-                    let _ = equip_guid(inv_id, guid.as_ptr(), 1, reason);
+                    let _ = equip_guid(inv_id, &guid, 1, reason);
                 }
             }
             if rvas.fn_wep_inv_sync_wheel_cache != 0 {
@@ -11475,7 +11470,7 @@ fn give_weapons_batch_for_ped(
         *const trainer::LoadOutWeapon,
         u64,
         u64,
-        *mut [u8; 0x20],
+        *mut AlignedZero32,
         u64,
         u8,
         u32,
@@ -11490,7 +11485,7 @@ fn give_weapons_batch_for_ped(
             flags: 0,
             ..Default::default()
         };
-        let mut out_entry = [0u8; 0x20];
+        let mut out_entry = AlignedZero32::default();
         add_wep(&lo, ped, 0, &mut out_entry, batch_tx, 1, reason);
         if record_local_diag {
             WEAPONS_GIVEN.fetch_add(1, Ordering::Relaxed);
@@ -11593,9 +11588,9 @@ fn spawn_explosion_at(base: u64, rvas: &RvaTable, tag: i32, pos: [f32; 3]) {
         struct AlignedVec4([f32; 4]);
         let p = AlignedVec4([pos[0], pos[1], pos[2], 0.0]);
         // SAFETY: verified 7-arg `ADD_EXPLOSION` script native wrapper (main-thread safe).
-        let f: extern "system" fn(*const [f32; 4], i32, u32, f32, u8, u8, f32) =
+        let f: extern "system" fn(*const AlignedVec4, i32, u32, f32, u8, u8, f32) =
             unsafe { std::mem::transmute((base + rvas.fn_add_explosion_native) as usize) };
-        f(&p.0, tag, 0, 1.0, 1, 0, 0.5);
+        f(&p, tag, 0, 1.0, 1, 0, 0.5);
         METEORS_DROPPED.fetch_add(1, Ordering::Relaxed);
         return;
     }
@@ -11672,16 +11667,16 @@ fn finish_prop_spawn_at_ex(
     }
     params.raw[0x92] = b92;
 
-    let z0 = [0u64; 4];
-    let z1 = [0u64; 4];
-    let z2 = [0u64; 4];
-    let z3 = [0u64; 4];
+    let z0 = TitleCallback::default();
+    let z1 = TitleCallback::default();
+    let z2 = TitleCallback::default();
+    let z3 = TitleCallback::default();
     let create_direct: extern "system" fn(
         *mut trainer::ObjectCreationParams,
-        *const [u64; 4],
-        *const [u64; 4],
-        *const [u64; 4],
-        *const [u64; 4],
+        *const TitleCallback,
+        *const TitleCallback,
+        *const TitleCallback,
+        *const TitleCallback,
     ) -> i32 = unsafe { std::mem::transmute((base + rvas.fn_create_object_direct) as usize) };
     let req_id = create_direct(&mut params, &z0, &z1, &z2, &z3);
     DIAG_LAST_PROP_REQ.store(req_id as u32, Ordering::Relaxed);
@@ -11967,10 +11962,10 @@ fn unequip_ped_both_hands_to_unarmed(base: u64, rvas: &RvaTable, ped: u64, unarm
     if ped <= 0x10000 || rvas.fn_equip_ped_weapon == 0 || unarmed_h == 0 {
         return;
     }
-    let equip_fn: extern "system" fn(u64, u32, u8, i32, u8, u8, u32) =
-        unsafe { std::mem::transmute((base + rvas.fn_equip_ped_weapon) as usize) };
+    // Leonida: of one who is all there (`leonida_whole.rs`).
+    let When::Now(whole) = when(base, rvas, ped) else { return };
     for slot in UNARM_EQUIP_ATTACH_SLOTS {
-        equip_fn(ped, unarmed_h, 1, slot, 0, 1, 0);
+        puts_in_hand(base, rvas, whole, unarmed_h, slot);
     }
 }
 
@@ -12166,11 +12161,7 @@ fn ensure_warped_vehicle_ready(base: u64, rvas: &RvaTable, veh: u64) {
     }
     let _ = bypass_vehicle_immobilizer_ex(base, rvas, veh, true, true);
     if let Some(vh) = get_entity_script_handle(base, rvas, veh) {
-        if rvas.fn_veh_set_lock_flag != 0 {
-            let unlock: extern "system" fn(*const trainer::ScriptHandle, u32) =
-                unsafe { std::mem::transmute((base + rvas.fn_veh_set_lock_flag) as usize) };
-            unlock(&vh, u32::from(veh_lock_flag_arg(false)));
-        }
+        lock_vehicle(base, rvas, veh, false); // Leonida: (`leonida_whole.rs`).
         if rvas.fn_veh_set_engine_bit_220 != 0 && read_veh_engine_comp(base, rvas, veh) > 0x10000 {
             let eng_on: extern "system" fn(*const trainer::ScriptHandle, u8) =
                 unsafe { std::mem::transmute((base + rvas.fn_veh_set_engine_bit_220) as usize) };
@@ -12270,11 +12261,7 @@ fn warp_any_ped_into_vehicle(base: u64, rvas: &RvaTable, ped: u64, veh: u64, sea
     };
     // Unlock vehicle before seat attach so locked traffic/spawned vehicles never glitch or eject!
     if let Some(vh) = get_entity_script_handle(base, rvas, veh) {
-        if rvas.fn_veh_set_lock_flag != 0 {
-            let unlock: extern "system" fn(*const trainer::ScriptHandle, u32) =
-                unsafe { std::mem::transmute((base + rvas.fn_veh_set_lock_flag) as usize) };
-            unlock(&vh, u32::from(veh_lock_flag_arg(false)));
-        }
+        lock_vehicle(base, rvas, veh, false); // Leonida: (`leonida_whole.rs`).
         // Native `SET_VEHICLE_HAS_BEEN_OWNED_BY_PLAYER(&vh, 1)` (`#63`): ONLY for driver seat
         // (`seat_idx <= 0`) — never claim ownership of a friend's proxy car when boarding as passenger!
         if seat_idx <= 0 && rvas.fn_set_veh_owned_by_player != 0 {
@@ -13187,11 +13174,11 @@ fn try_add_inv_item_to_slot_guided_ex(
         *mut u8,
         u32,
         i64,
-        *const [u8; 16],
+        *const AlignedGuid,
         u32,
         u8,
         u32,
-        *const [u8; 16],
+        *const AlignedGuid,
         u64,
         u8,
     ) -> *mut u8 = unsafe { std::mem::transmute((base + rvas.fn_inv_add_req_ctor) as usize) };
@@ -13260,11 +13247,11 @@ fn try_add_inv_item_to_slot_guided_ex(
                     req.0.as_mut_ptr(),
                     item_hash,
                     give,
-                    &parent_guid.0,
+                    &parent_guid,
                     slot_h,
                     0u8,
                     reason,
-                    &empty_guid.0,
+                    &empty_guid,
                     0u64,
                     1u8,
                 );
@@ -13303,11 +13290,11 @@ fn try_add_inv_item_to_slot_guided_ex(
                 req.0.as_mut_ptr(),
                 item_hash,
                 qty,
-                &parent_guid.0,
+                &parent_guid,
                 target_slot_hash,
                 0u8,
                 reason,
-                &empty_guid.0,
+                &empty_guid,
                 0u64,
                 1u8,
             );
@@ -13726,7 +13713,7 @@ fn scan_and_dedupe_bank_containers(
     if (!dup_checking.is_empty() || !dup_savings.is_empty())
         && rvas.fn_inv_remove_item_by_guid != 0
     {
-        let rem_guid: extern "system" fn(u64, *mut u32, *const [u64; 2], i64, u32) = unsafe {
+        let rem_guid: extern "system" fn(u64, *mut u32, *const Align16U64x2, i64, u32) = unsafe {
             std::mem::transmute((base + rvas.fn_inv_remove_item_by_guid) as usize)
         };
         let invalid_tx = if rvas.inv_invalid_tx_id != 0 {
@@ -13736,7 +13723,7 @@ fn scan_and_dedupe_bank_containers(
         };
         for guid in dup_checking.iter().chain(dup_savings.iter()) {
             let mut tx = 0u32;
-            rem_guid(inv, &mut tx, guid, 1, reason);
+            rem_guid(inv, &mut tx, &Align16U64x2(*guid), 1, reason);
             if is_valid_inv_tx(tx, invalid_tx) {
                 out.removed_dupes = out.removed_dupes.saturating_add(1);
             }
@@ -14907,11 +14894,11 @@ fn try_add_cash_to_slot(
         *mut u8,
         u32,
         i64,
-        *const [u8; 16],
+        *const AlignedGuid,
         u32,
         u8,
         u32,
-        *const [u8; 16],
+        *const AlignedGuid,
         u64,
         u8,
     ) -> *mut u8 = unsafe { std::mem::transmute((base + rvas.fn_inv_add_req_ctor) as usize) };
@@ -14967,11 +14954,11 @@ fn try_add_cash_to_slot(
                     req.0.as_mut_ptr(),
                     rvas.currency_cash_hash,
                     give,
-                    &parent_guid.0,
+                    &parent_guid,
                     slot_h,
                     0u8,
                     reason,
-                    &empty_guid.0,
+                    &empty_guid,
                     0u64,
                     1u8,
                 );
@@ -15015,9 +15002,9 @@ fn try_add_cash_via_native_tx(
         rvas.weapon_add_reason,
     ];
     // Byte 0 = `bNotify / bAutoEquip = 1` so `CInventory::SubmitTransaction` broadcasts HUD delta!
-    let mut notify_flags = [0u8; 16];
-    notify_flags[0] = 1;
-    let add_direct: extern "system" fn(u64, *mut u32, u32, i64, u32, *const u8) =
+    let mut notify_flags = Align16Bytes([0; 16]);
+    notify_flags.0[0] = 1;
+    let add_direct: extern "system" fn(u64, *mut u32, u32, i64, u32, *const Align16Bytes) =
         unsafe { std::mem::transmute((base + rvas.fn_inv_add_item_direct_slot) as usize) };
     for &inv in invs {
         for &reason in &reasons {
@@ -15031,7 +15018,7 @@ fn try_add_cash_via_native_tx(
                 rvas.currency_cash_hash,
                 amount,
                 reason,
-                notify_flags.as_ptr(),
+                &notify_flags,
             );
             if tx_out != 0 && (invalid_tx == 0 || tx_out != invalid_tx) {
                 return Some(tx_out);
@@ -15517,11 +15504,11 @@ fn try_add_cash_direct_guid(
         *mut u8,
         u32,
         i64,
-        *const [u8; 16],
+        *const AlignedGuid,
         u32,
         u8,
         u32,
-        *const [u8; 16],
+        *const AlignedGuid,
         u64,
         u8,
     ) -> *mut u8 = unsafe { std::mem::transmute((base + rvas.fn_inv_add_req_ctor) as usize) };
@@ -15551,11 +15538,11 @@ fn try_add_cash_direct_guid(
             req.0.as_mut_ptr(),
             rvas.currency_cash_hash,
             amount,
-            &parent_guid.0,
+            &parent_guid,
             stack.slot_h,
             0u8,
             reason,
-            &existing_guid.0,
+            &existing_guid,
             0u64,
             1u8,
         );
@@ -16029,7 +16016,7 @@ fn apply_remove_story_cash_account(base: u64, rvas: &RvaTable, amount_dollars: i
     } else {
         0
     };
-    let rem_guid: extern "system" fn(u64, *mut u32, *const [u8; 16], i64, u32) =
+    let rem_guid: extern "system" fn(u64, *mut u32, *const AlignedGuid, i64, u32) =
         unsafe { std::mem::transmute((base + rvas.fn_inv_remove_item_by_guid) as usize) };
     let reasons = [
         rvas.remove_weapon_reason,
@@ -16052,7 +16039,7 @@ fn apply_remove_story_cash_account(base: u64, rvas: &RvaTable, amount_dollars: i
                 continue;
             }
             let mut tx_out: u32 = 0;
-            rem_guid(owner_inv, &mut tx_out, &item_guid.0, take, reason);
+            rem_guid(owner_inv, &mut tx_out, &item_guid, take, reason);
             if tx_out != 0 && (invalid_tx == 0 || tx_out != invalid_tx) {
                 DIAG_LAST_CASH_TX.store(tx_out, Ordering::Relaxed);
                 remaining = remaining.saturating_sub(take);
@@ -16295,6 +16282,16 @@ fn arm_ped_with_weapon(base: u64, rvas: &RvaTable, npc: u64, weapon_hash32: u32)
     let Some(ent_id) = trainer::safe_read::<u32>((npc + rvas.ped_entity_id) as usize) else {
         return false;
     };
+    // Leonida: as soon as the title is done making them; nobody who goes is given any (`leonida_whole.rs`).
+    let whole = match when(base, rvas, npc) {
+        When::Now(whole) => whole,
+        When::Later => {
+            do_later(rvas, npc, Later::Armed(hash32));
+            return false;
+        }
+        When::Never => return false,
+    };
+    is_done_now(rvas, npc, Later::Armed(hash32));
     let mut granted = false;
     // 1. Direct `CWeaponInventory::AddWeapon` on the NPC's own `CPedInventory`!
     for fn_inv in [rvas.fn_get_ped_inv_alt, rvas.fn_get_ped_inventory] {
@@ -16345,8 +16342,8 @@ fn arm_ped_with_weapon(base: u64, rvas: &RvaTable, npc: u64, weapon_hash32: u32)
     }
     if !granted && rvas.fn_give_weapon_inner != 0 {
         let mut out_tx: u32 = 0;
-        let cb1 = [0u64; 8];
-        let cb2 = [0u64; 8];
+        let cb1 = [TitleCallback::default(); 2];
+        let cb2 = [TitleCallback::default(); 2];
         let reason = if rvas.weapon_add_reason != 0 {
             rvas.weapon_add_reason
         } else {
@@ -16358,8 +16355,8 @@ fn arm_ped_with_weapon(base: u64, rvas: &RvaTable, npc: u64, weapon_hash32: u32)
             u32,
             u32,
             u8,
-            *const [u64; 8],
-            *const [u64; 8],
+            *const [TitleCallback; 2],
+            *const [TitleCallback; 2],
         ) = unsafe { std::mem::transmute((base + rvas.fn_give_weapon_inner) as usize) };
         give_inner(&mut out_tx, npc, hash32, reason, 0, &cb1, &cb2);
         granted = out_tx != 0;
@@ -16369,9 +16366,7 @@ fn arm_ped_with_weapon(base: u64, rvas: &RvaTable, npc: u64, weapon_hash32: u32)
     //    commits asynchronously several ticks after submission (fixes empty-handed bodyguards!).
     if rvas.fn_equip_ped_weapon != 0 {
         if has_ped_got_weapon_native(base, rvas, npc, hash32) {
-            let equip: extern "system" fn(u64, u32, u8, i32, u8, u8, u32) =
-                unsafe { std::mem::transmute((base + rvas.fn_equip_ped_weapon) as usize) };
-            equip(npc, hash32, 1, 0, 0, 1, 0);
+            puts_in_hand(base, rvas, whole, hash32, 0); // Leonida: (`leonida_whole.rs`).
         } else {
             queue_pending_npc_equip(npc, hash32);
         }
@@ -17082,7 +17077,8 @@ fn finish_ped_spawn_now(
                 };
                 ref_fn(new_eid);
             }
-            if rvas.fn_replenish_ped_health != 0 {
+            // Leonida: a part the title makes, too.
+            if rvas.fn_replenish_ped_health != 0 && can_be_given_parts(base, rvas, new_ped) {
                 let heal: extern "system" fn(u64) =
                     unsafe { std::mem::transmute((base + rvas.fn_replenish_ped_health) as usize) };
                 heal(new_ped);
@@ -17898,6 +17894,10 @@ pub(crate) fn select_bodyguard_rel_group(rel_group_player: u32, rel_group_compan
 /// relationship group, anti-flee combat attributes (`CanFightArmedPedsWhenNotArmed` + `CM_WillAdvance`),
 /// and player-group membership so a bodyguard fights cops/hostiles without retaliating against the player.
 fn apply_bodyguard_loyalty_state(base: u64, rvas: &RvaTable, player: u64, npc: u64) {
+    // Leonida: the title makes the part with how they fight for who has none (`leonida_whole.rs`).
+    if !can_be_given_parts(base, rvas, npc) {
+        return;
+    }
     for &(flag, val) in BODYGUARD_LOYALTY_PCF {
         set_ped_config_flag(base, rvas, npc, flag, val);
     }
@@ -18647,7 +18647,7 @@ fn apply_vehicle_plate_text_on(base: u64, rvas: &RvaTable, veh: u64, text: &str)
         return false;
     };
     let plate8 = sanitize_license_plate_text(text);
-    let sso16 = build_plate_sso16(plate8, false);
+    let sso16 = Align16Bytes(build_plate_sso16(plate8, false));
 
     if mod_comp > 0x10000 {
         let _ = clear_veh_plate_mod_override(base, rvas, mod_comp);
@@ -18664,7 +18664,7 @@ fn apply_vehicle_plate_text_on(base: u64, rvas: &RvaTable, veh: u64, text: &str)
         && rvas.fn_veh_plate_set_string != 0
         && rvas.fn_veh_plate_rebuild != 0
     {
-        let set_str: extern "system" fn(u64, *const [u8; 16]) -> u64 =
+        let set_str: extern "system" fn(u64, *const Align16Bytes) -> u64 =
             unsafe { std::mem::transmute((base + rvas.fn_veh_plate_set_string) as usize) };
         let rebuild: extern "system" fn(u64, u32) =
             unsafe { std::mem::transmute((base + rvas.fn_veh_plate_rebuild) as usize) };
@@ -19151,6 +19151,11 @@ struct MetaPedOutfitHandle {
 #[derive(Clone, Copy, Default)]
 struct AlignedZero32([u64; 4]);
 
+/// What the title is to call back: `(what for, the call, how it is copied, how it is let go of)`, or nothing.
+/// Leonida: what the title reads as a vector ends the game if it is not on sixteen bytes. The type in the signature of the
+/// call sees to it, not whoever calls: a bare array does not compile there.
+type TitleCallback = AlignedZero32;
+
 /// Reads the player ped's live `CPedMetaPedComp` (`get_ped_metaped_comp`, CPed slot `7`)
 /// and extracts the active outfit hash from `[*(u64*)(comp + 0x158) + 0x3e0]` (verified in the configured RVA / the configured RVA).
 fn read_active_ped_outfit_state(base: u64, rvas: &RvaTable, ent_id: u32) -> (u64, u32) {
@@ -19240,12 +19245,12 @@ fn apply_metaped_outfit_for_ped(
     oh.flags = (oh.flags & !0x00FF_0000) | 0x000F_0000;
 
     if rvas.fn_stream_and_apply_metaped_outfit != 0 {
-        let mut out_token = [0u32; 4];
+        let mut out_token = Align16U32x4([0; 4]);
         let zero_filter = AlignedZero32::default();
         let detail_flag = 2u8;
         // SAFETY: verified 6-arg `StreamAndApplyMetaPedOutfit(&mut token12, CPed*, mode=2, &outfitHandle12, arg5=2_hd, &zero16)`.
         let stream_apply: extern "system" fn(
-            *mut [u32; 4],
+            *mut Align16U32x4,
             u64,
             u8,
             *const MetaPedOutfitHandle,
@@ -19937,23 +19942,13 @@ fn stash_authentic_protag_ped(
     if read_ped_vehicle_ptr(base, rvas, orig_ped).is_some() {
         detach_ped_from_vehicle(base, rvas, orig_ped);
     }
-    if rvas.fn_set_entity_collision != 0 {
-        let set_col: extern "system" fn(u64, u8, u8, u8) =
-            unsafe { std::mem::transmute((base + rvas.fn_set_entity_collision) as usize) };
-        set_col(orig_ped, 0, 1, 1);
-    }
+    apply_entity_collision_native(base, rvas, orig_ped, false); // Leonida: (`leonida_whole.rs`).
     if rvas.fn_phys_freeze != 0 {
         let freeze: extern "system" fn(u64) =
             unsafe { std::mem::transmute((base + rvas.fn_phys_freeze) as usize) };
         freeze(orig_ped);
     }
-    if rvas.fn_entity_set_visible != 0
-        && let Some(sh) = get_entity_script_handle(base, rvas, orig_ped)
-    {
-        let set_vis: extern "system" fn(*const trainer::ScriptHandle, u8) =
-            unsafe { std::mem::transmute((base + rvas.fn_entity_set_visible) as usize) };
-        set_vis(&sh, 0);
-    }
+    apply_entity_visible_native(base, rvas, orig_ped, false); // Leonida: (`leonida_whole.rs`).
     call_damage_proof(base, rvas, orig_ped, true);
     let hover = [anchor_pos[0], anchor_pos[1], anchor_pos[2] + 45.0];
     let _ = teleport_entity_native(base, rvas, orig_ped, hover, None, true);
@@ -20586,7 +20581,7 @@ fn apply_hair_color_direct_to_ped(
     }
     let resolve_dc: extern "system" fn(u32) -> u64 =
         unsafe { std::mem::transmute((base + rvas.fn_resolve_metaped_draw_comp) as usize) };
-    let apply_dc: extern "system" fn(u64, *const HairMaterialState, *const [u32; 4]) =
+    let apply_dc: extern "system" fn(u64, *const HairMaterialState, *const Align16U32x4) =
         unsafe { std::mem::transmute((base + rvas.fn_apply_hair_color_to_draw_comp) as usize) };
 
     let mut recolored = 0usize;
@@ -20631,12 +20626,12 @@ fn apply_hair_color_direct_to_ped(
             } else {
                 reader.read::<u32>((draw_comp + 0x1f0) as usize).unwrap_or(0)
             };
-            let tint_vec = [
+            let tint_vec = Align16U32x4([
                 reader.read::<u32>((draw_comp + 0x1d8) as usize).unwrap_or(0),
                 reader.read::<u32>((draw_comp + 0x1dc) as usize).unwrap_or(0),
                 reader.read::<u32>((draw_comp + 0x1e0) as usize).unwrap_or(0),
                 reader.read::<u32>((draw_comp + 0x1e4) as usize).unwrap_or(0),
-            ];
+            ]);
             let existing_213 = reader.read::<u8>((draw_comp + 0x213) as usize).unwrap_or(0);
             let cat_slot = match cat {
                 0xA228_CC57 | 0x83A6_64E7 | 0x7C50_AD43 | 0x44D2_709F => cat,
@@ -21586,14 +21581,6 @@ fn compose_and_queue_bare_outfit_for_ped_ex(
         unsafe { std::mem::transmute((base + rvas.fn_metaped_composer_add_item) as usize) };
     let finalize: extern "system" fn(u64) -> u8 =
         unsafe { std::mem::transmute((base + rvas.fn_metaped_composer_finalize) as usize) };
-    let req_stream: extern "system" fn(
-        *mut [u8; 32],
-        *const [u8; 12],
-        u8,
-        *const [u8; 16],
-        *const [u8; 32],
-        *const [u8; 32],
-    ) = unsafe { std::mem::transmute((base + rvas.fn_request_metaped_handle_stream) as usize) };
 
     // Snapshot the ped's active outfit hashes BEFORE touching any composed state (`#882` Root Cause A),
     // so `0xb28c2b3f`/`0xfb2426fc` skin-tone maps and `0x37192355`+`0xae947435` overlay opacity maps
@@ -21836,10 +21823,7 @@ fn compose_and_queue_bare_outfit_for_ped_ex(
             // `#38` Pt 2: Start at full native `0x0f` (`LOD0..3`) matching `metaped_set_handle_lod_mask`
             // (`0x03997e50`) so walking/distant NPCs never lose stripped meshes at LOD2/3!
             composed_h12[0x0a] = 0x0f;
-            let mut req_out = [0u8; 32];
-            let zero16 = [0u8; 16];
-            let zero32 = [0u8; 32];
-            req_stream(&mut req_out, &composed_h12, 1, &zero16, &zero32, &zero32);
+            load_outfit(base, rvas, &composed_h12); // Leonida: on sixteen bytes what the title reads so (`leonida_outfit.rs`).
             let _ = trainer::safe_write::<u8>((entry + 0x7d) as usize, 1);
         }
     }
@@ -24282,27 +24266,6 @@ fn write_entity_matrix_3d_safe(
 }
 
 /// REAL native collision toggle (`fn_set_entity_collision` `0x020833e0`, fixing legacy freeze bug!).
-fn apply_entity_collision_native(base: u64, rvas: &RvaTable, ent: u64, enable: bool) {
-    if ent <= 0x10000 || rvas.fn_set_entity_collision == 0 {
-        return;
-    }
-    let set_col: extern "system" fn(u64, u8, u8, u8) =
-        unsafe { std::mem::transmute((base + rvas.fn_set_entity_collision) as usize) };
-    set_col(ent, u8::from(enable), 1, 1);
-}
-
-fn apply_entity_visible_native(base: u64, rvas: &RvaTable, ent: u64, visible: bool) {
-    // Leonida: no wagon the title cannot follow to the first of its train (`leonida_removal.rs`).
-    if ent <= 0x10000 || rvas.fn_entity_set_visible == 0 || !sight_can_change(base, rvas, ent) {
-        return;
-    }
-    if let Some(sh) = get_entity_script_handle(base, rvas, ent) {
-        let set_vis: extern "system" fn(*const trainer::ScriptHandle, u8) =
-            unsafe { std::mem::transmute((base + rvas.fn_entity_set_visible) as usize) };
-        set_vis(&sh, u8::from(visible));
-    }
-}
-
 fn apply_entity_fireproof_native(base: u64, rvas: &RvaTable, ent: u64, fireproof: bool) {
     if ent <= 0x10000 || rvas.fn_set_damage_proof_comp_flag == 0 {
         return;
@@ -24312,6 +24275,7 @@ fn apply_entity_fireproof_native(base: u64, rvas: &RvaTable, ent: u64, fireproof
         set_harm(base, rvas, ent, 1 << 1, true);
         return;
     }
+    is_done_now(rvas, ent, Later::Harm { bits: 1 << 1, on: false });
     let comp = if rvas.fn_get_damage_proof_comp != 0
         && let Some(eid) = trainer::safe_read::<u32>((ent + rvas.ped_entity_id) as usize)
         && eid != 0
@@ -25442,7 +25406,8 @@ fn convert_ped_to_zombie(
     player: u64,
     apply_damage_pack: bool,
 ) {
-    if npc < 0x10000 || npc == player {
+    if npc < 0x10000 || npc == player || !can_be_given_parts(base, rvas, npc) // Leonida: as above.
+    {
         return;
     }
     remove_ped_weapons_any(base, rvas, npc);
@@ -27427,11 +27392,11 @@ fn remove_all_weapons_from_ped(base: u64, rvas: &RvaTable, ped: u64) -> bool {
                     rem_wep(inv + 0x190, &mut item_tx, *item_ptr, reason);
                 }
                 if item_tx == 0 && rvas.fn_inv_remove_item_by_guid != 0 {
-                    let rem_guid: extern "system" fn(u64, *mut u32, *const [u64; 2], i64, u32) =
+                    let rem_guid: extern "system" fn(u64, *mut u32, *const Align16U64x2, i64, u32) =
                         unsafe {
                             std::mem::transmute((base + rvas.fn_inv_remove_item_by_guid) as usize)
                         };
-                    rem_guid(inv, &mut item_tx, guid, 1, reason);
+                    rem_guid(inv, &mut item_tx, &Align16U64x2(*guid), 1, reason);
                 }
                 if item_tx != 0 {
                     removed_any = true;
@@ -28216,7 +28181,9 @@ fn bypass_vehicle_immobilizer_ex(
                 0
             };
             let state_locked = (flags60 & 0x38) != 0 || (flags60 & 7) >= 2;
-            let door_is_locked = bitset20 != 0 || state_locked;
+            // Leonida: what is read of its state here is the siren, and to open that lock turned it off (`leonida_sirens.rs`).
+            let sounds = flags60 & u32::from(SIREN_SOUND) != 0;
+            let door_is_locked = !sounds && (bitset20 != 0 || state_locked);
 
             if door_is_locked {
                 if rvas.fn_veh_set_doors_locked_direct != 0 {
@@ -28956,6 +28923,7 @@ fn cancel_pending_ghost_preview_jobs(base: u64, rvas: &RvaTable) {
 /// Safely destroys a non-player `CVehicle*` if still live in `vehicle_pool`, preferring the
 /// serialized engine `fn_delete_vehicle_helper` (`DELETE_VEHICLE` queue, zero `CVehicleFactory`
 /// ring-buffer race!) before falling back to `fn_destroy_entity`.
+#[track_caller]
 fn destroy_vehicle_safe(base: u64, rvas: &RvaTable, veh: u64) -> bool {
     if veh <= 0x10000
         || (rvas.fn_delete_vehicle_helper == 0 && rvas.fn_destroy_entity == 0)
@@ -28973,6 +28941,7 @@ fn destroy_vehicle_safe(base: u64, rvas: &RvaTable, veh: u64) -> bool {
     if !may_be_taken(base, rvas, veh, entity_number(rvas, veh)) {
         return false;
     }
+    note_we_ask(&[(veh, entity_number(rvas, veh))]);
     let _ = call_damage_proof(base, rvas, veh, false);
     if rvas.fn_delete_vehicle_helper != 0 {
         let del_veh: extern "system" fn(u64) =
@@ -29065,12 +29034,7 @@ fn apply_ghost_preview_vehicle(base: u64, rvas: &RvaTable, veh: u64, hash64: u64
         let _ = teleport_entity_native(base, rvas, veh, hover_pos, Some((rot_right, rot_fwd)), true);
     }
     // 2. Disable collision while keeping physics transform handle (`keep_physics = 1`) so per-tick spins update cleanly!
-    if rvas.fn_set_entity_collision != 0 {
-        // SAFETY: verified 4-arg `CEntity::SetCollision(entity, toggle=0, keep_physics=1, record=1)`.
-        let set_col: extern "system" fn(u64, u8, u8, u8) =
-            unsafe { std::mem::transmute((base + rvas.fn_set_entity_collision) as usize) };
-        set_col(veh, 0, 1, 1);
-    }
+    apply_entity_collision_native(base, rvas, veh, false); // Leonida: (`leonida_whole.rs`).
     // 3. Freeze physics so it hovers cleanly without dropping.
     if rvas.fn_phys_freeze != 0 {
         let freeze: extern "system" fn(u64) =
@@ -29085,11 +29049,7 @@ fn apply_ghost_preview_vehicle(base: u64, rvas: &RvaTable, veh: u64, hash64: u64
             };
             set_grav(&vh, 0);
         }
-        if rvas.fn_veh_set_lock_flag != 0 {
-            let set_lock: extern "system" fn(*const trainer::ScriptHandle, u32) =
-                unsafe { std::mem::transmute((base + rvas.fn_veh_set_lock_flag) as usize) };
-            set_lock(&vh, u32::from(veh_lock_flag_arg(true)));
-        }
+        lock_vehicle(base, rvas, veh, true); // Leonida: (`leonida_whole.rs`).
     }
     // 5. Crisp translucent ghost alpha (`160 / 255`).
     apply_entity_alpha_value(base, rvas, veh, 160);
@@ -30913,16 +30873,23 @@ fn unlock_local_passenger_knockoff(base: u64, rvas: &RvaTable, local_ped: u64) {
         && (LOOP_MASK.load(Ordering::Relaxed) & LOOP_SEATBELT) == 0
         && rvas.fn_set_ped_can_be_knocked_off_vehicle != 0
     {
-        let set_ko: extern "system" fn(u64, u32) = unsafe {
-            std::mem::transmute((base + rvas.fn_set_ped_can_be_knocked_off_vehicle) as usize)
-        };
-        set_ko(local_ped, 0);
+        holds_on(base, rvas, local_ped, false); // Leonida: (`leonida_whole.rs`).
+    }
+}
+
+/// Leonida: what keeps a friend's passenger in their seat and on their feet is taken off, at a session's end as when they
+/// get out: one that ended on board left the player never to fall again.
+fn unfasten_local_passenger(base: u64, rvas: &RvaTable, local_ped: u64) {
+    let loops = LOOP_MASK.load(Ordering::Relaxed);
+    if local_ped > 0x10000 && COOP_PASSENGER_SEATBELT_ENGAGED.swap(false, Ordering::AcqRel) && loops & LOOP_SEATBELT == 0 {
+        apply_seatbelt(base, rvas, false, loops);
     }
 }
 
 /// Clears all Co-Op edge-change caches cleanly on leave OR `RoomNotFound` auto-disconnect.
 fn clear_all_coop_runtime_caches(base: u64, rvas: &RvaTable, local_ped: u64) {
     unlock_local_passenger_knockoff(base, rvas, local_ped);
+    unfasten_local_passenger(base, rvas, local_ped);
     COOP_TRANSITION_SETTLE_TICKS.store(0, Ordering::Relaxed);
     COOP_TRANSITION_PINS_RELEASED.store(false, Ordering::Release);
     release_coop_weather(base, rvas);
@@ -31251,6 +31218,7 @@ fn purge_what_was_noted_of(ptrs: &[u64]) {
 
 /// Leonida: takes away what the title made for the session among `ptrs`, and nothing else: a vehicle of this world that
 /// a player had borrowed, or a character of its own that a player stood for, stays (`leonida_made.rs`).
+#[track_caller]
 fn despawn_coop_entities(
     base: u64,
     rvas: &RvaTable,
@@ -31271,6 +31239,7 @@ fn despawn_coop_entities(
 /// (serialized engine `DELETE_VEHICLE` queue, zero `CVehicleFactory` ring-buffer race!) and `CPed*`
 /// via `fn_destroy_ped_deferred(ped)`, and NEVER touches `local_ped` or `local_veh`!
 /// Leonida: whatever it is given: for the session's own see [`despawn_coop_entities`].
+#[track_caller]
 fn despawn_any_entities(
     base: u64,
     rvas: &RvaTable,
@@ -31294,6 +31263,7 @@ fn despawn_any_entities(
     }
     // Leonida: a vehicle on its way out already, or that the title could not take, is not touched (`leonida_removal.rs`).
     let numbered = that_can_go(base, rvas, ptrs);
+    note_we_ask(&numbered);
     let clear_tasks: Option<extern "system" fn(u64)> = (rvas.fn_clear_ped_tasks != 0).then(|| {
         unsafe { std::mem::transmute((base + rvas.fn_clear_ped_tasks) as usize) }
     });
@@ -31308,6 +31278,11 @@ fn despawn_any_entities(
     // of a vehicle being destroyed; NEVER destroy a vehicle while `local_ped` is seated or mid-exit!
     let mut skip_destroy_vehs: Vec<u64> = Vec::new();
     for &(ptr, number) in &numbered {
+        // Leonida: one made for the session that the player is in goes once they are out of it (`leonida_way_out.rs`):
+        // nobody asked for it again, and it stood there until the game was closed.
+        if ptr == local_veh && made_here(rvas, ptr) {
+            is_taken_later(ptr, number);
+        }
         if ptr <= 0x10000
             || ptr == local_ped
             || ptr == local_veh
@@ -31363,6 +31338,9 @@ fn despawn_any_entities(
                 detach_ped_from_vehicle(base, rvas, local_ped);
                 if !skip_destroy_vehs.contains(&ptr) {
                     skip_destroy_vehs.push(ptr);
+                }
+                if made_here(rvas, ptr) {
+                    is_taken_later(ptr, number); // Leonida: as above.
                 }
             }
             for &peer_ped in active_peer_peds {
@@ -32302,7 +32280,8 @@ fn read_veh_damage_snapshot(
                 if trainer::safe_read::<u8>((lc + hb_off) as usize).unwrap_or(0) != 0 {
                     lights_mask |= crate::coop::VEH_LIGHT_ON_HIGHBEAMS;
                 }
-                if (trainer::safe_read::<u8>((lc + brk_off) as usize).unwrap_or(0) & 0x02) != 0 {
+                // Leonida: that mark is no foot on the brake (`leonida_controls.rs`).
+                if !brake_lamps_are_the_titles() && (trainer::safe_read::<u8>((lc + brk_off) as usize).unwrap_or(0) & 0x02) != 0 {
                     lights_mask |= crate::coop::VEH_LIGHT_ON_BRAKES;
                 }
             }
@@ -32450,6 +32429,7 @@ fn apply_remote_veh_damage_snapshot(
             set_fb(veh, u8::from(hb_on));
         }
         if (ldiff & crate::coop::VEH_LIGHT_ON_BRAKES) != 0
+            && !brake_lamps_are_the_titles() // Leonida.
             && rvas.fn_get_veh_lights_comp != 0
             && rvas.fn_veh_set_brake_lights != 0
         {
@@ -32599,14 +32579,13 @@ fn read_local_veh_controls_and_flags(base: u64, rvas: &RvaTable, veh: u64) -> (f
             headlights = trainer::safe_read::<u8>((lc + hl_off) as usize).unwrap_or(0) != 0
                 || trainer::safe_read::<u8>((lc + frc_off) as usize).unwrap_or(0) != 0;
             highbeams = trainer::safe_read::<u8>((lc + hb_off) as usize).unwrap_or(0) != 0;
-            if (trainer::safe_read::<u8>((lc + brk_off) as usize).unwrap_or(0) & 0x02) != 0 {
+            // Leonida: nor is it here.
+            if !brake_lamps_are_the_titles() && (trainer::safe_read::<u8>((lc + brk_off) as usize).unwrap_or(0) & 0x02) != 0 {
                 brake_lights = true;
             }
         }
     }
-    if rvas.veh_siren_flags != 0 {
-        siren = (trainer::safe_read::<u32>((veh + rvas.veh_siren_flags) as usize).unwrap_or(0) & 0x01) != 0;
-    }
+    siren |= siren_is_on(base, rvas, veh); // Leonida: by its own part (`leonida_sirens.rs`).
     let veh_h_opt = get_entity_script_handle(base, rvas, veh);
     if !siren
         && rvas.fn_veh_is_siren_on != 0
@@ -32833,6 +32812,7 @@ fn apply_remote_veh_controls_and_flags(
                 }
             }
             if (changed & crate::coop::VEH_FLAG_BRAKE_LIGHTS) != 0
+                && !brake_lamps_are_the_titles() // Leonida: the brake is written above.
                 && rvas.fn_veh_set_brake_lights != 0
             {
                 let brk = u8::from((veh_flags & crate::coop::VEH_FLAG_BRAKE_LIGHTS) != 0);
@@ -34303,8 +34283,7 @@ fn ensure_coop_remote_donor_streamed(
             let is_loaded: extern "system" fn(*const StreamReq24) -> u8 =
                 unsafe { std::mem::transmute((base + rvas.fn_is_stream_req_loaded) as usize) };
             let loaded = is_loaded(req.as_ref() as *const StreamReq24) != 0;
-            if !loaded && pin.ticks_left > 0 {
-                pin.ticks_left = pin.ticks_left.saturating_sub(1);
+            if !loaded && hook_monotonic_ms() < pin.until_ms {
                 return false;
             }
             if loaded && !pin.look_resolved {
@@ -34318,11 +34297,6 @@ fn ensure_coop_remote_donor_streamed(
                         req.look = resolved;
                     }
                 }
-                if rvas.fn_pin_outfit_record != 0 && req.look.look_id != 0 {
-                    let pin_fn: extern "system" fn(*const Appearance12) =
-                        unsafe { std::mem::transmute((base + rvas.fn_pin_outfit_record) as usize) };
-                    pin_fn(&req.look);
-                }
                 pin.look_resolved = true;
             }
             return true;
@@ -34330,8 +34304,7 @@ fn ensure_coop_remote_donor_streamed(
         if pin.fallback_tok != 0 && rvas.fn_has_model_loaded != 0 {
             let has_loaded: extern "system" fn(*const u32) -> u8 =
                 unsafe { std::mem::transmute((base + rvas.fn_has_model_loaded) as usize) };
-            if has_loaded(&pin.fallback_tok) == 0 && pin.ticks_left > 0 {
-                pin.ticks_left = pin.ticks_left.saturating_sub(1);
+            if has_loaded(&pin.fallback_tok) == 0 && hook_monotonic_ms() < pin.until_ms {
                 return false;
             }
         }
@@ -34369,7 +34342,7 @@ fn ensure_coop_remote_donor_streamed(
             u8,
             u8,
             u8,
-            *mut [u8; 16],
+            *mut Align16Bytes,
         ) = unsafe { std::mem::transmute((base + rvas.fn_request_model_and_look_async) as usize) };
         req_async(
             req.as_mut() as *mut StreamReq24,
@@ -34379,13 +34352,10 @@ fn ensure_coop_remote_donor_streamed(
             1,
             1,
             1,
-            &mut out_16.0,
+            &mut out_16,
         );
-        if rvas.fn_pin_outfit_record != 0 {
-            let pin_fn: extern "system" fn(*const Appearance12) =
-                unsafe { std::mem::transmute((base + rvas.fn_pin_outfit_record) as usize) };
-            pin_fn(&donor_look);
-        }
+        // Leonida: and that is all. Here the title was made to load it at once, with everything else that was asked for,
+        // while the game stood still (`leonida_donor.rs`).
         if rvas.fn_is_stream_req_loaded != 0 {
             let is_loaded: extern "system" fn(*const StreamReq24) -> u8 =
                 unsafe { std::mem::transmute((base + rvas.fn_is_stream_req_loaded) as usize) };
@@ -34399,11 +34369,6 @@ fn ensure_coop_remote_donor_streamed(
                     if resolved.look_id != 0 {
                         req.look = resolved;
                     }
-                }
-                if rvas.fn_pin_outfit_record != 0 && req.look.look_id != 0 {
-                    let pin_fn: extern "system" fn(*const Appearance12) =
-                        unsafe { std::mem::transmute((base + rvas.fn_pin_outfit_record) as usize) };
-                    pin_fn(&req.look);
                 }
                 look_resolved = true;
             } else {
@@ -34450,7 +34415,7 @@ fn ensure_coop_remote_donor_streamed(
             fallback_tok,
             look_req,
             look_resolved,
-            ticks_left: 90,
+            until_ms: hook_monotonic_ms() + DONOR_AWAITED_MS,
         });
         drop(pins);
         for mut tok in old_toks {
@@ -35098,9 +35063,9 @@ fn resolve_entity_bone_world_pos(
         return None;
     }
     let mut out_mtx = Align16Mat34([0.0; 16]);
-    let get_mtx: extern "system" fn(u64, i32, *mut [f32; 16]) =
+    let get_mtx: extern "system" fn(u64, i32, *mut Align16Mat34) =
         unsafe { std::mem::transmute((base + rvas.fn_skel_get_bone_obj_mtx) as usize) };
-    get_mtx(skel, bone_idx, &mut out_mtx.0);
+    get_mtx(skel, bone_idx, &mut out_mtx);
     let lx = out_mtx.0[12];
     let ly = out_mtx.0[13];
     let lz = out_mtx.0[14];
@@ -35446,7 +35411,7 @@ fn apply_network_damage_to_ped(
     // Pass `create = 1` (matching proven `apply_ped_health_damage`) so NPCs with lazily-allocated
     // vitals components initialize cleanly on first hit; gate strictly on `cur > 0.0` because
     // `[hc + 0x44]` holds the highest ALIVE segment index (nonzero on every living ped!).
-    let hc = get_hc(target_ped, 1);
+    let hc = get_hc(target_ped, makes_their_health(base, rvas, target_ped)); // Leonida.
     if hc <= 0x10000 {
         return false;
     }
@@ -36380,9 +36345,7 @@ fn take_own_streets_away(
         if !own_car_goes(dist, at, &wanted) || is_mission_entity(base, rvas, vp) || stays_with_the_guest(base, rvas, vp) {
             continue;
         }
-        let is_cop_veh = (rvas.veh_siren_flags != 0
-            && (trainer::safe_read::<u32>((vp + rvas.veh_siren_flags) as usize).unwrap_or(0) & 0x01)
-                != 0)
+        let is_cop_veh = siren_is_on(base, rvas, vp) // Leonida.
             || read_veh_driver_ped_safe(base, rvas, vp)
                 .is_some_and(|drv| is_law_or_emergency_driver(base, rvas, vp, drv));
         if should_exempt_police_from_ambient_cull(wanted_level, is_cop_veh) {
@@ -36719,6 +36682,9 @@ fn move_coop_vehicle_with_correction(
 ) -> bool {
     if veh_ptr <= 0x10000 || !trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, veh_ptr) {
         return false;
+    }
+    if its_body_leads_nowhere(rvas, veh_ptr) {
+        return false; // Leonida.
     }
     let (right, fwd_v, up_v) = crate::coop::quat_to_basis_axes(eval.rot_quat);
     let Some((cur_right, cur_fwd, cur_up, cur_pos)) = trainer::read_entity_basis_and_pos(veh_ptr, rvas) else {
@@ -37591,9 +37557,9 @@ fn request_coop_peer_vehicle_spawn(
         empty_the_place(base, rvas, pos, heading_deg);
     }
     let mut params = VehCreationParams::default();
-    let ctor: extern "system" fn(*mut u8) -> *mut u8 =
+    let ctor: extern "system" fn(*mut VehCreationParams) -> *mut u8 =
         unsafe { std::mem::transmute((base + rvas.fn_veh_params_ctor) as usize) };
-    let _ = ctor(params.0.as_mut_ptr());
+    let _ = ctor(&mut params);
     if !populate_coop_veh_params_3d(
         &mut params,
         rvas,
@@ -37610,19 +37576,19 @@ fn request_coop_peer_vehicle_spawn(
     }
 
     let peer_ctx: u64 = peer_id;
-    let cb_ok: [u64; 4] = [
+    let cb_ok = AlignedZero32([
         &peer_ctx as *const u64 as u64,
         coop_on_veh_spawned as *const () as usize as u64,
         coop_copy_u64_ctx as *const () as usize as u64,
         coop_noop_cb as *const () as usize as u64,
-    ];
-    let cb_fail: [u64; 4] = [
+    ]);
+    let cb_fail = AlignedZero32([
         &peer_ctx as *const u64 as u64,
         coop_on_veh_failed as *const () as usize as u64,
         coop_copy_u64_ctx as *const () as usize as u64,
         coop_noop_cb as *const () as usize as u64,
-    ];
-    let cb_3: [u64; 4] = [0u64; 4];
+    ]);
+    let cb_3 = TitleCallback::default();
     if let Ok(mut inf) = COOP_VEH_INFLIGHT_MAP.lock() {
         inf.retain(|&(pid, _, t)| pid != peer_id && tick.saturating_sub(t) < 240);
         inf.push((peer_id, veh_model_hash64, tick));
@@ -37630,9 +37596,9 @@ fn request_coop_peer_vehicle_spawn(
     COOP_VEH_INFLIGHT_PEER.store(peer_id, Ordering::Release);
     COOP_VEH_INFLIGHT_TICK.store(tick, Ordering::Relaxed);
     COOP_DIAG_VEH_REQ.fetch_add(1, Ordering::Relaxed);
-    let create_async: extern "system" fn(*const [u64; 4], *const [u64; 4], *const u8, *const [u64; 4]) -> i32 =
+    let create_async: extern "system" fn(*const TitleCallback, *const TitleCallback, *const VehCreationParams, *const TitleCallback) -> i32 =
         unsafe { std::mem::transmute((base + rvas.rainbo_veh_orig_target) as usize) };
-    let req_id = create_async(&cb_ok, &cb_fail, params.0.as_ptr(), &cb_3);
+    let req_id = create_async(&cb_ok, &cb_fail, &params, &cb_3);
     #[cfg(feature = "live-verify")]
     if !is_world_sync {
         log_veh_spawn_breadcrumb(&format!(
@@ -38928,6 +38894,9 @@ fn drive_coop_peer_ped_locomotion(
     if ped_ptr <= 0x10000 || !trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, ped_ptr) {
         return false;
     }
+    if its_body_leads_nowhere(rvas, ped_ptr) {
+        return false; // Leonida.
+    }
     // Wave 10 (`#1277` §3): Seated Ped Lock (`CanBlend == false`!) — NEVER fight parent vehicle seat!
     if read_ped_vehicle_ptr(base, rvas, ped_ptr).is_some() {
         return false;
@@ -39517,10 +39486,10 @@ fn drive_coop_peer_ped_locomotion(
                 #[repr(C, align(16))]
                 struct AlignedVec4([f32; 4]);
                 let pt = AlignedVec4([lead_pos[0], lead_pos[1], lead_pos[2], 0.0]);
-                let go_s: extern "system" fn(*const trainer::ScriptHandle, f32, *const [f32; 4], u8, u8) = unsafe {
+                let go_s: extern "system" fn(*const trainer::ScriptHandle, f32, *const AlignedVec4, u8, u8) = unsafe {
                     std::mem::transmute((base + rvas.fn_task_go_to_coord_simple) as usize)
                 };
-                go_s(&ped_h, eff_blend, &pt.0, 0, 0);
+                go_s(&ped_h, eff_blend, &pt, 0, 0);
                 COOP_DIAG_LOCO_CALLS.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -39644,10 +39613,10 @@ fn drive_coop_peer_ped_locomotion(
                 #[repr(C, align(16))]
                 struct AlignedVec4([f32; 4]);
                 let pt = AlignedVec4([target_pos[0], target_pos[1], target_pos[2], 0.0]);
-                let go_s: extern "system" fn(*const trainer::ScriptHandle, f32, *const [f32; 4], u8, u8) = unsafe {
+                let go_s: extern "system" fn(*const trainer::ScriptHandle, f32, *const AlignedVec4, u8, u8) = unsafe {
                     std::mem::transmute((base + rvas.fn_task_go_to_coord_simple) as usize)
                 };
-                go_s(&ped_h, 1.0, &pt.0, 0, 0);
+                go_s(&ped_h, 1.0, &pt, 0, 0);
                 COOP_DIAG_LOCO_CALLS.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -39850,7 +39819,7 @@ fn drive_world_sync_npc_locomotion(
     // `v4.2.7` Swimming NPC Anti-Lag Guard: never spam ground-nav `TASK_GO_STRAIGHT_TO_COORD` in water!
     if read_ped_swimming_active(base, rvas, ped_ptr) {
         if let Ok(mut loco) = COOP_WS_NPC_LOCO_STATE.try_lock()
-            && let Some(entry) = loco.iter_mut().find(|e| e.peer_id == net_id)
+            && let Some(entry) = stride_of(&mut loco, net_id) // Leonida: (`leonida_strides.rs`).
             && entry.was_moving
         {
             entry.was_moving = false;
@@ -39876,11 +39845,7 @@ fn drive_world_sync_npc_locomotion(
     let (prev_tier, was_moving) = COOP_WS_NPC_LOCO_STATE
         .try_lock()
         .ok()
-        .and_then(|v| {
-            v.iter()
-                .find(|e| e.peer_id == net_id)
-                .map(|e| (e.last_blend_tier, e.was_moving))
-        })
+        .and_then(|mut v| stride_of(&mut v, net_id).map(|e| (e.last_blend_tier, e.was_moving))) // Leonida.
         .unwrap_or((0, false));
     let (desired_blend, blend_tier) =
         quantize_coop_ped_move_blend(0, horiz_speed, dist, false, false, prev_tier);
@@ -39912,7 +39877,7 @@ fn drive_world_sync_npc_locomotion(
         let mut should_issue = false;
         let mut tier_changed = false;
         if let Ok(mut loco) = COOP_WS_NPC_LOCO_STATE.try_lock() {
-            if let Some(entry) = loco.iter_mut().find(|e| e.peer_id == net_id) {
+            if let Some(entry) = stride_of(&mut loco, net_id) { // Leonida.
                 let ped_to_goal_d2 = (entry.goal_pos[0] - cur_pos[0]).powi(2)
                     + (entry.goal_pos[1] - cur_pos[1]).powi(2);
                 let elapsed_ms = now_inst.saturating_duration_since(entry.last_dispatch).as_millis() as u64;
@@ -39932,10 +39897,7 @@ fn drive_world_sync_npc_locomotion(
                     should_issue = true;
                 }
             } else {
-                if loco.len() >= 96 {
-                    loco.remove(0);
-                }
-                loco.push(CoopPeerLocoEntry {
+                keep_stride(&mut loco, CoopPeerLocoEntry { // Leonida: there was room for 96 of them.
                     peer_id: net_id,
                     goal_pos: lead_pos,
                     last_dispatch: now_inst,
@@ -39986,10 +39948,10 @@ fn drive_world_sync_npc_locomotion(
                 #[repr(C, align(16))]
                 struct AlignedVec4([f32; 4]);
                 let pt = AlignedVec4([lead_pos[0], lead_pos[1], lead_pos[2], 0.0]);
-                let go_s: extern "system" fn(*const trainer::ScriptHandle, f32, *const [f32; 4], u8, u8) = unsafe {
+                let go_s: extern "system" fn(*const trainer::ScriptHandle, f32, *const AlignedVec4, u8, u8) = unsafe {
                     std::mem::transmute((base + rvas.fn_task_go_to_coord_simple) as usize)
                 };
-                go_s(&ped_h, eff_blend, &pt.0, 0, 0);
+                go_s(&ped_h, eff_blend, &pt, 0, 0);
             }
         }
         if ((should_issue && !used_real_go) || (!should_issue && tier_changed))
@@ -40020,7 +39982,7 @@ fn drive_world_sync_npc_locomotion(
         return true;
     }
     if let Ok(mut loco) = COOP_WS_NPC_LOCO_STATE.try_lock()
-        && let Some(entry) = loco.iter_mut().find(|e| e.peer_id == net_id)
+        && let Some(entry) = stride_of(&mut loco, net_id) // Leonida.
         && entry.was_moving
     {
         entry.was_moving = false;
@@ -40121,6 +40083,10 @@ fn move_coop_entity_smooth_3d(
     dt_s: f32,
 ) -> bool {
     if ent_ptr <= 0x10000 || !trainer::is_entity_live_in_pool(base, rvas, pool_rva, ent_ptr) {
+        return false;
+    }
+    // Leonida: nor one whose body leads nowhere, which the title follows as it is put somewhere (`leonida_streets.rs`).
+    if its_body_leads_nowhere(rvas, ent_ptr) {
         return false;
     }
     let is_veh = pool_rva == rvas.vehicle_pool;
@@ -40478,13 +40444,13 @@ fn sync_coop_peer_weapon(base: u64, rvas: &RvaTable, peer_ped: u64, weapon_hash:
     {
         return None;
     }
+    // Leonida: who is not all there is asked again a little later, as who has not got it yet is (`leonida_whole.rs`).
+    let When::Now(whole) = when(base, rvas, peer_ped) else { return None };
     if weapon_hash == 0
         || (rvas.weapon_unarmed_human != 0 && weapon_hash == rvas.weapon_unarmed_human)
     {
         if rvas.fn_equip_ped_weapon != 0 && rvas.weapon_unarmed_human != 0 {
-            let equip: extern "system" fn(u64, u32, u8, i32, u8, u8, u32) =
-                unsafe { std::mem::transmute((base + rvas.fn_equip_ped_weapon) as usize) };
-            equip(peer_ped, rvas.weapon_unarmed_human, 1, 0, 0, 1, 0);
+            puts_in_hand(base, rvas, whole, rvas.weapon_unarmed_human, 0); // Leonida: (`leonida_whole.rs`).
         }
         return Some(weapon_hash);
     }
@@ -40500,9 +40466,7 @@ fn sync_coop_peer_weapon(base: u64, rvas: &RvaTable, peer_ped: u64, weapon_hash:
     //    again, whose `add_weapon_via_wep_inv` `bRemoveIfPresent=1` would remove the weapon!).
     if has_ped_got_weapon_native(base, rvas, peer_ped, weapon_hash) {
         if rvas.fn_equip_ped_weapon != 0 {
-            let equip: extern "system" fn(u64, u32, u8, i32, u8, u8, u32) =
-                unsafe { std::mem::transmute((base + rvas.fn_equip_ped_weapon) as usize) };
-            equip(peer_ped, weapon_hash, 1, 0, 0, 1, 0);
+            puts_in_hand(base, rvas, whole, weapon_hash, 0); // Leonida: (`leonida_whole.rs`).
         }
         disable_remote_ped_weapon_flashlight(base, rvas, peer_ped);
         if let Ok(mut wg) = COOP_PEER_WEP_GRANT_SENT.try_lock() {
@@ -40533,9 +40497,7 @@ fn sync_coop_peer_weapon(base: u64, rvas: &RvaTable, peer_ped: u64, weapon_hash:
     }
     if has_ped_got_weapon_native(base, rvas, peer_ped, weapon_hash) {
         if rvas.fn_equip_ped_weapon != 0 {
-            let equip: extern "system" fn(u64, u32, u8, i32, u8, u8, u32) =
-                unsafe { std::mem::transmute((base + rvas.fn_equip_ped_weapon) as usize) };
-            equip(peer_ped, weapon_hash, 1, 0, 0, 1, 0);
+            puts_in_hand(base, rvas, whole, weapon_hash, 0); // Leonida: (`leonida_whole.rs`).
         }
         disable_remote_ped_weapon_flashlight(base, rvas, peer_ped);
         if let Ok(mut wg) = COOP_PEER_WEP_GRANT_SENT.try_lock() {
@@ -40979,7 +40941,7 @@ fn spawn_coop_peer_ped_ex(
             crate::creation::Rank::Player
         },
     };
-    let new_ped = match crate::creation::poll(order) {
+    let new_ped = match made_for(base, rvas, order) {
         crate::creation::Poll::Ready { entity, .. } => entity,
         crate::creation::Poll::Pending => return 0,
     };
@@ -41009,7 +40971,10 @@ fn spawn_coop_peer_ped_ex(
     } else {
         0
     };
-    let (mp_comp, applied_oh) = if ped_has_metaped(base, rvas, new_ped) {
+    // Leonida: one of the host's whose outfit has no key keeps the one it was made in until the host's is put together
+    // (`leonida_clothes.rs`): another one was drawn by chance here.
+    let as_made = is_world_sync && preferred_outfit_hash == 0 && keeps_what_they_have(base, rvas, new_ped);
+    let (mp_comp, applied_oh) = if !as_made && ped_has_metaped(base, rvas, new_ped) {
         apply_metaped_outfit_for_ped(base, rvas, new_ped, preferred_oh)
     } else {
         (0, 0)
@@ -41161,7 +41126,7 @@ fn read_veh_driver_ped_safe(base: u64, rvas: &RvaTable, veh: u64) -> Option<u64>
 }
 
 /// Returns `true` when a synced vehicle's driver is law enforcement / emergency personnel.
-fn is_law_or_emergency_driver(_base: u64, rvas: &RvaTable, veh: u64, drv_ped: u64) -> bool {
+fn is_law_or_emergency_driver(base: u64, rvas: &RvaTable, veh: u64, drv_ped: u64) -> bool {
     let m = read_entity_model_hash64(drv_ped);
     if m != 0
         && crate::names::lookup_ped(m).is_some_and(|e| {
@@ -41170,12 +41135,7 @@ fn is_law_or_emergency_driver(_base: u64, rvas: &RvaTable, veh: u64, drv_ped: u6
     {
         return true;
     }
-    if rvas.veh_siren_flags != 0
-        && (trainer::safe_read::<u32>((veh + rvas.veh_siren_flags) as usize).unwrap_or(0) & 0x01) != 0
-    {
-        return true;
-    }
-    false
+    siren_is_on(base, rvas, veh) // Leonida.
 }
 
 /// Picks an already-loaded ambient civilian or law-enforcement ped model for seating inside Host-synced
@@ -42410,13 +42370,20 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         crate::coop::leonida_title_clock_is(ms.unwrap_or(0));
     }
     let mut actions = crate::coop::tick_network_and_peers(&local_frame);
+    // Leonida: another thread had the session for longer than this one waits, and nobody was read. With nobody in it, an update
+    // put down whom a friend carries and forgot who had each address: this one is left out.
+    if crate::coop::leonida_was_not_read() {
+        return;
+    }
     now_in("online: what the players ask of this game");
     crate::guard::keep(&mut actions); // Leonida: what no player may do to another's game.
+    hold_the_sky(base, rvas, &mut actions); // Leonida: not behind the loading screen (`leonida_give_back.rs`).
     take_shared(std::mem::take(&mut actions.shared));
     forget_what_another_has(
         rvas,
         actions.peers.iter_mut().map(|p| (p.peer_id, [&mut p.spawned_ped_ptr, &mut p.spawned_veh_ptr, &mut p.parked_veh_ptr])),
     );
+    hold_the_call(base, rvas, &mut actions, hook_monotonic_ms()); // Leonida: later, if it cannot be now (`leonida_together.rs`).
     remember_own(base, rvas, &actions);
     let tick_dt_s = clamp_coop_tick_dt_s(actions.tick_dt_s);
     // `v4.3.1` (`#1862` / `#1863` Bug #1): Suspend Co-Op entity/vehicle spawning, model streaming
@@ -42621,10 +42588,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         if (!COOP_LOCAL_PASSENGER_KNOCKOFF_LOCKED.swap(true, Ordering::AcqRel) || tick % 30 == 0)
             && rvas.fn_set_ped_can_be_knocked_off_vehicle != 0
         {
-            let set_ko: extern "system" fn(u64, u32) = unsafe {
-                std::mem::transmute((base + rvas.fn_set_ped_can_be_knocked_off_vehicle) as usize)
-            };
-            set_ko(ped, 1);
+            holds_on(base, rvas, ped, true); // Leonida: (`leonida_whole.rs`).
         }
         if let Some(target_station) = actions.synced_radio_station
             && let Ok(mut lr) = COOP_LOCKED_DRIVER_RADIO.try_lock()
@@ -42943,6 +42907,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     && read_ped_vehicle_ptr(base, rvas, peer.spawned_ped_ptr).is_some_and(|cv| {
                         cv != veh_ptr
                             && cv != local_veh
+                            && !is_to_be_anew(rvas, cv) // Leonida: `leonida_anew.rs`, so below.
                             && (eff_model == 0 || read_entity_model_hash64(cv) == eff_model)
                     }))
                 {
@@ -42955,6 +42920,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 //     in flight, despawn the duplicate and keep the existing vehicle!
                 if peer.spawned_veh_ptr > 0x10000
                     && peer.spawned_veh_ptr != veh_ptr
+                    && !is_to_be_anew(rvas, peer.spawned_veh_ptr) // Leonida.
                     && peer.spawned_veh_model == eff_model
                     && trainer::is_entity_live_in_pool(
                         base,
@@ -42981,6 +42947,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                         && cand_v != veh_ptr
                         && cand_v != local_veh
                         && !is_going(cand_v) // Leonida.
+                        && !is_to_be_anew(rvas, cand_v)
                         && trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, cand_v)
                         && (eff_model == 0 || read_entity_model_hash64(cand_v) == eff_model)
                         && !coop_vehicle_has_other_driver(
@@ -43042,9 +43009,11 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 if peer.spawned_veh_ptr > 0x10000
                     && peer.spawned_veh_ptr != veh_ptr
                     && !crate::coop::is_veh_ptr_claimed_by_other(peer.spawned_veh_ptr, peer.peer_id)
-                    && !COOP_ADOPTED_VEHS.try_lock().is_ok_and(|a| a.contains(&peer.spawned_veh_ptr))
+                    && (is_to_be_anew(rvas, peer.spawned_veh_ptr)
+                        || !COOP_ADOPTED_VEHS.try_lock().is_ok_and(|a| a.contains(&peer.spawned_veh_ptr)))
                 {
-                    note_proxy(peer.peer_id, "vehicle taken away", peer.spawned_veh_ptr, "its real model is here", spawn_dist);
+                    let why = if is_to_be_anew(rvas, peer.spawned_veh_ptr) { "a whole one is here" } else { "its real model is here" };
+                    note_proxy(peer.peer_id, "vehicle taken away", peer.spawned_veh_ptr, why, spawn_dist);
                     actions.despawn_entities.push(peer.spawned_veh_ptr);
                 }
                 note_proxy(peer.peer_id, "vehicle made", veh_ptr, "asked for", spawn_dist);
@@ -44560,7 +44529,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                                             (base + rvas.fn_get_ped_health_comp) as usize,
                                         )
                                     };
-                                    let hc = get_hc(p_ptr, 1);
+                                    let hc = get_hc(p_ptr, makes_their_health(base, rvas, p_ptr)); // Leonida.
                                     if hc > 0x10000 {
                                         let set_hp: extern "system" fn(u64, f32, u32) = unsafe {
                                             std::mem::transmute(
@@ -44583,7 +44552,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                                         (base + rvas.fn_get_ped_health_comp) as usize,
                                     )
                                 };
-                                let hc = get_hc(p_ptr, 1);
+                                let hc = get_hc(p_ptr, makes_their_health(base, rvas, p_ptr)); // Leonida.
                                 if hc > 0x10000 {
                                     let set_hp: extern "system" fn(u64, f32, u32) = unsafe {
                                         std::mem::transmute(
@@ -45161,20 +45130,14 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                         set_ped_config_flag(base, rvas, p_ptr, 47, true);
                     }
                     if rvas.fn_set_ped_can_be_knocked_off_vehicle != 0 {
-                        let set_ko: extern "system" fn(u64, u32) = unsafe {
-                            std::mem::transmute((base + rvas.fn_set_ped_can_be_knocked_off_vehicle) as usize)
-                        };
-                        set_ko(p_ptr, 1);
+                        holds_on(base, rvas, p_ptr, true); // Leonida: (`leonida_whole.rs`).
                     }
                     if let Ok(mut m) = COOP_PEER_LAST_SEAT.try_lock() {
                         m.retain(|(id, _, _, _)| *id != peer.peer_id);
                         m.push((peer.peer_id, p_ptr, shared_veh, target_seat));
                     }
                 } else if tick % 30 == 0 && rvas.fn_set_ped_can_be_knocked_off_vehicle != 0 {
-                    let set_ko: extern "system" fn(u64, u32) = unsafe {
-                        std::mem::transmute((base + rvas.fn_set_ped_can_be_knocked_off_vehicle) as usize)
-                    };
-                    set_ko(p_ptr, 1);
+                    holds_on(base, rvas, p_ptr, true); // Leonida: (`leonida_whole.rs`).
                 }
             } else if !seat_cached || wrong_seat || tick % 2 == 0 {
                 // `v4.1.4` Natural Passenger Entry (`@usernameuserusernameuser`): when boarding a
@@ -45278,10 +45241,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                             set_ped_config_flag(base, rvas, p_ptr, 47, true);
                         }
                         if rvas.fn_set_ped_can_be_knocked_off_vehicle != 0 {
-                            let set_ko: extern "system" fn(u64, u32) = unsafe {
-                                std::mem::transmute((base + rvas.fn_set_ped_can_be_knocked_off_vehicle) as usize)
-                            };
-                            set_ko(p_ptr, 1);
+                            holds_on(base, rvas, p_ptr, true); // Leonida: (`leonida_whole.rs`).
                         }
                         if let Ok(mut m) = COOP_PEER_LAST_SEAT.try_lock() {
                             m.retain(|(id, _, _, _)| *id != peer.peer_id);
@@ -45574,6 +45534,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     ] {
                         if extra_vp > 0x10000
                             && !is_going(extra_vp) // Leonida: asked away since the update began.
+                            && !is_to_be_anew(rvas, extra_vp)
                             && !adopt_exclusions.contains(&extra_vp)
                             && !explicit_cands.iter().any(|&(p, _, _, _)| p == extra_vp)
                             && trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, extra_vp)
@@ -45746,15 +45707,17 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 // `#1031` Seamless Real-Model Hot-Swap: if riding a temporary fallback car while the
                 // peer's true vehicle model streams, keep pinning `peer.veh_model` & swap in place
                 // the instant `should_hot_upgrade_proxy_model` triggers!
+                // Leonida: or one that burned out, once theirs is whole again (`leonida_anew.rs`). Not from under this player.
+                let anew = v_ptr != local_veh && is_to_be_anew(rvas, v_ptr);
                 if !is_passenger_peer
                     && !spawn_and_bridge_suspended
                     && peer.veh_model != 0
-                    && v_model != peer.veh_model
+                    && (v_model != peer.veh_model || anew)
                     && peer_dist <= crate::coop::PEER_SPAWN_BUBBLE_RADIUS_M
                     && tick % 15 == 0
                     && !coop_veh_is_inflight(coop_peer_spawn_key(peer.peer_id), tick)
                 {
-                    let want_upgrade = rvas.fn_is_model_loaded_by_id == 0 || {
+                    let want_upgrade = anew || rvas.fn_is_model_loaded_by_id == 0 || {
                         let rmid = resolve_model_id_any(base, rvas, peer.veh_model);
                         let is_loaded: extern "system" fn(u32) -> u8 = unsafe {
                             std::mem::transmute((base + rvas.fn_is_model_loaded_by_id) as usize)
@@ -45906,10 +45869,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                         // & cache WITHOUT calling `clr(p_ptr)` + `warp_any_ped_into_vehicle`!
                         set_ped_config_flag(base, rvas, p_ptr, PCF_DISABLE_VEHICLE_TRANSITIONS, true);
                         if rvas.fn_set_ped_can_be_knocked_off_vehicle != 0 {
-                            let set_ko: extern "system" fn(u64, u32) = unsafe {
-                                std::mem::transmute((base + rvas.fn_set_ped_can_be_knocked_off_vehicle) as usize)
-                            };
-                            set_ko(p_ptr, 1);
+                            holds_on(base, rvas, p_ptr, true); // Leonida: (`leonida_whole.rs`).
                         }
                         if let Ok(mut m) = COOP_PEER_LAST_SEAT.try_lock() {
                             m.retain(|(id, _, _, _)| *id != peer.peer_id);
@@ -45967,10 +45927,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                             }
                             set_ped_config_flag(base, rvas, p_ptr, PCF_DISABLE_VEHICLE_TRANSITIONS, true);
                             if rvas.fn_set_ped_can_be_knocked_off_vehicle != 0 {
-                                let set_ko: extern "system" fn(u64, u32) = unsafe {
-                                    std::mem::transmute((base + rvas.fn_set_ped_can_be_knocked_off_vehicle) as usize)
-                                };
-                                set_ko(p_ptr, 1);
+                                holds_on(base, rvas, p_ptr, true); // Leonida: (`leonida_whole.rs`).
                             }
                             if let Ok(mut m) = COOP_PEER_LAST_SEAT.try_lock() {
                                 m.retain(|(id, _, _, _)| *id != peer.peer_id);
@@ -45982,10 +45939,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     // Periodically re-assert transition lock while seated so AI never exits parked proxy cars!
                     set_ped_config_flag(base, rvas, p_ptr, PCF_DISABLE_VEHICLE_TRANSITIONS, true);
                     if rvas.fn_set_ped_can_be_knocked_off_vehicle != 0 {
-                        let set_ko: extern "system" fn(u64, u32) = unsafe {
-                            std::mem::transmute((base + rvas.fn_set_ped_can_be_knocked_off_vehicle) as usize)
-                        };
-                        set_ko(p_ptr, 1);
+                        holds_on(base, rvas, p_ptr, true); // Leonida: (`leonida_whole.rs`).
                     }
                 }
                 if seated && (peer.action_flags & (crate::coop::ACT_AIM | crate::coop::ACT_FIRE)) != 0 {
@@ -46253,10 +46207,10 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                             }
                             detach_ped_from_vehicle(base, rvas, p_ptr);
                         }
-                        ensure_warped_vehicle_ready(base, rvas, peer.parked_veh_ptr);
-                    } else if tick % 60 == 0 && peer_dist <= 25.0 {
-                        ensure_warped_vehicle_ready(base, rvas, peer.parked_veh_ptr);
                     }
+                    // Leonida: open, and off once nobody sits in it (`leonida_lamps.rs`): it was made ready to drive.
+                    let opens = tick % 60 == 0 && peer_dist <= 25.0;
+                    see_to_what_was_left(base, rvas, (peer.peer_id, p_ptr, peer.parked_veh_ptr), peer.door_mask, opens, tick);
                     // `#1159`: Mirror remote peer's trunk/hood/doors (`peer.door_mask`) onto their
                     // persisted parked car on edge changes while they stand beside it!
                     let want_mask = peer.door_mask & crate::coop::DOOR_MASK_ALL;
@@ -46296,7 +46250,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 }
                 crate::coop::set_peer_synced_state(peer.peer_id, p_ptr, 0, 0, applied_wep);
                 if trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, v_ptr) {
-                    ensure_warped_vehicle_ready(base, rvas, v_ptr);
+                    opens_what_was_left(base, rvas, v_ptr); // Leonida.
                 }
             } else if !natural_exiting && read_ped_vehicle_ptr(base, rvas, p_ptr).is_some() {
                 // `P1-8`: Detach immediately on `was_in_vehicle -> !in_vehicle` instead of waiting `tick % 15 == 0`!
@@ -47125,6 +47079,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         step_far_streets(base, rvas, pos, &not);
         step_what_they_look_like(base, rvas, pos); // Leonida: and whom a guest has to do with (`leonida_dress.rs`).
         say_who_rides(base, rvas, pos, &not, ped);
+        say_what_they_do(base, rvas);
         look_for_a_friends_shock(base, rvas, &peer_exclusions, pos, now_mono_ms);
     }
     if crate::coop::is_world_sync_authority()
@@ -47238,14 +47193,11 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                         }
                     }
                     // `v4.3.0` WorldSync cop sirens (bits 2/3) so synced police cars flash & wail on Guests!
-                    // Leonida: by the car's own mark. The title's call takes a script's handle, and was given the car.
-                    if rvas.veh_siren_flags != 0 {
-                        let marks = trainer::safe_read::<u32>((vp + rvas.veh_siren_flags) as usize).unwrap_or(0);
-                        if marks & 0x01 != 0 {
-                            vflags |= WS_VEH_FLAG_SIREN_ON
-                                | WS_VEH_FLAG_SIREN_ACTIVE_AUDIO
-                                | crate::coop::WORLD_ENT_FLAG_COP_DRIVER;
-                        }
+                    // Leonida: as the title reads it (`leonida_sirens.rs`).
+                    if siren_is_on(base, rvas, vp) {
+                        vflags |= WS_VEH_FLAG_SIREN_ON
+                            | WS_VEH_FLAG_SIREN_ACTIVE_AUDIO
+                            | crate::coop::WORLD_ENT_FLAG_COP_DRIVER;
                     }
                     // `v4.3.0` (`#1783` §3a): Replicate seated mission occupants (guards, gunners,
                     // chase drivers, hostages) with real model, weapon & hostility into Guest seats!
@@ -47657,6 +47609,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         keep_what_is_named(&mut ws, now_ws);
         keep_the_pinned(&mut ws, now_ws, now_mono_ms);
         dress_the_hosts_cars(base, rvas, &ws, pos, [local_veh, last_local_veh_opt.map_or(0, |(p, _)| p)]);
+        clothe_the_hosts_people(base, rvas, &mut ws, pos); // (`leonida_clothes.rs`)
+        occupy_the_hosts_people(base, rvas, &ws, pos); // (`leonida_busy.rs`)
     }
     if let Some(ents) = actions.world_sync_entities {
         let mut stale_ptrs: Vec<u64> = Vec::new();
@@ -47665,21 +47619,15 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             // Pass 1: Update already-tracked slots FIRST (preserving live entities & resetting slots
             // whose `model_hash` changed so Guest respawns the true model!).
             let mut new_incoming: Vec<&crate::coop::WorldSyncEntity> = Vec::new();
+            let place = where_they_are(&ws); // Leonida: (`leonida_numbers.rs`).
             for e in &ents {
-                if let Ok(mut jslots) = COOP_WS_JITTER_SLOTS.try_lock() {
-                    if let Some(je) = jslots.iter_mut().find(|x| x.0 == e.is_veh && x.1 == e.net_id) {
-                        je.2.hear(now_ws_ms32, streets_age_ms, e.pos, e.vel, e.heading_deg);
-                    } else if jslots.len() < max_ws_slots.saturating_mul(2).max(64) {
-                        let mut js = crate::coop::StreetWay::new();
-                        js.hear(now_ws_ms32, streets_age_ms, e.pos, e.vel, e.heading_deg);
-                        jslots.push((e.is_veh, e.net_id, js));
-                    }
+                if let Ok(mut jslots) = COOP_WS_JITTER_SLOTS.try_lock()
+                    && let Some(way) = way_of(&mut jslots, (e.is_veh, e.net_id), max_ws_slots.saturating_mul(2).max(64))
+                {
+                    way.hear(now_ws_ms32, streets_age_ms, e.pos, e.vel, e.heading_deg);
                 }
                 let is_mission_ent = (e.flags & crate::coop::WORLD_ENT_FLAG_MISSION) != 0;
-                if let Some(slot) = ws
-                    .iter_mut()
-                    .find(|s| s.is_veh == e.is_veh && s.net_id == e.net_id)
-                {
+                if let Some(slot) = place.get(&(e.is_veh, e.net_id)).and_then(|i| ws.get_mut(*i)) {
                     let rx_dt_s = now_ws.saturating_duration_since(slot.last_rx_instant).as_secs_f32();
                     let disp_horiz = (e.pos[0] - slot.target_pos[0]).hypot(e.pos[1] - slot.target_pos[1]);
                     slot.last_disp_speed = if rx_dt_s >= 0.016 && rx_dt_s <= 1.2 {
@@ -47747,6 +47695,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 if !keep {
                     if s.ent_ptr > 0x10000 {
                         crate::meter::went(s.is_veh, s.net_id, crate::meter::Why::NoWord);
+                        went_unsaid(base, rvas, s.target_pos, pos); // Leonida.
                         if !s.is_veh
                             && s.last_dead
                             && trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, s.ent_ptr)
@@ -48030,7 +47979,10 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                             && let Some((cur_hp, max_hp)) = read_ped_health(base, rvas, slot.ent_ptr)
                         {
                             let target_hp = max_hp * (f32::from(st.health_pct) / 100.0);
-                            if cur_hp - target_hp >= 5.0 {
+                            // Leonida: once for each word of it: it is said again a few times (`leonida_deeds.rs`).
+                            if cur_hp - target_hp >= 5.0
+                                && is_a_new_harm(rvas, st.net_ent_id, slot.ent_ptr, st.health_pct, hook_monotonic_ms())
+                            {
                                 let _ = apply_network_damage_to_ped(base, rvas, slot.ent_ptr, cur_hp - target_hp, false);
                                 let post_hp = read_ped_health(base, rvas, slot.ent_ptr)
                                     .map(|(h, _)| h)
@@ -48220,6 +48172,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     if ent_ptr > 0x10000 {
                         host_thing_made(false, slot.net_id);
                         slot.ent_ptr = ent_ptr;
+                        waits_for_their_clothes(base, rvas, slot, pos); // Leonida: (`leonida_clothes.rs`).
                         slot.spawned_at_tick = tick;
                         slot.last_hp = read_ped_health(base, rvas, ent_ptr)
                             .map(|(h, _)| h)
@@ -48244,26 +48197,12 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         }
     }
     // `v4.1.5` Apply incoming `EVT_VEH_DAMAGE = 17` updates onto remote player & synced world vehicles!
-    if !actions.incoming_veh_damage.is_empty() && !cutscene_paused {
-        for cmd in &actions.incoming_veh_damage {
-            // Leonida: (a player's own vehicle is seen to in `leonida_owner.rs`.)
-            if cmd.net_ent_id != 0
-                && let Ok(mut ws) = COOP_WORLD_SYNC_ENTS.try_lock()
-                && let Some(slot) = ws
-                    .iter_mut()
-                    .find(|s| s.is_veh && s.net_id == cmd.net_ent_id && s.ent_ptr > 0x10000)
-            {
-                let vptr = slot.ent_ptr;
-                apply_remote_veh_damage_snapshot(
-                    base,
-                    rvas,
-                    vptr,
-                    &mut slot.applied_dmg,
-                    &mut slot.repair_latched,
-                    cmd.snap,
-                );
-            }
-        }
+    // Leonida: kept until its car is there (`leonida_harm.rs`). (A player's own vehicle is seen to in `leonida_owner.rs`.)
+    for cmd in actions.incoming_veh_damage.iter().filter(|cmd| cmd.net_ent_id != 0) {
+        hear_a_cars_harm(cmd.net_ent_id, cmd.snap, now_mono_ms);
+    }
+    if !cutscene_paused && let Ok(mut ws) = COOP_WORLD_SYNC_ENTS.try_lock() {
+        show_the_cars_harm(base, rvas, &mut ws, tick);
     }
     if COOP_DIAG_WORLD_SYNC_ENTS.load(Ordering::Relaxed) > 0 && spawn_and_bridge_suspended {
         // Extend world-sync slot TTLs cleanly during cutscenes & world transitions so mission &
@@ -48295,6 +48234,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     if !keep {
                         if s.ent_ptr > 0x10000 {
                             crate::meter::went(s.is_veh, s.net_id, crate::meter::Why::NoWord);
+                            went_unsaid(base, rvas, s.target_pos, pos); // Leonida.
                             if !s.is_veh
                                 && s.last_dead
                                 && trainer::is_entity_live_in_pool(
@@ -48479,9 +48419,13 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 if !slot.is_veh
                     && !trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, slot.ent_ptr)
                 {
+                    say_who_took(base, rvas, slot, pos, now_mono_ms); // Leonida.
                     host_thing_went(false, slot.net_id, crate::meter::Why::Taken);
                     slot.ent_ptr = 0;
                     continue;
+                }
+                if !slot.is_veh {
+                    note_how_it_is(base, rvas, slot, slot.target_pos, now_mono_ms); // Leonida: `leonida_who_takes.rs`.
                 }
                 // Leonida: somebody in a player's arms is where that player is (`leonida_holds.rs`).
                 if !slot.is_veh && is_held(slot.ent_ptr) {
@@ -48557,10 +48501,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     crate::coop::leonida_street_body_is(slot.net_id, at, flies); // For the log.
                 }
                 let jitter_sample = COOP_WS_JITTER_SLOTS.try_lock().ok().filter(|_| path.is_none()).and_then(|mut jslots| {
-                    jslots
-                        .iter_mut()
-                        .find(|x| x.0 == slot.is_veh && x.1 == slot.net_id)
-                        .and_then(|x| x.2.look(now_ws_ms32))
+                    way_known(&mut jslots, (slot.is_veh, slot.net_id)).and_then(|way| way.look(now_ws_ms32)) // Leonida.
                 });
                 let (pred_pos, pred_hdg, pred_vel) = if let Some(is) = path {
                     (is.pos, is.yaw_deg, is.vel)
@@ -48615,30 +48556,22 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                             &peer_exclusions,
                         );
                         purge_coop_entity_pointer_caches(&[slot.ent_ptr]);
+                        say_who_took(base, rvas, slot, pos, now_mono_ms); // Leonida.
                         host_thing_went(true, slot.net_id, crate::meter::Why::Taken);
                         slot.ent_ptr = 0;
                         continue;
                     }
+                    note_how_it_is(base, rvas, slot, pred_pos, now_mono_ms); // Leonida.
                     // `v4.2.6` Guest->Host Synced Vehicle Damage forwarding: watch engine HP drops &
                     // fire/wreck transitions on synced mission/world cars and forward to Authority!
                     // Leonida: that of what this player did to them, and no other (`leonida_deeds.rs`).
                     if tick % 6 == 0 {
                         street_car_harm(base, rvas, slot, pos, tick, now_mono_ms);
                     }
-                    // Mirror Host NPC vehicle destruction, fire & burst tires (`WorldSyncEntity.flags`)!
+                    // Mirror Host NPC vehicle destruction & fire (`WorldSyncEntity.flags`)!
+                    // Leonida: which of its tyres burst is told with its harm. By this mark all four went for one.
                     let vdiff = slot.veh_flags & !slot.applied_veh_flags;
                     if vdiff != 0 {
-                        if (vdiff & crate::coop::WORLD_ENT_FLAG_VEH_TIRES_BURST) != 0
-                            && rvas.fn_veh_set_tyre_burst != 0
-                            && let Some(vh) = get_entity_script_handle(base, rvas, slot.ent_ptr)
-                        {
-                            let burst: extern "system" fn(*const trainer::ScriptHandle, i32, u8, f32) = unsafe {
-                                std::mem::transmute((base + rvas.fn_veh_set_tyre_burst) as usize)
-                            };
-                            for ti in 0..4i32 {
-                                burst(&vh, ti, 1, 1000.0);
-                            }
-                        }
                         if (vdiff & crate::coop::WORLD_ENT_FLAG_VEH_ON_FIRE) != 0 {
                             call_damage_proof(base, rvas, slot.ent_ptr, false);
                             if !start_entity_fire_safe(base, rvas, slot.ent_ptr) {
@@ -48796,8 +48729,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     // `v4.1.5` (#1606 #3): Drive moving world-sync NPCs through real animated
                     // `TASK_GO_STRAIGHT_TO_COORD` via isolated `COOP_WS_NPC_LOCO_STATE`!
                     apply_coop_ped_clone_reset_flags(base, rvas, slot.ent_ptr);
-                    if makes_a_move(slot.ent_ptr, now_mono_ms) {
-                        continue; // Leonida: in the middle of a fight.
+                    if makes_a_move(slot.ent_ptr, now_mono_ms) || is_busy_here(slot.ent_ptr) {
+                        continue; // Leonida: in the middle of a fight, or at something where they stand.
                     }
                     if !drive_world_sync_npc_locomotion(
                         base,
@@ -49068,12 +49001,7 @@ mod session_end_tests {
     use super::*;
     use std::sync::atomic::AtomicU32;
 
-    static KNOCK_OFF: AtomicU32 = AtomicU32::new(9);
     static FLAGS: [AtomicU32; 80] = [const { AtomicU32::new(0) }; 80];
-
-    extern "system" fn set_knock_off(_ped: u64, state: u32) {
-        KNOCK_OFF.store(state, Ordering::SeqCst);
-    }
 
     extern "system" fn flags_of(_id: u32) -> u64 {
         FLAGS.as_ptr() as u64
@@ -49082,7 +49010,6 @@ mod session_end_tests {
     /// The title's calls answered by ours, at a base of zero.
     fn table() -> RvaTable {
         RvaTable {
-            fn_set_ped_can_be_knocked_off_vehicle: set_knock_off as *const () as u64,
             fn_get_ped_config_flags_comp: flags_of as *const () as u64,
             ped_entity_id: 0,
             ped_config_flags_base: 0,
@@ -49093,20 +49020,63 @@ mod session_end_tests {
 
     #[test]
     fn a_player_who_was_a_passenger_falls_off_again_after_the_session() {
-        let _one = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let id = 7u32;
-        let (table, ped) = (table(), &raw const id as u64);
-        let clear = |ped| clear_all_coop_runtime_caches(0, &table, ped);
-        KNOCK_OFF.store(1, Ordering::SeqCst);
+        use super::fake_title::{self, BASE};
+        let mut t = fake_title::title();
+        fake_title::makes_parts(&mut t.table);
+        let ped = t.player([100.0, 100.0, 20.0]);
+        let clear = |ped| clear_all_coop_runtime_caches(BASE, &t.table, ped);
+        let stays_on = || fake_title::rides_with(ped).0;
+        holds_on(BASE, &t.table, ped, true);
         COOP_LOCAL_PASSENGER_KNOCKOFF_LOCKED.store(true, Ordering::SeqCst);
         clear(0);
-        assert_eq!(KNOCK_OFF.load(Ordering::SeqCst), 1, "no character yet: it waits");
+        assert!(stays_on(), "no character yet: it waits");
         clear(ped);
-        assert_eq!(KNOCK_OFF.load(Ordering::SeqCst), 0);
+        assert!(!stays_on());
         // Set by something else: not ours to take away.
-        KNOCK_OFF.store(1, Ordering::SeqCst);
+        holds_on(BASE, &t.table, ped, true);
         clear(ped);
-        assert_eq!(KNOCK_OFF.load(Ordering::SeqCst), 1);
+        assert!(stays_on());
+    }
+
+    /// What keeps a friend's passenger in their seat, and on their feet, for as long as they ride.
+    #[test]
+    fn a_player_who_was_a_passenger_falls_as_ever_after_the_session() {
+        static BODY: [AtomicU32; 0x240 / 4] = [const { AtomicU32::new(0) }; 0x240 / 4];
+        extern "system" fn body_of(_id: u32) -> u64 {
+            BODY.as_ptr() as u64
+        }
+        let _one = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (id, car) = (7u32, 0x7_0000u64);
+        let ped = &raw const id as u64;
+        let table = RvaTable {
+            local_player_ped: &raw const ped as u64,
+            current_vehicle: &raw const car as u64,
+            fn_get_ped_ragdoll_comp: body_of as *const () as u64,
+            ..table()
+        };
+        let clear = |ped| clear_all_coop_runtime_caches(0, &table, ped);
+        FLAGS.iter().for_each(|word| word.store(0, Ordering::SeqCst));
+        BODY.iter().for_each(|word| word.store(0, Ordering::SeqCst));
+        // As the title has them: what 21 and 37 say is that they fall.
+        let now = || {
+            let falls = BODY[0x238 / 4].load(Ordering::SeqCst) & 1 << 29 != 0;
+            ([3, 21, 37, 90, 125, 1107].map(|f| read_ped_config_flag_pair(0, &table, ped, f).expect("read").0), falls)
+        };
+        let ever = ([false, true, true, false, false, false], true);
+        apply_seatbelt(0, &table, false, 0);
+        assert_eq!(now(), ever);
+        // As an update does while they ride.
+        COOP_PASSENGER_SEATBELT_ENGAGED.store(true, Ordering::SeqCst);
+        apply_seatbelt(0, &table, true, 0);
+        assert_eq!(now(), ([true, false, false, true, true, true], false));
+        clear(0);
+        assert_ne!(now(), ever, "no character yet: it waits");
+        clear(ped);
+        assert_eq!(now(), ever);
+        // Once: put on by something else, it is not ours to take off.
+        apply_seatbelt(0, &table, true, 0);
+        clear(ped);
+        assert_ne!(now(), ever);
     }
 
     #[test]
@@ -52394,10 +52364,10 @@ fn step_guest_coop_cutscene_cmd(
                             u[0], u[1], u[2], 0.0,
                             st.origin[0], st.origin[1], st.origin[2], 1.0,
                         ]);
-                        let set_orig: extern "system" fn(*const [u64; 3], *const [f32; 16]) = unsafe {
+                        let set_orig: extern "system" fn(*const [u64; 3], *const AlignedMat34) = unsafe {
                             std::mem::transmute((base + rvas.fn_set_anim_scene_origin_mat) as usize)
                         };
-                        set_orig(&st.handle, &mat.0);
+                        set_orig(&st.handle, &mat);
                     }
                     let start_fn: extern "system" fn(*const [u64; 3]) =
                         unsafe { std::mem::transmute((base + rvas.fn_start_anim_scene) as usize) };
@@ -54046,18 +54016,8 @@ fn step_guest_local_partner_suppression(
         if read_ped_vehicle_ptr(base, rvas, pp).is_some() {
             detach_ped_from_vehicle(base, rvas, pp);
         }
-        if rvas.fn_entity_set_visible != 0
-            && let Some(sh) = get_entity_script_handle(base, rvas, pp)
-        {
-            let set_vis: extern "system" fn(*const trainer::ScriptHandle, u8) =
-                unsafe { std::mem::transmute((base + rvas.fn_entity_set_visible) as usize) };
-            set_vis(&sh, 0);
-        }
-        if rvas.fn_set_entity_collision != 0 {
-            let set_col: extern "system" fn(u64, u8, u8, u8) =
-                unsafe { std::mem::transmute((base + rvas.fn_set_entity_collision) as usize) };
-            set_col(pp, 0, 1, 1);
-        }
+        apply_entity_visible_native(base, rvas, pp, false); // Leonida: (`leonida_whole.rs`).
+        apply_entity_collision_native(base, rvas, pp, false); // Leonida: (`leonida_whole.rs`).
         if rvas.fn_phys_freeze != 0 {
             let frz: extern "system" fn(u64) =
                 unsafe { std::mem::transmute((base + rvas.fn_phys_freeze) as usize) };
@@ -54105,18 +54065,8 @@ fn restore_guest_suppressed_partner_ped(base: u64, rvas: &RvaTable, local_ped: u
             unsafe { std::mem::transmute((base + rvas.fn_phys_unfreeze) as usize) };
         unfrz(eff_pp);
     }
-    if rvas.fn_set_entity_collision != 0 {
-        let set_col: extern "system" fn(u64, u8, u8, u8) =
-            unsafe { std::mem::transmute((base + rvas.fn_set_entity_collision) as usize) };
-        set_col(eff_pp, 1, 1, 1);
-    }
-    if rvas.fn_entity_set_visible != 0
-        && let Some(sh) = get_entity_script_handle(base, rvas, eff_pp)
-    {
-        let set_vis: extern "system" fn(*const trainer::ScriptHandle, u8) =
-            unsafe { std::mem::transmute((base + rvas.fn_entity_set_visible) as usize) };
-        set_vis(&sh, 1);
-    }
+    apply_entity_collision_native(base, rvas, eff_pp, true); // Leonida: (`leonida_whole.rs`).
+    apply_entity_visible_native(base, rvas, eff_pp, true); // Leonida: (`leonida_whole.rs`).
     restore_story_partner_buddy_ai(base, rvas, eff_pp, saved);
     call_damage_proof(base, rvas, eff_pp, false);
     if local_ped > 0x10000
@@ -56015,10 +55965,10 @@ fn apply_guest_mission_objects(
         unsafe { std::mem::transmute((base + rvas.fn_object_params_init) as usize) };
     let create_direct: extern "system" fn(
         *mut trainer::ObjectCreationParams,
-        *const [u64; 4],
-        *const [u64; 4],
-        *const [u64; 4],
-        *const [u64; 4],
+        *const TitleCallback,
+        *const TitleCallback,
+        *const TitleCallback,
+        *const TitleCallback,
     ) -> i32 = unsafe { std::mem::transmute((base + rvas.fn_create_object_direct) as usize) };
 
     for o in objects.iter().take(crate::coop::STORY_MISSION_MAX_OBJECTS) {
@@ -56134,7 +56084,7 @@ fn apply_guest_mission_objects(
             params.raw[0x4c..0x50].copy_from_slice(&mid.to_le_bytes());
             params.raw[0x6c..0x70].fill(0);
             params.raw[0x91] |= 1;
-            let z = [0u64; 4];
+            let z = TitleCallback::default();
             slot.spawn_attempts = slot.spawn_attempts.saturating_add(1);
             if create_direct(&mut params, &z, &z, &z, &z) != -1 {
                 let post =
@@ -56181,13 +56131,7 @@ fn apply_guest_mission_objects(
             }
             if slot.last_flags != o.flags {
                 let inv = (o.flags & crate::coop::MISSION_OBJ_FLAG_INVISIBLE) != 0;
-                if rvas.fn_entity_set_visible != 0
-                    && let Some(sh) = get_entity_script_handle(base, rvas, slot.ent_ptr)
-                {
-                    let set_vis: extern "system" fn(*const trainer::ScriptHandle, u8) =
-                        unsafe { std::mem::transmute((base + rvas.fn_entity_set_visible) as usize) };
-                    set_vis(&sh, u8::from(!inv));
-                }
+                apply_entity_visible_native(base, rvas, slot.ent_ptr, !inv); // Leonida: (`leonida_whole.rs`).
                 slot.last_flags = o.flags;
             }
         }
@@ -56422,6 +56366,7 @@ fn apply_attributed_network_damage_to_ped(
 ) -> bool {
     if target_ped <= 0x10000
         || !trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, target_ped)
+        || !can_be_given_parts(base, rvas, target_ped) // Leonida: nobody who is half gone is hurt.
     {
         return false;
     }
@@ -56675,18 +56620,21 @@ fn apply_world_sync_veh_siren(base: u64, rvas: &RvaTable, veh_ptr: u64, siren_on
     if !changed {
         return;
     }
-    if rvas.fn_veh_set_emergency_siren_state != 0 {
-        let set_em: extern "system" fn(u64, u8) = unsafe {
-            std::mem::transmute((base + rvas.fn_veh_set_emergency_siren_state) as usize)
-        };
-        set_em(veh_ptr, u8::from(siren_on));
-    }
-    if rvas.fn_veh_set_siren != 0
+    // Leonida: each by what it takes, as for a friend's vehicle. The first was given the car itself, and the second, which
+    // writes into the part it is given and queues it, a handle on this thread's stack.
+    if rvas.fn_veh_set_emergency_siren_state != 0
         && let Some(vh) = get_entity_script_handle(base, rvas, veh_ptr)
     {
-        let set_s: extern "system" fn(*const trainer::ScriptHandle, u8) =
+        let set_em: extern "system" fn(*const trainer::ScriptHandle, i32, i32, i32) = unsafe {
+            std::mem::transmute((base + rvas.fn_veh_set_emergency_siren_state) as usize)
+        };
+        set_em(&vh, i32::from(siren_on), 0, 0);
+    }
+    let part = read_veh_engine_comp(base, rvas, veh_ptr);
+    if rvas.fn_veh_set_siren != 0 && part > 0x10000 {
+        let set_s: extern "system" fn(u64, u8) =
             unsafe { std::mem::transmute((base + rvas.fn_veh_set_siren) as usize) };
-        set_s(&vh, u8::from(siren_on));
+        set_s(part, u8::from(siren_on));
     }
 }
 
@@ -57215,6 +57163,7 @@ include!("../leonida_way_out.rs");
 include!("../leonida_costs.rs");
 include!("../leonida_jump.rs");
 include!("../leonida_whole.rs");
+include!("../leonida_who_takes.rs");
 include!("../leonida_model.rs");
 include!("../leonida_proxy.rs");
 include!("../leonida_height.rs");
@@ -57239,6 +57188,7 @@ include!("../leonida_smoke.rs");
 include!("../leonida_controls.rs");
 include!("../leonida_owner.rs");
 include!("../leonida_lives.rs");
+include!("../leonida_anew.rs");
 include!("../leonida_through.rs");
 include!("../leonida_turns.rs");
 include!("../leonida_boarding.rs");
@@ -57246,6 +57196,8 @@ include!("../leonida_walk.rs");
 include!("../leonida_pause.rs");
 include!("../leonida_again.rs");
 include!("../leonida_lamps.rs");
+include!("../leonida_sirens.rs");
+include!("../leonida_harm.rs");
 include!("../leonida_doors_title.rs");
 include!("../leonida_fresh.rs");
 include!("../leonida_steps.rs");
@@ -57275,9 +57227,16 @@ include!("../leonida_holds.rs");
 include!("../leonida_kept_off.rs");
 include!("../leonida_all_there.rs");
 include!("../leonida_pinned.rs");
+include!("../leonida_seen_by.rs");
 include!("../leonida_dress.rs");
 include!("../leonida_taken.rs");
 include!("../leonida_wears.rs");
+include!("../leonida_in_hand.rs");
+include!("../leonida_clothes.rs");
+include!("../leonida_donor.rs");
+include!("../leonida_busy.rs");
+include!("../leonida_strides.rs");
+include!("../leonida_numbers.rs");
 #[cfg(test)]
 include!("../leonida_fake_title.rs");
 include!("../leonida_fake_fires.rs");

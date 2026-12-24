@@ -111,7 +111,7 @@ mod copystat;
 #[cfg(feature = "diagnostics")]
 pub use copystat::Counting;
 pub use list::order_behind_earlier;
-pub use pipeline::uses_stencil;
+pub use pipeline::{uses_blend_factor, uses_stencil};
 pub mod descriptor;
 pub mod device;
 mod draw;
@@ -135,6 +135,7 @@ pub mod frame;
 mod finals;
 pub mod cardzones;
 pub mod phaseorder;
+mod phasedelay;
 pub mod phasestats;
 pub mod phasework;
 mod fillclose;
@@ -208,6 +209,7 @@ mod pickwatch;
 #[cfg(feature = "diagnostics")]
 mod texlevels;
 mod tdr;
+mod texreuse;
 mod texture;
 mod titleviews;
 pub mod planes;

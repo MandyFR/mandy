@@ -60,13 +60,8 @@ use menyoo_mp_proto::burns::{
     BurnsMsg, BurnsPacket, Cloud, Fire, MAX_CLOUDS, MAX_FIRES, MAX_STREETS, MAX_THROWN, Thrown,
 };
 
-/// Fires are said when one begins or ends, this long after the last word at the soonest, a few times more, this far apart, in
-/// case that is lost, and again now and then.
-const FIRES_SOONEST_MS: u64 = 50;
-const FIRES_REPEATED_MS: u64 = 150;
+/// Fires are said when one begins or ends, as often as anything that changed ([`Said`]), and again this often.
 const FIRES_AGAIN_MS: u64 = 1_000;
-/// For this long after a change it is said again as often as may be.
-const CHANGED_MS: u64 = 750;
 /// What flies is said this often, and what rests or that there is nothing, this often.
 const FLIES_EVERY_MS: u64 = 33;
 const NOTHING_EVERY_MS: u64 = 2_000;
@@ -119,35 +114,8 @@ impl TheirBurns {
     }
 }
 
-/// When a kind of word was said last, and when it last changed.
-#[derive(Clone, Copy)]
-struct Word {
-    said_ms: u64,
-    changed_ms: u64,
-}
-
-impl Word {
-    const NONE: Self = Self { said_ms: 0, changed_ms: 0 };
-
-    /// Whether it is to be said now: soon after a change and a few times more, and every `unchanged_ms` after that.
-    fn is_due(&mut self, changed: bool, unchanged_ms: u64, now_ms: u64) -> bool {
-        let fresh = changed || self.changed_ms != 0 && now_ms.saturating_sub(self.changed_ms) < CHANGED_MS;
-        let soonest_ms = match (changed, fresh) {
-            (true, _) => FIRES_SOONEST_MS,
-            (false, true) => FIRES_REPEATED_MS,
-            (false, false) => unchanged_ms,
-        };
-        if now_ms.saturating_sub(self.said_ms) < soonest_ms {
-            return false;
-        }
-        if changed {
-            self.changed_ms = now_ms;
-        }
-        self.said_ms = now_ms;
-        true
-    }
-
-    /// How often what is said does so while nothing changes: that it burns, or that it does no more. Who never burned says
+impl Said {
+    /// How often it is said while nothing changes: that something burns, or that it does no more. Who never burned says
     /// nothing.
     fn again_ms(&self, burns: bool, now_ms: u64) -> u64 {
         let burned = self.changed_ms != 0 && now_ms.saturating_sub(self.changed_ms) < OUT_SAID_FOR_MS;
@@ -162,41 +130,39 @@ impl Word {
 struct Burns {
     fires: Vec<Fire>,
     fires_said: Vec<u16>,
-    fires_word: Word,
+    fires_word: Said,
     thrown: Vec<Thrown>,
     thrown_said: Vec<(u16, u8)>,
-    thrown_said_ms: u64,
-    thrown_changed_ms: u64,
+    thrown_word: Said,
     alight: bool,
     alight_said: bool,
-    alight_word: Word,
+    alight_word: Said,
     clouds: Vec<Cloud>,
     /// Which were said, and where: to half a metre.
     clouds_said: Vec<(u16, [i32; 3])>,
-    clouds_word: Word,
+    clouds_word: Said,
     streets: Vec<u32>,
     streets_said: Vec<u32>,
-    streets_word: Word,
+    streets_word: Said,
     others: Vec<TheirBurns>,
 }
 
 static BURNS: Mutex<Burns> = Mutex::new(Burns {
     fires: Vec::new(),
     fires_said: Vec::new(),
-    fires_word: Word::NONE,
+    fires_word: Said::NEVER,
     thrown: Vec::new(),
     thrown_said: Vec::new(),
-    thrown_said_ms: 0,
-    thrown_changed_ms: 0,
+    thrown_word: Said::NEVER,
     alight: false,
     alight_said: false,
-    alight_word: Word::NONE,
+    alight_word: Said::NEVER,
     clouds: Vec::new(),
     clouds_said: Vec::new(),
-    clouds_word: Word::NONE,
+    clouds_word: Said::NEVER,
     streets: Vec::new(),
     streets_said: Vec::new(),
-    streets_word: Word::NONE,
+    streets_word: Said::NEVER,
     others: Vec::new(),
 });
 
@@ -345,43 +311,44 @@ fn say_burns(rt: &CoopRuntime, now_ms: u64) {
     // (Of who was the host and is it no more.)
     burns.others.iter_mut().filter(|o| !speaks_for_host(rt, o.peer_id)).for_each(|o| o.streets.clear());
     let packet = |msg| BurnsPacket { peer_id: rt.local_peer_id, at_ms: now_ms as u32, msg };
+    let mut room = room_to_say_again(now_ms);
     let fires: Vec<u16> = burns.fires.iter().map(|f| f.id).collect();
     let again = if fires.is_empty() { NOTHING_EVERY_MS } else { FIRES_AGAIN_MS };
-    if burns.fires_word.is_due(fires != burns.fires_said, again, now_ms) {
+    if burns.fires_word.is_due(fires != burns.fires_said, again, now_ms, &room) {
+        room.takes(1);
         burns.fires.truncate(MAX_FIRES);
         send_raw_to_all_locked(rt, &packet(BurnsMsg::Fires(burns.fires.clone())).encode());
         burns.fires_said = fires;
     }
     let thrown: Vec<(u16, u8)> = burns.thrown.iter().map(|t| (t.id, t.flags)).collect();
-    let since = now_ms.saturating_sub(burns.thrown_said_ms);
     let flies = burns.thrown.iter().any(|t| t.flags & menyoo_mp_proto::burns::THROWN_RESTS == 0);
-    let changed = thrown != burns.thrown_said;
-    let fresh = flies || now_ms.saturating_sub(burns.thrown_changed_ms) < CHANGED_MS;
-    let every = if fresh { FLIES_EVERY_MS } else { NOTHING_EVERY_MS };
-    // (What is new or over is said at once.)
-    if since >= every || changed {
-        if changed {
-            burns.thrown_changed_ms = now_ms;
-        }
+    let every = if flies { FLIES_EVERY_MS } else { NOTHING_EVERY_MS };
+    // (Where something flies is no word said again: it is another place each time, and goes whatever the room.)
+    let goes_on = flies && now_ms.saturating_sub(burns.thrown_word.said_ms) >= FLIES_EVERY_MS;
+    if burns.thrown_word.is_due(thrown != burns.thrown_said, every, now_ms, if goes_on { &ROOM_FOR_ALL } else { &room }) {
+        room.takes(usize::from(!goes_on));
         burns.thrown.truncate(MAX_THROWN);
         send_raw_to_all_locked(rt, &packet(BurnsMsg::Thrown(burns.thrown.clone())).encode());
-        (burns.thrown_said, burns.thrown_said_ms) = (thrown, now_ms);
+        burns.thrown_said = thrown;
     }
     let again = burns.alight_word.again_ms(burns.alight, now_ms);
-    if burns.alight_word.is_due(burns.alight != burns.alight_said, again, now_ms) {
+    if burns.alight_word.is_due(burns.alight != burns.alight_said, again, now_ms, &room) {
+        room.takes(1);
         send_raw_to_all_locked(rt, &packet(BurnsMsg::Alight(burns.alight)).encode());
         burns.alight_said = burns.alight;
     }
     burns.clouds.truncate(MAX_CLOUDS);
     let clouds: Vec<_> = burns.clouds.iter().map(|c| (c.id, c.pos.map(|v| (v * 2.0) as i32))).collect();
     let again = if clouds.is_empty() { u64::MAX } else { FIRES_AGAIN_MS };
-    if burns.clouds_word.is_due(clouds != burns.clouds_said, again, now_ms) {
+    if burns.clouds_word.is_due(clouds != burns.clouds_said, again, now_ms, &room) {
+        room.takes(1);
         send_raw_to_all_locked(rt, &packet(BurnsMsg::Clouds(burns.clouds.clone())).encode());
         burns.clouds_said = clouds;
     }
     burns.streets.truncate(MAX_STREETS);
     let again = burns.streets_word.again_ms(!burns.streets.is_empty(), now_ms);
-    if burns.streets_word.is_due(burns.streets != burns.streets_said, again, now_ms) {
+    if burns.streets_word.is_due(burns.streets != burns.streets_said, again, now_ms, &room) {
+        room.takes(1);
         send_raw_to_all_locked(rt, &packet(BurnsMsg::Streets(burns.streets.clone())).encode());
         burns.streets_said = burns.streets.clone();
     }
@@ -438,30 +405,35 @@ mod leonida_burns_net_tests {
     /// nothing.
     #[test]
     fn that_it_is_out_is_said_for_as_long_as_it_may_not_have_been_heard() {
-        let mut word = Word::NONE;
+        let mut word = Said::NEVER;
         let mut said = |from: u64, to: u64, burns: bool| -> Vec<u64> {
+            // (It is another than was said until it is said.)
+            let mut changed = from > 1;
             let due = |ms: &u64| {
                 let again = word.again_ms(burns, *ms);
-                word.is_due(*ms == from && from > 1, again, *ms)
+                let due = word.is_due(changed, again, *ms, &ROOM_FOR_ALL);
+                changed &= !due;
+                due
             };
             (from..to).filter(due).collect()
         };
         assert_eq!(said(1, 5_000, false), []);
-        assert_eq!(said(5_000, 8_000, true), [5_000, 5_150, 5_300, 5_450, 5_600, 6_600, 7_600]);
-        let out = said(8_000, 100_000, false);
-        assert_eq!(out[..6], [8_000, 8_150, 8_300, 8_450, 8_600, 10_600]);
+        let lit = said(5_000, 12_000, true);
+        assert!(lit[0] == 5_000 && lit.len() > 40 && lit.windows(2).all(|w| w[1] - w[0] <= FIRES_AGAIN_MS), "{lit:?}");
+        let out = said(12_000, 104_000, false);
+        assert!(out[0] < 12_000 + SAID_APART_MS && out[30] < 12_500, "{out:?}");
         assert!(out.windows(2).all(|w| w[1] - w[0] <= NOTHING_EVERY_MS));
-        let last = out[out.len() - 1] - 8_000;
+        let last = out[out.len() - 1] - 12_000;
         assert!(last > PEER_SILENCE_TIMEOUT.as_millis() as u64 && last < OUT_SAID_FOR_MS, "{last}");
     }
 
     /// Who never burned, and never threw anything that smokes, says nothing of it: from the first moment on.
     #[test]
     fn what_never_was_is_not_said() {
-        let mut word = Word::NONE;
-        assert!((1..5_000).all(|ms| !word.is_due(false, u64::MAX, ms)));
-        // It begins, and is over: said at once, a few times more, and no longer.
-        let said: Vec<u64> = (5_000..9_000).filter(|ms| word.is_due(*ms == 5_000, u64::MAX, *ms)).collect();
-        assert_eq!(said, [5_000, 5_150, 5_300, 5_450, 5_600]);
+        let mut word = Said::NEVER;
+        assert!((1..5_000).all(|ms| !word.is_due(false, u64::MAX, ms, &ROOM_FOR_ALL)));
+        // It begins, and is over: said at once and for a while, and no longer.
+        let said: Vec<u64> = (5_000..19_000).filter(|ms| word.is_due(*ms == 5_000, u64::MAX, *ms, &ROOM_FOR_ALL)).collect();
+        assert!(said[0] == 5_000 && said.len() > 40 && *said.last().unwrap() < 5_000 + SAID_SOON_UNTIL_MS, "{said:?}");
     }
 }

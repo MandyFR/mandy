@@ -430,6 +430,25 @@ fn street_person_harm(base: u64, rvas: &RvaTable, slot: &CoopWorldSyncSlot, play
     dead
 }
 
+/// What was taken from the host's people here for a word of theirs, by the host's number: who it was, how much was left of
+/// them by that word, and when.
+static HARM_GIVEN: Mutex<std::collections::BTreeMap<u32, (u32, u8, u64)>> = Mutex::new(std::collections::BTreeMap::new());
+/// Somebody here who does not take it is tried again after this, as they were before that word came a few times over.
+const HARM_GIVEN_AGAIN_MS: u64 = 2_500;
+
+/// Whether what the host says is left of `number`, `left` hundredths, is to be made so for `ped` here: once for each word of
+/// it, however often it comes. (Whoever does not take it would flinch each time.)
+fn is_a_new_harm(rvas: &RvaTable, number: u32, ped: u64, left: u8, now_ms: u64) -> bool {
+    let is = entity_number(rvas, ped);
+    let mut given = HARM_GIVEN.lock().unwrap_or_else(|e| e.into_inner());
+    given.retain(|_, one| now_ms.saturating_sub(one.2) < HARM_GIVEN_AGAIN_MS);
+    let new = given.get(&number).is_none_or(|one| (one.0, one.1) != (is, left));
+    if new {
+        given.insert(number, (is, left, now_ms));
+    }
+    new
+}
+
 fn set_character_health(base: u64, rvas: &RvaTable, ped: u64, to: f32) {
     if rvas.fn_get_ped_health_comp == 0 || rvas.fn_health_comp_set_health == 0 {
         return;
@@ -504,6 +523,22 @@ mod leonida_deeds_tests {
 
     fn at(ahead: f32) -> [f32; 3] {
         [HERE[0] + ahead, HERE[1], HERE[2]]
+    }
+
+    /// How much is left of one of the host's people is said a few times over, and made so here once: whoever does not take it
+    /// is tried again no oftener than when it was said every three seconds.
+    #[test]
+    fn a_harm_that_is_said_again_is_no_other_harm() {
+        let t = title();
+        HARM_GIVEN.lock().unwrap().clear();
+        let ped = t.make(Kind::Ped, HERE);
+        let mut new = |left: u8, ms: u64| is_a_new_harm(&t.table, 77, ped, left, ms);
+        assert!(new(60, 1_000));
+        assert!(SAID_AGAIN_AFTER_MS.iter().filter(|after| **after < 2_000).all(|after| !new(60, 1_000 + after)));
+        assert!(new(40, 2_600) && !new(40, 2_650), "they are hurt again");
+        assert!(new(40, 2_600 + HARM_GIVEN_AGAIN_MS));
+        fake_title::renumber(ped);
+        assert!(is_a_new_harm(&t.table, 77, ped, 40, 5_200), "another stands for them here");
     }
 
     /// One of the host's cars is spared while the traffic has it, and no more once this player drives it.

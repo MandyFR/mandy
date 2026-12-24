@@ -134,8 +134,12 @@ const RACE_AGAIN_MS: u64 = 500;
 /// this game plays the story with others at all; without it a guest of a story session plays in
 /// free roam beside it, as before there were modes.
 pub fn leonida_begin(host: Option<HostRules>, story_open: bool) {
+    // (The title's update has not seen to the end of the session before: it does at the next one, whatever becomes of this.)
+    if WAS_ON.swap(false, Ordering::AcqRel) {
+        OWED_BLACK.store(guard::story() && guard::left_black(), Ordering::Release);
+        END_OWED.store(true, Ordering::Release);
+    }
     leonida_over();
-    WAS_ON.store(false, Ordering::Release);
     *agreed() = Agreed { open: story_open, ..Agreed::NEW };
     let Some(rules) = host else {
         guard::enter(if story_open { guard::Mode::Door } else { guard::Mode::Free });
@@ -152,6 +156,35 @@ pub fn leonida_begin(host: Option<HostRules>, story_open: bool) {
     leonida_host_shares_streets(rules.streets);
     set_sync_world(rules.world || story.is_some());
     guard::enter(if story.is_some() { guard::Mode::StoryHost } else { guard::Mode::Free });
+}
+
+/// The last update could not read the session.
+static NOT_READ: AtomicBool = AtomicBool::new(false);
+
+/// What an update has that could not read the session: nothing. What it had `taken` out of the lists is there again for the
+/// next one.
+fn leonida_not_read(taken: CoopTickActions) -> CoopTickActions {
+    NOT_READ.store(true, Ordering::Release);
+    if !taken.despawn_entities.is_empty() {
+        queue_pending_despawns(taken.despawn_entities);
+    }
+    taken.toasts.into_iter().for_each(|(title, body)| push_async_toast(title, body));
+    COOP_FORCE_WORLD_SYNC_CLEAR.fetch_or(taken.world_sync_clear, Ordering::AcqRel);
+    CoopTickActions::default()
+}
+
+/// Whether the update just now could not; told once.
+pub(crate) fn leonida_was_not_read() -> bool {
+    NOT_READ.swap(false, Ordering::AcqRel)
+}
+
+/// For the tests of `hook.rs`, in a process of their own: what the next update has, `None` for one that cannot read the session.
+#[cfg(test)]
+static LEONIDA_TEST_GIVES: Mutex<Option<Option<CoopTickActions>>> = Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn leonida_test_gives(what: Option<CoopTickActions>) {
+    *LEONIDA_TEST_GIVES.lock().unwrap_or_else(|e| e.into_inner()) = Some(what);
 }
 
 /// After a session, and before one: nothing of its mode and rules is left.
@@ -171,11 +204,15 @@ pub fn leonida_over() {
     forget_holds();
     forget_pins();
     forget_car_looks();
+    forget_clothes();
+    forget_busy();
+    crate::hook::leonida_forget_occupations();
     crate::hook::leonida_forget_looks();
     forget_heard();
     forget_able();
     forget_riders();
     crate::hook::leonida_forget_shocks();
+    crate::hook::leonida_forget_harm();
     crate::hook::leonida_forget_faces();
     crate::hook::leonida_forget_fights();
     COOP_PASSIVE_MODE.store(false, Ordering::Release);
@@ -204,6 +241,21 @@ static WAS_ON: AtomicBool = AtomicBool::new(false);
 /// Whether a session just ended: told once, and not once another one was begun ([`leonida_begin`]).
 pub(crate) fn leonida_just_ended() -> bool {
     !is_active() && WAS_ON.swap(false, Ordering::AcqRel)
+}
+
+/// A session ended and another was begun before the title's update could see to that; and whether the story of the one before
+/// had left this player's screen black.
+static END_OWED: AtomicBool = AtomicBool::new(false);
+static OWED_BLACK: AtomicBool = AtomicBool::new(false);
+
+/// That, once, for the update that sees to it before anything else.
+pub(crate) fn leonida_end_owed() -> Option<bool> {
+    END_OWED.swap(false, Ordering::AcqRel).then(|| OWED_BLACK.swap(false, Ordering::AcqRel))
+}
+
+/// Whether the player is still to be given back what a session changed that is over, by the title's next update.
+pub fn leonida_end_waits() -> bool {
+    END_OWED.load(Ordering::Acquire) || !is_active() && WAS_ON.load(Ordering::Acquire)
 }
 
 /// The story of the session on, for how many: what this player plays, or what the host plays.
@@ -452,6 +504,31 @@ mod leonida_session_tests {
         assert_eq!(guest_mode(StoryGuest, &told(true), Some(9), false), Free);
         assert_eq!(guest_mode(StoryGuest, &silent, Some(9), true), Free);
         assert_eq!(guest_mode(StoryGuest, &told(true), Some(9), true), StoryGuest);
+    }
+
+    /// What was asked to be taken away, and what was to be said, is there again for the update after.
+    #[test]
+    fn an_update_that_cannot_read_the_session_loses_nothing() {
+        let _guard = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = leave_lobby();
+        let host = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("a socket");
+        join_lobby(&host.local_addr().unwrap().to_string(), "Me").expect("join");
+        let _ = (drain_pending_despawns(), drain_async_toasts(), leonida_was_not_read());
+        COOP_FORCE_WORLD_SYNC_CLEAR.store(true, Ordering::Release);
+        queue_pending_despawns(vec![0x5_0000]);
+        push_async_toast("Said".to_owned(), "once".to_owned());
+        let local = LocalCoopFrame { pos: [100.0, 200.0, 10.0], ..LocalCoopFrame::default() };
+        let another = COOP_RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
+        for _ in 0..2 {
+            let a = tick_network_and_peers(&local);
+            assert!(a.despawn_entities.is_empty() && a.toasts.is_empty() && !a.world_sync_clear);
+            assert!(leonida_was_not_read() && !leonida_was_not_read(), "told once");
+        }
+        drop(another);
+        let a = tick_network_and_peers(&local);
+        assert!(!leonida_was_not_read() && a.world_sync_clear);
+        assert_eq!((a.despawn_entities, a.toasts.len()), (vec![0x5_0000], 1));
+        let _ = leave_lobby();
     }
 
     /// Windows' firewall told no (« Cancel » in its window) lets in what answers this PC's own packets and nothing

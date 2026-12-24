@@ -178,7 +178,7 @@ fn every_place_is_the_builds() {
     }
     is(LIGHT_49_TARGET_CHECK.name, LIGHT_49_TARGET_CHECK.rva, LIGHT_49_TARGET_CHECK.prefix);
     is("its load", LIGHT_49_TARGET_CHECK.rva + LIGHT_49_TARGET_CHECK.prefix.length(), Code::of(&TLS_RCX_LOAD));
-    assert_eq!(looked, 30 + 2 + 19 + 9 + 2 + 5 + (63 + 2) + 30 + 2);
+    assert_eq!(looked, 31 + 2 + 19 + 9 + 2 + 5 + (63 + 2) + 30 + 2);
 }
 
 /// The word the nested scene of the first piece clears, `0x9dd8f64`, is never

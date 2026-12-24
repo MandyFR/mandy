@@ -65,6 +65,16 @@ pub enum Poll {
     Ready { entity: u64, direct: bool },
 }
 
+/// Whether the one that was made is the one to hand over: the engine looks at it at the moment it is taken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fit {
+    Here,
+    /// The title is still at it: asked again later.
+    NotYet,
+    /// It is not there any more, or another is at its address by now: one is made anew, and that one is let be.
+    Gone,
+}
+
 /// What waiting for a model comes to.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ModelWait {
@@ -181,6 +191,12 @@ impl Queue {
     /// The engine wants the character of `order.key`. Asked every time it looks for one: the same key is one
     /// entry, whatever the number of asks.
     pub fn poll(&mut self, order: Order) -> Poll {
+        self.poll_when(order, |_| Fit::Here)
+    }
+
+    /// The same, `fit` being asked of the one that was made before it is handed over. (It may have been made some updates
+    /// ago, and the title uses an address again.)
+    pub fn poll_when(&mut self, order: Order, fit: impl FnOnce(u64) -> Fit) -> Poll {
         let now = self.now;
         let Some(i) = self.entries.iter().position(|e| e.order.key == order.key) else {
             if self.paused.iter().all(|(k, _)| *k != order.key) {
@@ -206,10 +222,17 @@ impl Queue {
                 Poll::Pending
             }
             Stage::Asked { .. } => Poll::Pending,
-            Stage::Made { entity, direct } if e.order.model == order.model => {
-                self.entries.remove(i);
-                Poll::Ready { entity, direct }
-            }
+            Stage::Made { entity, direct } if e.order.model == order.model => match fit(entity) {
+                Fit::Here => {
+                    self.entries.remove(i);
+                    Poll::Ready { entity, direct }
+                }
+                Fit::NotYet => Poll::Pending,
+                Fit::Gone => {
+                    (e.order, e.stage, e.since) = (order, Stage::Queued, now);
+                    Poll::Pending
+                }
+            },
             // Made for another model than the one wanted now: not that one.
             Stage::Made { entity, .. } => {
                 self.removals.push(entity);
@@ -484,8 +507,12 @@ pub fn begin_update() {
 }
 
 pub fn poll(order: Order) -> Poll {
+    poll_when(order, |_| Fit::Here)
+}
+
+pub fn poll_when(order: Order, fit: impl FnOnce(u64) -> Fit) -> Poll {
     let mut q = queue();
-    let out = q.poll(order);
+    let out = q.poll_when(order, fit);
     flush(&mut q);
     out
 }

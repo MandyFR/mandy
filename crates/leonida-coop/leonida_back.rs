@@ -171,6 +171,6 @@ mod leonida_back_tests {
         let first = said.iter().position(|s| !s.is_empty()).unwrap();
         assert!(said[first].iter().all(|x| *x < 8.0 + 3.0 * 34.0), "the nearest first: {:?}", said[first]);
         let all: usize = said.iter().map(Vec::len).sum();
-        assert!((50..=160).contains(&all), "{all} words of fifty that stand");
+        assert!((50..=250).contains(&all), "{all} words of fifty that stand");
     }
 }

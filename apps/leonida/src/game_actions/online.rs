@@ -401,17 +401,32 @@ unsafe extern "win64" fn step(_ticket: *mut u32) {
     leonida_hle::online::step();
     if let Some(game) = MAKES.get() {
         // SAFETY: this is the deferred call, on the title's thread.
-        unsafe { works(game, UPDATES.load(Ordering::Relaxed)) };
+        unsafe { works(game, UPDATES.load(Ordering::Relaxed), leonida_hle::online::without_menu()) };
     }
     leonida_loader::last_steps::at("the title's own work");
 }
 
-/// What follows the session's step, as in the menu's own work ([`Game::work`]): the title makes the session's
-/// next character, one in an update; then what this player took of a friend, and the Together page.
+/// The session's turn where the menu's work failed and nothing more of it runs ([`super::take_turn`]).
 ///
 /// # Safety
 /// On the title's thread, in its deferred call.
-unsafe fn works(game: &Game, update: u64) {
+pub(super) unsafe fn session_alone(game: &Game, update: u64) {
+    // (As in the menu's own work: a vehicle being made for the player there is waited for.)
+    if game.spawn_settles(update) {
+        return;
+    }
+    leonida_hle::online::step();
+    // SAFETY: forwarded from this function's contract. What a friend gives and the page are the menu's here, and may be
+    // what failed.
+    unsafe { works(game, update, false) };
+}
+
+/// What follows the session's step, as in the menu's own work ([`Game::work`]): the title makes the session's
+/// next character, one in an update; then, if this `gives`, what this player took of a friend, and the Together page.
+///
+/// # Safety
+/// On the title's thread, in its deferred call.
+unsafe fn works(game: &Game, update: u64, gives: bool) {
     static AT_IT: AtomicBool = AtomicBool::new(false);
     // (The title may run its update on one worker while another is still in ours.)
     if AT_IT.swap(true, Ordering::AcqRel) {
@@ -429,14 +444,14 @@ unsafe fn works(game: &Game, update: u64) {
     if done.is_err() && !MAKES_NO_MORE.swap(true, Ordering::Relaxed) {
         tracing::warn!("online: the title's own creation of characters failed: the engine makes them from here on");
     }
-    let gives = || {
+    let give = || {
         // SAFETY: forwarded from this function's contract. Where the title has not what a gift goes by, it is not given.
         catch_unwind(AssertUnwindSafe(|| unsafe {
             weapons::step(game, update);
             together::step(game, update);
         }))
     };
-    if leonida_hle::online::without_menu() && !GIVES_NO_MORE.load(Ordering::Relaxed) && gives().is_err() {
+    if gives && !GIVES_NO_MORE.load(Ordering::Relaxed) && give().is_err() {
         GIVES_NO_MORE.store(true, Ordering::Relaxed);
         tracing::warn!("online, without the F4 menu: a gift failed; nothing more is given in this run");
     }
@@ -627,6 +642,19 @@ pub(super) mod tests {
         let handed = peds::tests::hands_over_what_was_made(73, 74, || unsafe { step(TICKET.as_ptr().cast()) });
         MAKES_NO_MORE.store(false, Ordering::Relaxed);
         assert!(handed);
+    }
+
+    /// The menu's work failed, or a mod's: the session goes on alone, at each update, and what it is to give back it gives
+    /// back.
+    #[test]
+    fn a_menu_that_failed_does_not_take_the_session_with_it() {
+        let _alone = alone();
+        assert!(is_to_run(true, || false, || true) && !is_to_run(true, || true, || false));
+        assert!(is_to_run(false, || true, || false) && !is_to_run(false, || false, || true), "with the menu's work it is part of it");
+        let game = title_without(&[]);
+        // SAFETY: no session is on: nothing of the title is called.
+        let handed = peds::tests::hands_over_what_was_made(75, 76, || unsafe { take_turn(&game, true) });
+        assert!(handed, "the characters the title was asked for reach the session");
     }
 
     #[test]

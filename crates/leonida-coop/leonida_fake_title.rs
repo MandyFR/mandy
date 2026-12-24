@@ -171,8 +171,16 @@ pub(crate) mod fake_title {
         (at::<u32>(e, NUMBER) == number && at::<u32>(flag(e), 0) != 0).then_some(e)
     }
 
+    /// (As the title's are: the place in the table, above it what it is, and above that how often the place was given. Some of
+    /// the title's calls, and of the engine's, take none that says another sort.)
     fn give_number(entity: u64) {
-        let number = NEXT_NUMBER.fetch_add(1, Ordering::SeqCst);
+        let next = NEXT_NUMBER.fetch_add(1, Ordering::SeqCst);
+        let sort = match slot(entity).0 {
+            Kind::Vehicle => 2,
+            Kind::Ped => 3,
+            Kind::Object => 4,
+        };
+        let number = next & 0x1_FFFF | sort << 17 | (next >> 17) << 22;
         put(entity, NUMBER, number);
         NUMBERS.lock().unwrap_or_else(|e| e.into_inner()).insert(number, entity);
     }
@@ -229,6 +237,11 @@ pub(crate) mod fake_title {
     extern "system" fn ped_part_of(number: u32) -> u64 {
         let there = |p: &u64| slot(*p).0 == Kind::Ped && at::<u32>(beside(*p), PARTS_GONE) == 0;
         by_number(number).filter(there).map_or(0, |p| beside(p) + PED_PART as u64)
+    }
+
+    /// A character's own part is there.
+    pub(crate) fn has_all_parts(ped: u64) -> bool {
+        ped_part_of(number(ped)) != 0
     }
 
     fn delete_marked(vehicle: u64) {
@@ -455,8 +468,61 @@ pub(crate) mod fake_title {
         put(entity, INSTANCE, to);
     }
 
-    extern "system" fn health_of(ped: u64, _: u8) -> u64 {
+    extern "system" fn health_of(ped: u64, makes: u8) -> u64 {
+        if at::<u32>(beside(ped), PARTS_GONE) != 0 {
+            assert_eq!(makes, 0, "the title makes a part by one that is not there: the game ends");
+            return 0;
+        }
         ped + HEALTH as u64
+    }
+
+    /// Beside a character: whether they never fall off what they ride, and the weapon in their hand. Beside a vehicle:
+    /// whether it is unlocked.
+    const STAYS_ON: usize = 0x1E0;
+    const IN_HAND: usize = 0x1E4;
+    const UNLOCKED: usize = 0x1E8;
+
+    extern "system" fn may_fall_off(ped: u64, how: u32) {
+        put(seat_of(ped), STAYS_ON, how);
+    }
+
+    extern "system" fn takes_in_hand(ped: u64, weapon: u32, _: u8, _: i32, _: u8, _: u8, _: u32) {
+        put(seat_of(ped), IN_HAND, weapon);
+    }
+
+    extern "system" fn unlocks(handle: *const trainer::ScriptHandle, unlocked: u32) {
+        // SAFETY: what the engine gives the title.
+        let vehicle = unsafe { (*handle).0[0] };
+        assert_ne!(vehicle_part_of(number(vehicle)), 0, "the title makes a part by one that is not there: the game ends");
+        put(beside(vehicle), UNLOCKED, unlocked);
+    }
+
+    extern "system" fn fights_as(ped: u64, _: u32, _: u8) {
+        seat_of(ped);
+    }
+
+    extern "system" fn aims_as(ped: u64, _: i32) {
+        seat_of(ped);
+    }
+
+    /// The title's calls that make a part for who has none, for the tests that are about them; and one weapon it knows.
+    pub(crate) fn makes_parts(table: &mut RvaTable) {
+        let of = |f: *const ()| f as u64 - BASE;
+        table.fn_set_ped_can_be_knocked_off_vehicle = of(may_fall_off as *const ());
+        table.fn_equip_ped_weapon = of(takes_in_hand as *const ());
+        table.fn_veh_set_lock_flag = of(unlocks as *const ());
+        table.fn_set_ped_combat_attributes = of(fights_as as *const ());
+        table.fn_set_ped_accuracy_direct = of(aims_as as *const ());
+        table.weapon_unarmed_human = 0xF157;
+    }
+
+    /// Whether they stay on what they ride, and what is in their hand.
+    pub(crate) fn rides_with(ped: u64) -> (bool, u32) {
+        (at::<u32>(beside(ped), STAYS_ON) != 0, at::<u32>(beside(ped), IN_HAND))
+    }
+
+    pub(crate) fn is_unlocked(vehicle: u64) -> bool {
+        at::<u32>(beside(vehicle), UNLOCKED) != 0
     }
 
     extern "system" fn is_dead(number: u32) -> u8 {
@@ -500,7 +566,13 @@ pub(crate) mod fake_title {
         TAKES_SPEED.store(on, Ordering::SeqCst);
     }
 
+    /// The title follows an entity's body, once there is any.
+    fn follows_its_body(body: u64) {
+        assert!(body == 0 || trainer::safe_read::<u64>(body as usize).is_some(), "the title follows a body that leads nowhere: the game ends");
+    }
+
     extern "system" fn move_other(entity: u64, to: *const trainer::Mat34V, _: u8, _: u8, _: u8) {
+        follows_its_body(at::<u64>(entity, INSTANCE));
         // SAFETY: as above.
         let to = unsafe { &*to };
         for (i, axis) in [to.right, to.forward, to.up].iter().enumerate() {
@@ -662,7 +734,8 @@ pub(crate) mod fake_title {
 
     // ---- What has weight ----
 
-    extern "system" fn set_velocity(_body: u64, number: u32, to: *const trainer::Vec4A, _: u8) {
+    extern "system" fn set_velocity(body: u64, number: u32, to: *const trainer::Vec4A, _: u8) {
+        follows_its_body(body);
         // SAFETY: what the engine gives the title.
         let [x, y, z, _] = unsafe { (*to).0 };
         if let Some(entity) = by_number(number).filter(|_| TAKES_SPEED.load(Ordering::SeqCst)) {

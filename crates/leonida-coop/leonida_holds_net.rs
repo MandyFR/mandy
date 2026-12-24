@@ -3,24 +3,21 @@
 pub(crate) use menyoo_mp_proto::holds::Held;
 use menyoo_mp_proto::holds::HoldsPacket;
 
-/// Said this often while somebody is held; and a change three times, that soon one after the other.
+/// Said this often while somebody is held; and oftener when that changed ([`Said`]).
 const HOLDS_EVERY_MS: u64 = 500;
-const HOLDS_SOON_MS: u64 = 80;
-const HOLDS_CHANGE_SAID: u8 = 3;
 /// Without a word for this long a player holds nobody any more.
 const HOLDS_FOR_MS: u64 = 3_000;
 
 struct Holds {
     own: Option<Held>,
     said: Option<Held>,
-    again: u8,
+    when: Said,
     seq: u16,
-    said_ms: u64,
     /// The last word of each other player, and when it came.
     others: Vec<(HoldsPacket, u64)>,
 }
 
-static HOLDS: Mutex<Holds> = Mutex::new(Holds { own: None, said: None, again: 0, seq: 0, said_ms: 0, others: Vec::new() });
+static HOLDS: Mutex<Holds> = Mutex::new(Holds { own: None, said: None, when: Said::NEVER, seq: 0, others: Vec::new() });
 
 fn holds() -> std::sync::MutexGuard<'static, Holds> {
     HOLDS.lock().unwrap_or_else(|e| e.into_inner())
@@ -48,7 +45,7 @@ pub(crate) fn leonida_who_holds() -> Vec<(u32, Held)> {
 /// The session is over.
 fn forget_holds() {
     let mut all = holds();
-    (all.own, all.said, all.again) = (None, None, 0);
+    (all.own, all.said, all.when) = (None, None, Said::NEVER);
     all.others.clear();
 }
 
@@ -60,17 +57,14 @@ fn say_holds(rt: &CoopRuntime, now_ms: u64) {
     let mut all = holds();
     all.others.retain(|o| rt.peers.iter().any(|p| p.peer_id == o.0.peer_id));
     let changed = all.own != all.said;
-    let every_ms = match (changed || all.again > 0, all.own) {
-        (true, _) => HOLDS_SOON_MS,
-        (false, Some(_)) => HOLDS_EVERY_MS,
-        (false, None) => return,
-    };
-    // (A change at once, whenever the last word was.)
-    if !changed && now_ms.saturating_sub(all.said_ms) < every_ms {
+    let later_ms = if all.own.is_some() { HOLDS_EVERY_MS } else { u64::MAX };
+    let mut room = room_to_say_again(now_ms);
+    if !all.when.is_due(changed, later_ms, now_ms, &room) {
         return;
     }
-    all.again = if changed { HOLDS_CHANGE_SAID - 1 } else { all.again.saturating_sub(1) };
-    (all.seq, all.said, all.said_ms) = (all.seq.wrapping_add(1), all.own, now_ms);
+    room.takes(1);
+    drop(room);
+    (all.seq, all.said) = (all.seq.wrapping_add(1), all.own);
     let packet = HoldsPacket { peer_id: rt.local_peer_id, seq: all.seq, held: all.own };
     drop(all);
     send_raw_to_all_locked(rt, &packet.encode());
@@ -100,6 +94,12 @@ pub(crate) fn leonida_heard_holds(peer_id: u32, held: Option<Held>) {
     let mut all = holds();
     all.others.retain(|o| o.0.peer_id != peer_id);
     all.others.push((HoldsPacket { peer_id, seq: 1, held }, coop_now_ms()));
+}
+
+/// This player's number, in the tests.
+#[cfg(test)]
+pub(crate) fn leonida_test_number(is: u32) {
+    COOP_LOCAL_PEER_ID.store(is, Ordering::Release);
 }
 
 #[cfg(test)]

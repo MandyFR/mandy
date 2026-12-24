@@ -20,7 +20,8 @@ const LOOKED_AT: usize = 160;
 enum WearsOutfit {
     /// Of the title's, by its key.
     Known(u32),
-    PutTogether,
+    /// By the key and the second word of its recipe (`leonida_clothes.rs`).
+    PutTogether([u32; 2]),
     /// Nothing that says so.
     None,
 }
@@ -38,7 +39,10 @@ fn outfit_worn(base: u64, rvas: &RvaTable, number: u32) -> WearsOutfit {
     }
     let Some(first) = word(part + OUTFITS).and_then(word) else { return WearsOutfit::None };
     match trainer::safe_read::<u8>((first + OUTFIT_SORT) as usize).map(|sort| sort & 0xF) {
-        Some(PUT_TOGETHER) => WearsOutfit::PutTogether,
+        Some(PUT_TOGETHER) => match trainer::safe_read::<[u32; 2]>((first + OUTFIT_KEY) as usize) {
+            Some(goes_by) => WearsOutfit::PutTogether(goes_by),
+            None => WearsOutfit::None,
+        },
         Some(_) => match trainer::safe_read::<u32>((first + OUTFIT_KEY) as usize) {
             Some(key) if key != 0 => WearsOutfit::Known(key),
             _ => WearsOutfit::None,
@@ -63,17 +67,20 @@ fn say_what_they_wear(base: u64, rvas: &RvaTable, now_ms: u64) {
     for one in people.iter().take(LOOKED_AT).filter(|one| still_stands(base, rvas, one.0, one.1)) {
         match outfit_worn(base, rvas, one.1) {
             WearsOutfit::Known(_) => known += 1,
-            WearsOutfit::PutTogether => together.push(one),
+            WearsOutfit::PutTogether(goes_by) => together.push(goes_by),
             WearsOutfit::None => none += 1,
         }
     }
-    // (How many pieces, of a few: that takes longer.)
-    let pieces: Vec<usize> = together.iter().take(12).map(|one| read_equipped_wardrobe_hashes_direct(base, rvas, one.0).len()).collect();
+    // (What each is made of, of a few: that takes longer.)
+    let looked_at = together.len().min(12);
+    let recipes: Vec<Clothes> = together.iter().take(looked_at).filter_map(|goes_by| recipe_of(base, rvas, *goes_by)).collect();
+    let pieces = || recipes.iter().map(|recipe| recipe.pieces.len());
+    let lists = recipes.iter().map(|recipe| recipe.keys.len() + recipe.numbers.len()).sum::<usize>();
     tracing::info!(
-        "online, what people around wear: {known} an outfit of the title's, {} one put together ({} pieces each, {} at most, of \
-         {} looked at), {none} none that says so; {} people in all; read in {} us",
-        together.len(), pieces.iter().sum::<usize>() / pieces.len().max(1), pieces.iter().max().unwrap_or(&0), pieces.len(),
-        people.len(), began.elapsed().as_micros(),
+        "online, what people around wear: {known} an outfit of the title's, {} one put together ({} of {looked_at} recipes \
+         found, {} pieces and {} lists each, {} pieces at most), {none} none that says so; {} people in all; read in {} us",
+        together.len(), recipes.len(), pieces().sum::<usize>() / recipes.len().max(1), lists / recipes.len().max(1),
+        pieces().max().unwrap_or(0), people.len(), began.elapsed().as_micros(),
     );
 }
 
@@ -100,6 +107,6 @@ mod leonida_wears_tests {
         t.table.fn_get_ped_metaped_comp = clothes_of as *const () as u64 - BASE;
         let worn = [1, 2, 3, 4, 5].map(|number| outfit_worn(BASE, &t.table, number));
         use WearsOutfit::{Known, None, PutTogether};
-        assert_eq!(worn, [Known(0xCAFE), PutTogether, None, None, None]);
+        assert_eq!(worn, [Known(0xCAFE), PutTogether([0xCAFE, 0]), None, None, None]);
     }
 }

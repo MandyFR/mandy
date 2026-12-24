@@ -537,7 +537,7 @@
         "online.done.ended": "La sessione è finita.",
         "online.partly": "Alcune cose non saranno condivise in questa sessione: una parte del gioco non è stata collegata. Il resto funziona.",
         "online.err.off": "Il gioco online è disattivato (LEONIDA_ONLINE=0).",
-        "online.err.already": "Sei già in una sessione.",
+        "online.err.already": "Sei già in una sessione: lasciala prima.",
         "online.err.broken": "Il gioco online ha avuto un errore: resta spento finché non riavvii il gioco.",
         "online.err.no_game": "Il gioco non è ancora avviato.",
         "online.err.build": "Il gioco online richiede la versione 1.0.2.1 del gioco, e la tua è un'altra.",

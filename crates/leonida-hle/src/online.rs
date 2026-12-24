@@ -128,6 +128,7 @@ pub fn step() {
     if !wants_step() || IN_STEP.swap(true, Ordering::AcqRel) {
         return;
     }
+    let _over = DownAgain(&IN_STEP);
     if BROKEN.load(Ordering::Relaxed) {
         // (Its parts are guarded one by one; what fails around them ends it.)
         let more = catch_unwind(hook::leonida_clean_up).unwrap_or(false);
@@ -135,7 +136,6 @@ pub fn step() {
             tracing::info!("online: what the session had made of the game is gone");
         }
         CLEANS.store(more, Ordering::Release);
-        IN_STEP.store(false, Ordering::Release);
         return;
     }
     BRIDGE.menu_open.store(input_is_elsewhere(), Ordering::Relaxed);
@@ -143,6 +143,29 @@ pub fn step() {
     if catch_unwind(AssertUnwindSafe(hook::leonida_tick)).is_err() {
         broke();
     }
+    // (Without the menu our caller is one that nothing may unwind out of: a message would end the game.)
+    if catch_unwind(say_what_came_of_it).is_err() && !SAYS_BADLY.swap(true, Ordering::Relaxed) {
+        tracing::error!("online: what a step had to say to the player failed; the session goes on");
+    }
+}
+
+/// What a step had to say failed, and the log has it.
+static SAYS_BADLY: AtomicBool = AtomicBool::new(false);
+
+/// A mark that is down again once this is gone, whatever its step ended by: left up by a panic, no step was taken any more,
+/// and the session stood still.
+struct DownAgain(&'static AtomicBool);
+
+impl Drop for DownAgain {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// The rest of a step: what the player is told of the engine's work.
+fn say_what_came_of_it() {
+    #[cfg(test)]
+    tests::a_step_says();
     if let Some(said) = hook::leonida_race_said() {
         let why = match said {
             hook::RaceSaid::Started => String::new(),
@@ -163,7 +186,6 @@ pub fn step() {
         crate::online_hud::tell(t("online.hud.goes_on").to_owned());
     }
     together::step();
-    IN_STEP.store(false, Ordering::Release);
 }
 
 /// Whether what is held is for something else than the player's character: F1 or a line being typed (the chat, the
@@ -358,13 +380,15 @@ pub enum Ask {
 /// Hosts (by `rules`) or joins as `name`, on a thread of its own; how it went is in [`status`] and
 /// [`note`]. `Err`: not started, and why.
 pub fn go(settings: &Path, ask: Ask, name: &str, rules: Rules) -> Result<(), String> {
+    #[cfg(test)]
+    coop::leonida_stay_on_this_pc();
     if !enabled() {
         return Err(t("online.err.off").to_owned());
     }
     // (A guest's session waits for its host for a while: one whose host had started again, and who had typed the new
-    // invitation by then, was told that they are in a session, and a moment later that it is over. A host's own is not
-    // ended by what is typed.)
-    let goes_over = matches!(ask, Ask::Join(_)) && !hosting();
+    // invitation by then, was told that they are in a session, and a moment later that it is over. One with its host in
+    // it, or this player's own, is not lost by what is typed.)
+    let goes_over = matches!(ask, Ask::Join(_)) && coop::leonida_host_is_silent();
     if active() && !goes_over {
         return Err(t("online.err.already").to_owned());
     }
@@ -372,7 +396,7 @@ pub fn go(settings: &Path, ask: Ask, name: &str, rules: Rules) -> Result<(), Str
         return Err(t("online.status.connecting").to_owned());
     }
     if active() {
-        tracing::info!("online: the session before is left for the one that is asked for");
+        tracing::info!("online: the session before, whose host is not heard, is left for the one that is asked for");
         leave();
     }
     GIVEN_UP.store(false, Ordering::Release);
@@ -440,6 +464,7 @@ fn connect(settings: &Path, ask: Ask, name: &str, rules: Rules) -> Result<(), St
         tracing::warn!("online: no save was found to copy; the session goes on without a copy");
         tell(t("online.no_saves").to_owned());
     }
+    let_the_last_one_end();
     if GIVEN_UP.load(Ordering::Acquire) {
         return Ok(());
     }
@@ -485,6 +510,19 @@ fn connect(settings: &Path, ask: Ask, name: &str, rules: Rules) -> Result<(), St
     }
     // (In, and turned away before this looked.)
     Err(turned_away().unwrap_or_else(|| plain(&last_error())))
+}
+
+/// The end of the session before is waited for this long.
+const LAST_ONE_ENDS_WITHIN: Duration = Duration::from_secs(2);
+
+/// What a session changed for this player is given back by the title's next update, and what it made goes then: that is
+/// waited for before another one begins. It is this module's own thread that waits, not the one of the updates. While the
+/// title loads there are none: it is owed then, and done at the first one ([`hook::leonida_tick`]).
+fn let_the_last_one_end() {
+    let since = Instant::now();
+    while coop::leonida_end_waits() && since.elapsed() < LAST_ONE_ENDS_WITHIN && !GIVEN_UP.load(Ordering::Acquire) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 /// Why the host did not let this player in, when it was that.
@@ -1203,7 +1241,42 @@ pub mod creation {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicU32;
+
     use super::*;
+
+    /// How many steps came to what they say, and which of them fails there (0: none).
+    static SAID: AtomicU32 = AtomicU32::new(0);
+    static FAILS_AT: AtomicU32 = AtomicU32::new(0);
+
+    pub(super) fn a_step_says() {
+        let nth = SAID.fetch_add(1, Ordering::SeqCst) + 1;
+        assert_ne!(nth, FAILS_AT.load(Ordering::SeqCst), "this message fails");
+    }
+
+    /// In a process of its own ([`a_message_that_fails_does_not_hold_the_session`]): the marks of a session are all tests'.
+    #[test]
+    #[ignore = "run by the test below, alone in its process"]
+    fn alone_a_message_that_fails_does_not_hold_the_session() {
+        ATTACHED.store(true, Ordering::SeqCst);
+        // (Something of a session is left to do; the engine has no title here to do it in.)
+        coop::queue_pending_despawns(vec![]);
+        assert!(wants_step());
+        FAILS_AT.store(2, Ordering::SeqCst);
+        let ends_well = [1, 2, 3, 4].map(|_| catch_unwind(step).is_ok());
+        assert_eq!((SAID.load(Ordering::SeqCst), ends_well), (4, [true; 4]), "the steps after it are taken, and our caller lives");
+        assert!(!BROKEN.load(Ordering::SeqCst), "the session goes on");
+    }
+
+    #[test]
+    fn a_message_that_fails_does_not_hold_the_session() {
+        let run = std::process::Command::new(std::env::current_exe().expect("this test"))
+            .args(["--exact", "--ignored", "online::tests::alone_a_message_that_fails_does_not_hold_the_session"])
+            .output()
+            .expect("run");
+        let (said, why) = (String::from_utf8_lossy(&run.stdout), String::from_utf8_lossy(&run.stderr));
+        assert!(run.status.success() && said.contains("1 passed"), "{said}{why}");
+    }
 
     #[test]
     fn the_switch_is_on_unless_told_off() {
@@ -1305,6 +1378,68 @@ mod tests {
         mine
     }
 
+    /// Where this process's UDP sockets listen.
+    fn listens_at() -> Vec<std::net::IpAddr> {
+        use windows_sys::Win32::NetworkManagement::IpHelper::{GetExtendedUdpTable, UDP_TABLE_OWNER_PID};
+        use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+        let mut all = Vec::new();
+        for (family, row, pid) in [(AF_INET, 3, 2), (AF_INET6, 7, 6)] {
+            let mut table = vec![0u32; 1 << 18];
+            let mut size = (table.len() * 4) as u32;
+            // SAFETY: fills the buffer, whose size it is told.
+            let failed = unsafe { GetExtendedUdpTable(table.as_mut_ptr().cast(), &mut size, 0, family.into(), UDP_TABLE_OWNER_PID, 0) };
+            assert_eq!(failed, 0);
+            // (The address comes first in a row, in the network's order.)
+            let mine = table[1..].chunks_exact(row).take(table[0] as usize).filter(|r| r[pid] == std::process::id());
+            all.extend(mine.map(|r| match row {
+                3 => std::net::IpAddr::from(r[0].to_ne_bytes()),
+                _ => std::net::IpAddr::from(<[u8; 16]>::try_from([r[0], r[1], r[2], r[3]].map(u32::to_ne_bytes).concat()).unwrap()),
+            }));
+        }
+        all
+    }
+
+    /// In a process of its own ([`the_sessions_of_the_tests_are_heard_on_this_pc_alone`]).
+    #[test]
+    #[ignore = "run by the test below, alone in its process"]
+    fn alone_the_sessions_of_the_tests_are_heard_on_this_pc_alone() {
+        assert!(!coop::leonida_is_on_this_pc(), "the engine as a game has it");
+        // (There is no title in a test: nothing is opened, and the engine stays here from now on.)
+        assert_eq!(go(Path::new("settings.ini"), Ask::HostDirect(0), "Me", Rules::default()), Ok(()));
+        while connecting() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(coop::leonida_is_on_this_pc() && listens_at().is_empty());
+        let here = |what: &str| {
+            let all = listens_at();
+            assert!(!all.is_empty() && all.iter().all(std::net::IpAddr::is_loopback), "{what}: {all:?}");
+        };
+        coop::host_lobby(0, "Me").expect("host");
+        here("a host");
+        let _ = coop::tick_network_and_peers(&coop::LocalCoopFrame::default());
+        std::thread::sleep(Duration::from_millis(300));
+        here("a host a while later");
+        leave();
+        for at in ["127.0.0.1:9", "[::1]:9"] {
+            coop::join_lobby(at, "Me").expect("join");
+            let _ = coop::tick_network_and_peers(&coop::LocalCoopFrame::default());
+            here(at);
+            leave();
+        }
+    }
+
+    #[test]
+    fn the_sessions_of_the_tests_are_heard_on_this_pc_alone() {
+        let this = std::env::current_exe().expect("this test");
+        let run = std::process::Command::new(this)
+            .args(["--exact", "--ignored"])
+            .arg("online::tests::alone_the_sessions_of_the_tests_are_heard_on_this_pc_alone")
+            .output()
+            .expect("run");
+        let (said, why) = (String::from_utf8_lossy(&run.stdout), String::from_utf8_lossy(&run.stderr));
+        assert!(run.status.success() && said.contains("1 passed"), "{said}{why}");
+    }
+
     /// In a process of its own ([`no_socket_is_open_before_a_session_is_asked_for`]): the other
     /// tests open sockets.
     #[test]
@@ -1350,39 +1485,126 @@ mod tests {
         assert!(run.status.success() && said.contains("1 passed"), "{said}");
     }
 
-    /// In a process of its own ([`a_guest_who_types_an_invitation_is_not_held_by_the_session_before`]).
+    /// In a process of its own ([`an_invitation_typed_does_not_end_a_session_with_its_host_in_it`]): a pretend host who talks,
+    /// falls silent and starts again, a title that has nothing where the engine looks, and its updates.
     #[test]
     #[ignore = "run by the test below, alone in its process"]
-    fn alone_a_typed_invitation_goes_before_the_session_before() {
-        let host = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
-        let at = host.local_addr().unwrap().to_string();
-        let ask = || go(Path::new("settings.ini"), Ask::Join(at.clone()), "Me", Rules::default());
+    fn alone_only_a_session_without_its_host_is_left_for_another() {
+        coop::leonida_stay_on_this_pc();
+        use leonida_mp::{CoopStatePacket, FLAG_IS_HOST, PKT_STATE};
+        use std::sync::atomic::AtomicU32;
+        /// Who hosts there; 0: nobody.
+        static HOST: AtomicU32 = AtomicU32::new(1);
+        let there = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+        there.set_read_timeout(Some(Duration::from_millis(10))).unwrap();
+        let at = there.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            let (mut buf, mut seq) = ([0u8; 2048], 0u16);
+            while let Ok((_, from)) = there.recv_from(&mut buf).or_else(|e| match e.kind() {
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::ConnectionReset => Ok((0, "127.0.0.1:9".parse().unwrap())),
+                _ => Err(e),
+            }) {
+                let id = HOST.load(Ordering::Acquire);
+                if id != 0 && from.port() != 9 {
+                    seq = seq.wrapping_add(1);
+                    let state = CoopStatePacket {
+                        kind: PKT_STATE,
+                        peer_id: id,
+                        name: "Host".into(),
+                        flags: FLAG_IS_HOST,
+                        pos: [100.0, 205.0, 10.0],
+                        health_pct: 100,
+                        seq,
+                        ..CoopStatePacket::default()
+                    };
+                    let _ = there.send_to(&state.encode(), from);
+                }
+            }
+        });
+        let nothing: &'static [u64] = Box::leak(vec![0u64; 0x4000].into_boxed_slice());
+        let base = nothing.as_ptr() as usize;
+        provide(Title {
+            base,
+            size: 0,
+            known: true,
+            gets_into: || None,
+            gets_out: || false,
+            lamps: |_| None,
+            set_lamps: |_, _| {},
+            hook: Box::new(|| Ok(())),
+        });
+        hook::leonida_attach(base as u64, RvaTable::default());
         ATTACHED.store(true, Ordering::Release);
-        // Their own session, with friends in it, is not ended by what a host types.
-        coop::host_lobby(0, "Me").expect("host");
-        assert_eq!(ask(), Err(t("online.err.already").to_owned()));
-        assert!(hosting());
-        leave();
-        // A guest's, whose host is gone: it is left, and the new one is asked for. (There is no title in a test.)
-        coop::join_lobby(&at, "Me").expect("join");
-        assert!(active() && !hosting());
-        assert_eq!(ask(), Ok(()));
+        let folder = std::env::temp_dir().join(format!("leonida-join-{}", std::process::id()));
+        let settings = folder.join("settings.ini");
+        let ask = |to: &str| go(&settings, Ask::Join(to.to_owned()), "Me", Rules::default());
+        let me = coop::LocalCoopFrame { pos: [100.0, 200.0, 10.0], health_pct: 100, ..coop::LocalCoopFrame::default() };
+        let update = || {
+            let _ = coop::tick_network_and_peers(&me);
+            step();
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        // Updates until that is so.
+        let until = |what: &str, is: &dyn Fn() -> bool| {
+            let since = Instant::now();
+            while !is() {
+                assert!(since.elapsed() < Duration::from_secs(8), "{what}: {}", note());
+                update();
+            }
+            since.elapsed()
+        };
+        let heard = || active() && !connecting() && !coop::leonida_host_is_silent();
+        assert_eq!(ask(&at), Ok(()));
+        until("they are in", &heard);
+        let first = coop::local_peer_id();
+        // The host is there: a code that is typed is refused, and nothing is lost.
+        assert_eq!(ask(&at), Err(t("online.err.already").to_owned()), "a session with its host in it");
+        until("they still are", &heard);
+        assert_eq!(coop::local_peer_id(), first);
+        // The host's game is closed and starts again, and the guest types the new invitation meanwhile.
+        HOST.store(0, Ordering::Release);
+        until("nothing is heard", &coop::leonida_host_is_silent);
+        assert!(active(), "the session waits for its host");
+        assert_eq!(ask(&at), Ok(()), "a session whose host is gone");
+        HOST.store(2, Ordering::Release);
+        let took = until("they are in the new one", &heard);
+        assert!(coop::local_peer_id() != first && took < LAST_ONE_ENDS_WITHIN, "{took:?}");
+        assert_eq!(note(), t("online.no_saves"), "nothing of a refusal, or of a session that is over");
+        // The title loads, and no update comes by: that is not waited for for ever, and what is owed is not forgotten.
+        HOST.store(0, Ordering::Release);
+        until("nothing is heard again", &coop::leonida_host_is_silent);
+        assert_eq!(ask(&at), Ok(()));
+        let since = Instant::now();
         while connecting() {
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert!(!active() && note() == t("online.err.no_game"), "{}", note());
+        assert!((LAST_ONE_ENDS_WITHIN..Duration::from_secs(6)).contains(&since.elapsed()), "{:?}", since.elapsed());
+        assert!(active() && coop::leonida_end_waits());
+        step();
+        assert!(!coop::leonida_end_waits());
+        // What is typed is no address: the session whose host is gone is over all the same, and given back.
+        assert_eq!(ask("not one"), Ok(()));
+        until("it is told", &|| !connecting());
+        assert!(!active() && !note().is_empty());
+        until("all is given back", &|| !coop::leonida_end_waits());
+        // This player's own session is not ended by what they type.
+        coop::host_lobby(0, "Me").expect("host");
+        assert_eq!(ask(&at), Err(t("online.err.already").to_owned()), "their own");
+        assert!(hosting());
+        leave();
+        let _ = std::fs::remove_dir_all(folder);
     }
 
     #[test]
-    fn a_guest_who_types_an_invitation_is_not_held_by_the_session_before() {
+    fn an_invitation_typed_does_not_end_a_session_with_its_host_in_it() {
         let this = std::env::current_exe().expect("this test");
         let run = std::process::Command::new(this)
             .args(["--exact", "--ignored"])
-            .arg("online::tests::alone_a_typed_invitation_goes_before_the_session_before")
+            .arg("online::tests::alone_only_a_session_without_its_host_is_left_for_another")
             .output()
             .expect("run");
-        let said = String::from_utf8_lossy(&run.stdout);
-        assert!(run.status.success() && said.contains("1 passed"), "{said}");
+        let (said, why) = (String::from_utf8_lossy(&run.stdout), String::from_utf8_lossy(&run.stderr));
+        assert!(run.status.success() && said.contains("1 passed"), "{said}{why}");
     }
 
     #[test]

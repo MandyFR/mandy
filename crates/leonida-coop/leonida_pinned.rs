@@ -224,6 +224,7 @@ fn set_sort_of(base: u64, rvas: &RvaTable, entity: u64, is_veh: bool, sort: u32)
 
 /// The session is over: nobody is held any more.
 fn let_go_of_the_guests(base: u64, rvas: &RvaTable) {
+    forget_what_is_seen();
     let held = std::mem::take(&mut *HELD_FOR_GUESTS.lock().unwrap_or_else(|e| e.into_inner()));
     for (entity, number, is_veh, was) in held {
         if entity_is_all_there(base, rvas, entity, number, is_veh) && u32::from(read_entity_pop_type(entity, rvas)) == VEH_POP_TYPE_PERMANENT {
@@ -232,34 +233,61 @@ fn let_go_of_the_guests(base: u64, rvas: &RvaTable) {
     }
 }
 
-/// As a host, now and then: whom the guests have to do with is not given up by the title for being far from its own player,
-/// and is what they were before once it is over.
+/// As a host, at each update: whom the guests have to do with, and what they see (`leonida_seen_by.rs`), is not given up by the
+/// title for being far from its own player, and is what it was before once it is over.
 fn hold_for_the_guests(base: u64, rvas: &RvaTable, host: [f32; 3]) {
     let theirs = pinned().theirs.clone();
+    let seen = held_for_they_are_seen(base, rvas, host, hook_monotonic_ms());
+    hold_these(base, rvas, host, &theirs, &seen);
+}
+
+/// `theirs`: whom the guests have to do with, by number; `seen`: what they see.
+fn hold_these(base: u64, rvas: &RvaTable, host: [f32; 3], theirs: &[u32], seen: &[OneOfTheHosts]) {
     let mut held = HELD_FOR_GUESTS.lock().unwrap_or_else(|e| e.into_inner());
+    // (They come in turns, one of each player's after the other: no player has all the places. Whom two of them name takes one,
+    // and who is not to be held, or needs it not beside the host, takes none.)
+    let to_hold = |(is_veh, entity, number): OneOfTheHosts| {
+        if !entity_is_all_there(base, rvas, entity, number, is_veh) {
+            return None;
+        }
+        let (_, _, _, at) = trainer::read_entity_basis_and_pos(entity, rvas)?;
+        let was = read_entity_pop_type(entity, rvas);
+        let is_kept = made_here(rvas, entity) || u32::from(was) >= VEH_POP_TYPE_PERMANENT || is_mission_entity(base, rvas, entity);
+        (!is_kept && !near(at, host, HELD_FROM_M)).then_some((entity, number, is_veh, was))
+    };
+    let (mut named, mut new) = (std::collections::BTreeSet::new(), Vec::new());
+    let mut places = 0;
+    for &number in theirs {
+        if places == HELD_AT_MOST {
+            break;
+        }
+        if !named.insert(number) {
+            continue;
+        }
+        if held.iter().any(|h| h.1 == number) {
+            places += 1;
+        } else if let Some(one) = the_hosts_own(number).and_then(|(is_veh, entity)| to_hold((is_veh, entity, number))) {
+            places += 1;
+            new.push(one);
+        } else {
+            named.remove(&number);
+        }
+    }
+    let before: std::collections::HashSet<u32> = held.iter().map(|h| h.1).collect();
+    for one in seen.iter().filter(|one| named.insert(one.2)).filter(|one| !before.contains(&one.2)) {
+        new.extend(to_hold(*one));
+    }
     held.retain(|&(entity, number, is_veh, was)| {
         // (One the title takes away all the same is its own.)
         let there = entity_is_all_there(base, rvas, entity, number, is_veh);
-        let over = !theirs.contains(&number);
+        let over = !named.contains(&number);
         // (What a mission or a player took meanwhile is theirs.)
         if there && over && u32::from(read_entity_pop_type(entity, rvas)) == VEH_POP_TYPE_PERMANENT {
             set_sort_of(base, rvas, entity, is_veh, u32::from(was));
         }
         there && !over
     });
-    for number in theirs {
-        if held.len() >= HELD_AT_MOST {
-            break;
-        }
-        let Some((is_veh, entity)) = the_hosts_own(number).filter(|_| held.iter().all(|h| h.1 != number)) else { continue };
-        let at = trainer::read_entity_basis_and_pos(entity, rvas).filter(|_| entity_is_all_there(base, rvas, entity, number, is_veh));
-        if at.is_none_or(|(_, _, _, at)| near(at, host, HELD_FROM_M)) || made_here(rvas, entity) {
-            continue;
-        }
-        let was = read_entity_pop_type(entity, rvas);
-        if u32::from(was) >= VEH_POP_TYPE_PERMANENT || is_mission_entity(base, rvas, entity) {
-            continue;
-        }
+    for (entity, number, is_veh, was) in new {
         set_sort_of(base, rvas, entity, is_veh, VEH_POP_TYPE_PERMANENT);
         held.push((entity, number, is_veh, was));
     }
@@ -506,6 +534,71 @@ mod leonida_pinned_tests {
         fake_title::mark_going(other);
         let_go_of_the_guests(BASE, &t.table);
         assert_eq!(kinds(), [4, 6, 4]);
+        *COOP_WS_HOST_NET_MAP.lock().unwrap() = None;
+        afresh();
+    }
+
+    /// One guest has a whole crowd after them, and another a single one: he is held too, though he comes last.
+    #[test]
+    fn no_guest_takes_all_the_places() {
+        extern "system" fn set_kind(ped: u64, kind: u32) {
+            fake_title::set_kind(ped, kind);
+        }
+        let mut t = title();
+        afresh();
+        t.table.fn_ped_set_mission_owner = set_kind as *const () as u64 - BASE;
+        t.table.entity_pop_type_flags_off = 0xE8;
+        t.player(HERE);
+        let people: Vec<u64> = (0..30).map(|i| t.make(Kind::Ped, at(100.0 + i as f32))).collect();
+        people.iter().for_each(|ped| (fake_title::set_kind(*ped, 4), fake_title::set_model(*ped, 14)).0);
+        let map = people.iter().map(|ped| (fake_title::number(*ped), (false, *ped, fake_title::number(*ped))));
+        *COOP_WS_HOST_NET_MAP.lock().unwrap() = Some(map.collect());
+        let numbers: Vec<u32> = people.iter().map(|ped| fake_title::number(*ped)).collect();
+        let hold = || {
+            pinned().theirs = crate::coop::leonida_pins_of_the_others();
+            hold_for_the_guests(BASE, &t.table, HERE);
+            people.iter().map(|ped| read_entity_pop_type(*ped, &t.table) == 6).collect::<Vec<bool>>()
+        };
+        crate::coop::leonida_heard_pins(FRIEND, &numbers[..25]);
+        let held = hold();
+        assert_eq!(held.iter().filter(|is| **is).count(), HELD_AT_MOST);
+        crate::coop::leonida_heard_pins(FRIEND + 1, &numbers[28..]);
+        let held = hold();
+        assert!(held[28] && held[29], "{held:?}");
+        assert_eq!(held.iter().filter(|is| **is).count(), HELD_AT_MOST, "and as many of the crowd less");
+        let_go_of_the_guests(BASE, &t.table);
+        *COOP_WS_HOST_NET_MAP.lock().unwrap() = None;
+        afresh();
+    }
+
+    /// Two guests in the same fight name the same people, and some of those are nobody that can be held: each place is for
+    /// one that can, and for one alone.
+    #[test]
+    fn two_guests_in_one_fight_do_not_take_two_places_for_each() {
+        extern "system" fn set_kind(ped: u64, kind: u32) {
+            fake_title::set_kind(ped, kind);
+        }
+        let mut t = title();
+        afresh();
+        t.table.fn_ped_set_mission_owner = set_kind as *const () as u64 - BASE;
+        t.table.entity_pop_type_flags_off = 0xE8;
+        t.player(HERE);
+        let people: Vec<u64> = (0..HELD_AT_MOST + 4).map(|i| t.make(Kind::Ped, at(100.0 + i as f32))).collect();
+        people.iter().for_each(|ped| (fake_title::set_kind(*ped, 4), fake_title::set_model(*ped, 14)).0);
+        // The first four are not to be held: two are kept by the title already, two it is still making.
+        people[..2].iter().for_each(|ped| fake_title::set_kind(*ped, 7));
+        people[2..4].iter().for_each(|ped| fake_title::take_parts(*ped));
+        let map = people.iter().map(|ped| (fake_title::number(*ped), (false, *ped, fake_title::number(*ped))));
+        *COOP_WS_HOST_NET_MAP.lock().unwrap() = Some(map.collect());
+        let numbers: Vec<u32> = people.iter().map(|ped| fake_title::number(*ped)).collect();
+        crate::coop::leonida_heard_pins(FRIEND, &numbers);
+        crate::coop::leonida_heard_pins(FRIEND + 1, &numbers);
+        pinned().theirs = crate::coop::leonida_pins_of_the_others();
+        hold_for_the_guests(BASE, &t.table, HERE);
+        let kinds: Vec<u32> = people.iter().map(|ped| u32::from(read_entity_pop_type(*ped, &t.table))).collect();
+        assert_eq!(kinds[..4], [7, 7, 4, 4], "left as they are");
+        assert_eq!(kinds[4..].iter().filter(|kind| **kind == 6).count(), HELD_AT_MOST, "{kinds:?}");
+        let_go_of_the_guests(BASE, &t.table);
         *COOP_WS_HOST_NET_MAP.lock().unwrap() = None;
         afresh();
     }

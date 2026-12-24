@@ -536,7 +536,7 @@
         "online.done.ended": "A sessão terminou.",
         "online.partly": "Algumas coisas não serão compartilhadas nesta sessão: parte do jogo não pôde ser conectada. O resto funciona.",
         "online.err.off": "O jogo online está desligado (LEONIDA_ONLINE=0).",
-        "online.err.already": "Você já está em uma sessão.",
+        "online.err.already": "Você já está em uma sessão: saia dela primeiro.",
         "online.err.broken": "O jogo online falhou: fica desligado até você reiniciar o jogo.",
         "online.err.no_game": "O jogo ainda não está em execução.",
         "online.err.build": "O jogo online precisa da versão 1.0.2.1 do jogo, e a sua é outra.",

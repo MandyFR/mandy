@@ -2,27 +2,25 @@
 // Leonida.
 //
 // The host looks at its cars now and then (`leonida_drivers.rs`) and gives the whole list here; what is new or other on it is
-// said three times over, a tenth of a second apart, and everything again every three seconds, to all guests alike. Who is dead
-// in them is looked at oftener and said the same way, and with nobody dead that is said every three seconds as well: a guest
-// that hears nothing of it has an older host.
+// said as often as anything that changed ([`Said`]), all of it in one packet, and everything again every three seconds, to all
+// guests alike. Who is dead in them is looked at oftener and said the same way, and with nobody dead that is said every three
+// seconds as well: a guest that hears nothing of it has an older host.
 
 pub(crate) use menyoo_mp_proto::riders::{Rider, Riders, number_of};
 use menyoo_mp_proto::riders::{DeadRidersPacket, RidersPacket};
 
-const RIDERS_SOONEST_MS: u64 = 100;
 const RIDERS_AGAIN_MS: u64 = 3_000;
-const RIDERS_SAID: u8 = 3;
-/// That nobody is in a car any more is said for as long as a guest may be cut off, 24 s.
-const NOBODY_SAID: u8 = RIDERS_SAID + 8;
+/// That nobody is in a car any more is said for as long as a guest may be cut off, 24 s, and once more.
+const NOBODY_SAID_FOR_MS: u64 = 27_000;
 /// A word of the host's holds for this long: it comes again five times within it.
 const RIDERS_HOLD_MS: u64 = 15_000;
 const RIDERS_KEPT: usize = 1_000;
 
-/// One of this host's cars: who sits in it, how often that was said, and when last.
+/// One of this host's cars: who sits in it, whether that is another than was said, and when that was.
 struct SaidRiders {
     all: Vec<Rider>,
-    times: u8,
-    said_ms: u64,
+    changed: bool,
+    when: Said,
 }
 
 /// One of the host's, for a guest: the host's time of the word, when it was heard, and who sits in it.
@@ -32,11 +30,38 @@ struct HeardRiders {
     all: Vec<Rider>,
 }
 
-/// The same of who is dead in one: which seats, a bit each. (Of who is hurt: how much is left of them.)
+/// The same of who is dead in one: which seats, a bit each.
 struct SaidDead {
     seats: u16,
+    changed: bool,
+    when: Said,
+}
+
+/// Somebody who is hurt in one: how much is left of them, how often that was said, and when first and last. Each goes in a
+/// packet of their own.
+struct SaidHurt {
+    left: u16,
     times: u8,
+    since_ms: u64,
     said_ms: u64,
+}
+
+impl SaidHurt {
+    fn is_due(&mut self, now_ms: u64, room: &Room) -> bool {
+        if self.times == 0 {
+            self.since_ms = now_ms;
+        }
+        let since_ms = now_ms.saturating_sub(self.said_ms);
+        let again = || match SAID_AGAIN_AFTER_MS.get(usize::from(self.times) - 1) {
+            Some(after_ms) => now_ms >= self.since_ms + after_ms,
+            None => since_ms >= RIDERS_AGAIN_MS,
+        };
+        let due = self.times == 0 || again() && room.is_for(since_ms);
+        if due {
+            (self.times, self.said_ms) = (self.times.saturating_add(1), now_ms);
+        }
+        due
+    }
 }
 
 struct AllRiders {
@@ -44,7 +69,7 @@ struct AllRiders {
     hosts: std::collections::BTreeMap<u32, HeardRiders>,
     own_dead: std::collections::BTreeMap<u32, SaidDead>,
     /// Who is hurt in one, by the number of each ([`number_of`]): the hundredths of their health that are left.
-    own_hurt: std::collections::BTreeMap<u32, SaidDead>,
+    own_hurt: std::collections::BTreeMap<u32, SaidHurt>,
     /// When anything of the dead was said last; 0: never.
     dead_said_ms: u64,
     /// By car: the host's time of the word, when it was heard, and the seats.
@@ -71,12 +96,12 @@ fn all_riders() -> std::sync::MutexGuard<'static, AllRiders> {
 pub(crate) fn leonida_say_riders(now: Vec<Riders>) {
     let own = &mut all_riders().own;
     own.iter_mut().filter(|(id, was)| !was.all.is_empty() && now.iter().all(|car| car.net_id != **id)).for_each(|(_, was)| {
-        (was.all, was.times) = (Vec::new(), 0);
+        (was.all, was.changed) = (Vec::new(), true);
     });
     for car in now {
-        let was = own.entry(car.net_id).or_insert_with(|| SaidRiders { all: Vec::new(), times: 0, said_ms: 0 });
+        let was = own.entry(car.net_id).or_insert_with(|| SaidRiders { all: Vec::new(), changed: true, when: Said::NEVER });
         if was.all != car.all {
-            (was.all, was.times) = (car.all, 0);
+            (was.all, was.changed) = (car.all, true);
         }
     }
 }
@@ -97,12 +122,12 @@ pub(crate) fn leonida_host_tells_riders() -> bool {
 pub(crate) fn leonida_say_dead_riders(now: &[(u32, u16)]) {
     let own = &mut all_riders().own_dead;
     own.iter_mut().filter(|(id, was)| was.seats != 0 && now.iter().all(|car| car.0 != **id)).for_each(|(_, was)| {
-        (was.seats, was.times) = (0, 0);
+        (was.seats, was.changed) = (0, true);
     });
     for (net_id, seats) in now {
-        let was = own.entry(*net_id).or_insert(SaidDead { seats: 0, times: 0, said_ms: 0 });
+        let was = own.entry(*net_id).or_insert(SaidDead { seats: 0, changed: true, when: Said::NEVER });
         if was.seats != *seats {
-            (was.seats, was.times) = (*seats, 0);
+            (was.seats, was.changed) = (*seats, true);
         }
     }
 }
@@ -111,13 +136,13 @@ pub(crate) fn leonida_say_dead_riders(now: &[(u32, u16)]) {
 /// that of somebody on foot does: an older guest knows nobody of that number.
 pub(crate) fn leonida_say_hurt_riders(now: &[(u32, u8)]) {
     let own = &mut all_riders().own_hurt;
-    own.iter_mut().filter(|(id, was)| was.seats != 100 && now.iter().all(|one| one.0 != **id)).for_each(|(_, was)| {
-        (was.seats, was.times) = (100, 0);
+    own.iter_mut().filter(|(id, was)| was.left != 100 && now.iter().all(|one| one.0 != **id)).for_each(|(_, was)| {
+        (was.left, was.times) = (100, 0);
     });
     for (number, left) in now {
-        let was = own.entry(*number).or_insert(SaidDead { seats: 100, times: 0, said_ms: 0 });
-        if was.seats != u16::from(*left) {
-            (was.seats, was.times) = (u16::from(*left), 0);
+        let was = own.entry(*number).or_insert(SaidHurt { left: 100, times: 0, since_ms: 0, said_ms: 0 });
+        if was.left != u16::from(*left) {
+            (was.left, was.times) = (u16::from(*left), 0);
         }
     }
 }
@@ -152,16 +177,6 @@ fn forget_riders() {
     (all.dead_said_ms, all.dead_heard_ms) = (0, None);
 }
 
-/// Whether something said `times` over, and last at `said_ms`, is to be said now; then it is taken to be.
-fn is_said_now(times: &mut u8, said_ms: &mut u64, now_ms: u64) -> bool {
-    let every_ms = if *times < RIDERS_SAID { RIDERS_SOONEST_MS } else { RIDERS_AGAIN_MS };
-    let due = *said_ms == 0 || now_ms.saturating_sub(*said_ms) >= every_ms;
-    if due {
-        (*times, *said_ms) = (times.saturating_add(1), now_ms.max(1));
-    }
-    due
-}
-
 /// Says it, when it is time, to the guests that have a list of their own: an older engine has no use for the packet.
 fn say_riders(rt: &CoopRuntime, now_ms: u64) {
     let guests: Vec<u32> = rt.peers.iter().map(|p| p.peer_id).filter(|id| has_own_list(rt, *id)).collect();
@@ -169,26 +184,33 @@ fn say_riders(rt: &CoopRuntime, now_ms: u64) {
         return;
     }
     let mut all = all_riders();
+    let mut room = room_to_say_again(now_ms);
     let (mut due, mut dead) = (Vec::new(), Vec::new());
     all.own.retain(|net_id, car| {
-        if is_said_now(&mut car.times, &mut car.said_ms, now_ms) {
+        if car.when.is_due(car.changed, RIDERS_AGAIN_MS, now_ms, &room) {
+            car.changed = false;
             due.push(Riders { net_id: *net_id, all: car.all.clone() });
         }
-        !car.all.is_empty() || car.times < NOBODY_SAID
+        car.changed || !car.all.is_empty() || !car.when.is_older_than(NOBODY_SAID_FOR_MS, now_ms)
     });
+    room.takes(usize::from(!due.is_empty()));
     all.own_dead.retain(|net_id, car| {
-        if is_said_now(&mut car.times, &mut car.said_ms, now_ms) {
+        if car.when.is_due(car.changed, RIDERS_AGAIN_MS, now_ms, &room) {
+            car.changed = false;
             dead.push((*net_id, car.seats));
         }
-        car.seats != 0 || car.times < NOBODY_SAID
+        car.changed || car.seats != 0 || !car.when.is_older_than(NOBODY_SAID_FOR_MS, now_ms)
     });
+    room.takes(usize::from(!dead.is_empty()));
     let mut hurt = Vec::new();
     all.own_hurt.retain(|number, one| {
-        if one.seats != 100 && is_said_now(&mut one.times, &mut one.said_ms, now_ms) {
-            hurt.push((*number, one.seats as u8));
+        if one.left != 100 && one.is_due(now_ms, &room) {
+            room.takes(1);
+            hurt.push((*number, one.left as u8));
         }
-        one.seats != 100
+        one.left != 100
     });
+    drop(room);
     let says_dead = !dead.is_empty() || all.dead_said_ms == 0 || now_ms.saturating_sub(all.dead_said_ms) >= RIDERS_AGAIN_MS;
     if says_dead {
         all.dead_said_ms = now_ms.max(1);
@@ -221,6 +243,7 @@ fn hear_riders(rt: &CoopRuntime, heard: RidersPacket, now_ms: u64) {
     for car in heard.cars {
         let old = hosts.get(&car.net_id).is_some_and(|was| (heard.at_ms.wrapping_sub(was.at_ms) as i32) < 0);
         if !old && (hosts.len() < RIDERS_KEPT || hosts.contains_key(&car.net_id)) {
+            keep_clothes_in(&car);
             hosts.insert(car.net_id, HeardRiders { at_ms: heard.at_ms, heard_ms: now_ms, all: car.all });
         }
     }

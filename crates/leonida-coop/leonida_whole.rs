@@ -39,23 +39,24 @@ enum Made {
     NoState,
     /// A character that has its state and was never put in the world.
     NotInTheWorld,
+    /// A character that has a state still, and no more the part of theirs that everything else goes by: the title is taking
+    /// them apart. Asked whether they go, it says no of such a one, and would make them any part we ask for, by that one.
+    HalfGone,
     Whole,
 }
 
 fn how_far(base: u64, rvas: &RvaTable, entity: u64) -> Made {
     let at = entity as usize;
     let (Some(is), Some(states)) = (updated_entity(at), States::of(at)) else { return Made::Whole };
-    let never_put = || {
-        let character = trainer::safe_read::<u8>(at + ENTITY_KIND) == Some(3);
-        part_that_says(base, rvas, is.id, character)
-            .and_then(|part| trainer::safe_read::<u8>(part + IN_THE_WORLD))
-            .is_some_and(|marks| marks & DONE == 0)
-    };
-    match states.has {
-        0 => Made::NoState,
-        _ if never_put() => Made::NotInTheWorld,
-        _ => Made::Whole,
+    if states.has == 0 {
+        return Made::NoState;
     }
+    if trainer::safe_read::<u8>(at + ENTITY_KIND) != Some(3) || rvas.fn_get_ped_player_comp == 0 {
+        return Made::Whole;
+    }
+    let Some(part) = part_that_says(base, rvas, is.id, true) else { return Made::HalfGone };
+    let never_put = trainer::safe_read::<u8>(part + IN_THE_WORLD).is_some_and(|marks| marks & DONE == 0);
+    if never_put { Made::NotInTheWorld } else { Made::Whole }
 }
 
 /// Whether the title is still making an entity that is in its tables.
@@ -90,11 +91,12 @@ fn is_still_made(all: &mut Vec<BeingMade>, one: (u64, u32), far: Made, now_ms: u
         a.told = true;
         let what = match far {
             Made::NoState => "has no state of the title's: it is left where it is",
+            Made::HalfGone => "has lost the part it goes by: it is left where it is",
             _ => "was never put in the world by the title: it counts as whole",
         };
         tracing::warn!("online: after {BEING_MADE_MOST_MS} ms number {:#x} {what}", one.1);
     }
-    far == Made::NoState || !long
+    matches!(far, Made::NoState | Made::HalfGone) || !long
 }
 
 /// Whether the title may be asked something of an entity that is there: it is made, and not on its way from one state to
@@ -152,6 +154,15 @@ enum Later {
     Place { to: [f32; 3], basis: Option<([f32; 3], [f32; 3])>, still: bool },
     /// The harms in `bits` do nothing to it, or do again.
     Harm { bits: u32, on: bool },
+    Seen(bool),
+    /// Something runs into it, or goes through it.
+    Solid(bool),
+    /// A character never falls off what they ride, or may as ever.
+    StaysOn(bool),
+    /// A weapon a character is to have, and in hand.
+    Armed(u32),
+    /// A vehicle's doors.
+    Locked(bool),
 }
 
 struct DoneLater {
@@ -164,6 +175,9 @@ struct DoneLater {
 static DONE_LATER: Mutex<Vec<DoneLater>> = Mutex::new(Vec::new());
 static ANY_DONE_LATER: AtomicBool = AtomicBool::new(false);
 const DONE_LATER_MOST: usize = 256;
+/// Longer than anything counts as being made ([`BEING_MADE_MOST_MS`]): what was asked for once, and early, is still done for
+/// one that only counts as whole after that.
+const DONE_LATER_MS: u64 = BEING_MADE_MOST_MS + 2_000;
 
 fn done_later() -> std::sync::MutexGuard<'static, Vec<DoneLater>> {
     DONE_LATER.lock().unwrap_or_else(|e| e.into_inner())
@@ -174,23 +188,34 @@ fn do_later(rvas: &RvaTable, entity: u64, what: Later) {
     let (number, now_ms) = (entity_number(rvas, entity), hook_monotonic_ms());
     let mut all = done_later();
     let since_ms = all.iter().find(|l| (l.entity, l.number) == (entity, number)).map_or(now_ms, |l| l.since_ms);
-    all.retain_mut(|l| {
-        (l.entity, l.number) != (entity, number)
-            || match (&mut l.what, &what) {
-                (Later::Place { .. }, Later::Place { .. }) => false,
-                (Later::Harm { bits, .. }, Later::Harm { bits: new, .. }) => {
-                    *bits &= !new;
-                    *bits != 0
-                }
-                _ => true,
-            }
-    });
+    drop_what_it_replaces(&mut all, (entity, number), &what);
     if all.len() >= DONE_LATER_MOST {
         tracing::warn!("online: {what:?} is not done for number {number:#x}: {DONE_LATER_MOST} others wait for the title already");
         return;
     }
     all.push(DoneLater { entity, number, since_ms, what });
     ANY_DONE_LATER.store(true, Ordering::Release);
+}
+
+/// Of what waits for `one`, what `what` is said instead of.
+fn drop_what_it_replaces(all: &mut Vec<DoneLater>, one: (u64, u32), what: &Later) {
+    all.retain_mut(|l| {
+        (l.entity, l.number) != one
+            || match (&mut l.what, what) {
+                (Later::Harm { bits, .. }, Later::Harm { bits: new, .. }) => {
+                    *bits &= !new;
+                    *bits != 0
+                }
+                (was, new) => std::mem::discriminant(was) != std::mem::discriminant(new),
+            }
+    });
+}
+
+/// `what` is about to be done at once: what was said of the same before, and still waits, is not to be done after it.
+fn is_done_now(rvas: &RvaTable, entity: u64, what: Later) {
+    if ANY_DONE_LATER.load(Ordering::Acquire) {
+        drop_what_it_replaces(&mut done_later(), (entity, entity_number(rvas, entity)), &what);
+    }
 }
 
 /// At each update: what waited for the title.
@@ -209,7 +234,7 @@ fn do_what_waited_by(base: u64, rvas: &RvaTable, now_ms: u64) {
         }
         match when(base, rvas, l.entity) {
             When::Never => false,
-            When::Later if now_ms.saturating_sub(l.since_ms) < ASKED_AGAIN_MS => true,
+            When::Later if now_ms.saturating_sub(l.since_ms) < DONE_LATER_MS => true,
             When::Later => {
                 tracing::warn!("online: {:?} is given up for number {:#x}: the title was never done making it", l.what, l.number);
                 false
@@ -222,10 +247,84 @@ fn do_what_waited_by(base: u64, rvas: &RvaTable, now_ms: u64) {
     });
     ANY_DONE_LATER.store(!done_later().is_empty(), Ordering::Release);
     for (whole, what) in now {
-        match what {
-            Later::Place { to, basis, still } => _ = teleport_whole(base, rvas, whole, to, basis, still),
-            Later::Harm { bits, on } => _ = harm_does(base, rvas, whole, bits, on),
+        does(base, rvas, whole, what);
+    }
+}
+
+fn does(base: u64, rvas: &RvaTable, whole: Whole, what: Later) {
+    match what {
+        Later::Place { to, basis, still } => _ = teleport_whole(base, rvas, whole, to, basis, still),
+        Later::Harm { bits, on } => _ = harm_does(base, rvas, whole, bits, on),
+        Later::Seen(on) => seen_whole(base, rvas, whole, on),
+        Later::Solid(on) => solid_whole(base, rvas, whole, on),
+        Later::StaysOn(always) => holds_on_whole(base, rvas, whole, always),
+        Later::Armed(weapon) => _ = arm_ped_with_weapon(base, rvas, whole.entity(), weapon),
+        Later::Locked(on) => locked_whole(base, rvas, whole, on),
+    }
+}
+
+/// Does it now, or as soon as the title is done making the entity.
+fn ask(base: u64, rvas: &RvaTable, entity: u64, what: Later) {
+    match when(base, rvas, entity) {
+        When::Now(whole) => {
+            is_done_now(rvas, entity, what);
+            does(base, rvas, whole, what);
         }
+        When::Later => do_later(rvas, entity, what),
+        When::Never => {}
+    }
+}
+
+// ---- What the title makes a part for ----
+//
+// Asked for any of these, the title makes the part it is kept in for whoever has none, and goes by the one everything of
+// theirs goes by to do so, without a look: with that one gone already, the game ended there.
+
+/// Whether the title is to make a character's health for who has none, as its look-up of it takes it: not for one who has
+/// lost the part it would go by.
+fn makes_their_health(base: u64, rvas: &RvaTable, ped: u64) -> u8 {
+    u8::from(can_be_given_parts(base, rvas, ped))
+}
+
+/// Whether a character falls off what they ride: never, or as ever.
+fn holds_on(base: u64, rvas: &RvaTable, ped: u64, always: bool) {
+    ask(base, rvas, ped, Later::StaysOn(always));
+}
+
+fn holds_on_whole(base: u64, rvas: &RvaTable, whole: Whole, always: bool) {
+    if rvas.fn_set_ped_can_be_knocked_off_vehicle != 0 {
+        // SAFETY: the title's own call, for a character it is done making. 1: never; 0: as ever.
+        let set: extern "system" fn(u64, u32) =
+            unsafe { std::mem::transmute((base + rvas.fn_set_ped_can_be_knocked_off_vehicle) as usize) };
+        set(whole.entity(), u32::from(always));
+    }
+}
+
+/// Has a character take a weapon they have in hand, at once, wherever they are.
+fn puts_in_hand(base: u64, rvas: &RvaTable, whole: Whole, weapon: u32, hand: i32) {
+    if rvas.fn_equip_ped_weapon != 0 {
+        // SAFETY: as above.
+        let equip: extern "system" fn(u64, u32, u8, i32, u8, u8, u32) =
+            unsafe { std::mem::transmute((base + rvas.fn_equip_ped_weapon) as usize) };
+        equip(whole.entity(), weapon, 1, hand, 0, 1, 0);
+    }
+}
+
+/// Locks a vehicle, or unlocks it.
+fn lock_vehicle(base: u64, rvas: &RvaTable, veh: u64, on: bool) {
+    ask(base, rvas, veh, Later::Locked(on));
+}
+
+fn locked_whole(base: u64, rvas: &RvaTable, whole: Whole, on: bool) {
+    let has_its_part = || PartsOf::of(base, rvas).vehicle.is_none_or(|part_of| part_of(entity_number(rvas, whole.entity())) > 0x10000);
+    if rvas.fn_veh_set_lock_flag == 0 || !has_its_part() {
+        return;
+    }
+    if let Some(handle) = get_entity_script_handle(base, rvas, whole.entity()) {
+        // SAFETY: as above.
+        let set: extern "system" fn(*const trainer::ScriptHandle, u32) =
+            unsafe { std::mem::transmute((base + rvas.fn_veh_set_lock_flag) as usize) };
+        set(&handle, u32::from(veh_lock_flag_arg(on)));
     }
 }
 
@@ -255,13 +354,48 @@ fn set_harm(base: u64, rvas: &RvaTable, entity: u64, bits: u32, on: bool) -> u64
         return 0;
     }
     match when(base, rvas, entity) {
-        When::Now(whole) => harm_does(base, rvas, whole, bits, on),
+        When::Now(whole) => {
+            is_done_now(rvas, entity, Later::Harm { bits, on });
+            harm_does(base, rvas, whole, bits, on)
+        }
         When::Later => {
             do_later(rvas, entity, Later::Harm { bits, on });
             0
         }
         When::Never => 0,
     }
+}
+
+/// Has an entity seen, or not. The title goes on to the wagon before, and to parts of it, without a look.
+fn seen_whole(base: u64, rvas: &RvaTable, whole: Whole, on: bool) {
+    // (No wagon the title cannot follow to the first of its train, `leonida_removal.rs`.)
+    if rvas.fn_entity_set_visible == 0 || !sight_can_change(base, rvas, whole.entity()) {
+        return;
+    }
+    if let Some(handle) = get_entity_script_handle(base, rvas, whole.entity()) {
+        // SAFETY: the title's own call, for an entity it is done making.
+        let set: extern "system" fn(*const trainer::ScriptHandle, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_entity_set_visible) as usize) };
+        set(&handle, u8::from(on));
+    }
+}
+
+/// Has things run into an entity, or go through it.
+fn solid_whole(base: u64, rvas: &RvaTable, whole: Whole, on: bool) {
+    if rvas.fn_set_entity_collision != 0 {
+        // SAFETY: as above.
+        let set: extern "system" fn(u64, u8, u8, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_set_entity_collision) as usize) };
+        set(whole.entity(), u8::from(on), 1, 1);
+    }
+}
+
+fn apply_entity_collision_native(base: u64, rvas: &RvaTable, ent: u64, enable: bool) {
+    ask(base, rvas, ent, Later::Solid(enable));
+}
+
+fn apply_entity_visible_native(base: u64, rvas: &RvaTable, ent: u64, visible: bool) {
+    ask(base, rvas, ent, Later::Seen(visible));
 }
 
 /// Puts an entity somewhere else, the title's own way for its kind. One the title is still making is there as soon as it is
@@ -277,10 +411,14 @@ fn teleport_entity_native(
     if ent < 0x10000 || !pos.iter().all(|v| v.is_finite() && v.abs() < 100_000.0) {
         return false;
     }
+    let place = Later::Place { to: pos, basis: basis_override, still: reset_vel };
     match when(base, rvas, ent) {
-        When::Now(whole) => teleport_whole(base, rvas, whole, pos, basis_override, reset_vel),
+        When::Now(whole) => {
+            is_done_now(rvas, ent, place);
+            teleport_whole(base, rvas, whole, pos, basis_override, reset_vel)
+        }
         When::Later => {
-            do_later(rvas, ent, Later::Place { to: pos, basis: basis_override, still: reset_vel });
+            do_later(rvas, ent, place);
             true
         }
         When::Never => false,
@@ -403,6 +541,118 @@ mod leonida_whole_tests {
         assert!(!ANY_WAITS.load(Ordering::SeqCst));
     }
 
+    /// A character that has a state still and not the part everything of theirs goes by: asked for any other part of theirs,
+    /// the title makes it by that one. They are nobody for whoever goes through the tables, however long they are there.
+    #[test]
+    fn who_is_half_gone_is_not_found_in_the_titles_tables() {
+        let (t, me) = fresh();
+        let [whole, half] = [10.0, 12.0].map(|m| t.make(Kind::Ped, at(m)));
+        let found = || {
+            let near = trainer::find_nearby_entities_in_pool(BASE, &t.table, t.table.ped_pool, HERE, 100.0, &[me], 64);
+            near.iter().map(|one| one.1).collect::<Vec<u64>>()
+        };
+        assert_eq!(found().len(), 2);
+        fake_title::take_parts(half);
+        assert_eq!(found(), [whole]);
+        BEING_MADE.lock().unwrap().iter_mut().for_each(|a| a.since_ms = 0);
+        assert!(found() == [whole] && !is_at_rest(BASE, &t.table, half) && is_at_rest(BASE, &t.table, whole));
+    }
+
+    /// A guest hits a passer-by of the host's who dies there in the same moment; a friend whose health is looked at.
+    #[test]
+    fn nobody_who_is_half_gone_is_made_a_health() {
+        let (t, me) = fresh();
+        let ped = t.make(Kind::Ped, at(10.0));
+        assert!(ensure_read_ped_health(BASE, &t.table, ped).is_some());
+        fake_title::take_parts(ped);
+        assert_eq!(ensure_read_ped_health(BASE, &t.table, ped), None);
+        assert!(!apply_network_damage_to_ped(BASE, &t.table, ped, 50.0, false));
+        assert!(!apply_attributed_network_damage_to_ped(BASE, &t.table, ped, me, 50.0, 0, true));
+    }
+
+    /// The title as it is for the tests of what it makes a part for.
+    fn that_makes_parts() -> (Title, u64) {
+        let (mut t, me) = fresh();
+        fake_title::makes_parts(&mut t.table);
+        done_later().clear();
+        (t, me)
+    }
+
+    #[test]
+    fn who_is_half_gone_is_not_told_to_stay_on_what_they_ride() {
+        let (t, _) = that_makes_parts();
+        let [ped, player] = [10.0, 12.0].map(|m| t.make(Kind::Ped, at(m)));
+        [ped, player].into_iter().for_each(fake_title::take_parts);
+        holds_on(BASE, &t.table, ped, true);
+        // (The player's own, who was a passenger and is so no more: they died there.)
+        COOP_LOCAL_PASSENGER_KNOCKOFF_LOCKED.store(true, Ordering::Release);
+        unlock_local_passenger_knockoff(BASE, &t.table, player);
+        do_what_waited(BASE, &t.table);
+        assert!(done_later().is_empty() && !fake_title::rides_with(ped).0);
+    }
+
+    #[test]
+    fn nothing_is_put_in_the_hand_of_who_is_half_gone() {
+        let (t, _) = that_makes_parts();
+        let ped = t.make(Kind::Ped, at(10.0));
+        fake_title::take_parts(ped);
+        assert_eq!(sync_coop_peer_weapon(BASE, &t.table, ped, 0), None, "asked again a little later");
+        assert!(!arm_ped_with_weapon(BASE, &t.table, ped, 0xF157));
+        do_what_waited(BASE, &t.table);
+        assert!(done_later().is_empty() && fake_title::rides_with(ped).1 == 0);
+    }
+
+    /// `fights` says how somebody fights: of who is all there, and then of who is half gone, for whom nothing is asked.
+    fn a_fighter_who_goes(fights: impl Fn(&RvaTable, u64, u64)) {
+        let (t, me) = that_makes_parts();
+        let ped = t.make(Kind::Ped, at(10.0));
+        fights(&t.table, me, ped);
+        fake_title::take_parts(ped);
+        fights(&t.table, me, ped);
+    }
+
+    #[test]
+    fn a_friend_who_shoots_and_is_half_gone_is_let_be() {
+        a_fighter_who_goes(|table, _, ped| set_sure_shot(BASE, table, ped, true));
+    }
+
+    #[test]
+    fn a_bodyguard_who_is_half_gone_is_let_be() {
+        a_fighter_who_goes(|table, me, ped| apply_bodyguard_loyalty_state(BASE, table, me, ped));
+    }
+
+    #[test]
+    fn a_zombie_who_is_half_gone_is_let_be() {
+        a_fighter_who_goes(|table, me, ped| convert_ped_to_zombie(BASE, table, ped, me, false));
+    }
+
+    #[test]
+    fn the_doors_of_a_vehicle_that_is_half_gone_are_left_alone() {
+        let (t, _) = that_makes_parts();
+        let car = t.make(Kind::Vehicle, at(20.0));
+        fake_title::take_parts(car);
+        ensure_warped_vehicle_ready(BASE, &t.table, car);
+        do_what_waited(BASE, &t.table);
+        assert!(!fake_title::is_unlocked(car));
+    }
+
+    /// The same of who is still being made: as soon as they are.
+    #[test]
+    fn who_is_being_made_rides_and_holds_as_told_once_made() {
+        let (t, _) = that_makes_parts();
+        let [ped, car] = [(Kind::Ped, 30.0), (Kind::Vehicle, 40.0)].map(|(kind, m)| t.make(kind, at(m)));
+        [ped, car].iter().for_each(|one| fake_title::has_state(*one, 0, 12));
+        holds_on(BASE, &t.table, ped, true);
+        lock_vehicle(BASE, &t.table, car, false);
+        assert_eq!(sync_coop_peer_weapon(BASE, &t.table, ped, 0), None);
+        do_what_waited(BASE, &t.table);
+        assert!(fake_title::rides_with(ped) == (false, 0) && !fake_title::is_unlocked(car), "nothing is asked for them yet");
+        [ped, car].iter().for_each(|one| fake_title::has_state(*one, 12, 12));
+        do_what_waited(BASE, &t.table);
+        assert_eq!(sync_coop_peer_weapon(BASE, &t.table, ped, 0), Some(0));
+        assert!(fake_title::rides_with(ped) == (true, 0xF157) && fake_title::is_unlocked(car) && done_later().is_empty());
+    }
+
     /// Things a mission or the menu made, and the vehicles the menu's effects throw: they went past the gate.
     #[test]
     fn things_and_the_menus_vehicles_wait_as_well() {
@@ -468,9 +718,66 @@ mod leonida_whole_tests {
         do_what_waited(BASE, &t.table);
         assert_eq!(done_later().iter().map(|l| l.entity).collect::<Vec<_>>(), [never]);
         let since = done_later()[0].since_ms;
-        do_what_waited_by(BASE, &t.table, since + ASKED_AGAIN_MS);
+        do_what_waited_by(BASE, &t.table, since + DONE_LATER_MS);
         assert!(done_later().is_empty() && t.did().is_empty());
         assert!(!teleport_entity_native(BASE, &t.table, goes, at(50.0), None, true));
+    }
+
+    /// The commands of an update are run before what waits: a thing may be whole by then, and be sent somewhere else.
+    #[test]
+    fn what_is_done_now_is_not_undone_by_what_waited() {
+        let (t, _) = fresh();
+        done_later().clear();
+        let god: u32 = GOD_PROOF_FLAGS.iter().map(|flag| 1 << flag).sum();
+        // A harm that is none of those.
+        const OTHER: u32 = 1 << 7;
+        assert_eq!(god & OTHER, 0);
+        for kind in [Kind::Ped, Kind::Vehicle] {
+            let one = t.make(kind, at(10.0));
+            fake_title::has_state(one, 0, 12);
+            assert!(teleport_entity_native(BASE, &t.table, one, at(50.0), None, true));
+            call_damage_proof(BASE, &t.table, one, true);
+            set_harm(BASE, &t.table, one, OTHER, true);
+            fake_title::has_state(one, 12, 12);
+            assert!(teleport_entity_native(BASE, &t.table, one, at(200.0), None, true));
+            // (There is no part of it yet: nothing to turn off, but for what waits.)
+            call_damage_proof(BASE, &t.table, one, false);
+            do_what_waited(BASE, &t.table);
+            assert!(length(minus(fake_title::place(one), at(200.0))) < 0.1, "{kind:?}: {:?}", fake_title::place(one));
+            assert_eq!(fake_title::proofs(one), OTHER, "{kind:?}: what was not taken back is done");
+            // The same of one it has; and of flames alone.
+            fake_title::has_state(one, 12, 3);
+            call_damage_proof(BASE, &t.table, one, true);
+            assert_eq!(fake_title::proofs(one), god | OTHER);
+            fake_title::has_state(one, 0, 12);
+            apply_entity_fireproof_native(BASE, &t.table, one, true);
+            fake_title::has_state(one, 12, 12);
+            apply_entity_fireproof_native(BASE, &t.table, one, false);
+            do_what_waited(BASE, &t.table);
+            assert_eq!(fake_title::proofs(one) & 1 << 1, 0, "{kind:?}");
+            assert!(done_later().is_empty());
+        }
+    }
+
+    /// Asked for once, and early, of a character that is never put in the world: they count as whole after ten seconds.
+    #[test]
+    fn what_was_asked_for_early_waits_until_one_counts_as_whole() {
+        let (t, _) = fresh();
+        done_later().clear();
+        let ped = t.make(Kind::Ped, at(10.0));
+        fake_title::set_in_the_world(ped, 0);
+        assert!(teleport_entity_native(BASE, &t.table, ped, at(50.0), None, true));
+        let since = done_later()[0].since_ms;
+        do_what_waited_by(BASE, &t.table, since + BEING_MADE_MOST_MS - 1);
+        assert_eq!((done_later().len(), fake_title::place(ped)), (1, at(10.0)));
+        BEING_MADE.lock().unwrap().iter_mut().for_each(|a| a.since_ms = 0);
+        // (The clock of the machine may be young: it counts as whole once that is ten seconds.)
+        if hook_monotonic_ms() >= BEING_MADE_MOST_MS {
+            do_what_waited_by(BASE, &t.table, since + BEING_MADE_MOST_MS);
+            assert!(length(minus(fake_title::place(ped), at(50.0))) < 0.1);
+        }
+        done_later().clear();
+        const { assert!(DONE_LATER_MS > BEING_MADE_MOST_MS) };
     }
 
     /// What keeps something from harm is a part the title makes when it is asked for it.
@@ -497,6 +804,41 @@ mod leonida_whole_tests {
         fake_title::mark_going(goes);
         call_damage_proof(BASE, &t.table, goes, true);
         assert!(done_later().is_empty() && proofs_of(BASE, &t.table, fake_title::number(goes)).is_none());
+    }
+
+    #[test]
+    fn who_is_hidden_while_being_made_is_once_made() {
+        let (t, _) = fresh();
+        done_later().clear();
+        for kind in [Kind::Ped, Kind::Vehicle] {
+            let one = t.make(kind, at(10.0));
+            fake_title::has_state(one, 0, 12);
+            apply_entity_visible_native(BASE, &t.table, one, false);
+            apply_entity_collision_native(BASE, &t.table, one, true);
+            apply_entity_collision_native(BASE, &t.table, one, false);
+            do_what_waited(BASE, &t.table);
+            assert_eq!(fake_title::is_there_for_all(one), [true; 2], "nothing is asked for it yet");
+            fake_title::has_state(one, 12, 12);
+            do_what_waited(BASE, &t.table);
+            assert_eq!(fake_title::is_there_for_all(one), [false; 2]);
+            // And it is shown before it was ever made: the last word.
+            fake_title::has_state(one, 0, 12);
+            apply_entity_visible_native(BASE, &t.table, one, false);
+            apply_entity_visible_native(BASE, &t.table, one, true);
+            fake_title::has_state(one, 12, 12);
+            do_what_waited(BASE, &t.table);
+            assert_eq!(fake_title::is_there_for_all(one), [false, true]);
+            assert!(done_later().is_empty());
+            // What waited does not undo what was done since: it is whole, and shown and solid, before what waits is looked at.
+            fake_title::has_state(one, 0, 12);
+            apply_entity_visible_native(BASE, &t.table, one, false);
+            apply_entity_collision_native(BASE, &t.table, one, false);
+            fake_title::has_state(one, 12, 12);
+            apply_entity_visible_native(BASE, &t.table, one, true);
+            apply_entity_collision_native(BASE, &t.table, one, true);
+            do_what_waited(BASE, &t.table);
+            assert_eq!(fake_title::is_there_for_all(one), [true; 2]);
+        }
     }
 
     #[test]

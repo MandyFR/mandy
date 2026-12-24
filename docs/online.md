@@ -362,6 +362,25 @@ it and not the first two dozen items. A vehicle is not seen before, for half a s
 the guest's own, or that a player had, stays as it is (`crates/leonida-coop/leonida_dress.rs`,
 `crates/leonida-mp/src/cars.rs`; `LEONIDA_ONLINE_COLOURS=0`: each game gives them what it likes).
 
+**The people wear what they wear at the host's.** Most of the title's people have an outfit with a key, and that key was
+told. Some wear one that was put together of single pieces: they stood at a guest's in an outfit by chance, with another face
+and another skin. The title keeps the recipe of each such outfit in one pool of 192: the pieces, each in its variation, and
+lists that go over all of them, as the colour of skin and hair. A guest asks for it as it hears of somebody, the host reads
+it, and the guest's title puts the same together, by the calls that dress the other players, whoever a player has to do with
+first and then the nearest, 25 loading at a time and 120 at the most; for who rides as well as for who walks. Nobody is seen
+before they are dressed, for 0.9 s at the longest, unless they are within 12 m. A piece a game does not have is left out, and
+with fewer than three in four they stay as they were made. Both logs say every ten seconds how many there are
+(`crates/leonida-coop/leonida_clothes.rs`, `crates/leonida-mp/src/clothes.rs`). This is off until it was seen in the game:
+`LEONIDA_ONLINE_CLOTHES=1` on both PCs turns it on. Without it on either they wear an outfit by chance, as before.
+
+**They do what they do at the host's.** Who sits on a bench, leans on a wall or sells something does what the title calls a
+scenario: a kind of it, by its key, at a point of the map. The host's game looks at its people twice a second and says who
+is at one, which, where and turned which way, when it changes; the guest's title gives those within 40 m the same, by the
+call its scripts make, and nobody moves them until the host says that it is over or theirs goes. One that does not begin
+within three seconds stands there as before. Read in the title, and to be seen in the game: both logs say every ten seconds
+how many are at it (`crates/leonida-coop/leonida_busy.rs`, `crates/leonida-mp/src/busy.rs`; `LEONIDA_ONLINE_BUSY=0`: they
+stand there).
+
 **What you take is as your own game made it.** A copy of a friend's vehicle, or of one of the host's streets, can have parts
 and paints you do not have, and some come with an edition of the game. From the moment you have its wheel it has what your
 game gave it when it was made, its own kit, plate and lights included, and nothing of your friend's: only the colour its
@@ -565,6 +584,11 @@ up - is found in their game alone and told to the others, whose games show it an
   is given the same: a friend's engine smokes in your game while it does in theirs, and not only once it burns. An engine or
   a tank is never given less than 6 of 100: the fire is their game's to say (`crates/leonida-coop/leonida_lives.rs`;
   `LEONIDA_ONLINE_LIVES=0`: as before).
+- A wreck that is whole again - a garage, a trainer, another car of the same model - is whole in your game too: that is said
+  a few times, and of the new vehicle as well, for it was said once and only of the same one. What burned out here is
+  repaired, and besides gives way to a new one of its model between two pictures, as nobody can say that the repair takes the
+  burnt look away (`crates/leonida-coop/leonida_anew.rs`; `LEONIDA_ONLINE_ANEW=0`: repaired and no more). A burst tyre has
+  always been told, and one that was put right.
 - It is put where they have it, and something may stand there in your game alone: until its place is free, and for a second
   at least, it runs into nothing. The same for one that is brought back from more than 2.5 m off, for a friend's aircraft
   in flight that you ride in, and for one more than 60 m from you unless you may shoot at each other

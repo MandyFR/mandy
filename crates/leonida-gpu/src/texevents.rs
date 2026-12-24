@@ -524,6 +524,11 @@ pub(crate) struct Hosted {
     kind: usize,
     /// It has had a drain: it is in the shader-read state.
     ready: AtomicBool,
+    /// Its texture was another's before (`crate::texreuse`): it is in the
+    /// shader-read state, holding what that one held until its first drain.
+    again: AtomicBool,
+    /// Its texture is not to be another's after it ([`Hosted::not_again`]).
+    last: AtomicBool,
     /// The submission whose lists its first drain's copy went ahead of (0:
     /// not drained yet): a list of a submission before it may run before
     /// the copy ([`hold`]).
@@ -629,6 +634,8 @@ impl Hosted {
             making: Mutex::new(()),
             kind,
             ready: AtomicBool::new(false),
+            again: AtomicBool::new(false),
+            last: AtomicBool::new(false),
             sent: AtomicU64::new(0),
             queued: Default::default(),
             left: AtomicBool::new(false),
@@ -725,7 +732,18 @@ impl Hosted {
     fn make_texture(&self, by: Maker) -> Result<(ID3D12Resource, u64), NotMade> {
         let _zone = leonida_tracy::zone!("texture events: a host texture for the placement");
         let host = crate::host::host().ok_or(NotMade::ForGood)?;
+        // One of the same description that nothing shows any more (`LEONIDA_TEX_REUSE`).
+        let reuse = crate::texreuse::on() && self.rest == SHADER_READ;
+        if reuse && let Some((texture, bytes)) = crate::texreuse::take(&self.title) {
+            self.again.store(true, Relaxed);
+            self.count_made(by, &texture, bytes);
+            return Ok((texture, bytes));
+        }
+        let started = reuse.then(std::time::Instant::now);
         let (texture, placed) = crate::resource::placed_host_texture(&self.title)?;
+        if let Some(started) = started {
+            crate::texreuse::made(started.elapsed());
+        }
         // SAFETY: plain queries on a live resource and device.
         let (made, bytes) = unsafe {
             let made = texture.GetDesc();
@@ -752,15 +770,20 @@ impl Hosted {
                  footprints were worked out from (said once; counted)"
             );
         }
+        self.count_made(by, &texture, bytes);
+        Ok((texture, bytes))
+    }
+
+    /// `texture` of `bytes` is its texture from now on (`by`: who needed it).
+    fn count_made(&self, by: Maker, texture: &ID3D12Resource, bytes: u64) {
         // Only for the compaction: with it off nothing is asked of
         // the texture.
         if crate::mips::compaction_on() {
-            self.heap.store(crate::texheap::heap_of(&texture), Relaxed);
+            self.heap.store(crate::texheap::heap_of(texture), Relaxed);
         }
         self.alive(bytes);
         MADE[self.kind].fetch_add(1, Relaxed);
         MADE_BY[by as usize].fetch_add(1, Relaxed);
-        Ok((texture, bytes))
     }
 
     /// Counts a texture of `bytes` of it made: alive, and by kind.
@@ -797,6 +820,8 @@ impl Hosted {
             making: Mutex::new(()),
             kind: self.kind,
             ready: AtomicBool::new(false),
+            again: AtomicBool::new(false),
+            last: AtomicBool::new(false),
             sent: AtomicU64::new(0),
             queued: Default::default(),
             left: AtomicBool::new(false),
@@ -841,9 +866,22 @@ impl Hosted {
         }
     }
 
-    /// Whether it has had a drain (it is in the shader-read state).
+    /// Whether its texture is in its resting state: it has had a drain, or was
+    /// another's before (`crate::texreuse`), and then holds none of its levels
+    /// yet ([`Hosted::filled`]). The state its next copy takes it out of.
     pub(crate) fn ready(&self) -> bool {
+        self.filled() || self.again.load(Relaxed)
+    }
+
+    /// Whether it has had a drain: its first copies are on the queue.
+    pub(crate) fn filled(&self) -> bool {
         self.ready.load(Relaxed)
+    }
+
+    /// Its texture goes with it, and is no other's after it
+    /// (`crate::texreuse`): the compaction took it out of a heap it empties.
+    pub(crate) fn not_again(&self) {
+        self.last.store(true, Relaxed);
     }
 
     /// Its drain is recorded: its copy went ahead of submission `number`'s
@@ -877,8 +915,13 @@ impl Drop for Hosted {
             ALIVE_HANDLES[1].fetch_sub(bytes, Relaxed);
         }
         RETIRED[self.kind].fetch_add(1, Relaxed);
-        // A running submission may still read it.
-        crate::host::retire(texture);
+        // A running submission may still read it. In the shader-read state, it
+        // may be the next one's of its description after that.
+        let again = crate::texreuse::on() && self.ready() && self.rest == SHADER_READ && !self.last.load(Relaxed);
+        match if again { crate::texreuse::leaving(&self.title, texture, bytes) } else { Err(texture) } {
+            Ok(leaving) => crate::host::retire(leaving),
+            Err(texture) => crate::host::retire(texture),
+        }
     }
 }
 
@@ -1893,10 +1936,10 @@ fn drawn(view: &View, e: &Entry) {
     let shown = first.max(held);
     let present = e.hosted.present.load(Relaxed);
     let kind = if present == crate::texlevels::NEVER_READ {
-        if e.hosted.ready() { crate::texlevels::NEVER } else { crate::texlevels::NOT_DRAINED }
+        if e.hosted.filled() { crate::texlevels::NEVER } else { crate::texlevels::NOT_DRAINED }
     } else if present > shown {
         crate::texlevels::MISSING
-    } else if e.hosted.ready() {
+    } else if e.hosted.filled() {
         crate::texlevels::FULL
     } else {
         crate::texlevels::NOT_DRAINED
@@ -2183,7 +2226,7 @@ pub(crate) fn picked(view: &View) {
     let Some((ready, queued)) = with_registry(|r| {
         r.entries.get(&address(desc)).filter(|e| e.key == key).map(|e| {
             drawn(view, e);
-            (e.hosted.ready(), e.hosted.queued.load(Relaxed))
+            (e.hosted.filled(), e.hosted.queued.load(Relaxed))
         })
     }) else {
         return;
@@ -2219,7 +2262,7 @@ fn waits_report(frames: f64) {
 pub(crate) fn peek_ready(view: &View) -> Option<bool> {
     let View::Placed(false, resource, desc) = view else { return None };
     let key = crate::resource::placed_desc_key(resource);
-    with_registry(|r| r.entries.get(&address(desc)).filter(|e| e.key == key).map(|e| e.hosted.ready()))
+    with_registry(|r| r.entries.get(&address(desc)).filter(|e| e.key == key).map(|e| e.hosted.filled()))
 }
 
 /// The host texture and view description for a record of the registry's
@@ -4423,7 +4466,7 @@ pub(crate) fn take() -> Option<Drained> {
         let late = p.late;
         late.hosted.queued.fetch_sub(1, Relaxed);
         #[cfg(feature = "diagnostics")]
-        waited(now.saturating_sub(p.frame), late.hosted.ready());
+        waited(now.saturating_sub(p.frame), late.hosted.filled());
         let from = match std::mem::replace(&mut *late.state(), Bytes::Dropped) {
             Bytes::Read(Some((buffer, offset)), _) => Some((buffer, offset, late.shape.clone())),
             _ => None,
@@ -5744,6 +5787,8 @@ mod slot_filter_tests {
                 making: Mutex::new(()),
                 kind: 0,
                 ready: AtomicBool::new(false),
+                again: AtomicBool::new(false),
+                last: AtomicBool::new(false),
                 sent: AtomicU64::new(0),
                 queued: Default::default(),
                 left: AtomicBool::new(false),

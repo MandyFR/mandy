@@ -62,6 +62,13 @@ fn has_a_body(rvas: &RvaTable, entity: u64) -> bool {
         || trainer::safe_read::<u64>((entity + rvas.entity_ph_inst) as usize).is_some_and(leonida_points_somewhere)
 }
 
+/// Whether what an entity has for a body leads nowhere: that of one the title is making or taking apart. None at all is no
+/// hindrance to be put somewhere or out of sight, where the title looks for that itself; this it follows without a look.
+fn its_body_leads_nowhere(rvas: &RvaTable, entity: u64) -> bool {
+    let body = || trainer::safe_read::<u64>((entity + rvas.entity_ph_inst) as usize);
+    rvas.entity_ph_inst != 0 && !body().is_some_and(|body| body == 0 || leonida_points_somewhere(body))
+}
+
 /// Whether the title can have a vehicle or a character out of sight and out of the way, or back, right now; if not it is
 /// left as it is, and looked at again later. The one question before either, for whoever is hidden: they are nobody the
 /// title is still making or already taking away, and no wagon it cannot follow. (No body at all is no hindrance here: these
@@ -70,8 +77,7 @@ fn can_go_out_of_sight(base: u64, rvas: &RvaTable, entity: u64) -> bool {
     if !is_at_rest(base, rvas, entity) {
         return false;
     }
-    let body = || trainer::safe_read::<u64>((entity + rvas.entity_ph_inst) as usize);
-    if rvas.entity_ph_inst != 0 && !body().is_some_and(|body| body == 0 || leonida_points_somewhere(body)) {
+    if its_body_leads_nowhere(rvas, entity) {
         return false;
     }
     if trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, entity) {
@@ -308,6 +314,41 @@ mod leonida_streets_tests {
 
     fn at(ahead: f32) -> [f32; 3] {
         [HERE[0] + ahead, HERE[1], HERE[2]]
+    }
+
+    /// What one has for a body that the title takes apart: it leads nowhere, for a moment.
+    const NOWHERE: [u64; 3] = [0x20, 0x6666_0000_0000, u64::MAX - 7];
+
+    #[test]
+    fn what_has_a_body_that_leads_nowhere_is_not_set_going() {
+        let t = title();
+        t.player(HERE);
+        for kind in [Kind::Ped, Kind::Vehicle] {
+            let one = t.make(kind, at(20.0));
+            for nowhere in NOWHERE {
+                fake_title::set_instance(one, nowhere);
+                set_entity_velocity_native(BASE, &t.table, one, [5.0, 0.0, 0.0]);
+            }
+        }
+    }
+
+    /// One without any body is put where it is to be, as before.
+    #[test]
+    fn what_has_a_body_that_leads_nowhere_is_put_nowhere_else() {
+        let t = title();
+        t.player(HERE);
+        for (kind, pool) in [(Kind::Ped, t.table.ped_pool), (Kind::Vehicle, t.table.vehicle_pool)] {
+            let one = t.make(kind, at(20.0));
+            let put = || move_coop_entity_smooth_3d(BASE, &t.table, one, pool, at(22.0), 0.0, 0.0, 0.0, [1.0, 0.0, 0.0], 0.05);
+            for nowhere in NOWHERE {
+                fake_title::set_instance(one, nowhere);
+                assert!(!put() && !teleport_entity_native(BASE, &t.table, one, at(22.0), None, true));
+            }
+            assert_eq!((fake_title::place(one), t.did()), (at(20.0), vec![]));
+            fake_title::set_instance(one, 0);
+            assert!(put() && fake_title::place(one) != at(20.0), "{kind:?}");
+            t.did();
+        }
     }
 
     pub(super) fn slot(net_id: u32, target_pos: [f32; 3]) -> CoopWorldSyncSlot {

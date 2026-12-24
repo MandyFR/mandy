@@ -811,9 +811,20 @@ const PERFECT: Net = Net {
 struct Dice(u64);
 
 impl Dice {
-    /// From 0 to below 1.
+    /// From 0 to below 1, the next one.
     fn part(&mut self) -> f64 {
         (splitmix64_next(&mut self.0) >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    /// From 0 to below 1, for `what`: the same for the same, whatever else was thrown before. (One after the other, a single
+    /// packet more, sent by a PC that was busy, gave all after it another line.)
+    fn of(&self, what: [u64; 4]) -> f64 {
+        let mut mixed = self.0;
+        for one in what {
+            mixed ^= one;
+            mixed = splitmix64_next(&mut mixed);
+        }
+        (mixed >> 11) as f64 / (1u64 << 53) as f64
     }
 }
 
@@ -835,6 +846,8 @@ struct Session {
     /// How long a picture of the first one's takes, at the least and at the most, in ms, if not as `frames` has it.
     uneven: Option<[f64; 2]>,
     t: u64,
+    /// When they had met: the dice go by the time since.
+    met: u64,
     on_the_way: Vec<OnTheWay>,
 }
 
@@ -857,11 +870,23 @@ impl Session {
             dice: Dice(seed),
             uneven: None,
             t: 0,
+            met: 0,
             on_the_way: Vec::new(),
         };
         (1..=guests).for_each(|i| s.joins(program(i)));
         s.meet(|i, _| Some(standing(i)), |_, _, _| {});
+        s.begins_the_same();
         s
+    }
+
+    /// How long they took to meet is the PC's own doing. From here on it is the same each time: the clock shows a whole number
+    /// of [`EVEN_MS`], every engine has a picture then, and the dice go by the time since.
+    fn begins_the_same(&mut self) {
+        const EVEN_MS: u64 = 10_000;
+        self.run(self.t.next_multiple_of(EVEN_MS) - self.t, |i, _| Some(standing(i)), |_, _, _| {});
+        self.met = self.t;
+        let t = self.t as f64;
+        self.engines.iter_mut().for_each(|e| e.next = t);
     }
 
     /// Another player opens the host's invitation; [`Self::meet`] waits for them.
@@ -924,7 +949,7 @@ impl Session {
                 break;
             }
             // (No game has all its frames of one length.)
-            let part = self.dice.part();
+            let part = self.dice.of([1, i as u64, t - self.met.min(t), 0]);
             self.engines[i].next += match self.uneven {
                 Some([least, most]) if i == 0 => least + (most - least) * part,
                 _ => 1000.0 / self.engines[i].fps * (0.85 + 0.3 * part),
@@ -954,16 +979,21 @@ impl Session {
 
     /// What engine `i` sent at `t` is on its way, or lost.
     fn leave(&mut self, i: usize, t: u64, sent: Vec<(SocketAddr, Vec<u8>)>) {
+        let mut alike: Vec<(usize, usize)> = Vec::new();
         for (dst, bytes) in sent {
             let Some(to) = self.engines.iter().position(|e| e.at == dst) else {
                 continue;
             };
+            // This very packet: from whom, to whom, when, how long, and which of those that are as long.
+            alike.push((to, bytes.len()));
+            let which = alike.iter().filter(|a| **a == (to, bytes.len())).count();
+            let packet = |of: u64| [of << 16 | (i as u64) << 8 | to as u64, t - self.met.min(t), bytes.len() as u64, which as u64];
             let cut = self.cut.is_some_and(|c| c == i || c == to);
             let lost = self.loses.as_ref().is_some_and(|lost| lost(i, t, bytes.len()));
-            if cut || self.dice.part() * 100.0 < self.net.loss_pct as f64 || lost {
+            if cut || self.dice.of(packet(2)) * 100.0 < self.net.loss_pct as f64 || lost {
                 continue;
             }
-            let way = self.net.ping_ms as f64 / 2.0 + self.net.jitter_ms as f64 * self.dice.part();
+            let way = self.net.ping_ms as f64 / 2.0 + self.net.jitter_ms as f64 * self.dice.of(packet(3));
             self.on_the_way
                 .push((t + way.round() as u64, to, self.engines[i].at, bytes));
         }
@@ -2419,6 +2449,40 @@ fn one_of_three(of: [u8; 3]) -> u64 {
 
 fn three_lives(n: u64) -> Option<Lives> {
     (n != u64::MAX).then(|| Lives::of([(n >> 16) as u8, (n >> 8) as u8, n as u8]))
+}
+
+/// A line that loses four packets of ten: what changed is known to all within a third of a second all the same. And however
+/// much changes, nobody is sent so much that a place of a player's would be lost for it.
+#[test]
+fn what_changed_is_known_soon_on_a_bad_line() {
+    let mut s = Session::new(2, 11);
+    s.net = Net { ping_ms: 80, jitter_ms: 30, loss_pct: 40 };
+    let counts = std::rc::Rc::new(std::cell::RefCell::new(std::collections::BTreeMap::<(usize, u64), u32>::new()));
+    let sent = std::rc::Rc::clone(&counts);
+    s.loses = Some(Box::new(move |i, t, _| {
+        *sent.borrow_mut().entry((i, t / 1_000)).or_default() += 1;
+        false
+    }));
+    let (from, id) = (s.t, s.engines[1].id);
+    const EVERY_MS: u64 = 700;
+    let has = |t: u64| Some(Lives::of([200 - (t / EVERY_MS) as u8, 200, 200]));
+    let (mut late, mut looked) = (0, 0);
+    s.run(
+        30_000,
+        |i, t| Some(Me { lives: has(t - from).filter(|_| i == 1), ..standing(i) }),
+        |i, t, seen| {
+            let Some(p) = seen.peers.iter().find(|p| p.id == id).filter(|_| i != 1) else { return };
+            let t = t - from;
+            if t % EVERY_MS >= 350 {
+                looked += 1;
+                late += u32::from(p.lives != has(t));
+            }
+        },
+    );
+    let counts = counts.borrow();
+    let most = (0..3).map(|i| counts.iter().filter(|one| one.0.0 == i).map(|one| *one.1).max().unwrap_or(0));
+    println!("sent in a second at the most, to all: {:?}; {late} of {looked} late", most.collect::<Vec<_>>());
+    assert!(looked > 1_000 && late == 0, "{late} of {looked}");
 }
 
 /// A guest's car wears out and is mended: the host and the other guest know, on a line that loses one packet of ten.

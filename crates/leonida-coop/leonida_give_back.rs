@@ -104,6 +104,33 @@ pub(crate) fn leonida_stars() -> u8 {
     CACHED_COOP_WANTED.load(Ordering::Relaxed)
 }
 
+/// The last the host said of the time and the weather while the title was loading.
+struct SaidMeanwhile {
+    clock: Option<(i32, i32)>,
+    weather: Option<i32>,
+    env: Option<crate::coop::WorldEnvSyncCmd>,
+}
+
+static SAID_MEANWHILE: Mutex<SaidMeanwhile> = Mutex::new(SaidMeanwhile::NOTHING);
+
+impl SaidMeanwhile {
+    const NOTHING: SaidMeanwhile = SaidMeanwhile { clock: None, weather: None, env: None };
+}
+
+/// The host's time and weather wait until the title has loaded. The world it makes has its own, noted as the host's take their
+/// place; put on behind the loading screen, they did so before that world counted as another ([`note_a_world_loaded`]), whose
+/// own were lost with those of the one before. The host says each of them once: the last word is kept.
+fn hold_the_sky(base: u64, rvas: &RvaTable, actions: &mut crate::coop::CoopTickActions) {
+    let mut said = SAID_MEANWHILE.lock().unwrap_or_else(|e| e.into_inner());
+    said.clock = actions.sync_clock.take().or(said.clock);
+    said.weather = actions.sync_weather.take().or(said.weather);
+    said.env = actions.world_env_sync.take().or(said.env);
+    if !is_world_transition_or_loading_live(base, rvas) {
+        let now = std::mem::replace(&mut *said, SaidMeanwhile::NOTHING);
+        (actions.sync_clock, actions.sync_weather, actions.world_env_sync) = (now.clock, now.weather, now.env);
+    }
+}
+
 /// Notes what this step's `actions` are about to change.
 fn remember_own(base: u64, rvas: &RvaTable, actions: &crate::coop::CoopTickActions) {
     if let Some((by, _)) = &actions.summon_pos {
@@ -126,9 +153,13 @@ fn remember_own(base: u64, rvas: &RvaTable, actions: &crate::coop::CoopTickActio
 /// Gives this player's game back what the session changed of it. `over`: the session is, not only « share everything ».
 fn leonida_give_back(base: u64, rvas: &RvaTable, over: bool) {
     if over {
+        *SAID_MEANWHILE.lock().unwrap_or_else(|e| e.into_inner()) = SaidMeanwhile::NOTHING;
         forget_harm(base, rvas);
+        forget_the_call();
         nothing_goes_through(base, rvas);
+        nobody_waits_for_a_weapon();
         let_go_of_the_guests(base, rvas);
+        let_go_of_their_clothes(base, rvas);
     }
     let taken = {
         let mut all = TAKEN.lock().unwrap_or_else(|e| e.into_inner());
@@ -157,11 +188,24 @@ fn leonida_give_back(base: u64, rvas: &RvaTable, over: bool) {
     give_back_to_character(base, rvas);
 }
 
-/// The time of day and the weather are this player's own again, the session going on. While the title loads they are left:
-/// the end of the session gives them back.
-fn own_world_again(base: u64, rvas: &RvaTable) {
+/// The host's time and weather were everybody's, and this player's own are not back yet.
+static WAS_WORLD: AtomicBool = AtomicBool::new(true);
+
+/// At each update of a session: whether the host's time and weather are everybody's (`shared`). Once they are not, this
+/// player's own are back; that was asked for once, and a title that was loading just then had the host's until the end.
+fn step_own_world(base: u64, rvas: &RvaTable, shared: bool) {
+    if shared {
+        WAS_WORLD.store(true, Ordering::Release);
+    } else if WAS_WORLD.load(Ordering::Acquire) && own_world_again(base, rvas) {
+        WAS_WORLD.store(false, Ordering::Release);
+    }
+}
+
+/// The time of day and the weather are this player's own again, the session going on. Not while the title loads: false.
+fn own_world_again(base: u64, rvas: &RvaTable) -> bool {
+    *SAID_MEANWHILE.lock().unwrap_or_else(|e| e.into_inner()) = SaidMeanwhile::NOTHING;
     if is_world_transition_or_loading_live(base, rvas) {
-        return;
+        return false;
     }
     release_coop_weather(base, rvas);
     let clock = TAKEN.lock().unwrap_or_else(|e| e.into_inner()).clock.take();
@@ -169,6 +213,7 @@ fn own_world_again(base: u64, rvas: &RvaTable) {
     if let Some(own) = time_of_day(base, rvas).and_then(|shown| theirs.own_clock(shown)) {
         set_time_of_day(base, rvas, own);
     }
+    true
 }
 
 /// The character's own stars and radio are still to be given back: a session may end while the title loads, with no
@@ -294,7 +339,7 @@ fn unpoison() {
         COOP_WS_HOSTILE_UNLOCKED, COOP_WS_HOST_NET_MAP, COOP_WS_JITTER_SLOTS, COOP_WS_NPC_LOCO_STATE,
         COPIES_TO_PAINT, DEAD_ALONE, GOT_OUT, RIDES, COOP_WS_PENDING_NPC_STATES, COOP_WS_SEATING, COOP_WS_VEH_SCAN_SCRATCH, COOP_WS_VEH_SIREN_STATE,
         CUSTOM_BODY_MORPHS, DECK_PAST, DECK_RIDERS, FRESH_CARS, FP_HEAD_ONLY_CACHED_KEY, GETTING_IN, GROUND, HEAD_GUARD_CACHED_KEY,
-        HEIGHT_WATCH, HELD_UP, LEFT, LENT, MADE_HERE, OBJECTS, OBJECT_SAID, OUT_OF_SIGHT, OWN_BLASTS, OWN_PEOPLE, PENDING_WP_SETTLE,
+        HEIGHT_WATCH, HELD_UP, LEFT, LENT, MADE_HERE, OBJECTS, OBJECT_SAID, OUT_OF_SIGHT, OWN_BLASTS, OWN_PEOPLE, PENDING_NPC_EQUIPS, PENDING_WP_SETTLE,
         PROTAG_BODY_PROFILES, REFUSED_HOOKS, SCALE_EVER_OVERRIDDEN_HASHES, SEEN, LOOSE, SET_MISSION_FLAG_HOOK_STATE,
         SHIELDS, SHOTS_WAITING, SITTING, THEIRS, THROUGH, WORDS, SKIN_MTX_HOOK_STATE, SKY_TC_HOOK_STATE, SNOW_CACHED_GPU_BUFS, SNOW_ORIG_STATE,
         STORY_MISSION_LIFECYCLE_TRACKER, STORY_PARTNER_BRIDGE, TAKEN, TIMED_RAND_SCHEDULER,
@@ -357,6 +402,72 @@ mod leonida_give_back_tests {
         }
     }
 
+    /// In a process of its own ([`the_session_before_is_given_back_whatever_comes_after`]): the engine has the tests' title there.
+    #[test]
+    #[ignore = "run by the test below, alone in its process"]
+    fn alone_the_session_before_is_given_back_whatever_comes_after() {
+        let t = title();
+        let me = t.player([100.0, 100.0, 20.0]);
+        let host = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let at = host.local_addr().unwrap().to_string();
+        leonida_attach(BASE, t.table.clone());
+        // They leave and join again before an update of the title's comes by, or what they join next does not come about.
+        for joins in [true, false] {
+            t.clock(23, 50);
+            t.weather(3);
+            crate::coop::leonida_begin(None, false);
+            crate::coop::join_lobby(&at, "Me").expect("join");
+            leonida_tick();
+            assert!(!crate::coop::leonida_end_waits(), "it goes on");
+            hold_coop_clock(BASE, &t.table, 8, 0);
+            hold_coop_weather(BASE, &t.table, 5, 0.0);
+            crate::coop::leave_lobby_and_queue_despawns();
+            assert!(crate::coop::leonida_end_waits() && leonida_needs_tick());
+            crate::coop::leonida_begin(None, false);
+            if joins {
+                crate::coop::join_lobby(&at, "Me").expect("join");
+            }
+            assert_eq!((t.time(), t.weather_now()), ((8, 0), 5));
+            assert!(crate::coop::leonida_end_waits() && leonida_needs_tick(), "joins again: {joins}");
+            leonida_tick();
+            assert_eq!((t.time(), t.weather_now()), ((23, 50), 3), "joins again: {joins}");
+            assert!(!crate::coop::leonida_end_waits() && t.live(me));
+            // Once: what the next one changes is its own.
+            hold_coop_clock(BASE, &t.table, 12, 0);
+            leonida_tick();
+            assert_eq!(t.time(), (12, 0));
+            crate::coop::leave_lobby_and_queue_despawns();
+            for _ in 0..3 {
+                leonida_tick();
+            }
+            assert_eq!(t.time(), if joins { (23, 50) } else { (12, 0) });
+            let _ = std::mem::replace(&mut *TAKEN.lock().unwrap(), Taken::NOTHING);
+        }
+        // Of one that made nothing and is over there is that to give back alone: the update is asked for it.
+        t.clock(23, 50);
+        crate::coop::leonida_begin(None, false);
+        crate::coop::join_lobby(&at, "Me").expect("join");
+        leonida_tick();
+        hold_coop_clock(BASE, &t.table, 8, 0);
+        let _ = crate::coop::leave_lobby();
+        assert!(leonida_needs_tick());
+        leonida_tick();
+        assert_eq!(t.time(), (23, 50));
+    }
+
+    #[test]
+    fn the_session_before_is_given_back_whatever_comes_after() {
+        alone_in_a_process("hook::leonida_give_back_tests::alone_the_session_before_is_given_back_whatever_comes_after");
+    }
+
+    /// Runs one ignored test in a process of its own, where it may give the engine the tests' title.
+    pub(super) fn alone_in_a_process(test: &str) {
+        let mut run = std::process::Command::new(std::env::current_exe().expect("this test"));
+        let run = run.args(["--exact", "--ignored", test]).output().expect("run");
+        let (said, why) = (String::from_utf8_lossy(&run.stdout), String::from_utf8_lossy(&run.stderr));
+        assert!(run.status.success() && said.contains("1 passed"), "{said}{why}");
+    }
+
     /// The host keeps their time and weather to themselves from now on, and shares them again later.
     #[test]
     fn a_player_has_their_own_time_again_when_the_host_keeps_theirs() {
@@ -376,6 +487,66 @@ mod leonida_give_back_tests {
         leonida_give_back(BASE, &t.table, true);
         step_after_session(BASE, &t.table);
         assert_eq!((t.time(), t.weather_now()), ((0, 10), 3), "at the end as well");
+    }
+
+    /// They load a save in the host's world: its time and weather are given back at the end, though the host said theirs while
+    /// it was loading, with the character there already.
+    #[test]
+    fn a_save_loaded_in_the_hosts_world_has_its_own_time_at_the_end() {
+        let t = title();
+        t.player([100.0, 100.0, 20.0]);
+        *WORLD_SEEN.lock().unwrap() = (0, false);
+        // (The host's word at an update, taken as the engine does.)
+        let update = |clock: Option<(i32, i32)>, weather: Option<i32>| {
+            note_a_world_loaded(BASE, &t.table);
+            let mut a = crate::coop::CoopTickActions { sync_clock: clock, sync_weather: weather, ..Default::default() };
+            hold_the_sky(BASE, &t.table, &mut a);
+            a.sync_clock.into_iter().for_each(|(h, m)| hold_coop_clock(BASE, &t.table, h, m));
+            a.sync_weather.into_iter().for_each(|w| hold_coop_weather(BASE, &t.table, w, 0.0));
+        };
+        t.clock(23, 50);
+        update(Some((8, 0)), Some(5));
+        assert_eq!((t.time(), t.weather_now()), ((8, 0), 5));
+        t.loads(true);
+        update(None, None);
+        t.player([300.0, 100.0, 20.0]);
+        t.clock(6, 30);
+        update(Some((8, 1)), None);
+        update(Some((8, 2)), Some(1));
+        t.loads(false);
+        update(None, None);
+        assert_eq!((t.time(), t.weather_now()), ((8, 2), 1), "the last word is not lost");
+        t.clock(8, 12);
+        leonida_give_back(BASE, &t.table, true);
+        assert_eq!(t.time(), (6, 40), "the save's, ten minutes later");
+        release_coop_weather(BASE, &t.table);
+        PENDING_COOP_SESSION_RESET_CLEANUP.store(false, Ordering::SeqCst);
+    }
+
+    /// The host keeps their time and weather to themselves while this player's title is loading.
+    #[test]
+    fn a_player_whose_title_loads_has_their_own_time_after_it() {
+        let t = title();
+        t.player([100.0, 100.0, 20.0]);
+        WAS_WORLD.store(true, Ordering::SeqCst);
+        (t.clock(23, 50), t.weather(3));
+        hold_coop_clock(BASE, &t.table, 8, 0);
+        hold_coop_weather(BASE, &t.table, 5, 0.0);
+        let update = |shared| step_own_world(BASE, &t.table, shared);
+        t.loads(true);
+        (0..3).for_each(|_| update(false));
+        assert_eq!((t.time(), t.weather_now()), ((8, 0), 5));
+        t.loads(false);
+        update(false);
+        assert_eq!((t.time(), t.weather_now()), ((23, 50), 3));
+        t.clock(12, 0);
+        update(false);
+        assert_eq!(t.time(), (12, 0), "once");
+        update(true);
+        hold_coop_clock(BASE, &t.table, 8, 0);
+        update(false);
+        assert_eq!(t.time(), (12, 0));
+        WAS_WORLD.store(true, Ordering::SeqCst);
     }
 
     /// Left while a save loads: the time and the stars in it are its own.

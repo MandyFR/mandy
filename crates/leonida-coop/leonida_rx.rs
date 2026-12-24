@@ -10,20 +10,57 @@
 // address a player proved to be at, and every packet is sealed besides; the rest here is for a
 // guest of an older host, where a forged source address still passes.
 
+#[cfg(test)]
+#[test]
+fn a_game_listens_everywhere_and_a_test_here_alone() {
+    assert!(leonida_is_on_this_pc() && any_v4().is_loopback() && any_v6().is_loopback());
+    assert!(on_adapter(Ipv4Addr::new(192, 168, 1, 20)).is_loopback());
+    assert_eq!((listens_v4(false), listens_v6(false)), (Ipv4Addr::UNSPECIFIED, Ipv6Addr::UNSPECIFIED));
+    let relay = own_relay(0).expect("a relay");
+    assert!(relay.local_addr().ip().is_loopback() && relay.local_v6_addr().is_none());
+}
+
+/// Whether the engine is heard on this PC alone: in its own tests, and in those of who uses it, for which it is built as for
+/// a game ([`leonida_stay_on_this_pc`]).
+static ON_THIS_PC: AtomicBool = AtomicBool::new(cfg!(test));
+
+pub fn leonida_is_on_this_pc() -> bool {
+    ON_THIS_PC.load(Ordering::Acquire)
+}
+
+/// For a test, before anything of a session: Windows' firewall asks the person at the PC about each new test program that
+/// listens on a network, over whatever they do. No setting and no variable leads here, and there is no way back.
+#[doc(hidden)]
+pub fn leonida_stay_on_this_pc() {
+    ON_THIS_PC.store(true, Ordering::Release);
+}
+
+const fn listens_v4(here: bool) -> Ipv4Addr {
+    if here { Ipv4Addr::LOCALHOST } else { Ipv4Addr::UNSPECIFIED }
+}
+
+const fn listens_v6(here: bool) -> Ipv6Addr {
+    if here { Ipv6Addr::LOCALHOST } else { Ipv6Addr::UNSPECIFIED }
+}
+
 /// Where the engine's sockets listen: everywhere, or in the tests on this PC alone, from where
 /// Windows lets nothing out to the network.
-const ANY_V4: Ipv4Addr = if cfg!(test) { Ipv4Addr::LOCALHOST } else { Ipv4Addr::UNSPECIFIED };
-const ANY_V6: Ipv6Addr = if cfg!(test) { Ipv6Addr::LOCALHOST } else { Ipv6Addr::UNSPECIFIED };
+fn any_v4() -> Ipv4Addr {
+    listens_v4(leonida_is_on_this_pc())
+}
 
-/// The address of this PC on one of its networks, for a socket of that network: not in the tests
-/// either, where Windows' firewall would ask the person at the PC about each new test program.
-const fn on_adapter(ip: Ipv4Addr) -> Ipv4Addr {
-    if cfg!(test) { Ipv4Addr::LOCALHOST } else { ip }
+fn any_v6() -> Ipv6Addr {
+    listens_v6(leonida_is_on_this_pc())
+}
+
+/// The address of this PC on one of its networks, for a socket of that network: not in the tests either.
+fn on_adapter(ip: Ipv4Addr) -> Ipv4Addr {
+    if leonida_is_on_this_pc() { Ipv4Addr::LOCALHOST } else { ip }
 }
 
 /// The relay of this PC's own rooms; the tests' is heard on this PC alone, as their sockets are.
 fn own_relay(port: u16) -> std::io::Result<RelayServerHandle> {
-    if cfg!(test) { RelayServerHandle::spawn_loopback(port) } else { RelayServerHandle::spawn_local(port) }
+    if leonida_is_on_this_pc() { RelayServerHandle::spawn_loopback(port) } else { RelayServerHandle::spawn_local(port) }
 }
 
 /// The player a packet speaks for. Of a death it is the one who died: their own game says so.
@@ -53,6 +90,8 @@ fn packet_speaker(packet: &MycpPacket) -> u32 {
         MycpPacket::Holds(p) => p.peer_id,
         MycpPacket::Pins(p) => p.peer_id,
         MycpPacket::Cars(p) => p.host_peer_id,
+        MycpPacket::Clothes(p) => p.host_peer_id,
+        MycpPacket::Busy(p) => p.host_peer_id,
         MycpPacket::Asks(p) => p.peer_id,
         MycpPacket::Heard(p) => p.peer_id,
         MycpPacket::Able(p) => p.peer_id,
@@ -338,13 +377,41 @@ enum RxClass {
     Share,
     /// The doors they move: eight times a second, and how all are to who comes later.
     Doors,
+    /// The host's cars and people, for a guest.
+    Streets,
     /// Everything else.
     Any,
 }
 
+/// Whether a packet is one of those a host tells its streets by (`leonida_far.rs`).
+fn is_of_the_streets(packet: &MycpPacket) -> bool {
+    match packet {
+        MycpPacket::WorldSync(_)
+        | MycpPacket::Named(_)
+        | MycpPacket::Colours(_)
+        | MycpPacket::Turned(_)
+        | MycpPacket::Riders(_)
+        | MycpPacket::DeadRiders(_)
+        | MycpPacket::Cars(_)
+        | MycpPacket::Clothes(_)
+        | MycpPacket::Busy(_) => true,
+        MycpPacket::Event(e) => matches!(
+            e.kind,
+            CoopEventKind::WorldNpcCombatState { .. } | CoopEventKind::VehDamage { net_ent_id: 1.., .. }
+        ),
+        _ => false,
+    }
+}
+
+/// Whose streets this PC is told of: the host's, where it is a guest; 0: nobody's.
+fn streets_host(rt: &CoopRuntime) -> u32 {
+    if rt.mode == COOP_MODE_CLIENT { rt.host_peer_id } else { 0 }
+}
+
 impl RxClass {
-    fn of(packet: &MycpPacket) -> Self {
+    fn of(packet: &MycpPacket, host: u32) -> Self {
         match packet {
+            _ if host != 0 && packet_speaker(packet) == host && is_of_the_streets(packet) => Self::Streets,
             MycpPacket::Chat(_) | MycpPacket::KillNotice(_) => Self::Talk,
             MycpPacket::Share(_) => Self::Share,
             MycpPacket::Doors(_) => Self::Doors,
@@ -373,6 +440,10 @@ impl RxClass {
             Self::Shot => 160,
             Self::Share => 50,
             Self::Doors => 40,
+            // A host looks at its streets every 12 ms at the most, 83 times a second. While a guest arrives, one look is up
+            // to four packets of places, three of how people are, two of harm and two of how cars are turned, and a few of
+            // looks and clothes come between: less than a thousand. It is the host alone: everybody else has what they had.
+            Self::Streets => 1_200,
             Self::Any => 600,
         }
     }
@@ -385,13 +456,16 @@ struct RxBudget {
     used: u16,
 }
 
-/// Counts a packet against its player's budget; false drops it.
-fn within_rx_budget(budgets: &mut Vec<RxBudget>, packet: &MycpPacket, now_ms: u64) -> bool {
+/// Counts a packet against its player's budget; false drops it. By the second it came in, not the one it is looked at in:
+/// after a game stood still for three seconds, three seconds' worth was one's, and most of it was dropped. `host`: whose
+/// streets this PC is told of ([`streets_host`]).
+fn within_rx_budget(budgets: &mut Vec<RxBudget>, packet: &MycpPacket, host: u32, came_ms: u64) -> bool {
     let id = packet_speaker(packet);
-    let class = RxClass::of(packet);
-    let second = now_ms / 1000;
+    let class = RxClass::of(packet, host);
+    let second = came_ms / 1000;
     if let Some(b) = budgets.iter_mut().find(|b| b.id == id && b.class == class) {
-        if b.second != second {
+        // (Never back: one of the second before, by another way, is counted with those of this one.)
+        if b.second < second {
             b.second = second;
             b.used = 0;
         }
@@ -399,7 +473,7 @@ fn within_rx_budget(budgets: &mut Vec<RxBudget>, packet: &MycpPacket, now_ms: u6
         return b.used <= class.per_second();
     }
     if budgets.len() >= 512 {
-        budgets.retain(|b| b.second == second);
+        budgets.retain(|b| b.second >= second);
         if budgets.len() >= 512 {
             return false;
         }
@@ -801,7 +875,7 @@ mod leonida_rx_tests {
         assert_eq!(hosted.hear(&guest, &boom(GUEST, 220.0, 1).encode()).incoming_explosions.len(), 1, "a rocket from the air");
         assert_eq!(hosted.hear(&guest, &boom(GUEST, 9.0, 0).encode()).incoming_explosions.len(), 1);
         let (mut budget, e) = (Vec::new(), MycpPacket::Event(boom(GUEST, 9.0, 0)));
-        let passed = (0..200).filter(|_| within_rx_budget(&mut budget, &e, 5_000)).count();
+        let passed = (0..200).filter(|_| within_rx_budget(&mut budget, &e, HOST, 5_000)).count();
         assert!((2 * BLASTS_A_SECOND..=20).contains(&passed), "{passed} in a second: all a player tells of, each said twice");
         // Of a kind no game tells of (a jet of water, steam, smoke), or none of the title's; and one that hurts five times over.
         for tag in [10, 8, 13, 10 | crate::hook::OF_A_VEHICLE, 99, -1] {
@@ -1120,15 +1194,123 @@ mod leonida_rx_tests {
     fn a_flood_of_chat_or_explosions_is_cut_and_an_honest_second_is_not() {
         let mut b = Vec::new();
         let chat = event(GUEST, CoopEventKind::QuickChat { sender: "x".into(), text: "y".into() });
-        let passed = (0..500).filter(|_| within_rx_budget(&mut b, &chat, 5_000)).count();
+        let passed = (0..500).filter(|_| within_rx_budget(&mut b, &chat, HOST, 5_000)).count();
         assert_eq!(passed, usize::from(RxClass::Talk.per_second()));
-        assert!(within_rx_budget(&mut b, &chat, 6_000), "the next second");
+        assert!(within_rx_budget(&mut b, &chat, HOST, 6_000), "the next second");
+        assert!((0..500).all(|n| within_rx_budget(&mut b, &chat, HOST, 5_000 + n % 2 * 1_000) == (n < 11)), "nor by turns");
         // The game sends at most 60 positions a second.
-        assert!((0..60).all(|_| within_rx_budget(&mut b, &state(GUEST, 0), 5_000)));
+        assert!((0..60).all(|_| within_rx_budget(&mut b, &state(GUEST, 0), HOST, 5_000)));
         for id in 0..5_000 {
-            within_rx_budget(&mut b, &state(id, 0), 5_000);
+            within_rx_budget(&mut b, &state(id, 0), HOST, 5_000);
         }
         assert!(b.len() <= 512);
+    }
+
+    /// How one of `id`'s people is, as a host tells it.
+    fn of_a_street(id: u32, n: u32) -> MycpPacket {
+        let kind = CoopEventKind::WorldNpcCombatState { net_ent_id: n, weapon_hash: 0, health_pct: 100, flags: 0, outfit_hash: 0 };
+        event(id, kind)
+    }
+
+    #[test]
+    fn a_guest_whose_game_stood_still_hears_all_of_the_hosts_streets() {
+        let mut b = Vec::new();
+        // Three seconds of the fullest street, all looked at at once.
+        let heard = (0..2_340).filter(|n| within_rx_budget(&mut b, &of_a_street(HOST, *n), HOST, 5_000 + u64::from(n * 3_000 / 2_340)));
+        assert_eq!(heard.count(), 2_340);
+        // A host that floods is cut all the same, and another player at as much as before, whoever they speak of.
+        let mut passed = |id: u32, host: u32| (0..5_000).filter(|n| within_rx_budget(&mut b, &of_a_street(id, *n), host, 9_000)).count();
+        assert_eq!((passed(HOST, HOST), passed(STRANGER, HOST), passed(GUEST, 0)), (1_200, 600, 600));
+        // Its streets take nothing away from where it stands.
+        assert!((0..600).all(|_| within_rx_budget(&mut b, &state(HOST, 0), HOST, 9_000)));
+        assert_eq!((streets_host(&session(COOP_MODE_CLIENT)), streets_host(&session(COOP_MODE_HOST))), (HOST, 0));
+    }
+
+    #[test]
+    fn who_has_a_vehicle_is_known_though_the_line_was_quiet_as_it_was_said() {
+        let rt = session(COOP_MODE_HOST);
+        let said = |kind| CoopEvent { peer_id: HOST, kind }.encode();
+        let owns = CoopEventKind::VehOwnership { veh_net_id: 9, owner_peer_id: HOST, epoch: 2, seat_mask: 1, flags: 0 };
+        let harmed = CoopEventKind::VehDamage {
+            net_ent_id: 7,
+            doors_broken_mask: 1,
+            doors_open_mask: 0,
+            windows_broken_mask: 0,
+            lights_state_mask: 0,
+            tire_burst_mask: 0,
+            damage_flags: 0,
+        };
+        for packet in [said(owns), said(harmed)] {
+            let (mut host, mut guest) = (Sure::default(), Sure::default());
+            let lives_ms = must_arrive(&rt, &packet).unwrap().lives_ms;
+            host.say((HOST, GUEST), &packet, 1_000, lives_ms).unwrap();
+            // Nothing comes for eight seconds.
+            (1_100..9_000).step_by(100).for_each(|ms| drop(host.due((HOST, GUEST), ms, 50)));
+            let heard = |one: &Vec<u8>| guest.hear(SurePacket::decode(one).unwrap());
+            let after: Vec<_> = (9_000..10_000).step_by(100).flat_map(|ms| host.due((HOST, GUEST), ms, 50)).collect();
+            assert_eq!(after.iter().filter_map(heard).collect::<Vec<_>>(), [packet.to_vec()]);
+        }
+        // A shot is not heard eight seconds late.
+        let shot = said(CoopEventKind::Gunshot { origin: SPOT, target: SPOT, weapon_hash: 1, damage: 1.0 });
+        assert_eq!(must_arrive(&rt, &shot).unwrap().lives_ms, SHOT_LIVES_MS);
+    }
+
+    #[test]
+    fn that_a_player_is_home_arrives_and_how_far_they_are_is_said_again() {
+        let rt = session(COOP_MODE_HOST);
+        let progress = |finished, elapsed_ms| {
+            let msg = PartySyncMsg::RaceProgress { race_id: 3, dist_to_finish_m: 9.0, finished, elapsed_ms };
+            PartySyncPacket { peer_id: HOST, seq: 1, flags: 0, msg }.encode()
+        };
+        assert_eq!(must_arrive(&rt, &progress(false, 4_000)), None);
+        let (mut host, mut guest) = (Sure::default(), Sure::default());
+        // Five times a second while the race goes on: the last word alone waits.
+        for n in 0..10 {
+            let packet = progress(true, 5_000 + n);
+            let lives_ms = must_arrive(&rt, &packet).unwrap().lives_ms;
+            let new = MycpPacket::decode(&packet).unwrap();
+            host.forget(|old| replaces(&new, old));
+            host.say((HOST, GUEST), &packet, 1_000 + 200 * n, lives_ms).unwrap();
+            assert_eq!(host.waits(), 1);
+        }
+        // None of them came.
+        let again = host.due((HOST, GUEST), 3_000, 50);
+        let heard: Vec<_> = again.iter().filter_map(|one| guest.hear(SurePacket::decode(one).unwrap())).collect();
+        assert_eq!(heard, [progress(true, 5_009)]);
+    }
+
+    #[test]
+    fn what_must_arrive_is_not_said_to_have_come_while_there_is_no_room_for_it() {
+        let hosted = Hosted::start();
+        hosted.hear(&guest_socket(), &guest_at(PKT_STATE, 1, 2.0).encode());
+        let mut rt = COOP_RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
+        let me = rt.local_peer_id;
+        let mut theirs = Sure::default();
+        let chat = |id: u32| {
+            CoopEvent { peer_id: id, kind: CoopEventKind::QuickChat { sender: "x".into(), text: "y".into() } }.encode()
+        };
+        // (What is no word of theirs is dropped, came, and costs nobody anything.)
+        let mut comes = |inside: &[u8], came_ms: u64| {
+            let said = theirs.say((GUEST, me), inside, 1_000, 60_000).unwrap();
+            hear_surely(&mut rt, SurePacket::decode(&said).unwrap(), came_ms).is_some()
+        };
+        assert!((0..20).all(|_| !comes(&chat(STRANGER), 5_000)));
+        assert_eq!((0..20).filter(|_| comes(&chat(GUEST), 5_000)).count(), 12);
+        let said = |rt: &CoopRuntime| rt.peers[0].sure.borrow_mut().due((me, GUEST), 1_001, 20);
+        for answer in said(&rt) {
+            theirs.hear(SurePacket::decode(&answer).unwrap());
+        }
+        assert_eq!(theirs.waits(), 8);
+        // They say it again, and in the next second there is room.
+        let again = theirs.due((GUEST, me), 2_000, 20);
+        assert_eq!(again.len(), 8);
+        let heard = again.iter().filter(|said| hear_surely(&mut rt, SurePacket::decode(said).unwrap(), 6_000).is_some());
+        assert_eq!(heard.count(), 8);
+        for answer in said(&rt) {
+            theirs.hear(SurePacket::decode(&answer).unwrap());
+        }
+        assert_eq!(theirs.waits(), 0);
+        drop(rt);
     }
 
     #[test]
