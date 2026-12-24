@@ -166,10 +166,8 @@ fn who_is_here(base: u64, rvas: &RvaTable, me: u64, others: &[(u32, u64)], slots
         }
         // (Those the host tells of: looked for now and then, and read anew here.)
         None => {
-            let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
-            let known: &[SeenThing] = views.as_ref().map_or(&[], |v| &v.people[..]);
-            let of = known.iter().filter(|t| players.iter().any(|p| near(p.at, t.at, FALLS_WITHIN_M + 5.0)));
-            let there = of.filter_map(|t| one(Fighter::Street(t.number), t.entity).filter(|o| o.number == t.number));
+            let of = people_of_the_street().into_iter().filter(|t| players.iter().any(|p| near(p.at, t.2, FALLS_WITHIN_M + 5.0)));
+            let there = of.filter_map(|(ped, number, _)| one(Fighter::Street(number), ped).filter(|o| o.number == number));
             there.filter(around).collect()
         }
     };

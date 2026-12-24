@@ -267,9 +267,12 @@ to take any vehicle away, it is looked at whether it is all there and not on its
 **Each guest sees the host's world from where they stand**: what flies or sails from two kilometres on (a parked aircraft
 from 700 m, a boat at rest from 120 m), cars that are driven from 300 m, parked ones from 170 m, people from 150 m, by the map, however high the one
 is over the other. The nearest first: 120 cars, 60 people and 24 aircraft and boats at the most, aircraft before boats, fewer where the guest's
-game has less room. Nothing goes off a guest's list for want of time or of line: what is farther than 150 m is said up to
-three times less often while the host's game labours at it (2.5 ms an update) or its line loses. What is near is said ten times a second, what is far three times, and a parked car no more than now and
-then; once a second the host says by number which there are, so that none stays that is gone. Further than 235 m from the
+game has less room. Nothing goes off a guest's list for want of time or of line,
+and whoever is within 25 m of somebody who plays comes before all others. What goes is said at every picture of the host's
+game, cars, people, boats and aircraft, however far; only while that game labours at it (1 ms a picture) or its line is
+full what is farther than 150 m is said less often, ten times a second at the least. What stands is said when it comes to
+stand, twice again, and then now and then. The host's game is read a little at each picture (`leonida_eye.rs`);
+once a second the host says by number which there are, so that none stays that is gone. Further than 235 m from the
 host the streets are the guest's own again, and only what flies or sails is the host's. For an older game everything goes
 as it did: 16 cars and 12 people within 140 m (`crates/leonida-coop/leonida_far.rs`, `leonida_sight.rs`,
 `crates/leonida-mp/src/named.rs`). The host's line of the log says what is told to the guests and what it costs.
