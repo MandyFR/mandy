@@ -1027,20 +1027,28 @@ pub fn requested_resolution() -> Option<(u32, u32)> {
 
 /// The output size `resolution` at `default` takes this run, as a choice's
 /// number, and the monitor it is for: the display the window will open on
-/// (`leonida_gpu::windowplace`), the primary one where nothing says which, by
-/// `leonida_ultrawide::automatic` on a wide one (`wide`: it may be used) and by
-/// `leonida_game::settings::auto_output_size` on any other, at most 1080p's
-/// pixels on the Series S console. `None` where the monitor is not known or
-/// no listed size fits it.
+/// (`leonida_gpu::windowplace`), the primary one where nothing says which or no
+/// size fits that one. At most 1080p's pixels on the Series S console. `None`
+/// where no monitor is known or no size fits either.
 fn auto_output(wide: bool) -> Option<(f64, (u32, u32))> {
-    let monitor = leonida_gpu::windowplace::opening_size().or_else(leonida_gpu::hwinfo::primary_display_size)?;
     let max = (crate::console::current() == crate::console::Console::SeriesS)
         .then_some(leonida_game::settings::SERIES_S_AUTO_PIXELS);
-    let (w, h) = wide
-        .then(|| leonida_ultrawide::automatic(monitor, max))
-        .flatten()
-        .or_else(|| leonida_game::settings::auto_output_size(monitor, max))?;
-    Some((size(w, h), monitor))
+    let screens = [leonida_gpu::windowplace::opening_size(), leonida_gpu::hwinfo::primary_display_size()];
+    auto_for(screens.into_iter().flatten(), wide, max)
+}
+
+/// The size for the first of `screens` that one fits, and that screen: by
+/// `leonida_ultrawide::automatic` on a wide one (`wide`: it may be used), by
+/// `leonida_game::settings::auto_output_size` on any other. None fits a screen
+/// that stands upright, or one below 1280x720.
+fn auto_for(screens: impl IntoIterator<Item = (u32, u32)>, wide: bool, max: Option<u64>) -> Option<(f64, (u32, u32))> {
+    screens.into_iter().find_map(|monitor| {
+        let (w, h) = wide
+            .then(|| leonida_ultrawide::automatic(monitor, max))
+            .flatten()
+            .or_else(|| leonida_game::settings::auto_output_size(monitor, max))?;
+        Some((size(w, h), monitor))
+    })
 }
 
 /// `LEONIDA_ULTRAWIDE`: whether the title may be changed for a size it does
@@ -2193,11 +2201,30 @@ mod tests {
         size_of,
     };
 
-    use super::{allows_taa_off, jitter_kept};
+    use super::{allows_taa_off, auto_for, jitter_kept};
     use super::{
         Opt, Pick, Preset, State, apply_to, applying, effects_kept_in, env, file, get, legacy_ui_size, lod_hold,
         lod_say, menu, on_in, parse, parse_scale_env, put, sharp_at_speed_in, state, take_preset,
     };
+
+    #[test]
+    fn the_automatic_size_is_the_opening_screens_or_the_primary_ones_where_none_fits() {
+        let auto = |screens: &[(u32, u32)], wide| {
+            auto_for(screens.iter().copied(), wide, None).map(|(size, monitor)| (size_of(size), monitor))
+        };
+        let main = (2560, 1440);
+        assert_eq!(auto(&[(1920, 1080), main], true), Some(((1920, 1080), (1920, 1080))));
+        assert_eq!(auto(&[(3440, 1440), main], true), Some(((3440, 1440), (3440, 1440))));
+        // Upright, or too small: the primary one's, and that is the one said.
+        for none_fits in [(1080, 1920), (1280, 700), (1024, 600)] {
+            assert_eq!(auto(&[none_fits, main], true), Some((main, main)), "{none_fits:?}");
+            assert_eq!(auto(&[none_fits], true), None, "{none_fits:?}");
+        }
+        assert_eq!(auto(&[], false), None);
+        // The Series S console's pixels, whichever screen it is.
+        let small = auto_for([(1080, 1920), (3840, 2160)], true, Some(1920 * 1080));
+        assert_eq!(small.map(|(size, _)| size_of(size)), Some((1920, 1080)));
+    }
 
     #[test]
     fn the_interval_asked_at_start_is_the_one_the_highest_cap_gives() {
