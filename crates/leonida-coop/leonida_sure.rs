@@ -172,9 +172,9 @@ fn no_second_copies(rt: &mut CoopRuntime) {
     }
 }
 
-/// A packet that must arrive did: what is inside, the first time, as it was sent. One for another player is passed on by a
-/// direct host.
-fn hear_surely(rt: &CoopRuntime, packet: SurePacket) -> Option<(Vec<u8>, MycpPacket)> {
+/// A packet that must arrive did, at `came_ms`: what is inside, the first time, as it was sent. One for another player is
+/// passed on by a direct host. What is over its player's budget ([`within_rx_budget`]) is not said to have come.
+fn hear_surely(rt: &mut CoopRuntime, packet: SurePacket, came_ms: u64) -> Option<(Vec<u8>, MycpPacket)> {
     if packet.to != rt.local_peer_id {
         if is_direct_host(rt) && rt.peers.iter().any(|p| p.peer_id == packet.to) {
             send_raw_to_peer_locked(rt, packet.to, None, &packet.encode());
@@ -182,9 +182,16 @@ fn hear_surely(rt: &CoopRuntime, packet: SurePacket) -> Option<(Vec<u8>, MycpPac
         return None;
     }
     let who = packet.peer_id;
+    let host = streets_host(rt);
     let peer = rt.peers.iter().find(|p| p.peer_id == who)?;
-    let inside = peer.sure.borrow_mut().hear(packet)?;
-    let what = MycpPacket::decode(&inside)?;
+    let budgets = &mut rt.rx_budgets;
+    let mut what = None;
+    let inside = peer.sure.borrow_mut().hear_if(packet, |inside| {
+        what = MycpPacket::decode(inside);
+        // (Nobody uses up another's: what is not theirs is dropped below.)
+        what.as_ref().is_none_or(|what| packet_speaker(what) != who || within_rx_budget(budgets, what, host, came_ms))
+    })?;
+    let what = what?;
     // Nobody speaks for another here either, and nothing else is brought in this way.
     let theirs = packet_speaker(&what) == who && !is_server_order(&what);
     let once = must_arrive(rt, &inside).is_some();

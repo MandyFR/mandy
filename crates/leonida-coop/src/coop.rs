@@ -18022,14 +18022,19 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
         if !via_relay && !direct_sender_ok(&rt, src, &packet) {
             continue;
         }
-        if !blast_ok(&rt, &packet, now_ms) || !within_rx_budget(&mut rt.rx_budgets, &packet, now_ms) {
+        // (What must arrive is counted once, by what is inside.)
+        let host = streets_host(&rt);
+        let is_inside = matches!(&packet, MycpPacket::Sure(said) if said.to == rt.local_peer_id);
+        if !is_inside
+            && (!blast_ok(&rt, &packet, now_ms) || !within_rx_budget(&mut rt.rx_budgets, &packet, host, arrival_ms))
+        {
             continue;
         }
         // Leonida: and what is inside of one that must arrive, as if it had come alone.
         let (rx_ext, packet) = match packet {
             MycpPacket::Sure(said) => {
-                let Some((bytes, inside)) = hear_surely(&rt, said) else { continue };
-                if !blast_ok(&rt, &inside, now_ms) || !within_rx_budget(&mut rt.rx_budgets, &inside, now_ms) {
+                let Some((bytes, inside)) = hear_surely(&mut rt, said, arrival_ms) else { continue };
+                if !blast_ok(&rt, &inside, now_ms) {
                     continue;
                 }
                 (RxPacketExt { passed_on: true, ..extract_rx_ext(&bytes) }, inside)
