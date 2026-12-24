@@ -221,6 +221,7 @@ fn hear_riders(rt: &CoopRuntime, heard: RidersPacket, now_ms: u64) {
     for car in heard.cars {
         let old = hosts.get(&car.net_id).is_some_and(|was| (heard.at_ms.wrapping_sub(was.at_ms) as i32) < 0);
         if !old && (hosts.len() < RIDERS_KEPT || hosts.contains_key(&car.net_id)) {
+            keep_clothes_in(&car);
             hosts.insert(car.net_id, HeardRiders { at_ms: heard.at_ms, heard_ms: now_ms, all: car.all });
         }
     }

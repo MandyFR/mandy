@@ -25,6 +25,10 @@ const EACH: usize = 20;
 pub const PIECES_MOST: usize = 100;
 pub const LISTS_MOST: usize = 64;
 pub const VALUES_MOST: usize = 32;
+/// The most values in all lists of one sort. The title adds a list to the one of the same key that it has, and reads what
+/// that comes to into a place on its stack: 128 at the most, and 32 for most keys. With one more it writes past or to nowhere,
+/// and is gone. So no key comes twice, and all of a sort are no more than the largest of these places takes.
+pub const VALUES_IN_ALL: usize = 128;
 /// A packet is not longer than this, nor one person in it.
 const BYTES_MOST: usize = 1_120;
 /// As many people are in one at the most.
@@ -49,6 +53,12 @@ pub struct Clothes {
     pub numbers: Vec<List>,
 }
 
+/// Whether the title has room for these: no key twice, and not too many values.
+fn has_room_for(lists: &[List]) -> bool {
+    let is_new = |i: usize| lists[..i].iter().all(|before| before.0 != lists[i].0);
+    lists.iter().map(|list| list.1.len()).sum::<usize>() <= VALUES_IN_ALL && (0..lists.len()).all(is_new)
+}
+
 fn bytes_of(lists: &[List]) -> usize {
     lists.iter().map(|list| 5 + 4 * list.1.len()).sum()
 }
@@ -64,7 +74,10 @@ impl Clothes {
         let whole = self.keys.len() + self.numbers.len();
         for lists in [&mut self.keys, &mut self.numbers] {
             lists.retain(|list| list.0 != 0 && (1..=VALUES_MOST).contains(&list.1.len()));
+            let mut keys = Vec::new();
+            lists.retain(|list| !keys.contains(&list.0) && { keys.push(list.0); true });
             lists.truncate(LISTS_MOST);
+            while !has_room_for(lists) && lists.pop().is_some() {}
         }
         while HEAD + self.bytes() > BYTES_MOST && self.numbers.pop().or_else(|| self.keys.pop()).is_some() {}
         let fits = self.pieces.len() <= PIECES_MOST && HEAD + self.bytes() <= BYTES_MOST;
@@ -152,6 +165,9 @@ impl ClothesPacket {
             };
             let (keys, numbers) = (lists(many[1])?, lists(many[2])?);
             let is_none = pieces.is_empty() && !(keys.is_empty() && numbers.is_empty());
+            if !has_room_for(&keys) || !has_room_for(&numbers) {
+                return None;
+            }
             let one = Clothes { net_id, seat, model, outfit, pieces, keys, numbers };
             long += one.bytes();
             (!is_none && one.pieces.iter().all(|piece| piece[0] != 0)).then_some(one)
@@ -193,12 +209,29 @@ mod tests {
             Clothes { pieces: Vec::new(), ..one.clone() },
             Clothes { pieces: alloc::vec![[0, 7]], ..one.clone() },
             Clothes { keys: alloc::vec![(0, alloc::vec![1])], ..one.clone() },
-            Clothes { numbers: alloc::vec![(7, Vec::new())], ..one },
+            Clothes { numbers: alloc::vec![(7, Vec::new())], ..one.clone() },
+            // A key twice: the title would put the one behind the other.
+            Clothes { keys: alloc::vec![(7, alloc::vec![1]), (8, alloc::vec![1]), (7, alloc::vec![2])], ..one.clone() },
+            Clothes { numbers: alloc::vec![(7, alloc::vec![1]); 5], ..one.clone() },
+            // More than there is room for.
+            Clothes { numbers: (1..=5).map(|key| (key, alloc::vec![1; 26])).collect(), ..one },
         ] {
             assert_eq!(ClothesPacket::decode(&ClothesPacket { host_peer_id: 3, people: alloc::vec![wrong] }.encode()), None);
         }
         assert_eq!(ClothesPacket::decode(&ClothesPacket { people: Vec::new(), ..some.clone() }.encode()), None);
         assert_eq!(ClothesPacket::decode(&ClothesPacket { host_peer_id: 0, ..some }.encode()), None);
+    }
+
+    /// A host does not say what a guest would not take: a key once, and no more than there is room for.
+    #[test]
+    fn what_goes_over_the_pieces_is_what_the_title_has_room_for() {
+        let mut one = Clothes { numbers: (1..=5).map(|key| (key, alloc::vec![1; 32])).collect(), ..somebody(5, 2, 0) };
+        one.keys = alloc::vec![(7, alloc::vec![1]), (8, alloc::vec![2]), (7, alloc::vec![3])];
+        assert_eq!(one.fits(), Some(false));
+        assert_eq!(one.keys, [(7, alloc::vec![1]), (8, alloc::vec![2])]);
+        assert_eq!(one.numbers.iter().map(|list| list.0).collect::<Vec<_>>(), [1, 2, 3, 4]);
+        let read = ClothesPacket::decode(&ClothesPacket::of(3, core::slice::from_ref(&one))[0].encode());
+        assert_eq!(read.unwrap().people, [one]);
     }
 
     /// A whole street goes in packets that every way takes. Whoever has more on them than one takes loses of what goes over

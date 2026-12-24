@@ -2057,6 +2057,48 @@ fn direct_whom_a_player_has_to_do_with_is_known_to_all() {
     forget_pins();
 }
 
+/// What this guest keeps of a seat of the host's is of who sits there: once they got out, or another sits there, it is asked
+/// for anew.
+#[test]
+fn direct_what_was_worn_in_a_seat_is_not_the_next_ones() {
+    use menyoo_mp_proto::riders::RidersPacket;
+    let _shut = Shut::new();
+    let mut host = Pal::hosts(FRIEND, wrong());
+    leonida_carry(Some(wrong()));
+    join_lobby(&host.here().to_string(), OURS).expect("join");
+    host.to = us().0;
+    assert!(until(&mut [&mut host], |p| p[0].hears_us() && there() == [FRIEND]));
+    (forget_clothes(), forget_riders());
+    let to = Way::Straight(host.to);
+    let wears = |seat: Option<u8>| Clothes { net_id: 9, seat, model: 7, pieces: vec![[1, 2]], ..Clothes::default() };
+    let all = [None, Some(0), Some(1), Some(2)].map(wears);
+    host.send(to, &ClothesPacket { host_peer_id: FRIEND, people: all.to_vec() }.encode());
+    let mut heard = |at_ms: u32, sit: &[(u8, u64)]| {
+        let all = sit.iter().map(|&(seat, model)| Rider { seat, model, outfit: 0 }).collect();
+        host.send(to, &RidersPacket { host_peer_id: FRIEND, at_ms, cars: vec![Riders { net_id: 9, all }] }.encode());
+        go(&mut [&mut host], 100);
+        [None, Some(0), Some(1), Some(2)].map(|seat| leonida_clothes_of(LookOf { net_id: 9, seat }).is_some())
+    };
+    assert_eq!(heard(1, &[(0, 7), (1, 7), (2, 7)]), [true; 4]);
+    assert_eq!(heard(2, &[(0, 7), (2, 8)]), [true, true, false, false]);
+    (forget_clothes(), forget_riders());
+}
+
+/// A host whose guests have no use for it keeps nothing of what its people do.
+#[test]
+fn direct_what_people_do_is_not_kept_for_nobody() {
+    let (_shut, host, secret) = Shut::direct();
+    let mut older = Pal::comes(FRIEND, host, Some(secret));
+    assert!(until(&mut [&mut older], |p| p[0].hears_us() && there().len() == 1));
+    forget_busy();
+    for i in 1..=20 {
+        leonida_say_busy(&[Busy { net_id: i, kind: 5, at: SPOT, turned: 0.0 }]);
+        go(&mut [&mut older], 20);
+    }
+    assert!(all_busy().own.len() <= 1, "{:?}", leonida_own_busy());
+    forget_busy();
+}
+
 /// What the host's vehicles look like goes to the guest whose game asks, and to no older one. And what a player's own looks
 /// like goes from each to all.
 #[test]

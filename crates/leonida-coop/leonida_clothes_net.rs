@@ -73,6 +73,18 @@ fn keep_clothes_of(vehicles: &[u32], people: &[u32]) {
     clothes().all.retain(|who, _| if who.seat.is_some() { vehicles.contains(&who.net_id) } else { people.contains(&who.net_id) });
 }
 
+/// Of the seats of a vehicle nothing is kept that was said of who does not sit there any more: the next one in it wears
+/// something else. (One who takes the seat of another of the same model between two of the host's looks is not told from
+/// them.)
+fn keep_clothes_in(car: &Riders) {
+    let mut clothes = clothes();
+    let seats = LookOf { net_id: car.net_id, seat: Some(0) }..=LookOf { net_id: car.net_id, seat: Some(u8::MAX) };
+    let sits = |seat: u8, model: u64| car.all.iter().any(|r| (r.seat, r.model, r.outfit) == (seat, model, 0));
+    let gone = clothes.all.range(seats).filter(|(who, is)| !who.seat.is_some_and(|seat| sits(seat, is.model)));
+    let gone: Vec<LookOf> = gone.map(|(who, _)| *who).collect();
+    gone.iter().for_each(|who| drop(clothes.all.remove(who)));
+}
+
 /// The session is over.
 fn forget_clothes() {
     let mut clothes = clothes();

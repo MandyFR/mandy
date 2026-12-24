@@ -15,8 +15,11 @@ fn others_are_dressed() -> bool {
     })
 }
 
-/// The detail an outfit that does not come is asked for again with, by the updates it is still waited for: its pieces may
-/// have none for far away.
+/// The detail an outfit that does not come is waited for with instead, by the updates it is still waited for: its pieces may
+/// have none for far away. It is not asked for again: the title writes each question down in one of four lists, by its finest
+/// detail (`0xb46b41`), and with the recipe takes back the one of all details alone (`0xc3c776`). An outfit asked for in seven,
+/// in three and in one was wanted for ever, and with it one of the title's 192 places was gone. Nor was there anything to
+/// gain: the title says of what it was asked first whether so much of it is there (`0x55b1fc0`).
 fn less_detail(left: u8, now: u8) -> Option<u8> {
     match left {
         72 if now > 0x07 => Some(0x07),
@@ -28,13 +31,16 @@ fn less_detail(left: u8, now: u8) -> Option<u8> {
 
 /// Has the title load an outfit: `(what is made of it, the outfit, 1, a vector, and thirty-two bytes twice)`, all of these
 /// nothing. The title reads the vector by an instruction that ends the game if it is not on sixteen bytes (`0x7a0e80`, at
-/// `0xb46b78`). It was sixteen bytes that lay wherever the program had put them: right in one build and not in the next.
-type LoadOutfit = extern "system" fn(*mut [u8; 32], *const [u8; 12], u8, *const AlignedZero32, *const [u8; 32], *const [u8; 32]);
+/// `0xb46b78`). It was sixteen bytes that lay wherever the program had put them: right in one build and not in the next. The
+/// others it copies as they come, and whoever has the copy may ask as much of it: they lie the same way.
+type LoadOutfit =
+    extern "system" fn(*mut AlignedZero32, *const [u8; 12], u8, *const AlignedZero32, *const AlignedZero32, *const AlignedZero32);
 
 fn load_outfit(base: u64, rvas: &RvaTable, outfit: &[u8; 12]) {
     // SAFETY: the title's own function by the table of its build, and all it reads is as it wants it, by its type.
     let load = unsafe { std::mem::transmute::<usize, LoadOutfit>((base + rvas.fn_request_metaped_handle_stream) as usize) };
-    load(&mut [0; 32], outfit, 1, &AlignedZero32::default(), &[0; 32], &[0; 32]);
+    let nothing = AlignedZero32::default();
+    load(&mut AlignedZero32::default(), outfit, 1, &nothing, &nothing, &nothing);
 }
 
 /// Puts on what the title has loaded, one outfit an update.
@@ -54,15 +60,13 @@ fn step_outfits(base: u64, rvas: &RvaTable) {
     let apply = if rvas.fn_apply_metaped_item_direct != 0 { rvas.fn_apply_metaped_item_direct } else { rvas.fn_apply_metaped_outfit_direct };
     // SAFETY: the title's own functions by the table of its build, as the engine this comes from calls them: an outfit is
     // twelve bytes; the last two of `put_on` are a vector each, on sixteen bytes.
-    let (is_loaded, put_on, pin, let_go) = unsafe {
+    let (is_loaded, put_on, let_go) = unsafe {
         (
             std::mem::transmute::<usize, extern "system" fn(*const [u8; 12]) -> u8>((base + rvas.fn_is_metaped_handle_loaded) as usize),
             std::mem::transmute::<
                 usize,
                 extern "system" fn(u64, *const [u8; 12], u8, *const u8, *const AlignedZero32, *const AlignedZero32) -> u8,
             >((base + apply) as usize),
-            (rvas.fn_pin_outfit_record != 0)
-                .then(|| std::mem::transmute::<usize, extern "system" fn(*const [u8; 12])>((base + rvas.fn_pin_outfit_record) as usize)),
             std::mem::transmute::<usize, extern "system" fn(u32)>((base + rvas.fn_metaped_composer_release) as usize),
         )
     };
@@ -84,9 +88,8 @@ fn step_outfits(base: u64, rvas: &RvaTable) {
             continue;
         }
         if whole && !dressed && is_loaded(&one.handle12b) != 0 {
-            if let Some(pin) = pin.filter(|_| !one.is_stripped) {
-                pin(&one.handle12b);
-            }
+            // (Nothing is held here: what the table calls a hold, `0x1db7ca0`, has the title go through all its outfits three
+            // times, and load at once whatever is not there, while the game stands still.)
             let (a, b) = (AlignedZero32::default(), AlignedZero32::default());
             // (2: in place of all they wear.)
             if put_on(one.ped, &one.handle12b, 2, std::ptr::null(), &a, &b) != 0 {
@@ -103,7 +106,6 @@ fn step_outfits(base: u64, rvas: &RvaTable) {
             one.ticks_left -= 1;
             if let Some(detail) = less_detail(one.ticks_left, one.handle12b[0x0a]) {
                 one.handle12b[0x0a] = detail;
-                load_outfit(base, rvas, &one.handle12b);
             }
             still.push_back(one);
         } else {
@@ -140,10 +142,18 @@ mod leonida_outfit_tests {
     static PUT_ON: Mutex<Vec<(u64, u8)>> = Mutex::new(Vec::new());
     static LET_GO: Mutex<Vec<u32>> = Mutex::new(Vec::new());
     static ASKED_FOR: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+    /// How often the title was made to load all there is to load, at once.
+    static STOOD_STILL: AtomicU32 = AtomicU32::new(0);
+    /// With which details the title was asked whether it has one.
+    static LOOKED_FOR: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 
     extern "system" fn is_loaded(outfit: *const [u8; 12]) -> u8 {
         // SAFETY: what the step gives the title.
-        u8::from(LOADED.lock().unwrap().contains(unsafe { &(*outfit)[0] }))
+        let outfit = unsafe { *outfit };
+        let mut looked_for = LOOKED_FOR.lock().unwrap();
+        looked_for.push(outfit[0x0a]);
+        looked_for.dedup();
+        u8::from(LOADED.lock().unwrap().contains(&outfit[0]))
     }
     extern "system" fn put_on(ped: u64, outfit: *const [u8; 12], how: u8, _: *const u8, a: *const AlignedZero32, _: *const AlignedZero32) -> u8 {
         assert_eq!((how, a as usize % 16), (2, 0));
@@ -151,11 +161,16 @@ mod leonida_outfit_tests {
         PUT_ON.lock().unwrap().push((ped, unsafe { (*outfit)[0] }));
         1
     }
+    extern "system" fn loads_all_now(_: *const [u8; 12]) {
+        STOOD_STILL.fetch_add(1, Ordering::SeqCst);
+    }
     extern "system" fn let_go(state: u32) {
         LET_GO.lock().unwrap().push(state);
     }
-    extern "system" fn ask(_: *mut [u8; 32], outfit: *const [u8; 12], _: u8, on_sixteen: *const AlignedZero32, _: *const [u8; 32], _: *const [u8; 32]) {
-        assert_eq!(on_sixteen as usize % 16, 0, "the title reads it as a vector: this is where the game ended");
+    extern "system" fn ask(
+        made: *mut AlignedZero32, outfit: *const [u8; 12], _: u8, vector: *const AlignedZero32, a: *const AlignedZero32, b: *const AlignedZero32,
+    ) {
+        assert!([made.cast_const(), vector, a, b].iter().all(|at| *at as usize % 16 == 0), "this is where the game ended");
         // SAFETY: as above.
         ASKED_FOR.lock().unwrap().push(unsafe { (*outfit)[0x0a] });
     }
@@ -170,6 +185,7 @@ mod leonida_outfit_tests {
         RvaTable {
             fn_is_metaped_handle_loaded: of(is_loaded as *const ()),
             fn_apply_metaped_item_direct: of(put_on as *const ()),
+            fn_pin_outfit_record: of(loads_all_now as *const ()),
             fn_metaped_composer_release: of(let_go as *const ()),
             fn_request_metaped_handle_stream: of(ask as *const ()),
             fn_get_ped_metaped_data: of(dressable as *const ()),
@@ -203,9 +219,10 @@ mod leonida_outfit_tests {
         COMPOSED_OUTFIT_QUEUE.lock().unwrap().clear();
         COMPOSED_STRIP_STATES.lock().unwrap().clear();
         COOP_TRANSITION_SETTLE_TICKS.store(0, Ordering::SeqCst);
-        [&LOADED, &ASKED_FOR].into_iter().for_each(|l| l.lock().unwrap().clear());
+        [&LOADED, &ASKED_FOR, &LOOKED_FOR].into_iter().for_each(|l| l.lock().unwrap().clear());
         PUT_ON.lock().unwrap().clear();
         LET_GO.lock().unwrap().clear();
+        STOOD_STILL.store(0, Ordering::SeqCst);
     }
     fn taken<T>(from: &Mutex<Vec<T>>) -> Vec<T> {
         std::mem::take(&mut *from.lock().unwrap())
@@ -214,11 +231,11 @@ mod leonida_outfit_tests {
     /// Wherever the program puts them: an address that is right by chance in this build says nothing of the next.
     #[test]
     fn what_the_title_reads_as_a_vector_is_on_sixteen_bytes_by_its_type() {
-        fn vector_of<T>(_: extern "system" fn(*mut [u8; 32], *const [u8; 12], u8, *const T, *const [u8; 32], *const [u8; 32])) -> usize {
-            std::mem::align_of::<T>()
+        fn all_of<A, B, C, D>(_: extern "system" fn(*mut A, *const [u8; 12], u8, *const B, *const C, *const D)) -> [usize; 4] {
+            [std::mem::align_of::<A>(), std::mem::align_of::<B>(), std::mem::align_of::<C>(), std::mem::align_of::<D>()]
         }
         let load: LoadOutfit = ask;
-        assert_eq!(vector_of(load), 16);
+        assert_eq!(all_of(load), [16; 4]);
     }
 
     #[test]
@@ -249,18 +266,22 @@ mod leonida_outfit_tests {
         step_outfits(BASE, &table);
         assert_eq!(taken(&PUT_ON), [(other, 2)]);
         assert_eq!(*COMPOSED_STRIP_STATES.lock().unwrap(), [(friend, 11, false), (other, 12, false)]);
+        assert_eq!(STOOD_STILL.load(Ordering::SeqCst), 0, "the game goes on meanwhile");
         assert!(!HAS_METAPED_WORK.load(Ordering::SeqCst), "nothing more to do");
         step_outfits(BASE, &table);
         assert!(taken(&PUT_ON).is_empty() && taken(&LET_GO).is_empty());
         fresh();
     }
 
+    /// Not asked for again: each question is written down by the title, by its detail, and only the first is taken back with
+    /// the recipe, which was then held for ever.
     #[test]
-    fn an_outfit_that_does_not_come_is_asked_for_with_less_and_given_up() {
+    fn an_outfit_that_does_not_come_is_waited_for_with_less_and_given_up() {
         let t = title();
         let table = with_clothes(&t.table);
         fresh();
         let friend = t.make(Kind::Ped, [102.0, 100.0, 20.0]);
+        set_model(friend, 14);
         heard(friend, 1, 11, Some(10));
         // The title loads: that is no time to count.
         COOP_TRANSITION_SETTLE_TICKS.store(45, Ordering::SeqCst);
@@ -268,7 +289,7 @@ mod leonida_outfit_tests {
         assert!(COMPOSED_OUTFIT_QUEUE.lock().unwrap().iter().all(|o| o.ticks_left == 96));
         COOP_TRANSITION_SETTLE_TICKS.store(0, Ordering::SeqCst);
         (0..96).for_each(|_| step_outfits(BASE, &table));
-        assert_eq!(taken(&ASKED_FOR), [0x07, 0x03, 0x01]);
+        assert_eq!((taken(&ASKED_FOR), taken(&LOOKED_FOR)), (vec![], vec![0x0f, 0x07, 0x03, 0x01]));
         assert_eq!((taken(&PUT_ON), taken(&LET_GO)), (vec![], vec![11]));
         // They keep the one before.
         assert_eq!(*COMPOSED_STRIP_STATES.lock().unwrap(), [(friend, 10, false)]);

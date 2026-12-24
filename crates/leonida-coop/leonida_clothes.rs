@@ -27,6 +27,9 @@ const RECIPE_PIECES: (usize, usize) = (0x50, 0x4C);
 const RECIPE_DONE: usize = 0x7C;
 /// That this engine holds it: the title lets go of one more when it is given back.
 const RECIPE_HELD: usize = 0x7D;
+/// That it is taken, and that it was given back and is still wanted: the title begins one that is neither (`0x1ad8dae`).
+const RECIPE_TAKEN: usize = 0x7A;
+const RECIPE_GOES: usize = 0x7E;
 /// In a list: how long it is, and where it is. Its key comes first.
 const LIST_LONG: usize = 0x18;
 const LIST_HOW_LONG: usize = 0xC;
@@ -38,6 +41,10 @@ const RECIPE_LOOK_UP: PrologueKey<34> = PrologueKey::new("metaped_composer_looku
 
 /// Of the 192 so many are for the host's people at the most: the title and the players need some.
 const CLOTHED_MOST: usize = 120;
+/// Nor is anything begun with more than so much of them taken, in quarters, by whomever; that is looked at again after so
+/// many updates.
+const TAKEN_QUARTERS: usize = 3;
+const ROOM_LOOKED_FOR_AFTER: u32 = 60;
 /// So many are waited for at a time.
 const LOADING_AT_ONCE: usize = 25;
 /// An outfit is waited for so many updates.
@@ -92,6 +99,19 @@ fn recipes_are_known(base: u64, rvas: &RvaTable) -> bool {
     };
     static KNOWN: OnceLock<bool> = OnceLock::new();
     rvas.g_metaped_composer_pool_cap != 0 && (cfg!(test) || *KNOWN.get_or_init(look))
+}
+
+/// How many recipes may still be begun: the title's own, the players' and the ones it waits to be rid of count too.
+fn recipes_left(base: u64, rvas: &RvaTable) -> usize {
+    let count = (base + rvas.g_metaped_composer_pool_cap) as usize;
+    let pool = || {
+        let many = trainer::safe_read::<u32>(count).filter(|many| (1..=RECIPES_MOST).contains(many))? as usize;
+        Some((many, all_at(count + RECIPES_AFTER, many, RECIPE_LONG)?))
+    };
+    // (In a build whose pool is not where it is looked for the title says itself when there is none left.)
+    let Some((many, pool)) = Some(()).filter(|()| recipes_are_known(base, rvas)).and_then(|()| pool()) else { return CLOTHED_MOST };
+    let taken = pool.chunks_exact(RECIPE_LONG).filter(|one| one[RECIPE_TAKEN] != 0 || one[RECIPE_GOES] != 0).count();
+    (many * TAKEN_QUARTERS / 4).saturating_sub(taken)
 }
 
 /// The recipe of the outfit that goes by this key and second word: the outfit it is over, its pieces and its lists.
@@ -254,38 +274,58 @@ struct MadeOutfit {
     outfit: [u8; 12],
 }
 
-/// Has the title put `pieces` together, with the lists of `like` over them, and load what it takes. `None`: it has no room
-/// for another, or would not.
-fn put_together(base: u64, rvas: &RvaTable, like: &Clothes, pieces: &[[u32; 2]]) -> Option<MadeOutfit> {
-    let calls = ClothesCalls::of(base, rvas)?;
+/// Why the title did not put an outfit together: it has no room for another, which passes, or it would not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NotMade {
+    NoRoom,
+    WouldNot,
+}
+
+/// Has the title put `pieces` together, with the lists of `like` over them, and load what it takes.
+fn put_together(base: u64, rvas: &RvaTable, like: &Clothes, pieces: &[[u32; 2]]) -> Result<MadeOutfit, NotMade> {
+    let calls = ClothesCalls::of(base, rvas).ok_or(NotMade::WouldNot)?;
     (calls.take_lock)(calls.lock);
     let (mut recipe, mut again) = (0xFFFFu32, 0u8);
     (calls.begin)(&mut recipe, &mut again, 0);
     if recipe & 0xFFFF == 0xFFFF {
         (calls.give_lock)(calls.lock);
-        return None;
+        return Err(NotMade::NoRoom);
     }
     (calls.empty)(recipe);
-    let lists = [(rvas.fn_metaped_composer_add_hash_tag, &like.keys), (rvas.fn_metaped_composer_add_int_tag, &like.numbers)];
-    for (add, lists) in lists.into_iter().filter(|(add, _)| *add != 0) {
+    let at = (calls.recipe)(recipe) as usize;
+    // (The title puts one on it by itself, and adds to a list that is there: what it has is not given again, and no list gets
+    // longer than the title has room for.)
+    let begun = all_at(at, 1, RECIPE_LONG).unwrap_or_default();
+    let lists = [
+        (rvas.fn_metaped_composer_add_hash_tag, &like.keys, lists_in(&begun, RECIPE_KEYS)),
+        (rvas.fn_metaped_composer_add_int_tag, &like.numbers, lists_in(&begun, RECIPE_NUMBERS)),
+    ];
+    for (add, lists, there) in lists.into_iter().filter(|(add, ..)| *add != 0) {
         // SAFETY: the title's own call: `(the key, a list as the title has them, the recipe)`; it takes a copy of the list.
         let add: extern "system" fn(u32, *const AtArray16Mut, u32) = unsafe { std::mem::transmute((base + add) as usize) };
-        for (key, values) in lists.iter().filter(|(_, values)| !values.is_empty()) {
-            let mut values = values.clone();
+        for (key, values) in lists {
+            let has = there.iter().find(|list| list.0 == *key).map_or(&[][..], |list| &list.1);
+            let mut values: Vec<u32> = values.iter().filter(|value| !has.contains(value)).copied().collect();
+            values.truncate(menyoo_mp_proto::clothes::VALUES_MOST.saturating_sub(has.len()));
+            if values.is_empty() {
+                continue;
+            }
             let list = AtArray16Mut { cap: values.len() as u32, len: values.len() as u32, ptr: values.as_mut_ptr() };
             add(*key, &raw const list, recipe);
         }
     }
     let allowed = also_allowed(base, rvas, pieces);
     let taken = pieces.iter().filter(|piece| (calls.piece)(*piece, recipe, 0, 0) != 0).count();
-    let at = (calls.recipe)(recipe) as usize;
     let mut outfit = [0u8; 12];
-    let done = at > 0x10000 && taken != 0 && taken * 4 >= like.pieces.len() * KNOWN_QUARTERS && {
-        if like.outfit != 0 && has_that_outfit(base, rvas, like.outfit) {
-            let _ = trainer::safe_write::<u32>(at + RECIPE_OVER, like.outfit);
-        }
-        (calls.finish)(at as u64) != 0 && trainer::safe_read_bytes(at, &mut outfit) && word_in(&outfit, 0) != 0
-    };
+    // (The outfit it is over, by the host's word, is not written down: the title goes from each to the one below for as long as
+    // there is one, `0x1808c0`, and one that is below itself is without an end. Nor is that place ever emptied. A host whose
+    // game put it together has none there.)
+    let done = at > 0x10000
+        && taken != 0
+        && taken * 4 >= like.pieces.len() * KNOWN_QUARTERS
+        && (calls.finish)(at as u64) != 0
+        && trainer::safe_read_bytes(at, &mut outfit)
+        && word_in(&outfit, 0) != 0;
     if done {
         // (With all its details, for near and for far.)
         outfit[0x0a] = 0x0f;
@@ -297,16 +337,7 @@ fn put_together(base: u64, rvas: &RvaTable, like: &Clothes, pieces: &[[u32; 2]])
         (calls.give_back)(recipe);
     }
     (calls.give_lock)(calls.lock);
-    done.then_some(MadeOutfit { recipe, outfit })
-}
-
-fn has_that_outfit(base: u64, rvas: &RvaTable, outfit: u32) -> bool {
-    if rvas.fn_metaped_lookup_outfit_meta == 0 {
-        return false;
-    }
-    // SAFETY: the title's own look-up of an outfit by its key, in the catalogue for all.
-    let of: extern "system" fn(u8, u32) -> u64 = unsafe { std::mem::transmute((base + rvas.fn_metaped_lookup_outfit_meta) as usize) };
-    of(0, outfit) > 0x10000
+    done.then_some(MadeOutfit { recipe, outfit }).ok_or(NotMade::WouldNot)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -346,6 +377,9 @@ struct Clothing {
     wanted: Vec<ToClothe>,
     asked: std::collections::BTreeMap<LookOf, u64>,
     turn: u32,
+    /// The title had no room: nothing is begun for so many updates more. And how often that was so.
+    full_for: u32,
+    no_room: usize,
     takes: LookTakes,
     said_ms: u64,
     put_on: usize,
@@ -403,11 +437,6 @@ impl Clothing {
             }
             let since = Instant::now();
             if (calls.is_loaded)(&what.outfit) != 0 {
-                if rvas.fn_pin_outfit_record != 0 {
-                    // SAFETY: the title's own call: one more holds that outfit, which is let go of with the recipe.
-                    let hold: extern "system" fn(*const [u8; 12]) = unsafe { std::mem::transmute((base + rvas.fn_pin_outfit_record) as usize) };
-                    hold(&what.outfit);
-                }
                 let (a, b) = (AlignedZero32::default(), AlignedZero32::default());
                 if (calls.wear)(ped, &what.outfit, 2, std::ptr::null(), &a, &b) != 0 {
                     one.puts = PutsOn::On(what);
@@ -425,7 +454,6 @@ impl Clothing {
             }
             if let Some(detail) = less_detail(left, what.outfit[0x0a]) {
                 what.outfit[0x0a] = detail;
-                load_outfit(base, rvas, &what.outfit);
             }
             one.puts = PutsOn::Loads(what, left);
         }
@@ -434,6 +462,11 @@ impl Clothing {
     /// Those of whom the host said what they wear have it put together, the nearest first, as many as there is time and room
     /// for.
     fn puts_together(&mut self, base: u64, rvas: &RvaTable, began: Instant) {
+        self.full_for = self.full_for.saturating_sub(1);
+        if self.full_for != 0 {
+            return;
+        }
+        let mut left = None;
         let loads = |puts: PutsOn| usize::from(matches!(puts, PutsOn::Loads(..)));
         let mut loading: usize = self.all.values().map(|one| loads(one.puts)).sum();
         let mut held = loading + self.all.values().filter(|one| matches!(one.puts, PutsOn::On(_))).count();
@@ -453,7 +486,15 @@ impl Clothing {
             let since = Instant::now();
             let mut one = Clothed { number, who, whole: person_is_all_there(base, rvas, ped, number), puts: PutsOn::Nothing };
             if one.whole && known.is_some_and(|one| one.whole) {
-                one.puts = self.clothe(base, rvas, (ped, model), &like);
+                let left = left.get_or_insert_with(|| recipes_left(base, rvas));
+                let puts = if *left == 0 { Err(NotMade::NoRoom) } else { self.clothe(base, rvas, (ped, model), &like) };
+                let Ok(puts) = puts else {
+                    // (That passes: they are dressed later, and it is not their fault.)
+                    (self.full_for, self.no_room) = (ROOM_LOOKED_FOR_AFTER, self.no_room + 1);
+                    break;
+                };
+                one.puts = puts;
+                *left -= loads(one.puts);
                 (held, loading) = (held + loads(one.puts), loading + loads(one.puts));
                 self.one_took(since);
                 // (Nor does one who is still being made.)
@@ -463,18 +504,22 @@ impl Clothing {
         }
     }
 
-    fn clothe(&mut self, base: u64, rvas: &RvaTable, (ped, model): (u64, u64), like: &Clothes) -> PutsOn {
+    fn clothe(&mut self, base: u64, rvas: &RvaTable, (ped, model): (u64, u64), like: &Clothes) -> Result<PutsOn, NotMade> {
         // (Another model has other pieces; and one of this game's own world is as they were.)
         let is_theirs = like.model == model && read_entity_model_hash64(ped) == model && made_here(rvas, ped);
         if !is_theirs || like.pieces.is_empty() || is_ped_dead_safe(base, rvas, ped) || !ped_has_metaped(base, rvas, ped) {
-            return PutsOn::Stays;
+            return Ok(PutsOn::Stays);
         }
         let pieces = pieces_known(base, rvas, ped, &like.pieces);
         self.left_out += like.pieces.len() - pieces.len();
         if pieces.len() * 4 < like.pieces.len() * KNOWN_QUARTERS {
-            return PutsOn::Stays;
+            return Ok(PutsOn::Stays);
         }
-        put_together(base, rvas, like, &pieces).map_or(PutsOn::Stays, |what| PutsOn::Loads(what, LOADED_WITHIN))
+        match put_together(base, rvas, like, &pieces) {
+            Ok(what) => Ok(PutsOn::Loads(what, LOADED_WITHIN)),
+            Err(NotMade::WouldNot) => Ok(PutsOn::Stays),
+            Err(NotMade::NoRoom) => Err(NotMade::NoRoom),
+        }
     }
 
     /// A line every ten seconds.
@@ -485,12 +530,12 @@ impl Clothing {
         let many = |is: fn(&PutsOn) -> bool| self.all.values().filter(|one| is(&one.puts)).count();
         tracing::info!(
             "online, the host's people in the host's clothes: {} wear what they do there, {} wait for the title, {} stay as \
-             the title made them; {} were dressed since the last line, {} pieces are not in this game; {} us an update at \
-             most, {:.0} for one of them",
+             the title made them; {} were dressed since the last line, {} pieces are not in this game, {} times the title had \
+             no room for another; {} us an update at most, {:.0} for one of them",
             many(|puts| matches!(puts, PutsOn::On(_))), many(|puts| matches!(puts, PutsOn::Loads(..))), many(|puts| *puts == PutsOn::Stays),
-            self.put_on, self.left_out, self.took_us, self.one_us,
+            self.put_on, self.left_out, self.no_room, self.took_us, self.one_us,
         );
-        (self.said_ms, self.put_on, self.left_out, self.took_us, self.one_us) = (now_ms, 0, 0, 0, 0.0);
+        (self.said_ms, self.put_on, self.left_out, self.no_room, self.took_us, self.one_us) = (now_ms, 0, 0, 0, 0, 0.0);
     }
 }
 
@@ -571,6 +616,13 @@ fn clothe_the_hosts_people(base: u64, rvas: &RvaTable, slots: &mut [CoopWorldSyn
     let mut all = CLOTHING.lock().unwrap_or_else(|e| e.into_inner());
     let tells = crate::coop::leonida_named_by_the_host() && crate::coop::leonida_clothes_are_told();
     if !tells || !others_are_dressed() || !has_metaped_composer_rvas(rvas) {
+        // (In a mission that is shared the host names nobody: of who goes meanwhile nothing is held either.)
+        if let Some(all) = all.as_mut() {
+            all.turn = all.turn.wrapping_add(1);
+            if all.turn % LOOKED_FOR_AT == 1 {
+                all.lets_go(base, rvas, |ped, one| !still_stands(base, rvas, ped, one.number));
+            }
+        }
         show_the_clothed(base, rvas, None, now_ms);
         return;
     }
@@ -625,7 +677,19 @@ mod leonida_clothes_tests {
     /// Who wears what: `(their number, how the title names it)`. The title has loaded all or nothing. And whom it dressed.
     static WORN: Mutex<Vec<(u32, [u8; 12])>> = Mutex::new(Vec::new());
     static LOADED: AtomicBool = AtomicBool::new(true);
+    /// The details that no piece here has, and never will.
+    static HAS_NOT: AtomicU8 = AtomicU8::new(0);
     static DRESSED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+    /// What the title was asked to load: which outfit, and in which of its four lists it has written that down, by the finest
+    /// detail that was asked for. An outfit is wanted for as long as it is in one of them.
+    static ASKED: Mutex<Vec<([u8; 8], u8)>> = Mutex::new(Vec::new());
+    /// How often the title was made to load all there is to load, at once.
+    static STOOD_STILL: AtomicU32 = AtomicU32::new(0);
+
+    /// In which list the title writes that down.
+    fn finest(details: u8) -> u8 {
+        [8, 4, 2].into_iter().find(|one| details & one != 0).unwrap_or(1)
+    }
 
     fn pool() -> *mut Pool {
         let new = || Box::leak(Box::new(Pool { _before: 0, many: ROOM as u32, all: [[0; RECIPE_LONG]; ROOM] })) as *mut Pool as usize;
@@ -644,19 +708,54 @@ mod leonida_clothes_tests {
     extern "system" fn nothing(_: *mut u8) {}
     extern "system" fn begins(recipe: *mut u32, _: *mut u8, _: u8) {
         let mut used = USED.lock().unwrap();
-        let free = (0..ROOM as u32).find(|i| !used.contains(i));
+        let goes = |i: u32| trainer::safe_read::<u8>(at_recipe(i) as usize + RECIPE_GOES) == Some(1);
+        let free = (0..ROOM as u32).find(|i| !used.contains(i) && !goes(*i));
         used.extend(free);
+        free.into_iter().for_each(|i| put(at_recipe(i), RECIPE_TAKEN, 1u8));
         *IN_THE_MAKING.lock().unwrap() = Some(Clothes::default());
         // SAFETY: where the title is told to put it.
         unsafe { *recipe = free.map_or(0xFFFF, |i| 0x3_0000 | i) };
     }
     extern "system" fn given_back(recipe: u32) {
         let mut used = USED.lock().unwrap();
-        let before = used.len();
+        assert!(used.contains(&(recipe & 0xFFFF)), "it was held");
+        // As the title has it: what was asked for in all its details is taken back, once, and nothing else. An outfit that is
+        // still wanted keeps its place for ever.
+        let at = at_recipe(recipe);
+        if trainer::safe_read::<u8>(at as usize + RECIPE_HELD) == Some(1) {
+            let name = trainer::safe_read::<[u8; 8]>(at as usize).unwrap();
+            let mut asked = ASKED.lock().unwrap();
+            if let Some(i) = asked.iter().position(|one| *one == (name, 8)) {
+                asked.remove(i);
+            }
+            if asked.iter().any(|one| one.0 == name) {
+                return;
+            }
+        }
+        put(at, 0, [0u8; RECIPE_LONG]);
         used.retain(|i| *i != recipe & 0xFFFF);
-        assert_eq!(used.len() + 1, before, "it was held, once");
     }
-    extern "system" fn emptied(_: u32) {}
+    /// What the title has on every recipe as soon as it is begun.
+    fn on_every_one() -> ClothesList {
+        (0xA11, vec![0x5E1F])
+    }
+    extern "system" fn emptied(recipe: u32) {
+        let (at, (key, values)) = (at_recipe(recipe), on_every_one());
+        put(at, RECIPE_KEYS.0, leaked(vec![[u64::from(key), 1 << 32 | 1, leaked(values)]]));
+        put(at, RECIPE_KEYS.1, 1u16);
+        put(at, RECIPE_NUMBERS.1, 0u16);
+        IN_THE_MAKING.lock().unwrap().as_mut().unwrap().keys = vec![on_every_one()];
+    }
+    /// The title has one list of a key: another goes behind it.
+    fn adds(lists: &mut Vec<ClothesList>, key: u32, more: Vec<u32>) {
+        match lists.iter_mut().find(|list| list.0 == key) {
+            Some(list) => list.1.extend(more),
+            None => lists.push((key, more)),
+        }
+    }
+    extern "system" fn has_outfit(_: u8, _: u32) -> u64 {
+        0x20_0000
+    }
     extern "system" fn recipe_at(recipe: u32) -> u64 {
         at_recipe(recipe)
     }
@@ -672,10 +771,10 @@ mod leonida_clothes_tests {
         unsafe { std::slice::from_raw_parts((*list).ptr, (*list).len as usize).to_vec() }
     }
     extern "system" fn takes_keys(key: u32, list: *const AtArray16Mut, _: u32) {
-        IN_THE_MAKING.lock().unwrap().as_mut().unwrap().keys.push((key, copy_of(list)));
+        adds(&mut IN_THE_MAKING.lock().unwrap().as_mut().unwrap().keys, key, copy_of(list));
     }
     extern "system" fn takes_numbers(key: u32, list: *const AtArray16Mut, _: u32) {
-        IN_THE_MAKING.lock().unwrap().as_mut().unwrap().numbers.push((key, copy_of(list)));
+        adds(&mut IN_THE_MAKING.lock().unwrap().as_mut().unwrap().numbers, key, copy_of(list));
     }
     fn leaked<T: Clone>(of: Vec<T>) -> u64 {
         Box::leak(of.into_boxed_slice()).as_ptr() as u64
@@ -697,11 +796,18 @@ mod leonida_clothes_tests {
         put(at, RECIPE_DONE, 1u8);
         1
     }
-    extern "system" fn loads(_: *mut [u8; 32], _: *const [u8; 12], _: u8, on_sixteen: *const AlignedZero32, _: *const [u8; 32], _: *const [u8; 32]) {
-        assert_eq!(on_sixteen as usize % 16, 0, "the title reads it as a vector: this is where the game ended");
+    extern "system" fn loads(
+        made: *mut AlignedZero32, outfit: *const [u8; 12], _: u8, vector: *const AlignedZero32, a: *const AlignedZero32, b: *const AlignedZero32,
+    ) {
+        assert!([made.cast_const(), vector, a, b].iter().all(|at| *at as usize % 16 == 0), "this is where the game ended");
+        // SAFETY: what the title is given.
+        let outfit = unsafe { *outfit };
+        ASKED.lock().unwrap().push((outfit[..8].try_into().unwrap(), finest(outfit[0x0a])));
     }
-    extern "system" fn has_loaded(_: *const [u8; 12]) -> u8 {
-        u8::from(LOADED.load(Ordering::SeqCst))
+    extern "system" fn has_loaded(outfit: *const [u8; 12]) -> u8 {
+        // SAFETY: as above.
+        let details = unsafe { (*outfit)[0x0a] };
+        u8::from(LOADED.load(Ordering::SeqCst) && details & HAS_NOT.load(Ordering::SeqCst) == 0)
     }
     extern "system" fn is_put_on(ped: u64, outfit: *const [u8; 12], how: u8, _: *const u8, _: *const AlignedZero32, _: *const AlignedZero32) -> u8 {
         assert!(how == 2 && fake_title::has_all_parts(ped), "the title follows their parts without looking");
@@ -709,6 +815,9 @@ mod leonida_clothes_tests {
         WORN.lock().unwrap().push((fake_title::number(ped), unsafe { *outfit }));
         DRESSED.lock().unwrap().push(ped);
         1
+    }
+    extern "system" fn loads_all_now(_: *const [u8; 12]) {
+        STOOD_STILL.fetch_add(1, Ordering::SeqCst);
     }
     extern "system" fn has_piece(_: u8, piece: u32, _: u32) -> u8 {
         u8::from(piece != UNKNOWN)
@@ -746,7 +855,10 @@ mod leonida_clothes_tests {
         t.table.fn_request_metaped_handle_stream = of(loads as *const ());
         t.table.fn_is_metaped_handle_loaded = of(has_loaded as *const ());
         t.table.fn_apply_metaped_item_direct = of(is_put_on as *const ());
+        t.table.fn_pin_outfit_record = of(loads_all_now as *const ());
+        STOOD_STILL.store(0, Ordering::SeqCst);
         t.table.fn_metaped_validate_item_var = of(has_piece as *const ());
+        t.table.fn_metaped_lookup_outfit_meta = of(has_outfit as *const ());
         t.table.fn_get_ped_metaped_comp = of(clothes_part as *const ());
         t.table.fn_get_ped_metaped_data = of(clothes_part as *const ());
         // SAFETY: a place in the block that is never freed.
@@ -754,8 +866,8 @@ mod leonida_clothes_tests {
         // SAFETY: as above.
         unsafe { (*pool()).all = [[0; RECIPE_LONG]; ROOM] };
         [&USED].into_iter().for_each(|all| all.lock().unwrap().clear());
-        (WORN.lock().unwrap().clear(), DRESSED.lock().unwrap().clear());
-        LOADED.store(true, Ordering::SeqCst);
+        (WORN.lock().unwrap().clear(), DRESSED.lock().unwrap().clear(), ASKED.lock().unwrap().clear());
+        (LOADED.store(true, Ordering::SeqCst), HAS_NOT.store(0, Ordering::SeqCst));
         COOP_TRANSITION_SETTLE_TICKS.store(0, Ordering::SeqCst);
         *CLOTHING.lock().unwrap() = None;
         UNCLOTHED.lock().unwrap().clear();
@@ -834,7 +946,9 @@ mod leonida_clothes_tests {
             answers.people.extend(more.people);
             answers.cars.extend(more.cars);
         }
-        assert!(answers.people == [outfit(number, 31)] && answers.cars.is_empty() && told.due.is_empty(), "{answers:?}");
+        let mut said = outfit(number, 31);
+        said.keys.insert(0, on_every_one());
+        assert!(answers.people == [said] && answers.cars.is_empty() && told.due.is_empty(), "{answers:?}");
         let heard = ClothesPacket::decode(&ClothesPacket::of(1, &answers.people)[0].encode()).unwrap();
         crate::coop::leonida_clothes_for_tests(outfit(1, 1));
         LOADED.store(false, Ordering::SeqCst);
@@ -851,15 +965,130 @@ mod leonida_clothes_tests {
         assert_eq!(worn(&t, ped), worn(&t, theirs));
         assert_eq!(worn(&t, ped).unwrap().pieces, outfit(number, 31).pieces);
         assert!(fake_title::is_there_for_all(ped)[1], "seen, as they are there");
-        // Nothing more is asked of the title.
+        // Nothing more is asked of the title, and it never stood still for it.
         updates(&t, &mut slots, 100);
-        assert_eq!(DRESSED.lock().unwrap().as_slice(), [ped]);
+        assert_eq!((DRESSED.lock().unwrap().as_slice(), STOOD_STILL.load(Ordering::SeqCst)), (&[ped][..], 0));
         // They go, and what was held for them goes back to the title.
         CLOTHING.lock().unwrap().as_mut().unwrap().takes = LookTakes::default();
         fake_title::remove(ped);
         updates(&t, &mut slots, 4);
         assert_eq!(USED.lock().unwrap().len(), 1, "the host's own is not ours");
         *COOP_WS_HOST_NET_MAP.lock().unwrap() = None;
+        over();
+    }
+
+    /// `LEONIDA_ONLINE_CLOTHES=0`: nobody asks for them, nobody is dressed or waited for, and a host says nothing.
+    #[test]
+    fn turned_off_they_stay_as_the_title_made_them() {
+        let t = street();
+        t.player(HERE);
+        let theirs = t.make(Kind::Ped, at(30.0));
+        fake_title::set_model(theirs, MODEL);
+        let number = fake_title::number(theirs);
+        *COOP_WS_HOST_NET_MAP.lock().unwrap() = Some([(number, (false, theirs, number))].into_iter().collect());
+        crate::coop::leonida_clothes_for_tests(outfit(1, 5));
+        SAY_NO.with_borrow_mut(|all| all.push("LEONIDA_ONLINE_CLOTHES"));
+        let mut slots = [somebody(&t, 1, 40.0), somebody(&t, 2, 41.0)];
+        assert!(slots.iter().all(|s| fake_title::is_there_for_all(s.ent_ptr)[1]), "nobody is waited for");
+        updates(&t, &mut slots, 40);
+        assert!(crate::coop::leonida_asked_for_tests().is_empty() && USED.lock().unwrap().is_empty());
+        let answers = |told: &mut LooksTold| {
+            told.asked(9, &[LookOf::itself(number)]);
+            told.answers(BASE, &t.table, 9, 1_000, Instant::now()).people.len()
+        };
+        assert_eq!(answers(&mut LooksTold::default()), 0);
+        SAY_NO.take();
+        updates(&t, &mut slots, 12);
+        assert_eq!((DRESSED.lock().unwrap().len(), answers(&mut LooksTold::default())), (1, 1), "it was that alone");
+        *COOP_WS_HOST_NET_MAP.lock().unwrap() = None;
+        over();
+    }
+
+    /// What a host says that is not honest: the outfit it names as the one below is not written down, or the title would go
+    /// from one to the next without an end. A list the title has on it already gets no longer than there is room for.
+    #[test]
+    fn a_host_cannot_have_the_title_go_round_in_circles_or_run_over() {
+        let t = street();
+        let (own, _) = on_every_one();
+        let like = Clothes { outfit: 0xCAFE, keys: vec![(own, (1..=32).collect())], ..outfit(1, 5) };
+        let made = put_together(BASE, &t.table, &like, &like.pieces).unwrap();
+        let at = at_recipe(made.recipe) as usize;
+        assert_eq!(trainer::safe_read::<u32>(at + RECIPE_OVER), Some(0));
+        let recipe = all_at(at, 1, RECIPE_LONG).unwrap();
+        assert_eq!(lists_in(&recipe, RECIPE_KEYS)[0].1.len(), 32);
+        over();
+    }
+
+    /// The host's list stops, as in a mission that is shared: nobody more is dressed, who is keeps it on, and of who goes
+    /// nothing is held.
+    #[test]
+    fn when_the_hosts_list_stops_nothing_is_held_of_who_goes() {
+        let t = street();
+        (1..=3).for_each(|id| crate::coop::leonida_clothes_for_tests(outfit(id, 5)));
+        let mut slots = [somebody(&t, 1, 40.0), somebody(&t, 2, 41.0)];
+        updates(&t, &mut slots, 12);
+        assert_eq!((DRESSED.lock().unwrap().len(), USED.lock().unwrap().len()), (2, 2));
+        crate::coop::leonida_the_hosts_streets_for_tests(false);
+        let mut slots = [slots[0].clone(), somebody(&t, 3, 42.0)];
+        fake_title::remove(slots[0].ent_ptr);
+        updates(&t, &mut slots, 12);
+        assert_eq!((DRESSED.lock().unwrap().len(), USED.lock().unwrap().len()), (2, 1));
+        assert!(fake_title::is_there_for_all(slots[1].ent_ptr)[1], "nobody is waited for");
+        over();
+    }
+
+    /// The title's pool is not for the host's people alone. With three quarters of it taken, by whomever, nobody more is
+    /// dressed; they stay as they are until there is room, and are not given up.
+    #[test]
+    fn with_no_room_at_the_titles_they_are_dressed_later() {
+        let t = street();
+        let others = |many: std::ops::Range<u32>, taken: bool| {
+            let mut used = USED.lock().unwrap();
+            used.retain(|i| !many.contains(i));
+            many.clone().filter(|_| taken).for_each(|i| used.push(i));
+            many.for_each(|i| put(at_recipe(i), RECIPE_TAKEN, u8::from(taken)));
+        };
+        (1..=8).for_each(|id| crate::coop::leonida_clothes_for_tests(outfit(id, 5)));
+        let mut slots: Vec<_> = (1..=8).map(|id| somebody(&t, id, 20.0 + id as f32)).collect();
+        others(0..140, true);
+        updates(&t, &mut slots, 200);
+        assert_eq!((DRESSED.lock().unwrap().len(), USED.lock().unwrap().len()), (4, 144), "a quarter is left to the others");
+        std::thread::sleep(std::time::Duration::from_millis(UNCLOTHED_MOST_MS));
+        updates(&t, &mut slots, 1);
+        assert!(slots.iter().all(|s| fake_title::is_there_for_all(s.ent_ptr)[1]), "all of them are seen meanwhile");
+        // One that is given back and still wanted is not free either.
+        others(0..3, false);
+        put(at_recipe(0), RECIPE_GOES, 1u8);
+        updates(&t, &mut slots, ROOM_LOOKED_FOR_AFTER as usize * 2);
+        assert_eq!(DRESSED.lock().unwrap().len(), 6);
+        others(3..140, false);
+        updates(&t, &mut slots, ROOM_LOOKED_FOR_AFTER as usize * 2);
+        assert_eq!(DRESSED.lock().unwrap().len(), 8);
+        assert!(CLOTHING.lock().unwrap().as_ref().unwrap().no_room >= 2, "and that is said");
+        over();
+    }
+
+    /// An outfit that does not load is given up, and the title is left with nothing of it; one whose pieces have none for far
+    /// away is worn without. Either is asked for once: the title writes each question down, and takes back but one.
+    #[test]
+    fn an_outfit_that_never_loads_leaves_nothing_behind() {
+        let t = street();
+        (1..=2).for_each(|id| crate::coop::leonida_clothes_for_tests(outfit(id, 5)));
+        LOADED.store(false, Ordering::SeqCst);
+        let mut slots = [somebody(&t, 1, 40.0)];
+        updates(&t, &mut slots, 40);
+        assert_eq!((USED.lock().unwrap().len(), ASKED.lock().unwrap().len()), (1, 1), "it is waited for");
+        updates(&t, &mut slots, usize::from(LOADED_WITHIN));
+        assert_eq!((USED.lock().unwrap().len(), ASKED.lock().unwrap().len()), (0, 0), "nothing is held or wanted any more");
+        assert!(DRESSED.lock().unwrap().is_empty() && fake_title::is_there_for_all(slots[0].ent_ptr)[1]);
+        LOADED.store(true, Ordering::SeqCst);
+        HAS_NOT.store(8, Ordering::SeqCst);
+        let mut slots = [somebody(&t, 2, 40.0)];
+        updates(&t, &mut slots, usize::from(LOADED_WITHIN));
+        assert_eq!(*DRESSED.lock().unwrap(), [slots[0].ent_ptr]);
+        fake_title::remove(slots[0].ent_ptr);
+        updates(&t, &mut slots, 4);
+        assert_eq!((USED.lock().unwrap().len(), ASKED.lock().unwrap().len()), (0, 0));
         over();
     }
 

@@ -39,7 +39,7 @@ const BEGINS_WITHIN_MS: u64 = 3_000;
 const NOT_AGAIN_MS: u64 = 60_000;
 /// Whoever goes this fast at the host's does nothing where they stand.
 const STANDS_THERE_MPS: f32 = 0.35;
-/// Whoever is here and began at the host's this lately sits down before the player's eyes; the others sit there at once.
+/// Whoever was here and was heard to begin this lately sits down before the player's eyes; the others sit there at once.
 const BEGAN_JUST_NOW_MS: u64 = 1_500;
 
 /// `(the entity's number)`, 0: none.
@@ -222,6 +222,8 @@ struct Occupations {
     all: std::collections::BTreeMap<u64, Occupied>,
     /// What the title did not begin: whose, which kind, and when it was asked.
     not_again: Vec<(u32, u32, u64)>,
+    /// Who was here at the look before, by address, with their number, and since when.
+    here: std::collections::BTreeMap<u64, (u32, u64)>,
     turn: u32,
     said_ms: u64,
     given: usize,
@@ -271,14 +273,24 @@ fn give_to_do(base: u64, rvas: &RvaTable, calls: &ScenarioCalls, ped: u64, is: &
 }
 
 impl Occupations {
-    /// The one here stops, by itself or at once.
+    /// The host does not say any more what its people do: whoever is at something here gets up, and goes where the host has
+    /// them as before. Whether that was all.
+    fn all_end(&mut self, base: u64, rvas: &RvaTable) -> bool {
+        self.all.retain(|ped, one| still_stands(base, rvas, *ped, one.number));
+        let Some(calls) = ScenarioCalls::of(base, rvas) else { return true };
+        let all: Vec<u64> = self.all.keys().copied().collect();
+        all.into_iter().for_each(|ped| self.ends(base, rvas, &calls, ped, false));
+        self.all.is_empty()
+    }
+
+    /// The one here stops, by itself or at once. (Not while the title is at them: it is then asked for at the next look.)
     fn ends(&mut self, base: u64, rvas: &RvaTable, calls: &ScenarioCalls, ped: u64, at_once: bool) {
-        if let Some(one) = self.all.remove(&ped).filter(|one| person_is_all_there(base, rvas, ped, one.number)) {
-            if calls.at_it(one.number).is_some() {
-                (if at_once { calls.end_now } else { calls.end })(ped);
-            }
-            self.ended += 1;
+        let Some(one) = self.all.get(&ped).filter(|one| person_is_all_there(base, rvas, ped, one.number)) else { return };
+        if calls.at_it(one.number).is_some() {
+            (if at_once { calls.end_now } else { calls.end })(ped);
         }
+        self.all.remove(&ped);
+        self.ended += 1;
     }
 
     fn step(&mut self, base: u64, rvas: &RvaTable, slots: &[CoopWorldSyncSlot], player: [f32; 3], now_ms: u64) {
@@ -286,11 +298,17 @@ impl Occupations {
         self.all.retain(|ped, one| still_stands(base, rvas, *ped, one.number) && !read_ped_ragdoll_active(base, rvas, *ped));
         self.not_again.retain(|one| now_ms.saturating_sub(one.2) < NOT_AGAIN_MS);
         let mut waits: Vec<(f32, u64, Busy, bool)> = Vec::new();
+        let before = std::mem::take(&mut self.here);
         for slot in slots.iter().filter(|s| !s.is_veh && !s.is_mission && s.ent_ptr > 0x10000) {
             let ped = slot.ent_ptr;
+            let number = entity_number(rvas, ped);
+            let here_ms = before.get(&ped).filter(|was| was.0 == number).map(|was| was.1);
+            self.here.insert(ped, (number, here_ms.unwrap_or(now_ms)));
             let goes = slot.last_vel[0].hypot(slot.last_vel[1]).max(slot.last_disp_speed) > STANDS_THERE_MPS;
             let says = crate::coop::leonida_what_they_do(slot.net_id).filter(|_| !slot.last_dead);
-            let since_ms = says.map_or(0, |says| says.1);
+            // (Who began before they were here, or before this guest was, sits there already.)
+            let began = says.and_then(|says| says.1).filter(|ago_ms| *ago_ms < BEGAN_JUST_NOW_MS);
+            let just_now = began.is_some_and(|ago_ms| here_ms.is_some_and(|here_ms| now_ms.saturating_sub(here_ms) >= ago_ms));
             let is = says.map(|says| says.0).filter(|is| !goes && near(is.at, slot.target_pos, BUSY_WITH_M));
             match (self.all.get(&ped).copied(), is) {
                 (Some(one), Some(is)) if one.net_id == slot.net_id && one.is.kind == is.kind && near(one.is.at, is.at, 1.0) => {
@@ -310,7 +328,7 @@ impl Occupations {
                     if away <= BUSY_FROM_M {
                         // (Not one who is still out of sight, or was made for it.)
                         let is_there = trainer::read_entity_basis_and_pos(ped, rvas).is_some_and(|b| near(b.3, is.at, BUSY_WITH_M));
-                        waits.push((away, ped, is, is_there && since_ms < BEGAN_JUST_NOW_MS));
+                        waits.push((away, ped, is, is_there && just_now));
                     }
                 }
                 _ => {}
@@ -320,6 +338,9 @@ impl Occupations {
         let may = |ped: u64| {
             person_is_all_there(base, rvas, ped, entity_number(rvas, ped))
                 && made_here(rvas, ped)
+                // (Who sits in a vehicle, or is in a player's arms, is where that is.)
+                && read_ped_vehicle_ptr(base, rvas, ped).is_none()
+                && !is_held(ped)
                 && !is_ped_dead_safe(base, rvas, ped)
                 && !read_ped_ragdoll_active(base, rvas, ped)
                 && !makes_a_move(ped, now_ms)
@@ -349,11 +370,21 @@ impl Occupations {
 
 /// At each update of a guest's: the host's people here do what they do there.
 fn occupy_the_hosts_people(base: u64, rvas: &RvaTable, slots: &[CoopWorldSyncSlot], player: [f32; 3]) {
-    if !crate::coop::leonida_named_by_the_host() || !crate::coop::leonida_busy_is_told() {
+    let (now_ms, began) = (hook_monotonic_ms(), Instant::now());
+    // (While the title loads nobody is given anything to do, nor taken from it.)
+    if COOP_TRANSITION_SETTLE_TICKS.load(Ordering::Relaxed) == 45 {
         return;
     }
-    let (now_ms, began) = (hook_monotonic_ms(), Instant::now());
+    let tells = crate::coop::leonida_named_by_the_host() && crate::coop::leonida_busy_is_told();
     let mut all = OCCUPATIONS.lock().unwrap_or_else(|e| e.into_inner());
+    if !tells {
+        // (In a mission that is shared the host names nobody. Who sat stayed there for all of it: nobody is moved who is at
+        // something.)
+        if all.as_mut().is_some_and(|all| all.all_end(base, rvas)) {
+            *all = None;
+        }
+        return;
+    }
     let all = all.get_or_insert_default();
     all.turn = all.turn.wrapping_add(1);
     if all.turn % BUSY_TURN == 1 {
@@ -436,6 +467,8 @@ mod leonida_busy_tests {
             t.table.leonida_set_rva(key.name, call as u64 - BASE);
         }
         (DOES.lock().unwrap().clear(), ASKED_OF_IT.lock().unwrap().clear());
+        SEEN_TO.store(true, Ordering::SeqCst);
+        (COOP_TRANSITION_SETTLE_TICKS.store(0, Ordering::SeqCst), *HELD_BY_ME.lock().unwrap() = None);
         leonida_forget_occupations();
         crate::coop::leonida_forget_busy_for_tests();
         crate::coop::leonida_the_hosts_streets_for_tests(true);
@@ -464,7 +497,7 @@ mod leonida_busy_tests {
     }
 
     fn says(net_id: u32, kind: u32, away: f32) {
-        crate::coop::leonida_busy_for_tests(Busy { net_id, kind, at: at(away), turned: 1.25 }, 60_000);
+        crate::coop::leonida_busy_for_tests(Busy { net_id, kind, at: at(away), turned: 1.25 }, false);
     }
 
     /// Four updates: the slots are gone through once.
@@ -546,7 +579,7 @@ mod leonida_busy_tests {
         // And sits again somewhere else, before the player's eyes, and then does something else there.
         (slots[0].last_vel, slots[0].target_pos) = ([0.0; 3], at(20.0));
         fake_title::set_place(ped, at(19.0));
-        crate::coop::leonida_busy_for_tests(Busy { net_id: 1, kind: BENCH, at: at(20.0), turned: 1.25 }, 0);
+        crate::coop::leonida_busy_for_tests(Busy { net_id: 1, kind: BENCH, at: at(20.0), turned: 1.25 }, true);
         look(&t, &slots);
         assert!(is_busy_here(ped) && SEEN_TO.load(Ordering::SeqCst));
         says(1, BENCH + 1, 20.0);
@@ -555,6 +588,75 @@ mod leonida_busy_tests {
         says(1, 0, 20.0);
         look(&t, &slots);
         assert!(!is_busy_here(ped) && DOES.lock().unwrap().is_empty());
+        over();
+    }
+
+    /// Somebody made here only now, for one who was heard to sit down a moment ago, sits there at once.
+    #[test]
+    fn who_is_only_just_made_here_does_not_sit_down_before_the_player() {
+        let t = street();
+        t.player(HERE);
+        let slots = [somebody(&t, 1, 10.0)];
+        crate::coop::leonida_busy_for_tests(Busy { net_id: 1, kind: BENCH, at: at(10.0), turned: 1.25 }, true);
+        look(&t, &slots);
+        assert!(is_busy_here(slots[0].ent_ptr) && !SEEN_TO.load(Ordering::SeqCst));
+        over();
+    }
+
+    /// Who sits in a vehicle or is in a player's arms has nothing to do on a bench, nor has anybody while the title loads.
+    /// And whom the title is at just then gets up once it is done with them.
+    #[test]
+    fn nobody_sits_down_out_of_a_car_or_out_of_somebodys_arms() {
+        let mut t = street();
+        t.seats_people(0);
+        t.player(HERE);
+        let slots = [somebody(&t, 1, 10.0), somebody(&t, 2, 12.0), somebody(&t, 3, 14.0)];
+        [(1, 10.0), (2, 12.0), (3, 14.0)].into_iter().for_each(|(id, away)| says(id, BENCH, away));
+        let car = t.make(Kind::Vehicle, at(10.0));
+        t.seats(car, 4);
+        t.sit(slots[0].ent_ptr, car, 0);
+        *HELD_BY_ME.lock().unwrap() = Some((slots[1].ent_ptr, fake_title::number(slots[1].ent_ptr)));
+        COOP_TRANSITION_SETTLE_TICKS.store(45, Ordering::SeqCst);
+        (0..3).for_each(|_| look(&t, &slots));
+        assert!(ASKED_OF_IT.lock().unwrap().is_empty(), "the title loads");
+        COOP_TRANSITION_SETTLE_TICKS.store(0, Ordering::SeqCst);
+        (0..3).for_each(|_| look(&t, &slots));
+        assert_eq!(slots.each_ref().map(|s| is_busy_here(s.ent_ptr)), [false, false, true]);
+        *HELD_BY_ME.lock().unwrap() = None;
+        look(&t, &slots);
+        let sits = slots[1].ent_ptr;
+        assert!(is_busy_here(sits));
+        // Theirs gets up while the title is at the one here.
+        says(2, 0, 12.0);
+        fake_title::take_seating_part(sits);
+        look(&t, &slots);
+        assert!(DOES.lock().unwrap().contains_key(&fake_title::number(sits)));
+        fake_title::give_seating_part(sits);
+        look(&t, &slots);
+        assert!(!DOES.lock().unwrap().contains_key(&fake_title::number(sits)) && !is_busy_here(sits));
+        over();
+    }
+
+    /// The host's list stops, as in a mission that is shared: who sat here gets up, and is walked about as before.
+    #[test]
+    fn when_the_hosts_list_stops_they_get_up() {
+        let t = street();
+        t.player(HERE);
+        let slots = [somebody(&t, 1, 10.0), somebody(&t, 2, 12.0)];
+        [(1, 10.0), (2, 12.0)].into_iter().for_each(|(id, away)| says(id, BENCH, away));
+        look(&t, &slots);
+        assert!(slots.iter().all(|s| is_busy_here(s.ent_ptr)));
+        crate::coop::leonida_the_hosts_streets_for_tests(false);
+        COOP_TRANSITION_SETTLE_TICKS.store(45, Ordering::SeqCst);
+        look(&t, &slots);
+        assert_eq!(DOES.lock().unwrap().len(), 2, "not while the title loads the mission");
+        COOP_TRANSITION_SETTLE_TICKS.store(0, Ordering::SeqCst);
+        look(&t, &slots);
+        assert!(slots.iter().all(|s| !is_busy_here(s.ent_ptr)) && DOES.lock().unwrap().is_empty());
+        // It is back, and they sit again.
+        crate::coop::leonida_the_hosts_streets_for_tests(true);
+        look(&t, &slots);
+        assert!(slots.iter().all(|s| is_busy_here(s.ent_ptr)));
         over();
     }
 
@@ -569,10 +671,29 @@ mod leonida_busy_tests {
         look(&t, &slots);
         assert!(is_busy_here(slots[0].ent_ptr));
         OCCUPATIONS.lock().unwrap().as_mut().unwrap().all.values_mut().for_each(|one| one.since_ms = 0);
-        // (The clock of the tests has begun long before that.)
-        let long_ago = hook_monotonic_ms() >= BEGINS_WITHIN_MS;
+        // (The clock begins with the program: a test that comes first waits for it.)
+        while hook_monotonic_ms() < BEGINS_WITHIN_MS {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
         (0..5).for_each(|_| look(&t, &slots));
-        assert!(!long_ago || !is_busy_here(slots[0].ent_ptr) && ASKED_OF_IT.lock().unwrap().len() == 1);
+        assert!(!is_busy_here(slots[0].ent_ptr) && ASKED_OF_IT.lock().unwrap().len() == 1);
+        assert_eq!(OCCUPATIONS.lock().unwrap().as_ref().unwrap().did_not, 1, "and that is said");
+        over();
+    }
+
+    /// `LEONIDA_ONLINE_BUSY=0`: whatever was heard, nobody is given anything to do.
+    #[test]
+    fn turned_off_they_stand_there_as_before() {
+        let t = street();
+        t.player(HERE);
+        let slots = [somebody(&t, 1, 10.0)];
+        says(1, BENCH, 10.0);
+        SAY_NO.with_borrow_mut(|all| all.push("LEONIDA_ONLINE_BUSY"));
+        (0..5).for_each(|_| look(&t, &slots));
+        assert!(!is_busy_here(slots[0].ent_ptr) && ASKED_OF_IT.lock().unwrap().is_empty());
+        SAY_NO.take();
+        look(&t, &slots);
+        assert!(is_busy_here(slots[0].ent_ptr), "it was that alone");
         over();
     }
 
