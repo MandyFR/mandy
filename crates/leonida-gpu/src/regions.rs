@@ -17,7 +17,7 @@
 // Only diagnostics builds count and log.
 #![cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}, fence};
 
@@ -1721,6 +1721,23 @@ pub(crate) fn window_over_taken(at: usize, len: usize, start: usize, bytes: usiz
 pub(crate) static WINDOW_READS_TAKEN: AtomicU64 = AtomicU64::new(0);
 /// Of those, the ones of a view of the memory's use just before.
 static WINDOW_READS_EARLIER: AtomicU64 = AtomicU64::new(0);
+/// The ranges (address, bytes) of the views asked for right after a buffer was
+/// taken in them ([`ask_reaches_taken`]): of the memory's use before.
+static VIEWS_BEFORE: std::sync::Mutex<BTreeSet<(usize, usize)>> = std::sync::Mutex::new(BTreeSet::new());
+
+/// Whether the view of `range` is of its memory's use before: asked for right
+/// after a buffer was taken there now (`just`), which is noted, or once since.
+fn of_a_use_before(noted: &mut BTreeSet<(usize, usize)>, range: (usize, usize), just: bool) -> bool {
+    // (A few at each change of settings: far from this.)
+    const MOST: usize = 4096;
+    if just && noted.len() >= MOST {
+        noted.clear();
+    }
+    if just {
+        noted.insert(range);
+    }
+    just || noted.contains(&range)
+}
 
 #[cfg(test)]
 std::thread_local! {
@@ -1741,14 +1758,32 @@ std::thread_local! {
 /// quality or of a detail level lets a pool go and makes another there), and
 /// the view asked for is of the use before, whose bytes the window still
 /// has. Said once, as a warning: in the test runs with a setting changed in
-/// play every such error was of the frame after. A view that is still asked
-/// for later is said as an error then.
+/// play every such error was of the frame after.
+///
+/// Nor later, for a range asked for then ([`VIEWS_BEFORE`]): the title let go
+/// of what the view shows, or it could not have made the buffer there, but the
+/// view stays in its heap and is looked at again at each change of that memory,
+/// a minute later as well (seen at three changes of the detail distance and as
+/// a small buffer was made there). Said at the debug level. A view of any other
+/// range is an error.
 #[cold]
 pub(crate) fn ask_reaches_taken(at: usize, len: usize, start: usize, bytes: usize, asker: &'static std::panic::Location<'static>) {
     #[cfg(test)]
     LAST_WINDOW_READ.with(|last| last.set((at, len)));
     let all = WINDOW_READS_TAKEN.fetch_add(1, Relaxed) + 1;
-    if met_just_taken(at, len) {
+    let just = met_just_taken(at, len);
+    if of_a_use_before(&mut VIEWS_BEFORE.lock().unwrap_or_else(|e| e.into_inner()), (at, len), just) && !just {
+        WINDOW_READS_EARLIER.fetch_add(1, Relaxed);
+        tracing::debug!(
+            at = format_args!("{at:#x}"),
+            len,
+            frame = crate::frame::current(),
+            buffers = %taken_met(at, len),
+            "memory the GPU owns: a view of what the title kept there before, looked at again as that memory changed"
+        );
+        return;
+    }
+    if just {
         if WINDOW_READS_EARLIER.fetch_add(1, Relaxed) == 0 {
             tracing::warn!(
                 at = format_args!("{at:#x}"),
@@ -1758,7 +1793,7 @@ pub(crate) fn ask_reaches_taken(at: usize, len: usize, start: usize, bytes: usiz
                 buffers = %taken_met(at, len),
                 "memory the GPU owns: a view of what the title kept there before is asked for, right after it put \
                  the memory to another use (as at a change of settings in play); it shows the bytes of before (said \
-                 once; one asked for later than that is an error)"
+                 once; a view first asked for later than that is an error)"
             );
         }
         return;
@@ -2067,6 +2102,24 @@ mod tests {
         assert!(!met(676_905, &[Some(676_700)]), "still asked for 205 frames later");
         assert!(!met(5267, &[Some(5266), Some(4000)]));
         assert!(!met(5267, &[Some(5266), None]) && !met(5267, &[None]) && !met(5267, &[]));
+    }
+
+    /// The view that was asked for as its memory was put to another use stays of the use before however late it is
+    /// asked for again; one of another range that was not is an error.
+    #[test]
+    fn a_view_of_the_use_before_is_known_again_later() {
+        let mut noted = BTreeSet::new();
+        let (view, other) = ((0x1_7880_0000, 0x8_0000), (0x1_7880_0000, 0x1_0000));
+        assert!(!of_a_use_before(&mut noted, view, false), "never asked for as the memory changed");
+        assert!(of_a_use_before(&mut noted, view, true), "frame 14322, a change of the upscaler's quality");
+        assert!(of_a_use_before(&mut noted, view, false), "frame 16275, a change of the detail distance");
+        assert!(of_a_use_before(&mut noted, view, false), "frame 17933, a buffer made there");
+        assert!(!of_a_use_before(&mut noted, other, false));
+        // Bounded: past the most, the oldest changes' go.
+        for n in 0..5000 {
+            assert!(of_a_use_before(&mut noted, (n * 0x1000, 1), true));
+        }
+        assert!(noted.len() <= 4096 && !of_a_use_before(&mut noted, view, false));
     }
 
     #[test]
