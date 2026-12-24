@@ -41098,7 +41098,24 @@ fn create_coop_ped_direct(base: u64, rvas: &RvaTable, order: &crate::creation::O
     params.raw[0x64] = 1;
     params.raw[0x69] = 1;
     let new_ped = create(&mut params);
-    if new_ped <= 0x10000 { 0 } else { new_ped }
+    if new_ped <= 0x10000 {
+        return 0;
+    }
+    // Leonida: made whole, here and now. Its looks and its place in the world came an update later, once the engine
+    // took it, and the title's own update in between went over a character without either: it ended the game, six times
+    // out of six, of whoever played without the trainer menu. The looks first: only one that is not in the world yet
+    // gets the part that is drawn.
+    if rvas.fn_set_ped_random_variation != 0 {
+        let rand_var: extern "system" fn(u64, u32, u32) =
+            unsafe { std::mem::transmute((base + rvas.fn_set_ped_random_variation) as usize) };
+        rand_var(new_ped, 0, 0);
+    }
+    if rvas.fn_add_ped_to_world != 0 {
+        let add_world: extern "system" fn(u64, u32, u32, u32, u64, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_add_ped_to_world) as usize) };
+        add_world(new_ped, 0, 0, 0, 0, 0);
+    }
+    new_ped
 }
 
 /// Whether the model of an order is resident now (what the title needs to make the character).
@@ -41262,32 +41279,16 @@ fn spawn_coop_peer_ped_ex(
             crate::creation::Rank::Player
         },
     };
-    let (new_ped, direct) = match crate::creation::poll(order) {
-        crate::creation::Poll::Ready { entity, direct } => (entity, direct),
+    let new_ped = match crate::creation::poll(order) {
+        crate::creation::Poll::Ready { entity, .. } => entity,
         crate::creation::Poll::Pending => return 0,
     };
     if new_ped <= 0x10000 || !trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, new_ped) {
         return 0;
     }
-    // The title's own asynchronous creation puts the character into the world and gives it its variation (the
-    // NPC page never calls either for its peds, and they appear); only the direct creation needs both. Not
-    // seen in play: if that is wrong, a made character would stand without its variation or outside the world.
-    // Never both calls twice for one ped: a ped is given once ([`crate::creation::Poll::Ready`]).
-    let in_world = !direct;
-    // 1. MUST initialize variation/drawable pipeline BEFORE `add_ped_to_world` on ALL peds
-    //    (including MetaPeds!): `fn_set_ped_random_variation` checks `([ped+0xa4] & 0xfffe) == 0x7ffe`
-    //    (not yet in world) to create the ped's render/variation component and commit scene drawables!
-    if !in_world && rvas.fn_set_ped_random_variation != 0 {
-        let rand_var: extern "system" fn(u64, u32, u32) =
-            unsafe { std::mem::transmute((base + rvas.fn_set_ped_random_variation) as usize) };
-        rand_var(new_ped, 0, 0);
-    }
-    // 2. Register peer ped into active world/scene partition (`depth=4 SAFE`, exact ABI of finish_ped_spawn_now).
-    if !in_world && rvas.fn_add_ped_to_world != 0 {
-        let add_world: extern "system" fn(u64, u32, u32, u32, u64, u8) =
-            unsafe { std::mem::transmute((base + rvas.fn_add_ped_to_world) as usize) };
-        add_world(new_ped, 0, 0, 0, 0, 0);
-    }
+    // Leonida: it is in the world and has its variation, whoever made it: the title's own asynchronous creation does both
+    // (the NPC page never calls either for its peds, and they appear), and the direct one does before it is let go
+    // ([`create_coop_ped_direct`]). Neither is done again.
     // 3. Protagonist / MetaPed models MUST receive a MetaPed outfit stack or they render invisible (0 mesh)!
     //    Prefer the local player's LIVE already-streamed outfit handle when model IDs match (exact finish_ped_spawn_now flow).
     let player_model_id = trainer::safe_read::<u64>((local_ped + 0x20) as usize)

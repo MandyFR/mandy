@@ -77,6 +77,9 @@ pub(crate) mod fake_title {
         MayGoLoose(bool),
         /// What was done with a parachute.
         Air(&'static str),
+        /// A character got its looks, and its place in the world.
+        Looks(u64),
+        Joins(u64),
     }
 
     pub(crate) struct Title {
@@ -1224,33 +1227,90 @@ pub(crate) mod fake_title {
         Some(at::<u64>(beside(ped), 0x898)).filter(|v| *v != 0)
     }
 
+    /// The title makes one: in the first free place, with a number of its own.
+    fn made(kind: Kind, to: [f32; 3]) -> u64 {
+        let entity = (0..SLOTS).map(|i| entity_at(kind, i)).find(|e| at::<u32>(flag(*e), 0) == 0).expect("room");
+        for word in [PARTS_GONE, HAS_TRAIN_PART, GOING, PED_PART + 0x14] {
+            put(beside(entity), word, 0u32);
+        }
+        if kind == Kind::Object {
+            put(beside(entity), 0x40, 0u64);
+        }
+        // SAFETY: a slot of the block, which nothing else uses.
+        unsafe { std::ptr::write_bytes(entity as *mut u8, 0, EACH) };
+        // SAFETY: a place in the block that is never freed.
+        put(entity, 0, unsafe { &raw const (*memory()).calls as u64 });
+        put(entity, 0x30, if kind == Kind::Ped { 3u8 } else { 2 });
+        give_number(entity);
+        for i in 0..3 {
+            put(entity, RIGHT + 0x14 * i, 1.0f32);
+        }
+        match kind {
+            Kind::Ped => [0x38, 0x40].iter().for_each(|off| put(entity, HEALTH + off, 200.0f32)),
+            Kind::Vehicle => [0xA4, 0xA8].iter().for_each(|off| put(entity, HEALTH + off, 1_000.0f32)),
+            Kind::Object => {}
+        }
+        put(flag(entity), 0, 1u32);
+        set_place(entity, to);
+        entity
+    }
+
+    extern "system" fn model_number(_hash: u64, to: *mut u32, _: u32) {
+        // SAFETY: the engine's own number.
+        unsafe { *to = 1 };
+    }
+
+    extern "system" fn model_is_there(_number: u32) -> u8 {
+        1
+    }
+
+    /// (The place is the last row of the matrix.)
+    extern "system" fn begins_a_character(params: *mut u8, _model: *const u32, at: *const [f32; 16]) -> *mut u8 {
+        // SAFETY: what the engine gives the title: room for the parameters, and a matrix.
+        unsafe { params.add(0x100).cast::<[f32; 3]>().write_unaligned([(*at)[12], (*at)[13], (*at)[14]]) };
+        params
+    }
+
+    extern "system" fn makes_a_character(params: *mut u8) -> u64 {
+        // SAFETY: as [`begins_a_character`] left it.
+        made(Kind::Ped, unsafe { params.add(0x100).cast::<[f32; 3]>().read_unaligned() })
+    }
+
+    extern "system" fn gives_looks(ped: u64, _: u32, _: u32) {
+        did(Did::Looks(ped));
+    }
+
+    extern "system" fn joins_the_world(ped: u64, _: u32, _: u32, _: u32, _: u64, _: u8) {
+        did(Did::Joins(ped));
+    }
+
     impl Title {
-        /// The title makes one: in the first free place, with a number of its own.
         pub(crate) fn make(&self, kind: Kind, to: [f32; 3]) -> u64 {
-            let entity = (0..SLOTS).map(|i| entity_at(kind, i)).find(|e| at::<u32>(flag(*e), 0) == 0).expect("room");
-            for word in [PARTS_GONE, HAS_TRAIN_PART, GOING, PED_PART + 0x14] {
-                put(beside(entity), word, 0u32);
-            }
-            if kind == Kind::Object {
-                put(beside(entity), 0x40, 0u64);
-            }
-            // SAFETY: a slot of the block, which nothing else uses.
-            unsafe { std::ptr::write_bytes(entity as *mut u8, 0, EACH) };
-            // SAFETY: a place in the block that is never freed.
-            put(entity, 0, unsafe { &raw const (*memory()).calls as u64 });
-            put(entity, 0x30, if kind == Kind::Ped { 3u8 } else { 2 });
-            give_number(entity);
-            for i in 0..3 {
-                put(entity, RIGHT + 0x14 * i, 1.0f32);
-            }
-            match kind {
-                Kind::Ped => [0x38, 0x40].iter().for_each(|off| put(entity, HEALTH + off, 200.0f32)),
-                Kind::Vehicle => [0xA4, 0xA8].iter().for_each(|off| put(entity, HEALTH + off, 1_000.0f32)),
-                Kind::Object => {}
-            }
-            put(flag(entity), 0, 1u32);
-            set_place(entity, to);
-            entity
+            made(kind, to)
+        }
+
+        /// It makes a character when it is told to: without looks, and not in the world yet.
+        pub(crate) fn makes_characters(&mut self) {
+            let of = |f: *const ()| f as u64 - BASE;
+            self.table.fn_get_model_id_from_hash64 = of(model_number as *const ());
+            self.table.fn_is_model_loaded_by_id = of(model_is_there as *const ());
+            self.table.fn_ped_params_ctor = of(begins_a_character as *const ());
+            self.table.fn_create_ped_direct = of(makes_a_character as *const ());
+            // (One model, a character's: the table of them, which are used, and its record.)
+            static MODELS: OnceLock<[u64; 2]> = OnceLock::new();
+            let kind_at = self.table.model_info_type_byte as usize;
+            let [table, used] = *MODELS.get_or_init(|| {
+                let record = Box::leak(Box::new([0u8; 0x200]));
+                record[kind_at] = 6;
+                let records = Box::leak(Box::new([record.as_ptr() as u64; 2])).as_ptr() as u64;
+                let bits = Box::leak(Box::new([!0u64])).as_ptr() as u64;
+                [Box::leak(Box::new([records, 8])).as_ptr() as u64, Box::leak(Box::new([bits])).as_ptr() as u64]
+            });
+            self.table.model_info_bitset = used - BASE;
+            self.table.model_info_array = table - BASE;
+            self.table.model_info_stride = table + 8 - BASE;
+            self.table.fn_set_ped_random_variation = of(gives_looks as *const ());
+            self.table.fn_add_ped_to_world = of(joins_the_world as *const ());
         }
 
         /// A train of `wagons`, each linked to the next.
