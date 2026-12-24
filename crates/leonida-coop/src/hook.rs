@@ -46380,6 +46380,11 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     {
                         crate::coop::mark_peer_veh_bag_applied(peer.peer_id, v_ptr);
                     }
+                } else if keeps_its_look(rvas, v_ptr) {
+                    // Leonida: (`leonida_dress.rs`).
+                    if peer.pending_veh_bag.is_some() {
+                        crate::coop::mark_peer_veh_bag_applied(peer.peer_id, v_ptr);
+                    }
                 } else if let Some(ref veh_bag) = peer.pending_veh_bag {
                     if apply_remote_veh_appearance_bag(base, rvas, peer.peer_id, v_ptr, veh_bag, tick, peer_dist) {
                         crate::coop::mark_peer_veh_bag_applied(peer.peer_id, v_ptr);
@@ -46397,6 +46402,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 }
                 if peer.has_veh_rgb
                     && dressed.is_none() // Leonida.
+                    && !keeps_its_look(rvas, v_ptr) // Leonida.
                     && tick % 10 == 0
                     && let Ok(mut applied) = COOP_PEER_APPLIED_RGB.try_lock()
                 {
