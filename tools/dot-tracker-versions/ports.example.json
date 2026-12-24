@@ -1,0 +1,17 @@
+{
+  "ports": [
+    {
+      "name": "synthetic-port-alpha",
+      "repository": "https://github.com/example/alpha"
+    },
+    {
+      "name": "synthetic-port-bravo",
+      "repository": "https://codeberg.org/example/bravo"
+    },
+    {
+      "name": "synthetic-port-charlie",
+      "repository": "https://forge.example.test/example/charlie",
+      "forge": "forgejo"
+    }
+  ]
+}
