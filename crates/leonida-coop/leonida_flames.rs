@@ -476,6 +476,7 @@ fn forget_flames(base: u64, rvas: &RvaTable) {
     let lit = flames.theirs.iter().filter_map(|t| t.number).chain(flames.alight.iter().filter_map(|a| a.number));
     lit.for_each(|n| put_out(base, rvas, n));
     forget_clouds(base, rvas, &flames.clouds);
+    FELL_AFTER_FIRE.lock().unwrap_or_else(|e| e.into_inner()).clear();
     for (entity, number, added) in flames.spared {
         if added != 0 && still_stands(base, rvas, entity, number) {
             set_spared(base, rvas, entity, added, false);

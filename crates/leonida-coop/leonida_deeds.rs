@@ -380,7 +380,7 @@ fn street_person_harm(base: u64, rvas: &RvaTable, slot: &CoopWorldSyncSlot, play
         return false;
     }
     keep_street_thing(base, rvas, slot.ent_ptr, false, player);
-    let dead = is_ped_dead_safe(base, rvas, slot.ent_ptr);
+    let dead = is_ped_dead_safe(base, rvas, slot.ent_ptr) || fell_after_fire(rvas, slot.ent_ptr);
     let is = read_ped_health(base, rvas, slot.ent_ptr).map(|(is, _)| is);
     if !dead && is.is_none_or(|is| slot.last_hp - is < 1.0) {
         return false;
