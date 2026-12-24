@@ -7,7 +7,7 @@
 // - of a dozen, in turn, how it is besides: harm, lamps, who drives, health, what is in the hand;
 // - of some sixty whether they are there still and who came, so that a round takes a few pictures.
 // What comes of it ([`Glance`]) has no address of the title's that anybody would follow: who is told what is decided
-// without the title (`leonida_far.rs`).
+// without the title (`leonida_far.rs`), on a thread of ours (`leonida_teller.rs`).
 
 /// So many of a round are looked at at one picture, and a round is begun this long after the last of its kind.
 const ROUND_AT_ONCE: usize = 60;
@@ -78,11 +78,13 @@ struct Glance {
     host: [f32; 3],
     /// Where everybody who plays is, the host too.
     players: Vec<[f32; 3]>,
-    /// A round is done: these people, or these vehicles, are there and no others.
-    there: Option<(bool, Vec<u32>)>,
+    /// A round is done: these people (`true`), or these vehicles, are there and no others.
+    there: Vec<(bool, Vec<u32>)>,
     states: Vec<StateRead>,
     /// What goes, and what has just come to stand.
     places: Vec<PlaceRead>,
+    /// How long the title's thread took for it.
+    looked_us: f32,
 }
 
 /// A round that is under way.
@@ -107,7 +109,7 @@ static EYE: Mutex<Option<Eye>> = Mutex::new(None);
 impl Eye {
     /// One picture's part of the work.
     fn look(&mut self, base: u64, rvas: &RvaTable, host: [f32; 3], not: &NotTold<'_>, now_ms: u64) -> Glance {
-        let there = self.go_round(base, rvas, host, not, now_ms);
+        let there = self.go_round(base, rvas, host, not, now_ms).into_iter().collect();
         let states = self.read_states(base, rvas, now_ms);
         Glance { now_ms, host, there, states, places: self.read_places(base, rvas, now_ms), ..Glance::default() }
     }

@@ -271,7 +271,8 @@ game has less room. Nothing goes off a guest's list for want of time or of line,
 and whoever is within 25 m of somebody who plays comes before all others. What goes is said at every picture of the host's
 game, cars, people, boats and aircraft, however far; only while that game labours at it (1 ms a picture) or its line is
 full what is farther than 150 m is said less often, ten times a second at the least. What stands is said when it comes to
-stand, twice again, and then now and then. The host's game is read a little at each picture (`leonida_eye.rs`);
+stand, twice again, and then now and then. The host's game is read a little at each picture (`leonida_eye.rs`),
+and all the rest is done on a thread of ours (`leonida_teller.rs`);
 once a second the host says by number which there are, so that none stays that is gone. Further than 235 m from the
 host the streets are the guest's own again, and only what flies or sails is the host's. For an older game everything goes
 as it did: 16 cars and 12 people within 140 m (`crates/leonida-coop/leonida_far.rs`, `leonida_sight.rs`,

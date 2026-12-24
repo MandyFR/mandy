@@ -57707,6 +57707,7 @@ include!("../leonida_parked.rs");
 include!("../leonida_handles.rs");
 include!("../leonida_far.rs");
 include!("../leonida_eye.rs");
+include!("../leonida_teller.rs");
 include!("../leonida_all.rs");
 include!("../leonida_leans.rs");
 include!("../leonida_pins.rs");
