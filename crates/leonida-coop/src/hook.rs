@@ -42176,7 +42176,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         is_local_melee_weapon_or_unarmed(weapon_hash, rvas.weapon_unarmed_human, local_wep_group);
     // Leonida: that is the weapon chosen, in their hand or put away.
     let in_hand = weapon_is_in_hand(base, rvas, ped, weapon_hash);
-    let (throws, holds_it) = own_throw(base, rvas, ped, weapon_hash, in_hand, hook_monotonic_ms());
+    let (throws, holds_it) = own_throw(base, rvas, ped, (weapon_hash, in_hand), in_vehicle, hook_monotonic_ms());
     let in_hand = in_hand || holds_it;
     let native_aiming = (rvas.fn_is_ped_aiming != 0 && {
         let is_aim: extern "system" fn(u64) -> u8 =

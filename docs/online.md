@@ -361,7 +361,7 @@ character's own goes at once.
 **What flies and what lies there** - a bottle, a grenade, a charge on a wall, a rocket - is shown to the others where it is
 at who threw it: their game says where each is and how fast it goes, thirty times a second while one flies, and in the
 others' games an object of the same model goes that way, from the hand of the character on. Who draws back the arm is said to
-aim, and to fire when they let the trigger go: the title says neither of who throws. The character turns to where they throw
+aim, and to fire when they let the trigger go, if the thing is drawn back still: the title says neither of who throws. The character turns to where they throw
 and does the throw itself, as the title has one do that is told to shoot with such a thing in its hand. It hits nothing and never bursts by itself: what it does at its end
 is told as an explosion, and it goes at that moment. A charge stays until it is set off, also for who joins later. 12 a
 player and 24 in all at most, eight new ones of a player's a second, within 200 m (`crates/leonida-coop/leonida_thrown.rs`; `LEONIDA_ONLINE_THROWN=0`: only what the
