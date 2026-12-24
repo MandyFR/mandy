@@ -243,7 +243,9 @@ and one that brushed somebody stood still and was then put further on. The host 
 streets; only a car whose middle is within 0.8 m of one is taken for it, or one of the same model within 2.6 m: that is how
 the car a player has just got into looks by a word of a moment ago. One that is not here yet is made as soon as its box, three
 metres wide at the most so that wings and decks are none of it, stands neither in this player nor in what one drives
-(`LEONIDA_ONLINE_BESIDE=0`: as before).
+(`LEONIDA_ONLINE_BESIDE=0`: as before). So of two of the same model side by side, two police
+cars or two taxis, the host's is not made at a guest's while a player's stands within 2.6 m of it; once it is there it stays
+and goes like any other.
 
 **Why the players are not shown a little late, on the way they truly took.** While their packets come, being where they are now
 costs 1 to 3 cm, 12 at the most, with 20 to 40 uneven frames a second and 5 % of the packets lost. A tenth of a second late
@@ -351,6 +353,43 @@ on every guest's list, whatever there is room for, said at each update of the ho
 taken away as long as it lasts and ten seconds more, not by the host's title either when a guest fights them far from its
 own player; and nobody on foot within 25 m of a player is left out (`crates/leonida-coop/leonida_pinned.rs`,
 `crates/leonida-mp/src/pins.rs`; `LEONIDA_ONLINE_PINS=0`: everybody by how near they are).
+
+**The host's cars, people and aircraft go the way they truly took** (`crates/leonida-mp/src/path.rs`,
+`crates/leonida-coop/leonida_path.rs`, `leonida_follow.rs`). A guest's game carried the last word of each on to now, as it does
+for the players: at a light or a corner a car went straight on until the next word, and was fetched back. It is shown a little
+late now, between two places that were both said. How late follows the gaps there are, never less than they need, little by
+little: 80 ms with a host at 60 frames a second, 120 at 20 to 40 uneven ones. Each word is heard with the time its places were
+read; of those that came between two frames only the last was kept before, and all had the time of the last. Those times are
+off by a few milliseconds, and by more when what this PC takes the host's clock for is put right: how far apart two places are,
+and how fast it went, says better how long it was between them, and the clock only mends that little by little. And the speeds
+are held against the way as well: one that is said wrong all along, or not at all, is found from the places.
+
+- *Nothing came*: it goes on for 0.06 s as it went, and then ever slower (to a third in 0.3 s). When the host's game hung, and
+  its whole street with it, what it is shown too far is made good without a stop or a step of its speed.
+- *Somewhere else at once* (it was put there at the host's): it is put there.
+- *About to be touched*: within 10 m of a guest who drives, or on its way to within 6 m of them in the next 0.9 s; or it runs at
+  a guest on foot, to within 2.5 m. It is shown where it is now, as before, for who runs into it is to hit it in both games: at
+  50 km/h a tenth of a second is 1.4 m. It goes there a quarter faster, and back as gently. Never an aircraft.
+
+On the bench, at 20 to 40 uneven frames a second and 5 % of the packets lost: 1 cm from the true way as a rule and 5 at the
+most, where it was 1 to 16 and 25. `LEONIDA_ONLINE_PATH=0`: carried on from the last word, as before.
+
+**Two streets at the same time** (`LEONIDA_ONLINE_TWO_STREETS=1` on both PCs; off until it was tried). A guest has the host's
+street within 200 m of the host, until 235 m: 6.5 s behind at 130 km/h, and the whole street changes at once each time. A
+game makes a street around its own player only, cars that go as far as 300 m and people as far as 150 m, so to share the
+host's farther out alone would leave the guest in an empty one. With the switch it begins at 560 m and ends 8 s after 600 m,
+or at 800 m, and the guest's title goes on beside it: within 300 m of the host cars are the host's, those that are parked
+too, and people within 150 m; farther from the host they are the guest's own, as many as the part of the guest's circle that
+lies outside. One of the guest's own that drives before their eyes into the host's circle stays until they do not see it.
+The guest's game says that it can (`crates/leonida-mp/src/able.rs`), and one that does not is told as before. Two guests who
+are together far from the host still have a street each (`crates/leonida-coop/leonida_edge.rs`, `crates/leonida-mp/src/edge.rs`).
+
+**Each change of street is in the log** of both games, with and without that switch: whose the street is from then on and how
+far apart the two are, and ten seconds later what came and went - how many cars and people, how far from the guest the
+nearest was, and the nearest where the camera looked - with the same of the ten seconds before it, for a title makes and
+takes away its own all the time (`crates/leonida-coop/leonida_change.rs`). To see them with one game:
+`test_player --heberge SECRET --scenario rue --s-eloigne KMH --modeles FILE` is a host that drives from 50 m to 800 m and back,
+its street with it (`crates/leonida-mp/examples/test_player/leaves.rs`).
 
 **How they are turned** is told as well where it is not as the ground has it: an aircraft that banks or climbs, a boat
 with its bow up, a car on its side or its roof (`crates/leonida-coop/leonida_leans.rs`, `crates/leonida-mp/src/turned.rs`).
@@ -569,7 +608,8 @@ for a round trip first. The game uses Menyoo's public relays.
   many places a second came, the longest wait for one, how late they are shown and how far from the last place they gave (no
   fault: who drives is past it by the time it is there); *in truth*, how far their body was drawn from where they were at that
   same moment, as they said later: as a rule, one time in twenty and at the most, how long behind them, how far beside their
-  way, and how often it was jolted; the host's
+  way, and how often it was jolted; the same of the host's cars, and of its aircraft, against where they were on their true
+  way by the time that is shown, and how late that is; the host's
   cars and people that are here, were made and went, and why, and how many came back within 5 s; and what of a guest's
   own streets was asked away or is kept out of sight; how often a part of the game waited for the session, and in vain
   (that should be 0). After « we did not see the same thing », send the logs of both.

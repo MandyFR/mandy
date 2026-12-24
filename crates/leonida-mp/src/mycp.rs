@@ -4042,6 +4042,7 @@ pub enum MycpPacket {
     Asks(crate::cars::AsksPacket),
     Pins(crate::pins::PinsPacket),
     Heard(crate::heard::HeardPacket),
+    Able(crate::able::AblePacket),
 }
 
 impl MycpPacket {
@@ -4075,6 +4076,7 @@ impl MycpPacket {
             Self::Asks(p) => p.encode(),
             Self::Pins(p) => p.encode(),
             Self::Heard(p) => p.encode(),
+            Self::Able(p) => p.encode(),
         }
     }
 
@@ -4104,6 +4106,7 @@ impl MycpPacket {
             crate::named::PKT_COLOURS => crate::named::ColoursPacket::decode(buf).map(Self::Colours),
             crate::named::PKT_ROOM => crate::named::RoomPacket::decode(buf).map(Self::Room),
             crate::heard::PKT_HEARD => crate::heard::HeardPacket::decode(buf).map(Self::Heard),
+            crate::able::PKT_ABLE => crate::able::AblePacket::decode(buf).map(Self::Able),
             crate::holds::PKT_HOLDS => crate::holds::HoldsPacket::decode(buf).map(Self::Holds),
             crate::cars::PKT_CARS => crate::cars::CarsPacket::decode(buf).map(Self::Cars),
             crate::cars::PKT_ASKS => crate::cars::AsksPacket::decode(buf).map(Self::Asks),

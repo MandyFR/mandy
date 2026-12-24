@@ -22,7 +22,7 @@ fn since(a: u32, b: u32) -> i32 {
 }
 
 /// What is left of a whole after `t`, when it goes to a third (1/e) in `over`.
-fn fades(t: f32, over: f32) -> f32 {
+pub(crate) fn fades(t: f32, over: f32) -> f32 {
     let x = (t / over.max(1.0)).clamp(0.0, 20.0);
     // e^-x: by halves, then its first terms.
     let mut h = x;
@@ -369,7 +369,8 @@ impl Course {
             if at == 0 {
                 return false;
             }
-            self.known.copy_within(1..KNOWN, 0);
+            // (Those before it move up, and not those after it, if it came late.)
+            self.known.copy_within(1..at, 0);
             at -= 1;
         } else {
             self.known.copy_within(at..self.len, at + 1);
@@ -1092,6 +1093,19 @@ mod tests {
         }
         let (a, b) = (a.foreseen_at(900, &IN_VEHICLE).unwrap(), b.foreseen_at(900, &IN_VEHICLE).unwrap());
         assert!(vec3_dist(a.pos, b.pos) < 0.01, "{:?} {:?}", a.pos, b.pos);
+    }
+
+    /// A word that comes after a newer one, when no more are kept, took the newer one's place.
+    #[test]
+    fn a_late_word_takes_no_newer_ones_place() {
+        let mut course = Course::new();
+        let words = (KNOWN as u32 + 4) * 20;
+        for t in (0..words).step_by(20).filter(|t| *t != words - 40) {
+            course.hear(at(t, 20.0, 0.0), t + 15, &IN_VEHICLE);
+        }
+        course.hear(at(words - 40, 20.0, 0.0), words, &IN_VEHICLE);
+        let last: std::vec::Vec<u32> = course.known.iter().rev().take(4).map(|p| p.stamp_ms).collect();
+        assert_eq!(last, [words - 20, words - 40, words - 60, words - 80]);
     }
 
     #[test]

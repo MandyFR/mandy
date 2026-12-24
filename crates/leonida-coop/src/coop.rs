@@ -19680,7 +19680,8 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                     let merge_into = |target: &mut Vec<WorldSyncEntity>, incoming: Vec<WorldSyncEntity>| {
                         say_lost_streets(merge_streets(target, incoming, streets_at_once()), now_ms);
                     };
-                    note_streets(&mut rt, ws.host_peer_id, rx_ext.places_at, arrival_ms); // Leonida.
+                    let at_ms = note_streets(&mut rt, ws.host_peer_id, rx_ext.places_at, arrival_ms); // Leonida.
+                    hear_street_places(&ws.entities, at_ms); // Each word by its own time (`leonida_path.rs`).
                     match &mut latest_world_sync {
                         Some((hid, merged)) if *hid == ws.host_peer_id => {
                             merge_into(merged, ws.entities);
@@ -20483,6 +20484,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
             MycpPacket::Cars(heard) => hear_cars(&rt, heard, is_direct_host_relay, now_ms), // Leonida.
             MycpPacket::Asks(heard) => hear_asks(&rt, heard, now_ms),                 // Leonida.
             MycpPacket::Heard(heard) => hear_heard(&rt, heard, now_ms),               // Leonida.
+            MycpPacket::Able(heard) => hear_able(&rt, heard),                         // Leonida.
             MycpPacket::Time(heard) => hear_the_time(&mut rt, &heard, arrival_ms), // Leonida.
             MycpPacket::Share(share) => {
                 leonida_shared(&rt, is_direct_host_relay, share, &mut actions);
@@ -21786,6 +21788,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
     say_asks(&rt, now_ms);
     say_own_look(&rt, now_ms);
     say_heard(&rt, now_ms);
+    say_able(&rt, now_ms);
     say_doors(&rt, now_ms);
     say_riders(&rt, now_ms); // Leonida.
     say_burns(&rt, now_ms);
@@ -22378,6 +22381,7 @@ include!("../leonida_rx.rs");
 include!("../leonida_course.rs");
 include!("../leonida_truth.rs");
 include!("../leonida_beside_net.rs");
+include!("../leonida_path.rs");
 include!("../leonida_moment.rs");
 include!("../leonida_sure.rs");
 include!("../leonida_halt.rs");
@@ -22392,6 +22396,7 @@ include!("../leonida_holds_net.rs");
 include!("../leonida_pins_net.rs");
 include!("../leonida_cars_net.rs");
 include!("../leonida_heard_net.rs");
+include!("../leonida_edge_net.rs");
 include!("../leonida_riders_net.rs");
 include!("../leonida_door.rs");
 include!("../leonida_hud.rs");

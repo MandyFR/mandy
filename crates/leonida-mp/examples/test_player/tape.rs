@@ -71,7 +71,8 @@ pub fn is_kept(bytes: &[u8], host: u32) -> Option<Vec<u8>> {
         | MycpPacket::Sure(_)
         | MycpPacket::Room(_)
         | MycpPacket::Asks(_)
-        | MycpPacket::Heard(_) => return None,
+        | MycpPacket::Heard(_)
+        | MycpPacket::Able(_) => return None,
     };
     if whose != host || host == 0 || !is {
         return None;
@@ -188,6 +189,7 @@ fn said_at(bytes: &[u8]) -> Option<u32> {
         MycpPacket::WorldSync(_) => streets::at_ms(bytes),
         MycpPacket::Turned(t) => Some(t.at_ms),
         MycpPacket::Riders(r) => Some(r.at_ms),
+        MycpPacket::DeadRiders(r) => Some(r.at_ms),
         _ => None,
     }
 }

@@ -9,12 +9,6 @@
 use menyoo_mp_proto::turned::{TURNED_MOST, Turned, TurnedPacket};
 use menyoo_mp_proto::named::{Long, NamedPacket, RoomPacket, WHOLE};
 
-/// The streets around a guest are the host's while they are this near each other, and until they are that far, in metres
-/// on the map: how high the one flies over the other does not count, up to [`SHARED_HEIGHT_M`].
-const SHARED_WITHIN_M: f32 = 200.0;
-const SHARED_UNTIL_M: f32 = 235.0;
-const SHARED_HEIGHT_M: f32 = 400.0;
-
 /// `LEONIDA_ONLINE_FAR=0`: a guest gets the host's cars and people as from an older engine, and a host sends them so.
 pub(crate) fn leonida_far_is_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -140,13 +134,6 @@ pub(crate) fn leonida_players_places() -> Vec<[f32; 3]> {
     let Ok(rt) = COOP_RUNTIME.try_lock() else { return Vec::new() };
     let at = |p: &RemotePeer| if p.in_vehicle { p.interp_veh_pos } else { p.interp_pos };
     rt.peers.iter().filter(|p| p.has_valid_pose).map(at).collect()
-}
-
-/// Whether the streets around a guest at `at` are those of the host at `host`, as they were before.
-pub(crate) fn streets_are_shared(host: [f32; 3], at: [f32; 3], were: bool) -> bool {
-    let apart = (host[0] - at[0]).hypot(host[1] - at[1]);
-    let (near_m, high_m) = if were { (SHARED_UNTIL_M, SHARED_HEIGHT_M + 50.0) } else { (SHARED_WITHIN_M, SHARED_HEIGHT_M) };
-    apart <= near_m && (host[2] - at[2]).abs() <= high_m
 }
 
 /// What one guest is told at one moment.
@@ -449,6 +436,7 @@ pub(crate) fn leonida_take_named() -> Option<(Vec<u32>, Vec<u32>)> {
 }
 
 fn forget_named() {
+    forget_street_paths();
     *leans() = Leans { heard_ms: 0, all: std::collections::BTreeMap::new() };
     *last_named() = None;
     PARTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -482,6 +470,13 @@ pub(crate) fn leonida_forget_named_for_tests() {
 #[cfg(test)]
 mod leonida_sight_tests {
     use super::*;
+
+    /// (The rule itself: `menyoo_mp_proto::edge`.)
+    fn streets_are_shared(host: [f32; 3], at: [f32; 3], were: bool) -> bool {
+        let mut edge = menyoo_mp_proto::edge::Edge::default();
+        assert!(!were || edge.follow(0.0, 0.0, false, 0));
+        edge.follow((host[0] - at[0]).hypot(host[1] - at[1]), (host[2] - at[2]).abs(), false, 1)
+    }
 
     #[test]
     fn the_streets_are_shared_by_the_map_and_do_not_come_and_go_at_the_edge() {

@@ -60,7 +60,7 @@ fn traffic(s: &mut Session, net: Net, fps: [f64; 2], drives: bool) -> [([f32; 2]
         assert!(looks.len() > 200, "car {id}: {} looks", looks.len());
         let right = |t: u64| town_car(id, t).1;
         let one_way = |i: &usize| looks[*i + 2].0 - looks[*i].0 < 1_000;
-        let mut off: Vec<f32> = looks.iter().map(|l| dist3(l.1, right(l.0))).collect();
+        let mut off: Vec<f32> = looks.iter().map(|l| off_its_way(l.1, l.0, right)).collect();
         let jerk = |at: &dyn Fn(usize) -> [f32; 3]| {
             let speeds: Vec<[f32; 3]> = (1..looks.len())
                 .map(|i| {
