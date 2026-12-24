@@ -37569,6 +37569,7 @@ fn request_coop_peer_vehicle_spawn(
         unsafe { dtor(params.0.as_mut_ptr().add(0x280)) };
         return false;
     }
+    takes_nobodys_place(&mut params, peer_id); // Leonida: what touches one of the host's cars stays (`leonida_side_by_side.rs`).
 
     let peer_ctx: u64 = peer_id;
     let cb_ok = AlignedZero32([
@@ -57222,6 +57223,7 @@ include!("../leonida_kept_off.rs");
 include!("../leonida_all_there.rs");
 include!("../leonida_pinned.rs");
 include!("../leonida_seen_by.rs");
+include!("../leonida_side_by_side.rs");
 include!("../leonida_dress.rs");
 include!("../leonida_taken.rs");
 include!("../leonida_wears.rs");
