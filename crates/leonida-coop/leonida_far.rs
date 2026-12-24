@@ -298,8 +298,9 @@ struct Views {
 /// A relay passes on so many packets of one player a second, 1,200 with Menyoo's, and drops all that come after them in
 /// that second, whatever they are: with five guests behind it the host stood still for the last part of every second at all
 /// of theirs, their hits and their list lost as well. So the streets have this many of them, and the players the rest; what
-/// there is no room for at one picture is not said late but as it is at the next, to each in turn.
-const RELAY_STREETS: f32 = 700.0;
+/// there is no room for at one picture is not said late but as it is at the next, to each in turn. (700 until the players'
+/// places went 40 times a second at any distance: a fight behind a relay needs what is left.)
+const RELAY_STREETS: f32 = 600.0;
 
 #[derive(Debug, Default)]
 struct RelayRoom {

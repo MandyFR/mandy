@@ -3,7 +3,7 @@
 // The host slowed down by what was lost of the guests' own places, which go the other way: a host whose line was full of what
 // it sent did not see it. Now a guest says once a second how many of the host's packets came, up to which time, and how old
 // they were ([`HeardPacket`]); the host knows how many it had sent by that time, and so what was lost, on the way that
-// counts. A guest of an older version says nothing of it, and the host judges by the way there and back as before.
+// counts. A guest of an older version says nothing of it, and the host judges by what is lost of that guest's own places.
 
 use menyoo_mp_proto::heard::HeardPacket;
 

@@ -337,7 +337,7 @@ often as ever three seconds after. That words take long, or longer than before, 
 stand, twice again, and then now and then. The host's game is read a little at each picture (`leonida_eye.rs`),
 and all the rest is done on a thread of ours (`leonida_teller.rs`), which goes on when that game hangs or is held: after a
 quarter of a second everything stands where it was, the list goes on for ten seconds, and nobody goes or leaps. It lets the title's have the session's lock first; should
-it fail, the title's does its work from then on. To the guests who are reached through a relay alone it says no more than 700
+it fail, the title's does its work from then on. To the guests who are reached through a relay alone it says no more than 600
 packets a second together, to each in turn: a relay passes on 1,200 of one player and drops all that come after them in that
 second, places, hits and lists alike, which five guests came to at 30 pictures a second and three at 60;
 once a second the host says by number which there are, so that none stays that is gone. Further than 235 m from the
