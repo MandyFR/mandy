@@ -549,7 +549,8 @@ round, a blow, somebody run over - and nothing else; what happens to one in the 
 crash with one of the host's cars and an explosion happen in the host's game too, and count there. One the host says is a
 wreck blows up at the guest's as well: as soon as the host tells of its explosion, once, and it hurts who stands beside it
 unless the players leave each other alone
-(`crates/leonida-coop/leonida_deeds.rs`). Somebody who falls at a guest's alone - off a pier, or where that game has no ground
+(`crates/leonida-coop/leonida_deeds.rs`). Said to be a wreck and no more it is left whole: its explosion has to be told, or that
+it burns. Somebody who falls at a guest's alone - off a pier, or where that game has no ground
 yet - is made anew where the host has them, and not left to die under the street; so is one who is hurt there by nobody's doing and
 whom the title does not mend (`crates/leonida-coop/leonida_fell.rs`). Whom the guest shot, ran over or knocked down is theirs for
 ten seconds more after each loss: whoever bleeds, or comes down again farther on, dies of that.
@@ -628,6 +629,10 @@ up - is found in their game alone and told to the others, whose games show it an
   whether the players shoot each other or not. The two functions of the title by which a vehicle, or its tank, blows up are
   kept from it until its owner says that it has; then each game blows up the one it has, once. A fire or a missing door
   their vehicle has not is taken off again within a quarter of a second.
+- That it is a wreck is read from the title's own mark that it blew up (`has_blown_up`). Another mark was read for it until
+  2.2.0, which says that the ignition is on: every car whose engine ran was a wreck for the others. So that a game of
+  before does no such harm, a wreck with somebody alive at its wheel is not believed; who blows up with theirs is dead some
+  updates later, and it blows up in your game then. The log says of each that blows up by whose word it does.
 - Its explosion is told to nobody. Before, a friend's car could burn and blow up in your game alone, and that explosion was
   told to them as one beside them: they died in a car that had nothing.
 - What you truly do to it counts, at theirs: your rounds and rockets are fired there too (with *Shoot each other* on), and

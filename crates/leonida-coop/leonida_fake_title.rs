@@ -605,9 +605,32 @@ pub(crate) mod fake_title {
         [right, ahead, up].into_iter().enumerate().for_each(|(i, axis)| put(entity, RIGHT + 0x10 * i, axis));
     }
 
-    /// Whether a vehicle blew up.
+    /// Whether a vehicle blew up: the title's mark of that, in a part of its own.
     pub(crate) fn set_wreck(vehicle: u64, is: bool) {
-        put(vehicle, HEALTH + 0x10, if is { 4u8 } else { 0 });
+        let mut all = WRECKS.lock().unwrap_or_else(|e| e.into_inner());
+        all.retain(|w| *w != number(vehicle));
+        if is {
+            all.push(number(vehicle));
+        }
+    }
+
+    /// Whether its ignition is on: a mark in the part its engine is in.
+    pub(crate) fn set_ignition(vehicle: u64, on: bool) {
+        put(vehicle, HEALTH + 0x10, if on { 0x4004u32 } else { 0x2000 });
+    }
+
+    /// The numbers of those that blew up.
+    static WRECKS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+    /// The part of one that is whole, and of one that blew up.
+    static BLOWN: [[u8; 0x80]; 2] = {
+        let mut parts = [[0; 0x80]; 2];
+        parts[1][0x60] = 1;
+        parts
+    };
+
+    extern "system" fn blown(number: u32) -> u64 {
+        let is = WRECKS.lock().unwrap_or_else(|e| e.into_inner()).contains(&number);
+        by_number(number).map_or(0, |_| BLOWN[usize::from(is)].as_ptr() as u64)
     }
 
     extern "system" fn set_position(entity: u64, to: *const trainer::Vec4A, _: u8, _: u8, _: u8) {
@@ -1244,6 +1267,7 @@ pub(crate) mod fake_title {
             health_comp_cur_off: 0x40,
             health_comp_max_off: 0x38,
             fn_get_veh_damage_comp: of(engine_of as *const ()),
+            fn_get_entity_damage_comp: of(blown as *const ()),
             fn_phys_freeze: of(freeze as *const ()),
             fn_phys_unfreeze: of(unfreeze as *const ()),
             fn_get_ped_ragdoll_comp: of(ragdoll_of as *const ()),
@@ -1296,6 +1320,7 @@ pub(crate) mod fake_title {
         *GROUND.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *GROUND_AROUND.lock().unwrap_or_else(|e| e.into_inner()) = None;
         KEEPS.store(false, Ordering::SeqCst);
+        WRECKS.lock().unwrap_or_else(|e| e.into_inner()).clear();
         TAKES_HEALTH.store(true, Ordering::SeqCst);
         LATER.store(false, Ordering::SeqCst);
         ALONG.store(0, Ordering::SeqCst);
