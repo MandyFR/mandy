@@ -14,7 +14,7 @@ pub(crate) mod fake_title {
     const HANDLES: u32 = 400;
     /// Bytes of an entity, of what goes with it (a character's seat, a vehicle's seats), and its places.
     const EACH: usize = 0x200;
-    const BESIDE: usize = 0x900;
+    const BESIDE: usize = 0xA00;
     const RIGHT: usize = 0x40;
     const PLACE: usize = 0x70;
     const NUMBER: usize = 0x9C;
@@ -259,16 +259,50 @@ pub(crate) mod fake_title {
         beside(ped)
     }
 
+    /// (It goes by a part of theirs, and on with a way out that has begun by the vehicle that is out of, without a look.)
     extern "system" fn get_out(seat: u64, _how: u64) {
         for i in 0..SLOTS {
             let ped = entity_at(Kind::Ped, i);
             if beside(ped) == seat {
+                if at::<u64>(seat, 0x898) != 0 {
+                    assert_ne!(seating_part_of(number(ped)), 0, "the title marks a part that is not there");
+                    let of = at::<u32>(seat, WAY_OUT_OF) as usize;
+                    let there = of < SLOTS && at::<u32>(flag(entity_at(Kind::Vehicle, of)), 0) != 0;
+                    assert!(at::<i32>(seat, WAY_OUT) == -1 || there, "the title follows a vehicle that is not there");
+                }
                 if at::<u8>(seat, 0x10) & 0x20 != 0 {
                     did(Did::Out(ped));
                 }
                 stand_up(ped);
             }
         }
+    }
+
+    /// In the part with a character's seat, where their way out is, as [`super`] has it. And whether they are whole.
+    const WAY_OUT: usize = 0x910;
+    const WAY_OUT_OF: usize = 0x928;
+    const NOT_WHOLE: usize = 0x930;
+
+    extern "system" fn seating_part_of(number: u32) -> u64 {
+        by_number(number).filter(|ped| at::<u32>(beside(*ped), NOT_WHOLE) == 0).map_or(0, beside)
+    }
+
+    pub(crate) fn take_seating_part(ped: u64) {
+        put(beside(ped), NOT_WHOLE, 1u32);
+    }
+
+    pub(crate) fn give_seating_part(ped: u64) {
+        put(beside(ped), NOT_WHOLE, 0u32);
+    }
+
+    /// `None`: out of one that is not there any more.
+    pub(crate) fn begins_to_get_out(ped: u64, of: Option<u64>) {
+        put(beside(ped), WAY_OUT, 1i32);
+        put(beside(ped), WAY_OUT_OF, of.map_or(0x1_FFFF, |veh| slot(veh).1 as u32));
+    }
+
+    pub(crate) fn is_out(ped: u64) {
+        stand_up(ped);
     }
 
     /// A vehicle's seats: their characters from 0x100 on.
@@ -995,6 +1029,7 @@ pub(crate) mod fake_title {
         table.leonida_set_rva("vehicle_component_of", vehicle_part_of as *const () as u64 - BASE);
         table.leonida_set_rva("door_open_to_side", open_to_side as *const () as u64 - BASE);
         table.leonida_set_rva("train_component_of", train_part_of as *const () as u64 - BASE);
+        table.leonida_set_rva("seating_component_of", seating_part_of as *const () as u64 - BASE);
         table
     }
 
@@ -1164,6 +1199,7 @@ pub(crate) mod fake_title {
         let seat = beside(ped);
         put(seat, 0x10, 0u8);
         put(seat, 0x898, 0u64);
+        put(seat, WAY_OUT, -1i32);
         for i in 0..SLOTS {
             let seats = beside(entity_at(Kind::Vehicle, i));
             for s in 0..4 {
@@ -1235,6 +1271,10 @@ pub(crate) mod fake_title {
         }
         if kind == Kind::Object {
             put(beside(entity), 0x40, 0u64);
+        }
+        if kind == Kind::Ped {
+            put(beside(entity), WAY_OUT, -1i32);
+            put(beside(entity), NOT_WHOLE, 0u32);
         }
         // SAFETY: a slot of the block, which nothing else uses.
         unsafe { std::ptr::write_bytes(entity as *mut u8, 0, EACH) };
