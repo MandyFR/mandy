@@ -241,8 +241,9 @@ most, where it was 0.2 and 2.2): it goes on in front of theirs, instead of stand
 vehicle of theirs, was neither heard of by a guest's game, nor made, nor moved: a parked car one walked along was not there,
 and one that brushed somebody stood still and was then put further on. The host does not say its players' vehicles among its
 streets; only a car whose middle is within 0.8 m of one is taken for it, or one of the same model within 2.6 m: that is how
-the car a player has just got into looks by a word of a moment ago. One that is not here yet is made as soon as its box stands
-in nobody's (`LEONIDA_ONLINE_BESIDE=0`: as before).
+the car a player has just got into looks by a word of a moment ago. One that is not here yet is made as soon as its box, three
+metres wide at the most so that wings and decks are none of it, stands neither in this player nor in what one drives
+(`LEONIDA_ONLINE_BESIDE=0`: as before).
 
 **Why the players are not shown a little late, on the way they truly took.** While their packets come, being where they are now
 costs 1 to 3 cm, 12 at the most, with 20 to 40 uneven frames a second and 5 % of the packets lost. A tenth of a second late
@@ -341,12 +342,15 @@ was knocked over at the guest's alone is put as the host's is after half a secon
 
 **Who sits in the cars**: every car of the host's that goes has a driver at the guest's, as far off as the car is told of,
 the nearest first and before the passers-by; there are fewer only when the guest's game labours or has little room for people
-(no more are made with 325 entities held by scripts). The host says who sits in which seat, by model and clothes, half a
+(no more are made with 325 entities held by scripts, and past that as many go as there are too many, if they are seen to take
+places there). The host says who sits in which seat, by model and clothes, half a
 second after it changed at the latest, passengers too, who are there within 120 m; of a host that does not say it, a driver is
 one of the people around, and not the same for every car. An animal is none of them: the title has no seat for one, and says
-nothing when it is asked. A driver the title refuses is asked for again, another one after four tries, and one who fell out of
-the seat is put back unless a player stands at the car. A car that was just made, more than 12 m from the player, is not seen
-before its driver is in it, for two and a half seconds at the most. Every ten seconds the guest's log says how many of the
+nothing when it is asked. A driver the title refuses is asked for again, another one after four tries whoever the host says it
+is, and one who fell out of the seat is put back unless a player stands at the car. Nobody is made for a wreck, nor for a car
+that has not all its parts yet, of which the title would read one that is not there. A car that was just made, more than 12 m
+from the player and a second and a half before the two meet, is not seen before its driver is in it, for two and a half seconds
+at the most. Every ten seconds the guest's log says how many of the
 cars that go have a driver, how far off, and why the title refused some (`crates/leonida-coop/leonida_drivers.rs`,
 `leonida_seats.rs`, `leonida_riders_net.rs`, `crates/leonida-mp/src/riders.rs`). A passenger here cannot be hurt: only the
 driver is told of as somebody a guest can harm.

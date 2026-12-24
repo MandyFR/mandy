@@ -27,6 +27,8 @@ pub const MAKE_WAIT: u64 = 1800;
 pub const KEEP: u64 = 600;
 /// The same for who sits in a car, whose order is made anew at each update.
 pub const RIDER_KEEP: u64 = 4;
+/// And one that is made and that nobody asks for any more, whose car went meanwhile: they stand in the road where it was.
+pub const RIDER_MADE_KEEP: u64 = 30;
 /// Updates a refused order is not taken again.
 pub const REFUSED_PAUSE: u64 = 120;
 /// How many updates apart the application's last drain may be for it to count as there.
@@ -154,7 +156,8 @@ impl Queue {
                     !late
                 }
                 Stage::Made { entity, .. } => {
-                    let late = now - e.since > KEEP;
+                    let unasked = now - e.last.max(e.since);
+                    let late = now - e.since > KEEP || e.order.rank == Rank::Rider && unasked > RIDER_MADE_KEEP;
                     if late {
                         gone.push(entity);
                     }
@@ -971,6 +974,27 @@ mod tests {
         }
         assert_eq!(q.drain_removals(), vec![0xA000]);
         assert_eq!(q.len(), 0);
+    }
+
+    /// A guest who changes streets quickly: the cars are gone, and those who were to sit in them stood in the road for ten
+    /// seconds.
+    #[test]
+    fn who_was_made_for_a_car_that_went_goes_soon() {
+        let mut q = queue_of(&[1, 2]);
+        q.before_the_passersby(1);
+        for _ in 0..2 {
+            q.begin_update();
+            let key = q.next(0, all).unwrap().key;
+            q.asked(key, key as i32);
+        }
+        q.made(1, 0x1000);
+        q.made(2, 0x2000);
+        for _ in 0..RIDER_MADE_KEEP {
+            q.begin_update();
+        }
+        assert!(q.drain_removals().is_empty(), "they may be asked for again");
+        q.begin_update();
+        assert_eq!((q.drain_removals(), q.len()), (vec![0x1000], 1), "another is asked for less often");
     }
 
     #[test]

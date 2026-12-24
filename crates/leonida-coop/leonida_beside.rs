@@ -6,7 +6,9 @@
 //
 // The host does not say its players' vehicles among its streets at all. What can still be one is what stands in the very
 // place of it, its middle within [`VERY_PLACE_M`]: a car that a player has just got out of. Everything else is a car like any
-// other, and goes where the host has it. It is only not made while it would stand in somebody: in the box of them, and of it.
+// other, and goes where the host has it. It is only not made while it would stand in this player, or in what one drives: in
+// the box of them, and of it. Another player on foot is in nobody's way: whoever stands on a boat's deck, or on the bed of a
+// lorry, has it under their feet at the host's.
 
 fn beside_is_no_players() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -52,10 +54,15 @@ struct Takes {
     half: [f32; 3],
 }
 
+/// Half as wide as a lorry. What is wider than that has wings, or a deck to walk on: an aeroplane was not there for whoever
+/// stood under the end of its wing.
+const HALF_WIDE_M: f32 = 1.5;
+
 impl Takes {
     /// Of a model from `low` to `high` around its place.
     fn of((low, high): ([f32; 3], [f32; 3]), at: [f32; 3], heading: f32) -> Self {
-        let half: [f32; 3] = std::array::from_fn(|i| (high[i] - low[i]) / 2.0);
+        let mut half: [f32; 3] = std::array::from_fn(|i| (high[i] - low[i]) / 2.0);
+        half[0] = half[0].min(HALF_WIDE_M);
         let off: [f32; 3] = std::array::from_fn(|i| (high[i] + low[i]) / 2.0);
         let (sin, cos) = heading.to_radians().sin_cos();
         let middle = [at[0] + off[0] * cos - off[1] * sin, at[1] + off[0] * sin + off[1] * cos, at[2] + off[2]];
@@ -107,15 +114,14 @@ fn size_of_model(base: u64, rvas: &RvaTable, model: u64) -> ([f32; 3], [f32; 3])
     size.filter(|(low, high)| (0..3).all(|i| low[i].is_finite() && (0.3..60.0).contains(&(high[i] - low[i])))).unwrap_or(SOME_CAR)
 }
 
-/// What the players here take up: this one at `me`, the others where they are, and `vehicles`, what they drive or left.
-fn players_take(rvas: &RvaTable, me: [f32; 3], others: &[(u32, [f32; 3])], vehicles: &[u64]) -> Vec<Takes> {
-    let people = std::iter::once(me).chain(others.iter().map(|o| o.1)).map(Takes::person);
+/// What the players here take up: this one at `me`, and `vehicles`, what all of them drive or left.
+fn players_take(rvas: &RvaTable, me: [f32; 3], vehicles: &[u64]) -> Vec<Takes> {
     let of = |veh: &u64| {
         let (right, ahead, up, at) = trainer::read_entity_basis_and_pos(*veh, rvas)?;
         let (heading, ..) = extract_yaw_pitch_roll_from_basis(right, ahead, up);
         Some(Takes::of(read_entity_model_bounds(*veh), at, heading))
     };
-    people.chain(vehicles.iter().filter_map(of)).collect()
+    std::iter::once(Takes::person(me)).chain(vehicles.iter().filter_map(of)).collect()
 }
 
 /// Whether one of the host's cars, that is not here yet, would stand in a player or in what they drive.
@@ -180,12 +186,21 @@ mod leonida_beside_tests {
     fn what_a_player_drives_takes_up_what_its_model_does() {
         let t = title();
         let car = t.make(Kind::Vehicle, beside(20.0, 0.0));
-        let takes = players_take(&t.table, HERE, &[(3, beside(-20.0, 0.0))], &[car, 0x20_0000]);
-        assert_eq!(takes.len(), 3, "this player, the other, and the car that is there");
-        assert_eq!(takes[2].middle, beside(20.0, 0.0));
+        let takes = players_take(&t.table, HERE, &[car, 0x20_0000]);
+        assert_eq!(takes.len(), 2, "this player, and the car that is there");
+        assert_eq!(takes[1].middle, beside(20.0, 0.0));
         let turned = Takes::of(([-1.0, -2.0, -0.5], [1.0, 4.0, 1.5]), HERE, 90.0);
         let middle: [f32; 3] = std::array::from_fn(|i| turned.middle[i] - HERE[i]);
         assert!(near(middle, [-1.0, 0.0, 0.5], 0.01), "its middle is ahead of its place: {middle:?}");
         assert_eq!(turned.half, [1.0, 3.0, 1.0]);
+    }
+
+    /// An aeroplane 34 m wide and 38 long, and somebody under its wing, or under the middle of it.
+    #[test]
+    fn what_has_wings_is_there_for_who_stands_under_them() {
+        let plane = |heading| Takes::of(([-17.0, -19.0, -2.0], [17.0, 19.0, 8.0]), HERE, heading);
+        let under = |right, ahead, heading| plane(heading).touches(&Takes::person(beside(right, ahead)));
+        assert!(!under(12.0, 0.0, 0.0) && !under(0.0, 12.0, 90.0) && !under(-3.0, 10.0, 0.0));
+        assert!(under(0.5, 12.0, 0.0) && under(12.0, 0.5, 90.0));
     }
 }

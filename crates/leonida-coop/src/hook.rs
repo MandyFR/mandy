@@ -48456,7 +48456,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             // Leonida: what a player has beside it is in nobody's way (`leonida_beside.rs`).
             let theirs = |veh: u64| veh == local_veh || veh == last_veh || coop_peer_veh_exclusions.iter().any(|p| p.0 == veh);
             let their_ptrs: Vec<u64> = others.iter().map(|o| o.0).filter(|veh| theirs(*veh)).collect();
-            let players = players_take(rvas, pos, &live_anchors, &their_ptrs);
+            let players = players_take(rvas, pos, &their_ptrs);
             let others: Vec<_> = others.into_iter().filter(|o| !beside_is_no_players() || !theirs(o.0)).collect();
             for (idx, _, _) in unspawned_order {
                 if ped_spawns >= 2 && veh_reqs >= 2 {
