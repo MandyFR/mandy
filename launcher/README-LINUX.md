@@ -25,6 +25,8 @@ Before PLAY and Prepare Shaders (`src-tauri/src/proton_setup.rs`), each step onl
 
 On every start, folders outside the home folder (a game on another drive) are shared with the Steam runtime's container. On NVIDIA cards vkd3d-proton gets `VKD3D_CONFIG=no_descriptor_heap,single_queue` and `VKD3D_DISABLE_EXTENSIONS=VK_NV_raw_access_chains`, against GPU faults seen on an RTX 3060; set either variable in the advanced options to replace it.
 
+Updates replace `leonida.exe` and its files. The launcher itself is built from source and is not updated.
+
 ## Building on Fedora
 
 ```sh

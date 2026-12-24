@@ -1170,8 +1170,30 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path) -> Res
     installed
 }
 
+/// Linux: an update replaces leonida.exe and its files and leaves the launcher as it is (the releases hold none for
+/// Linux), so the launcher's own version no longer says what is installed. This file in the launcher's folder does.
+#[cfg(target_os = "linux")]
+const RUNTIME_VERSION_FILE: &str = "runtime-version.txt";
+
+/// `info` against the runtime that is installed, when an update made it newer than this launcher.
+#[cfg(target_os = "linux")]
+pub fn against_installed_runtime(mut info: UpdateInfo, base: &Path) -> UpdateInfo {
+    if let Ok(text) = fs::read_to_string(base.join(RUNTIME_VERSION_FILE))
+        && is_newer(&info.current_version, text.trim())
+    {
+        info.current_version = text.trim().to_owned();
+        info.update_available &= is_newer(&info.current_version, &info.latest_version);
+    }
+    info
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn against_installed_runtime(info: UpdateInfo, _base: &Path) -> UpdateInfo {
+    info
+}
+
 fn install_latest(app: &AppHandle, base: &Path, core_exe: &Path) -> Result<UpdateInfo> {
-    let info = check()?;
+    let info = against_installed_runtime(check()?, base);
     if !info.update_available {
         bail!("Mandy v{} is already up to date", info.current_version);
     }
@@ -1223,6 +1245,8 @@ fn install_latest(app: &AppHandle, base: &Path, core_exe: &Path) -> Result<Updat
     #[cfg(not(windows))]
     {
         let _ = launcher_bytes;
+        #[cfg(target_os = "linux")]
+        fs::write(base.join(RUNTIME_VERSION_FILE), &info.latest_version).context("Noting the installed version")?;
         if core_exe.as_os_str().is_empty()
             && install_dir.join("leonida.exe").is_file()
             && let Ok(mut cfg) = Config::load(base)
@@ -1272,6 +1296,30 @@ fn install_latest(app: &AppHandle, base: &Path, core_exe: &Path) -> Result<Updat
 mod tests {
     use super::*;
     use zip::write::SimpleFileOptions;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_updated_runtime_is_not_offered_again() {
+        let base = tempfile::tempdir().unwrap();
+        let info = |latest: &str| UpdateInfo {
+            current_version: "2.1.4".into(),
+            latest_version: latest.into(),
+            update_available: is_newer("2.1.4", latest),
+            release_name: String::new(),
+            release_url: String::new(),
+            notes: String::new(),
+            asset_url: None,
+            asset_size: None,
+            checksums_url: None,
+        };
+        assert!(against_installed_runtime(info("2.1.5"), base.path()).update_available);
+        fs::write(base.path().join(RUNTIME_VERSION_FILE), "2.1.5").unwrap();
+        let same = against_installed_runtime(info("2.1.5"), base.path());
+        assert_eq!((same.current_version.as_str(), same.update_available), ("2.1.5", false));
+        assert!(against_installed_runtime(info("2.1.6"), base.path()).update_available);
+        fs::write(base.path().join(RUNTIME_VERSION_FILE), "2.1.3").unwrap();
+        assert_eq!(against_installed_runtime(info("2.1.4"), base.path()).current_version, "2.1.4");
+    }
 
     #[test]
     fn semver_ordering_handles_v_prefix_and_prereleases() {

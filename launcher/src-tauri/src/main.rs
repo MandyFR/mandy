@@ -462,7 +462,7 @@ fn open_mod_page(id: String) -> Reply<()> {
 async fn check_update(state: State<'_, Launcher>) -> Reply<updater::UpdateInfo> {
     let state = state.inner().clone();
     async_runtime::spawn_blocking(move || {
-        let answer = reply(updater::check());
+        let answer = reply(updater::check().map(|info| updater::against_installed_runtime(info, &state.base)));
         if let Err(error) = &answer {
             // The player is shown a sentence in their language; the log keeps what happened.
             updater::log_line(&state.base, &format!("The update check failed: {error}"));
