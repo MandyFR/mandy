@@ -3,18 +3,16 @@
 
 use menyoo_mp_proto::able::{AblePacket, KEEPS_ITS_OWN};
 
-/// What each other player's game says it can do; and when this one said so of itself, and how often it is to do so soon.
+/// What each other player's game says it can do; and when this one said so of itself.
 struct Able {
     others: Vec<(u32, u32)>,
-    said_ms: u64,
-    soon: u8,
+    when: Said,
     /// To whom it was said.
     to: Vec<u32>,
 }
 
-static ABLE: Mutex<Able> = Mutex::new(Able { others: Vec::new(), said_ms: 0, soon: 0, to: Vec::new() });
-/// Three times when somebody comes, and then so often in case all three were lost.
-const ABLE_SOON_MS: u64 = 700;
+static ABLE: Mutex<Able> = Mutex::new(Able { others: Vec::new(), when: Said::NEVER, to: Vec::new() });
+/// So often, and oftener when somebody comes ([`Said`]).
 const ABLE_EVERY_MS: u64 = 10_000;
 
 fn able() -> std::sync::MutexGuard<'static, Able> {
@@ -28,15 +26,14 @@ fn say_able(rt: &CoopRuntime, now_ms: u64) {
     }
     let mut able = able();
     let there: Vec<u32> = rt.peers.iter().map(|p| p.peer_id).collect();
-    if there.iter().any(|id| !able.to.contains(id)) {
-        (able.soon, able.said_ms) = (3, 0);
-    }
-    able.to = there;
-    let every_ms = if able.soon > 0 { ABLE_SOON_MS } else { ABLE_EVERY_MS };
-    if able.said_ms != 0 && now_ms.saturating_sub(able.said_ms) < every_ms {
+    let new = there.iter().any(|id| !able.to.contains(id));
+    let mut room = room_to_say_again(now_ms);
+    if !able.when.is_due(new, ABLE_EVERY_MS, now_ms, &room) {
         return;
     }
-    (able.soon, able.said_ms) = (able.soon.saturating_sub(1), now_ms.max(1));
+    room.takes(1);
+    drop(room);
+    able.to = there;
     drop(able);
     send_raw_to_all_locked(rt, &AblePacket { peer_id: rt.local_peer_id, marks: KEEPS_ITS_OWN }.encode());
 }
@@ -50,7 +47,7 @@ fn hear_able(rt: &CoopRuntime, heard: AblePacket) {
 }
 
 fn forget_able() {
-    *able() = Able { others: Vec::new(), said_ms: 0, soon: 0, to: Vec::new() };
+    *able() = Able { others: Vec::new(), when: Said::NEVER, to: Vec::new() };
 }
 
 /// Whether the game of guest `id` goes on making its own street where this host's has none.

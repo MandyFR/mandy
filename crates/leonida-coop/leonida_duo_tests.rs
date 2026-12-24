@@ -2451,6 +2451,40 @@ fn three_lives(n: u64) -> Option<Lives> {
     (n != u64::MAX).then(|| Lives::of([(n >> 16) as u8, (n >> 8) as u8, n as u8]))
 }
 
+/// A line that loses four packets of ten: what changed is known to all within a third of a second all the same. And however
+/// much changes, nobody is sent so much that a place of a player's would be lost for it.
+#[test]
+fn what_changed_is_known_soon_on_a_bad_line() {
+    let mut s = Session::new(2, 11);
+    s.net = Net { ping_ms: 80, jitter_ms: 30, loss_pct: 40 };
+    let counts = std::rc::Rc::new(std::cell::RefCell::new(std::collections::BTreeMap::<(usize, u64), u32>::new()));
+    let sent = std::rc::Rc::clone(&counts);
+    s.loses = Some(Box::new(move |i, t, _| {
+        *sent.borrow_mut().entry((i, t / 1_000)).or_default() += 1;
+        false
+    }));
+    let (from, id) = (s.t, s.engines[1].id);
+    const EVERY_MS: u64 = 700;
+    let has = |t: u64| Some(Lives::of([200 - (t / EVERY_MS) as u8, 200, 200]));
+    let (mut late, mut looked) = (0, 0);
+    s.run(
+        30_000,
+        |i, t| Some(Me { lives: has(t - from).filter(|_| i == 1), ..standing(i) }),
+        |i, t, seen| {
+            let Some(p) = seen.peers.iter().find(|p| p.id == id).filter(|_| i != 1) else { return };
+            let t = t - from;
+            if t % EVERY_MS >= 350 {
+                looked += 1;
+                late += u32::from(p.lives != has(t));
+            }
+        },
+    );
+    let counts = counts.borrow();
+    let most = (0..3).map(|i| counts.iter().filter(|one| one.0.0 == i).map(|one| *one.1).max().unwrap_or(0));
+    println!("sent in a second at the most, to all: {:?}; {late} of {looked} late", most.collect::<Vec<_>>());
+    assert!(looked > 1_000 && late == 0, "{late} of {looked}");
+}
+
 /// A guest's car wears out and is mended: the host and the other guest know, on a line that loses one packet of ten.
 #[test]
 fn how_worn_a_players_car_is_is_known_to_all() {

@@ -4,25 +4,22 @@
 pub(crate) use menyoo_mp_proto::pins::PINS_MOST;
 use menyoo_mp_proto::pins::PinsPacket;
 
-/// Said this often while there is anybody; and a change three times, that soon one after the other.
+/// Said this often while there is anybody; and oftener when it is somebody else ([`Said`]).
 const PINS_EVERY_MS: u64 = 400;
-const PINS_SOON_MS: u64 = 70;
-const PINS_CHANGE_SAID: u8 = 3;
 /// Without a word for this long a player has to do with nobody any more.
 const PINS_FOR_MS: u64 = 2_500;
 
 struct Pins {
     own: Vec<u32>,
     said: Vec<u32>,
-    again: u8,
+    when: Said,
     seq: u16,
-    said_ms: u64,
     /// The last word of each other player, and when it came.
     others: Vec<(PinsPacket, u64)>,
 }
 
 static PINS: Mutex<Pins> =
-    Mutex::new(Pins { own: Vec::new(), said: Vec::new(), again: 0, seq: 0, said_ms: 0, others: Vec::new() });
+    Mutex::new(Pins { own: Vec::new(), said: Vec::new(), when: Said::NEVER, seq: 0, others: Vec::new() });
 
 fn pins() -> std::sync::MutexGuard<'static, Pins> {
     PINS.lock().unwrap_or_else(|e| e.into_inner())
@@ -54,7 +51,7 @@ fn forget_pins() {
     all.own.clear();
     all.said.clear();
     all.others.clear();
-    all.again = 0;
+    all.when = Said::NEVER;
     drop(all);
     crate::hook::leonida_forget_pinned();
 }
@@ -67,18 +64,15 @@ fn say_pins(rt: &CoopRuntime, now_ms: u64) {
     }
     let mut all = pins();
     all.others.retain(|o| rt.peers.iter().any(|p| p.peer_id == o.0.peer_id));
-    // (Who is new is told at once, however soon after the last word; that somebody is done with can wait.)
-    let new = all.own.iter().any(|id| !all.said.contains(id));
     let changed = all.own != all.said;
-    if !changed && all.again == 0 && all.own.is_empty() {
+    let later_ms = if all.own.is_empty() { u64::MAX } else { PINS_EVERY_MS };
+    let mut room = room_to_say_again(now_ms);
+    if !all.when.is_due(changed, later_ms, now_ms, &room) {
         return;
     }
-    let every_ms = if changed || all.again > 0 { PINS_SOON_MS } else { PINS_EVERY_MS };
-    if !new && now_ms.saturating_sub(all.said_ms) < every_ms {
-        return;
-    }
-    all.again = if changed { PINS_CHANGE_SAID - 1 } else { all.again.saturating_sub(1) };
-    (all.seq, all.said, all.said_ms) = (all.seq.wrapping_add(1), all.own.clone(), now_ms);
+    room.takes(1);
+    drop(room);
+    (all.seq, all.said) = (all.seq.wrapping_add(1), all.own.clone());
     let packet = PinsPacket { peer_id: rt.local_peer_id, seq: all.seq, net_ids: all.own.clone() };
     drop(all);
     send_raw_to_all_locked(rt, &packet.encode());

@@ -15,7 +15,7 @@
 // - a friend's blow made here at the host's true one hurts them by itself, and they fall and run by the title's own ways:
 //   what the friend says that it took from them counts, once ([`Struck`]).
 
-use crate::coop::{Blow, Down, Who as Fighter};
+use crate::coop::{Blow, Down, SAID_AGAIN_AFTER_MS, SAID_SOON_UNTIL_MS, SAID_WITH_EACH_MS, Who as Fighter};
 
 const MELEE_MOVE: PrologueKey<34> = PrologueKey::new("ped_melee_action", 0x1a2c_cc40_a89f_dbd8);
 /// In the part of a character with its tasks, those that move the whole of it; the tasks of a fight and of one of its
@@ -37,8 +37,8 @@ const MOVES_FOR_MS: u64 = 700;
 const FIGHTS_FOR_MS: u64 = 1_600;
 /// What a blow made here takes from somebody is settled within this.
 const SETTLED_MS: u64 = 1_500;
-/// Said again this often while a body is loose, and three times that it is up.
-const LOOSE_AGAIN_MS: u64 = 300;
+/// Said again this often while a body is loose.
+const LOOSE_AGAIN_MS: u64 = 250;
 /// Without a word for this long somebody is taken to be up again.
 const LOOSE_WORD_MS: u64 = 1_300;
 /// A body is let loose for four to six seconds at a time (`apply_remote_ped_ragdoll`).
@@ -206,16 +206,22 @@ struct BodyTold {
 }
 
 impl BodyTold {
-    /// How often it is to be said now that they are as they `are`: loose, and dead.
-    fn says(&mut self, (loose, dead): (bool, bool), now_ms: u64) -> Option<u8> {
+    /// For how long it is to be said from now on that they are as they `are`: loose, and dead.
+    fn says(&mut self, (loose, dead): (bool, bool), now_ms: u64) -> Option<u64> {
         let changed = (loose, dead) != (self.loose, self.dead);
         let again = loose && !dead && now_ms.saturating_sub(self.ms) >= LOOSE_AGAIN_MS;
         if !changed && !again {
             return None;
         }
-        *self = Self { loose, dead, ms: now_ms };
-        // (While it is loose it is said again anyway.)
-        Some(if loose && !dead { 1 } else { 3 })
+        let lasts = loose && !dead;
+        // (While it is loose it is said again anyway: with each update at first, and then once each time.)
+        let first_ms = if changed && lasts { SAID_WITH_EACH_MS - LOOSE_AGAIN_MS } else { 0 };
+        *self = Self { loose, dead, ms: now_ms + first_ms };
+        Some(match (lasts, changed) {
+            (true, true) => SAID_WITH_EACH_MS,
+            (true, false) => 0,
+            (false, _) => SAID_SOON_UNTIL_MS,
+        })
     }
 }
 
@@ -228,9 +234,9 @@ fn tell_who_goes_down(base: u64, rvas: &RvaTable, here: &Here, now_ms: u64) {
     for one in &here.people {
         let is = (body_tumbles(base, rvas, one.number), is_ped_dead_safe(base, rvas, one.ped));
         let told = bodies.entry(one.number).or_insert(BodyTold { dead: is.1, ..BodyTold::default() });
-        if let Some(times) = told.says(is, now_ms) {
+        if let Some(for_ms) = told.says(is, now_ms) {
             let vel = read_entity_velocity_direct(base, rvas, one.ped).unwrap_or([0.0; 3]);
-            crate::coop::leonida_tell_down(Down { net_id: one.number, loose: is.0, dead: is.1, vel }, times);
+            crate::coop::leonida_tell_down(Down { net_id: one.number, loose: is.0, dead: is.1, vel }, for_ms);
         }
     }
 }
@@ -544,16 +550,20 @@ fn go_down(base: u64, rvas: &RvaTable, slots: &mut [CoopWorldSyncSlot], downs: V
             all.len() - 1
         });
         let f = &mut all[i];
+        // (Of one who is dead by the first word of it: said again, it has them neither thrown nor led about any longer.)
+        if f.dead {
+            continue;
+        }
         f.word_ms = now_ms;
         // (Down again as they got up: let loose anew.)
         if f.up_ms.take().is_some() {
             f.loose_ms = None;
         }
-        if !f.dead && f.loose_ms.is_none_or(|ms| now_ms.saturating_sub(ms) >= LOOSE_AGAIN_AFTER_MS) {
+        if f.loose_ms.is_none_or(|ms| now_ms.saturating_sub(ms) >= LOOSE_AGAIN_AFTER_MS) {
             f.loose_ms = Some(now_ms);
             apply_remote_ped_ragdoll(base, rvas, ped, true);
         }
-        if down.dead && !f.dead {
+        if down.dead {
             f.dead = true;
             if !slot.last_dead {
                 let _ = apply_network_damage_to_ped(base, rvas, ped, 500.0, true);
@@ -578,9 +588,10 @@ fn lie_as_theirs(base: u64, rvas: &RvaTable, slots: &[CoopWorldSyncSlot], dt_s: 
             return took < GETS_UP_MS;
         }
         if f.dead {
-            // (Thrown as they died they go on for a moment; a corpse is not moved about.)
+            // (Thrown as they died they go on for a moment; a corpse is not moved about. They are kept in mind for as long as
+            // it is said.)
             if since >= LOOSE_WORD_MS {
-                return false;
+                return since < SAID_SOON_UNTIL_MS + LOOSE_WORD_MS;
             }
         } else if since >= LOOSE_WORD_MS {
             // The word that they are up was lost, all three times; or the host is gone.
@@ -695,7 +706,7 @@ pub(crate) fn leonida_forget_fights() {
 
 #[cfg(test)]
 mod leonida_blows_tests {
-    use super::fake_title::{self, BASE, Kind, Title, title};
+    use super::fake_title::{self, BASE, Did, Kind, Title, title};
     use super::*;
 
     const HERE: [f32; 3] = [100.0, 100.0, 20.0];
@@ -980,10 +991,10 @@ mod leonida_blows_tests {
     fn who_goes_down_is_said_at_once_and_as_long_as_they_lie() {
         let mut told = BodyTold::default();
         assert_eq!(told.says((false, false), 1_000), None);
-        let said: Vec<(u64, u8)> =
-            (1_000..2_000).step_by(50).filter_map(|ms| Some((ms, told.says((ms < 1_700, false), ms)?))).collect();
-        assert_eq!(said, [(1_000, 1), (1_300, 1), (1_600, 1), (1_700, 3)]);
-        assert_eq!([told.says((true, true), 3_000), told.says((true, true), 9_000)], [Some(3), None]);
+        let said: Vec<(u64, u64)> =
+            (1_000..3_000).step_by(50).filter_map(|ms| Some((ms, told.says((ms < 2_100, false), ms)?))).collect();
+        assert_eq!(said, [(1_000, 500), (1_500, 0), (1_750, 0), (2_000, 0), (2_100, 3_000)]);
+        assert_eq!([told.says((true, true), 3_000), told.says((true, true), 9_000)], [Some(3_000), None]);
     }
 
     /// The host's lies, is thrown on for three metres, and gets up: so does the one here, and by itself when the word is lost.
@@ -1016,6 +1027,17 @@ mod leonida_blows_tests {
         // Dead: so are they here, and nothing more is asked of it.
         go_down(BASE, &t.table, &mut slots, vec![(1, Down { net_id: 77, loose: true, dead: true, vel: [0.0; 3] })], 20_000);
         assert!(slots[0].last_dead && fake_title::health(somebody) <= 0.0);
+        // Said for three seconds more: nothing is done to them again.
+        t.did();
+        let dead = || vec![(1, Down { net_id: 77, loose: true, dead: true, vel: [0.0; 3] })];
+        for ms in (20_016..23_000).step_by(250) {
+            go_down(BASE, &t.table, &mut slots, dead(), ms);
+            lie_as_theirs(BASE, &t.table, &slots, 0.033, ms);
+        }
+        let did = t.did();
+        assert!(did.iter().all(|did| !matches!(did, Did::Ragdoll(..) | Did::Loose(..) | Did::MayGoLoose(_))), "{did:?}");
+        lie_as_theirs(BASE, &t.table, &slots, 0.033, 20_000 + SAID_SOON_UNTIL_MS + LOOSE_WORD_MS);
+        assert!(who_lies().is_empty());
     }
 
     /// At the host's: a guest knocked them down, near by; one who is across the town did not.

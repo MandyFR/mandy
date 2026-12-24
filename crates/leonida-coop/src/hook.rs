@@ -47979,7 +47979,10 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                             && let Some((cur_hp, max_hp)) = read_ped_health(base, rvas, slot.ent_ptr)
                         {
                             let target_hp = max_hp * (f32::from(st.health_pct) / 100.0);
-                            if cur_hp - target_hp >= 5.0 {
+                            // Leonida: once for each word of it: it is said again a few times (`leonida_deeds.rs`).
+                            if cur_hp - target_hp >= 5.0
+                                && is_a_new_harm(rvas, st.net_ent_id, slot.ent_ptr, st.health_pct, hook_monotonic_ms())
+                            {
                                 let _ = apply_network_damage_to_ped(base, rvas, slot.ent_ptr, cur_hp - target_hp, false);
                                 let post_hp = read_ped_health(base, rvas, slot.ent_ptr)
                                     .map(|(h, _)| h)
