@@ -14,6 +14,8 @@ mod pcsetup;
 mod process;
 #[cfg(target_os = "linux")]
 mod proton_setup;
+#[cfg(target_os = "linux")]
+mod render;
 mod runtimes;
 mod selfinstall;
 mod settings;
@@ -1031,26 +1033,19 @@ fn main() {
     // Before anything loads a DLL: never one a mod left beside the launcher.
     #[cfg(windows)]
     dll_search::system32_only();
+    // Before GTK and any thread: it may start the launcher's window in another process.
     #[cfg(target_os = "linux")]
-    if std::env::var_os("GST_PLUGIN_FEATURE_RANK").is_none() {
-        // VA-API H.264 DMA-BUF frames render black in WebKitGTK on Wayland/AMD; use software H.264 decode instead.
-        // SAFETY: single-threaded process startup before Tauri/WebKitGTK spawns any threads.
-        unsafe {
-            std::env::set_var("GST_PLUGIN_FEATURE_RANK", "vah264dec:NONE,vaapidecodebin:NONE,vaapih264dec:NONE");
-        }
-    }
-    // NVIDIA's own driver refuses the buffers WebKitGTK's DMA-BUF renderer asks for ("Failed to create GBM buffer"): the
-    // window stays blank. Its other renderer works there. A value the player sets is kept.
-    #[cfg(target_os = "linux")]
-    if Path::new("/proc/driver/nvidia/version").exists() && std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
-        // SAFETY: as above, no other thread runs yet.
-        unsafe {
-            std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
-        }
-    }
+    let drawing = render::choose();
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .setup(|app| {
+        .setup(move |app| {
+            // The page follows GTK's animation setting (prefers-reduced-motion): a still picture, no video.
+            #[cfg(target_os = "linux")]
+            if drawing == render::Mode::Still
+                && let Some(settings) = gtk::Settings::default()
+            {
+                gtk::prelude::GtkSettingsExt::set_gtk_enable_animations(&settings, false);
+            }
             updater::cleanup_old_launcher();
             let user_data = Path::new("F:/UserData");
             let portable = std::env::current_exe()

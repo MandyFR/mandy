@@ -31,42 +31,15 @@
     console: nightAvenue,
   }
 
+  // WebKitGTK shows the loop green or grey on some cards (seen on NVIDIA), whichever decoder it uses: on Linux PLAY has
+  // the loop's still. Read from the page's own user agent, so that no video starts before the hardware is known.
+  const still = navigator.userAgent.includes('X11; Linux')
+
   let video = $state<HTMLVideoElement>()
-  let videoSrc = $state(beachLoop)
-  let usingBlob = $state(false)
-  let videoFailed = $state(false)
-  let reloading = $state(false)
-
-  // WebKitGTK's custom `tauri://` / local asset handler does not answer HTTP Range requests for `<video>`.
-  // Fetching the bundled asset into a `blob:` URL lets GStreamer seek and play it cleanly.
-  $effect(() => {
-    if (typeof fetch !== 'function' || typeof URL?.createObjectURL !== 'function') return
-    let cancelled = false
-    let objectUrl: string | null = null
-    fetch(beachLoop)
-      .then((res) => (res.ok ? res.blob() : null))
-      .then((blob) => {
-        if (cancelled || !blob) return
-        objectUrl = URL.createObjectURL(blob)
-        usingBlob = true
-        videoFailed = false
-        videoSrc = objectUrl
-      })
-      .catch(() => {})
-    return () => {
-      cancelled = true
-      if (objectUrl) URL.revokeObjectURL(objectUrl)
-    }
-  })
 
   $effect(() => {
-    void videoSrc
     if (!video) return
     if (animate && page === 'play') {
-      if (usingBlob && video.currentTime > 0) {
-        reloading = true
-        video.load()
-      }
       // Autoplay can be refused (the promise rejects); jsdom answers nothing at all.
       Promise.resolve(video.play()).catch(() => {})
     } else {
@@ -77,45 +50,25 @@
 
 <div class="world" class:introing style:--logo-url="url({logo})">
   <div class="scene">
-    {#if page === 'play' && usingBlob}
-      <div class="bgv backdrop" class:dim style:background-image="url({poster})"></div>
+    {#if still}
+      <div class="bgv poster" class:dim class:away={page !== 'play'} style:background-image="url({poster})"></div>
+    {:else}
+      <video
+        bind:this={video}
+        class="bgv"
+        class:dim
+        class:away={page !== 'play'}
+        src={beachLoop}
+        {poster}
+        muted
+        loop
+        playsinline
+        preload="auto"
+        aria-hidden="true"
+      ></video>
     {/if}
-    <video
-      bind:this={video}
-      class="bgv"
-      class:dim
-      class:away={page !== 'play' || videoFailed}
-      class:reloading
-      src={videoSrc}
-      poster={usingBlob ? undefined : poster}
-      muted
-      loop={!usingBlob}
-      playsinline
-      preload="auto"
-      onloadeddata={() => {
-        if (video && animate && page === 'play') {
-          Promise.resolve(video.play()).catch(() => {})
-        }
-      }}
-      onplaying={() => {
-        reloading = false
-      }}
-      onended={() => {
-        if (!video || !animate || page !== 'play') return
-        reloading = true
-        video.load()
-        Promise.resolve(video.play()).catch(() => {})
-      }}
-      onerror={() => {
-        reloading = false
-        videoFailed = true
-      }}
-      aria-hidden="true"
-    ></video>
     {#if page !== 'play'}
       <div class="still {page}" style:background-image="url({STILLS[page]})"></div>
-    {:else if videoFailed}
-      <div class="still play" style:background-image="url({poster})"></div>
     {/if}
   </div>
   <div class="shade" class:play={page === 'play'}></div>
@@ -157,10 +110,7 @@
   .bgv.away {
     display: none;
   }
-  .bgv.reloading {
-    opacity: 0;
-  }
-  .backdrop {
+  .bgv.poster {
     background-size: cover;
     background-position: 58% 50%;
   }

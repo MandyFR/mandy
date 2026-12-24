@@ -67,5 +67,5 @@ pnpm tauri dev
 ## Troubleshooting
 
 - **Black world/models in game**: Run the **Native `d3dcompiler_47.dll`** fix in **PC Setup**.
-- **Blank launcher window**: the launcher turns WebKitGTK's DMA-BUF renderer off by itself on NVIDIA's driver. On another card, start it with `WEBKIT_DISABLE_DMABUF_RENDERER=1 ./Mandy`.
+- **Blank or slow launcher window**: the first start with a graphics driver checks that WebKitGTK can draw on the card. When it cannot, the launcher opens again by itself with a still page, and keeps that until the driver changes. `MANDY_RENDER=still ./Mandy` asks for the still page; deleting `~/.cache/mandy/window-drawing` checks again.
 - **Advanced Linux environment variables**: Under **Settings → Advanced → Additional options**, you can pass `VKD3D_*`, `PROTON_*`, `WINE*`, `DXVK_*`, `RADV_*`, `MESA_*`, `AMD_*`, `DRI_PRIME`, `MANGOHUD*`, `__GL_*`, and `__NV_*` alongside `LEONIDA_*` variables.
