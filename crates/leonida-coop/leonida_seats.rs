@@ -24,7 +24,32 @@ static SEATINGS_PUT_OFF: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)]
 
 /// Whether the title can put `ped` into `veh` now, both live: its own condition, and no more, for a seating asked for once.
 fn ped_can_be_seated(base: u64, rvas: &RvaTable, ped: u64, veh: u64) -> bool {
-    in_one_place(ped, veh) || ped_is_complete(base, rvas, ped) || !seating_put_off(true)
+    has_its_seats(base, rvas, veh) && (in_one_place(ped, veh) || ped_is_complete(base, rvas, ped) || !seating_put_off(true))
+}
+
+/// Whether `veh`, which is live, has the two parts that the title's seating reads without a look at whether they are there:
+/// its own, for the mark that it was put away, and that of its seats, when a passenger is given any that is free. One that is
+/// being made, or taken apart, may have neither. `true` where the table has no look-up.
+fn has_its_seats(base: u64, rvas: &RvaTable, veh: u64) -> bool {
+    let number = entity_number(rvas, veh);
+    PartsOf::of(base, rvas).vehicle.is_none_or(|part_of| part_of(number) > 0x10000)
+        && (rvas.fn_get_veh_seat_mgr == 0 || {
+            // SAFETY: the title's own look-up by number, that only reads its tables.
+            let seats_of: extern "system" fn(u32) -> u64 = unsafe { std::mem::transmute((base + rvas.fn_get_veh_seat_mgr) as usize) };
+            seats_of(number) > 0x10000
+        })
+}
+
+/// Whether anybody can be put into the seat `seat` of `veh` as it is now: asked before somebody is made for it.
+fn takes_somebody(base: u64, rvas: &RvaTable, veh: u64, seat: u8) -> bool {
+    has_its_seats(base, rvas, veh)
+        && !is_put_away(base, rvas, veh)
+        && (seat == 0 || i32::from(seat) < read_veh_max_seats(base, rvas, veh))
+}
+
+fn is_put_away(base: u64, rvas: &RvaTable, veh: u64) -> bool {
+    let part = PartsOf::of(base, rvas).vehicle.map(|part_of| part_of(entity_number(rvas, veh))).filter(|part| *part > 0x10000);
+    part.and_then(|part| trainer::safe_read::<u8>((part + VEHICLE_MARKS) as usize)).is_some_and(|marks| marks & PUT_AWAY != 0)
 }
 
 fn in_one_place(ped: u64, veh: u64) -> bool {
@@ -70,7 +95,7 @@ enum Refused {
     Taken,
     /// So does somebody the title is taking away.
     TakenByOneWhoGoes,
-    /// The title is taking the vehicle away, or it has no seats.
+    /// The title is taking the vehicle away, or it has no seats, or not all of its parts.
     VehicleGoes,
     /// None of these: the title was asked, and did not.
     TheTitle,
@@ -128,9 +153,7 @@ fn why_not_seated(base: u64, rvas: &RvaTable, ped: u64, veh: u64, seat: i32) -> 
         }
     }
     let number = entity_number(rvas, veh);
-    let marks = PartsOf::of(base, rvas).vehicle.map(|part_of| part_of(number)).filter(|part| *part > 0x10000);
-    let put_away = marks.and_then(|part| trainer::safe_read::<u8>((part + VEHICLE_MARKS) as usize)).is_some_and(|m| m & PUT_AWAY != 0);
-    if put_away || number == 0 {
+    if number == 0 || !has_its_seats(base, rvas, veh) || is_put_away(base, rvas, veh) {
         return Some(Refused::VehicleGoes);
     }
     if rvas.fn_get_veh_seat_mgr == 0 || rvas.fn_veh_get_ped_in_seat == 0 {
