@@ -289,6 +289,10 @@ pub struct Player {
     throws: Throws,
     burning: Burning,
     spoken: Spoken,
+    /// Writes down what the host tells of its street.
+    record: Option<crate::tape::Recorder>,
+    /// How many packets with places of it came, and the newest time in one, as a game says it to the host.
+    heard: (u32, u32),
     news: Vec<String>,
     /// The model of the car driven.
     car: u64,
@@ -324,9 +328,12 @@ impl Player {
             .map_or(1, |d| d.subsec_nanos());
         let port = u32::from(sock.local_addr()?.port());
         let id = ((port << 16) ^ clock ^ std::process::id().wrapping_mul(0x9E37_79B9)).max(1);
+        let record = config.record.as_deref().filter(|_| index == 0).map(crate::tape::Recorder::new).transpose()?;
         Ok(Self {
             name,
             id,
+            record,
+            heard: (0, 0),
             index,
             scenario: config.scenario,
             seconds: config.seconds as f32,
@@ -384,6 +391,11 @@ impl Player {
             received: 0,
             ping_ms: None,
         })
+    }
+
+    /// How the writing goes, if this player writes.
+    pub fn tape(&mut self) -> Option<String> {
+        self.record.as_mut().map(crate::tape::Recorder::says)
     }
 
     /// The host answered and gave its position.
@@ -513,24 +525,34 @@ impl Player {
             return;
         }
         let Some(packet) = MycpPacket::decode(bytes) else {
+            if let Some(record) = &mut self.record {
+                record.heard(self.host_id, self.id, bytes, false, now);
+            }
             return;
         };
         self.received += 1;
         self.last_rx = Some(now);
         self.port_closed = false;
         let ms = self.clock_ms(now) as u32;
-        let packet = match self.spoken.hear(self.id, &packet, ms) {
-            None => packet,
+        let (packet, inside) = match self.spoken.hear(self.id, &packet, ms) {
+            None => (packet, None),
             Some(heard) => {
                 for answer in heard.answers {
                     self.send(&answer);
                 }
-                let Some(inside) = heard.inside.and_then(|b| MycpPacket::decode(&b)) else {
+                let Some((packet, inside)) = heard.inside.and_then(|b| Some((MycpPacket::decode(&b)?, b))) else {
                     return;
                 };
-                inside
+                (packet, Some(inside))
             }
         };
+        if let Some(record) = &mut self.record {
+            record.heard(self.host_id, self.id, inside.as_deref().unwrap_or(bytes), inside.is_some(), now);
+        }
+        if let Some(at_ms) = streets::at_ms(bytes) {
+            let newer = self.heard.0 == 0 || at_ms.wrapping_sub(self.heard.1) as i32 > 0;
+            self.heard = (self.heard.0.wrapping_add(1), if newer { at_ms } else { self.heard.1 });
+        }
         match packet {
             // The host passes the other players' states on: only its own carries the host flag.
             MycpPacket::State(s) if s.flags & FLAG_IS_HOST != 0 => {
@@ -654,6 +676,9 @@ impl Player {
             self.last_ping = Some(now);
             let says = crate::streets::Streets::says(self.id);
             self.send(&says);
+            if let (came @ 1.., newest_ms) = self.heard {
+                self.send(&heard::HeardPacket { peer_id: self.id, came, newest_ms, late_ms: 0, drawn_ms: 0 }.encode());
+            }
             let nonce = self.sent as u32;
             let ping = RelayMessage::Ping {
                 nonce,

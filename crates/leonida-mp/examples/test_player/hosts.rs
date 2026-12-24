@@ -6,6 +6,7 @@
 
 use std::f32::consts::TAU;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use leonida_invite::{Door, News, Secret, Way};
@@ -18,6 +19,7 @@ use crate::jumps::{Does, Jumps, Wanted};
 use crate::line::{Line, Quality};
 use crate::player::{CAR, PISTOL, PROTAGONISTS};
 use crate::spoken::Spoken;
+use crate::tape::{Between, Replay, Tape, flat};
 
 const HOST_ID: u32 = 0x00C0_FFEE;
 const SILENCE: Duration = Duration::from_secs(25);
@@ -58,6 +60,8 @@ pub struct Hosting {
     pub street: Option<(Counts, Models)>,
     /// Whether its game stands still now and then.
     pub freezes: bool,
+    /// Instead of all that, the street of a real host, from this file (`tape.rs`).
+    pub tape: Option<PathBuf>,
     /// The host calls the guest across the map to it, so many times (`jumps.rs`); it then goes on until that is done.
     pub jumps: Option<Wanted>,
 }
@@ -386,6 +390,11 @@ impl Host {
         }
     }
 
+    fn says_goodbye(&mut self) {
+        let bye = CoopStatePacket { kind: PKT_BYE, peer_id: HOST_ID, flags: FLAG_IS_HOST, ..Default::default() };
+        self.pass_on(HOST_ID, &bye.encode(), Instant::now());
+    }
+
     fn ms(&self, now: Instant) -> u64 {
         now.duration_since(self.born).as_millis() as u64 + 1_000
     }
@@ -550,19 +559,17 @@ pub fn invitation(port: u16, secret: &Secret) -> String {
 const JOINS_WITHIN: Duration = Duration::from_secs(1_800);
 const SAYS_NOTHING: Duration = Duration::from_secs(4);
 
-/// Hosts until its time is over. Whether a guest came and said where they are; and of one who was called across the map,
-/// whether they came each time and are still there.
-pub fn run(with: &Hosting) -> std::io::Result<bool> {
+/// A session is open, and how to come in is said.
+fn open(with: &Hosting) -> std::io::Result<Host> {
     let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, with.port))?;
     sock.set_nonblocking(true)?;
     let port = sock.local_addr()?.port();
     let door = Door::host(with.secret.clone(), &[], HOST_ID).ok_or(std::io::ErrorKind::Other)?;
-    let born = Instant::now();
-    let mut host = Host {
+    let host = Host {
         line: Line::new(sock, with.line),
         door,
         guests: Vec::new(),
-        born,
+        born: Instant::now(),
         spoken: Spoken::default(),
         blow_seq: None,
         held: None,
@@ -571,6 +578,104 @@ pub fn run(with: &Hosting) -> std::io::Result<bool> {
         "Partie ouverte sur ce PC. Dans le jeu : online join:{}",
         invitation(port, &with.secret)
     );
+    Ok(host)
+}
+
+/// The guest is where the tape begins when they are this near; and they are called again when the host stops this far away.
+const NEAR_M: f32 = 40.0;
+const RECALL_M: f32 = 300.0;
+const CALLED_EVERY: Duration = Duration::from_secs(15);
+/// The tape begins all the same once the guest had this long to come.
+const COMES_WITHIN: Duration = Duration::from_secs(20);
+const SAID_AGAIN_EVERY: Duration = Duration::from_millis(100);
+
+/// Tells a guest the street of a tape, round after round, until its time is over. Whether one came.
+fn replays(with: &Hosting, path: &Path) -> std::io::Result<bool> {
+    let tape = Tape::read(path).map_err(|e| std::io::Error::other(format!("{} : {e}", path.display())))?;
+    println!("{}", tape.says());
+    let mut host = open(with)?;
+    let mut replay = Replay::new(tape);
+    let (born, mut line_at, mut again_at) = (host.born, host.born, host.born);
+    let (mut met, mut called, mut hangs): (Option<Instant>, Option<Instant>, Option<Instant>) = (None, None, None);
+    let mut round = 0;
+    while born.elapsed() < Duration::from_secs(with.seconds) {
+        std::thread::sleep(Duration::from_millis(1));
+        let now = Instant::now();
+        if with.freezes && born.elapsed().as_secs_f32() % FREEZE_EVERY_S < FREEZES_S {
+            hangs.get_or_insert(now);
+            let _ = host.line.step(now);
+            continue;
+        }
+        if let Some(since) = hangs.take() {
+            replay.stood_still(now.duration_since(since).as_millis() as u64);
+        }
+        host.receive(now);
+        host.guests.retain(|g| now.duration_since(g.heard) < SILENCE);
+        let Some((id, at)) = host.guests.iter().find(|g| g.states > 0).map(|g| (g.id, g.pos)) else { continue };
+        let ms = host.ms(now);
+        let (is, speed) = replay.host;
+        let away = flat(at, is);
+        let since = *met.get_or_insert_with(|| {
+            say(&format!("l'invité a dit où il est : à {away:.0} m du début de l'enregistrement"));
+            now
+        });
+        if !replay.has_begun() && (away <= NEAR_M || now.duration_since(since) > COMES_WITHIN) {
+            say(&format!("l'enregistrement commence, l'invité est à {away:.0} m de l'hôte"));
+            replay.begin(ms);
+        }
+        let to = Between { host: HOST_ID, guest: id };
+        for (sure, bytes) in replay.due(to, ms) {
+            if !sure {
+                host.pass_on(HOST_ID, &bytes, now);
+                continue;
+            }
+            for (id, addr) in host.guests.iter().map(|g| (g.id, g.addr)).collect::<Vec<_>>() {
+                let packet = host.spoken.say(HOST_ID, id, &bytes, ms as u32).unwrap_or_else(|| bytes.clone());
+                host.send(addr, &packet, now);
+            }
+        }
+        if now >= again_at {
+            again_at = now + SAID_AGAIN_EVERY;
+            for (id, addr) in host.guests.iter().map(|g| (g.id, g.addr)).collect::<Vec<_>>() {
+                for packet in host.spoken.again(HOST_ID, id, ms as u32) {
+                    host.send(addr, &packet, now);
+                }
+            }
+        }
+        let far_m = if replay.has_begun() { RECALL_M } else { NEAR_M };
+        // (First its place, then the call: once it stood there for a moment.)
+        let stands = speed < 1.0 && now.duration_since(since) > Duration::from_secs(1);
+        if away > far_m && stands && called.is_none_or(|c| now.duration_since(c) > CALLED_EVERY) {
+            called = Some(now);
+            say(&format!("l'invité est à {away:.0} m : l'hôte l'appelle à lui"));
+            let kind = CoopEventKind::SummonAll { pos: is };
+            host.pass_on(HOST_ID, &CoopEvent { peer_id: HOST_ID, kind }.encode(), now);
+        }
+        if replay.round != round {
+            round = replay.round;
+            say(&format!("tour {} de l'enregistrement", round + 1));
+        }
+        if now >= line_at {
+            line_at = now + LINE_EVERY;
+            println!(
+                "[{:3} s] tour {} | l'invité à {away:.0} m de l'hôte, qui est {} à {speed:.0} m/s",
+                born.elapsed().as_secs(),
+                round + 1,
+                if replay.drives { "en voiture" } else { "à pied" },
+            );
+        }
+    }
+    host.says_goodbye();
+    Ok(met.is_some())
+}
+
+/// Hosts until its time is over. Whether a guest came and said where they are.
+pub fn run(with: &Hosting) -> std::io::Result<bool> {
+    if let Some(path) = &with.tape {
+        return replays(with, path);
+    }
+    let mut host = open(with)?;
+    let born = host.born;
     let frame = Duration::from_secs_f32(1.0 / with.frames as f32);
     let (mut next, mut last, mut line_at) = (born, born, born);
     let (mut seq, mut sent, mut doing_was) = (0u16, 0u32, Doing::Stands);
@@ -815,13 +920,7 @@ pub fn run(with: &Hosting) -> std::io::Result<bool> {
             }
         }
     }
-    let bye = CoopStatePacket {
-        kind: PKT_BYE,
-        peer_id: HOST_ID,
-        flags: FLAG_IS_HOST,
-        ..Default::default()
-    };
-    host.pass_on(HOST_ID, &bye.encode(), Instant::now());
+    host.says_goodbye();
     if let Some(j) = &jumps {
         let there = !host.guests.is_empty() && !silent;
         if !there {
@@ -934,6 +1033,7 @@ mod tests {
             street: None,
             jumps: None,
             freezes: false,
+            tape: None,
         }
     }
 
@@ -998,6 +1098,56 @@ mod tests {
         });
         assert!(states >= 30 && cars == 8, "{states} states, {cars} cars");
         assert!(there, "whom the host carries is where the host is: {held:?}");
+    }
+
+    /// A street on tape is told to whoever comes, again and again, with what is said until it is there; a guest far from it is
+    /// called.
+    #[test]
+    fn a_guest_gets_the_street_of_a_tape() {
+        for (x, near) in [(50.0, true), (900.0, false)] {
+            let path = std::env::temp_dir().join(format!("leonida_host_tape_{}_{x}.rue", std::process::id()));
+            let _ = std::fs::remove_file(&path);
+            let mut tape = crate::tape::Recorder::new(&path).unwrap();
+            let began = Instant::now();
+            for i in 0..30u32 {
+                let state = CoopStatePacket { peer_id: 5, seq: i as u16, tx_stamp_ms: i * 33, pos: [x, 60.0, 20.0], ..Default::default() };
+                let car = WorldSyncEntity { net_id: 77, is_veh: true, model_hash: 7, pos: [x, 90.0 + i as f32, 20.0], ..Default::default() };
+                let kind = CoopEventKind::VehDamage {
+                    net_ent_id: 77,
+                    doors_broken_mask: 1,
+                    doors_open_mask: 0,
+                    windows_broken_mask: 0,
+                    lights_state_mask: 0,
+                    tire_burst_mask: 0,
+                    damage_flags: 0,
+                };
+                let mut words = vec![(state.encode().to_vec(), false), (streets::encode(5, &[car], &[], i * 33).remove(0), false)];
+                words.extend((i == 10).then(|| (CoopEvent { peer_id: 5, kind }.encode(), true)));
+                for (word, sure) in words {
+                    tape.heard(Some(5), 6, &word, sure, began + Duration::from_millis(u64::from(i) * 33));
+                }
+            }
+            drop(tape);
+            let (mut places, mut sure, mut called) = (std::collections::BTreeMap::<u32, u32>::new(), 0, 0);
+            joins(Hosting { tape: Some(path.clone()), ..hosting(8) }, |came| {
+                for packet in came {
+                    match packet {
+                        MycpPacket::WorldSync(w) => *places.entry(w.entities[0].net_id).or_default() += 1,
+                        MycpPacket::Sure(s) if !s.inside.is_empty() => sure += 1,
+                        MycpPacket::Event(CoopEvent { kind: CoopEventKind::SummonAll { pos }, .. }) => {
+                            assert_eq!(pos, [x, 60.0, 20.0]);
+                            called += 1;
+                        }
+                        _ => {}
+                    }
+                }
+                false
+            });
+            std::fs::remove_file(&path).unwrap();
+            // (One in fifty is lost on this line, and what must come goes again until it is answered.)
+            let first = places.get(&77).copied().unwrap_or(0);
+            assert_eq!((first >= 25, places.len() >= 2, sure >= 2, called >= 1), (near, near, near, !near), "{places:?}, {sure}, {called}");
+        }
     }
 
     /// The full street comes through a bad line and through the host's hitches.
