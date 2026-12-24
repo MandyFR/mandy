@@ -201,6 +201,10 @@ fn hold_as_theirs(base: u64, rvas: &RvaTable, calls: HoldCalls, here: &Here, now
         });
     }
     for h in all.iter_mut() {
+        // (The title's call follows the body: one that is being taken away has none.)
+        if !has_a_body(rvas, h.ped) {
+            continue;
+        }
         if (calls.carrier)(h.ped) == h.by {
             h.by_hand_ms = None;
         } else if now_ms.saturating_sub(h.asked_ms) >= TAKES_WITHIN_MS {
@@ -278,7 +282,11 @@ mod leonida_holds_tests {
         }
     }
 
+    /// Of whom it was asked who carries them.
+    static LOOKED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
     extern "system" fn carrier(whom: u64) -> u64 {
+        LOOKED.lock().unwrap().push(whom);
         CARRIED.lock().unwrap().iter().find(|c| c.0 == whom).map_or(0, |c| c.1)
     }
 
@@ -365,6 +373,28 @@ mod leonida_holds_tests {
         assert_eq!(ASKED.lock().unwrap().len(), 1);
         let off = |i: usize| fake_title::place(somebody)[i] - fake_title::place(friend)[i];
         assert!(off(0).hypot(off(1)) < 0.2 && (off(2) - ON_THE_SHOULDER_M.0).abs() < 0.05, "{:?}", fake_title::place(somebody));
+        crate::coop::leonida_forget_holds_for_tests();
+        held_here().clear();
+    }
+
+    /// Whom a friend holds is being taken away by the title: nothing is asked of it about them, nor are they moved.
+    #[test]
+    fn nothing_is_asked_about_one_who_has_no_body_any_more() {
+        let (t, who) = street();
+        crate::coop::leonida_heard_holds(FRIEND, Some(Held { net_id: 77, place: 0 }));
+        step_holds(BASE, &t.table, &here(who, true), 5_000);
+        let body = (who[2] + t.table.entity_ph_inst) as usize;
+        let was = trainer::safe_read::<u64>(body).unwrap();
+        let asked = |body_is: u64, ms: u64| {
+            assert!(trainer::safe_write::<u64>(body, body_is));
+            LOOKED.lock().unwrap().clear();
+            let _ = t.did();
+            hold_as_theirs(BASE, &t.table, HoldCalls::of(BASE, &t.table).unwrap(), &here(who, true), ms);
+            (LOOKED.lock().unwrap().len(), t.did().len())
+        };
+        assert_eq!(asked(was, 5_050), (1, 0));
+        assert_eq!(asked(0x7FFF_0000_0000, 9_000), (0, 0));
+        assert_eq!(asked(was, 9_050), (1, 0));
         crate::coop::leonida_forget_holds_for_tests();
         held_here().clear();
     }
