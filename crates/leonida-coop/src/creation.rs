@@ -29,6 +29,8 @@ pub const KEEP: u64 = 600;
 pub const RIDER_KEEP: u64 = 4;
 /// And one that is made and that nobody asks for any more, whose car went meanwhile: they stand in the road where it was.
 pub const RIDER_MADE_KEEP: u64 = 30;
+/// A passer-by is asked for every few updates for as long as they are to be made.
+const ASKED_LATELY: u64 = 60;
 /// Updates a refused order is not taken again.
 pub const REFUSED_PAUSE: u64 = 120;
 /// How many updates apart the application's last drain may be for it to count as there.
@@ -249,6 +251,12 @@ impl Queue {
         self.entries.iter_mut().filter(|e| e.order.key == key).for_each(|e| e.order.rank = Rank::Rider);
     }
 
+    /// The one of `key`, if it waits to be made, is somebody of a mission's: they come as whom a player has to do with does.
+    pub fn is_of_a_mission(&mut self, key: u64) {
+        let passers_by = self.entries.iter_mut().filter(|e| e.order.key == key && e.order.rank == Rank::Passerby);
+        passers_by.for_each(|e| e.order.rank = Rank::Pinned);
+    }
+
     /// The player is gone (or the passer-by): what they waited for is not made, or removed.
     pub fn cancel(&mut self, key: u64) {
         self.waits.retain(|w| w.key != key);
@@ -277,7 +285,10 @@ impl Queue {
             .entries
             .iter()
             .enumerate()
-            .filter(|(_, e)| e.stage == Stage::Queued && now - e.since >= min_age && ready(&e.order))
+            .filter(|(_, e)| e.stage == Stage::Queued && now - e.since >= min_age)
+            // (A passer-by who has gone far off meanwhile, and waits for a place there, is not asked for any more.)
+            .filter(|(_, e)| e.order.rank != Rank::Passerby || now - e.last <= ASKED_LATELY)
+            .filter(|(_, e)| ready(&e.order))
             .min_by_key(|(_, e)| (e.order.rank, e.seq))
             .map(|(i, _)| i)?;
         let e = &mut self.entries[i];
@@ -527,6 +538,10 @@ pub fn before_the_passersby(key: u64) {
     queue().before_the_passersby(key);
 }
 
+pub fn is_of_a_mission(key: u64) {
+    queue().is_of_a_mission(key);
+}
+
 pub fn cancel(key: u64) {
     let mut q = queue();
     q.cancel(key);
@@ -552,6 +567,14 @@ pub fn model_ready(key: u64) {
 /// Lock-free.
 pub fn busy() -> bool {
     BUSY.load(Ordering::Acquire)
+}
+
+/// How many the title was asked for and has not made yet.
+pub fn on_their_way() -> usize {
+    if !BUSY.load(Ordering::Acquire) {
+        return 0;
+    }
+    queue().entries.iter().filter(|e| matches!(e.stage, Stage::Asked { .. })).count()
 }
 
 /// Whether an order waits to be made. Lock-free.

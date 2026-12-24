@@ -262,12 +262,16 @@ fn people_take_places() -> bool {
 struct HeldBack {
     far: [bool; 2],
     all: [bool; 2],
+    /// For want of a place among those the title has for what is made here (`leonida_places.rs`).
+    no_place: NoPlace,
 }
 
 /// Whether one that is to be made waits until there is room.
 fn waits_for_room(slot: &CoopWorldSyncSlot, holds: HeldBack, player: [f32; 3]) -> bool {
     let which = usize::from(!slot.is_veh);
-    holds.all[which] || !slot.is_mission && holds.far[which] && on_the_map(slot.target_pos, player) > TABLE_NEAR_M
+    holds.all[which]
+        || holds.no_place.holds(slot, player)
+        || !slot.is_mission && holds.far[which] && on_the_map(slot.target_pos, player) > TABLE_NEAR_M
 }
 
 /// Before the host's are made at an update: whether anything is held back now. The log has it when that begins and ends.
@@ -282,7 +286,7 @@ fn the_table(base: u64, rvas: &RvaTable, slots: &[CoopWorldSyncSlot], player: [f
     let mut holds = TABLE_HOLDS.lock().unwrap_or_else(|e| e.into_inner());
     let now: [bool; 2] = std::array::from_fn(|i| holds_back(holds[i], taken[i], i));
     for (i, what) in ["vehicles", "people"].into_iter().enumerate().filter(|(i, _)| now[*i] != holds[*i]) {
-        let waits = slots.iter().filter(|s| usize::from(!s.is_veh) == i && s.ent_ptr <= 0x10000 && waits_for_room(s, HeldBack { far: now, all }, player));
+        let waits = slots.iter().filter(|s| usize::from(!s.is_veh) == i && s.ent_ptr <= 0x10000 && waits_for_room(s, HeldBack { far: now, all, ..HeldBack::default() }, player));
         let away: Vec<f32> = waits.map(|s| on_the_map(s.target_pos, player)).collect();
         let nearest = away.iter().copied().fold(f32::INFINITY, f32::min);
         if now[i] {
@@ -295,7 +299,7 @@ fn the_table(base: u64, rvas: &RvaTable, slots: &[CoopWorldSyncSlot], player: [f
         }
     }
     *holds = now;
-    HeldBack { far: now, all }
+    HeldBack { far: now, all, no_place: who_waits_for_a_place(base, rvas) }
 }
 
 /// In which order the host's go when there are too many: moored boats, then what is parked, and people who stand; each from
@@ -327,7 +331,9 @@ fn let_go_of_the_far(
     for which in 0..2 {
         // (And people for what scripts hold, if they are seen to take places there.)
         let held = if which == 1 && people_take_places() { held_now(base, rvas).saturating_sub(HELD_FULL[0]) } else { 0 };
-        let over = (taken[which].saturating_sub(TABLE_FULL[which]).max(held) as usize).min(TABLE_GOES);
+        let too_many = taken[which].saturating_sub(TABLE_FULL[which]).max(held) as usize;
+        let give_up = places_to_give_up(base, rvas, which);
+        let over = too_many.max(give_up).min(TABLE_GOES);
         if over == 0 {
             continue;
         }
@@ -336,7 +342,9 @@ fn let_go_of_the_far(
             let stands = near(s.last_vel, [0.0; 3], 0.3) && s.veh_flags & crate::coop::WORLD_ENT_FLAG_HAS_DRIVER == 0;
             let away = on_the_map(s.target_pos, player);
             let is_near = away <= TABLE_NEAR_M || players.iter().any(|p| near(*p, s.target_pos, TABLE_NEAR_M));
-            if s.is_mission || !stands || is_near || mine.contains(&s.ent_ptr) || is_pinned(s.net_id) {
+            // (For a place alone, before anything is too much, nothing goes before the player's eyes: `leonida_places.rs`.)
+            let is_looked_at = too_many == 0 && away <= SEEN_STAYS_M && in_sight(s.target_pos);
+            if s.is_mission || !stands || is_near || is_looked_at || mine.contains(&s.ent_ptr) || is_pinned(s.net_id) {
                 continue;
             }
             let used = if s.is_veh {
@@ -350,6 +358,9 @@ fn let_go_of_the_far(
             }
         }
         may.sort_unstable();
+        if give_up > 0 {
+            gave_up_their_places(which, may.len().min(over));
+        }
         for (_, i) in may.into_iter().take(over) {
             crate::meter::went(slots[i].is_veh, slots[i].net_id, crate::meter::Why::NoRoom);
             gone.push(std::mem::take(&mut slots[i].ent_ptr));
@@ -400,8 +411,8 @@ fn say_what_is_shown(base: u64, rvas: &RvaTable, slots: &[CoopWorldSyncSlot], pl
     let [vehicles, people] = [rvas.vehicle_pool, rvas.ped_pool].map(|pool| census_room(base, rvas, pool));
     tracing::info!(
         "online, the host's world as it is here: {}; {waits} not made yet (0-50/50-100/100-150/150-300/300-600 m/beyond); \
-         this game has {} of {} vehicles and {} of {} people in all",
-        rings.map(|r| r.says()).join(", "), vehicles.0, vehicles.1, people.0, people.1,
+         this game has {} of {} vehicles and {} of {} people in all; {}",
+        rings.map(|r| r.says()).join(", "), vehicles.0, vehicles.1, people.0, people.1, say_places(base, rvas, slots, player),
     );
 }
 
