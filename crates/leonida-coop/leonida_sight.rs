@@ -222,14 +222,19 @@ pub(crate) fn leonida_tell_streets(to: u32, news: &StreetNews) -> Option<usize> 
         CoopEvent { peer_id: me, kind }.encode()
     }));
     // (The packing took the longest: the title's thread, which wants the session at every picture, has it meanwhile.)
-    let mut bytes = 0;
+    let (mut bytes, mut sent) = (0, 0);
     for packet in &packets {
+        let Ok(rt) = COOP_RUNTIME.try_lock() else { break };
         bytes += packet.len();
-        let rt = COOP_RUNTIME.try_lock().ok()?;
+        sent += 1;
         send_raw_to_peer_locked(&rt, to, None, packet);
     }
+    // (Those that went count, though the rest is said again.)
     if with_places != 0 {
-        note_sent(to, at_ms, with_places);
+        note_sent(to, at_ms, with_places.min(sent));
+    }
+    if sent < packets.len() {
+        return None;
     }
     if news.harm.is_empty() && bytes == 0 {
         return Some(0);
