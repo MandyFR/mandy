@@ -52,8 +52,9 @@ fn setting_of(s: &State, item: Item, choosing: Option<usize>, said: Option<look:
     Setting {
         label,
         shown,
-        // (None where nothing is answered yet.)
-        chosen: choosing.or(Some(c.at).filter(|at| *at < c.list.len())),
+        // (None where nothing is answered yet, and for a value of the player's own among names: the nearest one lit would
+        // pass for it. On a slider it stands where the nearest does.)
+        chosen: choosing.or(Some(c.at).filter(|at| *at < c.list.len() && (c.own.is_none() || c.control != Control::Choice))),
         control: c.control,
         changed: c.changed(),
         disabled: look::dimmed(s, item, &c),
@@ -1487,6 +1488,38 @@ pub(super) mod tests {
         assert_eq!(row(&s).0, leonida_core::i18n::text("look.fact.next_start"));
     }
 
+    /// A budget too low for the card is not offered; one that is set all the same is shown, with the way on and back. And
+    /// one written by hand is what the row says the game runs with.
+    #[test]
+    fn a_budget_too_low_for_the_card_is_not_offered() {
+        use super::super::{choices, extra};
+        let mut s = state(None);
+        let budget = extra::start("stream_budget").unwrap();
+        let names = |s: &State, least: u64| -> Vec<String> {
+            choices::of_start_from(s, budget, least).list.into_iter().map(|c| c.name).collect()
+        };
+        let auto = leonida_core::i18n::text("menu.choice.auto");
+        assert_eq!(names(&s, 0).len(), 6, "no run: all of them");
+        // A 24 GB card has the title's own 6236 MB, an 8 GB card 4000.
+        assert_eq!(names(&s, extra::enough_of(6236)), [auto, "5000 MB", "6000 MB"]);
+        assert_eq!(names(&s, extra::enough_of(4000)), [auto, "3000 MB", "4000 MB", "5000 MB", "6000 MB"]);
+        extra::set(&mut s, budget, 1);
+        assert_eq!(extra::asked_mb(&s, budget), Some(2000));
+        let set = choices::of_start_from(&s, budget, 4677);
+        assert_eq!((set.shown(), set.list[set.at].name.as_str(), set.changed()), ("2000 MB", "5000 MB", true));
+        // By hand, before the menu was opened: shown as it is, and no other value lit in its place.
+        s.menu.look.started_with.clear();
+        menu::set_value(&mut s, "stream_budget", Some("2500"));
+        let card = setting_of(&s, Item::Start(budget), None, None);
+        assert_eq!((card.shown.as_str(), card.chosen, card.control), ("2500 MB", None, Control::Choice));
+        assert_eq!(setting_of(&s, Item::Start(budget), Some(1), None).chosen, Some(1), "while one is picked");
+        menu::set_value(&mut s, "stream_budget", Some("2500"));
+        extra::set(&mut s, budget, 0);
+        let under = look::under(&s, Item::Start(budget), None).unwrap().0;
+        assert_eq!(under, leonida_core::i18n::format("look.under.waits", &[&"2500 MB"]));
+        assert_eq!(extra::asked_mb(&s, budget), None);
+    }
+
     /// What takes the running game a moment is said as the value is picked, and only then.
     #[test]
     fn a_change_that_takes_a_moment_says_so_once() {
@@ -1815,6 +1848,16 @@ pub(super) mod tests {
                 go_to(&mut s, key);
                 shot(&s, name);
             }
+            // The memory's rows, with the budget one player had set.
+            super::super::menu::set_value(&mut s, "stream_budget", Some("2000"));
+            let budget = Item::Start(super::super::extra::start("stream_budget").unwrap());
+            let tab = look::tabs(&s).iter().position(|t| look::rows(t).contains(&budget)).unwrap();
+            look::select(&mut s, tab, 0);
+            // (On a 24 GB card, which has the title's own.)
+            super::super::extra::A_CARDS.store(6236, std::sync::atomic::Ordering::Relaxed);
+            shot(&s, "budget");
+            super::super::extra::A_CARDS.store(0, std::sync::atomic::Ordering::Relaxed);
+            super::super::menu::set_value(&mut s, "stream_budget", None);
             for (key, to, name) in [
                 ("upscaler_mode", 4, "changed-mode"), ("texture_detail", 0, "changed-textures"),
                 ("object_detail_distance", 5, "changed-distance"), ("texture_sharpness", 2, "changed-waits"),

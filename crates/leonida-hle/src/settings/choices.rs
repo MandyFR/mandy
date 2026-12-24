@@ -189,11 +189,23 @@ fn of_pick(opt: &Opt, pick: super::Pick) -> Choices {
 
 /// A start option's values, its first one its default.
 fn of_start(s: &State, i: usize) -> Choices {
+    of_start_from(s, i, extra::least_mb(extra::STARTS[i].key))
+}
+
+/// [`of_start`], with no budget offered under `least` MB: one that is set all the same is shown as it is.
+pub(super) fn of_start_from(s: &State, i: usize, least: u64) -> Choices {
     let o = &extra::STARTS[i];
+    let offered = extra::offered(i, least);
     let by_hand = extra::by_hand(s, i);
-    let now = by_hand.as_ref().map_or_else(|| extra::current(s, i), |own| own.0);
+    let mut now = by_hand.as_ref().map_or_else(|| extra::current(s, i), |own| own.0);
+    let mut own = by_hand.map(|own| own.1);
+    if !offered.contains(&now) {
+        own = own.or_else(|| Some(extra::name(o.values[now].1).to_owned()));
+        // (The lowest offered: the way on from it is up, or back to the default.)
+        now = offered.iter().copied().find(|&raw| raw > now).unwrap_or(0);
+    }
     let mut list: Vec<Choice> =
-        o.values.iter().enumerate().map(|(raw, v)| Choice { raw, name: extra::name(v.1).to_owned() }).collect();
+        offered.into_iter().map(|raw| Choice { raw, name: extra::name(o.values[raw].1).to_owned() }).collect();
     let value = |c: &Choice| o.values[c.raw].0;
     let numbers = o.values.iter().all(|v| v.0.parse::<f64>().is_ok());
     let mut control = Control::Choice;
@@ -216,7 +228,7 @@ fn of_start(s: &State, i: usize) -> Choices {
         at: Choices::place(&list, now).unwrap_or(0),
         default: Choices::place(&list, 0),
         list,
-        own: by_hand.map(|own| own.1),
+        own,
         control,
     }
 }

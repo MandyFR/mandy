@@ -1054,6 +1054,59 @@ pub(super) fn by_hand(s: &State, i: usize) -> Option<(usize, String)> {
     (!listed).then(|| (index_of(o.values, &kept), shown))
 }
 
+/// What a start option has, to be known again: its value as kept, or one of the player's own as shown.
+pub(super) fn kept(s: &State, i: usize) -> String {
+    by_hand(s, i).map_or_else(|| STARTS[i].values[current(s, i)].0.to_owned(), |own| own.1)
+}
+
+/// The name of what [`kept`] said.
+pub(super) fn name_of_kept(i: usize, kept: &str) -> String {
+    STARTS[i].values.iter().find(|(v, _)| *v == kept).map_or(kept, |v| name(v.1)).to_owned()
+}
+
+/// The memory budget a start option asks for, in MB, whoever set it; none where it asks for none.
+pub(super) fn asked_mb(s: &State, i: usize) -> Option<u64> {
+    let o = &STARTS[i];
+    let first = o.first.filter(|_| fixed(i));
+    let said = if in_mb(o.key) { first.map_or_else(|| menu::value(s, o.key), |f| given(f, std::env::args())) } else { None };
+    said?.trim().parse().ok().filter(|mb| *mb != 0)
+}
+
+/// What the title streams with on this card when nothing is asked for, in MB; 0 before it runs.
+pub(super) fn stream_budget_by_itself() -> u64 {
+    #[cfg(test)]
+    if let mb @ 1.. = A_CARDS.load(std::sync::atomic::Ordering::Relaxed) {
+        return mb;
+    }
+    leonida_gpu::pager::budget_by_itself().unwrap_or(0)
+}
+
+/// [`stream_budget_by_itself`] for the pictures of the menu, where no title runs.
+#[cfg(test)]
+pub(super) static A_CARDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The least streaming budget that does for a card with `mb` MB of one by itself.
+pub(super) fn enough_of(mb: u64) -> u64 {
+    mb / 4 * 3
+}
+
+/// The least a memory budget is offered at on this PC, in MB (0: any): three quarters of what the title streams with on
+/// this card when nothing is asked for, under which it is refused its loads and scenery stays missing; and half of the
+/// card's memory for the budget of all of it.
+pub(super) fn least_mb(key: &str) -> u64 {
+    match key {
+        "stream_budget" => enough_of(stream_budget_by_itself()),
+        "card_budget" => super::recommend::hardware().vram_mb / 2,
+        _ => 0,
+    }
+}
+
+/// The places of the values a start option offers, `least` being [`least_mb`]'s: all but a budget too low for the card.
+pub(super) fn offered(i: usize, least: u64) -> Vec<usize> {
+    let enough = |v: &str| !in_mb(STARTS[i].key) || v.parse::<u64>().map_or(true, |mb| mb >= least);
+    STARTS[i].values.iter().enumerate().filter(|(_, v)| enough(v.0)).map(|(at, _)| at).collect()
+}
+
 /// What the variable or the command line says of a start option it fixes ([`fixed`]), named as that value is, or as
 /// it is written where it is none of those listed. None for `controls.ini`'s, whose value in use is known
 /// ([`controls_value`]).
@@ -1132,7 +1185,7 @@ pub fn set_by_menu(var: &'static str) {
 pub(super) fn set(s: &mut State, i: usize, to: usize) {
     let o = &STARTS[i];
     if !super::look::start_is_live(s, o.key) {
-        let was = current(s, i);
+        let was = kept(s, i);
         s.menu.look.started_with.entry(i).or_insert(was);
     }
     let value = o.values[to].0;

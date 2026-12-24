@@ -33,7 +33,7 @@ pub(super) struct Place {
     pub(super) comparing: bool,
     /// The start options changed in this run, with what each was at the start
     /// (`super::extra::STARTS`): the ones that wait for the next start.
-    pub(super) started_with: std::collections::BTreeMap<usize, usize>,
+    pub(super) started_with: std::collections::BTreeMap<usize, String>,
     /// The Online tab's page (`super::online`).
     pub(super) online: super::online::Place,
 }
@@ -1109,11 +1109,7 @@ fn running_name(s: &State, item: Item) -> Option<String> {
             // (Given and not taken: what runs is not the option's to say.)
             (!given_and_waits(opt)).then(|| choices::named(opt, opt.running))
         }
-        Item::Start(i) => {
-            let was = *s.menu.look.started_with.get(&i)?;
-            let c = choices::of(s, item)?;
-            c.list.into_iter().find(|c| c.raw == was).map(|c| c.name)
-        }
+        Item::Start(i) => s.menu.look.started_with.get(&i).map(|was| super::extra::name_of_kept(i, was)),
         Item::Console => {
             let pro = pro(s).is_some_and(|o| s.opts[o].running.is_some());
             Some(match crate::console::current() {
@@ -1160,7 +1156,7 @@ fn waits(s: &State, item: Item) -> bool {
             opt.env.is_none()
                 && (opt.wanted != opt.running && matches!(opt.when(s.live), When::Start(_)) || given_and_waits(opt))
         }
-        Item::Start(i) => s.menu.look.started_with.get(&i).is_some_and(|&was| was != super::extra::current(s, i)),
+        Item::Start(i) => s.menu.look.started_with.get(&i).is_some_and(|was| *was != super::extra::kept(s, i)),
         Item::Console => {
             let running = crate::console::current() == crate::console::Console::SeriesS;
             on_series_s(s) != running || pro(s).is_some_and(|o| waits(s, Item::Opt(o)))
@@ -1210,6 +1206,14 @@ fn status(s: &State, item: Item) -> Vec<(String, Tone)> {
     };
     if waits(s, item) {
         say(t("look.status.waits").to_owned(), Tone::Warn);
+    }
+    if let Item::Start(i) = item
+        && super::extra::STARTS[i].key == "stream_budget"
+    {
+        let card = super::extra::stream_budget_by_itself();
+        for text in budget_words(super::extra::asked_mb(s, i), card, leonida_gpu::pager::starving_budget().is_some()) {
+            say(text, Tone::Warn);
+        }
     }
     match item {
         Item::Opt(o) => {
@@ -1280,6 +1284,20 @@ fn status(s: &State, item: Item) -> Vec<(String, Tone)> {
 /// The filters that change the picture's texture rather than its colours.
 fn is_finish(part: Color) -> bool {
     matches!(part, Color::Clarity | Color::Sharpness | Color::Grain | Color::Vignette)
+}
+
+/// What is said of a streaming budget of `asked` MB on a card that has `card` MB of one by itself (0: not known): that it
+/// is too low, and that the game was refused its loads for it in this run (`starving`).
+fn budget_words(asked: Option<u64>, card: u64, starving: bool) -> Vec<String> {
+    let low = asked.is_some_and(|mb| mb < super::extra::enough_of(card));
+    let mut said = Vec::new();
+    if low {
+        said.push(leonida_core::i18n::format("look.budget.low", &[&card]));
+    }
+    if starving {
+        said.push(t("look.budget.starving").to_owned());
+    }
+    said
 }
 
 /// Whether the picture is sharpened by the upscaler too: the final sharpening
@@ -1603,6 +1621,17 @@ mod tests {
         assert!(s.menu.look.choosing.is_none() && s.menu.note.is_none());
         select_tab(&mut s, 1);
         assert!(!held_to_compare(&s, menu::COMPARE | CONFIRM));
+    }
+
+    /// A 24 GB card with 2000 MB, what one player had: the row says what is wrong with it. None said of what fits, nor
+    /// where the card's own is not known.
+    #[test]
+    fn a_streaming_budget_too_low_is_said() {
+        assert_eq!(budget_words(Some(2000), 6236, false), [leonida_core::i18n::format("look.budget.low", &[&6236])]);
+        assert_eq!(budget_words(Some(2000), 6236, true).len(), 2);
+        for (asked, card) in [(None, 6236), (Some(5000), 6236), (Some(3000), 4000), (Some(2000), 2048), (Some(2000), 0)] {
+            assert!(budget_words(asked, card, false).is_empty(), "{asked:?} {card}");
+        }
     }
 
     /// Every control has its row on the keys tab, once.
