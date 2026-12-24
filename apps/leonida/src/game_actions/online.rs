@@ -417,10 +417,16 @@ unsafe fn works(game: &Game, update: u64) {
     if AT_IT.swap(true, Ordering::AcqRel) {
         return;
     }
-    // SAFETY: forwarded from this function's contract.
-    let makes = || catch_unwind(AssertUnwindSafe(|| unsafe { peds::coop_step(game, update) }));
-    if !MAKES_NO_MORE.load(Ordering::Relaxed) && makes().is_err() {
-        MAKES_NO_MORE.store(true, Ordering::Relaxed);
+    let done = catch_unwind(AssertUnwindSafe(|| {
+        if MAKES_NO_MORE.load(Ordering::Relaxed) {
+            // Those asked for before that still come: left here, the engine would make them a second time.
+            peds::coop_receives(update);
+        } else {
+            // SAFETY: forwarded from this function's contract.
+            unsafe { peds::coop_step(game, update) }
+        }
+    }));
+    if done.is_err() && !MAKES_NO_MORE.swap(true, Ordering::Relaxed) {
         tracing::warn!("online: the title's own creation of characters failed: the engine makes them from here on");
     }
     let gives = || {
@@ -615,6 +621,12 @@ pub(super) mod tests {
         title();
         // SAFETY: no session is on: nothing of the title is called.
         assert!(peds::tests::hands_over_what_was_made(71, 72, || unsafe { step(TICKET.as_ptr().cast()) }));
+        // The title is asked for nobody after a failure, and who it was asked for before that is handed over all the same.
+        MAKES_NO_MORE.store(true, Ordering::Relaxed);
+        // SAFETY: as above.
+        let handed = peds::tests::hands_over_what_was_made(73, 74, || unsafe { step(TICKET.as_ptr().cast()) });
+        MAKES_NO_MORE.store(false, Ordering::Relaxed);
+        assert!(handed);
     }
 
     #[test]

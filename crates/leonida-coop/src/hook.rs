@@ -12261,7 +12261,8 @@ fn detach_ped_from_vehicle(base: u64, rvas: &RvaTable, ped: u64) {
         let get_comp: extern "system" fn(u64) -> u64 =
             unsafe { std::mem::transmute((base + rvas.fn_get_ped_seat_warp_comp) as usize) };
         let comp = get_comp(ped);
-        if comp > 0x10000 {
+        // Leonida: only who the title can take out now (`leonida_way_out.rs`).
+        if comp > 0x10000 && can_be_taken_out(base, rvas, ped) {
             let detach: extern "system" fn(u64, u64) =
                 unsafe { std::mem::transmute((base + rvas.fn_ped_detach_from_vehicle) as usize) };
             detach(comp, 0x0000_0004_0000_0000u64);
@@ -24617,7 +24618,8 @@ fn apply_entity_collision_native(base: u64, rvas: &RvaTable, ent: u64, enable: b
 }
 
 fn apply_entity_visible_native(base: u64, rvas: &RvaTable, ent: u64, visible: bool) {
-    if ent <= 0x10000 || rvas.fn_entity_set_visible == 0 {
+    // Leonida: no wagon the title cannot follow to the first of its train (`leonida_removal.rs`).
+    if ent <= 0x10000 || rvas.fn_entity_set_visible == 0 || !sight_can_change(base, rvas, ent) {
         return;
     }
     if let Some(sh) = get_entity_script_handle(base, rvas, ent) {
@@ -31629,7 +31631,7 @@ fn despawn_any_entities(
     // Pass 1: detach any ped being destroyed AND EVERY occupant across ALL seats (`0..max_seats`)
     // of a vehicle being destroyed; NEVER destroy a vehicle while `local_ped` is seated or mid-exit!
     let mut skip_destroy_vehs: Vec<u64> = Vec::new();
-    for &(ptr, _) in &numbered {
+    for &(ptr, number) in &numbered {
         if ptr <= 0x10000
             || ptr == local_ped
             || ptr == local_veh
@@ -31640,7 +31642,13 @@ fn despawn_any_entities(
             continue;
         }
         if trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, ptr) {
-            if read_ped_vehicle_ptr(base, rvas, ptr).is_some() {
+            if let Some(in_it) = read_ped_vehicle_ptr(base, rvas, ptr) {
+                // Leonida: at an update after this, if the title is not done with them (`leonida_way_out.rs`).
+                if !sits_still(base, rvas, ptr, in_it) {
+                    is_taken_later(ptr, number);
+                    skip_destroy_vehs.push(ptr);
+                    continue;
+                }
                 detach_ped_from_vehicle(base, rvas, ptr);
             }
             if let Some(clr) = clear_tasks {
@@ -31653,10 +31661,18 @@ fn despawn_any_entities(
                 local_ped > 0x10000 && read_ped_vehicle_ptr(base, rvas, local_ped) == Some(ptr);
             let (_, max_seats_raw) = read_veh_occupied_seats_mask(base, rvas, ptr, &[]);
             let max_seats = i32::from(max_seats_raw.clamp(4, 16));
-            for seat in 0..max_seats {
-                let Some(occ_ped) = read_veh_seat_ped_safe(base, rvas, ptr, seat) else {
-                    continue;
-                };
+            let in_it: Vec<u64> = (0..max_seats).filter_map(|seat| read_veh_seat_ped_safe(base, rvas, ptr, seat)).collect();
+            // Leonida: the same for who sits in it; one the title is taking away already goes with it.
+            if in_it.iter().any(|&one| {
+                one != local_ped
+                    && !is_ped_destroying_or_missing_ecs_comp(base, rvas, one)
+                    && !sits_still(base, rvas, one, ptr)
+            }) {
+                is_taken_later(ptr, number);
+                skip_destroy_vehs.push(ptr);
+                continue;
+            }
+            for occ_ped in in_it {
                 if occ_ped == local_ped {
                     local_in_this_veh = true;
                 } else if !is_ped_destroying_or_missing_ecs_comp(base, rvas, occ_ped) {
@@ -40640,13 +40656,8 @@ fn ensure_coop_vehicle_visible_and_lod0_ex(
             unsafe { std::mem::transmute((base + rvas.fn_reset_entity_alpha) as usize) };
         reset_alpha(veh_ptr);
     }
-    if need_vis
-        && rvas.fn_entity_set_visible != 0
-        && let Some(vh) = get_entity_script_handle(base, rvas, veh_ptr)
-    {
-        let set_vis: extern "system" fn(*const trainer::ScriptHandle, u8) =
-            unsafe { std::mem::transmute((base + rvas.fn_entity_set_visible) as usize) };
-        set_vis(&vh, 1);
+    if need_vis {
+        apply_entity_visible_native(base, rvas, veh_ptr, true); // Leonida: by the one place that looks first.
     }
     if rvas.fn_get_veh_mod_comp != 0
         && rvas.fn_veh_comp_set_forced_lod != 0
@@ -57664,6 +57675,7 @@ include!("../leonida_share_objects.rs");
 include!("../leonida_share_weapons.rs");
 include!("../leonida_share_people.rs");
 include!("../leonida_seats.rs");
+include!("../leonida_way_out.rs");
 include!("../leonida_model.rs");
 include!("../leonida_proxy.rs");
 include!("../leonida_height.rs");

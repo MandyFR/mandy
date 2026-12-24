@@ -126,25 +126,38 @@ fn train_is_whole(base: u64, rvas: &RvaTable, parts: PartsOf, veh: u64) -> bool 
 /// The wagons of the train that `veh` is of, from the first to the last, if each has what the title goes by.
 fn wagons_of(base: u64, rvas: &RvaTable, parts: PartsOf, veh: u64) -> Option<Vec<u64>> {
     // Without either look-up nothing is known of it.
-    let (Some(of), Some(_)) = (parts.train, parts.vehicle) else { return None };
-    let neighbour = |wagon: u64, which: u64| -> Option<u64> {
+    parts.vehicle?;
+    let first = *wagons_along(base, rvas, parts, veh, WAGON_BEFORE)?.last()?;
+    wagons_along(base, rvas, parts, first, NEXT_WAGON)
+}
+
+/// `veh` and the wagons from it on, one way, if each has what the title goes by.
+fn wagons_along(base: u64, rvas: &RvaTable, parts: PartsOf, veh: u64, which: u64) -> Option<Vec<u64>> {
+    let of = parts.train?;
+    let neighbour = |wagon: u64| -> Option<u64> {
         if !trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, wagon) {
             return None;
         }
         let part = Some(of(entity_number(rvas, wagon))).filter(|part| *part > 0x10000)?;
         trainer::safe_read::<u64>((part + which) as usize)
     };
-    let way = |from: u64, which: u64| -> Option<Vec<u64>> {
-        let mut all = vec![from];
-        for _ in 0..WAGONS_MOST {
-            match neighbour(*all.last()?, which)? {
-                0 => return Some(all),
-                next => all.push(next),
-            }
+    let mut all = vec![veh];
+    for _ in 0..WAGONS_MOST {
+        match neighbour(*all.last()?)? {
+            0 => return Some(all),
+            next => all.push(next),
         }
-        None
-    };
-    way(veh, WAGON_BEFORE).and_then(|before| way(*before.last()?, NEXT_WAGON))
+    }
+    None
+}
+
+/// Whether the title can have an entity seen or unseen, right now. With a wagon it goes on to the one before it, up to the
+/// first, by the part each has, and does not look whether that is there: a wagon still being made, one half gone, or one
+/// made for the train another player is in has none, and the game ended there.
+fn sight_can_change(base: u64, rvas: &RvaTable, entity: u64) -> bool {
+    !trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, entity)
+        || !goes_on_rails(rvas, entity)
+        || wagons_along(base, rvas, PartsOf::of(base, rvas), entity, WAGON_BEFORE).is_some()
 }
 
 /// The vehicles the title was asked for, with their numbers, for as long as they stand there: of one whose mark cannot be

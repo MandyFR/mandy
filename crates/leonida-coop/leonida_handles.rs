@@ -154,6 +154,7 @@ mod leonida_handles_tests {
     fn an_entity_without_a_body_stands() {
         let t = title();
         let car = t.make(Kind::Vehicle, [10.0, 100.0, 20.0]);
+        fake_title::set_instance(car, 0);
         assert_eq!(read_entity_velocity_direct(BASE, &t.table, car), Some([0.0; 3]));
         // Somebody in a car goes as fast as it.
         let driver = t.make(Kind::Ped, [10.0, 100.0, 20.0]);

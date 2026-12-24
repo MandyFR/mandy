@@ -1073,6 +1073,23 @@ fn hand_over() {
     }
 }
 
+/// What the title was asked for already: who it made goes back to the session, and it hears of those the title gave up.
+/// Nothing is asked here.
+pub(super) fn coop_receives(frame: u64) {
+    if !COOP_ANY.load(Ordering::Acquire) {
+        return;
+    }
+    hand_over();
+    for id in std::mem::take(&mut *locked(&COOP_ENDED)) {
+        leonida_hle::online::creation::ended(id);
+    }
+    let mut making = locked(&COOP_MAKING);
+    making.retain(|(_, at)| frame < at + COOP_KEEP);
+    if making.is_empty() {
+        COOP_ANY.store(false, Ordering::Release);
+    }
+}
+
 /// The multiplayer's characters (the other players', the passers-by): the title makes one per update at most, by its
 /// own asynchronous creation as for the NPC page, from the queue the session fills (`leonida_hle::online::creation`).
 /// The engine dresses what is made in a later update. Where the title's creation was not found, nothing is asked
@@ -1086,17 +1103,7 @@ pub(super) unsafe fn coop_step(game: &Game, frame: u64) {
     if !COOP_ANY.load(Ordering::Acquire) && !leonida_hle::online::creation::waiting() {
         return;
     }
-    hand_over();
-    for id in std::mem::take(&mut *locked(&COOP_ENDED)) {
-        leonida_hle::online::creation::ended(id);
-    }
-    {
-        let mut making = locked(&COOP_MAKING);
-        making.retain(|(_, at)| frame < at + COOP_KEEP);
-        if making.is_empty() {
-            COOP_ANY.store(false, Ordering::Release);
-        }
-    }
+    coop_receives(frame);
     if !leonida_hle::online::creation::waiting()
         || game.creation().is_none()
         || !leonida_hle::online::creation::slot_free(frame)
