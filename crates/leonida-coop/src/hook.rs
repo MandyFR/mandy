@@ -43801,11 +43801,12 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     // Note: `actions.incoming_gunshots` is dispatched right AFTER the peer spawn/weapon-equip loop
     // below (`P1-3`) so newly equipped peer weapons have loaded audio banks before firing!
     if !actions.cutscene_paused {
+        let reach_m = blasts_are_made_within(crate::coop::is_world_sync_authority()); // Leonida.
         for cmd in &actions.incoming_explosions {
             let d2 = (cmd.pos[0] - pos[0]).powi(2)
                 + (cmd.pos[1] - pos[1]).powi(2)
                 + (cmd.pos[2] - pos[2]).powi(2);
-            if d2 <= 250.0 * 250.0 {
+            if d2 <= reach_m * reach_m {
                 if d2 <= 15.0 * 15.0 {
                     COOP_LAST_NEARBY_EXPLOSION_MS.store(hook_monotonic_ms(), Ordering::Relaxed);
                 }

@@ -294,15 +294,20 @@ fn is_settled(rt: &CoopRuntime, p: &RemotePeer, now_ms: u64) -> bool {
 }
 
 /// Whether a packet is no explosion, or one near the character of the player it names, who did
-/// not jump there for it.
+/// not jump there for it. And of a kind that is told: no game tells of a jet of water or of steam, and one that did would
+/// fill the title's list of explosions, which has thirty-two places, with what goes on for long.
 fn blast_ok(rt: &CoopRuntime, packet: &MycpPacket, now_ms: u64) -> bool {
-    let MycpPacket::Event(CoopEvent {
-        peer_id,
-        kind: CoopEventKind::Explosion { pos, .. } | CoopEventKind::ExplosionEx { pos, .. },
-    }) = packet
-    else {
+    let MycpPacket::Event(CoopEvent { peer_id, kind }) = packet else {
         return true;
     };
+    let (pos, tag) = match kind {
+        CoopEventKind::Explosion { pos, tag } => (pos, i32::try_from(*tag).unwrap_or(-1)),
+        CoopEventKind::ExplosionEx { pos, explosion_tag, .. } => (pos, *explosion_tag & !crate::hook::OF_A_VEHICLE),
+        _ => return true,
+    };
+    if !crate::hook::is_syncable_coop_explosion_tag(tag) {
+        return false;
+    }
     rt.peers.iter().find(|p| p.peer_id == *peer_id).is_some_and(|p| {
         let near = |at: [f32; 3]| dist3(at, *pos) <= BLAST_REACH_M;
         let in_it = p.in_vehicle && dist3(p.last_veh_pos, p.last_pos) <= IN_VEHICLE_M;
@@ -355,8 +360,9 @@ impl RxClass {
     const fn per_second(self) -> u16 {
         match self {
             Self::Talk => 12,
-            // Four a second: the engine sends each twice, in case one is lost.
-            Self::Blast => 8,
+            // Eight a second ([`BLASTS_A_SECOND`]): without a door the engine sends each twice, in case one is lost, and what
+            // was told within one second may come within less.
+            Self::Blast => 16,
             Self::Shot => 160,
             Self::Share => 50,
             Self::Doors => 40,
@@ -789,7 +795,17 @@ mod leonida_rx_tests {
         assert_eq!(hosted.hear(&guest, &boom(GUEST, 9.0, 0).encode()).incoming_explosions.len(), 1);
         let (mut budget, e) = (Vec::new(), MycpPacket::Event(boom(GUEST, 9.0, 0)));
         let passed = (0..200).filter(|_| within_rx_budget(&mut budget, &e, 5_000)).count();
-        assert!((2..=10).contains(&passed), "{passed} in a second");
+        assert!((2 * BLASTS_A_SECOND..=20).contains(&passed), "{passed} in a second: all a player tells of, each said twice");
+        // Of a kind no game tells of (a jet of water, steam, smoke), or none of the title's; and one that hurts five times over.
+        for tag in [10, 8, 13, 10 | crate::hook::OF_A_VEHICLE, 99, -1] {
+            assert!(hosted.hear(&guest, &boom(GUEST, 30.0, tag).encode()).incoming_explosions.is_empty(), "{tag}");
+        }
+        let mut strong = boom(GUEST, 40.0, 0);
+        if let CoopEventKind::ExplosionEx { dmg_scale, .. } = &mut strong.kind {
+            *dmg_scale = 5.0;
+        }
+        let came = hosted.hear(&guest, &strong.encode()).incoming_explosions;
+        assert_eq!(came.iter().map(|e| e.dmg_scale).collect::<Vec<_>>(), [1.0]);
     }
 
     /// A player who says to be somewhere else all at once blows nothing up there until they have
