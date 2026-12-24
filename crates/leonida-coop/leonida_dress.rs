@@ -1345,6 +1345,74 @@ mod leonida_dress_tests {
         over();
     }
 
+    /// Its plate and the light under it too, and the part of its own that says what is on the plate.
+    #[test]
+    fn what_this_player_takes_has_its_own_plate_and_light() {
+        /// In the tests' part of a vehicle: where the text of the plate is. And the item that writes it.
+        const PLATE: u64 = 0x4F0;
+        const PLATE_PART: u32 = 0x901;
+        /// The part with a vehicle's lamps, and what its light is drawn with.
+        static LAMPS: [AtomicU64; 128] = [const { AtomicU64::new(0) }; 128];
+        static DRAWN: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+        extern "system" fn lamps_of(_: u32) -> u64 {
+            LAMPS.as_ptr() as u64
+        }
+        extern "system" fn drawn_with(_: u64) -> u64 {
+            DRAWN.as_ptr() as u64
+        }
+        extern "system" fn channels(lamps: u64, all: *const u8) {
+            // SAFETY: what the engine gives the title.
+            put(lamps, 0x280, unsafe { all.add(8).cast::<[u8; 4]>().read_unaligned() });
+        }
+        extern "system" fn colour(_: *const trainer::ScriptHandle, r: u32, g: u32, b: u32) {
+            put(DRAWN.as_ptr() as u64, 0x10, [r, g, b].map(|c| c as f32 / 255.0));
+        }
+        extern "system" fn asks(query: *mut [u8; 0x38]) -> *mut [u8; 0x38] {
+            query
+        }
+        extern "system" fn finds(part: u64, query: *mut [u8; 0x38]) -> u8 {
+            let has = items_on(&RvaTable::default(), part).unwrap().contains(&PLATE_PART);
+            // SAFETY: as above.
+            unsafe { query.cast::<u8>().add(0x18).cast::<u64>().write_unaligned(if has { item(PLATE_PART) } else { 0 }) };
+            u8::from(has)
+        }
+        let mut t = street();
+        let me = t.player(HERE);
+        let of = |f: *const ()| f as u64 - BASE;
+        t.table.fn_get_veh_mod_comp = of(part_of as *const ());
+        t.table.veh_mod_comp_plate_text_off = PLATE;
+        t.table.fn_veh_plate_attr_query_init = of(asks as *const ());
+        t.table.fn_veh_mod_comp_find_attr = of(finds as *const ());
+        t.table.fn_veh_mod_comp_remove_item = of(off as *const ());
+        t.table.fn_get_veh_engine_comp = of(lamps_of as *const ());
+        t.table.fn_get_veh_shader_effect = of(drawn_with as *const ());
+        t.table.fn_veh_set_neon_flags = of(channels as *const ());
+        t.table.fn_veh_set_primary_rgb_native = of(colour as *const ());
+        (t.table.veh_shader_rgb, t.table.model_info_veh_type, t.table.entity_draw_handler) = (0x10, 0x10, 0x28);
+        let slot = car(&t, 9, 5.0);
+        let veh = slot.ent_ptr;
+        // (Something it is drawn by.)
+        put(veh, 0x28, LAMPS.as_ptr() as u64);
+        let own = [0x101, PLATE_PART];
+        let part = give_part(veh, &own, 1, 1);
+        put(part, PLATE, *b"OWN 1234");
+        assert!(apply_vehicle_neon_on(BASE, &t.table, veh, [255, 0, 0], 0b0011));
+        let its_own = (*b"OWN 1234", (Some([255, 0, 0]), 0b0011));
+        let is = || (read_veh_plate_8(BASE, &t.table, veh), read_vehicle_neon_state(BASE, &t.table, veh));
+        assert_eq!(is(), its_own);
+        crate::coop::leonida_look_for_tests(CarLook { plate: *b"FRIEND 7", ..look(9, &[0x1EE, 0x902]) });
+        (0..140).for_each(|_| update(&t, std::slice::from_ref(&slot)));
+        assert!(apply_vehicle_neon_on(BASE, &t.table, veh, [0, 255, 0], 0b1111));
+        assert_eq!((worn(veh), is()), (vec![0x1EE, 0x902], (*b"FRIEND 7", (Some([0, 255, 0]), 0b1111))));
+        for _ in 0..5 {
+            step_taken(BASE, &t.table, Some(veh), me);
+            the_title_sees_to_it();
+        }
+        assert_eq!((worn(veh), is()), (own.to_vec(), its_own));
+        assert!(!GIVES_PARTS_BACK.load(Ordering::SeqCst));
+        over();
+    }
+
     /// Taken while the title is still at the friend's parts: they come off all the same.
     #[test]
     fn parts_that_wait_when_it_is_taken_come_off_too() {
