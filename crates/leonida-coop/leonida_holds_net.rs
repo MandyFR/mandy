@@ -102,6 +102,12 @@ pub(crate) fn leonida_heard_holds(peer_id: u32, held: Option<Held>) {
     all.others.push((HoldsPacket { peer_id, seq: 1, held }, coop_now_ms()));
 }
 
+/// This player's number, in the tests.
+#[cfg(test)]
+pub(crate) fn leonida_test_number(is: u32) {
+    COOP_LOCAL_PEER_ID.store(is, Ordering::Release);
+}
+
 #[cfg(test)]
 pub(crate) fn leonida_own_hold() -> Option<Held> {
     holds().own

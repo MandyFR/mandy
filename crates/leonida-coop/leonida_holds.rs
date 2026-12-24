@@ -39,6 +39,13 @@ const LIMP_EVERY_MS: u64 = 3_500;
 const LAID_DOWN_MS: (i32, i32) = (400, 1_500);
 /// Somebody farther than this from who is to carry them is not brought: a word that is old, or wrong.
 const HOLD_REACH_M: f32 = 12.0;
+/// Two players have the same one: whoever took them as the other had them already lets go once the other has said so again,
+/// which is twice a second. Of two who took them at once the one with the larger number does, a while later: that is more
+/// than their words take, by which the other of them may be letting go already.
+const HAD_THEM_FIRST_MS: u64 = 600;
+const BOTH_HAVE_THEM_MS: u64 = 1_800;
+/// Whom nobody here can take over is laid down so far in front of this player.
+const LAID_AHEAD_M: f32 = 0.7;
 
 /// `(whom, the way, who, where on them or 0, marks)`.
 type TakeUp = extern "system" fn(*const trainer::ScriptHandle, u32, *const trainer::ScriptHandle, u32, u32);
@@ -116,6 +123,28 @@ static HELD_HERE: Mutex<Vec<HeldHere>> = Mutex::new(Vec::new());
 /// Whom this player holds, by address and by number.
 static HELD_BY_ME: Mutex<Option<(u64, u32)>> = Mutex::new(None);
 
+/// Since when each player has whom they have, by what is known here: the player's number, whom, and when.
+static HAD_SINCE: Mutex<Vec<(u32, u32, u64)>> = Mutex::new(Vec::new());
+
+/// Whether this player, who has `own`, lets go of them, for another player has them too.
+fn is_anothers(own: Option<Held>, now_ms: u64) -> bool {
+    let me = crate::coop::local_peer_id();
+    let mut have: Vec<(u32, u32)> = crate::coop::leonida_who_holds().iter().map(|(peer, held)| (*peer, held.net_id)).collect();
+    have.extend(own.map(|held| (me, held.net_id)));
+    let mut all = HAD_SINCE.lock().unwrap_or_else(|e| e.into_inner());
+    all.retain(|s| have.contains(&(s.0, s.1)));
+    for (who, whom) in have {
+        if !all.iter().any(|s| (s.0, s.1) == (who, whom)) {
+            all.push((who, whom, now_ms));
+        }
+    }
+    let Some(&(_, whom, mine_ms)) = all.iter().find(|s| s.0 == me) else { return false };
+    all.iter().filter(|s| s.0 != me && s.1 == whom).any(|&(other, _, theirs_ms)| {
+        let both_for_ms = now_ms.saturating_sub(mine_ms.max(theirs_ms));
+        if theirs_ms < mine_ms { both_for_ms >= HAD_THEM_FIRST_MS } else { other < me && both_for_ms >= BOTH_HAVE_THEM_MS }
+    })
+}
+
 fn held_here() -> std::sync::MutexGuard<'static, Vec<HeldHere>> {
     HELD_HERE.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -157,8 +186,8 @@ fn put_down(base: u64, rvas: &RvaTable, calls: HoldCalls, held: &HeldHere) {
     }
 }
 
-/// The others' characters hold whom the others hold.
-fn hold_as_theirs(base: u64, rvas: &RvaTable, calls: HoldCalls, here: &Here, now_ms: u64) {
+/// The others' characters hold whom the others hold. `given`: whom this player has just let another one have.
+fn hold_as_theirs(base: u64, rvas: &RvaTable, calls: HoldCalls, here: &Here, given: Option<u64>, now_ms: u64) {
     let told = crate::coop::leonida_who_holds();
     let mine = HELD_BY_ME.lock().unwrap_or_else(|e| e.into_inner()).map(|m| m.0);
     let mut all = held_here();
@@ -179,7 +208,8 @@ fn hold_as_theirs(base: u64, rvas: &RvaTable, calls: HoldCalls, here: &Here, now
             continue;
         }
         let (Some(by), Some(whom)) = (here.find(Fighter::Player(peer)), here.find(Fighter::Street(held.net_id))) else { continue };
-        let taken = mine == Some(whom.ped) || !near(by.at, whom.at, HOLD_REACH_M) || !has_a_body(rvas, whom.ped);
+        let within = given == Some(whom.ped) || near(by.at, whom.at, HOLD_REACH_M);
+        let taken = mine == Some(whom.ped) || !within || !has_a_body(rvas, whom.ped);
         if taken || is_mission_entity(base, rvas, whom.ped) || read_ped_vehicle_ptr(base, rvas, whom.ped).is_some() {
             continue;
         }
@@ -232,10 +262,25 @@ fn hold_by_hand(base: u64, rvas: &RvaTable, h: &mut HeldHere, now_ms: u64) {
 /// Once an update of a session.
 fn step_holds(base: u64, rvas: &RvaTable, here: &Here, now_ms: u64) {
     let Some(calls) = HoldCalls::of(base, rvas) else { return };
-    let own = own_hold(base, rvas, calls, here);
+    let mut own = own_hold(base, rvas, calls, here);
+    // One that two players carry was in the arms of both for as long as they were carried, and in two places.
+    let lets_go = is_anothers(own.as_ref().map(|(_, held)| *held), now_ms);
+    let given = own.take_if(|_| lets_go).map(|(whom, _)| whom);
+    if let Some(whom) = given {
+        tracing::info!("online: this player lets go of somebody whom another player carries");
+        (calls.let_go)(whom.ped, PUT_DOWN, 0, 0, 0);
+    }
     *HELD_BY_ME.lock().unwrap_or_else(|e| e.into_inner()) = own.map(|(whom, _)| (whom.ped, whom.number));
     crate::coop::leonida_say_holds(own.map(|(_, held)| held));
-    hold_as_theirs(base, rvas, calls, here, now_ms);
+    hold_as_theirs(base, rvas, calls, here, given.map(|whom| whom.ped), now_ms);
+    // (From these arms into the other's; where that player's character is not here, down in front of this one.)
+    let me = here.find(Fighter::Player(0)).and_then(|me| trainer::read_entity_basis_and_pos(me.ped, rvas));
+    if let Some((whom, (_, ahead, _, at))) = given.filter(|whom| !is_held(whom.ped)).zip(me) {
+        moves_to(base, rvas, whom.ped, whom.at, std::array::from_fn(|i| at[i] + ahead[i] * LAID_AHEAD_M));
+        if !is_ped_dead_safe(base, rvas, whom.ped) {
+            trigger_ped_nm_ragdoll(base, rvas, whom.ped, LAID_DOWN_MS.0, LAID_DOWN_MS.1);
+        }
+    }
 }
 
 /// The session is over: whom the others' characters held is let go of, before those go.
@@ -245,6 +290,7 @@ fn let_go_of_all(base: u64, rvas: &RvaTable) {
         all.iter().for_each(|h| put_down(base, rvas, calls, h));
     }
     *HELD_BY_ME.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    HAD_SINCE.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
 #[cfg(test)]
@@ -314,6 +360,7 @@ mod leonida_holds_tests {
         ASKED.lock().unwrap().clear();
         OBEYS.store(true, Ordering::SeqCst);
         held_here().clear();
+        HAD_SINCE.lock().unwrap().clear();
         crate::coop::leonida_forget_holds_for_tests();
         let all = [t.player(HERE), t.make(Kind::Ped, at(4.0)), t.make(Kind::Ped, at(5.0))];
         all.iter().for_each(|ped| fake_title::set_body(*ped, MOVES));
@@ -389,7 +436,7 @@ mod leonida_holds_tests {
             assert!(trainer::safe_write::<u64>(body, body_is));
             LOOKED.lock().unwrap().clear();
             let _ = t.did();
-            hold_as_theirs(BASE, &t.table, HoldCalls::of(BASE, &t.table).unwrap(), &here(who, true), ms);
+            hold_as_theirs(BASE, &t.table, HoldCalls::of(BASE, &t.table).unwrap(), &here(who, true), None, ms);
             (LOOKED.lock().unwrap().len(), t.did().len())
         };
         assert_eq!(asked(was, 5_050), (1, 0));
@@ -430,6 +477,70 @@ mod leonida_holds_tests {
         crate::coop::leonida_forget_holds_for_tests();
         step(1_100);
         assert!(crate::coop::leonida_own_hold().is_none() && !is_held(somebody));
+    }
+
+    /// This player and a friend have the same one over their shoulder: whoever had them first keeps them, and of two who took
+    /// them at once the smaller number. The other's character has them from the same update on: they fall from nowhere.
+    #[test]
+    fn one_whom_two_players_took_is_carried_by_one() {
+        // Who took them first, by what is heard here; this player's number is the larger one, or not; who has them then.
+        for (friend_first, larger, keeps) in [(true, true, false), (true, false, false), (false, true, false), (false, false, true)] {
+            let (t, who) = street();
+            let [me, friend, somebody] = who;
+            fake_title::set_place(somebody, at(0.5));
+            // (The friend's character stands farther off than somebody is fetched from.)
+            fake_title::set_place(friend, at(30.0));
+            crate::coop::leonida_test_number(if larger { FRIEND + 1 } else { FRIEND - 1 });
+            let step = |ms| {
+                step_holds(BASE, &t.table, &here(who, true), ms);
+                carrier(somebody)
+            };
+            let hears = || crate::coop::leonida_heard_holds(FRIEND, Some(Held { net_id: 77, place: 0 }));
+            let takes = || CARRIED.lock().unwrap().push((somebody, me));
+            if friend_first { hears() } else { takes() }
+            step(1_000);
+            if friend_first { takes() } else { hears() }
+            let most_ms = if friend_first { HAD_THEM_FIRST_MS } else { BOTH_HAVE_THEM_MS };
+            assert_eq!([step(1_050), step(1_049 + most_ms)], [me; 2], "the other may be letting go already");
+            let _ = t.did();
+            assert_eq!(step(1_050 + most_ms), if keeps { me } else { friend }, "{friend_first} {larger}");
+            assert!(!t.did().iter().any(|d| matches!(d, fake_title::Did::Loose(..))) && is_held(somebody));
+            assert_eq!(crate::coop::leonida_own_hold().is_some(), keeps, "the others are told");
+            assert_eq!(step(9_000), if keeps { me } else { friend });
+            crate::coop::leonida_test_number(0);
+        }
+    }
+
+    /// The friend's character is not here: they lie in front of this player.
+    #[test]
+    fn one_let_go_of_falls_from_no_height() {
+        let (t, who) = street();
+        fake_title::set_place(who[2], [HERE[0], HERE[1], HERE[2] + 0.6]);
+        crate::coop::leonida_heard_holds(FRIEND, Some(Held { net_id: 77, place: 0 }));
+        step_holds(BASE, &t.table, &here(who, false), 1_000);
+        CARRIED.lock().unwrap().push((who[2], who[0]));
+        for ms in [1_050, 1_050 + HAD_THEM_FIRST_MS] {
+            step_holds(BASE, &t.table, &here(who, false), ms);
+        }
+        assert_eq!((carrier(who[2]), fake_title::place(who[2])[2]), (0, HERE[2]));
+        assert!(body_tumbles(BASE, &t.table, fake_title::number(who[2])));
+        crate::coop::leonida_forget_holds_for_tests();
+    }
+
+    /// Whom a friend has just put down is this player's to take: the friend's word of it is on its way.
+    #[test]
+    fn one_just_put_down_can_be_taken_by_another() {
+        let (t, who) = street();
+        fake_title::set_place(who[2], at(0.5));
+        crate::coop::leonida_heard_holds(FRIEND, Some(Held { net_id: 77, place: 0 }));
+        step_holds(BASE, &t.table, &here(who, false), 1_000);
+        CARRIED.lock().unwrap().push((who[2], who[0]));
+        step_holds(BASE, &t.table, &here(who, false), 1_050);
+        crate::coop::leonida_heard_holds(FRIEND, None);
+        (0..60).for_each(|i| step_holds(BASE, &t.table, &here(who, false), 1_100 + i * 100));
+        assert_eq!(carrier(who[2]), who[0]);
+        CARRIED.lock().unwrap().clear();
+        crate::coop::leonida_forget_holds_for_tests();
     }
 
     /// A guest's copy goes loose in their arms: the true one is not thrown out of their character's.
@@ -489,6 +600,36 @@ mod leonida_holds_tests {
         step_holds(BASE, &t.table, &here(who, true), 1_000);
         assert!(!is_held(who[2]) && ASKED.lock().unwrap().is_empty());
         crate::coop::leonida_forget_holds_for_tests();
+    }
+
+    /// In a process of its own ([`an_update_without_the_session_puts_nobody_down`]): the engine has the tests' title there.
+    #[test]
+    #[ignore = "run by the test below, alone in its process"]
+    fn alone_an_update_without_the_session_puts_nobody_down() {
+        let (t, who) = street();
+        let [_, friend, somebody] = who;
+        let host = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        leonida_attach(BASE, t.table.clone());
+        crate::coop::leonida_begin(None, false);
+        crate::coop::join_lobby(&host.local_addr().unwrap().to_string(), "Me").expect("join");
+        leonida_tick();
+        crate::coop::leonida_heard_holds(FRIEND, Some(Held { net_id: 77, place: 0 }));
+        step_holds(BASE, &t.table, &here(who, true), hook_monotonic_ms());
+        assert_eq!(carrier(somebody), friend);
+        // Another thread has the session.
+        crate::coop::leonida_test_gives(None);
+        leonida_tick();
+        assert_eq!((carrier(somebody), is_held(somebody)), (friend, true));
+        // Read, with nobody in it, they are put down.
+        leonida_tick();
+        assert_eq!((carrier(somebody), is_held(somebody)), (0, false));
+        crate::coop::leave_lobby_and_queue_despawns();
+    }
+
+    #[test]
+    fn an_update_without_the_session_puts_nobody_down() {
+        let test = "hook::leonida_holds_tests::alone_an_update_without_the_session_puts_nobody_down";
+        super::leonida_give_back_tests::alone_in_a_process(test);
     }
 
     /// `LEONIDA_TITLE_EXE`: the title's own program, whose code is compared and not kept.

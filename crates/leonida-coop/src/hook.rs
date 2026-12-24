@@ -42380,13 +42380,20 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         crate::coop::leonida_title_clock_is(ms.unwrap_or(0));
     }
     let mut actions = crate::coop::tick_network_and_peers(&local_frame);
+    // Leonida: another thread had the session for longer than this one waits, and nobody was read. With nobody in it, an update
+    // put down whom a friend carries and forgot who had each address: this one is left out.
+    if crate::coop::leonida_was_not_read() {
+        return;
+    }
     now_in("online: what the players ask of this game");
     crate::guard::keep(&mut actions); // Leonida: what no player may do to another's game.
+    hold_the_sky(base, rvas, &mut actions); // Leonida: not behind the loading screen (`leonida_give_back.rs`).
     take_shared(std::mem::take(&mut actions.shared));
     forget_what_another_has(
         rvas,
         actions.peers.iter_mut().map(|p| (p.peer_id, [&mut p.spawned_ped_ptr, &mut p.spawned_veh_ptr, &mut p.parked_veh_ptr])),
     );
+    hold_the_call(base, rvas, &mut actions, hook_monotonic_ms()); // Leonida: later, if it cannot be now (`leonida_together.rs`).
     remember_own(base, rvas, &actions);
     let tick_dt_s = clamp_coop_tick_dt_s(actions.tick_dt_s);
     // `v4.3.1` (`#1862` / `#1863` Bug #1): Suspend Co-Op entity/vehicle spawning, model streaming
@@ -57251,6 +57258,7 @@ include!("../leonida_pinned.rs");
 include!("../leonida_dress.rs");
 include!("../leonida_taken.rs");
 include!("../leonida_wears.rs");
+include!("../leonida_in_hand.rs");
 include!("../leonida_clothes.rs");
 include!("../leonida_busy.rs");
 include!("../leonida_strides.rs");
