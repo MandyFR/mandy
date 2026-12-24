@@ -60,6 +60,8 @@ const TIME_MENDS: f32 = 0.05;
 const TIME_STRAYS_MS: f32 = 60.0;
 /// Slower than this, in m/s, a way says nothing of a time.
 const TELLS: f32 = 0.3;
+/// And of two places less than so many ms apart the way does not say that it went much faster than the host said.
+const TELLS_FROM_MS: f32 = 25.0;
 /// The speeds are held against the way: of the last dozen words or so. Off by less than this part, they are right. So little
 /// of the way said by them, and they say nothing: something that is moved and has no speed of its own.
 const SPEEDS_KEPT: f32 = 0.93;
@@ -558,6 +560,12 @@ impl TruePath {
             let speed = (3.0 * u2 - 4.0 * u + 1.0) * from[c] + (6.0 * u - 6.0 * u2) * way[c] + (3.0 * u2 - 2.0 * u) * to[c];
             found.vel[c] = if moves { speed / s } else { 0.0 };
         }
+        // (The first word after a hitch has the time of the picture that is over at last, and the next one comes a millisecond
+        // after that: the hand's breadth between the two was gone at 30 m/s, by who braked and nearly stood.)
+        let (speed, most) = (vec3_len(found.vel), 1.5 * va.max(vb) + 1.0);
+        if goes < TELLS_FROM_MS && speed > most {
+            found.vel = vec3_scale(found.vel, most / speed);
+        }
         let turned = shortest_angle_delta_deg(a.yaw_deg, b.yaw_deg);
         let (left, comes) = (self.turning_at(i, turned, goes), self.turning_at(i + 1, turned, goes));
         let yaw = (u3 - 2.0 * u2 + u) * left + (3.0 * u2 - 2.0 * u3) * turned + (u3 - u2) * comes;
@@ -799,6 +807,48 @@ mod tests {
     }
 
     /// The speeds that are said are half as much again as they are, or less, or none at all: it goes as its places do.
+    /// The host's game stands still for a quarter of a second while the car brakes and is about to stand. Its first word after
+    /// that has the time of the picture that is over at last, and the next one, of 30 to 60 ms later, comes a millisecond after
+    /// it. Each way for a picture of this game to fall on that is tried: in the one that fell between the two the car leapt
+    /// ahead, and stood.
+    #[test]
+    fn who_brakes_through_a_hitch_does_not_leap() {
+        let pull = 9.0;
+        let mut worst = (0.0f32, 0u32, 0.0f32);
+        for phase in 0..40u32 {
+            // How fast it goes still as its game goes on.
+            for left in [0.3f32, 0.45, 0.6, 0.9, 1.5, 3.0] {
+                let to_go = |s: f32| { let v = (left - pull * s).max(0.0); (-(left * left - v * v) / (2.0 * pull), v) };
+                let mut path = TruePath::new();
+                // (By the title's time: it does not go on in a hitch, and this PC's does.)
+                let mut words: Vec<(u32, u32, f32)> = (0..20u32).map(|i| (1_000 + 33 * i, 1_000 + 33 * i, -0.033 * (19 - i) as f32 - 0.02)).collect();
+                let hitch = 1_000 + 33 * 19 + 260;
+                words.extend([(hitch, hitch, 0.0), (hitch + 33, hitch + 1, 0.055)]);
+                words.extend((2..14u32).map(|i| (hitch + 33 * i, hitch + 33 * (i - 1), 0.055 + 0.033 * (i - 1) as f32)));
+                let mut words = words.into_iter().map(|(came, stamp_ms, s)| {
+                    let (y, v) = to_go(s);
+                    (came + 20, Place { stamp_ms, pos: [0.0, -y, 0.0], vel: [0.0, v, 0.0], yaw_deg: 0.0 })
+                }).peekable();
+                // (The car goes at the speed that is said for it, as in the title: that is where a leap comes from.)
+                let mut before: Option<(u32, f32)> = None;
+                for ms in (1_100 + phase..2_300).step_by(17) {
+                    while let Some((_, place)) = words.next_if(|w| w.0 <= ms) {
+                        path.hear(place, ms);
+                    }
+                    let Some(is) = path.look(ms, false) else { continue };
+                    let v = is.vel[1];
+                    if let Some((_, was)) = before.filter(|_| ms > 1_400)
+                        && (v - was).abs() > worst.0
+                    {
+                        worst = ((v - was).abs(), phase, left);
+                    }
+                    before = Some((ms, v));
+                }
+            }
+        }
+        assert!(worst.0 < 3.0, "by {} m/s from one picture to the next, looked at from {} ms on, with {} m/s left", worst.0, worst.1, worst.2);
+    }
+
     #[test]
     fn a_speed_that_is_said_wrong_is_seen_through() {
         for part in [1.5f32, 0.6, 0.0] {

@@ -66,13 +66,16 @@ fn step_direct_creation(base: u64, rvas: &RvaTable) {
     note_made_at_once("the application asks the title for none");
     match create_coop_ped_direct(base, rvas, &order) {
         0 => crate::creation::refuse(order.key),
-        ped => crate::creation::made_direct(order.key, ped),
+        ped => {
+            note_made(rvas, ped);
+            crate::creation::made_direct(order.key, ped);
+        }
     }
 }
 
 #[cfg(test)]
 mod leonida_direct_creation_tests {
-    use super::fake_title::{BASE, Did, title};
+    use super::fake_title::{self, BASE, Did, title};
     use super::*;
     use crate::creation::{Order, Poll, Rank};
 
@@ -100,6 +103,54 @@ mod leonida_direct_creation_tests {
         assert_eq!(got, ped);
         let again: Vec<_> = t.did().into_iter().filter(|did| matches!(did, Did::Looks(_) | Did::Joins(_))).collect();
         assert!(again.is_empty(), "{again:?}");
+        crate::creation::clear();
+    }
+
+    /// Has the title make the character of `key`, which nobody takes yet.
+    fn made(t: &fake_title::Title, key: u64) -> u64 {
+        let order = Order { key, model: 0xBEEF, place: [5.0, 0.0, 1.05], heading: 0.0, rank: Rank::Player };
+        assert_eq!(crate::creation::poll(order), Poll::Pending);
+        let mut did = Vec::new();
+        for _ in 0..4 {
+            crate::creation::begin_update();
+            step_direct_creation(BASE, &t.table);
+            did.extend(t.did());
+        }
+        let Some(Did::Joins(ped)) = did.pop() else { panic!("{did:?}") };
+        ped
+    }
+
+    fn takes(t: &fake_title::Title, me: u64, key: u64) -> u64 {
+        spawn_coop_peer_ped(BASE, &t.table, me, key, 0xBEEF, [5.0, 0.0, 1.0], 0.0, 9)
+    }
+
+    /// One that was made is taken an update later at the soonest: the title may be at it still, and it is kept until then.
+    #[test]
+    fn who_was_made_is_taken_once_they_are_all_there() {
+        let mut t = title();
+        t.makes_characters();
+        crate::creation::clear();
+        let me = t.player([0.0; 3]);
+        let friend = made(&t, 0x5151);
+        fake_title::has_state(friend, 0, 12);
+        assert_eq!(takes(&t, me, 0x5151), 0);
+        fake_title::has_state(friend, 12, 12);
+        assert_eq!(takes(&t, me, 0x5151), friend);
+        crate::creation::clear();
+    }
+
+    /// Or it went meanwhile, and a passer-by of this game's own has its address.
+    #[test]
+    fn nobody_is_taken_who_stands_in_the_place_of_who_was_made() {
+        let mut t = title();
+        t.makes_characters();
+        crate::creation::clear();
+        let me = t.player([0.0; 3]);
+        let gone = made(&t, 0x5252);
+        fake_title::renumber(gone);
+        assert_eq!(takes(&t, me, 0x5252), 0);
+        assert!(t.live(gone) && !t.did().contains(&Did::Deleted(gone)), "the passer-by is let be");
+        assert!(crate::creation::queued(), "and another is made");
         crate::creation::clear();
     }
 }
