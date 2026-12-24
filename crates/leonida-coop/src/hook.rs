@@ -47666,21 +47666,15 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             // Pass 1: Update already-tracked slots FIRST (preserving live entities & resetting slots
             // whose `model_hash` changed so Guest respawns the true model!).
             let mut new_incoming: Vec<&crate::coop::WorldSyncEntity> = Vec::new();
+            let place = where_they_are(&ws); // Leonida: (`leonida_numbers.rs`).
             for e in &ents {
-                if let Ok(mut jslots) = COOP_WS_JITTER_SLOTS.try_lock() {
-                    if let Some(je) = jslots.iter_mut().find(|x| x.0 == e.is_veh && x.1 == e.net_id) {
-                        je.2.hear(now_ws_ms32, streets_age_ms, e.pos, e.vel, e.heading_deg);
-                    } else if jslots.len() < max_ws_slots.saturating_mul(2).max(64) {
-                        let mut js = crate::coop::StreetWay::new();
-                        js.hear(now_ws_ms32, streets_age_ms, e.pos, e.vel, e.heading_deg);
-                        jslots.push((e.is_veh, e.net_id, js));
-                    }
+                if let Ok(mut jslots) = COOP_WS_JITTER_SLOTS.try_lock()
+                    && let Some(way) = way_of(&mut jslots, (e.is_veh, e.net_id), max_ws_slots.saturating_mul(2).max(64))
+                {
+                    way.hear(now_ws_ms32, streets_age_ms, e.pos, e.vel, e.heading_deg);
                 }
                 let is_mission_ent = (e.flags & crate::coop::WORLD_ENT_FLAG_MISSION) != 0;
-                if let Some(slot) = ws
-                    .iter_mut()
-                    .find(|s| s.is_veh == e.is_veh && s.net_id == e.net_id)
-                {
+                if let Some(slot) = place.get(&(e.is_veh, e.net_id)).and_then(|i| ws.get_mut(*i)) {
                     let rx_dt_s = now_ws.saturating_duration_since(slot.last_rx_instant).as_secs_f32();
                     let disp_horiz = (e.pos[0] - slot.target_pos[0]).hypot(e.pos[1] - slot.target_pos[1]);
                     slot.last_disp_speed = if rx_dt_s >= 0.016 && rx_dt_s <= 1.2 {
@@ -48559,10 +48553,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     crate::coop::leonida_street_body_is(slot.net_id, at, flies); // For the log.
                 }
                 let jitter_sample = COOP_WS_JITTER_SLOTS.try_lock().ok().filter(|_| path.is_none()).and_then(|mut jslots| {
-                    jslots
-                        .iter_mut()
-                        .find(|x| x.0 == slot.is_veh && x.1 == slot.net_id)
-                        .and_then(|x| x.2.look(now_ws_ms32))
+                    way_known(&mut jslots, (slot.is_veh, slot.net_id)).and_then(|way| way.look(now_ws_ms32)) // Leonida.
                 });
                 let (pred_pos, pred_hdg, pred_vel) = if let Some(is) = path {
                     (is.pos, is.yaw_deg, is.vel)
@@ -57281,6 +57272,7 @@ include!("../leonida_wears.rs");
 include!("../leonida_clothes.rs");
 include!("../leonida_busy.rs");
 include!("../leonida_strides.rs");
+include!("../leonida_numbers.rs");
 #[cfg(test)]
 include!("../leonida_fake_title.rs");
 include!("../leonida_fake_fires.rs");
