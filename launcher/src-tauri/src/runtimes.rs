@@ -425,7 +425,7 @@ pub(crate) fn hash(source: impl Read) -> Result<String> {
 }
 
 /// The SHA-256 of what `source` gives, in lowercase hex; more than `limit` bytes is an error.
-fn hash_up_to(source: impl Read, limit: u64) -> Result<String> {
+pub(crate) fn hash_up_to(source: impl Read, limit: u64) -> Result<String> {
     let mut hash = Sha256::new();
     std::io::copy(&mut source.take(limit + 1), &mut hash).and_then(|bytes| {
         if bytes > limit {
@@ -544,7 +544,7 @@ pub(crate) fn fetch<F: Write + Seek>(
 }
 
 /// `fetch` with at most `limit` bytes.
-fn fetch_up_to<F: Write + Seek>(
+pub(crate) fn fetch_up_to<F: Write + Seek>(
     client: &Client,
     url: &str,
     name: &str,

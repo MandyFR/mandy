@@ -12,6 +12,8 @@ mod linux;
 mod mods;
 mod pcsetup;
 mod process;
+#[cfg(target_os = "linux")]
+mod proton_setup;
 mod runtimes;
 mod selfinstall;
 mod settings;

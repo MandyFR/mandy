@@ -1,4 +1,4 @@
-# Mandy Launcher — Linux Guide (Fedora)
+# Mandy Launcher — Linux Guide
 
 This branch adds a native Linux build of the **Mandy Launcher** (Tauri 2 + Svelte) that runs `leonida.exe` and Grand Theft Auto VI via **`umu-run`**, **Proton**, or **Wine** with `vkd3d-proton`.
 
@@ -8,21 +8,32 @@ This branch adds a native Linux build of the **Mandy Launcher** (Tauri 2 + Svelt
 | ----------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **Windows pagefile** (`System Managed`)         | **Linux swap & virtual memory** (`/proc/meminfo` + `/proc/swaps`: zram + disk swap). One-click fix creates a persistent `/var/swap/mandy.swap` via `pkexec` using `btrfs filesystem mkswapfile` on Btrfs (Fedora default) or `fallocate`/`mkswap` on ext4/xfs. |
 | **Virtual memory address space**                | **`vm.max_map_count`** (`/proc/sys/vm/max_map_count`, ≥ `1048576`). One-click fix writes `/etc/sysctl.d/99-mandy-max-map-count.conf` and applies `sysctl -w` via `pkexec`.                                                                                     |
-| **Direct3D 12 Agility SDK / native runtime**    | **Proton / Wine + `vkd3d-proton`** (`LEONIDA_AGILITY=0` automatically unless overridden). Checks for Microsoft's native `d3dcompiler_47.dll` in the Wine prefix and installs it with one click (`winetricks -q d3dcompiler_47`).                               |
+| **Direct3D 12 Agility SDK / native runtime**    | **Proton / Wine + `vkd3d-proton`** (`LEONIDA_AGILITY=0` automatically unless overridden). Microsoft's native `d3dcompiler_47.dll` is installed in the Wine prefix by itself.                                                                                   |
 | **Windows GPU preference** (`High performance`) | **Automatic PRIME offload** (`DRI_PRIME=1` for AMD/Intel, `__NV_PRIME_RENDER_OFFLOAD=1` for NVIDIA) on multi-GPU systems.                                                                                                                                      |
 | **NVIDIA shader heap / HAGS**                   | Managed natively by Mesa/RADV (`radv` shader cache) or NVIDIA Linux (`__GL_SHADER_DISK_CACHE=1`).                                                                                                                                                              |
 | **Desktop & Start menu `.lnk` shortcuts**       | **FreeDesktop `.desktop` entries** (`~/.local/share/applications/Mandy.desktop` and `~/Desktop/Mandy.desktop`) with the launcher PNG icon in `~/.local/share/icons/hicolor/256x256/apps/`.                                                                     |
 | **Path & process handling**                     | Automatic Linux ↔ Wine `Z:\...` path conversion for CLI args, `LEONIDA_*` variables, and `zip-logs`; process-group (`setpgid`) cleanup on Stop.                                                                                                                |
 
-## Prerequisites on Fedora
+## What the launcher sets up by itself
+
+Before PLAY and Prepare Shaders (`src-tauri/src/proton_setup.rs`), each step only when it is needed:
+
+1. **Proton**: the newest build found in Steam's folders, or the one chosen in Settings. With none, GE-Proton is downloaded to `~/.local/share/mandy/compat` (about 600 MB, checked by SHA-256).
+2. **umu-launcher**: the PC's own, else downloaded to the same folder. It needs Python 3; without it Proton is run directly.
+3. **The Wine prefix**, in the launcher's own folder (`~/.config/app.mandy.launcher/prefix`), made again for another Proton build. Its log is `logs/proton-setup.log`.
+4. **Microsoft's `d3dcompiler_47.dll`** in that prefix: with Wine's own, the world is black.
+
+On every start, folders outside the home folder (a game on another drive) are shared with the Steam runtime's container. On NVIDIA cards vkd3d-proton gets `VKD3D_CONFIG=no_descriptor_heap,single_queue` and `VKD3D_DISABLE_EXTENSIONS=VK_NV_raw_access_chains`, against GPU faults seen on an RTX 3060; set either variable in the advanced options to replace it.
+
+## Building on Fedora
 
 ```sh
 # Build dependencies (Tauri 2 + GTK3 + WebKitGTK 4.1)
 sudo dnf install webkit2gtk4.1-devel gtk3-devel libsoup3-devel openssl-devel \
   clang gcc-c++ nodejs pnpm
 
-# Runtime tools for launching the game
-sudo dnf install umu-launcher winetricks gamemode vulkan-tools
+# Optional: the launcher downloads umu-launcher itself when it is missing
+sudo dnf install umu-launcher gamemode vulkan-tools
 # (Optional: Wine if not using umu-run / Steam Proton)
 sudo dnf install wine
 ```
@@ -53,6 +64,6 @@ pnpm tauri dev
 
 ## Troubleshooting
 
-- **Black world/models in game**: Run the **Native `d3dcompiler_47.dll`** fix in **PC Setup** (runs `winetricks -q d3dcompiler_47` into your Wine prefix).
+- **Black world/models in game**: Run the **Native `d3dcompiler_47.dll`** fix in **PC Setup**.
 - **Blank or flickering launcher window on NVIDIA + Wayland**: Start the launcher with `WEBKIT_DISABLE_DMABUF_RENDERER=1 ./Mandy`.
 - **Advanced Linux environment variables**: Under **Settings → Advanced → Additional options**, you can pass `VKD3D_*`, `PROTON_*`, `WINE*`, `DXVK_*`, `RADV_*`, `MESA_*`, `AMD_*`, `DRI_PRIME`, `MANGOHUD*`, `__GL_*`, and `__NV_*` alongside `LEONIDA_*` variables.

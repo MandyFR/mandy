@@ -128,7 +128,7 @@ pub fn effective_wine_prefix(config: &Config, base: &Path) -> PathBuf {
     }
 }
 
-fn is_executable_file(path: &Path) -> bool {
+pub fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = fs::metadata(path) else {
         return false;
     };
@@ -145,6 +145,7 @@ pub fn is_valid_proton_dir(dir: &Path) -> bool {
 /// Searches standard Steam, Flatpak Steam, and system compatibility-tool directories for Proton installations.
 pub fn find_proton_dirs() -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = vec![PathBuf::from("/usr/share/steam/compatibilitytools.d")];
+    roots.extend(crate::proton_setup::compat_dir());
     if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
         roots.extend([
             home.join(".local/share/Steam/compatibilitytools.d"),
@@ -305,6 +306,16 @@ fn steam_client_install_path() -> PathBuf {
     PathBuf::from("/tmp")
 }
 
+/// umu-launcher: the PC's own, else the one the launcher downloaded.
+pub fn umu_run() -> Option<PathBuf> {
+    which("umu-run").or_else(crate::proton_setup::own_umu)
+}
+
+/// Whether there is a Proton build to use: the one chosen in Settings, or one found on this PC.
+pub fn has_proton(config: &Config) -> bool {
+    proton_dir_from_override(&config.paths.proton_path).is_some() || !find_proton_dirs().is_empty()
+}
+
 /// Detects the active compatibility runner according to `config.launch.linux_runner` and `config.paths.proton_path`.
 pub fn detect_runner(config: &Config) -> Option<DetectedRunner> {
     let custom = &config.paths.proton_path;
@@ -353,14 +364,14 @@ pub fn detect_runner(config: &Config) -> Option<DetectedRunner> {
     };
 
     match config.launch.linux_runner.as_str() {
-        "umu" => which("umu-run").map(|umu| make_umu(umu, first_proton)),
+        "umu" => umu_run().map(|umu| make_umu(umu, first_proton)),
         "proton" => first_proton.map(make_proton),
         "wine" => wine_bin_from_override(custom)
             .or_else(|| which("wine"))
             .or_else(|| which("wine64"))
             .map(make_wine),
         _ => {
-            if let Some(umu) = which("umu-run") {
+            if let Some(umu) = umu_run() {
                 return Some(make_umu(umu, first_proton));
             }
             if let Some(proton) = first_proton {
@@ -436,45 +447,53 @@ fn proton_version_label(proton_dir: &Path) -> Option<String> {
     (!label.is_empty()).then(|| label.to_owned())
 }
 
-/// Returns true when a Proton/umu prefix is missing `vkd3d-proton` (`d3d12core.dll`) or was
-/// initialized by a different Proton build than the one currently selected.
-fn prefix_needs_sync(runner: &DetectedRunner, prefix: &Path) -> bool {
-    if runner.kind == RunnerKind::Wine {
-        return false;
-    }
-    let has_vkd3d = prefix
-        .join("drive_c/windows/system32/d3d12core.dll")
-        .is_file()
-        || prefix
-            .join("pfx/drive_c/windows/system32/d3d12core.dll")
-            .is_file();
-    if !has_vkd3d {
-        return true;
-    }
-    if let Some(expected) = runner.proton_dir.as_deref().and_then(proton_version_label) {
-        let actual = [prefix.join("version"), prefix.join("pfx/version")]
-            .into_iter()
-            .find_map(|p| fs::read_to_string(p).ok().map(|s| s.trim().to_owned()))
-            .filter(|s| !s.is_empty());
-        if actual.as_deref() != Some(expected.as_str()) {
-            return true;
-        }
-    }
-    false
+/// The file in a prefix that says which Proton build last set it up. Proton's own `version` file cannot: it holds the
+/// prefix format (`11.0-100`), which builds share, not the build.
+const SETUP_MARK: &str = ".mandy-proton";
+
+/// What [`SETUP_MARK`] holds for `runner`: the build's folder and its version, as an update may keep the folder.
+fn setup_mark(runner: &DetectedRunner) -> String {
+    let dir = runner.proton_dir.as_deref();
+    format!(
+        "{}\n{}\n",
+        dir.map(|d| fs::canonicalize(d).unwrap_or_else(|_| d.to_owned()).display().to_string()).unwrap_or_default(),
+        dir.and_then(proton_version_label).unwrap_or_default()
+    )
 }
 
-/// Ensures a fresh or upgraded Proton/umu prefix has DXVK and vkd3d-proton DLLs copied into
-/// `system32` before launching via `runinprefix` (which skips Proton's automatic `setup_prefix` step).
-fn ensure_proton_prefix_initialized(runner: &DetectedRunner, prefix: &Path) {
-    if !prefix_needs_sync(runner, prefix) {
-        return;
-    }
+/// Whether `prefix` is still to be made, or was last set up by another Proton build than `runner`'s.
+pub fn prefix_needs_sync(runner: &DetectedRunner, prefix: &Path) -> bool {
+    !prefix_is_ready(runner, prefix)
+        || (runner.kind != RunnerKind::Wine
+            && fs::read_to_string(prefix.join(SETUP_MARK)).ok() != Some(setup_mark(runner)))
+}
+
+/// Notes that `runner` set `prefix` up ([`prefix_needs_sync`]).
+pub fn mark_prefix(runner: &DetectedRunner, prefix: &Path) -> Result<()> {
+    fs::write(prefix.join(SETUP_MARK), setup_mark(runner)).context("Writing in the Wine prefix")
+}
+
+/// The `drive_c` of a prefix: umu-run's and Wine's are the folder itself, Proton's is in `pfx`.
+pub fn drive_c(prefix: &Path) -> Option<PathBuf> {
+    [prefix.join("drive_c"), prefix.join("pfx/drive_c")].into_iter().find(|dir| dir.is_dir())
+}
+
+/// Whether leonida.exe can start in `prefix`: made, with vkd3d-proton in it when Proton runs it.
+pub fn prefix_is_ready(runner: &DetectedRunner, prefix: &Path) -> bool {
+    drive_c(prefix).is_some_and(|c| {
+        c.join("windows/system32").is_dir()
+            && (runner.kind == RunnerKind::Wine || c.join("windows/system32/d3d12core.dll").is_file())
+    })
+}
+
+/// The command that makes `prefix`, or brings it to the runner's version: Proton copies DXVK, vkd3d-proton and, on an
+/// NVIDIA card, NVAPI and NGX into it. `runinprefix`, which starts the game, leaves that step out.
+pub fn prefix_command(runner: &DetectedRunner, prefix: &Path) -> Command {
     let mut init = Command::new(&runner.binary);
+    init.env("WINEDEBUG", "-all");
     match runner.kind {
         RunnerKind::Umu => {
-            init.env("WINEPREFIX", prefix)
-                .env("GAMEID", "0")
-                .env_remove("PROTON_VERB");
+            init.env("WINEPREFIX", prefix).env("GAMEID", "0").env_remove("PROTON_VERB");
             if let Some(dir) = &runner.proton_dir {
                 init.env("PROTONPATH", dir);
             }
@@ -482,19 +501,44 @@ fn ensure_proton_prefix_initialized(runner: &DetectedRunner, prefix: &Path) {
         }
         RunnerKind::Proton => {
             init.env("STEAM_COMPAT_DATA_PATH", prefix)
-                .env(
-                    "STEAM_COMPAT_CLIENT_INSTALL_PATH",
-                    steam_client_install_path(),
-                )
-                .args(["waitforexitandrun", "/bin/true"]);
+                .env("STEAM_COMPAT_CLIENT_INSTALL_PATH", steam_client_install_path())
+                .args(["waitforexitandrun", "wineboot"]);
         }
-        RunnerKind::Wine => return,
+        RunnerKind::Wine => {
+            // No Mono or Gecko question: nothing here uses them.
+            init.env("WINEPREFIX", prefix)
+                .env("WINEDLLOVERRIDES", "mscoree,mshtml=")
+                .args(["wineboot", "-u"]);
+        }
     }
-    let _ = init
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    init
+}
+
+/// vkd3d-proton's options for NVIDIA cards. Its use of `VK_EXT_descriptor_heap` and `VK_NV_raw_access_chains`, and
+/// compute on a queue of its own, end in GPU faults (Xid 13, 31 and 109: the game stops on 0x887A0005) in this title on
+/// an RTX 3060 with driver 620.85.02. A value the player sets, in the environment or in the advanced options, replaces
+/// these.
+const NVIDIA_VKD3D_CONFIG: &str = "no_descriptor_heap,single_queue";
+const NVIDIA_VKD3D_DISABLE_EXTENSIONS: &str = "VK_NV_raw_access_chains";
+
+/// The folders to share with the Steam runtime's container, which sees the home folder but not other drives: those of
+/// `dirs` that exist outside `home`, after what the player already shares.
+fn container_shares(existing: Option<&str>, home: Option<&Path>, dirs: &[&Path]) -> Option<String> {
+    let outside: Vec<String> = dirs
+        .iter()
+        .filter(|dir| dir.is_absolute() && dir.is_dir() && !home.is_some_and(|home| dir.starts_with(home)))
+        .map(|dir| dir.to_string_lossy().into_owned())
+        // The list is split at colons: such a path cannot be named in it.
+        .filter(|dir| !dir.contains(':'))
+        .collect();
+    let outside: Vec<&str> = outside.iter().map(String::as_str).collect();
+    let mut shares: Vec<&str> = existing.unwrap_or("").split(':').filter(|s| !s.is_empty()).collect();
+    for dir in outside {
+        if !shares.contains(&dir) {
+            shares.push(dir);
+        }
+    }
+    (!shares.is_empty()).then(|| shares.join(":"))
 }
 
 /// Wraps a Windows executable (`exe`, e.g. `leonida.exe`) into a Linux `Command` using `umu-run`, `proton`, or `wine`,
@@ -512,9 +556,12 @@ pub fn wrap_windows_command(
         "No Linux compatibility runner found (install umu-launcher, Steam Proton, or Wine).",
     )?;
     let prefix = effective_wine_prefix(config, base);
-    fs::create_dir_all(&prefix)
-        .with_context(|| format!("Creating Wine prefix {}", prefix.display()))?;
-    ensure_proton_prefix_initialized(&runner, &prefix);
+    // Made by `proton_setup::ensure_ready` before PLAY and the shader preparation. The questions the launcher asks
+    // leonida.exe in between come here too, and must not start a download or a set-up of their own.
+    ensure!(
+        prefix_is_ready(&runner, &prefix),
+        "Proton is not set up yet: PLAY or Prepare Shaders does it."
+    );
 
     let use_gamemode = config
         .launch
@@ -617,6 +664,7 @@ pub fn wrap_windows_command(
     let merged_overrides = merge_env_tokens(base_overrides.as_deref(), dll_tokens, ';');
     cmd.env("WINEDLLOVERRIDES", merged_overrides);
 
+    let vkd3d_chosen = vkd3d_override.is_some() || std::env::var_os("VKD3D_CONFIG").is_some();
     if diagnostic {
         let base_vkd3d = vkd3d_override.or_else(|| std::env::var("VKD3D_CONFIG").ok());
         let merged_vkd3d = merge_env_tokens(base_vkd3d.as_deref(), &["fault"], ',');
@@ -624,6 +672,19 @@ pub fn wrap_windows_command(
         cmd.env("VKD3D_DEBUG", "err");
     } else if let Some(vkd3d) = vkd3d_override {
         cmd.env("VKD3D_CONFIG", vkd3d);
+    }
+
+    if runner.kind == RunnerKind::Umu {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let paths = &config.paths;
+        let shares = container_shares(
+            std::env::var("PRESSURE_VESSEL_FILESYSTEMS_RW").ok().as_deref(),
+            home.as_deref(),
+            &[&paths.game_dir, root, &paths.data_dir, &paths.cache_dir, &paths.shader_replace, &prefix],
+        );
+        if let Some(shares) = shares {
+            cmd.env("PRESSURE_VESSEL_FILESYSTEMS_RW", shares);
+        }
     }
 
     // GPU offload / NVIDIA shader cache defaults
@@ -643,6 +704,17 @@ pub fn wrap_windows_command(
             }
         }
         if primary.vendor == 0x10de {
+            if !vkd3d_chosen {
+                cmd.env(
+                    "VKD3D_CONFIG",
+                    if diagnostic { format!("{NVIDIA_VKD3D_CONFIG},fault") } else { NVIDIA_VKD3D_CONFIG.to_owned() },
+                );
+            }
+            if std::env::var_os("VKD3D_DISABLE_EXTENSIONS").is_none()
+                && !envs.iter().any(|(key, _)| key == "VKD3D_DISABLE_EXTENSIONS")
+            {
+                cmd.env("VKD3D_DISABLE_EXTENSIONS", NVIDIA_VKD3D_DISABLE_EXTENSIONS);
+            }
             cmd.env("__GL_SHADER_DISK_CACHE", "1");
             cmd.env("__GL_SHADER_DISK_CACHE_SKIP_CLEANUP", "1");
         }
@@ -1240,49 +1312,6 @@ pub fn check_d3dcompiler_47(prefix: &Path) -> D3dCompilerState {
     D3dCompilerState::StubOrMissing
 }
 
-/// Installs Microsoft's native `d3dcompiler_47.dll` into `prefix` via `winetricks -q d3dcompiler_47`.
-pub fn install_d3dcompiler_47(prefix: &Path, runner: Option<&DetectedRunner>) -> Result<String> {
-    let winetricks = which("winetricks")
-        .context("winetricks is not installed (on Fedora: sudo dnf install winetricks)")?;
-    let actual_prefix = if prefix.join("pfx/drive_c").is_dir() && !prefix.join("drive_c").is_dir() {
-        prefix.join("pfx")
-    } else {
-        prefix.to_owned()
-    };
-    fs::create_dir_all(&actual_prefix)?;
-
-    let mut cmd = Command::new(winetricks);
-    cmd.env("WINEPREFIX", &actual_prefix);
-    if let Some(r) = runner {
-        match r.kind {
-            RunnerKind::Proton | RunnerKind::Umu => {
-                if let Some(pdir) = &r.proton_dir {
-                    let wine = pdir.join("files/bin/wine");
-                    let wine64 = pdir.join("files/bin/wine64");
-                    if is_executable_file(&wine) {
-                        cmd.env("WINE", wine);
-                    } else if is_executable_file(&wine64) {
-                        cmd.env("WINE", wine64);
-                    }
-                }
-            }
-            RunnerKind::Wine => {
-                cmd.env("WINE", &r.binary);
-            }
-        }
-    }
-    cmd.args(["-q", "d3dcompiler_47"]);
-    let out = cmd
-        .stdin(Stdio::null())
-        .output()
-        .context("Starting winetricks d3dcompiler_47")?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        bail!("winetricks d3dcompiler_47 failed: {}", stderr.trim());
-    }
-    Ok("Installed native d3dcompiler_47.dll into the Wine prefix.".to_owned())
-}
-
 // ---------------------------------------------------------------------------
 // Desktop, Filesystem & Drive helpers
 // ---------------------------------------------------------------------------
@@ -1450,6 +1479,57 @@ mod tests {
         );
         assert_eq!(from_wine_path("z:/tmp/a"), PathBuf::from("/tmp/a"));
         assert_eq!(from_wine_path(r"Z:\"), PathBuf::from("/"));
+    }
+
+    #[test]
+    fn folders_outside_home_are_shared_with_the_container_once() {
+        let home = tempfile::tempdir().unwrap();
+        let drive = tempfile::tempdir().unwrap();
+        let game = drive.path().join("Game");
+        fs::create_dir(&game).unwrap();
+        let text = game.to_string_lossy().into_owned();
+        let missing = drive.path().join("missing");
+        assert_eq!(
+            container_shares(None, Some(home.path()), &[&game, home.path(), &missing, Path::new(""), &game]),
+            Some(text.clone())
+        );
+        assert_eq!(
+            container_shares(Some("/data"), Some(home.path()), &[&game]),
+            Some(format!("/data:{text}"))
+        );
+        assert_eq!(container_shares(None, Some(home.path()), &[home.path()]), None);
+    }
+
+    #[test]
+    fn a_proton_prefix_is_ready_only_with_vkd3d_proton_in_it() {
+        let prefix = tempfile::tempdir().unwrap();
+        let mut runner = DetectedRunner {
+            kind: RunnerKind::Umu,
+            binary: PathBuf::from("umu-run"),
+            proton_dir: None,
+            label: String::new(),
+        };
+        assert!(!prefix_is_ready(&runner, prefix.path()));
+        let system32 = prefix.path().join("drive_c/windows/system32");
+        fs::create_dir_all(&system32).unwrap();
+        assert!(!prefix_is_ready(&runner, prefix.path()));
+        assert!(prefix_needs_sync(&runner, prefix.path()));
+        fs::write(system32.join("d3d12core.dll"), b"dll").unwrap();
+        assert!(prefix_is_ready(&runner, prefix.path()));
+        assert!(prefix_needs_sync(&runner, prefix.path()), "nothing says which build made it");
+        mark_prefix(&runner, prefix.path()).unwrap();
+        assert!(!prefix_needs_sync(&runner, prefix.path()));
+        // The same folder, updated in place.
+        let build = tempfile::tempdir().unwrap();
+        fs::write(build.path().join("version"), "1 GE-Proton11-16").unwrap();
+        runner.proton_dir = Some(build.path().to_owned());
+        mark_prefix(&runner, prefix.path()).unwrap();
+        assert!(!prefix_needs_sync(&runner, prefix.path()));
+        fs::write(build.path().join("version"), "2 GE-Proton11-19").unwrap();
+        assert!(prefix_needs_sync(&runner, prefix.path()));
+        fs::remove_file(system32.join("d3d12core.dll")).unwrap();
+        runner.kind = RunnerKind::Wine;
+        assert!(prefix_is_ready(&runner, prefix.path()));
     }
 
     #[test]
@@ -1635,33 +1715,4 @@ GPU1:
         );
     }
 
-    #[test]
-    fn prefix_sync_triggers_on_missing_vkd3d_or_proton_version_change() {
-        let temp = tempfile::tempdir().unwrap();
-        let proton_dir = temp.path().join("GE-Proton11-19-x86_64");
-        let prefix = temp.path().join("prefix");
-        let sys32 = prefix.join("drive_c/windows/system32");
-        fs::create_dir_all(&proton_dir).unwrap();
-        fs::create_dir_all(&sys32).unwrap();
-        fs::write(proton_dir.join("version"), "1797275376 GE-Proton11-19\n").unwrap();
-
-        let runner = DetectedRunner {
-            kind: RunnerKind::Umu,
-            binary: PathBuf::from("umu-run"),
-            proton_dir: Some(proton_dir),
-            label: "umu-run (GE-Proton11-19-x86_64)".into(),
-        };
-
-        assert!(prefix_needs_sync(&runner, &prefix), "missing d3d12core.dll");
-
-        fs::write(sys32.join("d3d12core.dll"), b"dll").unwrap();
-        fs::write(prefix.join("version"), "GE-Proton11-9\n").unwrap();
-        assert!(prefix_needs_sync(&runner, &prefix), "stale Proton version");
-
-        fs::write(prefix.join("version"), "GE-Proton11-19\n").unwrap();
-        assert!(
-            !prefix_needs_sync(&runner, &prefix),
-            "matching Proton version"
-        );
-    }
 }

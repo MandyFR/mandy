@@ -1578,6 +1578,16 @@ impl Runner {
             }
         };
         #[cfg(target_os = "linux")]
+        {
+            let runner = crate::proton_setup::ensure_ready(
+                config,
+                base,
+                &mut |step| output.message(step),
+                &|| self.active.lock().unwrap().cancelled,
+            )?;
+            output.note(format!("Linux: {}", runner.label));
+        }
+        #[cfg(target_os = "linux")]
         let mut first = wrap_prepared(&first, config, base, root, &[], diagnostic)?;
         #[cfg(target_os = "linux")]
         first.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -3898,6 +3908,35 @@ mod launcher_contract {
 
 /// How a run's end is told (`run_end`) and where its precompile ends (`precompile_end`, `first_start_note`): rules
 /// a test in the module above does not reach.
+/// The launcher's own run of leonida.exe under Proton, without its window: the config of the launcher folder
+/// MANDY_TEST_BASE, for MANDY_TEST_KIND (`play` or `shaders`). Its output goes to this test's.
+#[cfg(all(test, target_os = "linux"))]
+mod real_run {
+    use super::*;
+
+    #[test]
+    #[ignore = "starts leonida.exe with the player's game; set MANDY_TEST_BASE and MANDY_TEST_KIND"]
+    fn leonida_runs_as_the_launcher_starts_it() {
+        let base = PathBuf::from(std::env::var_os("MANDY_TEST_BASE").unwrap());
+        let config = Config::load(&base).unwrap();
+        config.validate().unwrap();
+        crate::proton_setup::ensure_ready(&config, &base, &mut |s| println!("{s}"), &|| false).unwrap();
+        let root = runtime_dir(&config.paths.leonida_exe).unwrap();
+        let kind = if std::env::var("MANDY_TEST_KIND").unwrap() == "play" { Kind::Play } else { Kind::Shaders };
+        let mut first = prepare_command(&config, &root, kind).unwrap();
+        if kind == Kind::Shaders {
+            shader_args(&mut first, &config);
+        }
+        let mut run = wrap_prepared(&first, &config, &base, &root, &[], false).unwrap();
+        for (key, value) in run.get_envs() {
+            println!("env {}={}", key.display(), value.map(|v| v.display().to_string()).unwrap_or("(unset)".into()));
+        }
+        println!("{run:?}");
+        let exit = run.stdin(Stdio::null()).stdout(Stdio::inherit()).stderr(Stdio::inherit()).status().unwrap();
+        assert!(exit.success(), "{exit}");
+    }
+}
+
 #[cfg(all(test, windows))]
 mod run_end_and_precompile_lines {
     use std::os::windows::process::ExitStatusExt;

@@ -762,9 +762,10 @@ fn check_runner(config: &Config) -> Check {
         None => Check::new(
             "runner",
             title,
-            Status::Bad,
-            "No compatibility runner found. Install umu-launcher, Steam Proton, or Wine, or set a custom path in Settings.",
+            Status::Warn,
+            "No Proton on this PC yet. Mandy downloads GE-Proton and umu-launcher by itself before the first start (about 600 MB).",
         )
+        .fix("Set up now", false, false)
         .facts(Some(fact("Not found", [])), expected),
     }
 }
@@ -786,17 +787,17 @@ fn check_d3dcompiler(config: &Config, base: &Path) -> Check {
             "d3dcompiler",
             title,
             Status::Warn,
-            "Wine builtin d3dcompiler_47 stub causes black world/models under vkd3d-proton. Install Microsoft's native DLL via winetricks.",
+            "Wine's own d3dcompiler_47 makes the world and the models black. Mandy installs Microsoft's file before the next start.",
         )
-        .fix("Install via winetricks", false, false)
+        .fix("Set up now", false, false)
         .facts(Some(fact("Wine stub or missing", [])), expected),
         crate::linux::D3dCompilerState::NoPrefix => Check::new(
             "d3dcompiler",
             title,
             Status::Info,
-            "Wine prefix not initialized yet; will be created on first launch or when installing d3dcompiler_47.",
+            "The Wine prefix is not made yet. Mandy makes it before the first start, with Microsoft's file in it.",
         )
-        .fix("Install via winetricks", false, false)
+        .fix("Set up now", false, false)
         .facts(Some(fact("No prefix yet", [])), expected),
     }
 }
@@ -998,10 +999,9 @@ pub fn apply(id: &str, config: &Config, _root: &Path, base: &Path) -> Result<Str
             crate::linux::apply_swap_fix(wanted_gb)
         }
         "maxmap" => crate::linux::apply_max_map_count_fix(),
-        "d3dcompiler" => {
-            let prefix = crate::linux::effective_wine_prefix(config, base);
-            let runner = crate::linux::detect_runner(config);
-            crate::linux::install_d3dcompiler_47(&prefix, runner.as_ref())
+        "runner" | "d3dcompiler" => {
+            let runner = crate::proton_setup::ensure_ready(config, base, &mut |_| {}, &|| false)?;
+            Ok(format!("{} is ready.", runner.label))
         }
         other => bail!("Nothing to apply for {other}"),
     }
