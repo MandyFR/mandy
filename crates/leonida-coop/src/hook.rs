@@ -43908,7 +43908,9 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             if cmd.net_ent_id == 0 || cmd.damage <= 0.0 {
                 continue;
             }
-            let mut target_ped = host_net_entity(base, rvas, cmd.net_ent_id, false)
+            // Leonida: who sits in a car goes by a number of their own (`leonida_riders_harm.rs`).
+            let mut target_ped = the_rider(base, rvas, cmd.net_ent_id)
+                .or_else(|| host_net_entity(base, rvas, cmd.net_ent_id, false))
                 .filter(|&pp| pp != ped)
                 .unwrap_or(0);
             if target_ped == 0 {
@@ -49231,52 +49233,10 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     }
     // `v4.2.6` Guest Synced Vehicle Driver Damage Forwarding & Claim Keepalive:
     if !cutscene_paused && !crate::coop::is_world_sync_authority() {
-        if tick % 6 == 0
-            && let Ok(mut dhp) = COOP_WS_DRIVER_HP.try_lock()
-        {
-            dhp.retain_mut(|(veh_nid, drv_ped, last_hp)| {
-                if *drv_ped <= 0x10000
-                    || !trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, *drv_ped)
-                {
-                    return false;
-                }
-                let dead_now = is_ped_dead_safe(base, rvas, *drv_ped);
-                // Leonida: harm this player did not do is not told, and what is left of them counts from here.
-                if !driver_harm_is_theirs(rvas, *drv_ped, now_mono_ms) {
-                    if let Some((cur_hp, _)) = read_ped_health(base, rvas, *drv_ped) {
-                        *last_hp = cur_hp;
-                    }
-                    return !dead_now;
-                }
-                if let Some((cur_hp, _)) = read_ped_health(base, rvas, *drv_ped) {
-                    let drop = *last_hp - cur_hp;
-                    if (drop >= 1.0 && drop <= 5000.0) || dead_now {
-                        let lethal = cur_hp <= 0.5 || dead_now;
-                        let dmg = if drop >= 1.0 && drop <= 5000.0 {
-                            drop
-                        } else {
-                            last_hp.clamp(1.0, 500.0)
-                        };
-                        let _ = crate::coop::send_world_npc_damage(
-                            *veh_nid ^ 0x4000_0000,
-                            dmg,
-                            weapon_hash,
-                            lethal,
-                        );
-                        *last_hp = cur_hp;
-                        return !lethal;
-                    }
-                    *last_hp = cur_hp;
-                } else if dead_now {
-                    let _ = crate::coop::send_world_npc_damage(
-                        *veh_nid ^ 0x4000_0000,
-                        last_hp.clamp(1.0, 500.0),
-                        weapon_hash,
-                        true,
-                    );
-                    return false;
-                }
-                true
+        // Leonida: and of who sits beside a driver (`leonida_riders_harm.rs`).
+        if tick % 6 == 0 {
+            tell_harm_of_riders(base, rvas, now_mono_ms, |who, harm, lethal| {
+                crate::coop::send_world_npc_damage(who, harm, weapon_hash, lethal)
             });
         }
         if tick % 15 == 0
@@ -57649,6 +57609,7 @@ include!("../leonida_all.rs");
 include!("../leonida_leans.rs");
 include!("../leonida_pins.rs");
 include!("../leonida_drivers.rs");
+include!("../leonida_riders_harm.rs");
 include!("../leonida_shocks.rs");
 include!("../leonida_blows.rs");
 include!("../leonida_holds.rs");

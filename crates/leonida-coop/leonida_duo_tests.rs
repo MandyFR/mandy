@@ -1770,7 +1770,7 @@ fn the_fires_of_a_player_are_known_to_the_others_until_they_go_out() {
 }
 
 /// A player burns for five seconds, on a line that loses one packet of ten: the others know when it begins and when it
-/// ends. Then their line goes while they burn: they do not burn for ever at the others'.
+/// ends. Then their line goes while they burn: they do until the others have them gone.
 #[test]
 fn who_burns_is_known_to_the_others_until_they_do_not() {
     let mut s = Session::new(2, 41);
@@ -1780,7 +1780,7 @@ fn who_burns_is_known_to_the_others_until_they_do_not() {
     let (from, id) = (s.t, s.engines[1].id);
     let burns = |ms: u64| (1_000..6_000).contains(&ms) || ms >= 8_000;
     let mut seen_by: [Vec<(u64, bool)>; 3] = Default::default();
-    for (until, cut) in [(10_000, None), (15_000, Some(1))] {
+    for (until, cut) in [(10_000, None), (32_000, Some(1))] {
         s.cut = cut;
         let ms = from + until - s.t;
         s.run(
@@ -1801,7 +1801,7 @@ fn who_burns_is_known_to_the_others_until_they_do_not() {
         for (when, seen) in [1_000, 6_000, 8_000].into_iter().zip(all) {
             assert!(seen.0 >= when && seen.0 - when < 900, "{when}: {all:?}");
         }
-        assert!((12_000..14_500).contains(&all[3].0), "the line went at 10 s: {all:?}");
+        assert!((29_000..31_500).contains(&all[3].0), "the line went at 10 s: {all:?}");
     }
 }
 
@@ -1842,6 +1842,46 @@ fn what_burns_in_the_streets_is_known_by_the_hosts_word_alone() {
         for ((at, there), when) in all.iter().zip([1_000, 6_000, 8_000]) {
             assert!(*there == burn(when) && (when..when + 900).contains(at), "{when}: {all:?}");
         }
+    }
+}
+
+/// The host has something burn in its streets for eight seconds, and in the middle of it nothing is heard of that for five:
+/// its words of it are lost, its line is down, or its game stands still. The fire is not put out for that at the others',
+/// and lit again; it goes out when it does at the host's.
+#[test]
+fn a_fire_in_the_streets_outlasts_the_hosts_silence() {
+    let mut s = Session::new(1, 53);
+    s.net = FRIENDS;
+    s.frames(&[28.0, 60.0]);
+    s.run(1_000, |i, _| Some(standing(i)), |_, _, _| {});
+    // (How long the word of one thing that burns is, with the envelope of a session.)
+    let word = BurnsPacket { peer_id: 1, at_ms: 0, msg: BurnsMsg::Streets(vec![301]) }.encode().len();
+    for silence in ["words", "line", "game"] {
+        let from = s.t;
+        let silent = move |t: u64| (from + 2_000..from + 7_000).contains(&t);
+        let mut seen: Vec<(u64, Vec<u32>)> = Vec::new();
+        for (until, now) in [(2_000, false), (7_000, true), (12_000, false)] {
+            s.cut = (now && silence == "line").then_some(0);
+            s.loses = (silence == "words").then(|| -> Loses {
+                Box::new(move |i, t, long| i == 0 && silent(t) && (word..word + 40).contains(&long))
+            });
+            let ms = from + until - s.t;
+            s.run(
+                ms,
+                |i, t| {
+                    let stands = i == 0 && silence == "game" && silent(t);
+                    let streets = if i == 0 && t < from + 8_000 { vec![301] } else { Vec::new() };
+                    (!stands).then(|| Me { streets, ..standing(i) })
+                },
+                |i, t, sees| {
+                    if i == 1 && seen.last().map_or(!sees.streets.is_empty(), |l| l.1 != sees.streets) {
+                        seen.push((t - from, sees.streets.clone()));
+                    }
+                },
+            );
+        }
+        assert_eq!(seen.iter().map(|s| s.1.len()).collect::<Vec<_>>(), [1, 0], "{silence}: {seen:?}");
+        assert!(seen[0].0 < 500 && (8_000..8_500).contains(&seen[1].0), "{silence}: {seen:?}");
     }
 }
 
