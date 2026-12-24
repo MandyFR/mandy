@@ -3055,24 +3055,32 @@ pub fn first_person(blake3_hex: &str, base: usize) {
 /// (`leonida_hle::settings::no_vignette`) and it is a build we have it for
 /// (`leonida_game::hooks::NoVignette`): the `jne rel8` over each of the two
 /// exposure profiles' blocks becomes a `jmp rel8`. Every place is compared
-/// before either is written. The option also leaves the composites' permanent
-/// vignette out of their translation (`leonida_shader::emit::vignette`), which
-/// then runs in place of the hand-written ones (`shader_replace`). Call before
-/// the title runs, after the settings are loaded and the replacements opened.
+/// before either is written. The option also takes the permanent vignette and
+/// the dark top, bottom and sides away, where the title makes them
+/// (`crate::dark_edges`); where that cannot be placed, the composites'
+/// vignette is left out of their translation instead
+/// (`leonida_shader::emit::vignette`), which then runs in place of the
+/// hand-written ones (`shader_replace`). Call before the title runs, after the
+/// settings are loaded and the replacements opened.
 pub fn no_vignette(blake3_hex: &str, base: usize) {
-    if !leonida_hle::settings::no_vignette() {
+    let option = leonida_hle::settings::no_vignette();
+    // The permanent vignette and the dark edges, at their source: no program changes.
+    let at_its_source = crate::dark_edges::install(blake3_hex, base, option);
+    if !option {
         return;
     }
-    // The composites' permanent vignette, in the translator (before the first translation; on
+    // Else the composites' permanent vignette, in the translator (before the first translation; on
     // every build of the title, the programs being found by their code's shape). Their hand-written
     // programs, which have it too, give way to it. What each one drawn does is said at its first
     // draw (`leonida-gpu` `pipeline/vignette.rs`).
-    leonida_shader::emit::vignette::leave_out(true);
-    tracing::info!(
-        set_aside = %leonida_hle::modules::d3d12x::shader_replace::vignette_set_aside().join(" "),
-        "no_vignette: the final programs are to run translated, without the permanent vignette; the hand-written ones \
-         that have it are set aside"
-    );
+    if !at_its_source {
+        leonida_shader::emit::vignette::leave_out(true);
+        tracing::info!(
+            set_aside = %leonida_hle::modules::d3d12x::shader_replace::vignette_set_aside().join(" "),
+            "no_vignette: the final programs are to run translated, without the permanent vignette; the hand-written \
+             ones that have it are set aside"
+        );
+    }
     let Some(p) = leonida_game::hooks::hooks(blake3_hex).and_then(|h| h.no_vignette.as_ref()) else {
         tracing::warn!("hook: none for this build (vignette while aiming): the no_vignette option does nothing");
         return;
