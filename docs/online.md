@@ -382,7 +382,10 @@ three seconds, but not in a wreck. With an older host a passenger cannot be hurt
 PC has a line `the session's step takes ... ms of an update`: on average and at the worst, and how much of it is making the
 host's cars and people, who sits in the cars, moving them, and the rest (`crates/leonida-coop/leonida_costs.rs`). That the
 title makes characters itself, later in its update, is not in it. To see it without a second game in a full street:
-`test_player --heberge SECRET --scenario rue --modeles FILE` (`crates/leonida-mp/examples/test_player/crowd.rs`).
+`test_player --heberge SECRET --scenario rue --modeles FILE` (`crates/leonida-mp/examples/test_player/crowd.rs`). Or a real
+street: `test_player --invite INVITATION --scenario passager --enregistre FILE` writes down what a real host tells, and
+`--heberge SECRET --rejoue FILE` tells it to a real guest again and again (`tape.rs`). The file stays on the PC and has no name,
+no message, no other player and nothing of the invitation in it.
 
 **Blows, and who goes down by them**: each move of a player's fight is made again by the character that stands for them, by
 the title's own number of it, and so is each move of the host's people around the players, theirs when they are struck among

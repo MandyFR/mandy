@@ -269,9 +269,13 @@ fn ask_once(base: u64, rvas: &RvaTable, goes: &mut Vec<u64>, tick: u64) -> Vec<u
         }
         let Some((_, _, _, place)) = trainer::read_entity_basis_and_pos(e, rvas) else { return false };
         let number = entity_number(rvas, e);
-        let is = if car { standing(base, rvas, e, number) } else { Standing::Whole };
-        // (The title is done with it but for its place in the tables.)
-        if is == Standing::Gone {
+        let is = match car {
+            true => standing(base, rvas, e, number),
+            false if is_at_rest(base, rvas, e) => Standing::Whole,
+            false => Standing::Making,
+        };
+        // (The title is done with it but for its place in the tables; or not yet, and it is not asked for then.)
+        if matches!(is, Standing::Gone | Standing::Making) {
             return false;
         }
         let kind = if car { vehicle_kind(rvas, e).unwrap_or(0) } else { 0 };

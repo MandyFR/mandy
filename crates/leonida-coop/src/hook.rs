@@ -25223,8 +25223,8 @@ fn destroy_ped_deferred_safe(base: u64, rvas: &RvaTable, ped: u64) -> bool {
     if is_ped_destroying_or_missing_ecs_comp(base, rvas, ped) {
         return true;
     }
-    // Leonida: not while the title is not done with them in their seat (`leonida_way_out.rs`).
-    if read_ped_vehicle_ptr(base, rvas, ped).is_some_and(|in_it| !sits_still(base, rvas, ped, in_it)) {
+    // Leonida: not while the title is not done with them (`leonida_whole.rs`), or in their seat (`leonida_way_out.rs`).
+    if !is_at_rest(base, rvas, ped) || read_ped_vehicle_ptr(base, rvas, ped).is_some_and(|in_it| !sits_still(base, rvas, ped, in_it)) {
         is_taken_later(ped, entity_number(rvas, ped));
         return true;
     }
@@ -29301,8 +29301,16 @@ fn destroy_vehicle_safe(base: u64, rvas: &RvaTable, veh: u64) -> bool {
         || (rvas.fn_delete_vehicle_helper == 0 && rvas.fn_destroy_entity == 0)
         || read_current_vehicle(base, rvas) == Some(veh)
         || !trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, veh)
-        || !may_be_taken(base, rvas, veh, entity_number(rvas, veh)) // Leonida: the one gate.
     {
+        return false;
+    }
+    // Leonida: later, while the title is not done with it (`leonida_whole.rs`).
+    if !is_at_rest(base, rvas, veh) {
+        is_taken_later(veh, entity_number(rvas, veh));
+        return true;
+    }
+    // Leonida: the one gate.
+    if !may_be_taken(base, rvas, veh, entity_number(rvas, veh)) {
         return false;
     }
     let _ = call_damage_proof(base, rvas, veh, false);
@@ -31744,6 +31752,7 @@ fn despawn_any_entities(
                 continue;
             }
             count_after_a_jump(1, 0);
+            keep_what_was_asked(rvas, "a vehicle asked away", ptr);
             let _ = call_damage_proof(base, rvas, ptr, false);
             if let Some(del_veh) = delete_veh_helper {
                 // Exact engine `DELETE_VEHICLE` helper: sets pop_type=5, clears seated occupants,
@@ -31773,6 +31782,7 @@ fn despawn_any_entities(
                 continue;
             }
             count_after_a_jump(1, 0);
+            keep_what_was_asked(rvas, "a character asked away", ptr);
             if let Some(dp) = destroy_ped_def {
                 dp(ptr);
             } else if let Some(d) = destroy_fallback {
@@ -48355,7 +48365,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     if trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, slot.ent_ptr) {
                         if slot.outfit_hash != 0
                             && slot.applied_outfit_hash != slot.outfit_hash
-                            // Leonida: not while the title makes them, or takes them away (`leonida_whole.rs`).
+                            // Leonida: not while the title makes them, or takes them away (`leonida_all_there.rs`).
                             && person_is_all_there(base, rvas, slot.ent_ptr, entity_number(rvas, slot.ent_ptr))
                             && ped_has_metaped(base, rvas, slot.ent_ptr)
                         {
@@ -57563,6 +57573,7 @@ include!("../leonida_seats.rs");
 include!("../leonida_way_out.rs");
 include!("../leonida_costs.rs");
 include!("../leonida_jump.rs");
+include!("../leonida_whole.rs");
 include!("../leonida_model.rs");
 include!("../leonida_proxy.rs");
 include!("../leonida_height.rs");
@@ -57613,7 +57624,7 @@ include!("../leonida_riders_harm.rs");
 include!("../leonida_shocks.rs");
 include!("../leonida_blows.rs");
 include!("../leonida_holds.rs");
-include!("../leonida_whole.rs");
+include!("../leonida_all_there.rs");
 include!("../leonida_pinned.rs");
 include!("../leonida_dress.rs");
 include!("../leonida_wears.rs");

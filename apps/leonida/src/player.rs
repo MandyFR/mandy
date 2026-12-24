@@ -71,6 +71,11 @@ pub(crate) mod mem {
         read(address, &mut data).then_some(data)
     }
 
+    pub fn read_u32(address: usize) -> Option<u32> {
+        let mut b = [0u8; 4];
+        read(address, &mut b).then(|| u32::from_le_bytes(b))
+    }
+
     pub fn read_u64(address: usize) -> Option<u64> {
         let mut b = [0u8; 8];
         read(address, &mut b).then(|| u64::from_le_bytes(b))

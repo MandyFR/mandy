@@ -219,6 +219,7 @@ pub(crate) mod fake_title {
     /// A character, as the title does it: by a part it does not look for.
     extern "system" fn delete_ped(ped: u64) {
         assert!(ped_part_of(number(ped)) != 0, "the title marks a part of a character that is not there");
+        assert_ne!(at::<u16>(ped, 0xC0), 0, "the title puts it in the world without its parts: this is where the game ended");
         if !KEEPS.load(Ordering::SeqCst) {
             put(beside(ped), PED_PART + 0x14, 1u32);
         }
@@ -228,11 +229,6 @@ pub(crate) mod fake_title {
     extern "system" fn ped_part_of(number: u32) -> u64 {
         let there = |p: &u64| slot(*p).0 == Kind::Ped && at::<u32>(beside(*p), PARTS_GONE) == 0;
         by_number(number).filter(there).map_or(0, |p| beside(p) + PED_PART as u64)
-    }
-
-    /// Its own part.
-    pub(crate) fn part_of_person(ped: u64) -> u64 {
-        ped_part_of(number(ped))
     }
 
     fn delete_marked(vehicle: u64) {
@@ -417,6 +413,17 @@ pub(crate) mod fake_title {
     pub(crate) fn set_speed_of(entity: u64, to: [f32; 3]) {
         put(entity, SPEED, to);
         has_its_body(entity);
+    }
+
+    /// The state an entity has and the one it is to have; 0: none.
+    pub(crate) fn has_state(entity: u64, has: u16, asked: u16) {
+        put(entity, 0xC0, has);
+        put(entity, 0xC2, asked);
+    }
+
+    /// Of a character: whether it is being put in the world (1), and is there (2).
+    pub(crate) fn set_in_the_world(ped: u64, marks: u8) {
+        put(beside(ped), PED_PART + 0x158, marks);
     }
 
     fn has_its_body(entity: u64) {
@@ -1076,6 +1083,7 @@ pub(crate) mod fake_title {
         table.leonida_set_rva("vehicle_component_of", vehicle_part_of as *const () as u64 - BASE);
         table.leonida_set_rva("door_open_to_side", open_to_side as *const () as u64 - BASE);
         table.leonida_set_rva("train_component_of", train_part_of as *const () as u64 - BASE);
+        table.leonida_set_rva("update_entity_now", 1);
         table.leonida_set_rva("seating_component_of", seating_part_of as *const () as u64 - BASE);
         table
     }
@@ -1334,6 +1342,10 @@ pub(crate) mod fake_title {
         put(entity, 0x30, if kind == Kind::Ped { 3u8 } else { 2 });
         give_number(entity);
         has_its_body(entity);
+        has_state(entity, 12, 12);
+        if kind == Kind::Ped {
+            set_in_the_world(entity, 3);
+        }
         for i in 0..3 {
             put(entity, RIGHT + 0x14 * i, 1.0f32);
         }

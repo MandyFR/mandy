@@ -73,6 +73,8 @@ enum Standing {
     Whole,
     /// The title was asked for it already.
     Going,
+    /// The title is not done making it, or has it change from one state to another (`leonida_whole.rs`): a little later.
+    Making,
     /// Another is there by now, or none, or a wagon of which only the place in the tables is left: not to be touched.
     Gone,
     /// A wagon whose train is not all there: the title could not take it away.
@@ -110,6 +112,9 @@ fn standing(base: u64, rvas: &RvaTable, veh: u64, number: u32) -> Standing {
         Some(_) if on_rails => return Standing::Gone,
         // (The title looks for null there itself, and takes such a vehicle away like another.)
         _ => {}
+    }
+    if !is_at_rest(base, rvas, veh) {
+        return Standing::Making;
     }
     if on_rails && !train_is_whole(base, rvas, parts, veh) {
         let of_no_train = parts.vehicle.is_some() && parts.train.is_some_and(|part_of| part_of(number) <= 0x10000);
@@ -176,7 +181,7 @@ fn asked_already(base: u64, rvas: &RvaTable, veh: u64, number: u32) -> bool {
 /// at once: the vehicle counts as asked for from then on. `number`: the title's number of it when it was seen.
 fn may_be_taken(base: u64, rvas: &RvaTable, veh: u64, number: u32) -> bool {
     match standing(base, rvas, veh, number) {
-        Standing::Gone | Standing::Going => false,
+        Standing::Gone | Standing::Going | Standing::Making => false,
         Standing::Loose => {
             leave_loose_wagon(base, rvas, veh, number);
             false
@@ -211,6 +216,7 @@ fn take_lone_wagon(base: u64, rvas: &RvaTable, veh: u64) {
 /// not taking it away already. The title follows a part of a character there that is gone by then.
 fn can_go_as(base: u64, rvas: &RvaTable, ptr: u64, number: u32) -> bool {
     entity_number(rvas, ptr) == number
+        && is_at_rest(base, rvas, ptr)
         && !(trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, ptr)
             && is_ped_destroying_or_missing_ecs_comp(base, rvas, ptr))
 }
@@ -221,6 +227,11 @@ fn that_can_go(base: u64, rvas: &RvaTable, ptrs: &[u64]) -> Vec<(u64, u32)> {
     let mut goes: Vec<(u64, u32)> = Vec::with_capacity(ptrs.len());
     for &ptr in ptrs {
         let number = entity_number(rvas, ptr);
+        // (What the title is still making is asked for again later, `leonida_way_out.rs`.)
+        if still_stands(base, rvas, ptr, number) && !is_at_rest(base, rvas, ptr) {
+            is_taken_later(ptr, number);
+            continue;
+        }
         let can = if trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, ptr) {
             let is = standing(base, rvas, ptr, number);
             if is == Standing::Loose {

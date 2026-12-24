@@ -69,7 +69,7 @@ fn step_outfits(base: u64, rvas: &RvaTable) {
     let mut dressed = false;
     while let Some(mut one) = waiting.pop_front() {
         let there = one.ped != me && trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, one.ped);
-        // (One the title is still making waits, and nobody is dressed who is being taken away: `leonida_whole.rs`.)
+        // (One the title is still making waits, and nobody is dressed who is being taken away: `leonida_all_there.rs`.)
         let whole = there && person_is_all_there(base, rvas, one.ped, entity_number(rvas, one.ped));
         if !there || whole && !ped_has_metaped(base, rvas, one.ped) {
             let_go(one.state);
