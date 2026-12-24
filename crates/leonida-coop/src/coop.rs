@@ -5238,7 +5238,7 @@ pub fn probe_regions_blocking() -> Vec<RegionProbeInfo> {
         (g, list)
     };
 
-    let sock = match UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(ANY_V4, 0))) {
+    let sock = match UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(any_v4(), 0))) {
         Ok(s) => s,
         Err(_) => return Vec::new(),
     };
@@ -10358,7 +10358,7 @@ fn submit_host_world_sync_inner(
 }
 
 fn udp_route_local_ipv4(target: Ipv4Addr) -> Option<Ipv4Addr> {
-    let sock = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(ANY_V4, 0))).ok()?;
+    let sock = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(any_v4(), 0))).ok()?;
     sock.connect(SocketAddr::V4(SocketAddrV4::new(target, 80)))
         .ok()?;
     if let Ok(SocketAddr::V4(local)) = sock.local_addr() {
@@ -11419,14 +11419,14 @@ pub fn compute_subnet_broadcast_ipv4(ip: Ipv4Addr, prefix_len: u8) -> Option<Ipv
 const LAN_BEACON_MULTICAST_V6: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1);
 
 fn create_lan_beacon_tx_sockets() -> (Option<UdpSocket>, Option<UdpSocket>) {
-    let b4 = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(ANY_V4, 0)))
+    let b4 = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(any_v4(), 0)))
         .ok()
         .inspect(|s| {
             let _ = s.set_nonblocking(true);
             let _ = s.set_broadcast(true);
         });
     let b6 = UdpSocket::bind(SocketAddr::V6(SocketAddrV6::new(
-        ANY_V6,
+        any_v6(),
         0,
         0,
         0,
@@ -11447,8 +11447,8 @@ fn broadcast_lan_beacon_v2(
     bsock6: Option<&UdpSocket>,
     beacon: &[u8; LAN_BEACON_SIZE],
 ) {
-    if cfg!(test) {
-        // The tests stay on this PC (`ANY_V4`).
+    if leonida_is_on_this_pc() {
+        // The tests stay on this PC (`any_v4`).
         if let Some(s4) = bsock4 {
             let _ = s4.send_to(beacon, (Ipv4Addr::LOCALHOST, LAN_BEACON_PORT));
         }
@@ -11539,7 +11539,7 @@ pub fn poll_lan_hosts() -> Vec<LanHostInfo> {
     };
     if disc.rx_socket.is_none()
         && let Ok(sock) = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(
-            ANY_V4,
+            any_v4(),
             LAN_BEACON_PORT,
         )))
     {
@@ -11549,7 +11549,7 @@ pub fn poll_lan_hosts() -> Vec<LanHostInfo> {
     }
     if disc.rx_v6_socket.is_none()
         && let Ok(sock6) = UdpSocket::bind(SocketAddr::V6(SocketAddrV6::new(
-            ANY_V6,
+            any_v6(),
             LAN_BEACON_PORT,
             0,
             0,
@@ -11769,7 +11769,7 @@ fn upnp_map_udp_port(local_ip: Ipv4Addr, port: u16) -> Option<(Ipv4Addr, u16, Ac
     if port == 0 || local_ip.is_loopback() || local_ip.is_unspecified() {
         return None;
     }
-    let sock = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(ANY_V4, 0))).ok()?;
+    let sock = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(any_v4(), 0))).ok()?;
     let _ = sock.set_read_timeout(Some(Duration::from_millis(80)));
     let ssdp_dst = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(239, 255, 255, 250), 1900));
     for st in [
@@ -11883,7 +11883,7 @@ fn natpmp_map_udp_port(gateway: Ipv4Addr, port: u16) -> Option<(Ipv4Addr, u16, A
     if port == 0 || gateway.is_loopback() || gateway.is_unspecified() {
         return None;
     }
-    let sock = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(ANY_V4, 0))).ok()?;
+    let sock = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(any_v4(), 0))).ok()?;
     let _ = sock.set_read_timeout(Some(Duration::from_millis(220)));
     let gw_sa = SocketAddr::V4(SocketAddrV4::new(gateway, 5351));
     let req = encode_natpmp_udp_map_req(port, port, 3600);
@@ -11950,7 +11950,7 @@ fn release_active_nat_mapping_async() {
             internal_port,
         } => {
             if let Ok(sock) =
-                UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(ANY_V4, 0)))
+                UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(any_v4(), 0)))
             {
                 let req = encode_natpmp_udp_map_req(internal_port, 0, 0);
                 let _ = sock.send_to(&req, SocketAddr::V4(SocketAddrV4::new(gateway, 5351)));
@@ -12022,7 +12022,7 @@ fn decode_rfc5389_binding_response(buf: &[u8], expected_txn: [u8; 12]) -> Option
 /// Fast `<200 ms` pure-`std` RFC 5389 public STUN probe against Cloudflare & Google anycast STUN
 /// so external IPv4:port + Cone/Symmetric NAT classification works even without a custom VPS!
 fn probe_public_stun_rfc5389() -> Option<(SocketAddr, u8)> {
-    let sock = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(ANY_V4, 0))).ok()?;
+    let sock = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(any_v4(), 0))).ok()?;
     let local_port = sock.local_addr().ok()?.port();
     let _ = sock.set_read_timeout(Some(Duration::from_millis(60)));
     let servers = ["stun.cloudflare.com:3478", "stun.l.google.com:19302"];
@@ -12102,7 +12102,7 @@ fn spawn_background_nat_waterfall_assist(bind_port: u16) {
                 *g = Some(v6_str);
             }
         }
-        if cfg!(test) || COOP_NAT_ASSIST_GEN.load(Ordering::Acquire) != gen_id {
+        if leonida_is_on_this_pc() || COOP_NAT_ASSIST_GEN.load(Ordering::Acquire) != gen_id {
             return;
         }
         // Tier 2b: UPnP IGD (`800 ms`) -> NAT-PMP (`500 ms`) fallback, only when the player
@@ -12156,7 +12156,7 @@ fn spawn_background_nat_waterfall_assist(bind_port: u16) {
                             internal_port,
                         } => {
                             let req = encode_natpmp_udp_map_req(internal_port, 0, 0);
-                            if let Ok(sock) = UdpSocket::bind((ANY_V4, 0)) {
+                            if let Ok(sock) = UdpSocket::bind((any_v4(), 0)) {
                                 let _ = sock.send_to(&req, SocketAddrV4::new(gateway, 5351));
                             }
                         }
@@ -12519,7 +12519,7 @@ pub fn write_invite_file(stuff_dir: &Path, lan_v4: &str, ipv6: &str) -> Option<P
 /// Detects local routable non-link-local IPv6 address via OS UDP routing lookup (zero packets sent).
 pub fn detect_local_ipv6() -> Option<Ipv6Addr> {
     let sock = UdpSocket::bind(SocketAddr::V6(SocketAddrV6::new(
-        ANY_V6,
+        any_v6(),
         0,
         0,
         0,
@@ -12561,7 +12561,7 @@ fn bind_dual_stack_udp(
     port: u16,
 ) -> Result<(UdpSocket, Option<UdpSocket>, u16, bool), String> {
     match UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(
-        ANY_V4,
+        any_v4(),
         port,
     ))) {
         Ok(sock4) => {
@@ -12569,7 +12569,7 @@ fn bind_dual_stack_udp(
             configure_coop_udp_socket(&sock4);
             let actual_port = sock4.local_addr().map_or(port, |a| a.port());
             if let Ok(sock6) = UdpSocket::bind(SocketAddr::V6(SocketAddrV6::new(
-                ANY_V6,
+                any_v6(),
                 actual_port,
                 0,
                 0,
@@ -12589,7 +12589,7 @@ fn bind_dual_stack_udp(
     }
     // Fallback for IPv6-only machines where `0.0.0.0` bind is unavailable.
     let sock6 = UdpSocket::bind(SocketAddr::V6(SocketAddrV6::new(
-        ANY_V6,
+        any_v6(),
         port,
         0,
         0,
@@ -12990,8 +12990,8 @@ fn resolve_socket_addrs_ordered(
         return Ok((normalized, addrs.clone()));
     }
     let host = host_label_from_normalized(&normalized);
-    if cfg!(test) && host != "localhost" {
-        // The tests stay on this PC (`ANY_V4`).
+    if leonida_is_on_this_pc() && host != "localhost" {
+        // The tests stay on this PC (`any_v4`).
         return Err(format!("DNS lookup failed for '{host}' — check spelling or internet connection"));
     }
     let iter = normalized.to_socket_addrs().map_err(|_| {
@@ -13029,7 +13029,7 @@ fn bind_matched_udp_pair(
     let need_v6 = targets.iter().any(|a| a.is_ipv6());
     let mut last_err: Option<String> = None;
     let sock4 = if need_v4 {
-        match UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(ANY_V4, 0))) {
+        match UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(any_v4(), 0))) {
             Ok(s) => {
                 let _ = s.set_nonblocking(true);
                 Some(s)
@@ -13044,7 +13044,7 @@ fn bind_matched_udp_pair(
     };
     let sock6 = if need_v6 {
         match UdpSocket::bind(SocketAddr::V6(SocketAddrV6::new(
-            ANY_V6,
+            any_v6(),
             0,
             0,
             0,
@@ -13880,7 +13880,7 @@ fn create_room_with_embedded(
         COOP_EMBEDDED_RELAY_PORT.store(port, Ordering::Release);
     }
     let paired_v4_for_v6_relay = if resolved.is_ipv6() {
-        UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(ANY_V4, 0)))
+        UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(any_v4(), 0)))
             .ok()
             .inspect(|s| {
                 let _ = s.set_nonblocking(true);
@@ -14422,7 +14422,7 @@ fn join_room_by_code_with_secret(
     let code_str = room_code.format_string();
     let relay_str = resolved.to_string();
     let paired_v4_for_v6_relay = if resolved.is_ipv6() {
-        UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(ANY_V4, 0)))
+        UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(any_v4(), 0)))
             .ok()
             .inspect(|s| {
                 let _ = s.set_nonblocking(true);
@@ -14658,8 +14658,8 @@ pub fn join_lobby(peer_addr: &str, player_name: &str) -> Result<String, String> 
 
     queue_despawns(leave_lobby());
     let bind_addr = match resolved.ip() {
-        IpAddr::V6(_) => SocketAddr::V6(SocketAddrV6::new(ANY_V6, 0, 0, 0)),
-        IpAddr::V4(_) => SocketAddr::V4(SocketAddrV4::new(ANY_V4, 0)),
+        IpAddr::V6(_) => SocketAddr::V6(SocketAddrV6::new(any_v6(), 0, 0, 0)),
+        IpAddr::V4(_) => SocketAddr::V4(SocketAddrV4::new(any_v4(), 0)),
     };
     let sock = UdpSocket::bind(bind_addr).map_err(|e| format!("UDP client bind failed: {e}"))?;
     let _ = sock.set_nonblocking(true);
@@ -14760,8 +14760,8 @@ pub fn join_dedicated_server(
 
     queue_despawns(leave_lobby());
     let bind_addr = match resolved.ip() {
-        IpAddr::V6(_) => SocketAddr::V6(SocketAddrV6::new(ANY_V6, 0, 0, 0)),
-        IpAddr::V4(_) => SocketAddr::V4(SocketAddrV4::new(ANY_V4, 0)),
+        IpAddr::V6(_) => SocketAddr::V6(SocketAddrV6::new(any_v6(), 0, 0, 0)),
+        IpAddr::V4(_) => SocketAddr::V4(SocketAddrV4::new(any_v4(), 0)),
     };
     let sock = UdpSocket::bind(bind_addr).map_err(|e| format!("UDP client bind failed: {e}"))?;
     let _ = sock.set_nonblocking(true);
@@ -29403,7 +29403,7 @@ mod tests {
         // 3. Busy-port fallback: when requested UDP IPv4 port is already bound by another socket,
         //    `host_lobby_inner` falls back cleanly to a free OS port and reports THAT exact port everywhere!
         let _ = leave_lobby();
-        let blocker = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(ANY_V4, 0)))
+        let blocker = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(any_v4(), 0)))
             .expect("bind busy port blocker");
         let busy_port = blocker.local_addr().unwrap().port();
         let (disp_fallback, actual_fallback) =
