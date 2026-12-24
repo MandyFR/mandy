@@ -2849,6 +2849,7 @@ const HOOKS: &[Hooks] = &[Hooks {
         table: 0x65D_9A20,
         vignette: 0x2E5,
         gradient: [(0x2AF, 9), (0x2BB, 6), (0x2C5, 9), (0x2D1, 6)],
+        asked: [0x765_9A80, 0x765_9B90],
     }),
     letterbox: Some(Load {
         rva: 0x191_493A,
@@ -2976,11 +2977,24 @@ pub struct PictureValues {
     /// The gradient's, as (first index, how many): the colours from top to bottom, their factors, the
     /// colours from left to right, their factors. All are 1 by default, which is no shade.
     pub gradient: [(usize, usize); 4],
+    /// Offsets of the two tables of the vignettes the title is asked for (by its missions and scripts),
+    /// which the settings are made from too: [`PictureValues::ASKED`] entries each, of 0x40 bytes, from
+    /// +0x10.
+    pub asked: [usize; 2],
 }
 
 impl PictureValues {
     /// How many variables the gradient has.
     pub const EDGES: usize = 30;
+    /// How many vignettes a table of those asked for holds.
+    pub const ASKED: usize = 4;
+
+    /// Where each vignette asked for says whether it is on (a u64, not 0) and its strength (an f32), as
+    /// offsets in the image.
+    pub fn asked_for(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let entries = |table: usize| (0..Self::ASKED).map(move |n| table + 0x10 + n * 0x40);
+        self.asked.iter().flat_map(move |&table| entries(table)).map(|entry| (entry + 0x18, entry + 0x30))
+    }
 
     /// The gradient's indices, in order.
     pub fn edges(&self) -> impl Iterator<Item = usize> + '_ {
