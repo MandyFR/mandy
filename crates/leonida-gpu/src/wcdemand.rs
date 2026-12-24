@@ -746,6 +746,10 @@ fn install() {
         if what > 1 || !in_range(at) {
             return EXCEPTION_CONTINUE_SEARCH;
         }
+        // A read of the online engine's down a pointer that may be dead: it is answered « nothing there », and takes no page.
+        if what == 0 && leonida_core::watched::answers_for_itself(r.ExceptionAddress as usize) {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
         let page = at & !(PAGE - 1);
         // No lock is taken: a free giving the same page back at this moment
         // leaves it to fault once more.

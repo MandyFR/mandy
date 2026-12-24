@@ -7533,6 +7533,15 @@ pub(crate) struct Asked {
     /// How long it took to say, in microseconds: all of them, and the one that took longest.
     pub us: f32,
     pub longest_us: f32,
+    /// How many reads found nothing (`reads.rs`): for those nothing was asked. And how many faults that took, some millionths
+    /// of a second each: none where it was known already.
+    pub missed: u32,
+    pub faults: u32,
+    /// How many of all found something that was away for a moment, or is still, and how many of them waited for more than 2 ms;
+    /// and how long it took to know that of those that found nothing, in microseconds, the waiting included.
+    pub away: u32,
+    pub away_long: u32,
+    pub away_us: f32,
 }
 
 impl Asked {
@@ -7542,12 +7551,17 @@ impl Asked {
             to_write: self.to_write + other.to_write,
             us: self.us + other.us,
             longest_us: self.longest_us.max(other.longest_us),
+            missed: self.missed + other.missed,
+            faults: self.faults + other.faults,
+            away: self.away + other.away,
+            away_long: self.away_long + other.away_long,
+            away_us: self.away_us + other.away_us,
         }
     }
 }
 
 impl Asked {
-    pub(crate) const NOTHING: Self = Self { to_read: 0, to_write: 0, us: 0.0, longest_us: 0.0 };
+    pub(crate) const NOTHING: Self = Self { to_read: 0, to_write: 0, us: 0.0, longest_us: 0.0, missed: 0, faults: 0, away: 0, away_long: 0, away_us: 0.0 };
 }
 
 // (Plain numbers, with nothing to do at the end of a thread, as below.)
@@ -7556,6 +7570,20 @@ thread_local!(static ASKED: std::cell::Cell<Asked> = const { std::cell::Cell::ne
 /// Leonida: what this thread asked since the last call.
 pub(crate) fn take_asked() -> Asked {
     ASKED.take()
+}
+
+/// Leonida: a read of this thread found nothing, by so many faults (`reads.rs`).
+#[cold]
+pub(crate) fn count_missed(faults: u32) {
+    ASKED.set(ASKED.get().and(Asked { missed: 1, faults, ..Asked::NOTHING }));
+}
+
+/// Leonida: a read of this thread found nothing at first, and it took so long to know whether that was only `away` (`reads.rs`).
+#[cold]
+pub(crate) fn count_away(away: bool, took: std::time::Duration) {
+    let away_us = took.as_secs_f32() * 1_000_000.0;
+    let away_long = u32::from(away && away_us > 2_000.0);
+    ASKED.set(ASKED.get().and(Asked { away: u32::from(away), away_long, away_us, ..Asked::NOTHING }));
 }
 
 /// Called once per title main tick to advance tiered volatile page-cache TTLs without flushing
@@ -7670,7 +7698,7 @@ fn query_page_cached(cur: usize, need_write: bool) -> Option<(usize, usize)> {
         )
     };
     let us = began.elapsed().as_secs_f32() * 1_000_000.0;
-    ASKED.set(ASKED.get().and(Asked { to_read: u32::from(!need_write), to_write: u32::from(need_write), us, longest_us: us }));
+    ASKED.set(ASKED.get().and(Asked { to_read: u32::from(!need_write), to_write: u32::from(need_write), us, longest_us: us, ..Asked::NOTHING }));
     if n == 0 || mbi.State != MEM_COMMIT || mbi.RegionSize == 0 {
         return None;
     }
@@ -7773,6 +7801,14 @@ pub fn is_writable_range(addr: usize, len: usize) -> bool {
 }
 
 pub fn safe_read<T: Copy>(addr: usize) -> Option<T> {
+    // Leonida: in a session nothing is asked of the system, which takes milliseconds to say (`reads.rs`); so in the two below.
+    if crate::reads::on() {
+        let mut value = std::mem::MaybeUninit::<T>::uninit();
+        // SAFETY: room for one `T`; it is one once all its bytes were taken, as below.
+        return unsafe {
+            crate::reads::copy(value.as_mut_ptr().cast(), addr, size_of::<T>()).then(|| value.assume_init())
+        };
+    }
     if !is_readable_range(addr, size_of::<T>()) {
         return None;
     }
@@ -7791,6 +7827,28 @@ pub fn safe_write<T: Copy>(addr: usize, val: T) -> bool {
 
 /// Page-validated raw byte read (`VirtualQuery` across the entire slice; never faults on bad addresses).
 pub fn safe_read_bytes(addr: usize, dst: &mut [u8]) -> bool {
+    if crate::reads::on() {
+        // SAFETY: room for as many bytes.
+        return unsafe { crate::reads::copy(dst.as_mut_ptr(), addr, dst.len()) };
+    }
+    read_after_asking(addr, dst)
+}
+
+/// Leonida: what the runtime says of memory where a watched read found nothing: whether it was away for a moment only, and is
+/// there now; `None`, it is not back by then (`reads.rs`).
+pub fn leonida_memory_comes_back(asks: crate::reads::ComesBack) {
+    crate::reads::memory_comes_back(asks);
+}
+
+/// Leonida: a watched read, session or none and whatever the switch says, for the runtime's tests of its own fault handlers.
+#[doc(hidden)]
+pub fn leonida_reads_watched(addr: usize, dst: &mut [u8]) -> bool {
+    // SAFETY: room for as many bytes; whatever `addr` is, the read is watched.
+    crate::reads::is_watched() && unsafe { crate::reads::copy(dst.as_mut_ptr(), addr, dst.len()) }
+}
+
+/// Leonida: the way before, with the system asked first.
+pub(crate) fn read_after_asking(addr: usize, dst: &mut [u8]) -> bool {
     if dst.is_empty() || !is_readable_range(addr, dst.len()) {
         return false;
     }
@@ -8453,6 +8511,9 @@ impl FastSafeReader {
 
     #[inline]
     pub fn read<T: Copy>(&mut self, addr: usize) -> Option<T> {
+        if crate::reads::on() {
+            return safe_read(addr); // Leonida.
+        }
         if !self.ensure_readable(addr, size_of::<T>()) {
             return None;
         }

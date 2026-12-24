@@ -23,6 +23,8 @@ anyhow.workspace = true
 tracing.workspace = true
 # Changing the title's code while it runs.
 leonida-loader.workspace = true
+# Which reads answer for their own faults.
+leonida-core.workspace = true
 menyoo-mp-proto = { package = "leonida-mp", path = "../leonida-mp" }
 menyoo-relay = { package = "leonida-mp-relay", path = "../leonida-mp-relay" }
 # The invitation and how it is shown at the door.
@@ -35,6 +37,7 @@ windows-sys = { workspace = true, features = [
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_ProcessStatus",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_System_WindowsProgramming",
 ] }
