@@ -345,7 +345,9 @@ once, however close they come, and the log says of each that it was told, or mad
 those were that the title gives a time to last (steam, smoke, jets of flame): of a grenade's, a bottle's, a rocket's or a
 tank's nobody else heard. Those that one of the host's passers-by makes in a guest's game by themselves are told to nobody:
 the host's game has that passer-by. A friend's are made within 250 m of you, and in the host's game within 500 m, since the
-host's cars are harmed there alone and a guest may be 235 m away.
+host's cars are harmed there alone and a guest may be 235 m away. What nobody did, a pump or a script, the host alone tells
+of: each game has those by itself. The "Explosion" of the F1 menu is its player's. A car of a street that is not shared
+blows up untold.
 Where the players may shoot each other, each is hurt by them on their own PC, by what
 burns there and where they stand, and not on the PC of who threw it: nobody burns in a fire they do not see
 (`crates/leonida-coop/leonida_blasts.rs`; `LEONIDA_ONLINE_BLASTS=0`: as before). A round is still found by who fires it.

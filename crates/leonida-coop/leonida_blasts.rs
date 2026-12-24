@@ -44,6 +44,34 @@ fn may_blast_between_players(
     Some(!by_a_round && (!explodes || told()))
 }
 
+/// The explosions this player asks for in a menu, where and when: the title notes nobody as who made them.
+static ASKED_FOR: Mutex<Vec<([f32; 3], u64)>> = Mutex::new(Vec::new());
+const ASKED_FOR_MS: u64 = 1_000;
+const ASKED_FOR_M: f32 = 1.5;
+
+/// This player has the title make an explosion at `at`, now, as a script does. It is theirs, and nobody else tells of it.
+pub fn leonida_asks_for_a_blast(at: [f32; 3]) {
+    let now_ms = hook_monotonic_ms();
+    let mut all = ASKED_FOR.lock().unwrap_or_else(|e| e.into_inner());
+    all.retain(|a| now_ms.saturating_sub(a.1) < ASKED_FOR_MS);
+    all.push((at, now_ms));
+}
+
+/// Whether the explosion at `at`, seen just now, is one of those; each is one.
+fn was_asked_for(at: [f32; 3], now_ms: u64) -> bool {
+    let mut all = ASKED_FOR.lock().unwrap_or_else(|e| e.into_inner());
+    all.retain(|a| now_ms.saturating_sub(a.1) < ASKED_FOR_MS);
+    let its = all.iter().position(|a| length(minus(a.0, at)) <= ASKED_FOR_M);
+    its.map(|i| all.swap_remove(i)).is_some()
+}
+
+/// Whether something stands for `veh`, a vehicle of this game, in the others' games: one of a street the host shares, one
+/// that a player drove, one of the F4 menu. Of any other they are told nothing. Where each has streets of their own a
+/// friend's explosion blew up a car here, that one was told and blew up another there, and so on through both streets.
+fn others_have(veh: u64) -> bool {
+    crate::coop::leonida_is_shared_vehicle(veh) || crate::share::with(|s| s.mine.owns(veh))
+}
+
 /// The explosions friends told of that were made here near this player: in whose name, and when.
 static TOLD_BLASTS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 /// One hurts for this long, within this far of it.
@@ -133,6 +161,12 @@ fn tell_a_blast(at: [f32; 3], kind: i32) {
     }
 }
 
+/// The session is over: what waits is not for the next one.
+fn forget_blasts() {
+    BLASTS_WAITING.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    ASKED_FOR.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
 fn tell_the_blasts_that_wait() {
     BLASTS_WAITING.lock().unwrap_or_else(|e| e.into_inner()).retain_mut(|(at, kind, left)| {
         *left -= 1;
@@ -204,12 +238,15 @@ enum MadeBy {
 /// the host has them do so, or not. What a vehicle fires is of who drives it.
 fn made_by(base: u64, rvas: &RvaTable, reader: &mut trainer::FastSafeReader, blast: u64, at: [f32; 3]) -> MadeBy {
     let by = reader.read::<u64>((blast + BLAST_BY) as usize).unwrap_or(0);
-    if by <= 0x10000 {
+    let asked_for = by <= 0x10000 && was_asked_for(at, hook_monotonic_ms());
+    if by <= 0x10000 && !asked_for {
         return MadeBy::Other;
     }
     // (Not that of a friend's vehicle this player rides in.)
     let my_vehicle = || read_current_vehicle(base, rvas) == Some(by) && !is_theirs(by);
-    if Some(by) == read_local_ped(base, rvas) || my_vehicle() {
+    // (Somebody they made appear, for whom there is only a copy in the others' games.)
+    let of_my_people = || crate::share::with(|s| s.mine.owns(by));
+    if asked_for || Some(by) == read_local_ped(base, rvas) || my_vehicle() || of_my_people() {
         crate::coop::leonida_blast_is_mine(at);
         note_a_blast_of_mine(at, hook_monotonic_ms());
         return MadeBy::Me;
@@ -337,6 +374,7 @@ mod leonida_blasts_tests {
         let base = super::fake_title::BASE;
         let table = RvaTable { g_active_explosions: slots.as_ptr() as u64 - base, ..t.table.clone() };
         crate::coop::host_lobby(0, "FarHost").expect("a session");
+        forget_blasts();
         COOP_SEEN_EXPLOSION_PTRS.lock().unwrap().clear();
         COOP_EXPLOSION_SCAN_SEEDED.store(true, Ordering::Release);
         let mut all = Vec::new();
@@ -373,6 +411,96 @@ mod leonida_blasts_tests {
         assert_eq!([by_what_stands_here, by_the_tank, by_the_friends], [0, 1, 0]);
         // A guest 235 m away fires at one of the host's cars that far again.
         assert!(blasts_are_made_within(true) >= 2.0 * 235.0 && blasts_are_made_within(false) == 250.0);
+    }
+
+    /// The title's list of explosions, for a session of the tests; how many are told of one more.
+    struct Blasts {
+        table: RvaTable,
+        slots: Box<[u64; 32]>,
+        all: Vec<Vec<u8>>,
+    }
+
+    impl Blasts {
+        fn new(table: &RvaTable) -> Self {
+            let slots = Box::new([0u64; 32]);
+            let g_active_explosions = slots.as_ptr() as u64 - super::fake_title::BASE;
+            crate::coop::host_lobby(0, "BlastsHost").expect("a session");
+            forget_blasts();
+            COOP_SEEN_EXPLOSION_PTRS.lock().unwrap().clear();
+            COOP_EXPLOSION_SCAN_SEEDED.store(true, Ordering::Release);
+            Self { table: RvaTable { g_active_explosions, ..table.clone() }, slots, all: Vec::new() }
+        }
+
+        /// One by `by`, of the vehicle `of`, `m` metres east of the player.
+        fn told(&mut self, by: u64, of: u64, m: f32) -> usize {
+            let mut blast = vec![0u8; 0x1B00];
+            blast[0x08..0x10].copy_from_slice(&by.to_le_bytes());
+            blast[0x10..0x18].copy_from_slice(&of.to_le_bytes());
+            for (at, v) in [(0x60, 200.0 + m), (0x64, 100.0), (0x68, 20.0f32)] {
+                blast[at..at + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            self.slots[self.all.len()] = blast.as_ptr() as u64;
+            self.all.push(blast);
+            let before = crate::coop::leonida_blasts_told();
+            scan_local_active_explosions_for_coop(super::fake_title::BASE, &self.table, [200.0, 100.0, 20.0], 0);
+            crate::coop::leonida_blasts_told() - before
+        }
+    }
+
+    impl Drop for Blasts {
+        fn drop(&mut self) {
+            let _ = crate::coop::leave_lobby();
+            COOP_SEEN_EXPLOSION_PTRS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            COOP_EXPLOSION_SCAN_SEEDED.store(false, Ordering::Release);
+        }
+    }
+
+    fn mine(kind: menyoo_mp_proto::ThingKind, entity: u64) {
+        let seen = crate::share::Seen { entity, mark: 1, thing: menyoo_mp_proto::Thing::default() };
+        crate::share::with(|s| s.mine.look(kind, vec![seen]));
+    }
+
+    /// A pump, a script, a passer-by: each game has those by itself, and each player told of theirs, so that a guest could
+    /// blow up at the host's what the host had not. What the F1 menu's row makes is nobody's to the title as well.
+    #[test]
+    fn what_nobody_did_is_the_hosts_to_tell() {
+        let t = title();
+        let me = t.player([200.0, 100.0, 20.0]);
+        let [passer_by, bodyguard] = [220.0, 230.0].map(|x| t.make(Kind::Ped, [x, 100.0, 20.0]));
+        let mut blasts = Blasts::new(&t.table);
+        let hosts = [blasts.told(0, 0, 20.0), blasts.told(passer_by, 0, 30.0)];
+        crate::coop::leonida_the_hosts_streets_for_tests(true);
+        let guests = [blasts.told(0, 0, 40.0), blasts.told(passer_by, 0, 50.0), blasts.told(me, 0, 60.0)];
+        leonida_asks_for_a_blast([270.0, 100.0, 20.0]);
+        let asked_for = [blasts.told(0, 0, 90.0), blasts.told(0, 0, 70.0), blasts.told(0, 0, 70.5)];
+        mine(menyoo_mp_proto::ThingKind::Person, bodyguard);
+        let by_their_bodyguard = blasts.told(bodyguard, 0, 80.0);
+        crate::share::with(|s| s.mine = Default::default());
+        crate::coop::leonida_the_hosts_streets_for_tests(false);
+        drop(blasts);
+        assert_eq!((hosts, guests), ([1, 1], [0, 0, 1]));
+        assert_eq!(asked_for, [0, 1, 0], "the one asked for, and once");
+        assert_eq!(by_their_bodyguard, 1, "the others' games have a copy of that one");
+    }
+
+    #[test]
+    fn a_car_nobody_else_has_blows_up_untold() {
+        let t = title();
+        t.player([200.0, 100.0, 20.0]);
+        let cars = [20.0, 30.0, 40.0, 50.0].map(|m| (m, t.make(Kind::Vehicle, [200.0 + m, 100.0, 20.0])));
+        let mut blasts = Blasts::new(&t.table);
+        let mut told = |i: usize| blasts.told(0, cars[i].1, cars[i].0);
+        let shared = told(0);
+        crate::coop::leonida_host_shares_streets(false);
+        let own_streets = told(1);
+        crate::coop::bind_local_veh_net_id(0x51A1_E000_0009, cars[2].1);
+        let driven_once = told(2);
+        mine(menyoo_mp_proto::ThingKind::Vehicle, cars[3].1);
+        let of_the_menu = told(3);
+        crate::share::with(|s| s.mine = Default::default());
+        crate::coop::leonida_host_shares_streets(true);
+        drop(blasts);
+        assert_eq!([shared, own_streets, driven_once, of_the_menu], [1, 0, 1, 1]);
     }
 
     #[test]

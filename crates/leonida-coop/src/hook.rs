@@ -39147,10 +39147,13 @@ fn scan_local_active_explosions_for_coop(
         match whose {
             Blast::Theirs => {}
             Blast::OwnVehicle(veh) => note_own_blast(veh, at, tag, hook_monotonic_ms()),
-            Blast::OfAnother => tell_a_blast(at, tag | OF_A_VEHICLE),
-            // (This player's own however far it is: a rocket from the air bursts beside a friend.)
-            Blast::Here if by == MadeBy::Me || d2 <= 160.0 * 160.0 => tell_a_blast(at, tag),
-            Blast::Here => {}
+            Blast::OfAnother(veh) if others_have(veh) => tell_a_blast(at, tag | OF_A_VEHICLE),
+            // (This player's own however far it is: a rocket from the air bursts beside a friend. What nobody did, a pump or a
+            // script, each game has by itself: the host's is the one that is told.)
+            Blast::Here if by == MadeBy::Me || d2 <= 160.0 * 160.0 && crate::coop::is_world_sync_authority() => {
+                tell_a_blast(at, tag);
+            }
+            Blast::OfAnother(_) | Blast::Here => {}
         }
     }
 }
@@ -51342,6 +51345,7 @@ fn execute_timed_randomizer_effect(base: u64, rvas: &RvaTable, eid: u8, tick: u6
                         pos[1] + angle.sin() * dist,
                         pos[2] + 0.6,
                     ];
+                    leonida_asks_for_a_blast(impact); // Leonida: this player's, though the title notes nobody.
                     spawn_explosion_at(base, rvas, tag, impact);
                 }
             }
