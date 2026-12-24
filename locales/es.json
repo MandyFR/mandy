@@ -519,7 +519,7 @@
         "online.done.ended": "La partida ha terminado.",
         "online.partly": "Algunas cosas no se compartirán en esta partida: una parte del juego no se ha podido conectar. El resto funciona.",
         "online.err.off": "El juego en línea está desactivado (LEONIDA_ONLINE=0).",
-        "online.err.already": "Ya estás en una partida.",
+        "online.err.already": "Ya estás en una partida: sal de ella primero.",
         "online.err.broken": "El juego en línea ha fallado: queda apagado hasta que reinicies el juego.",
         "online.err.no_game": "El juego aún no está en marcha.",
         "online.err.build": "El juego en línea necesita la versión 1.0.2.1 del juego, y la tuya es otra.",

@@ -103,6 +103,15 @@ pub(crate) fn leonida_back_for_tests(guest: u32) {
 
 // ---- A guest's side ----
 
+/// Whether this player is a guest who hears nothing of their host: silent for a second, taken for gone, or not met yet. Such a
+/// session is left for another without a word; one with a host in it is not lost by an invitation that is typed.
+pub fn leonida_host_is_silent() -> bool {
+    let rt = COOP_RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
+    let now = crate::clock::now();
+    let heard = |p: &&RemotePeer| p.peer_id == rt.host_peer_id && now.saturating_duration_since(p.last_rx).as_millis() <= CUT_AFTER_MS;
+    rt.mode == COOP_MODE_CLIENT && rt.peers.iter().find(heard).is_none()
+}
+
 /// By how much the clocks of the host's things here are still to be held, in ms (`hook.rs` has some of them).
 static HELD_BY_MS: AtomicU64 = AtomicU64::new(0);
 

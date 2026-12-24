@@ -357,6 +357,70 @@ mod leonida_give_back_tests {
         }
     }
 
+    /// In a process of its own ([`the_session_before_is_given_back_whatever_comes_after`]): the engine has the tests' title there.
+    #[test]
+    #[ignore = "run by the test below, alone in its process"]
+    fn alone_the_session_before_is_given_back_whatever_comes_after() {
+        let t = title();
+        let me = t.player([100.0, 100.0, 20.0]);
+        let host = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let at = host.local_addr().unwrap().to_string();
+        leonida_attach(BASE, t.table.clone());
+        // They leave and join again before an update of the title's comes by, or what they join next does not come about.
+        for joins in [true, false] {
+            t.clock(23, 50);
+            t.weather(3);
+            crate::coop::leonida_begin(None, false);
+            crate::coop::join_lobby(&at, "Me").expect("join");
+            leonida_tick();
+            assert!(!crate::coop::leonida_end_waits(), "it goes on");
+            hold_coop_clock(BASE, &t.table, 8, 0);
+            hold_coop_weather(BASE, &t.table, 5, 0.0);
+            crate::coop::leave_lobby_and_queue_despawns();
+            assert!(crate::coop::leonida_end_waits() && leonida_needs_tick());
+            crate::coop::leonida_begin(None, false);
+            if joins {
+                crate::coop::join_lobby(&at, "Me").expect("join");
+            }
+            assert_eq!((t.time(), t.weather_now()), ((8, 0), 5));
+            assert!(crate::coop::leonida_end_waits() && leonida_needs_tick(), "joins again: {joins}");
+            leonida_tick();
+            assert_eq!((t.time(), t.weather_now()), ((23, 50), 3), "joins again: {joins}");
+            assert!(!crate::coop::leonida_end_waits() && t.live(me));
+            // Once: what the next one changes is its own.
+            hold_coop_clock(BASE, &t.table, 12, 0);
+            leonida_tick();
+            assert_eq!(t.time(), (12, 0));
+            crate::coop::leave_lobby_and_queue_despawns();
+            for _ in 0..3 {
+                leonida_tick();
+            }
+            assert_eq!(t.time(), if joins { (23, 50) } else { (12, 0) });
+            let _ = std::mem::replace(&mut *TAKEN.lock().unwrap(), Taken::NOTHING);
+        }
+        // Of one that made nothing and is over there is that to give back alone: the update is asked for it.
+        t.clock(23, 50);
+        crate::coop::leonida_begin(None, false);
+        crate::coop::join_lobby(&at, "Me").expect("join");
+        leonida_tick();
+        hold_coop_clock(BASE, &t.table, 8, 0);
+        let _ = crate::coop::leave_lobby();
+        assert!(leonida_needs_tick());
+        leonida_tick();
+        assert_eq!(t.time(), (23, 50));
+    }
+
+    #[test]
+    fn the_session_before_is_given_back_whatever_comes_after() {
+        let run = std::process::Command::new(std::env::current_exe().expect("this test"))
+            .args(["--exact", "--ignored"])
+            .arg("hook::leonida_give_back_tests::alone_the_session_before_is_given_back_whatever_comes_after")
+            .output()
+            .expect("run");
+        let (said, why) = (String::from_utf8_lossy(&run.stdout), String::from_utf8_lossy(&run.stderr));
+        assert!(run.status.success() && said.contains("1 passed"), "{said}{why}");
+    }
+
     /// The host keeps their time and weather to themselves from now on, and shares them again later.
     #[test]
     fn a_player_has_their_own_time_again_when_the_host_keeps_theirs() {

@@ -134,8 +134,12 @@ const RACE_AGAIN_MS: u64 = 500;
 /// this game plays the story with others at all; without it a guest of a story session plays in
 /// free roam beside it, as before there were modes.
 pub fn leonida_begin(host: Option<HostRules>, story_open: bool) {
+    // (The title's update has not seen to the end of the session before: it does at the next one, whatever becomes of this.)
+    if WAS_ON.swap(false, Ordering::AcqRel) {
+        OWED_BLACK.store(guard::story() && guard::left_black(), Ordering::Release);
+        END_OWED.store(true, Ordering::Release);
+    }
     leonida_over();
-    WAS_ON.store(false, Ordering::Release);
     *agreed() = Agreed { open: story_open, ..Agreed::NEW };
     let Some(rules) = host else {
         guard::enter(if story_open { guard::Mode::Door } else { guard::Mode::Free });
@@ -204,6 +208,21 @@ static WAS_ON: AtomicBool = AtomicBool::new(false);
 /// Whether a session just ended: told once, and not once another one was begun ([`leonida_begin`]).
 pub(crate) fn leonida_just_ended() -> bool {
     !is_active() && WAS_ON.swap(false, Ordering::AcqRel)
+}
+
+/// A session ended and another was begun before the title's update could see to that; and whether the story of the one before
+/// had left this player's screen black.
+static END_OWED: AtomicBool = AtomicBool::new(false);
+static OWED_BLACK: AtomicBool = AtomicBool::new(false);
+
+/// That, once, for the update that sees to it before anything else.
+pub(crate) fn leonida_end_owed() -> Option<bool> {
+    END_OWED.swap(false, Ordering::AcqRel).then(|| OWED_BLACK.swap(false, Ordering::AcqRel))
+}
+
+/// Whether the player is still to be given back what a session changed that is over, by the title's next update.
+pub fn leonida_end_waits() -> bool {
+    END_OWED.load(Ordering::Acquire) || !is_active() && WAS_ON.load(Ordering::Acquire)
 }
 
 /// The story of the session on, for how many: what this player plays, or what the host plays.

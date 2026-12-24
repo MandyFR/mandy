@@ -518,7 +518,7 @@
         "online.done.ended": "Oturum sona erdi.",
         "online.partly": "Bu oturumda bazı şeyler paylaşılmayacak: oyunun bir bölümü bağlanamadı. Geri kalanı çalışıyor.",
         "online.err.off": "Çevrimiçi oyun kapalı (LEONIDA_ONLINE=0).",
-        "online.err.already": "Zaten bir oturumdasınız.",
+        "online.err.already": "Zaten bir oturumdasınız: önce ondan çıkın.",
         "online.err.broken": "Çevrimiçi oyun hata verdi: oyunu yeniden başlatana kadar kapalı kalır.",
         "online.err.no_game": "Oyun henüz çalışmıyor.",
         "online.err.build": "Çevrimiçi oyun için oyunun 1.0.2.1 sürümü gerekir, sizinki farklı.",
