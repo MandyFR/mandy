@@ -34,6 +34,7 @@ pub fn leonida_needs_tick() -> bool {
         || ANY_LENT.load(Ordering::Acquire)
         || CHARACTER_WAITS.load(Ordering::Acquire)
         || ANY_WAITS.load(Ordering::Acquire)
+        || SHOWN_LATER.load(Ordering::Acquire)
 }
 
 /// Whether the player said `value` for the switch `name`, once for the run.
@@ -128,7 +129,9 @@ pub fn leonida_tick() {
         // One asked of the title before the session ended.
         || HAS_COOP_SPAWNED_VEHS.load(Ordering::Acquire)
         // What is to go and waits for the title (`leonida_way_out.rs`).
-        || ANY_WAITS.load(Ordering::Acquire);
+        || ANY_WAITS.load(Ordering::Acquire)
+        // What is still out of sight after it (`leonida_rails.rs`).
+        || SHOWN_LATER.load(Ordering::Acquire);
     let shares = share_waits();
 
     let mut batch: Vec<MainThreadCmd> = Vec::new();
@@ -178,6 +181,7 @@ pub fn leonida_tick() {
         step_updates_left_out(tick);
         step_stops(base, &rvas, tick);
         take_who_waited(base, &rvas);
+        show_who_is_left(base, &rvas);
         now_in("online: this player");
         step_coop_main_tick(base, &rvas, tick);
         now_in("online: a character to make");
