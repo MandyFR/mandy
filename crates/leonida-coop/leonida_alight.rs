@@ -697,7 +697,7 @@ mod leonida_alight_tests {
         };
         let harmed = |now_ms| {
             let its = COOP_WORLD_SYNC_ENTS.lock().unwrap()[0].clone();
-            street_person_harm(BASE, &w.t.table, &its, HERE, now_ms)
+            street_person_harm(BASE, &w.t.table, &its, HERE, now_ms) == HarmFound::Lost
         };
         *COOP_WORLD_SYNC_ENTS.lock().unwrap() = vec![slot(41, person, false), slot(42, car, true)];
         let mut seen = Vec::new();

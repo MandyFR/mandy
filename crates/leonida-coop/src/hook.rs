@@ -48091,7 +48091,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 })
                 .map(|(i, s)| {
                     let d = (s.target_pos[0] - pos[0]).hypot(s.target_pos[1] - pos[1]);
-                    let prio = if s.is_mission || counts(s) { 0u8 } else { 1u8 }; // Leonida: whom a player has to do with.
+                    let prio = made_before(s, counts(s), pos); // Leonida: whom a player has to do with (`leonida_places.rs`).
                     (i, prio, d)
                 })
                 .collect();
@@ -48179,6 +48179,9 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                         tick,
                         slot.outfit_hash,
                     );
+                    if slot.is_mission && ent_ptr <= 0x10000 {
+                        crate::creation::is_of_a_mission(coop_world_sync_spawn_key(slot.net_id)); // Leonida.
+                    }
                     if ent_ptr > 0x10000 {
                         host_thing_made(false, slot.net_id);
                         slot.ent_ptr = ent_ptr;
@@ -48449,8 +48452,11 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 // lethal headshots are NEVER overwritten by a 10 Hz Host snapshot!
                 // (Leonida: nor of whom a friend's character struck here just now: the host says what that took from them.)
                 if !slot.is_veh && (slot.is_mission || tick % 4 == 0) && !was_struck(slot.ent_ptr, now_mono_ms) {
-                    // Leonida: what this player did not do to them is undone, not announced (`leonida_deeds.rs`).
-                    if street_person_harm(base, rvas, slot, pos, now_mono_ms) {
+                    // Leonida: what this player did not do to them is undone, not announced (`leonida_deeds.rs`); and who fell out
+                    // of the street here alone is made anew in it (`leonida_fell.rs`).
+                    let found = street_person_harm(base, rvas, slot, pos, now_mono_ms);
+                    let is_theirs = found == HarmFound::Theirs;
+                    if found == HarmFound::Lost || fell_out_of_the_street(base, rvas, slot, now_mono_ms) {
                         expired_ws_ptrs.push(slot.ent_ptr);
                         say_it_is_made_anew(base, rvas, slot, pos, now_mono_ms); // Leonida.
                         host_thing_went(false, slot.net_id, crate::meter::Why::Anew);
@@ -48460,7 +48466,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     let dead_now = is_ped_dead_safe(base, rvas, slot.ent_ptr);
                     if let Some((cur_hp, _)) = read_ped_health(base, rvas, slot.ent_ptr) {
                         let delta = slot.last_hp - cur_hp;
-                        if (delta >= 1.0 && delta <= 5000.0) || dead_now {
+                        if is_theirs && ((delta >= 1.0 && delta <= 5000.0) || dead_now) {
                             let lethal = cur_hp <= 0.5 || dead_now;
                             let dmg_report = if delta >= 1.0 && delta <= 5000.0 {
                                 delta
@@ -48480,8 +48486,11 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                                 continue;
                             }
                         }
-                        slot.last_hp = cur_hp;
-                    } else if dead_now {
+                        // (Leonida: what they are to have back stays what it was.)
+                        if found != HarmFound::Undone {
+                            slot.last_hp = cur_hp;
+                        }
+                    } else if is_theirs && dead_now {
                         let _ = crate::coop::send_world_npc_damage(
                             slot.net_id,
                             slot.last_hp.clamp(1.0, 500.0),
@@ -56556,6 +56565,22 @@ fn apply_guest_seated_mission_occupants(
             continue;
         }
         let dead_now = is_ped_dead_safe(base, rvas, s.ped_ptr);
+        // Leonida: what this player did to them, and nothing else, as of any other who sits in the host's cars.
+        let is_hurt = dead_now || read_ped_health(base, rvas, s.ped_ptr).is_some_and(|(is, _)| s.last_hp - is >= 1.0);
+        let now_ms = hook_monotonic_ms();
+        let is_nobodys = is_hurt && !driver_harm_is_theirs(rvas, s.ped_ptr, now_ms);
+        // (As long as in any other of the host's cars: whoever did it may be told of yet.)
+        let dead_for = dead_alone_for(s.ped_ptr, entity_number(rvas, s.ped_ptr), dead_now && is_nobodys, now_ms);
+        if is_nobodys {
+            if dead_for >= DEAD_ALONE_MS {
+                note_undone();
+                to_despawn.push(std::mem::take(&mut s.ped_ptr));
+            } else if !dead_now {
+                note_undone();
+                set_character_health(base, rvas, s.ped_ptr, s.last_hp);
+            }
+            continue;
+        }
         if let Some((cur_hp, _)) = read_ped_health(base, rvas, s.ped_ptr) {
             let drop = s.last_hp - cur_hp;
             if (drop >= 1.0 && drop <= 5000.0) || dead_now {
@@ -57218,6 +57243,7 @@ include!("../leonida_census.rs");
 include!("../leonida_remembered.rs");
 include!("../leonida_rails.rs");
 include!("../leonida_deeds.rs");
+include!("../leonida_fell.rs");
 include!("../leonida_parked.rs");
 include!("../leonida_handles.rs");
 include!("../leonida_far.rs");
@@ -57225,6 +57251,7 @@ include!("../leonida_back.rs");
 include!("../leonida_eye.rs");
 include!("../leonida_teller.rs");
 include!("../leonida_all.rs");
+include!("../leonida_places.rs");
 include!("../leonida_edge.rs");
 include!("../leonida_change.rs");
 include!("../leonida_leans.rs");

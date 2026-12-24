@@ -352,6 +352,18 @@ ends when that is full: from 300 on no person of the host's is made there, from 
 ten seconds that says what was told and what is there, by distance. `LEONIDA_ONLINE_ALL=0` on either PC: as above, and so
 it is with a friend whose game is older (`crates/leonida-coop/leonida_all.rs`).
 
+**The title has fewer places than that for what it is asked to make** (`crates/leonida-coop/leonida_places.rs`). It looks
+through some twenty tables of its own first, two of them of 150 places, one for vehicles and one for people; with ten left it
+makes nothing more, and the asking waits in its queue without a word. Its own cars and passers-by hardly take any there, ours
+all do. So of a full street a guest had some 145 vehicles and 142 people, the first that came: the parked cars. They never
+went; what drove by left, nothing came after it, and nobody was at a wheel, as measured on the recorded street of a real host.
+Now what goes within 300 m and what is within 60 m has its place first, and a mission's own before all; what stands farther
+off has the rest: none more is made with fewer than 40 places left until there are 54 again, and with fewer than 33 some go,
+moored boats first and then from the farthest in. Nothing of the streets is asked for with 25 left, 29 for who is on foot:
+the guest's own missions make their people from the same tables. The guest's line of the log says which table is the
+fullest, how often something waited for it and how many gave up their place. `LEONIDA_ONLINE_PLACES=0`: first come, first
+served, as before.
+
 **They look as they do at the host's**: all a vehicle of the title's has on it is a list of items, by keys that are the same
 in every game, paints and how they shine, rims, livery, windows and every part that could be another one; beside it are its
 kit, which of its model's own colours it has, and a number that the title takes chance from. A guest's game asks for all of
@@ -523,7 +535,10 @@ round, a blow, somebody run over - and nothing else; what happens to one in the 
 crash with one of the host's cars and an explosion happen in the host's game too, and count there. One the host says is a
 wreck blows up at the guest's as well: as soon as the host tells of its explosion, once, and it hurts who stands beside it
 unless the players leave each other alone
-(`crates/leonida-coop/leonida_deeds.rs`).
+(`crates/leonida-coop/leonida_deeds.rs`). Somebody who falls at a guest's alone - off a pier, or where that game has no ground
+yet - is made anew where the host has them, and not left to die under the street; so is one who is hurt there by nobody's doing and
+whom the title does not mend (`crates/leonida-coop/leonida_fell.rs`). Whom the guest shot, ran over or knocked down is theirs for
+ten seconds more after each loss: whoever bleeds, or comes down again farther on, dies of that.
 
 **Explosions and fire** are made in each game, at the same place and at the same moment: every one a player causes is told
 once, however close they come, and the log says of each that it was told, or made here, and its kind. Until 24 December only

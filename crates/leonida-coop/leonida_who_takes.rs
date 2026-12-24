@@ -73,7 +73,7 @@ fn who_takes<R>(f: impl FnOnce(&mut WhoTakes) -> R) -> R {
 /// A measure, for who looks for why a car goes: nobody is listened to without `LEONIDA_ONLINE_WHO_TAKES=1`.
 fn who_takes_is_asked() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    leonida_is_asked_for(&ON, "LEONIDA_ONLINE_WHO_TAKES")
+    cfg!(test) || leonida_is_asked_for(&ON, "LEONIDA_ONLINE_WHO_TAKES")
 }
 
 /// Once, in a session.

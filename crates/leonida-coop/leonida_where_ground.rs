@@ -22,17 +22,17 @@ struct GroundSeen {
 }
 
 impl GroundSeen {
-    /// One ring more, of `all` the title's own vehicles by their number and place.
-    fn look(&mut self, base: u64, rvas: &RvaTable, host: [f32; 3], all: &[(u64, u32, [f32; 3])]) {
+    /// One ring more, of `all` there is around the host.
+    fn look(&mut self, base: u64, rvas: &RvaTable, host: [f32; 3], all: &[ThingAt]) {
         let from = self.ring as f32 * GROUND_RING_M;
         let ring = from..from + GROUND_RING_M;
         // (What flies has no ground under it anywhere, nor has a boat.)
         let there = all
             .iter()
-            .filter(|(_, _, at)| ring.contains(&on_the_map(*at, host)))
-            .filter(|(veh, ..)| vehicle_supports_road_mods(read_vehicle_type(*veh, rvas)))
-            .filter(|(veh, number, _)| vehicle_is_all_there(base, rvas, *veh, *number));
-        for (veh, _, at) in there.take(ASKED_IN_A_RING) {
+            .filter(|(one, at)| one.0 && ring.contains(&on_the_map(*at, host)))
+            .filter(|(one, _)| vehicle_is_all_there(base, rvas, one.1, one.2))
+            .filter(|(one, _)| vehicle_supports_road_mods(read_vehicle_type(one.1, rvas)));
+        for ((_, veh, _), at) in there.take(ASKED_IN_A_RING) {
             let over = [at[0], at[1], at[2] + ASKED_FROM_M];
             let is = worldprobe_raycast_ground(base, rvas, *veh, over, [0.0, 0.0, -1.0], ASKED_DOWN_M).is_some();
             self.of[self.ring].0 += 1;
@@ -62,19 +62,15 @@ impl GroundSeen {
 }
 
 /// As a host with a guest, at each look for what the guests see.
-fn look_for_ground(base: u64, rvas: &RvaTable, host: [f32; 3], now_ms: u64) {
+fn look_for_ground(base: u64, rvas: &RvaTable, host: [f32; 3], all: &[ThingAt], now_ms: u64) {
     static SEEN: Mutex<Option<GroundSeen>> = Mutex::new(None);
     if !who_takes_is_asked() || rvas.fn_worldprobe_raycast_sync == 0 {
         return;
     }
-    let all: Vec<(u64, u32, [f32; 3])> = {
-        let map = COOP_WS_HOST_NET_MAP.lock().unwrap_or_else(|e| e.into_inner());
-        let vehicles = map.iter().flat_map(|map| map.values()).filter(|one| one.0 && entity_number(rvas, one.1) == one.2);
-        vehicles.filter_map(|one| Some((one.1, one.2, trainer::read_entity_basis_and_pos(one.1, rvas)?.3))).collect()
-    };
+
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     let seen = seen.get_or_insert_default();
-    seen.look(base, rvas, host, &all);
+    seen.look(base, rvas, host, all);
     if let Some(said) = seen.says(now_ms) {
         tracing::info!(target: "leonida_coop::meter", "{said}");
     }
@@ -99,7 +95,7 @@ mod leonida_where_ground_tests {
             let at = [HERE[0] + 5.0 + 10.0 * i as f32, HERE[1], HERE[2]];
             let car = t.make(Kind::Vehicle, at);
             fake_title::set_model(car, 11);
-            (car, fake_title::number(car), at)
+            ((true, car, fake_title::number(car)), at)
         };
         let all: Vec<_> = (0..60).map(car).collect();
         let mut seen = GroundSeen::default();

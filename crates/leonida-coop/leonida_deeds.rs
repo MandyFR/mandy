@@ -226,6 +226,10 @@ enum Otherwise {
     Wreck,
     /// On its side, its nose or its roof.
     Lies,
+    /// Somebody: far under where the host has them (`leonida_fell.rs`).
+    Fell,
+    /// Somebody: hurt, and the title does not mend them.
+    Hurt,
 }
 
 /// Those that are: the title's number, which of the two, since when, and when that was looked at last.
@@ -410,28 +414,69 @@ fn set_engine_health(base: u64, rvas: &RvaTable, veh: u64, to: f32) {
     }
 }
 
-/// One of the host's people here, before their health is announced: what this player did not do to them is undone. True:
-/// they are dead of it, which the host's is not, and are to be made again.
-fn street_person_harm(base: u64, rvas: &RvaTable, slot: &CoopWorldSyncSlot, player: [f32; 3], now_ms: u64) -> bool {
+/// One of the host's people here, before their health is announced: what this player did not do to them is undone.
+fn street_person_harm(base: u64, rvas: &RvaTable, slot: &CoopWorldSyncSlot, player: [f32; 3], now_ms: u64) -> HarmFound {
     if !harm_has_a_doer() {
-        return false;
+        return HarmFound::Theirs;
     }
     keep_street_thing(base, rvas, slot.ent_ptr, false, player);
     let dead = is_ped_dead_safe(base, rvas, slot.ent_ptr) || fell_after_fire(rvas, slot.ent_ptr);
-    let is = read_ped_health(base, rvas, slot.ent_ptr).map(|(is, _)| is);
-    if !dead && is.is_none_or(|is| slot.last_hp - is < 1.0) {
-        return false;
+    let is_hurt = || read_ped_health(base, rvas, slot.ent_ptr).is_some_and(|(is, _)| slot.last_hp - is >= 1.0);
+    if !dead && !is_hurt() {
+        return HarmFound::Nothing;
     }
     let at = trainer::read_entity_basis_and_pos(slot.ent_ptr, rvas).map_or(slot.target_pos, |(_, _, _, at)| at);
-    if deeds().did(at, 1.2, now_ms).is_some() {
-        return false;
+    let number = entity_number(rvas, slot.ent_ptr);
+    // (Not what a fall under the street takes from whom they hurt before.)
+    let comes_of_it = || slot.target_pos[2] - at[2] <= FELL_M && was_hurt_by_them(number, now_ms);
+    if deeds().did(at, 1.2, now_ms).is_some() || comes_of_it() {
+        note_hurt_by_them(number, now_ms);
+        return HarmFound::Theirs;
     }
     note_undone();
-    if !dead {
-        set_character_health(base, rvas, slot.ent_ptr, slot.last_hp);
+    if dead {
+        return HarmFound::Lost;
     }
-    dead
+    set_character_health(base, rvas, slot.ent_ptr, slot.last_hp);
+    // (The title does not give it back to somebody who has next to none left: they lie there, and die of it. Whom the host has
+    // lying is not made anew, on their feet, to be put down by its next word.)
+    let is_so = is_hurt() && !who_lies().iter().any(|f| f.net_id == slot.net_id);
+    let hurt_for = otherwise_for(number, Otherwise::Hurt, is_so, now_ms);
+    if hurt_for >= HURT_FOR_MS { HarmFound::Lost } else { HarmFound::Undone }
 }
+
+/// Whom this player hurt, by the title's number, and when they lost by it last. A deed is known by where it was and for half a
+/// second: whoever is shot goes down and bleeds, whoever is run over comes down again somewhere else, and dies of it seconds later.
+/// That was nobody's doing then, and they were made anew, on their feet, before who had shot them.
+static HURT_BY_THEM: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
+/// What they lose within so long of the last they lost by it comes of it as well.
+const HURT_BY_THEM_MS: u64 = 10_000;
+
+fn note_hurt_by_them(number: u32, now_ms: u64) {
+    let mut all = HURT_BY_THEM.lock().unwrap_or_else(|e| e.into_inner());
+    all.retain(|h| h.0 != number && now_ms.saturating_sub(h.1) < HURT_BY_THEM_MS);
+    all.push((number, now_ms));
+}
+
+fn was_hurt_by_them(number: u32, now_ms: u64) -> bool {
+    let all = HURT_BY_THEM.lock().unwrap_or_else(|e| e.into_inner());
+    number != 0 && all.iter().any(|h| h.0 == number && now_ms.saturating_sub(h.1) < HURT_BY_THEM_MS)
+}
+
+/// What a look at the health of somebody of the host's found here. Only what is this player's doing is told to the host. That
+/// this was not so was not said of one whose health the title did not take back: it was looked at once more, and told as theirs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HarmFound {
+    Nothing,
+    Theirs,
+    /// Nobody did it: what they had is given back to them.
+    Undone,
+    /// They are dead of it here alone, or as good as: they are made anew.
+    Lost,
+}
+
+/// Hurt here alone for so long, and not to be mended.
+const HURT_FOR_MS: u64 = 1_000;
 
 /// What was taken from the host's people here for a word of theirs, by the host's number: who it was, how much was left of
 /// them by that word, and when.
@@ -469,11 +514,17 @@ fn set_character_health(base: u64, rvas: &RvaTable, ped: u64, to: f32) {
     }
 }
 
-/// Whether the harm to who drives one of the host's cars here, now at `ped`, is this player's doing.
+/// Whether the harm to who drives one of the host's cars here, now at `ped`, is this player's doing, or comes of it.
 fn driver_harm_is_theirs(rvas: &RvaTable, ped: u64, now_ms: u64) -> bool {
-    !harm_has_a_doer()
+    let number = entity_number(rvas, ped);
+    let is = !harm_has_a_doer()
         || trainer::read_entity_basis_and_pos(ped, rvas)
             .is_some_and(|(_, _, _, at)| deeds().did(at, 1.5, now_ms) == Some(Deed::Round))
+        || was_hurt_by_them(number, now_ms);
+    if is {
+        note_hurt_by_them(number, now_ms);
+    }
+    is
 }
 
 /// How often something that happened to one of the host's here alone was undone: said at the first, the second, the fourth.
@@ -794,13 +845,14 @@ mod leonida_deeds_tests {
         let one = t.make(Kind::Ped, at(20.0));
         let its = slot(one, false);
         set_health_to(one, 90.0);
-        assert!(!street_person_harm(BASE, &t.table, &its, HERE, 5_000));
+        assert_eq!(street_person_harm(BASE, &t.table, &its, HERE, 5_000), HarmFound::Undone);
         assert_eq!(health(one), 200.0);
+        assert_eq!(street_person_harm(BASE, &t.table, &its, HERE, 5_000), HarmFound::Nothing);
         set_health_to(one, 0.0);
-        assert!(street_person_harm(BASE, &t.table, &its, HERE, 5_000));
+        assert_eq!(street_person_harm(BASE, &t.table, &its, HERE, 5_000), HarmFound::Lost);
         // The player ran them over.
         note_what_they_do(None, Some((one, at(18.0), [15.0, 0.0, 0.0])), 6_000);
-        assert!(!street_person_harm(BASE, &t.table, &its, HERE, 6_100), "announced, and dead");
+        assert_eq!(street_person_harm(BASE, &t.table, &its, HERE, 6_100), HarmFound::Theirs, "announced, and dead");
         assert_eq!(health(one), 0.0);
         assert!(t.did().iter().all(|d| !matches!(d, Did::Deleted(_))));
     }
