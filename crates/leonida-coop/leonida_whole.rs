@@ -152,6 +152,9 @@ enum Later {
     Place { to: [f32; 3], basis: Option<([f32; 3], [f32; 3])>, still: bool },
     /// The harms in `bits` do nothing to it, or do again.
     Harm { bits: u32, on: bool },
+    Seen(bool),
+    /// Something runs into it, or goes through it.
+    Solid(bool),
 }
 
 struct DoneLater {
@@ -191,7 +194,9 @@ fn drop_what_it_replaces(all: &mut Vec<DoneLater>, one: (u64, u32), what: &Later
     all.retain_mut(|l| {
         (l.entity, l.number) != one
             || match (&mut l.what, what) {
-                (Later::Place { .. }, Later::Place { .. }) => false,
+                (Later::Place { .. }, Later::Place { .. })
+                | (Later::Seen(_), Later::Seen(_))
+                | (Later::Solid(_), Later::Solid(_)) => false,
                 (Later::Harm { bits, .. }, Later::Harm { bits: new, .. }) => {
                     *bits &= !new;
                     *bits != 0
@@ -240,6 +245,8 @@ fn do_what_waited_by(base: u64, rvas: &RvaTable, now_ms: u64) {
         match what {
             Later::Place { to, basis, still } => _ = teleport_whole(base, rvas, whole, to, basis, still),
             Later::Harm { bits, on } => _ = harm_does(base, rvas, whole, bits, on),
+            Later::Seen(on) => seen_whole(base, rvas, whole, on),
+            Later::Solid(on) => solid_whole(base, rvas, whole, on),
         }
     }
 }
@@ -279,6 +286,52 @@ fn set_harm(base: u64, rvas: &RvaTable, entity: u64, bits: u32, on: bool) -> u64
             0
         }
         When::Never => 0,
+    }
+}
+
+/// Has an entity seen, or not. The title goes on to the wagon before, and to parts of it, without a look.
+fn seen_whole(base: u64, rvas: &RvaTable, whole: Whole, on: bool) {
+    // (No wagon the title cannot follow to the first of its train, `leonida_removal.rs`.)
+    if rvas.fn_entity_set_visible == 0 || !sight_can_change(base, rvas, whole.entity()) {
+        return;
+    }
+    if let Some(handle) = get_entity_script_handle(base, rvas, whole.entity()) {
+        // SAFETY: the title's own call, for an entity it is done making.
+        let set: extern "system" fn(*const trainer::ScriptHandle, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_entity_set_visible) as usize) };
+        set(&handle, u8::from(on));
+    }
+}
+
+/// Has things run into an entity, or go through it.
+fn solid_whole(base: u64, rvas: &RvaTable, whole: Whole, on: bool) {
+    if rvas.fn_set_entity_collision != 0 {
+        // SAFETY: as above.
+        let set: extern "system" fn(u64, u8, u8, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_set_entity_collision) as usize) };
+        set(whole.entity(), u8::from(on), 1, 1);
+    }
+}
+
+fn apply_entity_collision_native(base: u64, rvas: &RvaTable, ent: u64, enable: bool) {
+    match when(base, rvas, ent) {
+        When::Now(whole) => {
+            is_done_now(rvas, ent, Later::Solid(enable));
+            solid_whole(base, rvas, whole, enable);
+        }
+        When::Later => do_later(rvas, ent, Later::Solid(enable)),
+        When::Never => {}
+    }
+}
+
+fn apply_entity_visible_native(base: u64, rvas: &RvaTable, ent: u64, visible: bool) {
+    match when(base, rvas, ent) {
+        When::Now(whole) => {
+            is_done_now(rvas, ent, Later::Seen(visible));
+            seen_whole(base, rvas, whole, visible);
+        }
+        When::Later => do_later(rvas, ent, Later::Seen(visible)),
+        When::Never => {}
     }
 }
 
@@ -576,6 +629,41 @@ mod leonida_whole_tests {
         fake_title::mark_going(goes);
         call_damage_proof(BASE, &t.table, goes, true);
         assert!(done_later().is_empty() && proofs_of(BASE, &t.table, fake_title::number(goes)).is_none());
+    }
+
+    #[test]
+    fn who_is_hidden_while_being_made_is_once_made() {
+        let (t, _) = fresh();
+        done_later().clear();
+        for kind in [Kind::Ped, Kind::Vehicle] {
+            let one = t.make(kind, at(10.0));
+            fake_title::has_state(one, 0, 12);
+            apply_entity_visible_native(BASE, &t.table, one, false);
+            apply_entity_collision_native(BASE, &t.table, one, true);
+            apply_entity_collision_native(BASE, &t.table, one, false);
+            do_what_waited(BASE, &t.table);
+            assert_eq!(fake_title::is_there_for_all(one), [true; 2], "nothing is asked for it yet");
+            fake_title::has_state(one, 12, 12);
+            do_what_waited(BASE, &t.table);
+            assert_eq!(fake_title::is_there_for_all(one), [false; 2]);
+            // And it is shown before it was ever made: the last word.
+            fake_title::has_state(one, 0, 12);
+            apply_entity_visible_native(BASE, &t.table, one, false);
+            apply_entity_visible_native(BASE, &t.table, one, true);
+            fake_title::has_state(one, 12, 12);
+            do_what_waited(BASE, &t.table);
+            assert_eq!(fake_title::is_there_for_all(one), [false, true]);
+            assert!(done_later().is_empty());
+            // What waited does not undo what was done since: it is whole, and shown and solid, before what waits is looked at.
+            fake_title::has_state(one, 0, 12);
+            apply_entity_visible_native(BASE, &t.table, one, false);
+            apply_entity_collision_native(BASE, &t.table, one, false);
+            fake_title::has_state(one, 12, 12);
+            apply_entity_visible_native(BASE, &t.table, one, true);
+            apply_entity_collision_native(BASE, &t.table, one, true);
+            do_what_waited(BASE, &t.table);
+            assert_eq!(fake_title::is_there_for_all(one), [true; 2]);
+        }
     }
 
     #[test]

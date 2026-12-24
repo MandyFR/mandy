@@ -19935,23 +19935,13 @@ fn stash_authentic_protag_ped(
     if read_ped_vehicle_ptr(base, rvas, orig_ped).is_some() {
         detach_ped_from_vehicle(base, rvas, orig_ped);
     }
-    if rvas.fn_set_entity_collision != 0 {
-        let set_col: extern "system" fn(u64, u8, u8, u8) =
-            unsafe { std::mem::transmute((base + rvas.fn_set_entity_collision) as usize) };
-        set_col(orig_ped, 0, 1, 1);
-    }
+    apply_entity_collision_native(base, rvas, orig_ped, false); // Leonida: (`leonida_whole.rs`).
     if rvas.fn_phys_freeze != 0 {
         let freeze: extern "system" fn(u64) =
             unsafe { std::mem::transmute((base + rvas.fn_phys_freeze) as usize) };
         freeze(orig_ped);
     }
-    if rvas.fn_entity_set_visible != 0
-        && let Some(sh) = get_entity_script_handle(base, rvas, orig_ped)
-    {
-        let set_vis: extern "system" fn(*const trainer::ScriptHandle, u8) =
-            unsafe { std::mem::transmute((base + rvas.fn_entity_set_visible) as usize) };
-        set_vis(&sh, 0);
-    }
+    apply_entity_visible_native(base, rvas, orig_ped, false); // Leonida: (`leonida_whole.rs`).
     call_damage_proof(base, rvas, orig_ped, true);
     let hover = [anchor_pos[0], anchor_pos[1], anchor_pos[2] + 45.0];
     let _ = teleport_entity_native(base, rvas, orig_ped, hover, None, true);
@@ -24280,27 +24270,6 @@ fn write_entity_matrix_3d_safe(
 }
 
 /// REAL native collision toggle (`fn_set_entity_collision` `0x020833e0`, fixing legacy freeze bug!).
-fn apply_entity_collision_native(base: u64, rvas: &RvaTable, ent: u64, enable: bool) {
-    if ent <= 0x10000 || rvas.fn_set_entity_collision == 0 {
-        return;
-    }
-    let set_col: extern "system" fn(u64, u8, u8, u8) =
-        unsafe { std::mem::transmute((base + rvas.fn_set_entity_collision) as usize) };
-    set_col(ent, u8::from(enable), 1, 1);
-}
-
-fn apply_entity_visible_native(base: u64, rvas: &RvaTable, ent: u64, visible: bool) {
-    // Leonida: no wagon the title cannot follow to the first of its train (`leonida_removal.rs`).
-    if ent <= 0x10000 || rvas.fn_entity_set_visible == 0 || !sight_can_change(base, rvas, ent) {
-        return;
-    }
-    if let Some(sh) = get_entity_script_handle(base, rvas, ent) {
-        let set_vis: extern "system" fn(*const trainer::ScriptHandle, u8) =
-            unsafe { std::mem::transmute((base + rvas.fn_entity_set_visible) as usize) };
-        set_vis(&sh, u8::from(visible));
-    }
-}
-
 fn apply_entity_fireproof_native(base: u64, rvas: &RvaTable, ent: u64, fireproof: bool) {
     if ent <= 0x10000 || rvas.fn_set_damage_proof_comp_flag == 0 {
         return;
@@ -29064,12 +29033,7 @@ fn apply_ghost_preview_vehicle(base: u64, rvas: &RvaTable, veh: u64, hash64: u64
         let _ = teleport_entity_native(base, rvas, veh, hover_pos, Some((rot_right, rot_fwd)), true);
     }
     // 2. Disable collision while keeping physics transform handle (`keep_physics = 1`) so per-tick spins update cleanly!
-    if rvas.fn_set_entity_collision != 0 {
-        // SAFETY: verified 4-arg `CEntity::SetCollision(entity, toggle=0, keep_physics=1, record=1)`.
-        let set_col: extern "system" fn(u64, u8, u8, u8) =
-            unsafe { std::mem::transmute((base + rvas.fn_set_entity_collision) as usize) };
-        set_col(veh, 0, 1, 1);
-    }
+    apply_entity_collision_native(base, rvas, veh, false); // Leonida: (`leonida_whole.rs`).
     // 3. Freeze physics so it hovers cleanly without dropping.
     if rvas.fn_phys_freeze != 0 {
         let freeze: extern "system" fn(u64) =
@@ -54036,18 +54000,8 @@ fn step_guest_local_partner_suppression(
         if read_ped_vehicle_ptr(base, rvas, pp).is_some() {
             detach_ped_from_vehicle(base, rvas, pp);
         }
-        if rvas.fn_entity_set_visible != 0
-            && let Some(sh) = get_entity_script_handle(base, rvas, pp)
-        {
-            let set_vis: extern "system" fn(*const trainer::ScriptHandle, u8) =
-                unsafe { std::mem::transmute((base + rvas.fn_entity_set_visible) as usize) };
-            set_vis(&sh, 0);
-        }
-        if rvas.fn_set_entity_collision != 0 {
-            let set_col: extern "system" fn(u64, u8, u8, u8) =
-                unsafe { std::mem::transmute((base + rvas.fn_set_entity_collision) as usize) };
-            set_col(pp, 0, 1, 1);
-        }
+        apply_entity_visible_native(base, rvas, pp, false); // Leonida: (`leonida_whole.rs`).
+        apply_entity_collision_native(base, rvas, pp, false); // Leonida: (`leonida_whole.rs`).
         if rvas.fn_phys_freeze != 0 {
             let frz: extern "system" fn(u64) =
                 unsafe { std::mem::transmute((base + rvas.fn_phys_freeze) as usize) };
@@ -54095,18 +54049,8 @@ fn restore_guest_suppressed_partner_ped(base: u64, rvas: &RvaTable, local_ped: u
             unsafe { std::mem::transmute((base + rvas.fn_phys_unfreeze) as usize) };
         unfrz(eff_pp);
     }
-    if rvas.fn_set_entity_collision != 0 {
-        let set_col: extern "system" fn(u64, u8, u8, u8) =
-            unsafe { std::mem::transmute((base + rvas.fn_set_entity_collision) as usize) };
-        set_col(eff_pp, 1, 1, 1);
-    }
-    if rvas.fn_entity_set_visible != 0
-        && let Some(sh) = get_entity_script_handle(base, rvas, eff_pp)
-    {
-        let set_vis: extern "system" fn(*const trainer::ScriptHandle, u8) =
-            unsafe { std::mem::transmute((base + rvas.fn_entity_set_visible) as usize) };
-        set_vis(&sh, 1);
-    }
+    apply_entity_collision_native(base, rvas, eff_pp, true); // Leonida: (`leonida_whole.rs`).
+    apply_entity_visible_native(base, rvas, eff_pp, true); // Leonida: (`leonida_whole.rs`).
     restore_story_partner_buddy_ai(base, rvas, eff_pp, saved);
     call_damage_proof(base, rvas, eff_pp, false);
     if local_ped > 0x10000
@@ -56171,13 +56115,7 @@ fn apply_guest_mission_objects(
             }
             if slot.last_flags != o.flags {
                 let inv = (o.flags & crate::coop::MISSION_OBJ_FLAG_INVISIBLE) != 0;
-                if rvas.fn_entity_set_visible != 0
-                    && let Some(sh) = get_entity_script_handle(base, rvas, slot.ent_ptr)
-                {
-                    let set_vis: extern "system" fn(*const trainer::ScriptHandle, u8) =
-                        unsafe { std::mem::transmute((base + rvas.fn_entity_set_visible) as usize) };
-                    set_vis(&sh, u8::from(!inv));
-                }
+                apply_entity_visible_native(base, rvas, slot.ent_ptr, !inv); // Leonida: (`leonida_whole.rs`).
                 slot.last_flags = o.flags;
             }
         }
