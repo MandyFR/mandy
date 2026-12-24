@@ -212,9 +212,11 @@ pub(crate) fn leonida_tell_streets(to: u32, news: &StreetNews) -> Option<usize> 
     let (mut bytes, mut sent) = (0, 0);
     for packet in &packets {
         let Ok(rt) = COOP_RUNTIME.try_lock() else { break };
+        let out = Outgoing::of(&rt, || _ = send_raw_to_peer_locked(&rt, to, None, packet));
+        drop(rt);
+        out.go();
         bytes += packet.len();
         sent += 1;
-        send_raw_to_peer_locked(&rt, to, None, packet);
     }
     // (Those that went count, though the rest is said again.)
     if with_places != 0 {

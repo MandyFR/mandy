@@ -1768,9 +1768,12 @@ struct CoopRuntime {
     went: Option<Went>,
     moments: OwnMoments,
     meanwhile: Meanwhile,
-    socket: Option<UdpSocket>,
+    // Leonida: both shared, so that what is sealed can be sent once the session is let go of ([`Outgoing`]).
+    socket: Option<Arc<UdpSocket>>,
     /// Paired IPv4 LAN socket on the same port when `socket` is IPv6 (Windows `IPV6_V6ONLY` safe!).
-    ipv4_socket: Option<UdpSocket>,
+    ipv4_socket: Option<Arc<UdpSocket>>,
+    /// Packets that wait to be sent without the lock, while somebody collects them.
+    outgoing: std::cell::RefCell<Option<Vec<(Vec<u8>, SocketAddr)>>>,
     /// Ephemeral non-blocking broadcast socket for 48-byte LAN beacons every 2s while hosting.
     beacon_tx_socket: Option<UdpSocket>,
     beacon_tx_v6_socket: Option<UdpSocket>,
@@ -1973,6 +1976,7 @@ impl CoopRuntime {
             meanwhile: Meanwhile::new(),
             socket: None,
             ipv4_socket: None,
+            outgoing: std::cell::RefCell::new(None),
             beacon_tx_socket: None,
             beacon_tx_v6_socket: None,
             embedded_relay: None,
@@ -7271,12 +7275,86 @@ fn udp_out_locked(rt: &CoopRuntime, bytes: &[u8], dst: SocketAddr) -> bool {
     if crate::clock::by_hand::keeps(dst, bytes) {
         return true;
     }
+    // Leonida: (it counts as sent: what the system says of a packet is of the one before, or of nobody.)
+    if let Some(waits) = rt.outgoing.borrow_mut().as_mut() {
+        waits.push((bytes.to_vec(), dst));
+        return true;
+    }
+    udp_out(rt.socket.as_deref(), rt.ipv4_socket.as_deref(), bytes, dst)
+}
+
+/// Leonida: packets sealed for others with the session's lock, which leave without it.
+struct Outgoing {
+    sockets: [Option<Arc<UdpSocket>>; 2],
+    packets: Vec<(Vec<u8>, SocketAddr)>,
+}
+
+impl Outgoing {
+    /// What `says` would send. The seals are numbered, and that takes the lock; the system's part of it does not, and is the
+    /// longer one: a thread that is set aside in the middle of it keeps nobody.
+    fn of(rt: &CoopRuntime, says: impl FnOnce()) -> Self {
+        /// Whatever `says` ends by: nobody collects any more, or no packet of the session would leave again.
+        struct Collects<'a>(&'a CoopRuntime);
+        impl Drop for Collects<'_> {
+            fn drop(&mut self) {
+                *self.0.outgoing.borrow_mut() = None;
+            }
+        }
+        let _until_then = Collects(rt);
+        *rt.outgoing.borrow_mut() = Some(Vec::new());
+        says();
+        let packets = rt.outgoing.borrow_mut().take().unwrap_or_default();
+        Self { sockets: [rt.socket.clone(), rt.ipv4_socket.clone()], packets }
+    }
+
+    fn go(self) {
+        let [socket, paired] = &self.sockets;
+        for (bytes, dst) in &self.packets {
+            udp_out(socket.as_deref(), paired.as_deref(), bytes, *dst);
+        }
+    }
+}
+
+#[cfg(test)]
+mod leonida_outgoing_tests {
+    use super::*;
+
+    /// What is said while somebody collects leaves when they say so, in that order, with the session gone; and what is said
+    /// after that leaves at once, whatever became of it.
+    #[test]
+    fn what_was_collected_leaves_without_the_session() {
+        let _alone = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let here = || UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let (from, to) = (here(), here());
+        let dst = to.local_addr().unwrap();
+        to.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+        let heard = || {
+            let mut buf = [0; 16];
+            to.recv_from(&mut buf).ok().map(|(n, _)| buf[..n].to_vec())
+        };
+        let mut rt = CoopRuntime::new();
+        rt.socket = Some(Arc::new(from));
+        let fails = || Outgoing::of(&rt, || panic!("in the middle of it"));
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(fails)).is_err());
+        assert!(udp_out_locked(&rt, b"at once", dst));
+        assert_eq!(heard().as_deref(), Some(&b"at once"[..]));
+        let out = Outgoing::of(&rt, || {
+            assert!(udp_out_locked(&rt, b"one", dst) && udp_out_locked(&rt, b"two", dst));
+        });
+        assert_eq!(heard(), None, "not yet");
+        drop(rt);
+        out.go();
+        assert_eq!([heard(), heard()], [Some(b"one".to_vec()), Some(b"two".to_vec())]);
+    }
+}
+
+fn udp_out(socket: Option<&UdpSocket>, ipv4_socket: Option<&UdpSocket>, bytes: &[u8], dst: SocketAddr) -> bool {
     match dst {
         SocketAddr::V4(v4) => {
-            if let Some(ref s4) = rt.ipv4_socket {
+            if let Some(s4) = ipv4_socket {
                 return s4.send_to(bytes, SocketAddr::V4(v4)).is_ok();
             }
-            if let Some(ref s) = rt.socket {
+            if let Some(s) = socket {
                 let is_s_v6 = s.local_addr().is_ok_and(|a| a.is_ipv6());
                 if !is_s_v6 {
                     return s.send_to(bytes, SocketAddr::V4(v4)).is_ok();
@@ -7295,13 +7373,13 @@ fn udp_out_locked(rt: &CoopRuntime, bytes: &[u8], dst: SocketAddr) -> bool {
         }
         SocketAddr::V6(v6) => {
             if let Some(mapped_v4) = v6.ip().to_ipv4_mapped()
-                && let Some(ref s4) = rt.ipv4_socket
+                && let Some(s4) = ipv4_socket
             {
                 return s4
                     .send_to(bytes, SocketAddr::V4(SocketAddrV4::new(mapped_v4, v6.port())))
                     .is_ok();
             }
-            if let Some(ref s) = rt.socket {
+            if let Some(s) = socket {
                 let is_s_v6 = s.local_addr().is_ok_and(|a| a.is_ipv6());
                 if is_s_v6 {
                     return s.send_to(bytes, SocketAddr::V6(v6)).is_ok();
@@ -12625,7 +12703,7 @@ fn reset_runtime_session_fields(rt: &mut CoopRuntime) {
     if !cfg!(test)
         && let Some(sock) = &rt.socket
     {
-        rt.receiver = crate::receive::Receiver::start(sock, rt.ipv4_socket.as_ref(), coop_now_ms, watch_for_a_halt)
+        rt.receiver = crate::receive::Receiver::start(sock, rt.ipv4_socket.as_deref(), coop_now_ms, watch_for_a_halt)
             .inspect_err(|e| tracing::warn!("online: no thread reads the packets, the update does: {e}"))
             .ok();
     }
@@ -13913,8 +13991,8 @@ fn create_room_with_embedded(
         rt.local_peer_id = local_id;
         rt.host_peer_id = local_id;
         rt.player_name = clean_name;
-        rt.socket = Some(sock);
-        rt.ipv4_socket = paired_v4_for_v6_relay;
+        rt.socket = Some(Arc::new(sock));
+        rt.ipv4_socket = paired_v4_for_v6_relay.map(Arc::new);
         rt.beacon_tx_socket = beacon_tx_socket;
         rt.beacon_tx_v6_socket = beacon_tx_v6_socket;
         rt.embedded_relay = embedded;
@@ -14455,8 +14533,8 @@ fn join_room_by_code_with_secret(
         rt.local_peer_id = local_id;
         rt.host_peer_id = host_peer_id;
         rt.player_name = clean_name;
-        rt.socket = Some(sock);
-        rt.ipv4_socket = paired_v4_for_v6_relay;
+        rt.socket = Some(Arc::new(sock));
+        rt.ipv4_socket = paired_v4_for_v6_relay.map(Arc::new);
         rt.beacon_tx_socket = None;
         rt.beacon_tx_v6_socket = None;
         rt.embedded_relay = None;
@@ -14620,8 +14698,8 @@ fn host_lobby_inner(bind_port: u16, player_name: &str) -> Result<(String, u16), 
         rt.local_peer_id = local_id;
         rt.host_peer_id = local_id;
         rt.player_name = clean_name;
-        rt.socket = Some(sock);
-        rt.ipv4_socket = ipv4_socket;
+        rt.socket = Some(Arc::new(sock));
+        rt.ipv4_socket = ipv4_socket.map(Arc::new);
         rt.beacon_tx_socket = beacon_tx_socket;
         rt.beacon_tx_v6_socket = beacon_tx_v6_socket;
         rt.embedded_relay = None;
@@ -14711,7 +14789,7 @@ pub fn join_lobby(peer_addr: &str, player_name: &str) -> Result<String, String> 
         rt.local_peer_id = local_id;
         rt.host_peer_id = 0;
         rt.player_name = clean_name;
-        rt.socket = Some(sock);
+        rt.socket = Some(Arc::new(sock));
         rt.ipv4_socket = None;
         rt.beacon_tx_socket = None;
         rt.beacon_tx_v6_socket = None;
@@ -14913,7 +14991,7 @@ pub fn join_dedicated_server(
         rt.local_peer_id = local_id;
         rt.host_peer_id = 0;
         rt.player_name = clean_name;
-        rt.socket = Some(sock);
+        rt.socket = Some(Arc::new(sock));
         rt.ipv4_socket = None;
         rt.beacon_tx_socket = None;
         rt.beacon_tx_v6_socket = None;
