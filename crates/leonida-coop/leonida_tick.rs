@@ -157,6 +157,7 @@ pub fn leonida_tick() {
         MAIN_TICKS.store(tick, Ordering::Release);
         return;
     };
+    let began = Instant::now();
     now_in("online: what was asked");
     step_settle(base, &rvas, hook_monotonic_us());
     let was_in_story = crate::guard::story();
@@ -180,8 +181,11 @@ pub fn leonida_tick() {
         now_in("online: this player");
         step_coop_main_tick(base, &rvas, tick);
         now_in("online: a character to make");
-        step_direct_creation(base, &rvas);
-        step_outfits(base, &rvas);
+        {
+            let _part = cost_of(Part::Makes);
+            step_direct_creation(base, &rvas);
+            step_outfits(base, &rvas);
+        }
         say_what_became_of_the_player(base, &rvas);
         step_census(base, &rvas);
         try_parked(base, &rvas);

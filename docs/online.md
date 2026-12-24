@@ -347,6 +347,12 @@ cars that go have a driver, how far off, and why the title refused some (`crates
 `leonida_seats.rs`, `leonida_riders_net.rs`, `crates/leonida-mp/src/riders.rs`). A passenger here cannot be hurt: only the
 driver is told of as somebody a guest can harm.
 
+**What it costs**: all of this is done on the title's thread, and a picture waits for it. Every ten seconds the log of either
+PC has a line `the session's step takes ... ms of an update`: on average and at the worst, and how much of it is making the
+host's cars and people, who sits in the cars, moving them, and the rest (`crates/leonida-coop/leonida_costs.rs`). That the
+title makes characters itself, later in its update, is not in it. To see it without a second game in a full street:
+`test_player --heberge SECRET --scenario rue --modeles FILE` (`crates/leonida-mp/examples/test_player/crowd.rs`).
+
 **Blows, and who goes down by them**: each move of a player's fight is made again by the character that stands for them, by
 the title's own number of it, and so is each move of the host's people around the players, theirs when they are struck among
 them. Whose body goes loose at the host's goes loose at the guests' in the same instant, lies where the true one does and
