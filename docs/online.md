@@ -634,7 +634,8 @@ up - is found in their game alone and told to the others, whose games show it an
 - That it is a wreck is read from the title's own mark that it blew up (`has_blown_up`). Another mark was read for it until
   2.2.0, which says that the ignition is on: every car whose engine ran was a wreck for the others. So that a game of
   before does no such harm, a wreck with somebody alive at its wheel is not believed; who blows up with theirs is dead some
-  updates later, and it blows up in your game then. The log says of each that blows up by whose word it does.
+  updates later, and it blows up in your game then. Whom nothing can hurt sits in it unharmed: if they get out and it is a
+  wreck still a second later, it blows up in your game too, late and once. The log says of each that blows up by whose word it does.
 - Its explosion is told to nobody. Before, a friend's car could burn and blow up in your game alone, and that explosion was
   told to them as one beside them: they died in a car that had nothing.
 - What you truly do to it counts, at theirs: your rounds and rockets are fired there too (with *Shoot each other* on), and

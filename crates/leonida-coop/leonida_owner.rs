@@ -159,6 +159,8 @@ fn blows_up_with(base: u64, rvas: &RvaTable, peer: u32, told: [u64; 2], at: [f32
 const BLOWS_UP_MS: u64 = 6_000;
 /// Said longer ago than this, it blew up before the one here was made: that one is not blown up again.
 const JUST_SAID_MS: u64 = 5_000;
+/// Who got out of their vehicle alive so long ago, and says still that it is a wreck, sat in one.
+const OUT_OF_A_WRECK_MS: u64 = 1_000;
 /// How often what stands for a vehicle is looked at for harm its owner did not speak of.
 const HARM_LOOKED_AT_MS: u64 = 250;
 /// Not repaired more often than this, and no more times in a row than that.
@@ -324,8 +326,9 @@ struct Theirs {
     blown_up_ms: Option<u64>,
     /// It was blown up here as well: it looks it.
     burnt: bool,
-    /// They say that it is a wreck, and sat at its wheel alive as they said so.
+    /// They say that it is a wreck, and sat at its wheel alive as they said so; and since when they are out of it.
     doubted: bool,
+    out_ms: Option<u64>,
 }
 
 static THEIRS: Mutex<Vec<Theirs>> = Mutex::new(Vec::new());
@@ -452,6 +455,7 @@ fn becomes_theirs(base: u64, rvas: &RvaTable, all: &mut Vec<Theirs>, peer: u32, 
         blown_up_ms: None,
         burnt: false,
         doubted: false,
+        out_ms: None,
     });
     if harm_is_the_owners() {
         let _ = call_damage_proof(base, rvas, veh, true);
@@ -533,12 +537,15 @@ fn step_harm(base: u64, rvas: &RvaTable, now: &HarmNow) {
         let its = |w: &&Word| w.peer == t.owner && (w.net_id == 0 || t.net_id == 0 || w.net_id == t.net_id);
         let has_it = now.vehicles.iter().find(|v| (v.peer, v.veh, v.told) == (t.owner, t.veh, true));
         if let Some((v, word)) = has_it.zip(words.iter().find(its)) {
-            // (Who blows up with their vehicle dies of it, some updates after they said so. Who gets out alive was in none.)
-            let late = now.now_ms.saturating_sub(word.said_ms) >= JUST_SAID_MS;
-            let died = t.doubted && !v.lives;
-            t.doubted &= v.lives && v.driven && !late;
-            if word.said_ms != t.of_ms || died {
-                show_harm(base, rvas, &mut t, word, now, v);
+            // (Who blows up with their vehicle dies of it, some updates after they said so; who dies long after, of something
+            // else. Whom nothing can hurt gets out of a wreck, and it stays one; what an older game took for one stops the engine
+            // as they get out, and says so some updates later.)
+            t.out_ms = if t.doubted && v.lives && !v.driven { t.out_ms.or(Some(now.now_ms)) } else { None };
+            t.doubted &= v.lives || now.now_ms.saturating_sub(word.said_ms) < JUST_SAID_MS;
+            let just_out = t.doubted && t.out_ms.is_none_or(|ms| now.now_ms.saturating_sub(ms) < OUT_OF_A_WRECK_MS);
+            let in_doubt = v.lives && (v.driven || just_out);
+            if word.said_ms != t.of_ms || t.doubted && !in_doubt {
+                show_harm(base, rvas, &mut t, word, now, v, in_doubt);
             }
         }
         if kept && now.now_ms.saturating_sub(t.looked_ms) >= HARM_LOOKED_AT_MS {
@@ -553,14 +560,16 @@ fn step_harm(base: u64, rvas: &RvaTable, now: &HarmNow) {
 
 /// The owner's `word` on what stands here for their vehicle. That it is a wreck is not believed of who sits at its wheel
 /// alive: an older game said so of each vehicle whose engine ran.
-fn show_harm(base: u64, rvas: &RvaTable, t: &mut Theirs, word: &Word, now: &HarmNow, of: &TheirVehicle) {
+fn show_harm(base: u64, rvas: &RvaTable, t: &mut Theirs, word: &Word, now: &HarmNow, of: &TheirVehicle, in_doubt: bool) {
     use crate::coop::{VEH_DMG_FLAG_ON_FIRE, VEH_DMG_FLAG_WRECKED};
     let mut word = *word;
     let is_news = word.snap.damage_flags & !t.shown.damage_flags & VEH_DMG_FLAG_WRECKED != 0;
-    if is_news && of.driven && of.lives {
-        t.doubted = true;
+    let was_doubted = std::mem::replace(&mut t.doubted, is_news && in_doubt);
+    if t.doubted {
         word.snap.damage_flags &= !VEH_DMG_FLAG_WRECKED;
-        note_wreck_not_believed();
+        if !was_doubted {
+            note_wreck_not_believed();
+        }
     }
     let blows_up = word.snap.damage_flags & !t.shown.damage_flags & VEH_DMG_FLAG_WRECKED != 0;
     t.of_ms = word.said_ms;
@@ -575,7 +584,7 @@ fn show_harm(base: u64, rvas: &RvaTable, t: &mut Theirs, word: &Word, now: &Harm
             kept.blown_up_ms = t.blown_up_ms;
         }
         tell_the_gates();
-        if now.now_ms.saturating_sub(word.said_ms) < JUST_SAID_MS {
+        if was_doubted || now.now_ms.saturating_sub(word.said_ms) < JUST_SAID_MS {
             // (Who sits in it goes with it.)
             if of.spares_me && now.local_veh != t.veh {
                 shield_from_blast(base, rvas, now.local_ped, if now.drives { now.local_veh } else { 0 });
@@ -1139,8 +1148,10 @@ mod leonida_owner_tests {
             (0..320).for_each(|_| s.update(16));
         }
         assert_eq!((harm(s.car).blown_up, proofs(s.car) & PROOFS), (0, PROOFS), "nor is it let burn");
-        // They get out of it, and are shot in the street some time later.
+        // They get out of it, which stops its engine, and are shot in the street some time later.
         s.by_them = false;
+        (0..12).for_each(|_| s.update(16));
+        s.says(crate::coop::VEH_DMG_FLAG_ENGINE_OFF);
         (0..100).for_each(|_| s.update(16));
         s.they_live = false;
         (0..100).for_each(|_| s.update(16));
@@ -1160,6 +1171,22 @@ mod leonida_owner_tests {
         s.update(16);
         assert_eq!(harm(s.car).blown_up, 1);
         s.by_them = false;
+        (0..600).for_each(|_| s.update(16));
+        assert_eq!((harm(s.car).blown_up, harm(s.car).mended), (1, 0));
+    }
+
+    /// Nothing can hurt them: they sit in the wreck for as long as it burns, and get out.
+    #[test]
+    fn a_wreck_somebody_gets_out_of_alive_is_one_here_too() {
+        let mut s = Scene::new();
+        s.they_live = true;
+        s.update(16);
+        s.says(VEH_DMG_FLAG_WRECKED);
+        (0..1_200).for_each(|_| s.update(16));
+        assert_eq!(harm(s.car).blown_up, 0);
+        s.by_them = false;
+        (0..50).for_each(|_| s.update(16));
+        assert_eq!(harm(s.car).blown_up, 0, "an older game may take it back yet");
         (0..600).for_each(|_| s.update(16));
         assert_eq!((harm(s.car).blown_up, harm(s.car).mended), (1, 0));
     }
