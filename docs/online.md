@@ -360,7 +360,7 @@ went; what drove by left, nothing came after it, and nobody was at a wheel, as m
 Now what goes within 300 m and what is within 60 m has its place first, and a mission's own before all; what stands farther
 off has the rest: none more is made with fewer than 40 places left until there are 54 again, and with fewer than 33 some go,
 moored boats first and then from the farthest in, and people who walk where the camera does not look. Nothing of the streets is asked for with 25 left; of the
-people who sits at a wheel comes first, and passengers and who is on foot stop at 29:
+people who sits at a wheel comes first, then who is on foot near by, then passengers, of whom no more come with 33 left:
 the guest's own missions make their people from the same tables. What a mission of theirs has taken is not given up, and what
 the players make appear themselves waits for nothing here. The guest's line of the log says which table is the
 fullest, how often something waited for it and how many gave up their place. `LEONIDA_ONLINE_PLACES=0`: first come, first

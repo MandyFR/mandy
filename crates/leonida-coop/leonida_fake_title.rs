@@ -1285,6 +1285,9 @@ pub(crate) mod fake_title {
         (0..2).for_each(|which| set_places(which, 0, 0));
         // (The next test's cars have the addresses and numbers of this one's: a car its player had left was spared there.)
         super::LEFT.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        // (Nor is anything on its way that another one asked for.)
+        super::asks_for_nothing();
+        super::COOP_VEH_INFLIGHT_MAP.lock().unwrap_or_else(|e| e.into_inner()).clear();
         *GROUND.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *GROUND_AROUND.lock().unwrap_or_else(|e| e.into_inner()) = None;
         KEEPS.store(false, Ordering::SeqCst);
@@ -1361,7 +1364,7 @@ pub(crate) mod fake_title {
         (have.len() as u32, PLACES[which][1 + 2].load(Ordering::SeqCst) as u32)
     }
 
-    fn takes_a_place(which: usize, entity: u64) -> u64 {
+    pub(crate) fn takes_a_place(which: usize, entity: u64) -> u64 {
         HAVE_A_PLACE[which].lock().unwrap_or_else(|e| e.into_inner()).push(entity);
         entity
     }

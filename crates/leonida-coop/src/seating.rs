@@ -210,6 +210,11 @@ impl Seating {
         peds
     }
 
+    /// How many are there and wait for a seat, of those whose key is such a one.
+    pub fn waiting_of(&self, is: impl Fn(u64) -> bool) -> usize {
+        self.pending.iter().filter(|p| is(p.key)).count()
+    }
+
     pub fn waiting(&self) -> bool {
         !self.pending.is_empty()
     }

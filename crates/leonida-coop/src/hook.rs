@@ -37770,8 +37770,10 @@ fn makes_the_hosts(base: u64, rvas: &RvaTable, ws: &mut [CoopWorldSyncSlot], now
                 tick,
                 slot.outfit_hash,
             );
-            if slot.is_mission && ent_ptr <= 0x10000 && places_are_shared_out() {
-                crate::creation::is_of_a_mission(coop_world_sync_spawn_key(slot.net_id)); // Leonida.
+            if ent_ptr <= 0x10000 && places_are_shared_out() && is_seen_first(slot, pos) {
+                // Leonida: (`leonida_places.rs`).
+                let rank = if slot.is_mission { crate::creation::Rank::Pinned } else { crate::creation::Rank::Near };
+                crate::creation::comes_as(coop_world_sync_spawn_key(slot.net_id), rank);
             }
             if ent_ptr > 0x10000 {
                 host_thing_made(false, slot.net_id);

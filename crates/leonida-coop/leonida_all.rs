@@ -349,7 +349,7 @@ fn let_go_of_the_far(
             if s.is_mission || !(stands || walks_off) || is_near || is_looked_at || mine.contains(&s.ent_ptr) || is_pinned(s.net_id) {
                 continue;
             }
-            if places_are_shared_out() && a_mission_has_it(rvas, s.ent_ptr) {
+            if places_are_shared_out() && (a_mission_has_it(rvas, s.ent_ptr) || !s.is_veh && is_after_a_player(s.net_id)) {
                 continue;
             }
             let used = if s.is_veh {
