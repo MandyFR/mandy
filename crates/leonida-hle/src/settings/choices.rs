@@ -264,7 +264,7 @@ pub(super) fn of(s: &State, item: Item) -> Option<Choices> {
         Item::MenuOpacity => steps(&menu::OPACITIES, menu::menu_opacity(s), menu::OPACITY_DEFAULT),
         Item::Heap => {
             // The driver's own size first while it is what it has: it cannot be asked for here.
-            let now = extra::asked().or(extra::heap().flatten());
+            let now = s.menu.heap.told().set.or(extra::heap().flatten());
             let mut list: Vec<Choice> = Vec::new();
             if now.is_none() {
                 list.push(Choice { raw: extra::HEAPS.len(), name: t("menu.choice.auto").to_owned() });

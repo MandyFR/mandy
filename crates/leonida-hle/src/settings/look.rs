@@ -44,6 +44,8 @@ pub(super) struct Place {
     pub(super) held: bool,
     /// When a click last opened or shut a row, which moved those under it.
     pub(super) folded: Option<std::time::Instant>,
+    /// When a size of the shader heap was last lit ([`light_heap`]).
+    pub(super) lit: Option<std::time::Instant>,
 }
 
 /// A slider held by the mouse: its row, and the value the mouse is at.
@@ -597,10 +599,8 @@ fn set_raw(s: &mut State, item: Item, raw: usize) {
         }
         Item::Heap => {
             // (Past the sizes: "Auto", what the driver has while nothing was asked.)
-            if let Some(&mb) = super::extra::HEAPS.get(raw)
-                && !super::extra::set_heap(mb)
-            {
-                s.menu.note = Some(t("look.heap.refused").to_owned());
+            if let Some(&mb) = super::extra::HEAPS.get(raw) {
+                super::extra::ask_heap(s, mb);
             }
         }
         Item::Start(i) if super::extra::STARTS[i].key == "graphics_preset" => super::extra::toggle_performance_preset(s),
@@ -800,6 +800,9 @@ pub(super) fn wheel(s: &mut State, notches: i32) -> bool {
     };
     if moved {
         s.menu.note = None;
+        if let Some(k) = s.menu.look.choosing.filter(|_| list[at] == Item::Heap) {
+            light_heap(s, k);
+        }
     }
     moved
 }
@@ -904,6 +907,48 @@ fn step_row(s: &mut State, item: Item, back: bool, enter: bool) {
     }
 }
 
+/// The size `to` of the shader heap, as its row counts them, lit, with what is about to happen: Windows asks the player
+/// for it, and only the next press has it do so ([`set_raw`]). None is while Windows still waits for an answer.
+pub(super) fn light_heap(s: &mut State, to: usize) {
+    if s.menu.heap.told().waiting.is_some() {
+        s.menu.look.choosing = None;
+        s.menu.note = Some(t("look.heap.asking").to_owned());
+        return;
+    }
+    let Some(c) = choices::of(s, Item::Heap) else { return };
+    let Some(size) = c.list.get(to) else { return };
+    let has_it = to == c.at && c.own.is_none();
+    if has_it && s.menu.look.choosing.is_none() {
+        return;
+    }
+    s.menu.look.choosing = Some(to);
+    s.menu.look.lit = Some(std::time::Instant::now());
+    s.menu.note = (!has_it && size.raw < super::extra::HEAPS.len()).then(|| {
+        s.menu.heap.forget_last();
+        leonida_core::i18n::format("look.heap.again", &[&size.name])
+    });
+}
+
+/// An arrow or Enter on the shader heap: the size before or after the one it has is lit, the next one or else the one
+/// before by Enter.
+fn step_heap(s: &mut State, back: bool, enter: bool) {
+    let Some(c) = choices::of(s, Item::Heap) else { return };
+    let size = |to: &usize| c.list[*to].raw < super::extra::HEAPS.len();
+    let before = (0..c.at).rev().find(size);
+    // (One set elsewhere is none of them: the nearest is one to go to.)
+    let after = (c.at + usize::from(c.own.is_none())..c.list.len()).find(size);
+    let to = if back { before } else { after.or(before.filter(|_| enter)) };
+    // (Said by the row while Windows asks, whatever is pressed.)
+    if let Some(to) = to.or_else(|| s.menu.heap.told().waiting.map(|_| c.at)) {
+        light_heap(s, to);
+    }
+}
+
+/// Whether a size was lit so lately that this click may be the second half of a double click on it, which has read nothing.
+pub(super) fn just_lit(s: &State) -> bool {
+    s.menu.look.lit.is_some_and(|at| at.elapsed() < DOUBLE_CLICK)
+}
+
 /// The menu's share of a press: `act`, the actions pressed or repeating.
 pub(super) fn act_on(s: &mut State, act: u32) {
     let online = on_online(s);
@@ -950,12 +995,15 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             s.menu.look.choosing = None;
             return;
         };
-        // (Side by side on the Online tab, so by the arrows that way too.)
-        let (up, down) = if online { (UP | LEFT, DOWN | RIGHT) } else { (UP, DOWN) };
-        if act & up != 0 {
-            s.menu.look.choosing = Some((k + n - 1) % n);
-        } else if act & down != 0 {
-            s.menu.look.choosing = Some((k + 1) % n);
+        let heap = list[at] == Item::Heap;
+        // (Side by side on the Online tab, so by the arrows that way too; the arrows light the shader heap's.)
+        let (up, down) = if online || heap { (UP | LEFT, DOWN | RIGHT) } else { (UP, DOWN) };
+        if act & (up | down) != 0 {
+            let to = if act & up != 0 { (k + n - 1) % n } else { (k + 1) % n };
+            s.menu.look.choosing = Some(to);
+            if heap {
+                light_heap(s, to);
+            }
         } else if act & CONFIRM != 0 {
             s.menu.look.choosing = None;
             set_to(s, list[at], k);
@@ -975,7 +1023,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     } else if act & RESET_ALL != 0 {
         s.menu.look.ask_reset = true;
     } else if act & CONFIRM != 0
-        && let Some((n, now)) = list.get(at).and_then(|i| values_of(s, i))
+        && let Some((n, now)) = list.get(at).filter(|i| **i != Item::Heap).and_then(|i| values_of(s, i))
         && n > 2
     {
         s.menu.look.choosing = Some(now);
@@ -1006,6 +1054,8 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     }
                 }
             }
+            // Windows asks the player for it: a press lights a size and says so, Enter on it goes on.
+            Some(Item::Heap) if act & RESET == 0 => step_heap(s, back, act & CONFIRM != 0),
             // A set of keys replaces every key: only Enter in the list takes it.
             Some(Item::Layout) => {
                 let (now, n) = (layout_now(), LAYOUTS.len());
@@ -1251,8 +1301,11 @@ pub(super) fn same_for_all(s: &State, section: &Section) -> Option<Applies> {
 
 /// What stands under a row's name: that its value waits for the next start, with the one the game runs with now; else that
 /// it does nothing as the others stand ([`idle`]), or cannot be had here ([`not_here`]); else when a change applies, unless
-/// the heading says it (`said`).
+/// the heading says it (`said`). Before all that, how the asking for the shader heap stands.
 pub(super) fn under(s: &State, item: Item, said: Option<Applies>) -> Option<(String, Tone)> {
+    if let Some(words) = Some(item).filter(|i| *i == Item::Heap).and_then(|_| heap_words(s)) {
+        return Some((words.to_owned(), Tone::Warn));
+    }
     if waits(s, item) {
         let words = match running_name(s, item) {
             Some(now) => leonida_core::i18n::format("look.under.waits", &[&now]),
@@ -1268,6 +1321,18 @@ pub(super) fn under(s: &State, item: Item, said: Option<Applies>) -> Option<(Str
     }
     let when = applies(s, item).filter(|when| said != Some(*when))?;
     Some((t(when.key()).to_owned(), Tone::Info))
+}
+
+/// What the shader heap's row says while Windows asks the player for it, and after a no; a yes is a value that waits.
+fn heap_words(s: &State) -> Option<&'static str> {
+    use super::extra::Answer;
+    let told = s.menu.heap.told();
+    Some(t(match told.last {
+        _ if told.waiting.is_some() => "look.heap.asking",
+        Some(Answer::Refused) => "look.heap.refused",
+        Some(Answer::Failed) => "look.heap.failed",
+        Some(Answer::Set) | None => return None,
+    }))
 }
 
 /// Whether the row cannot be turned on in this run for something the PC lacks: a long story, which the card on the right
@@ -1423,7 +1488,7 @@ fn waits(s: &State, item: Item) -> bool {
             let running = crate::console::current() == crate::console::Console::SeriesS;
             on_series_s(s) != running || pro(s).is_some_and(|o| waits(s, Item::Opt(o)))
         }
-        Item::Heap => super::extra::asked().is_some_and(|a| super::extra::heap() != Some(Some(a))),
+        Item::Heap => s.menu.heap.told().set.is_some_and(|mb| super::extra::heap() != Some(Some(mb))),
         Item::KeyboardDriving => mouse::keyboard_driving_wanted() != crate::vehicle::keyboard_driving(),
         _ => false,
     }
@@ -1542,6 +1607,14 @@ fn status(s: &State, item: Item) -> Vec<(String, Tone)> {
             }
         }
         Item::Heap => {
+            if let Some(words) = heap_words(s) {
+                say(words.to_owned(), Tone::Warn);
+            }
+            if s.menu.heap.told().waiting.is_some() {
+                // (Windows leaves its question there when the game was not in front.)
+                say(t("look.heap.asking.where").to_owned(), Tone::Info);
+                return out;
+            }
             if super::extra::heap().is_none() {
                 say(t("look.heap.unknown").to_owned(), Tone::Info);
             }
