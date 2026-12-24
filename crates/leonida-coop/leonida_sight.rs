@@ -388,6 +388,47 @@ pub(crate) fn leonida_told_all() -> Option<([f32; 2], f32)> {
     Some((long.centre.map(|m| m as f32), f32::from(long.stands_m)))
 }
 
+/// What of the host's streets is kept of all that comes between two updates of this game, at the most: as much as a host
+/// tells one guest in all. Two of its words at once to a game that was slow were more than the engine's 128 already, and what
+/// was left out, a parked car, was said again seconds later.
+const STREETS_AT_ONCE: usize = 1_024;
+
+fn streets_at_once() -> usize {
+    let all = leonida_far_is_on() && crate::hook::leonida_all_is_told();
+    if all { STREETS_AT_ONCE } else { WORLD_SYNC_MAX_TOTAL }
+}
+
+/// Puts what `came` to what is `there` already, the newest word of each. How many there was no room for.
+fn merge_streets(there: &mut Vec<WorldSyncEntity>, came: Vec<WorldSyncEntity>, most: usize) -> usize {
+    let mut lost = 0;
+    for one in came {
+        if let Some(is) = there.iter_mut().find(|x| (x.is_veh, x.net_id) == (one.is_veh, one.net_id)) {
+            *is = one;
+        } else if there.len() < most {
+            there.push(one);
+        } else {
+            lost += 1;
+        }
+    }
+    lost
+}
+
+/// Says that some were left out, every ten seconds at the most, all since the last time together.
+fn say_lost_streets(lost: usize, now_ms: u64) {
+    static LOST: AtomicU64 = AtomicU64::new(0);
+    static SAID_MS: AtomicU64 = AtomicU64::new(0);
+    if lost == 0 {
+        return;
+    }
+    let all = LOST.fetch_add(lost as u64, Ordering::Relaxed) + lost as u64;
+    if now_ms.saturating_sub(SAID_MS.load(Ordering::Relaxed)) >= 10_000 {
+        SAID_MS.store(now_ms, Ordering::Relaxed);
+        LOST.store(0, Ordering::Relaxed);
+        let most = streets_at_once();
+        tracing::warn!("online: {all} of the host's cars and people were left out: more than {most} came between two updates");
+    }
+}
+
 /// The cars and people on the last list, once.
 pub(crate) fn leonida_take_named() -> Option<(Vec<u32>, Vec<u32>)> {
     let mut last = last_named();

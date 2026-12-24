@@ -19678,17 +19678,9 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                 {
                     // Merge & deduplicate `(is_veh, net_id)` across single or burst-coalesced delta
                     // WorldSync packets arriving in the same tick so duplicate traffic never spawns!
+                    // Leonida: more of them from a host that tells all, and none is left out unsaid (`leonida_sight.rs`).
                     let merge_into = |target: &mut Vec<WorldSyncEntity>, incoming: Vec<WorldSyncEntity>| {
-                        for e in incoming {
-                            if let Some(slot) = target
-                                .iter_mut()
-                                .find(|x| x.is_veh == e.is_veh && x.net_id == e.net_id)
-                            {
-                                *slot = e;
-                            } else if target.len() < WORLD_SYNC_MAX_TOTAL {
-                                target.push(e);
-                            }
-                        }
+                        say_lost_streets(merge_streets(target, incoming, streets_at_once()), now_ms);
                     };
                     note_streets(&mut rt, ws.host_peer_id, rx_ext.places_at, arrival_ms); // Leonida.
                     match &mut latest_world_sync {
@@ -19696,7 +19688,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                             merge_into(merged, ws.entities);
                         }
                         _ => {
-                            let mut deduped = Vec::with_capacity(ws.entities.len().min(WORLD_SYNC_MAX_TOTAL));
+                            let mut deduped = Vec::with_capacity(ws.entities.len());
                             merge_into(&mut deduped, ws.entities);
                             latest_world_sync = Some((ws.host_peer_id, deduped));
                         }
@@ -21155,7 +21147,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                 } else {
                     effective_npc_sync_cap()
                 };
-                let npc_cap = if named { WORLD_SYNC_MAX_TOTAL } else { npc_cap };
+                let npc_cap = if named { streets_at_once() } else { npc_cap }; // Leonida.
                 let mut ped_kept = 0usize;
                 if !named && !ws_mission_only_rx && ents.iter().any(|e| !e.is_mission()) {
                     LEONIDA_HOST_TRAFFIC_MS.store(now_ms.max(1), Ordering::Relaxed);

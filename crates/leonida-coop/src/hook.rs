@@ -40973,6 +40973,11 @@ fn is_coop_ped_model_loaded(
     false
 }
 
+/// Leonida: whether the title has been asked for this model by now, for whomever: only so many are at a time.
+fn coop_ped_model_is_asked(model: u64) -> bool {
+    COOP_PED_PINS.try_lock().is_ok_and(|pins| pins.iter().any(|pin| pin.1 == model && pin.2 != 0))
+}
+
 /// Pins a remote peer's requested ped model for non-blocking background streaming (`<= 32` real-peer
 /// slots for 64-player lobbies, deduplicated across peers sharing the same `ped_model_hash64` so
 /// 20 bots requesting the same model only consume 1 streaming slot and never starve `mp02`!).
@@ -41164,7 +41169,7 @@ fn spawn_coop_peer_ped_ex(
         let m = resolve_model_id_any(base, rvas, requested_model_hash64);
         if (m & 0x3F_FFFF) != 0x3F_FFFF {
             // Asked for, and waited for from one update to the next; never for ever.
-            match crate::creation::model_wait(peer_id, requested_model_hash64) {
+            match crate::creation::model_wait(peer_id, requested_model_hash64, coop_ped_model_is_asked(requested_model_hash64)) {
                 crate::creation::ModelWait::Keep => {
                     request_coop_peer_ped_model_nonblocking(base, rvas, peer_id, requested_model_hash64, tick);
                 }

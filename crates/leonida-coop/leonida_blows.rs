@@ -113,9 +113,11 @@ fn fights_against(base: u64, rvas: &RvaTable, ped: u64) -> Option<u32> {
     trainer::safe_read::<u32>((task + AGAINST) as usize).filter(|number| *number != 0)
 }
 
-/// Has a character that is in a fight make this move; whether it does.
+/// Has a character that is in a fight make this move; whether it does. The move comes from another PC: it is the title's
+/// own key, for which there is no most and no least, and the title looks for it among those it has and does nothing with one
+/// that is not there. 0 is none.
 fn make_the_blow(base: u64, rvas: &RvaTable, ped: u64, blow: u32) -> bool {
-    let Some(calls) = fight_calls(base, rvas) else { return false };
+    let Some(calls) = fight_calls(base, rvas).filter(|_| blow != 0 && has_a_body(rvas, ped)) else { return false };
     task_at(base, rvas, ped, FIGHT_TASK).is_some() && (calls.make)(ped, blow) != 0
 }
 
@@ -293,7 +295,8 @@ fn make_blows(base: u64, rvas: &RvaTable, here: &Here, heard: Vec<Blow>, host: b
     }
     to_make.retain_mut(|t| {
         let late = now_ms.saturating_sub(t.since_ms) >= BLOW_WAITS_MS;
-        if late || !still_stands(base, rvas, t.ped, t.number) || is_ped_dead_safe(base, rvas, t.ped) {
+        let there = still_stands(base, rvas, t.ped, t.number) && has_a_body(rvas, t.ped);
+        if late || !there || is_ped_dead_safe(base, rvas, t.ped) {
             return false;
         }
         if make_the_blow(base, rvas, t.ped, t.blow) {
@@ -304,7 +307,8 @@ fn make_blows(base: u64, rvas: &RvaTable, here: &Here, heard: Vec<Blow>, host: b
         }
         // Not in a fight yet: put into one, against who it is with, unless that one lies there (the title would go down to
         // them, and stay there).
-        let whom = t.whom.filter(|w| still_stands(base, rvas, w.0, w.1) && !body_tumbles(base, rvas, w.1));
+        let there = |w: &(u64, u32)| still_stands(base, rvas, w.0, w.1) && has_a_body(rvas, w.0);
+        let whom = t.whom.filter(|w| there(w) && !body_tumbles(base, rvas, w.1));
         if let (false, Some(whom)) = (t.asked, whom)
             && let (Some(who), Some(whom)) =
                 (get_entity_script_handle(base, rvas, t.ped), get_entity_script_handle(base, rvas, whom.0))
@@ -734,7 +738,15 @@ mod leonida_blows_tests {
         if which == FIGHT_TASK || which == MOVE_TASK && blow != 0 { task.as_ptr() as u64 } else { 0 }
     }
 
+    /// A move the tests' title does not have.
+    const UNKNOWN: u32 = 0xDEAD_BEEF;
+    static ASKED_TO_MAKE: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
     extern "system" fn make(ped: u64, blow: u32) -> u8 {
+        ASKED_TO_MAKE.lock().unwrap().push(blow);
+        if blow == UNKNOWN {
+            return 0;
+        }
         fights(fake_title::number(ped), blow, 0);
         1
     }
@@ -824,6 +836,35 @@ mod leonida_blows_tests {
         fights(fake_title::number(me), 0, 0);
         step(vec![Blow { seq: 3, who: Fighter::Player(0), ..blow }], 9_000);
         assert_eq!(blow_of(BASE, &t.table, me), None);
+    }
+
+    /// A move this title does not have is tried for a moment and let go; none is asked of a character without a body, nor
+    /// the number that means none.
+    #[test]
+    fn a_move_from_another_pc_that_cannot_be_is_let_go() {
+        let (t, who) = street();
+        let here = all_here(who);
+        let friend = who[1];
+        let step = |heard: Vec<Blow>, ms| {
+            make_blows(BASE, &t.table, &here, heard, false, ms);
+            (std::mem::take(&mut *ASKED_TO_MAKE.lock().unwrap()), TO_MAKE.lock().unwrap().len())
+        };
+        let blow = |seq, blow| vec![Blow { seq, who: Fighter::Player(FRIEND), whom: Some(Fighter::Street(77)), blow }];
+        fights(fake_title::number(friend), 0, 0);
+        ASKED_TO_MAKE.lock().unwrap().clear();
+        assert_eq!(step(blow(1, UNKNOWN), 1_000), (vec![UNKNOWN], 1));
+        assert_eq!(step(vec![], 1_000 + BLOW_WAITS_MS), (vec![], 0));
+        assert!(MADE.lock().unwrap().is_empty());
+        assert_eq!(step(blow(2, 0), 2_000).0, []);
+        assert_eq!(step(vec![], 2_000 + BLOW_WAITS_MS), (vec![], 0));
+        let body = (friend + t.table.entity_ph_inst) as usize;
+        let was = trainer::safe_read::<u64>(body).unwrap();
+        assert!(trainer::safe_write::<u64>(body, 0x7FFF_0000_0000));
+        assert_eq!(step(blow(3, HOOK), 3_000), (vec![], 0));
+        assert!(!make_the_blow(BASE, &t.table, friend, HOOK) && ASKED_TO_MAKE.lock().unwrap().is_empty());
+        assert!(trainer::safe_write::<u64>(body, was));
+        assert_eq!(step(blow(4, HOOK), 4_000), (vec![HOOK], 0));
+        leonida_forget_fights();
     }
 
     /// At the host's: a friend's character strikes somebody, who is watched from then on.

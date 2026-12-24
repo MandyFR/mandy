@@ -11,7 +11,9 @@ const FIRST_WAIT_MS: u64 = 500;
 const LONGEST_WAIT_MS: u64 = 30_000;
 /// A mission's own are needed: never longer than this.
 const LONGEST_FOR_A_MISSION_MS: u64 = 2_000;
-const AGAIN_KEPT: usize = 256;
+/// As many as a guest can have of the host's, twice over. From so many on those are left out that say nothing any more.
+const AGAIN_KEPT: usize = 2 * (VEHICLES_OF_ALL + PEOPLE_OF_ALL);
+const AGAIN_LOOKED_THROUGH: usize = 256;
 
 #[derive(Clone, Copy, Debug)]
 struct ComesAndGoes {
@@ -32,12 +34,22 @@ impl ComesAndGoes {
             n => (FIRST_WAIT_MS << (n - 1).min(16)).min(most),
         }
     }
+
+    /// One that has stayed, or that went longer ago than any wait, is like one that was never here.
+    fn says_something(&self, now_ms: u64) -> bool {
+        let stands = self.gone_ms == 0 || self.made_ms >= self.gone_ms;
+        let (since, long) = if stands { (self.made_ms, A_STAY_MS) } else { (self.gone_ms, 2 * LONGEST_WAIT_MS) };
+        (stands || self.times > 0) && now_ms.saturating_sub(since) < long
+    }
 }
 
 fn now_stands(all: &mut Vec<ComesAndGoes>, who: (bool, u32), now_ms: u64) {
     if let Some(one) = all.iter_mut().find(|o| o.who == who) {
         one.made_ms = now_ms;
         return;
+    }
+    if all.len() >= AGAIN_LOOKED_THROUGH {
+        all.retain(|o| o.says_something(now_ms));
     }
     if all.len() >= AGAIN_KEPT {
         all.remove(0);
@@ -97,5 +109,31 @@ mod leonida_again_tests {
         now_stands(&mut all, car, 200_000);
         now_gone(&mut all, car, 230_000);
         assert!(!is_to_wait(&all, car, false, 230_000));
+    }
+
+    /// Nine hundred things of the host's that the title takes away at once, a whole street that is not loaded yet: each is
+    /// asked for less and less, and not the last 256 alone. Once they stay nothing is kept of them.
+    #[test]
+    fn a_whole_street_that_does_not_stay_is_asked_for_less_and_less() {
+        let mut all = Vec::new();
+        let things: Vec<(bool, u32)> = (0..900).map(|i| (i % 2 == 0, i)).collect();
+        let mut made = 0;
+        for now in (0..20_000u64).step_by(100) {
+            for one in &things {
+                if !is_to_wait(&all, *one, false, now) {
+                    now_stands(&mut all, *one, now);
+                    now_gone(&mut all, *one, now + 50);
+                    made += 1;
+                }
+            }
+        }
+        // (At 0, 0.6, 1.7, 3.8, 7.9 and 16 s.)
+        assert!((5 * 900..=7 * 900).contains(&made), "{made}");
+        things.iter().for_each(|one| now_stands(&mut all, *one, 100_000));
+        assert_eq!(all.len(), 900);
+        now_stands(&mut all, (true, 10_000), 106_000);
+        assert_eq!(all.len(), 1);
+        now_gone(&mut all, things[3], 107_000);
+        assert!(!is_to_wait(&all, things[3], false, 107_000), "it had stayed");
     }
 }
