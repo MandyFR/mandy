@@ -182,6 +182,10 @@ the effects, the game of tag (who is « it » passes it on by coming within 5.5 
 - **Names**: each other player's name over their head with a thin bar of health (pink under a quarter), smaller and
   fainter with the distance. Out of view, a mark at the edge of the screen says which way they are and how far; from
   250 m on the mark is used in view too.
+- **Friends' pin**: a friend's mark is on the minimap, the pause map and the compass. The title's small map pin at their
+  place on the picture, seen through everything, is off; *More options > Friends' pin on screen* has it when they are far
+  (from 75 m on, gone again under 60 m) or always (`pin` in `online.ini`: `0`, `1`, `2`). The point a player puts on the
+  map keeps its pin (`crates/leonida-coop/leonida_pins.rs`).
 - **The card**, top right: how many players, the ping and their names, for 8 seconds when someone joins or leaves, and
   beside F1 while it is open.
 - **Messages**, bottom left over the minimap: who joined or left and the chat, 6 seconds each, 5 at most.
@@ -189,7 +193,7 @@ the effects, the game of tag (who is « it » passes it on by coming within 5.5 
   none of what you type.
 - **U** takes what is held out to you, or the weapon a friend put down at your feet (`online_accept`).
 
-The three can be turned off in a session, in *More options* (`names`, `card` and `messages` in `online.ini`, `0` for
+Names, card and messages can be turned off in a session, in *More options* (`names`, `card` and `messages` in `online.ini`, `0` for
 off). No name shows over the pause menu or the map.
 
 ## Where the others are drawn

@@ -16,7 +16,7 @@ use leonida_menu::settings::{Aside, Control, Tone};
 use super::State;
 use super::menu::{BACK, CONFIRM, Swallow, TOGGLE};
 use crate::modules::gameinput::mouse;
-use crate::online::{self, Ask, Mode, NAME_MAX, PLAYERS_LEAST, PLAYERS_MOST, Rules, SAY_MAX};
+use crate::online::{self, Ask, FriendPin, Mode, NAME_MAX, PLAYERS_LEAST, PLAYERS_MOST, Rules, SAY_MAX};
 use crate::online_hud;
 
 pub(super) const TAB: &str = "online.tab";
@@ -66,6 +66,8 @@ pub(super) enum Row {
     /// What a session shows over the game (`crate::online_hud`): the names over the players, the
     /// card that lists them, the messages.
     Names,
+    /// When a friend has the title's own pin on the picture, seen through everything.
+    Pin,
     Card,
     Messages,
 }
@@ -78,7 +80,7 @@ impl Row {
 
     /// A row with a value: on or off, or one of a few ([`values`]).
     pub(super) fn has_values(self) -> bool {
-        self.is_switch() || matches!(self, Row::Mode | Row::Players | Row::Story)
+        self.is_switch() || matches!(self, Row::Mode | Row::Players | Row::Story | Row::Pin)
     }
 
     /// A row that only tells something.
@@ -242,7 +244,7 @@ fn rows(now: &Now, place: &Place) -> Vec<Row> {
         } else {
             out.push(Row::Share);
         }
-        out.extend([Row::Names, Row::Card, Row::Messages]);
+        out.extend([Row::Names, Row::Pin, Row::Card, Row::Messages]);
     }
     out
 }
@@ -483,9 +485,17 @@ pub(super) fn values(s: &State, row: Row) -> (Vec<String>, usize, Option<usize>)
             (all.iter().map(u8::to_string).collect(), at, Some(all.len() - 1))
         }
         Row::Story => (vec![t("look.reset.yes").to_owned(), t("look.reset.no").to_owned()], 2, None),
+        Row::Pin => {
+            let now = config(&s.path).pin;
+            let at = FriendPin::ALL.iter().position(|p| *p == now).unwrap_or(0);
+            (PINS.map(|key| t(key).to_owned()).to_vec(), at, Some(0))
+        }
         _ => (Vec::new(), 0, None),
     }
 }
+
+/// The words of [`FriendPin::ALL`].
+const PINS: [&str; 3] = ["online.pin.never", "online.pin.far", "online.pin.always"];
 
 /// Which of [`values`] cannot be chosen yet; empty: all can.
 pub(super) fn dimmed(row: Row) -> Vec<bool> {
@@ -513,6 +523,11 @@ pub(super) fn set_value(s: &mut State, row: Row, to: usize) {
                 players: players.min(PLAYERS_MOST),
                 ..config(&s.path)
             };
+            s.menu.note = set_config(&s.path, to).err().map(|e| e.to_string());
+        }
+        Row::Pin => {
+            let Some(&pin) = FriendPin::ALL.get(to) else { return };
+            let to = Config { pin, ..config(&s.path) };
             s.menu.note = set_config(&s.path, to).err().map(|e| e.to_string());
         }
         // A yes is for a question that was there to be read.
@@ -556,6 +571,7 @@ fn key(row: Row) -> &'static str {
         Row::Leave => "leave",
         Row::Untouched => "untouched",
         Row::Names => "names",
+        Row::Pin => "pin",
         Row::Card => "card",
         Row::Messages => "messages",
     }
@@ -610,7 +626,7 @@ pub(super) fn control(s: &State, row: Row) -> Control {
     match row {
         _ if row.is_told() => Control::Info,
         Row::Name => Control::Text,
-        Row::Mode | Row::Story => Control::Choice,
+        Row::Mode | Row::Story | Row::Pin => Control::Choice,
         Row::Players => Control::Slider,
         Row::More => Control::Fold { open: s.menu.look.online.more },
         Row::New | Row::HostCode => Control::Main,
@@ -1251,6 +1267,8 @@ struct Config {
     world: bool,
     /// `names`, `card`, `messages`: what a session shows over the game. On unless the file says `0`.
     screen: online_hud::Screen,
+    /// `pin`: when a friend has a pin on the picture; `0` never, `1` when far, `2` always.
+    pin: FriendPin,
 }
 
 impl Config {
@@ -1273,6 +1291,7 @@ fn parse(text: &str) -> Config {
         streets: true,
         world: true,
         screen: online_hud::Screen::default(),
+        pin: FriendPin::default(),
     };
     for (key, value) in text.lines().filter_map(|line| line.split_once('=')) {
         match key.trim() {
@@ -1295,6 +1314,10 @@ fn parse(text: &str) -> Config {
             "names" => c.screen.names = value.trim() != "0",
             "card" => c.screen.card = value.trim() != "0",
             "messages" => c.screen.messages = value.trim() != "0",
+            "pin" => {
+                let read = value.trim().parse::<usize>().ok().and_then(|n| FriendPin::ALL.get(n));
+                c.pin = read.copied().unwrap_or_default();
+            }
             _ => {}
         }
     }
@@ -1308,6 +1331,7 @@ fn config(settings: &Path) -> Config {
     let read = || {
         let c = parse(&std::fs::read_to_string(settings.with_file_name("online.ini")).unwrap_or_default());
         online_hud::set_screen(c.screen);
+        online::set_friend_pin(c.pin);
         c
     };
     lock(&CONFIG).get_or_insert_with(read).clone()
@@ -1316,6 +1340,7 @@ fn config(settings: &Path) -> Config {
 fn set_config(settings: &Path, to: Config) -> std::io::Result<()> {
     let text = written(&to);
     online_hud::set_screen(to.screen);
+    online::set_friend_pin(to.pin);
     *lock(&CONFIG) = Some(to);
     super::save(&settings.with_file_name("online.ini"), &text)
 }
@@ -1323,7 +1348,7 @@ fn set_config(settings: &Path, to: Config) -> std::io::Result<()> {
 fn written(c: &Config) -> String {
     format!(
         "name = {}\nport = {}\nupnp = {}\nplayers = {}\nshare = {}\nstars = {}\ntraffic = {}\nworld = {}\n\
-         names = {}\ncard = {}\nmessages = {}\n",
+         names = {}\ncard = {}\nmessages = {}\npin = {}\n",
         c.name,
         c.port,
         u8::from(c.open_port),
@@ -1335,6 +1360,7 @@ fn written(c: &Config) -> String {
         u8::from(c.screen.names),
         u8::from(c.screen.card),
         u8::from(c.screen.messages),
+        c.pin as u8,
     )
 }
 
@@ -1482,6 +1508,14 @@ pub(super) mod tests {
         assert_eq!((rules.stars, rules.streets, rules.world), (true, false, false));
         let _ = set_config(&s.path, config(&s.path).back_to_default());
         assert!(!switch(&s, Row::Stars) && switch(&s, Row::Streets) && switch(&s, Row::World));
+        // A friend's pin on the picture is chosen, kept and told to the engine; (here, as `online.ini` is one for all tests).
+        assert_eq!((values(&s, Row::Pin).1, values(&s, Row::Pin).2), (0, Some(0)));
+        for (to, pin) in FriendPin::ALL.into_iter().enumerate().rev() {
+            set_value(&mut s, Row::Pin, to);
+            assert_eq!((values(&s, Row::Pin).1, leonida_coop::hook::friend_pin()), (to, pin));
+        }
+        set_value(&mut s, Row::Pin, 9);
+        assert_eq!(leonida_coop::hook::friend_pin(), FriendPin::Never);
         // In the session what counts is how it is there, whoever changed it.
         put(&mut s, Now { stars: true, streets: false, world: false, ..host() }, Row::Invite);
         s.menu.look.online.more = true;
@@ -1510,6 +1544,7 @@ pub(super) mod tests {
             streets: true,
             world: true,
             screen: online_hud::Screen::default(),
+            pin: FriendPin::Never,
         };
         assert_eq!(parse(""), c("Player", online::PORT));
         assert_eq!(parse("name = Dave\r\nport = 9000\r\n"), c("Dave", 9000));
@@ -1550,8 +1585,14 @@ pub(super) mod tests {
         assert_eq!(everybodys(""), (false, true, true), "files from before have none of them");
         assert_eq!(everybodys("stars = 1\ntraffic = 0\nworld=0"), (true, false, false));
         assert_eq!(everybodys("stars = yes\ntraffic = yes\nworld = x"), (false, true, true));
+        // The title's pin on a friend is off unless the file says when.
+        let pin = |text: &str| parse(text).pin;
+        assert_eq!((pin("pin = 1"), pin("pin=2 ")), (FriendPin::Far, FriendPin::Always));
+        for text in ["", "pin = 0", "pin = 3", "pin = x", "pin = -1"] {
+            assert_eq!(pin(text), FriendPin::Never, "{text}");
+        }
         let hosts = "stars = 1\ntraffic = 0\nworld = 0";
-        for text in ["", "names = 0", "share = 0", hosts, "card = 0\nupnp = 1\nplayers = 3", "messages = 0\nname = Dave\nport = 9000"] {
+        for text in ["", "pin = 1", "pin = 2\nnames = 0", "names = 0", "share = 0", hosts, "card = 0\nupnp = 1\nplayers = 3", "messages = 0\nname = Dave\nport = 9000"] {
             let c = parse(text);
             assert_eq!(parse(&written(&c)), c, "{text}");
         }
@@ -1617,10 +1658,10 @@ pub(super) mod tests {
         assert_eq!(both(story, true)[1][4..], [Share, Stars, Streets, HostDirect, OpenPort], "and the host's weather");
         assert_eq!(both(Now { connecting: true, ..off }, true)[0], [Cancel]);
         // A session: what it shows and shares is folded away.
-        let shown = [Untouched, Share, Names, Card, Messages];
+        let shown = [Untouched, Share, Names, Pin, Card, Messages];
         let [hosts, more] = both(host(), true);
         assert_eq!(hosts, [Invite, Say, Race, Shoot, Leave, More]);
-        assert_eq!(more, [&hosts[..], &[Untouched, Share, Stars, Streets, World, Names, Card, Messages]].concat());
+        assert_eq!(more, [&hosts[..], &[Untouched, Share, Stars, Streets, World, Names, Pin, Card, Messages]].concat());
         let in_a_story = Now { mode: Some(crate::online::Mode::Story(2)), ..host() };
         assert!(!both(in_a_story, false)[1].contains(&World));
         let [guests, more] = both(guest(), false);
@@ -1867,6 +1908,7 @@ pub(super) mod tests {
             Row::Leave,
             Row::Untouched,
             Row::Names,
+            Row::Pin,
             Row::Card,
             Row::Messages,
         ];
@@ -1887,7 +1929,7 @@ pub(super) mod tests {
             status.waiting status.players status.code status.code_dead status.offered relay.gone relay.back err.busy \
             err.sent_away hud.not_given hud.not_got err.off err.already err.broken err.no_game err.build \
             err.hook err.saves no_saves err.no_room err.full err.password err.no_answer err.other err.copy err.join_text \
-            err.not_said err.invite_short err.invite_wrong invite_old";
+            err.not_said err.invite_short err.invite_wrong invite_old pin.never pin.far pin.always";
         words
             .split_whitespace()
             .for_each(|word| has(&format!("online.{word}")));

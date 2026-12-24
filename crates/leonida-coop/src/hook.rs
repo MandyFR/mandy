@@ -2702,6 +2702,8 @@ struct CoopRemotePlayerNativeBlip {
     last_pos: [f32; 3],
     last_name: String,
     last_partner: bool,
+    /// Leonida: its pin on the picture was taken away (`leonida_pins.rs`).
+    pin_taken: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -42890,6 +42892,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             }
         }
         step_coop_native_remote_player_blips(base, rvas, &actions.peers, tick);
+        step_friend_pins(base, rvas, if in_vehicle { veh_pos } else { pos });
     }
     let mut local_veh = cur_veh.unwrap_or(0);
     // Co-Op Per-Vehicle Radio Sync (`EVT_VEH_RADIO`): when riding passenger in a remote driver's
@@ -55625,6 +55628,7 @@ fn step_coop_native_remote_player_blips(
                 slot.last_pos = ppos;
                 slot.last_name = label;
                 slot.last_partner = p.is_designated_story_partner;
+                slot.pin_taken = false;
                 continue;
             }
             let d2 = (slot.last_pos[0] - ppos[0]).powi(2)
@@ -55662,6 +55666,7 @@ fn step_coop_native_remote_player_blips(
                     last_pos: ppos,
                     last_name: label,
                     last_partner: p.is_designated_story_partner,
+                    pin_taken: false,
                 });
             }
         }
@@ -57692,6 +57697,7 @@ include!("../leonida_handles.rs");
 include!("../leonida_far.rs");
 include!("../leonida_all.rs");
 include!("../leonida_leans.rs");
+include!("../leonida_pins.rs");
 include!("../leonida_drivers.rs");
 include!("../leonida_shocks.rs");
 include!("../leonida_blows.rs");

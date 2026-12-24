@@ -716,6 +716,13 @@ pub fn set_world(on: bool) {
     }
 }
 
+pub use hook::FriendPin;
+
+/// When a friend has the title's pin on the picture; the minimap and the map show them either way.
+pub fn set_friend_pin(when: FriendPin) {
+    hook::set_friend_pin(when);
+}
+
 /// Whether nobody may hurt this player, nor they anybody.
 pub fn untouched() -> bool {
     active() && coop::passive_mode_enabled()
