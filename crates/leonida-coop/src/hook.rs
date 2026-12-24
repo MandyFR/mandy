@@ -39856,7 +39856,7 @@ fn drive_world_sync_npc_locomotion(
     // `v4.2.7` Swimming NPC Anti-Lag Guard: never spam ground-nav `TASK_GO_STRAIGHT_TO_COORD` in water!
     if read_ped_swimming_active(base, rvas, ped_ptr) {
         if let Ok(mut loco) = COOP_WS_NPC_LOCO_STATE.try_lock()
-            && let Some(entry) = loco.iter_mut().find(|e| e.peer_id == net_id)
+            && let Some(entry) = stride_of(&mut loco, net_id) // Leonida: (`leonida_strides.rs`).
             && entry.was_moving
         {
             entry.was_moving = false;
@@ -39882,11 +39882,7 @@ fn drive_world_sync_npc_locomotion(
     let (prev_tier, was_moving) = COOP_WS_NPC_LOCO_STATE
         .try_lock()
         .ok()
-        .and_then(|v| {
-            v.iter()
-                .find(|e| e.peer_id == net_id)
-                .map(|e| (e.last_blend_tier, e.was_moving))
-        })
+        .and_then(|mut v| stride_of(&mut v, net_id).map(|e| (e.last_blend_tier, e.was_moving))) // Leonida.
         .unwrap_or((0, false));
     let (desired_blend, blend_tier) =
         quantize_coop_ped_move_blend(0, horiz_speed, dist, false, false, prev_tier);
@@ -39918,7 +39914,7 @@ fn drive_world_sync_npc_locomotion(
         let mut should_issue = false;
         let mut tier_changed = false;
         if let Ok(mut loco) = COOP_WS_NPC_LOCO_STATE.try_lock() {
-            if let Some(entry) = loco.iter_mut().find(|e| e.peer_id == net_id) {
+            if let Some(entry) = stride_of(&mut loco, net_id) { // Leonida.
                 let ped_to_goal_d2 = (entry.goal_pos[0] - cur_pos[0]).powi(2)
                     + (entry.goal_pos[1] - cur_pos[1]).powi(2);
                 let elapsed_ms = now_inst.saturating_duration_since(entry.last_dispatch).as_millis() as u64;
@@ -39938,10 +39934,7 @@ fn drive_world_sync_npc_locomotion(
                     should_issue = true;
                 }
             } else {
-                if loco.len() >= 96 {
-                    loco.remove(0);
-                }
-                loco.push(CoopPeerLocoEntry {
+                keep_stride(&mut loco, CoopPeerLocoEntry { // Leonida: there was room for 96 of them.
                     peer_id: net_id,
                     goal_pos: lead_pos,
                     last_dispatch: now_inst,
@@ -40026,7 +40019,7 @@ fn drive_world_sync_npc_locomotion(
         return true;
     }
     if let Ok(mut loco) = COOP_WS_NPC_LOCO_STATE.try_lock()
-        && let Some(entry) = loco.iter_mut().find(|e| e.peer_id == net_id)
+        && let Some(entry) = stride_of(&mut loco, net_id) // Leonida.
         && entry.was_moving
     {
         entry.was_moving = false;
@@ -57287,6 +57280,7 @@ include!("../leonida_taken.rs");
 include!("../leonida_wears.rs");
 include!("../leonida_clothes.rs");
 include!("../leonida_busy.rs");
+include!("../leonida_strides.rs");
 #[cfg(test)]
 include!("../leonida_fake_title.rs");
 include!("../leonida_fake_fires.rs");
