@@ -51,6 +51,11 @@ struct Player {
     away_m: f32,
     off_m: Vec<f32>,
     jumps: u32,
+    /// How far they were drawn from where they were, how long behind and how far beside their way ([`crate::coop::Truth`]).
+    truths: Vec<f32>,
+    behind_ms: Vec<f32>,
+    beside_m: Vec<f32>,
+    jolts: u32,
 }
 
 /// What one look at a player finds.
@@ -170,6 +175,16 @@ impl Meter {
         }
     }
 
+    fn truth(&mut self, id: u32, (truths, jolts): (Vec<crate::coop::Truth>, u32)) {
+        let p = self.player(id);
+        p.jolts += jolts;
+        if p.truths.len() < LOOKS {
+            p.truths.extend(truths.iter().map(|t| t.off_m));
+            p.behind_ms.extend(truths.iter().filter_map(|t| t.behind).map(|b| b.0));
+            p.beside_m.extend(truths.iter().filter_map(|t| t.behind).map(|b| b.1));
+        }
+    }
+
     /// The line, once ten seconds are over. The first call only starts them.
     fn line(&mut self, says: Now, now: Instant) -> Option<String> {
         self.waits = (self.waits.0 + says.waits.0, self.waits.1 + says.waits.1);
@@ -211,6 +226,23 @@ impl Meter {
                 p.ahead_ms,
                 p.jumps,
             );
+            if !p.truths.is_empty() {
+                let of = |all: &mut Vec<f32>, part: usize| {
+                    all.sort_by(f32::total_cmp);
+                    all.get((all.len() * part / 100).min(all.len().saturating_sub(1))).copied().unwrap_or(0.0)
+                };
+                let _ = write!(
+                    out,
+                    ", in truth {:.2} m from where they were then ({:.2} one time in twenty, {:.2} at most), {:.0} ms behind \
+                     and {:.2} m beside their way, {} jolts",
+                    of(&mut p.truths, 50),
+                    of(&mut p.truths, 95),
+                    of(&mut p.truths, 100),
+                    of(&mut p.behind_ms, 50),
+                    of(&mut p.beside_m, 95),
+                    p.jolts,
+                );
+            }
             *p = Player { id: p.id, last: p.last, delay_ms: p.delay_ms, away_m: p.away_m, ..Player::default() };
         }
         let kinds = [("cars", self.cars, self.alive[0]), ("people", self.people, self.alive[1])];
@@ -307,6 +339,11 @@ pub fn heard(id: u32) {
 
 pub fn look(look: Look) {
     meter().look(look);
+}
+
+/// Where player `id` truly was, against where they were drawn, and how often their body was jolted.
+pub(crate) fn truth(id: u32, found: (Vec<crate::coop::Truth>, u32)) {
+    meter().truth(id, found);
 }
 
 /// Player `id` was put where they are at once, not brought there.

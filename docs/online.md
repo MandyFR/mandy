@@ -198,9 +198,11 @@ off). No name shows over the pause menu or the map.
 
 ## Where the others are drawn
 
-A player gives their place to who is within 50 m at every frame of their game, up to 60 times a second (with more than four
-others, or 120 ms there and back, 25 times), and more seldom from farther: 30 times a second up to 150 m, 20 up to 260 m, 8
-beyond; 10 while nothing of theirs moves. Each place has the time of their own clock. Past 260 m their character and vehicle
+A player gives their place to who is within 300 m at every frame of their game, up to 60 times a second, and 30 times while
+nothing of theirs moves (with more than four others, or 120 ms there and back: 25 times up to 35 m, 30 up to 150 m, 20 up to
+260 m; and 8 beyond). It was so within 50 m alone, and 10 times at rest (`LEONIDA_ONLINE_OFTEN=0`: as before). More often than
+their frames there is nothing to say: a game moves its player once a frame, and no thread finds them anywhere else in between.
+Each place has the time of their own clock. Past 260 m their character and vehicle
 are taken away here, and only the mark says where they are; they are made again, as they are by then, once they are within
 245 m. This PC asks the others what their clock shows, once a second, and carries the last place it heard on to this
 very moment: with the speed it had and with how that speed was changing (`crates/leonida-mp/src/course.rs`). So a friend's
@@ -208,7 +210,23 @@ car beside yours is where your friend has it, at any speed, and how unevenly the
 foreseen wrong - somebody brakes, turns on the spot - fades within a tenth of a second, and never by a step the eye takes for a jump (6 cm from one frame to the next for a vehicle). Nobody is foreseen
 further than 0.26 s in a vehicle and 0.12 s on foot: with a friend that far away (about 400 ms there and back) they are
 drawn late by the rest. A player whose packets stop slows down and stands. A game that stands still (a loading, the map, a
-hitch) says so for its player, who then stands at the others' and stays in the session however long it takes.
+hitch) says so for its player, who stays in the session however long it takes.
+
+**A hitch of theirs is no stop.** That word came a tenth of a second into every hitch, and was believed: a friend's car stood
+still in the middle of the street, and set off again as from a light, up to three metres off for more than half a second; an
+aircraft was put back 13 m, stood in the air, and leapt 38 m. Whoever goes is now taken to go on, ever slower (to a third in
+0.3 s), and what was shown too far of them is made good over as long; only after six tenths of a second is it a loading, and
+they stand where they will be. Who says so again within a fifth of a second did run into a wall (`LEONIDA_ONLINE_HALTS=0`: as
+before).
+
+With a hitch of 0.26 s every four, on the bench: 601 jolts of over 40 m/s² a minute became 165, the hardest 8.7 m/s became 1.6;
+an aircraft is 16 m off at the most, and was 38. A car is not nearer to where it is for it (0.3 m as a rule and 2.9 at the
+most, where it was 0.2 and 2.2): it goes on in front of theirs, instead of standing behind them.
+
+**Why the players are not shown a little late, on the way they truly took.** While their packets come, being where they are now
+costs 1 to 3 cm, 12 at the most, with 20 to 40 uneven frames a second and 5 % of the packets lost. A tenth of a second late
+costs 2 m at 20 m/s, and to both: of two who drive side by side each would see themselves ahead, and the one be touched by a
+car that the other sees behind them. And it would not hide a hitch of a quarter of a second.
 
 **Who falls is seen falling** (`leonida_fall.rs`). A player goes down faster than 2.5 m/s and this PC has no ground under
 them: their character lets go of its walk and gets their speed at every update, with what it takes to come up to them, and
@@ -427,7 +445,8 @@ goes another way than its nose does:
 The numbers: `cargo test -p leonida-coop --lib -- --ignored --nocapture duo_the_slides`.
 
 `LEONIDA_ONLINE_AHEAD=0` draws the others late, as before, to compare. The numbers behind it come from two engines face to
-face through a network made for the test: `cargo test -p leonida-coop --lib -- --ignored --nocapture duo_the_table`.
+face through a network made for the test: `cargo test -p leonida-coop --lib -- --ignored --nocapture duo_the_table`; with hard
+braking, corners, lights, an aircraft and the hitches of a game: `duo_the_ways`.
 
 ## The relay in this repository
 
@@ -460,7 +479,10 @@ for a round trip first. The game uses Menyoo's public relays.
   pulled and no gun was in the hand, and says how the players got into each vehicle: by the door, or put in the seat.
 - **What a session comes to.** Every 10 s of a session with somebody in it the log has one line, « online, the last 10 s »:
   how long a word takes there and back, the places lost, and for each other player (a number, no name) how far they are, how
-  many places a second came, the longest wait for one, how late they are shown and how far from the last place they gave; the host's
+  many places a second came, the longest wait for one, how late they are shown and how far from the last place they gave (no
+  fault: who drives is past it by the time it is there); *in truth*, how far their body was drawn from where they were at that
+  same moment, as they said later: as a rule, one time in twenty and at the most, how long behind them, how far beside their
+  way, and how often it was jolted; the host's
   cars and people that are here, were made and went, and why, and how many came back within 5 s; and what of a guest's
   own streets was asked away or is kept out of sight; how often a part of the game waited for the session, and in vain
   (that should be 0). After « we did not see the same thing », send the logs of both.
