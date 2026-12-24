@@ -157,13 +157,21 @@ pub const RACE_LENGTH: f32 = 60.0;
 impl SimHost {
     /// `secret`: what its invitation has behind the address.
     pub fn start(plays: Plays, secret: Secret) -> std::io::Result<Self> {
+        Self::start_late(plays, secret, Duration::ZERO)
+    }
+
+    /// The same, of a host that says nothing before that long.
+    pub fn start_late(plays: Plays, secret: Secret, late: Duration) -> std::io::Result<Self> {
         let door = Door::host(secret, &[], HOST_ID).ok_or(std::io::ErrorKind::Other)?;
         let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
         sock.set_nonblocking(true)?;
         let addr = sock.local_addr()?;
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = Arc::clone(&stop);
-        let thread = std::thread::spawn(move || serve(&sock, &stopped, plays, door));
+        let thread = std::thread::spawn(move || {
+            std::thread::sleep(late);
+            serve(&sock, &stopped, plays, door)
+        });
         Ok(Self { addr, stop, thread })
     }
 

@@ -399,6 +399,11 @@ impl Player {
     }
 
     /// The host answered and gave its position.
+    /// When the host was met, if it was.
+    pub fn met_at(&self) -> Option<Instant> {
+        self.met_at
+    }
+
     pub fn met_host(&self) -> bool {
         self.host.is_some()
     }

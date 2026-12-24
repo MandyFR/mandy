@@ -73,6 +73,8 @@ use player::Player;
 
 /// Between two states of a player: 30 a second.
 const STATE_INTERVAL: Duration = Duration::from_millis(33);
+/// A host is met within this, as a rule; the scenarios are as long as they are for that.
+const MEETS_WITHIN: Duration = Duration::from_secs(1);
 /// The host's lobby holds eight, itself included.
 const MAX_PLAYERS: usize = 7;
 /// What the state packet keeps of a name.
@@ -633,6 +635,12 @@ pub fn run(config: &Config, print: bool) -> std::io::Result<Vec<Player>> {
         .collect::<std::io::Result<Vec<_>>>()?;
     let start = Instant::now();
     let length = Duration::from_secs(config.seconds);
+    // (What they do goes by the time since they met the host: where that took long, its end was cut off - the last word of a
+    // scenario, that it gets out, that it takes back what it gave.)
+    let ends = |players: &[Player]| {
+        let met = players.iter().filter_map(Player::met_at).max();
+        met.map_or(start + length, |met| (start + length).max(met + length - MEETS_WITHIN))
+    };
     let mut next_state = start;
     let mut next_line = start + Duration::from_secs(1);
     loop {
@@ -668,7 +676,7 @@ pub fn run(config: &Config, print: bool) -> std::io::Result<Vec<Player>> {
                 }
             }
         }
-        if now.duration_since(start) >= length || players.iter().all(Player::is_out) {
+        if now >= ends(&players) || players.iter().all(Player::is_out) {
             break;
         }
         std::thread::sleep(Duration::from_millis(3));
