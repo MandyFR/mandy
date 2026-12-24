@@ -35,8 +35,11 @@ struct CopyHere {
     since_ms: u64,
     made: Option<AsMade>,
     taken: bool,
-    /// Its own plate and light were put on again.
+    /// Its own plate and light were seen to, how often that was tried and when it is next; and whether they are on again.
     plate_and_light: bool,
+    plate_tries: u32,
+    plate_next_ms: u64,
+    has_its_plate: bool,
     /// It was taken, and is as it was made.
     done: bool,
     asked_ms: u64,
@@ -48,6 +51,8 @@ static COPIES_HERE: Mutex<std::collections::BTreeMap<u64, CopyHere>> = Mutex::ne
 static GIVES_PARTS_BACK: AtomicBool = AtomicBool::new(false);
 /// What the title does not give back of its own after this many times is let be; what is a friend's never is.
 const OWN_ASKED_TIMES: u32 = 3;
+/// Its plate and light are tried again after this.
+const PLATE_AGAIN_MS: u64 = 250;
 
 fn copies_here() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<u64, CopyHere>> {
     COPIES_HERE.lock().unwrap_or_else(|e| e.into_inner())
@@ -58,7 +63,19 @@ fn copy_here<'a>(all: &'a mut std::collections::BTreeMap<u64, CopyHere>, rvas: &
     let number = entity_number(rvas, veh);
     if all.get(&veh).is_none_or(|copy| copy.number != number) {
         all.retain(|veh, copy| entity_number(rvas, *veh) == copy.number);
-        let copy = CopyHere { number, since_ms: now_ms, made: None, taken: false, plate_and_light: false, done: false, asked_ms: 0, times: 0 };
+        let copy = CopyHere {
+            number,
+            since_ms: now_ms,
+            made: None,
+            taken: false,
+            plate_and_light: false,
+            plate_tries: 0,
+            plate_next_ms: 0,
+            has_its_plate: false,
+            done: false,
+            asked_ms: 0,
+            times: 0,
+        };
         all.insert(veh, copy);
     }
     all.get_mut(&veh).expect("just put there")
@@ -118,14 +135,21 @@ impl CopyHere {
         };
         let Some(part) = can_be_dressed(base, rvas, veh, self.number) else { return };
         // (Before its parts: who writes on a plate takes off the part that says what is on it, which may be its own.)
-        if !std::mem::replace(&mut self.plate_and_light, true) {
+        // Where the title has nothing to put one on yet it is tried again, and they wait for it.
+        if !self.plate_and_light {
+            if now_ms < self.plate_next_ms {
+                return;
+            }
             let text = std::str::from_utf8(&made.plate).unwrap_or_default().trim_end_matches('\0');
-            if !text.is_empty() && read_veh_plate_8(base, rvas, veh) != made.plate {
-                let _ = apply_vehicle_plate_text_on(base, rvas, veh, text);
+            let plate = text.is_empty() || read_veh_plate_8(base, rvas, veh) == made.plate || apply_vehicle_plate_text_on(base, rvas, veh, text);
+            let light = read_vehicle_neon_state(base, rvas, veh) == made.light
+                || apply_vehicle_neon_on(base, rvas, veh, made.light.0.unwrap_or([0; 3]), made.light.1);
+            (self.has_its_plate, self.plate_tries) = (plate && light, self.plate_tries + 1);
+            if !self.has_its_plate && self.plate_tries < OWN_ASKED_TIMES {
+                self.plate_next_ms = now_ms + PLATE_AGAIN_MS;
+                return;
             }
-            if read_vehicle_neon_state(base, rvas, veh) != made.light {
-                let _ = apply_vehicle_neon_on(base, rvas, veh, made.light.0.unwrap_or([0; 3]), made.light.1);
-            }
+            self.plate_and_light = true;
         }
         let settled = is_settled(part);
         if self.asked_ms != 0 && !settled && now_ms.saturating_sub(self.asked_ms) < PUT_ON_WITHIN_MS {
@@ -138,7 +162,8 @@ impl CopyHere {
         if settled && its_kit && friends.is_empty() && (lacks.is_empty() || self.times > OWN_ASKED_TIMES) {
             let _ = commit_vehicle_color_state_to_shader(base, rvas, veh, self.number);
             self.done = true;
-            tracing::info!("online: a friend's vehicle this player took is as this game made it, with nothing of the friend's");
+            let but = if self.has_its_plate { "" } else { "; its own plate, or the light under it, could not be put on again" };
+            tracing::info!("online: a friend's vehicle this player took is as this game made it, with nothing of the friend's{but}");
             return;
         }
         if !title_has_two_lists(base, rvas) {

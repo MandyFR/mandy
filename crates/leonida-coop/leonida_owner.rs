@@ -64,7 +64,7 @@ fn is_all_there(base: u64, rvas: &RvaTable, veh: u64, number: u32) -> bool {
 fn may_be_taken_over(base: u64, rvas: &RvaTable, veh: u64) -> bool {
     let number = entity_number(rvas, veh);
     let hidden = OUT_OF_SIGHT.lock().unwrap_or_else(|e| e.into_inner()).contains(&(veh, number));
-    !hidden && is_all_there(base, rvas, veh, number)
+    !hidden && !is_to_be_anew(rvas, veh) && is_all_there(base, rvas, veh, number)
 }
 
 /// The same of one just made, which may not have all its parts yet: nobody has asked it away.
@@ -287,6 +287,8 @@ struct Theirs {
     had: bool,
     /// When its owner said that it blew up.
     blown_up_ms: Option<u64>,
+    /// It was blown up here as well: it looks it.
+    burnt: bool,
 }
 
 static THEIRS: Mutex<Vec<Theirs>> = Mutex::new(Vec::new());
@@ -408,6 +410,7 @@ fn becomes_theirs(base: u64, rvas: &RvaTable, all: &mut Vec<Theirs>, peer: u32, 
         mended: 0,
         had: false,
         blown_up_ms: None,
+        burnt: false,
     });
     if harm_is_the_owners() {
         let _ = call_damage_proof(base, rvas, veh, true);
@@ -523,11 +526,17 @@ fn show_harm(base: u64, rvas: &RvaTable, t: &mut Theirs, word: &Word, now: &Harm
                 shield_from_blast(base, rvas, now.local_ped, if now.drives { now.local_veh } else { 0 });
             }
             blow_up(base, rvas, t.veh);
+            t.burnt = true;
         }
+        is_a_wreck_again(t.veh);
         return;
     }
     if word.snap.damage_flags & VEH_DMG_FLAG_WRECKED == 0 {
         t.blown_up_ms = None;
+        if std::mem::take(&mut t.burnt) {
+            note_proxy(t.owner, "vehicle whole again", t.veh, "theirs is: it was repaired, and a new one takes its place", 0.0);
+            is_made_anew(rvas, t.veh);
+        }
         // (The engine takes it all off for a fire to be seen.)
         let burns = word.snap.damage_flags & VEH_DMG_FLAG_ON_FIRE != 0;
         keep_from(base, rvas, t.veh, if burns { PROOFS_OF_ONE_THAT_BURNS } else { PROOFS });
@@ -580,7 +589,14 @@ fn undo_harm(base: u64, rvas: &RvaTable, t: &mut Theirs, now_ms: u64) {
         return;
     }
     // (Twice in a row, and not for ever: what a look takes for a missing door may be one the title has not put on yet.)
-    if !had || t.mended >= MENDED_TIMES || now_ms.saturating_sub(t.mended_ms) < MENDED_MS {
+    if !had || now_ms.saturating_sub(t.mended_ms) < MENDED_MS {
+        return;
+    }
+    if t.mended >= MENDED_TIMES {
+        if flags & VEH_DMG_FLAG_WRECKED != 0 {
+            // (It stays a wreck, whatever is repaired: theirs is none.)
+            is_made_anew(rvas, t.veh);
+        }
         return;
     }
     (t.mended_ms, t.mended) = (now_ms, t.mended + 1);
@@ -793,6 +809,7 @@ fn step_shields(base: u64, rvas: &RvaTable, now: &HarmNow) {
 fn forget_harm(base: u64, rvas: &RvaTable) {
     forget_lives();
     forget_blasts();
+    forget_those_to_be_anew();
     BLAST_UNTIL_MS.store(0, Ordering::Release);
     WORDS.lock().unwrap_or_else(|e| e.into_inner()).clear();
     OWN_BLASTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -1133,6 +1150,54 @@ mod leonida_owner_tests {
         s.update(16);
         assert_eq!(harm(s.car).blown_up, 1);
         assert!(proofs(s.me) & BLASTS != 0);
+    }
+
+    #[test]
+    fn a_wreck_that_is_whole_again_at_its_owners_gives_way_to_a_new_one() {
+        let mut s = Scene::new();
+        s.update(16);
+        s.says(VEH_DMG_FLAG_ON_FIRE | VEH_DMG_FLAG_WRECKED);
+        s.update(16);
+        assert!(harm(s.car).blown_up == 1 && !is_to_be_anew(&s.t.table, s.car), "theirs is a wreck too");
+        // They had it repaired, or drive another of the model.
+        s.says(crate::coop::VEH_DMG_FLAG_REPAIRED);
+        s.update(16);
+        assert_eq!((harm(s.car).mended, is_to_be_anew(&s.t.table, s.car)), (1, true));
+        assert!(!may_be_taken_over(BASE, &s.t.table, s.car), "nobody is given that one meanwhile");
+        // It blows up again before the new one is there: that one is a wreck as theirs is, and stays.
+        s.now_ms += 100;
+        s.says(VEH_DMG_FLAG_WRECKED);
+        s.update(16);
+        assert!(!is_to_be_anew(&s.t.table, s.car));
+        s.now_ms += 100;
+        s.says(crate::coop::VEH_DMG_FLAG_REPAIRED);
+        s.update(16);
+        assert!(is_to_be_anew(&s.t.table, s.car));
+        // What the title puts where it was is another.
+        fake_title::renumber(s.car);
+        assert!(!is_to_be_anew(&s.t.table, s.car));
+        forget_harm(BASE, &s.t.table);
+        assert!(!ANY_TO_BE_ANEW.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn what_the_title_can_repair_stays_and_what_it_cannot_does_not() {
+        let mut s = Scene::new();
+        s.update(16);
+        // It burned, and lost a door: repaired, it is as good as new.
+        let harmed = VehDamageSnapshot { doors_broken_mask: 1, damage_flags: VEH_DMG_FLAG_ON_FIRE, ..Default::default() };
+        hear_harm(FRIEND, &s.theirs(), harmed, s.now_ms);
+        s.update(16);
+        s.now_ms += 100;
+        s.says(crate::coop::VEH_DMG_FLAG_REPAIRED);
+        s.update(16);
+        assert!(harm(s.car).mended == 1 && !is_to_be_anew(&s.t.table, s.car));
+        // The title has it a wreck, theirs is none, and no repair takes that away.
+        for _ in 0..8 * 60 {
+            PARTS[fake_title::number(s.car) as usize % PARTS.len()][2].store(4, Ordering::SeqCst);
+            s.update(16);
+        }
+        assert!(harm(s.car).mended <= 1 + u32::from(MENDED_TIMES) && is_to_be_anew(&s.t.table, s.car));
     }
 
     #[test]

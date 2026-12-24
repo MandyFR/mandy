@@ -217,6 +217,11 @@ pub fn jump(t: f32) -> (f32, f32, u8) {
     (height, -down, air)
 }
 
+/// Whether the car of the scenario `epave` is a wreck, `t` seconds after its player was met.
+fn is_burnt(t: f32) -> bool {
+    (8.0..14.0).contains(&((t - FOOT_BEFORE_CAR).max(0.0) % 24.0))
+}
+
 /// The life of the engine of the scenario `usure`, `t` seconds after the car was boarded: from 1 to nearly nothing in
 /// half a minute, ten seconds like that, and whole again.
 fn engine_worn(t: f32) -> f32 {
@@ -304,6 +309,8 @@ pub struct Player {
     slid: Option<Slid>,
     /// When the engine's life was said last.
     lives_said: Option<f32>,
+    /// When it was said last that the car is a wreck, or whole, and which.
+    harm_said: Option<(f32, bool)>,
 
     sent: u64,
     received: u64,
@@ -389,6 +396,7 @@ impl Player {
             carry: Carry::default(),
             slid: None,
             lives_said: None,
+            harm_said: None,
             sent: 0,
             received: 0,
             ping_ms: None,
@@ -654,7 +662,7 @@ impl Player {
             Scenario::Aim => Doing::Aim {
                 trigger: t % SHOT_EVERY >= SHOT_EVERY - TRIGGER_HELD,
             },
-            Scenario::Drive | Scenario::Wear if t >= FOOT_BEFORE_CAR && t < self.seconds - FOOT_AFTER_CAR => {
+            Scenario::Drive | Scenario::Wear | Scenario::Wreck if t >= FOOT_BEFORE_CAR && t < self.seconds - FOOT_AFTER_CAR => {
                 Doing::Drive
             }
             Scenario::Skid | Scenario::Ram if t >= FOOT_BEFORE_CAR => Doing::Drive,
@@ -664,7 +672,7 @@ impl Player {
             Scenario::Doors if (FOOT_BEFORE_CAR..drives_until(self.seconds)).contains(&t) => Doing::Drive,
             Scenario::Doors => Doing::Walk,
             Scenario::Skid | Scenario::Ram | Scenario::Brawl | Scenario::Carry | Scenario::Ride | Scenario::Throw | Scenario::Cloud(_) => Doing::Stand,
-            Scenario::Drive | Scenario::Wear | Scenario::Fly | Scenario::Chat | Scenario::Far | Scenario::Borrow => Doing::Walk,
+            Scenario::Drive | Scenario::Wear | Scenario::Wreck | Scenario::Fly | Scenario::Chat | Scenario::Far | Scenario::Borrow => Doing::Walk,
             _ if (t / GAIT_SECONDS) as u32 % 2 == 1 => Doing::Run,
             _ => Doing::Walk,
         }
@@ -721,7 +729,7 @@ impl Player {
         let host_looks = host.heading;
         let doing = self.doing(t);
         (self.radius, self.height) = match self.scenario {
-            Scenario::Drive | Scenario::Wear | Scenario::Ram => (RADIUS_WITH_CAR, 0.0),
+            Scenario::Drive | Scenario::Wear | Scenario::Wreck | Scenario::Ram => (RADIUS_WITH_CAR, 0.0),
             Scenario::Doors if doing == Doing::Drive => (RADIUS_WITH_CAR, 0.0),
             Scenario::Fly => flight(t, self.seconds),
             Scenario::Heights => (RADIUS_WITH_CAR, heights(t).height),
@@ -798,7 +806,9 @@ impl Player {
             self.news.extend(self.ride.take_news());
         } else {
             let around = self.visit.place.filter(|_| self.scenario == Scenario::Far);
-            self.step(around.unwrap_or(host_pos), doing, dt);
+            // (A wreck stands where it burned out.)
+            let burnt = self.scenario == Scenario::Wreck && is_burnt(t);
+            self.step(around.unwrap_or(host_pos), doing, if burnt { 0.0 } else { dt });
         }
         if let Some(msg) = self.race.progress(self.pos, now) {
             let seq = self.seq;
@@ -879,6 +889,9 @@ impl Player {
         };
         if let Some(packet) = burns {
             self.send(&packet);
+        }
+        if self.scenario == Scenario::Wreck && doing == Doing::Drive {
+            self.say_harm(t);
         }
         if self.scenario == Scenario::Wear && doing == Doing::Drive && self.lives_said.is_none_or(|s| t - s >= 0.25) {
             let since = t - FOOT_BEFORE_CAR;
@@ -1064,6 +1077,9 @@ impl Player {
                 s.veh_steer_rad = 0.24;
                 s.veh_throttle_brake = 72;
                 s.veh_flags = VEH_FLAG_ENGINE_ON | VEH_FLAG_HEADLIGHTS;
+                if self.scenario == Scenario::Wreck && is_burnt(t) {
+                    (s.veh_steer_rad, s.veh_throttle_brake, s.veh_flags, s.veh_yaw_rate_deg_s) = (0.0, 0, 0, 0.0);
+                }
                 if let Some(is) = self.slid {
                     (s.vel, s.veh_heading_deg, s.veh_yaw_rate_deg_s) = (is.vel, is.heading, is.yaw_rate);
                     (s.heading_deg, self.heading) = (is.heading, is.heading);
@@ -1095,6 +1111,29 @@ impl Player {
             s.flags |= FLAG_TYPING_CHAT;
         }
         s
+    }
+
+    /// What became of the car, as a game says it: when it changes, and again every second.
+    fn say_harm(&mut self, t: f32) {
+        let burnt = is_burnt(t);
+        let changed = self.harm_said.map_or(burnt, |said| said.1 != burnt);
+        if !changed && self.harm_said.is_none_or(|said| t - said.0 < 1.0) {
+            return;
+        }
+        if changed {
+            self.news.push(if burnt { "la voiture explose" } else { "la voiture est réparée" }.to_owned());
+        }
+        self.harm_said = Some((t, burnt));
+        let kind = CoopEventKind::VehDamage {
+            net_ent_id: 0,
+            doors_broken_mask: 0,
+            doors_open_mask: 0,
+            windows_broken_mask: 0,
+            lights_state_mask: 0,
+            tire_burst_mask: 0,
+            damage_flags: if burnt { VEH_DMG_FLAG_WRECKED } else { VEH_DMG_FLAG_REPAIRED },
+        };
+        self.send(&CoopEvent { peer_id: self.id, kind }.encode());
     }
 
     pub fn say_goodbye(&mut self) {

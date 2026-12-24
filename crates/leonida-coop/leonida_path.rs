@@ -133,9 +133,21 @@ fn forget_street_paths() {
 mod leonida_path_tests {
     use super::*;
 
-    /// A car at 20 m/s whose body the title has 40 cm beside its way: the log says so, and not how late it is shown.
+    /// A car at 20 m/s whose body the title has 40 cm beside its way: the log says so, and not how late it is shown. (In a
+    /// process of its own, with a clock set by hand: another test begins a session meanwhile, and the counts with it anew.)
     #[test]
     fn what_the_log_says_of_the_hosts_cars_is_how_far_they_are_from_their_way() {
+        let run = std::process::Command::new(std::env::current_exe().expect("this test"))
+            .args(["--exact", "--ignored", "coop::leonida_path_tests::alone_how_far_a_car_is_from_its_way"])
+            .output()
+            .expect("run");
+        let (said, why) = (String::from_utf8_lossy(&run.stdout), String::from_utf8_lossy(&run.stderr));
+        assert!(run.status.success() && said.contains("1 passed"), "{said}{why}");
+    }
+
+    #[test]
+    #[ignore = "run by the test above, alone in its process"]
+    fn alone_how_far_a_car_is_from_its_way() {
         let car = |at_ms: u32| WorldSyncEntity {
             net_id: 0x51A1_F00D,
             is_veh: true,
@@ -145,13 +157,12 @@ mod leonida_path_tests {
             vel: [0.0, 20.0, 0.0],
             flags: 0,
         };
-        let _ = crate::meter::street_for_tests(true);
-        for _ in 0..60 {
+        for i in 0..60 {
+            crate::clock::by_hand::set(1_000 + 15 * i);
             let read_ms = (coop_now_ms() as u32).wrapping_sub(15);
             hear_street_places(&[car(read_ms)], read_ms);
             let is = leonida_street_seen(true, 0x51A1_F00D, |_, _, _| false).unwrap();
             leonida_street_body_is(0x51A1_F00D, [is.pos[0] + 0.4, is.pos[1], is.pos[2]], true);
-            std::thread::sleep(Duration::from_millis(15));
         }
         let (mut off, beside, late) = crate::meter::street_for_tests(true);
         off.sort_by(f32::total_cmp);

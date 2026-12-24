@@ -32259,7 +32259,8 @@ fn read_veh_damage_snapshot(
                 if trainer::safe_read::<u8>((lc + hb_off) as usize).unwrap_or(0) != 0 {
                     lights_mask |= crate::coop::VEH_LIGHT_ON_HIGHBEAMS;
                 }
-                if (trainer::safe_read::<u8>((lc + brk_off) as usize).unwrap_or(0) & 0x02) != 0 {
+                // Leonida: that mark is no foot on the brake (`leonida_controls.rs`).
+                if !brake_lamps_are_the_titles() && (trainer::safe_read::<u8>((lc + brk_off) as usize).unwrap_or(0) & 0x02) != 0 {
                     lights_mask |= crate::coop::VEH_LIGHT_ON_BRAKES;
                 }
             }
@@ -32407,6 +32408,7 @@ fn apply_remote_veh_damage_snapshot(
             set_fb(veh, u8::from(hb_on));
         }
         if (ldiff & crate::coop::VEH_LIGHT_ON_BRAKES) != 0
+            && !brake_lamps_are_the_titles() // Leonida.
             && rvas.fn_get_veh_lights_comp != 0
             && rvas.fn_veh_set_brake_lights != 0
         {
@@ -32556,7 +32558,8 @@ fn read_local_veh_controls_and_flags(base: u64, rvas: &RvaTable, veh: u64) -> (f
             headlights = trainer::safe_read::<u8>((lc + hl_off) as usize).unwrap_or(0) != 0
                 || trainer::safe_read::<u8>((lc + frc_off) as usize).unwrap_or(0) != 0;
             highbeams = trainer::safe_read::<u8>((lc + hb_off) as usize).unwrap_or(0) != 0;
-            if (trainer::safe_read::<u8>((lc + brk_off) as usize).unwrap_or(0) & 0x02) != 0 {
+            // Leonida: nor is it here.
+            if !brake_lamps_are_the_titles() && (trainer::safe_read::<u8>((lc + brk_off) as usize).unwrap_or(0) & 0x02) != 0 {
                 brake_lights = true;
             }
         }
@@ -32790,6 +32793,7 @@ fn apply_remote_veh_controls_and_flags(
                 }
             }
             if (changed & crate::coop::VEH_FLAG_BRAKE_LIGHTS) != 0
+                && !brake_lamps_are_the_titles() // Leonida: the brake is written above.
                 && rvas.fn_veh_set_brake_lights != 0
             {
                 let brk = u8::from((veh_flags & crate::coop::VEH_FLAG_BRAKE_LIGHTS) != 0);
@@ -42896,6 +42900,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     && read_ped_vehicle_ptr(base, rvas, peer.spawned_ped_ptr).is_some_and(|cv| {
                         cv != veh_ptr
                             && cv != local_veh
+                            && !is_to_be_anew(rvas, cv) // Leonida: `leonida_anew.rs`, so below.
                             && (eff_model == 0 || read_entity_model_hash64(cv) == eff_model)
                     }))
                 {
@@ -42908,6 +42913,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 //     in flight, despawn the duplicate and keep the existing vehicle!
                 if peer.spawned_veh_ptr > 0x10000
                     && peer.spawned_veh_ptr != veh_ptr
+                    && !is_to_be_anew(rvas, peer.spawned_veh_ptr) // Leonida.
                     && peer.spawned_veh_model == eff_model
                     && trainer::is_entity_live_in_pool(
                         base,
@@ -42934,6 +42940,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                         && cand_v != veh_ptr
                         && cand_v != local_veh
                         && !is_going(cand_v) // Leonida.
+                        && !is_to_be_anew(rvas, cand_v)
                         && trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, cand_v)
                         && (eff_model == 0 || read_entity_model_hash64(cand_v) == eff_model)
                         && !coop_vehicle_has_other_driver(
@@ -42995,9 +43002,11 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 if peer.spawned_veh_ptr > 0x10000
                     && peer.spawned_veh_ptr != veh_ptr
                     && !crate::coop::is_veh_ptr_claimed_by_other(peer.spawned_veh_ptr, peer.peer_id)
-                    && !COOP_ADOPTED_VEHS.try_lock().is_ok_and(|a| a.contains(&peer.spawned_veh_ptr))
+                    && (is_to_be_anew(rvas, peer.spawned_veh_ptr)
+                        || !COOP_ADOPTED_VEHS.try_lock().is_ok_and(|a| a.contains(&peer.spawned_veh_ptr)))
                 {
-                    note_proxy(peer.peer_id, "vehicle taken away", peer.spawned_veh_ptr, "its real model is here", spawn_dist);
+                    let why = if is_to_be_anew(rvas, peer.spawned_veh_ptr) { "a whole one is here" } else { "its real model is here" };
+                    note_proxy(peer.peer_id, "vehicle taken away", peer.spawned_veh_ptr, why, spawn_dist);
                     actions.despawn_entities.push(peer.spawned_veh_ptr);
                 }
                 note_proxy(peer.peer_id, "vehicle made", veh_ptr, "asked for", spawn_dist);
@@ -45527,6 +45536,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     ] {
                         if extra_vp > 0x10000
                             && !is_going(extra_vp) // Leonida: asked away since the update began.
+                            && !is_to_be_anew(rvas, extra_vp)
                             && !adopt_exclusions.contains(&extra_vp)
                             && !explicit_cands.iter().any(|&(p, _, _, _)| p == extra_vp)
                             && trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, extra_vp)
@@ -45699,15 +45709,17 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 // `#1031` Seamless Real-Model Hot-Swap: if riding a temporary fallback car while the
                 // peer's true vehicle model streams, keep pinning `peer.veh_model` & swap in place
                 // the instant `should_hot_upgrade_proxy_model` triggers!
+                // Leonida: or one that burned out, once theirs is whole again (`leonida_anew.rs`). Not from under this player.
+                let anew = v_ptr != local_veh && is_to_be_anew(rvas, v_ptr);
                 if !is_passenger_peer
                     && !spawn_and_bridge_suspended
                     && peer.veh_model != 0
-                    && v_model != peer.veh_model
+                    && (v_model != peer.veh_model || anew)
                     && peer_dist <= crate::coop::PEER_SPAWN_BUBBLE_RADIUS_M
                     && tick % 15 == 0
                     && !coop_veh_is_inflight(coop_peer_spawn_key(peer.peer_id), tick)
                 {
-                    let want_upgrade = rvas.fn_is_model_loaded_by_id == 0 || {
+                    let want_upgrade = anew || rvas.fn_is_model_loaded_by_id == 0 || {
                         let rmid = resolve_model_id_any(base, rvas, peer.veh_model);
                         let is_loaded: extern "system" fn(u32) -> u8 = unsafe {
                             std::mem::transmute((base + rvas.fn_is_model_loaded_by_id) as usize)
@@ -57161,6 +57173,7 @@ include!("../leonida_smoke.rs");
 include!("../leonida_controls.rs");
 include!("../leonida_owner.rs");
 include!("../leonida_lives.rs");
+include!("../leonida_anew.rs");
 include!("../leonida_through.rs");
 include!("../leonida_turns.rs");
 include!("../leonida_boarding.rs");
