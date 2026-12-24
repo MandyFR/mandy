@@ -89,7 +89,7 @@ fn paint_fresh(base: u64, rvas: &RvaTable, veh: u64, rgb: [u8; 3]) {
         car.updates < PAINT_WAITS
     };
     let number = entity_number(rvas, veh);
-    if waits || !takes_paint(base, rvas, number) || !has_its_colours(base, rvas, number) {
+    if waits || !takes_paint(base, rvas, number) || !has_its_colours(base, rvas, number) || friends_parts(base, rvas, veh) != FriendsParts::GoOn {
         return;
     }
     let (on, item, ..) = apply_coop_proxy_paint_rgb_fast_ex(base, rvas, veh, 0, rgb, false);

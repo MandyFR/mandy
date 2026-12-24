@@ -62,6 +62,18 @@ fn all_that_is_thrown(base: u64, rvas: &RvaTable) -> Vec<(Flies, u32)> {
 /// The objects the title was asked to take away and still has: the object and its number.
 static ASKED_OUT: Mutex<Vec<(u64, u32)>> = Mutex::new(Vec::new());
 
+/// Has a thing go, now or as soon as the title is done making it (`leonida_whole.rs`).
+fn take_object_away(base: u64, rvas: &RvaTable, object: u64) {
+    if !trainer::is_entity_live_in_pool(base, rvas, rvas.object_pool, object) {
+        return;
+    }
+    if is_at_rest(base, rvas, object) {
+        take_away(base, rvas, object);
+    } else {
+        is_taken_later(object, entity_number(rvas, object));
+    }
+}
+
 /// Takes a thing out of the air: it bursts nowhere. The title takes the object away as it does any of its own, some
 /// updates later, and has no mark on an object that it was asked, as it has on a vehicle: asked again while it is still
 /// there, it would take it away twice. So it is asked once.
@@ -70,9 +82,11 @@ fn take_away(base: u64, rvas: &RvaTable, object: u64) {
     let one = (object, entity_number(rvas, object));
     let mut asked = ASKED_OUT.lock().unwrap_or_else(|e| e.into_inner());
     asked.retain(|a| there(a.0) && entity_number(rvas, a.0) == a.1);
-    if rvas.fn_destroy_entity == 0 || one.1 == 0 || !there(object) || asked.contains(&one) {
+    // (One that is still being made is asked for at the next look.)
+    if rvas.fn_destroy_entity == 0 || one.1 == 0 || !there(object) || asked.contains(&one) || !is_at_rest(base, rvas, object) {
         return;
     }
+    keep_what_was_asked(rvas, "a thing asked away", object);
     asked.push(one);
     drop(asked);
     // SAFETY: the title's own call, on an object of its that is there and that it was not asked for.

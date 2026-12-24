@@ -20,8 +20,17 @@ const BEING_MADE_MOST_MS: u64 = 10_000;
 /// One not looked at for this long is forgotten.
 const FORGOTTEN_AFTER_MS: u64 = 2_000;
 
-/// Those seen as being made: the entity and its number, since when, and when it was looked at last.
-static BEING_MADE: Mutex<Vec<(u64, u32, u64, u64)>> = Mutex::new(Vec::new());
+/// One seen as being made: the entity and its number; how far it was, and since when it is that far; and when it was looked
+/// at last.
+struct BeingMade {
+    one: (u64, u32),
+    far: Made,
+    since_ms: u64,
+    looked_ms: u64,
+    told: bool,
+}
+
+static BEING_MADE: Mutex<Vec<BeingMade>> = Mutex::new(Vec::new());
 
 /// How far the title is with an entity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,17 +69,20 @@ pub(crate) fn leonida_is_being_made(base: u64, rvas: &RvaTable, entity: u64) -> 
     made != Made::Whole && is_still_made(&mut BEING_MADE.lock().unwrap_or_else(|e| e.into_inner()), one, made, hook_monotonic_ms())
 }
 
-fn is_still_made(all: &mut Vec<(u64, u32, u64, u64)>, one: (u64, u32), far: Made, now_ms: u64) -> bool {
-    all.retain(|a| now_ms.saturating_sub(a.3) < FORGOTTEN_AFTER_MS);
-    let Some(a) = all.iter_mut().find(|a| (a.0, a.1) == one) else {
-        all.push((one.0, one.1, now_ms, now_ms));
+fn is_still_made(all: &mut Vec<BeingMade>, one: (u64, u32), far: Made, now_ms: u64) -> bool {
+    all.retain(|a| now_ms.saturating_sub(a.looked_ms) < FORGOTTEN_AFTER_MS);
+    let Some(a) = all.iter_mut().find(|a| a.one == one) else {
+        all.push(BeingMade { one, far, since_ms: now_ms, looked_ms: now_ms, told: false });
         return true;
     };
-    a.3 = now_ms;
-    let long = now_ms.saturating_sub(a.2) >= BEING_MADE_MOST_MS;
-    if long && a.2 != 0 {
-        // (Said once for each.)
-        a.2 = 0;
+    a.looked_ms = now_ms;
+    if a.far != far {
+        // One that waited long for its state has it at last: it is not in the world for that.
+        (a.far, a.since_ms, a.told) = (far, now_ms, false);
+    }
+    let long = now_ms.saturating_sub(a.since_ms) >= BEING_MADE_MOST_MS;
+    if long && !a.told {
+        a.told = true;
         let what = match far {
             Made::NoState => "has no state of the title's: it is left where it is",
             _ => "was never put in the world by the title: it counts as whole",
@@ -203,6 +215,43 @@ mod leonida_whole_tests {
         assert!(!ANY_WAITS.load(Ordering::SeqCst));
     }
 
+    /// Things a mission or the menu made, and the vehicles the menu's effects throw: they went past the gate.
+    #[test]
+    fn things_and_the_menus_vehicles_wait_as_well() {
+        let (t, _) = fresh();
+        ASKED_OUT.lock().unwrap().clear();
+        let [thing, thrown, old, replaced, new] = [Kind::Object, Kind::Object, Kind::Vehicle, Kind::Vehicle, Kind::Vehicle]
+            .map(|kind| t.make(kind, at(20.0)));
+        [thing, thrown, old, replaced].iter().for_each(|one| fake_title::has_state(*one, 0, 12));
+        assert!(!destroy_spooner_entity_by_kind_safe(BASE, &t.table, thing, 3));
+        take_away(BASE, &t.table, thrown);
+        *CHAOS_VEH_RING.lock().unwrap() = Default::default();
+        let spec = |replace_old_veh| ChaosVehSpec {
+            pos: at(20.0),
+            right: [1.0, 0.0, 0.0],
+            fwd: [0.0, 1.0, 0.0],
+            paint_rgb: [0; 3],
+            paint_preset: 0,
+            replace_old_veh,
+            is_police_swap: false,
+        };
+        apply_chaos_spawned_vehicle(BASE, &t.table, old, spec(0));
+        apply_chaos_spawned_vehicle(BASE, &t.table, new, spec(replaced));
+        take_who_waited(BASE, &t.table);
+        assert_eq!(t.deleted(), [], "nothing that has no state goes");
+        [thing, thrown, old, replaced].iter().for_each(|one| fake_title::has_state(*one, 12, 12));
+        take_who_waited(BASE, &t.table);
+        let mut gone = t.deleted();
+        gone.sort_unstable();
+        let mut whole = vec![thing, replaced];
+        whole.sort_unstable();
+        assert_eq!(gone, whole);
+        // (The one in the air is asked for by its own look at each update.)
+        take_away(BASE, &t.table, thrown);
+        assert_eq!(t.deleted(), [thrown]);
+        nobody_waits();
+    }
+
     #[test]
     fn who_is_never_put_in_the_world_counts_as_whole_in_the_end() {
         let (mut all, never) = (Vec::new(), Made::NotInTheWorld);
@@ -212,6 +261,11 @@ mod leonida_whole_tests {
         // Another at its address, and the same one after a while with nobody looking: from the beginning.
         assert!(is_still_made(&mut all, (0x5_0000, 8), never, 13_000) && is_still_made(&mut all, (0x5_0000, 7), never, 20_000));
         assert_eq!(all.len(), 1);
+        // One that had no state for long, and has it at last, is not in the world for that.
+        let mut all = Vec::new();
+        assert!((0..2_000u64).all(|i| is_still_made(&mut all, (0x5_0000, 7), Made::NoState, 10 * i)));
+        let made = (0..2_000u64).take_while(|i| is_still_made(&mut all, (0x5_0000, 7), never, 20_000 + 10 * i)).count();
+        assert_eq!(made, 1_000);
     }
 
     /// However long it is there: the title would put it in the world without its parts. Its states are (0, 0) as well once
@@ -224,7 +278,7 @@ mod leonida_whole_tests {
             fake_title::has_state(one, 0, asked);
             assert!(leonida_is_being_made(BASE, &t.table, one));
             // Seen for much longer than anything takes.
-            BEING_MADE.lock().unwrap().iter_mut().for_each(|a| a.2 = 0);
+            BEING_MADE.lock().unwrap().iter_mut().for_each(|a| a.since_ms = 0);
             assert!(leonida_is_being_made(BASE, &t.table, one) && !is_at_rest(BASE, &t.table, one), "{kind:?}, asked for {asked}");
             despawn_any_entities(BASE, &t.table, &[one], me, 0, &[]);
             let _ = destroy_vehicle_safe(BASE, &t.table, one);

@@ -143,7 +143,13 @@ of a free roam session, stays in free roam. A host too old to say a mode is free
 - **Gifts** (F4 > Together > Give something): the weapon in your hand, health and armour, money. The other one is told
   « Tweek gives you: ... » and says yes with **U** (`online_accept` in F1 > Keys), in F1 > Online or in F4 > Together, within
   20 seconds. Nothing is taken from you, and nothing enters anybody's pockets without their yes. If their game cannot give it
-  (they carry that weapon already, or all the money they may), both of you are told.
+  (they carry that weapon already, or all the money they may), both of you are told. Only a weapon of the F4 menu's own list
+  is given, by a friend as by « Get all weapons »; any other is refused, with a line in the log.
+
+**Still to be checked, by somebody who knows the editions of the game**: that none of the 57 weapons of that list
+(`crates/leonida-menu/src/weapons.rs`) and none of the vehicles of F4 > Vehicles > Spawn
+(`crates/leonida-menu/src/vehicles.rs`, every model the title has) comes with a paid edition or a pack. The game's program
+has no mark for it that we found. One that does goes off the list.
 
 The others' things go at the end of the session, or as soon as *Share everything* is turned off, and so do the objects you
 placed; one you are sitting in goes once you are out. Your own vehicle and people stay with you. A host with an older
@@ -357,6 +363,14 @@ before they are dressed, for 0.9 s at the longest, unless they are within 12 m. 
 with fewer than three in four they stay as they were made. Both logs say every ten seconds how many there are
 (`crates/leonida-coop/leonida_clothes.rs`, `crates/leonida-mp/src/clothes.rs`; `LEONIDA_ONLINE_CLOTHES=0`: an outfit by
 chance, as before).
+
+**What you take is as your own game made it.** A copy of a friend's vehicle, or of one of the host's streets, can have parts
+and paints you do not have, and some come with an edition of the game. From the moment you have its wheel it has what your
+game gave it when it was made, its own kit, plate and lights included, and nothing of your friend's: only the colour its
+model is made in stays. It keeps that for as long as it stands, so what you drive into a garage has no part of anybody
+else's; at your friend's nothing changes. And whatever a friend does with a vehicle of your world, no part or paint is put on
+it by their word (`crates/leonida-coop/leonida_taken.rs`). What the game itself keeps off a vehicle is never put on, by
+anybody (`crates/leonida-coop/leonida_kept_off.rs`).
 
 **Whom a player has to do with comes first**: whom they strike, aim at, shoot, carry or touch, who is after a player, and the
 car they stand at or are about to run into. Each game finds that out for its own player and says it to the others. They are

@@ -14,7 +14,7 @@
 // and again when it changes ([`LooksTold`]), and the guest does what the title does ([`Wardrobe::put_on`]): once the vehicle
 // has that part, and nothing waits in it. It is not seen before, for half a second at the most (`leonida_fresh.rs`). As many
 // are seen to at an update as there is time for. A vehicle of the guest's own game, or that a player had, is left as it is;
-// and nothing is unlocked: what is put on goes with the copy.
+// and nothing is unlocked: what is put on goes with the copy, and comes off if this player takes it (`leonida_taken.rs`).
 //
 // Only a vehicle that is all there is touched, and that is asked at each look ([`can_be_dressed`]).
 
@@ -622,6 +622,12 @@ impl Wardrobe {
         let number = entity_number(rvas, veh);
         let same = |d: &Dressed| (d.number, d.net_id, d.friends) == (number, net_id, friends);
         let mut one = self.all.get(&veh).copied().filter(same).unwrap_or(Dressed::new(number, net_id, friends, now_ms));
+        let parts = friends_parts(base, rvas, veh);
+        if parts == FriendsParts::Never && was_taken(rvas, veh) {
+            has_its_paint(veh);
+            self.all.insert(veh, Dressed { wears: Wears::Done, has_plate: true, ..one });
+            return false;
+        }
         let look = if friends { crate::coop::leonida_look_of_theirs(net_id) } else { crate::coop::leonida_look_of_car(net_id) };
         let Some(look) = look.filter(|look| look.model == model) else {
             self.all.insert(veh, one);
@@ -659,6 +665,8 @@ impl Wardrobe {
         self.kits.get_or_insert_with(|| kits_of_models(base, rvas));
         let mut worked = true;
         match one.wears {
+            // (What the title gave it is to be known before.)
+            Wears::Whatever if parts != FriendsParts::GoOn => worked = false,
             Wears::Whatever => match self.put_on(base, rvas, (veh, part), &look, now_ms.saturating_sub(one.since_ms) < TITLE_SEES_WITHIN_MS) {
                 Some((on, off)) => {
                     (one.wears, one.asked_ms, one.times) = (Wears::Asked, now_ms, one.times + 1);
@@ -725,8 +733,11 @@ fn say_own_look(base: u64, rvas: &RvaTable, own: Option<(u64, u64)>) {
 }
 
 /// `veh`, made here for player `peer`'s vehicle of `model`, gets the look they say it has: whether it has it. `None`: their
-/// game does not say it, or it is a vehicle of this world: what the engine knows of it is put on, as before.
+/// game does not say it, or it is a vehicle of this world, which keeps its own ([`keeps_its_look`]).
 fn dress_a_friends(base: u64, rvas: &RvaTable, peer: u32, veh: u64, model: u64) -> Option<bool> {
+    if was_taken(rvas, veh) {
+        return Some(false);
+    }
     crate::coop::leonida_look_of_theirs(peer).filter(|look| look.model == model && !look.items.is_empty())?;
     let mut all = WARDROBE.lock().unwrap_or_else(|e| e.into_inner());
     let all = all.get_or_insert_default();
@@ -739,11 +750,11 @@ fn dress_a_friends(base: u64, rvas: &RvaTable, peer: u32, veh: u64, model: u64) 
     Some(all.all.get(&veh).is_some_and(|d| d.wears == Wears::Done))
 }
 
-/// Whether a vehicle a friend is in here is one of this world that the title keeps, as it does this player's own, those of the
-/// F4 menu and a mission's: nothing is put on it by the friend's word. It was repainted in what their copy of it was read
-/// as, with their list of parts and their plate, and went into this player's garage so.
+/// Whether a vehicle a friend is in here is one of this world, whosever it is, or one this player took: nothing is put on it
+/// by the friend's word. It was repainted in what their copy of it was read as, with their list of parts and their plate, and
+/// went into this player's garage so: their own at once, one of the traffic as soon as they took it back.
 fn keeps_its_look(rvas: &RvaTable, veh: u64) -> bool {
-    !made_here(rvas, veh) && u32::from(read_entity_pop_type(veh, rvas)) >= VEH_POP_TYPE_PERMANENT
+    !made_here(rvas, veh) || was_taken(rvas, veh)
 }
 
 /// Of what the engine says of a vehicle's look, that which is no item: the light under it.
@@ -1294,7 +1305,7 @@ mod leonida_dress_tests {
         fake_title::set_model(borrowed, MODEL);
         assert_eq!(dress(borrowed), None);
         let kept = [4, VEH_POP_TYPE_PERMANENT, 7].map(|kind| (fake_title::set_kind(borrowed, kind), keeps_its_look(&t.table, borrowed)).1);
-        assert_eq!(kept, [false, true, true], "one of the traffic is as before");
+        assert_eq!(kept, [true; 3], "one of the traffic too: this player may take it back and keep it");
         fake_title::set_kind(veh, VEH_POP_TYPE_PERMANENT);
         assert!(!keeps_its_look(&t.table, veh), "what was made for the session");
         assert_eq!(dress_a_friends(BASE, &t.table, 77, veh, MODEL + 1), None, "they are in another one by now");
@@ -1317,6 +1328,158 @@ mod leonida_dress_tests {
         };
         assert_eq!((primary_rgb, wheel_rgb, neon_rgb, neon_flags), ([0; 3], [0; 3], [5; 3], 0xF));
         assert!(mods.is_empty() && mod_kit == 0 && custom_paint_flags == crate::coop::VEH_CUSTOM_PAINT_NEON);
+        over();
+    }
+
+    /// One of the host's cars here, dressed as there with three parts of theirs, their kit and their colours.
+    fn dressed_car(t: &Title, own: &[u32]) -> CoopWorldSyncSlot {
+        let slot = car(t, 9, 5.0);
+        give_part(slot.ent_ptr, own, 1, 1);
+        leonida_forget_looks();
+        WARDROBE.lock().unwrap().get_or_insert_default().kits = Some([(MODEL, 7), (MODEL, 8)].into());
+        crate::coop::leonida_look_for_tests(CarLook { kit: 8, ..look(9, &[0x1EE, 0x202, 0x4EE]) });
+        (0..6).for_each(|_| update(t, std::slice::from_ref(&slot)));
+        assert_eq!((worn(slot.ent_ptr), kit_worn(slot.ent_ptr)), (vec![0x1EE, 0x202, 0x4EE], 8));
+        slot
+    }
+
+    fn kit_worn(veh: u64) -> u32 {
+        kit_of(&RvaTable::default(), part_of(fake_title::number(veh)))
+    }
+
+    /// Who takes the wheel of a copy has it as this game made it, and nothing of a friend's comes on it any more: none of
+    /// their parts gets into a garage with it.
+    #[test]
+    fn what_this_player_takes_has_nothing_of_a_friends() {
+        let t = street();
+        let me = t.player(HERE);
+        let own = [0x101, 0x202, 0x303];
+        let slot = dressed_car(&t, &own);
+        let veh = slot.ent_ptr;
+        let drives = |veh: Option<u64>| {
+            step_taken(BASE, &t.table, veh, me);
+            the_title_sees_to_it();
+        };
+        (0..4).for_each(|_| drives(None));
+        assert_eq!(worn(veh), [0x1EE, 0x202, 0x4EE], "beside it, or in it with a friend at the wheel");
+        (0..2).for_each(|_| drives(Some(veh)));
+        assert_eq!((worn(veh), kit_worn(veh)), (own.to_vec(), 7));
+        assert_eq!(get::<u8>(part_of(fake_title::number(veh)), COMBO), 5, "one of the colours its model is made in");
+        drives(Some(veh));
+        assert!(!GIVES_PARTS_BACK.load(Ordering::SeqCst), "and that is all");
+        // The host has it changed meanwhile; a friend whose vehicle it is says what theirs looks like: not here any more.
+        crate::coop::leonida_look_for_tests(look(9, &[0x1EE, 0x5EE]));
+        (0..200).for_each(|_| update(&t, std::slice::from_ref(&slot)));
+        crate::coop::leonida_their_look_for_tests(77, look(u32::MAX, &[0x1EE, 0x5EE]));
+        (0..6).for_each(|_| (assert_eq!(dress_a_friends(BASE, &t.table, 77, veh, MODEL), Some(false)), the_title_sees_to_it()).1);
+        assert!(keeps_its_look(&t.table, veh) && friends_parts(BASE, &t.table, veh) == FriendsParts::Never);
+        assert_eq!(worn(veh), own);
+        // What the player has put on it themselves is theirs.
+        on(part_of(fake_title::number(veh)), 0x777);
+        (0..4).for_each(|_| drives(Some(veh)));
+        assert_eq!(worn(veh), [0x101, 0x202, 0x303, 0x777]);
+        over();
+    }
+
+    /// Its plate and the light under it too, and the part of its own that says what is on the plate.
+    #[test]
+    fn what_this_player_takes_has_its_own_plate_and_light() {
+        /// In the tests' part of a vehicle: where the text of the plate is. And the item that writes it.
+        const PLATE: u64 = 0x4F0;
+        const PLATE_PART: u32 = 0x901;
+        /// The part with a vehicle's lamps, and what its light is drawn with.
+        static LAMPS: [AtomicU64; 128] = [const { AtomicU64::new(0) }; 128];
+        static DRAWN: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+        extern "system" fn lamps_of(_: u32) -> u64 {
+            LAMPS.as_ptr() as u64
+        }
+        extern "system" fn drawn_with(_: u64) -> u64 {
+            DRAWN.as_ptr() as u64
+        }
+        extern "system" fn channels(lamps: u64, all: *const u8) {
+            // SAFETY: what the engine gives the title.
+            put(lamps, 0x280, unsafe { all.add(8).cast::<[u8; 4]>().read_unaligned() });
+        }
+        extern "system" fn colour(_: *const trainer::ScriptHandle, r: u32, g: u32, b: u32) {
+            put(DRAWN.as_ptr() as u64, 0x10, [r, g, b].map(|c| c as f32 / 255.0));
+        }
+        extern "system" fn asks(query: *mut [u8; 0x38]) -> *mut [u8; 0x38] {
+            query
+        }
+        extern "system" fn finds(part: u64, query: *mut [u8; 0x38]) -> u8 {
+            let has = items_on(&RvaTable::default(), part).unwrap().contains(&PLATE_PART);
+            // SAFETY: as above.
+            unsafe { query.cast::<u8>().add(0x18).cast::<u64>().write_unaligned(if has { item(PLATE_PART) } else { 0 }) };
+            u8::from(has)
+        }
+        let mut t = street();
+        let me = t.player(HERE);
+        let of = |f: *const ()| f as u64 - BASE;
+        t.table.fn_get_veh_mod_comp = of(part_of as *const ());
+        t.table.veh_mod_comp_plate_text_off = PLATE;
+        t.table.fn_veh_plate_attr_query_init = of(asks as *const ());
+        t.table.fn_veh_mod_comp_find_attr = of(finds as *const ());
+        t.table.fn_veh_mod_comp_remove_item = of(off as *const ());
+        t.table.fn_get_veh_engine_comp = of(lamps_of as *const ());
+        t.table.fn_get_veh_shader_effect = of(drawn_with as *const ());
+        t.table.fn_veh_set_neon_flags = of(channels as *const ());
+        t.table.fn_veh_set_primary_rgb_native = of(colour as *const ());
+        (t.table.veh_shader_rgb, t.table.model_info_veh_type, t.table.entity_draw_handler) = (0x10, 0x10, 0x28);
+        let slot = car(&t, 9, 5.0);
+        let veh = slot.ent_ptr;
+        // (Something it is drawn by.)
+        put(veh, 0x28, LAMPS.as_ptr() as u64);
+        let own = [0x101, PLATE_PART];
+        let part = give_part(veh, &own, 1, 1);
+        put(part, PLATE, *b"OWN 1234");
+        assert!(apply_vehicle_neon_on(BASE, &t.table, veh, [255, 0, 0], 0b0011));
+        let its_own = (*b"OWN 1234", (Some([255, 0, 0]), 0b0011));
+        let is = || (read_veh_plate_8(BASE, &t.table, veh), read_vehicle_neon_state(BASE, &t.table, veh));
+        assert_eq!(is(), its_own);
+        crate::coop::leonida_look_for_tests(CarLook { plate: *b"FRIEND 7", ..look(9, &[0x1EE, 0x902]) });
+        (0..140).for_each(|_| update(&t, std::slice::from_ref(&slot)));
+        assert!(apply_vehicle_neon_on(BASE, &t.table, veh, [0, 255, 0], 0b1111));
+        assert_eq!((worn(veh), is()), (vec![0x1EE, 0x902], (*b"FRIEND 7", (Some([0, 255, 0]), 0b1111))));
+        for _ in 0..5 {
+            step_taken(BASE, &t.table, Some(veh), me);
+            the_title_sees_to_it();
+        }
+        assert_eq!((worn(veh), is()), (own.to_vec(), its_own));
+        assert!(!GIVES_PARTS_BACK.load(Ordering::SeqCst));
+        over();
+    }
+
+    /// Taken while the title is still at the friend's parts: they come off all the same.
+    #[test]
+    fn parts_that_wait_when_it_is_taken_come_off_too() {
+        let t = street();
+        let me = t.player(HERE);
+        let own = [0x101, 0x202, 0x303];
+        let slot = dressed_car(&t, &own);
+        let (veh, part) = (slot.ent_ptr, part_of(fake_title::number(slot.ent_ptr)));
+        on(part, 0x5EE);
+        step_taken(BASE, &t.table, Some(veh), me);
+        assert!(was_taken(&t.table, veh));
+        for _ in 0..4 {
+            the_title_sees_to_it();
+            step_taken(BASE, &t.table, Some(veh), me);
+        }
+        assert_eq!((worn(veh), GIVES_PARTS_BACK.load(Ordering::SeqCst)), (own.to_vec(), false));
+        // Also when all that is on it is its own, and a friend's waits.
+        let other = car(&t, 10, 9.0).ent_ptr;
+        give_part(other, &own, 1, 1);
+        assert_eq!(friends_parts(BASE, &t.table, other), FriendsParts::GoOn);
+        on(part_of(fake_title::number(other)), 0x5EE);
+        for _ in 0..4 {
+            step_taken(BASE, &t.table, Some(other), me);
+            the_title_sees_to_it();
+        }
+        assert_eq!(worn(other), own);
+        // One of this game's own world that the player drives is theirs, with all it has.
+        let mine = t.make(Kind::Vehicle, HERE);
+        give_part(mine, &[0x909], 1, 1);
+        (0..3).for_each(|_| (step_taken(BASE, &t.table, Some(mine), me), the_title_sees_to_it()).1);
+        assert!(worn(mine) == [0x909] && !was_taken(&t.table, mine));
         over();
     }
 

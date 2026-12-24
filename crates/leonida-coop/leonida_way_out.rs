@@ -33,14 +33,31 @@ fn name_of_vehicle(base: u64, rvas: &RvaTable, veh: u64) -> Option<u32> {
     Some(mark & GIVEN | u32::try_from(place).ok()?)
 }
 
+/// The part of a character with the vehicle they are in; `None` for who has none, and so is in none.
+///
+/// It is looked up by their number. The title's call that the engine asked it of (`0x1b61240`) does the same first, and
+/// makes the part for who has none: each passer-by who was looked at got one, and to make it the title goes by another of
+/// theirs (`0x4e59150`) without a look at whether it is there. One of the host's street had it no more, after the host had
+/// died and was put back in the world, and the game ended as it was read how fast they go.
 fn seat_part_of(base: u64, rvas: &RvaTable, ped: u64) -> Option<u64> {
-    if rvas.fn_get_ped_seat_warp_comp == 0 {
+    let number = entity_number(rvas, ped);
+    if rvas.fn_get_ped_flags_comp == 0 || number == 0 {
         return None;
     }
-    // SAFETY: the title's own look-up, as everywhere above, for a character in its table.
-    let part: extern "system" fn(u64) -> u64 =
-        unsafe { std::mem::transmute((base + rvas.fn_get_ped_seat_warp_comp) as usize) };
-    Some(part(ped)).filter(|part| *part > 0x10000)
+    // SAFETY: the title's own look-up by number, that only reads its tables and answers 0 for none.
+    let part: extern "system" fn(u32) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_ped_flags_comp) as usize) };
+    Some(part(number)).filter(|part| *part > 0x10000)
+}
+
+/// Whether the title can give a character a part they have not: it goes by this one of theirs then, without a look.
+fn can_be_given_parts(base: u64, rvas: &RvaTable, ped: u64) -> bool {
+    rvas.fn_get_ped_player_comp == 0 || {
+        // SAFETY: as above.
+        let part: extern "system" fn(u32) -> u64 =
+            unsafe { std::mem::transmute((base + rvas.fn_get_ped_player_comp) as usize) };
+        part(entity_number(rvas, ped)) > 0x10000
+    }
 }
 
 /// Whether the title can take this character out of the vehicle they are in, right now. No for one who is in none: it would
@@ -120,9 +137,11 @@ fn take_who_waited(base: u64, rvas: &RvaTable) {
 
 fn take_who_waited_by(base: u64, rvas: &RvaTable, now_ms: u64) {
     let mut asked = Vec::new();
+    let is_thing = |ptr| trainer::is_entity_live_in_pool(base, rvas, rvas.object_pool, ptr);
     waits().retain_mut(|w| {
         // (One a player has got into since is theirs.)
-        if !still_stands(base, rvas, w.ptr, w.number) || crate::coop::is_veh_ptr_claimed_by_any_peer(w.ptr) {
+        let there = still_stands(base, rvas, w.ptr, w.number) || is_thing(w.ptr) && entity_number(rvas, w.ptr) == w.number;
+        if !there || crate::coop::is_veh_ptr_claimed_by_any_peer(w.ptr) {
             return false;
         }
         if now_ms.saturating_sub(w.since_ms) >= ASKED_AGAIN_MS {
@@ -146,7 +165,9 @@ fn take_who_waited_by(base: u64, rvas: &RvaTable, now_ms: u64) {
     });
     if !asked.is_empty() {
         let (me, mine) = (read_local_ped(base, rvas).unwrap_or(0), read_current_vehicle(base, rvas).unwrap_or(0));
-        despawn_any_entities(base, rvas, &asked, me, mine, &[]);
+        let (things, rest): (Vec<u64>, Vec<u64>) = asked.iter().partition(|ptr| is_thing(**ptr));
+        despawn_any_entities(base, rvas, &rest, me, mine, &[]);
+        things.into_iter().for_each(|thing| take_object_away(base, rvas, thing));
         // (Who was not put off again was asked of the title just now, or is not to go.)
         waits().retain(|w| w.again || !asked.contains(&w.ptr));
     }
@@ -314,5 +335,23 @@ mod leonida_way_out_tests {
         fake_title::give_seating_part(driver);
         take_who_waited(BASE, &t.table);
         assert!(!t.live(car) && !t.live(driver));
+    }
+
+    /// `LEONIDA_TITLE_EXE`: the title's own program, which is only read. Its call that makes the part looks it up first, by
+    /// the very look-up that is asked here.
+    #[test]
+    #[ignore = "reads the player's own copy of the title"]
+    fn the_title_looks_the_part_up_where_the_table_says() {
+        let Some(path) = std::env::var_os("LEONIDA_TITLE_EXE") else {
+            println!("SKIP: LEONIDA_TITLE_EXE is not set");
+            return;
+        };
+        let file = std::fs::read(path).expect("the title's executable");
+        let table = RvaTable::leonida_embedded();
+        let at = table.fn_get_ped_seat_warp_comp;
+        let code = place_hook_tests::bytes_in_file::<0x16>(&file, at).expect("the call");
+        assert_eq!(code[0x11], 0xE8);
+        let way = i32::from_le_bytes(code[0x12..].try_into().unwrap());
+        assert_eq!((at + 0x16).wrapping_add_signed(i64::from(way)), table.fn_get_ped_flags_comp);
     }
 }

@@ -163,15 +163,30 @@ static WAIT_IN_A_LOOP: Mutex<Vec<(u32, u64, u64)>> = Mutex::new(Vec::new());
 
 /// Whether the title is to deal with one that waits, as it would without us: it waited for [`FOLLOWED_FOR`] updates, and the
 /// group is not at work right now. A mission may stand and wait for its car. (The group may start just after that look, and
-/// the two then stop the game: that is why it is not done before a thing has waited for so long.)
-fn waited_long(held: &mut Vec<(u32, u64, u64)>, number: u32, tick: u64, group_runs: impl FnOnce() -> bool) -> bool {
+/// the two then stop the game: that is why it is not done before a thing has waited for so long.) Never one that has no state
+/// and is asked for none: the title would bring it nowhere, and put it in the world without its parts. That is one it is
+/// taking away: it goes by itself, and its request with it.
+fn waited_long(
+    held: &mut Vec<(u32, u64, u64)>,
+    number: u32,
+    tick: u64,
+    states: Option<States>,
+    group_runs: impl FnOnce() -> bool,
+) -> bool {
     held.retain(|h| tick.saturating_sub(h.2) < FOLLOWED_FOR);
     let Some(h) = held.iter_mut().find(|h| h.0 == number) else {
         held.push((number, tick, tick));
         return false;
     };
     h.2 = tick;
-    tick.saturating_sub(h.1) >= FOLLOWED_FOR && !group_runs()
+    let waited = tick.saturating_sub(h.1);
+    if states == Some(States { has: 0, asked: 0 }) {
+        if waited != 0 && waited.is_multiple_of(FOLLOWED_FOR) {
+            tracing::warn!("online: number {number:#x} waits for {waited} updates to be finished, and is asked for no state: it is left as it is");
+        }
+        return false;
+    }
+    waited >= FOLLOWED_FOR && !group_runs()
 }
 
 /// The title's thread that is in each of the loops now, the vehicles' and the characters'; 0: none.
@@ -187,9 +202,11 @@ fn finishes_what_is_whole<const N: usize>(which: &'static Finishing<N>, characte
         // (One that is not there is left alone by the title too.)
         let Some(entity) = entity_of_number(*base, rvas, pool, number) else { return true };
         is_made_whole(entity as usize, part_that_says(*base, rvas, number, characters))
-            || waited_long(&mut WAIT_IN_A_LOOP.lock().unwrap_or_else(|e| e.into_inner()), number, MAIN_TICKS.load(Ordering::Relaxed), || {
-                the_group_runs(*base, rvas)
-            })
+            || {
+                let (tick, states) = (MAIN_TICKS.load(Ordering::Relaxed), States::of(entity as usize));
+                let mut held = WAIT_IN_A_LOOP.lock().unwrap_or_else(|e| e.into_inner());
+                waited_long(&mut held, number, tick, states, || the_group_runs(*base, rvas))
+            }
     };
     let (did, wait) = finishes(factory as usize, which.in_a_request, is_whole, || {
         let here = &IN_A_LOOP[usize::from(characters)];
@@ -386,7 +403,8 @@ struct UpdatedEntity {
 fn updated_entity(entity: usize) -> Option<UpdatedEntity> {
     let id = trainer::safe_read::<u32>(entity + UPDATED_ID)?;
     let states = States::of(entity)?;
-    Some(UpdatedEntity { id, has_its_state: states.asked == states.has })
+    // (Asked for none and with none is not there: somebody had it taken away before it had its first.)
+    Some(UpdatedEntity { id, has_its_state: states.has != 0 && states.asked == states.has })
 }
 
 /// The two states of an entity. This is the one place that reads them, so that nobody has them the wrong way round. Which is
@@ -544,6 +562,8 @@ mod leonida_updates_tests {
             is_made_whole(entity.as_ptr() as usize, marks.map(|_| part.as_ptr() as usize))
         };
         assert_eq!([whole([5, 5], None), whole([5, 6], None)], [true, false]);
+        // New; and new as somebody had it taken away: the same two, and nothing there.
+        assert_eq!([whole([0, 5], None), whole([0, 0], None), whole([0, 0], Some(BEGUN | DONE))], [false; 3]);
         // A character: not yet in the world, on the way there by another of the title's threads, there.
         assert_eq!([0, BEGUN, BEGUN | DONE].map(|m| whole([5, 5], Some(m))), [true, false, true]);
         assert!(!whole([5, 6], Some(BEGUN | DONE)));
@@ -552,13 +572,17 @@ mod leonida_updates_tests {
     #[test]
     fn what_never_comes_to_its_state_goes_back_to_the_title() {
         let mut held = Vec::new();
-        let mut given = |number, tick, runs: bool| waited_long(&mut held, number, tick, || runs);
+        let on_its_way = Some(States { has: 0, asked: 12 });
+        let mut given = |number, tick, runs: bool| waited_long(&mut held, number, tick, on_its_way, || runs);
         assert!((0..FOLLOWED_FOR).all(|tick| !given(7, 10 + tick, false)));
         // Not while the group is at work, whatever it takes; and then at once.
         assert!((0..50).all(|i| !given(7, 10 + FOLLOWED_FOR + i, true)));
         assert!(given(7, 700, false) && !given(8, 700, false), "each by itself");
         // One not seen for as long begins anew: the number may be another's.
         assert!(!given(7, 700 + 2 * FOLLOWED_FOR, false));
+        // One that is asked for no state is not given back, however long it waits.
+        let none = Some(States { has: 0, asked: 0 });
+        assert!((0..5 * FOLLOWED_FOR).all(|tick| !waited_long(&mut held, 9, tick, none, || false)));
     }
 
     /// The one that is followed counts as done when the loops would finish it, not as soon as it has its state.

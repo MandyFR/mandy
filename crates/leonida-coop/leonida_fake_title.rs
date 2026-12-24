@@ -264,9 +264,16 @@ pub(crate) mod fake_title {
         by_number(number).filter(there).map_or(0, |v| beside(v) + TRAIN_PART as u64)
     }
 
-    /// A character's seat: a vehicle at 0x898, and whether it sits at 0x10.
+    /// A character's seat: a vehicle at 0x898, and whether it sits at 0x10. The title makes it for who has none, and goes by
+    /// another part of theirs to do so without a look: the game ends where that one is gone.
     extern "system" fn seat_of(ped: u64) -> u64 {
+        assert_ne!(ped_part_of(at::<u32>(ped, NUMBER)), 0, "the title follows a part that is not there: the game ends");
         beside(ped)
+    }
+
+    /// The same, looked up: 0 for who has none.
+    extern "system" fn seat_by_number(number: u32) -> u64 {
+        by_number(number).filter(|p| slot(*p).0 == Kind::Ped && at::<u32>(beside(*p), PARTS_GONE) == 0).map_or(0, beside)
     }
 
     /// An animal's own part. (It has none for a seat.)
@@ -1134,6 +1141,7 @@ pub(crate) mod fake_title {
             fn_get_ped_player_comp: of(ped_part_of as *const ()),
             fn_destroy_entity: of(delete_with as *const ()),
             fn_get_ped_seat_warp_comp: of(seat_of as *const ()),
+            fn_get_ped_flags_comp: of(seat_by_number as *const ()),
             fn_get_animal_tuning_comp: of(animal_part_of as *const ()),
             fn_ped_detach_from_vehicle: of(get_out as *const ()),
             fn_get_veh_seat_mgr: of(seats_of as *const ()),
@@ -1208,6 +1216,8 @@ pub(crate) mod fake_title {
         *HANGS_ON.lock().unwrap_or_else(|e| e.into_inner()) = (0, 0);
         // What another test left of the engine's own notes.
         MADE_HERE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        COPIES_HERE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        GIVES_PARTS_BACK.store(false, Ordering::SeqCst);
         ASKED_AWAY.lock().unwrap_or_else(|e| e.into_inner()).clear();
         // (By place: a car where another test had one taken away three times is kept out of sight instead.)
         ASKED.lock().unwrap_or_else(|e| e.into_inner()).clear();
