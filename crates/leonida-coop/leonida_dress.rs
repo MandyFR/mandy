@@ -292,6 +292,8 @@ struct LooksTold {
     again: usize,
     took_us: u128,
     takes: LookTakes,
+    /// How often each guest was back after their line was cut, and when they were told all again for it (`leonida_back.rs`).
+    backs: std::collections::BTreeMap<u32, (u32, u64)>,
 }
 
 static LOOKS_TOLD: Mutex<Option<LooksTold>> = Mutex::new(None);
@@ -306,6 +308,18 @@ impl LooksTold {
             }
             self.again += usize::from(self.told.remove(&(id, *number)).is_some());
             self.due.push_back((id, *number, 0));
+        }
+    }
+
+    /// Guest `id` may be back on the line: one that was sprayed meanwhile was told so once, and they ask for none they have a
+    /// word on.
+    fn who_is_back(&mut self, id: u32, now_ms: u64) {
+        let back = crate::coop::leonida_times_back(id);
+        let was = self.backs.get(&id).copied().unwrap_or_default();
+        if back != was.0 && (was.1 == 0 || now_ms.saturating_sub(was.1) >= ALL_AGAIN_MS) {
+            self.backs.insert(id, (back, now_ms.max(1)));
+            let told: Vec<u32> = self.told.keys().filter(|who| who.0 == id).map(|who| who.1).collect();
+            self.asked(id, &told);
         }
     }
 
@@ -404,6 +418,7 @@ fn step_what_they_look_like(base: u64, rvas: &RvaTable, host: [f32; 3]) {
     told.due.retain(|due| guests.iter().any(|g| g.0 == due.0));
     for (id, asked) in guests {
         told.asked(id, &asked);
+        told.who_is_back(id, now_ms);
         let looks = told.answers(base, rvas, id, now_ms, began);
         if !looks.is_empty() {
             let did = crate::coop::leonida_tell_looks(id, &looks).is_some();
@@ -1189,6 +1204,38 @@ mod leonida_dress_tests {
         fake_title::remove(cars[4]);
         told.asked(9, &[number(4)]);
         assert!(told.answers(BASE, &t.table, 9, 50_060, Instant::now()).is_empty() && told.due.is_empty());
+        over();
+    }
+
+    /// The word that one was sprayed is said once: lost with the line, it is said again when they are back.
+    #[test]
+    fn a_vehicle_that_was_sprayed_while_the_line_was_cut_is_told_again() {
+        const GUEST: u32 = 0x51A1_C010;
+        let t = street();
+        t.player(HERE);
+        let cars = the_hosts(&t, 2);
+        cars.iter().for_each(|car| _ = give_part(*car, &[0x100], 1, 1));
+        let numbers: Vec<u32> = cars.iter().map(|car| fake_title::number(*car)).collect();
+        let mut told = LooksTold::default();
+        let mut step = |asked: &[u32], ms: u64| {
+            told.asked(GUEST, asked);
+            told.who_is_back(GUEST, ms);
+            let mut all = Vec::new();
+            for _ in 0..5 {
+                let looks = told.answers(BASE, &t.table, GUEST, ms, Instant::now());
+                told.went_out(GUEST, &looks, true, ms);
+                all.extend(looks);
+            }
+            all.iter().map(|look| (look.net_id, look.items.clone())).collect::<std::collections::BTreeMap<_, _>>()
+        };
+        assert_eq!(step(&numbers, 1_000).len(), 2);
+        set_items(part_of(numbers[0]), &[0x155]);
+        assert_eq!(step(&[], 1_000 + LOOK_AGAIN_MS).get(&numbers[0]), Some(&vec![0x155]), "said, and lost");
+        assert!(step(&[], 12_000).is_empty());
+        crate::coop::leonida_back_for_tests(GUEST);
+        let again = step(&[], 14_000);
+        assert_eq!((again.len(), again.get(&numbers[0])), (2, Some(&vec![0x155])));
+        assert!(step(&[], 14_100).is_empty(), "once");
         over();
     }
 
