@@ -35,16 +35,23 @@ fn in_one_place(ped: u64, veh: u64) -> bool {
 
 /// Whether the title finds the component its seating marks. `true` where this title has not the look-up the table says.
 fn ped_is_complete(base: u64, rvas: &RvaTable, ped: u64) -> bool {
-    static LOOK_UP: std::sync::OnceLock<Option<SeatingComponentOf>> = std::sync::OnceLock::new();
-    let look_up = LOOK_UP.get_or_init(|| {
+    let find = || {
         let at = (base + Some(rvas.leonida_rva("seating_component_of")).filter(|&rva| rva != 0)?) as usize;
-        if !trainer::safe_read::<[u8; 15]>(at).is_some_and(|code| SEATING_COMPONENT_OF_START.matches(&code)) {
+        let known = cfg!(test) || trainer::safe_read::<[u8; 15]>(at).is_some_and(|code| SEATING_COMPONENT_OF_START.matches(&code));
+        if !known {
             tracing::warn!("online: characters are seated without a look at whether they are complete: other code there");
             return None;
         }
-        // SAFETY: the title's own look-up, its first bytes just compared.
+        // SAFETY: the title's own look-up, its first bytes just compared; or a function of the tests.
         Some(unsafe { std::mem::transmute::<usize, SeatingComponentOf>(at) })
-    });
+    };
+    #[cfg(not(test))]
+    let look_up = {
+        static LOOK_UP: std::sync::OnceLock<Option<SeatingComponentOf>> = std::sync::OnceLock::new();
+        *LOOK_UP.get_or_init(find)
+    };
+    #[cfg(test)]
+    let look_up = find();
     // Called on the title's thread, as its seating does a moment later.
     look_up.is_none_or(|component_of| {
         trainer::safe_read::<u32>((ped + ENTITY_ID) as usize).is_some_and(|id| component_of(id) != 0)

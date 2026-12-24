@@ -268,12 +268,19 @@ unsafe extern "win64" fn step(_ticket: *mut u32) {
 unsafe fn makes(game: &Game, update: u64) {
     static AT_IT: AtomicBool = AtomicBool::new(false);
     // (The title may run its update on one worker while another is still in ours.)
-    if MAKES_NO_MORE.load(Ordering::Relaxed) || AT_IT.swap(true, Ordering::AcqRel) {
+    if AT_IT.swap(true, Ordering::AcqRel) {
         return;
     }
-    // SAFETY: forwarded from this function's contract.
-    if catch_unwind(AssertUnwindSafe(|| unsafe { peds::coop_step(game, update) })).is_err() {
-        MAKES_NO_MORE.store(true, Ordering::Relaxed);
+    let done = catch_unwind(AssertUnwindSafe(|| {
+        if MAKES_NO_MORE.load(Ordering::Relaxed) {
+            // Those asked for before that still come: left here, the engine would make them a second time.
+            peds::coop_receives(update);
+        } else {
+            // SAFETY: forwarded from this function's contract.
+            unsafe { peds::coop_step(game, update) }
+        }
+    }));
+    if done.is_err() && !MAKES_NO_MORE.swap(true, Ordering::Relaxed) {
         tracing::warn!("online: the title's own creation of characters failed: the engine makes them from here on");
     }
     AT_IT.store(false, Ordering::Release);
@@ -296,6 +303,12 @@ mod tests {
         let _ = MAKES.set(Game { base: 0, size: 0, sites, cheats_update: no_update, defer: no_defer, natives });
         // SAFETY: no session is on and no native of this title is known: nothing of a title is called.
         assert!(peds::tests::hands_over_what_was_made(71, 72, || unsafe { step(TICKET.as_ptr().cast()) }));
+        // The title is asked for nobody after a failure, and who it was asked for before that is handed over all the same.
+        MAKES_NO_MORE.store(true, Ordering::Relaxed);
+        // SAFETY: as above.
+        let handed = peds::tests::hands_over_what_was_made(73, 74, || unsafe { step(TICKET.as_ptr().cast()) });
+        MAKES_NO_MORE.store(false, Ordering::Relaxed);
+        assert!(handed);
     }
 
     #[test]
