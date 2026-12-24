@@ -9001,6 +9001,12 @@ mod around_takes_tests {
     const OLD: u8 = 0x11;
     /// `VirtualAlloc`: the system notes which pages are written.
     const MEM_WRITE_WATCH: u32 = 0x20_0000;
+    /// The askings these tests make up are numbered from here on, far behind the
+    /// journal's. The journal is the process's, and knows pages by their address:
+    /// it still has what another test's memory was found to be at an address the
+    /// system has given again since, and under one of its own numbers a refresh
+    /// believes it, and copies only the pieces that were written then.
+    const MADE_UP: u64 = 1 << 40;
 
     /// A host buffer nothing calls: its drop alone, the third method.
     type Methods = [unsafe extern "system" fn(*mut c_void) -> u32; 3];
@@ -9043,9 +9049,11 @@ mod around_takes_tests {
 
         /// A refresh of the whole copy as asking `now`, the pages `written`
         /// (each with the asking that found it so) written by the title:
-        /// the bytes it copied.
+        /// the bytes it copied. The numbers count from [`MADE_UP`].
         fn refresh(&self, now: u64, written: &[(usize, u64)]) -> usize {
-            let written: Vec<(usize, u64)> = written.iter().map(|&(p, w)| (self.at(0) / PAGE + p, w)).collect();
+            let now = MADE_UP + now;
+            let written: Vec<(usize, u64)> =
+                written.iter().map(|&(p, w)| (self.at(0) / PAGE + p, MADE_UP + w)).collect();
             let mut marks: Vec<(usize, u64)> = Vec::new();
             for &(page, w) in &written {
                 match marks.last_mut().filter(|m| m.0 == page / cold_skip::CHUNK_PAGES) {
@@ -9197,7 +9205,7 @@ mod around_takes_tests {
     fn a_refresh_of_some_of_a_taken_buffers_pages() {
         let w = Window::new();
         let (a, b) = (PAGE / 2, 3 * PAGE + PAGE / 2);
-        let part = |now| w.copy.copy_stale(w.at(PAGE + 0x100), w.at(2 * PAGE + 0x200), now, &[], Some(&[]));
+        let part = |now| w.copy.copy_stale(w.at(PAGE + 0x100), w.at(2 * PAGE + 0x200), MADE_UP + now, &[], Some(&[]));
         assert!(take(w.at(a), b - a));
         assert_eq!(part(1), 0);
         assert_eq!(w.refresh(2, &[]), LEN - (b - a));
@@ -9399,6 +9407,22 @@ mod around_takes_tests {
         drop(copies);
         // SAFETY: the memory made above.
         unsafe { VirtualFree(title, 0, MEM_RELEASE) };
+    }
+
+    /// What the journal has of an address is not taken for an answer to an asking made up here,
+    /// were it numbered alike: the page is copied whole.
+    #[test]
+    fn a_number_made_up_is_none_of_the_journals() {
+        let w = Window::new();
+        w.update();
+        // SAFETY: the title memory of the test.
+        unsafe { w.title.add(3 * 4096).write_volatile(OLD) };
+        w.update();
+        let known = crate::watch::subpages(w.at(0), w.at(PAGE));
+        let [(_, number, _, pieces)] = known[..] else { panic!("{known:?}") };
+        assert_eq!(pieces, 1 << 3);
+        w.copy.copied.lock().unwrap()[0] = number - 1;
+        assert_eq!(w.refresh(number, &[(0, number)]), PAGE);
     }
 
     /// Buffers taken and given back on another thread while refreshes run:

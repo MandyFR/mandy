@@ -352,14 +352,14 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
 fn ask_rest(ranges: &[(usize, usize)]) {
     let mut j = journal_write();
     let j = &mut *j;
-    // `ask_ahead` asked nothing (fewer than two ranges), or another thread asked
-    // since, with the journal's lock free: what is found below was written behind
-    // that asking, and under the older number a copy that took a page at it would
-    // pass for up to date.
-    if j.ahead.is_empty() || j.asked != j.ahead_asked {
-        j.asked += 1;
-        j.ahead_asked = j.asked;
-    }
+    // Always a number of its own. The journal's lock was free since `ask_ahead`:
+    // another thread may have taken a page there, by an asking of its own or from
+    // the journal at `ask_ahead`'s number, which leaves no trace. A range below
+    // that `ask_ahead` had a part of is asked about whole, that page with it: what
+    // the title wrote since is found, and under the older number the copy that
+    // took the page would pass for up to date.
+    j.asked += 1;
+    j.ahead_asked = j.asked;
     // `ask_ahead` leaves a range that lies alone to `writes`, which asks
     // once per flush: with one asking for the submission that was every
     // such range asked again at each of its 70 flushes (one run: 2,300
@@ -2447,6 +2447,18 @@ mod tests {
         ask_rest(&ranges);
         let (now, written) = asked(alone.0, alone.1).expect("asked by the second half");
         assert_eq!(written, [(alone.0 / PAGE, now)]);
+        assert!(now > taken, "found at {now}, behind the copy's {taken}");
+        ask_once_end();
+        // The same with a page the first half had asked about, taken from the journal: the second half
+        // asks about it again with a range that reaches past the first's.
+        ask_ahead(&ranges);
+        let page = (base + 2 * PAGE, base + 3 * PAGE);
+        let (taken, _) = asked(page.0, page.1).expect("asked by the first half");
+        // SAFETY: as above.
+        unsafe { (page.0 as *mut u8).write_volatile(2) };
+        ask_rest(&[(page.0, page.1 + PAGE)]);
+        let (now, written) = asked(page.0, page.1).expect("asked by the second half");
+        assert_eq!(written, [(page.0 / PAGE, now)]);
         assert!(now > taken, "found at {now}, behind the copy's {taken}");
         ask_once_end();
         // SAFETY: the memory made above.
