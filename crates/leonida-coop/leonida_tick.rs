@@ -65,6 +65,40 @@ fn step_direct_creation(base: u64, rvas: &RvaTable) {
     }
 }
 
+#[cfg(test)]
+mod leonida_direct_creation_tests {
+    use super::fake_title::{BASE, Did, title};
+    use super::*;
+    use crate::creation::{Order, Poll, Rank};
+
+    /// The engine's own creation of a character, where the application does not drain the queue: it is whole when the
+    /// title goes on, with its looks and in the world, and nothing is done to it twice once the engine takes it.
+    #[test]
+    fn a_character_is_whole_before_the_title_goes_on() {
+        let mut t = title();
+        t.makes_characters();
+        crate::creation::clear();
+        let me = t.player([0.0; 3]);
+        let order = Order { key: 0x5151, model: 0xBEEF, place: [5.0, 0.0, 1.05], heading: 0.0, rank: Rank::Player };
+        assert_eq!(crate::creation::poll(order), Poll::Pending);
+        let mut made = Vec::new();
+        for _ in 0..4 {
+            crate::creation::begin_update();
+            step_direct_creation(BASE, &t.table);
+            // (The title's own update comes here.)
+            made.extend(t.did());
+        }
+        let [Did::Looks(ped), Did::Joins(joined)] = made[..] else { panic!("made in one go, once: {made:?}") };
+        assert_eq!(ped, joined);
+        // The engine takes it: it is the one, and is not put into the world again.
+        let got = spawn_coop_peer_ped(BASE, &t.table, me, order.key, order.model, [5.0, 0.0, 1.0], 0.0, 9);
+        assert_eq!(got, ped);
+        let again: Vec<_> = t.did().into_iter().filter(|did| matches!(did, Did::Looks(_) | Did::Joins(_))).collect();
+        assert!(again.is_empty(), "{again:?}");
+        crate::creation::clear();
+    }
+}
+
 /// The base and table [`leonida_attach`] was given.
 pub fn leonida_attached() -> Option<(u64, Arc<RvaTable>)> {
     HOOK_STATE

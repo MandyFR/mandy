@@ -1021,23 +1021,11 @@ fn spot(here: [f32; 3], way: [f32; 2], i: u32, count: u32) -> ([f32; 3], f32) {
 /// # Safety
 /// On the title's thread, from the deferred call.
 unsafe fn greet(game: &Game, frame: u64) {
+    // The multiplayer's are its own: nothing is told them here.
+    hand_over();
     let made = std::mem::take(&mut *locked(&MADE));
     if made.is_empty() {
         return;
-    }
-    // The multiplayer's are its own: given to its queue, nothing is told them here.
-    let (theirs, made): (Vec<_>, Vec<_>) = {
-        let mut coop = locked(&COOP_MAKING);
-        made.into_iter().partition(|(id, _)| match coop.iter().position(|of| of.0 == *id) {
-            Some(at) => {
-                coop.remove(at);
-                true
-            }
-            None => false,
-        })
-    };
-    for (id, entity) in theirs {
-        leonida_hle::online::creation::made(id, entity);
     }
     locked(&MAKING).retain(|(id, since)| made.iter().all(|(of, _)| of != id) && frame < since + MAKE_WAIT);
     for (id, entity) in made {
@@ -1056,10 +1044,32 @@ unsafe fn greet(game: &Game, frame: u64) {
     }
 }
 
+/// What the title made for the multiplayer goes back to its queue; the rest stays for the NPC page ([`greet`]).
+fn hand_over() {
+    let theirs: Vec<_> = {
+        let (mut made, mut coop) = (locked(&MADE), locked(&COOP_MAKING));
+        if coop.is_empty() {
+            return;
+        }
+        let is_theirs = |(id, _): &mut (i32, usize)| match coop.iter().position(|of| of.0 == *id) {
+            Some(at) => {
+                coop.remove(at);
+                true
+            }
+            None => false,
+        };
+        made.extract_if(.., is_theirs).collect()
+    };
+    for (id, entity) in theirs {
+        leonida_hle::online::creation::made(id, entity);
+    }
+}
+
 /// The multiplayer's characters (the other players', the passers-by): the title makes one per update at most, by its
 /// own asynchronous creation as for the NPC page, from the queue the session fills (`leonida_hle::online::creation`).
 /// The engine dresses what is made in a later update. Where the title's creation was not found, nothing is asked
-/// here and the engine makes them itself, still one per update.
+/// here and the engine makes them itself, still one per update. With the trainer menu or without it (`online.rs`): it asks
+/// nothing of the NPC page's own step.
 ///
 /// # Safety
 /// On the title's thread, from the deferred call.
@@ -1068,6 +1078,7 @@ pub(super) unsafe fn coop_step(game: &Game, frame: u64) {
     if !COOP_ANY.load(Ordering::Acquire) && !leonida_hle::online::creation::waiting() {
         return;
     }
+    hand_over();
     for id in std::mem::take(&mut *locked(&COOP_ENDED)) {
         leonida_hle::online::creation::ended(id);
     }
@@ -1078,7 +1089,10 @@ pub(super) unsafe fn coop_step(game: &Game, frame: u64) {
             COOP_ANY.store(false, Ordering::Release);
         }
     }
-    if game.creation().is_none() || !leonida_hle::online::creation::slot_free(frame) {
+    if !leonida_hle::online::creation::waiting()
+        || game.creation().is_none()
+        || !leonida_hle::online::creation::slot_free(frame)
+    {
         return;
     }
     let Some(order) = leonida_hle::online::creation::next() else { return };
@@ -1281,8 +1295,21 @@ unsafe fn freeze(game: &Game, on: bool) -> Result<(), String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    /// The title made what was asked of it as `id` for the multiplayer, and as `other` for the NPC page: whether each is
+    /// where it belongs once `step` was taken.
+    pub(in crate::game_actions) fn hands_over_what_was_made(id: i32, other: i32, step: impl FnOnce()) -> bool {
+        locked(&COOP_MAKING).push((id, 1));
+        COOP_ANY.store(true, Ordering::Release);
+        locked(&MADE).extend([(id, 0x5_0000), (other, 0x6_0000)]);
+        step();
+        let left = |of: i32| locked(&MADE).iter().any(|made| made.0 == of);
+        let is = !left(id) && left(other) && locked(&COOP_MAKING).iter().all(|asked| asked.0 != id);
+        locked(&MADE).retain(|made| made.0 != other && made.0 != id);
+        is
+    }
 
     #[test]
     fn every_model_of_the_menu_has_the_key_of_its_name() {

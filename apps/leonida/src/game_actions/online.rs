@@ -4,7 +4,9 @@
 //! With the game actions on (the trainer menu, on at the start) their hook runs the session's step
 //! too ([`super::frame_hook`]). Without them the title's call is untouched until the player hosts
 //! or joins in F1; it is then made a call of [`update_hook`] while the title runs, in one exchange
-//! of the 16 bytes that hold it (`leonida_loader::game_actions::install_live`).
+//! of the 16 bytes that hold it (`leonida_loader::game_actions::install_live`). The other players'
+//! characters are made there as with the menu, by the title's own asynchronous creation: it is
+//! looked for then ([`MAKES`]).
 
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
@@ -19,6 +21,13 @@ struct Update {
 }
 
 static UPDATE: OnceLock<Update> = OnceLock::new();
+/// How often the title's update came by here, from 1 on.
+static UPDATES: AtomicU64 = AtomicU64::new(0);
+/// What makes the session's characters without the trainer menu: the title's natives, looked for once, at the first session,
+/// on its thread. Not [`super::GAME`]: that one is there with the menu alone, and says that it is.
+static MAKES: OnceLock<Game> = OnceLock::new();
+/// It failed once: from then on the engine makes them itself.
+static MAKES_NO_MORE: AtomicBool = AtomicBool::new(false);
 
 /// Tells `leonida_hle::online` where the title is, whether it is the build the session's addresses
 /// are for, and how to hook its update when asked. Reads and changes nothing of the title.
@@ -198,14 +207,22 @@ fn hook(mapped: &Weak<LoadedImage>) -> Result<(), String> {
     // Before the call changes, so that no update finds the hook without the title's functions.
     let keep = |update: usize, defer: usize| {
         // SAFETY: the addresses of the title's functions, found by their patterns.
-        let _ = UPDATE.set(unsafe {
-            Update {
-                cheats_update: std::mem::transmute::<usize, unsafe extern "win64" fn()>(update),
-                defer: std::mem::transmute::<usize, unsafe extern "win64" fn(u32, *const Closure)>(
-                    defer,
-                ),
-            }
+        let (cheats_update, defer) = unsafe {
+            (
+                std::mem::transmute::<usize, unsafe extern "win64" fn()>(update),
+                std::mem::transmute::<usize, unsafe extern "win64" fn(u32, *const Closure)>(defer),
+            )
+        };
+        let _ = MAKES.set(Game {
+            base: image.base(),
+            size: image.info().size_of_image as usize,
+            sites: places::Sites::default(),
+            cheats_update,
+            defer,
+            // SAFETY: the mapped image; the title does not write its code, and the one change of ours comes after this.
+            natives: unsafe { leonida_loader::natives::find(image.base(), image.info()) },
         });
+        let _ = UPDATE.set(Update { cheats_update, defer });
     };
     let to = update_hook as extern "win64" fn() as usize;
     // SAFETY: the mapped title image; the runtime's own hooks went into its code before it ran,
@@ -220,8 +237,7 @@ extern "win64" fn update_hook() {
     let Some(title) = UPDATE.get() else { return };
     // SAFETY: the title's own function, called where the title called it, with what it takes: nothing.
     unsafe { (title.cheats_update)() };
-    static UPDATES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    leonida_loader::last_steps::update(UPDATES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1);
+    leonida_loader::last_steps::update(UPDATES.fetch_add(1, Ordering::Relaxed) + 1);
     leonida_hle::online::each_update();
     if leonida_hle::online::wants_step() {
         let closure = Closure {
@@ -238,7 +254,29 @@ extern "win64" fn update_hook() {
 
 unsafe extern "win64" fn step(_ticket: *mut u32) {
     leonida_hle::online::step();
+    if let Some(game) = MAKES.get() {
+        // SAFETY: this is the deferred call, on the title's thread.
+        unsafe { makes(game, UPDATES.load(Ordering::Relaxed)) };
+    }
     leonida_loader::last_steps::at("the title's own work");
+}
+
+/// Has the title make the session's next character, one in an update.
+///
+/// # Safety
+/// On the title's thread, in its deferred call.
+unsafe fn makes(game: &Game, update: u64) {
+    static AT_IT: AtomicBool = AtomicBool::new(false);
+    // (The title may run its update on one worker while another is still in ours.)
+    if MAKES_NO_MORE.load(Ordering::Relaxed) || AT_IT.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    // SAFETY: forwarded from this function's contract.
+    if catch_unwind(AssertUnwindSafe(|| unsafe { peds::coop_step(game, update) })).is_err() {
+        MAKES_NO_MORE.store(true, Ordering::Relaxed);
+        tracing::warn!("online: the title's own creation of characters failed: the engine makes them from here on");
+    }
+    AT_IT.store(false, Ordering::Release);
 }
 
 #[cfg(test)]
@@ -246,6 +284,19 @@ mod tests {
     use super::*;
 
     const CAR: [u64; 2] = [7, 9];
+
+    unsafe extern "win64" fn no_update() {}
+    unsafe extern "win64" fn no_defer(_: u32, _: *const Closure) {}
+
+    /// Without the trainer menu the session's step has the title make the characters, and hands over those it made: nobody
+    /// else does then. What the NPC page asked for is left to it.
+    #[test]
+    fn without_the_menu_the_sessions_characters_are_made_too() {
+        let (sites, natives) = (places::Sites::default(), leonida_loader::natives::Natives::default());
+        let _ = MAKES.set(Game { base: 0, size: 0, sites, cheats_update: no_update, defer: no_defer, natives });
+        // SAFETY: no session is on and no native of this title is known: nothing of a title is called.
+        assert!(peds::tests::hands_over_what_was_made(71, 72, || unsafe { step(TICKET.as_ptr().cast()) }));
+    }
 
     #[test]
     fn a_word_that_makes_sense_is_believed() {
