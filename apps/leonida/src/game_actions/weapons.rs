@@ -1,5 +1,8 @@
-//! Get all weapons: every weapon item the title defines, added to the player's inventory by the title's own
+//! Get all weapons: every weapon of the menu's own list, added to the player's inventory by the title's own
 //! inventory functions, as a pickup adds one (1.0.2.1 only).
+//!
+//! The title's registry has more, some of which may come with an edition of the title or be kept apart by a shop, and says
+//! nothing of that: they are given to nobody, by the menu or by a friend, and named in the log ([`listed`]).
 //!
 //! The give natives cannot be called from the game-actions update: `VI_GIVE_ITEM_TO_PED_ASYNC` wants a task type
 //! of a calling script program and ends the title without one, and `_GIVE_WEAPON_COLLECTION_TO_PED` replaces what
@@ -198,6 +201,11 @@ pub(super) const AMMO: u32 = 9999;
 #[repr(C, align(16))]
 struct Block<const N: usize>([u8; N]);
 
+/// The weapons of the menu's list among `items`, and the others.
+fn listed(items: Vec<u32>) -> (Vec<u32>, Vec<u32>) {
+    items.into_iter().partition(|hash| leonida_menu::weapons::named(*hash).is_some())
+}
+
 /// Every weapon item of the registry, in its order.
 fn weapon_items(base: usize) -> Result<Vec<u32>, String> {
     let ptr = |at: usize| {
@@ -226,23 +234,32 @@ fn weapons_of(all: &[u8], count: usize) -> Vec<u32> {
         .collect()
 }
 
-/// Gives the player every weapon the inventory can take, with ammunition.
+/// Gives the player every weapon of the list the inventory can take, with ammunition.
 ///
 /// # Safety
 /// On the title's thread, from the deferred call.
 pub(super) unsafe fn give_all(game: &Game) -> Result<String, String> {
-    let items = weapon_items(game.base)?;
+    let (items, others) = listed(weapon_items(game.base)?);
+    if !others.is_empty() {
+        let names: Vec<String> = others.iter().map(|hash| format!("{hash:08x}")).collect();
+        super::log(&format!("{} weapons of the title's are not on the list and are not given: {}", others.len(), names.join(" ")));
+    }
     // SAFETY: forwarded from this function's contract.
     let (given, full) = unsafe { give(game, &items, AMMO) }?;
     let all = items.len();
     Ok(format!("{given} of {all} weapons given ({full} not taken: carried, or that kind full)"))
 }
 
-/// Gives the player one weapon, with so many rounds.
+/// Gives the player one weapon of the list, with so many rounds: what the menu names, or what a friend gives.
 ///
 /// # Safety
 /// On the title's thread, from the deferred call.
 pub(super) unsafe fn give_one(game: &Game, hash: u32, rounds: u32) -> Result<(bool, String), String> {
+    if leonida_menu::weapons::named(hash).is_none() {
+        tracing::info!("weapon {hash:08x} is not on the menu's list: refused");
+        leonida_menu::knobs::tell("This weapon cannot be given.", true);
+        return Err(format!("weapon {hash:08x} is not on the menu's list: refused"));
+    }
     if !weapon_items(game.base)?.contains(&hash) {
         leonida_menu::knobs::tell("The game does not have this weapon.", true);
         return Err(format!("weapon {hash:08x} is not in the registry"));
@@ -395,5 +412,20 @@ mod tests {
         }
         assert_eq!(weapons_of(&all, records.len()), [0x11, 0x33]);
         assert_eq!(weapons_of(&all, 0), [] as [u32; 0]);
+    }
+
+    /// Whatever else the title has, and whoever gives it.
+    #[test]
+    fn only_the_weapons_of_the_list_are_given() {
+        let all: Vec<u32> = leonida_menu::weapons::KINDS.iter().flat_map(|(_, all)| *all).map(|w| w.hash).collect();
+        assert_eq!(all.len(), 57);
+        let title_has = vec![all[3], 0x11, all[0], 0x33];
+        assert_eq!(listed(title_has), (vec![all[3], all[0]], vec![0x11, 0x33]));
+        assert!(HIDDEN.iter().all(|hash| leonida_menu::weapons::named(*hash).is_none()));
+        // A friend's gift: said no to before anything is asked of the title.
+        let game = super::super::online::tests::title_without(&[]);
+        // SAFETY: nothing of the title's is called for one that is not on the list.
+        let refused = unsafe { give_one(&game, 0x11, 60) };
+        assert_eq!(refused, Err("weapon 00000011 is not on the menu's list: refused".to_owned()));
     }
 }

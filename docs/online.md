@@ -143,7 +143,13 @@ of a free roam session, stays in free roam. A host too old to say a mode is free
 - **Gifts** (F4 > Together > Give something): the weapon in your hand, health and armour, money. The other one is told
   « Tweek gives you: ... » and says yes with **U** (`online_accept` in F1 > Keys), in F1 > Online or in F4 > Together, within
   20 seconds. Nothing is taken from you, and nothing enters anybody's pockets without their yes. If their game cannot give it
-  (they carry that weapon already, or all the money they may), both of you are told.
+  (they carry that weapon already, or all the money they may), both of you are told. Only a weapon of the F4 menu's own list
+  is given, by a friend as by « Get all weapons »; any other is refused, with a line in the log.
+
+**Still to be checked, by somebody who knows the editions of the game**: that none of the 57 weapons of that list
+(`crates/leonida-menu/src/weapons.rs`) and none of the vehicles of F4 > Vehicles > Spawn
+(`crates/leonida-menu/src/vehicles.rs`, every model the title has) comes with a paid edition or a pack. The game's program
+has no mark for it that we found. One that does goes off the list.
 
 The others' things go at the end of the session, or as soon as *Share everything* is turned off, and so do the objects you
 placed; one you are sitting in goes once you are out. Your own vehicle and people stay with you. A host with an older

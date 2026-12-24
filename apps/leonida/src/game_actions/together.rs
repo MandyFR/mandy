@@ -204,6 +204,7 @@ pub(super) fn apply(id: &str, value: Value) -> Option<Result<Option<String>, Str
         Some((to, _)) => match together::give(to, gift) {
             Given::Asked => Ok(Some("Your friend can take it now.".to_owned())),
             Given::EmptyHand => Err("Take the weapon in your hand first.".to_owned()),
+            Given::NotThisOne => Err("This weapon cannot be given.".to_owned()),
             Given::Waits => Err("They have not answered to the last one yet.".to_owned()),
         },
     };

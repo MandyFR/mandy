@@ -35,6 +35,8 @@ struct CopyHere {
     since_ms: u64,
     made: Option<AsMade>,
     taken: bool,
+    /// Its own plate and light were put on again.
+    plate_and_light: bool,
     /// It was taken, and is as it was made.
     done: bool,
     asked_ms: u64,
@@ -56,7 +58,7 @@ fn copy_here<'a>(all: &'a mut std::collections::BTreeMap<u64, CopyHere>, rvas: &
     let number = entity_number(rvas, veh);
     if all.get(&veh).is_none_or(|copy| copy.number != number) {
         all.retain(|veh, copy| entity_number(rvas, *veh) == copy.number);
-        let copy = CopyHere { number, since_ms: now_ms, made: None, taken: false, done: false, asked_ms: 0, times: 0 };
+        let copy = CopyHere { number, since_ms: now_ms, made: None, taken: false, plate_and_light: false, done: false, asked_ms: 0, times: 0 };
         all.insert(veh, copy);
     }
     all.get_mut(&veh).expect("just put there")
@@ -115,6 +117,16 @@ impl CopyHere {
             return;
         };
         let Some(part) = can_be_dressed(base, rvas, veh, self.number) else { return };
+        // (Before its parts: who writes on a plate takes off the part that says what is on it, which may be its own.)
+        if !std::mem::replace(&mut self.plate_and_light, true) {
+            let text = std::str::from_utf8(&made.plate).unwrap_or_default().trim_end_matches('\0');
+            if !text.is_empty() && read_veh_plate_8(base, rvas, veh) != made.plate {
+                let _ = apply_vehicle_plate_text_on(base, rvas, veh, text);
+            }
+            if read_vehicle_neon_state(base, rvas, veh) != made.light {
+                let _ = apply_vehicle_neon_on(base, rvas, veh, made.light.0.unwrap_or([0; 3]), made.light.1);
+            }
+        }
         let settled = is_settled(part);
         if self.asked_ms != 0 && !settled && now_ms.saturating_sub(self.asked_ms) < PUT_ON_WITHIN_MS {
             return;
@@ -125,13 +137,6 @@ impl CopyHere {
         let its_kit = made.kit == 0 || kit_of(rvas, part) == made.kit;
         if settled && its_kit && friends.is_empty() && (lacks.is_empty() || self.times > OWN_ASKED_TIMES) {
             let _ = commit_vehicle_color_state_to_shader(base, rvas, veh, self.number);
-            let text = std::str::from_utf8(&made.plate).unwrap_or_default().trim_end_matches('\0');
-            if !text.is_empty() && read_veh_plate_8(base, rvas, veh) != made.plate {
-                let _ = apply_vehicle_plate_text_on(base, rvas, veh, text);
-            }
-            if read_vehicle_neon_state(base, rvas, veh) != made.light {
-                let _ = apply_vehicle_neon_on(base, rvas, veh, made.light.0.unwrap_or([0; 3]), made.light.1);
-            }
             self.done = true;
             tracing::info!("online: a friend's vehicle this player took is as this game made it, with nothing of the friend's");
             return;
