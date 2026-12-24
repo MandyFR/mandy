@@ -48,6 +48,31 @@ const PUT_OFF_DEG: f32 = 75.0;
 /// Slower than this one stands, and is held as before.
 const HARDLY_GOES: f32 = 0.35;
 
+/// `LEONIDA_ONLINE_FAR_CARS=0`: one that is not in the title's physics is given its speed all the same, as before.
+fn far_cars_are_put() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    stays_on(&ON, "LEONIDA_ONLINE_FAR_CARS")
+}
+
+/// Whether an entity's body is in the title's physics. That of a vehicle far from the player is not, and it stands whatever
+/// speed it is given (`0x28b6a4`): the title moves its own ones there without.
+fn is_in_the_physics(rvas: &RvaTable, entity: u64) -> bool {
+    if rvas.entity_ph_inst == 0 {
+        return true;
+    }
+    let body = trainer::safe_read::<u64>((entity + rvas.entity_ph_inst) as usize).filter(|body| *body > 0x10000);
+    body.and_then(|body| trainer::safe_read::<u32>((body + BODY_NUMBER) as usize)).is_some_and(|number| number != 0)
+}
+
+/// Whether one of the host's is put to its place at every update, for no speed brings it there.
+fn is_put_there(rvas: &RvaTable, slot: &CoopWorldSyncSlot, player: [f32; 3]) -> bool {
+    slot.is_veh
+        && far_cars_are_put()
+        && !near(slot.last_vel, [0.0; 3], HARDLY_GOES)
+        && on_the_map(slot.target_pos, player) <= GOES_WITHIN_M
+        && !is_in_the_physics(rvas, slot.ent_ptr)
+}
+
 /// How fast one is to go that is `off` from where it should be, where it goes `goes`: so that it is there soon, and by no
 /// more than is seen as going.
 pub(crate) fn along_the_path(off: [f32; 3], goes: [f32; 3], dt_s: f32, flies: bool) -> [f32; 3] {
@@ -75,7 +100,12 @@ fn keeps_to_its_path(
     let off: [f32; 3] = std::array::from_fn(|i| seen.pos[i] - at[i]);
     let speed = dist3m(seen.vel, [0.0; 3]);
     let turned = menyoo_mp_proto::shortest_angle_delta_deg(heading, seen.yaw_deg);
-    if seen.put || dist3m(off, [0.0; 3]) > PUT_OFF_M + 0.33 * speed || turned.abs() > PUT_OFF_DEG {
+    // (One that is not in the physics stood until it was six metres off or more, and was put there then: from afar the street
+    // went by leaps, two a second. It is put along its way at every update, as it climbs.)
+    let is_carried = speed >= HARDLY_GOES && far_cars_are_put() && !is_in_the_physics(rvas, veh);
+    if seen.put || is_carried || dist3m(off, [0.0; 3]) > PUT_OFF_M + 0.33 * speed || turned.abs() > PUT_OFF_DEG {
+        let climbs = || seen.vel[2].atan2(seen.vel[0].hypot(seen.vel[1])).to_degrees();
+        let pitch = if is_carried { climbs() } else { pitch };
         let [pitch, roll] = lean.unwrap_or([pitch.clamp(-45.0, 45.0), roll.clamp(-45.0, 45.0)]);
         let (right, ahead, up) = build_basis_from_yaw_pitch_roll(seen.yaw_deg, pitch, roll);
         let _ = write_entity_matrix_3d_safe(base, rvas, veh, right, ahead, up, seen.pos);
@@ -127,6 +157,51 @@ mod leonida_follow_tests {
         assert!(!is(([ME[0], ME[1], ME[2] + 9.0], north(14.0)), driving));
         let edge = (at(12.0, 0.0), north(20.0));
         assert!(!may_be_touched(edge, driving, false) && may_be_touched(edge, driving, true));
+    }
+
+    /// A car at 14 m/s 200 m off, whose body the title has out of its physics: it stands where it is whatever speed it is given.
+    /// It goes along its way with every update, uphill as that does; and as it was it stood until it was more than eight metres
+    /// behind, and leapt.
+    #[test]
+    fn a_car_out_of_the_physics_goes_along_its_way_all_the_same() {
+        let t = fake_title::title();
+        let worst = |in_the_physics: bool| {
+            let start = at(200.0, 0.0);
+            let car = t.make(fake_title::Kind::Vehicle, start);
+            if !in_the_physics {
+                fake_title::leaves_the_physics(car);
+            }
+            assert_eq!(is_in_the_physics(&t.table, car), in_the_physics);
+            let (dt, mut worst, mut hop) = (1.0 / 30.0, 0.0f32, 0.0f32);
+            for i in 1..=90 {
+                let s = i as f32 * dt;
+                let way = [start[0], start[1] + 14.0 * s, start[2] + 1.4 * s];
+                let seen = menyoo_mp_proto::path::Seen { pos: way, vel: [0.0, 14.0, 1.4], ..Default::default() };
+                // (The tests' title has whoever is given a speed in its physics again.)
+                if !in_the_physics {
+                    fake_title::leaves_the_physics(car);
+                }
+                let before = fake_title::place(car);
+                assert!(keeps_to_its_path(fake_title::BASE, &t.table, car, &seen, None, dt, 33 * i));
+                worst = worst.max(dist3m(fake_title::place(car), way));
+                hop = hop.max(dist3m(fake_title::place(car), before));
+            }
+            (worst, hop)
+        };
+        let (off, hop) = worst(false);
+        assert!(off < 0.01 && hop < 0.6, "{off} m off its way, {hop} m at once");
+        SAY_NO.with_borrow_mut(|no| no.push("LEONIDA_ONLINE_FAR_CARS"));
+        let (off, hop) = worst(false);
+        SAY_NO.with_borrow_mut(Vec::clear);
+        assert!(off > 8.0 && hop > 8.0, "as it was: {off} m, {hop} m at once");
+        // One that is far off and in the physics is given a speed, and not put.
+        let (_, hop) = worst(true);
+        assert!(hop == 0.0 || hop > 8.0, "{hop}");
+        let slot = |away: f32, goes: f32, ent_ptr| CoopWorldSyncSlot { ent_ptr, last_vel: [0.0, goes, 0.0], ..leonida_streets_tests::slot(1, at(away, 0.0)) };
+        let [inside, outside] = std::array::from_fn(|_| t.make(fake_title::Kind::Vehicle, ME));
+        fake_title::leaves_the_physics(outside);
+        let put = |away, goes, veh| is_put_there(&t.table, &slot(away, goes, veh), ME);
+        assert_eq!([put(200.0, 12.0, outside), put(200.0, 12.0, inside), put(200.0, 0.0, outside), put(400.0, 12.0, outside)], [true, false, false, false]);
     }
 
     #[test]

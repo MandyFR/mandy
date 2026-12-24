@@ -121,6 +121,19 @@ struct Street {
     beside_m: Vec<f32>,
     late_ms: Vec<f32>,
     jolts: u32,
+    /// The same of those that go, near the player and farther off, and how often these were found out of the title's physics.
+    near_m: Vec<f32>,
+    near_jolts: u32,
+    far_m: Vec<f32>,
+    far_out: u32,
+}
+
+/// Which of them one is: an aircraft, within 60 m of the player, with a body in the title's physics.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StreetCar {
+    pub flies: bool,
+    pub near: bool,
+    pub in_the_physics: bool,
 }
 /// The most of them kept for one line.
 const STREET_LOOKS: usize = 20_000;
@@ -142,7 +155,18 @@ impl Meter {
             brought: None,
             gone: VecDeque::new(),
             players: Vec::new(),
-            streets: [const { Street { off_m: Vec::new(), beside_m: Vec::new(), late_ms: Vec::new(), jolts: 0 } }; 2],
+            streets: [const {
+                Street {
+                    off_m: Vec::new(),
+                    beside_m: Vec::new(),
+                    late_ms: Vec::new(),
+                    jolts: 0,
+                    near_m: Vec::new(),
+                    near_jolts: 0,
+                    far_m: Vec::new(),
+                    far_out: 0,
+                }
+            }; 2],
         }
     }
 
@@ -201,10 +225,19 @@ impl Meter {
         }
     }
 
-    fn street(&mut self, flies: bool, truths: &[crate::coop::Truth], jolts: u32, late_ms: f32) {
-        let s = &mut self.streets[usize::from(flies)];
+    fn street(&mut self, which: StreetCar, truths: &[crate::coop::Truth], jolts: u32, late_ms: f32) {
+        let s = &mut self.streets[usize::from(which.flies)];
         s.jolts += jolts;
+        s.near_jolts += if which.near { jolts } else { 0 };
         if s.off_m.len() < STREET_LOOKS {
+            let goes = truths.iter().filter(|t| t.behind.is_some()).map(|t| t.off_m);
+            if which.near {
+                s.near_m.extend(goes);
+            } else {
+                let before = s.far_m.len();
+                s.far_m.extend(goes);
+                s.far_out += if which.in_the_physics { 0 } else { (s.far_m.len() - before) as u32 };
+            }
             s.off_m.extend(truths.iter().map(|t| t.off_m));
             s.beside_m.extend(truths.iter().filter_map(|t| t.behind).map(|b| b.1));
             s.late_ms.extend(truths.iter().map(|_| late_ms));
@@ -304,6 +337,21 @@ impl Meter {
                 s.jolts,
                 s.off_m.len(),
             );
+            if s.near_m.len() + s.far_m.len() > 0 {
+                let _ = write!(
+                    out,
+                    " (of those that go, within 60 m {:.2} m, {:.2} one time in twenty, and {} jolts, by {} words; farther off {:.2} m, \
+                     {:.2} one time in twenty, by {}, {} of them out of the title's physics)",
+                    of(&mut s.near_m, 50),
+                    of(&mut s.near_m, 95),
+                    s.near_jolts,
+                    s.near_m.len(),
+                    of(&mut s.far_m, 50),
+                    of(&mut s.far_m, 95),
+                    s.far_m.len(),
+                    s.far_out,
+                );
+            }
         }
         let _ = write!(
             out,
@@ -402,8 +450,8 @@ pub(crate) fn street_for_tests(flies: bool) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
 }
 
 /// Where one of the host's vehicles truly was, against where it was drawn, and how often its body was jolted.
-pub(crate) fn street(flies: bool, truths: &[crate::coop::Truth], jolts: u32, late_ms: f32) {
-    meter().street(flies, truths, jolts, late_ms);
+pub(crate) fn street(which: StreetCar, truths: &[crate::coop::Truth], jolts: u32, late_ms: f32) {
+    meter().street(which, truths, jolts, late_ms);
 }
 
 /// Player `id` was put where they are at once, not brought there.

@@ -466,6 +466,11 @@ pub(crate) mod fake_title {
         put(entity, UNSEEN, u32::from(on == 0));
     }
 
+    /// Its body is taken out of the physics, as those far from the player are.
+    pub(crate) fn leaves_the_physics(entity: u64) {
+        put(entity, BODY, 0u32);
+    }
+
     pub(crate) fn set_instance(entity: u64, to: u64) {
         put(entity, INSTANCE, to);
     }
@@ -1285,6 +1290,9 @@ pub(crate) mod fake_title {
         (0..2).for_each(|which| set_places(which, 0, 0));
         // (The next test's cars have the addresses and numbers of this one's: a car its player had left was spared there.)
         super::LEFT.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        // (Nor is anything on its way that another one asked for.)
+        super::asks_for_nothing();
+        super::COOP_VEH_INFLIGHT_MAP.lock().unwrap_or_else(|e| e.into_inner()).clear();
         *GROUND.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *GROUND_AROUND.lock().unwrap_or_else(|e| e.into_inner()) = None;
         KEEPS.store(false, Ordering::SeqCst);
@@ -1361,7 +1369,7 @@ pub(crate) mod fake_title {
         (have.len() as u32, PLACES[which][1 + 2].load(Ordering::SeqCst) as u32)
     }
 
-    fn takes_a_place(which: usize, entity: u64) -> u64 {
+    pub(crate) fn takes_a_place(which: usize, entity: u64) -> u64 {
         HAVE_A_PLACE[which].lock().unwrap_or_else(|e| e.into_inner()).push(entity);
         entity
     }
@@ -1567,7 +1575,14 @@ pub(crate) mod fake_title {
     }
 
     /// The vehicles it was asked for and has not made yet: what for, whom to call back, and what was asked.
-    static VEHICLES_ASKED: Mutex<Vec<(u64, u64, Vec<u8>)>> = Mutex::new(Vec::new());
+    static VEHICLES_ASKED: Mutex<Vec<VehicleAsked>> = Mutex::new(Vec::new());
+
+    /// The title's copy of what it was asked: whom to call when it is made, when it is dropped, and to ask whether it is still
+    /// wanted, each with what it was given to give back; and the parameters.
+    struct VehicleAsked {
+        calls: [([u64; 2], u64); 3],
+        params: Vec<u8>,
+    }
 
     extern "system" fn begins_a_vehicle(params: *mut super::VehCreationParams) -> *mut u8 {
         params.cast()
@@ -1577,14 +1592,23 @@ pub(crate) mod fake_title {
 
     extern "system" fn is_asked_for_a_vehicle(
         made: *const super::TitleCallback,
-        _failed: *const super::TitleCallback,
+        failed: *const super::TitleCallback,
         params: *const super::VehCreationParams,
-        _: *const super::TitleCallback,
+        wanted: *const super::TitleCallback,
     ) -> i32 {
         // SAFETY: what the engine gives the title: whom to call back with what, and the parameters.
-        let (what_for, call, params) = unsafe { (*((*made).0[0] as *const u64), (*made).0[1], (*params).0.to_vec()) };
+        let calls = [made, failed, wanted].map(|of| unsafe {
+            let [state, call, copy, _] = (*of).0;
+            let mut kept = [0u64; 2];
+            if call != 0 {
+                std::mem::transmute::<u64, extern "system" fn(*mut u64, *const u64)>(copy)(kept.as_mut_ptr(), state as *const u64);
+            }
+            (kept, call)
+        });
+        // SAFETY: as above.
+        let params = unsafe { (*params).0.to_vec() };
         let mut asked = VEHICLES_ASKED.lock().unwrap_or_else(|e| e.into_inner());
-        asked.push((what_for, call, params));
+        asked.push(VehicleAsked { calls, params });
         asked.len() as i32
     }
 
@@ -1592,6 +1616,22 @@ pub(crate) mod fake_title {
     /// is made for those that asked for it (+0x693): whatever touches one goes, unless it is of a mission's sort (4) or of the
     /// one that stays (6). (That is how `0x2363cb0`, `0xe44300` and `0x4d4da0` do it.)
     pub(crate) fn finishes_vehicles() {
+        // (What is not wanted any more is dropped first, and whoever asked is told.)
+        let all = std::mem::take(&mut *VEHICLES_ASKED.lock().unwrap_or_else(|e| e.into_inner()));
+        let is_wanted = |one: &VehicleAsked| {
+            let (state, call) = &one.calls[2];
+            // SAFETY: the engine's own function, as it was given to the title.
+            let asks = || unsafe { std::mem::transmute::<u64, extern "system" fn(*const u64, u64) -> u8>(*call) };
+            *call == 0 || asks()(state.as_ptr(), 0) != 0
+        };
+        let (wanted, dropped): (Vec<_>, Vec<_>) = all.into_iter().partition(is_wanted);
+        VEHICLES_ASKED.lock().unwrap_or_else(|e| e.into_inner()).extend(wanted);
+        for one in dropped {
+            let (state, call) = &one.calls[1];
+            // SAFETY: as above.
+            let is_dropped = unsafe { std::mem::transmute::<u64, extern "system" fn(*const u64, u64, u64)>(*call) };
+            is_dropped(state.as_ptr(), 0, 0);
+        }
         // (With a table of places: while ten are left, and the rest waits its turn, in the order they were asked for.)
         let (taken, places) = places_taken(0);
         let asked = {
@@ -1600,7 +1640,7 @@ pub(crate) mod fake_title {
             all.drain(..n).collect::<Vec<_>>()
         };
         let mut room = Vec::new();
-        for (what_for, call, params) in asked {
+        for VehicleAsked { calls: [(state, call), ..], params } in asked {
             let word = |at: usize| <[u8; 4]>::try_from(&params[at..at + 4]).unwrap();
             let row = |i: usize| -> [f32; 3] { std::array::from_fn(|k| f32::from_le_bytes(word(0x650 + 16 * i + 4 * k))) };
             let vehicle = takes_a_place(0, made(Kind::Vehicle, row(3)));
@@ -1612,7 +1652,7 @@ pub(crate) mod fake_title {
             }
             // SAFETY: the engine's own function, as it was given to the title.
             let call: extern "system" fn(*const u64, u64, u64) = unsafe { std::mem::transmute(call as usize) };
-            call(&what_for, 0, vehicle);
+            call(state.as_ptr(), 0, vehicle);
         }
         for vehicle in room {
             let all = (0..SLOTS).map(|i| entity_at(Kind::Vehicle, i)).filter(|e| at::<u32>(flag(*e), 0) != 0);

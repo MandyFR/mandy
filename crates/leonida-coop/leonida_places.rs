@@ -25,7 +25,8 @@ const PLACES_OF: [&[&str]; 2] = [
     &["places_people_a", "places_people_b"],
 ];
 /// So many are left to the title, whatever waits: a mission of its own needs some, and it makes nothing that is asked for once
-/// there are ten (`0x184a359`). Of the people who are on foot a few more, for who sits at a wheel comes before them.
+/// there are ten (`0x184a359`). With a few more than that passengers give theirs up, for who sits at a wheel and who is on
+/// foot near the player come before them, and none is made of who is on foot farther off.
 const PLACES_LAST: i32 = 25;
 const PLACES_LAST_ON_FOOT: i32 = PLACES_LAST + 4;
 /// Under the first what stands far off gives up its place, until there are as many as the second.
@@ -120,10 +121,12 @@ fn askings_of_the_title(base: u64, rvas: &RvaTable, which: usize) -> Option<u32>
 /// too. Those asked for and not made yet have theirs. Never with the queue of characters in hand, nor from what that calls:
 /// they are counted there.
 fn title_places_left(base: u64, rvas: &RvaTable, which: usize) -> i32 {
-    let asked = match which {
-        0 => COOP_VEH_INFLIGHT_MAP.lock().unwrap_or_else(|e| e.into_inner()).len(),
+    let ours = match which {
+        0 => askings_open().max(COOP_VEH_INFLIGHT_MAP.lock().unwrap_or_else(|e| e.into_inner()).len()),
         _ => crate::creation::on_their_way(),
     };
+    // (Or what waits in its queue, if that is more: it is served in its order, before what is asked for now.)
+    let asked = ours.max(askings_of_the_title(base, rvas, which).unwrap_or(0) as usize);
     fullest_table(base, rvas, which).map_or(i32::MAX, |table| table.left - asked as i32)
 }
 
@@ -131,9 +134,9 @@ fn title_places_left(base: u64, rvas: &RvaTable, which: usize) -> i32 {
 fn look_for_room_for_people(base: u64, rvas: &RvaTable) {
     use crate::creation::Room;
     let left = places_for_people(base, rvas);
-    let on_foot = left > PLACES_LAST_ON_FOOT;
+    let any = left > PLACES_LAST;
     crate::creation::room_is(if places_are_shared_out() {
-        Room { rider: left > PLACES_LAST, passenger: on_foot, passerby: on_foot, lately: true }
+        Room { rider: any, near: any, passenger: left > PLACES_SHORT, passerby: left > PLACES_LAST_ON_FOOT, lately: true }
     } else {
         Room::ALL
     });
@@ -145,17 +148,33 @@ fn places_for_people(base: u64, rvas: &RvaTable) -> i32 {
 }
 
 /// Of the drivers and passengers there would be, as many as there are places for with so many `left` and so many `here`: the
-/// passengers give theirs up for a driver, and before that no more of them come.
-fn riders_there_may_be(left: i32, (drivers, passengers): (usize, usize), here: (usize, usize)) -> (usize, usize) {
+/// passengers give theirs up for a driver, and before that no more of them come. While the title takes some away (`leave`)
+/// their places are not free yet for who comes, and not missed any more: thirty got out where four places were wanted, and came
+/// back.
+fn riders_there_may_be(left: i32, leave: usize, (drivers, passengers): (usize, usize), here: (usize, usize)) -> (usize, usize) {
     if left == i32::MAX {
         return (drivers, passengers);
     }
     let over = |least: i32| (left - least).max(0) as usize;
-    let may_ride = match left {
-        ..PLACES_LAST_ON_FOOT => here.1.saturating_sub((PLACES_LAST_ON_FOOT - left) as usize),
-        _ => here.1 + over(PLACES_SHORT),
-    };
-    (drivers.min(here.0 + here.1 + over(PLACES_LAST)), passengers.min(may_ride))
+    let missed = (PLACES_LAST_ON_FOOT - left.saturating_add(leave as i32)).max(0) as usize;
+    (drivers.min(here.0 + here.1 + over(PLACES_LAST)), passengers.min((here.1 + over(PLACES_SHORT)).saturating_sub(missed)))
+}
+
+/// How many drivers and passengers are here or as good as here, besides those who sit: the title is making them, or they wait
+/// for their seat. (Counted as neither they had the cars farthest off lose theirs for a moment.)
+fn riders_on_their_way() -> (usize, usize) {
+    if !places_are_shared_out() {
+        return (0, 0);
+    }
+    let at_the_wheel = |key: u64| key >> 40 & 0xFF == 0;
+    let waits = with_ws_seating(|q| (q.waiting_of(at_the_wheel), q.waiting_of(|key| !at_the_wheel(key)))).unwrap_or_default();
+    let comes = crate::creation::riders_coming();
+    (waits.0 + comes.0, waits.1 + comes.1)
+}
+
+/// Whether one who shoots at a player, or is after one, by the host's word: they stay however far off.
+fn is_after_a_player(net_id: u32) -> bool {
+    COOP_WS_HOSTILE_UNLOCKED.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|one| one.0 == net_id)
 }
 
 /// What waits for a place, of vehicles and of people.
@@ -185,7 +204,7 @@ fn who_waits_for_a_place(base: u64, rvas: &RvaTable) -> NoPlace {
         let left = title_places_left(base, rvas, which);
         let did = FAR_WAITS[which].load(Ordering::Relaxed);
         waits.far[which] = left < PLACES_FOR_THE_FAR || did && left < PLACES_FOR_THE_FAR_AGAIN;
-        waits.any[which] = left <= [PLACES_LAST, PLACES_LAST_ON_FOOT][which];
+        waits.any[which] = left <= PLACES_LAST;
         FAR_WAITS[which].store(waits.far[which], Ordering::Relaxed);
         for (of, is) in PLACES_SAID[which].iter().zip([waits.far[which], waits.any[which]]) {
             of.fetch_add(u32::from(is), Ordering::Relaxed);
@@ -287,6 +306,8 @@ mod leonida_places_tests {
         /// What was given up, and at which update the title is done with it; and how many there were.
         leaves: Vec<(u64, u64)>,
         gave_up: usize,
+        /// How many who sat in a car were taken out of it.
+        got_out: usize,
     }
 
     const TITLE_TAKES: u64 = 10;
@@ -308,7 +329,7 @@ mod leonida_places_tests {
             COOP_VEH_INFLIGHT_MAP.lock().unwrap().clear();
             come_and_go().clear();
             LEAVING.iter().for_each(|all| all.lock().unwrap().clear());
-            Self { t, me, slots: Vec::new(), tick: 0, leaves: Vec::new(), gave_up: 0 }
+            Self { t, me, slots: Vec::new(), tick: 0, leaves: Vec::new(), gave_up: 0, got_out: 0 }
         }
 
         /// One of the host's cars that is here already, with somebody at its wheel there.
@@ -353,7 +374,9 @@ mod leonida_places_tests {
                     tick: self.tick,
                     now_ms: 33 * self.tick,
                 };
+                let sat = drivers_here().len() + passengers().len();
                 let mut gone = step_drivers(BASE, &self.t.table, &self.slots, &now);
+                self.got_out += sat.saturating_sub(drivers_here().len() + passengers().len()).min(gone.len());
                 step_direct_creation(BASE, &self.t.table);
                 fake_title::finishes_vehicles();
                 for (key, veh) in COOP_SPAWNED_VEHS.lock().unwrap().drain(..) {
@@ -445,6 +468,7 @@ mod leonida_places_tests {
         let (taken, ride) = (fake_title::places_taken(1).0, passengers().len());
         assert_eq!(at_a_wheel, 40, "{ride} passengers, {} on foot, {taken} places taken", g.here(|s| !s.is_veh));
         assert!(taken <= 125, "{taken} of 150");
+        assert_eq!(g.got_out, 0, "and nobody got out again");
         let near = |s: &CoopWorldSyncSlot| !s.is_veh && on_the_map(s.target_pos, ME) < TABLE_NEAR_M;
         assert_eq!(g.here(near), g.slots.iter().filter(|s| near(s)).count(), "nobody who is near went");
     }
@@ -483,6 +507,35 @@ mod leonida_places_tests {
         // Where there is no such table nothing waits.
         t.table.leonida_set_rva("places_vehicles_a", 0);
         assert_eq!(who_waits_for_a_place(BASE, &t.table).far[0], false);
+    }
+
+    /// Thirty cars near by with three beside each driver, and then a mission of the guest's own takes twelve places. As many
+    /// passengers give theirs up as are missed, and no more while the title takes those away; first who is farthest and not
+    /// looked at. All drivers stay, and none of who got out comes back.
+    #[test]
+    fn as_many_passengers_give_up_their_place_as_are_missed() {
+        use crate::coop::{Rider, leonida_riders_for_tests as say};
+        let mut g = Guest::new(false);
+        g.slots = (0..20).map(|i| CoopWorldSyncSlot { is_veh: false, model_hash: 0xF00D, ..slot(1 + i, 10.0 + i as f32, 5.0, 0.0) }).collect();
+        for i in 0..30 {
+            let net_id = 1_000 + i;
+            g.driven(net_id, 25.0 + 3.0 * i as f32);
+            say(net_id, (0..4).map(|seat| Rider { seat, model: 0xD21, outfit: 0 }).collect());
+        }
+        g.updates(500);
+        let driven = |g: &Guest| g.slots.iter().filter(|s| s.is_veh && read_veh_seat_ped_safe(BASE, &g.t.table, s.ent_ptr, 0).is_some()).count();
+        let ride = passengers().len();
+        assert!(driven(&g) == 30 && (60..=70).contains(&ride) && g.got_out == 0, "{} drive, {ride} ride, {} got out, {:?}", driven(&g), g.got_out, fake_title::places_taken(1));
+        (0..12).for_each(|_| _ = fake_title::takes_a_place(1, g.t.make(Kind::Ped, ME)));
+        g.updates(200);
+        let left = 150 - fake_title::places_taken(1).0 as i32;
+        let still = passengers().len();
+        assert_eq!((driven(&g), g.got_out, still), (30, 8, ride - 8), "{left} places are left");
+        assert!(left >= PLACES_LAST_ON_FOOT, "{left}");
+        // Of who is near none did.
+        let near = |veh: u64| g.slots.iter().any(|s| s.ent_ptr == veh && on_the_map(s.target_pos, ME) <= TABLE_NEAR_M);
+        let near_cars = g.slots.iter().filter(|s| s.is_veh && near(s.ent_ptr)).count();
+        assert_eq!(passengers().iter().filter(|p| near(p.1)).count(), 3 * near_cars);
     }
 
     /// While the title takes one away its place is taken still, and nothing more goes for it.
@@ -617,8 +670,8 @@ mod leonida_places_tests {
         }
     }
 
-    /// Who sits at a wheel has a place after the passengers and the passers-by have none any more, and comes before them; a
-    /// player has one always. Whom there is none for does not keep others waiting.
+    /// Who sits at a wheel or is near has a place after the passengers and the others have none any more, and comes before
+    /// them; a player has one always. Whom there is none for does not keep others waiting.
     #[test]
     fn the_last_places_are_for_who_sits_at_a_wheel() {
         use crate::creation::{Order, Rank};
@@ -626,22 +679,31 @@ mod leonida_places_tests {
         t.has_places(150, 150);
         crate::creation::clear();
         let order = |key: u64, rank| Order { key, model: 0xBEEF, place: ME, heading: 0.0, rank };
-        let all = [order(1, Rank::Passerby), order(2, Rank::Passenger), order(3, Rank::Rider), order(4, Rank::Pinned), order(5, Rank::Player)];
+        let all = [
+            order(1, Rank::Passerby),
+            order(2, Rank::Passenger),
+            order(6, Rank::Near),
+            order(3, Rank::Rider),
+            order(4, Rank::Pinned),
+            order(5, Rank::Player),
+        ];
         let comes = |taken: u32| {
             crate::creation::clear();
             all.iter().for_each(|one| _ = crate::creation::poll(*one));
             fake_title::set_places(1, taken, 150);
             look_for_room_for_people(BASE, &t.table);
-            let mut came = Vec::new();
-            for _ in 0..8 {
+            let mut came: Vec<u64> = Vec::new();
+            for _ in 0..9 {
                 crate::creation::begin_update();
+                all.iter().filter(|one| !came.contains(&one.key)).for_each(|one| _ = crate::creation::poll(*one));
                 came.extend(crate::creation::next_async(|_| true).map(|one| one.key));
             }
             assert!(!crate::creation::queued(), "nobody waits behind who has no place");
             came
         };
-        assert_eq!(comes(120), [5, 4, 3, 2, 1]);
-        assert_eq!([comes(121), comes(124)], [[5, 4, 3]; 2]);
+        assert_eq!(comes(116), [5, 4, 3, 6, 2, 1]);
+        assert_eq!([comes(117), comes(120)], [[5, 4, 3, 6, 1]; 2]);
+        assert_eq!([comes(121), comes(124)], [[5, 4, 3, 6]; 2]);
         assert_eq!([comes(125), comes(150)], [[5, 4]; 2]);
         // A passer-by nobody asks for any more is not made.
         crate::creation::clear();
@@ -652,7 +714,9 @@ mod leonida_places_tests {
         assert_eq!((crate::creation::next_async(|_| true), crate::creation::queued()), (None, false));
         crate::creation::clear();
         // Forty would drive and eighty ride; ten and twenty do.
-        let may = |left| riders_there_may_be(left, (40, 80), (10, 20));
+        let may = |left| riders_there_may_be(left, 0, (40, 80), (10, 20));
         assert_eq!([i32::MAX, 100, 40, 33, 29, 27, 9].map(may), [(40, 80), (40, 80), (40, 27), (38, 20), (34, 20), (32, 18), (30, 0)]);
+        // Two of them got out already, and the title is not done with them.
+        assert_eq!([1, 2, 3].map(|leave| riders_there_may_be(27, leave, (40, 80), (10, 18))), [(30, 17), (30, 18), (30, 18)]);
     }
 }

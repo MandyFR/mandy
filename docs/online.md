@@ -360,11 +360,13 @@ went; what drove by left, nothing came after it, and nobody was at a wheel, as m
 Now what goes within 300 m and what is within 60 m has its place first, and a mission's own before all; what stands farther
 off has the rest: none more is made with fewer than 40 places left until there are 54 again, and with fewer than 33 some go,
 moored boats first and then from the farthest in, and people who walk where the camera does not look. Nothing of the streets is asked for with 25 left; of the
-people who sits at a wheel comes first, and passengers and who is on foot stop at 29:
+people who sits at a wheel comes first, then who is on foot near by, then passengers, of whom no more come with 33 left:
 the guest's own missions make their people from the same tables. What a mission of theirs has taken is not given up, and what
 the players make appear themselves waits for nothing here. The guest's line of the log says which table is the
 fullest, how often something waited for it and how many gave up their place. `LEONIDA_ONLINE_PLACES=0`: first come, first
-served, as before.
+served, as before. And each vehicle is asked for once: the title asks before it makes it whether it is wanted still, and drops
+it when the host has it no more or the session is over; one made all the same goes again (`leonida_askings.rs`;
+`LEONIDA_ONLINE_ASKED_ONCE=0`: asked for again after 180 updates, and made whatever became of it, as before).
 
 **They look as they do at the host's**: all a vehicle of the title's has on it is a list of items, by keys that are the same
 in every game, paints and how they shine, rims, livery, windows and every part that could be another one; beside it are its
@@ -423,6 +425,9 @@ are held against the way as well: one that is said wrong all along, or not at al
 - *Nothing came*: it goes on for 0.06 s as it went, and then ever slower (to a third in 0.3 s). When the host's game hung, and
   its whole street with it, what it is shown too far is made good without a stop or a step of its speed.
 - *Somewhere else at once* (it was put there at the host's): it is put there.
+- *Out of the title's physics*, as every vehicle far from its player is: no speed moves it, so it is put along its way at every
+  update up to 300 m. It stood, and was put on once it was four metres behind and a third of a second of its way: from afar the
+  street went by leaps of six to twelve metres (`LEONIDA_ONLINE_FAR_CARS=0`: as before).
 - *About to be touched*: within 10 m of a guest who drives, or on its way to within 6 m of them in the next 0.9 s; or it runs at
   a guest on foot, to within 2.5 m. It is shown where it is now, as before, for who runs into it is to hit it in both games: at
   50 km/h a tenth of a second is 1.4 m. It goes there a quarter faster, and back as gently. Never an aircraft.

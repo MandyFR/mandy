@@ -42,8 +42,10 @@ const ASYNC_FRESH: u64 = 3;
 pub enum Rank {
     Player,
     Pinned,
-    /// Who sits in a car: it goes by empty until they come. A passenger comes after all who are at a wheel.
+    /// Who sits at a wheel: the car goes by empty until they come. Then who is on foot near the player, then who sits beside a
+    /// driver, and then all others.
     Rider,
+    Near,
     Passenger,
     Passerby,
 }
@@ -53,6 +55,7 @@ pub enum Rank {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Room {
     pub rider: bool,
+    pub near: bool,
     pub passenger: bool,
     pub passerby: bool,
     /// A passer-by nobody asked for lately has gone far off meanwhile, and is not made.
@@ -61,7 +64,7 @@ pub struct Room {
 
 impl Room {
     /// Everybody, in their order.
-    pub const ALL: Self = Self { rider: true, passenger: true, passerby: true, lately: false };
+    pub const ALL: Self = Self { rider: true, near: true, passenger: true, passerby: true, lately: false };
 }
 
 impl Default for Room {
@@ -181,9 +184,14 @@ impl Queue {
         match e.order.rank {
             Rank::Player | Rank::Pinned => true,
             Rank::Rider => self.room.rider,
+            Rank::Near => self.room.near && self.was_asked_lately(e),
             Rank::Passenger => self.room.passenger,
-            Rank::Passerby => self.room.passerby && (!self.room.lately || self.now - e.last <= ASKED_LATELY),
+            Rank::Passerby => self.room.passerby && self.was_asked_lately(e),
         }
+    }
+
+    fn was_asked_lately(&self, e: &Entry) -> bool {
+        !self.room.lately || self.now - e.last <= ASKED_LATELY
     }
 
     /// One update of the title has begun: what waited too long goes.
@@ -288,10 +296,11 @@ impl Queue {
         self.entries.iter_mut().filter(|e| e.order.key == key).for_each(|e| e.order.rank = rank);
     }
 
-    /// The one of `key`, if it waits to be made, is somebody of a mission's: they come as whom a player has to do with does.
-    pub fn is_of_a_mission(&mut self, key: u64) {
+    /// The passer-by of `key`, if they wait to be made, come as one of `rank`: somebody of a mission's as whom a player has to do
+    /// with, or who is near.
+    pub fn comes_as(&mut self, key: u64, rank: Rank) {
         let passers_by = self.entries.iter_mut().filter(|e| e.order.key == key && e.order.rank == Rank::Passerby);
-        passers_by.for_each(|e| e.order.rank = Rank::Pinned);
+        passers_by.for_each(|e| e.order.rank = rank);
     }
 
     /// The player is gone (or the passer-by): what they waited for is not made, or removed.
@@ -580,8 +589,8 @@ pub fn room_is(room: Room) {
     sync(&q);
 }
 
-pub fn is_of_a_mission(key: u64) {
-    queue().is_of_a_mission(key);
+pub fn comes_as(key: u64, rank: Rank) {
+    queue().comes_as(key, rank);
 }
 
 pub fn cancel(key: u64) {
@@ -627,6 +636,16 @@ pub fn coming() -> Vec<u64> {
     let mut keys: Vec<u64> = queue().entries.iter().filter(|e| e.stage != Stage::Queued).map(|e| e.order.key).collect();
     keys.sort_unstable();
     keys
+}
+
+/// How many drivers and how many passengers the title is making, or has made and nobody has taken yet.
+pub fn riders_coming() -> (usize, usize) {
+    if !BUSY.load(Ordering::Acquire) {
+        return (0, 0);
+    }
+    let q = queue();
+    let of = |rank: Rank| q.entries.iter().filter(|e| e.stage != Stage::Queued && e.order.rank == rank).count();
+    (of(Rank::Rider), of(Rank::Passenger))
 }
 
 /// Whether an order waits to be made that the title can be asked for now. Lock-free.

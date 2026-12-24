@@ -212,7 +212,9 @@ fn drivers_wanted(
         true => places_left(seated.len() + ride, people).saturating_sub(most).min(PASSENGERS_MOST),
     };
     // (Of the places the title has for people the drivers have theirs before the passengers: `leonida_places.rs`.)
-    let (most, passengers) = riders_there_may_be(places_for_people(base, rvas), (most, passengers), (seated.len(), ride));
+    let (left, comes) = (places_for_people(base, rvas), riders_on_their_way());
+    let here = (seated.len() + comes.0, ride + comes.1);
+    let (most, passengers) = riders_there_may_be(left, how_many_leave(base, rvas, 1), (most, passengers), here);
     let (to_have, lose) = who_has_a_driver(&cars, most);
     let mut faces: Vec<u64> = Vec::new();
     if to_have.len() > cars.iter().filter(|c| c.has).count() - lose.len() {
@@ -392,7 +394,13 @@ fn put_back_who_got_out(base: u64, rvas: &RvaTable, player: [f32; 3], tick: u64)
 }
 
 /// Who is to sit where: the drivers, the nearest first, and then the passengers there is room for.
-fn riders_wanted(slots: &[CoopWorldSyncSlot], drivers: &Drivers, player: [f32; 3]) -> Vec<RiderWanted> {
+/// `looks`: where the camera is, and where it looks.
+fn riders_wanted(
+    slots: &[CoopWorldSyncSlot],
+    drivers: &Drivers,
+    player: [f32; 3],
+    looks: Option<([f32; 3], [f32; 3])>,
+) -> Vec<RiderWanted> {
     let cars: std::collections::BTreeMap<u32, &CoopWorldSyncSlot> =
         slots.iter().filter(|s| s.is_veh && s.ent_ptr > 0x10000).map(|s| (s.net_id, s)).collect();
     let ride: std::collections::BTreeSet<u64> = passengers().iter().map(|p| p.1).collect();
@@ -417,6 +425,16 @@ fn riders_wanted(slots: &[CoopWorldSyncSlot], drivers: &Drivers, player: [f32; 3
         if on_the_map(slot.target_pos, player) <= until(slot.ent_ptr) {
             others.extend(said.iter().filter(|r| r.seat != 0).map(|r| one(r.seat, Some((r.model, r.outfit)))));
         }
+    }
+    // (If there are too many, those go last who are near or looked at; and nobody gets out for one who is not here yet.)
+    if places_are_shared_out() && others.len() > drivers.passengers {
+        let sit: std::collections::BTreeSet<(u64, u8)> = passengers().iter().map(|p| (p.1, p.2)).collect();
+        let is_seen = |at| on_the_map(at, player) <= TABLE_NEAR_M || looks.is_some_and(|camera| is_looked_at(camera, at));
+        others.sort_by_key(|one| match (sit.contains(&(one.veh, one.seat)), is_seen(one.at)) {
+            (true, true) => 0,
+            (true, false) => 1,
+            (false, _) => 2,
+        });
     }
     others.truncate(drivers.passengers);
     all.extend(others);
@@ -443,7 +461,8 @@ fn step_drivers(base: u64, rvas: &RvaTable, slots: &[CoopWorldSyncSlot], now: &G
     if now.tick % SITS_LOOKED_AT == 0 {
         put_back_who_got_out(base, rvas, now.player, now.tick);
     }
-    let wanted = riders_wanted(slots, &drivers, now.player);
+    let looks = trainer::read_camera_mat34(base, rvas).map(|(_, ahead, _, eye)| (eye, ahead));
+    let wanted = riders_wanted(slots, &drivers, now.player, looks);
     let mut gone = let_the_others_go(rvas, &wanted);
     gone.extend(share_the_fate_of_the_hosts(base, rvas, slots, now.tick, now.now_ms));
     gone.extend(step_who_got_out(base, rvas, now.now_ms));
