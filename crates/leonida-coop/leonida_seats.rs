@@ -27,7 +27,9 @@ fn ped_can_be_seated(base: u64, rvas: &RvaTable, ped: u64, veh: u64) -> bool {
     if !is_at_rest(base, rvas, veh) || !is_at_rest(base, rvas, ped) {
         return !seating_put_off(!in_one_place(ped, veh));
     }
-    has_its_seats(base, rvas, veh) && (in_one_place(ped, veh) || ped_is_complete(base, rvas, ped) || !seating_put_off(true))
+    has_its_seats(base, rvas, veh)
+        && can_be_given_parts(base, rvas, ped)
+        && (in_one_place(ped, veh) || ped_is_complete(base, rvas, ped) || !seating_put_off(true))
 }
 
 /// Whether `veh`, which is live, has the two parts that the title's seating reads without a look at whether they are there:
@@ -149,11 +151,9 @@ fn why_not_seated(base: u64, rvas: &RvaTable, ped: u64, veh: u64, seat: i32) -> 
     if !ped_is_complete(base, rvas, ped) || is_ped_destroying_or_missing_ecs_comp(base, rvas, ped) {
         return Some(Refused::NotWhole);
     }
-    if rvas.fn_get_ped_seat_warp_comp != 0 {
-        let Some(part) = seat_part_of(base, rvas, ped) else { return Some(Refused::NotWhole) };
-        if way_out_of(part).is_some() {
-            return Some(Refused::LeavesAnother);
-        }
+    // (Who never sat anywhere has no such part yet: the title makes it as it seats them.)
+    if seat_part_of(base, rvas, ped).and_then(way_out_of).is_some() {
+        return Some(Refused::LeavesAnother);
     }
     let number = entity_number(rvas, veh);
     if number == 0 || !has_its_seats(base, rvas, veh) || is_put_away(base, rvas, veh) {
