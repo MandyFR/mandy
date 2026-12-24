@@ -371,6 +371,10 @@ impl Occupations {
 /// At each update of a guest's: the host's people here do what they do there.
 fn occupy_the_hosts_people(base: u64, rvas: &RvaTable, slots: &[CoopWorldSyncSlot], player: [f32; 3]) {
     let (now_ms, began) = (hook_monotonic_ms(), Instant::now());
+    // (While the title loads nobody is given anything to do, nor taken from it.)
+    if COOP_TRANSITION_SETTLE_TICKS.load(Ordering::Relaxed) == 45 {
+        return;
+    }
     let tells = crate::coop::leonida_named_by_the_host() && crate::coop::leonida_busy_is_told();
     let mut all = OCCUPATIONS.lock().unwrap_or_else(|e| e.into_inner());
     if !tells {
@@ -383,9 +387,7 @@ fn occupy_the_hosts_people(base: u64, rvas: &RvaTable, slots: &[CoopWorldSyncSlo
     }
     let all = all.get_or_insert_default();
     all.turn = all.turn.wrapping_add(1);
-    // (While the title loads nobody is given anything to do, nor taken from it.)
-    let loads = COOP_TRANSITION_SETTLE_TICKS.load(Ordering::Relaxed) == 45;
-    if all.turn % BUSY_TURN == 1 && !loads {
+    if all.turn % BUSY_TURN == 1 {
         all.step(base, rvas, slots, player, now_ms);
         all.took_us = all.took_us.max(began.elapsed().as_micros());
         all.say(now_ms);
@@ -645,6 +647,10 @@ mod leonida_busy_tests {
         look(&t, &slots);
         assert!(slots.iter().all(|s| is_busy_here(s.ent_ptr)));
         crate::coop::leonida_the_hosts_streets_for_tests(false);
+        COOP_TRANSITION_SETTLE_TICKS.store(45, Ordering::SeqCst);
+        look(&t, &slots);
+        assert_eq!(DOES.lock().unwrap().len(), 2, "not while the title loads the mission");
+        COOP_TRANSITION_SETTLE_TICKS.store(0, Ordering::SeqCst);
         look(&t, &slots);
         assert!(slots.iter().all(|s| !is_busy_here(s.ent_ptr)) && DOES.lock().unwrap().is_empty());
         // It is back, and they sit again.
