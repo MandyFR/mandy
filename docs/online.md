@@ -223,6 +223,12 @@ With a hitch of 0.26 s every four, on the bench: 601 jolts of over 40 m/s² a mi
 an aircraft is 16 m off at the most, and was 38. A car is not nearer to where it is for it (0.3 m as a rule and 2.9 at the
 most, where it was 0.2 and 2.2): it goes on in front of theirs, instead of standing behind them.
 
+**A car beside a player is not that player's** (`leonida_beside.rs`). Whatever the host had within 2.6 m of a player, or of a
+vehicle of theirs, was neither heard of by a guest's game, nor made, nor moved: a parked car one walked along was not there,
+and one that brushed somebody stood still and was then put further on. The host does not say its players' vehicles among its
+streets; only a car whose middle is within 0.8 m of one is taken for it. One that is not here yet is made as soon as its box
+stands in nobody's (`LEONIDA_ONLINE_BESIDE=0`: as before).
+
 **Why the players are not shown a little late, on the way they truly took.** While their packets come, being where they are now
 costs 1 to 3 cm, 12 at the most, with 20 to 40 uneven frames a second and 5 % of the packets lost. A tenth of a second late
 costs 2 m at 20 m/s, and to both: of two who drive side by side each would see themselves ahead, and the one be touched by a

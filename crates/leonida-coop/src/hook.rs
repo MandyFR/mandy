@@ -47331,6 +47331,15 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         ws_protected_zones.push((eff_p, 2.6));
     }
     let ws_protected_pts: Vec<[f32; 3]> = ws_protected_zones.iter().map(|&(p, _)| p).collect();
+    // Leonida: the players' vehicles alone, not whoever is on foot (`leonida_beside.rs`).
+    let their_vehicles: Vec<[f32; 3]> = {
+        // (One they left that is the host's traffic again goes where the host has it.)
+        let is_traffic = |veh: u64| COOP_WORLD_SYNC_ENTS.try_lock().is_ok_and(|ws| ws.iter().any(|s| s.ent_ptr == veh));
+        let left = last_local_veh_opt.filter(|(veh, _)| *veh != local_veh && !is_traffic(*veh));
+        let own = local_veh_pos.into_iter().chain(left.map(|(_, p)| p));
+        let n = coop_peer_veh_exclusions.len();
+        own.chain(ws_protected_pts[ws_protected_pts.len() - n..].iter().copied()).collect()
+    };
 
     now_in("online: the world around, told and heard");
     // Host-Authoritative Proximity NPC & Traffic Sync (user-configurable `0..=64` vehs + `0..=64` NPCs!):
@@ -47479,9 +47488,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     continue;
                 }
                 if let Some((_, vf, _, vpos)) = trainer::read_entity_basis_and_pos(vp, rvas) {
-                    if should_skip_world_sync_veh_spawn(vpos, &ws_protected_zones)
-                        || crate::coop::should_exclude_world_sync_vehicle(vpos, &ws_protected_pts, 2.6)
-                    {
+                    if is_a_players_own(vpos, &their_vehicles, &ws_protected_zones, vp, None) {
                         continue;
                     }
                     let hdg = (-vf[0]).atan2(vf[1]).to_degrees();
@@ -48402,6 +48409,11 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 Vec::new()
             };
             let last_veh = last_local_veh_opt.map_or(0, |(p, _)| p);
+            // Leonida: what a player has beside it is in nobody's way (`leonida_beside.rs`).
+            let theirs = |veh: u64| veh == local_veh || veh == last_veh || coop_peer_veh_exclusions.iter().any(|p| p.0 == veh);
+            let their_ptrs: Vec<u64> = others.iter().map(|o| o.0).filter(|veh| theirs(*veh)).collect();
+            let players = players_take(rvas, pos, &live_anchors, &their_ptrs);
+            let others: Vec<_> = others.into_iter().filter(|o| !beside_is_no_players() || !theirs(o.0)).collect();
             for (idx, _, _) in unspawned_order {
                 if ped_spawns >= 2 && veh_reqs >= 2 {
                     break;
@@ -48427,12 +48439,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                             ForIt::Nothing => {}
                         }
                     }
-                    if !should_skip_world_sync_veh_spawn(slot.target_pos, &ws_protected_zones)
-                        && !crate::coop::should_exclude_world_sync_vehicle(
-                            slot.target_pos,
-                            &ws_protected_pts,
-                            2.6,
-                        )
+                    if !is_a_players_own(slot.target_pos, &their_vehicles, &ws_protected_zones, 0, None)
+                        && !(beside_is_no_players() && would_stand_in_somebody(base, rvas, slot, &players))
                         && request_coop_peer_vehicle_spawn(
                             base,
                             rvas,
@@ -48813,18 +48821,9 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 }
                 // `#1127`: Skip snaps onto protected player/exited cars or within 2.5 m of another car!
                 if slot.is_veh {
-                    if should_skip_world_sync_veh_spawn(pred_pos, &ws_protected_zones) {
-                        continue;
-                    }
-                    if let Some(ref scratch) = cached_veh_guard
-                        && is_world_sync_pos_blocked_by_other_veh(
-                            pred_pos,
-                            slot.ent_ptr,
-                            scratch,
-                            2.5,
-                        )
-                    {
-                        continue;
+                    let others = cached_veh_guard.as_ref().map(|all| all.as_slice());
+                    if is_a_players_own(pred_pos, &their_vehicles, &ws_protected_zones, slot.ent_ptr, others) {
+                        continue; // Leonida: that one alone, and not what is beside it (`leonida_beside.rs`).
                     }
                     if !trainer::is_entity_live_in_pool(
                         base,
@@ -57674,6 +57673,7 @@ include!("../leonida_settle.rs");
 include!("../leonida_made.rs");
 include!("../leonida_removal.rs");
 include!("../leonida_streets.rs");
+include!("../leonida_beside.rs");
 include!("../leonida_money.rs");
 include!("../leonida_shots.rs");
 include!("../leonida_blasts.rs");

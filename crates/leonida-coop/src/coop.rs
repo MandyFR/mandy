@@ -194,7 +194,7 @@ pub const PEER_DESPAWN_BUBBLE_RADIUS_M: f32 = 260.0;
 const LOCAL_EXITED_VEH_PROTECT_TTL: Duration = Duration::from_secs(60);
 /// Client-side & Host-side `PKT_WORLD_SYNC` proximity clearance around local active/exited & peer driven/parked cars.
 /// Kept at `2.6 m` (strict physical overlap guard, narrower than a `3.5 m` highway lane) so adjacent-lane NPC traffic never vanishes!
-const WORLD_SYNC_CLIENT_CLEARANCE_M: f32 = 2.6;
+pub(crate) const WORLD_SYNC_CLIENT_CLEARANCE_M: f32 = 2.6;
 
 /// Seamless direct-UDP silence ceiling before transparently failing back to zero-copy `RLY_RELAY_FORWARD`.
 const DIRECT_FAILOVER_TIMEOUT_MS: u64 = 2_500;
@@ -10166,7 +10166,7 @@ fn submit_host_world_sync_inner(
                 && !should_exclude_world_sync_vehicle(
                     v.pos,
                     &protected,
-                    WORLD_SYNC_CLIENT_CLEARANCE_M,
+                    crate::hook::leonida_very_place_m(), // Leonida: not what is beside it.
                 )
         })
         .collect();
@@ -21170,7 +21170,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                             !should_exclude_world_sync_vehicle(
                                 e.pos,
                                 &protected_veh_positions,
-                                WORLD_SYNC_CLIENT_CLEARANCE_M,
+                                crate::hook::leonida_very_place_m(), // Leonida: not what is beside it.
                             )
                         } else if e.is_mission() || ped_kept < npc_cap {
                             ped_kept += 1;
