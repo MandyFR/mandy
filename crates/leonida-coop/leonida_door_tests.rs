@@ -1870,6 +1870,18 @@ fn direct_an_older_friend_gets_the_streets_as_before_and_a_newer_one_their_own()
     use menyoo_mp_proto::turned::{PKT_TURNED, TurnedPacket};
     let turned: Vec<_> = newer.heard.iter().filter_map(|(_, p)| TurnedPacket::decode(p)).flat_map(|p| p.things).collect();
     assert!(of_kind(&older, PKT_TURNED) == 0 && turned.len() == 1 && turned[0].lean == [3.0, -40.0], "{turned:?}");
+    // Who sits in the host's cars: said a few times over, and once more when they got out.
+    use menyoo_mp_proto::riders::{PKT_RIDERS, RidersPacket};
+    let taxi = Riders { net_id: 9, all: vec![Rider { seat: 0, model: 0xD21, outfit: 5 }, Rider { seat: 2, model: 0xBAC, outfit: 0 }] };
+    let hears = |pal: &Pal| -> Vec<Riders> { pal.heard.iter().filter_map(|(_, p)| RidersPacket::decode(p)).flat_map(|p| p.cars).collect() };
+    leonida_say_riders(vec![taxi.clone()]);
+    go(&mut [&mut older, &mut newer], 500);
+    assert_eq!((hears(&newer), of_kind(&older, PKT_RIDERS)), (vec![taxi; 3], 0));
+    newer.heard.clear();
+    leonida_say_riders(Vec::new());
+    go(&mut [&mut older, &mut newer], 500);
+    assert_eq!(hears(&newer), vec![Riders { net_id: 9, all: Vec::new() }; 3]);
+    assert!(leonida_own_riders().is_empty());
     // Their places have the time they are of, not that of the sending.
     newer.heard.clear();
     let of = {

@@ -186,8 +186,8 @@ nobody throws a friend out of theirs), the indicators of both, and what a friend
 game at the first session, and the log has a line for each: `online, without the F4 menu: ... as with it`, or `not ...: not
 found in this game: ...`, and then nothing is asked of the game for that one.
 
-*F1 > Online > More options* has a row for each friend that puts you beside them, and one that calls everybody; what is held
-out to you stands over the rest there, with yes and no, for who has a pad or no key for it. Giving, the effects, the game of
+*F1 > Online > Go to a friend* opens on who is there: each row puts you beside them, and one calls everybody; what is held out
+to you stands over the rest, with yes and no, for who has a pad or no key for it. Giving, the effects, the game of
 tag and copied objects are the menu's own: turned on in F1 during a session, its Together page works at once, and the rest of
 the menu from the next start on. `LEONIDA_ONLINE_WITHOUT_MENU=0`: all of this only with the menu, but the characters.
 
@@ -236,6 +236,13 @@ before).
 With a hitch of 0.26 s every four, on the bench: 601 jolts of over 40 m/s² a minute became 165, the hardest 8.7 m/s became 1.6;
 an aircraft is 16 m off at the most, and was 38. A car is not nearer to where it is for it (0.3 m as a rule and 2.9 at the
 most, where it was 0.2 and 2.2): it goes on in front of theirs, instead of standing behind them.
+
+**A car beside a player is not that player's** (`leonida_beside.rs`). Whatever the host had within 2.6 m of a player, or of a
+vehicle of theirs, was neither heard of by a guest's game, nor made, nor moved: a parked car one walked along was not there,
+and one that brushed somebody stood still and was then put further on. The host does not say its players' vehicles among its
+streets; only a car whose middle is within 0.8 m of one is taken for it, or one of the same model within 2.6 m: that is how
+the car a player has just got into looks by a word of a moment ago. One that is not here yet is made as soon as its box stands
+in nobody's (`LEONIDA_ONLINE_BESIDE=0`: as before).
 
 **Why the players are not shown a little late, on the way they truly took.** While their packets come, being where they are now
 costs 1 to 3 cm, 12 at the most, with 20 to 40 uneven frames a second and 5 % of the packets lost. A tenth of a second late
@@ -305,7 +312,10 @@ game, cars, people, boats and aircraft, however far; only while that game labour
 full what is farther than 150 m is said less often, ten times a second at the least. What stands is said when it comes to
 stand, twice again, and then now and then. The host's game is read a little at each picture (`leonida_eye.rs`),
 and all the rest is done on a thread of ours (`leonida_teller.rs`), which goes on when that game hangs or is held: after a
-quarter of a second everything stands where it was, the list goes on for ten seconds, and nobody goes or leaps;
+quarter of a second everything stands where it was, the list goes on for ten seconds, and nobody goes or leaps. It lets the title's have the session's lock first; should
+it fail, the title's does its work from then on. To the guests who are reached through a relay alone it says no more than 700
+packets a second together, to each in turn: a relay passes on 1,200 of one player and drops all that come after them in that
+second, places, hits and lists alike, which five guests came to at 30 pictures a second and three at 60;
 once a second the host says by number which there are, so that none stays that is gone. Further than 235 m from the
 host the streets are the guest's own again, and only what flies or sails is the host's. For an older game everything goes
 as it did: 16 cars and 12 people within 140 m (`crates/leonida-coop/leonida_far.rs`, `leonida_sight.rs`,
@@ -329,9 +339,17 @@ with its bow up, a car on its side or its roof (`crates/leonida-coop/leonida_lea
 What stands on its wheels is told by its heading alone: the slope and the springs are the guest's own game's. A car that
 was knocked over at the guest's alone is put as the host's is after half a second.
 
-**Who sits at the wheel**: the 44 nearest of the host's cars that drive, within 130 m, have a driver at the guest's, as many
-as drive within 150 m in a busy street; fewer when the guest's game labours or has little room for people. They are not the
-host's very people, but some of those around, and not the same for every car (`leonida_drivers.rs`).
+**Who sits in the cars**: every car of the host's that goes has a driver at the guest's, as far off as the car is told of,
+the nearest first and before the passers-by; there are fewer only when the guest's game labours or has little room for people
+(no more are made with 325 entities held by scripts). The host says who sits in which seat, by model and clothes, half a
+second after it changed at the latest, passengers too, who are there within 120 m; of a host that does not say it, a driver is
+one of the people around, and not the same for every car. An animal is none of them: the title has no seat for one, and says
+nothing when it is asked. A driver the title refuses is asked for again, another one after four tries, and one who fell out of
+the seat is put back unless a player stands at the car. A car that was just made, more than 12 m from the player, is not seen
+before its driver is in it, for two and a half seconds at the most. Every ten seconds the guest's log says how many of the
+cars that go have a driver, how far off, and why the title refused some (`crates/leonida-coop/leonida_drivers.rs`,
+`leonida_seats.rs`, `leonida_riders_net.rs`, `crates/leonida-mp/src/riders.rs`). A passenger here cannot be hurt: only the
+driver is told of as somebody a guest can harm.
 
 **Blows, and who goes down by them**: each move of a player's fight is made again by the character that stands for them, by
 the title's own number of it, and so is each move of the host's people around the players, theirs when they are struck among

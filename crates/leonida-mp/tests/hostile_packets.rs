@@ -251,6 +251,10 @@ fn check_mycp(p: &MycpPacket) {
             assert!(t.host_peer_id != 0 && t.things.len() <= leonida_mp::turned::TURNED_MOST);
             t.things.iter().flat_map(|one| one.lean).for_each(|angle| assert!(angle.abs() <= 180.0));
         }
+        MycpPacket::Riders(r) => {
+            assert!(r.host_peer_id != 0);
+            assert!(r.cars.iter().all(|c| c.net_id != 0 && c.all.len() <= leonida_mp::riders::SEATS_MOST && c.all.iter().all(|one| one.model != 0)));
+        }
         MycpPacket::Named(n) => {
             assert!(n.host_peer_id != 0);
             assert!(n.vehicles.len() + n.people.len() <= leonida_mp::named::NAMED_MOST);
@@ -394,7 +398,7 @@ fn headers() -> Vec<Vec<u8>> {
         v.push(h);
     }
     // And those that only it has besides.
-    for kind in [leonida_mp::time::PKT_TIME, leonida_mp::sure::PKT_SURE, leonida_mp::looks::PKT_LOOKS, leonida_mp::lives::PKT_LIVES, leonida_mp::burns::PKT_BURNS, leonida_mp::turned::PKT_TURNED, leonida_mp::named::PKT_NAMED, leonida_mp::blows::PKT_BLOWS, leonida_mp::holds::PKT_HOLDS, leonida_mp::heard::PKT_HEARD] {
+    for kind in [leonida_mp::time::PKT_TIME, leonida_mp::sure::PKT_SURE, leonida_mp::looks::PKT_LOOKS, leonida_mp::lives::PKT_LIVES, leonida_mp::burns::PKT_BURNS, leonida_mp::turned::PKT_TURNED, leonida_mp::named::PKT_NAMED, leonida_mp::blows::PKT_BLOWS, leonida_mp::holds::PKT_HOLDS, leonida_mp::heard::PKT_HEARD, leonida_mp::riders::PKT_RIDERS] {
         let mut h = COOP_MAGIC.to_vec();
         h.extend([COOP_PROTO_VER, kind, b'M', 1, 9, 0, 0, 0, 7, 0, 0, 0]);
         v.push(h);

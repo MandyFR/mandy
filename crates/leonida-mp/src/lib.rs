@@ -21,6 +21,7 @@ pub mod looks;
 pub mod math_core;
 pub mod mycp;
 pub mod named;
+pub mod riders;
 pub mod turned;
 pub mod blows;
 pub mod heard;
