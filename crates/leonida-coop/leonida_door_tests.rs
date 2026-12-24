@@ -625,7 +625,8 @@ fn direct_after_a_cut_a_friend_is_back_by_themselves() {
     let (_shut, host, secret) = Shut::direct();
     let mut friend = Pal::comes(FRIEND, host, Some(secret));
     assert!(until(&mut [&mut friend], |p| p[0].hears_us()));
-    // (As if nothing had come for a minute.)
+    // (As if nothing had come for a minute. What of theirs is on its way comes first, or they are there again by it.)
+    go(&mut [], 50);
     let ago = Instant::now()
         .checked_sub(Duration::from_secs(60))
         .expect("a PC on for a minute");
@@ -641,7 +642,8 @@ fn direct_after_a_cut_a_friend_is_back_by_themselves() {
     assert!(there().is_empty(), "her number alone does not do");
     let before = friend.said.len();
     friend.heard.clear();
-    assert!(until(&mut [&mut friend], |p| p[0].hears_us()));
+    // (What was sent to them before the cut may come only now.)
+    assert!(until(&mut [&mut friend], |p| p[0].hears_us() && !there().is_empty()));
     assert_eq!(there(), [FRIEND]);
     let again = friend.said[before..]
         .iter()
