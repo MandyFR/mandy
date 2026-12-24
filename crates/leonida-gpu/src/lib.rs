@@ -36,6 +36,7 @@ mod barriers;
 #[cfg(test)]
 mod benchtool;
 pub mod betweenruns;
+pub mod by_generation;
 mod byteviews;
 mod pix;
 mod made;
