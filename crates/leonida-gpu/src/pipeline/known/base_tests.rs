@@ -15,14 +15,20 @@ use super::*;
 /// what it sets for the whole process (the library's folder, the book, the replacements, the environment) is no
 /// other test's, and no other test's is its.
 fn alone(test: &str, body: fn()) {
+    alone_with(test, &[], body);
+}
+
+/// [`alone`] with the variables `vars` in that process: what it said; `None` in that process itself.
+fn alone_with(test: &str, vars: &[(&str, &str)], body: fn()) -> Option<String> {
     const CHILD: &str = "BOOK_TEST_ALONE";
     if std::env::var(CHILD).as_deref() == Ok(test) {
         body();
-        return;
+        return None;
     }
     let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
         .args(["--exact", &format!("pipeline::known::base_tests::{test}"), "--nocapture", "--include-ignored"])
         .env(CHILD, test)
+        .envs(vars.iter().copied())
         .output()
         .expect("the test binary started again");
     let said = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
@@ -30,6 +36,7 @@ fn alone(test: &str, body: fn()) {
     assert!(said.contains("1 passed"), "{test} ran: {said}");
     // (Shown with --nocapture: the device's name, where a test says it.)
     eprintln!("{said}");
+    Some(said)
 }
 
 /// A graphics state of one target, as the title's.
@@ -528,6 +535,76 @@ fn precompile_translates() {
     assert!(named[0].is_some() && named[1].is_none(), "{named:?}");
 }
 
+/// Where the older forms are asked for, everything goes by them: the views the pipeline binds (the newer form's
+/// `.cbvs`, which the older has not), and so its name; how many programs have no build for the large view heap; and what
+/// the first start's note follows, which changes with the older forms' bytes, in both their folders, there and only
+/// there. Each start is a process of its own.
+#[test]
+fn the_older_forms_are_bound_named_and_told_where_they_are_asked_for() {
+    const TEST: &str = "the_older_forms_are_bound_named_and_told_where_they_are_asked_for";
+    let start = |asked: &str, what: &str| -> Option<Vec<String>> {
+        let said = alone_with(TEST, &[(OLDER_FORMS, &format!("{asked} {what}"))], older_forms)?;
+        let line = said.lines().find_map(|l| l.split_once("older forms: ")).expect("it says what it found").1;
+        Some(line.split_whitespace().map(str::to_owned).collect())
+    };
+    // (`None`: this is that process.)
+    let Some(newer) = start("0", "nothing") else { return };
+    let start = |asked, what| start(asked, what).expect("a process of its own");
+    let older = start("1", "nothing");
+    assert_eq!((&newer[0][..], &newer[1][..]), ("bound", "0"));
+    assert_eq!((&older[0][..], &older[1][..]), ("none", "0"));
+    assert_ne!(older[2], newer[2], "the note's id");
+    if newer[3] == "unnamed" {
+        eprintln!("no host GPU here; the names are left out");
+    } else {
+        // The same code in both: the name differs by what is bound.
+        assert_ne!(older[3], newer[3], "the pipeline's name");
+    }
+    for changed in ["older", "older/heap-2097152"] {
+        assert_eq!(start("0", changed)[2], newer[2], "{changed} changed, and not taken");
+        assert_ne!(start("1", changed)[2], older[2], "{changed} changed");
+    }
+    // A program whose older form alone has a build for the large heap.
+    assert_eq!((&start("0", LONE)[1][..], &start("1", LONE)[1][..]), ("1", "0"));
+}
+
+/// What a process of [`older_forms`] is to do: the variable's value, and the folder with another file in it, or [`LONE`].
+const OLDER_FORMS: &str = "BOOK_TEST_OLDER_FORMS";
+const LONE: &str = "lone";
+
+fn older_forms() {
+    let asked = std::env::var(OLDER_FORMS).expect("what to do");
+    let (value, what) = asked.split_once(' ').expect("a value and a folder");
+    let compute = shader("compute", &compute_container(&[0xBF81_0000], 4, 4 << 1, [1, 1, 1])); // s_endpgm
+    let temp = tempfile::tempdir().unwrap();
+    let folder = temp.path().join("replace");
+    for at in ["", "heap-2097152", "older", "older/heap-2097152"] {
+        std::fs::create_dir_all(folder.join(at)).unwrap();
+        // (Another file of the same code: its digest, which is set as it is read.)
+        let mut bytes = no_bitcode();
+        bytes[4] = u8::from(at == what);
+        std::fs::write(folder.join(at).join(format!("{}.compute.dxil", compute.hash)), &bytes).unwrap();
+        if what == LONE && at != "heap-2097152" {
+            std::fs::write(folder.join(at).join("0000000000000001.compute.dxil"), &bytes).unwrap();
+        }
+    }
+    std::fs::write(folder.join(format!("{}.compute.cbvs", compute.hash)), "128 0 3\n").unwrap();
+    // SAFETY: on Windows the standard library sets the variables under its own lock.
+    unsafe {
+        std::env::set_var("LEONIDA_SHADER_REPLACE", &folder);
+        std::env::set_var("LEONIDA_OLDER_REPLACEMENTS", value);
+    }
+    use_translations(temp.path().join("shaders"));
+    let missing = crate::shader_replace::missing_wide_variants();
+    let name = crate::host::host().map(|_| {
+        assert!(compute.translated().expect("translates").replaced, "the replacement is in use");
+        HostPipeline::name_of(std::slice::from_ref(&compute), None, false).expect("named")
+    });
+    let bound = if crate::shader_replace::promoted(&compute.hash, "compute").is_some() { "bound" } else { "none" };
+    let id = blake3::Hash::from(crate::shader_replace::identity());
+    println!("older forms: {bound} {missing} {id} {}", name.as_deref().unwrap_or("unnamed"));
+}
+
 /// A replacement whose container reads, and whose program the driver cannot take (a DXIL part with no bitcode): the
 /// pipeline is made as translated, its root signature without the constant view only the replacement declares, and its
 /// blob kept under the translation's name. The precompile tells it apart, and finds the blob the next time.
@@ -537,7 +614,8 @@ fn a_replacement_the_driver_refuses_gives_the_pipeline_its_translation() {
     alone("a_replacement_the_driver_refuses_gives_the_pipeline_its_translation", refused_replacement);
 }
 
-fn refused_replacement() {
+/// A compute container that reads, with a DXIL part that has no bitcode.
+fn no_bitcode() -> Vec<u8> {
     let words = |words: &[u32]| words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
     let dxil = words(&[0x5_0066, 7, u32::from_le_bytes(*b"DXIL"), 0x106, 16, 4, u32::from_le_bytes(*b"BC\xC0\xDE")]);
     let psv = words(&[0, 0]);
@@ -550,7 +628,11 @@ fn refused_replacement() {
         bad.extend((part.len() as u32).to_le_bytes());
         bad.extend(part);
     }
+    bad
+}
 
+fn refused_replacement() {
+    let bad = no_bitcode();
     let compute = shader("compute", &compute_container(&[0xBF81_0000], 4, 4 << 1, [1, 1, 1])); // s_endpgm
     let temp = tempfile::tempdir().unwrap();
     let (folder, book) = (temp.path().join("replace"), temp.path().join("pipelines"));

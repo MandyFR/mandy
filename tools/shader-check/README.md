@@ -25,6 +25,9 @@ card that holds 2,097,152 views and is not AMD's: Mandy takes them there in plac
 shader has one (`missing_wide_variants` in its log is 0). The root signature is made from
 what each shader declares: it is not the game's, so a refusal in the game that comes from the game's own is not seen here.
 
+An NVIDIA card is also asked for the older forms (`older`, and `older/heap-2097152` where it takes the large heap's):
+Mandy runs them on RTX 20 and RTX 30 in place of the newer ones.
+
 ## Building
 
 `cargo build --release` in this folder, with `dxc` on the path or named in `DXC`. `cargo test` runs its tests.

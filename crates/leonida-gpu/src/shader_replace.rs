@@ -217,6 +217,9 @@ static WITHOUT: AtomicU64 = AtomicU64::new(0);
 /// folder is ([`folder_identity`]).
 static READ_IDENTITY: OnceLock<[u8; 32]> = OnceLock::new();
 
+/// The same of its older forms ([`OLDER_FOLDERS`]), taken with it.
+static OLDER_IDENTITY: OnceLock<[u8; 32]> = OnceLock::new();
+
 /// What identifies the replacements this run uses, for the first start's id
 /// (`pipeline::precompile::replacements`, which the first start's naming
 /// takes): whether there are none (`LEONIDA_SHADER_REPLACE` unset or `0`, the
@@ -238,9 +241,12 @@ pub(crate) fn identity() -> [u8; 32] {
             hash.update(READ_IDENTITY.get().map_or(&[0u8; 32][..], |id| &id[..]));
             // Which build of the guarded sources is taken: the pipelines made from the other are not these.
             hash.update(&[u8::from(committed_guard())]);
-            // Said only where the older forms are taken: every other card's id is what it was without them.
+            // The older forms' bytes only where they are taken: a change of one makes no other card go over its
+            // list again. (A form that comes or goes does, once on every card: the build's list of its files,
+            // [`MADE_LIST`], is a file of the folder.)
             if older_asked() {
                 hash.update(b"older");
+                hash.update(OLDER_IDENTITY.get().map_or(&[0u8; 32][..], |id| &id[..]));
             }
         }
     }
@@ -251,21 +257,33 @@ pub(crate) fn identity() -> [u8; 32] {
 /// each by its path in the folder and its bytes, in sorted order; a file that
 /// does not read counts by its error's kind. Leonida (this base): not the
 /// folder's own path: the same files moved elsewhere, or the folder named in
-/// another spelling, name the pipelines' blobs as before.
+/// another spelling, name the pipelines' blobs as before. The older forms have an identity of their
+/// own ([`OLDER_IDENTITY`]).
 fn folder_identity(dir: &Path) -> [u8; 32] {
+    identity_of(
+        dir,
+        &[
+            "",
+            "heap-2097152",
+            "nvidia-od",
+            "nvidia-od/heap-2097152",
+            "committed-unguarded",
+            "committed-unguarded/heap-2097152",
+        ],
+    )
+}
+
+/// The folders of the older forms: a build for each of the two view heaps.
+const OLDER_FOLDERS: [&str; 2] = ["older", "older/heap-2097152"];
+
+/// [`folder_identity`] of the folders `subs` of `dir`.
+fn identity_of(dir: &Path, subs: &[&str]) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     let mut part = |bytes: &[u8]| {
         hash.update(&(bytes.len() as u64).to_le_bytes());
         hash.update(bytes);
     };
-    for sub in [
-        "",
-        "heap-2097152",
-        "nvidia-od",
-        "nvidia-od/heap-2097152",
-        "committed-unguarded",
-        "committed-unguarded/heap-2097152",
-    ] {
+    for sub in subs {
         let at = if sub.is_empty() { dir.to_path_buf() } else { dir.join(sub) };
         let Ok(entries) = std::fs::read_dir(&at) else {
             part(format!("{sub}: none").as_bytes());
@@ -794,6 +812,7 @@ pub fn open() -> Result<(), String> {
             tracing::info!(folder = %dir.display(), "shader replacements: the folder taken");
             // Before the files load: an edit while reading changes this, so it fails closed.
             let _ = READ_IDENTITY.set(folder_identity(&dir));
+            let _ = OLDER_IDENTITY.set(identity_of(&dir, &OLDER_FOLDERS));
             // The raw versions of the shadows' programs, only where they may be used.
             if crate::raw_shadows::mode() != crate::raw_shadows::Mode::Off {
                 let _ = RAW.set(read_raw(&Made::of(&dir), &dir.join("raw")));
@@ -1293,12 +1312,20 @@ fn attach_variants(made: &Made, files: &mut HashMap<(String, &'static str), File
             let older = load_variant(made, &path, file, label, refused)?;
             Some(File { views: Vec::new(), interface: None, promoted: None, heap: false, ..older })
         };
-        let older_dir = dir.join("older");
-        let older = alone(older_dir.join(&fname), "older", refused).map(|mut older| {
-            older.wide = alone(older_dir.join("heap-2097152").join(&fname), "older wide", refused).map(Box::new);
-            Box::new(older)
-        });
-        file.older = older;
+        let [portable, wide] = OLDER_FOLDERS.map(|sub| dir.join(sub).join(&fname));
+        if let Some(mut older) = alone(portable, "older", refused) {
+            older.wide = alone(wide, "older wide", refused).map(Box::new);
+            if older.wide.is_some() || file.wide.is_none() {
+                file.older = Some(Box::new(older));
+            } else {
+                // One program without a build for the large view heap takes that heap from the whole run
+                // ([`missing_wide_variants`]), and every shader is translated again.
+                tracing::warn!(
+                    file = %older.path.display(),
+                    "older shader replacement not used: it has no build for the large view heap and the newer one has"
+                );
+            }
+        }
     }
 }
 
@@ -2363,6 +2390,12 @@ mod tests {
         assert_eq!(taken(both, false), own);
         assert_eq!(taken(both, true), (at("older"), Some(at("older").join("heap-2097152")), false));
         assert_eq!((taken(one, false), taken(one, true)), (own.clone(), own));
+        // Without a build for the large heap, where the newer one has it, the older one is not used.
+        std::fs::remove_file(dir.path().join("older/heap-2097152").join(format!("{both}.compute.dxil"))).unwrap();
+        let older = || super::read(dir.path()).unwrap()[&(both.to_owned(), "compute")].older.is_some();
+        assert!(!older(), "it would take the large heap from the whole run");
+        std::fs::remove_file(dir.path().join("heap-2097152").join(format!("{both}.compute.dxil"))).unwrap();
+        assert!(older(), "the newer one has none either");
         assert!([" 1", "on", "TRUE", "yes"].iter().all(|v| super::older_from(v)));
         assert!(["", "0", "off", "older"].iter().all(|v| !super::older_from(v)));
     }

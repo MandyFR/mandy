@@ -300,7 +300,15 @@ fn wide_heap(device: &ID3D12Device) -> bool {
 /// ones; NVIDIA's own, and the older forms, which some of its generations take.
 fn files(folder: &Path, wide: bool, nvidia: bool) -> Vec<String> {
     let mut found = Vec::new();
-    for (within, taken) in [("", true), ("heap-2097152/", wide), ("raw/", true), ("nvidia-od/", nvidia), ("older/", nvidia)] {
+    let folders = [
+        ("", true),
+        ("heap-2097152/", wide),
+        ("raw/", true),
+        ("nvidia-od/", nvidia),
+        ("older/", nvidia),
+        ("older/heap-2097152/", nvidia && wide),
+    ];
+    for (within, taken) in folders {
         let entries = std::fs::read_dir(folder.join(within)).into_iter().flatten().flatten();
         let names = entries.filter_map(|e| e.file_name().into_string().ok()).filter(|n| n.ends_with(".dxil"));
         found.extend(names.filter(|_| taken).map(|n| format!("{within}{n}")));
@@ -455,7 +463,7 @@ mod tests {
     #[test]
     fn the_folders_own_shaders_are_always_among_those_presented() {
         let folder = std::env::temp_dir().join(format!("shader-check-{}", std::process::id()));
-        for within in ["", "heap-2097152", "raw", "nvidia-od", "older"] {
+        for within in ["", "heap-2097152", "raw", "nvidia-od", "older", "older/heap-2097152"] {
             std::fs::create_dir_all(folder.join(within)).unwrap();
             std::fs::write(folder.join(within).join("a.compute.dxil"), "").unwrap();
             std::fs::write(folder.join(within).join("a.compute.views"), "").unwrap();
@@ -463,7 +471,8 @@ mod tests {
         let [all, own, raw] = ["heap-2097152/a.compute.dxil", "a.compute.dxil", "raw/a.compute.dxil"].map(String::from);
         assert_eq!(files(&folder, false, false), [own.clone(), raw.clone()]);
         assert_eq!(files(&folder, true, false), [own, all, raw]);
-        assert_eq!(files(&folder, true, true).len(), 5);
+        assert_eq!(files(&folder, false, true).len(), 4);
+        assert_eq!(files(&folder, true, true).len(), 6);
         std::fs::remove_dir_all(&folder).unwrap();
     }
 }

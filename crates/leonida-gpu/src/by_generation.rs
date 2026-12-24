@@ -31,8 +31,8 @@ pub enum Generation {
 /// The switches one generation has another value of, and that value.
 type Off = (Generation, &'static [(&'static str, &'static str)]);
 
-/// What goes in was seen to go wrong on a card of that generation, and to be right there with the value, or has the
-/// value that card had when it was seen right.
+/// What goes in was seen to go wrong on a card of that generation, and to be right there with the value; or it is new
+/// since a build that was found right on one, and was not looked at there ([`AS_BEFORE`], the last).
 ///
 /// A name that is in here must be one of [`READ_LATER`].
 const OFF: &[Off] = &[(Generation::Ampere, AS_BEFORE), (Generation::Turing, AS_BEFORE)];
@@ -46,8 +46,9 @@ const OFF: &[Off] = &[(Generation::Ampere, AS_BEFORE), (Generation::Turing, AS_B
 ///
 /// With them the older form of the replacement that draws the sun's cascades (`191ecaed66eea3b1`,
 /// `crate::shader_replace`). Its newer one has its constants in root constant buffers too, and the shifts of its raw
-/// views in a dword of the program's, and was looked at on an RTX 4070 alone. It was not seen to go wrong: the older is
-/// what the RTX 3090 had when its shadows were found right.
+/// views in a dword of the program's, and was looked at on an RTX 4070 alone. It was not seen to go wrong. The older is
+/// what a trial build of 22 December (a99a68855) had, whose shadows a player with an RTX 3090 found right; no release
+/// had it.
 const AS_BEFORE: &[(&str, &str)] =
     &[("LEONIDA_ROOT_TABLES", "0"), ("LEONIDA_PACKED_SHIFTS", "0"), ("LEONIDA_OLDER_REPLACEMENTS", "1")];
 
