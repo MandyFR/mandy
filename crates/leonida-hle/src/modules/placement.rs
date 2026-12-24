@@ -1065,20 +1065,37 @@ pub extern "system" fn SetThreadGroupAffinity(
 }
 
 /// Whether the title's calls that turn the host's wake boost off are answered
-/// and not passed on (`LEONIDA_PRIORITY_BOOST=1`, read once; off by default).
-/// The title turns the boost off for its whole process at its start, the
+/// and not passed on (`LEONIDA_PRIORITY_BOOST`, read once; on unless it is
+/// `0`). The title turns the boost off for its whole process at its start, the
 /// layer's threads with it: a thread woken from a wait (a fence, an event)
 /// then waits for its turn at its base priority, where any other Windows
-/// program's runs at once. A call that asks the boost on is always passed on.
+/// program's runs at once. On a processor that other programs kept busy the
+/// frame rate was then some 70 % of what it is with the boost (one PC;
+/// figures: `docs/environment-variables.md`). A call that asks the boost on is
+/// always passed on.
+///
+/// For the whole process, not for a list of its threads: the threads wait for
+/// each other's locks, and one that holds a lock and has no boost would be
+/// passed by those that wait for it. No boost takes a thread past the sound's
+/// mixer, which is time critical: at the top of the class already.
 /// Adapted from a GPL-3.0-or-later port (docs/credits.md).
 fn boost_kept() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| leonida_core::switch::on("LEONIDA_PRIORITY_BOOST"))
+    *ON.get_or_init(|| boost_kept_from(std::env::var_os(BOOST).as_deref()))
 }
 
-/// Whether a title call that asks `disable` is answered and not passed on
-/// with the switch at `kept`; the first few calls are said.
-fn boost_call(what: &str, disable: i32, kept: bool) -> bool {
+const BOOST: &str = "LEONIDA_PRIORITY_BOOST";
+
+/// [`boost_kept`] for the variable's value: on where it is not given or empty.
+fn boost_kept_from(value: Option<&std::ffi::OsStr>) -> bool {
+    let given = value.filter(|v| !v.to_string_lossy().trim().is_empty());
+    given.is_none_or(|v| leonida_core::switch::value_on(BOOST, Some(v)))
+}
+
+/// A title call that asks the wake boost of `what` off (`disable`) or on, with
+/// the switch at `kept`: an ask to turn it off is answered as done while it is
+/// kept, any other goes to the host by `pass`. The first few calls are said.
+fn boost_call(what: &str, disable: i32, kept: bool, pass: impl FnOnce() -> i32) -> i32 {
     static CALLS: AtomicU64 = AtomicU64::new(0);
     let answered = disable != 0 && kept;
     if CALLS.fetch_add(1, Relaxed) < 4 {
@@ -1086,26 +1103,24 @@ fn boost_call(what: &str, disable: i32, kept: bool) -> bool {
             what,
             disable,
             answered,
-            "thread placement: the title's ask about the wake boost (LEONIDA_PRIORITY_BOOST=1 keeps the boost)"
+            "thread placement: the title's ask about the wake boost (LEONIDA_PRIORITY_BOOST=0 passes it on)"
         );
     }
-    answered
+    if answered { 1 } else { pass() }
 }
 
 /// The title's `SetProcessPriorityBoost` ([`boost_kept`]).
 pub extern "system" fn SetProcessPriorityBoost(process: *mut c_void, disable: i32) -> i32 {
-    if boost_call("process", disable, boost_kept()) {
-        return 1;
-    }
-    host!("kernel32.dll", "SetProcessPriorityBoost": extern "system" fn(*mut c_void, i32) -> i32)(process, disable)
+    boost_call("process", disable, boost_kept(), || {
+        host!("kernel32.dll", "SetProcessPriorityBoost": extern "system" fn(*mut c_void, i32) -> i32)(process, disable)
+    })
 }
 
 /// The title's `SetThreadPriorityBoost` ([`boost_kept`]).
 pub extern "system" fn SetThreadPriorityBoost(thread: *mut c_void, disable: i32) -> i32 {
-    if boost_call("thread", disable, boost_kept()) {
-        return 1;
-    }
-    host!("kernel32.dll", "SetThreadPriorityBoost": extern "system" fn(*mut c_void, i32) -> i32)(thread, disable)
+    boost_call("thread", disable, boost_kept(), || {
+        host!("kernel32.dll", "SetThreadPriorityBoost": extern "system" fn(*mut c_void, i32) -> i32)(thread, disable)
+    })
 }
 
 pub(crate) fn module() -> HleModule {
@@ -1210,22 +1225,58 @@ mod tests {
         assert!(!few_alike(0, &of(8, 0)) && !few_alike(8, &[]));
     }
 
-    /// Only an ask to turn the boost off is answered, and only with the switch on; the calls
-    /// reach the host otherwise (here a thread's own, put back after).
+    /// The wake boost is kept unless the player says not to.
     #[test]
-    fn the_wake_boost_is_kept_only_when_asked() {
+    fn the_wake_boost_is_kept_unless_the_player_says_not_to() {
+        use super::boost_kept_from;
+        let kept = |value: &str| boost_kept_from(Some(std::ffi::OsStr::new(value)));
+        assert!(boost_kept_from(None) && kept("") && kept(" "), "not given: kept");
+        assert!(kept("1") && kept("on"));
+        assert!(["0", "0 ", "off", "false", "no"].iter().all(|value| !kept(value)));
+    }
+
+    /// An ask to turn the boost off is answered as done and the host is not asked; one that turns it on always
+    /// reaches the host, and with the switch at 0 both do. What the host answers is the title's answer.
+    #[test]
+    fn only_an_ask_to_turn_the_boost_off_stays_here() {
+        let asked = |disable, kept| {
+            let mut passed = false;
+            let answer = super::boost_call("test", disable, kept, || {
+                passed = true;
+                7
+            });
+            (answer, passed)
+        };
+        assert_eq!(asked(1, true), (1, false), "answered, not passed on");
+        assert_eq!(asked(0, true), (7, true), "an ask to turn it on goes through");
+        assert_eq!([asked(1, false), asked(0, false)], [(7, true); 2], "the switch at 0: all go through");
+    }
+
+    /// The same on a thread of its own, by what Windows then says of it.
+    #[test]
+    fn a_threads_boost_stays_on_through_the_titles_ask() {
         use super::{SetThreadPriorityBoost, boost_call, boost_kept, current_thread, host};
-        assert!(boost_call("test", 1, true));
-        assert!(!boost_call("test", 0, true), "an ask to turn it on goes through");
-        assert!(!boost_call("test", 1, false) && !boost_call("test", 0, false));
-        let get = host!("kernel32.dll", "GetThreadPriorityBoost": extern "system" fn(*mut c_void, *mut i32) -> i32);
-        let mut off = -1;
-        assert_eq!(SetThreadPriorityBoost(current_thread(), 1), 1);
-        assert_ne!(get(current_thread(), &mut off), 0);
-        assert_eq!(off != 0, !boost_kept(), "off by default: the title's ask is the thread's state");
-        assert_eq!(SetThreadPriorityBoost(current_thread(), 0), 1);
-        assert_ne!(get(current_thread(), &mut off), 0);
-        assert_eq!(off, 0);
+        std::thread::spawn(|| {
+            let set = host!("kernel32.dll", "SetThreadPriorityBoost": extern "system" fn(*mut c_void, i32) -> i32);
+            let get = host!("kernel32.dll", "GetThreadPriorityBoost": extern "system" fn(*mut c_void, *mut i32) -> i32);
+            let is_off = || {
+                let mut off = -1;
+                assert_ne!(get(current_thread(), &mut off), 0);
+                off != 0
+            };
+            let ask = |disable, kept| boost_call("test", disable, kept, || set(current_thread(), disable));
+            assert!(!is_off(), "a new thread has it");
+            assert_eq!((ask(1, true), is_off()), (1, false));
+            assert_ne!(ask(1, false), 0);
+            assert!(is_off());
+            assert_ne!(ask(0, true), 0);
+            assert!(!is_off());
+            // The title's own call, by the switch as this process has it.
+            assert_ne!(SetThreadPriorityBoost(current_thread(), 1), 0);
+            assert_eq!(is_off(), !boost_kept());
+        })
+        .join()
+        .unwrap();
     }
 
     /// Only `GenuineIntel` with CPUID's hybrid bit and cores of two classes
