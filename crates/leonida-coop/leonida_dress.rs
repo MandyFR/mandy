@@ -32,7 +32,9 @@ const DIRT_STEP: u8 = 24;
 
 /// What of an update the host's looks may take there, and here, in microseconds: before each vehicle it is asked whether
 /// there is time for one more like the last ones ([`LookTakes`]). One is seen to in any case.
-const LOOKS_SAID_US: f32 = 600.0;
+const LOOKS_SAID_US: f32 = 400.0;
+/// So many are said at one update at the most: they are put into packets and sent besides.
+const LOOKS_SAID_AT_ONCE: usize = 24;
 const DRESSED_US: f32 = 600.0;
 /// And so many at the most here: the title has its own work with each at its next look at it.
 const DRESSED_AT_ONCE: usize = 6;
@@ -46,6 +48,9 @@ const ASKED_AGAIN_MS: u64 = 500;
 /// The title takes this long at the most for what is asked of it; what is not on then is asked for again, so many times.
 const PUT_ON_WITHIN_MS: u64 = 1_500;
 const PUT_ON_TIMES: u8 = 3;
+/// The look of one vehicle changes no more often than this: another at every word would have the title make all its parts
+/// anew all the time.
+const ANOTHER_LOOK_MS: u64 = 1_000;
 /// What the title has not seen to for this long, as it may be with a vehicle nobody looks at, is not waited for any more.
 const TITLE_SEES_WITHIN_MS: u64 = 3_000;
 /// What is on the plate is read from no farther than this.
@@ -148,6 +153,26 @@ fn is_settled(part: u64) -> bool {
         let list = trainer::safe_read::<u64>((part + at) as usize).unwrap_or(0);
         list <= 0x10000 || trainer::safe_read::<u32>((list + HOW_MANY_WAIT) as usize) == Some(0)
     })
+}
+
+/// The title's store of those lists, two for a vehicle that has something waiting in both: how many it has, and how many are
+/// in use.
+const LISTS_MOST: u64 = 0xC;
+const LISTS_IN_USE: u64 = 0x10;
+
+/// Whether the title has room for more lists: a quarter of them is left to itself. With none left it stops the game right
+/// there, and a vehicle it does not come to look at, one that is hidden or far off, keeps its two until it does.
+fn title_has_lists(base: u64, rvas: &RvaTable) -> bool {
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    let at = rvas.leonida_rva("veh_mod_lists");
+    let store = if at == 0 { None } else { trainer::safe_read::<u64>((base + at) as usize) };
+    let read = |off: u64| store.filter(|store| *store > 0x10000).and_then(|store| trainer::safe_read::<u32>((store + off) as usize));
+    let (Some(most), Some(in_use)) = (read(LISTS_MOST), read(LISTS_IN_USE)) else { return true };
+    let has = u64::from(in_use) * 4 <= u64::from(most) * 3;
+    if !has && (SAID.fetch_add(1, Ordering::Relaxed) + 1).is_power_of_two() {
+        tracing::info!("online: no vehicle is dressed for now: {in_use} of the title's {most} lists of parts that wait are in use");
+    }
+    has
 }
 
 /// All that is on it, by the title's keys. `None`: more than can be said, or no list at all.
@@ -302,7 +327,7 @@ impl LooksTold {
         let mut first = true;
         while let Some(due) = self.due.pop_front() {
             let (whose, number, since_ms) = due;
-            if whose != id || !self.takes.has_time(began, first, LOOKS_SAID_US) {
+            if whose != id || looks.len() >= LOOKS_SAID_AT_ONCE || !self.takes.has_time(began, first, LOOKS_SAID_US) {
                 waits.push_back(due);
                 continue;
             }
@@ -504,7 +529,7 @@ impl Wardrobe {
     /// Asks the title to give `veh`, whose `part` it is, that look. How many items are put on and taken off; `None`: it is not
     /// ready for any, and there is time to `wait`.
     fn put_on(&self, base: u64, rvas: &RvaTable, (veh, part): (u64, u64), look: &crate::coop::CarLook, wait: bool) -> Option<(usize, usize)> {
-        let calls = LookCalls::of(base, rvas)?;
+        let calls = LookCalls::of(base, rvas).filter(|_| title_has_lists(base, rvas))?;
         let has = items_on(rvas, part).filter(|_| !wait || is_settled(part))?;
         let mut changes = (0, 0);
         // (Nothing was said of what is on it: it stays as it is.)
@@ -568,6 +593,14 @@ impl Wardrobe {
         };
         let mark = look_mark(&look);
         if one.mark != mark {
+            if one.mark != 0 {
+                if one.asked_ms != 0 && now_ms.saturating_sub(one.asked_ms) < ANOTHER_LOOK_MS {
+                    self.all.insert(veh, one);
+                    return false;
+                }
+                // (The title is waited for as with one just made: it may be at the look before still.)
+                one.since_ms = now_ms;
+            }
             (one.mark, one.wears, one.times, one.has_plate) = (mark, Wears::Whatever, 0, false);
         }
         // (Nothing is known of how it looks there; or it is a vehicle of this game's own world, that a player had, and is as it
@@ -668,6 +701,13 @@ fn dress_a_friends(base: u64, rvas: &RvaTable, peer: u32, veh: u64, model: u64) 
     }
     all.goes_on(base, rvas, (veh, peer, model), true, hook_monotonic_ms());
     Some(all.all.get(&veh).is_some_and(|d| d.wears == Wears::Done))
+}
+
+/// Whether a vehicle a friend is in here is one of this world that the title keeps, as it does this player's own, those of the
+/// F4 menu and a mission's: nothing is put on it by the friend's word. It was repainted in what their copy of it was read
+/// as, with their list of parts and their plate, and went into this player's garage so.
+fn keeps_its_look(rvas: &RvaTable, veh: u64) -> bool {
+    !made_here(rvas, veh) && u32::from(read_entity_pop_type(veh, rvas)) >= VEH_POP_TYPE_PERMANENT
 }
 
 /// Of what the engine says of a vehicle's look, that which is no item: the light under it.
@@ -937,10 +977,43 @@ mod leonida_dress_tests {
         let asked = PAINTED.load(Ordering::SeqCst);
         (0..200).for_each(|_| update(&t, &slots));
         assert_eq!(PAINTED.load(Ordering::SeqCst), asked);
-        // The host has it sprayed.
+        // The host has it sprayed: not at once after the last look, and not while the title is at that one.
         crate::coop::leonida_look_for_tests(look(9, &[0x133, 0x203, 0x305, 0x4FF, 0x512]));
         (0..70).for_each(|_| update(&t, &slots));
+        assert_eq!(worn(mine), items, "it had another one just now");
+        let long_ago = |veh: u64| {
+            let mut all = WARDROBE.lock().unwrap();
+            let one = all.as_mut().unwrap().all.get_mut(&veh).unwrap();
+            (one.asked_ms, one.since_ms) = (0, 0);
+        };
+        long_ago(mine);
+        wait(part, 0, 0x612);
+        (0..70).for_each(|_| dress_the_hosts_cars(BASE, &t.table, &slots, HERE, [0; 2]));
+        assert_eq!(get::<u32>(get(part, ITEMS_WAIT[0]), HOW_MANY_WAIT), 1, "the title is not through yet");
+        the_title_sees_to_it();
+        (0..70).for_each(|_| update(&t, &slots));
         assert_eq!(worn(mine), [0x133, 0x203, 0x305, 0x4FF, 0x512]);
+        over();
+    }
+
+    /// The title has so many lists of what waits, for all its vehicles: with none left it stops the game.
+    #[test]
+    fn nothing_is_asked_of_a_title_that_has_no_more_lists() {
+        let mut t = street();
+        let store: &'static mut [u32; 8] = Box::leak(Box::new([0; 8]));
+        let at = Box::leak(Box::new(store.as_mut_ptr() as u64)) as *const u64 as u64;
+        t.table.leonida_set_rva("veh_mod_lists", at.wrapping_sub(BASE));
+        let store = store.as_ptr() as u64;
+        let lists = |in_use: u32| (put(store, LISTS_MOST, 512u32), put(store, LISTS_IN_USE, in_use));
+        crate::coop::leonida_look_for_tests(look(1, &[0x101]));
+        let slots = [car(&t, 1, 5.0)];
+        give_part(slots[0].ent_ptr, &[0x103], 1, 1);
+        lists(400);
+        (0..40).for_each(|_| update(&t, &slots));
+        assert_eq!(worn(slots[0].ent_ptr), [0x103]);
+        lists(300);
+        (0..40).for_each(|_| update(&t, &slots));
+        assert_eq!(worn(slots[0].ent_ptr), [0x101]);
         over();
     }
 
@@ -1181,6 +1254,10 @@ mod leonida_dress_tests {
         let borrowed = t.make(Kind::Vehicle, HERE);
         fake_title::set_model(borrowed, MODEL);
         assert_eq!(dress(borrowed), None);
+        let kept = [4, VEH_POP_TYPE_PERMANENT, 7].map(|kind| (fake_title::set_kind(borrowed, kind), keeps_its_look(&t.table, borrowed)).1);
+        assert_eq!(kept, [false, true, true], "one of the traffic is as before");
+        fake_title::set_kind(veh, VEH_POP_TYPE_PERMANENT);
+        assert!(!keeps_its_look(&t.table, veh), "what was made for the session");
         assert_eq!(dress_a_friends(BASE, &t.table, 77, veh, MODEL + 1), None, "they are in another one by now");
         // What is left to the engine: the light under it alone.
         let bag = crate::coop::BagKind::VehicleAppearance {
