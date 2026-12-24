@@ -1246,7 +1246,7 @@ pub fn ingame_tick() {
 }
 
 /// Whether the title is in play: neither its main menu nor a loading screen (`make::in_play`).
-pub(crate) fn in_play() -> bool {
+pub fn in_play() -> bool {
     make::in_play()
 }
 

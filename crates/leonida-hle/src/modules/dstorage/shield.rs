@@ -112,10 +112,20 @@ fn begin_in(spent: &Mutex<Spent>, own: i32) -> i32 {
 /// Runs a file read or a sleep: no time of the processor's.
 #[inline]
 pub(super) fn waits<T>(wait: impl FnOnce() -> T) -> T {
-    let Some((began, waited)) = RUNNING.get() else { return wait() };
+    let running = RUNNING.get();
+    let counted = super::ecores::counts();
+    if running.is_none() && !counted {
+        return wait();
+    }
     let from = Instant::now();
     let result = wait();
-    RUNNING.set(Some((began, waited + from.elapsed())));
+    let took = from.elapsed();
+    if let Some((began, waited)) = running {
+        RUNNING.set(Some((began, waited + took)));
+    }
+    if counted {
+        super::ecores::waited(took);
+    }
     result
 }
 

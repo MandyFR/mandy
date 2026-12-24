@@ -2993,7 +2993,7 @@ impl Store {
                 ms: s.kept_ms,
                 frame: s.kept_frame,
                 bytes: s.bytes,
-                held: Arc::strong_count(&s.hosted) > 1 || !s.hosted.ready(),
+                held: Arc::strong_count(&s.hosted) > 1 || !s.hosted.filled(),
                 back: s.back,
             };
             if s.users == 0 && crate::agetrim::idle(now, &c, ms, frames) {
@@ -3013,7 +3013,7 @@ impl Store {
         for c in chosen {
             let Some(&name) = self.kept.get(&c.key) else { continue };
             let cold = self.by_name.get(&name).is_some_and(|s| {
-                crate::agetrim::still_cold(s.users, s.kept_ms, c, Arc::strong_count(&s.hosted) > 1 || !s.hosted.ready())
+                crate::agetrim::still_cold(s.users, s.kept_ms, c, Arc::strong_count(&s.hosted) > 1 || !s.hosted.filled())
             });
             if !cold {
                 continue;
@@ -3137,6 +3137,7 @@ static SUBMISSION_TRIMMED: AtomicU64 = AtomicU64::new(0);
 /// the host submission lock, so repeated submissions take the fast path.
 pub(crate) fn submission() {
     crate::agetrim::start();
+    crate::texreuse::submission();
     if SUBMISSION_TRIMMED.load(Relaxed) <= crate::frame::current() {
         let wait = !crate::perf_flags::mips_trim_try();
         if !trim_store_for_submission(&MIPS, &SUBMISSION_TRIMMED, wait, crate::frame::current, Store::trim) {
@@ -3969,11 +3970,11 @@ fn ready_expired(now: u64, since: u64) -> bool {
 /// (the store's count of its users would not be its handles'), and where
 /// the store counts a user out of the window ([`movable`]).
 ///
-/// [`Hosted::ready`] is enough, not a wait for its copies to have finished
+/// [`Hosted::filled`] is enough, not a wait for its copies to have finished
 /// on the card: the move's copy goes on the drains' queue ([`OPS`]) after
 /// whatever the texture's drains put there, and the host's one queue runs
 /// them in that order, so the copy reads the texture as they left it.
-/// `ready` never goes back to false once set ([`Hosted::drained`],
+/// `filled` never goes back to false once set ([`Hosted::drained`],
 /// [`Hosted::set_sent`] only set it), so what was checked here still holds
 /// at the publication.
 /// Adapted from skuza-oss/vodka v0.7.1, GPL-3.0-or-later.
@@ -3994,7 +3995,7 @@ fn choose(sparse: &[u64]) -> Option<Vec<Moving>> {
         let Some((_, _, hosted)) = r.shown.as_ref() else { continue };
         let Some(at) = rank(hosted.heap()) else { continue };
         let key = Arc::as_ptr(hosted);
-        if !r.changes.is_empty() || r.loaded.is_some() || !hosted.ready() {
+        if !r.changes.is_empty() || r.loaded.is_some() || !hosted.filled() {
             blocked.insert(key);
             continue;
         }
@@ -4092,10 +4093,17 @@ fn publish_ready() -> bool {
         moved += 1;
         bytes += p.bytes;
         moved_from.insert(p.source.hosted.heap());
+        p.source.hosted.not_again();
         publish(m, p);
     });
     if !moved_from.is_empty() {
-        let dropped = m.store.drop_kept_where(frame, |s| drops_kept_of(&moved_from, s.hosted.heap()));
+        let dropped = m.store.drop_kept_where(frame, |s| {
+            let drops = drops_kept_of(&moved_from, s.hosted.heap());
+            if drops {
+                s.hosted.not_again();
+            }
+            drops
+        });
         COMPACTED[3].fetch_add(dropped, Relaxed);
     }
     drop(guard);
