@@ -974,7 +974,10 @@ fn available(scheduler: &'static Scheduler) -> Option<&'static Scheduler> {
 
 impl Scheduler {
     fn lock(&self) -> MutexGuard<'_, Lanes> {
-        self.lanes.lock().unwrap_or_else(|e| e.into_inner())
+        let lanes = self.lanes.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(test)]
+        level::tests::note(level::tests::At::Locked);
+        lanes
     }
 }
 
@@ -1049,13 +1052,16 @@ mod tests_support {
 
 // The workers' priority (`LEONIDA_DSTORAGE_PRIORITY`, on by default).
 //
-// Workers run below the title's threads, whatever waits: on a processor the
-// frame fills, a read the title needs soon waits behind all of them. With the
+// A read runs below the title's threads, whatever waits: on a processor the
+// frame fills, one the title needs soon waits behind all of them. With the
 // switch on, a worker's priority goes by the read it runs: one that has waited
 // long, or stands in a long queue, runs at the title's threads' priority, and
 // on a processor with room (more than 16 threads) the first two workers run
-// above it; on others only the first does, for a read that is late. The worker
-// goes back below before it sleeps. Source: `docs/credits.md`.
+// above it; on others only the first does, for a read that is late. Before and
+// after its read a worker is level with the title's threads, and sleeps so
+// ([`level`]). (Windows lifts any thread it wakes from a wait for a moment:
+// priorities say who goes first between threads that have run for a while.)
+// Source: `docs/credits.md`.
 
 /// `LEONIDA_DSTORAGE_PRIORITY`, read once.
 fn priorities() -> bool {
@@ -1109,45 +1115,44 @@ fn active_priority(base: i32, burst: bool, boost: ReadBoost, large: bool, reader
     }
 }
 
-/// The read into `into` is over, `ok` or failed: what waited for it is done on
-/// this worker, at the title's priority at least ([`level`]).
-fn land(into: Destination, ok: bool) {
-    level::with_the_title(|| leonida_gpu::mips::landed(into, ok));
-}
-
 /// A worker: runs the next read of the most deserving queue. An overflow
 /// worker (`burst`) runs one only when [`Lanes::burst_needed`]. `reader`: its
 /// number, for [`active_priority`].
 fn work(scheduler: &'static Scheduler, burst: bool, reader: usize) {
-    // Below the title's threads.
-    set_worker_priority(BELOW_NORMAL);
-    let mut current = BELOW_NORMAL;
+    // Below the title's threads for its reads alone ([`level`]).
+    let rest = level::holding();
+    set_worker_priority(rest);
+    let mut current = rest;
     let large = std::thread::available_parallelism().map_or(4, |n| n.get()) > 16;
     let shielded = shield::on();
     let mut cores = ecores::Cores::new();
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start_for(burst, &scheduler.work) else {
-            if current != BELOW_NORMAL {
+            if current != rest {
                 // Not with the lanes held, and they are looked at again
                 // before the wait: a submit meanwhile wakes nobody. Where the
                 // system refuses, the worker waits at the priority it has.
                 drop(lanes);
-                set_worker_priority(BELOW_NORMAL);
-                current = BELOW_NORMAL;
+                set_worker_priority(rest);
+                current = rest;
                 lanes = scheduler.lock();
                 continue;
             }
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
+            #[cfg(test)]
+            level::tests::note(level::tests::At::Locked);
             continue;
         };
         drop(lanes);
-        if priorities() {
+        let priority = if priorities() {
             let own = active_priority(BELOW_NORMAL, burst, job.boost, large, reader);
-            let priority = if shielded && shield::covers(burst, reader, job.wanted) { shield::begin(own) } else { own };
-            if priority != current && set_worker_priority(priority) {
-                current = priority;
-            }
+            if shielded && shield::covers(burst, reader, job.wanted) { shield::begin(own) } else { own }
+        } else {
+            BELOW_NORMAL
+        };
+        if priority != current && set_worker_priority(priority) {
+            current = priority;
         }
         cores.begin();
         if burst {
@@ -1157,7 +1162,14 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize) {
             }
         }
         stats::started(job.queued);
+        #[cfg(test)]
+        level::tests::note(level::tests::At::Read);
         let result = serve(&job.request, job.into.as_ref());
+        // Its read is over: up again, before the first of the locks that the
+        // title and the frame wait for, and until it has let go of the last.
+        if current < rest && set_worker_priority(rest) {
+            current = rest;
+        }
         // Release source staging budget before synchronous mip landing so another
         // queued read can enter staging without waiting on GPU upload scheduling.
         if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
@@ -1173,8 +1185,10 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize) {
         // (`Lanes::finish`): a view the title writes after the status never
         // names a level whose copy is not queued. Its hold on the buffer's
         // memory goes with it.
-        if let Some(into) = job.into.take() {
-            land(into, result.is_ok());
+        if let Some(into @ Destination::Buffer(_)) = job.into.take() {
+            #[cfg(test)]
+            level::tests::note(level::tests::At::Landed);
+            leonida_gpu::mips::landed(into, result.is_ok());
         }
         stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
         // Release the file handle before taking the scheduler lock and before
@@ -3757,26 +3771,12 @@ mod queue_tests {
         leonida_gpu::mips::release(handle);
     }
 
-    /// A worker below the title's threads lands its read level with them, a
-    /// failed one too, and is below them again after: its decoding was.
+    /// A read into title memory is told level with the title, before and after, a failed one too, and is read and
+    /// decoded at its worker's own priority.
     #[test]
-    fn a_read_lands_level_with_the_title_and_its_worker_goes_down_after() {
+    fn a_read_into_title_memory_is_told_level_with_the_title() {
         use level::tests::{HELD_AT, as_worker, priority};
-        let _one = mip_buffers();
-        for (own, level) in [(BELOW_NORMAL, NORMAL), (NORMAL, NORMAL), (ABOVE_NORMAL, ABOVE_NORMAL)] {
-            for (len, ok) in [(64, false), (32, true), (64, true)] {
-                let (handle, ptr) = mip_handle_with_buffer(64);
-                let at = ptr as usize;
-                as_worker(own, || {
-                    // (A part of the buffer, or all of it.)
-                    let into = leonida_gpu::mips::destination(at, len);
-                    assert!(matches!(into, Destination::Buffer(_)));
-                    land(into, ok);
-                    assert_eq!((HELD_AT.take(), priority()), (Some(level), own), "{len} bytes, {ok}");
-                });
-                leonida_gpu::mips::release(handle);
-            }
-            // Into title memory: told before and after at that level, read and decoded at its own.
+        for (own, level) in [(BELOW_NORMAL, level::holding()), (NORMAL, NORMAL), (ABOVE_NORMAL, ABOVE_NORMAL)] {
             let mut memory = [0u8; 64];
             let at = memory.as_mut_ptr() as usize;
             as_worker(own, || {
@@ -3802,6 +3802,52 @@ mod queue_tests {
                 }
             });
         }
+    }
+
+    /// The scheduler's own workers: never below the title's threads with its lock, nor as a read lands, one that
+    /// failed too; and below them while they read, unless the read has waited.
+    #[test]
+    fn a_worker_is_below_the_title_for_its_read_alone() {
+        use level::tests::{At, forget, lowest};
+        let _alone = alone_on_the_scheduler();
+        let _one = mip_buffers();
+        let q = queue_for_test();
+        let source = [3u8; 64];
+        let least = level::holding();
+        // (A read that waited 4 ms is raised, as one can under other tests: a few are tried.)
+        for (tag, ok) in [(1, true), (tests_support::PANIC_TAG, false)] {
+            forget();
+            for _ in 0..100 {
+                let array = status_array_for_test(1);
+                let (handle, ptr) = mip_handle_with_buffer(64);
+                enqueue_request(q, &Request {
+                    options: MEMORY_SOURCE,
+                    destination: ptr.cast(),
+                    _page_offset: 0,
+                    destination_size: 64,
+                    source: source.as_ptr().cast(),
+                    offset: 0,
+                    source_size: 64,
+                    intermediate_size: 0,
+                    tag,
+                    name: std::ptr::null(),
+                });
+                enqueue_status(q, array, 0);
+                submit(q);
+                while !is_complete(array, 0) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                assert_eq!(status_result(array, 0) == S_OK, ok);
+                leonida_gpu::mips::release(handle);
+                if lowest(At::Read) == BELOW_NORMAL {
+                    break;
+                }
+            }
+            assert_eq!(lowest(At::Read), BELOW_NORMAL, "{ok}");
+            assert!(lowest(At::Landed) >= least && lowest(At::Landed) != i32::MAX, "{ok}: {}", lowest(At::Landed));
+            assert!(lowest(At::Locked) >= least && lowest(At::Locked) != i32::MAX, "{ok}: {}", lowest(At::Locked));
+        }
+        release::<Queue>(q.cast());
     }
 
     /// A plain file read into a mip buffer lands in it directly: the bytes
