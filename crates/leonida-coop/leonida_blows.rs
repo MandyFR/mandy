@@ -647,12 +647,14 @@ fn step_people(
     now_ms: u64,
 ) {
     let (blows, holds) = (crate::coop::leonida_blows_are_shown(), crate::coop::leonida_carrying_is_shown());
-    if !blows && !holds {
+    if !blows && !holds && !crate::coop::leonida_pins_are_on() {
         return;
     }
     let host = crate::coop::is_world_sync_authority();
     let characters: Vec<(u32, u64)> = others.iter().map(|o| (o.0, o.1)).collect();
     let here = who_is_here(base, rvas, me, &characters, slots.as_deref().filter(|_| !host));
+    find_pinned(base, rvas, &here, slots.as_deref().filter(|_| !host), now_ms);
+    say_pinned(slots.as_deref().filter(|_| !host), now_ms);
     // (A guest whose list of the streets is in use just now has not put anybody down.)
     if holds && (host || slots.is_some()) {
         step_holds(base, rvas, &here, now_ms);
@@ -697,8 +699,8 @@ mod leonida_blows_tests {
     use super::*;
 
     const HERE: [f32; 3] = [100.0, 100.0, 20.0];
-    const FRIEND: u32 = 7;
-    const JAB: u32 = 0x1111;
+    pub(super) const FRIEND: u32 = 7;
+    pub(super) const JAB: u32 = 0x1111;
     const HOOK: u32 = 0x2222;
 
     fn at(x: f32) -> [f32; 3] {
@@ -708,7 +710,7 @@ mod leonida_blows_tests {
     /// Who is in a fight in the tests' title: their number, the move they make (0: none), and against whom.
     static FIGHTS: Mutex<Vec<(u32, u32, u32)>> = Mutex::new(Vec::new());
 
-    fn fights(number: u32, blow: u32, against: u32) {
+    pub(super) fn fights(number: u32, blow: u32, against: u32) {
         let mut all = FIGHTS.lock().unwrap();
         all.retain(|f| f.0 != number);
         all.push((number, blow, against));
@@ -750,7 +752,7 @@ mod leonida_blows_tests {
     }
 
     /// The tests' title with a player, a friend a metre from somebody of the streets, and that one.
-    fn street() -> (Title, [u64; 3]) {
+    pub(super) fn street() -> (Title, [u64; 3]) {
         let mut t = title();
         for (name, call) in [("ped_tasks_of", tasks_of as *const ()), ("find_task", find as *const ()), ("ped_melee_action", make as *const ())] {
             t.table.leonida_set_rva(name, call as u64 - BASE);
@@ -764,7 +766,7 @@ mod leonida_blows_tests {
         (t, all)
     }
 
-    fn slot(ped: u64) -> CoopWorldSyncSlot {
+    pub(super) fn slot(ped: u64) -> CoopWorldSyncSlot {
         let mut slot = leonida_streets_tests::slot(77, at(5.0));
         (slot.ent_ptr, slot.is_veh, slot.spawned_at_tick, slot.last_hp) = (ped, false, 1, 200.0);
         slot

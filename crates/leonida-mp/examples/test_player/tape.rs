@@ -59,6 +59,9 @@ pub fn is_kept(bytes: &[u8], host: u32) -> Option<Vec<u8>> {
         MycpPacket::Turned(p) => (p.host_peer_id, true),
         MycpPacket::Riders(p) => (p.host_peer_id, true),
         MycpPacket::DeadRiders(p) => (p.host_peer_id, true),
+        MycpPacket::Pins(p) => (p.peer_id, true),
+        // (Not the vehicle the player is in: what is on its plate may be theirs.)
+        MycpPacket::Cars(p) => (p.host_peer_id, p.cars.iter().all(|car| car.net_id != leonida_mp::cars::PLAYERS_OWN)),
         MycpPacket::Event(e) => (e.peer_id, is_of_the_street(&e.kind)),
         MycpPacket::StorySync(_)
         | MycpPacket::PartySync(_)
@@ -67,6 +70,7 @@ pub fn is_kept(bytes: &[u8], host: u32) -> Option<Vec<u8>> {
         | MycpPacket::Time(_)
         | MycpPacket::Sure(_)
         | MycpPacket::Room(_)
+        | MycpPacket::Asks(_)
         | MycpPacket::Heard(_)
         | MycpPacket::Able(_) => return None,
     };
@@ -456,6 +460,16 @@ impl Replay {
                 (r.host_peer_id, r.at_ms) = (to.host, at(r.at_ms));
                 r.cars.iter_mut().for_each(|car| car.0 = id(car.0));
                 one(MycpPacket::DeadRiders(r))
+            }
+            MycpPacket::Cars(mut c) => {
+                c.host_peer_id = to.host;
+                c.cars.iter_mut().for_each(|car| car.net_id = id(car.net_id));
+                one(MycpPacket::Cars(c))
+            }
+            MycpPacket::Pins(mut p) => {
+                (p.peer_id, p.seq) = (to.host, follows(pins::PKT_PINS, p.seq));
+                p.net_ids.iter_mut().for_each(|one| *one = id(*one));
+                one(MycpPacket::Pins(p))
             }
             MycpPacket::Burns(b) => {
                 let msg = match b.msg {

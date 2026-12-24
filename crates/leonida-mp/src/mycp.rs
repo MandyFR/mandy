@@ -4037,6 +4037,10 @@ pub enum MycpPacket {
     DeadRiders(crate::riders::DeadRidersPacket),
     Blows(crate::blows::BlowsPacket),
     Holds(crate::holds::HoldsPacket),
+    /// And `cars.rs` and `pins.rs`.
+    Cars(crate::cars::CarsPacket),
+    Asks(crate::cars::AsksPacket),
+    Pins(crate::pins::PinsPacket),
     Heard(crate::heard::HeardPacket),
     Able(crate::able::AblePacket),
 }
@@ -4068,6 +4072,9 @@ impl MycpPacket {
             Self::DeadRiders(p) => p.encode(),
             Self::Blows(p) => p.encode(),
             Self::Holds(p) => p.encode(),
+            Self::Cars(p) => p.encode(),
+            Self::Asks(p) => p.encode(),
+            Self::Pins(p) => p.encode(),
             Self::Heard(p) => p.encode(),
             Self::Able(p) => p.encode(),
         }
@@ -4101,6 +4108,9 @@ impl MycpPacket {
             crate::heard::PKT_HEARD => crate::heard::HeardPacket::decode(buf).map(Self::Heard),
             crate::able::PKT_ABLE => crate::able::AblePacket::decode(buf).map(Self::Able),
             crate::holds::PKT_HOLDS => crate::holds::HoldsPacket::decode(buf).map(Self::Holds),
+            crate::cars::PKT_CARS => crate::cars::CarsPacket::decode(buf).map(Self::Cars),
+            crate::cars::PKT_ASKS => crate::cars::AsksPacket::decode(buf).map(Self::Asks),
+            crate::pins::PKT_PINS => crate::pins::PinsPacket::decode(buf).map(Self::Pins),
             crate::blows::PKT_BLOWS => crate::blows::BlowsPacket::decode(buf).map(Self::Blows),
             crate::turned::PKT_TURNED => crate::turned::TurnedPacket::decode(buf).map(Self::Turned),
             crate::riders::PKT_RIDERS => {

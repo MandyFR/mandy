@@ -68,13 +68,15 @@ fn step_outfits(base: u64, rvas: &RvaTable) {
     let mut still = VecDeque::new();
     let mut dressed = false;
     while let Some(mut one) = waiting.pop_front() {
-        let there = one.ped != me && trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, one.ped) && ped_has_metaped(base, rvas, one.ped);
-        if !there {
+        let there = one.ped != me && trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, one.ped);
+        // (One the title is still making waits, and nobody is dressed who is being taken away: `leonida_all_there.rs`.)
+        let whole = there && person_is_all_there(base, rvas, one.ped, entity_number(rvas, one.ped));
+        if !there || whole && !ped_has_metaped(base, rvas, one.ped) {
             let_go(one.state);
             one.prev_state_to_release.into_iter().for_each(|before| let_go(before));
             continue;
         }
-        if !dressed && is_loaded(&one.handle12b) != 0 {
+        if whole && !dressed && is_loaded(&one.handle12b) != 0 {
             if let Some(pin) = pin.filter(|_| !one.is_stripped) {
                 pin(&one.handle12b);
             }
@@ -123,7 +125,7 @@ fn say_outfit(pieces: usize, known: usize, put_together: bool) {
 
 #[cfg(test)]
 mod leonida_outfit_tests {
-    use super::fake_title::{BASE, Kind, remove, title};
+    use super::fake_title::{BASE, Kind, give_seating_part, remove, set_model, take_seating_part, title};
     use super::*;
 
     /// The outfits this title has loaded, by their first byte; what was put on whom; what was let go of; what was asked for.
@@ -208,6 +210,7 @@ mod leonida_outfit_tests {
         fresh();
         let me = t.player([100.0, 100.0, 20.0]);
         let [friend, other, gone] = [(); 3].map(|()| t.make(Kind::Ped, [102.0, 100.0, 20.0]));
+        [friend, other].into_iter().for_each(|ped| set_model(ped, 14));
         remove(gone);
         heard(friend, 1, 11, Some(10));
         heard(other, 2, 12, None);
@@ -218,6 +221,11 @@ mod leonida_outfit_tests {
         assert!(taken(&PUT_ON).is_empty());
         assert_eq!(taken(&LET_GO), [13, 9, 14]);
         LOADED.lock().unwrap().extend([1, 2]);
+        // The title is still making both.
+        [friend, other].into_iter().for_each(take_seating_part);
+        step_outfits(BASE, &table);
+        assert!(taken(&PUT_ON).is_empty() && taken(&LET_GO).is_empty());
+        [friend, other].into_iter().for_each(give_seating_part);
         step_outfits(BASE, &table);
         assert_eq!((taken(&PUT_ON), taken(&LET_GO)), (vec![(friend, 1)], vec![10]), "one an update, and the one before it goes");
         step_outfits(BASE, &table);

@@ -372,6 +372,8 @@ struct Host {
     blow_seq: Option<u16>,
     /// Whom a guest has in their arms.
     held: Option<leonida_mp::holds::Held>,
+    /// What the vehicle a guest is in looks like.
+    look: Option<leonida_mp::cars::CarLook>,
 }
 
 impl Host {
@@ -550,6 +552,23 @@ impl Host {
                 let others = BlowsPacket { downs: Vec::new(), ..b };
                 self.pass_on(others.peer_id, &others.encode(), now);
             }
+            // Its own cars look as the guest's: what a guest puts on is seen by eye (`dress.rs`).
+            MycpPacket::Cars(c) => {
+                let own = c.cars.first().filter(|car| car.net_id == leonida_mp::cars::PLAYERS_OWN);
+                if own.map(|car| &car.items) != self.look.as_ref().map(|car| &car.items) && own.is_some() {
+                    let items = own.map_or(0, |car| car.items.len());
+                    let same = own.is_some_and(|car| car.model == CAR);
+                    let then = if same { "les voitures d'ici lui ressemblent" } else { "un autre modèle que les voitures d'ici" };
+                    say(&format!("le véhicule de l'invité : {items} pièces ; {then}"));
+                }
+                self.look = own.cloned().or(self.look.take());
+                self.pass_on(c.host_peer_id, bytes, now);
+            }
+            MycpPacket::Asks(asked) => {
+                for packet in crate::dress::like_the_guests(&asked, self.look.as_ref(), CAR, HOST_ID) {
+                    self.send(src, &packet, now);
+                }
+            }
             MycpPacket::StateBag(b) => self.pass_on(b.peer_id, bytes, now),
             MycpPacket::Chat(c) if to_all => self.pass_on(c.sender_peer_id, bytes, now),
             MycpPacket::Share(p) => self.pass_on(p.peer_id, bytes, now),
@@ -587,6 +606,7 @@ fn open(with: &Hosting) -> std::io::Result<Host> {
         spoken: Spoken::default(),
         blow_seq: None,
         held: None,
+        look: None,
     };
     println!(
         "Partie ouverte sur ce PC. Dans le jeu : online join:{}",

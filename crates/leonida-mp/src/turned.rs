@@ -108,7 +108,9 @@ mod tests {
     /// the other.
     #[test]
     fn each_packet_of_leonidas_has_a_number_of_its_own() {
-        use crate::{able, blows, burns, doors, heard, holds, lives, looks, named, riders, share, sure, time};
+        use crate::{
+            able, blows, burns, cars, doors, heard, holds, lives, looks, named, pins, riders, share, sure, time,
+        };
         let all = [
             sure::PKT_SURE,
             time::PKT_TIME,
@@ -123,6 +125,9 @@ mod tests {
             PKT_TURNED,
             blows::PKT_BLOWS,
             holds::PKT_HOLDS,
+            cars::PKT_CARS,
+            cars::PKT_ASKS,
+            pins::PKT_PINS,
             heard::PKT_HEARD,
             able::PKT_ABLE,
             riders::PKT_RIDERS,

@@ -23,6 +23,8 @@ mod carry;
 mod crowd;
 #[path = "test_player/doors.rs"]
 mod doors;
+#[path = "test_player/dress.rs"]
+mod dress;
 #[path = "test_player/hosts.rs"]
 mod hosts;
 #[path = "test_player/jumps.rs"]

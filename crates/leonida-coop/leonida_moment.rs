@@ -213,9 +213,11 @@ impl OwnMoments {
     fn of_the_streets(&mut self, now: u32, cars: impl Iterator<Item = (u32, [f32; 3], [f32; 3])>) -> Option<u32> {
         let age = |at: u32| now.wrapping_sub(at) as i32;
         self.last.filter(|l| (0..50).contains(&age(l.0)))?;
-        if !self.own_ms.is_some_and(|at| (0..OWN_WAY_MS).contains(&age(at))) {
+        // (Words of people alone, as go out between two of the streets, say nothing and are no reason to forget the cars.)
+        let mut cars = cars.filter(|c| dist3(c.2, [0.0; 3]) >= TELLS_MPS).take(STREET_CARS).peekable();
+        if cars.peek().is_some() && !self.own_ms.is_some_and(|at| (0..OWN_WAY_MS).contains(&age(at))) {
             let were = std::mem::take(&mut self.cars);
-            for (id, pos, vel) in cars.filter(|c| dist3(c.2, [0.0; 3]) >= TELLS_MPS).take(STREET_CARS) {
+            for (id, pos, vel) in cars {
                 let was = were.iter().find(|w| w.0 == id);
                 if let Some((_, times, from, was)) = was
                     && let Some(went_ms) = way_in_ms(*from, *was, pos, vel)

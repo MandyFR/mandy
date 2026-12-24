@@ -20473,13 +20473,16 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
             MycpPacket::Doors(heard) => hear_doors(&rt, &heard, is_direct_host_relay, now_ms), // Leonida.
             MycpPacket::Burns(heard) => hear_burns(&rt, heard, is_direct_host_relay), // Leonida.
             MycpPacket::Named(heard) => hear_named(&rt, heard, now_ms),               // Leonida.
-            MycpPacket::Colours(heard) => hear_colours(&rt, heard),                   // Leonida.
+            MycpPacket::Colours(_) => {} // Leonida: two colours of an earlier host's; `leonida_cars_net.rs` has all of it.
             MycpPacket::Room(heard) => hear_room(&rt, heard),                         // Leonida.
             MycpPacket::Turned(heard) => hear_turned(&rt, heard, now_ms),             // Leonida.
             MycpPacket::Riders(heard) => hear_riders(&rt, heard, now_ms),             // Leonida.
             MycpPacket::DeadRiders(heard) => hear_dead_riders(&rt, heard, now_ms),    // Leonida.
             MycpPacket::Blows(heard) => hear_blows(&rt, heard, is_direct_host_relay, now_ms), // Leonida.
             MycpPacket::Holds(heard) => hear_holds(&rt, heard, is_direct_host_relay, now_ms), // Leonida.
+            MycpPacket::Pins(heard) => hear_pins(&rt, heard, is_direct_host_relay, now_ms), // Leonida.
+            MycpPacket::Cars(heard) => hear_cars(&rt, heard, is_direct_host_relay, now_ms), // Leonida.
+            MycpPacket::Asks(heard) => hear_asks(&rt, heard, now_ms),                 // Leonida.
             MycpPacket::Heard(heard) => hear_heard(&rt, heard, now_ms),               // Leonida.
             MycpPacket::Able(heard) => hear_able(&rt, heard),                         // Leonida.
             MycpPacket::Time(heard) => hear_the_time(&mut rt, &heard, arrival_ms), // Leonida.
@@ -21781,6 +21784,9 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
     say_room(&rt, now_ms);
     say_blows(&rt, now_ms);
     say_holds(&rt, now_ms);
+    say_pins(&rt, now_ms);
+    say_asks(&rt, now_ms);
+    say_own_look(&rt, now_ms);
     say_heard(&rt, now_ms);
     say_able(&rt, now_ms);
     say_doors(&rt, now_ms);
@@ -22387,6 +22393,8 @@ include!("../leonida_burns_net.rs");
 include!("../leonida_sight.rs");
 include!("../leonida_blows_net.rs");
 include!("../leonida_holds_net.rs");
+include!("../leonida_pins_net.rs");
+include!("../leonida_cars_net.rs");
 include!("../leonida_heard_net.rs");
 include!("../leonida_edge_net.rs");
 include!("../leonida_riders_net.rs");

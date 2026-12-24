@@ -336,7 +336,7 @@ fn let_go_of_the_far(
             let stands = near(s.last_vel, [0.0; 3], 0.3) && s.veh_flags & crate::coop::WORLD_ENT_FLAG_HAS_DRIVER == 0;
             let away = on_the_map(s.target_pos, player);
             let is_near = away <= TABLE_NEAR_M || players.iter().any(|p| near(*p, s.target_pos, TABLE_NEAR_M));
-            if s.is_mission || !stands || is_near || mine.contains(&s.ent_ptr) {
+            if s.is_mission || !stands || is_near || mine.contains(&s.ent_ptr) || is_pinned(s.net_id) {
                 continue;
             }
             let used = if s.is_veh {

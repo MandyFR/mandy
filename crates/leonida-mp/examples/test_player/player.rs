@@ -274,6 +274,7 @@ pub struct Player {
     race: Race,
     pub share: Share,
     streets: crate::streets::Streets,
+    looks: crate::dress::Looks,
     pub visit: Visit,
     pub borrowed: Borrowed,
     pub ride: Ride,
@@ -366,6 +367,7 @@ impl Player {
             race: Race::default(),
             share: Share::new(config.object),
             streets: crate::streets::Streets::default(),
+            looks: crate::dress::Looks::default(),
             visit: Visit::default(),
             borrowed: Borrowed::default(),
             ride: Ride::new(index, config.places, config.ride),
@@ -608,6 +610,10 @@ impl Player {
             MycpPacket::WorldSync(_) | MycpPacket::Named(_) => {
                 self.news.extend(self.streets.heard(&packet, bytes.len(), self.pos.unwrap_or_default(), now));
             }
+            MycpPacket::Cars(p) if self.host_id == Some(p.host_peer_id) => {
+                let seen = self.streets.seen.values().filter(|s| s.vehicle).count();
+                self.news.extend(self.looks.heard(&p, seen, now));
+            }
             MycpPacket::Doors(p) if self.scenario == Scenario::Doors && self.host_id == Some(p.peer_id) => {
                 self.news.extend(self.doors.heard(&p, now));
             }
@@ -685,6 +691,9 @@ impl Player {
                 client_ms: self.clock_ms(now),
             };
             self.send(&ping.encode());
+        }
+        if self.last_rx.is_some() && let Some(asks) = self.looks.ask(&self.streets.seen, self.id, now) {
+            self.send(&asks);
         }
         let (Some(t), Some(host)) = (t, &self.host) else {
             if self
