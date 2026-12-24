@@ -714,10 +714,14 @@ pub struct PeerClock {
     len: usize,
     /// What is used, brought to what is believed little by little.
     ahead: Option<u32>,
+    /// When the last answer was here.
+    last: u32,
 }
 
 impl PeerClock {
     const HEARD: usize = 10;
+    /// Who has not answered for so long is not known to be as far as they were.
+    const SILENT_MS: i32 = 6_000;
 
     /// An answer: this PC asked at `asked`, theirs had it at `came` and answered at `left`, and it was here at `back`.
     /// Whether it is one that can be.
@@ -727,6 +731,7 @@ impl PeerClock {
             return false;
         }
         let took = whole - there;
+        self.last = back;
         let ahead = came.wrapping_sub(asked).wrapping_sub((took / 2) as u32);
         if self.len == Self::HEARD {
             self.heard.copy_within(1.., 0);
@@ -758,6 +763,21 @@ impl PeerClock {
     /// What a word takes to them and back at the best, in ms.
     pub fn rtt_ms(&self) -> Option<u32> {
         self.best().map(|b| b.1)
+    }
+
+    /// What it took lately, at `now`: the middle of the last five answers, and by how much one differed from the next. None of
+    /// who does not answer, or no more.
+    pub fn lately(&self, now: u32) -> Option<(u32, u32)> {
+        const OF: usize = 5;
+        if self.len == 0 || since(now, self.last) > Self::SILENT_MS {
+            return None;
+        }
+        let last = &self.heard[self.len.saturating_sub(OF)..self.len];
+        let mut took = [u32::MAX; OF];
+        last.iter().zip(&mut took).for_each(|(h, t)| *t = h.1);
+        took.sort_unstable();
+        let varies: u32 = last.windows(2).map(|w| w[0].1.abs_diff(w[1].1)).sum();
+        Some((took[last.len() / 2], varies / (last.len() as u32 - 1).max(1)))
     }
 
     /// A moment of their clock in this PC's.
@@ -1129,6 +1149,26 @@ mod tests {
             clock.ours(30),
             Some(30u32.wrapping_sub(10u32.wrapping_sub(u32::MAX - 5).wrapping_sub(10)))
         );
+    }
+
+    /// The line gets longer: what it takes is known within three answers, though the best of ten is as it was; and nothing is
+    /// known any more of who does not answer.
+    #[test]
+    fn how_long_a_word_takes_is_what_it_took_lately() {
+        let mut clock = PeerClock::default();
+        assert_eq!(clock.lately(1_000), None);
+        let mut answers = |from: u32, took: &[u32]| {
+            for (i, took) in took.iter().enumerate() {
+                let asked = from + 1_000 * i as u32;
+                assert!(clock.hear(asked, asked + took / 2, asked + took / 2, asked + took));
+            }
+            clock.clone()
+        };
+        assert_eq!(answers(1_000, &[40]).lately(1_100), Some((40, 0)));
+        assert_eq!(answers(2_000, &[44, 40, 90, 42]).lately(5_100), Some((42, 26)));
+        let after = answers(6_000, &[250, 254, 250]);
+        assert_eq!((after.lately(8_300).unwrap().0, after.rtt_ms()), (250, Some(40)));
+        assert!(after.lately(14_200).is_some() && after.lately(14_300).is_none());
     }
 
     #[test]

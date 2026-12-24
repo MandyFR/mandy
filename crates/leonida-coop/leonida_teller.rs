@@ -230,6 +230,39 @@ pub(crate) fn leonida_hand_pictures_for_tests(guest: crate::coop::FarGuest, pict
     hand_to_the_teller(Glance::default(), Vec::new());
 }
 
+/// Every guest is told as much of a street as there is, `ms` long, at sixty pictures a second: 220 cars that all go and 120
+/// people, as the teller tells it, those behind a relay in what it leaves them.
+#[cfg(test)]
+pub(crate) fn leonida_tell_a_full_street_for_tests(at: [f32; 3], ms: u64) {
+    let one = |net_id: u32, is_veh: bool, moved: f32| crate::coop::WorldSyncEntity {
+        net_id,
+        is_veh,
+        model_hash: 7 + u64::from(net_id % 9),
+        pos: [at[0] + (net_id % 40) as f32 * 7.0 + moved, at[1] + (net_id / 40) as f32 * 9.0, at[2]],
+        vel: [9.0, 0.0, 0.0],
+        ..Default::default()
+    };
+    let (began, mut relay, mut i) = (Instant::now(), RelayRoom::default(), 0u64);
+    while began.elapsed() < Duration::from_millis(ms) {
+        let moved = i as f32 * 0.15;
+        let news = crate::coop::StreetNews {
+            cars: (1..=220).map(|id| one(id, true, moved)).collect(),
+            people: (1_001..=1_120).map(|id| one(id, false, moved)).collect(),
+            // (How the cars stand, and four times a second the list of all that is there.)
+            turned: (1..=220).map(|id| (id, [3.0, -1.0])).collect(),
+            named: (i % 15 == 0).then(|| ((1..=440).collect(), (1_001..=1_280).collect(), true)),
+            stands: Some(([at[0] as i32, at[1] as i32], 450)),
+            ..Default::default()
+        };
+        if let Some(guests) = crate::coop::leonida_far_guests() {
+            let by_relay = crate::coop::leonida_by_relay();
+            relay.each(&guests, &by_relay, hook_monotonic_ms(), |g| crate::coop::leonida_tell_streets(g.id, &news).unwrap_or(0));
+        }
+        i += 1;
+        std::thread::sleep((began + Duration::from_micros(16_667 * i)).saturating_duration_since(Instant::now()));
+    }
+}
+
 #[cfg(test)]
 mod leonida_teller_tests {
     use super::*;

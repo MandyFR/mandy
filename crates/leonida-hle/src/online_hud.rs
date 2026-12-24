@@ -468,22 +468,25 @@ fn card_of(view: &HudView, key: Option<&str>) -> Paint {
         0 => t("online.status.waiting").to_owned(),
         n => format("online.status.players", &[&(n + 1)]),
     };
-    let ping = view
-        .rtt_ms
-        .filter(|_| !view.players.is_empty())
-        .map_or(String::new(), |ms| format!("{ms} ms"));
+    let ms = |ms: Option<u32>| ms.map_or("?".to_owned(), |ms| format!("{ms} ms"));
+    // A host with some friends: each of them is as far as they are, and says it on their own line.
+    let each = view.host && view.players.len() > 1;
     let own = online::printable(&view.own_name, NAME_LETTERS);
-    let mut names = vec![format("online.hud.you", &[&own])];
-    names.extend(
-        view.players
-            .iter()
-            .map(|p| online::printable(&p.name, NAME_LETTERS)),
-    );
-    if names.len() > MOST_NAMES {
+    let mut names = vec![(format("online.hud.you", &[&own]), String::new())];
+    let ping_of = |p: &HudPlayer| if each { ms(p.rtt_ms) } else { String::new() };
+    names.extend(view.players.iter().map(|p| (online::printable(&p.name, NAME_LETTERS), ping_of(p))));
+    let all_there = names.len() <= MOST_NAMES;
+    if !all_there {
         let left = names.len() - (MOST_NAMES - 1);
         names.truncate(MOST_NAMES - 1);
-        names.push(format("online.hud.more", &[&left]));
+        names.push((format("online.hud.more", &[&left]), String::new()));
     }
+    let ping = match view.rtt_ms.filter(|_| !view.players.is_empty()) {
+        Some(_) if each && all_there => String::new(),
+        // (There is no line for some of them: the farthest, by name.)
+        Some(_) if each => online::farthest(view.players.iter().map(|p| (p.name.as_str(), p.rtt_ms))).unwrap_or_default(),
+        is => is.map_or(String::new(), |is| ms(Some(is))),
+    };
     let foot = key.map_or(String::new(), |key| format("online.hud.key", &[&key]));
     Paint::Card {
         title,

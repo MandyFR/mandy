@@ -1454,6 +1454,8 @@ pub struct CoopStatus {
     pub embedded_relay_active: bool,
     pub peer_count: usize,
     pub rtt_ms: Option<u32>,
+    /// Leonida: at a host's, each friend's name and how far they are (`leonida_ping.rs`).
+    pub pings: Vec<(String, Option<u32>)>,
     pub jitter_ms: Option<u32>,
     pub packet_loss_pct: f32,
     pub tx_packets: u64,
@@ -7152,7 +7154,8 @@ fn build_status_from_rt(rt: &CoopRuntime) -> CoopStatus {
         relay_addr: rt.relay_display.clone(),
         embedded_relay_active: rt.embedded_relay.is_some(),
         peer_count: rt.peers.len(),
-        rtt_ms: rt.last_rtt_ms,
+        rtt_ms: ping_shown(rt),
+        pings: pings_of(rt),
         jitter_ms: rt.last_jitter_ms,
         packet_loss_pct,
         tx_packets: COOP_TX_PACKETS.load(Ordering::Relaxed),
@@ -10118,15 +10121,8 @@ fn submit_host_world_sync_inner(
         return false;
     }
     let now = crate::clock::now();
-    // Adaptive proximity sync cadence under high RTT so WAN tunnels never queue-bloat.
-    let rtt_ms = rt.last_rtt_ms.unwrap_or(0);
-    let min_interval_ms = if rtt_ms >= 150 {
-        120
-    } else if rtt_ms >= 80 {
-        95
-    } else {
-        70
-    };
+    // (Leonida: however long a word takes. It was 95 ms from 80 ms on, and 120 from 150.)
+    let min_interval_ms = 70;
     if let Some(prev) = rt.last_world_sync_tx
         && now.duration_since(prev) < Duration::from_millis(min_interval_ms)
     {
@@ -18020,9 +18016,12 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
     // `v4.1.5` (P0-1): Never feed synthetic `last_tx_probe` phase-offset into `rt.net_jitter`
     // steady-state RTT/jitter! Only seed initial display RTT once on the very first direct handshake
     // reply when `rt.last_rtt_ms.is_none()`; all steady-state RTT comes strictly from `RelayMessage::Pong`.
+    // (Leonida: and not at a direct host's, nor by a question of long ago, which gave 9,999: `leonida_ping.rs`.)
     if !recv_mycp.is_empty()
+        && !is_direct_host(&rt)
         && let Some(sent_at) = rt.last_tx_probe.take()
         && rt.last_rtt_ms.is_none()
+        && now.duration_since(sent_at) < Duration::from_secs(2)
     {
         let handshake_ms = now.duration_since(sent_at).as_millis().min(9999) as u32;
         rt.last_rtt_ms = Some(handshake_ms);
@@ -18030,7 +18029,9 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
     }
 
     note_moves(&mut rt, now_ms);
-    let rtt_ms = rt.last_rtt_ms;
+    note_there_and_back(&mut rt, now_ms); // Leonida.
+    // (Leonida: at a direct host's that is how far the farthest friend is, and says nothing of another.)
+    let rtt_ms = rt.last_rtt_ms.filter(|_| !is_direct_host(&rt));
     for (src, via_relay, rx_ext, packet, arrival_ms) in recv_mycp {
         if !via_relay && rt.mode == COOP_MODE_HOST && rt.direct_banned_ips.contains(&src.ip()) {
             continue;
@@ -21547,14 +21548,14 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
     if local_active_now {
         rt.last_active_tx_at = Some(now);
     }
-    let rtt_now = rt.last_rtt_ms.unwrap_or(0);
     let peer_cnt = rt.peers.len();
     // Wave 10 + `v4.1.0` (`#1376` §1) LAN/Direct 60 Hz (`16 ms`) close-peer tier:
     // On `< 25 ms` LAN/Direct (`<= 4` peers, `< 50 m`), transmit at full `16 ms` (`60 Hz`, 1 pkt/frame)
     // so moving players never suffer `25 ms` vs `16.7 ms` beat-frequency stepping; WAN/far peers keep
     // distance-tiered `25/33/66/250 ms` pacing (`-87%` far bandwidth)!
-    // Leonida: and so on any line but a very slow one ([`near_at_every_frame`]).
-    let lan_fast_eligible = near_at_every_frame(rtt_now, peer_cnt);
+    // Leonida: and so to everybody, on any line ([`tells_often`]).
+    let often = tells_often();
+    let lan_fast_eligible = near_at_every_frame(peer_cnt);
     let mut nearest_peer_tier_ms: u64 = 33;
     let mut has_close_lan_direct_peer = false;
     if is_valid_world_pos(local.pos) && !rt.peers.is_empty() {
@@ -21562,12 +21563,12 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
         for p in &rt.peers {
             let is_direct_lan = p.direct_verified || rt.relay_addr.is_none();
             if !p.has_valid_pose {
-                best_ms = best_ms.min(if lan_fast_eligible && is_direct_lan { 16 } else { 33 });
+                best_ms = best_ms.min(if often || lan_fast_eligible && is_direct_lan { 16 } else { 33 });
                 continue;
             }
             let pp = if p.in_vehicle { p.interp_veh_pos } else { p.interp_pos };
             let d = dist3(local.pos, pp);
-            if lan_fast_eligible && is_direct_lan && d < always_told_within_m() {
+            if often || lan_fast_eligible && is_direct_lan && d < 50.0 {
                 has_close_lan_direct_peer = true;
                 best_ms = best_ms.min(16);
             } else {
@@ -21576,9 +21577,11 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
         }
         nearest_peer_tier_ms = best_ms;
     }
-    let crowd_floor_ms = if rtt_now >= 200 || peer_cnt >= 9 {
+    let crowd_floor_ms = if often {
+        16
+    } else if peer_cnt >= 9 {
         50
-    } else if rtt_now >= 120 || peer_cnt >= 5 {
+    } else if peer_cnt >= 5 {
         40
     } else if has_close_lan_direct_peer {
         16
@@ -21635,7 +21638,10 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
         at_rest_every_ms().max(nearest_peer_tier_ms) // Leonida.
     };
     let since_tx_ms = |prev: Instant| now.duration_since(prev).as_millis() as u64;
-    let should_tx = rt.last_tx.map_or(true, |prev| is_due(since_tx_ms(prev), tx_interval_ms, dt));
+    // (Leonida: who is behind a relay has a pace of their own, and where there is nobody else no place is numbered between.)
+    let relay_due = relay_is_due(&rt, now_ms, dt);
+    let should_tx = rt.last_tx.map_or(true, |prev| is_due(since_tx_ms(prev), tx_interval_ms, dt))
+        && (!often || discrete_changed || relay_due || rt.peers.is_empty() || rt.peers.iter().any(|p| !is_by_relay(&rt, p)));
     if should_tx && rt.socket.is_some() {
         rt.last_tx = Some(now);
         rt.last_tx_discrete_sig = discrete_sig;
@@ -21758,14 +21764,17 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
             let mut direct_addrs: Vec<SocketAddr> = Vec::with_capacity(rt.peers.len());
             for peer in &mut rt.peers {
                 let is_direct_lan = peer.direct_verified || !has_relay;
-                let tier_ms = if discrete_changed {
+                let by_relay = has_relay && !peer.direct_verified;
+                let tier_ms = if discrete_changed || often && (!by_relay || relay_due) {
                     0
+                } else if often {
+                    continue; // Leonida.
                 } else if !local_valid || !peer.has_valid_pose {
                     if lan_fast_eligible && is_direct_lan { 16 } else { 33 }
                 } else {
                     let pp = if peer.in_vehicle { peer.interp_veh_pos } else { peer.interp_pos };
                     let d = dist3(local.pos, pp);
-                    if lan_fast_eligible && is_direct_lan && d < always_told_within_m() {
+                    if lan_fast_eligible && is_direct_lan && d < 50.0 {
                         16
                     } else {
                         distance_tiered_tx_interval_ms(d)
@@ -21774,13 +21783,13 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                 if !is_due(now_ms.saturating_sub(peer.last_tx_to_peer_ms), tier_ms, dt) {
                     continue;
                 }
-                peer.last_tx_to_peer_ms = now_ms;
-                if has_relay && !peer.direct_verified {
+                if by_relay {
                     need_relay_tx = true;
                 } else if !direct_addrs.contains(&peer.addr) {
                     direct_addrs.push(peer.addr);
                 }
             }
+            note_told(&mut rt, need_relay_tx, &direct_addrs, now_ms); // Leonida.
             for addr in direct_addrs {
                 if send_udp_locked(&rt, &pkt, addr) {
                     COOP_TX_PACKETS.fetch_add(1, Ordering::Relaxed);
@@ -22366,6 +22375,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
     if let Some(status_msg) = conn_status_override {
         set_conn_status(status_msg);
     }
+    say_there_and_back(&mut rt, now_ms); // Leonida.
     if !rt.peers.is_empty() {
         crate::meter::say(crate::meter::Now {
             rtt_ms: rt.last_rtt_ms,
@@ -22413,6 +22423,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
 
 include!("../leonida_rx.rs");
 include!("../leonida_course.rs");
+include!("../leonida_ping.rs");
 include!("../leonida_truth.rs");
 include!("../leonida_beside_net.rs");
 include!("../leonida_path.rs");

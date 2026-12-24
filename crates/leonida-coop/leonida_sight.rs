@@ -117,7 +117,8 @@ pub(crate) fn leonida_far_guests() -> Option<Vec<FarGuest>> {
 pub(crate) fn leonida_line() -> Option<crate::hook::LineNow> {
     let rt = COOP_RUNTIME.try_lock().ok()?;
     let of = |n: fn(&RemotePeer) -> u32| rt.peers.iter().map(|p| u64::from(n(p))).sum();
-    Some(crate::hook::LineNow { rtt_ms: rt.last_rtt_ms, came: of(|p| p.rx_expected), lost: of(|p| p.rx_lost), guests_say: guests_say_it_is_full(&rt, coop_now_ms()) })
+    // (A way that got longer is no full line: nothing is sent less often for it, `leonida_ping.rs`.)
+    Some(crate::hook::LineNow { rtt_ms: None, came: of(|p| p.rx_expected), lost: of(|p| p.rx_lost), guests_say: guests_say_it_is_full(&rt, coop_now_ms()) })
 }
 
 /// Who is reached through the relay alone, for a host.

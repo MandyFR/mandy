@@ -18,6 +18,8 @@ struct Ways {
     said: Option<(u32, u32)>,
     /// When they were last asked for the time.
     asked_ms: u64,
+    /// How often this player's place went to them since the log had it (`leonida_ping.rs`).
+    told: u32,
 }
 
 /// Asked so often until this many answers came, and then once in so long.
@@ -382,15 +384,16 @@ fn hear_the_time(rt: &mut CoopRuntime, heard: &TimePacket, came_ms: u64) {
     }
 }
 
-/// Whether who is within fifty metres is told this player's place at every frame, as far as the line goes: with four others
-/// at most. How long a word takes says nothing of how many may be sent, and 60 places a second are 13 kB. It was so below
-/// 25 ms alone, and a line of 24 to 26 ms had 60 a second or 30, from one second to the next. From 120 ms on the engine
-/// sends less by itself.
-fn near_at_every_frame(rtt_ms: u32, others: usize) -> bool {
-    rtt_ms < 120 && others <= 4
+/// Whether who is within fifty metres is told this player's place at every frame with `LEONIDA_ONLINE_OFTEN=0`: with four
+/// others at most, who are reached straight. How long a word takes says nothing of how many may be sent, and 60 places a second
+/// are 13 kB: it was so below 25 ms alone, and then below 120.
+fn near_at_every_frame(others: usize) -> bool {
+    others <= 4
 }
 
-/// `LEONIDA_ONLINE_OFTEN=0`: a player's place is said more seldom from 50 m on, and ten times a second at rest, as before.
+/// A player's place is said to everybody at every picture, however far they are, however many, and however long a word takes to
+/// them; through a relay forty times a second ([`BY_RELAY_EVERY_MS`]). `LEONIDA_ONLINE_OFTEN=0`: more seldom from 50 m on and to
+/// five others, and ten times a second at rest, as before.
 fn tells_often() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -400,11 +403,6 @@ fn tells_often() -> bool {
         }
         !off
     })
-}
-
-/// Who is nearer than this is told at every picture ([`near_at_every_frame`]): wherever this player is drawn at theirs.
-fn always_told_within_m() -> f32 {
-    if tells_often() { 300.0 } else { 50.0 }
 }
 
 /// How often a place is said while nothing of it changes: whoever sets off is known to do so by the next word.
