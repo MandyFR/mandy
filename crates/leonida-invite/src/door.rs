@@ -13,7 +13,7 @@ use std::sync::mpsc::{Receiver, channel};
 
 use crate::crypto::{About, Agreed, COOKIE, Came, Cookies, EPOCH, Half, PROOF, RoomKey, SALT};
 use crate::crypto::{SEALED, SHARE, Secret, Strong, Voice, random};
-use crate::limits::{Limits, Source};
+use crate::limits::{Limits, Source, Who};
 use crate::wire::{
     BACK, ECHO, Packet, SEALED_HEAD, Say, another, is_sealed, number, opened, to_seal,
 };
@@ -803,6 +803,14 @@ impl Door {
         }
     }
 
+    /// Which of those who share a source.
+    fn who(way: Way, id: u32) -> Who {
+        match way {
+            Way::Straight(at) => (id, at.port()),
+            Way::Relay(_) => (id, 0),
+        }
+    }
+
     /// The host's side: a guest knocks, or begins an exchange.
     fn opened(
         &mut self,
@@ -836,7 +844,7 @@ impl Door {
             return;
         }
         let source = self.source(way);
-        if !self.limits.may_try(source, now_ms) {
+        if !self.limits.may_try(source, Self::who(way, from), now_ms) {
             return;
         }
         let about = About {
@@ -889,7 +897,8 @@ impl Door {
         let trial = self.trials.remove(n);
         if trial.welcome.is_none() {
             let source = self.source(trial.way);
-            self.limits.failed(source, now_ms);
+            let who = Self::who(trial.way, trial.id);
+            self.limits.failed(source, who, now_ms);
         }
     }
 
@@ -960,7 +969,8 @@ impl Door {
         let source = self.source(way);
         if !self.trials[n].agreed.is_guest(&proof, &epoch) {
             self.trials.remove(n);
-            self.limits.failed(source, now_ms);
+            let who = Self::who(way, from);
+            self.limits.failed(source, who, now_ms);
             self.send(
                 way,
                 from,
