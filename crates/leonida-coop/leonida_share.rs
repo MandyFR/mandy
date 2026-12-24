@@ -296,7 +296,10 @@ fn paint_copies(base: u64, rvas: &RvaTable) {
         if w.waited > PAINT_GIVEN_UP || !still_stands(base, rvas, w.entity, w.number) {
             return false;
         }
-        let now = w.waited >= PAINT_WAITS && takes_paint(base, rvas, w.number);
+        if was_taken(rvas, w.entity) {
+            return false;
+        }
+        let now = w.waited >= PAINT_WAITS && takes_paint(base, rvas, w.number) && friends_parts(base, rvas, w.entity) == FriendsParts::GoOn;
         if now {
             ready.push((w.entity, w.colours));
         }
@@ -471,7 +474,15 @@ mod leonida_paint_tests {
         t.table.fn_get_veh_mod_comp = of(part_of as *const ());
         t.table.fn_veh_add_mod_item_native = of(put_on as *const ());
         t.table.fn_get_script_handle_for_entity = of(handle_of as *const ());
+        // (What gives a copy back what it had: `leonida_taken.rs`.)
+        for key in [&PART_OF, &super::PUT_ON, &TAKE_OFF, &SET_KIT, &SET_COMBO, &PAINT_ANEW] {
+            t.table.leonida_set_rva(key.name, of(part_of as *const ()));
+        }
         let car = t.make(Kind::Vehicle, [100.0, 100.0, 20.0]);
+        note_made(&t.table, car);
+        let part = Box::leak(Box::new([0u64; 0xA0]));
+        part[1] = car;
+        let part = part.as_ptr() as u64;
         let model = read_ped_model_hash64(car).unwrap_or(0);
         let known = |list: Option<(u8, Vec<(u32, u8, u8, u8)>)>| {
             let mut all = VEH_PAINT_ITEM_CACHE.lock().unwrap_or_else(|e| e.into_inner());
@@ -493,9 +504,15 @@ mod leonida_paint_tests {
         paint_later(car, entity_number(&t.table, car), &thing);
         (0..40).for_each(|_| paint_copies(BASE, &t.table));
         assert_eq!(put(), [0, 0], "it waits");
-        PART.store(0x5_0000, Ordering::SeqCst);
+        PART.store(part, Ordering::SeqCst);
         (0..3).for_each(|_| paint_copies(BASE, &t.table));
         assert_eq!(put(), [0, 1], "once");
+        // This player took it before it had its colour: it keeps the one this game gave it.
+        copies_here().get_mut(&car).unwrap().taken = true;
+        paint_later(car, entity_number(&t.table, car), &thing);
+        (0..40).for_each(|_| paint_copies(BASE, &t.table));
+        assert!(put() == [0, 1] && COPIES_TO_PAINT.lock().unwrap().is_empty());
+        copies_here().clear();
 
         // One that goes meanwhile, or never gets the part, is let be.
         PART.store(0, Ordering::SeqCst);

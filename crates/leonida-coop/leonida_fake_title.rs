@@ -1193,6 +1193,8 @@ pub(crate) mod fake_title {
         *HANGS_ON.lock().unwrap_or_else(|e| e.into_inner()) = (0, 0);
         // What another test left of the engine's own notes.
         MADE_HERE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        COPIES_HERE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        GIVES_PARTS_BACK.store(false, Ordering::SeqCst);
         ASKED_AWAY.lock().unwrap_or_else(|e| e.into_inner()).clear();
         // (By place: a car where another test had one taken away three times is kept out of sight instead.)
         ASKED.lock().unwrap_or_else(|e| e.into_inner()).clear();

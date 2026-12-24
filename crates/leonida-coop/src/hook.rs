@@ -42122,6 +42122,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     let drives = cur_veh.filter(|_| seat_idx <= 0).map(|veh| (veh, veh_pos, read_entity_velocity_direct(base, rvas, veh).unwrap_or([0.0; 3])));
     note_what_they_do(is_melee.then_some((pos, fwd)), drives, now_mono_ms);
     let my_vehicle = drives; // Leonida: for `leonida_shocks.rs`, further down.
+    step_taken(base, rvas, drives.map(|(veh, ..)| veh), ped); // Leonida.
     let last_round_ms = LAST_ROUND_MS.load(Ordering::Relaxed);
     let weapon_said = weapon_to_say(weapon_hash, in_hand, last_round_ms, now_mono_ms, rvas.weapon_unarmed_human);
     say_own_looks(base, rvas, tick, cur_veh.filter(|_| seat_idx <= 0), (weapon_hash, weapon_said), || {
@@ -46081,6 +46082,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     if peer.pending_veh_bag.is_some() {
                         crate::coop::mark_peer_veh_bag_applied(peer.peer_id, v_ptr);
                     }
+                } else if friends_parts(base, rvas, v_ptr) != FriendsParts::GoOn {
+                    // Leonida: not before it is known what the title gave it (`leonida_taken.rs`).
                 } else if let Some(ref veh_bag) = peer.pending_veh_bag {
                     if apply_remote_veh_appearance_bag(base, rvas, peer.peer_id, v_ptr, veh_bag, tick, peer_dist) {
                         crate::coop::mark_peer_veh_bag_applied(peer.peer_id, v_ptr);
@@ -46098,8 +46101,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 }
                 if peer.has_veh_rgb
                     && dressed.is_none() // Leonida.
-                    && !keeps_its_look(rvas, v_ptr) // Leonida.
                     && tick % 10 == 0
+                    && friends_parts(base, rvas, v_ptr) == FriendsParts::GoOn // Leonida.
                     && let Ok(mut applied) = COOP_PEER_APPLIED_RGB.try_lock()
                 {
                     let already = applied
@@ -57308,6 +57311,7 @@ include!("../leonida_kept_off.rs");
 include!("../leonida_whole.rs");
 include!("../leonida_pinned.rs");
 include!("../leonida_dress.rs");
+include!("../leonida_taken.rs");
 include!("../leonida_wears.rs");
 #[cfg(test)]
 include!("../leonida_fake_title.rs");
