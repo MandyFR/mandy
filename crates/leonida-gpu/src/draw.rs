@@ -29,6 +29,7 @@ pub(crate) mod constend;
 pub(crate) mod constonce;
 pub(crate) mod omdedup;
 pub(crate) mod rawviews;
+mod shiftcheck;
 mod pickedby;
 pub(crate) mod stagedmemo;
 pub(crate) mod targetviews;
@@ -550,6 +551,8 @@ pub(crate) struct State {
     constant_places: crate::host::FastMap<u32, (u64, u64)>,
     /// What [`leonida_shader::emit::USER_CONSTANT_ROWS`] reads in the stage being bound.
     constant_rows: u32,
+    /// With `LEONIDA_PACKED_SHIFTS_CHECK`, the slots the lists written name ([`shiftcheck`]).
+    shifts_written: shiftcheck::Written,
     /// With `LEONIDA_LIST_BYTE_VIEWS`, the list's views of the fed heap's
     /// bytes ([`State::view_entry`]): per view heap and record words, the
     /// single slot. They go with the singles ([`State::single`]).
@@ -967,6 +970,14 @@ impl Drop for State {
 }
 
 impl State {
+    /// The list goes to the card, its state with it (`LEONIDA_PACKED_SHIFTS_CHECK`: [`shiftcheck`]).
+    #[inline]
+    pub(crate) fn submitted(&mut self) {
+        if shiftcheck::on() {
+            self.shifts_written.sent();
+        }
+    }
+
     /// The list's submission has run (submissions are waited for): the
     /// dynamic slots its lists and root views took, and what those slots
     /// show, are given back, not kept until the title resets the list.
@@ -979,6 +990,11 @@ impl State {
         self.input_vertex = None;
         self.input_index = None;
         self.input_copies.clear();
+        // (While they are the lists'.)
+        if shiftcheck::on() {
+            self.shifts_written.sent();
+            self.shifts_written.done();
+        }
         // The staged slots its lists named may be given back.
         self.live.end();
         if self.tables_gone && self.dynamic.is_empty() {
@@ -3476,6 +3492,7 @@ impl State {
             chunk_gpus,
             constant_places,
             constant_rows,
+            shifts_written,
             byte_views,
             table_const_raw_srv,
             single_stamps,
@@ -3494,6 +3511,10 @@ impl State {
             input_copies,
             recycled_clean,
         } = self;
+        // (Before the slots it names are given back.)
+        if shiftcheck::on() {
+            shifts_written.done();
+        }
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
         }
@@ -7377,6 +7398,10 @@ impl State {
                     // scratch memory, which nothing else writes; `at` and
                     // the list's length are within it.
                     unsafe { write_words(host, &from[..p.len], to.add(at), plain) };
+                    let named = (!plain && shiftcheck::on()).then(|| from[..p.len].to_vec());
+                    if let Some(named) = named {
+                        self.shifts_written.wrote(host, &named);
+                    }
                 }
                 (p.chunk, p.offset) = (chunk, offset + at as u64 * 4);
                 if let Source::Table(table) = p.source {
@@ -7386,6 +7411,9 @@ impl State {
                 at += room(p.len);
             }
             target = chunk;
+        }
+        if !plain && shiftcheck::on() {
+            self.shifts_looked_at(host, compute, stage, &starts[..], words);
         }
         // Diagnostics: the lists' slots that show a destroyed object
         // (`crate::shows`).
@@ -7413,6 +7441,53 @@ impl State {
             made.extend(starts.iter().map(|p| (p.slot, (p.offset * 8) as u32)));
         }
         Some(host.gpu_handle(view))
+    }
+
+    /// With `LEONIDA_PACKED_SHIFTS_CHECK`: the words of the lists at `starts` that `stage` reads, as its program
+    /// takes them ([`shiftcheck`]).
+    #[cold]
+    fn shifts_looked_at(
+        &self,
+        host: &crate::descriptor::host::HostHeap,
+        compute: bool,
+        stage: &crate::pipeline::host::Stage,
+        starts: &[Placed],
+        own: &[u32],
+    ) {
+        for table in &stage.plan.tables {
+            let Some(placed) = starts.iter().find(|p| p.slot == table.slot) else { continue };
+            // (A list of the stage's own is the table's with some words of its own: the record is not looked at.)
+            let (built, words) = match placed.source {
+                Source::Table(at) => {
+                    let built = self.built_ref(compute, at);
+                    (Some(built), &built.words[..])
+                }
+                Source::Own(start) => (None, &own[start..start + placed.len]),
+            };
+            let bit = |bits: &[u64], k: usize| bits.get(k / 64).is_some_and(|w| w >> (k % 64) & 1 != 0);
+            for (k, &word) in words.iter().enumerate() {
+                let mut reads = table.constant_reads.iter().filter(|r| (r.0 / 8) as usize == k).peekable();
+                let constants = reads.peek().is_some();
+                let raw = reads.any(|r| r.2 != 0 || r.1 > leonida_shader::emit::CONSTANT_WINDOW);
+                if !bit(&table.named_bits, k) && !constants {
+                    continue;
+                }
+                let used = shiftcheck::Use {
+                    named: table.named.get(k).copied().flatten(),
+                    constants,
+                    raw,
+                    slot_alone: table.every_slot || bit(&table.slot_bits, k),
+                };
+                let of = || {
+                    let built = built?;
+                    let entry = built.at.get(k).and_then(|&n| usize::from(n).checked_sub(1));
+                    let named = entry.and_then(|n| built.entries.get(n)).is_some_and(|&e| entry_kind(e) == ResourceType::Cbv);
+                    let record = entry.and_then(|n| *built.records.get(n)?).and_then(crate::descriptor::view_from_words);
+                    Some(shiftcheck::Of { constants: named, buffer: record.map(|v| !matches!(v, View::Constant(..)) && v.is_buffer()) })
+                };
+                shiftcheck::word(host, word, of, &used, (&stage.shader.hash, table.slot, k as u32));
+            }
+        }
     }
 
     /// Makes `built` the list of the view table at `table`, descriptor
@@ -8080,6 +8155,9 @@ impl State {
         // SAFETY: room for these words of the list's scratch memory, which
         // nothing else writes.
         unsafe { write_words(host, words, to, plain) };
+        if !plain && shiftcheck::on() {
+            self.shifts_written.wrote(host, words);
+        }
         Some((chunk, offset))
     }
 

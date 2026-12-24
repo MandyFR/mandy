@@ -436,6 +436,17 @@ pub(crate) fn leonida_take_named() -> Option<(Vec<u32>, Vec<u32>)> {
     Some((last.vehicles.clone(), last.people.clone()))
 }
 
+/// Nothing is heard of the host: its list and how its things are turned are no older for that (`leonida_cut.rs`).
+fn hold_the_names(by_ms: u64) {
+    if let Some(last) = last_named().as_mut() {
+        last.at_ms += by_ms;
+    }
+    let mut leans = leans();
+    if leans.heard_ms != 0 {
+        leans.heard_ms += by_ms;
+    }
+}
+
 fn forget_named() {
     forget_street_paths();
     *leans() = Leans { heard_ms: 0, all: std::collections::BTreeMap::new() };

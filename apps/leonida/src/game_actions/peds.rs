@@ -1250,6 +1250,24 @@ fn remove(game: &Game, frame: u64) -> Result<(), String> {
     Ok(())
 }
 
+/// Those that are to go and are still being made: the reference, and the update they were first asked away in.
+static MADE_LATER: Mutex<Vec<([u64; 2], u64)>> = Mutex::new(Vec::new());
+/// The title takes an update or two. After so many it is not asked for that one any more: without its parts it must not go.
+const MADE_WITHIN: u64 = 600;
+
+fn waits_still(all: &mut Vec<([u64; 2], u64)>, ped: [u64; 2], frame: u64) -> bool {
+    all.retain(|(_, since)| frame.saturating_sub(*since) <= MADE_WITHIN);
+    if let Some(at) = all.iter().position(|(of, _)| *of == ped) {
+        let waits = frame.saturating_sub(all[at].1) < MADE_WITHIN;
+        if !waits {
+            all.swap_remove(at);
+        }
+        return waits;
+    }
+    all.push((ped, frame));
+    true
+}
+
 /// In an entity: the state it has and the one it is to have, two 16-bit numbers side by side, as the engine reads them
 /// (`States` in `leonida_updates.rs`, which says how that was seen).
 const STATES: usize = 0xC0;
@@ -1285,8 +1303,13 @@ unsafe fn destroy(game: &Game, mine: Vec<[u64; 2]>, frame: u64) -> Result<(), St
         if entity == 0 {
             continue;
         }
-        if !is_made(mem::read_u32(entity + STATES)) {
-            later.push(ped);
+        // (By its states, and by the engine's own look where it knows this title: it may not be in the world yet.)
+        if !is_made(mem::read_u32(entity + STATES)) || leonida_hle::online::is_being_made(entity) {
+            if waits_still(&mut locked(&MADE_LATER), ped, frame) {
+                later.push(ped);
+            } else {
+                log(&format!("update {frame}: NPCs: one is left where it is: the title was never done making it"));
+            }
             continue;
         }
         // SAFETY: as above.
@@ -1336,6 +1359,16 @@ pub(super) mod tests {
         let made = |asked: u32, has: u32| is_made(Some(asked << 16 | has));
         assert_eq!([made(12, 0), made(0, 0), made(3, 12), made(12, 12)], [false, false, false, true]);
         assert!(is_made(None));
+    }
+
+    #[test]
+    fn who_is_never_made_is_not_asked_for_without_end() {
+        let mut all = Vec::new();
+        let asked = (0..5_000u64).take_while(|frame| waits_still(&mut all, [7, 9], 100 + frame)).count();
+        assert_eq!((asked as u64, all.len()), (MADE_WITHIN, 0));
+        // Each by itself.
+        assert!(waits_still(&mut all, [7, 9], 9_000) && waits_still(&mut all, [8, 9], 9_599) && waits_still(&mut all, [7, 9], 9_599));
+        assert!(!waits_still(&mut all, [7, 9], 9_600) && waits_still(&mut all, [8, 9], 9_600));
     }
 
     /// Held by the tests that have the title make something: there is one list of it.

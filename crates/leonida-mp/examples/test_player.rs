@@ -75,6 +75,8 @@ use player::Player;
 
 /// Between two states of a player: 30 a second.
 const STATE_INTERVAL: Duration = Duration::from_millis(33);
+/// A host is met within this, as a rule; the scenarios are as long as they are for that.
+const MEETS_WITHIN: Duration = Duration::from_secs(1);
 /// The host's lobby holds eight, itself included.
 const MAX_PLAYERS: usize = 7;
 /// What the state packet keeps of a name.
@@ -161,6 +163,10 @@ Faux joueur de test pour le multijoueur.
   --ping N            mauvaise ligne, aussi avec --heberge : N ms aller et retour de plus,
   --gigue N           jusqu'à N ms de plus par paquet, qui peuvent se doubler,
   --perte N           et N paquets sur cent qui n'arrivent jamais
+  --coupe N           ligne coupée dans les deux sens pendant N s (60 au plus), après 30 s entière, et ainsi de
+                      suite ; dit quand. Avec --heberge et 15 : la rue de l'hôte doit rester là, arrêtée, sans
+                      rien qui disparaisse, et repartir sans doublon. Avec 25 : l'hôte est cru parti après 20 s, et
+                      les rues de l'invité reviennent aussitôt
   --objet 0xCLE       modèle de l'objet du scénario objets, par sa clé de 64 bits ; sans elle, celui
                       du premier objet que l'hôte partage
   --tenue NOM         hote : porte ce que porte l'hôte, et prend son personnage ; nue : ne porte rien.
@@ -446,6 +452,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
             "--ping" => line.ping_ms = number(&arg, &value()?, 0, 2_000)?,
             "--gigue" => line.jitter_ms = number(&arg, &value()?, 0, 1_000)?,
             "--perte" => line.loss_pct = number(&arg, &value()?, 0, 90)?,
+            "--coupe" => line.cut_s = number(&arg, &value()?, 1, 60)?,
             "--name" => {
                 name = value()?.trim().to_owned();
                 if name.is_empty() {
@@ -630,6 +637,12 @@ pub fn run(config: &Config, print: bool) -> std::io::Result<Vec<Player>> {
         .collect::<std::io::Result<Vec<_>>>()?;
     let start = Instant::now();
     let length = Duration::from_secs(config.seconds);
+    // (What they do goes by the time since they met the host: where that took long, its end was cut off - the last word of a
+    // scenario, that it gets out, that it takes back what it gave.)
+    let ends = |players: &[Player]| {
+        let met = players.iter().filter_map(Player::met_at).max();
+        met.map_or(start + length, |met| (start + length).max(met + length - MEETS_WITHIN))
+    };
     let mut next_state = start;
     let mut next_line = start + Duration::from_secs(1);
     loop {
@@ -665,7 +678,7 @@ pub fn run(config: &Config, print: bool) -> std::io::Result<Vec<Player>> {
                 }
             }
         }
-        if now.duration_since(start) >= length || players.iter().all(Player::is_out) {
+        if now >= ends(&players) || players.iter().all(Player::is_out) {
             break;
         }
         std::thread::sleep(Duration::from_millis(3));
@@ -863,7 +876,9 @@ mod tests {
             panic!("a host must be read");
         };
         assert_eq!((h.port, h.seconds, h.frames), (HOSTING_PORT, 300, 28));
-        assert_eq!(h.line, Quality { ping_ms: 80, jitter_ms: 20, loss_pct: 2 });
+        assert_eq!(h.line, Quality { ping_ms: 80, jitter_ms: 20, loss_pct: 2, cut_s: 0 });
+        let Ok(Command::Host(cut)) = parse("--heberge 4htqxb7p --coupe 15") else { panic!("a cut must be read") };
+        assert_eq!(cut.line.cut_s, 15);
         assert_eq!(hosts::invitation(h.port, &h.secret), "127.0.0.1:7790#4HTQ-XB7P");
         assert_eq!(h.jumps, None);
         let Ok(Command::Host(j)) = parse("--heberge 4htqxb7p --sauts 30 --vers -1334.2,819.0,4.2 --separes 12") else {

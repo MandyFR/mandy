@@ -666,6 +666,7 @@ fn burst_with(peer: u32, at: [f32; 3], held: u32) -> u32 {
 /// The session is over.
 fn forget_thrown(base: u64, rvas: &RvaTable) {
     PICTURED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    forget_who_is_without();
     let Some(things) = thrown_things().take() else { return };
     for (_, object, number) in things.pictures() {
         if entity_number(rvas, object) == number {
@@ -844,13 +845,13 @@ mod leonida_thrown_tests {
         assert_eq!(plays(3_450, 5_000, nothing, false, 3_450), 0, "once");
     }
 
-    const BOTTLE: u32 = 0xB077;
-    const PISTOL: u32 = 0x6370;
+    pub(super) const BOTTLE: u32 = 0xB077;
+    pub(super) const PISTOL: u32 = 0x6370;
     /// What shoots smoke.
     const SMOKE_GUN: u32 = 0x5304;
 
     /// A table with these three weapons in it: the title's group of each, and the kind of its harm.
-    fn with_weapons(table: &RvaTable) -> RvaTable {
+    pub(super) fn with_weapons(table: &RvaTable) -> RvaTable {
         const THROWN: u32 = 0x5C4C_5883;
         static ALL: OnceLock<[usize; 3]> = OnceLock::new();
         extern "system" fn info(hash: u32) -> u64 {

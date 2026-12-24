@@ -4896,13 +4896,16 @@ fn call_damage_proof(base: u64, rvas: &RvaTable, entity: u64, enable: bool) -> u
         && rvas.fn_get_damage_proof_comp != 0
         && rvas.fn_get_or_create_damage_proof_comp != 0
     {
-        let comp = if enable {
-            // SAFETY: verified 1-arg `GetOrCreateDamageProofComp(CEntity*) -> CDamageProofComponent*`.
-            let get_or_create: extern "system" fn(u64) -> u64 = unsafe {
-                std::mem::transmute((base + rvas.fn_get_or_create_damage_proof_comp) as usize)
-            };
-            get_or_create(entity)
-        } else {
+        // Leonida: once the title is done making it, and by the one place that has the part made (`leonida_whole.rs`).
+        let harms = GOD_PROOF_FLAGS.iter().fold(0u32, |bits, flag| bits | 1 << flag);
+        if enable {
+            return set_harm(base, rvas, entity, harms, true);
+        }
+        let comp = {
+            if ANY_DONE_LATER.load(Ordering::Acquire) && matches!(when(base, rvas, entity), When::Later) {
+                do_later(rvas, entity, Later::Harm { bits: harms, on: false });
+                return 0;
+            }
             let Some(ent_id) = trainer::safe_read::<u32>((entity + rvas.ped_entity_id) as usize)
             else {
                 return 0;
@@ -6981,17 +6984,16 @@ pub(crate) fn read_entity_mat34_scale_w(ent: u64) -> [f32; 3] {
     [read_w(0x4c), read_w(0x5c), read_w(0x6c)]
 }
 
-fn teleport_entity_native(
+/// (Leonida: by [`teleport_entity_native`], in `leonida_whole.rs`, that looks whether the title is done making it.)
+fn teleport_whole(
     base: u64,
     rvas: &RvaTable,
-    ent: u64,
+    whole: Whole,
     pos: [f32; 3],
     basis_override: Option<([f32; 3], [f32; 3])>,
     reset_vel: bool,
 ) -> bool {
-    if ent < 0x10000 || !pos.iter().all(|v| v.is_finite() && v.abs() < 100_000.0) {
-        return false;
-    }
+    let ent = whole.entity();
     let Some((orig_r, orig_f, orig_u, orig_pos)) = trainer::read_entity_basis_and_pos(ent, rvas) else {
         return false;
     };
@@ -23333,19 +23335,11 @@ fn arm_teleport_fall_shield_ms(base: u64, rvas: &RvaTable, ped: u64, duration_ms
     }
     let mut existing_mask = 0u32;
     if rvas.fn_get_or_create_damage_proof_comp != 0 && rvas.fn_set_damage_proof_comp_flag != 0 {
-        let get_or_create: extern "system" fn(u64) -> u64 = unsafe {
-            std::mem::transmute((base + rvas.fn_get_or_create_damage_proof_comp) as usize)
-        };
-        let comp = get_or_create(ped);
-        if comp > 0x10000 {
-            if !already_shielding_this_ped {
-                existing_mask = trainer::safe_read::<u32>((comp + 0x10) as usize).unwrap_or(0);
-            }
-            let set_flag: extern "system" fn(u64, u32, u8) =
-                unsafe { std::mem::transmute((base + rvas.fn_set_damage_proof_comp_flag) as usize) };
-            set_flag(comp, 2, 1); // DPF_NotDamagedByCollisions
-            set_flag(comp, 4, 1); // DPF_NotDamagedByAnything (restored cleanly on expiry!)
+        if !already_shielding_this_ped {
+            existing_mask = proofs_of(base, rvas, number).and_then(|comp| trainer::safe_read::<u32>((comp + 0x10) as usize)).unwrap_or(0);
         }
+        // DPF_NotDamagedByCollisions, and DPF_NotDamagedByAnything (restored cleanly on expiry!)
+        set_harm(base, rvas, ped, 1 << 2 | 1 << 4, true); // Leonida: (`leonida_whole.rs`).
     } else if rvas.fn_set_entity_damage_proof != 0 {
         let set_dp: extern "system" fn(u64, u32, u8) =
             unsafe { std::mem::transmute((base + rvas.fn_set_entity_damage_proof) as usize) };
@@ -24313,12 +24307,12 @@ fn apply_entity_fireproof_native(base: u64, rvas: &RvaTable, ent: u64, fireproof
     if ent <= 0x10000 || rvas.fn_set_damage_proof_comp_flag == 0 {
         return;
     }
-    let comp = if fireproof && rvas.fn_get_or_create_damage_proof_comp != 0 {
-        let get_or_create: extern "system" fn(u64) -> u64 = unsafe {
-            std::mem::transmute((base + rvas.fn_get_or_create_damage_proof_comp) as usize)
-        };
-        get_or_create(ent)
-    } else if rvas.fn_get_damage_proof_comp != 0
+    // Leonida: (`leonida_whole.rs`).
+    if fireproof && rvas.fn_get_or_create_damage_proof_comp != 0 {
+        set_harm(base, rvas, ent, 1 << 1, true);
+        return;
+    }
+    let comp = if rvas.fn_get_damage_proof_comp != 0
         && let Some(eid) = trainer::safe_read::<u32>((ent + rvas.ped_entity_id) as usize)
         && eid != 0
     {
@@ -44960,6 +44954,9 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         // Leonida: and the one they carry and do not hold.
         if !cutscene_paused && !peer.is_dead && peer.weapon_hash == applied_wep {
             carries_on_their_back(base, rvas, peer.peer_id, p_ptr, applied_wep);
+            // And another thing to throw, once theirs is thrown (`leonida_another.rs`).
+            let stands = !peer.in_vehicle && peer.action_flags & crate::coop::ACT_RAGDOLL == 0;
+            another_to_throw(base, rvas, (peer.peer_id, p_ptr), applied_wep, stands, now_mono_ms);
         }
 
         // Snapshot freshly spawned/equipped peer state for post-loop gunshot dispatch (`P1-3`).
@@ -47653,6 +47650,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     let max_ws_slots = (max_ws_vehs + max_ws_peds).max(16);
     // Leonida: what is on the host's last list stays, and what is not goes.
     if let Ok(mut ws) = COOP_WORLD_SYNC_ENTS.try_lock() {
+        hold_what_is_not_heard_of(&mut ws, crate::coop::leonida_held_by_ms());
         keep_what_is_named(&mut ws, now_ws);
         keep_the_pinned(&mut ws, now_ws, now_mono_ms);
         dress_the_hosts_cars(base, rvas, &ws, pos, [local_veh, last_local_veh_opt.map_or(0, |(p, _)| p)]);
@@ -57225,6 +57223,7 @@ include!("../leonida_shots.rs");
 include!("../leonida_blasts.rs");
 include!("../leonida_air.rs");
 include!("../leonida_thrown.rs");
+include!("../leonida_another.rs");
 include!("../leonida_flames.rs");
 include!("../leonida_alight.rs");
 include!("../leonida_smoke.rs");
@@ -57249,6 +57248,7 @@ include!("../leonida_deeds.rs");
 include!("../leonida_parked.rs");
 include!("../leonida_handles.rs");
 include!("../leonida_far.rs");
+include!("../leonida_back.rs");
 include!("../leonida_eye.rs");
 include!("../leonida_teller.rs");
 include!("../leonida_all.rs");

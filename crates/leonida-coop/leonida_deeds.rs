@@ -156,25 +156,13 @@ fn keep_street_thing(base: u64, rvas: &RvaTable, entity: u64, burns: bool, playe
     if known.is_some_and(|comp| has(comp) == wants) {
         return;
     }
-    // SAFETY: the title's own two calls, as `call_damage_proof` makes them.
-    let (make, set): (extern "system" fn(u64) -> u64, extern "system" fn(u64, u32, u8)) = unsafe {
-        (
-            std::mem::transmute((base + rvas.fn_get_or_create_damage_proof_comp) as usize),
-            std::mem::transmute((base + rvas.fn_set_damage_proof_comp_flag) as usize),
-        )
-    };
-    let comp = known.unwrap_or_else(|| {
+    if known.is_none() {
         let mut kept = KEPT_FROM_HARM.lock().unwrap_or_else(|e| e.into_inner());
         kept.retain(|k| k.0 != entity && entity_number(rvas, k.0) == k.1);
         kept.push((entity, entity_number(rvas, entity)));
-        make(entity)
-    });
-    if comp <= 0x10000 {
-        return;
     }
-    for bit in (0..32).filter(|bit| STREET_PROOFS & (1 << bit) != 0) {
-        set(comp, bit, u8::from(wants & (1 << bit) != 0));
-    }
+    set_harm(base, rvas, entity, wants, true);
+    set_harm(base, rvas, entity, STREET_PROOFS & !wants, false);
 }
 
 /// The player took it: flames and explosions harm it again, as they do any vehicle of theirs.

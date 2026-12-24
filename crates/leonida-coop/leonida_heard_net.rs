@@ -16,6 +16,8 @@ const HEARD_GOOD_MS: u64 = 4_000;
 /// best: half as late again, and so many milliseconds.
 const LOST_ONE_IN: u32 = 25;
 const LATER_BY: (f32, f32) = (1.5, 40.0);
+/// So many packets that did not come, more than half of all, and what is said a few times only may be among them.
+const MISSED: u32 = 20;
 
 /// A guest's count, and when a packet came and when it was said last.
 #[derive(Debug, Default)]
@@ -90,12 +92,14 @@ impl GuestHears {
         }
     }
 
-    fn hears(&mut self, heard: HeardPacket, now_ms: u64) {
+    /// Whether most of what went to them since their word before did not come, and that was more than a hitch of the line.
+    fn hears(&mut self, heard: HeardPacket, now_ms: u64) -> bool {
         if self.last.is_some_and(|(last, ..)| (heard.newest_ms.wrapping_sub(last.newest_ms) as i32) < 0) {
-            return;
+            return false;
         }
         let by_then = self.sent.iter().rev().find(|s| s.0.wrapping_sub(heard.newest_ms) as i32 <= 0).map(|s| s.1);
-        let Some(by_then) = by_then else { return };
+        let Some(by_then) = by_then else { return false };
+        self.lately = (0, 0);
         if let Some((last, sent, _)) = self.last {
             // (Fewer than before: they count anew.)
             let (sent, came) = (by_then.wrapping_sub(sent), heard.came.wrapping_sub(last.came));
@@ -104,6 +108,7 @@ impl GuestHears {
         let late = f32::from(heard.late_ms);
         self.best_late_ms = if self.best_late_ms == 0.0 { late } else { (self.best_late_ms * 1.01 + 0.1).min(late) };
         self.last = Some((heard, by_then, now_ms));
+        self.lately.1 >= MISSED && self.lately.1 * 2 > self.lately.0
     }
 
     /// Whether what goes to them fills the line. `None`: they do not say.
@@ -142,7 +147,12 @@ fn note_sent(guest: u32, at_ms: u32, packets: usize) {
 fn hear_heard(rt: &CoopRuntime, heard: HeardPacket, now_ms: u64) {
     let mut all = guests_hear();
     all.retain(|g| rt.peers.iter().any(|p| p.peer_id == g.guest));
-    all.iter_mut().filter(|g| g.guest == heard.peer_id).for_each(|g| g.hears(heard, now_ms));
+    let guest = heard.peer_id;
+    let missed = all.iter_mut().find(|g| g.guest == guest).is_some_and(|g| g.hears(heard, now_ms));
+    drop(all);
+    if missed {
+        note_they_missed_it(guest);
+    }
 }
 
 /// By the guests' own words, whether the host's line is full: `None` if one of them says nothing of it.
@@ -200,7 +210,20 @@ mod leonida_heard_tests {
         // One in a hundred is no full line; and all come later and later when it is, though none is lost.
         assert_eq!(run(|i| i % 100 == 3, |_| 20).0, 0);
         assert!(run(|_| false, |picture| 20 + (picture / 3) as u16).0 >= 10);
+        // The way to them is cut for three seconds, and they are heard all along: they missed it, once.
+        let (mut g, mut came, mut missed) = (GuestHears { guest: 9, ..GuestHears::default() }, 0u32, 0);
+        for picture in 0..400u32 {
+            let at_ms = 5_000 + picture * 33;
+            g.sends(at_ms, 2);
+            let cut = (100..190).contains(&picture);
+            came += if cut { 0 } else { 2 };
+            if picture % 30 == 29 && !cut {
+                missed += u32::from(g.hears(HeardPacket { peer_id: 9, came, newest_ms: at_ms, late_ms: 20, drawn_ms: 0 }, u64::from(at_ms)));
+            }
+        }
+        assert_eq!(missed, 1);
         // They went silent: it is not known any more.
+        let (_, g) = run(|_| false, |_| 20);
         assert_eq!(g.is_full(600 * 33 + HEARD_GOOD_MS), None);
     }
 }

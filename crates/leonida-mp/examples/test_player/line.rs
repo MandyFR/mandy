@@ -1,5 +1,5 @@
 //! A bad line between this pretend player and the game, for a game that runs on the same PC: what a
-//! packet takes to get there, by how much that varies, and how many never come.
+//! packet takes to get there, by how much that varies, and how many never come; and a line that is cut for a while.
 
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
@@ -11,7 +11,12 @@ pub struct Quality {
     pub ping_ms: u32,
     pub jitter_ms: u32,
     pub loss_pct: u32,
+    /// Cut both ways for so long, in seconds, once in every [`WHOLE_S`] and that; 0: never.
+    pub cut_s: u32,
 }
+
+/// So long the line is whole before it is cut, and between two cuts.
+pub const WHOLE_S: u32 = 30;
 
 /// A packet on its way: when it is there, from or to where.
 type Late = (Instant, SocketAddr, Vec<u8>);
@@ -22,6 +27,8 @@ pub struct Line {
     dice: u64,
     out: Vec<Late>,
     here: Vec<Late>,
+    began: Instant,
+    was_cut: bool,
 }
 
 impl Line {
@@ -32,7 +39,20 @@ impl Line {
             dice: 0x9E37_79B9_7F4A_7C15,
             out: Vec::new(),
             here: Vec::new(),
+            began: Instant::now(),
+            was_cut: false,
         }
+    }
+
+    pub fn is_cut(&self, now: Instant) -> bool {
+        let every = WHOLE_S + self.quality.cut_s;
+        self.quality.cut_s > 0 && now.saturating_duration_since(self.began).as_secs_f32() % every as f32 >= WHOLE_S as f32
+    }
+
+    /// That it is cut, or whole again, once.
+    pub fn changed(&mut self, now: Instant) -> Option<bool> {
+        let is = self.is_cut(now);
+        (std::mem::replace(&mut self.was_cut, is) != is).then_some(is)
     }
 
     /// The same numbers at every start.
@@ -46,7 +66,7 @@ impl Line {
     /// When a packet that leaves now is there; `None`: never.
     fn arrives(&mut self, now: Instant) -> Option<Instant> {
         let q = self.quality;
-        if self.dice(100) < q.loss_pct {
+        if self.is_cut(now) || self.dice(100) < q.loss_pct {
             return None;
         }
         let ms = q.ping_ms / 2
@@ -120,6 +140,23 @@ mod tests {
     use std::net::Ipv4Addr;
 
     #[test]
+    fn a_line_is_cut_and_whole_again() {
+        let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut line = Line::new(sock, Quality { cut_s: 15, ..Quality::default() });
+        let at = |s: f32| line.began + Duration::from_secs_f32(s);
+        let times = [1.0, 29.0, 31.0, 44.0, 46.0, 74.0, 76.0].map(at);
+        let there = SocketAddr::from((Ipv4Addr::LOCALHOST, 9));
+        let mut arrives = Vec::new();
+        for now in times {
+            arrives.push(line.arrives(now).is_some());
+            assert_eq!(line.is_cut(now), !arrives[arrives.len() - 1]);
+            let _ = line.send_to(&[1], there, now);
+        }
+        assert_eq!(arrives, [true, true, false, false, true, true, false]);
+        assert_eq!([times[1], times[2], times[3], times[4]].map(|now| line.changed(now)), [None, Some(true), None, Some(false)]);
+    }
+
+    #[test]
     fn a_bad_line_delays_mixes_and_loses() {
         let sock = || {
             let s = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -132,6 +169,7 @@ mod tests {
             ping_ms: 100,
             jitter_ms: 40,
             loss_pct: 10,
+            cut_s: 0,
         };
         let (mut line, now) = (Line::new(sock(), quality), Instant::now());
         for i in 0..200u8 {
