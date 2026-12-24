@@ -135,13 +135,17 @@ fn show_own_streets(base: u64, rvas: &RvaTable) {
     cars_park_again(base, rvas);
     ASKED.lock().unwrap_or_else(|e| e.into_inner()).clear();
     SEEN.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    let hidden = std::mem::take(&mut *OUT_OF_SIGHT.lock().unwrap_or_else(|e| e.into_inner()));
-    let there = |h: &(u64, u32)| {
-        still_stands(base, rvas, h.0, h.1) && can_go_out_of_sight(base, rvas, h.0)
-    };
-    for (entity, _) in hidden.into_iter().filter(there) {
-        set_in_sight(base, rvas, entity, true);
-    }
+    show_what_was_hidden(base, rvas);
+}
+
+/// Those that cannot be shown right now are at an update after this (`leonida_rails.rs`).
+fn show_what_was_hidden(base: u64, rvas: &RvaTable) {
+    let mut hidden = std::mem::take(&mut *OUT_OF_SIGHT.lock().unwrap_or_else(|e| e.into_inner()));
+    hidden.retain(|h| still_stands(base, rvas, h.0, h.1));
+    let (now, later): (Vec<_>, Vec<_>) = hidden.into_iter().partition(|h| can_go_out_of_sight(base, rvas, h.0));
+    now.iter().for_each(|h| set_in_sight(base, rvas, h.0, true));
+    stays_unseen(!later.is_empty());
+    OUT_OF_SIGHT.lock().unwrap_or_else(|e| e.into_inner()).extend(later);
 }
 
 // ---- The cars that are left ----

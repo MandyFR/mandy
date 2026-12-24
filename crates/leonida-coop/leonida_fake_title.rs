@@ -1194,6 +1194,8 @@ pub(crate) mod fake_title {
         // What another test left of the engine's own notes.
         MADE_HERE.lock().unwrap_or_else(|e| e.into_inner()).clear();
         ASKED_AWAY.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        // (By place: a car where another test had one taken away three times is kept out of sight instead.)
+        ASKED.lock().unwrap_or_else(|e| e.into_inner()).clear();
         LOOSE.lock().unwrap_or_else(|e| e.into_inner()).clear();
         SEEN.lock().unwrap_or_else(|e| e.into_inner()).clear();
         LENT.lock().unwrap_or_else(|e| e.into_inner()).clear();

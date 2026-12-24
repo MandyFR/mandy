@@ -245,6 +245,11 @@ impl PeopleHeld {
     }
 }
 
+/// Whether it was seen that people made here take a place each among what scripts hold.
+fn people_take_places() -> bool {
+    PEOPLE_HELD.lock().unwrap_or_else(|e| e.into_inner()).said
+}
+
 /// What is held back: what is far, for the title's tables, and all there is, for what scripts hold; of vehicles and people.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct HeldBack {
@@ -313,7 +318,9 @@ fn let_go_of_the_far(
     };
     let mut gone = Vec::new();
     for which in 0..2 {
-        let over = (taken[which].saturating_sub(TABLE_FULL[which]) as usize).min(TABLE_GOES);
+        // (And people for what scripts hold, if they are seen to take places there.)
+        let held = if which == 1 && people_take_places() { held_now(base, rvas).saturating_sub(HELD_FULL[0]) } else { 0 };
+        let over = (taken[which].saturating_sub(TABLE_FULL[which]).max(held) as usize).min(TABLE_GOES);
         if over == 0 {
             continue;
         }
@@ -953,6 +960,29 @@ mod leonida_all_tests {
         assert_eq!(look(551), (1, vec![4]), "the boat");
         assert_eq!(look(552), (2, vec![1, 2, 4]), "then the farthest");
         assert_eq!(look(690), (1, vec![1, 2, 3, 4]), "and nothing else, however many there are");
+    }
+
+    /// The title's own mission takes places among what scripts hold, and the title ends when there is none left: people of the
+    /// host's who stand far off go, once it was seen that they take a place each.
+    #[test]
+    fn people_make_room_among_what_scripts_hold() {
+        let mut t = title();
+        t.has_what_scripts_hold();
+        let person = |i: u32| {
+            let x = 50.0 + 20.0 * i as f32;
+            slot(i + 1, false, t.make(Kind::Ped, [HOST[0] + x, HOST[1], HOST[2]]), x)
+        };
+        let mut slots: Vec<CoopWorldSyncSlot> = (0..8).map(person).collect();
+        let mut look = |held: u32| {
+            fake_title::set_held_by_scripts(held);
+            let_go_of_the_far(BASE, &t.table, &mut slots, &[], [0; 2], HOST).len()
+        };
+        let before = look(350);
+        PEOPLE_HELD.lock().unwrap().said = true;
+        let gone = [340, 342, 390].map(&mut look);
+        PEOPLE_HELD.lock().unwrap().said = false;
+        assert_eq!((before, gone), (0, [0, 2, 5]));
+        assert!(slots[0].ent_ptr != 0, "never one who is near");
     }
 
     /// The room a guest says is what its real table leaves, theirs and the title's together never over 550 and 450.

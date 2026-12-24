@@ -44,7 +44,7 @@ const LOOKED_AGAIN_AT_ONCE: usize = 2;
 /// One that was looked at in vain so often comes after the others.
 const IN_VAIN: u32 = 8;
 /// What was asked for is asked for again after this.
-const ASKED_AGAIN_MS: u64 = 500;
+const LOOK_ASKED_AGAIN_MS: u64 = 500;
 /// The title takes this long at the most for what is asked of it; what is not on then is asked for again, so many times.
 const PUT_ON_WITHIN_MS: u64 = 1_500;
 const PUT_ON_TIMES: u8 = 3;
@@ -506,7 +506,7 @@ fn waits_for_its_look(base: u64, rvas: &RvaTable, veh: u64) {
 impl Wardrobe {
     /// Asks for what was not heard, the nearest first, whether it is made here yet or not.
     fn ask(&mut self, slots: &[CoopWorldSyncSlot], player: [f32; 3], now_ms: u64) {
-        let was_asked = |id: u32| self.asked.get(&id).is_some_and(|ms| now_ms.saturating_sub(*ms) < ASKED_AGAIN_MS);
+        let was_asked = |id: u32| self.asked.get(&id).is_some_and(|ms| now_ms.saturating_sub(*ms) < LOOK_ASKED_AGAIN_MS);
         let mut unsaid: Vec<(f32, u32)> = slots
             .iter()
             .filter(|s| s.is_veh && !s.is_mission && !was_asked(s.net_id) && crate::coop::leonida_look_of_car(s.net_id).is_none())
@@ -516,7 +516,7 @@ impl Wardrobe {
             return;
         }
         unsaid.sort_by(|a, b| a.0.total_cmp(&b.0));
-        self.asked.retain(|_, ms| now_ms.saturating_sub(*ms) < ASKED_AGAIN_MS);
+        self.asked.retain(|_, ms| now_ms.saturating_sub(*ms) < LOOK_ASKED_AGAIN_MS);
         self.asked.extend(unsaid.iter().map(|one| (one.1, now_ms)));
         crate::coop::leonida_ask_looks(unsaid.into_iter().map(|one| one.1));
     }
@@ -1231,7 +1231,10 @@ mod leonida_dress_tests {
             step_fresh(BASE, &t.table);
         }
         let last = took[150..].iter().sum::<u128>() / 50;
-        println!("guest: {} us at most while they are dressed, {last} us once all are", took.iter().max().unwrap());
+        // (The most of all is when another program had the core.)
+        let mut work: Vec<u128> = took[..150].to_vec();
+        work.sort_unstable();
+        println!("guest: {} us in the middle, {} in 95 of 100, {} at most while they are dressed, {last} us once all are", work[75], work[142], work[149]);
         over();
     }
 

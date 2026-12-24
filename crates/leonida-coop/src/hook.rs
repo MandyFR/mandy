@@ -33,7 +33,7 @@ use windows_sys::Win32::System::Memory::{
     PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS,
     VirtualAlloc, VirtualFree, VirtualQuery,
 };
-use windows_sys::Win32::System::Threading::GetCurrentProcess;
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThreadId};
 use super::menu::BRIDGE;
 use super::trainer::{self, RvaTable};
 
@@ -17214,6 +17214,7 @@ fn finish_ped_spawn_now(
     params.raw[0x64] = 1;
     params.raw[0x69] = 1;
 
+    note_made_at_once("one the engine asked for by itself"); // Leonida.
     let restore_guard = role == 5 && hash64 == ORIG_PLAYER_SKIN_HASH64.load(Ordering::Relaxed);
     if restore_guard {
         PERM_SKIN_IN_MENYOO_RESTORE.store(true, Ordering::Release);
@@ -25220,6 +25221,11 @@ fn destroy_ped_deferred_safe(base: u64, rvas: &RvaTable, ped: u64) -> bool {
         return true;
     }
     if is_ped_destroying_or_missing_ecs_comp(base, rvas, ped) {
+        return true;
+    }
+    // Leonida: not while the title is not done with them in their seat (`leonida_way_out.rs`).
+    if read_ped_vehicle_ptr(base, rvas, ped).is_some_and(|in_it| !sits_still(base, rvas, ped, in_it)) {
+        is_taken_later(ped, entity_number(rvas, ped));
         return true;
     }
     if rvas.fn_clear_ped_tasks_immediately != 0 {
@@ -48438,6 +48444,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     // Named Story companions & mission actors spawn FIRST, retrying every 6 ticks while models stream!
     // Leonida: once the streets there had their time (`leonida_jump.rs`).
     if the_hosts_may_come(spawn_and_bridge_suspended) {
+        let _part = cost_of(Part::Makes); // Leonida: (`leonida_costs.rs`).
         let claimed_guest_veh_ids: Vec<u32> = COOP_GUEST_CLAIMED_WS_VEHS
             .try_lock()
             .map(|mut gc| {
@@ -48489,7 +48496,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             // Leonida: what a player has beside it is in nobody's way (`leonida_beside.rs`).
             let theirs = |veh: u64| veh == local_veh || veh == last_veh || coop_peer_veh_exclusions.iter().any(|p| p.0 == veh);
             let their_ptrs: Vec<u64> = others.iter().map(|o| o.0).filter(|veh| theirs(*veh)).collect();
-            let players = players_take(rvas, pos, &live_anchors, &their_ptrs);
+            let players = players_take(rvas, pos, &their_ptrs);
             let others: Vec<_> = others.into_iter().filter(|o| !beside_is_no_players() || !theirs(o.0)).collect();
             for (idx, _, _) in unspawned_order {
                 if ped_spawns >= 2 && veh_reqs >= 2 {
@@ -48722,6 +48729,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             }
             // Leonida: who sits in the host's cars (`leonida_drivers.rs`).
             if !cutscene_paused {
+                let _part = cost_of(Part::Drivers);
                 let now = GuestNow {
                     player: pos,
                     ped,
@@ -48734,6 +48742,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 };
                 expired_ws_ptrs.extend(step_drivers(base, rvas, &ws, &now));
             }
+            let _part = cost_of(Part::Moves); // Leonida.
             for slot in ws.iter_mut() {
                 if slot.ent_ptr <= 0x10000 {
                     continue;
@@ -57592,6 +57601,7 @@ include!("../leonida_share_weapons.rs");
 include!("../leonida_share_people.rs");
 include!("../leonida_seats.rs");
 include!("../leonida_way_out.rs");
+include!("../leonida_costs.rs");
 include!("../leonida_jump.rs");
 include!("../leonida_model.rs");
 include!("../leonida_proxy.rs");

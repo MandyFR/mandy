@@ -275,6 +275,8 @@ mod tests {
             burns: false,
             brawls: false,
             carries: false,
+            street: None,
+            freezes: false,
             jumps: Some(Wanted { many: 3, to: None, apart_s: 1.5, together_s: 2.5 }),
         };
         let host = std::thread::spawn(move || run(&hosting).unwrap());

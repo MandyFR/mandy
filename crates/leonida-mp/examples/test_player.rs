@@ -19,6 +19,8 @@ mod brawl;
 mod burning;
 #[path = "test_player/carry.rs"]
 mod carry;
+#[path = "test_player/crowd.rs"]
+mod crowd;
 #[path = "test_player/doors.rs"]
 mod doors;
 #[path = "test_player/dress.rs"]
@@ -110,6 +112,18 @@ Faux joueur de test pour le multijoueur.
     --porte           avec --passants : l'hôte a le troisième passant dans les bras de 3 s à 12 s de chaque
                       demi-minute
     --feu             de 10 s à 20 s de chaque demi-minute, deux passants et une des voitures garées brûlent
+    --scenario rue    au lieu de tout cela, une rue pleine comme un vrai soir : des voitures qui font le tour de
+                      leur pâté de maisons, à 5 à 20 m/s, avec leurs virages, arrêts et freinages, chacune avec
+                      son conducteur et une sur trois avec des passagers ; des voitures garées, des passants, 3
+                      avions ou hélicoptères, 5 bateaux ; des choses partent et d'autres arrivent sans arrêt. Tout
+                      est dit à chaque image, comme le vrai hôte. L'invité doit être sur du plat bien dégagé
+      --modeles FICHIER    obligatoire : un modèle par ligne, « voiture 0xCLE », « personne 0xCLE »,
+                           « avion 0xCLE » ou « bateau 0xCLE » (# : remarque)
+      --voitures N         voitures qui roulent (120 ; 400 au plus)
+      --passants N         passants (100 ; 400 au plus)
+      --garees N           voitures garées (120 ; 300 au plus)
+      --va-et-vient N      voitures remplacées par seconde, et presque autant de passants (5 ; 0 : aucune)
+      --gel                l'hôte se fige 0,3 s toutes les 4 s
     --sauts N         l'hôte est à 800 m de l'invité, dans une rue pleine (60 voitures avec conducteur, 40
                       passants), et l'appelle à lui par le message du menu (« Amener tout le monde ici ») ; il
                       reste à côté de lui, s'en va d'où il venait, et recommence : N appels (500 au plus).
@@ -368,8 +382,9 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
     let mut places = PLACES;
     let mut ride = None;
     let mut line = Quality::default();
-    let (mut hosts, mut port, mut frames, mut people, mut burns) = (None, HOSTING_PORT, 28, None, false);
-    let (mut aircraft, mut parked) = (player::HELICOPTER, 0u32);
+    let (mut hosts, mut port, mut frames, mut people, mut burns) = (None, HOSTING_PORT, None, None, false);
+    let (mut aircraft, mut parked) = (player::HELICOPTER, None);
+    let (mut full, mut models, mut cars, mut walkers, mut turnover, mut freezes) = (false, None, 120, 100, 5, false);
     let (mut jumps, mut jumps_to, mut apart, mut together) = (None, None, 20, 25);
     while let Some(arg) = args.next() {
         let mut value = || {
@@ -393,7 +408,15 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
                 hosts = Some(secret.ok_or("--heberge : huit lettres comme 4HTQ-XB7P, ou neuf")?);
             }
             "--port" => port = number(&arg, &value()?, 1, 65_535)? as u16,
-            "--images" => frames = number(&arg, &value()?, 5, 120)?,
+            "--images" => frames = Some(number(&arg, &value()?, 5, 120)?),
+            "--modeles" => {
+                let v = value()?;
+                let text = std::fs::read_to_string(&v).map_err(|e| format!("--modeles : {v} : {e}"))?;
+                models = Some(crowd::Models::read(&text).map_err(|e| format!("--modeles : {v} : {e}"))?);
+            }
+            "--voitures" => cars = number(&arg, &value()?, 0, 400)?,
+            "--va-et-vient" => turnover = number(&arg, &value()?, 0, 50)?,
+            "--gel" => freezes = true,
             "--ping" => line.ping_ms = number(&arg, &value()?, 0, 2_000)?,
             "--gigue" => line.jitter_ms = number(&arg, &value()?, 0, 1_000)?,
             "--perte" => line.loss_pct = number(&arg, &value()?, 0, 90)?,
@@ -428,9 +451,13 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
             }
             "--bagarre" => brawls = true,
             "--porte" => carries = true,
-            "--passants" => people = Some(model(&arg, &value()?)?),
+            // (A model's key, or how many there are of a full street.)
+            "--passants" => match value()? {
+                v if v.starts_with("0x") => people = Some(model(&arg, &v)?),
+                v => walkers = number(&arg, &v, 0, 400)?,
+            },
             "--avion" => aircraft = model(&arg, &value()?)?,
-            "--garees" => parked = value()?.parse().map_err(|_| "--garees : un nombre".to_owned())?,
+            "--garees" => parked = Some(number(&arg, &value()?, 0, 300)?),
             "--feu" => burns = true,
             "--sauts" => jumps = Some(number(&arg, &value()?, 1, 500)?),
             "--vers" => jumps_to = Some(place(&arg, &value()?)?),
@@ -456,15 +483,32 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
             }
             "--scenario" => {
                 let v = value()?;
+                if v == "rue" {
+                    full = true;
+                    continue;
+                }
                 scenario = Scenario::parse(&v).ok_or_else(|| format!("scénario inconnu : {v}"))?;
             }
             _ => return Err(format!("option inconnue : {arg}")),
         }
     }
+    if full && hosts.is_none() {
+        return Err("--scenario rue : seulement avec --heberge".to_owned());
+    }
     if let Some(secret) = hosts {
-        let parked = parked.min(150);
+        if full && jumps.is_some() {
+            return Err("--sauts a sa propre rue : sans --scenario rue".to_owned());
+        }
+        let frames = frames.unwrap_or(if full { 30 } else { 28 });
+        let street = if full {
+            let counts = crowd::Counts { cars, people: walkers, parked: parked.unwrap_or(120), turnover: turnover as f32 };
+            Some((counts, models.ok_or("--scenario rue : il manque --modeles FICHIER")?))
+        } else {
+            None
+        };
+        let parked = parked.unwrap_or(0).min(150);
         let jumps = jumps.map(|many| jumps::Wanted { many, to: jumps_to, apart_s: apart as f32, together_s: together as f32 });
-        return Ok(Command::Host(Hosting { port, secret, seconds, frames, line, people, aircraft, parked, burns, brawls, carries, jumps }));
+        return Ok(Command::Host(Hosting { port, secret, seconds, frames, line, people, aircraft, parked, burns, brawls, carries, street, freezes, jumps }));
     }
     if jumps.is_some() {
         return Err("--sauts : seulement avec --heberge".to_owned());

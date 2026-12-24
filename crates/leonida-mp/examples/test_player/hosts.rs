@@ -13,6 +13,7 @@ use leonida_mp::blows::BlowsPacket;
 use leonida_mp::burns::{BurnsMsg, BurnsPacket};
 use leonida_mp::*;
 
+use crate::crowd::{Counts, Crowd, Models};
 use crate::jumps::{Does, Jumps, Wanted};
 use crate::line::{Line, Quality};
 use crate::player::{CAR, PISTOL, PROTAGONISTS};
@@ -53,9 +54,17 @@ pub struct Hosting {
     pub brawls: bool,
     /// Whether the host has one of them in its arms now and then (`carry.rs`).
     pub carries: bool,
+    /// Instead of all these, a full street (`crowd.rs`): how many of each, and their models.
+    pub street: Option<(Counts, Models)>,
+    /// Whether its game stands still now and then.
+    pub freezes: bool,
     /// The host calls the guest across the map to it, so many times (`jumps.rs`); it then goes on until that is done.
     pub jumps: Option<Wanted>,
 }
+
+/// It does so for this long, this often.
+const FREEZES_S: f32 = 0.3;
+const FREEZE_EVERY_S: f32 = 4.0;
 
 /// What the host does at a moment of its round.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -545,6 +554,8 @@ impl Host {
     }
 }
 
+const LINE_EVERY: Duration = Duration::from_secs(5);
+
 fn say(what: &str) {
     println!("[{} UTC] {what}", crate::time_of_day(SystemTime::now()));
 }
@@ -589,6 +600,7 @@ pub fn run(with: &Hosting) -> std::io::Result<bool> {
     let (mut shot, mut met, mut burned) = (0u32, false, 0);
     let mut fallen = (0u32, false, false);
     let mut holds = crate::carry::Says::default();
+    let (mut crowd, mut crowd_bytes): (Option<Crowd>, usize) = (None, 0);
     let goes_on = |jumps: &Option<Jumps>, there: bool| match (with.jumps, jumps) {
         (None, _) => born.elapsed() < Duration::from_secs(with.seconds),
         (Some(_), None) => born.elapsed() < JOINS_WITHIN,
@@ -597,6 +609,11 @@ pub fn run(with: &Hosting) -> std::io::Result<bool> {
     while goes_on(&jumps, !host.guests.is_empty()) {
         std::thread::sleep(Duration::from_millis(1));
         let now = Instant::now();
+        if with.freezes && born.elapsed().as_secs_f32() % FREEZE_EVERY_S < FREEZES_S {
+            // (What is on its way already goes on.)
+            let _ = host.line.step(now);
+            continue;
+        }
         host.receive(now);
         if now < next {
             continue;
@@ -623,6 +640,7 @@ pub fn run(with: &Hosting) -> std::io::Result<bool> {
                 }
             };
             me = Some((Me::new(is), now));
+            crowd = with.street.clone().map(|(counts, models)| Crowd::new(at, counts, models));
             met = true;
         }
         let Some((who, since)) = &mut me else {
@@ -693,6 +711,13 @@ pub fn run(with: &Hosting) -> std::io::Result<bool> {
                 now,
             );
         }
+        if let Some(crowd) = &mut crowd {
+            crowd.step(dt);
+            for packet in crowd.told(HOST_ID, host.ms(now)) {
+                crowd_bytes += packet.len();
+                host.pass_on(HOST_ID, &packet, now);
+            }
+        }
         let mut around = match &jumps {
             Some(j) if shares => crate::jumps::street(who.middle, t, j.street(), with.people),
             Some(_) => Vec::new(),
@@ -732,7 +757,7 @@ pub fn run(with: &Hosting) -> std::io::Result<bool> {
         }
         let burn = if with.burns { burning(t) } else { &[] };
         around.iter_mut().filter(|e| e.is_veh && burn.contains(&e.net_id)).for_each(|e| e.flags |= WORLD_ENT_FLAG_VEH_ON_FIRE);
-        if with.burns && seq.is_multiple_of((with.frames / 2).max(1) as u16) {
+        if with.burns && crowd.is_none() && seq.is_multiple_of((with.frames / 2).max(1) as u16) {
             if burn.len() != burned {
                 burned = burn.len();
                 println!("[{t:5.1} s] {burned} choses et gens de la rue brûlent");
@@ -741,7 +766,7 @@ pub fn run(with: &Hosting) -> std::io::Result<bool> {
             host.pass_on(HOST_ID, &BurnsPacket { peer_id: HOST_ID, at_ms: host.ms(now) as u32, msg }.encode(), now);
         }
         let (car_at, car_yaw) = who.car();
-        if seq.is_multiple_of((with.frames / 10).max(1) as u16) {
+        if crowd.is_none() && seq.is_multiple_of((with.frames / 10).max(1) as u16) {
             let (cars, people): (Vec<_>, Vec<_>) = around.iter().partition(|e| e.is_veh);
             // (What stands is said once a second.)
             let all = seq.is_multiple_of(with.frames.max(1) as u16);
@@ -755,7 +780,7 @@ pub fn run(with: &Hosting) -> std::io::Result<bool> {
                 host.pass_on(HOST_ID, &turned.encode(), now);
             }
         }
-        if seq.is_multiple_of(with.frames.max(1) as u16) {
+        if crowd.is_none() && seq.is_multiple_of(with.frames.max(1) as u16) {
             let names = leonida_mp::named::NamedPacket { shares, ..crate::streets::names(HOST_ID, seq, &around) };
             host.pass_on(HOST_ID, &names.encode(), now);
             host.pass_on(HOST_ID, &crate::streets::colours(HOST_ID, &around).encode(), now);
@@ -785,7 +810,18 @@ pub fn run(with: &Hosting) -> std::io::Result<bool> {
             );
         }
         if now >= line_at {
-            line_at = now + Duration::from_secs(5);
+            line_at = now + LINE_EVERY;
+            if let Some(crowd) = &crowd {
+                let ((go, with), rate) = (crowd.who_goes(), crowd_bytes as f32 / LINE_EVERY.as_secs_f32() / 1_000.0);
+                println!(
+                    "[{:3} s] rue : {go} véhicules avec conducteur, {with} avec passagers ; {} choses arrivées et {} parties \
+                     depuis le début ; {rate:.0} ko/s dits",
+                    born.elapsed().as_secs(),
+                    crowd.came,
+                    crowd.went,
+                );
+                crowd_bytes = 0;
+            }
             for (i, g) in host.guests.iter().enumerate() {
                 println!(
                     "[{:3} s] invité {} : {} | positions reçues {} | tirs {} | coups sur l'hôte {} | envoyés {sent}",
@@ -902,77 +938,107 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_player_with_the_invitation_meets_the_host() {
-        // The host waits for the guest's place before it says its own: the pretend player says theirs only once they
-        // know the host's, so a bare socket plays the guest here.
-        let secret = Secret::random().unwrap();
-        let hosting = Hosting {
+    fn hosting(seconds: u64) -> Hosting {
+        Hosting {
             port: 0,
-            secret: secret.clone(),
-            seconds: 6,
+            secret: Secret::random().unwrap(),
+            seconds,
             frames: 28,
-            line: Quality {
-                ping_ms: 20,
-                jitter_ms: 5,
-                loss_pct: 2,
-            },
+            line: Quality { ping_ms: 20, jitter_ms: 5, loss_pct: 2 },
             people: Some(0xAB),
             aircraft: 7,
             parked: 0,
             burns: true,
             brawls: true,
             carries: true,
+            street: None,
             jumps: None,
-        };
-        let port = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let host = std::thread::spawn(move || run(&Hosting { port, ..hosting }).unwrap());
+            freezes: false,
+        }
+    }
+
+    /// A guest comes to such a host and hears it, until `done` with what came at a look or a second after the host's time.
+    ///
+    /// The host waits for the guest's place before it says its own: the pretend player says theirs only once they know the
+    /// host's, so a bare socket plays the guest here.
+    fn joins(with: Hosting, mut done: impl FnMut(Vec<MycpPacket>) -> bool) {
+        let port = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port();
+        let (secret, seconds) = (with.secret.clone(), with.seconds);
+        let host = std::thread::spawn(move || run(&Hosting { port, ..with }).unwrap());
         let to = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
         let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         sock.set_nonblocking(true).unwrap();
         let mut door = Door::guest(secret, &[], 7, Way::Straight(to), 0).unwrap();
-        let (began, mut states, mut cars, mut buf) = (Instant::now(), 0, 0, [0; 2048]);
-        // Whom the host has in its arms, where it is, and whether they are there too.
-        let (mut held, mut is, mut there) = (None, [0.0; 3], false);
-        while began.elapsed() < Duration::from_secs(7) && (states < 30 || cars == 0 || !there) {
+        let (began, mut buf) = (Instant::now(), [0; 2048]);
+        while began.elapsed() < Duration::from_secs(seconds + 1) {
             let ms = began.elapsed().as_millis() as u64 + 1;
+            let mut came = Vec::new();
             while let Ok((n, _)) = sock.recv_from(&mut buf) {
                 if leonida_invite::is_ours(&buf[..n]) {
                     door.hear(Way::Straight(to), false, &buf[..n], ms);
                 } else if let Some(p) = door.opens(Way::Straight(to), &buf[..n], ms) {
-                    match MycpPacket::decode(&p) {
-                        Some(MycpPacket::State(s)) if s.flags & FLAG_IS_HOST != 0 => (states, is) = (states + 1, s.pos),
-                        Some(MycpPacket::Holds(h)) => held = h.held,
-                        Some(MycpPacket::WorldSync(w)) => {
-                            cars = cars.max(w.entities.iter().filter(|e| e.is_veh).count());
-                            let one = w.entities.iter().find(|e| held.is_some_and(|h| h.net_id == e.net_id));
-                            there |= one.is_some_and(|e| vec3_dist(e.pos, is) < 3.0);
-                        }
-                        _ => {}
-                    }
+                    came.extend(MycpPacket::decode(&p));
                 }
+            }
+            if done(came) {
+                break;
             }
             door.step(ms);
             for (_, bytes) in door.take_out() {
                 sock.send_to(&bytes, to).unwrap();
             }
             if let Some(id) = door.at(to) {
-                let state = CoopStatePacket {
-                    peer_id: 7,
-                    pos: [50.0, 60.0, 20.0],
-                    ..Default::default()
-                };
-                sock.send_to(&door.seals(id, &state.encode()).unwrap(), to)
-                    .unwrap();
+                let state = CoopStatePacket { peer_id: 7, pos: [50.0, 60.0, 20.0], ..Default::default() };
+                sock.send_to(&door.seals(id, &state.encode()).unwrap(), to).unwrap();
             }
-            std::thread::sleep(Duration::from_millis(30));
+            std::thread::sleep(Duration::from_millis(10));
         }
+        assert!(host.join().unwrap());
+    }
+
+    #[test]
+    fn a_player_with_the_invitation_meets_the_host() {
+        let (mut states, mut cars) = (0, 0);
+        // Whom the host has in its arms, where it is, and whether they are there too.
+        let (mut held, mut is, mut there) = (None, [0.0; 3], false);
+        joins(hosting(6), |came| {
+            for packet in came {
+                match packet {
+                    MycpPacket::State(s) if s.flags & FLAG_IS_HOST != 0 => (states, is) = (states + 1, s.pos),
+                    MycpPacket::Holds(h) => held = h.held,
+                    MycpPacket::WorldSync(w) => {
+                        cars = cars.max(w.entities.iter().filter(|e| e.is_veh).count());
+                        let one = w.entities.iter().find(|e| held.is_some_and(|h: leonida_mp::holds::Held| h.net_id == e.net_id));
+                        there |= one.is_some_and(|e| vec3_dist(e.pos, is) < 3.0);
+                    }
+                    _ => {}
+                }
+            }
+            states >= 30 && cars > 0 && there
+        });
         assert!(states >= 30 && cars == 8, "{states} states, {cars} cars");
         assert!(there, "whom the host carries is where the host is: {held:?}");
-        assert!(host.join().unwrap());
+    }
+
+    /// The full street comes through a bad line and through the host's hitches.
+    #[test]
+    fn a_guest_gets_the_full_street() {
+        let models = Models { cars: vec![1], people: vec![2], aircraft: vec![3], boats: vec![4] };
+        let counts = Counts { cars: 100, people: 60, parked: 80, turnover: 5.0 };
+        let (mut there, mut driven, mut listed) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new(), 0);
+        joins(Hosting { street: Some((counts, models)), freezes: true, frames: 30, ..hosting(9) }, |came| {
+            for packet in came {
+                match packet {
+                    MycpPacket::WorldSync(w) => there.extend(w.entities.iter().map(|e| (e.is_veh, e.net_id))),
+                    MycpPacket::Riders(r) => driven.extend(r.cars.iter().filter(|c| !c.all.is_empty()).map(|c| c.net_id)),
+                    MycpPacket::Named(n) => listed = listed.max(n.vehicles.len() + n.people.len()),
+                    _ => {}
+                }
+            }
+            false
+        });
+        let of = |vehicle: bool| there.iter().filter(|t| t.0 == vehicle).count();
+        assert!(of(true) >= 100 + 80 + 8 && of(false) >= 60, "{} vehicles, {} people", of(true), of(false));
+        assert!(driven.len() >= 108 && listed == 100 + 80 + 8 + 60, "{} driven, {listed} listed", driven.len());
     }
 }
