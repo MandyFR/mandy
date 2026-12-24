@@ -15,8 +15,11 @@ fn others_are_dressed() -> bool {
     })
 }
 
-/// The detail an outfit that does not come is asked for again with, by the updates it is still waited for: its pieces may
-/// have none for far away.
+/// The detail an outfit that does not come is waited for with instead, by the updates it is still waited for: its pieces may
+/// have none for far away. It is not asked for again: the title writes each question down in one of four lists, by its finest
+/// detail (`0xb46b41`), and with the recipe takes back the one of all details alone (`0xc3c776`). An outfit asked for in seven,
+/// in three and in one was wanted for ever, and with it one of the title's 192 places was gone. Nor was there anything to
+/// gain: the title says of what it was asked first whether so much of it is there (`0x55b1fc0`).
 fn less_detail(left: u8, now: u8) -> Option<u8> {
     match left {
         72 if now > 0x07 => Some(0x07),
@@ -103,7 +106,6 @@ fn step_outfits(base: u64, rvas: &RvaTable) {
             one.ticks_left -= 1;
             if let Some(detail) = less_detail(one.ticks_left, one.handle12b[0x0a]) {
                 one.handle12b[0x0a] = detail;
-                load_outfit(base, rvas, &one.handle12b);
             }
             still.push_back(one);
         } else {
@@ -140,10 +142,16 @@ mod leonida_outfit_tests {
     static PUT_ON: Mutex<Vec<(u64, u8)>> = Mutex::new(Vec::new());
     static LET_GO: Mutex<Vec<u32>> = Mutex::new(Vec::new());
     static ASKED_FOR: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+    /// With which details the title was asked whether it has one.
+    static LOOKED_FOR: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 
     extern "system" fn is_loaded(outfit: *const [u8; 12]) -> u8 {
         // SAFETY: what the step gives the title.
-        u8::from(LOADED.lock().unwrap().contains(unsafe { &(*outfit)[0] }))
+        let outfit = unsafe { *outfit };
+        let mut looked_for = LOOKED_FOR.lock().unwrap();
+        looked_for.push(outfit[0x0a]);
+        looked_for.dedup();
+        u8::from(LOADED.lock().unwrap().contains(&outfit[0]))
     }
     extern "system" fn put_on(ped: u64, outfit: *const [u8; 12], how: u8, _: *const u8, a: *const AlignedZero32, _: *const AlignedZero32) -> u8 {
         assert_eq!((how, a as usize % 16), (2, 0));
@@ -203,7 +211,7 @@ mod leonida_outfit_tests {
         COMPOSED_OUTFIT_QUEUE.lock().unwrap().clear();
         COMPOSED_STRIP_STATES.lock().unwrap().clear();
         COOP_TRANSITION_SETTLE_TICKS.store(0, Ordering::SeqCst);
-        [&LOADED, &ASKED_FOR].into_iter().for_each(|l| l.lock().unwrap().clear());
+        [&LOADED, &ASKED_FOR, &LOOKED_FOR].into_iter().for_each(|l| l.lock().unwrap().clear());
         PUT_ON.lock().unwrap().clear();
         LET_GO.lock().unwrap().clear();
     }
@@ -255,12 +263,15 @@ mod leonida_outfit_tests {
         fresh();
     }
 
+    /// Not asked for again: each question is written down by the title, by its detail, and only the first is taken back with
+    /// the recipe, which was then held for ever.
     #[test]
-    fn an_outfit_that_does_not_come_is_asked_for_with_less_and_given_up() {
+    fn an_outfit_that_does_not_come_is_waited_for_with_less_and_given_up() {
         let t = title();
         let table = with_clothes(&t.table);
         fresh();
         let friend = t.make(Kind::Ped, [102.0, 100.0, 20.0]);
+        set_model(friend, 14);
         heard(friend, 1, 11, Some(10));
         // The title loads: that is no time to count.
         COOP_TRANSITION_SETTLE_TICKS.store(45, Ordering::SeqCst);
@@ -268,7 +279,7 @@ mod leonida_outfit_tests {
         assert!(COMPOSED_OUTFIT_QUEUE.lock().unwrap().iter().all(|o| o.ticks_left == 96));
         COOP_TRANSITION_SETTLE_TICKS.store(0, Ordering::SeqCst);
         (0..96).for_each(|_| step_outfits(BASE, &table));
-        assert_eq!(taken(&ASKED_FOR), [0x07, 0x03, 0x01]);
+        assert_eq!((taken(&ASKED_FOR), taken(&LOOKED_FOR)), (vec![], vec![0x0f, 0x07, 0x03, 0x01]));
         assert_eq!((taken(&PUT_ON), taken(&LET_GO)), (vec![], vec![11]));
         // They keep the one before.
         assert_eq!(*COMPOSED_STRIP_STATES.lock().unwrap(), [(friend, 10, false)]);

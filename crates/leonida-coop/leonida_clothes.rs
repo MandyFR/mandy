@@ -425,7 +425,6 @@ impl Clothing {
             }
             if let Some(detail) = less_detail(left, what.outfit[0x0a]) {
                 what.outfit[0x0a] = detail;
-                load_outfit(base, rvas, &what.outfit);
             }
             one.puts = PutsOn::Loads(what, left);
         }
@@ -625,7 +624,18 @@ mod leonida_clothes_tests {
     /// Who wears what: `(their number, how the title names it)`. The title has loaded all or nothing. And whom it dressed.
     static WORN: Mutex<Vec<(u32, [u8; 12])>> = Mutex::new(Vec::new());
     static LOADED: AtomicBool = AtomicBool::new(true);
+    /// The details that no piece here has, and never will.
+    static HAS_NOT: AtomicU8 = AtomicU8::new(0);
     static DRESSED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+    /// What the title was asked to load: which outfit, and in which of its four lists it has written that down, by the finest
+    /// detail that was asked for. An outfit is wanted for as long as it is in one of them.
+    static ASKED: Mutex<Vec<([u8; 8], u8)>> = Mutex::new(Vec::new());
+    /// In a recipe: that it is taken.
+    const RECIPE_TAKEN: usize = 0x7A;
+
+    fn finest(details: u8) -> u8 {
+        [8, 4, 2].into_iter().find(|one| details & one != 0).unwrap_or(1)
+    }
 
     fn pool() -> *mut Pool {
         let new = || Box::leak(Box::new(Pool { _before: 0, many: ROOM as u32, all: [[0; RECIPE_LONG]; ROOM] })) as *mut Pool as usize;
@@ -646,15 +656,29 @@ mod leonida_clothes_tests {
         let mut used = USED.lock().unwrap();
         let free = (0..ROOM as u32).find(|i| !used.contains(i));
         used.extend(free);
+        free.into_iter().for_each(|i| put(at_recipe(i), RECIPE_TAKEN, 1u8));
         *IN_THE_MAKING.lock().unwrap() = Some(Clothes::default());
         // SAFETY: where the title is told to put it.
         unsafe { *recipe = free.map_or(0xFFFF, |i| 0x3_0000 | i) };
     }
     extern "system" fn given_back(recipe: u32) {
         let mut used = USED.lock().unwrap();
-        let before = used.len();
+        assert!(used.contains(&(recipe & 0xFFFF)), "it was held");
+        // As the title has it: what was asked for in all its details is taken back, once, and nothing else. An outfit that is
+        // still wanted keeps its place for ever.
+        let at = at_recipe(recipe);
+        if trainer::safe_read::<u8>(at as usize + RECIPE_HELD) == Some(1) {
+            let name = trainer::safe_read::<[u8; 8]>(at as usize).unwrap();
+            let mut asked = ASKED.lock().unwrap();
+            if let Some(i) = asked.iter().position(|one| *one == (name, 8)) {
+                asked.remove(i);
+            }
+            if asked.iter().any(|one| one.0 == name) {
+                return;
+            }
+        }
+        put(at, 0, [0u8; RECIPE_LONG]);
         used.retain(|i| *i != recipe & 0xFFFF);
-        assert_eq!(used.len() + 1, before, "it was held, once");
     }
     extern "system" fn emptied(_: u32) {}
     extern "system" fn recipe_at(recipe: u32) -> u64 {
@@ -697,11 +721,16 @@ mod leonida_clothes_tests {
         put(at, RECIPE_DONE, 1u8);
         1
     }
-    extern "system" fn loads(_: *mut [u8; 32], _: *const [u8; 12], _: u8, on_sixteen: *const AlignedZero32, _: *const [u8; 32], _: *const [u8; 32]) {
+    extern "system" fn loads(_: *mut [u8; 32], outfit: *const [u8; 12], _: u8, on_sixteen: *const AlignedZero32, _: *const [u8; 32], _: *const [u8; 32]) {
         assert_eq!(on_sixteen as usize % 16, 0, "the title reads it as a vector: this is where the game ended");
+        // SAFETY: what the title is given.
+        let outfit = unsafe { *outfit };
+        ASKED.lock().unwrap().push((outfit[..8].try_into().unwrap(), finest(outfit[0x0a])));
     }
-    extern "system" fn has_loaded(_: *const [u8; 12]) -> u8 {
-        u8::from(LOADED.load(Ordering::SeqCst))
+    extern "system" fn has_loaded(outfit: *const [u8; 12]) -> u8 {
+        // SAFETY: as above.
+        let details = unsafe { (*outfit)[0x0a] };
+        u8::from(LOADED.load(Ordering::SeqCst) && details & HAS_NOT.load(Ordering::SeqCst) == 0)
     }
     extern "system" fn is_put_on(ped: u64, outfit: *const [u8; 12], how: u8, _: *const u8, _: *const AlignedZero32, _: *const AlignedZero32) -> u8 {
         assert!(how == 2 && fake_title::has_all_parts(ped), "the title follows their parts without looking");
@@ -754,8 +783,8 @@ mod leonida_clothes_tests {
         // SAFETY: as above.
         unsafe { (*pool()).all = [[0; RECIPE_LONG]; ROOM] };
         [&USED].into_iter().for_each(|all| all.lock().unwrap().clear());
-        (WORN.lock().unwrap().clear(), DRESSED.lock().unwrap().clear());
-        LOADED.store(true, Ordering::SeqCst);
+        (WORN.lock().unwrap().clear(), DRESSED.lock().unwrap().clear(), ASKED.lock().unwrap().clear());
+        (LOADED.store(true, Ordering::SeqCst), HAS_NOT.store(0, Ordering::SeqCst));
         COOP_TRANSITION_SETTLE_TICKS.store(0, Ordering::SeqCst);
         *CLOTHING.lock().unwrap() = None;
         UNCLOTHED.lock().unwrap().clear();
@@ -860,6 +889,30 @@ mod leonida_clothes_tests {
         updates(&t, &mut slots, 4);
         assert_eq!(USED.lock().unwrap().len(), 1, "the host's own is not ours");
         *COOP_WS_HOST_NET_MAP.lock().unwrap() = None;
+        over();
+    }
+
+    /// An outfit that does not load is given up, and the title is left with nothing of it; one whose pieces have none for far
+    /// away is worn without. Either is asked for once: the title writes each question down, and takes back but one.
+    #[test]
+    fn an_outfit_that_never_loads_leaves_nothing_behind() {
+        let t = street();
+        (1..=2).for_each(|id| crate::coop::leonida_clothes_for_tests(outfit(id, 5)));
+        LOADED.store(false, Ordering::SeqCst);
+        let mut slots = [somebody(&t, 1, 40.0)];
+        updates(&t, &mut slots, 40);
+        assert_eq!((USED.lock().unwrap().len(), ASKED.lock().unwrap().len()), (1, 1), "it is waited for");
+        updates(&t, &mut slots, usize::from(LOADED_WITHIN));
+        assert_eq!((USED.lock().unwrap().len(), ASKED.lock().unwrap().len()), (0, 0), "nothing is held or wanted any more");
+        assert!(DRESSED.lock().unwrap().is_empty() && fake_title::is_there_for_all(slots[0].ent_ptr)[1]);
+        LOADED.store(true, Ordering::SeqCst);
+        HAS_NOT.store(8, Ordering::SeqCst);
+        let mut slots = [somebody(&t, 2, 40.0)];
+        updates(&t, &mut slots, usize::from(LOADED_WITHIN));
+        assert_eq!(*DRESSED.lock().unwrap(), [slots[0].ent_ptr]);
+        fake_title::remove(slots[0].ent_ptr);
+        updates(&t, &mut slots, 4);
+        assert_eq!((USED.lock().unwrap().len(), ASKED.lock().unwrap().len()), (0, 0));
         over();
     }
 
