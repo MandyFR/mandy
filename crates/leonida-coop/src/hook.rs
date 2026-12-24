@@ -40926,7 +40926,7 @@ fn spawn_coop_peer_ped_ex(
             crate::creation::Rank::Player
         },
     };
-    let new_ped = match crate::creation::poll(order) {
+    let new_ped = match made_for(base, rvas, order) {
         crate::creation::Poll::Ready { entity, .. } => entity,
         crate::creation::Poll::Pending => return 0,
     };
