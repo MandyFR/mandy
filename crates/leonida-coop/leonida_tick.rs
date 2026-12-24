@@ -60,6 +60,7 @@ fn step_direct_creation(base: u64, rvas: &RvaTable) {
     let Some(order) = crate::creation::next_direct(|order| coop_order_model_ready(base, rvas, order)) else {
         return;
     };
+    note_made_at_once("the application asks the title for none");
     match create_coop_ped_direct(base, rvas, &order) {
         0 => crate::creation::refuse(order.key),
         ped => crate::creation::made_direct(order.key, ped),

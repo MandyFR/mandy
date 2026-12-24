@@ -33,7 +33,7 @@ use windows_sys::Win32::System::Memory::{
     PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS,
     VirtualAlloc, VirtualFree, VirtualQuery,
 };
-use windows_sys::Win32::System::Threading::GetCurrentProcess;
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThreadId};
 use super::menu::BRIDGE;
 use super::trainer::{self, RvaTable};
 
@@ -17214,6 +17214,7 @@ fn finish_ped_spawn_now(
     params.raw[0x64] = 1;
     params.raw[0x69] = 1;
 
+    note_made_at_once("one the engine asked for by itself"); // Leonida.
     let restore_guard = role == 5 && hash64 == ORIG_PLAYER_SKIN_HASH64.load(Ordering::Relaxed);
     if restore_guard {
         PERM_SKIN_IN_MENYOO_RESTORE.store(true, Ordering::Release);
