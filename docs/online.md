@@ -427,7 +427,8 @@ character, and in the others' games one is lit on the character that stands for 
 title who burned dies of it, so what it does in the flames ends with them, and one that lies there all the same while its
 player is on their feet is made anew
 (`crates/leonida-coop/leonida_alight.rs`; `LEONIDA_ONLINE_ALIGHT=0`: not said and not shown). So are the cars and the people of
-the host's streets, by its word: 48 at most.
+the host's streets, by its word: 48 at most. What was said last stands while nothing is heard: a host whose game stands
+still for some seconds has nothing go out in the others' games and be lit again.
 
 **Smoke and gas** a player threw hang in the others' games too, where theirs do and for as long, 8 a player at most: the
 title keeps a cloud as an explosion that lasts, and one is made for it in the name of the character that stands for them.
