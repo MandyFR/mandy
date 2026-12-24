@@ -121,9 +121,14 @@ const MADE_LIST: &str = "made-files";
 /// older package, whose files wrote `min(class, 3) << 6 | ...`, has none.
 const ATLAS_MARK: &str = "shadow-atlas-layout";
 
-/// The one subdirectory of `shaders/replace` compiled: the raw versions of the shadows'
+/// A subdirectory of `shaders/replace` compiled: the raw versions of the shadows'
 /// programs, into the output's subdirectory of the same name.
 const RAW: &str = "raw";
+
+/// The folder of `shaders/replace` with older forms of some of its programs, compiled into the same of the output:
+/// taken in place of the program's own on the cards of some generations (`crates/leonida-gpu/src/shader_replace.rs`).
+/// They have no files beside them.
+const OLDER: &str = "older";
 
 /// Whether the source `<stem>.hlsl` is kept out of the build: retired.
 fn not_compiled(stem: &str) -> bool {
@@ -272,28 +277,30 @@ fn replacements() {
     // `source_files` lists one directory: a subdirectory under it would be
     // skipped without a word, so refuse it instead of building a smaller set.
     // ... but for `raw/`: the raw versions of the shadows' programs, compiled into `raw/` of
-    // the output (`crates/leonida-gpu/src/raw_shadows.rs`).
-    let raw_sources = sources.join(RAW);
-    files.retain(|path| path != &raw_sources);
+    // the output (`crates/leonida-gpu/src/raw_shadows.rs`); and `older/`, older forms, likewise.
+    let within = [RAW, OLDER].map(|dir| (sources.join(dir), out.join(dir)));
+    files.retain(|path| within.iter().all(|(dir, _)| path != dir));
     for path in &files {
         if path.is_dir() {
             panic!(
-                "{}: subdirectories under shaders/replace other than {RAW}/ are not compiled; move its files up",
+                "{}: subdirectories under shaders/replace other than {RAW}/ and {OLDER}/ are not compiled; move its files up",
                 path.display()
             );
         }
     }
     files.sort();
-    let mut raw_files = if raw_sources.is_dir() {
-        source_files(&raw_sources).unwrap_or_else(|e| panic!("{e}"))
-    } else {
-        Vec::new()
-    };
-    if let Some(dir) = raw_files.iter().find(|p| p.is_dir()) {
-        panic!("{}: subdirectories under shaders/replace/{RAW} are not compiled", dir.display());
-    }
-    raw_files.sort();
-    let raw_out = out.join(RAW);
+    let inner: Vec<(PathBuf, &PathBuf, &PathBuf)> = within
+        .iter()
+        .filter(|(dir, _)| dir.is_dir())
+        .flat_map(|(dir, out)| {
+            let mut files = source_files(dir).unwrap_or_else(|e| panic!("{e}"));
+            if let Some(at) = files.iter().find(|p| p.is_dir()) {
+                panic!("{}: subdirectories under {} are not compiled", at.display(), dir.display());
+            }
+            files.sort();
+            files.into_iter().map(move |file| (file, dir, out))
+        })
+        .collect();
     std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
     let mut include = None;
     shader_inputs(&shaders, &mut include);
@@ -307,7 +314,7 @@ fn replacements() {
     // Every file of a replacement this build makes, made again now or not.
     let mut made: Vec<PathBuf> = Vec::new();
     let in_place = files.iter().map(|p| (p, &sources, &out));
-    for (path, sources, out) in in_place.chain(raw_files.iter().map(|p| (p, &raw_sources, &raw_out))) {
+    for (path, sources, out) in in_place.chain(inner.iter().map(|(path, sources, out)| (path, *sources, *out))) {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
         else {
@@ -350,7 +357,8 @@ fn replacements() {
         let uses_layout = source.lines().any(|line| {
             line.trim_start().starts_with("#include") && line.contains("view_heap_layout.hlsli")
         });
-        let needs_nvidia_od = name == "191ecaed66eea3b1.compute";
+        // (The older form is for cards that do not need it.)
+        let needs_nvidia_od = name == "191ecaed66eea3b1.compute" && !sources.ends_with(OLDER);
         let unguarded = committed_guarded(&source).then(|| out.join("committed-unguarded"));
         let variants: Vec<(PathBuf, Option<u32>, &str, bool)> = [
             (out.clone(), uses_layout.then_some(1_000_000), "-O3", false),

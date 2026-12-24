@@ -34,6 +34,11 @@ Compute replacements that declare `[WaveSize(32)]` are not used on a host whose 
   `main`).
 - Nothing derived from the title's files goes in this folder beyond what the HLSL itself states.
 
+`older/` holds an older form of a program whose newer one was not looked at on every generation of cards. It is compiled
+into `older/` of the output, has no file of views beside it, and runs in place of the newer form with
+`LEONIDA_OLDER_REPLACEMENTS`, which RTX 30 and RTX 20 have by themselves (`crates/leonida-gpu/src/by_generation.rs`). A
+fix to the body of the newer form goes into the older one too.
+
 ## Descriptor heap layouts
 
 Include `view_heap_layout.hlsli` for the null slot, title view limit and shared heap view slot. The build

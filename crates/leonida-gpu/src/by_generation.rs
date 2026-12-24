@@ -31,10 +31,11 @@ pub enum Generation {
 /// The switches one generation has another value of, and that value.
 type Off = (Generation, &'static [(&'static str, &'static str)]);
 
-/// What goes in was seen to go wrong on a card of that generation, and to be right there with the value.
+/// What goes in was seen to go wrong on a card of that generation, and to be right there with the value, or has the
+/// value that card had when it was seen right.
 ///
 /// A name that is in here must be one of [`READ_LATER`].
-const OFF: &[Off] = &[(Generation::Ampere, OLDER_TABLES), (Generation::Turing, OLDER_TABLES)];
+const OFF: &[Off] = &[(Generation::Ampere, AS_BEFORE), (Generation::Turing, AS_BEFORE)];
 
 /// The tables read as they were before they went through the root. With the root, an RTX 3090 has the ground in the shade
 /// lighter by two thirds (165/157/189 where it is 96/91/109) and a ghost behind all that moves; without, what it had
@@ -42,7 +43,13 @@ const OFF: &[Off] = &[(Generation::Ampere, OLDER_TABLES), (Generation::Turing, O
 ///
 /// Seen on one card alone, an RTX 3090 of 24 GB, in one scene. An RTX 4070 of 8 GB has the same light in both: whether it
 /// is the generation, or the memory of the card, is not known. No Turing card was looked at: it has it off with Ampere.
-const OLDER_TABLES: &[(&str, &str)] = &[("LEONIDA_ROOT_TABLES", "0"), ("LEONIDA_PACKED_SHIFTS", "0")];
+///
+/// With them the older form of the replacement that draws the sun's cascades (`191ecaed66eea3b1`,
+/// `crate::shader_replace`). Its newer one has its constants in root constant buffers too, and the shifts of its raw
+/// views in a dword of the program's, and was looked at on an RTX 4070 alone. It was not seen to go wrong: the older is
+/// what the RTX 3090 had when its shadows were found right.
+const AS_BEFORE: &[(&str, &str)] =
+    &[("LEONIDA_ROOT_TABLES", "0"), ("LEONIDA_PACKED_SHIFTS", "0"), ("LEONIDA_OLDER_REPLACEMENTS", "1")];
 
 /// The switches known to be read once the host's card is, never before: the others would be read as they were. Each is
 /// held to it by the tests here: the key that comes of it is the one of the switch set by hand.
@@ -59,6 +66,8 @@ const READ_LATER: &[&str] = &[
     // (These two are in the key of the programs they change alone.)
     "LEONIDA_ROOT_TABLES_PIXEL",
     "LEONIDA_CUBE_ARRAYS",
+    // (And this one changes no translation.)
+    "LEONIDA_OLDER_REPLACEMENTS",
 ];
 
 const NVIDIA: u32 = 0x10DE;
@@ -291,6 +300,11 @@ mod tests {
     /// The key the translations of a process have that begins with these variables: `path` says which way it comes to it,
     /// `table` which table it has (one entry: `switch` alone off for Ampere). `None`: there is no card here.
     fn key(path: &str, table: &str, vars: &[(&str, &str)]) -> Option<String> {
+        said(path, table, vars, "the key is ")
+    }
+
+    /// What such a process says behind `what`.
+    fn said(path: &str, table: &str, vars: &[(&str, &str)], what: &str) -> Option<String> {
         let mut program = Command::new(std::env::current_exe().unwrap());
         program.args(["--exact", "by_generation::tests::a_process_of_its_own", "--nocapture"]);
         for (name, _) in std::env::vars_os() {
@@ -301,7 +315,7 @@ mod tests {
         let out = program.env(CHILD, format!("{path} {table}")).envs(vars.iter().copied()).output().unwrap();
         let said = String::from_utf8_lossy(&out.stdout).into_owned();
         assert!(out.status.success(), "{said}{}", String::from_utf8_lossy(&out.stderr));
-        said.lines().find_map(|l| l.split_once("the key is ")).map(|l| l.1.trim().to_owned())
+        said.lines().find_map(|l| l.split_once(what)).map(|l| l.1.trim().to_owned())
     }
 
     /// The process [`key`] begins; alone it does nothing.
@@ -327,7 +341,26 @@ mod tests {
         let key = blake3::Hash::from(crate::shader_cache::translation());
         if crate::host::host().is_some() {
             println!("the key is {key}");
+            println!("older replacements: {}", crate::shader_replace::older_asked());
         }
+    }
+
+    /// RTX 30 and RTX 20 run the older forms of the replacements that have one, the others the newer; what the player
+    /// set stands on both.
+    #[test]
+    fn the_older_replacements_are_those_of_rtx_30_and_20() {
+        let older = |vars: &[(&str, &str)]| said("game", "ours", vars, "older replacements: ");
+        let on = |generation: &'static str| ("LEONIDA_HOST_GENERATION", generation);
+        if older(&[on("ada")]).is_none() {
+            println!("SKIP: no D3D12 device");
+            return;
+        }
+        for (generation, is) in [("turing", "true"), ("ampere", "true"), ("ada", "false"), ("blackwell", "false")] {
+            assert_eq!(older(&[on(generation)]).as_deref(), Some(is), "{generation}");
+        }
+        assert_eq!(older(&[on("ampere"), ("LEONIDA_OLDER_REPLACEMENTS", "0")]).as_deref(), Some("false"));
+        assert_eq!(older(&[on("ada"), ("LEONIDA_OLDER_REPLACEMENTS", "1")]).as_deref(), Some("true"));
+        assert_eq!(older(&[on("ampere"), ("LEONIDA_BY_GENERATION", "0")]).as_deref(), Some("false"));
     }
 
     /// The generations the table does not name have the key they had, and one it names has the key it would have with the
@@ -390,7 +423,7 @@ mod tests {
                 s.spawn(move || {
                     for switch in half {
                         let by_hand = key("game", "ours", &[(switch, "0"), ("LEONIDA_HOST_GENERATION", "ada")]);
-                        let programs_own = matches!(*switch, "LEONIDA_ROOT_TABLES_PIXEL" | "LEONIDA_CUBE_ARRAYS");
+                        let programs_own = matches!(*switch, "LEONIDA_ROOT_TABLES_PIXEL" | "LEONIDA_CUBE_ARRAYS" | "LEONIDA_OLDER_REPLACEMENTS");
                         assert_eq!(by_hand.as_ref() == Some(plain), programs_own, "{switch}");
                         for path in ["game", "warm"] {
                             assert_eq!(key(path, switch, &[("LEONIDA_HOST_GENERATION", "ampere")]), by_hand, "{path} {switch}");

@@ -195,6 +195,9 @@ struct File {
     /// own `wide` beside it): the committed hit getters read as before the guard. Taken only
     /// when the variable turns the guard off ([`committed_guard`]).
     unguarded: Option<Box<File>>,
+    /// An older form of the same program (`older/`, its own `wide` beside it), with an interface of its own: the
+    /// files beside this one are not its. Taken in place of it where [`older_asked`].
+    older: Option<Box<File>>,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -235,6 +238,10 @@ pub(crate) fn identity() -> [u8; 32] {
             hash.update(READ_IDENTITY.get().map_or(&[0u8; 32][..], |id| &id[..]));
             // Which build of the guarded sources is taken: the pipelines made from the other are not these.
             hash.update(&[u8::from(committed_guard())]);
+            // Said only where the older forms are taken: every other card's id is what it was without them.
+            if older_asked() {
+                hash.update(b"older");
+            }
         }
     }
     *hash.finalize().as_bytes()
@@ -528,7 +535,23 @@ fn entry(hash: &str, stage: &str) -> Option<&'static File> {
     let hash = ReplacementHash::parse(hash)?;
     let file = files().get(&(hash, stage))?;
     (host_allows(hash.0, stage, &Host::now()) && !left_to_translation(hash.0, leonida_shader::emit::postfx::left_out()))
-        .then_some(file)
+        .then(|| pick_older_variant(file, older_asked()))
+}
+
+/// Whether the older forms of the programs that have one are taken (`older/`): `LEONIDA_OLDER_REPLACEMENTS`, which the
+/// generation of the host's card sets (`crate::by_generation`), so it is read each time and not kept from before the
+/// card was known.
+pub(crate) fn older_asked() -> bool {
+    std::env::var("LEONIDA_OLDER_REPLACEMENTS").is_ok_and(|v| older_from(&v))
+}
+
+fn older_from(value: &str) -> bool {
+    matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+}
+
+/// The older form of `file` where it is asked for and there is one; else `file`.
+fn pick_older_variant(file: &File, asked: bool) -> &File {
+    file.older.as_deref().filter(|_| asked).unwrap_or(file)
 }
 
 /// The replaced programs that hold a screen effect the player can leave out (`leonida_shader::emit::postfx`): depth of
@@ -945,7 +968,7 @@ pub(super) fn missing_wide_variants() -> usize {
     FOLDER
         .get()
         .and_then(|folder| folder.as_ref().ok())
-        .map_or(0, |files| files.values().filter(|file| pick_guard_variant(file).wide.is_none()).count())
+        .map_or(0, |files| files.values().filter(|file| pick_guard_variant(pick_older_variant(file, older_asked())).wide.is_none()).count())
 }
 
 include!("retired_shaders.rs");
@@ -1137,6 +1160,7 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         with_structure_views = files.values().filter(|f| !f.views.is_empty()).count(),
         with_interface = files.values().filter(|f| f.interface.is_some()).count(),
         with_promoted_bindings = files.values().filter(|f| f.promoted.is_some()).count(),
+        with_an_older_form = files.values().filter(|f| f.older.is_some()).count(),
         refused,
         "shader replacements: folder read"
     );
@@ -1264,6 +1288,17 @@ fn attach_variants(made: &Made, files: &mut HashMap<(String, &'static str), File
                     .map(Box::new);
             file.unguarded = Some(Box::new(unguarded));
         }
+        // (No files beside an older form: what the newer one binds is not its.)
+        let alone = |path: PathBuf, label: &str, refused: &mut u64| {
+            let older = load_variant(made, &path, file, label, refused)?;
+            Some(File { views: Vec::new(), interface: None, promoted: None, heap: false, ..older })
+        };
+        let older_dir = dir.join("older");
+        let older = alone(older_dir.join(&fname), "older", refused).map(|mut older| {
+            older.wide = alone(older_dir.join("heap-2097152").join(&fname), "older wide", refused).map(Box::new);
+            Box::new(older)
+        });
+        file.older = older;
     }
 }
 
@@ -1481,6 +1516,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         wide: None,
         od: None,
         unguarded: None,
+        older: None,
     };
     Ok(((hash, stage), file))
 }
@@ -2298,6 +2334,50 @@ mod tests {
         ];
         std::fs::write(dir.path().join(super::MADE_LIST), list.map(|l| l + "\n").concat()).unwrap();
         assert_eq!(read(), [(ours.to_owned(), [false; 4]), (both.to_owned(), [true, true, false, false])]);
+    }
+
+    /// An older form is taken where it is asked for and there is one, without the files beside the newer one, and with
+    /// a build of its own for the wide heap; a program without one stays as it is.
+    #[test]
+    fn an_older_form_is_taken_alone_where_it_is_asked_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let container = empty_compute();
+        let (both, one) = ("0000000000000001", "0000000000000002");
+        for at in ["", "heap-2097152", "older", "older/heap-2097152"] {
+            std::fs::create_dir_all(dir.path().join(at)).unwrap();
+            for hash in [both, one].into_iter().filter(|hash| *hash == both || !at.starts_with("older")) {
+                std::fs::write(dir.path().join(at).join(format!("{hash}.compute.dxil")), &container).unwrap();
+            }
+        }
+        for hash in [both, one] {
+            std::fs::write(dir.path().join(format!("{hash}.compute.cbvs")), "128 1 7\n").unwrap();
+        }
+        let files = super::read(dir.path()).unwrap();
+        let taken = |hash: &str, asked| {
+            let file = super::pick_older_variant(&files[&(hash.to_owned(), "compute")], asked);
+            let within = |file: &super::File| file.path.strip_prefix(dir.path()).unwrap().parent().unwrap().to_owned();
+            (within(file), file.wide.as_deref().map(within), file.promoted.is_some())
+        };
+        let at = |place: &str| std::path::PathBuf::from(place);
+        let own = (at(""), Some(at("heap-2097152")), true);
+        assert_eq!(taken(both, false), own);
+        assert_eq!(taken(both, true), (at("older"), Some(at("older").join("heap-2097152")), false));
+        assert_eq!((taken(one, false), taken(one, true)), (own.clone(), own));
+        assert!([" 1", "on", "TRUE", "yes"].iter().all(|v| super::older_from(v)));
+        assert!(["", "0", "off", "older"].iter().all(|v| !super::older_from(v)));
+    }
+
+    /// Each source of `shaders/replace/older` is of a program that has a newer one, and has no file beside it.
+    #[test]
+    fn an_older_source_has_a_newer_one_and_nothing_beside_it() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        let mut names: Vec<String> = std::fs::read_dir(dir.join("older"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["191ecaed66eea3b1.compute.hlsl"]);
+        assert!(names.iter().all(|name| dir.join(name).is_file()));
     }
 
     /// A retired replacement's files are skipped by their whole `<hash>.<stage>`, in any folder.
