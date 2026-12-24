@@ -4034,6 +4034,7 @@ pub enum MycpPacket {
     Turned(crate::turned::TurnedPacket),
     /// Who sits in the host's cars.
     Riders(crate::riders::RidersPacket),
+    DeadRiders(crate::riders::DeadRidersPacket),
     Blows(crate::blows::BlowsPacket),
     Holds(crate::holds::HoldsPacket),
     Heard(crate::heard::HeardPacket),
@@ -4064,6 +4065,7 @@ impl MycpPacket {
             Self::Room(p) => p.encode(),
             Self::Turned(p) => p.encode(),
             Self::Riders(p) => p.encode(),
+            Self::DeadRiders(p) => p.encode(),
             Self::Blows(p) => p.encode(),
             Self::Holds(p) => p.encode(),
             Self::Heard(p) => p.encode(),
@@ -4101,7 +4103,10 @@ impl MycpPacket {
             crate::holds::PKT_HOLDS => crate::holds::HoldsPacket::decode(buf).map(Self::Holds),
             crate::blows::PKT_BLOWS => crate::blows::BlowsPacket::decode(buf).map(Self::Blows),
             crate::turned::PKT_TURNED => crate::turned::TurnedPacket::decode(buf).map(Self::Turned),
-            crate::riders::PKT_RIDERS => crate::riders::RidersPacket::decode(buf).map(Self::Riders),
+            crate::riders::PKT_RIDERS => {
+                let dead = || crate::riders::DeadRidersPacket::decode(buf).map(Self::DeadRiders);
+                crate::riders::RidersPacket::decode(buf).map(Self::Riders).or_else(dead)
+            }
             crate::sure::PKT_SURE => crate::sure::SurePacket::decode(buf).map(Self::Sure),
             crate::time::PKT_TIME => crate::time::TimePacket::decode(buf).map(Self::Time),
             crate::share::PKT_SHARE => crate::share::SharePacket::decode(buf).map(Self::Share),

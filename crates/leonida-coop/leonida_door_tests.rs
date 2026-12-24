@@ -1712,8 +1712,11 @@ fn direct_the_thread_tells_a_guest_of_every_picture() {
     assert!(until(&mut [&mut newer], |_| leonida_far_guests().is_some_and(|g| g.len() == 1)));
     let guest = FarGuest { at: SPOT, ..leonida_far_guests().unwrap()[0] };
     newer.heard.clear();
+    // (The session's own update knows the time of the places before: what the thread says is not to be that of a later one.)
     let tells = std::thread::spawn(move || crate::hook::leonida_hand_pictures_for_tests(guest, 50, 0));
-    go(&mut [&mut newer], 1_400);
+    while !tells.is_finished() {
+        go(&mut [&mut newer], 50);
+    }
     tells.join().unwrap();
     go(&mut [&mut newer], 200);
     let said: Vec<(u32, f32)> = newer
@@ -1721,7 +1724,7 @@ fn direct_the_thread_tells_a_guest_of_every_picture() {
         .iter()
         .filter_map(|(_, p)| Some((menyoo_mp_proto::streets::at_ms(p)?, decode_world_sync_packet(p)?.1[0].pos[1])))
         .collect();
-    assert!((40..=50).contains(&said.len()), "{}", said.len());
+    assert_eq!(said.len(), 50, "{said:?}");
     assert!(said.windows(2).all(|w| w[1].0 > w[0].0 && w[1].1 > w[0].1), "{said:?}");
     assert!(newer.heard.iter().filter_map(|(_, p)| NamedPacket::decode(p)).any(|n| n.vehicles == [77]));
     rooms().others.clear();
@@ -1882,6 +1885,19 @@ fn direct_an_older_friend_gets_the_streets_as_before_and_a_newer_one_their_own()
     go(&mut [&mut older, &mut newer], 500);
     assert_eq!(hears(&newer), vec![Riders { net_id: 9, all: Vec::new() }; 3]);
     assert!(leonida_own_riders().is_empty());
+    // And who is dead in them, the same way; with nobody dead that is said now and then, for them to know that it is.
+    use menyoo_mp_proto::riders::DeadRidersPacket;
+    let dead = |pal: &Pal| -> Vec<Vec<(u32, u16)>> { pal.heard.iter().filter_map(|(_, p)| DeadRidersPacket::decode(p)).map(|p| p.cars).collect() };
+    newer.heard.clear();
+    leonida_say_dead_riders(&[(9, 0b101)]);
+    go(&mut [&mut older, &mut newer], 500);
+    leonida_say_dead_riders(&[]);
+    go(&mut [&mut older, &mut newer], 500);
+    let said: Vec<_> = dead(&newer).into_iter().filter(|cars| !cars.is_empty()).collect();
+    assert_eq!((said, of_kind(&older, PKT_RIDERS)), ([vec![vec![(9, 0b101)]; 3], vec![vec![(9, 0)]; 3]].concat(), 0));
+    newer.heard.clear();
+    go(&mut [&mut older, &mut newer], 3_100);
+    assert_eq!(dead(&newer), [vec![]], "once in three seconds");
     // Their places have the time they are of, not that of the sending.
     newer.heard.clear();
     let of = {
@@ -1894,6 +1910,24 @@ fn direct_an_older_friend_gets_the_streets_as_before_and_a_newer_one_their_own()
     let heard = until(&mut [&mut older, &mut newer], |p| p[1].heard.iter().any(|(_, b)| decode_world_sync_packet(b).is_some()));
     let times: Vec<u32> = newer.heard.iter().filter_map(|(_, b)| menyoo_mp_proto::streets::at_ms(b)).collect();
     assert!(heard && times == [of], "{times:?}, not {of}");
+    // The thread that tells comes to it when the next update has begun already: they have the time of the one that read them.
+    // And of two that are said to be of one time the second is a little later, or the guest threw it away.
+    newer.heard.clear();
+    let update = |said: u32| {
+        let mut rt = COOP_RUNTIME.lock().unwrap();
+        let now = coop_now_ms() as u32;
+        (rt.moments.last, rt.moments.said) = (Some((now, 0, SPOT, [0.0; 3])), Some(now - said));
+        now - said
+    };
+    let its = update(40);
+    let read = leonida_moment_of_streets(std::iter::empty());
+    update(5);
+    for _ in 0..2 {
+        assert!(leonida_tell_streets(OTHER, &StreetNews { read_ms: Some(read), ..news.clone() }).is_some());
+    }
+    let both = until(&mut [&mut older, &mut newer], |p| p[1].heard.iter().filter(|(_, b)| decode_world_sync_packet(b).is_some()).count() == 2);
+    let times: Vec<u32> = newer.heard.iter().filter_map(|(_, b)| menyoo_mp_proto::streets::at_ms(b)).collect();
+    assert!(both && read == its && times == [its, its + 1], "{times:?}, not {its}");
     // With the newer one alone the engine's own list is not made at all.
     let _ = older;
     assert!(until(&mut [&mut newer], |_| there() == [OTHER]));

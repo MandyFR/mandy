@@ -1,0 +1,180 @@
+// Whether the title is done making a thing: included into `hook.rs`. Written for Leonida.
+//
+// The title has an entity in its tables before the entity has its parts. It is told which state it is to have, and a group
+// of tasks brings it there a little later, which is what makes its parts; a character is then put in the world, as the last
+// step. Whoever goes through the tables meanwhile finds one that looks like any other: a place, a model, a number.
+//
+// Asked to take such a one away, the title first has it stay in the state it has. That is none yet. The group finds it
+// where it was to be, puts the character in the world, and there goes by the part it is drawn by, which was never made: the
+// game ended there, a host's as a guest's, as passers-by were made again on the spot and asked away in the same moment. A
+// vehicle left like that is read by others of the title's threads, that look for no more than its place in the table.
+//
+// So what is still being made is not there for us. That is asked in the one function that goes through the title's tables
+// ([`trainer::find_nearby_entities_in_pool`]), for all who use it; and before anything is asked of the title for one that is
+// known already, where one that changes from one state to another counts as well ([`is_at_rest`]).
+
+/// How long something is let be as being made. The title takes an update or two. One that stays without a state, or is never
+/// put in the world, is one this knows nothing of: it counts as whole after that, as it did before.
+const BEING_MADE_MOST_MS: u64 = 10_000;
+/// One not looked at for this long is forgotten.
+const FORGOTTEN_AFTER_MS: u64 = 2_000;
+
+/// Those seen as being made: the entity and its number, since when, and when it was looked at last.
+static BEING_MADE: Mutex<Vec<(u64, u32, u64, u64)>> = Mutex::new(Vec::new());
+
+/// Whether an entity has no state yet, or is a character that was never put in the world.
+fn has_no_state_yet(base: u64, rvas: &RvaTable, entity: u64) -> bool {
+    let at = entity as usize;
+    let (Some(is), Some([has, _])) = (updated_entity(at), trainer::safe_read::<[u16; 2]>(at + UPDATED_STATES)) else {
+        return false;
+    };
+    let never_put = || {
+        let character = trainer::safe_read::<u8>(at + ENTITY_KIND) == Some(3);
+        part_that_says(base, rvas, is.id, character)
+            .and_then(|part| trainer::safe_read::<u8>(part + IN_THE_WORLD))
+            .is_some_and(|marks| marks & DONE == 0)
+    };
+    has == 0 || never_put()
+}
+
+/// Whether the title is still making an entity that is in its tables.
+pub(crate) fn leonida_is_being_made(base: u64, rvas: &RvaTable, entity: u64) -> bool {
+    // (Where the table does not know this title's entities, nobody is.)
+    if rvas.leonida_rva("update_entity_now") == 0 || !has_no_state_yet(base, rvas, entity) {
+        return false;
+    }
+    is_still_made(&mut BEING_MADE.lock().unwrap_or_else(|e| e.into_inner()), (entity, entity_number(rvas, entity)), hook_monotonic_ms())
+}
+
+fn is_still_made(all: &mut Vec<(u64, u32, u64, u64)>, one: (u64, u32), now_ms: u64) -> bool {
+    all.retain(|a| now_ms.saturating_sub(a.3) < FORGOTTEN_AFTER_MS);
+    let Some(a) = all.iter_mut().find(|a| (a.0, a.1) == one) else {
+        all.push((one.0, one.1, now_ms, now_ms));
+        return true;
+    };
+    a.3 = now_ms;
+    let made = now_ms.saturating_sub(a.2) < BEING_MADE_MOST_MS;
+    if !made && a.2 != 0 {
+        // (Said once for each.)
+        a.2 = 0;
+        tracing::warn!("online: number {:#x} has no state of the title's after {BEING_MADE_MOST_MS} ms: it counts as whole", one.1);
+    }
+    made
+}
+
+/// Whether the title may be asked something of an entity that is there: it is made, and not on its way from one state to
+/// another right now.
+fn is_at_rest(base: u64, rvas: &RvaTable, entity: u64) -> bool {
+    rvas.leonida_rva("update_entity_now") == 0
+        || !leonida_is_being_made(base, rvas, entity) && updated_entity(entity as usize).is_none_or(|e| e.has_its_state)
+}
+
+/// What is asked of the title for one that may be its own is kept for whoever looks at a game that ended
+/// (`leonida_loader::last_steps`): what, the entity's number, and the states it has and is to have.
+fn keep_what_was_asked(rvas: &RvaTable, what: &str, entity: u64) {
+    let [has, asked] = trainer::safe_read::<[u16; 2]>(entity as usize + UPDATED_STATES).unwrap_or_default();
+    let ours = if made_here(rvas, entity) { "the session's" } else { "the title's" };
+    leonida_loader::last_steps::said(format_args!("online: {what}: {ours} {:#x}, state {has} of {asked}", entity_number(rvas, entity)));
+}
+
+#[cfg(test)]
+mod leonida_whole_tests {
+    use super::fake_title::{self, BASE, Did, Kind, Title, title};
+    use super::*;
+
+    const HERE: [f32; 3] = [100.0, 100.0, 20.0];
+
+    fn at(ahead: f32) -> [f32; 3] {
+        [HERE[0] + ahead, HERE[1], HERE[2]]
+    }
+
+    fn fresh() -> (Title, u64) {
+        let t = title();
+        nobody_waits();
+        BEING_MADE.lock().unwrap().clear();
+        ASKED.lock().unwrap().clear();
+        OUT_OF_SIGHT.lock().unwrap().clear();
+        let me = t.player(HERE);
+        (t, me)
+    }
+
+    /// (The tests' title fails where the real one ends the game: it takes nobody away that has no state.)
+    #[test]
+    fn a_passer_by_the_title_is_making_is_not_asked_away() {
+        let (t, me) = fresh();
+        let [made, new, car] = [(Kind::Ped, 20.0), (Kind::Ped, 25.0), (Kind::Vehicle, 40.0)].map(|(kind, m)| t.make(kind, at(m)));
+        let look = |tick| take_own_streets_away(BASE, &t.table, tick, me, 0, 0, HERE, &[me], 0);
+        fake_title::has_state(new, 0, 12);
+        fake_title::has_state(car, 0, 20);
+        look(0);
+        assert_eq!(t.did(), [Did::Deleted(made)]);
+        // The next update both are whole: one by one the title takes them.
+        fake_title::has_state(new, 12, 12);
+        fake_title::has_state(car, 20, 20);
+        look(8);
+        assert_eq!(t.deleted(), [car, new]);
+    }
+
+    #[test]
+    fn what_is_being_made_is_not_found_in_the_titles_tables() {
+        let (t, _) = fresh();
+        let [ped, car] = [Kind::Ped, Kind::Vehicle].map(|kind| t.make(kind, at(10.0)));
+        let found = |entity| {
+            [t.table.ped_pool, t.table.vehicle_pool].into_iter().any(|pool| {
+                trainer::find_nearby_entities_in_pool(BASE, &t.table, pool, HERE, 50.0, &[], 99).iter().any(|f| f.1 == entity)
+            })
+        };
+        for one in [ped, car] {
+            // (Has, is to have): none yet; asked away in that moment; there; on its way to another, as one that was there long.
+            let seen = [(0, 12), (0, 0), (12, 12), (12, 3)].map(|(has, asked)| {
+                fake_title::has_state(one, has, asked);
+                (found(one), is_at_rest(BASE, &t.table, one))
+            });
+            assert_eq!(seen, [(false, false), (false, false), (true, true), (true, false)]);
+        }
+        // A character with its state that is not in the world yet.
+        fake_title::has_state(ped, 12, 12);
+        for (marks, there) in [(0, false), (BEGUN, false), (BEGUN | DONE, true)] {
+            fake_title::set_in_the_world(ped, marks);
+            assert_eq!((found(ped), is_at_rest(BASE, &t.table, ped)), (there, there), "{marks}");
+        }
+    }
+
+    /// One that is known already: a friend's old car, a driver that was refused, somebody of the menu's.
+    #[test]
+    fn what_is_known_waits_until_it_is_whole_whoever_asks() {
+        let (t, me) = fresh();
+        let [car, menus] = [40.0, 60.0].map(|m| t.make(Kind::Vehicle, at(m)));
+        let [driver, stands, called] = [40.0, 10.0, 15.0].map(|m| t.make(Kind::Ped, at(m)));
+        t.sit(driver, car, 0);
+        let all = [car, driver, stands, menus, called];
+        all.iter().for_each(|one| fake_title::has_state(*one, 0, 12));
+        despawn_any_entities(BASE, &t.table, &all[..3], me, 0, &[]);
+        assert!(destroy_vehicle_safe(BASE, &t.table, menus) && destroy_ped_deferred_safe(BASE, &t.table, called), "they go, later");
+        detach_ped_from_vehicle(BASE, &t.table, driver);
+        put_out_of_sight(BASE, &t.table, stands);
+        assert!(!ped_can_be_seated(BASE, &t.table, called, menus));
+        take_who_waited(BASE, &t.table);
+        assert_eq!((t.did(), fake_title::is_there_for_all(stands)), (vec![], [true; 2]));
+        all.iter().for_each(|one| fake_title::has_state(*one, 12, 12));
+        assert!(ped_can_be_seated(BASE, &t.table, called, menus));
+        take_who_waited(BASE, &t.table);
+        let mut gone = t.deleted();
+        gone.sort_unstable();
+        let mut whole = all.to_vec();
+        whole.sort_unstable();
+        assert_eq!(gone, whole);
+        assert!(!ANY_WAITS.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn what_never_gets_a_state_counts_as_whole_in_the_end() {
+        let mut all = Vec::new();
+        let made: Vec<bool> = (0..1_200u64).map(|i| is_still_made(&mut all, (0x5_0000, 7), 1_000 + 10 * i)).collect();
+        assert_eq!(made.iter().filter(|m| **m).count(), 1_000);
+        assert!(!made[1_199]);
+        // Another at its address, and the same one after a while with nobody looking: from the beginning.
+        assert!(is_still_made(&mut all, (0x5_0000, 8), 13_000) && is_still_made(&mut all, (0x5_0000, 7), 20_000));
+        assert_eq!(all.len(), 1);
+    }
+}

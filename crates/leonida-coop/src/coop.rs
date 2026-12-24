@@ -20476,6 +20476,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
             MycpPacket::Room(heard) => hear_room(&rt, heard),                         // Leonida.
             MycpPacket::Turned(heard) => hear_turned(&rt, heard, now_ms),             // Leonida.
             MycpPacket::Riders(heard) => hear_riders(&rt, heard, now_ms),             // Leonida.
+            MycpPacket::DeadRiders(heard) => hear_dead_riders(&rt, heard, now_ms),    // Leonida.
             MycpPacket::Blows(heard) => hear_blows(&rt, heard, is_direct_host_relay, now_ms), // Leonida.
             MycpPacket::Holds(heard) => hear_holds(&rt, heard, is_direct_host_relay, now_ms), // Leonida.
             MycpPacket::Heard(heard) => hear_heard(&rt, heard, now_ms),               // Leonida.

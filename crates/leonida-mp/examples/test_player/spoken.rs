@@ -23,7 +23,20 @@ pub struct Heard {
     pub for_another: Option<u32>,
 }
 
+/// A word is said again for so long, until it is there.
+const SAID_FOR_MS: u32 = 10_000;
+
 impl Spoken {
+    /// `word` for `to`, the way that is said again until it is there. `None`: too long for that.
+    pub fn say(&mut self, me: u32, to: u32, word: &[u8], now_ms: u32) -> Option<Vec<u8>> {
+        self.sure.entry(to).or_default().say((me, to), word, now_ms, SAID_FOR_MS)
+    }
+
+    /// What is to be said to them again now.
+    pub fn again(&mut self, me: u32, to: u32, now_ms: u32) -> Vec<Vec<u8>> {
+        self.sure.get_mut(&to).map_or_else(Vec::new, |sure| sure.due((me, to), now_ms, 100))
+    }
+
     /// `None`: `packet` is neither.
     pub fn hear(&mut self, me: u32, packet: &MycpPacket, now_ms: u32) -> Option<Heard> {
         let mut heard = Heard::default();

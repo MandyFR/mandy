@@ -50,6 +50,9 @@ fn can_be_taken_out(base: u64, rvas: &RvaTable, ped: u64) -> bool {
         return false;
     }
     let Some(veh) = read_ped_vehicle_ptr(base, rvas, ped) else { return false };
+    if !is_at_rest(base, rvas, ped) || !is_at_rest(base, rvas, veh) {
+        return false;
+    }
     let on_the_way = seat_part_of(base, rvas, ped).and_then(way_out_of);
     trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, veh)
         && on_the_way.is_none_or(|of| name_of_vehicle(base, rvas, veh) == Some(of))
@@ -77,6 +80,7 @@ struct WaitsToGo {
 
 static WAITS: Mutex<Vec<WaitsToGo>> = Mutex::new(Vec::new());
 static ANY_WAITS: AtomicBool = AtomicBool::new(false);
+static NO_ROOM_SAID: AtomicBool = AtomicBool::new(false);
 /// It is asked for again at each update for this long: less than what was asked away is remembered as going
 /// (`leonida_remembered.rs`), for it is not to be taken for another player's vehicle meanwhile. After that one of this
 /// game's own streets stays as it is. One that was made for the session has nobody else to take it away, on a host or once
@@ -98,7 +102,10 @@ fn is_taken_later(ptr: u64, number: u32) {
         let now_ms = hook_monotonic_ms();
         all.push(WaitsToGo { ptr, number, since_ms: now_ms, next_ms: now_ms, again: true, told: false });
     } else {
-        tracing::warn!("online: {ptr:#x} is left where it is: {WAITS_MOST} others wait for the title already");
+        // (Once, for as long as there is no room.)
+        if !NO_ROOM_SAID.swap(true, Ordering::AcqRel) {
+            tracing::warn!("online: number {number:#x} is left where it is, as are more after it: {WAITS_MOST} wait for the title already");
+        }
         return;
     }
     ANY_WAITS.store(true, Ordering::Release);
@@ -143,7 +150,11 @@ fn take_who_waited_by(base: u64, rvas: &RvaTable, now_ms: u64) {
         // (Who was not put off again was asked of the title just now, or is not to go.)
         waits().retain(|w| w.again || !asked.contains(&w.ptr));
     }
-    ANY_WAITS.store(!waits().is_empty(), Ordering::Release);
+    let left = waits().len();
+    ANY_WAITS.store(left != 0, Ordering::Release);
+    if left < WAITS_MOST {
+        NO_ROOM_SAID.store(false, Ordering::Release);
+    }
 }
 
 #[cfg(test)]

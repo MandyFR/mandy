@@ -366,6 +366,11 @@ The host's vendor and generation reach the translator from the host device
 (`crates/leonida-gpu/src/host.rs`, before any program is translated) and, offline, from
 `LEONIDA_HOST_AMD` / `LEONIDA_HOST_RDNA2` / `LEONIDA_HOST_RDNA3` (`leonida translate`).
 
+What is wrong on the driver of one NVIDIA generation alone is switched off there by itself
+(`crates/leonida-gpu/src/by_generation.rs`): the switch's variable is set as soon as the card is
+known, so that generation has the key and the translations of the switch set by hand, and no source
+of the translator knows of it: no other card's key changes.
+
 The translation cache's key hashes the translator's sources (`leonida_shader::sources`,
 `crates/leonida-gpu/src/shader_cache.rs`), so any line added for AMD would change the key of
 every NVIDIA player and make them translate and precompile everything again. The AMD code in

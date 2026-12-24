@@ -5,6 +5,10 @@
 //! somebody there it had at hand, the same in every car or a gull, and never a passenger. Here each seat of a car that is
 //! taken has the model of who sits in it and what they wear. It is said when it changes, a few times over, and again now and
 //! then; an older game does not read it and does as before.
+//!
+//! Who of them is dead where they sit goes in a second form of it ([`DeadRidersPacket`]), beside the first: a game that has
+//! the first form only does not read the second, and has who sits there as ever. It comes every few seconds with nobody dead
+//! too, for a guest to know that this host says it, and that it hears of harm to a passenger ([`number_of`]).
 
 use alloc::vec::Vec;
 
@@ -14,13 +18,23 @@ use crate::wire::{COOP_MAGIC, COOP_PROTO_VER, WireReader, WireWriter};
 pub const PKT_RIDERS: u8 = 0xBC;
 const MARK: u8 = b'M';
 const VERSION: u8 = 1;
+const DEAD_VERSION: u8 = 2;
 const HEAD: usize = 17;
+/// Of a car, who is dead in it.
+const EACH_DEAD: usize = 6;
 /// A car without who sits in it, and each of them.
 const CAR: usize = 5;
 const EACH: usize = 13;
 /// The most seats of one car, and about as many bytes in one packet.
 pub const SEATS_MOST: usize = 8;
 const BYTES_MOST: usize = 1_120;
+
+/// The number by which a guest says what it did to who sits in seat `seat` of the host's car `car`: a driver's is as it has
+/// always been, and those beside have the seat where the title has the sort of a thing. (An older host finds nobody by one
+/// of theirs.)
+pub const fn number_of(car: u32, seat: u8) -> u32 {
+    car ^ 0x4000_0000 ^ ((seat as u32) << 17)
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Rider {
@@ -123,10 +137,93 @@ impl RidersPacket {
     }
 }
 
+/// Who is dead where they sit in the host's cars: of each car that has one, which seats, a bit each.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeadRidersPacket {
+    pub host_peer_id: u32,
+    /// As that of [`RidersPacket`].
+    pub at_ms: u32,
+    /// 0: nobody any more.
+    pub cars: Vec<(u32, u16)>,
+}
+
+impl DeadRidersPacket {
+    /// `cars` in as many packets as it takes: one at the least.
+    pub fn of(host_peer_id: u32, at_ms: u32, cars: &[(u32, u16)]) -> Vec<Self> {
+        let of = |cars: &[(u32, u16)]| Self { host_peer_id, at_ms, cars: cars.to_vec() };
+        if cars.is_empty() { alloc::vec![of(cars)] } else { cars.chunks((BYTES_MOST - HEAD) / EACH_DEAD).map(of).collect() }
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let cars = &self.cars[..self.cars.len().min(usize::from(u8::MAX))];
+        let mut w = WireWriter::with_capacity(HEAD + EACH_DEAD * cars.len());
+        w.write_bytes(&COOP_MAGIC);
+        w.write_bytes(&[COOP_PROTO_VER, PKT_RIDERS, MARK, DEAD_VERSION]);
+        w.write_u32(self.host_peer_id);
+        w.write_u32(self.at_ms);
+        w.write_u8(cars.len() as u8);
+        for (net_id, seats) in cars {
+            w.write_u32(*net_id);
+            w.write_u16(*seats);
+        }
+        w.into_vec()
+    }
+
+    pub fn decode(buf: &[u8]) -> Option<Self> {
+        if buf.len() < HEAD || buf[..4] != COOP_MAGIC || buf[4..8] != [COOP_PROTO_VER, PKT_RIDERS, MARK, DEAD_VERSION] {
+            return None;
+        }
+        let mut r = WireReader::new(&buf[8..]);
+        let (host_peer_id, at_ms, count) = (r.read_u32()?, r.read_u32()?, r.read_u8()?);
+        if host_peer_id == 0 || buf.len() != HEAD + EACH_DEAD * usize::from(count) {
+            return None;
+        }
+        let mut cars = Vec::with_capacity(usize::from(count));
+        for _ in 0..count {
+            let (net_id, seats) = (r.read_u32()?, r.read_u16()?);
+            if net_id == 0 {
+                return None;
+            }
+            cars.push((net_id, seats));
+        }
+        Some(Self { host_peer_id, at_ms, cars })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::myrl::MAX_RELAY_INNER_PAYLOAD;
+
+    /// An engine that has the first form only takes the second for nothing it knows, and the first is as it was.
+    #[test]
+    fn who_is_dead_is_read_as_it_was_said_and_dropped_by_who_does_not_know_it() {
+        let packet = DeadRidersPacket { host_peer_id: 3, at_ms: 9, cars: alloc::vec![(0x0184_0195, 1), (7, 0), (8, 0b110)] };
+        let bytes = packet.encode();
+        assert_eq!(DeadRidersPacket::decode(&bytes), Some(packet.clone()));
+        assert_eq!(RidersPacket::decode(&bytes), None);
+        assert!(matches!(crate::mycp::MycpPacket::decode(&bytes), Some(crate::mycp::MycpPacket::DeadRiders(p)) if p == packet));
+        (0..bytes.len()).for_each(|n| assert_eq!(DeadRidersPacket::decode(&bytes[..n]), None));
+        assert_eq!(DeadRidersPacket::decode(&[&bytes[..], &[0]].concat()), None);
+        assert_eq!(DeadRidersPacket::decode(&DeadRidersPacket { cars: alloc::vec![(0, 1)], ..packet.clone() }.encode()), None);
+        assert_eq!(DeadRidersPacket::decode(&DeadRidersPacket { host_peer_id: 0, ..packet }.encode()), None);
+        let riders = RidersPacket { host_peer_id: 3, at_ms: 1, cars: alloc::vec![Riders { net_id: 7, all: alloc::vec![one(0)] }] };
+        assert_eq!((DeadRidersPacket::decode(&riders.encode()), riders.encode()[7]), (None, 1));
+        // A massacre goes through a relay; and nobody at all is said too.
+        let many: Vec<(u32, u16)> = (1..=400).map(|i| (i, 1)).collect();
+        let packets = DeadRidersPacket::of(3, 9, &many);
+        assert!(packets.iter().all(|p| p.encode().len() <= MAX_RELAY_INNER_PAYLOAD.min(BYTES_MOST)));
+        let read: Vec<(u32, u16)> = packets.iter().flat_map(|p| DeadRidersPacket::decode(&p.encode()).unwrap().cars).collect();
+        assert_eq!((read, DeadRidersPacket::of(3, 9, &[]).len()), (many, 1));
+    }
+
+    #[test]
+    fn each_seat_has_a_number_of_its_own() {
+        let car = 0x0184_0195;
+        assert_eq!(number_of(car, 0), car ^ 0x4000_0000, "as an older game says it");
+        let all: alloc::collections::BTreeSet<u32> = (0..16).map(|seat| number_of(car, seat)).chain([car]).collect();
+        assert_eq!(all.len(), 17);
+    }
 
     fn one(seat: u8) -> Rider {
         Rider { seat, model: 0x672d_bb57_6a4c_4fb0 + u64::from(seat), outfit: 0x3197_9dc0 }

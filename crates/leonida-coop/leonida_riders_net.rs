@@ -2,10 +2,12 @@
 // Leonida.
 //
 // The host looks at its cars now and then (`leonida_drivers.rs`) and gives the whole list here; what is new or other on it is
-// said three times over, a tenth of a second apart, and everything again every three seconds, to all guests alike.
+// said three times over, a tenth of a second apart, and everything again every three seconds, to all guests alike. Who is dead
+// in them is looked at oftener and said the same way, and with nobody dead that is said every three seconds as well: a guest
+// that hears nothing of it has an older host.
 
-pub(crate) use menyoo_mp_proto::riders::{Rider, Riders};
-use menyoo_mp_proto::riders::RidersPacket;
+pub(crate) use menyoo_mp_proto::riders::{Rider, Riders, number_of};
+use menyoo_mp_proto::riders::{DeadRidersPacket, RidersPacket};
 
 const RIDERS_SOONEST_MS: u64 = 100;
 const RIDERS_AGAIN_MS: u64 = 3_000;
@@ -28,13 +30,33 @@ struct HeardRiders {
     all: Vec<Rider>,
 }
 
+/// The same of who is dead in one: which seats, a bit each.
+struct SaidDead {
+    seats: u16,
+    times: u8,
+    said_ms: u64,
+}
+
 struct AllRiders {
     own: std::collections::BTreeMap<u32, SaidRiders>,
     hosts: std::collections::BTreeMap<u32, HeardRiders>,
+    own_dead: std::collections::BTreeMap<u32, SaidDead>,
+    /// When anything of the dead was said last; 0: never.
+    dead_said_ms: u64,
+    /// By car: the host's time of the word, when it was heard, and the seats.
+    hosts_dead: std::collections::BTreeMap<u32, (u32, u64, u16)>,
+    /// When the host said anything of them last.
+    dead_heard_ms: Option<u64>,
 }
 
-static ALL_RIDERS: Mutex<AllRiders> =
-    Mutex::new(AllRiders { own: std::collections::BTreeMap::new(), hosts: std::collections::BTreeMap::new() });
+static ALL_RIDERS: Mutex<AllRiders> = Mutex::new(AllRiders {
+    own: std::collections::BTreeMap::new(),
+    hosts: std::collections::BTreeMap::new(),
+    own_dead: std::collections::BTreeMap::new(),
+    dead_said_ms: 0,
+    hosts_dead: std::collections::BTreeMap::new(),
+    dead_heard_ms: None,
+});
 
 fn all_riders() -> std::sync::MutexGuard<'static, AllRiders> {
     ALL_RIDERS.lock().unwrap_or_else(|e| e.into_inner())
@@ -66,11 +88,47 @@ pub(crate) fn leonida_host_tells_riders() -> bool {
     all_riders().hosts.values().any(|car| now_ms.saturating_sub(car.heard_ms) < RIDERS_HOLD_MS)
 }
 
+/// Every car of this host's in which somebody is dead, and in which seats.
+pub(crate) fn leonida_say_dead_riders(now: &[(u32, u16)]) {
+    let own = &mut all_riders().own_dead;
+    own.iter_mut().filter(|(id, was)| was.seats != 0 && now.iter().all(|car| car.0 != **id)).for_each(|(_, was)| {
+        (was.seats, was.times) = (0, 0);
+    });
+    for (net_id, seats) in now {
+        let was = own.entry(*net_id).or_insert(SaidDead { seats: 0, times: 0, said_ms: 0 });
+        if was.seats != *seats {
+            (was.seats, was.times) = (*seats, 0);
+        }
+    }
+}
+
+/// Who is dead in the host's cars, by its last words: which seats of which. `None`: it does not say.
+pub(crate) fn leonida_dead_riders() -> Option<std::collections::BTreeMap<u32, u16>> {
+    let now_ms = coop_now_ms();
+    let lately = |ms: u64| now_ms.saturating_sub(ms) < RIDERS_HOLD_MS;
+    let all = all_riders();
+    all.dead_heard_ms.filter(|ms| lately(*ms))?;
+    Some(all.hosts_dead.iter().filter(|(_, d)| d.2 != 0 && lately(d.1)).map(|(id, d)| (*id, d.2)).collect())
+}
+
 /// The session is over.
 fn forget_riders() {
     let mut all = all_riders();
     all.own.clear();
     all.hosts.clear();
+    all.own_dead.clear();
+    all.hosts_dead.clear();
+    (all.dead_said_ms, all.dead_heard_ms) = (0, None);
+}
+
+/// Whether something said `times` over, and last at `said_ms`, is to be said now; then it is taken to be.
+fn is_said_now(times: &mut u8, said_ms: &mut u64, now_ms: u64) -> bool {
+    let every_ms = if *times < RIDERS_SAID { RIDERS_SOONEST_MS } else { RIDERS_AGAIN_MS };
+    let due = *said_ms == 0 || now_ms.saturating_sub(*said_ms) >= every_ms;
+    if due {
+        (*times, *said_ms) = (times.saturating_add(1), now_ms.max(1));
+    }
+    due
 }
 
 /// Says it, when it is time, to the guests that have a list of their own: an older engine has no use for the packet.
@@ -80,18 +138,30 @@ fn say_riders(rt: &CoopRuntime, now_ms: u64) {
         return;
     }
     let mut all = all_riders();
-    let mut due = Vec::new();
+    let (mut due, mut dead) = (Vec::new(), Vec::new());
     all.own.retain(|net_id, car| {
-        let every_ms = if car.times < RIDERS_SAID { RIDERS_SOONEST_MS } else { RIDERS_AGAIN_MS };
-        if car.said_ms == 0 || now_ms.saturating_sub(car.said_ms) >= every_ms {
-            (car.times, car.said_ms) = (car.times.saturating_add(1), now_ms.max(1));
+        if is_said_now(&mut car.times, &mut car.said_ms, now_ms) {
             due.push(Riders { net_id: *net_id, all: car.all.clone() });
         }
         !car.all.is_empty() || car.times < RIDERS_SAID
     });
+    all.own_dead.retain(|net_id, car| {
+        if is_said_now(&mut car.times, &mut car.said_ms, now_ms) {
+            dead.push((*net_id, car.seats));
+        }
+        car.seats != 0 || car.times < RIDERS_SAID
+    });
+    let says_dead = !dead.is_empty() || all.dead_said_ms == 0 || now_ms.saturating_sub(all.dead_said_ms) >= RIDERS_AGAIN_MS;
+    if says_dead {
+        all.dead_said_ms = now_ms.max(1);
+    }
     drop(all);
-    for packet in RidersPacket::of(rt.local_peer_id, now_ms as u32, due) {
-        let packet = packet.encode();
+    let (me, at_ms) = (rt.local_peer_id, now_ms as u32);
+    let mut packets: Vec<Vec<u8>> = RidersPacket::of(me, at_ms, due).iter().map(RidersPacket::encode).collect();
+    if says_dead {
+        packets.extend(DeadRidersPacket::of(me, at_ms, &dead).iter().map(DeadRidersPacket::encode));
+    }
+    for packet in packets {
         for id in &guests {
             send_raw_to_peer_locked(rt, *id, None, &packet);
         }
@@ -112,6 +182,32 @@ fn hear_riders(rt: &CoopRuntime, heard: RidersPacket, now_ms: u64) {
             hosts.insert(car.net_id, HeardRiders { at_ms: heard.at_ms, heard_ms: now_ms, all: car.all });
         }
     }
+}
+
+fn hear_dead_riders(rt: &CoopRuntime, heard: DeadRidersPacket, now_ms: u64) {
+    if rt.mode != COOP_MODE_CLIENT || !speaks_for_host(rt, heard.host_peer_id) || !leonida_far_is_on() {
+        return;
+    }
+    let mut all = all_riders();
+    all.dead_heard_ms = Some(now_ms);
+    let hosts = &mut all.hosts_dead;
+    if hosts.len() >= RIDERS_KEPT {
+        hosts.retain(|_, car| now_ms.saturating_sub(car.1) < RIDERS_HOLD_MS);
+    }
+    for (net_id, seats) in heard.cars {
+        let old = hosts.get(&net_id).is_some_and(|was| (heard.at_ms.wrapping_sub(was.0) as i32) < 0);
+        if !old && (hosts.len() < RIDERS_KEPT || hosts.contains_key(&net_id)) {
+            hosts.insert(net_id, (heard.at_ms, now_ms, seats));
+        }
+    }
+}
+
+/// For the tests of what a guest does with it: the host says it, and of car `net_id` that.
+#[cfg(test)]
+pub(crate) fn leonida_dead_riders_for_tests(net_id: u32, seats: u16) {
+    let (mut all, now_ms) = (all_riders(), coop_now_ms());
+    all.dead_heard_ms = Some(now_ms);
+    all.hosts_dead.insert(net_id, (1, now_ms, seats));
 }
 
 /// For the tests of what a guest does with it: the host's word on car `net_id`.

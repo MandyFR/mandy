@@ -369,14 +369,23 @@ that has not all its parts yet, of which the title would read one that is not th
 from the player and a second and a half before the two meet, is not seen before its driver is in it, for two and a half seconds
 at the most. Every ten seconds the guest's log says how many of the
 cars that go have a driver, how far off, and why the title refused some (`crates/leonida-coop/leonida_drivers.rs`,
-`leonida_seats.rs`, `leonida_riders_net.rs`, `crates/leonida-mp/src/riders.rs`). A passenger here cannot be hurt: only the
-driver is told of as somebody a guest can harm.
+`leonida_seats.rs`, `leonida_riders_net.rs`, `crates/leonida-mp/src/riders.rs`).
+
+**Who is shot in them** is shot for all. What a guest's rounds do to a driver or a passenger of the host's is told to the
+host, by a number each has by their car and seat, and the host's own are hurt and die of it. Who died there, by whoever's
+hand, is said a tenth of a second later at the most, by a second form of the same packet that an older game drops; they die
+in their seat at every guest's. One who is dead at a guest's alone, in a crash that was none at the host's, is made again after
+three seconds, but not in a wreck. With an older host a passenger cannot be hurt, for it would not hear of it
+(`crates/leonida-coop/leonida_riders_harm.rs`).
 
 **What it costs**: all of this is done on the title's thread, and a picture waits for it. Every ten seconds the log of either
 PC has a line `the session's step takes ... ms of an update`: on average and at the worst, and how much of it is making the
 host's cars and people, who sits in the cars, moving them, and the rest (`crates/leonida-coop/leonida_costs.rs`). That the
 title makes characters itself, later in its update, is not in it. To see it without a second game in a full street:
-`test_player --heberge SECRET --scenario rue --modeles FILE` (`crates/leonida-mp/examples/test_player/crowd.rs`).
+`test_player --heberge SECRET --scenario rue --modeles FILE` (`crates/leonida-mp/examples/test_player/crowd.rs`). Or a real
+street: `test_player --invite INVITATION --scenario passager --enregistre FILE` writes down what a real host tells, and
+`--heberge SECRET --rejoue FILE` tells it to a real guest again and again (`tape.rs`). The file stays on the PC and has no name,
+no message, no other player and nothing of the invitation in it.
 
 **Blows, and who goes down by them**: each move of a player's fight is made again by the character that stands for them, by
 the title's own number of it, and so is each move of the host's people around the players, theirs when they are struck among
@@ -444,7 +453,8 @@ character, and in the others' games one is lit on the character that stands for 
 title who burned dies of it, so what it does in the flames ends with them, and one that lies there all the same while its
 player is on their feet is made anew
 (`crates/leonida-coop/leonida_alight.rs`; `LEONIDA_ONLINE_ALIGHT=0`: not said and not shown). So are the cars and the people of
-the host's streets, by its word: 48 at most.
+the host's streets, by its word: 48 at most. What was said last stands while nothing is heard: a host whose game stands
+still for some seconds has nothing go out in the others' games and be lit again.
 
 **Smoke and gas** a player threw hang in the others' games too, where theirs do and for as long, 8 a player at most: the
 title keeps a cloud as an explosion that lasts, and one is made for it in the name of the character that stands for them.
