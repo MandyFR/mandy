@@ -1353,6 +1353,16 @@ pub(crate) mod fake_title {
         put(entity, 0x20, kind.as_ptr() as u64);
     }
 
+    /// How big it is: the corners of its model.
+    pub(crate) fn set_size(entity: u64, (low, high): ([f32; 3], [f32; 3])) {
+        if at::<u64>(entity, 0x20) == 0 {
+            set_model(entity, 0xB16);
+        }
+        let model = at::<u64>(entity, 0x20);
+        put(model, 0x30, low);
+        put(model, 0x40, high);
+    }
+
     /// Whether other things run into it, and whether it is seen.
     pub(crate) fn is_there_for_all(entity: u64) -> [bool; 2] {
         [HOLLOW, UNSEEN].map(|mark| at::<u32>(entity, mark) == 0)

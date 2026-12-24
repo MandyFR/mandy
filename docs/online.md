@@ -433,6 +433,23 @@ takes away its own all the time (`crates/leonida-coop/leonida_change.rs`). To se
 `test_player --heberge SECRET --scenario rue --s-eloigne KMH --modeles FILE` is a host that drives from 50 m to 800 m and back,
 its street with it (`crates/leonida-mp/examples/test_player/leaves.rs`).
 
+**Why cars vanished before a guest's eyes.** Two titles took them away, and neither for a fault of the line.
+
+- The guest's. Whoever asks the title for a vehicle says whether it is to make room for it, and the engine always said so: a
+  moment after it is made, whatever touches it goes, but what is of a mission's sort or of the one that stays, which the host's
+  cars only get at the engine's next look. Cars do touch, in a row at the kerb, on a trailer, on a lorry: two that did and were
+  made in one picture each had the other taken away, and so again each time. The title makes no room for the host's cars any
+  more; what stands of the guest's own in the place of one goes before it is made (`crates/leonida-coop/leonida_side_by_side.rs`,
+  `leonida_parked.rs`; `LEONIDA_ONLINE_SIDE_BY_SIDE=0`: as before).
+- The host's, which takes away what is far from its own player, whoever else looks at it. What is near a guest is of the sort
+  that stays for as long as it is near one: 70 vehicles within 200 m of them and 40 people within 70, with who sits in the
+  vehicles, and no farther from the host than 250 m and 120 m, for past that a car may have no ground there. One that falls is
+  let go (`crates/leonida-coop/leonida_seen_by.rs`; `LEONIDA_ONLINE_HOLD_SEEN=0`: as before). To see it end where a guest has
+  gone: `test_player --invite INVITATION --scenario s-eloigne` drives 2 km away from a real host and back.
+
+The guest's log says of each of the host's things that the title takes away who did it, by the place in the title's code, and how
+the thing was a moment before, and the host's how many are held (`crates/leonida-coop/leonida_who_takes.rs`).
+
 **How they are turned** is told as well where it is not as the ground has it: an aircraft that banks or climbs, a boat
 with its bow up, a car on its side or its roof (`crates/leonida-coop/leonida_leans.rs`, `crates/leonida-mp/src/turned.rs`).
 What stands on its wheels is told by its heading alone: the slope and the springs are the guest's own game's. A car that

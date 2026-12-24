@@ -178,19 +178,35 @@ fn is_in_the_place(place: [f32; 3], heading: f32, other: [f32; 3]) -> bool {
     along(right) < PLACE_HALF_M[0] && along(ahead) < PLACE_HALF_M[1] && way[2].abs() < PLACE_HEIGHT_M
 }
 
-/// The title is about to make a vehicle of the host's streets or of another player's at `place`: a car of the guest's own
-/// that stands there is out of sight and runs into nothing at once, and goes. Not one that is somebody's.
-fn empty_the_place(base: u64, rvas: &RvaTable, place: [f32; 3], heading: f32) {
-    if parked_cars_stay() || !crate::coop::leonida_streets_are_the_hosts() {
+/// Whether what stands of the guest's own where a vehicle is about to be made goes by [`empty_the_place`]. In their own streets
+/// nothing of theirs does.
+fn the_place_is_emptied() -> bool {
+    !parked_cars_stay() && crate::coop::leonida_streets_are_the_hosts()
+}
+
+/// The title is about to make a vehicle of `model`, one of the host's streets or of another player's, at `place`: a car of the
+/// guest's own that stands there is out of sight and runs into nothing at once, and goes. Not one that is somebody's.
+///
+/// So does whatever would be in the new one's body, however long it is itself: the middle of a bus is six metres from its end,
+/// and the title is not asked to make room for the host's cars any more where this does ([`the_place_is_emptied`]).
+fn empty_the_place(base: u64, rvas: &RvaTable, model: u64, place: [f32; 3], heading: f32) {
+    if !the_place_is_emptied() {
         return;
     }
     let mine = read_current_vehicle(base, rvas).unwrap_or(0);
     let me = read_local_ped(base, rvas).unwrap_or(0);
-    let around = trainer::find_nearby_entities_in_pool(base, rvas, rvas.vehicle_pool, place, 9.0, &[mine], 24);
+    let (right, ahead, up) = build_basis_from_yaw_pitch_roll(heading, 0.0, 0.0);
+    let its = Body::of(size_of_model(base, rvas, model), &Stand { axes: [right, ahead, up], at: place });
+    // (As far as the middle of a bus that stands end to end with it.)
+    let reach = its.half[0].hypot(its.half[1]) + 9.0;
+    let around = trainer::find_nearby_entities_in_pool(base, rvas, rvas.vehicle_pool, place, reach, &[mine], 48);
     for veh in around.into_iter().map(|a| a.1) {
         let own = !made_here(rvas, veh) && !is_mission_entity(base, rvas, veh) && !stays_with_the_guest(base, rvas, veh);
         let there = own
-            && trainer::read_entity_basis_and_pos(veh, rvas).is_some_and(|(_, _, _, at)| is_in_the_place(place, heading, at));
+            && trainer::read_entity_basis_and_pos(veh, rvas).is_some_and(|(right, ahead, up, at)| {
+                is_in_the_place(place, heading, at)
+                    || its.meets(&Body::of(read_entity_model_bounds(veh), &Stand { axes: [right, ahead, up], at }))
+            });
         if there {
             put_out_of_sight(base, rvas, veh);
             despawn_any_entities(base, rvas, &[veh], me, mine, &[]);
@@ -318,13 +334,21 @@ mod leonida_parked_tests {
             [north(4.0), [HERE[0] + 33.0, HERE[1], HERE[2]], north(-3.0), north(2.0)].map(|p| t.make(Kind::Vehicle, p));
         note_made(&t.table, made);
         fake_title::set_kind(mission, 7);
+        // A bus whose middle is 8 m behind has its end in the place; the tram that goes by there stays.
+        let [bus, tram] = [north(-8.0), north(1.0)].map(|p| t.make(Kind::Vehicle, p));
+        fake_title::set_size(bus, ([-1.3, -6.0, -1.5], [1.3, 6.0, 1.5]));
+        fake_title::set_size(tram, ([-1.3, -6.0, -1.5], [1.3, 6.0, 1.5]));
+        fake_title::set_rails(tram, 14);
         t.takes_its_time(true);
-        empty_the_place(BASE, &t.table, north(0.0), 0.0);
-        assert_eq!(t.did(), [Did::Froze(there), Did::Deleted(there)]);
+        empty_the_place(BASE, &t.table, 11, north(0.0), 0.0);
+        let mut did = t.did();
+        did.sort_by_key(|one| format!("{one:?}"));
+        assert_eq!(did, [Did::Deleted(there), Did::Deleted(bus), Did::Froze(there), Did::Froze(bus)]);
         assert_eq!([there, beside, made, mission].map(is_there_for_all), [[false; 2], [true; 2], [true; 2], [true; 2]]);
+        assert_eq!([bus, tram].map(is_there_for_all), [[false; 2], [true; 2]]);
         // The streets are the guest's own: nothing of theirs goes.
         crate::coop::leonida_the_hosts_streets_for_tests(false);
-        empty_the_place(BASE, &t.table, [HERE[0] + 33.0, HERE[1], HERE[2]], 0.0);
+        empty_the_place(BASE, &t.table, 11, [HERE[0] + 33.0, HERE[1], HERE[2]], 0.0);
         assert_eq!(t.did(), []);
         assert!(t.live(me));
     }
