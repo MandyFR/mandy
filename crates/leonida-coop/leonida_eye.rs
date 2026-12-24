@@ -43,8 +43,6 @@ struct Watched {
     state_ms: u64,
     /// The how manieth it was that came.
     came: u64,
-    colours: [Option<[u8; 3]>; 2],
-    colours_ms: u64,
 }
 
 /// Where one is at a picture.
@@ -66,7 +64,6 @@ struct StateRead {
     sort: SeenSort,
     state: SeenState,
     drives: bool,
-    colours: [Option<[u8; 3]>; 2],
 }
 
 /// All that one picture of the host's game says.
@@ -190,8 +187,6 @@ impl Eye {
             state: SeenState::default(),
             state_ms: 0,
             came: self.came,
-            colours: [None; 2],
-            colours_ms: 0,
         };
         self.came += 1;
         self.kept.insert(number, new);
@@ -227,14 +222,10 @@ impl Eye {
             }
             k.state = if person { person_state(base, rvas, k.entity, number) } else { vehicle_state(base, rvas, k.entity) };
             k.state_ms = now_ms.max(1);
-            if !person && colours_are_told() && (k.colours_ms == 0 || now_ms.saturating_sub(k.colours_ms) >= COLOURS_MS) {
-                k.colours = colours_of(base, rvas, k.entity);
-                k.colours_ms = now_ms.max(1);
-            }
             let drives = k.drives_ms != 0 && now_ms.saturating_sub(k.drives_ms) < TITLE_DRIVES_MS;
-            let Watched { entity, model, sort, state, colours, at, turned, goes, by_its_way, .. } = *k;
+            let Watched { entity, model, sort, state, at, turned, goes, by_its_way, .. } = *k;
             let place = PlaceRead { number, at, turned, goes, by_its_way };
-            read.push(StateRead { place, entity, model, sort, state, drives, colours });
+            read.push(StateRead { place, entity, model, sort, state, drives });
         }
         read
     }
@@ -304,9 +295,4 @@ fn people_of_the_street() -> Vec<(u64, u32, [f32; 3])> {
     let eye = EYE.lock().unwrap_or_else(|e| e.into_inner());
     let kept = eye.iter().flat_map(|eye| &eye.kept).filter(|(_, k)| k.sort == SeenSort::Person);
     kept.map(|(number, k)| (k.entity, *number, k.at)).collect()
-}
-
-/// The two colours of a car of the host's.
-fn colours_of(base: u64, rvas: &RvaTable, entity: u64) -> [Option<[u8; 3]>; 2] {
-    [read_vehicle_primary_rgb_2tier(base, rvas, entity), read_vehicle_secondary_rgb_2tier(base, rvas, entity)]
 }

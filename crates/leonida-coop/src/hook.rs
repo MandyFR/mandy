@@ -42463,6 +42463,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             hair_color_primary,
         );
         let _ = crate::coop::submit_local_meta_bag(protag_slot);
+        say_own_look(base, rvas, cur_veh.map(|v| (v, veh_model))); // Leonida.
         if let Some(v) = cur_veh
             && veh_model != 0
         {
@@ -43186,6 +43187,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     ensure_warped_vehicle_ready(base, rvas, veh_ptr);
                     ensure_coop_vehicle_visible_and_lod0_ex(base, rvas, veh_ptr, false, true);
                     host_thing_made(true, slot.net_id);
+                    waits_for_its_look(base, rvas, veh_ptr); // Leonida: (`leonida_dress.rs`).
                     slot.ent_ptr = veh_ptr;
                     slot.spawned_at_tick = tick;
                     slot.applied_dmg = crate::coop::VehDamageSnapshot::default();
@@ -46345,7 +46347,18 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 }
                 // Apply incoming `BagKind::VehicleAppearance` (kit, all 24 mods, RGB/black paint, neon,
                 // plate) and call `mark_peer_veh_bag_applied` ONLY once paint & neon actually commit (`P0-4`)!
-                if let Some(ref veh_bag) = peer.pending_veh_bag {
+                // Leonida: all of its look first, if their game says it (`leonida_dress.rs`), and of this only the light under it.
+                let dressed = dress_a_friends(base, rvas, peer.peer_id, v_ptr, v_model);
+                if dressed.is_some() {
+                    let bag = peer.pending_veh_bag.clone().or_else(|| {
+                        (tick % 10 == 0).then(|| crate::coop::latest_peer_veh_bag(peer.peer_id, v_model)).flatten()
+                    });
+                    if let Some(bag) = bag.filter(|_| dressed == Some(true))
+                        && apply_remote_veh_appearance_bag(base, rvas, peer.peer_id, v_ptr, &light_under_it(&bag), tick, peer_dist)
+                    {
+                        crate::coop::mark_peer_veh_bag_applied(peer.peer_id, v_ptr);
+                    }
+                } else if let Some(ref veh_bag) = peer.pending_veh_bag {
                     if apply_remote_veh_appearance_bag(base, rvas, peer.peer_id, v_ptr, veh_bag, tick, peer_dist) {
                         crate::coop::mark_peer_veh_bag_applied(peer.peer_id, v_ptr);
                     }
@@ -46357,10 +46370,11 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 }
                 // Live primary paint RGB sync (Tier-1/cache-only, keyed by `(peer_id, v_ptr)`):
                 // ONLY cache once HD composite LOD0 loaded AND a paint swatch was actually applied (`#1031`)!
-                if peer.has_veh_rgb {
+                if peer.has_veh_rgb && dressed.is_none() {
                     paint_fresh(base, rvas, v_ptr, peer.veh_rgb); // Leonida.
                 }
                 if peer.has_veh_rgb
+                    && dressed.is_none() // Leonida.
                     && tick % 10 == 0
                     && let Ok(mut applied) = COOP_PEER_APPLIED_RGB.try_lock()
                 {
@@ -47401,7 +47415,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             driven: &driven,
         };
         step_far_streets(base, rvas, pos, &not);
-        hold_for_the_guests(base, rvas, pos); // Leonida: (`leonida_pinned.rs`).
+        step_what_they_look_like(base, rvas, pos); // Leonida: and whom a guest has to do with (`leonida_dress.rs`).
         look_for_a_friends_shock(base, rvas, &peer_exclusions, pos, now_mono_ms);
     }
     if crate::coop::is_world_sync_authority()
@@ -47934,9 +47948,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     if let Ok(mut ws) = COOP_WORLD_SYNC_ENTS.try_lock() {
         keep_what_is_named(&mut ws, now_ws);
         keep_the_pinned(&mut ws, now_ws, now_mono_ms);
-        if tick % 10 == 0 {
-            paint_the_hosts_cars(rvas, &ws, pos);
-        }
+        dress_the_hosts_cars(base, rvas, &ws, pos, [local_veh, last_local_veh_opt.map_or(0, |(p, _)| p)]);
     }
     if let Some(ents) = actions.world_sync_entities {
         let mut stale_ptrs: Vec<u64> = Vec::new();
@@ -48913,7 +48925,9 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     // cars (NEVER force LOD0!), while guaranteeing alpha/visibility on ticks `0..=10`
                     // post-spawn and checking drift every 30 ticks!
                     let vd2 = (pred_pos[0] - pos[0]).powi(2) + (pred_pos[1] - pos[1]).powi(2);
-                    if tick.saturating_sub(slot.spawned_at_tick) <= 10 {
+                    if is_unpainted(slot.ent_ptr) {
+                        // Leonida: not seen before it looks as the host's does (`leonida_dress.rs`).
+                    } else if tick.saturating_sub(slot.spawned_at_tick) <= 10 {
                         ensure_coop_vehicle_visible_and_lod0_ex(base, rvas, slot.ent_ptr, false, true);
                     } else if tick % 30 == 0 && vd2 <= 80.0 * 80.0 {
                         ensure_coop_vehicle_visible_and_lod0_ex(base, rvas, slot.ent_ptr, false, false);
@@ -57729,6 +57743,7 @@ include!("../leonida_shocks.rs");
 include!("../leonida_blows.rs");
 include!("../leonida_holds.rs");
 include!("../leonida_pinned.rs");
+include!("../leonida_dress.rs");
 #[cfg(test)]
 include!("../leonida_fake_title.rs");
 include!("../leonida_fake_fires.rs");

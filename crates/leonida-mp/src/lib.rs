@@ -14,6 +14,7 @@ extern crate alloc;
 extern crate std;
 
 pub mod burns;
+pub mod cars;
 pub mod course;
 pub mod doors;
 pub mod lives;

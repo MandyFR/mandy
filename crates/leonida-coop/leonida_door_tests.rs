@@ -1890,3 +1890,45 @@ fn direct_whom_a_player_has_to_do_with_is_known_to_all() {
     assert_eq!(said.iter().filter(|s| s.is_empty()).count(), 3, "that it is over, three times");
     forget_pins();
 }
+
+/// What the host's vehicles look like goes to the guest whose game asks, and to no older one. And what a player's own looks
+/// like goes from each to all.
+#[test]
+fn direct_looks_go_to_who_asks_and_a_players_own_to_all() {
+    use menyoo_mp_proto::cars::{PKT_CARS, PLAYERS_OWN};
+    let (_shut, host, secret) = Shut::direct();
+    let mut older = Pal::comes(FRIEND, host, Some(secret.clone()));
+    let mut newer = Pal::comes(OTHER, host, Some(secret));
+    assert!(until(&mut [&mut older, &mut newer], |p| p[0].hears_us() && p[1].hears_us() && there().len() == 2));
+    forget_car_looks();
+    assert!(leonida_who_takes_looks().is_empty());
+    newer.send(Way::Straight(host), &AsksPacket { peer_id: OTHER, net_ids: vec![5, 6] }.encode());
+    go(&mut [&mut older, &mut newer], 200);
+    assert_eq!(leonida_who_takes_looks(), [(OTHER, vec![5, 6])]);
+    assert_eq!(leonida_who_takes_looks(), [(OTHER, vec![])], "asked for once");
+    let look = |net_id: u32, items: u32| CarLook { net_id, model: 7, combo: 2, items: (1..=items).collect(), ..CarLook::default() };
+    let cars = [look(5, 60), look(6, 250), look(7, 0)];
+    (older.heard.clear(), newer.heard.clear());
+    assert!(leonida_tell_looks(OTHER, &cars).is_some_and(|bytes| bytes > 1_240));
+    go(&mut [&mut older, &mut newer], 200);
+    let heard = |pal: &Pal| pal.heard.iter().filter_map(|(_, p)| CarsPacket::decode(p)).collect::<Vec<_>>();
+    assert_eq!(heard(&newer).into_iter().flat_map(|p| p.cars).collect::<Vec<_>>(), cars);
+    assert!(older.heard.iter().all(|(_, p)| p.get(5) != Some(&PKT_CARS)));
+    // A guest's own: the host has it, and the other guest. A host's vehicle is not a guest's to describe.
+    let own = CarsPacket { host_peer_id: OTHER, cars: vec![look(PLAYERS_OWN, 9)] };
+    newer.send(Way::Straight(host), &own.encode());
+    newer.send(Way::Straight(host), &CarsPacket { host_peer_id: OTHER, cars: vec![look(5, 1)] }.encode());
+    go(&mut [&mut older, &mut newer], 200);
+    assert_eq!(leonida_look_of_theirs(OTHER).as_deref(), own.cars.first());
+    assert!(heard(&older) == [own] && leonida_look_of_car(5).is_none());
+    // The host's own: three times when it changes, dirt apart, and then seldom.
+    older.heard.clear();
+    for step in 0..20u8 {
+        leonida_say_own_look(Some(CarLook { dirt: Some(step), ..look(1, 4) }));
+        go(&mut [&mut older, &mut newer], 50);
+    }
+    let said = heard(&older);
+    assert!(said.len() == 3 && said.iter().all(|p| p.cars[0].net_id == PLAYERS_OWN && p.cars[0].items.len() == 4), "{said:?}");
+    leonida_say_own_look(None);
+    forget_car_looks();
+}

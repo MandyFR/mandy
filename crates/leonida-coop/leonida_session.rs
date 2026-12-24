@@ -170,6 +170,8 @@ pub fn leonida_over() {
     forget_blows();
     forget_holds();
     forget_pins();
+    forget_car_looks();
+    crate::hook::leonida_forget_looks();
     crate::hook::leonida_forget_shocks();
     crate::hook::leonida_forget_faces();
     crate::hook::leonida_forget_fights();

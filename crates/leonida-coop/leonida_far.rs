@@ -49,8 +49,6 @@ const FIRST_AT_ONCE: usize = 33;
 /// until it came. The rest waits for the next.
 const HARM_AT_ONCE: usize = 2;
 const STATES_AT_ONCE: usize = 3;
-/// A car's colours are read this often, and said again after that.
-const COLOURS_MS: u64 = 10_000;
 /// Nothing of the ground is seen from higher over it than this, in metres.
 const HIGH_M: f32 = 500.0;
 /// One that is on a guest's list already counts this much nearer.
@@ -214,7 +212,6 @@ struct Known {
     sort: SeenSort,
     state: SeenState,
     drives: bool,
-    colours: [Option<[u8; 3]>; 2],
     place: PlaceRead,
     /// When it was read that it goes, last (0: never).
     went_ms: u64,
@@ -253,7 +250,6 @@ struct ToldOf {
     word: Option<crate::coop::WorldSyncEntity>,
     state: SeenState,
     state_ms: u64,
-    colours_ms: u64,
     lean: LeanTold,
 }
 
@@ -308,9 +304,9 @@ impl Views {
     /// What a picture of the host's game says.
     fn take(&mut self, picture: &Glance) {
         for read in &picture.states {
-            let StateRead { place, entity, model, sort, state, drives, colours } = *read;
+            let StateRead { place, entity, model, sort, state, drives } = *read;
             let went_ms = self.known.get(&place.number).filter(|k| k.entity == entity).map_or(0, |k| k.went_ms);
-            self.known.insert(place.number, Known { entity, model, sort, state, drives, colours, place, went_ms });
+            self.known.insert(place.number, Known { entity, model, sort, state, drives, place, went_ms });
         }
         for place in &picture.places {
             if let Some(known) = self.known.get_mut(&place.number) {
@@ -376,7 +372,6 @@ impl Views {
                 word: None,
                 state: SeenState::default(),
                 state_ms: 0,
-                colours_ms: 0,
                 lean: LeanTold::default(),
             };
             let one = view.told.entry(t.number).or_insert(new);
@@ -434,10 +429,6 @@ impl Views {
             if word.is_veh {
                 let lean = leans(one.sort, !near(word.vel, [0.0; 3], 1.0), one.lean.leant(), known.place.turned);
                 news.turned.extend(one.lean.says(lean, now_ms).map(|lean| (*number, lean)));
-            }
-            if word.is_veh && known.colours != [None; 2] && (one.times < 3 && says || now_ms.saturating_sub(one.colours_ms) >= COLOURS_MS) {
-                one.colours_ms = now_ms;
-                news.colours.push(crate::coop::CarColours { net_id: *number, colours: known.colours });
             }
             if word.is_veh {
                 let harm = state.harm.steady_state();
@@ -622,12 +613,6 @@ fn weapon_in_use(base: u64, rvas: &RvaTable, number: u32) -> u32 {
     what.and_then(|what| trainer::safe_read::<u32>((what + rvas.item_info_hash) as usize)).unwrap_or(0)
 }
 
-/// `LEONIDA_ONLINE_COLOURS=1`, on the host's PC: its cars have their colours at the guests' too.
-fn colours_are_told() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| switched("LEONIDA_ONLINE_COLOURS", "1"))
-}
-
 /// Once an update, for a host.
 fn step_far_streets(base: u64, rvas: &RvaTable, host: [f32; 3], not: &NotTold<'_>) {
     let now_ms = hook_monotonic_ms();
@@ -760,39 +745,6 @@ fn keep_what_is_named(slots: &mut [CoopWorldSyncSlot], now: Instant) {
             // The streets are the guest's own again: it goes within the next seconds, not all of them at one update.
             let sooner = Duration::from_millis(u64::from(slot.net_id % 8) * 280);
             slot.last_rx_instant = slot.last_rx_instant.min(now).checked_sub(sooner).unwrap_or(now);
-        }
-    }
-}
-
-/// The host's cars here that have their colours: address, the title's number, and the two.
-static PAINTED: Mutex<Vec<(u64, u32, [Option<[u8; 3]>; 2])>> = Mutex::new(Vec::new());
-/// Farther than this no colour is put on, and no more than so many cars are painted at one look.
-const PAINTED_WITHIN_M: f32 = 140.0;
-const PAINTED_AT_ONCE: usize = 2;
-
-/// Now and then: the host's cars here get the colours the host said, once each, as another player's do.
-fn paint_the_hosts_cars(rvas: &RvaTable, slots: &[CoopWorldSyncSlot], player: [f32; 3]) {
-    let mut painted = PAINTED.lock().unwrap_or_else(|e| e.into_inner());
-    painted.retain(|p| slots.iter().any(|s| s.is_veh && s.ent_ptr == p.0) && entity_number(rvas, p.0) == p.1);
-    let mut now = 0;
-    for slot in slots.iter().filter(|s| s.is_veh && s.ent_ptr > 0x10000 && near(s.target_pos, player, PAINTED_WITHIN_M)) {
-        let Some(colours) = crate::coop::leonida_colours_of(slot.net_id).filter(|c| *c != [None; 2]) else { continue };
-        let this = (slot.ent_ptr, entity_number(rvas, slot.ent_ptr), colours);
-        if painted.contains(&this) {
-            continue;
-        }
-        painted.retain(|p| p.0 != this.0);
-        painted.push(this);
-        let flag = |at: usize, flag: u8| if colours[at].is_some() { flag } else { 0 };
-        let look = Thing {
-            colours: colours.map(Option::unwrap_or_default),
-            flags: flag(0, menyoo_mp_proto::THING_COLOUR) | flag(1, menyoo_mp_proto::THING_COLOUR_2),
-            ..Thing::default()
-        };
-        paint_later(this.0, this.1, &look);
-        now += 1;
-        if now >= PAINTED_AT_ONCE {
-            break;
         }
     }
 }
@@ -1320,30 +1272,6 @@ mod leonida_far_tests {
         assert!((3_000..3_400).contains(&over[0].0) && (3..=4).contains(&over.len()), "{cars:?}");
         assert!((6_000..6_400).contains(&flat[0].0) && flat.len() == 3 && flat.iter().all(|t| t.2 == [0.0; 2]), "{cars:?}");
         assert!(of(parked).is_empty());
-    }
-
-    /// The colours the host said are put on once, on each car they are of.
-    #[test]
-    fn the_hosts_cars_get_their_colours_once() {
-        let t = title();
-        PAINTED.lock().unwrap().clear();
-        COPIES_TO_PAINT.lock().unwrap().clear();
-        let (red, blue) = (Some([200, 0, 0]), Some([0, 0, 200]));
-        let cars: Vec<u64> = (0..3).map(|i| t.make(Kind::Vehicle, from_host(10.0 * i as f32, 0.0))).collect();
-        let mut slots: Vec<_> = (0..3).map(|i| leonida_streets_tests::slot(i + 1, HOST)).collect();
-        slots.iter_mut().zip(&cars).for_each(|(s, car)| s.ent_ptr = *car);
-        (1..=3).for_each(|id| crate::coop::leonida_colours_for_tests(id, [red, None]));
-        let waiting = || COPIES_TO_PAINT.lock().unwrap().iter().map(|w| (w.entity, w.colours)).collect::<Vec<_>>();
-        paint_the_hosts_cars(&t.table, &slots, HOST);
-        assert_eq!(waiting(), [(cars[0], [red, None]), (cars[1], [red, None])], "two at a time");
-        (0..5).for_each(|_| paint_the_hosts_cars(&t.table, &slots, HOST));
-        assert_eq!(waiting().len(), 3);
-        // The host has it painted: it is put on anew.
-        crate::coop::leonida_colours_for_tests(2, [blue, None]);
-        paint_the_hosts_cars(&t.table, &slots, HOST);
-        assert_eq!(waiting().last(), Some(&(cars[1], [blue, None])));
-        COPIES_TO_PAINT.lock().unwrap().clear();
-        crate::coop::leonida_forget_named_for_tests();
     }
 
     /// What is on the host's list stays without another word, what is not goes, and nothing goes at once when the streets

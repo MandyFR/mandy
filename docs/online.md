@@ -290,6 +290,16 @@ ends when that is full: from 300 on no person of the host's is made there, from 
 ten seconds that says what was told and what is there, by distance. `LEONIDA_ONLINE_ALL=0` on either PC: as above, and so
 it is with a friend whose game is older (`crates/leonida-coop/leonida_all.rs`).
 
+**They look as they do at the host's**: all a vehicle of the title's has on it is a list of items, by keys that are the same
+in every game, paints and how they shine, rims, livery, windows and every part that could be another one; beside it are its
+kit, which of its model's own colours it has, and a number that the title takes chance from. A guest's game asks for all of
+it as soon as it hears of a vehicle, the nearest first, and again for what was lost; the host answers, and says it once more
+when one is sprayed. The guest's game takes off what is not on the list and puts on what is missing, as the title itself
+gives a vehicle a certain look, six vehicles an update at the most. A friend's own vehicle gets its look the same way, all of
+it and not the first two dozen items. A vehicle is not seen before, for half a second at the longest. What a game does not have is left out; a vehicle of
+the guest's own, or that a player had, stays as it is (`crates/leonida-coop/leonida_dress.rs`,
+`crates/leonida-mp/src/cars.rs`; `LEONIDA_ONLINE_COLOURS=0`: each game gives them what it likes).
+
 **Whom a player has to do with comes first**: whom they strike, aim at, shoot, carry or touch, who is after a player, and the
 car they stand at or are about to run into. Each game finds that out for its own player and says it to the others. They are
 on every guest's list, whatever there is room for, said at each update of the host's game, made before anybody else, and not
