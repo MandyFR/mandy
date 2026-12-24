@@ -11,14 +11,15 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// The newest copies kept, whatever their day; and of how many days the first one of each: the one from before all that was
-/// played with others that day, however often the player left and joined again. A day is one on which a copy was made, so
-/// that who does not play for a week finds theirs. Twelve are kept at the most, each as large as the saves: about 0.3 MB for
-/// one autosave, 256 MB if the title used all it may.
+/// The newest copies kept, whatever their day; and of how many days the first one of each and the last. The first is from
+/// before all that was played with others that day, however often the player left and joined again. The last is that for the
+/// next day too, as long as nothing was saved in between: no other copy is made then. A day is one on which a copy was made,
+/// so that who does not play for a week finds theirs. Eighteen are kept at the most, the newest being the last of its day,
+/// each as large as the saves: about 0.3 MB for one autosave, 256 MB if the title used all it may.
 const NEWEST: usize = 5;
 const DAYS: usize = 7;
 
-/// How long another program may hold a save or its new copy, in all: that is waited for on a thread of ours, before the
+/// How long another program may hold a save, and then its new copy: each is waited for on a thread of ours, before the
 /// session, which does not start without.
 const PATIENCE: Duration = Duration::from_secs(8);
 
@@ -37,25 +38,24 @@ fn keep_copy(
     patience: Duration,
     mut copy: impl FnMut(&Path) -> std::io::Result<usize>,
 ) -> std::io::Result<usize> {
-    let until = Instant::now() + patience;
     let name = format!("saves-{now}");
     let (made, to) = (online.join(format!("{name}{UNDER_WAY}")), online.join(&name));
     for left in names_in(online).iter().filter(|n| n.strip_suffix(UNDER_WAY).is_some_and(is_a_copy)) {
         let _ = std::fs::remove_dir_all(online.join(left));
     }
     let clear = || drop(std::fs::remove_dir_all(&made));
-    let copied = once_free(until, || {
+    let copied = once_free(patience, || {
         clear();
         copy(&made)
     });
-    let kept = copied.and_then(|files| if files == 0 { Ok(None) } else { named(online, &made, &to, files, until).map(Some) });
+    let kept = copied.and_then(|files| if files == 0 { Ok(None) } else { named(online, &made, &to, files, patience).map(Some) });
     clear();
     let Some((files, like)) = kept? else { return Ok(0) };
     if let Some(like) = like {
         tracing::info!("online: the saves are as in the copy {like}: no other is made");
         return Ok(files);
     }
-    let gone: Vec<String> = to_drop(copies(online, &name), &name).into_iter().filter(|old| let_go(online, old, Instant::now())).collect();
+    let gone: Vec<String> = to_drop(copies(online, &name), &name).into_iter().filter(|old| let_go(online, old, Duration::ZERO)).collect();
     tracing::info!(
         "online: {files} files of the saves copied to {}; copies kept: {}; let go of: {}",
         to.display(),
@@ -67,7 +67,7 @@ fn keep_copy(
 
 /// Gives the copy `made`, of `files` files, its name `to` once it is whole and on the disk: how many files, and the copy that
 /// it is like, if there is one; it has no name then.
-fn named(online: &Path, made: &Path, to: &Path, files: usize, until: Instant) -> std::io::Result<(usize, Option<String>)> {
+fn named(online: &Path, made: &Path, to: &Path, files: usize, patience: Duration) -> std::io::Result<(usize, Option<String>)> {
     let lost = || std::io::Error::other("a file of the copy was gone as soon as it was made");
     let whole = files_in(made)?;
     if whole.len() != files {
@@ -84,30 +84,31 @@ fn named(online: &Path, made: &Path, to: &Path, files: usize, until: Instant) ->
             file.sync_all()?;
         }
     }
-    once_free(until, || std::fs::rename(made, to))?;
+    once_free(patience, || std::fs::rename(made, to))?;
     // Whoever held it may have taken a file out of it.
     if files_in(to).ok().as_ref() != Some(&whole) {
-        let_go(online, &name, until);
+        let_go(online, &name, patience);
         return Err(lost());
     }
     Ok((files, None))
 }
 
-/// Does `what`, and again `until` then while another program holds a file it goes by.
-fn once_free<T>(until: Instant, mut what: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+/// Does `what`, and again for as long as `patience` while another program holds a file it goes by. How long `what` itself
+/// takes the first time, on a slow disk, does not count.
+fn once_free<T>(patience: Duration, mut what: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
     // Access denied, a sharing violation, a lock violation.
     let is_held = |e: &std::io::Error| matches!(e.raw_os_error(), Some(5 | 32 | 33));
-    let (began, mut pause) = (Instant::now(), Duration::from_millis(10));
-    let mut waited = false;
+    let mut pause = Duration::from_millis(10);
+    let mut held_since: Option<Instant> = None;
     loop {
         match what() {
-            Err(e) if is_held(&e) && Instant::now() < until => {
+            Err(e) if is_held(&e) && held_since.get_or_insert_with(Instant::now).elapsed() < patience => {
                 std::thread::sleep(pause);
-                (waited, pause) = (true, (pause * 2).min(Duration::from_millis(200)));
+                pause = (pause * 2).min(Duration::from_millis(200));
             }
             done => {
-                if waited {
-                    let (ms, end) = (began.elapsed().as_millis(), if done.is_ok() { "it is free now" } else { "given up" });
+                if let Some(since) = held_since.filter(|_| !patience.is_zero()) {
+                    let (ms, end) = (since.elapsed().as_millis(), if done.is_ok() { "it is free now" } else { "given up" });
                     tracing::info!("online: another program held the saves or their copy for {ms} ms; {end}");
                 }
                 return done;
@@ -117,10 +118,10 @@ fn once_free<T>(until: Instant, mut what: impl FnMut() -> std::io::Result<T>) ->
 }
 
 /// Takes a copy away, its name first: whatever stops this halfway, what is left does not pass for a copy. One that another
-/// program holds `until` then stays as it is, until the next time.
-fn let_go(online: &Path, name: &str, until: Instant) -> bool {
+/// program holds for longer than `patience` stays as it is, until the next time.
+fn let_go(online: &Path, name: &str, patience: Duration) -> bool {
     let going = online.join(format!("{name}{UNDER_WAY}"));
-    let is_going = once_free(until, || std::fs::rename(online.join(name), &going)).is_ok();
+    let is_going = once_free(patience, || std::fs::rename(online.join(name), &going)).is_ok();
     if is_going {
         let _ = std::fs::remove_dir_all(going);
     }
@@ -159,10 +160,12 @@ fn to_drop(copies: Vec<String>, new: &str) -> Vec<String> {
         }
     }
     let newest = copies.len().saturating_sub(NEWEST);
-    let is_the_first_of_a_day = |i: usize| {
-        days.contains(&day(&copies[i])) && copies[..i].iter().all(|earlier| day(earlier) != day(&copies[i]))
+    let is_the_first_or_last_of_a_day = |i: usize| {
+        let of = day(&copies[i]);
+        let another_in = |others: &[String]| others.iter().any(|other| day(other) == of);
+        days.contains(&of) && !(another_in(&copies[..i]) && another_in(&copies[i + 1..]))
     };
-    (0..newest).filter(|i| !is_the_first_of_a_day(*i) && copies[*i] != new).map(|i| copies[i].clone()).collect()
+    (0..newest).filter(|i| !is_the_first_or_last_of_a_day(*i) && copies[*i] != new).map(|i| copies[i].clone()).collect()
 }
 
 /// Whether two folders hold the same files, byte for byte; their dates do not count.
@@ -290,8 +293,24 @@ mod tests {
             keep(&online, &format!("2026-12-25_21{minute:02}00"), saves(&format!("the next day, after {minute}"))).unwrap();
         }
         let next = names_in(&online);
-        assert_eq!((next.len(), read(&next[0]).as_str()), (NEWEST + 2, "after 0 sessions"));
-        assert_eq!(read(&next[1]), "the next day, after 0");
+        assert_eq!((next.len(), read(&next[0]).as_str()), (NEWEST + 3, "after 0 sessions"));
+        assert_eq!([read(&next[1]), read(&next[2])], ["after 7 sessions", "the next day, after 0"]);
+        std::fs::remove_dir_all(&online).unwrap();
+    }
+
+    /// An evening of two sessions, and nothing saved after the second one's copy: the next evening's first session makes none,
+    /// for that copy is the save from before it. It is neither its own day's first one nor, five sessions later, a new one.
+    #[test]
+    fn a_copy_of_the_day_before_that_stands_for_today_outlives_the_evening() {
+        let online = folder("stands");
+        for (now, state) in [("23_210000", 0), ("23_220000", 1)] {
+            keep(&online, &format!("2026-12-{now}"), saves(&format!("state {state}"))).unwrap();
+        }
+        for state in 1..=9 {
+            keep(&online, &format!("2026-12-24_20{state:02}00"), saves(&format!("state {state}"))).unwrap();
+            let before = online.join("saves-2026-12-23_220000").join("slot").join("v1").join("0");
+            assert_eq!(std::fs::read(before).ok().as_deref(), Some(&b"state 1"[..]), "after state {state}");
+        }
         std::fs::remove_dir_all(&online).unwrap();
     }
 
@@ -316,19 +335,20 @@ mod tests {
     }
 
     #[test]
-    fn five_copies_and_the_first_of_seven_days_are_kept() {
-        let names = |all: &[&str]| all.iter().map(|d| format!("saves-2026-{d}")).collect::<Vec<_>>();
-        // Two a day for ten days, with a week off in between; then five more on the last day.
+    fn five_copies_and_the_first_and_last_of_seven_days_are_kept() {
+        // Three a day for ten days, with a week off in between; then five more on the last day.
         let days = ["12-01", "12-02", "12-03", "12-04", "12-12", "12-13", "12-14", "12-15", "12-16", "12-17"];
-        let mut all: Vec<String> = days.iter().flat_map(|d| names(&[&format!("{d}_080000"), &format!("{d}_200000")])).collect();
-        all.extend((21..26).map(|m| format!("saves-2026-12-17_2100{m}")));
+        let at = |hours: &[&str], days: &[&str]| -> Vec<String> {
+            days.iter().flat_map(|day| hours.iter().map(move |hour| format!("saves-2026-{day}_{hour}"))).collect()
+        };
+        let mut all = at(&["080000", "140000", "200000"], &days);
+        let newest: Vec<String> = (21..26).map(|m| format!("saves-2026-12-17_2100{m}")).collect();
+        all.extend(newest.clone());
         let new = all.last().unwrap().clone();
         let gone = to_drop(all.clone(), &new);
         all.retain(|name| !gone.contains(name));
-        let firsts = ["12-04", "12-12", "12-13", "12-14", "12-15", "12-16", "12-17"].map(|d| format!("{d}_080000"));
-        let newest = ["12-17_210021", "12-17_210022", "12-17_210023", "12-17_210024", "12-17_210025"];
-        assert_eq!(all, names(&firsts.iter().map(String::as_str).chain(newest).collect::<Vec<_>>()));
-        assert_eq!(all.len(), NEWEST + DAYS, "never more");
+        assert_eq!(all, [at(&["080000", "200000"], &days[3..9]), at(&["080000"], &days[9..]), newest].concat());
+        assert_eq!(all.len(), NEWEST + 2 * DAYS - 1, "never more: the newest is the last of its day");
         assert!(to_drop(all.clone(), &new).is_empty());
         // Nothing else in the folder is a copy.
         assert!(["saves-mine", "logs", "saves-2026-12-21_213005.new"].iter().all(|n| !is_a_copy(n)));
@@ -377,6 +397,12 @@ mod tests {
         std::thread::sleep(Duration::from_millis(1_500));
         keep(&online, "2026-12-24_230000", saves("the next")).unwrap();
         assert_eq!(names_in(&online), ["saves-2026-12-24_210000", "saves-2026-12-24_230000"]);
+        // The copying took longer than that by itself, on a slow disk: the new copy has as long again to be let go of.
+        let slow = |to: &Path| {
+            std::thread::sleep(Duration::from_millis(1_200));
+            held_for(300)(to)
+        };
+        assert_eq!(keep_copy(&online, "2026-12-24_231500", Duration::from_millis(1_000), slow).unwrap(), 2);
         // A save itself is held for a moment, as one just written is: it is copied then, and whole.
         let mut tries = 0;
         let held_twice = |to: &Path| {
@@ -385,7 +411,7 @@ mod tests {
             if tries < 3 { Err(std::io::Error::from_raw_os_error(32)) } else { Ok(files) }
         };
         assert_eq!(keep(&online, "2026-12-24_233000", held_twice).unwrap(), 2);
-        assert_eq!((tries, names_in(&online).len()), (3, 3));
+        assert_eq!((tries, names_in(&online).len()), (3, 4));
         assert!((5..=10).contains(&PATIENCE.as_secs()));
         std::fs::remove_dir_all(&online).unwrap();
     }
