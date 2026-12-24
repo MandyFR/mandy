@@ -31,6 +31,7 @@ use std::ffi::{CString, c_char, c_void};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use super::xasync::{self, AsyncBlock, E_INVALIDARG, E_PENDING};
 use super::xgameruntime::{
@@ -544,6 +545,46 @@ fn commit(
     blobs: &[(&str, Source<'_>)],
 ) -> std::io::Result<()> {
     commit_with(dir, number, name, display, blobs, |from, to| std::fs::rename(from, to))
+}
+
+/// How long the rename that commits a save is asked for again. Windows refuses to rename a folder for as long as any program
+/// has a file in it open, however it shares it, and what looks at new files (an antivirus, an index, a program that copies
+/// them) does so right after they are written, for some milliseconds: the save was lost for that.
+pub(crate) const RENAME_PATIENCE: Duration = Duration::from_millis(1_000);
+
+/// Renames `from`, asked for again for as long as `patience` while something holds it: never on a thread of the title's,
+/// which gives none ([`submit_from`]). Not where the new name is taken: that does not pass.
+pub(crate) fn rename_in_time(
+    from: &Path,
+    to: &Path,
+    patience: Duration,
+    mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    // Access denied, a sharing violation, a lock violation.
+    let is_held = |e: &std::io::Error| matches!(e.raw_os_error(), Some(5 | 32 | 33));
+    let began = Instant::now();
+    let (mut tries, mut pause) = (1_u32, Duration::from_millis(5));
+    loop {
+        let refused = match rename(from, to) {
+            Ok(()) => break,
+            Err(e) => e,
+        };
+        let left = patience.saturating_sub(began.elapsed());
+        if left.is_zero() || !is_held(&refused) || taken(to) {
+            if tries > 1 {
+                let ms = began.elapsed().as_millis();
+                tracing::warn!(file = %from.display(), tries, ms, "game save: another program holds it still, given up");
+            }
+            return Err(refused);
+        }
+        std::thread::sleep(pause.min(left));
+        (tries, pause) = (tries + 1, (pause * 2).min(Duration::from_millis(80)));
+    }
+    if tries > 1 {
+        let ms = began.elapsed().as_millis();
+        tracing::info!(to = %to.display(), tries, ms, "game save: another program held it for a moment, it is made now");
+    }
+    Ok(())
 }
 
 /// [`commit`], with the rename that commits the staged version given, so a
@@ -1069,13 +1110,13 @@ fn io_error(call: &'static str, name: &str, dir: &Path, e: &std::io::Error) -> H
 impl Update {
     #[cfg(test)]
     fn submit(&self) -> HRESULT {
-        self.submit_at(&saves_lock())
+        self.submit_at(&saves_lock(), Duration::ZERO)
     }
 
-    /// Applies the update in its turn, which `place` waits for.
-    fn submit_at(&self, place: &Place) -> HRESULT {
+    /// Applies the update in its turn, which `place` waits for. `patience`: [`rename_in_time`]'s.
+    fn submit_at(&self, place: &Place, patience: Duration) -> HRESULT {
         place.wait();
-        match self.apply() {
+        match self.apply(patience) {
             Ok(()) => S_OK,
             Err(refusal) => {
                 self.lost(refusal.code);
@@ -1098,7 +1139,7 @@ impl Update {
     }
 
     /// Applies the update as one new version of the container, in its turn.
-    fn apply(&self) -> Result<(), Refusal> {
+    fn apply(&self, patience: Duration) -> Result<(), Refusal> {
         let current = match current(&self.dir) {
             Ok(v) => v,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -1148,7 +1189,8 @@ impl Update {
         let Some(number) = current.as_ref().map_or(Some(1), |v| v.highest.checked_add(1)) else {
             return Err(Refusal::new(NO_ACCESS, "no version number is left above the highest one"));
         };
-        if let Err(e) = commit(&self.dir, number, &self.name, display.unwrap_or(""), &blobs) {
+        let rename = |from: &Path, to: &Path| rename_in_time(from, to, patience, |from, to| std::fs::rename(from, to));
+        if let Err(e) = commit_with(&self.dir, number, &self.name, display.unwrap_or(""), &blobs, rename) {
             return Err(Refusal::io(self.dir.parent(), &e));
         }
         // The old version is garbage now; a crash here leaves it for later.
@@ -2228,10 +2270,13 @@ fn submit_from(update: Option<&Update>, block: *mut AsyncBlock, beside: bool) ->
     };
     // Its place is asked for here: what the title asks for next comes after it.
     let place = SAVES.ask();
-    let write = |update: &Update, place: Place, where_| {
+    let titles = std::thread::current().id();
+    let write = move |update: &Update, place: Place, where_| {
         place.wait();
-        let began = std::time::Instant::now();
-        let hr = update.submit_at(&place);
+        let began = Instant::now();
+        // (No thread to be had, it is written on the title's all the same: that one is not kept waiting.)
+        let patience = if std::thread::current().id() == titles { Duration::ZERO } else { RENAME_PATIENCE };
+        let hr = update.submit_at(&place, patience);
         took(&update.name, began.elapsed(), where_);
         hr
     };
@@ -2671,5 +2716,96 @@ fn saves_written_beside_are_made_in_order_and_told_done() {
     assert_eq!(xasync::XAsyncGetStatus(block, true), UPDATE_TOO_BIG);
     assert_ne!(submit_from(Some(&update), std::ptr::null_mut(), true), S_OK);
     assert_eq!(read(&c, None).unwrap()[0].1, vec![11; 200_000]);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Another program that opens the first file of the `v<N>.new` in `dir` as soon as it is there, sharing it with everybody, and
+/// closes it `for_ms` later: when it did; `None` if it came too late for it, the save having been `done` first.
+#[cfg(all(test, windows))]
+fn opens_what_is_written(
+    dir: PathBuf,
+    for_ms: u64,
+    done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> std::thread::JoinHandle<Option<Instant>> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    std::thread::spawn(move || {
+        let file = dir.join("v1.new").join("0");
+        while !done.load(std::sync::atomic::Ordering::SeqCst) {
+            if let Ok(held) = std::fs::File::options().read(true).share_mode(7).open(&file) {
+                std::thread::sleep(Duration::from_millis(for_ms));
+                drop(held);
+                return Some(Instant::now());
+            }
+            std::thread::yield_now();
+        }
+        None
+    })
+}
+
+/// A save whose first file another program holds: what the title is told, how long it took and when, and when that program
+/// closed the file. (Tried again where the program came too late.)
+#[cfg(all(test, windows))]
+fn save_with_a_file_held(root: &Path, for_ms: u64, beside: bool) -> (HRESULT, Duration, Instant, Instant) {
+    for nth in 0..40 {
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let update = update_of(&root.join(nth.to_string()), "box", &[("a", 1), ("b", 6 << 20)]);
+        let other = opens_what_is_written(update.dir.clone(), for_ms, done.clone());
+        let mut block = Box::new(AsyncBlock {
+            queue: std::ptr::null(),
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        });
+        let began = Instant::now();
+        submit_from(Some(&update), &raw mut *block, beside);
+        let status = xasync::XAsyncGetStatus(&raw mut *block, true);
+        let (took, ended) = (began.elapsed(), Instant::now());
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(closed) = other.join().unwrap() {
+            return (status, took, ended, closed);
+        }
+    }
+    panic!("no save was ever caught as it was written");
+}
+
+/// Windows renames no folder with a file open in it: an antivirus that had a look at the new save lost it.
+#[cfg(all(test, windows))]
+#[test]
+fn a_file_another_program_holds_for_a_moment_does_not_lose_the_save() {
+    let root = test_root("held");
+    let (status, _, ended, closed) = save_with_a_file_held(&root, 500, true);
+    assert_eq!(status, S_OK);
+    assert!(ended >= closed, "it was made once the file was closed");
+    // Written on the title's own thread, it is not waited for: that thread draws the game.
+    let (status, took, ..) = save_with_a_file_held(&root.join("titles"), 1_500, false);
+    assert_eq!(status, NO_ACCESS);
+    assert!(took < RENAME_PATIENCE, "{took:?}");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A rename is asked for again only while something holds the folder, and not for ever.
+#[cfg(test)]
+#[test]
+fn a_rename_is_asked_for_again_for_a_while() {
+    let root = test_root("rename");
+    std::fs::create_dir_all(root.join("there")).unwrap();
+    let (from, free, there) = (root.join("from"), root.join("free"), root.join("there"));
+    let tries = |to: &Path, patience_ms: u64, os_error: i32, most: u32| {
+        let mut asked = 0;
+        let made = rename_in_time(&from, to, Duration::from_millis(patience_ms), |_, _| {
+            asked += 1;
+            if asked > most { Ok(()) } else { Err(std::io::Error::from_raw_os_error(os_error)) }
+        });
+        (made.map_err(|e| e.raw_os_error().unwrap()), asked)
+    };
+    for held in [5, 32, 33] {
+        assert_eq!(tries(&free, 60_000, held, 3), (Ok(()), 4));
+    }
+    assert_eq!(tries(&free, 0, 5, 3), (Err(5), 1), "on a thread of the title's");
+    assert_eq!(tries(&free, 60_000, 112, 3), (Err(112), 1), "a full disk does not pass");
+    assert_eq!(tries(&there, 60_000, 5, 3), (Err(5), 1), "the name is taken: the next number is");
+    let began = Instant::now();
+    let (made, asked) = tries(&free, 120, 5, u32::MAX);
+    assert!(made == Err(5) && asked > 3 && began.elapsed() >= Duration::from_millis(120), "{asked}");
     std::fs::remove_dir_all(root).unwrap();
 }
