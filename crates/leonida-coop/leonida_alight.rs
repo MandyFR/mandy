@@ -8,6 +8,11 @@
 // What burns in the streets is the host's to say: a car of its traffic, somebody who walked into the flames. Its game says
 // which of those it told the others of have a fire on them, and theirs have it on what stands for each.
 //
+// To the title who burned is dead, whatever their health: a second after the flames are out the character lies down, for
+// good, and offers itself to be searched. It was dragged along after its player, and burned the next time lying on the
+// ground, or was not to be seen at all. So what it does is ended with its flames ([`ends_with_its_flames`]), and one that lies there
+// all the same while its player is on their feet is made anew ([`fell_after_fire`]).
+//
 // The title lights none that flames cannot harm: the character is open to them for the call that lights it, and no
 // longer. It loses nothing by them.
 //
@@ -40,13 +45,14 @@ struct Alight {
     tries: u8,
 }
 
-/// A friend's character that burns, or did a moment ago. The title has it flail about, and lets it drop when the flames
-/// are out: it was then dragged after its player, who walked on, head down.
+/// A character that burns, or did a moment ago: a friend's, or one of the streets' people.
 #[derive(Clone, Copy, Debug)]
 struct AfterFire {
-    peer: u32,
+    who: Who,
     character: u64,
+    number: u32,
     until_ms: u64,
+    lies_since_ms: Option<u64>,
     drops_since_ms: Option<u64>,
     stood_up_ms: u64,
     stood_up: u8,
@@ -55,20 +61,65 @@ struct AfterFire {
     said_ms: u64,
 }
 
-/// For the log: a character's body, whether it is dead for the title, its health, whether there is something to draw it with,
-/// and the marks of an entity by which the title may leave it out of the picture.
+/// For the log: how a character is, its body, its health, and whether there is something to draw it with.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct AsTheTitleHasIt {
+    life: Option<u8>,
     body: Option<u32>,
-    dead: bool,
     health: i32,
     drawn_with: bool,
     outfit: bool,
-    marks: [u32; 24],
+}
+
+/// How the title has a person who is down, dying or dead; 0 is one as any other. (Its own test makes an exception of some
+/// at 3 and 4, who may be helped up: nobody helps up what stands for a player.)
+const DOWN_OR_DEAD: std::ops::RangeInclusive<u8> = 3..=6;
+
+/// How the title has a person: one byte in its list of them. Their health says nothing of it.
+fn life_of(base: u64, rvas: &RvaTable, ped: u64) -> Option<u8> {
+    let list = Some(rvas.leonida_rva("life_states")).filter(|rva| *rva != 0)?;
+    let first = trainer::safe_read::<u64>((base + list) as usize).filter(|p| *p > 0x10000)?;
+    let place = entity_number(rvas, ped) & 0x1_FFFF;
+    (place != 0 && place != 0x1_FFFF).then(|| trainer::safe_read::<u8>((first + u64::from(place)) as usize)).flatten()
+}
+
+fn is_down_for_the_title(base: u64, rvas: &RvaTable, ped: u64) -> bool {
+    life_of(base, rvas, ped).is_some_and(|life| DOWN_OR_DEAD.contains(&life))
+}
+
+fn is_a_person(entity: u64) -> bool {
+    trainer::safe_read::<u8>((entity + 0x30) as usize) == Some(3)
+}
+
+/// The flames of `ped` are out: what the title has it do in them ends as well, before it lies down of it.
+fn ends_with_its_flames(base: u64, rvas: &RvaTable, ped: u64) {
+    if !is_down_for_the_title(base, rvas, ped) {
+        apply_remote_ped_ragdoll(base, rvas, ped, false);
+    }
+}
+
+/// The characters that lie there after the flames and are to be made anew, with the title's number of each.
+static FELL_AFTER_FIRE: Mutex<Vec<(u64, u32)>> = Mutex::new(Vec::new());
+
+fn fell_after_fire(rvas: &RvaTable, ped: u64) -> bool {
+    let fell = FELL_AFTER_FIRE.lock().unwrap_or_else(|e| e.into_inner());
+    !fell.is_empty() && fell.contains(&(ped, entity_number(rvas, ped)))
+}
+
+/// Whether a friend's character is dead here, or as good as, and its player is not: looked at now and then.
+fn is_to_be_made_anew(base: u64, rvas: &RvaTable, ped: u64, tick: u64) -> bool {
+    let dead = || {
+        is_ped_dead_safe(base, rvas, ped) || read_ped_health_inner(base, rvas, ped, 0).is_some_and(|(hp, _)| hp <= 1.0)
+    };
+    tick % 60 == 0 && dead() || tick % 10 == 0 && fell_after_fire(rvas, ped)
 }
 
 /// Looked after for this long once they do not burn any more.
 const AFTER_FIRE_MS: u64 = 12_000;
+/// A friend's lies there once it did for this long; one of the streets' people a little later, for the host may be about to
+/// say that theirs is dead.
+const LIES_THERE_MS: u64 = 300;
+const ONE_OF_THE_STREETS_LIES_THERE_MS: u64 = 1_000;
 /// Stood up once it dropped for this long while its player is on their feet, this often at the soonest and so many times.
 const DROPPED_MS: u64 = 600;
 const STANDS_AGAIN_MS: u64 = 1_500;
@@ -81,17 +132,20 @@ fn census_is_wanted() -> bool {
 }
 
 fn as_the_title_has_it(base: u64, rvas: &RvaTable, ped: u64) -> AsTheTitleHasIt {
-    let read = |off: u64| trainer::safe_read::<u32>((ped + off) as usize).unwrap_or(0);
     let number = entity_number(rvas, ped);
     AsTheTitleHasIt {
+        life: life_of(base, rvas, ped),
         body: body_state(base, rvas, number),
-        dead: is_ped_dead_safe(base, rvas, ped),
         health: read_ped_health_inner(base, rvas, ped, 0).map_or(-1, |(is, _)| is as i32),
         drawn_with: trainer::safe_read::<u64>((ped + rvas.entity_draw_handler) as usize).is_some_and(|with| with > 0x10000),
         outfit: number != 0 && read_active_ped_outfit_state(base, rvas, number) != (0, 0),
-        // (From 0x30 to 0x3F and from 0xA8 to 0xF7: what is between them is where it is.)
-        marks: std::array::from_fn(|i| read(if i < 4 { 0x30 + 4 * i as u64 } else { 0xA8 + 4 * (i as u64 - 4) })),
     }
+}
+
+/// Whether the host has said that the one of its people who is `ped` here is dead, or that cannot be told just now.
+fn the_hosts_is_dead(ped: u64) -> bool {
+    let Ok(streets) = COOP_WORLD_SYNC_ENTS.try_lock() else { return true };
+    streets.iter().any(|s| s.ent_ptr == ped && (s.last_dead || s.pending_dead))
 }
 
 /// Lights an entity the title keeps from flames, which it stays kept from. One of the streets' people is from now on: near
@@ -103,8 +157,7 @@ fn light_one_kept_from_fire(base: u64, rvas: &RvaTable, entity: u64, who: Who) -
     let kept = has & (FIRE | ANYTHING);
     set_proofs_of(base, rvas, entity, kept, false);
     let number = light_a_fire_on(base, rvas, [0.0; 3], entity);
-    let walks = trainer::safe_read::<u8>((entity + 0x30) as usize) == Some(3);
-    let of_the_streets = matches!(who, Who::OfTheStreets(_)) && walks;
+    let of_the_streets = matches!(who, Who::OfTheStreets(_)) && is_a_person(entity);
     set_proofs_of(base, rvas, entity, if of_the_streets { kept | FIRE } else { kept }, true);
     number
 }
@@ -153,19 +206,21 @@ fn street_things_alight(base: u64, rvas: &RvaTable) -> Option<Vec<Burning>> {
 }
 
 impl Flames {
-    /// The friends' characters after [`Self::step_alight`]: one that dropped while its player walks stands up.
+    /// The characters after [`Self::step_alight`]: one that dropped while its player walks stands up, and one that lies there
+    /// for the title is made anew.
     fn step_after_fire(&mut self, base: u64, rvas: &RvaTable, now: &FlamesNow) {
         let now_ms = now.now_ms;
         for a in &self.alight {
-            let Who::Player(peer) = a.who else { continue };
-            let Some(o) = now.others.iter().find(|o| o.peer == peer) else { continue };
-            let until_ms = now_ms + AFTER_FIRE_MS;
-            match self.after_fire.iter_mut().find(|w| (w.peer, w.character) == (peer, o.character)) {
+            let Some(character) = entity_of(base, rvas, a.word).filter(|e| is_a_person(*e)) else { continue };
+            let (number, until_ms) = (entity_number(rvas, character), now_ms + AFTER_FIRE_MS);
+            match self.after_fire.iter_mut().find(|w| (w.character, w.number) == (character, number)) {
                 Some(w) => w.until_ms = until_ms,
                 None => self.after_fire.push(AfterFire {
-                    peer,
-                    character: o.character,
+                    who: a.who,
+                    character,
+                    number,
                     until_ms,
+                    lies_since_ms: None,
                     drops_since_ms: None,
                     stood_up_ms: 0,
                     stood_up: 0,
@@ -174,10 +229,28 @@ impl Flames {
                 }),
             }
         }
-        let there = |w: &AfterFire| now.others.iter().find(|o| (o.peer, o.character) == (w.peer, w.character));
-        self.after_fire.retain(|w| now_ms < w.until_ms && there(w).is_some());
+        let on_their_feet = |w: &AfterFire| match w.who {
+            Who::Player(peer) => now.others.iter().any(|o| (o.peer, o.character) == (peer, w.character) && !o.lies),
+            Who::OfTheStreets(_) => !the_hosts_is_dead(w.character),
+        };
+        self.after_fire.retain(|w| now_ms < w.until_ms && still_stands(base, rvas, w.character, w.number));
+        let mut fell = Vec::new();
         for w in &mut self.after_fire {
-            let drops = body_tumbles(base, rvas, entity_number(rvas, w.character)) && !there(w).is_some_and(|o| o.lies);
+            let lies = is_down_for_the_title(base, rvas, w.character) && on_their_feet(w);
+            if lies && w.lies_since_ms.is_none() {
+                tracing::info!(
+                    target: "leonida_coop::meter",
+                    "online: {:?} is on their feet, and what stands for them here lies there after the flames ({:?} for the title): made anew",
+                    w.who,
+                    life_of(base, rvas, w.character)
+                );
+            }
+            w.lies_since_ms = lies.then(|| w.lies_since_ms.unwrap_or(now_ms));
+            let wait = if matches!(w.who, Who::Player(_)) { LIES_THERE_MS } else { ONE_OF_THE_STREETS_LIES_THERE_MS };
+            if w.lies_since_ms.is_some_and(|since| now_ms - since >= wait) {
+                fell.push((w.character, w.number));
+            }
+            let drops = !lies && body_tumbles(base, rvas, w.number) && on_their_feet(w);
             w.drops_since_ms = drops.then(|| w.drops_since_ms.unwrap_or(now_ms));
             let long = w.drops_since_ms.is_some_and(|since| now_ms - since >= DROPPED_MS);
             if long && w.stood_up < STANDS_MOST && (w.stood_up == 0 || now_ms - w.stood_up_ms >= STANDS_AGAIN_MS) {
@@ -185,8 +258,8 @@ impl Flames {
                 apply_remote_ped_ragdoll(base, rvas, w.character, false);
                 tracing::info!(
                     target: "leonida_coop::meter",
-                    "online: player {} walks and their character dropped after it burned: stood up (time {})",
-                    w.peer, w.stood_up
+                    "online: {:?} walks and what stands for them dropped after it burned: stood up (time {})",
+                    w.who, w.stood_up
                 );
             }
             if census_is_wanted() && now_ms - w.said_ms >= 500 {
@@ -195,13 +268,13 @@ impl Flames {
                     (w.is, w.said_ms) = (Some(is), now_ms);
                     tracing::info!(
                         target: "leonida_coop::meter",
-                        "online: player {}'s character in or after the flames: body {:?}, dead {}, health {}, drawn with something {}, an \
-                         outfit {}, marks {:x?}",
-                        w.peer, is.body, is.dead, is.health, is.drawn_with, is.outfit, is.marks
+                        "online: {:?} in or after the flames: {:?} for the title, body {:?}, health {}, drawn with something {}, an outfit {}",
+                        w.who, is.life, is.body, is.health, is.drawn_with, is.outfit
                     );
                 }
             }
         }
+        *FELL_AFTER_FIRE.lock().unwrap_or_else(|e| e.into_inner()) = fell;
     }
 
     /// `on_things`: the fires that burn on somebody or something; `me` and `words`: the title's words for this player's
@@ -229,6 +302,10 @@ impl Flames {
                 // (One the title lit there itself as well.)
                 burn_on(a.word).filter(|f| f.number.is_none()).for_each(|f| put_out_here(base, rvas, f));
                 a.number.into_iter().for_each(|n| put_out(base, rvas, n));
+                let lies = |peer| now.others.iter().any(|o| o.peer == peer && o.lies);
+                if !matches!(a.who, Who::Player(peer) if lies(peer)) {
+                    entity_of(base, rvas, a.word).filter(|e| is_a_person(*e)).into_iter().for_each(|e| ends_with_its_flames(base, rvas, e));
+                }
                 tracing::info!(target: "leonida_coop::meter", "online: {:?} burns no more", a.who);
             }
             burns
@@ -279,6 +356,14 @@ mod leonida_alight_tests {
         lies: std::cell::Cell<bool>,
     }
 
+    static LIVES: OnceLock<Vec<AtomicU8>> = OnceLock::new();
+    static LIVES_AT: AtomicU64 = AtomicU64::new(0);
+    static ENDED: AtomicUsize = AtomicUsize::new(0);
+
+    fn ended() -> usize {
+        ENDED.load(Ordering::SeqCst)
+    }
+
     impl World {
         fn new() -> Self {
             let mut t = title();
@@ -291,6 +376,29 @@ mod leonida_alight_tests {
 
         fn word(&self, ped: u64) -> Option<u32> {
             title_word(BASE, &self.t.table, self.t.table.ped_pool, ped)
+        }
+
+        /// The title can end what a character does, which is counted, and has a list of how each is.
+        fn has_lives(&mut self) {
+            extern "system" fn ends(_: u64, _: u8, _: u8) {
+                ENDED.fetch_add(1, Ordering::SeqCst);
+            }
+            let list = LIVES.get_or_init(|| (0..0x2_0000).map(|_| AtomicU8::new(0)).collect());
+            list.iter().for_each(|life| life.store(0, Ordering::SeqCst));
+            LIVES_AT.store(list.as_ptr() as u64, Ordering::SeqCst);
+            ENDED.store(0, Ordering::SeqCst);
+            FELL_AFTER_FIRE.lock().unwrap().clear();
+            self.t.table.leonida_set_rva("life_states", LIVES_AT.as_ptr() as u64 - BASE);
+            self.t.table.fn_clear_ped_tasks_both = ends as *const () as u64 - BASE;
+        }
+
+        /// How the title has `ped` from now on.
+        fn is(&self, ped: u64, life: u8) {
+            LIVES.get().unwrap()[(entity_number(&self.t.table, ped) & 0x1_FFFF) as usize].store(life, Ordering::SeqCst);
+        }
+
+        fn anew(&self, ped: u64) -> bool {
+            (0..60).any(|tick| is_to_be_made_anew(BASE, &self.t.table, ped, tick))
         }
 
         /// Updates of the game from `from` to `to`, 28 a second.
@@ -384,20 +492,121 @@ mod leonida_alight_tests {
         w.plays(false, 3_000, 4_000);
         crate::coop::leonida_heard_alight(FRIEND, false);
         w.plays(false, 4_000, 6_000);
+        assert_eq!(stood(), 1, "once, as the flames go out");
         body(w.friend, 6);
         w.plays(false, 6_000, 6_400);
-        assert_eq!(stood(), 0, "a stumble is left to it");
+        assert_eq!(stood(), 1, "a stumble is left to it");
         w.lies.set(true);
         w.plays(false, 6_400, 9_000);
-        assert_eq!(stood(), 0, "so does its player");
+        assert_eq!(stood(), 1, "so does its player");
         w.lies.set(false);
         w.plays(false, 9_000, 10_000);
-        assert_eq!(stood(), 1);
+        assert_eq!(stood(), 2);
         // Long after, it is as any other.
         w.plays(false, 10_000, 17_000);
         body(w.friend, 6);
         w.plays(false, 17_000, 20_000);
-        assert_eq!(stood(), 1);
+        assert_eq!(stood(), 2);
+    }
+
+    /// Two rounds of flames: what the title has the character do in them ends with them, so it is on its feet for the second.
+    /// One whose player was knocked down as well is left as it is.
+    #[test]
+    fn who_burns_twice_is_on_their_feet_both_times() {
+        let mut w = World::new();
+        w.has_lives();
+        for (from, times) in [(1_000, 1), (6_000, 2)] {
+            crate::coop::leonida_heard_alight(FRIEND, true);
+            w.plays(false, from, from + 3_000);
+            assert_eq!((burn_on(w.word(w.friend)), ended()), (1, times - 1), "it runs about in them");
+            crate::coop::leonida_heard_alight(FRIEND, false);
+            w.plays(false, from + 3_000, from + 5_000);
+            assert_eq!((burn_on(w.word(w.friend)), ended()), (0, times), "and no more once they are out");
+            assert!(!w.anew(w.friend));
+        }
+        crate::coop::leonida_heard_alight(FRIEND, true);
+        w.plays(false, 11_000, 12_000);
+        w.lies.set(true);
+        crate::coop::leonida_heard_alight(FRIEND, false);
+        w.plays(false, 12_000, 13_000);
+        assert_eq!(ended(), 2);
+    }
+
+    /// The title has it die of the flames all the same, its health whole: it is made anew, once, and the new one burns as the
+    /// first did. With its player dead as well it lies there.
+    #[test]
+    fn who_is_dead_of_the_flames_here_alone_is_made_anew() {
+        let mut w = World::new();
+        w.has_lives();
+        w.is(w.friend, 5);
+        w.plays(false, 500, 1_000);
+        assert!(!w.anew(w.friend), "it did not burn: this says nothing of it");
+        w.is(w.friend, 0);
+        crate::coop::leonida_heard_alight(FRIEND, true);
+        w.plays(false, 1_000, 2_000);
+        crate::coop::leonida_heard_alight(FRIEND, false);
+        w.plays(false, 2_000, 3_000);
+        for life in [1, 2, 7] {
+            w.is(w.friend, life);
+            w.plays(false, 3_000 + 1_000 * u64::from(life), 4_000 + 1_000 * u64::from(life));
+            assert!(!w.anew(w.friend), "{life} is not down");
+        }
+        w.is(w.friend, 5);
+        w.lies.set(true);
+        w.plays(false, 11_000, 12_000);
+        assert!(!w.anew(w.friend), "they are dead");
+        w.lies.set(false);
+        w.plays(false, 12_000, 13_000);
+        assert!(w.anew(w.friend) && !is_ped_dead_safe(BASE, &w.t.table, w.friend));
+        let before = std::mem::replace(&mut w.friend, w.t.make(Kind::Ped, HERE));
+        set_proofs(w.friend, KEPT);
+        super::fake_title::remove(before);
+        crate::coop::leonida_heard_alight(FRIEND, true);
+        w.plays(false, 13_000, 14_000);
+        assert!(!w.anew(w.friend) && !w.anew(before));
+        assert_eq!(burn_on(w.word(w.friend)), 1);
+        // At the end of the session nothing is left of it.
+        w.is(w.friend, 6);
+        w.plays(false, 14_000, 15_000);
+        assert!(w.anew(w.friend));
+        forget_flames(BASE, &w.t.table);
+        assert!(!w.anew(w.friend));
+    }
+
+    /// The same of one of the host's passers-by, unless the host's is dead of it; and a car that burnt is no person.
+    #[test]
+    fn a_passer_by_who_burns_twice_is_on_their_feet_both_times() {
+        let mut w = World::new();
+        w.has_lives();
+        let (person, car) = (w.t.make(Kind::Ped, HERE), w.t.make(Kind::Vehicle, HERE));
+        let slot = |net_id, entity, is_veh| {
+            let mut slot = leonida_streets_tests::slot(net_id, HERE);
+            (slot.ent_ptr, slot.is_veh, slot.last_hp) = (entity, is_veh, 200.0);
+            slot
+        };
+        let harmed = |now_ms| {
+            let its = COOP_WORLD_SYNC_ENTS.lock().unwrap()[0].clone();
+            street_person_harm(BASE, &w.t.table, &its, HERE, now_ms)
+        };
+        *COOP_WORLD_SYNC_ENTS.lock().unwrap() = vec![slot(41, person, false), slot(42, car, true)];
+        let mut seen = Vec::new();
+        for from in [1_000, 6_000] {
+            crate::coop::leonida_heard_streets(FRIEND, vec![41, 42]);
+            w.plays(false, from, from + 3_000);
+            crate::coop::leonida_heard_streets(FRIEND, Vec::new());
+            w.plays(false, from + 3_000, from + 5_000);
+            seen.push((ended(), harmed(from + 5_000)));
+        }
+        w.is(person, 5);
+        w.plays(false, 11_000, 11_500);
+        seen.push((ended(), harmed(11_500)));
+        w.plays(false, 11_500, 12_500);
+        seen.push((ended(), harmed(12_500)));
+        COOP_WORLD_SYNC_ENTS.lock().unwrap()[0].last_dead = true;
+        w.plays(false, 12_500, 14_000);
+        seen.push((ended(), harmed(14_000)));
+        COOP_WORLD_SYNC_ENTS.lock().unwrap().clear();
+        assert_eq!(seen, [(1, false), (2, false), (2, false), (2, true), (2, false)]);
     }
 
     #[test]

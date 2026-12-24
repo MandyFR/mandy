@@ -44976,6 +44976,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             } else {
                 // Respawned: if local proxy died as a corpse (`hp <= 1.0` OR `is_ped_dead_safe`), replace with a fresh living ped!
                 let proxy_dead = is_ped_dead_safe(base, rvas, p_ptr)
+                    || is_down_for_the_title(base, rvas, p_ptr) // Leonida: burnt to death, with its health whole.
                     || read_ped_health_inner(base, rvas, p_ptr, 0).map_or(false, |(hp, _)| hp <= 1.0);
                 if proxy_dead
                     && !is_bound_story_partner
@@ -45055,10 +45056,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         } else if !peer.is_dead
             && !is_bound_story_partner
             && !spawn_and_bridge_suspended
-            && tick % 60 == 0
             && peer_dist <= crate::coop::PEER_DESPAWN_BUBBLE_RADIUS_M
-            && (is_ped_dead_safe(base, rvas, p_ptr)
-                || read_ped_health_inner(base, rvas, p_ptr, 0).map_or(false, |(hp, _)| hp <= 1.0))
+            && is_to_be_made_anew(base, rvas, p_ptr, tick) // Leonida.
         {
             // Recovery if local lethal hit downed proxy ped while remote player had God Mode ON!
             let spawn_hdg = if peer.in_vehicle {

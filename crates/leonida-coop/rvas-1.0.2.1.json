@@ -1730,6 +1730,7 @@
   "ground_fires": "0xab83ed0",
   "light_ground_fire": "0x3a11dd0",
   "put_out_ground_fire": "0x3a12360",
+  "life_states": "0x7c331d8",
   "end_ground_fire": "0x10ce880",
   "thrown_pool": "0x99aaf70",
   "body_component_of": "0x50f21c0",

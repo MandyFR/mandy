@@ -340,8 +340,9 @@ vehicle you drive. 48 a player at most, in one packet of 738 bytes, said once a 
 `LEONIDA_ONLINE_FLAMES=0`: each game has its own).
 
 **A player who burns** is seen burning by the others, until they do not: each says whether there is a fire on their own
-character, and in the others' games one is lit on the character that stands for them, which loses nothing by it, and is stood
-up if the title lets it drop afterwards while they walk on
+character, and in the others' games one is lit on the character that stands for them, which loses nothing by it. To the
+title who burned dies of it, so what it does in the flames ends with them, and one that lies there all the same while its
+player is on their feet is made anew
 (`crates/leonida-coop/leonida_alight.rs`; `LEONIDA_ONLINE_ALIGHT=0`: not said and not shown). So are the cars and the people of
 the host's streets, by its word: 48 at most.
 
