@@ -48434,7 +48434,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     // Leonida: what this player did not do to them is undone, not announced (`leonida_deeds.rs`).
                     if street_person_harm(base, rvas, slot, pos, now_mono_ms) {
                         expired_ws_ptrs.push(slot.ent_ptr);
-                        host_thing_went(false, slot.net_id, crate::meter::Why::Taken);
+                        say_it_is_made_anew(base, rvas, slot, pos, now_mono_ms); // Leonida.
+                        host_thing_went(false, slot.net_id, crate::meter::Why::Anew);
                         slot.ent_ptr = 0;
                         continue;
                     }
@@ -48523,7 +48524,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     despawn_ws_driver_for_vehicle(base, rvas, slot.ent_ptr, ped, local_veh, &peer_exclusions);
                     purge_coop_entity_pointer_caches(&[slot.ent_ptr]);
                     expired_ws_ptrs.push(slot.ent_ptr);
-                    host_thing_went(true, slot.net_id, crate::meter::Why::Taken);
+                    say_it_is_made_anew(base, rvas, slot, pos, now_mono_ms); // Leonida.
+                    host_thing_went(true, slot.net_id, crate::meter::Why::Anew);
                     slot.ent_ptr = 0;
                     continue;
                 }

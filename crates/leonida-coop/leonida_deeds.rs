@@ -277,6 +277,9 @@ fn street_car_is_lost(base: u64, rvas: &RvaTable, slot: &CoopWorldSyncSlot, play
         unsafe { std::mem::transmute((base + rvas.fn_get_veh_damage_comp) as usize) };
     let part = if number == 0 { 0 } else { part_of(number) };
     let is = part > 0x10000 && trainer::safe_read::<u8>((part + 0x10) as usize).is_some_and(|marks| marks & 4 != 0);
+    if is {
+        say_what_wrecked(base, rvas, slot, player, now_ms);
+    }
     let lost = otherwise_for(number, Otherwise::Wreck, is, now_ms) >= WRECK_WAITS_MS
         && now_ms.saturating_sub(REMADE_LAST_MS.load(Ordering::Relaxed)) >= REMADE_EVERY_MS;
     if lost {

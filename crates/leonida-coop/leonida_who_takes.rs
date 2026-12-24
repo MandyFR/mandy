@@ -57,6 +57,8 @@ struct WhoTakes {
     by: std::collections::BTreeMap<String, u32>,
     said: u32,
     said_ms: u64,
+    /// The host's cars that are wrecks here alone, by their number here, of which that was said.
+    wrecks: std::collections::BTreeSet<u32>,
     /// Those the host has no more, or says no more of, since the last line: how many, within 100 m of this player, within 200,
     /// and how many of these the camera looked at.
     unsaid: [u32; 4],
@@ -206,14 +208,51 @@ fn title_size(base: u64) -> u64 {
 /// One of the host's things is not in the title's tables any more, and nothing here has let go of it: who took it, and how it
 /// was. `player`: where this player is.
 fn say_who_took(base: u64, rvas: &RvaTable, slot: &CoopWorldSyncSlot, player: [f32; 3], now_ms: u64) {
+    say_why_it_went(base, rvas, slot, player, None, now_ms);
+}
+
+/// This engine has one of the host's things go, to make it anew: it is a wreck here, or dead, and at the host's it is not.
+fn say_it_is_made_anew(base: u64, rvas: &RvaTable, slot: &CoopWorldSyncSlot, player: [f32; 3], now_ms: u64) {
+    let is = if slot.is_veh { "this engine, for it is a wreck here alone" } else { "this engine, for they are dead here alone" };
+    say_why_it_went(base, rvas, slot, player, Some(is), now_ms);
+}
+
+fn say_why_it_went(base: u64, rvas: &RvaTable, slot: &CoopWorldSyncSlot, player: [f32; 3], by: Option<&str>, now_ms: u64) {
     if !who_takes_is_asked() {
         return;
     }
     let camera = trainer::read_camera_mat34(base, rvas).map(|(_, ahead, _, eye)| (eye, ahead));
     let hosts = crate::coop::leonida_hosts_place();
-    if let Some(said) = who_took((base, title_size(base)), slot, (player, hosts), camera, now_ms) {
+    if let Some(said) = who_took((base, title_size(base)), slot, (player, hosts), camera, by, now_ms) {
         tracing::info!(target: "leonida_coop::meter", "{said}");
     }
+}
+
+/// One of the host's cars is a wreck here, and none at the host's: said when that is first seen, with what it did then and what
+/// stood nearest to it.
+fn say_what_wrecked(base: u64, rvas: &RvaTable, slot: &CoopWorldSyncSlot, player: [f32; 3], now_ms: u64) {
+    let number = entity_number(rvas, slot.ent_ptr);
+    if !who_takes_is_asked() || !who_takes(|w| w.wrecks.insert(number)) {
+        return;
+    }
+    let Some(was) = who_takes(|w| w.was.get(&(true, slot.net_id)).copied().filter(|was| was.number == number)) else { return };
+    let beside = trainer::find_nearby_entities_in_pool(base, rvas, rvas.vehicle_pool, was.at, 12.0, &[slot.ent_ptr], 1);
+    let beside = beside.first().map_or("no vehicle within 12 m of it".to_owned(), |(away, other)| {
+        format!("{} {away:.1} m from it", if made_here(rvas, *other) { "one made for the session" } else { "one of this game's own" })
+    });
+    tracing::info!(
+        target: "leonida_coop::meter",
+        "online: the host's car {:#x} is a wreck here alone, {:.1} s after it was made: {:.1} m beside where the host has it and {:+.1} m over that, going \
+         down at {:.1} m/s; the host's goes {:.1} m/s; {beside}; {:.0} m from this player; on fire {}",
+        slot.net_id,
+        now_ms.saturating_sub(was.made_ms) as f32 * 0.001,
+        on_the_map(was.at, was.host),
+        was.at[2] - was.host[2],
+        was.falls,
+        dist3m(slot.last_vel, [0.0; 3]),
+        on_the_map(was.at, player),
+        is_entity_on_fire_safe(base, rvas, slot.ent_ptr),
+    );
 }
 
 /// That, in words, if it is to be said. `title`: where its image is, and how large; `camera`: where it is and where it looks.
@@ -222,6 +261,7 @@ fn who_took(
     slot: &CoopWorldSyncSlot,
     (player, hosts): ([f32; 3], Option<[f32; 3]>),
     camera: Option<([f32; 3], [f32; 3])>,
+    by: Option<&str>,
     now_ms: u64,
 ) -> Option<String> {
     who_takes(|w| {
@@ -231,7 +271,9 @@ fn who_took(
         let mut asked: Vec<AskedToGo> = w.asked.iter().filter(|a| (a.entity, a.number) == one).copied().collect();
         asked.truncate(3);
         let words = |a: &AskedToGo| a.callers.iter().take_while(|at| **at != 0).map(|at| in_words(title.0, title.1, *at)).collect::<Vec<_>>().join(" < ");
+        w.wrecks.remove(&was.number);
         let by = match (&ours, asked.first()) {
+            _ if by.is_some() => by.unwrap_or_default().to_owned(),
             (Some((.., from, _)), _) => format!("this engine at {}:{}", from.file().rsplit(['/', '\\']).next().unwrap_or_default(), from.line()),
             (None, Some(first)) => words(first),
             (None, None) => "nobody that was heard".to_owned(),
@@ -322,7 +364,7 @@ mod leonida_who_takes_tests {
         who_takes(|w| w.asked.push_back(AskedToGo { entity: slots[0].ent_ptr, number: number(0), ms: 12_400, now: false, callers }));
         let line = line!() + 1;
         note_we_ask(&[(slots[1].ent_ptr, number(1))]);
-        let took = |i: usize, ms: u64| who_took((BASE, 0x1_0000), &slots[i], (HERE, Some([HERE[0] + 810.0, HERE[1], HERE[2]])), None, ms);
+        let took = |i: usize, ms: u64| who_took((BASE, 0x1_0000), &slots[i], (HERE, Some([HERE[0] + 810.0, HERE[1], HERE[2]])), None, None, ms);
         let said: Vec<String> = (0..3).map(|i| took(i, 12_520).expect("one line for each")).collect();
         let has = |i: usize, words: &[&str]| words.iter().for_each(|w| assert!(said[i].contains(w), "{w}: {}", said[i]));
         has(0, &["car 0x51a10001", "taken by title+0x1234 < title+0x5678; asked for 120 ms before", "it was there 2.5 s, last 20 ms before"]);
@@ -332,6 +374,10 @@ mod leonida_who_takes_tests {
         // (Once: it is made anew, and that one is another.)
         assert!(took(0, 12_540).is_none());
         who_takes(|w| assert_eq!(w.by.values().copied().collect::<Vec<_>>(), [1, 1, 1]));
+        // One that this engine makes anew is not the title's doing.
+        note_how_it_is(BASE, &t.table, &slots[0], HERE, 13_000);
+        let anew = who_took((BASE, 0x1_0000), &slots[0], (HERE, None), None, Some("this engine, for it is a wreck here alone"), 13_010).unwrap();
+        assert!(anew.contains("was taken by this engine, for it is a wreck here alone"), "{anew}");
         *WHO_TAKES.lock().unwrap() = None;
     }
 
