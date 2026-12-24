@@ -7,6 +7,7 @@
   import { useStores } from '../../lib/state/context'
   import { recommendedProfile } from '../../lib/state/recommended'
   import {
+    advancedSections,
     definitionRow,
     hasPlace,
     matches,
@@ -70,9 +71,9 @@
     >,
   )
 
-  // The definitions no row places: the others on Advanced after its rows, the untested ones in the fold.
+  // The definitions no row places: on Advanced, each under its heading, the untested ones in the fold.
   const unplaced = $derived(unplacedDefinitions(settings.definitions))
-  const otherRows = $derived(unplaced.filter((d) => !d.advanced && !d.launchOnly).map(definitionRow))
+  const shown = $derived(tab === 'advanced' ? advancedSections(settings.definitions) : SETTINGS_LAYOUT[tab])
   const untested = $derived(untestedDefinitions(settings.definitions))
 
   /** The switch of a launcher that has nobody to tell is not there, nor is a row that does nothing for now. */
@@ -250,7 +251,7 @@
       {#if foundFrameWarp}<div class="sec"><FrameWarpSection /></div>{/if}
     {:else}
       {#key tab}
-        {#each SETTINGS_LAYOUT[tab] as section, i (section.id)}
+        {#each shown as section, i (section.id)}
           <div class="sec" class:stagger={motion.animate} style:--i={i}>
             {#if tab === 'image' && i === 0}
               <UpscalingCallout />
@@ -269,18 +270,8 @@
             {/if}
           </div>
         {/each}
-        {#if tab === 'advanced'}
-          {#if otherRows.length > 0}
-            <div class="sec" class:stagger={motion.animate} style:--i={SETTINGS_LAYOUT.advanced.length}>
-              <h3>{t('settings.advanced.section.other')}</h3>
-              {#each otherRows as row (row.id)}
-                <SettingRow {row} {ctx} />
-              {/each}
-            </div>
-          {/if}
-          {#if untested.length > 0}
-            <UntestedFold definitions={untested} {ctx} animate={motion.animate} />
-          {/if}
+        {#if tab === 'advanced' && untested.length > 0}
+          <UntestedFold definitions={untested} {ctx} animate={motion.animate} />
         {/if}
       {/key}
     {/if}

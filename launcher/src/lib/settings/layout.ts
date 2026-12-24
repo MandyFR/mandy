@@ -57,6 +57,8 @@ export interface LayoutSection {
   id: string
   title: MessageId
   rows: LayoutRow[]
+  /** Keys of settings.rs shown after the rows, each as its definition says (`definitionRow`): on Advanced only. */
+  keys?: readonly string[]
 }
 
 interface RowExtras {
@@ -109,8 +111,8 @@ function own(
   return result
 }
 
-function section(id: string, title: MessageId, rows: LayoutRow[]): LayoutSection {
-  return { id, title, rows }
+function section(id: string, title: MessageId, rows: LayoutRow[], keys?: readonly string[]): LayoutSection {
+  return keys ? { id, title, rows, keys } : { id, title, rows }
 }
 
 const opt = (value: string, label?: MessageId): LayoutOption => (label ? { value, label } : { value })
@@ -246,8 +248,14 @@ export const SETTINGS_LAYOUT: Record<SettingsTabId, LayoutSection[]> = {
       ),
       row('frame_rate', setting('frame_rate'), 'segmented'),
       row('sync_interval', setting('sync_interval'), 'segmented'),
-      row('hdr', setting('hdr'), 'switch'),
       row('gamma', setting('gamma'), 'slider', { range: { min: 0, max: 30, step: 1 } }),
+    ]),
+    section('hdr', 'settings.section.hdr', [
+      row('hdr', setting('hdr'), 'switch'),
+      row('hdr_brightness', setting('hdr_brightness'), 'select'),
+      row('hdr_peak_brightness', setting('hdr_peak_brightness'), 'select'),
+      row('hdr_black_level', setting('hdr_black_level'), 'select'),
+      row('hdr_paper_white', setting('hdr_paper_white'), 'stepper'),
     ]),
   ],
   paths: [
@@ -362,21 +370,73 @@ export const SETTINGS_LAYOUT: Record<SettingsTabId, LayoutSection[]> = {
         { label: 'settings.advanced.workers.label', hint: 'settings.advanced.workers.hint' },
         { options: WORKERS.map((count) => opt(count)) },
       ),
-      row('taa', setting('taa'), 'segmented'),
-      row('renderScale', setting('scaling_mode'), 'select'),
-      own('streamBudget', launch('streamBudget'), 'number', {
-        label: 'settings.advanced.streamBudget.label',
-        hint: 'settings.advanced.streamBudget.hint',
-      }),
-      own('vramBudget', launch('cardBudget'), 'number', {
-        label: 'settings.advanced.vramBudget.label',
-        hint: 'settings.advanced.vramBudget.hint',
-      }),
       own('dsCache', launch('dstorageCacheGb'), 'number', {
         label: 'settings.advanced.dsCache.label',
         hint: 'settings.advanced.dsCache.hint',
       }),
     ]),
+    // The headings of the game's F1 menu, in its words, for what has no page of its own here: a player who knows a setting
+    // from there finds it under the same one. One a newer game has and no heading names comes last (`advancedSections`).
+    section(
+      'memory',
+      'settings.advanced.section.memory',
+      [
+        own('streamBudget', launch('streamBudget'), 'number', {
+          label: 'settings.advanced.streamBudget.label',
+          hint: 'settings.advanced.streamBudget.hint',
+        }),
+        own('vramBudget', launch('cardBudget'), 'number', {
+          label: 'settings.advanced.vramBudget.label',
+          hint: 'settings.advanced.vramBudget.hint',
+        }),
+      ],
+      ['nvapi_cvv'],
+    ),
+    section('smooth', 'settings.advanced.section.smooth', [], ['frame_pacer']),
+    section('fine_tuning', 'settings.advanced.section.fine_tuning', [
+      row('renderScale', setting('scaling_mode'), 'select'),
+      row('taa', setting('taa'), 'segmented'),
+    ]),
+    section('warp', 'settings.advanced.section.warp', [], ['frame_warp', 'frame_warp_reach']),
+    section('detail', 'settings.advanced.section.detail', [], ['sharp_at_speed']),
+    section('light', 'settings.advanced.section.light', [], ['full_reflections']),
+    section(
+      'effects',
+      'settings.advanced.section.effects',
+      [],
+      ['depth_of_field', 'heat_haze', 'no_vignette', 'no_letterbox'],
+    ),
+    section('streets', 'settings.advanced.section.streets', [], ['crowd_density', 'traffic_density']),
+    section(
+      'colors',
+      'settings.advanced.section.colors',
+      [],
+      ['exposure', 'color_contrast', 'color_saturation', 'color_warmth'],
+    ),
+    section(
+      'finish',
+      'settings.advanced.section.finish',
+      [],
+      ['color_clarity', 'color_sharpness', 'color_grain', 'color_vignette'],
+    ),
+    section(
+      'film',
+      'settings.advanced.section.film',
+      [],
+      [
+        'color_cine',
+        'color_two_strip',
+        'color_tint_strength',
+        'color_tint',
+        'color_split',
+        'color_shadow_tint',
+        'color_light_tint',
+        'color_neutral_greys',
+      ],
+    ),
+    section('wide', 'settings.advanced.section.wide', [], ['hud_placement', 'hud_scale']),
+    section('menu', 'settings.advanced.section.menu', [], ['language', 'perf_alerts']),
+    section('camera', 'settings.advanced.section.camera', [], ['first_person', 'first_person_fov']),
     section('overrides', 'settings.advanced.section.overrides', [
       own('mfgDll', launch('mfgUnlocker'), 'path', {
         label: 'settings.advanced.mfgDll.label',
@@ -426,7 +486,7 @@ export const NOT_LISTED: ReadonlySet<string> = new Set([
 ])
 
 /**
- * The definitions no row names (a `setting` or `launch` row of that key): the tab Advanced shows them after its own rows,
+ * The definitions no row names (a `setting` or `launch` row of that key): the tab Advanced shows them (`advancedSections`),
  * so nothing of settings.rs goes missing (DittoSR, MVFG and the layer's generator are choices of the rows that name them),
  * save those of NOT_LISTED.
  */

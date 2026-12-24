@@ -3,9 +3,10 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
 import type { Config, Definition } from '../backend/types'
 import { i18n, t } from '../i18n/index.svelte'
-import { SETTINGS_LAYOUT, type LayoutRow, type SettingsTabId } from '../settings/layout'
+import { NOT_LISTED, SETTINGS_LAYOUT, type LayoutRow, type SettingsTabId } from '../settings/layout'
 import { TEST_LAUNCH, testConfig } from './fixtures/testConfig'
 import {
+  advancedSections,
   definitionRow,
   hasPlace,
   rowState,
@@ -253,6 +254,46 @@ describe('searchRows', () => {
   test('a blank query finds nothing (the page shows the current tab then)', () => {
     expect(find('')).toEqual([])
     expect(find('   ')).toEqual([])
+  })
+})
+
+describe('advancedSections', () => {
+  const rust = readFileSync(join(process.cwd(), '..', 'crates', 'leonida-game', 'src', 'settings.rs'), 'utf8')
+  const list = rust.slice(rust.indexOf('pub const SETTINGS'))
+  const def = (key: string, more: Partial<Definition> = {}): Definition => ({
+    key,
+    label: key,
+    description: '',
+    choices: [],
+    defaultDetail: null,
+    advanced: false,
+    launchOnly: key === 'resolution',
+    ...more,
+  })
+  const definitions = [...list.matchAll(/^ {8}key: "([a-z0-9_]+)",/gm)].map((m) => def(m[1]!))
+  const keysOf = (sections: readonly { rows: LayoutRow[] }[]) =>
+    sections.flatMap(({ rows }) => rows.flatMap(({ source }) => (source.kind === 'setting' ? [source.key] : [])))
+
+  test('every setting of the game is on one page, once: the headings lose none', () => {
+    const others = TABS.filter((tab) => tab !== 'advanced').flatMap((tab) => keysOf(SETTINGS_LAYOUT[tab]))
+    const shown = [...others, ...keysOf(advancedSections(definitions))]
+    // Resolution is a launch option's row; DLSS 5's and the picture preset have theirs elsewhere (NOT_LISTED).
+    const all = definitions.map((d) => d.key).filter((key) => key !== 'resolution' && !NOT_LISTED.has(key))
+    expect(all.length).toBeGreaterThan(50)
+    expect([...shown].sort()).toEqual([...all].sort())
+  })
+
+  test('none is without a heading today; one a newer game has comes last, and an empty heading is not shown', () => {
+    expect(advancedSections(definitions).map((s) => s.id)).toEqual(SETTINGS_LAYOUT.advanced.map((s) => s.id))
+    const later = advancedSections([...definitions, def('brand_new_key')])
+    expect(later.at(-1)).toMatchObject({ id: 'other', rows: [{ id: 'brand_new_key' }] })
+    const without = advancedSections(definitions.filter((d) => d.key !== 'frame_pacer'))
+    expect(without.map((s) => s.id)).not.toContain('smooth')
+  })
+
+  test('the untested ones keep to their fold', () => {
+    const sections = advancedSections([def('water_quality', { advanced: true })])
+    expect(keysOf(sections)).toEqual(['scaling_mode', 'taa'])
   })
 })
 

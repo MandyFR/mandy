@@ -2,7 +2,14 @@ import type { Config, Definition, LaunchOptions, Values } from '../backend/types
 import { t, tId, type MessageId } from '../i18n/index.svelte'
 import { choiceId } from '../settings/choices'
 import { holdOf, shownUnder } from '../settings/holds'
-import { SETTINGS_LAYOUT, isDimmed, unplacedDefinitions, type LayoutRow, type SettingsTabId } from '../settings/layout'
+import {
+  SETTINGS_LAYOUT,
+  isDimmed,
+  unplacedDefinitions,
+  type LayoutRow,
+  type LayoutSection,
+  type SettingsTabId,
+} from '../settings/layout'
 import { graphicsPreset } from '../settings/profile'
 import { MENU_PREFIX, advancedValue, f1Choice } from '../settings/rules'
 import type { ThemeId } from './theme'
@@ -264,6 +271,32 @@ export function definitionRow(definition: Definition): LayoutRow {
     label: `${stem}.label` as MessageId,
     hint: `${stem}.hint` as MessageId,
   }
+}
+
+/**
+ * The sections of Advanced: the rows of each, then the definitions no row places, each under the heading that names it
+ * (`LayoutSection.keys`). One no heading names comes last, under one of its own: nothing the game has is left out. A
+ * heading with nothing under it is; the untested ones have their fold, a launch-only one its row elsewhere.
+ */
+export function advancedSections(definitions: readonly Definition[]): LayoutSection[] {
+  const left = new Map(
+    unplacedDefinitions([...definitions])
+      .filter((definition) => !definition.advanced && !definition.launchOnly)
+      .map((definition) => [definition.key, definitionRow(definition)]),
+  )
+  const named = SETTINGS_LAYOUT.advanced.map((section) => ({
+    ...section,
+    rows: [
+      ...section.rows,
+      ...(section.keys ?? []).flatMap((key) => {
+        const row = left.get(key)
+        left.delete(key)
+        return row ? [row] : []
+      }),
+    ],
+  }))
+  const other: LayoutSection = { id: 'other', title: 'settings.advanced.section.other', rows: [...left.values()] }
+  return [...named, other].filter((section) => section.rows.length > 0)
 }
 
 /** The definitions the backend keeps on its "untested" page (their effect has not been checked). */

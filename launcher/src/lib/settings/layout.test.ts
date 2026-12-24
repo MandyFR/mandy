@@ -54,16 +54,35 @@ describe('the tabs', () => {
     const titles = Object.fromEntries(TABS.map((tab) => [tab, SETTINGS_LAYOUT[tab].map((s) => s.id)]))
     expect(titles).toEqual({
       image: ['quality', 'smoothness', 'textures', 'post_processing'],
-      display: ['screen'],
+      display: ['screen', 'hdr'],
       paths: ['folders', 'in_game', 'driver'],
       launcher: ['appearance', 'behaviour', 'updates'],
-      advanced: ['engine', 'overrides', 'launch_options'],
+      advanced: [
+        'engine',
+        'memory',
+        'smooth',
+        'fine_tuning',
+        'warp',
+        'detail',
+        'light',
+        'effects',
+        'streets',
+        'colors',
+        'finish',
+        'film',
+        'wide',
+        'menu',
+        'camera',
+        'overrides',
+        'launch_options',
+      ],
     })
   })
   test('every section has rows and a title that ends with its id', () => {
     for (const tab of TABS) {
       for (const section of SETTINGS_LAYOUT[tab]) {
-        expect(section.rows.length).toBeGreaterThan(0)
+        expect(section.rows.length + (section.keys?.length ?? 0), section.id).toBeGreaterThan(0)
+        if (tab !== 'advanced') expect(section.keys, section.id).toBeUndefined()
         expect(section.title).toMatch(new RegExp(`^settings\\.(?:\\w+\\.)?section\\.${section.id}$`))
       }
     }
@@ -112,10 +131,15 @@ describe('the rows', () => {
       'resolution',
       'frame_rate',
       'sync_interval',
-      'hdr',
       'gamma',
+      'hdr',
+      'hdr_brightness',
+      'hdr_peak_brightness',
+      'hdr_black_level',
+      'hdr_paper_white',
     ])
-    const [mode, , , , , hdr] = display
+    const mode = display.find((r) => r.id === 'displayMode')
+    const hdr = display.find((r) => r.id === 'hdr')
     expect(mode).toMatchObject({ source: { kind: 'launch', key: 'displayMode' }, control: 'segmented' })
     expect(hdr).toMatchObject({ source: { kind: 'setting', key: 'hdr' }, control: 'switch' })
     expect(definitionKeys).toContain('hdr')
@@ -248,6 +272,46 @@ describe('dependencies', () => {
             ).toBe(getFieldDimState(id, values).disabled)
           }
         }
+      }
+    }
+  })
+})
+
+describe('the headings of Advanced', () => {
+  const keyed = SETTINGS_LAYOUT.advanced.flatMap((section) => section.keys ?? [])
+
+  test('name keys settings.rs has, each once, that no row shows', () => {
+    const unplaced = new Set(unplacedDefinitions(definitionKeys.map(def)).map((d) => d.key))
+    expect(new Set(keyed).size).toBe(keyed.length)
+    for (const key of keyed) expect(unplaced.has(key), key).toBe(true)
+  })
+  test('are those of the game’s F1 menu, in its words', () => {
+    const f1 = (lang: string) =>
+      (
+        JSON.parse(readFileSync(join(process.cwd(), '..', 'locales', `${lang}.json`), 'utf8')) as {
+          messages: Record<string, string>
+        }
+      ).messages
+    const own = ['engine', 'overrides', 'launch_options']
+    const headings = [...SETTINGS_LAYOUT.advanced, ...SETTINGS_LAYOUT.display]
+      .filter((section) => section.id !== 'screen' && !own.includes(section.id))
+      .map((section) => [section.title, `look.section.${section.id === 'fine_tuning' ? 'engine' : section.id}`])
+    expect(headings).toHaveLength(15)
+    for (const [lang, table] of Object.entries({ en, fr, de, es, 'pt-BR': pt, ru } as Record<string, object>)) {
+      const words = f1(lang)
+      for (const [title, id] of headings)
+        expect((table as Record<string, string>)[title!], `${lang}: ${id}`).toBe(words[id!])
+    }
+  })
+  test('hold what F1 has under the same one', () => {
+    const look = readFileSync(
+      join(process.cwd(), '..', 'crates', 'leonida-hle', 'src', 'settings', 'look.rs'),
+      'utf8',
+    ).replace(/\s+/g, ' ')
+    for (const { id, keys } of SETTINGS_LAYOUT.advanced) {
+      for (const key of keys ?? []) {
+        const of = new RegExp(`"look\\.section\\.${id}", ?&\\[([^\\]]*)\\]`).exec(look)?.[1]
+        expect(of, `${id}: ${key}`).toContain(`"${key}"`)
       }
     }
   })
