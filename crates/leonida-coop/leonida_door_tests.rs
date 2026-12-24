@@ -1898,6 +1898,17 @@ fn direct_an_older_friend_gets_the_streets_as_before_and_a_newer_one_their_own()
     newer.heard.clear();
     go(&mut [&mut older, &mut newer], 3_100);
     assert_eq!(dead(&newer), [vec![]], "once in three seconds");
+    // Who is hurt goes as that of somebody on foot does, by a number of their own, until they are well.
+    let hurt = |pal: &Pal| pal.heard.iter().filter_map(|(_, p)| match CoopEvent::decode(p)?.kind {
+        CoopEventKind::WorldNpcCombatState { net_ent_id, health_pct, .. } => Some((net_ent_id, health_pct)),
+        _ => None,
+    }).collect::<Vec<_>>();
+    newer.heard.clear();
+    leonida_say_hurt_riders(&[(number_of(9, 1), 40)]);
+    go(&mut [&mut older, &mut newer], 500);
+    leonida_say_hurt_riders(&[]);
+    go(&mut [&mut older, &mut newer], 300);
+    assert_eq!((hurt(&newer), hurt(&older)), (vec![(number_of(9, 1), 40); 3], vec![]));
     // Their places have the time they are of, not that of the sending.
     newer.heard.clear();
     let of = {
