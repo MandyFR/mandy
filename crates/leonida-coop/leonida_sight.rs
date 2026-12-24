@@ -128,6 +128,15 @@ pub(crate) fn leonida_line() -> Option<crate::hook::LineNow> {
     Some(crate::hook::LineNow { rtt_ms: rt.last_rtt_ms, came: of(|p| p.rx_expected), lost: of(|p| p.rx_lost) })
 }
 
+/// Who is reached through the relay alone, for a host.
+pub(crate) fn leonida_by_relay() -> Vec<u32> {
+    let Ok(rt) = COOP_RUNTIME.try_lock() else { return Vec::new() };
+    if rt.relay_addr.is_none() || rt.room_code.is_zero() {
+        return Vec::new();
+    }
+    rt.peers.iter().filter(|p| !p.direct_verified).map(|p| p.peer_id).collect()
+}
+
 /// Where the other players are.
 pub(crate) fn leonida_players_places() -> Vec<[f32; 3]> {
     let Ok(rt) = COOP_RUNTIME.try_lock() else { return Vec::new() };

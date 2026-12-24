@@ -186,6 +186,12 @@ pub(crate) fn leonida_unpoison() {
     PENDING_DESPAWN_ENTITIES.clear_poison();
 }
 
+#[cfg(test)]
+pub(crate) fn leonida_fails_with_the_session_for_tests() {
+    let _held = COOP_RUNTIME.lock();
+    panic!("(a test's)");
+}
+
 /// A session was on at the last update.
 static WAS_ON: AtomicBool = AtomicBool::new(false);
 
