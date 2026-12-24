@@ -39,10 +39,10 @@ but won't do it yourself? Post `finding: <one line>` there, with where it is (fi
 whether it needs game files or particular hardware. When two pull requests overlap anyway, the one that lands first
 is merged and the other is asked to rebase or close.
 
-The repository lives at [clearfieldswimming.com/leonida/mandy](https://clearfieldswimming.com/leonida/mandy), a
+The repository lives at [git.getmandy.ch/Mandy/Mandy](https://git.getmandy.ch/Mandy/Mandy), a
 Forgejo forge. **Pull requests for version 2 target the `beta` branch**; `main` holds the earlier runtime.
 
-[claims]: https://clearfieldswimming.com/leonida/mandy/issues?state=open&q=Coordinating+who+works+on+what
+[claims]: https://git.getmandy.ch/Mandy/Mandy/issues?state=open&q=Coordinating+who+works+on+what
 
 ## Where things are
 

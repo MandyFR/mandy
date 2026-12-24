@@ -4450,7 +4450,7 @@ pub(crate) fn tier_text(tier: i32) -> String {
 }
 
 /// Where the GPUs leonida supports are listed.
-const SUPPORTED_GPUS: &str = "https://git.leonida.now/leonida/mandy/blob/main/docs/troubleshooting-and-crashes.md";
+const SUPPORTED_GPUS: &str = "https://git.getmandy.ch/Mandy/Mandy/src/branch/main/docs/troubleshooting-and-crashes.md";
 
 /// Under Wine/Proton the tier is vkd3d-proton's answer, which settings can
 /// lower on a capable card.
