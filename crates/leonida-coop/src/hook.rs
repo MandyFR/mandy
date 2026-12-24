@@ -43836,7 +43836,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 }
                 // Leonida: a vehicle of theirs that nobody was in: the one here blows up, and nothing beside it.
                 let told = owner_info.map_or([0; 2], |p| [p.spawned_veh_ptr, p.parked_veh_ptr]);
-                let spared = protect_local.then_some((ped, local_veh));
+                let spared = (!ff_enabled || local_passive || owner_passive).then_some((ped, local_veh));
                 if cmd.explosion_tag & OF_A_VEHICLE != 0
                     && (blows_up_with(base, rvas, cmd.peer_id, told, cmd.pos, now_mono_ms)
                         || crate::coop::leonida_is_the_host(cmd.peer_id)
