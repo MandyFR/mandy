@@ -893,7 +893,11 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     s.menu.look.choosing = Some(usize::from(act & RIGHT != 0));
                 }
             }
-            Some(Item::Online(super::online::Row::More)) if act & (LEFT | RIGHT) != 0 => super::online::unfold(s, !back),
+            Some(Item::Online(row @ (super::online::Row::More | super::online::Row::Friends)))
+                if act & (LEFT | RIGHT) != 0 =>
+            {
+                super::online::unfold(s, row, !back)
+            }
             Some(Item::Online(row)) if !row.has_values() => {
                 if act & CONFIRM != 0 {
                     super::online::run(s, row);
