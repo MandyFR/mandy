@@ -149,6 +149,9 @@ pub use amd::{
 pub use bitcode::opt::shared_values::{Placement, reported as placements_reported};
 pub use shader::SLOT_STRIDE_CBV;
 // amd-only: end
+// option-only: begin
+pub use shader::compute_user_zero;
+// option-only: end
 pub use lower::{host_float_bits, host_max_wave, host_nvidia, host_uses_wave32, set_host_max_wave, set_host_nvidia};
 pub use passes::{FastMath, fast_math, fast_math_card, host_native_16bit, set_host_native_16bit, with_fast_math};
 pub use meshexact::{MeshExact, mesh_exact, mesh_exact_setting, summary as mesh_exact_summary};

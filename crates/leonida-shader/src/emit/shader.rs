@@ -77,6 +77,28 @@ thread_local! {
     pub(crate) static NAMED_CONSTANTS_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+// option-only: begin
+/// `LEONIDA_COMPUTE_USER_ZERO`, off unless `1`: whether on NVIDIA's cards a compute program that reads
+/// its lists and their constants through the root ([`program_root_tables`]) adds the host's zero to the
+/// rows the code names, as a stage of a draw does ([`USER_ZERO`], which says why): of its lists, of the
+/// constants it names the rows of ([`RootConstants::named`]) and of its user data. The translations'
+/// key takes it where it is on (`leonida_shader::switch_key`).
+pub fn compute_user_zero() -> bool {
+    #[cfg(test)]
+    if let Some(on) = COMPUTE_USER_ZERO_TEST.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::passes::switch_word(std::env::var("LEONIDA_COMPUTE_USER_ZERO").ok().as_deref()) == Some(true))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests: what [`compute_user_zero`] answers on this thread.
+    pub(crate) static COMPUTE_USER_ZERO_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+// option-only: end
 /// `RootType::Other` code of a user-data dword the host computes: four bits per [`RootConstants`]
 /// register, the rows of 16 bytes its constants begin after the root view's address (which lies
 /// on 256 bytes).

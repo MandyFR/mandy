@@ -237,5 +237,14 @@ pub fn switch_key(name: &str, value: Option<&std::ffi::OsStr>, half_pairs_on: bo
     if matches!(name, "LEONIDA_FAST_MATH" | "LEONIDA_FLM3") {
         return None;
     }
+    // option-only: begin
+    // `LEONIDA_COMPUTE_USER_ZERO` where it is on, with the switch it is nearest to: a name of its own
+    // in [`SWITCHES`] would change the key where it is off.
+    if name == "LEONIDA_NAMED_CONSTANTS" && emit::compute_user_zero() {
+        let mut key = value.map_or_else(Vec::new, |v| v.as_encoded_bytes().to_vec());
+        key.extend(b" LEONIDA_COMPUTE_USER_ZERO");
+        return Some(key);
+    }
+    // option-only: end
     value.map(|v| v.as_encoded_bytes().to_vec())
 }

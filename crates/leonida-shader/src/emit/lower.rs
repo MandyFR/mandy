@@ -3233,6 +3233,10 @@ fn select_root_constants(
     }
     let lists = tables.len().min(super::shader::TABLE_LISTS_MOST) as u32;
     let taken = (user + 4).next_multiple_of(4) + 2 * (views + lists) + 14;
+    // option-only: begin
+    // (And the zero, a dword more of the host's.)
+    let taken = taken + if user_zero_wanted(HwStage::Cs) { 4 } else { 0 };
+    // option-only: end
     let room = (64u32.saturating_sub(taken) / 2) as usize;
     ranked.truncate(room.min(super::shader::ROOT_CONSTANTS_MOST));
     let rows: u32 = ranked.iter().map(|(_, cand)| cand.rows).sum();
@@ -4014,6 +4018,14 @@ pub(super) fn user_zero_wanted(stage: HwStage) -> bool {
     if let Some(wanted) = TEST_USER_ZERO.get() {
         return wanted;
     }
+    // option-only: begin
+    if stage == HwStage::Cs && super::shader::compute_user_zero() {
+        let nvidia = host_nvidia();
+        #[cfg(test)]
+        let nvidia = TEST_HOST_NVIDIA.get().unwrap_or(nvidia);
+        return nvidia && super::shader::program_root_tables();
+    }
+    // option-only: end
     #[cfg(test)]
     if let Some(nvidia) = TEST_HOST_NVIDIA.get() {
         return user_zero_for(nvidia, stage);
@@ -11152,6 +11164,9 @@ impl<'a> Lower<'a> {
                             Some(first) if byte >> 4 == 0 => first,
                             Some(first) => self.s.m.bin(c, Bin::Add, row, first),
                         };
+                        // option-only: begin
+                        let row = if first.is_none() { self.unknown_row(c, row) } else { row };
+                        // option-only: end
                         let r = self.s.op(c, "cbufferLoadLegacy.i32", Attr::ReadOnly, self.s.t.cbuf_ret, 59, &[h, row]);
                         rows.insert(byte >> 4, r);
                         r

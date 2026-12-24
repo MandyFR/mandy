@@ -3116,6 +3116,45 @@ mod gpu {
         assert!(ran > 0, "no SM 6.6 device");
     }
 
+    /// With the switch on, on NVIDIA's cards, a compute program that reads its lists and constants through
+    /// the root adds the host's zero to every row its code names, and still stores the memory's own; without
+    /// the root's form, or on another card, it is the one it was.
+    #[test]
+    fn a_compute_program_adds_the_hosts_zero_to_the_rows_of_its_root() {
+        use crate::emit::lower::TEST_HOST_NVIDIA;
+        use crate::emit::shader::{COMPUTE_USER_ZERO_TEST, NAMED_CONSTANTS_TEST, ROOT_TABLES_TEST};
+        let made = |zero: bool, nvidia: bool, root: bool, named: bool| {
+            (ROOT_TABLES_TEST.set(Some(root)), NAMED_CONSTANTS_TEST.set(Some(named)));
+            (COMPUTE_USER_ZERO_TEST.set(Some(zero)), TEST_HOST_NVIDIA.set(Some(nvidia)));
+            let shader = rows_cs(64);
+            (ROOT_TABLES_TEST.set(None), NAMED_CONSTANTS_TEST.set(None));
+            (COMPUTE_USER_ZERO_TEST.set(None), TEST_HOST_NVIDIA.set(None));
+            shader
+        };
+        let zeros = |s: &HostShader| s.user_data.iter().filter(|u| u.root == RootType::Other(super::super::USER_ZERO)).count();
+        for (nvidia, root) in [(false, true), (true, false)] {
+            let (on, off) = (made(true, nvidia, root, true), made(false, nvidia, root, true));
+            assert!(zeros(&on) == 0 && on.dxil == off.dxil, "NVIDIA {nvidia}, through the root {root}");
+        }
+        let forms = [made(true, true, true, false), made(true, true, true, true)];
+        for (named, form) in [false, true].into_iter().zip(&forms) {
+            assert_eq!((zeros(form), form.root_constants[0].named), (1, named));
+            assert_ne!(form.dxil, made(false, true, true, named).dxil);
+        }
+        let heap = super::super::CONSTANTS_IN_HEAP;
+        for (backend, warp) in [("hardware", false), ("WARP", true)] {
+            let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+            let Ok(host) = device(warp) else { continue };
+            for (entry, byte) in [(heap, 0u32), (heap | 1, 16), (heap | 0x1234, 0x1_2340), (PAIR, 512)] {
+                let want: Vec<u32> = (0..64).map(|k| constant_at((byte + ROW_READ * k) / 4)).collect();
+                for form in &forms {
+                    let got = run_constants_n(&host, form, entry, [0, 0], 64).unwrap_or_else(|e| panic!("{backend}: {e}"));
+                    assert_eq!(got, want, "{backend}: list dword {entry:#x}, named {}", form.root_constants[0].named);
+                }
+            }
+        }
+    }
+
     /// A program of 32 lanes that stores at each lane's dword 12 rounds of `x * 1.5 + 1` from the
     /// lane's number where that is under `s0`, else the number.
     fn one_sided_cs(gated: bool) -> HostShader {
@@ -4351,6 +4390,31 @@ mod image_rule_tests {
         assert_eq!((plain.table_lists.len(), plain.root_srvs.contains(&crate::emit::SLOT_TABLES)), (0, true));
         assert_eq!((rooted.table_lists, rooted.root_srvs.contains(&crate::emit::SLOT_TABLES)), (vec![1], false));
         assert!(rooted.root_constants.is_empty(), "the table names no constants");
+    }
+
+    /// The rows themselves: of the list, of the constants the code names and of the user data, each is the
+    /// row of before plus one and the same dword. Not where a replacement is kept for the program.
+    #[test]
+    fn every_row_a_compute_programs_code_names_adds_the_zero() {
+        use crate::emit::lower::TEST_HOST_NVIDIA;
+        use crate::emit::shader::{COMPUTE_USER_ZERO_TEST, REPLACED_TEST, ROOT_TABLES_TEST};
+        let w = mubuf_store_raw(0, 3, 0);
+        // (outside [`by_hash::enter_hash`] the program lowered has the hash 0)
+        let of = |zero: bool, replaced: Option<u64>| {
+            (ROOT_TABLES_TEST.set(Some(true)), COMPUTE_USER_ZERO_TEST.set(Some(zero)), TEST_HOST_NVIDIA.set(Some(true)));
+            REPLACED_TEST.set(replaced);
+            let low = lower_cs_wave64(&w, 0, Lowering::default()).0;
+            (ROOT_TABLES_TEST.set(None), COMPUTE_USER_ZERO_TEST.set(None), TEST_HOST_NVIDIA.set(None), REPLACED_TEST.set(None));
+            low
+        };
+        assert_eq!(of(true, Some(0)).dxil, of(false, Some(0)).dxil);
+        let (on, off) = (of(true, None), of(false, None));
+        let rows = |r: &[(i64, Option<_>)]| r.iter().map(|r| r.0).collect::<Vec<_>>();
+        assert!(!on.list_rows.is_empty() && rows(&on.list_rows) == rows(&off.list_rows));
+        assert!(on.list_rows.iter().all(|r| r.1.is_some()), "{:?}", on.list_rows);
+        // (Only the zero itself is read at a row the code names.)
+        assert_eq!(on.user_rows.iter().filter(|r| r.1.is_none()).count(), 1, "{:?}", on.user_rows);
+        assert!(off.list_rows.iter().chain(&off.user_rows).all(|r| r.1.is_none()));
     }
 
     /// A program with a replacement keeps the form replacements are written for: its lists through

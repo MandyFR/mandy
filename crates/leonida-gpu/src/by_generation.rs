@@ -54,6 +54,7 @@ const READ_LATER: &[&str] = &[
     "LEONIDA_HALF_PAIRS",
     "LEONIDA_WAVE_SCANS",
     "LEONIDA_WORK_GATES",
+    "LEONIDA_COMPUTE_USER_ZERO",
     // (These two are in the key of the programs they change alone.)
     "LEONIDA_ROOT_TABLES_PIXEL",
     "LEONIDA_CUBE_ARRAYS",
@@ -266,6 +267,11 @@ mod tests {
 
     const CHILD: &str = "LEONIDA_TEST_BY_GENERATION";
 
+    /// The value that makes `switch` do what it does not by itself.
+    fn not_as_it_comes(switch: &str) -> &'static str {
+        if switch == "LEONIDA_COMPUTE_USER_ZERO" { "1" } else { "0" }
+    }
+
     /// The key the translations of a process have that begins with these variables: `path` says which way it comes to it,
     /// `table` which table it has (one entry: `switch` alone off for Ampere). `None`: there is no card here.
     fn key(path: &str, table: &str, vars: &[(&str, &str)]) -> Option<String> {
@@ -292,7 +298,7 @@ mod tests {
             "some" => TRIAL.set(SOME).unwrap(),
             switch => {
                 let name = READ_LATER.iter().find(|n| **n == switch).unwrap();
-                TRIAL.set(Vec::leak(vec![(Generation::Ampere, &*Vec::leak(vec![(*name, "0")]))])).unwrap();
+                TRIAL.set(Vec::leak(vec![(Generation::Ampere, &*Vec::leak(vec![(*name, not_as_it_comes(name))]))])).unwrap();
             }
         }
         match path {
@@ -367,7 +373,7 @@ mod tests {
                 let plain = &plain;
                 s.spawn(move || {
                     for switch in half {
-                        let by_hand = key("game", "ours", &[(switch, "0"), ("LEONIDA_HOST_GENERATION", "ada")]);
+                        let by_hand = key("game", "ours", &[(switch, not_as_it_comes(switch)), ("LEONIDA_HOST_GENERATION", "ada")]);
                         let programs_own = matches!(*switch, "LEONIDA_ROOT_TABLES_PIXEL" | "LEONIDA_CUBE_ARRAYS");
                         assert_eq!(by_hand.as_ref() == Some(plain), programs_own, "{switch}");
                         for path in ["game", "warm"] {
