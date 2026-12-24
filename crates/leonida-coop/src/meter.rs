@@ -30,8 +30,10 @@ pub enum Why {
     Taken,
     /// It is this player's now, or another's.
     Player,
+    /// This engine had it go, to make it anew: it was a wreck, or dead, here alone.
+    Anew,
 }
-const WHYS: usize = 5;
+const WHYS: usize = 6;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Kind {
@@ -271,14 +273,14 @@ impl Meter {
         }
         let kinds = [("cars", self.cars, self.alive[0]), ("people", self.people, self.alive[1])];
         for (name, k, alive) in kinds {
-            let [no_word, no_room, all, taken, player] = k.gone;
+            let [no_word, no_room, all, taken, player, anew] = k.gone;
             let _ = write!(
                 out,
                 "; the host's {name}: {alive} here, {} made, {} of them within 5 s of going, {} gone (no word {no_word}, \
-                 no room {no_room}, all at once {all}, the title's {taken}, a player's {player})",
+                 no room {no_room}, all at once {all}, the title's {taken}, a player's {player}, a wreck or dead here alone {anew})",
                 k.made,
                 k.again,
-                no_word + no_room + all + taken + player,
+                no_word + no_room + all + taken + player + anew,
             );
         }
         for (name, s) in ["cars", "aircraft"].into_iter().zip(std::mem::take(&mut self.streets)) {

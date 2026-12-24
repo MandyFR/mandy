@@ -37554,7 +37554,7 @@ fn request_coop_peer_vehicle_spawn(
     // Leonida: not for a copy: it is made while the shares are held, and what is around is asked of them too: the game
     // stood still for ever. A copy passes through what is in its place until that has gone (`leonida_through.rs`).
     if !is_copy_key(peer_id) {
-        empty_the_place(base, rvas, pos, heading_deg);
+        empty_the_place(base, rvas, veh_model_hash64, pos, heading_deg);
     }
     let mut params = VehCreationParams::default();
     let ctor: extern "system" fn(*mut VehCreationParams) -> *mut u8 =
@@ -37574,6 +37574,7 @@ fn request_coop_peer_vehicle_spawn(
         unsafe { dtor(params.0.as_mut_ptr().add(0x280)) };
         return false;
     }
+    takes_nobodys_place(&mut params, peer_id); // Leonida: what touches one of the host's cars stays (`leonida_side_by_side.rs`).
 
     let peer_ctx: u64 = peer_id;
     let cb_ok = AlignedZero32([
@@ -48442,7 +48443,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     // Leonida: what this player did not do to them is undone, not announced (`leonida_deeds.rs`).
                     if street_person_harm(base, rvas, slot, pos, now_mono_ms) {
                         expired_ws_ptrs.push(slot.ent_ptr);
-                        host_thing_went(false, slot.net_id, crate::meter::Why::Taken);
+                        say_it_is_made_anew(base, rvas, slot, pos, now_mono_ms); // Leonida.
+                        host_thing_went(false, slot.net_id, crate::meter::Why::Anew);
                         slot.ent_ptr = 0;
                         continue;
                     }
@@ -48531,7 +48533,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     despawn_ws_driver_for_vehicle(base, rvas, slot.ent_ptr, ped, local_veh, &peer_exclusions);
                     purge_coop_entity_pointer_caches(&[slot.ent_ptr]);
                     expired_ws_ptrs.push(slot.ent_ptr);
-                    host_thing_went(true, slot.net_id, crate::meter::Why::Taken);
+                    say_it_is_made_anew(base, rvas, slot, pos, now_mono_ms); // Leonida.
+                    host_thing_went(true, slot.net_id, crate::meter::Why::Anew);
                     slot.ent_ptr = 0;
                     continue;
                 }
@@ -57228,6 +57231,8 @@ include!("../leonida_kept_off.rs");
 include!("../leonida_all_there.rs");
 include!("../leonida_pinned.rs");
 include!("../leonida_seen_by.rs");
+include!("../leonida_where_ground.rs");
+include!("../leonida_side_by_side.rs");
 include!("../leonida_dress.rs");
 include!("../leonida_taken.rs");
 include!("../leonida_wears.rs");

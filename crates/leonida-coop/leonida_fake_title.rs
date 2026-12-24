@@ -90,6 +90,8 @@ pub(crate) mod fake_title {
     static DID: Mutex<Vec<Did>> = Mutex::new(Vec::new());
     /// How high the ground is, once it is there.
     static GROUND: Mutex<Option<f32>> = Mutex::new(None);
+    /// And how far from where it is, if not everywhere.
+    static GROUND_AROUND: Mutex<Option<([f32; 3], f32)>> = Mutex::new(None);
     /// The title takes nothing away it is asked to.
     static KEEPS: AtomicBool = AtomicBool::new(false);
     /// It takes its time: what it was asked for is marked and stays in its tables.
@@ -645,7 +647,9 @@ pub(crate) mod fake_title {
         let Some(z) = *GROUND.lock().unwrap_or_else(|e| e.into_inner()) else { return 0 };
         // SAFETY: as above.
         let (ray, hit) = unsafe { (&*ray, &mut *hit) };
-        if !(ray.end[2]..=ray.start[2]).contains(&z) {
+        let around = *GROUND_AROUND.lock().unwrap_or_else(|e| e.into_inner());
+        let is_far = around.is_some_and(|(at, far)| (ray.start[0] - at[0]).hypot(ray.start[1] - at[1]) > far);
+        if is_far || !(ray.end[2]..=ray.start[2]).contains(&z) {
             return 0;
         }
         hit.hit_pos = [ray.start[0], ray.start[1], z, 0.0];
@@ -1271,6 +1275,7 @@ pub(crate) mod fake_title {
         // (The next test's cars have the addresses and numbers of this one's: a car its player had left was spared there.)
         super::LEFT.lock().unwrap_or_else(|e| e.into_inner()).clear();
         *GROUND.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *GROUND_AROUND.lock().unwrap_or_else(|e| e.into_inner()) = None;
         KEEPS.store(false, Ordering::SeqCst);
         LATER.store(false, Ordering::SeqCst);
         ALONG.store(0, Ordering::SeqCst);
@@ -1363,6 +1368,16 @@ pub(crate) mod fake_title {
         put(entity, 0x20, kind.as_ptr() as u64);
     }
 
+    /// How big it is: the corners of its model.
+    pub(crate) fn set_size(entity: u64, (low, high): ([f32; 3], [f32; 3])) {
+        if at::<u64>(entity, 0x20) == 0 {
+            set_model(entity, 0xB16);
+        }
+        let model = at::<u64>(entity, 0x20);
+        put(model, 0x30, low);
+        put(model, 0x40, high);
+    }
+
     /// Whether other things run into it, and whether it is seen.
     pub(crate) fn is_there_for_all(entity: u64) -> [bool; 2] {
         [HOLLOW, UNSEEN].map(|mark| at::<u32>(entity, mark) == 0)
@@ -1398,6 +1413,10 @@ pub(crate) mod fake_title {
     /// Another one at the same address.
     pub(crate) fn renumber(entity: u64) {
         give_number(entity);
+    }
+
+    extern "system" fn has_its_sort_set(entity: u64, sort: u32) {
+        set_kind(entity, sort);
     }
 
     /// What the title takes it for: traffic (5), one it keeps (6), a mission's (7).
@@ -1503,6 +1522,68 @@ pub(crate) mod fake_title {
         made(Kind::Ped, unsafe { params.add(0x100).cast::<[f32; 3]>().read_unaligned() })
     }
 
+    /// The vehicles it was asked for and has not made yet: what for, whom to call back, and what was asked.
+    static VEHICLES_ASKED: Mutex<Vec<(u64, u64, Vec<u8>)>> = Mutex::new(Vec::new());
+
+    extern "system" fn begins_a_vehicle(params: *mut super::VehCreationParams) -> *mut u8 {
+        params.cast()
+    }
+
+    extern "system" fn ends_a_vehicle(_: *mut u8) {}
+
+    extern "system" fn is_asked_for_a_vehicle(
+        made: *const super::TitleCallback,
+        _failed: *const super::TitleCallback,
+        params: *const super::VehCreationParams,
+        _: *const super::TitleCallback,
+    ) -> i32 {
+        // SAFETY: what the engine gives the title: whom to call back with what, and the parameters.
+        let (what_for, call, params) = unsafe { (*((*made).0[0] as *const u64), (*made).0[1], (*params).0.to_vec()) };
+        let mut asked = VEHICLES_ASKED.lock().unwrap_or_else(|e| e.into_inner());
+        asked.push((what_for, call, params));
+        asked.len() as i32
+    }
+
+    /// The title's turn: it makes the vehicles it was asked for, of the sort they were asked for as, and calls back. Then room
+    /// is made for those that asked for it (+0x693): whatever touches one goes, unless it is of a mission's sort (4) or of the
+    /// one that stays (6). (That is how `0x2363cb0`, `0xe44300` and `0x4d4da0` do it.)
+    pub(crate) fn finishes_vehicles() {
+        let asked = std::mem::take(&mut *VEHICLES_ASKED.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut room = Vec::new();
+        for (what_for, call, params) in asked {
+            let word = |at: usize| <[u8; 4]>::try_from(&params[at..at + 4]).unwrap();
+            let row = |i: usize| -> [f32; 3] { std::array::from_fn(|k| f32::from_le_bytes(word(0x650 + 16 * i + 4 * k))) };
+            let vehicle = made(Kind::Vehicle, row(3));
+            (0..3).for_each(|i| put(vehicle, RIGHT + 0x10 * i, row(i)));
+            set_kind(vehicle, u32::from_le_bytes(word(0x638)));
+            set_model(vehicle, 11);
+            if params[0x693] == 1 {
+                room.push(vehicle);
+            }
+            // SAFETY: the engine's own function, as it was given to the title.
+            let call: extern "system" fn(*const u64, u64, u64) = unsafe { std::mem::transmute(call as usize) };
+            call(&what_for, 0, vehicle);
+        }
+        for vehicle in room {
+            let all = (0..SLOTS).map(|i| entity_at(Kind::Vehicle, i)).filter(|e| at::<u32>(flag(*e), 0) != 0);
+            let goes = |other: &u64| *other != vehicle && !matches!(at::<u32>(*other, 0xE8) >> 18 & 15, 4 | 6) && touches(vehicle, *other);
+            // (It is taken away later in the picture: one that goes still has others go.)
+            all.filter(goes).collect::<Vec<_>>().into_iter().for_each(mark_going);
+        }
+        let going = |e: &u64| at::<u32>(flag(*e), 0) != 0 && at::<u32>(beside(*e), GOING) != 0;
+        (0..SLOTS).map(|i| entity_at(Kind::Vehicle, i)).filter(going).for_each(remove);
+    }
+
+    /// Whether two vehicles of 4.6 m by 1.9 m touch.
+    fn touches(a: u64, b: u64) -> bool {
+        let axes = |e: u64| [at::<[f32; 3]>(e, RIGHT), at::<[f32; 3]>(e, RIGHT + 0x10)];
+        let (of_a, of_b, from, to) = (axes(a), axes(b), place(a), place(b));
+        let along = |axis: [f32; 3], other: [f32; 3]| (axis[0] * other[0] + axis[1] * other[1]).abs();
+        let reach = |of: [[f32; 3]; 2], axis: [f32; 3]| 0.95 * along(axis, of[0]) + 2.3 * along(axis, of[1]);
+        let way = std::array::from_fn(|i| to[i] - from[i]);
+        way[2].abs() < 1.6 && of_a.into_iter().chain(of_b).all(|axis| along(axis, way) <= reach(of_a, axis) + reach(of_b, axis))
+    }
+
     extern "system" fn gives_looks(ped: u64, _: u32, _: u32) {
         did(Did::Looks(ped));
     }
@@ -1514,6 +1595,28 @@ pub(crate) mod fake_title {
     impl Title {
         pub(crate) fn make(&self, kind: Kind, to: [f32; 3]) -> u64 {
             made(kind, to)
+        }
+
+        /// It makes a vehicle when it is asked for one, at its turn ([`finishes_vehicles`]), and has their sort set.
+        pub(crate) fn makes_vehicles(&mut self) {
+            self.makes_characters();
+            VEHICLES_ASKED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            let of = |f: *const ()| f as u64 - BASE;
+            self.table.fn_veh_params_ctor = of(begins_a_vehicle as *const ());
+            self.table.fn_veh_params_dtor = of(ends_a_vehicle as *const ());
+            self.table.rainbo_veh_orig_target = of(is_asked_for_a_vehicle as *const ());
+            self.table.fn_veh_set_pop_type = of(has_its_sort_set as *const ());
+            // (One model, a vehicle's.)
+            static MODELS: OnceLock<u64> = OnceLock::new();
+            let kind_at = self.table.model_info_type_byte as usize;
+            let table = *MODELS.get_or_init(|| {
+                let record = Box::leak(Box::new([0u8; 0x200]));
+                record[kind_at] = super::MODEL_KIND_VEHICLE;
+                let records = Box::leak(Box::new([record.as_ptr() as u64; 2])).as_ptr() as u64;
+                Box::leak(Box::new([records, 8])).as_ptr() as u64
+            });
+            self.table.model_info_array = table - BASE;
+            self.table.model_info_stride = table + 8 - BASE;
         }
 
         /// It makes a character when it is told to: without looks, and not in the world yet.
@@ -1684,6 +1787,11 @@ pub(crate) mod fake_title {
 
         pub(crate) fn ground(&self, z: Option<f32>) {
             *GROUND.lock().unwrap_or_else(|e| e.into_inner()) = z;
+        }
+
+        /// It has ground only so far from a place.
+        pub(crate) fn ground_within(&self, around: Option<([f32; 3], f32)>) {
+            *GROUND_AROUND.lock().unwrap_or_else(|e| e.into_inner()) = around;
         }
 
         pub(crate) fn keeps_all(&self, on: bool) {
