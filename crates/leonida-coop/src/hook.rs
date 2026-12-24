@@ -44958,6 +44958,9 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         // Leonida: and the one they carry and do not hold.
         if !cutscene_paused && !peer.is_dead && peer.weapon_hash == applied_wep {
             carries_on_their_back(base, rvas, peer.peer_id, p_ptr, applied_wep);
+            // And another thing to throw, once theirs is thrown (`leonida_another.rs`).
+            let stands = !peer.in_vehicle && peer.action_flags & crate::coop::ACT_RAGDOLL == 0;
+            another_to_throw(base, rvas, (peer.peer_id, p_ptr), applied_wep, stands, now_mono_ms);
         }
 
         // Snapshot freshly spawned/equipped peer state for post-loop gunshot dispatch (`P1-3`).
@@ -57228,6 +57231,7 @@ include!("../leonida_shots.rs");
 include!("../leonida_blasts.rs");
 include!("../leonida_air.rs");
 include!("../leonida_thrown.rs");
+include!("../leonida_another.rs");
 include!("../leonida_flames.rs");
 include!("../leonida_alight.rs");
 include!("../leonida_smoke.rs");
