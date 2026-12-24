@@ -602,6 +602,30 @@ mod leonida_whole_tests {
         assert!(done_later().is_empty() && fake_title::rides_with(ped).1 == 0);
     }
 
+    /// `fights` says how somebody fights: of who is all there, and then of who is half gone, for whom nothing is asked.
+    fn a_fighter_who_goes(fights: impl Fn(&RvaTable, u64, u64)) {
+        let (t, me) = that_makes_parts();
+        let ped = t.make(Kind::Ped, at(10.0));
+        fights(&t.table, me, ped);
+        fake_title::take_parts(ped);
+        fights(&t.table, me, ped);
+    }
+
+    #[test]
+    fn a_friend_who_shoots_and_is_half_gone_is_let_be() {
+        a_fighter_who_goes(|table, _, ped| set_sure_shot(BASE, table, ped, true));
+    }
+
+    #[test]
+    fn a_bodyguard_who_is_half_gone_is_let_be() {
+        a_fighter_who_goes(|table, me, ped| apply_bodyguard_loyalty_state(BASE, table, me, ped));
+    }
+
+    #[test]
+    fn a_zombie_who_is_half_gone_is_let_be() {
+        a_fighter_who_goes(|table, me, ped| convert_ped_to_zombie(BASE, table, ped, me, false));
+    }
+
     #[test]
     fn the_doors_of_a_vehicle_that_is_half_gone_are_left_alone() {
         let (t, _) = that_makes_parts();
