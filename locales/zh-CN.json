@@ -468,6 +468,8 @@
         "notice.folder.free": "该磁盘已满：请腾出一些空间。",
         "notice.folder.saves": "无法写入存档：您现在的游戏进度将会丢失。",
         "notice.folder.shaders": "着色器无法保存：游戏每次启动都会卡顿。",
+        "notice.save.aside": "有一个存档无法使用：它原样保存在此文件夹，游戏会新建一个。",
+        "notice.save.unread": "有一个存档暂时无法读取。它没有丢失：请重新启动游戏。",
         "notice.prepare.gave_up": "两次尝试后，着色器仍未能在此电脑上准备好：游戏会卡顿。",
         "notice.prepare.try_again": "请更新显卡驱动，或在启动器中清除着色器缓存，然后重新启动。",
         "notice.rt.not_started": "光线追踪没有启动：光照和反射会显示错误。",

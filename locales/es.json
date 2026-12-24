@@ -466,6 +466,8 @@
         "notice.folder.free": "Esa unidad está llena: libera espacio en ella.",
         "notice.folder.saves": "No se pueden guardar tus partidas: lo que juegues ahora se perderá.",
         "notice.folder.shaders": "Los shaders no se pueden guardar: el juego dará tirones en cada inicio.",
+        "notice.save.aside": "No se pudo usar una partida: se guarda aquí tal cual y se crea una nueva.",
+        "notice.save.unread": "Ahora no se puede leer una partida. No está perdida: vuelve a iniciar el juego.",
         "notice.prepare.gave_up": "No se han podido preparar los shaders en este PC tras dos intentos: habrá tirones.",
         "notice.prepare.try_again": "Actualiza el controlador gráfico o vacía la caché de shaders en el lanzador y reinicia.",
         "notice.rt.not_started": "El trazado de rayos no ha arrancado: la luz y los reflejos se verán mal.",

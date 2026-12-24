@@ -158,6 +158,13 @@ pub fn unwritable(what: Keeps, dir: &Path, error: &io::Error) {
     }
 }
 
+/// Something is to be said of a save (`key`), and where it is; on the screen once a run, the first of all that is said of the
+/// saves. The log has more.
+pub fn of_a_save(key: &'static str, dir: &Path) {
+    let mut lines = UNWRITABLE[Keeps::Saves as usize].lock().unwrap_or_else(|e| e.into_inner());
+    lines.get_or_insert_with(|| vec![text(key).to_owned(), short(&dir.display().to_string())]);
+}
+
 fn unwritable_lines(what: Keeps, dir: &Path, error: &io::Error) -> Vec<String> {
     let what = match what {
         Keeps::Saves => "notice.folder.saves",
@@ -254,6 +261,7 @@ mod tests {
     #[test]
     fn a_folder_that_takes_no_file_is_named_with_what_is_lost_and_what_to_do() {
         rt_notice::tests::fit(&["notice.folder.saves", "notice.folder.shaders", "notice.folder.allow", "notice.folder.free"]);
+        rt_notice::tests::fit(&["notice.save.aside", "notice.save.unread"]);
         let (denied, full) = (io::Error::from_raw_os_error(5), io::Error::from_raw_os_error(112));
         let dir = Path::new(r"C:\Users\someone\Documents\game\data\7952987A");
         let saves = unwritable_lines(Keeps::Saves, dir, &denied);

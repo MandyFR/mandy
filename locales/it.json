@@ -465,6 +465,8 @@
         "notice.folder.free": "Quell'unità è piena: libera dello spazio.",
         "notice.folder.saves": "I salvataggi non possono essere scritti: ciò che giochi ora andrà perso.",
         "notice.folder.shaders": "Gli shader non possono essere salvati: il gioco andrà a scatti a ogni avvio.",
+        "notice.save.aside": "Un salvataggio non era utilizzabile: resta qui com'era e ne viene creato uno nuovo.",
+        "notice.save.unread": "Un salvataggio ora non è leggibile. Non è perso: riavvia il gioco.",
         "notice.prepare.gave_up": "Dopo due tentativi gli shader non sono pronti su questo PC: il gioco andrà a scatti.",
         "notice.prepare.try_again": "Aggiorna il driver grafico o svuota la cache degli shader nel launcher, poi riavvia.",
         "notice.rt.not_started": "Il ray tracing non è partito: luce e riflessi saranno sbagliati.",

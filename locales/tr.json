@@ -465,6 +465,8 @@
         "notice.folder.free": "Bu sürücü dolu: üzerinde yer açın.",
         "notice.folder.saves": "Kayıtlarınız yazılamıyor: şimdi oynadıklarınız kaybolacak.",
         "notice.folder.shaders": "Shader'lar saklanamıyor: oyun her açılışta takılacak.",
+        "notice.save.aside": "Bir kayıt kullanılamadı: olduğu gibi burada duruyor, yenisi oluşturuluyor.",
+        "notice.save.unread": "Bir kayıt şu an okunamıyor. Kaybolmadı: oyunu yeniden başlatın.",
         "notice.prepare.gave_up": "Shader'lar bu bilgisayarda iki denemede de hazırlanamadı: oyun takılacak.",
         "notice.prepare.try_again": "Ekran kartı sürücüsünü güncelleyin ya da shader önbelleğini temizleyip oyunu yeniden açın.",
         "notice.rt.not_started": "Işın izleme başlamadı: ışık ve yansımalar yanlış görünecek.",

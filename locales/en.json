@@ -465,6 +465,8 @@
         "notice.folder.free": "That drive is full: free some room on it.",
         "notice.folder.saves": "Your saves cannot be written: what you play now will be lost.",
         "notice.folder.shaders": "The shaders cannot be kept: the game will stutter at every start.",
+        "notice.save.aside": "A save could not be used: it is kept in this folder as it was, and a new one is made.",
+        "notice.save.unread": "A save cannot be read now and is not shown. It is not lost: start the game again.",
         "notice.prepare.gave_up": "The shaders could not be prepared on this PC, after two tries: the game will stutter.",
         "notice.prepare.try_again": "Update the graphics driver or clear the shader cache in the launcher, then restart.",
         "notice.rt.not_started": "Ray tracing did not start: light and reflections will look wrong.",

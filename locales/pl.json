@@ -464,6 +464,8 @@
         "notice.folder.free": "Ten dysk jest pełny: zwolnij na nim miejsce.",
         "notice.folder.saves": "Nie można zapisać stanu gry: to, co teraz grasz, zostanie utracone.",
         "notice.folder.shaders": "Shaderów nie da się zapisać: gra będzie się przycinać przy każdym uruchomieniu.",
+        "notice.save.aside": "Nie udało się użyć zapisu: leży tu bez zmian, a gra tworzy nowy.",
+        "notice.save.unread": "Zapisu nie da się teraz odczytać. Nie jest utracony: uruchom grę ponownie.",
         "notice.prepare.gave_up": "Nie udało się przygotować shaderów na tym PC mimo dwóch prób: gra będzie się przycinać.",
         "notice.prepare.try_again": "Zaktualizuj sterownik graficzny lub wyczyść pamięć shaderów w launcherze i uruchom ponownie.",
         "notice.rt.not_started": "Ray tracing nie uruchomił się: światło i odbicia będą wyglądać źle.",
