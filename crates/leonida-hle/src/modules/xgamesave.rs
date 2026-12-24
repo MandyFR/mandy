@@ -2202,7 +2202,8 @@ fn took(container: &str, spent: std::time::Duration, where_: &'static str) {
     }
 }
 
-/// `LEONIDA_GAME_SAVE_ASYNC` (on unless turned off): a save is written on a
+/// `LEONIDA_GAME_SAVE_ASYNC` (off unless turned on; nobody has yet put the title down and loaded
+/// what was written so): a save is written on a
 /// thread of ours and the title told when it is done, by its callback, as the
 /// API has it. The title asks for it from a worker of its own while it holds
 /// the lock every question about its saves takes: written before the answer,
@@ -2211,7 +2212,7 @@ fn took(container: &str, spent: std::time::Duration, where_: &'static str) {
 fn beside() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = leonida_core::switch::on_by_default("LEONIDA_GAME_SAVE_ASYNC");
+        let on = leonida_core::switch::on("LEONIDA_GAME_SAVE_ASYNC");
         tracing::info!(on, "game save: written beside the title's thread that asks for it (LEONIDA_GAME_SAVE_ASYNC)");
         on
     })
