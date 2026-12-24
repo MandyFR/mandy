@@ -15,6 +15,8 @@ export const TEST_LAUNCH: LaunchOptions = {
   displayMode: 'default',
   hdr: 'off',
   advanced: '',
+  linuxRunner: 'auto',
+  useGamemode: false,
 }
 
 /** A configuration with every path set. */
@@ -26,6 +28,8 @@ export function testConfig(): Config {
       dataDir: 'C:/data',
       cacheDir: 'C:/cache',
       shaderReplace: '',
+      winePrefix: '',
+      protonPath: '',
     },
     launch: structuredClone(TEST_LAUNCH),
     theme: { preset: 'mandy', colors: {} },

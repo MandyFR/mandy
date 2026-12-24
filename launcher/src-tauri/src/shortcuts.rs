@@ -88,10 +88,22 @@ pub fn create_with(writer: &dyn LinkWriter, locations: &Locations, exe: &Path) -
     Ok(written)
 }
 
-/// Both shortcuts, on this user's Desktop and Start menu, to the running exe (wherever it is now).
+/// Both shortcuts, on this user's Desktop and Start menu (or Linux desktop/applications), to the running exe (wherever it is now).
+#[cfg(windows)]
 pub fn create_for_this_launcher() -> Result<Vec<PathBuf>> {
     let exe = std::env::current_exe().context("Locating the launcher's exe")?;
     create_with(&ShellLinkWriter, &Locations::of_this_user()?, &exe)
+}
+
+#[cfg(target_os = "linux")]
+pub fn create_for_this_launcher() -> Result<Vec<PathBuf>> {
+    let exe = std::env::current_exe().context("Locating the launcher's exe")?;
+    linux_desktop::create_for_exe(&exe)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn create_for_this_launcher() -> Result<Vec<PathBuf>> {
+    anyhow::bail!("Desktop shortcuts are not supported on this platform")
 }
 
 /// The shell's own shortcut writer: `IShellLinkW` saved through `IPersistFile`, on a thread of its own with COM set up
@@ -179,6 +191,99 @@ mod com {
     }
 }
 
+#[cfg(target_os = "linux")]
+mod linux_desktop {
+    use std::{
+        fs,
+        os::unix::fs::PermissionsExt,
+        path::{Path, PathBuf},
+    };
+
+    use anyhow::{Context, Result};
+
+    const ICON_PNG: &[u8] = include_bytes!("../icons/icon.png");
+    const ICON_NAME: &str = "app.mandy.launcher";
+
+    pub fn render_desktop_entry(exe: &Path, working_dir: &Path, icon_path: &Path) -> String {
+        let quote = |p: &Path| {
+            let s = p.to_string_lossy();
+            if s.contains(' ') { format!("\"{s}\"") } else { s.into_owned() }
+        };
+        format!(
+            "[Desktop Entry]\n\
+             Type=Application\n\
+             Name=Mandy\n\
+             Comment=Mandy Launcher\n\
+             Exec={}\n\
+             Path={}\n\
+             Icon={}\n\
+             Terminal=false\n\
+             Categories=Game;\n\
+             StartupWMClass=Mandy\n",
+            quote(exe),
+            working_dir.to_string_lossy(),
+            icon_path.to_string_lossy(),
+        )
+    }
+
+    fn xdg_desktop_dir(home: &Path) -> Option<PathBuf> {
+        let config_home = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".config"));
+        let user_dirs = fs::read_to_string(config_home.join("user-dirs.dirs")).ok()?;
+        for line in user_dirs.lines() {
+            let line = line.trim();
+            if let Some(rest) = line.strip_prefix("XDG_DESKTOP_DIR=") {
+                let raw = rest.trim().trim_matches('"');
+                if let Some(sub) = raw.strip_prefix("$HOME/") {
+                    return Some(home.join(sub));
+                }
+                if raw.starts_with('/') {
+                    return Some(PathBuf::from(raw));
+                }
+            }
+        }
+        None
+    }
+
+    pub fn create_in(exe: &Path, data_home: &Path, desktop: Option<&Path>) -> Result<Vec<PathBuf>> {
+        let working_dir = exe
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .context("The launcher's folder could not be found")?;
+        let icon_dir = data_home.join("icons/hicolor/256x256/apps");
+        fs::create_dir_all(&icon_dir).with_context(|| format!("Creating {}", icon_dir.display()))?;
+        let icon_path = icon_dir.join(format!("{ICON_NAME}.png"));
+        fs::write(&icon_path, ICON_PNG).with_context(|| format!("Writing {}", icon_path.display()))?;
+
+        let contents = render_desktop_entry(exe, working_dir, &icon_path);
+        let apps_dir = data_home.join("applications");
+        fs::create_dir_all(&apps_dir).with_context(|| format!("Creating {}", apps_dir.display()))?;
+
+        let mut targets = vec![apps_dir.join("Mandy.desktop")];
+        if let Some(desktop) = desktop.filter(|d| d.is_dir()) {
+            targets.push(desktop.join("Mandy.desktop"));
+        }
+        for file in &targets {
+            fs::write(file, &contents).with_context(|| format!("Writing {}", file.display()))?;
+            fs::set_permissions(file, fs::Permissions::from_mode(0o755))
+                .with_context(|| format!("Setting permissions on {}", file.display()))?;
+        }
+        Ok(targets)
+    }
+
+    pub fn create_for_exe(exe: &Path) -> Result<Vec<PathBuf>> {
+        let home = std::env::var_os("HOME").map(PathBuf::from).context("HOME is not set")?;
+        let data_home = std::env::var_os("XDG_DATA_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".local/share"));
+        let desktop = xdg_desktop_dir(&home).unwrap_or_else(|| home.join("Desktop"));
+        create_in(exe, &data_home, desktop.is_dir().then_some(desktop.as_path()))
+    }
+}
+
 #[cfg(not(windows))]
 mod com {
     use std::path::Path;
@@ -235,6 +340,7 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn a_shortcut_opens_the_exe_in_its_folder_with_its_icon() {
         let exe = Path::new(r"D:\Games\Leonida\bin\Mandy.exe");
@@ -311,5 +417,28 @@ mod tests {
         assert_eq!(&bytes[4..8], &[0x01, 0x14, 0x02, 0x00]);
         let utf16: Vec<u8> = "Mandy.exe".encode_utf16().flat_map(u16::to_le_bytes).collect();
         assert!(bytes.windows(utf16.len()).any(|w| w == utf16.as_slice()) || bytes.windows(9).any(|w| w == b"Mandy.exe"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_desktop_entries_and_icon_are_written_and_executable() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let data_home = root.path().join("share");
+        let desktop = root.path().join("Desktop");
+        fs::create_dir_all(&desktop).unwrap();
+        let exe = root.path().join("Mandy");
+        fs::write(&exe, b"ELF").unwrap();
+
+        let written = linux_desktop::create_in(&exe, &data_home, Some(&desktop)).unwrap();
+        assert_eq!(written.len(), 2);
+        assert!(data_home.join("icons/hicolor/256x256/apps/app.mandy.launcher.png").is_file());
+        for file in written {
+            let text = fs::read_to_string(&file).unwrap();
+            assert!(text.contains("[Desktop Entry]"), "{text}");
+            assert!(text.contains(&format!("Exec={}", exe.display())), "{text}");
+            let mode = fs::metadata(&file).unwrap().permissions().mode();
+            assert_ne!(mode & 0o111, 0, "{file:?} should be executable");
+        }
     }
 }

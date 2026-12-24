@@ -83,6 +83,8 @@ const defaultLaunch: LaunchOptions = {
   displayMode: 'default',
   hdr: 'off',
   advanced: '',
+  linuxRunner: 'auto',
+  useGamemode: false,
 }
 
 const definitions: Definition[] = [
@@ -122,6 +124,8 @@ const sampleConfig: Config = {
     dataDir: 'C:\\Example\\Data',
     cacheDir: 'C:\\Example\\Cache',
     shaderReplace: '',
+    winePrefix: '',
+    protonPath: '',
   },
   launch: defaultLaunch,
   theme: { preset: 'sunset', colors: {} },
@@ -131,7 +135,7 @@ const sampleConfig: Config = {
 
 const emptyConfig: Config = {
   ...sampleConfig,
-  paths: { gameDir: '', leonidaExe: '', dataDir: '', cacheDir: '', shaderReplace: '' },
+  paths: { gameDir: '', leonidaExe: '', dataDir: '', cacheDir: '', shaderReplace: '', winePrefix: '', protonPath: '' },
 }
 
 function bootstrap(config: Config, notice: string | null = null): Bootstrap {

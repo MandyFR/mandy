@@ -12,6 +12,7 @@ fn imports_from_system32() {
 
 fn main() {
     println!("cargo:rerun-if-changed=icons/icon.ico");
+    println!("cargo:rerun-if-changed=icons/icon.png");
     imports_from_system32();
     tauri_build::build();
 }
