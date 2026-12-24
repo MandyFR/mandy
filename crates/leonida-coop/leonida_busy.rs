@@ -22,8 +22,9 @@ const AT_IT: u8 = 1;
 /// What the title answers for a kind it does not know.
 const NO_KIND: u32 = 0x6C85_55B7;
 
-/// The host looks this often.
-const BUSY_LOOKED_AT_MS: u64 = 500;
+/// The host goes through its people this often, a few of them at an update, for so many microseconds of it.
+const BUSY_LOOKED_AT_MS: u64 = 400;
+const BUSY_LOOKED_AT_US: f32 = 150.0;
 /// The point is theirs if they are this near to it: who walks there is told of once there.
 const AT_THE_POINT_M: f32 = 2.5;
 /// Told of from the guest's side: given to those this near to the player, so many at an update.
@@ -138,27 +139,61 @@ fn what_they_do(base: u64, rvas: &RvaTable, ped: u64, number: u32) -> Option<Bus
     Some(Busy { net_id: number, kind, at, turned })
 }
 
-/// Now and then, for a host with guests.
+/// One time through the host's people.
+#[derive(Debug, Default)]
+struct BusyRound {
+    began_ms: u64,
+    left: Vec<(u64, u32)>,
+    many: usize,
+    found: Vec<Busy>,
+    takes: LookTakes,
+    said_ms: u64,
+    took_us: u128,
+}
+
+static BUSY_ROUND: Mutex<Option<BusyRound>> = Mutex::new(None);
+
+impl BusyRound {
+    /// Goes on with it, for as long as there is time at this update. What was found, once all were looked at.
+    fn goes_on(&mut self, base: u64, rvas: &RvaTable, now_ms: u64) -> Option<Vec<Busy>> {
+        let began = Instant::now();
+        if self.left.is_empty() {
+            if self.began_ms != 0 && now_ms.saturating_sub(self.began_ms) < BUSY_LOOKED_AT_MS {
+                return None;
+            }
+            self.began_ms = now_ms.max(1);
+            self.left = people_of_the_street().into_iter().map(|one| (one.0, one.1)).collect();
+            (self.many, self.found) = (self.left.len(), Vec::new());
+        }
+        let mut first = true;
+        while self.takes.has_time(began, std::mem::take(&mut first), BUSY_LOOKED_AT_US) {
+            let Some((ped, number)) = self.left.pop() else { break };
+            let since = Instant::now();
+            self.found.extend(what_they_do(base, rvas, ped, number));
+            self.takes.took(since);
+        }
+        self.took_us = self.took_us.max(began.elapsed().as_micros());
+        self.left.is_empty().then(|| std::mem::take(&mut self.found))
+    }
+}
+
+/// At each update of a host's with guests.
 fn say_what_they_do(base: u64, rvas: &RvaTable) {
-    static LOOKED_MS: AtomicU64 = AtomicU64::new(0);
-    static SAID_MS: AtomicU64 = AtomicU64::new(0);
-    let now_ms = hook_monotonic_ms();
-    let due = now_ms.saturating_sub(LOOKED_MS.load(Ordering::Relaxed)) >= BUSY_LOOKED_AT_MS;
-    if !due || !crate::coop::somebody_is_there() || !crate::coop::leonida_busy_is_told() {
+    if !crate::coop::somebody_is_there() || !crate::coop::leonida_busy_is_told() {
         return;
     }
-    LOOKED_MS.store(now_ms, Ordering::Relaxed);
-    let began = Instant::now();
-    let people = people_of_the_street();
-    let busy: Vec<Busy> = people.iter().filter_map(|one| what_they_do(base, rvas, one.0, one.1)).collect();
+    let now_ms = hook_monotonic_ms();
+    let mut round = BUSY_ROUND.lock().unwrap_or_else(|e| e.into_inner());
+    let round = round.get_or_insert_default();
+    let Some(busy) = round.goes_on(base, rvas, now_ms) else { return };
     crate::coop::leonida_say_busy(&busy);
-    if !people.is_empty() && now_ms.saturating_sub(SAID_MS.load(Ordering::Relaxed)) >= WORLD_SAID_MS {
-        SAID_MS.store(now_ms, Ordering::Relaxed);
+    if round.many != 0 && now_ms.saturating_sub(round.said_ms) >= WORLD_SAID_MS {
         let kinds: std::collections::BTreeSet<u32> = busy.iter().map(|one| one.kind).collect();
         tracing::info!(
-            "online, what people do where they stand: {} of {}, of {} kinds; looked at in {} us",
-            busy.len(), people.len(), kinds.len(), began.elapsed().as_micros(),
+            "online, what people do where they stand: {} of {}, of {} kinds; gone through in {} ms, {} us an update at most",
+            busy.len(), round.many, kinds.len(), now_ms.saturating_sub(round.began_ms), round.took_us,
         );
+        (round.said_ms, round.took_us) = (now_ms, 0);
     }
 }
 
@@ -458,6 +493,32 @@ mod leonida_busy_tests {
         // Their point is where they go, not where they are: they do it at their own place.
         DOES.lock().unwrap().insert(fake_title::number(walks), (BENCH, [0.0; 3], 0.0));
         assert_eq!(of(walks).unwrap().at, at(20.0));
+        over();
+    }
+
+    /// A whole street of the host's is gone through in some updates, each of them within its time, and all who are at
+    /// something are said at once at the end.
+    #[test]
+    fn the_host_goes_through_its_people_a_few_at_a_time() {
+        let t = street();
+        let mut round = BusyRound::default();
+        for i in 0..120 {
+            let ped = t.make(Kind::Ped, at(i as f32));
+            fake_title::set_model(ped, 14);
+            round.left.push((ped, fake_title::number(ped)));
+            if i % 3 == 0 {
+                DOES.lock().unwrap().insert(fake_title::number(ped), (BENCH, at(i as f32), 0.0));
+            }
+        }
+        // (As if each took thirty of them.)
+        round.takes.one_us = 30.0;
+        let updates = (1..=121).find_map(|n| {
+            let left = round.left.len();
+            let found = round.goes_on(BASE, &t.table, 5_000);
+            assert!(round.left.len() < left, "each update gets on with it");
+            found.map(|found| (n, found.len()))
+        });
+        assert!(updates.is_some_and(|(n, found)| n > 1 && found == 40), "{updates:?}");
         over();
     }
 
