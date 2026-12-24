@@ -377,6 +377,26 @@ mod tests {
         });
     }
 
+    /// `LEONIDA_PACKED_SHIFTS_MASK` (`leonida_shader::emit::packed_shifts_mask`): each value has translations of its own,
+    /// the same for the game and the preparation, and off or of no meaning it has everyone's.
+    #[test]
+    fn a_trial_of_the_words_without_their_shifts_bits_has_a_key_of_its_own() {
+        let of = |path: &'static str, mask: &'static str| {
+            key(path, "ours", &[("LEONIDA_HOST_GENERATION", "ampere"), ("LEONIDA_BY_GENERATION", "0"), ("LEONIDA_PACKED_SHIFTS_MASK", mask)])
+        };
+        let Some(plain) = key("game", "ours", &[("LEONIDA_BY_GENERATION", "0")]) else {
+            println!("SKIP: no D3D12 device");
+            return;
+        };
+        std::thread::scope(|s| {
+            let asked = [("game", "0"), ("game", "3"), ("game", "1"), ("warm", "1"), ("game", "2"), ("warm", "2")];
+            let got = asked.map(|(path, mask)| s.spawn(move || of(path, mask))).map(|t| t.join().unwrap().expect("a key"));
+            assert!(got[0] == plain && got[1] == plain, "off");
+            assert!(got[2] == got[3] && got[4] == got[5], "the game's and the preparation's");
+            assert!(got[2] != plain && got[4] != plain && got[2] != got[4], "each its own");
+        });
+    }
+
     /// None of them is read before the card is known: off for a generation, each gives the key it gives set by hand.
     #[test]
     fn each_switch_is_read_once_the_card_is_known() {

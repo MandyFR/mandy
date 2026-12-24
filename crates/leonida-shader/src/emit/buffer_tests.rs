@@ -4007,6 +4007,56 @@ mod gpu {
         }
     }
 
+    /// `LEONIDA_PACKED_SHIFTS_MASK`: `1` changes a program that reads constants of a table, `2` also reads the
+    /// shift in the host's table, which the word's form does not; each reads through a table's view whose raw
+    /// view begins 0 to 12 bytes early, and through the heap view, what the program reads without it. An
+    /// entry read as constants whose word holds a shift reads from its slot, not past the heap.
+    #[test]
+    fn a_word_without_its_shifts_bits_names_the_slot_and_the_shift_stays() {
+        use super::super::shader::{CONSTANTS_CBV_DEFAULT, PACKED_SHIFTS_MASK_TEST};
+        let heap = super::super::BYTES_IN_HEAP;
+        let made = |mask: u8, of: &dyn Fn() -> HostShader| {
+            PACKED_SHIFTS_MASK_TEST.set(Some(mask));
+            let shader = of();
+            PACKED_SHIFTS_MASK_TEST.set(None);
+            shader
+        };
+        let groups = [0, 1, 2].map(|mask| made(mask, &|| groups_cs(CONSTANTS_CBV_DEFAULT)));
+        let shifts = |s: &HostShader| s.root_srvs.contains(&super::super::SLOT_SHIFTS);
+        assert_eq!(groups.each_ref().map(shifts), [false, false, true]);
+        // (The view these store through has a shift too.)
+        let constants = [0, 1, 2].map(|mask| made(mask, &|| build_constants_cs(true)));
+        assert!(constants[0].dxil != constants[1].dxil && constants[1].dxil != constants[2].dxil);
+        let mut ran = 0;
+        for (backend, warp) in [("hardware", false), ("WARP", true)] {
+            let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+            let Ok(host) = device(warp) else { continue };
+            for (entry, byte, bytes, shift) in [
+                (PAIR, 0x100, GROUP_TWO + 0x40, 0),
+                (PAIR, 0x104, GROUP_TWO + 0x40, 4),
+                (PAIR, 0x10c, GROUP_TWO + 0x40, 12),
+                (heap | 0x10, 0x100, GROUP_MEMORY - 0x100, 0),
+            ] {
+                let got = groups.each_ref().map(|form| {
+                    run_raw_groups(&host, form, entry, (byte, shift, bytes), 0x40).unwrap_or_else(|e| panic!("{backend}: {e}"))
+                });
+                assert!(got[0].contains(&constant_at((byte + 0x40) / 4)), "{backend}: {:x?}", got[0]);
+                assert!(got[1] == got[0] && got[2] == got[0], "{backend}: word {entry:#x}, shift {shift}: {got:x?}");
+            }
+            // (Without the switch such a word names a slot past any heap: not run.)
+            for word in [PAIR, PAIR | 1 << 29, PAIR | super::super::PACKED_SHIFT_BITS, super::super::CONSTANTS_IN_HEAP | 0x20] {
+                let at = |off: u32| constant_at((512 + off) / 4);
+                let want = [at(FIXED), at(FIXED + 4), at(FIXED + 8), at(FIXED + 12), at(0x40), at(0x44), at(0x2000)];
+                for form in &constants[1..] {
+                    let got = run_constants(&host, form, word, [0x40, 0x2000]).unwrap_or_else(|e| panic!("{backend}: {e}"));
+                    assert_eq!(got, want, "{backend}: constants of the word {word:#x}");
+                }
+            }
+            ran += 1;
+        }
+        assert!(ran > 0, "no SM 6.6 device");
+    }
+
     /// A load of several dwords (`LEONIDA_CONSTANTS_CBV` bit 8) reads what the one-dword loads it
     /// replaces read, on the device and on WARP: through a table's view at a slot of its own whose
     /// raw view begins 0, 4, 8 or 12 bytes early, with the view ending before, inside (two dwords

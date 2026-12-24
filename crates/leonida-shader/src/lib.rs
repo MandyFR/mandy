@@ -237,5 +237,14 @@ pub fn switch_key(name: &str, value: Option<&std::ffi::OsStr>, half_pairs_on: bo
     if matches!(name, "LEONIDA_FAST_MATH" | "LEONIDA_FLM3") {
         return None;
     }
+    // option-only: begin
+    // `LEONIDA_PACKED_SHIFTS_MASK` where it is on, with the switch it is nearest to: a name of its own
+    // in [`SWITCHES`] would change the key where it is off.
+    if name == "LEONIDA_NAMED_CONSTANTS" && emit::packed_shifts_mask() != 0 {
+        let mut key = value.map_or_else(Vec::new, |v| v.as_encoded_bytes().to_vec());
+        key.extend(format!(" LEONIDA_PACKED_SHIFTS_MASK={}", emit::packed_shifts_mask()).bytes());
+        return Some(key);
+    }
+    // option-only: end
     value.map(|v| v.as_encoded_bytes().to_vec())
 }

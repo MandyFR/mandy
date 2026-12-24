@@ -12352,6 +12352,14 @@ impl<'a> Lower<'a> {
         }
         if props != (11, 0) {
             self.note_slot(src);
+            // option-only: begin
+            if super::shader::packed_shifts_mask() != 0
+                && super::shader::program_packed_shifts()
+                && self.through_tables(src, false)
+            {
+                return self.without_shift(index);
+            }
+            // option-only: end
             // (a texture's slot has no shift; typed, raw and structured buffers: shapes 10 to 12)
             if matches!(props.0 & 0xFF, 10..=12) && super::shader::program_packed_shifts() && self.through_tables(src, false) {
                 return self.without_shift(index);
@@ -12531,6 +12539,10 @@ impl<'a> Lower<'a> {
             }
             Source::Built { .. } | Source::Constant(_) => return Ok(None),
         };
+        // option-only: begin
+        let masked = super::shader::packed_shifts_mask() != 0 && super::shader::program_packed_shifts();
+        let entry = if masked { self.without_shift(entry) } else { entry };
+        // option-only: end
         let c = self.cur;
         let zero = self.s.m.i32(0);
         // (an entry whose record is a buffer's: as constant buffer views its slot is past those of
@@ -12880,6 +12892,17 @@ impl<'a> Lower<'a> {
         if !self.through_tables(src, false) {
             return self.shift_at(index);
         }
+        // option-only: begin
+        if super::shader::packed_shifts_mask() == 2 && super::shader::program_packed_shifts() {
+            let slot = self.without_shift(index);
+            let shift = self.shift_at(slot);
+            if uav && self.through_tables(src, true) {
+                return shift;
+            }
+            let (in_heap, _, offset) = self.in_heap(index, true);
+            return self.s.m.select(self.cur, in_heap, offset, shift);
+        }
+        // option-only: end
         let shift = if !super::shader::program_packed_shifts() {
             self.shift_at(index)
         } else if self.through_tables(src, true) {
@@ -17413,6 +17436,10 @@ impl<'a> Lower<'a> {
         let at = self.s.m.i32(dword * 4);
         let address = self.s.m.bin(c, Bin::Add, base, at);
         let index = self.heap_slot(RootType::Table, address, false);
+        // option-only: begin
+        let masked = super::shader::packed_shifts_mask() != 0 && super::shader::program_packed_shifts();
+        let index = if masked { self.without_shift(index) } else { index };
+        // option-only: end
         let mut id_args = args.to_vec();
         id_args[0] = self.s.heap_handle(self.cur, index, false, false, (2, 0x405));
         let i32t = self.s.t.i32;

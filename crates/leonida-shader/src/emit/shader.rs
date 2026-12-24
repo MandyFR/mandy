@@ -492,6 +492,33 @@ pub(super) fn program_packed_shifts() -> bool {
     packed_shifts() && !replaced(super::by_hash::current_hash())
 }
 
+// option-only: begin
+/// `LEONIDA_PACKED_SHIFTS_MASK`, off unless `1` or `2`: a trial. Where a program takes the shifts from the
+/// words of its lists ([`program_packed_shifts`]), [`PACKED_SHIFT_BITS`] are left out of every word before
+/// it is used as a slot, whatever the program reads there: also a texture's, whose slot has no
+/// shift, and a constant view's, whose raw handle keeps them otherwise (`table_constants`). `2`: and the shift
+/// is read from the host's table ([`SLOT_SHIFTS`]) as without packed shifts, not taken from the word.
+/// The translations' key takes it where it is on (`crate::switch_key`).
+pub fn packed_shifts_mask() -> u8 {
+    #[cfg(test)]
+    if let Some(mask) = PACKED_SHIFTS_MASK_TEST.get() {
+        return mask;
+    }
+    static MASK: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MASK.get_or_init(|| match std::env::var("LEONIDA_PACKED_SHIFTS_MASK").as_deref().map(str::trim) {
+        Ok("1") => 1,
+        Ok("2") => 2,
+        _ => 0,
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests: what [`packed_shifts_mask`] answers on this thread.
+    pub(crate) static PACKED_SHIFTS_MASK_TEST: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+// option-only: end
 /// `rules` (`by_hash::rules_for`) for the shader cache's key of the program of hash `hash`: marked
 /// where a replacement is kept for it, as its translation is then another one ([`replaced`]).
 pub(super) fn replaced_keyed(rules: [u8; 32], hash: u64) -> [u8; 32] {
