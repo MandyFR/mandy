@@ -17,12 +17,16 @@ struct Asking {
     n: u64,
     /// The update at which it was asked.
     tick: u64,
+    /// And when.
+    ms: u64,
 }
 
 static ASKINGS: Mutex<Vec<Asking>> = Mutex::new(Vec::new());
 static ASKINGS_MADE: AtomicU64 = AtomicU64::new(0);
 /// After so many updates it is taken for lost, and asked for anew.
 const ASKING_LASTS: u64 = 1_800;
+/// And after so long it has no place kept for it: a title that empties its queue as it loads may not say so.
+const ASKING_COUNTS_MS: u64 = 60_000;
 
 fn askings() -> std::sync::MutexGuard<'static, Vec<Asking>> {
     ASKINGS.lock().unwrap_or_else(|e| e.into_inner())
@@ -39,9 +43,13 @@ fn is_asked_for(key: u64, tick: u64) -> bool {
     is_asked_for_once() && askings().iter().any(|one| one.key == key && tick.saturating_sub(one.tick) < ASKING_LASTS)
 }
 
-/// How many the title was asked for, and has neither made nor dropped.
+/// How many the title was asked for, and has neither made nor dropped: those there is a place kept for.
 fn askings_open() -> usize {
-    askings().len()
+    askings_open_at(hook_monotonic_ms())
+}
+
+fn askings_open_at(now_ms: u64) -> usize {
+    askings().iter().filter(|one| now_ms.saturating_sub(one.ms) < ASKING_COUNTS_MS).count()
 }
 
 /// The title is asked for the vehicle of `key` now: what it is to give back with it.
@@ -49,7 +57,7 @@ fn asks_for(key: u64, tick: u64) -> [u64; 2] {
     let n = ASKINGS_MADE.fetch_add(1, Ordering::Relaxed) + 1;
     let mut all = askings();
     all.retain(|one| one.key != key);
-    all.push(Asking { key, n, tick });
+    all.push(Asking { key, n, tick, ms: hook_monotonic_ms() });
     [key, n]
 }
 
@@ -184,6 +192,17 @@ mod leonida_askings_tests {
                 assert!(waited >= 24 && made.len() == waited, "before: {waited} waited, {made:?} were made");
             }
         }
+    }
+
+    /// One the title never answered for keeps no place for good: it is counted for a minute.
+    #[test]
+    fn an_asking_that_is_never_answered_keeps_no_place_for_good() {
+        let _t = title();
+        asks_for_nothing();
+        let asked = hook_monotonic_ms();
+        (1..=60).for_each(|car| _ = asks_for(coop_world_sync_spawn_key(car), 1));
+        assert_eq!([askings_open(), askings_open_at(asked + ASKING_COUNTS_MS + 5_000)], [60, 0]);
+        asks_for_nothing();
     }
 
     /// The session ends while some wait: none is made after it. One the title was just making goes again, and a car that was
