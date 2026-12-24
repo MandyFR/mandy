@@ -226,6 +226,10 @@ enum Otherwise {
     Wreck,
     /// On its side, its nose or its roof.
     Lies,
+    /// Somebody: far under where the host has them (`leonida_fell.rs`).
+    Fell,
+    /// Somebody: hurt, and the title does not mend them.
+    Hurt,
 }
 
 /// Those that are: the title's number, which of the two, since when, and when that was looked at last.
@@ -410,28 +414,45 @@ fn set_engine_health(base: u64, rvas: &RvaTable, veh: u64, to: f32) {
     }
 }
 
-/// One of the host's people here, before their health is announced: what this player did not do to them is undone. True:
-/// they are dead of it, which the host's is not, and are to be made again.
-fn street_person_harm(base: u64, rvas: &RvaTable, slot: &CoopWorldSyncSlot, player: [f32; 3], now_ms: u64) -> bool {
+/// One of the host's people here, before their health is announced: what this player did not do to them is undone.
+fn street_person_harm(base: u64, rvas: &RvaTable, slot: &CoopWorldSyncSlot, player: [f32; 3], now_ms: u64) -> HarmFound {
     if !harm_has_a_doer() {
-        return false;
+        return HarmFound::Theirs;
     }
     keep_street_thing(base, rvas, slot.ent_ptr, false, player);
     let dead = is_ped_dead_safe(base, rvas, slot.ent_ptr) || fell_after_fire(rvas, slot.ent_ptr);
-    let is = read_ped_health(base, rvas, slot.ent_ptr).map(|(is, _)| is);
-    if !dead && is.is_none_or(|is| slot.last_hp - is < 1.0) {
-        return false;
+    let is_hurt = || read_ped_health(base, rvas, slot.ent_ptr).is_some_and(|(is, _)| slot.last_hp - is >= 1.0);
+    if !dead && !is_hurt() {
+        return HarmFound::Nothing;
     }
     let at = trainer::read_entity_basis_and_pos(slot.ent_ptr, rvas).map_or(slot.target_pos, |(_, _, _, at)| at);
     if deeds().did(at, 1.2, now_ms).is_some() {
-        return false;
+        return HarmFound::Theirs;
     }
     note_undone();
-    if !dead {
-        set_character_health(base, rvas, slot.ent_ptr, slot.last_hp);
+    if dead {
+        return HarmFound::Lost;
     }
-    dead
+    set_character_health(base, rvas, slot.ent_ptr, slot.last_hp);
+    // (The title does not give it back to somebody who has next to none left: they lie there, and die of it.)
+    let hurt_for = otherwise_for(entity_number(rvas, slot.ent_ptr), Otherwise::Hurt, is_hurt(), now_ms);
+    if hurt_for >= HURT_FOR_MS { HarmFound::Lost } else { HarmFound::Undone }
 }
+
+/// What a look at the health of somebody of the host's found here. Only what is this player's doing is told to the host. That
+/// this was not so was not said of one whose health the title did not take back: it was looked at once more, and told as theirs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HarmFound {
+    Nothing,
+    Theirs,
+    /// Nobody did it: what they had is given back to them.
+    Undone,
+    /// They are dead of it here alone, or as good as: they are made anew.
+    Lost,
+}
+
+/// Hurt here alone for so long, and not to be mended.
+const HURT_FOR_MS: u64 = 1_000;
 
 /// What was taken from the host's people here for a word of theirs, by the host's number: who it was, how much was left of
 /// them by that word, and when.
@@ -794,13 +815,14 @@ mod leonida_deeds_tests {
         let one = t.make(Kind::Ped, at(20.0));
         let its = slot(one, false);
         set_health_to(one, 90.0);
-        assert!(!street_person_harm(BASE, &t.table, &its, HERE, 5_000));
+        assert_eq!(street_person_harm(BASE, &t.table, &its, HERE, 5_000), HarmFound::Undone);
         assert_eq!(health(one), 200.0);
+        assert_eq!(street_person_harm(BASE, &t.table, &its, HERE, 5_000), HarmFound::Nothing);
         set_health_to(one, 0.0);
-        assert!(street_person_harm(BASE, &t.table, &its, HERE, 5_000));
+        assert_eq!(street_person_harm(BASE, &t.table, &its, HERE, 5_000), HarmFound::Lost);
         // The player ran them over.
         note_what_they_do(None, Some((one, at(18.0), [15.0, 0.0, 0.0])), 6_000);
-        assert!(!street_person_harm(BASE, &t.table, &its, HERE, 6_100), "announced, and dead");
+        assert_eq!(street_person_harm(BASE, &t.table, &its, HERE, 6_100), HarmFound::Theirs, "announced, and dead");
         assert_eq!(health(one), 0.0);
         assert!(t.did().iter().all(|d| !matches!(d, Did::Deleted(_))));
     }

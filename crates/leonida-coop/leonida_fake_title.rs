@@ -531,8 +531,17 @@ pub(crate) mod fake_title {
         u8::from(by_number(number).is_some_and(|ped| health(ped) <= 0.0))
     }
 
+    /// Whether somebody hurt takes the health they are given. (Whoever has next to none left does not, in the title.)
+    static TAKES_HEALTH: AtomicBool = AtomicBool::new(true);
+
+    pub(crate) fn takes_health_back(on: bool) {
+        TAKES_HEALTH.store(on, Ordering::SeqCst);
+    }
+
     extern "system" fn set_health(health: u64, to: f32, _: u32) {
-        put(health, 0x40, to);
+        if to < at::<f32>(health, 0x40) || TAKES_HEALTH.load(Ordering::SeqCst) {
+            put(health, 0x40, to);
+        }
     }
 
     extern "system" fn engine_of(number: u32) -> u64 {
@@ -1279,6 +1288,7 @@ pub(crate) mod fake_title {
         *GROUND.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *GROUND_AROUND.lock().unwrap_or_else(|e| e.into_inner()) = None;
         KEEPS.store(false, Ordering::SeqCst);
+        TAKES_HEALTH.store(true, Ordering::SeqCst);
         LATER.store(false, Ordering::SeqCst);
         ALONG.store(0, Ordering::SeqCst);
         SEATS_NOBODY.store(0, Ordering::SeqCst);
@@ -1294,6 +1304,8 @@ pub(crate) mod fake_title {
         // What another test left of the engine's own notes.
         MADE_HERE.lock().unwrap_or_else(|e| e.into_inner()).clear();
         COPIES_HERE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        // (By address: a car of the next test's at the place of one that was hidden was in nobody's way.)
+        OUT_OF_SIGHT.lock().unwrap_or_else(|e| e.into_inner()).clear();
         GIVES_PARTS_BACK.store(false, Ordering::SeqCst);
         ASKED_AWAY.lock().unwrap_or_else(|e| e.into_inner()).clear();
         // (By place: a car where another test had one taken away three times is kept out of sight instead.)
