@@ -195,6 +195,10 @@ struct File {
     /// own `wide` beside it): the committed hit getters read as before the guard. Taken only
     /// when the variable turns the guard off ([`committed_guard`]).
     unguarded: Option<Box<File>>,
+    /// The switch the source has of [`TITLE_FORMS`], and the same source compiled with it 0 (its folder there, its own
+    /// `wide` and `od` beside it): the program without what we added to the title's. Taken only when the variable says so
+    /// ([`steady`]).
+    title: Option<(&'static str, Box<File>)>,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -235,6 +239,11 @@ pub(crate) fn identity() -> [u8; 32] {
             hash.update(READ_IDENTITY.get().map_or(&[0u8; 32][..], |id| &id[..]));
             // Which build of the guarded sources is taken: the pipelines made from the other are not these.
             hash.update(&[u8::from(committed_guard())]);
+            for (switch, folder) in TITLE_FORMS {
+                if !steady(switch) {
+                    hash.update(folder.as_bytes());
+                }
+            }
         }
     }
     *hash.finalize().as_bytes()
@@ -251,15 +260,19 @@ fn folder_identity(dir: &Path) -> [u8; 32] {
         hash.update(&(bytes.len() as u64).to_le_bytes());
         hash.update(bytes);
     };
-    for sub in [
+    let own = [
         "",
         "heap-2097152",
         "nvidia-od",
         "nvidia-od/heap-2097152",
         "committed-unguarded",
         "committed-unguarded/heap-2097152",
-    ] {
-        let at = if sub.is_empty() { dir.to_path_buf() } else { dir.join(sub) };
+    ];
+    let titles = TITLE_FORMS.iter().flat_map(|(_, folder)| {
+        ["", "/heap-2097152", "/nvidia-od", "/nvidia-od/heap-2097152"].map(|sub| format!("{folder}{sub}"))
+    });
+    for sub in own.into_iter().map(str::to_owned).chain(titles) {
+        let at = if sub.is_empty() { dir.to_path_buf() } else { dir.join(&sub) };
         let Ok(entries) = std::fs::read_dir(&at) else {
             part(format!("{sub}: none").as_bytes());
             continue;
@@ -702,7 +715,7 @@ fn pick_heap_variant(file: &File) -> Option<&File> {
 
 /// The usable file for program `hash` of `stage`.
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
-    entry(hash, stage).map(pick_guard_variant).and_then(pick_heap_variant)
+    entry(hash, stage).map(pick_switched_variant).and_then(pick_heap_variant)
 }
 
 /// Whether the replacements read a ray query's committed hit getters only on a committed
@@ -729,6 +742,30 @@ fn pick_guard_variant_for(file: &File, guard: bool) -> &File {
         (Some(unguarded), false) => unguarded,
         _ => file,
     }
+}
+
+/// Whether what `switch` names (one of [`TITLE_FORMS`]) is in the replacements that have it: on unless its variable is
+/// `0`, `off`, `false` or `no`.
+fn steady(switch: &str) -> bool {
+    steady_from(std::env::var(switch).ok().as_deref())
+}
+
+fn steady_from(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// The build of `file` its switch of [`TITLE_FORMS`] takes: the one without what the switch adds where `on` says it is
+/// off and there is one; else `file`.
+fn pick_title_form(file: &File, on: impl Fn(&str) -> bool) -> &File {
+    match &file.title {
+        Some((switch, title)) if !on(switch) => title,
+        _ => file,
+    }
+}
+
+/// The build of `file` the switches of its source take (no source has the guard and one of [`TITLE_FORMS`]).
+fn pick_switched_variant(file: &File) -> &File {
+    pick_title_form(pick_guard_variant(file), steady)
 }
 
 /// Tells the translator which programs have a replacement (`programs`, their hashes): it keeps those
@@ -945,10 +982,11 @@ pub(super) fn missing_wide_variants() -> usize {
     FOLDER
         .get()
         .and_then(|folder| folder.as_ref().ok())
-        .map_or(0, |files| files.values().filter(|file| pick_guard_variant(file).wide.is_none()).count())
+        .map_or(0, |files| files.values().filter(|file| pick_switched_variant(file).wide.is_none()).count())
 }
 
 include!("retired_shaders.rs");
+include!("title_forms.rs");
 
 /// Whether a file of a replacements' folder is for a retired replacement
 /// ([`RETIRED`]): its container or a declaration beside it, the whole
@@ -1137,6 +1175,7 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         with_structure_views = files.values().filter(|f| !f.views.is_empty()).count(),
         with_interface = files.values().filter(|f| f.interface.is_some()).count(),
         with_promoted_bindings = files.values().filter(|f| f.promoted.is_some()).count(),
+        with_a_title_form = files.values().filter(|f| f.title.is_some()).count(),
         refused,
         "shader replacements: folder read"
     );
@@ -1235,6 +1274,22 @@ fn compact(
         .collect()
 }
 
+/// The `-Od` build of `base` in `dir` (`nvidia-od/`, its own `wide` beside it), if there is one.
+fn load_od(
+    made: &Made,
+    dir: &Path,
+    fname: &std::ffi::OsStr,
+    base: &File,
+    label: &str,
+    refused: &mut u64,
+) -> Option<Box<File>> {
+    let dir = dir.join("nvidia-od");
+    let mut od = load_variant(made, &dir.join(fname), base, label, refused)?;
+    od.wide = load_variant(made, &dir.join("heap-2097152").join(fname), base, &format!("{label} wide"), refused)
+        .map(Box::new);
+    Some(Box::new(od))
+}
+
 /// A variant inherits the portable file's interface and structure views.
 /// Only installed replacements qualify, so removing one also removes its variant.
 fn attach_variants(made: &Made, files: &mut HashMap<(String, &'static str), File>, refused: &mut u64) {
@@ -1246,23 +1301,21 @@ fn attach_variants(made: &Made, files: &mut HashMap<(String, &'static str), File
             .expect("loaded from the folder")
             .to_owned();
         file.wide = load_variant(made, &dir.join("heap-2097152").join(&fname), file, "wide", refused).map(Box::new);
-        if let Some(mut od) = load_variant(made, &dir.join("nvidia-od").join(&fname), file, "-Od", refused) {
-            od.wide = load_variant(
-                made,
-                &dir.join("nvidia-od").join("heap-2097152").join(&fname),
-                file,
-                "-Od wide",
-                refused,
-            )
-            .map(Box::new);
-            file.od = Some(Box::new(od));
-        }
+        file.od = load_od(made, dir, &fname, file, "-Od", refused);
         let unguarded_dir = dir.join("committed-unguarded");
         if let Some(mut unguarded) = load_variant(made, &unguarded_dir.join(&fname), file, "unguarded", refused) {
             unguarded.wide =
                 load_variant(made, &unguarded_dir.join("heap-2097152").join(&fname), file, "unguarded wide", refused)
                     .map(Box::new);
             file.unguarded = Some(Box::new(unguarded));
+        }
+        for &(switch, folder) in TITLE_FORMS {
+            let dir = dir.join(folder);
+            let Some(mut title) = load_variant(made, &dir.join(&fname), file, folder, refused) else { continue };
+            let wide = dir.join("heap-2097152").join(&fname);
+            title.wide = load_variant(made, &wide, file, &format!("{folder} wide"), refused).map(Box::new);
+            title.od = load_od(made, &dir, &fname, file, &format!("{folder} -Od"), refused);
+            file.title = Some((switch, Box::new(title)));
         }
     }
 }
@@ -1481,6 +1534,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         wide: None,
         od: None,
         unguarded: None,
+        title: None,
     };
     Ok(((hash, stage), file))
 }
@@ -1789,7 +1843,7 @@ fn initialized_nvidia_shadow_info<T>(
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
-    let base = pick_guard_variant(entry(hash, stage)?);
+    let base = pick_switched_variant(entry(hash, stage)?);
     let o3_variant = pick_heap_variant(base);
     let od_variant = base.od.as_deref().and_then(pick_heap_variant);
     let env = std::env::var("LEONIDA_NVIDIA_SHADOW_REPLACE").ok();
@@ -2626,6 +2680,108 @@ mod tests {
         for guard in [true, false] {
             assert_eq!(super::pick_guard_variant_for(without, guard).path, dir.path().join(plain));
         }
+    }
+
+    /// The switches of `TITLE_FORMS`: on unset and on any value but the off ones.
+    #[test]
+    fn what_we_add_to_the_titles_is_on_unless_turned_off() {
+        for on in [None, Some("1"), Some("on"), Some(""), Some(" 2 ")] {
+            assert!(super::steady_from(on), "{on:?}");
+        }
+        for off in ["0", " 0 ", "off", "OFF", "false", "No"] {
+            assert!(!super::steady_from(Some(off)), "{off:?}");
+        }
+    }
+
+    /// A program with a build without its switch takes it with that switch off alone, in every folder (the wide heap's and
+    /// the `-Od` one's too); one without it, and every program with the switches on, takes the folder's own. Those files
+    /// count in the folder's identity, and are taken only where the build's list has them.
+    #[test]
+    fn the_titles_form_is_taken_only_with_its_switch_off() {
+        let container = empty_compute();
+        let (both, plain) = ("0000000000000001", "0000000000000002");
+        for &(switch, folder) in super::TITLE_FORMS {
+            let dir = tempfile::tempdir().unwrap();
+            let name = |hash: &str| format!("{hash}.compute.dxil");
+            let within = ["", "heap-2097152", "nvidia-od", "nvidia-od/heap-2097152"];
+            for sub in within {
+                std::fs::create_dir_all(dir.path().join(sub)).unwrap();
+                std::fs::create_dir_all(dir.path().join(folder).join(sub)).unwrap();
+                for hash in [both, plain] {
+                    std::fs::write(dir.path().join(sub).join(name(hash)), &container).unwrap();
+                }
+            }
+            std::fs::write(dir.path().join(format!("{both}.compute.cbvs")), "128 1 7\n").unwrap();
+            let mut id = super::folder_identity(dir.path());
+            for sub in within {
+                std::fs::write(dir.path().join(folder).join(sub).join(name(both)), &container).unwrap();
+                let with = super::folder_identity(dir.path());
+                assert_ne!(with, id, "{folder}/{sub} counts in the identity");
+                id = with;
+            }
+            let files = super::read(dir.path()).unwrap();
+            let taken = |hash: &str, on: bool| {
+                let file = super::pick_title_form(&files[&(hash.to_owned(), "compute")], |name| on || name != switch);
+                let at = |file: &super::File| file.path.strip_prefix(dir.path()).unwrap().parent().unwrap().to_owned();
+                let od = file.od.as_deref().unwrap();
+                assert_eq!(file.promoted.is_some(), hash == both, "the files beside it are its too");
+                [at(file), at(file.wide.as_deref().unwrap()), at(od), at(od.wide.as_deref().unwrap())]
+            };
+            let own = within.map(std::path::PathBuf::from);
+            let titles = within.map(|sub| if sub.is_empty() { folder.into() } else { std::path::Path::new(folder).join(sub) });
+            assert_eq!((taken(both, true), taken(both, false)), (own.clone(), titles));
+            assert_eq!((taken(plain, true), taken(plain, false)), (own.clone(), own));
+
+            let list = [both, plain].map(|hash| name(hash) + "\n").concat();
+            std::fs::write(dir.path().join(super::MADE_LIST), list).unwrap();
+            let files = super::read(dir.path()).unwrap();
+            assert!(files.values().all(|f| f.title.is_none()), "an older package's are not taken");
+        }
+    }
+
+    /// A source with a switch of `TITLE_FORMS` says what it is without it: the switch is 1 in it unless the build says
+    /// otherwise, no source has two, nothing the program is bound to stands within its `#if`s, and there is no switch of
+    /// that kind the build does not know of.
+    #[test]
+    fn a_source_with_a_switch_binds_the_same_without_it() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        let mut found: Vec<(String, String)> = Vec::new();
+        for path in std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()) {
+            if path.extension().is_none_or(|e| e != "hlsl") {
+                continue;
+            }
+            let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+            let text = std::fs::read_to_string(&path).unwrap();
+            let lines: Vec<&str> = text.lines().map(str::trim_end).collect();
+            let switches: Vec<&str> =
+                lines.iter().filter_map(|l| l.strip_prefix("#ifndef ")).filter(|s| s.starts_with("LEONIDA_STEADY_")).collect();
+            let [switch] = switches[..] else {
+                assert!(switches.is_empty(), "{name}: {switches:?}");
+                continue;
+            };
+            assert!(super::TITLE_FORMS.iter().any(|(known, _)| *known == switch), "{name}: {switch}");
+            let at = lines.iter().position(|l| *l == format!("#ifndef {switch}")).unwrap();
+            assert_eq!(lines[at + 1..at + 3], [&format!("#define {switch} 1")[..], "#endif"], "{name}");
+            let (mut depth, mut blocks) = (0, 0);
+            for line in &lines[at + 3..] {
+                if line.starts_with("#if") {
+                    assert_eq!((*line, depth), (&format!("#if {switch}")[..], 0), "{name}");
+                    depth += 1;
+                    blocks += 1;
+                } else if line.starts_with("#endif") {
+                    depth -= 1;
+                } else if depth > 0 {
+                    let bound = ["register(", "[numthreads", "[WaveSize", "groupshared "].iter().any(|w| line.contains(w));
+                    assert!(!bound, "{name}: {line}");
+                }
+            }
+            assert!(depth == 0 && blocks > 0, "{name}");
+            found.push((switch.to_owned(), name));
+        }
+        found.sort();
+        let named = |switch: &str| found.iter().filter(|(s, _)| s == switch).map(|(_, n)| &n[..16]).collect::<Vec<_>>();
+        assert_eq!(named("LEONIDA_STEADY_AMBIENT"), ["34fb51b8a0312e82"]);
+        assert!(super::TITLE_FORMS.iter().all(|(switch, _)| !named(switch).is_empty()));
     }
 
     #[test]

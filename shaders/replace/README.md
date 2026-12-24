@@ -46,6 +46,14 @@ the entire `target/shader-replace/` tree, including the subdirectory and the bin
 Both layouts keep the layer's fixed-size slot shift and stride arrays. Their bounds are independent of
 the descriptor heap layout.
 
+## What we add to a title's program
+
+Where a source does something the title's program does not, it has a switch for it: `#ifndef LEONIDA_STEADY_<what>`, 1 there,
+and the lines from before under `#else`. The build compiles it a second time with the switch 0, into a folder of its own
+(`crates/leonida-gpu/src/title_forms.rs` names both), and the loader takes that one with the variable of the switch's name at
+`0`: what is compared is the program with and without the change, not the replacement and the translation. Nothing the
+program is bound to stands within such an `#if`.
+
 ## The one rule: you replace the code, not the interface
 
 The translation of the program still runs, and the host builds its root signature, fills its user data and

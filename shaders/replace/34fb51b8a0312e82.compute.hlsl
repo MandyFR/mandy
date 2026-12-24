@@ -38,6 +38,14 @@
 // the program has no group base, runs once a frame (LEONIDA_CARD_TIMES: 1.0 dispatch a frame) and its
 // full-screen outputs are read whole, so its one dispatch covers the screen (at 2160 rows, 540 console
 // groups in y: exactly 270 working host groups).
+//
+// Not the console's: where a pixel's history is short, the light of this frame is averaged with its neighbours' first
+// (light_beside), against specks in the shade under moving cars. LEONIDA_STEADY_AMBIENT=0 leaves the pixel its own draw.
+
+// The build compiles this source twice: with 0 into title-ambient/, which LEONIDA_STEADY_AMBIENT=0 takes.
+#ifndef LEONIDA_STEADY_AMBIENT
+#define LEONIDA_STEADY_AMBIENT 1
+#endif
 
 cbuffer UserData : register(b0, space0)
 {
@@ -233,6 +241,83 @@ float half_ao4(float2 uv, float2 halfSize, float linearZ)
     return 1.0f;
 }
 
+// Two bits per material (low three flag bits), low index first.
+// Bit 6 clear: 0,1,2,3,0,1,0,0. Bit 6 set: 3,1,2,3,3,1,3,3.
+// Shift both tables by six so the class already occupies metadata bits 6..7.
+uint class_bits(uint matFlags)
+{
+    uint classTable = select((matFlags & 64u) != 0u, 0xf7e7u << 6u, 0x04e4u << 6u);
+    return (classTable >> ((matFlags & 7u) * 2u)) & 0xc0u;
+}
+
+#if LEONIDA_STEADY_AMBIENT
+// The title draws this light by chance: each pixel, each frame, takes other probes of those around it (2dc364df5d3278b8,
+// 940c2635dc1312f4), and leaves the averaging to the history below. Where a moving car has just covered or left the ground
+// the history begins again, or is cut short as what hides the light there changes, and the draw is seen as it is: specks
+// in the shade under the car, where one probe sees the car and the next one the sky. The draws of neighbours are as good
+// as those of the frames that are missing, so they are averaged there instead, and less with every frame there is.
+static const int2 NEAR[12] = {
+    int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1), int2(1, 1), int2(-1, 1), int2(1, -1), int2(-1, -1),
+    int2(2, 0), int2(-2, 0), int2(0, 2), int2(0, -2),
+};
+// The history, in frames, from which a pixel's light is its own again.
+static const int ENOUGH_FRAMES = 4;
+
+float3 light_compress(float3 c) { return select(c > 1.0f, sqrt(c), c); }
+
+// The light of this frame around a pixel, `own` the pixel's, both as the blend with the history has them (light_compress).
+// A neighbour counts by its distance from the pixel's plane, none from half a hundredth of the pixel's depth on nor from
+// 10 cm on (a kerb is 15), and by its normal, none from 41 degrees on (the history's own bound); one of another class of
+// material, one beside the picture or not drawn in it and one in a tile that was left out do not count.
+float3 light_beside(uint2 pix, float2 maxCoord, float3 own, float exposure, float3 N, uint classBits, float linearZ, float2 uv,
+                    float2 invSize, uint camBias, float4 cam8, bool tilesLeftOut)
+{
+    float4 cam24 = asfloat(camBuf.Load4(camBias + 24u));
+    float3 cam40 = asfloat(camBuf.Load3(camBias + 40u));
+    float2 ndc = float2(mad(uv.x, 2.0f, -1.0f), mad(uv.y, -2.0f, 1.0f));
+    // How far along the normal the view ray goes for each unit of depth, and what a pixel to the right or below adds.
+    float along = dot(float3(
+        mad(cam8.z,  ndc.x, mad(cam8.w,  ndc.y, cam24.x)),
+        mad(cam24.y, ndc.x, mad(cam24.z, ndc.y, cam24.w)),
+        mad(cam40.x, ndc.x, mad(cam40.y, ndc.y, cam40.z))), N);
+    float right = 2.0f * invSize.x * dot(float3(cam8.z, cam24.y, cam40.x), N);
+    float below = -2.0f * invSize.y * dot(float3(cam8.w, cam24.z, cam40.y), N);
+    float reach = max(200.0f / max(1e-5f, linearZ), 10.0f);
+
+    float3 sum = own;
+    float weight = 1.0f;
+    [loop]
+    for (uint i = 0u; i < 12u; ++i)
+    {
+        int2 at = int2(pix) + NEAR[i];
+        // (maxCoord: the last pixel of the picture drawn, whatever the size of the view.)
+        if (any(at < 0) || any(float2(at) > maxCoord))
+            continue;
+        if (tilesLeftOut && any((uint2(at) >> 4u) != (pix >> 4u)) && asuint(tileMaskTex.Load(int3(uint2(at) >> 4u, 0)).x) != 0u)
+            continue;
+        float d = depthTex.Load(int3(at, 0)).x;
+        if (d == 0.0f || class_bits(asuint(gbufMatTex.Load(int3(at, 0)).y)) != classBits)
+            continue;
+        float z = cam8.x / ((cam8.y + 1.0f) - d);
+        float off = abs((along + right * float(NEAR[i].x) + below * float(NEAR[i].y)) * z - along * linearZ);
+        uint3 n8 = uint3(255.0f * gbufNormTex.Load(int3(at, 0)).xyz);
+        uint n24 = n8.x | (n8.y << 8u) | (n8.z << 16u);
+        float3 n = decode_oct(mad(0.000488400517f, float2(n24 & 4095u, (n24 >> 12u) & 4095u), -1.0f));
+        float w = saturate(1.0f - reach * off) * saturate(4.0f * dot(n, N) - 3.0f);
+        if (w > 0.0f)
+        {
+            float3 light = curDiffTex.Load(int3(at, 0)).xyz * exposure;
+            if (all(isfinite(light)))
+            {
+                sum += w * light_compress(light);
+                weight += w;
+            }
+        }
+    }
+    return sum / weight;
+}
+#endif
+
 [WaveSize(32)]
 [numthreads(8, 8, 1)]
 void main(uint3 dtid : SV_DispatchThreadID)
@@ -312,11 +397,7 @@ void main(uint3 dtid : SV_DispatchThreadID)
     // Store the current normal here so N dies at the last bilateral tap.
     uavTab1_576[pix] = float4(encode_oct_unorm(N), 0.0f, 0.0f);
 
-    // Two bits per material (low three flag bits), low index first.
-    // Bit 6 clear: 0,1,2,3,0,1,0,0. Bit 6 set: 3,1,2,3,3,1,3,3.
-    // Shift both tables by six so the class already occupies metadata bits 6..7.
-    uint classTable = select((matFlags & 64u) != 0u, 0xf7e7u << 6u, 0x04e4u << 6u);
-    uint classBits = (classTable >> ((matFlags & 7u) * 2u)) & 0xc0u;
+    uint classBits = class_bits(matFlags);
 
     // Carry the roughness byte, exclusion mask, GI flags and class in one word.
     // Material 5 is always excluded, material 3 only with bit 4 clear.
@@ -541,9 +622,28 @@ void main(uint3 dtid : SV_DispatchThreadID)
     // 5. Current exposure and diffuse blend.
     float2 expCur = asfloat(expBuf.Load2(srv_bias(biases, 1u)));
     float3 diffOut = finite_or(curDiffTex.Load(int3(pix, 0)).xyz * expCur.x, 0.0f);
+#if LEONIDA_STEADY_AMBIENT
+    // From nothing but the neighbourhood with one frame down to the pixel alone with ENOUGH_FRAMES.
+    float3 beside = 0.0f;
+    float share = 0.0f;
+    [branch]
+    if (effHistCount < ENOUGH_FRAMES)
+    {
+        beside = light_beside(pix, maxCoord, light_compress(diffOut), expCur.x, N, classBits, linearZ, uv, screenParams.zw,
+                              camBias, cam8, (tileEnable.x != 0u) & (tileEnable.y != 0u));
+        share = float(ENOUGH_FRAMES - effHistCount) / float(ENOUGH_FRAMES - 1);
+        if (!didBlend)
+        {
+            diffOut = select(beside > 1.0f, beside * beside, beside);
+        }
+    }
+#endif
     if (didBlend)
     {
         float3 curComp = select(diffOut > 1.0f, sqrt(diffOut), diffOut);
+#if LEONIDA_STEADY_AMBIENT
+        curComp = select(share > 0.0f, lerp(curComp, beside, share), curComp);
+#endif
         float3 blended = lerp(curComp, finite_or(prevComp, curComp), blendFactor);
         diffOut = select(blended > 1.0f, blended * blended, blended);
     }
