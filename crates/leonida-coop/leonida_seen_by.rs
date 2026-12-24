@@ -38,6 +38,8 @@ struct SeenByGuests {
     heights: std::collections::HashMap<u32, f32>,
     fell: u32,
     farthest: f32,
+    /// How long the looks took, how many there were, and the longest.
+    took: (Duration, u32, Duration),
     /// All that were near a guest at that look, held or not: what is not there at the next was taken away before them.
     near: Vec<OneOfTheHosts>,
     said_ms: u64,
@@ -78,7 +80,7 @@ fn seen_by(
             let away = guests.iter().map(|g| on_the_map(*g, at)).fold(f32::INFINITY, f32::min);
             let (i, held) = (usize::from(!one.0), had.contains(&one));
             let on = |farther: f32| if held { farther } else { 1.0 };
-            if away >= SEEN_FROM_M[i] * on(SEEN_ON) || near(at, host, HELD_FROM_M) {
+            if away >= SEEN_FROM_M[i] * on(SEEN_ON) || near(at, host, HELD_FROM_M) || !is_in_its_table(base, rvas, one) {
                 return None;
             }
             let from_host = on_the_map(at, host);
@@ -116,11 +118,14 @@ fn held_for_they_are_seen(base: u64, rvas: &RvaTable, host: [f32; 3], now_ms: u6
     // (The session is held by another thread: as they were.)
     let Some(guests) = crate::coop::leonida_far_guests() else { return seen.hold.clone() };
     let guests: Vec<[f32; 3]> = guests.iter().map(|g| g.at).collect();
+    let began = Instant::now();
     note_what_went(base, rvas, seen, now_ms);
     let passed_ms = now_ms.saturating_sub(seen.ms);
     let (hold, near_one) = if guests.is_empty() { Default::default() } else { seen_by(base, rvas, host, &guests, seen, passed_ms) };
     if !guests.is_empty() {
         look_for_ground(base, rvas, host, now_ms);
+        let took = began.elapsed();
+        seen.took = (seen.took.0 + took, seen.took.1 + 1, seen.took.2.max(took));
     }
     seen.most = seen.most.max(hold.len());
     (seen.ms, seen.near) = (now_ms.max(1), near_one);
@@ -128,11 +133,18 @@ fn held_for_they_are_seen(base: u64, rvas: &RvaTable, host: [f32; 3], now_ms: u6
     seen.hold.clone()
 }
 
+/// Whether the title still has it. The list of what the host has (`note_whom_the_host_has`) keeps what is gone, and the title
+/// leaves its number and its place where they were until the next one gets them: of a whole street's worth of those that were
+/// gone some took the places of what is there, and each was counted as gone at every look.
+fn is_in_its_table(base: u64, rvas: &RvaTable, one: OneOfTheHosts) -> bool {
+    let pool = if one.0 { rvas.vehicle_pool } else { rvas.ped_pool };
+    entity_number(rvas, one.1) == one.2 && trainer::is_entity_live_in_pool(base, rvas, pool, one.1)
+}
+
 /// What was near a guest at the last look and is not there any more was taken away before their eyes: counted, and said.
 fn note_what_went(base: u64, rvas: &RvaTable, seen: &mut SeenByGuests, now_ms: u64) {
     for one in &seen.near {
-        let pool = if one.0 { rvas.vehicle_pool } else { rvas.ped_pool };
-        if entity_number(rvas, one.1) != one.2 || !trainer::is_entity_live_in_pool(base, rvas, pool, one.1) {
+        if !is_in_its_table(base, rvas, *one) {
             seen.went[usize::from(!one.0)] += 1;
         }
     }
@@ -140,14 +152,18 @@ fn note_what_went(base: u64, rvas: &RvaTable, seen: &mut SeenByGuests, now_ms: u
         let [cars, people] = std::mem::take(&mut seen.went);
         let most = std::mem::take(&mut seen.most);
         let (fell, farthest) = (std::mem::take(&mut seen.fell), std::mem::take(&mut seen.farthest));
+        let (took, looks, worst) = std::mem::take(&mut seen.took);
         if seen.said_ms != 0 && most + (cars + people) as usize > 0 {
             tracing::info!(
                 target: "leonida_coop::meter",
                 "online, what the guests see of these streets: {most} held for them at most in the last 10 s{}, up to {farthest:.0} m from the host, {fell} \
-                 let go for they fell; the title took {cars} vehicles away within {:.0} m of one of them all the same, and {people} people within {:.0} m",
+                 let go for they fell; the title took {cars} vehicles away within {:.0} m of one of them all the same, and {people} people within {:.0} m; \
+                 each of the {looks} looks took {:.2} ms, {:.2} at the worst",
                 if what_is_seen_is_held() { "" } else { " if they were (LEONIDA_ONLINE_HOLD_SEEN=0)" },
                 SEEN_FROM_M[0],
                 SEEN_FROM_M[1],
+                took.as_secs_f32() * 1_000.0 / looks.max(1) as f32,
+                worst.as_secs_f32() * 1_000.0,
             );
         }
         seen.said_ms = now_ms.max(1);
@@ -273,6 +289,39 @@ mod leonida_seen_by_tests {
         assert_eq!((fell, far), (0, 0), "held without ground, and held for a guest who is far off");
         assert!((15..=30).contains(&most), "{most}");
         assert!(sorts.iter().all(|sort| *sort == 5), "{sorts:?}");
+    }
+
+    /// The host's list keeps what the title took away, with its number: a hundred cars that are gone stand nearer to the guest
+    /// than ten that are there. Those ten are held, and what goes is counted once and not at each look.
+    #[test]
+    fn what_is_gone_takes_nobodys_place_and_is_counted_once() {
+        let mut t = title();
+        t.table.fn_veh_set_pop_type = set_kind as *const () as u64 - BASE;
+        t.table.entity_pop_type_flags_off = 0xE8;
+        t.player(HERE);
+        let car = |x: f32| {
+            let car = t.make(Kind::Vehicle, [HERE[0] + x, HERE[1], HERE[2]]);
+            fake_title::set_kind(car, 5);
+            fake_title::set_model(car, 11);
+            (true, car, fake_title::number(car))
+        };
+        let gone: Vec<_> = (0..100).map(|i| car(120.0 + 0.2 * i as f32)).collect();
+        let there: Vec<_> = (0..10).map(|i| car(200.0 + i as f32)).collect();
+        *COOP_WS_HOST_NET_MAP.lock().unwrap() = Some(gone.iter().chain(&there).map(|one| (one.2, *one)).collect());
+        let mut seen = SeenByGuests::default();
+        let guest = [HERE[0] + 125.0, HERE[1], HERE[2]];
+        for look in 0..8 {
+            note_what_went(BASE, &t.table, &mut seen, 1_000);
+            let (hold, near_one) = seen_by(BASE, &t.table, HERE, &[guest], &mut seen, 250);
+            (seen.hold, seen.near) = (hold, near_one);
+            if look == 0 {
+                gone.iter().for_each(|one| fake_title::remove(one.1));
+            }
+        }
+        assert_eq!(seen.hold.len(), 10);
+        assert!(there.iter().all(|one| seen.hold.contains(one)));
+        assert_eq!(seen.went, [100, 0]);
+        *COOP_WS_HOST_NET_MAP.lock().unwrap() = None;
     }
 
     /// One that has no ground all the same, though it is near the host, is the title's again at once.
