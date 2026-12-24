@@ -13,6 +13,10 @@ use menyoo_mp_proto::sure::{Sure, SurePacket};
 const SHOT_LIVES_MS: u32 = 400;
 const HIT_LIVES_MS: u32 = 3_000;
 const WORD_LIVES_MS: u32 = 10_000;
+/// How something is from now on, which is said once: for longer than a silent player is kept (twenty seconds). A line that
+/// was quiet for three left a vehicle with the player who had it before for as long as it was driven. What is said of the
+/// same thing meanwhile takes its place ([`replaces`]), and an older claim to a vehicle is told by its number.
+const STATE_LIVES_MS: u32 = 25_000;
 
 /// Whom what is said once is for, and how long it matters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,11 +53,15 @@ fn must_arrive(rt: &CoopRuntime, packet: &[u8]) -> Option<MustArrive> {
             // (Its kind is the byte after the protocol's head.)
             STORY.contains(packet.get(6)?).then_some(MustArrive {
                 only: None,
-                lives_ms: HIT_LIVES_MS,
+                lives_ms: if packet.get(6) == Some(&menyoo_mp_proto::STORY_MISSION_LIFECYCLE) { STATE_LIVES_MS } else { HIT_LIVES_MS },
             })
         }
         PKT_PARTY_SYNC => match PartySyncPacket::decode(packet)?.msg {
+            // (The last one home says it once: the race is over for them then, and with it their word on how far they are.)
+            PartySyncMsg::RaceProgress { finished: true, .. } => to_all(STATE_LIVES_MS),
             PartySyncMsg::RaceProgress { .. } => None,
+            PartySyncMsg::RaceControl { .. } => to_all(STATE_LIVES_MS),
+            // (Who is it is said by one player after another, with nothing that tells the older word: no late one of it.)
             _ => to_all(HIT_LIVES_MS),
         },
         PKT_EVENT => match CoopEvent::decode(packet)?.kind {
@@ -71,6 +79,7 @@ fn must_arrive(rt: &CoopRuntime, packet: &[u8]) -> Option<MustArrive> {
             CoopEventKind::Gunshot { .. } | CoopEventKind::WeaponShot { .. } => {
                 to_all(SHOT_LIVES_MS)
             }
+            CoopEventKind::VehDamage { .. } | CoopEventKind::VehOwnership { .. } => to_all(STATE_LIVES_MS),
             // Said again as long as they last.
             CoopEventKind::CutsceneSync { .. }
             | CoopEventKind::VehRadio { .. }
@@ -172,9 +181,9 @@ fn no_second_copies(rt: &mut CoopRuntime) {
     }
 }
 
-/// A packet that must arrive did: what is inside, the first time, as it was sent. One for another player is passed on by a
-/// direct host.
-fn hear_surely(rt: &CoopRuntime, packet: SurePacket) -> Option<(Vec<u8>, MycpPacket)> {
+/// A packet that must arrive did, at `came_ms`: what is inside, the first time, as it was sent. One for another player is
+/// passed on by a direct host. What is over its player's budget ([`within_rx_budget`]) is not said to have come.
+fn hear_surely(rt: &mut CoopRuntime, packet: SurePacket, came_ms: u64) -> Option<(Vec<u8>, MycpPacket)> {
     if packet.to != rt.local_peer_id {
         if is_direct_host(rt) && rt.peers.iter().any(|p| p.peer_id == packet.to) {
             send_raw_to_peer_locked(rt, packet.to, None, &packet.encode());
@@ -182,9 +191,16 @@ fn hear_surely(rt: &CoopRuntime, packet: SurePacket) -> Option<(Vec<u8>, MycpPac
         return None;
     }
     let who = packet.peer_id;
+    let host = streets_host(rt);
     let peer = rt.peers.iter().find(|p| p.peer_id == who)?;
-    let inside = peer.sure.borrow_mut().hear(packet)?;
-    let what = MycpPacket::decode(&inside)?;
+    let budgets = &mut rt.rx_budgets;
+    let mut what = None;
+    let inside = peer.sure.borrow_mut().hear_if(packet, |inside| {
+        what = MycpPacket::decode(inside);
+        // (Nobody uses up another's: what is not theirs is dropped below.)
+        what.as_ref().is_none_or(|what| packet_speaker(what) != who || within_rx_budget(budgets, what, host, came_ms))
+    })?;
+    let what = what?;
     // Nobody speaks for another here either, and nothing else is brought in this way.
     let theirs = packet_speaker(&what) == who && !is_server_order(&what);
     let once = must_arrive(rt, &inside).is_some();

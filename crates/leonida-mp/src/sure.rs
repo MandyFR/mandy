@@ -215,6 +215,12 @@ impl Sure {
 
     /// A packet of theirs: what is inside, if it is new.
     pub fn hear(&mut self, packet: SurePacket) -> Option<Vec<u8>> {
+        self.hear_if(packet, |_| true)
+    }
+
+    /// The same, where `takes` says of what is new whether it can be taken now. What cannot has not come: they are not
+    /// told that it did, and say it again.
+    pub fn hear_if(&mut self, packet: SurePacket, takes: impl FnOnce(&[u8]) -> bool) -> Option<Vec<u8>> {
         let SurePacket {
             count,
             heard_count,
@@ -233,11 +239,21 @@ impl Sure {
         if number == 0 {
             return None;
         }
-        self.owes = true;
         if count != self.their_count {
             (self.their_count, self.heard, self.before) = (count, 0, 0);
         }
-        if self.heard == 0 || after(number, self.heard) {
+        let ago = self.heard.wrapping_sub(number);
+        let is_newest = self.heard == 0 || after(number, self.heard);
+        // (Too old to tell: it was given up long ago.)
+        if !is_newest && (ago == 0 || ago > TOLD_APART || is_among(self.before, ago)) {
+            self.owes = true;
+            return None;
+        }
+        if !takes(&inside) {
+            return None;
+        }
+        self.owes = true;
+        if is_newest {
             let ahead = number.wrapping_sub(self.heard);
             self.before = match ahead {
                 _ if self.heard == 0 => 0,
@@ -248,11 +264,6 @@ impl Sure {
             };
             self.heard = number;
             return Some(inside);
-        }
-        let ago = self.heard.wrapping_sub(number);
-        // (Too old to tell: it was given up long ago.)
-        if ago == 0 || ago > TOLD_APART || is_among(self.before, ago) {
-            return None;
         }
         self.before |= 1 << (ago - 1);
         Some(inside)
@@ -387,6 +398,29 @@ mod tests {
         assert!(a.hear(read(&answers[0])).is_none());
         assert_eq!((a.waits(), a.due((1, 2), 1_300, 20).len()), (0, 0));
         assert_eq!(b.due((2, 1), 1_300, 20).len(), 0, "said once");
+    }
+
+    #[test]
+    fn what_was_not_taken_is_said_again_and_what_was_is_not() {
+        let (mut a, mut b) = (Sure::default(), Sure::default());
+        let said: Vec<_> = (1..=3).map(|n| a.say((1, 2), &word(n), 1_000, 5_000).unwrap()).collect();
+        // (The second is refused, and the third is taken before it comes again.)
+        assert_eq!(b.hear(read(&said[0])), Some(word(1)));
+        assert_eq!(b.hear_if(read(&said[1]), |_| false), None);
+        assert_eq!(b.hear(read(&said[2])), Some(word(3)));
+        for answer in b.due((2, 1), 1_001, 20) {
+            a.hear(read(&answer));
+        }
+        assert_eq!(a.waits(), 1);
+        let again = a.due((1, 2), 1_100, 20);
+        assert_eq!(again.len(), 1);
+        assert_eq!(b.hear_if(read(&again[0]), |inside| inside == word(2)), Some(word(2)));
+        // What came once is not asked about again.
+        assert_eq!(b.hear_if(read(&again[0]), |_| unreachable!()), None);
+        for answer in b.due((2, 1), 1_101, 20) {
+            a.hear(read(&answer));
+        }
+        assert_eq!(a.waits(), 0);
     }
 
     /// One of the two took the other for gone, and forgot all they said; the other forgot nothing.

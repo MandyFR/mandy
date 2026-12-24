@@ -105,7 +105,7 @@ impl Meanwhile {
 
 /// The guests of a direct session see each other through its host: while the host's game stands still, its thread passes
 /// on what they do, or they would all stand still with it, and be gone from each other's after 20 s.
-fn pass_on(rt: &mut CoopRuntime, now_ms: u64) {
+fn pass_on(rt: &mut CoopRuntime) {
     if !is_direct_host(rt) || rt.door.is_none() || rt.peers.len() < 2 {
         return;
     }
@@ -130,7 +130,7 @@ fn pass_on(rt: &mut CoopRuntime, now_ms: u64) {
         let is_there = |id: u32| rt.peers.iter().any(|p| p.peer_id == id);
         match &packet {
             Some(what @ MycpPacket::State(p)) if p.kind == PKT_STATE && is_there(p.peer_id) => {
-                if !within_rx_budget(&mut rt.rx_budgets, what, now_ms) {
+                if !within_rx_budget(&mut rt.rx_budgets, what, 0, came_ms) {
                     continue;
                 }
                 // (As in the update: never the word of a guest that it is the host.)
@@ -149,7 +149,7 @@ fn pass_on(rt: &mut CoopRuntime, now_ms: u64) {
                 what @ (MycpPacket::Sure(SurePacket { to, .. })
                 | MycpPacket::Time(TimePacket { to, .. })),
             ) if *to != rt.local_peer_id => {
-                if is_there(*to) && within_rx_budget(&mut rt.rx_budgets, what, now_ms) {
+                if is_there(*to) && within_rx_budget(&mut rt.rx_budgets, what, 0, came_ms) {
                     send_raw_to_peer_locked(rt, *to, None, &bytes);
                 }
                 continue;
@@ -180,7 +180,7 @@ fn watch_for_a_halt() {
     let Ok(mut rt) = COOP_RUNTIME.try_lock() else {
         return;
     };
-    pass_on(&mut rt, now_ms);
+    pass_on(&mut rt);
     if rt.peers.is_empty() || now_ms.saturating_sub(rt.stood_ms) < STANDS_AGAIN_MS {
         return;
     }
