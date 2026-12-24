@@ -40,6 +40,7 @@ use leonida_gpu::mips::Destination;
 mod destinations;
 mod ecores;
 mod inflate_cache;
+mod level;
 pub mod oldest;
 mod realtime;
 mod scratch;
@@ -47,6 +48,7 @@ mod shield;
 mod stats;
 mod store;
 
+use level::set_worker_priority;
 use scratch::Scratch;
 use stats::{Phase, Served, Stamp};
 
@@ -1107,10 +1109,10 @@ fn active_priority(base: i32, burst: bool, boost: ReadBoost, large: bool, reader
     }
 }
 
-fn set_worker_priority(priority: i32) -> bool {
-    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
-    // SAFETY: the pseudo-handle is the calling thread's.
-    unsafe { SetThreadPriority(GetCurrentThread(), priority) != 0 }
+/// The read into `into` is over, `ok` or failed: what waited for it is done on
+/// this worker, at the title's priority at least ([`level`]).
+fn land(into: Destination, ok: bool) {
+    level::with_the_title(|| leonida_gpu::mips::landed(into, ok));
 }
 
 /// A worker: runs the next read of the most deserving queue. An overflow
@@ -1172,7 +1174,7 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize) {
         // names a level whose copy is not queued. Its hold on the buffer's
         // memory goes with it.
         if let Some(into) = job.into.take() {
-            leonida_gpu::mips::landed(into, result.is_ok());
+            land(into, result.is_ok());
         }
         stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
         // Release the file handle before taking the scheduler lock and before
@@ -2523,7 +2525,8 @@ fn into_destination(
     // Opens the guarded blocks. `fill` writes from user mode (a file read is
     // read beside first, see `execute`), so a block guarded again meanwhile
     // faults into the guard instead of failing the write.
-    leonida_gpu::kernel_write_begins(request.destination as usize, len);
+    // (With locks the frame waits for, as the telling below: [`level`].)
+    level::with_the_title(|| leonida_gpu::kernel_write_begins(request.destination as usize, len));
     // SAFETY: the title's destination holds `destination_size` bytes, at
     // least `len`, and nothing else writes it until completion.
     let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
@@ -2536,7 +2539,7 @@ fn into_destination(
         at: request.destination as usize,
         len,
         notify: |at, len| {
-            leonida_gpu::kernel_wrote(at, len);
+            level::with_the_title(|| leonida_gpu::kernel_wrote(at, len));
             #[cfg(test)]
             inflate_cache::tests::NOTIFIED.set(Some((at, len)));
         },
@@ -3752,6 +3755,53 @@ mod queue_tests {
         leonida_gpu::mips::landed(into, false);
         assert!(!leonida_gpu::mips::reads_pending(handle));
         leonida_gpu::mips::release(handle);
+    }
+
+    /// A worker below the title's threads lands its read level with them, a
+    /// failed one too, and is below them again after: its decoding was.
+    #[test]
+    fn a_read_lands_level_with_the_title_and_its_worker_goes_down_after() {
+        use level::tests::{HELD_AT, as_worker, priority};
+        let _one = mip_buffers();
+        for (own, level) in [(BELOW_NORMAL, NORMAL), (NORMAL, NORMAL), (ABOVE_NORMAL, ABOVE_NORMAL)] {
+            for (len, ok) in [(64, false), (32, true), (64, true)] {
+                let (handle, ptr) = mip_handle_with_buffer(64);
+                let at = ptr as usize;
+                as_worker(own, || {
+                    // (A part of the buffer, or all of it.)
+                    let into = leonida_gpu::mips::destination(at, len);
+                    assert!(matches!(into, Destination::Buffer(_)));
+                    land(into, ok);
+                    assert_eq!((HELD_AT.take(), priority()), (Some(level), own), "{len} bytes, {ok}");
+                });
+                leonida_gpu::mips::release(handle);
+            }
+            // Into title memory: told before and after at that level, read and decoded at its own.
+            let mut memory = [0u8; 64];
+            let at = memory.as_mut_ptr() as usize;
+            as_worker(own, || {
+                let request = Request {
+                    options: MEMORY_SOURCE,
+                    destination: at as *mut _,
+                    _page_offset: 0,
+                    destination_size: 64,
+                    source: std::ptr::null(),
+                    offset: 0,
+                    source_size: 64,
+                    intermediate_size: 0,
+                    tag: 0,
+                    name: std::ptr::null(),
+                };
+                for result in [Ok(64), Err(INVALID_DATA)] {
+                    let told = into_destination(&request, Some(&Destination::Title), 64, |_| {
+                        assert_eq!((HELD_AT.take(), priority()), (Some(level), own), "before");
+                        result
+                    });
+                    assert_eq!(told, result.map(drop));
+                    assert_eq!((HELD_AT.take(), priority()), (Some(level), own), "after {result:?}");
+                }
+            });
+        }
     }
 
     /// A plain file read into a mip buffer lands in it directly: the bytes
