@@ -46211,10 +46211,10 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                             }
                             detach_ped_from_vehicle(base, rvas, p_ptr);
                         }
-                        ensure_warped_vehicle_ready(base, rvas, peer.parked_veh_ptr);
-                    } else if tick % 60 == 0 && peer_dist <= 25.0 {
-                        ensure_warped_vehicle_ready(base, rvas, peer.parked_veh_ptr);
                     }
+                    // Leonida: open, and off once nobody sits in it (`leonida_lamps.rs`): it was made ready to drive.
+                    let opens = tick % 60 == 0 && peer_dist <= 25.0;
+                    see_to_what_was_left(base, rvas, (peer.peer_id, p_ptr, peer.parked_veh_ptr), peer.door_mask, opens, tick);
                     // `#1159`: Mirror remote peer's trunk/hood/doors (`peer.door_mask`) onto their
                     // persisted parked car on edge changes while they stand beside it!
                     let want_mask = peer.door_mask & crate::coop::DOOR_MASK_ALL;
@@ -46254,7 +46254,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 }
                 crate::coop::set_peer_synced_state(peer.peer_id, p_ptr, 0, 0, applied_wep);
                 if trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, v_ptr) {
-                    ensure_warped_vehicle_ready(base, rvas, v_ptr);
+                    opens_what_was_left(base, rvas, v_ptr); // Leonida.
                 }
             } else if !natural_exiting && read_ped_vehicle_ptr(base, rvas, p_ptr).is_some() {
                 // `P1-8`: Detach immediately on `was_in_vehicle -> !in_vehicle` instead of waiting `tick % 15 == 0`!
