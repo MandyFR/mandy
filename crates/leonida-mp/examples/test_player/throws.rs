@@ -2,7 +2,7 @@
 //! host, and tells of them as the game does.
 
 use leonida_mp::burns::{BurnsMsg, BurnsPacket, Fire, THROWN_FALLS, THROWN_RESTS, Thrown};
-use leonida_mp::{CoopEvent, CoopEventKind};
+use leonida_mp::{ACT_AIM, ACT_FIRE, CoopEvent, CoopEventKind};
 
 /// A round of the three; it starts again after that.
 pub const ROUND_S: f32 = 40.0;
@@ -30,15 +30,29 @@ const THROWS: [Throw; 3] = [
     Throw { what: "bombe collante", at_s: 30.0, ahead_m: 10.0, flies_s: 0.8, lies_s: 4.0, bursts: 2 },
 ];
 
-/// The bottle's fires, from where it burst: where, since when, until when.
-const FIRES: [([f32; 2], f32, f32); 6] = [
-    ([0.0, 0.0], 0.1, 15.0),
-    ([1.3, 0.2], 0.1, 15.0),
-    ([-1.2, 0.5], 0.1, 15.0),
-    ([0.3, 1.4], 0.1, 12.0),
-    ([-0.4, -1.3], 0.1, 12.0),
+/// The arm is drawn back this long before the thing leaves the hand, goes this long before it, and they look there for this
+/// long after.
+const DRAWN_S: f32 = 1.2;
+const ARM_GOES_S: f32 = 0.3;
+const LOOKS_S: f32 = 0.6;
+
+/// The bottle's fires, from where it burst: where, since when, until when. As in the game: a dozen that are nearly all over
+/// within a second, one that goes on.
+const FIRES: [([f32; 2], f32, f32); 13] = [
+    ([0.0, 0.0], 0.1, 10.5),
+    ([1.3, 0.2], 0.1, 0.6),
+    ([-1.2, 0.5], 0.2, 0.7),
+    ([0.3, 1.4], 0.2, 0.7),
+    ([-0.4, -1.3], 0.2, 0.8),
+    ([1.5, 1.6], 0.2, 0.8),
+    ([-1.6, 1.8], 0.2, 0.9),
+    ([1.4, -1.5], 0.2, 0.9),
+    ([-1.7, -1.2], 0.2, 1.0),
+    ([2.6, -0.4], 0.2, 1.0),
+    ([-2.7, 0.2], 0.2, 1.1),
+    ([0.2, 2.8], 0.2, 1.1),
     // One that spreads.
-    ([2.6, 0.8], 4.0, 15.0),
+    ([2.6, 0.8], 4.0, 9.0),
 ];
 
 /// One in the air, or lying there.
@@ -78,6 +92,18 @@ impl Throws {
                 news.push(format!("l'hôte a lancé quelque chose (modèle {:#x}) : le faux ami lancera la même chose", t.model));
             }
         }
+    }
+
+    /// What they are seen to do with the thing before it flies, `t` seconds after the two met: what is held, where they look
+    /// and whether the arm goes. `host`: where they are and where they look.
+    pub fn arm(&self, t: f32, (host, heading): ([f32; 3], f32)) -> Option<(u32, u16, [f32; 3])> {
+        let weapon = self.model.map(|m| m.1).filter(|w| *w != 0)?;
+        let now = t % ROUND_S;
+        let throw = THROWS.iter().find(|w| now >= w.at_s - DRAWN_S && now < w.at_s + LOOKS_S)?;
+        let (sin, cos) = heading.to_radians().sin_cos();
+        let to = [host[0] - sin * throw.ahead_m, host[1] + cos * throw.ahead_m, host[2] + 1.0];
+        let goes = now >= throw.at_s - ARM_GOES_S && now < throw.at_s;
+        Some((weapon, ACT_AIM | if goes { ACT_FIRE } else { 0 }, to))
     }
 
     /// The packets of this moment, `t` seconds after the two met. `host`: where they are and where they look.
@@ -221,7 +247,14 @@ mod tests {
         let kinds: Vec<(i32, f32)> = blasts.iter().map(|b| (b.2, 200.0 - b.1[0])).collect();
         assert_eq!(kinds, [(3, 8.0), (0, 12.0), (2, 10.0)]);
         let most = |from: f32, to: f32| fires.iter().filter(|f| f.0 >= from && f.0 < to).map(|f| f.1).max().unwrap_or(0);
-        assert_eq!([most(0.0, 4.8), most(5.2, 8.5), most(9.2, 16.0), most(20.5, 40.0)], [0, 5, 6, 0]);
+        assert_eq!([most(0.0, 4.8), most(5.0, 5.5), most(6.1, 8.8), most(9.2, 13.0), most(16.0, 40.0)], [0, 12, 1, 2, 0]);
+        // The arm is drawn back a second before, and goes just before the thing is in the air.
+        let arm = |t: f32| throws.arm(t, host);
+        assert!(arm(2.0).is_none() && arm(5.0).is_none());
+        let (weapon, does, to) = arm(3.0).unwrap();
+        assert_eq!((weapon, does), (7, ACT_AIM));
+        assert!((200.0 - to[0] - 8.0).abs() < 0.1 && (to[1] - 300.0).abs() < 0.1, "at where it comes down");
+        assert_eq!([arm(3.8).unwrap().1, arm(4.2).unwrap().1], [ACT_AIM | ACT_FIRE, ACT_AIM]);
         assert!(air.iter().all(|(_, a)| (a.model, a.weapon) == (0xB0, 7) && a.pos[2] > 20.0), "over the ground");
         // The charge holds on for four seconds.
         let rests = air.iter().filter(|(t, a)| *t > 30.0 && a.flags == THROWN_RESTS);

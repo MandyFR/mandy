@@ -4,8 +4,9 @@
 // there are, where, whether they spread and when they go out was another story on every PC, and one of them may have had
 // none. So the fires of who threw it are the ones that count ([`Flames::own`]): all of them are said, again and again,
 // and in the others' games there is one where theirs is, lit by the title's own call as a script lights one, and it is
-// put out when theirs goes out. One the title has already lit there itself is left to stand for it. Who joins late hears
-// of those that still burn.
+// put out when theirs goes out. One the title has already lit there itself is left to stand for it, and what the bottle's
+// burst lights here stays as long as anything of theirs burns around it: most of a bottle's flames are over within a
+// second, two or three go on. Who joins late hears of those that still burn.
 //
 // It burns whoever stands in it, by that game's own title: a player is hurt by the flames they see and by no others
 // (`leonida_blasts.rs`). Where the players leave each other alone, a friend's flames do nothing to this one
@@ -38,21 +39,31 @@ const A_SCRIPTS: u32 = 1 << 2;
 const NOBODY: u32 = 0x1_FFFF;
 
 /// How often the fires are looked at.
-const LOOKED_AT_MS: u64 = 100;
+const LOOKED_AT_MS: u64 = 33;
 /// Two fires this near stand for each other, and one that begins this near one of a player's spread from it.
 const SAME_FIRE_M: f32 = 1.0;
 const SPREAD_M: f32 = 3.0;
 /// This far from an explosion of a player's and this long after it a fire nobody owns is of that explosion.
 const LEFT_BY_BLAST_M: f32 = 9.0;
 const LEFT_BY_BLAST_MS: u64 = 4_000;
-/// A friend's fire is lit here once it was said for this long: the title may light it itself, a little later than theirs.
-const LIT_AFTER_MS: u64 = 350;
-/// One here that is not among theirs is put out after this long.
+/// A friend's fire is lit here at once, but for this long after a burst of theirs there: the title lights its own then.
+const BURST_LIGHTS_MS: u64 = 350;
+/// One that was lit burns for this long at least, though theirs is out by then: they had seen it too.
+const LEAST_MS: u64 = 1_000;
+/// How long one is given to burn, in seconds. It is put out before that, or lit again. (The title burns what lies there
+/// if it is given no time, and a street has nothing to burn: with the one second it was given here it went out and was lit
+/// again without end.)
+const LIT_FOR_S: f32 = 30.0;
+/// One here with none of theirs this near any more is put out after this long.
+const POOL_M: f32 = 6.0;
 const OUT_AFTER_MS: u64 = 1_200;
+/// What spread here from theirs, and by nobody's hand, is known by where theirs burned within this long.
+const SPREAD_FROM_MS: u64 = 20_000;
+const SPREAD_FROM_MOST: usize = 256;
 /// The nearest to the player are lit, up to this far (the title lights none beyond a hundred metres), a few at a time.
 const LIT_WITHIN_M: f32 = 90.0;
 const LEFT_BEYOND_M: f32 = 130.0;
-const LIT_AT_ONCE: usize = 6;
+const LIT_AT_ONCE: usize = 12;
 const LIT_MOST: usize = 96;
 /// One that the title does not keep is lit again this much later, so many times.
 const AGAIN_AFTER_MS: u64 = 1_500;
@@ -132,7 +143,7 @@ struct NewFire {
     bone: i32,
     begins: f32,
     lives: f32,
-    size: f32,
+    burns_s: f32,
     kind: u32,
     strength: f32,
     lasts: f32,
@@ -157,7 +168,7 @@ fn light_a_fire_on(base: u64, rvas: &RvaTable, at: [f32; 3], on: u64) -> Option<
         bone: -1,
         begins: 0.0,
         lives: 1.0,
-        size: 1.0,
+        burns_s: if on == 0 { LIT_FOR_S } else { 1.0 },
         kind: 0,
         strength: -1.0,
         lasts: -1.0,
@@ -197,16 +208,17 @@ struct OwnFire {
     at: [f32; 3],
 }
 
-/// One of a friend's: since when it is known, and what stands for it here.
+/// One of a friend's, and what stands for it here.
 #[derive(Clone, Copy, Debug)]
 struct TheirFire {
     peer: u32,
     id: u16,
     at: [f32; 3],
-    heard_ms: u64,
     number: Option<u32>,
     lit_ms: u64,
     tries: u8,
+    /// Theirs is out: this one goes on for its least time.
+    is_out: bool,
 }
 
 #[derive(Default)]
@@ -214,10 +226,13 @@ struct Flames {
     own: Vec<OwnFire>,
     last_id: u16,
     theirs: Vec<TheirFire>,
-    /// Explosions of this player's: where and when.
+    /// Explosions of this player's, and of the others' that were made here: where and when.
     blasts: Vec<([f32; 3], u64)>,
+    bursts: Vec<([f32; 3], u64)>,
     /// Fires here of a friend's explosion that are not among theirs: which, and since when.
     extra: Vec<(u32, [f32; 3], u64)>,
+    /// Where theirs burned, and when last.
+    burned: Vec<([f32; 3], u64)>,
     looked_ms: u64,
     /// What this player and their vehicle are spared from for a friend's flames: whom, its number, and what was added.
     spared: [(u64, u32, u32); 2],
@@ -266,6 +281,16 @@ fn note_a_blast_of_mine(at: [f32; 3], now_ms: u64) {
     blasts.push((at, now_ms));
 }
 
+/// One of a friend's is about to be made here.
+fn note_a_blast_of_theirs(at: [f32; 3], now_ms: u64) {
+    let mut flames = FLAMES.lock().unwrap_or_else(|e| e.into_inner());
+    let bursts = &mut flames.get_or_insert_default().bursts;
+    bursts.retain(|b| now_ms.saturating_sub(b.1) < BURST_LIGHTS_MS);
+    if bursts.len() < 16 {
+        bursts.push((at, now_ms));
+    }
+}
+
 impl Flames {
     /// Those of `here` that are this player's: lit by them, or by nobody where their explosion was or beside one of
     /// theirs that burns already.
@@ -295,15 +320,16 @@ impl Flames {
         self.own = now;
     }
 
-    /// What the friends say of theirs.
+    /// What the friends say of theirs. The numbers of those to be put out.
     fn hear(&mut self, said: &[(u32, Vec<SaidFire>)], now_ms: u64) -> Vec<u32> {
         let mut out = Vec::new();
-        self.theirs.retain(|t| {
-            let burns = said.iter().any(|(peer, all)| *peer == t.peer && all.iter().any(|f| f.id == t.id && apart_m(f.pos, t.at) < 0.5));
-            if !burns {
+        self.theirs.retain_mut(|t| {
+            t.is_out = !said.iter().any(|(peer, all)| *peer == t.peer && all.iter().any(|f| f.id == t.id && apart_m(f.pos, t.at) < 0.5));
+            let stays = !t.is_out || t.number.is_some() && now_ms.saturating_sub(t.lit_ms) < LEAST_MS;
+            if !stays {
                 out.extend(t.number);
             }
-            burns
+            stays
         });
         for (peer, all) in said {
             for f in all {
@@ -312,10 +338,10 @@ impl Flames {
                         peer: *peer,
                         id: f.id,
                         at: f.pos,
-                        heard_ms: now_ms,
                         number: None,
                         lit_ms: 0,
                         tries: 0,
+                        is_out: false,
                     });
                 }
             }
@@ -339,11 +365,14 @@ impl Flames {
             }
         }
         out.into_iter().for_each(|n| put_out(base, rvas, n));
+        let bursts = &self.bursts;
+        let still_lights = |at| bursts.iter().any(|b| now_ms.saturating_sub(b.1) < BURST_LIGHTS_MS && apart_m(b.0, at) <= LEFT_BY_BLAST_M);
         let missing = |t: &TheirFire| {
             t.number.is_none()
+                && !t.is_out
                 && t.tries < AGAIN_MOST
                 && (t.lit_ms == 0 || now_ms.saturating_sub(t.lit_ms) >= AGAIN_AFTER_MS)
-                && now_ms.saturating_sub(t.heard_ms) >= LIT_AFTER_MS
+                && !still_lights(t.at)
                 && apart_m(t.at, me) <= LIT_WITHIN_M
                 && here.iter().all(|f| apart_m(f.at, t.at) > SAME_FIRE_M)
         };
@@ -355,15 +384,29 @@ impl Flames {
         }
     }
 
-    /// Of the fires a friend's explosion lit here, puts out those the friend has not. `them`: the friends who speak of
-    /// theirs, by the title's word for their character.
+    /// Of the fires a friend's explosion lit here, puts out those with nothing of the friend's around them. `them`: the
+    /// friends who speak of theirs, by the title's word for their character.
     fn put_out_extra(&mut self, base: u64, rvas: &RvaTable, here: &[FireHere], them: &[(u32, u32)], now_ms: u64) {
-        let theirs = &self.theirs;
+        self.burned.retain(|b| now_ms.saturating_sub(b.1) < SPREAD_FROM_MS);
+        for t in self.theirs.iter().filter(|t| !t.is_out) {
+            if let Some(known) = self.burned.iter_mut().find(|b| apart_m(b.0, t.at) < 0.5) {
+                known.1 = now_ms;
+            } else if self.burned.len() < SPREAD_FROM_MOST {
+                self.burned.push((t.at, now_ms));
+            }
+        }
+        let (theirs, own, burned) = (&self.theirs, &self.own, &self.burned);
+        let spread = |f: &FireHere| {
+            f.by & NOBODY == NOBODY
+                && own.iter().all(|o| o.place != f.place)
+                && burned.iter().any(|b| apart_m(b.0, f.at) <= POOL_M)
+                && theirs.iter().all(|t| apart_m(t.at, f.at) > POOL_M)
+        };
         let extra = |f: &&FireHere| {
             f.number.is_none()
-                && them.iter().any(|(peer, word)| {
-                    *word == f.by && theirs.iter().all(|t| t.peer != *peer || apart_m(t.at, f.at) > SAME_FIRE_M)
-                })
+                && (spread(f) || them.iter().any(|(peer, word)| {
+                    *word == f.by && theirs.iter().all(|t| t.peer != *peer || apart_m(t.at, f.at) > POOL_M)
+                }))
         };
         let mut now = Vec::new();
         for f in here.iter().filter(extra) {
@@ -527,6 +570,7 @@ mod leonida_flames_tests {
         for now_ms in (from..to).step_by(36) {
             let at = super::fake_title::place(me);
             step_flames(BASE, &t.table, &FlamesNow { me: [me, 0], at, others: &others, may_burn_me: !peace, now_ms });
+            super::fake_fires::time_goes(0.036);
         }
     }
 
@@ -574,22 +618,73 @@ mod leonida_flames_tests {
         let (t, me, friend) = world();
         // The explosion made here has lit one by itself, a little beside.
         let word = title_word(BASE, &t.table, t.table.ped_pool, friend);
+        note_a_blast_of_theirs(off(9.0), 1_000);
         begins(off(8.3), word);
         says(&[(1, 8.0), (2, 10.0), (3, 12.0)]);
         plays(&t, [me, friend], false, 1_000, 1_300);
         assert_eq!(places(), [off(8.3)], "the title may still be lighting its own");
-        plays(&t, [me, friend], false, 1_300, 1_700);
+        plays(&t, [me, friend], false, 1_300, 2_400);
         assert_eq!(places(), [off(8.3), off(10.0), off(12.0)], "one for each, and no second one where it burns");
         // It spreads at theirs, and one goes out.
         says(&[(1, 8.0), (3, 12.0), (4, 14.0)]);
-        plays(&t, [me, friend], false, 1_700, 2_300);
+        plays(&t, [me, friend], false, 2_400, 3_500);
         assert_eq!(places(), [off(8.3), off(12.0), off(14.0)]);
         assert!(told().is_empty(), "none of them is told back as this player's");
-        // All out at theirs: here too, the one the title had lit as well.
+        // All out at theirs: here too, the one the title had lit as well, and what spread from them here alone.
+        begins(off(15.5), None);
+        let elsewhere = begins(off(-60.0), None);
         says(&[]);
-        plays(&t, [me, friend], false, 2_300, 2_500);
-        assert_eq!(places(), [off(8.3)]);
-        plays(&t, [me, friend], false, 2_500, 4_000);
+        plays(&t, [me, friend], false, 3_500, 3_700);
+        assert_eq!(places(), [off(-60.0), off(8.3), off(15.5)]);
+        plays(&t, [me, friend], false, 3_700, 5_200);
+        assert_eq!(places(), [off(-60.0)], "that one is nobody's concern");
+        goes_out(elsewhere);
+    }
+
+    /// The bottles of the first game at two, as they were told: a dozen fires that are over within a second, but for two of
+    /// which one goes on for ten. The other player saw next to nothing of them.
+    #[test]
+    fn a_bottles_fires_are_seen_from_the_first_on_and_do_not_flicker() {
+        let (t, me, friend) = world();
+        let dozen: Vec<(u16, f32)> = (0..12).map(|i| (i + 1, 5.0 + 1.5 * f32::from(i))).collect();
+        let mut seen = Vec::new();
+        for now_ms in (1_000..14_000u64).step_by(36) {
+            let left = match now_ms - 1_000 {
+                0..100 => 2,
+                100..500 => 12,
+                500..700 => 7,
+                700..1_000 => 4,
+                1_000..10_000 => 1,
+                _ => 0,
+            };
+            says(&dozen[..left]);
+            plays(&t, [me, friend], false, now_ms, now_ms + 1);
+            seen.push((now_ms - 1_000, places().len()));
+        }
+        let least = |from: u64, to: u64| seen.iter().filter(|s| (from..to).contains(&s.0)).map(|s| s.1).min().unwrap();
+        assert_eq!(least(40, 100), 2, "at once: {seen:?}");
+        assert_eq!(least(180, 1_000), 12, "and each for a second at least");
+        assert_eq!(least(1_000, 10_000), 1, "the last one never goes out for a moment");
+        assert_eq!(seen.iter().filter(|s| s.0 > 11_000).map(|s| s.1).max(), Some(0));
+        assert_eq!(super::fake_fires::asked(), 12, "none is lit twice");
+    }
+
+    /// The burst of a friend's bottle, made here, lights its own: they stay as long as anything burns around them there.
+    #[test]
+    fn what_the_burst_lights_here_stays_with_the_pool() {
+        let (t, me, friend) = world();
+        let word = title_word(BASE, &t.table, t.table.ped_pool, friend);
+        note_a_blast_of_theirs(off(9.0), 1_000);
+        for x in [7.0, 9.5, 11.0] {
+            begins(off(x), word);
+        }
+        says(&[(1, 9.0), (2, 12.5)]);
+        plays(&t, [me, friend], false, 1_000, 1_300);
+        says(&[(1, 9.0)]);
+        plays(&t, [me, friend], false, 1_300, 6_000);
+        assert_eq!(places(), [off(7.0), off(9.5), off(11.0)], "and no other was wanted");
+        says(&[]);
+        plays(&t, [me, friend], false, 6_000, 8_000);
         assert!(places().is_empty());
     }
 
@@ -638,9 +733,9 @@ mod leonida_flames_tests {
         let (t, me, friend) = world();
         let many: Vec<(u16, f32)> = (0..48).map(|i| (i + 1, 1.5 * f32::from(i) - 30.0)).collect();
         says(&many);
-        plays(&t, [me, friend], false, 1_000, 1_460);
-        assert!(places().len() <= LIT_AT_ONCE * 2, "a few at a time: {}", places().len());
-        plays(&t, [me, friend], false, 1_460, 4_000);
+        plays(&t, [me, friend], false, 1_000, 1_030);
+        assert_eq!(places().len(), LIT_AT_ONCE, "a few at a time");
+        plays(&t, [me, friend], false, 1_030, 4_000);
         assert_eq!(places().len(), 48);
     }
 
