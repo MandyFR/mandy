@@ -57,6 +57,8 @@ fn must_arrive(rt: &CoopRuntime, packet: &[u8]) -> Option<MustArrive> {
             })
         }
         PKT_PARTY_SYNC => match PartySyncPacket::decode(packet)?.msg {
+            // (The last one home says it once: the race is over for them then, and with it their word on how far they are.)
+            PartySyncMsg::RaceProgress { finished: true, .. } => to_all(STATE_LIVES_MS),
             PartySyncMsg::RaceProgress { .. } => None,
             PartySyncMsg::RaceControl { .. } => to_all(STATE_LIVES_MS),
             // (Who is it is said by one player after another, with nothing that tells the older word: no late one of it.)

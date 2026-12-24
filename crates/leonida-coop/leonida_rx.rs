@@ -1256,6 +1256,30 @@ mod leonida_rx_tests {
     }
 
     #[test]
+    fn that_a_player_is_home_arrives_and_how_far_they_are_is_said_again() {
+        let rt = session(COOP_MODE_HOST);
+        let progress = |finished, elapsed_ms| {
+            let msg = PartySyncMsg::RaceProgress { race_id: 3, dist_to_finish_m: 9.0, finished, elapsed_ms };
+            PartySyncPacket { peer_id: HOST, seq: 1, flags: 0, msg }.encode()
+        };
+        assert_eq!(must_arrive(&rt, &progress(false, 4_000)), None);
+        let (mut host, mut guest) = (Sure::default(), Sure::default());
+        // Five times a second while the race goes on: the last word alone waits.
+        for n in 0..10 {
+            let packet = progress(true, 5_000 + n);
+            let lives_ms = must_arrive(&rt, &packet).unwrap().lives_ms;
+            let new = MycpPacket::decode(&packet).unwrap();
+            host.forget(|old| replaces(&new, old));
+            host.say((HOST, GUEST), &packet, 1_000 + 200 * n, lives_ms).unwrap();
+            assert_eq!(host.waits(), 1);
+        }
+        // None of them came.
+        let again = host.due((HOST, GUEST), 3_000, 50);
+        let heard: Vec<_> = again.iter().filter_map(|one| guest.hear(SurePacket::decode(one).unwrap())).collect();
+        assert_eq!(heard, [progress(true, 5_009)]);
+    }
+
+    #[test]
     fn what_must_arrive_is_not_said_to_have_come_while_there_is_no_room_for_it() {
         let hosted = Hosted::start();
         hosted.hear(&guest_socket(), &guest_at(PKT_STATE, 1, 2.0).encode());
