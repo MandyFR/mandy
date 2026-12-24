@@ -39,7 +39,7 @@ const BEGINS_WITHIN_MS: u64 = 3_000;
 const NOT_AGAIN_MS: u64 = 60_000;
 /// Whoever goes this fast at the host's does nothing where they stand.
 const STANDS_THERE_MPS: f32 = 0.35;
-/// Whoever is here and began at the host's this lately sits down before the player's eyes; the others sit there at once.
+/// Whoever was here and was heard to begin this lately sits down before the player's eyes; the others sit there at once.
 const BEGAN_JUST_NOW_MS: u64 = 1_500;
 
 /// `(the entity's number)`, 0: none.
@@ -222,6 +222,8 @@ struct Occupations {
     all: std::collections::BTreeMap<u64, Occupied>,
     /// What the title did not begin: whose, which kind, and when it was asked.
     not_again: Vec<(u32, u32, u64)>,
+    /// Who was here at the look before, by address, with their number, and since when.
+    here: std::collections::BTreeMap<u64, (u32, u64)>,
     turn: u32,
     said_ms: u64,
     given: usize,
@@ -296,11 +298,17 @@ impl Occupations {
         self.all.retain(|ped, one| still_stands(base, rvas, *ped, one.number) && !read_ped_ragdoll_active(base, rvas, *ped));
         self.not_again.retain(|one| now_ms.saturating_sub(one.2) < NOT_AGAIN_MS);
         let mut waits: Vec<(f32, u64, Busy, bool)> = Vec::new();
+        let before = std::mem::take(&mut self.here);
         for slot in slots.iter().filter(|s| !s.is_veh && !s.is_mission && s.ent_ptr > 0x10000) {
             let ped = slot.ent_ptr;
+            let number = entity_number(rvas, ped);
+            let here_ms = before.get(&ped).filter(|was| was.0 == number).map(|was| was.1);
+            self.here.insert(ped, (number, here_ms.unwrap_or(now_ms)));
             let goes = slot.last_vel[0].hypot(slot.last_vel[1]).max(slot.last_disp_speed) > STANDS_THERE_MPS;
             let says = crate::coop::leonida_what_they_do(slot.net_id).filter(|_| !slot.last_dead);
-            let since_ms = says.map_or(0, |says| says.1);
+            // (Who began before they were here, or before this guest was, sits there already.)
+            let began = says.and_then(|says| says.1).filter(|ago_ms| *ago_ms < BEGAN_JUST_NOW_MS);
+            let just_now = began.is_some_and(|ago_ms| here_ms.is_some_and(|here_ms| now_ms.saturating_sub(here_ms) >= ago_ms));
             let is = says.map(|says| says.0).filter(|is| !goes && near(is.at, slot.target_pos, BUSY_WITH_M));
             match (self.all.get(&ped).copied(), is) {
                 (Some(one), Some(is)) if one.net_id == slot.net_id && one.is.kind == is.kind && near(one.is.at, is.at, 1.0) => {
@@ -320,7 +328,7 @@ impl Occupations {
                     if away <= BUSY_FROM_M {
                         // (Not one who is still out of sight, or was made for it.)
                         let is_there = trainer::read_entity_basis_and_pos(ped, rvas).is_some_and(|b| near(b.3, is.at, BUSY_WITH_M));
-                        waits.push((away, ped, is, is_there && since_ms < BEGAN_JUST_NOW_MS));
+                        waits.push((away, ped, is, is_there && just_now));
                     }
                 }
                 _ => {}
@@ -457,6 +465,7 @@ mod leonida_busy_tests {
             t.table.leonida_set_rva(key.name, call as u64 - BASE);
         }
         (DOES.lock().unwrap().clear(), ASKED_OF_IT.lock().unwrap().clear());
+        SEEN_TO.store(true, Ordering::SeqCst);
         (COOP_TRANSITION_SETTLE_TICKS.store(0, Ordering::SeqCst), *HELD_BY_ME.lock().unwrap() = None);
         leonida_forget_occupations();
         crate::coop::leonida_forget_busy_for_tests();
@@ -486,7 +495,7 @@ mod leonida_busy_tests {
     }
 
     fn says(net_id: u32, kind: u32, away: f32) {
-        crate::coop::leonida_busy_for_tests(Busy { net_id, kind, at: at(away), turned: 1.25 }, 60_000);
+        crate::coop::leonida_busy_for_tests(Busy { net_id, kind, at: at(away), turned: 1.25 }, false);
     }
 
     /// Four updates: the slots are gone through once.
@@ -568,7 +577,7 @@ mod leonida_busy_tests {
         // And sits again somewhere else, before the player's eyes, and then does something else there.
         (slots[0].last_vel, slots[0].target_pos) = ([0.0; 3], at(20.0));
         fake_title::set_place(ped, at(19.0));
-        crate::coop::leonida_busy_for_tests(Busy { net_id: 1, kind: BENCH, at: at(20.0), turned: 1.25 }, 0);
+        crate::coop::leonida_busy_for_tests(Busy { net_id: 1, kind: BENCH, at: at(20.0), turned: 1.25 }, true);
         look(&t, &slots);
         assert!(is_busy_here(ped) && SEEN_TO.load(Ordering::SeqCst));
         says(1, BENCH + 1, 20.0);
@@ -577,6 +586,18 @@ mod leonida_busy_tests {
         says(1, 0, 20.0);
         look(&t, &slots);
         assert!(!is_busy_here(ped) && DOES.lock().unwrap().is_empty());
+        over();
+    }
+
+    /// Somebody made here only now, for one who was heard to sit down a moment ago, sits there at once.
+    #[test]
+    fn who_is_only_just_made_here_does_not_sit_down_before_the_player() {
+        let t = street();
+        t.player(HERE);
+        let slots = [somebody(&t, 1, 10.0)];
+        crate::coop::leonida_busy_for_tests(Busy { net_id: 1, kind: BENCH, at: at(10.0), turned: 1.25 }, true);
+        look(&t, &slots);
+        assert!(is_busy_here(slots[0].ent_ptr) && !SEEN_TO.load(Ordering::SeqCst));
         over();
     }
 
