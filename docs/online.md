@@ -267,8 +267,8 @@ to take any vehicle away, it is looked at whether it is all there and not on its
 **Each guest sees the host's world from where they stand**: what flies or sails from two kilometres on (a parked aircraft
 from 700 m, a boat at rest from 120 m), cars that are driven from 300 m, parked ones from 170 m, people from 150 m, by the map, however high the one
 is over the other. The nearest first: 120 cars, 60 people and 24 aircraft and boats at the most, aircraft before boats, fewer where the guest's
-game has less room or either game labours at it (1.5 ms an update), or the host's line does (60 kB a second for all
-guests together). What is near is said ten times a second, what is far three times, and a parked car no more than now and
+game has less room. Nothing goes off a guest's list for want of time or of line: what is farther than 150 m is said up to
+three times less often while the host's game labours at it (2.5 ms an update) or its line loses. What is near is said ten times a second, what is far three times, and a parked car no more than now and
 then; once a second the host says by number which there are, so that none stays that is gone. Further than 235 m from the
 host the streets are the guest's own again, and only what flies or sails is the host's. For an older game everything goes
 as it did: 16 cars and 12 people within 140 m (`crates/leonida-coop/leonida_far.rs`, `leonida_sight.rs`,
@@ -283,8 +283,7 @@ has none: with the two together everything parked within 600 m is the host's, 20
 The guest's own table is read at each update: from 550 vehicles or 450 people on, whoever made them, nothing far is made
 any more, and what is over goes, moored boats first and then what is parked from the farthest in, never what goes, is near
 a player or in use; under 520 and 420 it goes on. What the title's scripts hold has a table of 400 places, and the title
-ends when that is full: from 300 on no person of the host's is made there, from 340 on nothing, until it is under 270. The host's line may take 60 kB a second to begin with, and up to 250
-while nothing is lost and the way there and back does not grow longer; it falls back at once. Both logs have a line every
+ends when that is full: from 300 on no person of the host's is made there, from 340 on nothing, until it is under 270. The host's line has no most. Both logs have a line every
 ten seconds that says what was told and what is there, by distance. `LEONIDA_ONLINE_ALL=0` on either PC: as above, and so
 it is with a friend whose game is older (`crates/leonida-coop/leonida_all.rs`).
 
