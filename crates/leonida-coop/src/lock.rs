@@ -38,6 +38,14 @@ pub(crate) fn this_thread_can_wait() {
     CAN_WAIT.set(true);
 }
 
+// (A plain number too, with nothing to do at the end of a thread.)
+thread_local!(static WAITED: Cell<Duration> = const { Cell::new(Duration::ZERO) });
+
+/// How long this thread waited for the session since it last asked this (`leonida_costs.rs`).
+pub(crate) fn this_thread_waited() -> Duration {
+    WAITED.take()
+}
+
 /// A number of this thread, never 0: where its own byte is.
 fn me() -> usize {
     thread_local!(static HERE: Cell<u8> = const { Cell::new(0) });
@@ -98,7 +106,17 @@ impl<T> Lock<T> {
     }
 
     pub(crate) fn lock(&self) -> LockResult<Held<'_, T>> {
-        match self.inside.lock() {
+        let got = match self.inside.try_lock() {
+            Ok(guard) => Ok(guard),
+            Err(TryLockError::Poisoned(e)) => Err(e),
+            Err(TryLockError::WouldBlock) => {
+                let since = Instant::now();
+                let got = self.inside.lock();
+                WAITED.set(WAITED.get() + since.elapsed());
+                got
+            }
+        };
+        match got {
             Ok(guard) => Ok(self.held(guard)),
             Err(e) => Err(PoisonError::new(self.held(e.into_inner()))),
         }
@@ -133,6 +151,15 @@ impl<T> Lock<T> {
     /// is counted among those that want it, and hardly waits where another of them was out of patience.
     fn within(&self, patience: Duration, hurry: bool) -> (TryLockResult<Held<'_, T>>, bool) {
         let mut began = None;
+        let got = self.within_since(patience, hurry, &mut began);
+        if let Some(since) = began {
+            WAITED.set(WAITED.get() + since.elapsed());
+        }
+        got
+    }
+
+    /// The same; `began` is when it began to wait, if it did.
+    fn within_since(&self, patience: Duration, hurry: bool, began: &mut Option<Instant>) -> (TryLockResult<Held<'_, T>>, bool) {
         loop {
             // (Before the look: were it let go of in between, this is a time that is over.)
             let time = self.time();
@@ -222,6 +249,29 @@ mod tests {
         while lock.waited.load(Ordering::Relaxed) == 0 {
             std::thread::yield_now();
         }
+    }
+
+    /// How long a thread waited is told to that thread, once.
+    #[test]
+    fn a_wait_is_counted_for_who_waited() {
+        static LOCK: Lock<u32> = Lock::new(0);
+        let held = LOCK.lock().unwrap();
+        this_thread_waited();
+        std::thread::scope(|on| {
+            let waits = on.spawn(|| {
+                drop(LOCK.before_the_others(ANY));
+                let first = this_thread_waited();
+                drop(LOCK.lock());
+                (first, this_thread_waited())
+            });
+            somebody_waits(&LOCK);
+            std::thread::sleep(Duration::from_millis(20));
+            drop(held);
+            let (first, then) = waits.join().unwrap();
+            assert!(first >= Duration::from_millis(15), "{first:?}");
+            assert_eq!(then, Duration::ZERO, "nobody had it any more");
+        });
+        assert_eq!(this_thread_waited(), Duration::ZERO, "the one that had it waited for nobody");
     }
 
     #[test]

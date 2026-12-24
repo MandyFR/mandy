@@ -42364,8 +42364,10 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
 
     note_where(local_frame.pos); // Leonida: whether that is far off all at once (`leonida_jump.rs`).
     now_in("online: the doors around"); // Leonida: so below, before each part.
+    cost_from(Part::Things); // (`leonida_costs.rs`), so below.
     look_at_doors(base, rvas, local_frame.pos);
     now_in("online: the packets");
+    cost_from(Part::Packets);
     if rvas.g_game_time_ms != 0 {
         let ms = trainer::safe_read::<u32>((base + rvas.g_game_time_ms) as usize);
         crate::coop::leonida_title_clock_is(ms.unwrap_or(0));
@@ -42377,6 +42379,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         return;
     }
     now_in("online: what the players ask of this game");
+    cost_from(Part::Others);
     crate::guard::keep(&mut actions); // Leonida: what no player may do to another's game.
     hold_the_sky(base, rvas, &mut actions); // Leonida: not behind the loading screen (`leonida_give_back.rs`).
     take_shared(std::mem::take(&mut actions.shared));
@@ -43336,6 +43339,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
 
     // Apply received discrete `PKT_EVENT` actions (explosions, remote gunshots, PvP DamageHit, SummonAll!).
     now_in("online: hits, shots and explosions");
+    cost_from(Part::Fights);
     for evt in actions.events {
         COOP_DIAG_EVENTS_RX.fetch_add(1, Ordering::Relaxed);
         match evt.kind {
@@ -44013,6 +44017,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     }
     step_shields(base, rvas, &harm);
     now_in("online: the other players' characters");
+    cost_from(Part::Others);
     // Leonida: the friends' characters, and who says to be in a fight (`leonida_blows.rs`).
     let in_a_fight = |p: &crate::coop::RemotePeerRenderState| p.action_flags & crate::coop::ACT_MELEE != 0;
     let fighters: Vec<(u32, u64, bool)> = actions.peers.iter().map(|p| (p.peer_id, p.spawned_ped_ptr, in_a_fight(p))).collect();
@@ -46727,6 +46732,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         }
     }
     step_through(base, rvas, if seat_idx <= 0 { local_veh } else { 0 }); // Leonida.
+    cost_from(Part::Fights);
     step_own_blasts(base, rvas, now_mono_ms); // Leonida.
     if ff_enabled && !cutscene_paused {
         update_coop_pvp_ped_table(ped, &pvp_proxy_peds);
@@ -47015,6 +47021,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     };
 
     now_in("online: the world around, told and heard");
+    cost_from(Part::Streets);
     // Host-Authoritative Proximity NPC & Traffic Sync (user-configurable `0..=64` vehs + `0..=64` NPCs!):
     // Enumerates Story partner/deuteragonist + named Story companions (`PedSkinGroup::StoryMission`) +
     // active `CScriptEntityExtension` mission actors/vehicles FIRST with Priority 0 (`WORLD_ENT_FLAG_MISSION`).
@@ -47078,9 +47085,11 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             driven: &driven,
         };
         step_far_streets(base, rvas, pos, &not);
+        cost_from(Part::Looks);
         step_what_they_look_like(base, rvas, pos); // Leonida: and whom a guest has to do with (`leonida_dress.rs`).
         say_who_rides(base, rvas, pos, &not, ped);
         say_what_they_do(base, rvas);
+        cost_from(Part::Streets);
         look_for_a_friends_shock(base, rvas, &peer_exclusions, pos, now_mono_ms);
     }
     if crate::coop::is_world_sync_authority()
