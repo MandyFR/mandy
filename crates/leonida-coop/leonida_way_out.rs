@@ -63,55 +63,87 @@ fn sits_still(base: u64, rvas: &RvaTable, ped: u64, veh: u64) -> bool {
         && seat_part_of(base, rvas, ped).and_then(way_out_of).is_none()
 }
 
-/// What is to be taken away and waits for the title, with its number, and how often it was asked for since.
-static WAITS: Mutex<Vec<(u64, u32, u16)>> = Mutex::new(Vec::new());
+/// What is to be taken away and waits for the title, with its number: since when, when it is asked for next, whether it was
+/// put off again at the last look, and whether the log has said that it takes long.
+#[derive(Clone, Copy, Debug)]
+struct WaitsToGo {
+    ptr: u64,
+    number: u32,
+    since_ms: u64,
+    next_ms: u64,
+    again: bool,
+    told: bool,
+}
+
+static WAITS: Mutex<Vec<WaitsToGo>> = Mutex::new(Vec::new());
 static ANY_WAITS: AtomicBool = AtomicBool::new(false);
-/// It is asked for again so often, once an update, and then left as it is: some ten seconds.
-const ASKED_AGAIN: u16 = 600;
+/// It is asked for again at each update for this long: less than what was asked away is remembered as going
+/// (`leonida_remembered.rs`), for it is not to be taken for another player's vehicle meanwhile. After that one of this
+/// game's own streets stays as it is. One that was made for the session has nobody else to take it away, on a host or once
+/// the session is over: it is asked for now and then, for as long as it is there.
+const ASKED_AGAIN_MS: u64 = GOING_FOR_MS - 2_000;
+const ASKED_NOW_AND_THEN_MS: u64 = 1_000;
 const WAITS_MOST: usize = 128;
 
-fn waits() -> std::sync::MutexGuard<'static, Vec<(u64, u32, u16)>> {
+fn waits() -> std::sync::MutexGuard<'static, Vec<WaitsToGo>> {
     WAITS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// This one is not taken away now, but at an update after this.
 fn is_taken_later(ptr: u64, number: u32) {
     let mut all = waits();
-    let room = all.len() < WAITS_MOST;
-    match all.iter_mut().find(|w| (w.0, w.1) == (ptr, number)) {
-        Some(w) => w.2 += 1,
-        None if room => all.push((ptr, number, 1)),
-        None => {}
+    if let Some(w) = all.iter_mut().find(|w| (w.ptr, w.number) == (ptr, number)) {
+        w.again = true;
+    } else if all.len() < WAITS_MOST {
+        let now_ms = hook_monotonic_ms();
+        all.push(WaitsToGo { ptr, number, since_ms: now_ms, next_ms: now_ms, again: true, told: false });
+    } else {
+        tracing::warn!("online: {ptr:#x} is left where it is: {WAITS_MOST} others wait for the title already");
+        return;
     }
     ANY_WAITS.store(true, Ordering::Release);
 }
 
 /// At each update: those that wait are asked for again.
 fn take_who_waited(base: u64, rvas: &RvaTable) {
-    if !ANY_WAITS.load(Ordering::Acquire) {
-        return;
+    if ANY_WAITS.load(Ordering::Acquire) {
+        take_who_waited_by(base, rvas, hook_monotonic_ms());
     }
-    let before = {
-        let mut all = waits();
+}
+
+fn take_who_waited_by(base: u64, rvas: &RvaTable, now_ms: u64) {
+    let mut asked = Vec::new();
+    waits().retain_mut(|w| {
         // (One a player has got into since is theirs.)
-        all.retain(|w| still_stands(base, rvas, w.0, w.1) && !crate::coop::is_veh_ptr_claimed_by_any_peer(w.0));
-        let given_up = all.extract_if(.., |w| w.2 >= ASKED_AGAIN).count();
-        if given_up != 0 {
-            tracing::warn!("online: {given_up} left where they are: the title was never done with who sits there");
+        if !still_stands(base, rvas, w.ptr, w.number) || crate::coop::is_veh_ptr_claimed_by_any_peer(w.ptr) {
+            return false;
         }
-        ANY_WAITS.store(!all.is_empty(), Ordering::Release);
-        all.clone()
-    };
-    if before.is_empty() {
-        return;
+        if now_ms.saturating_sub(w.since_ms) >= ASKED_AGAIN_MS {
+            let ours = made_here(rvas, w.ptr);
+            if !std::mem::replace(&mut w.told, true) {
+                let then = if ours { "it is asked away now and then" } else { "it is left where it is" };
+                tracing::warn!("online: the title was never done with who sits in {:#x}: {then}", w.ptr);
+            }
+            if !ours {
+                return false;
+            }
+            if now_ms >= w.next_ms {
+                w.next_ms = now_ms + ASKED_NOW_AND_THEN_MS;
+            } else {
+                return true;
+            }
+        }
+        w.again = false;
+        asked.push(w.ptr);
+        true
+    });
+    if !asked.is_empty() {
+        let (me, mine) = (read_local_ped(base, rvas).unwrap_or(0), read_current_vehicle(base, rvas).unwrap_or(0));
+        despawn_any_entities(base, rvas, &asked, me, mine, &[]);
+        // (Who was not put off again was asked of the title just now, or is not to go.)
+        waits().retain(|w| w.again || !asked.contains(&w.ptr));
     }
-    let (me, mine) = (read_local_ped(base, rvas).unwrap_or(0), read_current_vehicle(base, rvas).unwrap_or(0));
-    let ptrs: Vec<u64> = before.iter().map(|w| w.0).collect();
-    despawn_any_entities(base, rvas, &ptrs, me, mine, &[]);
-    // (Who was not put off again was asked of the title just now, or is not to go.)
-    let mut all = waits();
-    all.retain(|w| !before.contains(w));
-    ANY_WAITS.store(!all.is_empty(), Ordering::Release);
+    ANY_WAITS.store(!waits().is_empty(), Ordering::Release);
 }
 
 #[cfg(test)]
@@ -175,17 +207,65 @@ mod leonida_way_out_tests {
         assert!(t.live(driver));
     }
 
+    /// As long at 30 updates a second as at 144; and nothing it was not put off for is asked again meanwhile.
     #[test]
     fn who_is_never_whole_is_left_where_they_are_in_the_end() {
+        for every_ms in [7, 33] {
+            let (t, me, car, driver) = street();
+            fake_title::take_seating_part(driver);
+            despawn_any_entities(BASE, &t.table, &[car], me, 0, &[]);
+            let began = waits()[0].since_ms;
+            let waited = (0..5_000u64).map(|i| i * every_ms).take_while(|ms| {
+                take_who_waited_by(BASE, &t.table, began + ms);
+                ANY_WAITS.load(Ordering::SeqCst)
+            });
+            let waited = waited.last().unwrap();
+            assert!((7_900..8_000).contains(&waited) && waited < GOING_FOR_MS, "{waited} ms");
+            assert!(t.did().is_empty() && t.live(car) && waits().is_empty());
+        }
+    }
+
+    /// Nobody else takes away what was made for the session: a host's streets are not emptied, nor are any after it.
+    #[test]
+    fn what_the_session_made_is_asked_away_until_it_goes() {
         let (t, me, car, driver) = street();
+        note_made(&t.table, car);
         fake_title::take_seating_part(driver);
         despawn_any_entities(BASE, &t.table, &[car], me, 0, &[]);
-        let updates = (0..5_000).take_while(|_| {
-            take_who_waited(BASE, &t.table);
-            ANY_WAITS.load(Ordering::SeqCst)
+        let began = waits()[0].since_ms;
+        for ms in (0..60_000).step_by(16) {
+            take_who_waited_by(BASE, &t.table, began + ms);
+        }
+        assert!(t.did().is_empty() && ANY_WAITS.load(Ordering::SeqCst) && leonida_needs_tick());
+        fake_title::give_seating_part(driver);
+        // Within a second.
+        let gone = (0..200u64).position(|i| {
+            take_who_waited_by(BASE, &t.table, began + 60_000 + 16 * i);
+            !t.live(car)
         });
-        assert!((500..700).contains(&updates.count()));
-        assert!(t.did().is_empty() && t.live(car) && waits().is_empty());
+        assert!(gone.is_some_and(|i| i <= 64), "{gone:?}");
+        assert!(waits().is_empty() && !ANY_WAITS.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn no_more_wait_than_there_is_room_for() {
+        let (_t, _, car, _) = street();
+        (0..200).for_each(|i| is_taken_later(car, 1_000_000 + i));
+        assert_eq!(waits().len(), WAITS_MOST);
+        nobody_waits();
+    }
+
+    /// The F4 menu's own way to take somebody away.
+    #[test]
+    fn who_is_still_being_made_is_not_taken_away_out_of_their_seat() {
+        let (t, _, car, driver) = street();
+        fake_title::take_seating_part(driver);
+        assert!(destroy_ped_deferred_safe(BASE, &t.table, driver));
+        assert_eq!((t.did(), fake_title::sits_in(driver)), (vec![], Some(car)));
+        fake_title::give_seating_part(driver);
+        take_who_waited(BASE, &t.table);
+        assert_eq!(t.did(), [Did::Out(driver), Did::Deleted(driver)]);
+        assert!(t.live(car));
     }
 
     /// Every place that takes somebody out goes through this one call.

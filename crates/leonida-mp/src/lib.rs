@@ -14,6 +14,7 @@ extern crate alloc;
 extern crate std;
 
 pub mod burns;
+pub mod cars;
 pub mod course;
 pub mod doors;
 pub mod lives;
@@ -26,6 +27,7 @@ pub mod turned;
 pub mod blows;
 pub mod heard;
 pub mod holds;
+pub mod pins;
 pub mod myrl;
 pub mod share;
 pub mod streets;

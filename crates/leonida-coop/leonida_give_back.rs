@@ -128,6 +128,7 @@ fn leonida_give_back(base: u64, rvas: &RvaTable, over: bool) {
     if over {
         forget_harm(base, rvas);
         nothing_goes_through(base, rvas);
+        let_go_of_the_guests(base, rvas);
     }
     let taken = {
         let mut all = TAKEN.lock().unwrap_or_else(|e| e.into_inner());

@@ -212,7 +212,7 @@ pub(crate) fn leonida_hand_pictures_for_tests(guest: crate::coop::FarGuest, pict
         let at = [guest.at[0] + 10.0, guest.at[1] + 0.3 * i as f32, guest.at[2]];
         let place = PlaceRead { number: 77, at, turned, goes: [0.0, 15.0, 0.0], by_its_way: false };
         let (model, sort, state) = (11, SeenSort::Car, SeenState::default());
-        let new = StateRead { place, entity: 0x20_0000, model, sort, state, drives: true, colours: [None; 2] };
+        let new = StateRead { place, entity: 0x20_0000, model, sort, state, drives: true };
         let picture = Glance {
             now_ms: from + u64::from(i) * 20 + hung_ms,
             at_ms: crate::coop::leonida_now_ms(),
@@ -297,7 +297,6 @@ mod leonida_teller_tests {
     fn one_that_came_after_a_round_is_there_still() {
         let state = |number: u32, sort: SeenSort, x: f32| StateRead {
             place: place(number, x, 0.0), entity: u64::from(number), model: 11, sort, state: SeenState::default(), drives: false,
-            colours: [None; 2],
         };
         let round = Glance { there: vec![(false, vec![1]), (true, vec![2])], states: vec![state(1, SeenSort::Car, 1.0)], ..Glance::default() };
         let after = Glance { states: vec![state(3, SeenSort::Car, 3.0), state(4, SeenSort::Person, 4.0), state(1, SeenSort::Car, 1.5)], ..Glance::default() };

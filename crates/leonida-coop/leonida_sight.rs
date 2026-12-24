@@ -7,9 +7,7 @@
 // getting what it got, packet for packet.
 
 use menyoo_mp_proto::turned::{TURNED_MOST, Turned, TurnedPacket};
-use menyoo_mp_proto::named::{COLOURS_MOST, ColoursPacket, Long, NamedPacket, RoomPacket, WHOLE};
-
-pub(crate) use menyoo_mp_proto::named::CarColours;
+use menyoo_mp_proto::named::{Long, NamedPacket, RoomPacket, WHOLE};
 
 /// The streets around a guest are the host's while they are this near each other, and until they are that far, in metres
 /// on the map: how high the one flies over the other does not count, up to [`SHARED_HEIGHT_M`].
@@ -165,8 +163,6 @@ pub(crate) struct StreetNews {
     pub(crate) turned: Vec<(u32, [f32; 2])>,
     /// Those of `cars` whose speed was worked out from their way: they say nothing of the time their places are of.
     pub(crate) by_their_way: Vec<u32>,
-    /// The colours of cars they get for the first time, a few times over.
-    pub(crate) colours: Vec<CarColours>,
     /// Everything they are to have, when it is time to say it: the cars, the people, and whether the streets are shared.
     pub(crate) named: Option<(Vec<u32>, Vec<u32>, bool)>,
     /// With that: how far around them nothing of each sort was left out, in metres (`leonida_far.rs`).
@@ -210,7 +206,6 @@ pub(crate) fn leonida_tell_streets(to: u32, news: &StreetNews) -> Option<usize> 
         let of = |things: &[Turned]| TurnedPacket { host_peer_id: me, at_ms: now_ms, things: things.to_vec() }.encode();
         if things.is_empty() { packets.push(of(&[])) } else { packets.extend(things.chunks(TURNED_MOST).map(of)) }
     }
-    packets.extend(news.colours.chunks(COLOURS_MOST).map(|cars| ColoursPacket { host_peer_id: me, cars: cars.to_vec() }.encode()));
     packets.extend(news.states.iter().map(|s| {
         let kind = CoopEventKind::WorldNpcCombatState {
             net_ent_id: s.net_ent_id,
@@ -330,24 +325,6 @@ fn hear_named(rt: &CoopRuntime, heard: NamedPacket, now_ms: u64) {
     LEONIDA_HOST_SAYS_NOBODY.store(false, Ordering::Relaxed);
 }
 
-/// The colours the host said of the cars on its list, by number.
-static CAR_COLOURS: Mutex<std::collections::BTreeMap<u32, [Option<[u8; 3]>; 2]>> = Mutex::new(std::collections::BTreeMap::new());
-
-fn car_colours() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<u32, [Option<[u8; 3]>; 2]>> {
-    CAR_COLOURS.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-fn hear_colours(rt: &CoopRuntime, heard: ColoursPacket) {
-    if rt.mode != COOP_MODE_CLIENT || !speaks_for_host(rt, heard.host_peer_id) || !leonida_far_is_on() {
-        return;
-    }
-    let mut all = car_colours();
-    // (Those of cars that are on no list any more go with the next one.)
-    if all.len() < 1_000 {
-        all.extend(heard.cars.into_iter().map(|c| (c.net_id, c.colours)));
-    }
-}
-
 /// `LEONIDA_ONLINE_LEANS=0`: how the host's vehicles are turned is not told by this host, nor heard by this guest.
 fn leans_are_told() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -387,11 +364,6 @@ pub(crate) fn leonida_lean_of(net_id: u32) -> Option<[f32; 2]> {
     let leans = leans();
     let said = leans.heard_ms != 0 && coop_now_ms().saturating_sub(leans.heard_ms) < NAMED_FOR_MS;
     said.then(|| leans.all.get(&net_id).map_or([0.0; 2], |one| one.1))
-}
-
-/// The colours the host's car `net_id` has, if they were said.
-pub(crate) fn leonida_colours_of(net_id: u32) -> Option<[Option<[u8; 3]>; 2]> {
-    car_colours().get(&net_id).copied()
 }
 
 /// For a guest: where the host is.
@@ -466,13 +438,12 @@ pub(crate) fn leonida_take_named() -> Option<(Vec<u32>, Vec<u32>)> {
     if !std::mem::take(&mut last.news) {
         return None;
     }
-    car_colours().retain(|id, _| last.vehicles.contains(id));
     leans().all.retain(|id, _| last.vehicles.contains(id));
+    keep_looks_of(&last.vehicles);
     Some((last.vehicles.clone(), last.people.clone()))
 }
 
 fn forget_named() {
-    car_colours().clear();
     *leans() = Leans { heard_ms: 0, all: std::collections::BTreeMap::new() };
     *last_named() = None;
     PARTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -489,11 +460,6 @@ pub(crate) fn leonida_named_for_tests(vehicles: &[u32], people: &[u32]) {
 #[cfg(test)]
 pub(crate) fn leonida_told_all_for_tests(centre: [i32; 2], stands_m: u16) {
     last_named().as_mut().unwrap().long = Some(Long { part: 0, parts: 1, centre, stands_m });
-}
-
-#[cfg(test)]
-pub(crate) fn leonida_colours_for_tests(net_id: u32, colours: [Option<[u8; 3]>; 2]) {
-    car_colours().insert(net_id, colours);
 }
 
 #[cfg(test)]

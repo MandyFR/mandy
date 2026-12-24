@@ -123,10 +123,28 @@ fn rides_in(base: u64, rvas: &RvaTable, entity: u64) -> Option<u64> {
 /// The streets are the guest's own again, or the session is over.
 fn show_own_trains(base: u64, rvas: &RvaTable) {
     let unseen = std::mem::take(&mut *trains_unseen());
-    for (one, number) in unseen {
-        if still_stands(base, rvas, one, number) {
-            set_there(base, rvas, one, true);
-        }
+    let still: Vec<_> = unseen
+        .into_iter()
+        .filter(|(one, number)| still_stands(base, rvas, *one, *number) && !set_there(base, rvas, *one, true))
+        .collect();
+    stays_unseen(!still.is_empty());
+    trains_unseen().extend(still);
+}
+
+/// Something could not be shown again yet: the title was at it, or a wagon before it was not whole.
+static SHOWN_LATER: AtomicBool = AtomicBool::new(false);
+
+fn stays_unseen(some: bool) {
+    SHOWN_LATER.fetch_or(some, Ordering::AcqRel);
+}
+
+/// At each update, in a session or after it: what could not be shown again is, as soon as it can be. Not while the streets
+/// are the host's once more: it is out of sight for them then.
+fn show_who_is_left(base: u64, rvas: &RvaTable) {
+    if SHOWN_LATER.load(Ordering::Acquire) && !crate::coop::leonida_streets_are_the_hosts() {
+        SHOWN_LATER.store(false, Ordering::Release);
+        show_own_trains(base, rvas);
+        show_what_was_hidden(base, rvas);
     }
 }
 
@@ -232,8 +250,18 @@ mod leonida_rails_tests {
         // And the way back: what is not whole then stays as it is.
         fake_title::take_train_part(tram[2]);
         fake_title::mark_going(rider);
-        show_own_trains(BASE, &t.table);
+        show_own_streets(BASE, &t.table);
         assert_eq!(seen(&[tram[0], rider, tram[2], tram[4]]), [[true; 2], [false; 2], [false; 2], [false; 2]]);
+        show_who_is_left(BASE, &t.table);
+        assert_eq!(seen(&[tram[4]]), [[false; 2]]);
+        assert!(leonida_needs_tick(), "the session may be over by now");
+        // It is whole again: all of it comes back, in one look, and nothing is left to do.
+        fake_title::give_train_part(tram[2]);
+        show_who_is_left(BASE, &t.table);
+        assert_eq!(seen(&tram[2..]), [[true; 2]; 3]);
+        fake_title::remove(rider);
+        show_who_is_left(BASE, &t.table);
+        assert!(!SHOWN_LATER.load(Ordering::SeqCst) && trains_unseen().is_empty());
         assert!(t.did().iter().all(|d| !matches!(d, Did::Froze(_) | Did::Deleted(_))));
     }
 

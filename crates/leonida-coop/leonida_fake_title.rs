@@ -230,6 +230,11 @@ pub(crate) mod fake_title {
         by_number(number).filter(there).map_or(0, |p| beside(p) + PED_PART as u64)
     }
 
+    /// Its own part.
+    pub(crate) fn part_of_person(ped: u64) -> u64 {
+        ped_part_of(number(ped))
+    }
+
     fn delete_marked(vehicle: u64) {
         let marks = at::<u32>(beside(vehicle), GOING);
         if marks & 1 != 0 {
@@ -1189,6 +1194,8 @@ pub(crate) mod fake_title {
         // What another test left of the engine's own notes.
         MADE_HERE.lock().unwrap_or_else(|e| e.into_inner()).clear();
         ASKED_AWAY.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        // (By place: a car where another test had one taken away three times is kept out of sight instead.)
+        ASKED.lock().unwrap_or_else(|e| e.into_inner()).clear();
         LOOSE.lock().unwrap_or_else(|e| e.into_inner()).clear();
         SEEN.lock().unwrap_or_else(|e| e.into_inner()).clear();
         LENT.lock().unwrap_or_else(|e| e.into_inner()).clear();

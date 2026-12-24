@@ -27,15 +27,19 @@ pub const MAKE_WAIT: u64 = 1800;
 pub const KEEP: u64 = 600;
 /// The same for who sits in a car, whose order is made anew at each update.
 pub const RIDER_KEEP: u64 = 4;
+/// And one that is made and that nobody asks for any more, whose car went meanwhile: they stand in the road where it was.
+pub const RIDER_MADE_KEEP: u64 = 30;
 /// Updates a refused order is not taken again.
 pub const REFUSED_PAUSE: u64 = 120;
 /// How many updates apart the application's last drain may be for it to count as there.
 const ASYNC_FRESH: u64 = 3;
 
-/// Who an order is for: the players' characters are made before the passers-by.
+/// Who an order is for: the players' characters are made before the passers-by, and of those whom a player has to do with
+/// (`leonida_pinned.rs`) before the others.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Rank {
     Player,
+    Pinned,
     /// Who sits in a car: it goes by empty until they come.
     Rider,
     Passerby,
@@ -154,7 +158,8 @@ impl Queue {
                     !late
                 }
                 Stage::Made { entity, .. } => {
-                    let late = now - e.since > KEEP;
+                    let unasked = now - e.last.max(e.since);
+                    let late = now - e.since > KEEP || e.order.rank == Rank::Rider && unasked > RIDER_MADE_KEEP;
                     if late {
                         gone.push(entity);
                     }
@@ -680,6 +685,20 @@ mod tests {
         assert_eq!(order_made, vec![PLAYER, PLAYER2, WS, WS2]);
     }
 
+    /// Somebody who waits in line turns out to be the one a player strikes: made next, after the players.
+    #[test]
+    fn whom_a_player_has_to_do_with_comes_before_the_other_passers_by() {
+        let mut q = queue_of(&[WS, WS2, PLAYER]);
+        q.begin_update();
+        q.poll(Order { rank: Rank::Pinned, ..order(WS2) });
+        let mut order_made = Vec::new();
+        for _ in 0..3 {
+            q.begin_update();
+            order_made.push(q.next(0, all).unwrap().key);
+        }
+        assert_eq!(order_made, vec![PLAYER, WS2, WS]);
+    }
+
     #[test]
     fn the_same_key_is_one_entry() {
         let mut q = queue_of(&[PLAYER]);
@@ -971,6 +990,27 @@ mod tests {
         }
         assert_eq!(q.drain_removals(), vec![0xA000]);
         assert_eq!(q.len(), 0);
+    }
+
+    /// A guest who changes streets quickly: the cars are gone, and those who were to sit in them stood in the road for ten
+    /// seconds.
+    #[test]
+    fn who_was_made_for_a_car_that_went_goes_soon() {
+        let mut q = queue_of(&[1, 2]);
+        q.before_the_passersby(1);
+        for _ in 0..2 {
+            q.begin_update();
+            let key = q.next(0, all).unwrap().key;
+            q.asked(key, key as i32);
+        }
+        q.made(1, 0x1000);
+        q.made(2, 0x2000);
+        for _ in 0..RIDER_MADE_KEEP {
+            q.begin_update();
+        }
+        assert!(q.drain_removals().is_empty(), "they may be asked for again");
+        q.begin_update();
+        assert_eq!((q.drain_removals(), q.len()), (vec![0x1000], 1), "another is asked for less often");
     }
 
     #[test]

@@ -241,8 +241,9 @@ most, where it was 0.2 and 2.2): it goes on in front of theirs, instead of stand
 vehicle of theirs, was neither heard of by a guest's game, nor made, nor moved: a parked car one walked along was not there,
 and one that brushed somebody stood still and was then put further on. The host does not say its players' vehicles among its
 streets; only a car whose middle is within 0.8 m of one is taken for it, or one of the same model within 2.6 m: that is how
-the car a player has just got into looks by a word of a moment ago. One that is not here yet is made as soon as its box stands
-in nobody's (`LEONIDA_ONLINE_BESIDE=0`: as before).
+the car a player has just got into looks by a word of a moment ago. One that is not here yet is made as soon as its box, three
+metres wide at the most so that wings and decks are none of it, stands neither in this player nor in what one drives
+(`LEONIDA_ONLINE_BESIDE=0`: as before).
 
 **Why the players are not shown a little late, on the way they truly took.** While their packets come, being where they are now
 costs 1 to 3 cm, 12 at the most, with 20 to 40 uneven frames a second and 5 % of the packets lost. A tenth of a second late
@@ -334,6 +335,23 @@ ends when that is full: from 300 on no person of the host's is made there, from 
 ten seconds that says what was told and what is there, by distance. `LEONIDA_ONLINE_ALL=0` on either PC: as above, and so
 it is with a friend whose game is older (`crates/leonida-coop/leonida_all.rs`).
 
+**They look as they do at the host's**: all a vehicle of the title's has on it is a list of items, by keys that are the same
+in every game, paints and how they shine, rims, livery, windows and every part that could be another one; beside it are its
+kit, which of its model's own colours it has, and a number that the title takes chance from. A guest's game asks for all of
+it as soon as it hears of a vehicle, the nearest first, and again for what was lost; the host answers, and says it once more
+when one is sprayed. The guest's game takes off what is not on the list and puts on what is missing, as the title itself
+gives a vehicle a certain look, six vehicles an update at the most. A friend's own vehicle gets its look the same way, all of
+it and not the first two dozen items. A vehicle is not seen before, for half a second at the longest. What a game does not have is left out; a vehicle of
+the guest's own, or that a player had, stays as it is (`crates/leonida-coop/leonida_dress.rs`,
+`crates/leonida-mp/src/cars.rs`; `LEONIDA_ONLINE_COLOURS=0`: each game gives them what it likes).
+
+**Whom a player has to do with comes first**: whom they strike, aim at, shoot, carry or touch, who is after a player, and the
+car they stand at or are about to run into. Each game finds that out for its own player and says it to the others. They are
+on every guest's list, whatever there is room for, said at each update of the host's game, made before anybody else, and not
+taken away as long as it lasts and ten seconds more, not by the host's title either when a guest fights them far from its
+own player; and nobody on foot within 25 m of a player is left out (`crates/leonida-coop/leonida_pinned.rs`,
+`crates/leonida-mp/src/pins.rs`; `LEONIDA_ONLINE_PINS=0`: everybody by how near they are).
+
 **How they are turned** is told as well where it is not as the ground has it: an aircraft that banks or climbs, a boat
 with its bow up, a car on its side or its roof (`crates/leonida-coop/leonida_leans.rs`, `crates/leonida-mp/src/turned.rs`).
 What stands on its wheels is told by its heading alone: the slope and the springs are the guest's own game's. A car that
@@ -341,15 +359,24 @@ was knocked over at the guest's alone is put as the host's is after half a secon
 
 **Who sits in the cars**: every car of the host's that goes has a driver at the guest's, as far off as the car is told of,
 the nearest first and before the passers-by; there are fewer only when the guest's game labours or has little room for people
-(no more are made with 325 entities held by scripts). The host says who sits in which seat, by model and clothes, half a
+(no more are made with 325 entities held by scripts, and past that as many go as there are too many, if they are seen to take
+places there). The host says who sits in which seat, by model and clothes, half a
 second after it changed at the latest, passengers too, who are there within 120 m; of a host that does not say it, a driver is
 one of the people around, and not the same for every car. An animal is none of them: the title has no seat for one, and says
-nothing when it is asked. A driver the title refuses is asked for again, another one after four tries, and one who fell out of
-the seat is put back unless a player stands at the car. A car that was just made, more than 12 m from the player, is not seen
-before its driver is in it, for two and a half seconds at the most. Every ten seconds the guest's log says how many of the
+nothing when it is asked. A driver the title refuses is asked for again, another one after four tries whoever the host says it
+is, and one who fell out of the seat is put back unless a player stands at the car. Nobody is made for a wreck, nor for a car
+that has not all its parts yet, of which the title would read one that is not there. A car that was just made, more than 12 m
+from the player and a second and a half before the two meet, is not seen before its driver is in it, for two and a half seconds
+at the most. Every ten seconds the guest's log says how many of the
 cars that go have a driver, how far off, and why the title refused some (`crates/leonida-coop/leonida_drivers.rs`,
 `leonida_seats.rs`, `leonida_riders_net.rs`, `crates/leonida-mp/src/riders.rs`). A passenger here cannot be hurt: only the
 driver is told of as somebody a guest can harm.
+
+**What it costs**: all of this is done on the title's thread, and a picture waits for it. Every ten seconds the log of either
+PC has a line `the session's step takes ... ms of an update`: on average and at the worst, and how much of it is making the
+host's cars and people, who sits in the cars, moving them, and the rest (`crates/leonida-coop/leonida_costs.rs`). That the
+title makes characters itself, later in its update, is not in it. To see it without a second game in a full street:
+`test_player --heberge SECRET --scenario rue --modeles FILE` (`crates/leonida-mp/examples/test_player/crowd.rs`).
 
 **Blows, and who goes down by them**: each move of a player's fight is made again by the character that stands for them, by
 the title's own number of it, and so is each move of the host's people around the players, theirs when they are struck among
@@ -628,7 +655,8 @@ would leave nothing to try there either, with a shorter secret; it needs one mor
 
 Somebody who fails is made to wait, never shut out, and who is in is never counted: while secrets are tried from other
 addresses, a friend gets in and stays. Two limits to that: a friend behind the same public address as who tries (one
-home, some mobile networks) waits with them, up to half a minute; and hundreds of addresses at once can fill the queue
+home, some mobile networks) waits with them, up to half a minute, and then has the next try, before whoever failed more
+often than they did (`crates/leonida-invite/src/limits.rs`); and hundreds of addresses at once can fill the queue
 of the first tries, so that friends take several attempts to get in.
 
 **What it does not protect:**
