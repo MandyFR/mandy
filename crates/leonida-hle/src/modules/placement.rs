@@ -344,6 +344,45 @@ pub(crate) fn efficiency_processors() -> usize {
     })
 }
 
+/// The CPU sets of the efficiency cores the storage workers are given in play (`dstorage`,
+/// `LEONIDA_STORAGE_ECORES`): those of [`beside`] within the process's processors. None where there are none, or
+/// where the host has no CPU sets. Read once.
+fn storage_sets() -> Option<&'static [u32]> {
+    static SETS: OnceLock<Option<Vec<u32>>> = OnceLock::new();
+    SETS.get_or_init(|| {
+        let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+        let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
+        let (mut allowed, mut system) = (0usize, 0usize);
+        if get(process, &mut allowed, &mut system) == 0 {
+            return None;
+        }
+        let cores = beside(&classed_cores().ok()?, &third_level(u64::MAX), allowed as u64)?;
+        let sets = cpu_sets_of(cores).filter(|sets| sets.len() == cores.count_ones() as usize)?;
+        tracing::info!(efficiency_cores = listed(cores), "thread placement: the storage workers' in play (LEONIDA_STORAGE_ECORES)");
+        Some(sets)
+    })
+    .as_deref()
+}
+
+/// Of `cores` (class, processors) within `allowed`, a hybrid processor's efficiency cores that share a third-level
+/// cache (`caches`: size, processors) with its performance cores ([`slower_cores`]): those of a Core Ultra's system
+/// die share none, and are far slower. None with fewer than 4 of them.
+fn beside(cores: &[(u8, u64)], caches: &[(u64, u64)], allowed: u64) -> Option<u64> {
+    let near = slower_cores(cores, allowed)? & !low_power(cores, caches);
+    (near.count_ones() >= 4).then_some(near)
+}
+
+/// Whether [`storage_worker`] does anything here.
+pub(crate) fn has_storage_cores() -> bool {
+    storage_sets().is_some()
+}
+
+/// Has the calling storage worker prefer the efficiency cores (`slow`; CPU sets, no mask), or any core again.
+pub(crate) fn storage_worker(slow: bool) {
+    let Some(sets) = storage_sets() else { return };
+    select(current_thread(), if slow { sets } else { &[] });
+}
+
 /// `LEONIDA_PIPELINE_ECORES`: on unless `0`, `off` or `false`.
 fn ecores_on(value: Option<&str>) -> bool {
     !matches!(value.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("0" | "off" | "false"))
@@ -703,12 +742,13 @@ pub fn short_and_waited_for() {
     }
 }
 
-/// Gives `thread` the CPU sets `ids`.
+/// Gives `thread` the CPU sets `ids`, or with none of them its process's again.
 fn select(thread: *mut c_void, ids: &[u32]) {
     let Some(set) = crate::host::function("kernel32.dll", "SetThreadSelectedCpuSets") else { return };
     // SAFETY: the host exports it with this signature.
     let set: extern "system" fn(*mut c_void, *const u32, u32) -> i32 = unsafe { std::mem::transmute(set) };
-    if set(thread, ids.as_ptr(), ids.len() as u32) == 0 && BOUND_THREADS[2].fetch_add(1, Relaxed) == 0 {
+    let list = if ids.is_empty() { std::ptr::null() } else { ids.as_ptr() };
+    if set(thread, list, ids.len() as u32) == 0 && BOUND_THREADS[2].fetch_add(1, Relaxed) == 0 {
         tracing::warn!(
             error = %std::io::Error::last_os_error(),
             "thread placement: the host refused a thread's CPU sets; it runs where the host puts it"
@@ -1111,6 +1151,50 @@ mod tests {
         assert_eq!(fastest_of(&ultra, 0x3FC), None, "none of them the process's");
         assert_eq!(fastest_of(&[(0, 0b11), (0, 0b1100)], u64::MAX), None);
         assert_eq!(fastest_of(&[], u64::MAX), None);
+    }
+
+    /// The storage workers' cores: a Core Ultra 7 155H's eight efficiency cores, not the two of its system die, which
+    /// are of the same class under no cache of the others'.
+    #[test]
+    fn the_storage_workers_cores_are_the_efficiency_cores_beside_the_fast_ones() {
+        use super::beside;
+        let pairs = [0b11u64].into_iter().chain((0..5).map(|i| 0b11u64 << (10 + 2 * i))).map(|mask| (2u8, mask));
+        let ones = (2..10).chain(20..22).map(|i| (1u8, 1u64 << i));
+        let ultra: Vec<_> = pairs.chain(ones).collect();
+        let cache = [(24 << 20, 0xF_FFFFu64)];
+        assert_eq!(beside(&ultra, &cache, u64::MAX), Some(0x3FC));
+        assert_eq!(beside(&ultra, &cache, 0xF_FC3F), Some(0x3C), "within the process's");
+        assert_eq!(beside(&ultra, &cache, 0xF_FC1F), None, "three of them");
+        assert_eq!(beside(&[(0, 0b11), (0, 0b1100)], &cache, u64::MAX), None, "cores all alike");
+    }
+
+    /// On this processor, where it has such cores: a worker is given their CPU sets and runs on one of them, and has
+    /// none of its own after.
+    #[test]
+    fn a_storage_worker_runs_on_the_efficiency_cores_and_on_any_again() {
+        use super::{current_thread, has_storage_cores, on_a_slower_core, storage_sets, storage_worker};
+        if !has_storage_cores() {
+            return;
+        }
+        let get = crate::host::function("kernel32.dll", "GetThreadSelectedCpuSets").expect("a host with CPU sets");
+        // SAFETY: the host exports it with this signature.
+        let get: extern "system" fn(*mut c_void, *mut u32, u32, *mut u32) -> i32 = unsafe { std::mem::transmute(get) };
+        let own = move || {
+            let (mut sets, mut n) = ([0u32; 64], 0u32);
+            assert_ne!(get(current_thread(), sets.as_mut_ptr(), 64, &mut n), 0);
+            sets[..n as usize].to_vec()
+        };
+        std::thread::spawn(move || {
+            assert!(own().is_empty());
+            storage_worker(true);
+            assert_eq!(own(), storage_sets().unwrap());
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            assert_eq!(on_a_slower_core(), Some(true));
+            storage_worker(false);
+            assert!(own().is_empty());
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]
