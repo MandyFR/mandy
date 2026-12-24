@@ -131,6 +131,10 @@ pub struct Config {
     /// saved before the notice existed reads false.
     #[serde(rename = "savesOffered")]
     pub saves_offered: bool,
+    /// HDR was on in the launcher and off in F1 when the two became one setting ([`move_hdr`]): the window says that it is
+    /// off now, until that notice is closed.
+    #[serde(rename = "hdrLeftOff", skip_serializing_if = "std::ops::Not::not")]
+    pub hdr_left_off: bool,
     /// What choosing PS5 Pro replaced, kept by the window (`SettingsStore.setGraphicsPreset`) to put it back when
     /// another console is chosen; none while PS5 Pro is not on.
     #[serde(rename = "ps5ProReplaced", skip_serializing_if = "Option::is_none")]
@@ -162,6 +166,7 @@ impl Default for Config {
             install_dir: PathBuf::new(),
             data_dirs_used: Vec::new(),
             saves_offered: false,
+            hdr_left_off: false,
             ps5_pro_replaced: None,
             own_settings: None,
             news_seen: String::new(),
@@ -282,7 +287,7 @@ impl Config {
                     changed = true;
                 }
                 changed |= move_texture_sharpness(&bytes, &config.paths.data_dir);
-                changed |= move_hdr(&bytes, &config.paths.data_dir);
+                changed |= move_hdr(&bytes, &mut config);
                 changed |= move_skip_intro(&bytes, &config.paths.data_dir);
                 // A count an earlier launcher offered and the game never took: the nearest it takes.
                 let workers = config.launch.subrender_workers.clamp(*WORKERS.start(), *WORKERS.end());
@@ -583,10 +588,17 @@ fn move_texture_sharpness(saved: &[u8], data_dir: &Path) -> bool {
 const HDR: &str = "hdr";
 
 /// HDR was the launcher's own until 2.2.0 (`launch.hdr`, passed as LEONIDA_HDR, which held F1's row). Turned on there, it
-/// goes to the game's setting, as the sharpness above; "off" passed nothing, so there is nothing to say of it.
-fn move_hdr(saved: &[u8], data_dir: &Path) -> bool {
+/// goes to the game's setting, as the sharpness above; "off" passed nothing, so there is nothing to say of it. Off in F1,
+/// which the launcher's went over: F1's choice stays, the picture changes, and the window says it.
+fn move_hdr(saved: &[u8], config: &mut Config) -> bool {
     let old = serde_json::from_slice::<serde_json::Value>(settings::without_bom(saved)).unwrap_or_default();
-    old.pointer("/launch/hdr").and_then(|value| value.as_str()) == Some("on") && give_to_game(data_dir, HDR, "on")
+    let on = old.pointer("/launch/hdr").and_then(|value| value.as_str()) == Some("on");
+    let data = &config.paths.data_dir;
+    if !on || !give_to_game(data, HDR, "on") {
+        return false;
+    }
+    config.hdr_left_off = settings::load(data).is_ok_and(|now| now.get(HDR).is_some_and(|hdr| hdr == "off"));
+    true
 }
 
 /// Writes `key` in settings.ini unless it has a choice there already; false where it could not be settled.
@@ -958,6 +970,11 @@ mod tests {
             let config = Config::load(dir.path()).unwrap();
             assert_eq!(config.launch.console, "series-x");
             assert_eq!(hdr().as_deref(), after, "{old} over {before:?}");
+            // Said, at every start until the notice is closed, only where it was on and no longer is.
+            let left_off = old == "on" && after == Some("off");
+            assert_eq!(config.hdr_left_off, left_off, "{old} over {before:?}");
+            assert_eq!(Config::load(dir.path()).unwrap().hdr_left_off, left_off);
+            let config = Config { hdr_left_off: false, ..config };
             config.save(dir.path()).unwrap();
             assert!(!fs::read_to_string(&file).unwrap().contains("hdr"));
             // Turned off afterwards, it does not come back.

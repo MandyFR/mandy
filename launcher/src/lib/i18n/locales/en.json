@@ -2043,5 +2043,7 @@
   "report.several": "You already sent several, try again later",
   "report.title.crash": "Send the crash report",
   "report.title.manual": "Report a bug",
-  "download.offline": "No internet, or the site does not answer. Try again later."
+  "download.offline": "No internet, or the site does not answer. Try again later.",
+  "hdr.left_off.body": "It was on in the launcher and off in F1. The two have one setting now, and F1’s choice was kept. To turn it back on: Settings, Display.",
+  "hdr.left_off.title": "HDR is now off"
 }

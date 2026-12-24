@@ -2043,5 +2043,7 @@
   "report.several": "Sie haben schon mehrere gesendet, versuchen Sie es später erneut",
   "report.title.crash": "Absturzbericht senden",
   "report.title.manual": "Fehler melden",
-  "download.offline": "Kein Internet, oder die Seite antwortet nicht. Versuchen Sie es später noch einmal."
+  "download.offline": "Kein Internet, oder die Seite antwortet nicht. Versuchen Sie es später noch einmal.",
+  "hdr.left_off.body": "Es war im Launcher an und in F1 aus. Beide haben jetzt eine gemeinsame Einstellung, und die Wahl aus F1 gilt. Zum Einschalten: Einstellungen, Anzeige.",
+  "hdr.left_off.title": "HDR ist jetzt aus"
 }

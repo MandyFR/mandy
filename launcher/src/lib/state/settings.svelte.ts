@@ -491,6 +491,13 @@ export class SettingsStore {
     void this.#saveConfig()
   }
 
+  /** The notice that HDR is off now was closed or used: it is not shown again. */
+  markHdrSaid(): void {
+    if (!this.#config.hdrLeftOff) return
+    delete this.#config.hdrLeftOff
+    void this.#saveConfig()
+  }
+
   /** The start's saves notice was closed or used: saved with config.json, it is not shown again. */
   markSavesOffered(): void {
     if (this.#config.savesOffered) return

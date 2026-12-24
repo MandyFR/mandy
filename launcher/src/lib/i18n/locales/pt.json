@@ -2043,5 +2043,7 @@
   "report.several": "Você já enviou vários, tente mais tarde",
   "report.title.crash": "Enviar o relatório",
   "report.title.manual": "Relatar um bug",
-  "download.offline": "Sem internet, ou o site não responde. Tente mais tarde."
+  "download.offline": "Sem internet, ou o site não responde. Tente mais tarde.",
+  "hdr.left_off.body": "Estava ligado no launcher e desligado no F1. Agora há uma só opção para os dois, e a escolha do F1 foi mantida. Para ligar de novo: Configurações, Tela.",
+  "hdr.left_off.title": "O HDR agora está desligado"
 }

@@ -3,9 +3,11 @@
 //!
 //! 1. A note ([`NOTE`]) lists the files. Each new one is written beside its place (`<name>.new`) and is on the disk: a full
 //!    disk or a protected folder stops here, with nothing changed.
-//! 2. Each old file gets a second name (`<name>.old`) and the new one takes its place, in one step: the launcher's own is
-//!    never missing, whatever the moment of a cut. One that cannot, held open by another program, puts back those before
-//!    it.
+//! 2. Each old file gets a second name (`<name>.old`) and the new one takes its place, in one step: the name is there at
+//!    every moment. Not everywhere: on a disk without second names (exFAT), for a read-only file and for one refused for
+//!    longer than a second ([`ONE_STEP_TRIES`]), the old one is moved away first, and the name is missing between the two
+//!    steps. A cut right there leaves the launcher as its `.old`, for the player to give it its name back. A file that
+//!    stays held open by another program puts back those before it.
 //! 3. The note goes: the new files are in. The `.old` go after it, one still in use at the next start.
 //!
 //! A power cut or a process ended in between leaves the note: [`recover`], at the launcher's next start, ends the work when
@@ -389,8 +391,8 @@ mod tests {
         }
     }
 
-    /// A launcher that runs is replaced, and its name is there at every moment: a player without it has nothing left to
-    /// repair Mandy with.
+    /// A launcher that runs is replaced in one step, on a disk with second names, and its name is there at every moment: a
+    /// player without it has nothing left to repair Mandy with.
     #[cfg(windows)]
     #[test]
     fn the_launcher_is_never_missing_while_it_is_replaced() {

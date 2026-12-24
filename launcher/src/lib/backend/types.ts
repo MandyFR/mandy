@@ -110,6 +110,8 @@ export interface Config {
    * without it reads false.
    */
   savesOffered?: boolean
+  /** HDR was on in the launcher and off in F1 when the two became one setting: said until the notice is closed. */
+  hdrLeftOff?: boolean
   /**
    * What choosing PS5 Pro replaced, by key (a settings.ini key, or `dlssPreset`): the values before and the ones it wrote.
    * Absent while it is not on.

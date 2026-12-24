@@ -2043,5 +2043,7 @@
   "report.several": "Tu en as déjà envoyé plusieurs, réessaie plus tard",
   "report.title.crash": "Envoyer le rapport",
   "report.title.manual": "Signaler un bug",
-  "download.offline": "Pas d’internet, ou le site ne répond pas. Réessaie plus tard."
+  "download.offline": "Pas d’internet, ou le site ne répond pas. Réessaie plus tard.",
+  "hdr.left_off.body": "Il était activé dans le launcher et coupé dans F1. Il n’y a plus qu’un réglage pour les deux, et le choix de F1 a été gardé. Pour le remettre : Réglages, Affichage.",
+  "hdr.left_off.title": "Le HDR est maintenant coupé"
 }

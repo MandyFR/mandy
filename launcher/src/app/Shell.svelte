@@ -2,6 +2,7 @@
   import { untrack } from 'svelte'
   import type { SettingsTabId } from '../lib/settings/layout'
   import { provideNavigate, provideStores } from '../lib/state/context'
+  import { sayHdrLeftOff } from '../lib/state/hdrLeftOff'
   import { offerSaves } from '../lib/state/savesOffer'
   import { takeFirstSetupVisit } from '../lib/state/setupSeen'
   import type { Stores } from '../lib/state/stores'
@@ -96,6 +97,20 @@
         open: () => navigate('setup'),
       })
     })
+  })
+
+  // HDR that the change of 2.2.0 left off is said once the intro is over.
+  let hdrSaid = false
+  $effect(() => {
+    if (hdrSaid || introing) return
+    hdrSaid = true
+    untrack(() =>
+      sayHdrLeftOff({
+        settings: stores.settings,
+        notices: stores.notices,
+        open: () => navigate('settings', 'display'),
+      }),
+    )
   })
 
   // The start after an install removes the old copy (or says what to delete by hand).

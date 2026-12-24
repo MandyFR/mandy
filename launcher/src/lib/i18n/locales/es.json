@@ -2043,5 +2043,7 @@
   "report.several": "Ya has enviado varios, inténtalo más tarde",
   "report.title.crash": "Enviar el informe",
   "report.title.manual": "Informar de un error",
-  "download.offline": "Sin internet, o el sitio no responde. Inténtalo más tarde."
+  "download.offline": "Sin internet, o el sitio no responde. Inténtalo más tarde.",
+  "hdr.left_off.body": "Estaba activado en el launcher y desactivado en F1. Ahora hay un solo ajuste para los dos y se ha conservado el de F1. Para volver a activarlo: Ajustes, Pantalla.",
+  "hdr.left_off.title": "El HDR está ahora desactivado"
 }
