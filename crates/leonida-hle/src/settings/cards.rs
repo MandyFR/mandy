@@ -478,7 +478,7 @@ fn mouse_on(s: &mut State, act: MouseAct, hit: Option<Hit>, spot: Option<Spot>) 
                         look::set_to(s, Item::Layout, value);
                     } else {
                         s.menu.look.choosing = Some(value);
-                        s.menu.note = Some(leonida_core::i18n::text("look.layout.again").to_owned());
+                        s.menu.note = Some(leonida_core::i18n::format("look.layout.again", &[&look::confirm_key(s)]));
                     }
                 }
                 // Windows asks the player for a size of the shader heap: the same. (Not by a double click.)
@@ -2148,7 +2148,8 @@ pub(super) mod tests {
         }
     }
 
-    /// Writes every page of the menu but the Online one, a screenful after the other, as the player sees them in the
+    /// Writes every page of the menu but the Online one, a screenful after the other (with `LEONIDA_F1_SHOTS_OPEN` set, the
+    /// rows that open others open), as the player sees them in the
     /// running game, in French and English, on a 1920 x 1080 and a 1280 x 720 output, with the mouse and with the pad, as
     /// PNGs into the folder `LEONIDA_F1_SHOTS` names (with a prefix from `LEONIDA_F1_SHOTS_TAG`):
     /// `cargo test -p leonida-hle --lib page_previews -- --ignored`, alone (it changes the language).
@@ -2171,6 +2172,9 @@ pub(super) mod tests {
             leonida_core::i18n::set_language(Some(lang));
             let mut s = sampled();
             s.live = true;
+            if std::env::var_os("LEONIDA_F1_SHOTS_OPEN").is_some() {
+                look::open_all(&mut s);
+            }
             for tab in 0..look::tabs(&s).len() {
                 let name = look::tabs(&s)[tab].name;
                 if name == super::super::online::TAB {
@@ -2206,6 +2210,55 @@ pub(super) mod tests {
                 }
             }
         }
+    }
+
+    /// What the menu says at its foot, but for the errors of Windows and the names of files and keys.
+    fn notes(s: &State) -> Vec<String> {
+        use leonida_core::i18n::format;
+        let plain = [
+            "look.console.cli", "look.heap.asking", "look.idle.card", "look.key.cancelled", "look.key.function_only",
+            "look.key.never_none", "look.moment.distance", "look.moment.remade", "look.moment.textures",
+            "look.preset.performance.applied", "look.preset.performance.fixed", "look.preset.performance.no_backup",
+            "look.preset.performance.restored", "look.restart.again", "look.restart.failed", "look.start.fixed",
+            "look.style_reset.again", "look.style_reset.done", "share.cancelled", "share.choose", "share.dialog_busy",
+        ];
+        let mut out: Vec<String> = plain.iter().map(|key| leonida_core::i18n::text(key).to_owned()).collect();
+        out.push(format("look.heap.again", &[&"2048 MB"]));
+        out.push(format("look.key.press", &[&look::back_key(s)]));
+        out.push(format("look.key.taken", &[&"F10"]));
+        out.push(format("look.key_reset.again", &[&look::confirm_key(s)]));
+        out.push(format("look.layout.again", &[&look::confirm_key(s)]));
+        out.push(format("look.waiting.many", &[&12]));
+        out.push(format("menu.note.fixed_by_env", &[&"LEONIDA_FRAME_GENERATION"]));
+        out.push(format("recommend.applied", &[&12]));
+        out.push(format("share.imported", &[&120, &12, &3]));
+        out
+    }
+
+    /// With a pad in hand its buttons are named, by the card and at the foot; with the keyboard, its keys.
+    #[test]
+    fn the_words_name_the_buttons_of_the_pad_in_hand() {
+        let mut s = state(None);
+        let tab = look::tabs(&s).iter().position(|t| look::rows(t).contains(&Item::KeyReset)).unwrap();
+        let rows = look::rows(&look::tabs(&s)[tab]);
+        let reset = rows.iter().position(|i| *i == Item::KeyReset).unwrap();
+        let key = |s: &State| rows.iter().position(|i| matches!(i, Item::Bind(_)) && look::label(s, *i) == t("look.key.jump")).unwrap();
+        fn t(key: &str) -> &'static str {
+            leonida_core::i18n::lookup(key).unwrap()
+        }
+        for (pad, enter, esc) in [(false, t("look.key.enter"), t("look.key.escape")), (true, "A", "B")] {
+            s.menu.look.pad = pad;
+            let row = key(&s);
+            look::select(&mut s, tab, row);
+            assert_eq!(look::view(&s).detail.unwrap().text, leonida_core::i18n::format("look.key.about", &[&enter]));
+            menu::start_rebind(&mut s, 0);
+            assert_eq!(s.menu.note, Some(leonida_core::i18n::format("look.key.press", &[&esc])));
+            s.menu.rebind = None;
+            look::select(&mut s, tab, reset);
+            look::act_on(&mut s, menu::CONFIRM);
+            assert_eq!(s.menu.note, Some(leonida_core::i18n::format("look.key_reset.again", &[&enter])));
+        }
+        crate::modules::gameinput::mouse::set_capturing_rebind(false);
     }
 
     /// Every heading, name, quiet word and sentence of the menu is whole in every language, none cut to its room, with every
@@ -2296,21 +2349,19 @@ pub(super) mod tests {
                 let long = said.into_iter().filter(|(text, wide, most)| leonida_menu::style::wrap(hint, text, *wide).len() > *most);
                 cut.extend(long.map(|(text, ..)| format!("{lang} card: {text}")));
             }
-            // What the foot says before a second press, beside its keys and its button.
+            // What the foot says, beside its keys (or the pad's buttons) and its button.
             s.menu.heap.tell(extra::HeapTold::default());
-            let t = |key: &str| leonida_core::i18n::text(key).to_owned();
-            let heap = leonida_core::i18n::format("look.heap.again", &[&"2048 MB"]);
-            for note in [heap, t("look.restart.again"), t("look.key_reset.again"), t("look.style_reset.again")] {
-                s.menu.note = Some(note.clone());
-                let v = menu_view(&s);
-                for text in texts(&v, leonida_core::i18n::lookup) {
+            for pad in [false, true] {
+                s.menu.look.pad = pad;
+                let (v, notes) = (menu_view(&s), notes(&s));
+                for text in texts(&v, leonida_core::i18n::lookup).into_iter().chain(notes.iter().map(String::as_str)) {
                     fonts.want(text);
                 }
                 let (_, foot, _) = leonida_menu::settings::paint_scaled(&v, scale, &mut fonts);
                 let hint = fonts.atlas(Face::Body, px(size::HINT_PX));
-                if hint.measure(&note) as f32 > foot.buttons_left - foot.hints_end - 20.0 * scale {
-                    cut.push(format!("{lang} foot: {note}"));
-                }
+                let room = foot.buttons_left - foot.hints_end - 20.0 * scale;
+                let long = notes.into_iter().filter(|note| hint.measure(note) as f32 > room);
+                cut.extend(long.map(|note| format!("{lang} foot{}: {note}", if pad { ", pad" } else { "" })));
             }
         }
         cut.sort_unstable();
@@ -2360,6 +2411,21 @@ pub(super) mod tests {
             shot(&s, "budget");
             super::super::extra::A_CARDS.store(0, std::sync::atomic::Ordering::Relaxed);
             super::super::menu::set_value(&mut s, "stream_budget", None);
+            // The shader heap, on that row: a size lit with a pad in hand, then how the asking stands.
+            s.menu.look.pad = true;
+            look::act_on(&mut s, menu::RIGHT);
+            shot(&s, "heap-lit");
+            look::act_on(&mut s, menu::BACK);
+            s.menu.look.pad = false;
+            for (told, name) in [
+                (extra::HeapTold { waiting: Some(1024), ..Default::default() }, "heap-asking"),
+                (extra::HeapTold { last: Some(extra::Answer::Refused), ..Default::default() }, "heap-refused"),
+                (extra::HeapTold { set: Some(1024), ..Default::default() }, "heap-set"),
+            ] {
+                s.menu.heap.tell(told);
+                shot(&s, name);
+            }
+            s.menu.heap.tell(extra::HeapTold::default());
             for (key, to, name) in [
                 ("upscaler_mode", 4, "changed-mode"), ("texture_detail", 0, "changed-textures"),
                 ("object_detail_distance", 5, "changed-distance"), ("texture_sharpness", 2, "changed-waits"),

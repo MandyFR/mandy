@@ -20,6 +20,11 @@ fn say_with(say: Say, key: &str, value: &str) -> String {
     say(key).replace("{0}", value)
 }
 
+/// A figure to one decimal, with the sign the language has before it.
+fn tenths(say: Say, figure: f64) -> String {
+    format!("{figure:.1}").replace('.', say("cards.decimal"))
+}
+
 /// What F3 shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Level {
@@ -668,7 +673,7 @@ fn parts(data: &PanelData, say: Say) -> Vec<Part> {
     out.push(Part::Rule);
     out.push(row(
         say("f3.frame_time"),
-        say_with(say, "f3.ms", &format!("{:.1}", 1e3 / data.fps.max(0.1))),
+        say_with(say, "f3.ms", &tenths(say, f64::from(1e3 / data.fps.max(0.1)))),
         say_with(say, "f3.longest", &format!("{longest:.0}")),
     ));
     // (Of the frames rendered, and said so where others are shown between them.)
@@ -682,17 +687,17 @@ fn parts(data: &PanelData, say: Say) -> Vec<Part> {
     out.push(Part::Rule);
     let gb = |mb: u64| mb as f64 / 1024.0;
     if let Some((used, budget)) = data.vram.filter(|v| v.1 > 0) {
-        let of = format!("/ {:.1} {}", gb(budget), say("cards.gb"));
-        out.push(row(say("cards.video_memory"), format!("{:.1}", gb(used)), of));
+        let of = format!("/ {} {}", tenths(say, gb(budget)), say("cards.gb"));
+        out.push(row(say("cards.video_memory"), tenths(say, gb(used)), of));
         out.push(Part::Bar(used as f32 / budget as f32));
     }
     if let Some(ram) = data.ram.filter(|r| r.total > 0) {
         let full = 1.0 - ram.free as f32 / ram.total as f32;
         if ink::memory(full) == ink::CREAM {
             let of = format!("/ {:.0} {}", gb(ram.total), say("cards.gb"));
-            out.push(row(say("f3.ram"), format!("{:.1}", gb(ram.game)), of));
+            out.push(row(say("f3.ram"), tenths(say, gb(ram.game)), of));
         } else {
-            let left = format!("{:.1} {}", gb(ram.free), say("cards.gb"));
+            let left = format!("{} {}", tenths(say, gb(ram.free)), say("cards.gb"));
             out.push(wrong(say("f3.ram"), say_with(say, "f3.left", &left)));
             out.push(Part::Bar(full));
         }
@@ -882,9 +887,9 @@ mod tests {
             version: Some(v),
         }
     }
-    /// The keys themselves for words.
+    /// The keys themselves for words, in a language that writes "6,4".
     fn keys(key: &str) -> &str {
-        key
+        if key == "cards.decimal" { "," } else { key }
     }
     fn making(up: Up, running: FgRun, off: Option<FgOff>) -> Making {
         Making { up, mode: None, neural: None, reconstruction: None, fg: Fg { running, off } }
@@ -1150,8 +1155,8 @@ mod tests {
     #[test]
     fn the_panel_gives_the_figures_it_has() {
         let data = full();
-        assert_eq!(row(&data, "cards.video_memory"), Some(("6.4 / 7.0 cards.gb".into(), ink::TEXT)));
-        assert_eq!(row(&data, "f3.ram"), Some(("13.4 / 32 cards.gb".into(), ink::TEXT)));
+        assert_eq!(row(&data, "cards.video_memory"), Some(("6,4 / 7,0 cards.gb".into(), ink::TEXT)));
+        assert_eq!(row(&data, "f3.ram"), Some(("13,4 / 32 cards.gb".into(), ink::TEXT)));
         let sizes = "1706\u{d7}960 \u{2192} 2560\u{d7}1440";
         assert_eq!(row(&data, "setting.resolution.label"), Some((sizes.into(), ink::TEXT)));
         assert_eq!(row(&data, "DLSS 4"), Some(("menu.choice.quality".into(), ink::TEXT)));

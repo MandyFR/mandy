@@ -1061,7 +1061,7 @@ pub(super) fn kept(s: &State, i: usize) -> String {
 
 /// The name of what [`kept`] said.
 pub(super) fn name_of_kept(i: usize, kept: &str) -> String {
-    STARTS[i].values.iter().find(|(v, _)| *v == kept).map_or(kept, |v| name(v.1)).to_owned()
+    super::choices::figure(STARTS[i].values.iter().find(|(v, _)| *v == kept).map_or(kept, |v| name(v.1)).to_owned())
 }
 
 /// The memory budget a start option asks for, in MB, whoever set it; none where it asks for none.
@@ -1114,7 +1114,7 @@ pub(super) fn fixed_text(i: usize) -> Option<String> {
     let o = &STARTS[i];
     let first = o.first.filter(|_| o.store == Store::Menu && fixed(i))?;
     let said = if first.starts_with("--") { given(first, std::env::args())? } else { std::env::var(first).ok()? };
-    Some(text_of(o, said.trim()))
+    Some(super::choices::figure(text_of(o, said.trim())))
 }
 
 /// The value of `option` on a command line (`--option=value` or `--option value`).

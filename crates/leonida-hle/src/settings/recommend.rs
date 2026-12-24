@@ -893,7 +893,7 @@ fn shown(place: Place, key: &str, value: &str) -> String {
             .and_then(|def| Some((def, super::parse(def, value)?)))
         {
             Some((_, None)) => default(),
-            Some((def, Some(i))) => super::display_choice(def.target, def.choices[i].text),
+            Some((def, Some(i))) => super::choices::figure(super::display_choice(def.target, def.choices[i].text)),
             None => value.to_owned(),
         },
     }

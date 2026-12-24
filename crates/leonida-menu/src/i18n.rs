@@ -143,6 +143,8 @@ pub const WORDS: &[(&str, &str)] = &[
     ("cards.choose_change", "Choose \u{b7} change"),
     ("cards.close", "Close"),
     ("cards.confirm", "Confirm"),
+    // (Before a figure's decimals.)
+    ("cards.decimal", "."),
     ("cards.gb", "GB"),
     ("cards.no_figures", "No figures yet"),
     ("cards.page", "Page"),

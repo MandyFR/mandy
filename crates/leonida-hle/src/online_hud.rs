@@ -242,7 +242,7 @@ fn distance(metres: f32) -> String {
     } else if m < 995.0 {
         format!("{} m", (m / 10.0).round() as u32 * 10)
     } else {
-        format!("{:.1} km", m / 1000.0)
+        leonida_core::i18n::decimal(&format!("{:.1} km", m / 1000.0))
     }
 }
 

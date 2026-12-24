@@ -355,9 +355,10 @@ pub fn exposure_status() -> String {
     if ev.abs() <= 1e-4 {
         String::new()
     } else {
-        let sign_ev = format!("{ev:+.2}");
-        let mul = format!("{:.2}", ev.exp2());
-        leonida_core::i18n::format("status.exposure_active", &[&sign_ev, &mul])
+        use leonida_core::i18n::{decimal, format};
+        let sign_ev = decimal(&format!("{ev:+.2}"));
+        let mul = decimal(&format!("{:.2}", ev.exp2()));
+        format("status.exposure_active", &[&sign_ev, &mul])
     }
 }
 

@@ -965,7 +965,8 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     let list = rows(&tabs[tab]);
     let at = s.menu.look.row[tab].min(list.len().saturating_sub(1));
     let armed = s.menu.note.as_deref() == Some(t("look.restart.again"));
-    let key_reset_armed = s.menu.note.as_deref() == Some(t("look.key_reset.again"));
+    let key_reset_again = leonida_core::i18n::format("look.key_reset.again", &[&confirm_key(s)]);
+    let key_reset_armed = s.menu.note.as_deref() == Some(key_reset_again.as_str());
     let look_reset_armed = s.menu.note.as_deref() == Some(t("look.style_reset.again"));
     s.menu.note = None;
     // Reset the tab? Yes or no, nothing else.
@@ -1072,7 +1073,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     if key_reset_armed {
                         reset_keys(s);
                     } else {
-                        s.menu.note = Some(t("look.key_reset.again").to_owned());
+                        s.menu.note = Some(key_reset_again);
                     }
                 }
             }
@@ -1199,6 +1200,15 @@ pub(super) fn action(s: &State, item: Item) -> Option<String> {
     })
 }
 
+/// What confirms and what goes back, as the foot of the menu shows them: the pad's buttons while one is in hand.
+pub(super) fn confirm_key(s: &State) -> &'static str {
+    if s.menu.look.pad { "A" } else { t("look.key.enter") }
+}
+
+pub(super) fn back_key(s: &State) -> &'static str {
+    if s.menu.look.pad { "B" } else { t("look.key.escape") }
+}
+
 /// What a row does, in a plain sentence or two.
 fn about(s: &State, item: Item) -> String {
     let key = match item {
@@ -1224,7 +1234,7 @@ fn about(s: &State, item: Item) -> String {
         Item::KeyReset => "look.key_reset.about",
         Item::Bind(c) if mouse::always_has_a_key(mouse::CONTROLS[c].key) => "look.key.menu_key_about",
         Item::Bind(c) if mouse::is_function_key(mouse::CONTROLS[c].key) => "look.key.function_about",
-        Item::Bind(_) => "look.key.about",
+        Item::Bind(_) => return leonida_core::i18n::format("look.key.about", &[&confirm_key(s)]),
     };
     t(key).to_owned()
 }

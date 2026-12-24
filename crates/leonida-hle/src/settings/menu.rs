@@ -744,7 +744,7 @@ pub(super) fn start_rebind(s: &mut State, control: usize) {
         wait_release: Some(Instant::now() + SWALLOW_MAX),
         modifier: None,
     });
-    s.menu.note = Some(leonida_core::i18n::text("look.key.press").to_owned());
+    s.menu.note = Some(leonida_core::i18n::format("look.key.press", &[&super::look::back_key(s)]));
 }
 
 /// The key `vk` bound to `control`: Escape leaves it as it was, Delete
@@ -824,12 +824,10 @@ pub(super) fn change_all(s: &mut State, to: &[(usize, Pick)]) {
         if opt.wanted == to {
             continue;
         }
-        // Neural rendering is not turned on where it cannot run: why, instead.
-        if to.is_some()
-            && neural_on(opt.def) == to
-            && let Some(why) = leonida_gpu::dlssnr::missing()
-        {
-            s.menu.note = Some(why.to_owned());
+        // Neural rendering is not turned on where it cannot run. (Why is a long story, which its card tells: the foot
+        // has room for a short one.)
+        if to.is_some() && neural_on(opt.def) == to && leonida_gpu::dlssnr::missing().is_some() {
+            s.menu.note = Some(leonida_core::i18n::text("look.idle.card").to_owned());
             continue;
         }
         changed.push((o, to, opt.text(opt.wanted)));
