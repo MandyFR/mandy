@@ -62,8 +62,6 @@ pub struct LaunchOptions {
     pub game_display: String,
     /// That display's own name, to show while it is not connected.
     pub game_display_name: String,
-    /// "off" (the game's default: nothing passed) or "on": LEONIDA_HDR=1.
-    pub hdr: String,
     /// Mandy's advanced options: LEONIDA_* variables as NAME=value, separated by ; or new lines, passed last at
     /// PLAY (they win over the launcher's own).
     pub advanced: String,
@@ -84,7 +82,6 @@ impl Default for LaunchOptions {
             display_mode: DEFAULT.into(),
             game_display: crate::displays::LAST.into(),
             game_display_name: String::new(),
-            hdr: "off".into(),
             advanced: String::new(),
         }
     }
@@ -284,12 +281,8 @@ impl Config {
                     config.language.clear();
                     changed = true;
                 }
-                // "Game default", a choice until 2.1.0, was the same as "off" in the game.
-                if config.launch.hdr == DEFAULT {
-                    config.launch.hdr = "off".into();
-                    changed = true;
-                }
                 changed |= move_texture_sharpness(&bytes, &config.paths.data_dir);
+                changed |= move_hdr(&bytes, &config.paths.data_dir);
                 changed |= move_skip_intro(&bytes, &config.paths.data_dir);
                 // A count an earlier launcher offered and the game never took: the nearest it takes.
                 let workers = config.launch.subrender_workers.clamp(*WORKERS.start(), *WORKERS.end());
@@ -382,10 +375,6 @@ impl Config {
         ensure!(
             matches!(options.display_mode.as_str(), "default" | "borderless" | "windowed"),
             "Choose a display mode"
-        );
-        ensure!(
-            matches!(options.hdr.as_str(), "off" | "on"),
-            "Choose an HDR mode"
         );
         ensure!(
             WORKERS.contains(&options.subrender_workers),
@@ -587,13 +576,26 @@ fn move_texture_sharpness(saved: &[u8], data_dir: &Path) -> bool {
         Some("auto-soft") => "soft",
         _ => return false,
     };
-    if data_dir.as_os_str().is_empty() {
-        return false;
-    }
-    settings::load(data_dir).is_ok_and(|now| {
-        now.contains_key(TEXTURE_SHARPNESS)
-            || settings::save(data_dir, &settings::Values::from([(TEXTURE_SHARPNESS.into(), value.into())])).is_ok()
-    })
+    give_to_game(data_dir, TEXTURE_SHARPNESS, value)
+}
+
+/// The game's own HDR in settings.ini, which SETTINGS and the game's F1 menu share.
+const HDR: &str = "hdr";
+
+/// HDR was the launcher's own until 2.2.0 (`launch.hdr`, passed as LEONIDA_HDR, which held F1's row). Turned on there, it
+/// goes to the game's setting, as the sharpness above; "off" passed nothing, so there is nothing to say of it.
+fn move_hdr(saved: &[u8], data_dir: &Path) -> bool {
+    let old = serde_json::from_slice::<serde_json::Value>(settings::without_bom(saved)).unwrap_or_default();
+    old.pointer("/launch/hdr").and_then(|value| value.as_str()) == Some("on") && give_to_game(data_dir, HDR, "on")
+}
+
+/// Writes `key` in settings.ini unless it has a choice there already; false where it could not be settled.
+fn give_to_game(data_dir: &Path, key: &str, value: &str) -> bool {
+    !data_dir.as_os_str().is_empty()
+        && settings::load(data_dir).is_ok_and(|now| {
+            now.contains_key(key)
+                || settings::save(data_dir, &settings::Values::from([(key.to_owned(), value.to_owned())])).is_ok()
+        })
 }
 
 /// "Skip intro movies" was the launcher's own until 2.2.0 (`launch.skipIntro`). Turned on there, it goes to the option the
@@ -928,6 +930,43 @@ mod tests {
         }
     }
 
+    /// The launcher's own HDR (until 2.2.0), turned on, goes to the game's setting of that name once, never over a choice
+    /// made in F1; "off" and the "Game default" of before 2.1.0 passed nothing and leave F1's choice as it is.
+    #[test]
+    fn the_launchers_own_hdr_goes_to_the_games_setting_once() {
+        for (old, before, after) in [
+            ("on", None, Some("on")),
+            ("on", Some("hdr = off\r\n"), Some("off")),
+            ("on", Some("hdr = default\r\n"), Some("on")),
+            ("off", None, None),
+            ("off", Some("hdr = on\r\n"), Some("on")),
+            ("default", None, None),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path().join("data");
+            let file = dir.path().join("launcher-config.json");
+            let ini = settings::path(&data);
+            fs::create_dir_all(ini.parent().unwrap()).unwrap();
+            if let Some(text) = before {
+                fs::write(&ini, text).unwrap();
+            }
+            let launch = serde_json::json!({ "console": "series-x", "hdr": old });
+            let saved = serde_json::json!({ "paths": { "dataDir": &data }, "launch": launch });
+            fs::write(&file, serde_json::to_vec(&saved).unwrap()).unwrap();
+            let hdr = || settings::load(&data).unwrap().get(HDR).cloned();
+
+            let config = Config::load(dir.path()).unwrap();
+            assert_eq!(config.launch.console, "series-x");
+            assert_eq!(hdr().as_deref(), after, "{old} over {before:?}");
+            config.save(dir.path()).unwrap();
+            assert!(!fs::read_to_string(&file).unwrap().contains("hdr"));
+            // Turned off afterwards, it does not come back.
+            settings::save(&data, &settings::Values::from([(HDR.into(), DEFAULT.into())])).unwrap();
+            Config::load(dir.path()).unwrap();
+            assert_eq!(hdr(), None, "{old}");
+        }
+    }
+
     /// Without a data folder there is nowhere to put it: the config loads all the same.
     #[test]
     fn an_old_texture_sharpness_without_a_data_folder_is_left_out() {
@@ -944,12 +983,11 @@ mod tests {
         let path = dir.path().join("launcher-config.json");
         let dead = r#""ultimateEdition": true, "viceCityPack": true, "dlssInt8": "m-int8", "rt": "off", "mipBias": -0.5, "ultrawide": true"#;
         for (saved, workers) in [(12, 8), (3, 5), (6, 6)] {
-            let launch = format!(r#"{{"launch": {{"console": "series-x", "hdr": "default", "subrenderWorkers": {saved}, {dead}}}}}"#);
+            let launch = format!(r#"{{"launch": {{"console": "series-x", "subrenderWorkers": {saved}, {dead}}}}}"#);
             fs::write(&path, launch).unwrap();
             let config = Config::load(dir.path()).unwrap();
             assert_eq!(config.launch.console, "series-x");
             assert_eq!(config.launch.subrender_workers, workers, "{saved}");
-            assert_eq!(config.launch.hdr, "off", "Game default was off in the game");
             config.save(dir.path()).unwrap();
             let text = fs::read_to_string(&path).unwrap();
             for key in ["ultimateEdition", "viceCityPack", "dlssInt8", "\"rt\"", "mipBias", "ultrawide"] {
@@ -976,28 +1014,19 @@ mod tests {
     }
 
     #[test]
-    fn display_mode_and_hdr_read_as_the_games_default_when_missing_and_validate_their_choices() {
-        // A config saved before the two rows existed.
+    fn display_mode_reads_as_the_games_default_when_missing_and_validates_its_choices() {
+        // A config saved before the row existed.
         let mut config: Config =
             serde_json::from_str(r#"{"launch": {"console": "series-x"}}"#).unwrap();
         assert_eq!(config.launch.display_mode, "default");
-        assert_eq!(config.launch.hdr, "off");
         let json = serde_json::to_value(&config.launch).unwrap();
         assert_eq!(json["displayMode"], "default");
-        assert_eq!(json["hdr"], "off");
         for mode in ["default", "borderless", "windowed"] {
             config.launch.display_mode = mode.into();
             config.validate().unwrap();
         }
         config.launch.display_mode = "fullscreen".into();
         assert_eq!(config.validate().unwrap_err().to_string(), "Choose a display mode");
-        config.launch.display_mode = "default".into();
-        for hdr in ["off", "on"] {
-            config.launch.hdr = hdr.into();
-            config.validate().unwrap();
-        }
-        config.launch.hdr = "1".into();
-        assert_eq!(config.validate().unwrap_err().to_string(), "Choose an HDR mode");
     }
 
     /// The first start takes the console profile from the card's memory (Series X from 11 GB, Series S below it or

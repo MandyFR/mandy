@@ -17,7 +17,6 @@ const launch: LaunchOptions = {
   displayMode: 'default',
   gameDisplay: 'last',
   gameDisplayName: '',
-  hdr: 'off',
   advanced: '',
 }
 
@@ -138,34 +137,34 @@ describe('the starting state', () => {
     b.config.theme.preset = 'obsidian'
     expect(new SettingsStore({ commands: setup().commands as never }, b).theme).toBe('ocean')
   })
-  test('a config saved before Display mode and HDR reads them at their defaults, and the next write carries them', async () => {
+  test('a config saved before Display mode reads it at its default, and the next write carries it', async () => {
     const { commands } = setup()
     const b = boot()
     const older = b.config.launch as Partial<LaunchOptions>
     delete older.displayMode
-    delete older.hdr
     const store = new SettingsStore({ commands: commands as never }, b)
     expect(store.config.launch.displayMode).toBe('default')
-    expect(store.config.launch.hdr).toBe('off')
     expect(store.modifiedCount('display')).toBe(0)
     store.setLaunch('dlssPreset', 'K')
     await store.flush()
     const saved = commands.saveConfig.mock.calls[0]![0] as Config
-    expect(saved.launch).toMatchObject({ displayMode: 'default', hdr: 'off', dlssPreset: 'K' })
+    expect(saved.launch).toMatchObject({ displayMode: 'default', dlssPreset: 'K' })
   })
 })
 
 describe('Display mode and HDR', () => {
-  test('a choice is a launch option saved with config.json, and counts as a change of Display', async () => {
+  test('one is a launch option saved with config.json, the other a setting of settings.ini; both count as changes of Display', async () => {
     const { store, commands } = setup()
     store.setLaunch('displayMode', 'windowed')
-    store.setLaunch('hdr', 'on')
+    store.setValue('hdr', 'on')
     await store.flush()
     const saved = commands.saveConfig.mock.calls.at(-1)![0] as Config
-    expect(saved.launch).toMatchObject({ displayMode: 'windowed', hdr: 'on' })
+    expect(saved.launch.displayMode).toBe('windowed')
+    expect(store.values.hdr).toBe('on')
     expect(store.modifiedCount('display')).toBe(2)
     await store.resetTab('display')
-    expect(store.config.launch).toMatchObject({ displayMode: 'default', hdr: 'off' })
+    expect(store.config.launch.displayMode).toBe('default')
+    expect(store.modifiedCount('display')).toBe(0)
   })
 })
 
@@ -436,7 +435,7 @@ describe('setLaunch', () => {
     })
     const { store } = setup({ saveConfig })
     store.setLaunch('console', 'series-x')
-    store.setLaunch('hdr', 'on')
+    store.setLaunch('displayMode', 'windowed')
     await vi.advanceTimersByTimeAsync(0)
     expect(saveConfig).toHaveBeenCalledTimes(1)
     expect(store.saving).toBe(true)
@@ -444,8 +443,8 @@ describe('setLaunch', () => {
     await store.flush()
     expect(saveConfig).toHaveBeenCalledTimes(2)
     expect(max).toBe(1)
-    expect(calls[1]).toMatchObject({ console: 'series-x', hdr: 'on' })
-    expect(store.config.launch).toMatchObject({ console: 'series-x', hdr: 'on' })
+    expect(calls[1]).toMatchObject({ console: 'series-x', displayMode: 'windowed' })
+    expect(store.config.launch).toMatchObject({ console: 'series-x', displayMode: 'windowed' })
     expect(store.saving).toBe(false)
   })
   test('a failed save sets the error and the next one still runs', async () => {

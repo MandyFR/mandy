@@ -80,8 +80,6 @@ export interface LaunchOptions {
   gameDisplay: string
   /** That display's own name, to show while it is not connected. */
   gameDisplayName: string
-  /** `off` (the game's default) or `on` (LEONIDA_HDR=1). */
-  hdr: string
   /** Mandy's advanced options: LEONIDA_* variables, NAME=value separated by ; or new lines. */
   advanced: string
 }

@@ -340,8 +340,9 @@ fn settings_for_run(
     {
         snapshot.insert("profile".into(), "ps5-pro".into());
     }
+    let hdr = values.get("hdr").cloned().unwrap_or_else(|| "off".to_owned());
     for (key, name, fallback) in [
-        ("hdr", "LEONIDA_HDR", &config.launch.hdr),
+        ("hdr", "LEONIDA_HDR", &hdr),
         (
             "dlss_preset",
             "LEONIDA_DLSS_PRESET",

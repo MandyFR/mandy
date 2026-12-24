@@ -246,10 +246,7 @@ export const SETTINGS_LAYOUT: Record<SettingsTabId, LayoutSection[]> = {
       ),
       row('frame_rate', setting('frame_rate'), 'segmented'),
       row('sync_interval', setting('sync_interval'), 'segmented'),
-      own('hdr', launch('hdr'), 'switch', {
-        label: 'settings.graphics.hdr.label',
-        hint: 'settings.graphics.hdr.hint',
-      }),
+      row('hdr', setting('hdr'), 'switch'),
       row('gamma', setting('gamma'), 'slider', { range: { min: 0, max: 30, step: 1 } }),
     ]),
   ],

@@ -118,7 +118,6 @@ const defaultLaunch: LaunchOptions = {
   displayMode: 'default',
   gameDisplay: 'last',
   gameDisplayName: '',
-  hdr: 'off',
   advanced: '',
 }
 

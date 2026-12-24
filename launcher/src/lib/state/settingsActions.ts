@@ -30,8 +30,7 @@ export function commitRow(stores: Stores, row: LayoutRow, input: RowInput): void
         const display = stores.displays.current?.find(({ id }) => id.toLowerCase() === String(input).toLowerCase())
         stores.settings.setLaunch('gameDisplayName', display?.name ?? '')
       }
-      const text = source.key === 'hdr' && typeof input === 'boolean' ? (input ? 'on' : 'off') : input
-      const value = source.key === 'subrenderWorkers' ? Number(input) : text
+      const value = source.key === 'subrenderWorkers' ? Number(input) : input
       stores.settings.setLaunch(source.key, value as LaunchOptions[typeof source.key])
       return
     }

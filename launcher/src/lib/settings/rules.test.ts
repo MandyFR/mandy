@@ -48,7 +48,6 @@ const defaultLaunch: LaunchOptions = {
   displayMode: 'default',
   gameDisplay: 'last',
   gameDisplayName: '',
-  hdr: 'off',
   advanced: '',
 }
 
@@ -96,7 +95,9 @@ describe('isTitleModified / isLaunchModified / isFieldModified', () => {
   })
   test('a launch-only definition, or no definition, falls to the launch options', () => {
     expect(isFieldModified(state({ dlssPreset: 'K' }), 'dlssPreset')).toBe(true)
-    expect(isFieldModified(state({ hdr: 'on' }, {}, [def('hdr', { launchOnly: true })]), 'hdr')).toBe(true)
+    expect(isFieldModified(state({ console: 'series-x' }, {}, [def('console', { launchOnly: true })]), 'console')).toBe(
+      true,
+    )
   })
 })
 
@@ -776,7 +777,7 @@ describe("the F1 menu file under the launcher's defaults", () => {
     expect(f1Choice('displayMode', launch({ displayMode: 'borderless' }), launch(), values)).toBeNull()
     expect(f1Choice('streamBudget', launch({ streamBudget: 3000 }), launch(), values)).toBeNull()
     expect(f1Choice('displayMode', launch(), launch(), { taa: 'on' })).toBeNull()
-    expect(f1Choice('hdr' as keyof LaunchOptions, launch(), launch(), values)).toBeNull()
+    expect(f1Choice('dlssPreset', launch(), launch(), values)).toBeNull()
   })
 
   test('the MFG Unlocker shows on when the launcher or the F1 menu has it on', () => {

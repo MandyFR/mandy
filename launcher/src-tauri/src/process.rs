@@ -555,15 +555,12 @@ fn env_for(config: &Config, root: &Path, kind: Kind, writes: bool) -> Result<Com
         child.env("LEONIDA_LANGUAGE", language);
     }
     // The display mode only when chosen here: a variable set makes the game hold the option fixed, so at "default"
-    // nothing is passed and the choice made in the game (F1, Alt+Enter) is kept. HDR is off in the game unless asked.
+    // nothing is passed and the choice made in the game (F1, Alt+Enter) is kept.
     if let mode @ ("borderless" | "windowed") = launch.display_mode.as_str() {
         child.env("LEONIDA_DISPLAY_MODE", mode);
     }
     if let Some(display) = displays::launch_value(&launch.game_display) {
         child.env("LEONIDA_DISPLAY", display);
-    }
-    if launch.hdr == "on" {
-        child.env("LEONIDA_HDR", "1");
     }
     // The advanced options last, so a variable typed there wins over the launcher's own (as in Mandy). The cache
     // folder is set above already, from them too (`run_cache_dir`: an empty one is not passed).
@@ -3593,28 +3590,25 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         assert_eq!(passed(&config, &root, "LEONIDA_DISPLAY_MODE"), None);
     }
 
+    /// HDR is the game's own setting, in settings.ini: passed, it would hold F1's row.
     #[test]
-    fn hdr_is_passed_only_when_on() {
+    fn hdr_is_passed_only_when_it_is_typed() {
         let temp = tempfile::tempdir().unwrap();
         let (mut config, root) = play_config(temp.path());
-        assert_eq!(config.launch.hdr, "off");
+        settings::save(&config.paths.data_dir, &Values::from([("hdr".into(), "on".into())])).unwrap();
         assert_eq!(passed(&config, &root, "LEONIDA_HDR"), None);
-        config.launch.hdr = "on".into();
-        assert_eq!(passed(&config, &root, "LEONIDA_HDR").as_deref(), Some("1"));
-        config.launch.hdr = "1".into();
-        assert_eq!(passed(&config, &root, "LEONIDA_HDR"), None);
+        config.launch.advanced = "LEONIDA_HDR=0".into();
+        assert_eq!(passed(&config, &root, "LEONIDA_HDR").as_deref(), Some("0"));
     }
 
     #[test]
-    fn the_players_raw_options_win_over_display_mode_and_hdr() {
+    fn the_players_raw_options_win_over_the_display_mode() {
         let temp = tempfile::tempdir().unwrap();
         let (mut config, root) = play_config(temp.path());
-        config.launch.advanced = "LEONIDA_DISPLAY_MODE=borderless; LEONIDA_HDR=0".into();
-        for (mode, hdr) in [("windowed", "on"), ("default", "off")] {
+        config.launch.advanced = "LEONIDA_DISPLAY_MODE=borderless".into();
+        for mode in ["windowed", "default"] {
             config.launch.display_mode = mode.into();
-            config.launch.hdr = hdr.into();
             assert_eq!(passed(&config, &root, "LEONIDA_DISPLAY_MODE").as_deref(), Some("borderless"), "{mode}");
-            assert_eq!(passed(&config, &root, "LEONIDA_HDR").as_deref(), Some("0"), "{hdr}");
         }
     }
 

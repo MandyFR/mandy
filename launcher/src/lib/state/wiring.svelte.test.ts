@@ -571,7 +571,7 @@ describe('watchPaths', () => {
     offs.push(watchPaths(stores))
     flushSync()
     expect(count(calls, 'loadSettings')).toBe(settingsReads)
-    stores.settings.setLaunch('hdr', 'on')
+    stores.settings.setLaunch('displayMode', 'windowed')
     flushSync()
     expect(count(calls, 'loadSettings')).toBe(settingsReads)
     expect(count(calls, 'runtimeStatus')).toBe(0)

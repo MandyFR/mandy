@@ -130,7 +130,7 @@ describe('createStores', () => {
         },
       },
     })
-    stores.settings.setLaunch('hdr', 'on')
+    stores.settings.setLaunch('displayMode', 'windowed')
     await stores.run.play()
     expect(order).toEqual(['saveConfig', 'startProcess'])
   })
@@ -220,7 +220,7 @@ describe('createStores', () => {
       },
     })
     await stores.recommend.refresh()
-    stores.settings.setLaunch('hdr', 'on')
+    stores.settings.setLaunch('displayMode', 'windowed')
     const started = stores.run.play()
     // PLAY says Starting from the press; the settings are still being saved.
     expect(stores.run.state.kind).toBe('starting')

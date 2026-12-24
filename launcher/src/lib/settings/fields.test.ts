@@ -39,9 +39,7 @@ describe('LAUNCH_FIELDS (legacy launchFields)', () => {
     expect(accepted('console').sort()).toEqual([...field('console').choices!].sort())
     expect(accepted('dlss_preset').sort()).toEqual([...field('dlssPreset').choices!].sort())
     expect(field('displayMode')).toMatchObject({ control: 'segmented', choices: ['default', 'borderless', 'windowed'] })
-    expect(field('hdr')).toMatchObject({ control: 'segmented', choices: ['off', 'on'] })
     expect(accepted('display_mode').sort()).toEqual([...field('displayMode').choices!].sort())
-    expect(accepted('hdr').sort()).toEqual([...field('hdr').choices!].sort())
     const workers = /const WORKERS: [^=]*= (\d+)\.\.=(\d+);/.exec(config)!
     const [from, to] = [Number(workers[1]), Number(workers[2])]
     expect(field('subrenderWorkers').choices).toEqual(Array.from({ length: to - from + 1 }, (_, i) => String(from + i)))

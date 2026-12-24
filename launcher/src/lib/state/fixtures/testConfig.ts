@@ -13,7 +13,6 @@ export const TEST_LAUNCH: LaunchOptions = {
   displayMode: 'default',
   gameDisplay: 'last',
   gameDisplayName: '',
-  hdr: 'off',
   advanced: '',
 }
 

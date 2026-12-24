@@ -70,13 +70,6 @@ export const LAUNCH_FIELDS: readonly LaunchField[] = [
     choices: ['last', 'primary'],
   },
   {
-    key: 'hdr',
-    label: 'settings.graphics.hdr.label',
-    hint: 'settings.graphics.hdr.hint',
-    control: 'segmented',
-    choices: ['off', 'on'],
-  },
-  {
     key: 'resolution',
     label: 'settings.graphics.resolution.label',
     hint: 'settings.graphics.resolution.hint',

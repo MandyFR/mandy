@@ -104,7 +104,7 @@ describe('the rows', () => {
     expect(rows.find((r) => r.source.key === 'countPlays')!.control).toBe('switch')
     expect(rows.find((r) => r.source.key === 'theme')!.control).toBe('themes')
   })
-  test('Display mode and HDR are launch rows of Display, the game’s default first', () => {
+  test('Display mode is a launch row of Display, the game’s default first; HDR is the game’s own setting, the one of F1', () => {
     const display = rowsOf('display')
     expect(display.map((r) => r.id)).toEqual([
       'displayMode',
@@ -117,9 +117,10 @@ describe('the rows', () => {
     ])
     const [mode, , , , , hdr] = display
     expect(mode).toMatchObject({ source: { kind: 'launch', key: 'displayMode' }, control: 'segmented' })
-    expect(hdr).toMatchObject({ source: { kind: 'launch', key: 'hdr' }, control: 'switch' })
+    expect(hdr).toMatchObject({ source: { kind: 'setting', key: 'hdr' }, control: 'switch' })
+    expect(definitionKeys).toContain('hdr')
     expect(mode!.options!.map((o) => o.value)).toEqual(['default', 'borderless', 'windowed'])
-    expect([mode!.hint, hdr!.hint]).toEqual(['settings.graphics.displayMode.hint', 'settings.graphics.hdr.hint'])
+    expect([mode!.hint, hdr!.hint]).toEqual(['settings.graphics.displayMode.hint', 'setting.hdr.hint'])
   })
   test('the trainer menu (F4) is the setting row of Game & Paths › In game, off by default in settings.rs', () => {
     const inGame = SETTINGS_LAYOUT.paths.find((section) => section.id === 'in_game')!.rows
@@ -351,13 +352,10 @@ describe('texts', () => {
     )
     expect(en['setting.upscaler_mode.off']).toBe('Only when an upscaler is on')
   })
-  test('Display mode says that Game default keeps the game’s own choice and a choice here wins; HDR is off or on', () => {
+  test('Display mode says that Game default keeps the game’s own choice and a choice here wins', () => {
     expect(en['settings.graphics.displayMode.option.default']).toBe('Game default')
     expect(en['settings.graphics.displayMode.hint']).toBe(
       '“Game default” keeps the choice you make in the game (F1 or Alt+Enter). “Borderless” or “Windowed” here always wins over it. Applies at the next start.',
-    )
-    expect(en['settings.graphics.hdr.hint']).toBe(
-      'HDR10 needs Windows HDR on an HDR display; otherwise the game stays SDR. The game’s F1 menu has it too: on in one of the two is enough. Applies at the next start.',
     )
   })
   test('de, es, pt and ru are empty only where English is empty, for every referenced id', () => {

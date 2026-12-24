@@ -35,6 +35,7 @@ const def = (key: string, choices: string[] = [], advanced = false, more: Partia
 })
 const QUALITY = ['low', 'medium', 'high', 'ultra']
 const definitions: Definition[] = [
+  def('hdr', ['off', 'on'], false, { defaultDetail: 'off' }),
   def('frame_rate', ['30', '40', '60']),
   def('texture_detail', ['full', '1 level down', '2 levels down'], false, { defaultDetail: 'full' }),
   def(
@@ -704,7 +705,7 @@ describe('Saved and errors', () => {
         },
       },
     })
-    await userEvent.setup().click(within(rowOf('HDR')).getByRole('switch'))
+    await userEvent.setup().click(within(rowOf('Display mode')).getByRole('radio', { name: 'Windowed' }))
     expect(await screen.findByRole('alert')).toHaveTextContent('Not saved: Disk full')
     expect(screen.queryByText('Saved')).not.toBeInTheDocument()
   })
@@ -785,19 +786,20 @@ describe('Display mode and HDR', () => {
     ).toBeInTheDocument()
   })
 
-  test('a choice is written to the launch options of config.json: Windowed and On, then Borderless, and HDR back to Off is no longer marked', async () => {
+  test('a choice is written: the display mode in config.json, HDR in settings.ini as F1 does; HDR back to Off is no longer marked', async () => {
     await open({ tab: /^Display/ })
     const user = userEvent.setup()
     await user.click(within(rowOf('Display mode')).getByRole('radio', { name: 'Windowed' }))
     await user.click(within(rowOf('HDR')).getByRole('switch'))
     await stores.settings.flush()
-    expect(lastSaved()?.launch).toMatchObject({ displayMode: 'windowed', hdr: 'on' })
+    expect(lastSaved()?.launch.displayMode).toBe('windowed')
+    expect(stores.settings.values.hdr).toBe('on')
     expect(rowOf('Display mode')).toHaveAttribute('data-changed', 'true')
     expect(rowOf('HDR')).toHaveAttribute('data-changed', 'true')
     await user.click(within(rowOf('Display mode')).getByRole('radio', { name: 'Borderless' }))
     await user.click(within(rowOf('HDR')).getByRole('switch'))
     await stores.settings.flush()
-    expect(lastSaved()?.launch).toMatchObject({ displayMode: 'borderless', hdr: 'off' })
+    expect(lastSaved()?.launch.displayMode).toBe('borderless')
     expect(rowOf('HDR')).not.toHaveAttribute('data-changed')
   })
 })

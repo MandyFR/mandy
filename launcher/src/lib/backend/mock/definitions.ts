@@ -40,6 +40,7 @@ export const definitions: Definition[] = [
     '1664x936',
     '1280x720',
   ]),
+  def('hdr', SWITCH, { by: 'off' }),
   def('frame_rate', ['30', '40', '60', 'unlimited']),
   def('frame_pacer', SWITCH, { by: 'on' }),
   def('upscaler', ['off', 'dlss', 'fsr', 'dittosr'], { by: CARDS_OWN }),
