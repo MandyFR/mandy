@@ -455,6 +455,7 @@ pub(crate) fn leonida_take_named() -> Option<(Vec<u32>, Vec<u32>)> {
 
 fn forget_named() {
     car_colours().clear();
+    forget_street_paths();
     *leans() = Leans { heard_ms: 0, all: std::collections::BTreeMap::new() };
     *last_named() = None;
     PARTS.lock().unwrap_or_else(|e| e.into_inner()).clear();

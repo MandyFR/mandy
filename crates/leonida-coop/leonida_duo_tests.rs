@@ -180,7 +180,7 @@ fn duo_engine() {
     to.set_nodelay(true).unwrap();
     DOORS.store(true, Ordering::Relaxed);
     let mut bodies: Vec<Body> = Vec::new();
-    let mut streets: Vec<(u32, StreetWay, WorldSyncJitterSlot)> = Vec::new();
+    let mut streets: Vec<(u32, StreetWay, WorldSyncJitterSlot, Option<Body>)> = Vec::new();
     let (mut tick, mut last_ms, mut looked_ms, mut told_ms) = (0u64, 0u64, 0u64, 0u64);
     let mut claimed: Option<u64> = None;
     let mut two_cars = 0u8;
@@ -330,9 +330,9 @@ fn duo_engine() {
         let now = coop_now_ms() as u32;
         for e in did.world_sync_entities.iter().flatten() {
             if streets.iter().all(|s| s.0 != e.net_id) {
-                streets.push((e.net_id, StreetWay::new(), WorldSyncJitterSlot::new()));
+                streets.push((e.net_id, StreetWay::new(), WorldSyncJitterSlot::new(), None));
             }
-            let (_, way, was) = streets.iter_mut().find(|s| s.0 == e.net_id).unwrap();
+            let (_, way, was, _) = streets.iter_mut().find(|s| s.0 == e.net_id).unwrap();
             way.hear(now, streets_age_ms(), e.pos, e.vel, e.heading_deg);
             was.push(now, e.pos, e.vel, e.heading_deg);
         }
@@ -405,12 +405,32 @@ fn duo_engine() {
             say.n(u64::from(from)).n(u64::from(to)).f(&[damage]);
         }
         say.n(streets.len() as u64);
-        for (id, way, was) in &mut streets {
-            let (is, was) = (
-                way.look(now).unwrap(),
-                was.sample_monotonic(now, 110).unwrap(),
-            );
-            say.n(u64::from(*id)).f(&is.pos).f(&was.pos);
+        for (id, way, was, body) in &mut streets {
+            // What stands for it in the title, as the picture before had it go; and how it is to go until the next.
+            // (`hook.rs`: along its way, or as it was driven there before.)
+            if let Some(b) = body.as_mut() {
+                b.pos = std::array::from_fn(|i| b.pos[i] + b.vel[i] * dt);
+            }
+            let to = way.look(now).unwrap();
+            let mine = (me.pos, me.vel, me.in_vehicle);
+            let seen = leonida_street_seen(true, *id, |at, goes, was| crate::hook::may_be_touched((at, goes), mine, was));
+            let (pos, vel) = seen.filter(|_| leonida_true_paths()).map_or((to.pos, to.vel), |s| (s.pos, s.vel));
+            let fresh = Body { id: *id, pos, vel, yaw: 0.0, turns: 0.0, placed: tick };
+            let b = body.get_or_insert(fresh);
+            let off: [f32; 3] = std::array::from_fn(|i| pos[i] - b.pos[i]);
+            let (far, speed) = (dist3(pos, b.pos), dist3(vel, [0.0; 3]));
+            if leonida_true_paths() {
+                if seen.is_some_and(|s| s.put) || far > 4.0 + 0.33 * speed {
+                    b.pos = pos;
+                }
+                b.vel = crate::hook::along_the_path(off, vel, did.tick_dt_s, speed > 60.0);
+            } else if speed * speed > 0.12 && far <= 1.2 {
+                b.vel = std::array::from_fn(|i| vel[i] + off[i] * 3.0);
+            } else {
+                b.pos = spring_converge_pos(b.pos, pos, vel, did.tick_dt_s, SPRING_CONVERGE_MAX_DRIFT_M);
+                b.vel = vel;
+            }
+            say.n(u64::from(*id)).f(&b.pos).f(&was.sample_monotonic(now, 110).unwrap().pos);
         }
         let rtt = COOP_RUNTIME.lock().unwrap().last_rtt_ms;
         say.n(rtt.map_or(u64::MAX, u64::from));
@@ -2138,7 +2158,13 @@ fn heading_of(way: [f32; 3]) -> f32 {
     (-way[0]).atan2(way[1]).to_degrees().rem_euclid(360.0)
 }
 
-/// Metres a guest has the host's cars off where the host has them, in the mean and at the worst of twenty: now, and as
+/// How far `is` is from the way of something that was at `way` of each moment: from where it was up to a quarter of a second
+/// before `t`, for the host's things are shown a little late (`leonida_path.rs`).
+fn off_its_way(is: [f32; 3], t: u64, way: impl Fn(u64) -> [f32; 3]) -> f32 {
+    (0..=125).map(|n| dist3(is, way(t.saturating_sub(2 * n)))).fold(f32::MAX, f32::min)
+}
+
+/// Metres a guest has the host's cars off the way the host has them go, in the mean and at the worst of twenty: now, and as
 /// they were drawn before.
 fn streets_off(net: Net, fps: f64) -> [[f32; 2]; 2] {
     let mut s = Session::new(1, 21);
@@ -2163,9 +2189,9 @@ fn streets_off(net: Net, fps: f64) -> [[f32; 2]; 2] {
             }
             assert_eq!(seen.cars.len(), 3, "at {t} ms");
             for (id, is, was) in &seen.cars {
-                let right = street_car(*id, t).1;
-                off[0].push(dist3(*is, right));
-                off[1].push(dist3(*was, right));
+                let right = |t| street_car(*id, t).1;
+                off[0].push(off_its_way(*is, t, right));
+                off[1].push(off_its_way(*was, t, right));
             }
         },
     );
@@ -2181,7 +2207,7 @@ fn streets_off(net: Net, fps: f64) -> [[f32; 2]; 2] {
 #[test]
 fn the_hosts_cars_are_where_the_host_has_them() {
     let [is, was] = streets_off(FRIENDS, 28.0);
-    assert!(is[0] < 0.6 && is[1] < 1.5, "{is:?} m, and {was:?} m before");
+    assert!(is[0] < 0.2 && is[1] < 0.6, "{is:?} m, and {was:?} m before");
 }
 
 #[test]

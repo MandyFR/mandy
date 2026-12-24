@@ -19680,7 +19680,8 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                     let merge_into = |target: &mut Vec<WorldSyncEntity>, incoming: Vec<WorldSyncEntity>| {
                         say_lost_streets(merge_streets(target, incoming, streets_at_once()), now_ms);
                     };
-                    note_streets(&mut rt, ws.host_peer_id, rx_ext.places_at, arrival_ms); // Leonida.
+                    let at_ms = note_streets(&mut rt, ws.host_peer_id, rx_ext.places_at, arrival_ms); // Leonida.
+                    hear_street_places(&ws.entities, at_ms); // Each word by its own time (`leonida_path.rs`).
                     match &mut latest_world_sync {
                         Some((hid, merged)) if *hid == ws.host_peer_id => {
                             merge_into(merged, ws.entities);
@@ -22367,6 +22368,7 @@ include!("../leonida_rx.rs");
 include!("../leonida_course.rs");
 include!("../leonida_truth.rs");
 include!("../leonida_beside_net.rs");
+include!("../leonida_path.rs");
 include!("../leonida_moment.rs");
 include!("../leonida_sure.rs");
 include!("../leonida_halt.rs");

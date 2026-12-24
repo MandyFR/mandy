@@ -138,11 +138,11 @@ pub fn streets_age_ms() -> u32 {
     STREETS_AGE_MS.load(Ordering::Relaxed)
 }
 
-/// Places of the host's streets came, taken at `stamp` of the host's clock.
-fn note_streets(rt: &mut CoopRuntime, host: u32, stamp: Option<u32>, came_ms: u64) {
+/// Places of the host's streets came, taken at `stamp` of the host's clock: when that was, by this PC's.
+fn note_streets(rt: &mut CoopRuntime, host: u32, stamp: Option<u32>, came_ms: u64) -> u32 {
     let rtt_ms = rt.last_rtt_ms;
     let Some(peer) = rt.peers.iter_mut().find(|p| p.peer_id == host) else {
-        return;
+        return came_ms as u32;
     };
     let clocks = (
         &peer.ways.clock,
@@ -155,6 +155,7 @@ fn note_streets(rt: &mut CoopRuntime, host: u32, stamp: Option<u32>, came_ms: u6
     };
     let age_ms = (coop_now_ms() as u32).wrapping_sub(at_ms) as i32;
     STREETS_AGE_MS.store(age_ms.clamp(0, 2_000) as u32, Ordering::Relaxed);
+    at_ms
 }
 
 /// The most a word there and back is believed to take before the players' clocks are known, a fifth of a second later. The

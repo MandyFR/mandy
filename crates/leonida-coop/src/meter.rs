@@ -108,7 +108,20 @@ pub struct Meter {
     gone: VecDeque<(bool, u32, Instant)>,
     /// In the order they came: a player keeps their number for the whole session.
     players: Vec<Player>,
+    /// The host's cars, and its aircraft.
+    streets: [Street; 2],
 }
+
+/// How far the host's vehicles were drawn from where they truly were by then ([`crate::coop::Truth`]).
+#[derive(Debug, Default)]
+struct Street {
+    off_m: Vec<f32>,
+    beside_m: Vec<f32>,
+    late_ms: Vec<f32>,
+    jolts: u32,
+}
+/// The most of them kept for one line.
+const STREET_LOOKS: usize = 20_000;
 
 impl Meter {
     pub const fn new() -> Meter {
@@ -127,6 +140,7 @@ impl Meter {
             brought: None,
             gone: VecDeque::new(),
             players: Vec::new(),
+            streets: [const { Street { off_m: Vec::new(), beside_m: Vec::new(), late_ms: Vec::new(), jolts: 0 } }; 2],
         }
     }
 
@@ -182,6 +196,16 @@ impl Meter {
             p.truths.extend(truths.iter().map(|t| t.off_m));
             p.behind_ms.extend(truths.iter().filter_map(|t| t.behind).map(|b| b.0));
             p.beside_m.extend(truths.iter().filter_map(|t| t.behind).map(|b| b.1));
+        }
+    }
+
+    fn street(&mut self, flies: bool, truths: &[crate::coop::Truth], jolts: u32, late_ms: f32) {
+        let s = &mut self.streets[usize::from(flies)];
+        s.jolts += jolts;
+        if s.off_m.len() < STREET_LOOKS {
+            s.off_m.extend(truths.iter().map(|t| t.off_m));
+            s.beside_m.extend(truths.iter().filter_map(|t| t.behind).map(|b| b.1));
+            s.late_ms.extend(truths.iter().map(|_| late_ms));
         }
     }
 
@@ -255,6 +279,28 @@ impl Meter {
                 k.made,
                 k.again,
                 no_word + no_room + all + taken + player,
+            );
+        }
+        for (name, s) in ["cars", "aircraft"].into_iter().zip(std::mem::take(&mut self.streets)) {
+            let mut s = s;
+            if s.off_m.is_empty() {
+                continue;
+            }
+            let of = |all: &mut Vec<f32>, part: usize| {
+                all.sort_by(f32::total_cmp);
+                all.get((all.len() * part / 100).min(all.len().saturating_sub(1))).copied().unwrap_or(0.0)
+            };
+            let _ = write!(
+                out,
+                "; the host's {name} in truth {:.2} m from where they were by then on their way ({:.2} one time in twenty, {:.2} at \
+                 most), {:.2} m beside it, shown {:.0} ms late, {} jolts, by {} words",
+                of(&mut s.off_m, 50),
+                of(&mut s.off_m, 95),
+                of(&mut s.off_m, 100),
+                of(&mut s.beside_m, 95),
+                of(&mut s.late_ms, 50),
+                s.jolts,
+                s.off_m.len(),
             );
         }
         let _ = write!(
@@ -344,6 +390,18 @@ pub fn look(look: Look) {
 /// Where player `id` truly was, against where they were drawn, and how often their body was jolted.
 pub(crate) fn truth(id: u32, found: (Vec<crate::coop::Truth>, u32)) {
     meter().truth(id, found);
+}
+
+/// What was found of the host's cars or its aircraft since the last line, taken: metres off, metres beside, and how late.
+#[cfg(test)]
+pub(crate) fn street_for_tests(flies: bool) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    let s = std::mem::take(&mut meter().streets[usize::from(flies)]);
+    (s.off_m, s.beside_m, s.late_ms)
+}
+
+/// Where one of the host's vehicles truly was, against where it was drawn, and how often its body was jolted.
+pub(crate) fn street(flies: bool, truths: &[crate::coop::Truth], jolts: u32, late_ms: f32) {
+    meter().street(flies, truths, jolts, late_ms);
 }
 
 /// Player `id` was put where they are at once, not brought there.
