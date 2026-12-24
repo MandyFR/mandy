@@ -266,26 +266,40 @@ fn put_together(base: u64, rvas: &RvaTable, like: &Clothes, pieces: &[[u32; 2]])
         return None;
     }
     (calls.empty)(recipe);
-    let lists = [(rvas.fn_metaped_composer_add_hash_tag, &like.keys), (rvas.fn_metaped_composer_add_int_tag, &like.numbers)];
-    for (add, lists) in lists.into_iter().filter(|(add, _)| *add != 0) {
+    let at = (calls.recipe)(recipe) as usize;
+    // (The title puts one on it by itself, and adds to a list that is there: what it has is not given again, and no list gets
+    // longer than the title has room for.)
+    let begun = all_at(at, 1, RECIPE_LONG).unwrap_or_default();
+    let lists = [
+        (rvas.fn_metaped_composer_add_hash_tag, &like.keys, lists_in(&begun, RECIPE_KEYS)),
+        (rvas.fn_metaped_composer_add_int_tag, &like.numbers, lists_in(&begun, RECIPE_NUMBERS)),
+    ];
+    for (add, lists, there) in lists.into_iter().filter(|(add, ..)| *add != 0) {
         // SAFETY: the title's own call: `(the key, a list as the title has them, the recipe)`; it takes a copy of the list.
         let add: extern "system" fn(u32, *const AtArray16Mut, u32) = unsafe { std::mem::transmute((base + add) as usize) };
-        for (key, values) in lists.iter().filter(|(_, values)| !values.is_empty()) {
-            let mut values = values.clone();
+        for (key, values) in lists {
+            let has = there.iter().find(|list| list.0 == *key).map_or(&[][..], |list| &list.1);
+            let mut values: Vec<u32> = values.iter().filter(|value| !has.contains(value)).copied().collect();
+            values.truncate(menyoo_mp_proto::clothes::VALUES_MOST.saturating_sub(has.len()));
+            if values.is_empty() {
+                continue;
+            }
             let list = AtArray16Mut { cap: values.len() as u32, len: values.len() as u32, ptr: values.as_mut_ptr() };
             add(*key, &raw const list, recipe);
         }
     }
     let allowed = also_allowed(base, rvas, pieces);
     let taken = pieces.iter().filter(|piece| (calls.piece)(*piece, recipe, 0, 0) != 0).count();
-    let at = (calls.recipe)(recipe) as usize;
     let mut outfit = [0u8; 12];
-    let done = at > 0x10000 && taken != 0 && taken * 4 >= like.pieces.len() * KNOWN_QUARTERS && {
-        if like.outfit != 0 && has_that_outfit(base, rvas, like.outfit) {
-            let _ = trainer::safe_write::<u32>(at + RECIPE_OVER, like.outfit);
-        }
-        (calls.finish)(at as u64) != 0 && trainer::safe_read_bytes(at, &mut outfit) && word_in(&outfit, 0) != 0
-    };
+    // (The outfit it is over, by the host's word, is not written down: the title goes from each to the one below for as long as
+    // there is one, `0x1808c0`, and one that is below itself is without an end. Nor is that place ever emptied. A host whose
+    // game put it together has none there.)
+    let done = at > 0x10000
+        && taken != 0
+        && taken * 4 >= like.pieces.len() * KNOWN_QUARTERS
+        && (calls.finish)(at as u64) != 0
+        && trainer::safe_read_bytes(at, &mut outfit)
+        && word_in(&outfit, 0) != 0;
     if done {
         // (With all its details, for near and for far.)
         outfit[0x0a] = 0x0f;
@@ -298,15 +312,6 @@ fn put_together(base: u64, rvas: &RvaTable, like: &Clothes, pieces: &[[u32; 2]])
     }
     (calls.give_lock)(calls.lock);
     done.then_some(MadeOutfit { recipe, outfit })
-}
-
-fn has_that_outfit(base: u64, rvas: &RvaTable, outfit: u32) -> bool {
-    if rvas.fn_metaped_lookup_outfit_meta == 0 {
-        return false;
-    }
-    // SAFETY: the title's own look-up of an outfit by its key, in the catalogue for all.
-    let of: extern "system" fn(u8, u32) -> u64 = unsafe { std::mem::transmute((base + rvas.fn_metaped_lookup_outfit_meta) as usize) };
-    of(0, outfit) > 0x10000
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -677,7 +682,27 @@ mod leonida_clothes_tests {
         put(at, 0, [0u8; RECIPE_LONG]);
         used.retain(|i| *i != recipe & 0xFFFF);
     }
-    extern "system" fn emptied(_: u32) {}
+    /// What the title has on every recipe as soon as it is begun.
+    fn on_every_one() -> ClothesList {
+        (0xA11, vec![0x5E1F])
+    }
+    extern "system" fn emptied(recipe: u32) {
+        let (at, (key, values)) = (at_recipe(recipe), on_every_one());
+        put(at, RECIPE_KEYS.0, leaked(vec![[u64::from(key), 1 << 32 | 1, leaked(values)]]));
+        put(at, RECIPE_KEYS.1, 1u16);
+        put(at, RECIPE_NUMBERS.1, 0u16);
+        IN_THE_MAKING.lock().unwrap().as_mut().unwrap().keys = vec![on_every_one()];
+    }
+    /// The title has one list of a key: another goes behind it.
+    fn adds(lists: &mut Vec<ClothesList>, key: u32, more: Vec<u32>) {
+        match lists.iter_mut().find(|list| list.0 == key) {
+            Some(list) => list.1.extend(more),
+            None => lists.push((key, more)),
+        }
+    }
+    extern "system" fn has_outfit(_: u8, _: u32) -> u64 {
+        0x20_0000
+    }
     extern "system" fn recipe_at(recipe: u32) -> u64 {
         at_recipe(recipe)
     }
@@ -693,10 +718,10 @@ mod leonida_clothes_tests {
         unsafe { std::slice::from_raw_parts((*list).ptr, (*list).len as usize).to_vec() }
     }
     extern "system" fn takes_keys(key: u32, list: *const AtArray16Mut, _: u32) {
-        IN_THE_MAKING.lock().unwrap().as_mut().unwrap().keys.push((key, copy_of(list)));
+        adds(&mut IN_THE_MAKING.lock().unwrap().as_mut().unwrap().keys, key, copy_of(list));
     }
     extern "system" fn takes_numbers(key: u32, list: *const AtArray16Mut, _: u32) {
-        IN_THE_MAKING.lock().unwrap().as_mut().unwrap().numbers.push((key, copy_of(list)));
+        adds(&mut IN_THE_MAKING.lock().unwrap().as_mut().unwrap().numbers, key, copy_of(list));
     }
     fn leaked<T: Clone>(of: Vec<T>) -> u64 {
         Box::leak(of.into_boxed_slice()).as_ptr() as u64
@@ -778,6 +803,7 @@ mod leonida_clothes_tests {
         t.table.fn_pin_outfit_record = of(loads_all_now as *const ());
         STOOD_STILL.store(0, Ordering::SeqCst);
         t.table.fn_metaped_validate_item_var = of(has_piece as *const ());
+        t.table.fn_metaped_lookup_outfit_meta = of(has_outfit as *const ());
         t.table.fn_get_ped_metaped_comp = of(clothes_part as *const ());
         t.table.fn_get_ped_metaped_data = of(clothes_part as *const ());
         // SAFETY: a place in the block that is never freed.
@@ -865,7 +891,9 @@ mod leonida_clothes_tests {
             answers.people.extend(more.people);
             answers.cars.extend(more.cars);
         }
-        assert!(answers.people == [outfit(number, 31)] && answers.cars.is_empty() && told.due.is_empty(), "{answers:?}");
+        let mut said = outfit(number, 31);
+        said.keys.insert(0, on_every_one());
+        assert!(answers.people == [said] && answers.cars.is_empty() && told.due.is_empty(), "{answers:?}");
         let heard = ClothesPacket::decode(&ClothesPacket::of(1, &answers.people)[0].encode()).unwrap();
         crate::coop::leonida_clothes_for_tests(outfit(1, 1));
         LOADED.store(false, Ordering::SeqCst);
@@ -891,6 +919,21 @@ mod leonida_clothes_tests {
         updates(&t, &mut slots, 4);
         assert_eq!(USED.lock().unwrap().len(), 1, "the host's own is not ours");
         *COOP_WS_HOST_NET_MAP.lock().unwrap() = None;
+        over();
+    }
+
+    /// What a host says that is not honest: the outfit it names as the one below is not written down, or the title would go
+    /// from one to the next without an end. A list the title has on it already gets no longer than there is room for.
+    #[test]
+    fn a_host_cannot_have_the_title_go_round_in_circles_or_run_over() {
+        let t = street();
+        let (own, _) = on_every_one();
+        let like = Clothes { outfit: 0xCAFE, keys: vec![(own, (1..=32).collect())], ..outfit(1, 5) };
+        let made = put_together(BASE, &t.table, &like, &like.pieces).unwrap();
+        let at = at_recipe(made.recipe) as usize;
+        assert_eq!(trainer::safe_read::<u32>(at + RECIPE_OVER), Some(0));
+        let recipe = all_at(at, 1, RECIPE_LONG).unwrap();
+        assert_eq!(lists_in(&recipe, RECIPE_KEYS)[0].1.len(), 32);
         over();
     }
 
