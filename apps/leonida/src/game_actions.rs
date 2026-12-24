@@ -2201,6 +2201,12 @@ impl Game {
         })
     }
 
+    /// Whether online play waits at update `frame` for a spawn to settle ([`spawn_settling`]).
+    fn spawn_settles(&self, frame: u64) -> bool {
+        let called = SPAWN_CALLED.load(Ordering::Relaxed);
+        called != 0 && spawn_settling(called, frame, self.spawned_places_once().and_then(|at| read_u32(at.id)))
+    }
+
     /// Where the title keeps its spawned vehicle, found once (and logged) the first time it is asked.
     fn spawned_places_once(&self) -> Option<SpawnedPlaces> {
         SPAWNED_PLACES
@@ -2464,10 +2470,7 @@ impl Game {
         unsafe { weapons::step(self, frame) };
         // SAFETY: forwarded from this function's contract.
         unsafe { world::step(self) };
-        let called = SPAWN_CALLED.load(Ordering::Relaxed);
-        if called == 0
-            || !spawn_settling(called, frame, self.spawned_places_once().and_then(|at| read_u32(at.id)))
-        {
+        if !self.spawn_settles(frame) {
             if leonida_hle::online::share::on() {
                 // SAFETY: forwarded from this function's contract.
                 let made = self.spawned_places_once().map_or(0, |at| unsafe { spawned_entity(at) }.1);
@@ -2551,6 +2554,12 @@ fn work_waits(frame: u64) -> bool {
         || together::waits(frame)
 }
 
+/// Whether the title is asked for our turn at this update. Once the work failed (`broken`) the `session` alone has one: it
+/// stood still at the others' and was never given back, whoever's the failure was, the menu's or a mod's.
+fn is_to_run(broken: bool, work: impl FnOnce() -> bool, session: impl FnOnce() -> bool) -> bool {
+    if broken { session() } else { work() }
+}
+
 /// How many of the title's updates apart god mode is given to the player again while it is on.
 const GOD_EVERY: u64 = 60;
 
@@ -2562,7 +2571,7 @@ extern "win64" fn frame_hook() {
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     leonida_loader::last_steps::update(frame);
     leonida_hle::online::each_update();
-    if BROKEN.load(Ordering::Relaxed) || !work_waits(frame) {
+    if !is_to_run(BROKEN.load(Ordering::Relaxed), || work_waits(frame), leonida_hle::online::wants_step) {
         return;
     }
     HOOK_THREAD.store(thread_id(), Ordering::Relaxed);
@@ -2589,13 +2598,28 @@ unsafe extern "win64" fn deferred(_ticket: *mut u32) {
         RAN_LATER.fetch_add(1, Ordering::Relaxed);
     }
     WORK_THREAD.store(thread_id(), Ordering::Relaxed);
-    leonida_loader::last_steps::at("the runtime's work (F4, mods)");
     // SAFETY: this is the deferred call, on the title's thread.
+    unsafe { take_turn(game, BROKEN.load(Ordering::Relaxed)) };
+    leonida_loader::last_steps::at("the title's own work");
+}
+
+/// Our turn at an update of the title's: the menu's work with the session's in it, or the session's alone where the other
+/// is `broken`.
+///
+/// # Safety
+/// On the title's thread, from the deferred call.
+unsafe fn take_turn(game: &Game, broken: bool) {
+    if broken {
+        // SAFETY: forwarded from this function's contract.
+        unsafe { online::session_alone(game, FRAMES.load(Ordering::Relaxed)) };
+        return;
+    }
+    leonida_loader::last_steps::at("the runtime's work (F4, mods)");
+    // SAFETY: as above.
     if catch_unwind(AssertUnwindSafe(|| unsafe { game.work() })).is_err() {
         BROKEN.store(true, Ordering::Relaxed);
-        log("the runtime's work in the title failed; nothing more is done there");
+        log("the runtime's work in the title failed; nothing more is done there but a session's");
     }
-    leonida_loader::last_steps::at("the title's own work");
 }
 
 /// Copies the closure's argument into the title's queue.
