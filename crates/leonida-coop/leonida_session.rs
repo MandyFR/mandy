@@ -169,6 +169,7 @@ pub fn leonida_over() {
     forget_named();
     forget_blows();
     forget_holds();
+    forget_heard();
     forget_riders();
     crate::hook::leonida_forget_shocks();
     crate::hook::leonida_forget_faces();

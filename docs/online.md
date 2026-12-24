@@ -311,7 +311,8 @@ and whoever is within 25 m of somebody who plays comes before all others. What g
 game, cars, people, boats and aircraft, however far; only while that game labours at it (1 ms a picture) or its line is
 full what is farther than 150 m is said less often, ten times a second at the least. What stands is said when it comes to
 stand, twice again, and then now and then. The host's game is read a little at each picture (`leonida_eye.rs`),
-and all the rest is done on a thread of ours (`leonida_teller.rs`), which lets the title's have the session's lock first; should
+and all the rest is done on a thread of ours (`leonida_teller.rs`), which goes on when that game hangs or is held: after a
+quarter of a second everything stands where it was, the list goes on for ten seconds, and nobody goes or leaps. It lets the title's have the session's lock first; should
 it fail, the title's does its work from then on. To the guests who are reached through a relay alone it says no more than 700
 packets a second together, to each in turn: a relay passes on 1,200 of one player and drops all that come after them in that
 second, places, hits and lists alike, which five guests came to at 30 pictures a second and three at 60;
@@ -324,9 +325,9 @@ as it did: 16 cars and 12 people within 140 m (`crates/leonida-coop/leonida_far.
 boats and 220 people around its player. A guest whose game says that it takes all is told of up to 540 vehicles and 440
 people: what goes first, then what is parked by how far it is, then moored boats; vehicles from 600 m, people from 320 m.
 What stands is said three times and then every 5 s, or every 20 s from farther than 150 m, and the host looks at it less
-often than at what goes. The title parks few cars beyond 300 m of its own player, so the guest's own stay where the host
-has none: with the two together everything parked within 600 m is the host's, 200 m apart what is within 300 m of the host.
-The guest's own table is read at each update: from 550 vehicles or 450 people on, whoever made them, nothing far is made
+often than at what goes. What is parked
+within 600 m of the host is the host's; beyond that the guest's title parks its own, which is so far from the guest that
+none comes before their eyes. The guest's own table is read at each update: from 550 vehicles or 450 people on, whoever made them, nothing far is made
 any more, and what is over goes, moored boats first and then what is parked from the farthest in, never what goes, is near
 a player or in use; under 520 and 420 it goes on. What the title's scripts hold has a table of 400 places, and the title
 ends when that is full: from 300 on no person of the host's is made there, from 340 on nothing, until it is under 270. The host's line has no most. Both logs have a line every

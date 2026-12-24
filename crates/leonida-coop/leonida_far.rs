@@ -346,6 +346,12 @@ fn is_pinned(_number: u32) -> bool {
 }
 
 impl Views {
+    /// All that went when the host's game showed the last picture, where it was, and none of it goes.
+    fn come_to_a_stand(&self) -> Vec<PlaceRead> {
+        let went = self.known.values().map(|k| k.place).filter(|place| place.goes != [0.0; 3]);
+        went.map(|place| PlaceRead { goes: [0.0; 3], ..place }).collect()
+    }
+
     /// What a picture of the host's game says.
     fn take(&mut self, picture: &Glance) {
         for read in &picture.states {
@@ -392,7 +398,7 @@ impl Views {
         view.changed |= shares != view.shares;
         view.shares = shares;
         let had = |t: &SeenThing| view.told.get(&t.number).is_some_and(|o| o.entity == t.entity);
-        view.stands = guest.all.map(|_| if shares { stands_within(host, guest.at) } else { ([0; 2], 0) });
+        view.stands = guest.all.map(|_| if shares { stands_within(host) } else { ([0; 2], 0) });
         let (chosen, whole) = match (guest.all, view.stands) {
             (Some(room), Some(stands)) if shares => {
                 let asked = Most::asked_of_all();
@@ -1201,7 +1207,7 @@ mod leonida_far_tests {
         assert_eq!(views.slow, 1.0);
         // Three of thirty places lost, each second.
         for s in 201..=210u64 {
-            views.line.now = LineNow { rtt_ms: Some(30), came: s * 30, lost: s * 3 };
+            views.line.now = LineNow { rtt_ms: Some(30), came: s * 30, lost: s * 3, guests_say: None };
             views.weigh(300.0, s * 1_000);
         }
         assert!(views.slow > 2.0);
@@ -1211,6 +1217,14 @@ mod leonida_far_tests {
         assert_eq!(views.slow, 1.0);
         views.line.now.rtt_ms = Some(140);
         pictures(&mut views, 300.0, 300, 310);
+        assert!(views.slow > 2.0, "{}", views.slow);
+        // The guests say themselves that all of it comes: that counts, and not what is seen of the other way; and the other
+        // way about.
+        views.line.now.guests_say = Some(false);
+        pictures(&mut views, 300.0, 310, 330);
+        assert_eq!(views.slow, 1.0);
+        views.line.now = LineNow { rtt_ms: Some(30), guests_say: Some(true), ..views.line.now };
+        pictures(&mut views, 300.0, 330, 340);
         assert!(views.slow > 2.0, "{}", views.slow);
     }
 
