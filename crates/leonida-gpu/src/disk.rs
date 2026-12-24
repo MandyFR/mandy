@@ -163,8 +163,14 @@ fn unwritable_lines(what: Keeps, dir: &Path, error: &io::Error) -> Vec<String> {
         Keeps::Saves => "notice.folder.saves",
         Keeps::Shaders => "notice.folder.shaders",
     };
-    let to_do = if is_full(error) { "notice.folder.free" } else { "notice.folder.allow" };
-    vec![text(what).to_owned(), short(&dir.display().to_string()), text(to_do).to_owned()]
+    let to_do = match error.kind() {
+        _ if is_full(error) => Some("notice.folder.free"),
+        // (The folder takes files: what is wrong is in it, and no antivirus is to blame.)
+        io::ErrorKind::InvalidData | io::ErrorKind::AlreadyExists | io::ErrorKind::Other => None,
+        _ => Some("notice.folder.allow"),
+    };
+    let lines = [text(what).to_owned(), short(&dir.display().to_string())];
+    lines.into_iter().chain(to_do.map(|to_do| text(to_do).to_owned())).collect()
 }
 
 /// `path`, its middle left out where it is wider than the notices.
@@ -255,6 +261,9 @@ mod tests {
         assert_eq!([&*saves[0], &*saves[2]], [text("notice.folder.saves"), text("notice.folder.allow")]);
         let shaders = unwritable_lines(Keeps::Shaders, dir, &full);
         assert_eq!([&*shaders[0], &*shaders[2]], [text("notice.folder.shaders"), text("notice.folder.free")]);
+        // What the host did not refuse is not an antivirus' doing, and is not said to be.
+        let wrong = unwritable_lines(Keeps::Saves, dir, &io::ErrorKind::Other.into());
+        assert_eq!(wrong, saves[..2]);
         let long = format!(r"C:\{}\saves", "a folder\\".repeat(20));
         let kept = short(&long);
         assert!(kept.chars().count() == 80 && kept.starts_with(r"C:\a folder") && kept.ends_with(r"\saves"), "{kept}");

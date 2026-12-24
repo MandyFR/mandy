@@ -418,8 +418,39 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
         return Ok(Some(Version { dir: path, highest, name, display, blobs }));
     }
     if highest == 0 { Ok(None) } else {
-        Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "no complete committed save version"))
+        Err(std::io::Error::new(std::io::ErrorKind::InvalidData, NONE_IS_WHOLE))
     }
+}
+
+/// What [`current`] says of a container that has versions, and none that can be read.
+const NONE_IS_WHOLE: &str = "no complete committed save version";
+
+fn none_is_whole(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::InvalidData && e.get_ref().is_some_and(|why| why.to_string() == NONE_IS_WHOLE)
+}
+
+/// Beside the title's `saves`: the containers of which nothing could be read any more, as they were. Nothing is ever deleted
+/// there, and no build reads it.
+const DAMAGED: &str = "saves-damaged";
+
+/// Takes the container `dir`, which has no version that is whole, out of the `saves`, as it is. It refused every save after
+/// that for as long as it was there, though the title had been told that there is none.
+fn set_aside(dir: &Path, patience: Duration) -> std::io::Result<()> {
+    let saves = dir.ancestors().find(|at| at.file_name().is_some_and(|name| name.eq_ignore_ascii_case("saves")));
+    let (Some(saves), Some(name)) = (saves, dir.file_name()) else {
+        return Err(std::io::Error::other(format!("{NONE_IS_WHOLE}, and no place to set it aside")));
+    };
+    let folder = saves.with_file_name(DAMAGED);
+    std::fs::create_dir_all(&folder).map_err(at("create", &folder))?;
+    let names = (0..=COMMIT_TRIES).map(|n| folder.join(format!("{}.{n}", name.to_string_lossy())));
+    let to = names.into_iter().find(|to| !taken(to)).ok_or_else(|| exhausted(format_args!("set {} aside", dir.display()), None))?;
+    rename_in_time(dir, &to, patience, |from, to| std::fs::rename(from, to)).map_err(at("set aside", dir))?;
+    tracing::error!(
+        from = %dir.display(),
+        to = %to.display(),
+        "game save: nothing of it can be read any more: it is kept there as it is, and the game saves anew"
+    );
+    Ok(())
 }
 
 /// The version of container `name` in `dir`; none for a missing container
@@ -840,11 +871,13 @@ fn used_bytes(root: &Path) -> u64 {
 struct Refusal {
     code: HRESULT,
     reason: String,
+    /// The kind of the host's error, where it is one.
+    host: Option<std::io::ErrorKind>,
 }
 
 impl Refusal {
     fn new(code: HRESULT, reason: impl Into<String>) -> Refusal {
-        Refusal { code, reason: reason.into() }
+        Refusal { code, reason: reason.into(), host: None }
     }
 
     /// A host error. `base`, the folder holding the save, reads `<saves>` in
@@ -857,16 +890,26 @@ impl Refusal {
         } else {
             NO_ACCESS
         };
-        let reason = e.to_string();
-        match base.map(|b| b.display().to_string()) {
-            Some(base) if !base.is_empty() => Refusal::new(code, reason.replace(&base, "<saves>")),
-            _ => Refusal::new(code, reason),
+        let mut reason = e.to_string();
+        if let Some(base) = base.map(|b| b.display().to_string()).filter(|base| !base.is_empty()) {
+            reason = reason.replace(&base, "<saves>");
+        }
+        Refusal { host: Some(e.kind()), ..Refusal::new(code, reason) }
+    }
+
+    /// Why the folder takes no save, for the player; `None` where it is not the folder's doing.
+    fn to_tell(&self) -> Option<std::io::ErrorKind> {
+        match self.code {
+            OUT_OF_LOCAL_STORAGE => Some(std::io::ErrorKind::StorageFull),
+            // (Not the host's word: the folder takes files, and no antivirus is to blame.)
+            NO_ACCESS => Some(self.host.unwrap_or(std::io::ErrorKind::Other)),
+            _ => None,
         }
     }
 
     /// The log's line. The container is empty when there is none.
     fn line(&self, call: &str, container: &str) -> String {
-        let Refusal { code, reason } = self;
+        let Refusal { code, reason, .. } = self;
         let name = code_name(*code);
         format!("game save: {call} failed: container {container:?}, {name} ({code:#010x}): {reason}")
     }
@@ -1119,19 +1162,15 @@ impl Update {
         match self.apply(patience) {
             Ok(()) => S_OK,
             Err(refusal) => {
-                self.lost(refusal.code);
+                self.lost(&refusal);
                 refusal.said("submit", &self.name)
             }
         }
     }
 
-    /// The game says that the save failed, not why: the player is told of the folder, where it takes no file.
-    fn lost(&self, code: HRESULT) {
-        let kind = match code {
-            OUT_OF_LOCAL_STORAGE => std::io::ErrorKind::StorageFull,
-            NO_ACCESS => std::io::ErrorKind::PermissionDenied,
-            _ => return,
-        };
+    /// The game says that the save failed, not why: the player is told of the folder, and what to do where that is known.
+    fn lost(&self, refusal: &Refusal) {
+        let Some(kind) = refusal.to_tell() else { return };
         #[cfg(not(test))]
         leonida_gpu::disk::unwritable(leonida_gpu::disk::Keeps::Saves, &self.dir, &kind.into());
         #[cfg(test)]
@@ -1143,6 +1182,11 @@ impl Update {
         let current = match current(&self.dir) {
             Ok(v) => v,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            // Nothing of it can be read any more, and the title was told so: it is a new save's place from here on.
+            Err(e) if none_is_whole(&e) => {
+                set_aside(&self.dir, patience).map_err(|e| Refusal::io(self.dir.parent(), &e))?;
+                None
+            }
             Err(e) => return Err(Refusal::io(self.dir.parent(), &e)),
         };
         // Another container's name hashes alike: never mix the two.
@@ -2808,4 +2852,48 @@ fn a_rename_is_asked_for_again_for_a_while() {
     let (made, asked) = tries(&free, 120, 5, u32::MAX);
     assert!(made == Err(5) && asked > 3 && began.elapsed() >= Duration::from_millis(120), "{asked}");
     std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A save of which nothing can be read any more is set aside as it is, and the game saves again in its place: it refused
+/// every save from there on. The other saves stay.
+#[cfg(test)]
+#[test]
+fn a_damaged_save_is_set_aside_and_does_not_refuse_the_next() {
+    let title = test_root("damaged");
+    let root = title.join("saves").join("user").join("config");
+    let save = |name: &str, data: &[u8]| {
+        let changes = vec![("a".to_owned(), Some(data.to_vec()))];
+        Update { changes, ..update_of(&root, name, &[]) }.submit()
+    };
+    let read = |name: &str| read(&Container { dir: container_dir(&root, name), name: name.into() }, None).map(|b| b[0].1.clone());
+    assert_eq!([save("other", b"other"), save("slot", b"first")], [S_OK; 2]);
+    for (nth, next) in [&b"second"[..], b"third"].into_iter().enumerate() {
+        // Its last bytes are gone, and there is no older version.
+        let dir = container_dir(&root, "slot");
+        let torn = dir.join("v1").join(MANIFEST);
+        std::fs::write(&torn, b"torn").unwrap();
+        lines();
+        assert_eq!(read("slot"), Err(NO_ACCESS));
+        assert_eq!((save("slot", next), read("slot")), (S_OK, Ok(next.to_vec())));
+        let name = dir.file_name().unwrap().to_string_lossy().into_owned();
+        let aside = title.join(DAMAGED).join(format!("{name}.{nth}")).join("v1");
+        assert_eq!(std::fs::read(aside.join(MANIFEST)).unwrap(), b"torn");
+        assert_eq!(std::fs::read(aside.join("0")).unwrap(), [&b"first"[..], b"second"][nth], "all there was of it is kept");
+    }
+    assert_eq!(read("other"), Ok(b"other".to_vec()));
+    let names: Vec<String> = containers(&root).into_iter().map(|(name, _)| name).collect();
+    assert_eq!(names, ["other", "slot"]);
+    std::fs::remove_dir_all(title).unwrap();
+}
+
+/// The player is told to look at the antivirus where the host refused the folder, and only there.
+#[cfg(test)]
+#[test]
+fn the_antivirus_is_blamed_for_what_the_host_refused_alone() {
+    use std::io::ErrorKind::{InvalidData, Other, PermissionDenied, StorageFull};
+    let host = |kind| Refusal::io(None, &std::io::Error::new(kind, "refused by the test")).to_tell();
+    assert_eq!([host(PermissionDenied), host(StorageFull), host(InvalidData)], [PermissionDenied, StorageFull, InvalidData].map(Some));
+    assert_eq!(name_collision("other", "slot").unwrap().to_tell(), Some(Other));
+    assert_eq!(no_room(10, 0, 0, Some(9)).unwrap().to_tell(), Some(StorageFull));
+    assert_eq!(no_room(2, 0, QUOTA, Some(9)).unwrap().to_tell(), None);
 }
