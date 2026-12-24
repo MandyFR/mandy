@@ -11,10 +11,10 @@
 // So nothing is put on, taken off, painted, marked or held but what is all there. That is asked right before, in the same
 // update, each time, and never remembered.
 
-/// Whether the title is done with an entity: it has the state asked of it, and has had one. (One that has none for long
-/// counts as whole for others, who take it away: nothing is put on it.)
+/// Whether the title is done with an entity: it has the state asked of it, and a character is in the world. (One that never
+/// is counts as whole for others, who take it away after a while: nothing is put on it.)
 fn title_is_done_with(base: u64, rvas: &RvaTable, entity: u64) -> bool {
-    is_at_rest(base, rvas, entity) && (rvas.leonida_rva("update_entity_now") == 0 || !has_no_state_yet(base, rvas, entity))
+    is_at_rest(base, rvas, entity) && (rvas.leonida_rva("update_entity_now") == 0 || how_far(base, rvas, entity) == Made::Whole)
 }
 
 /// Whether vehicle `veh`, which had the number `number` when it was seen, is all there: it is in the table and in the state
