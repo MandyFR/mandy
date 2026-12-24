@@ -24902,8 +24902,8 @@ fn destroy_ped_deferred_safe(base: u64, rvas: &RvaTable, ped: u64) -> bool {
     if is_ped_destroying_or_missing_ecs_comp(base, rvas, ped) {
         return true;
     }
-    // Leonida: not while the title is not done with them in their seat (`leonida_way_out.rs`).
-    if read_ped_vehicle_ptr(base, rvas, ped).is_some_and(|in_it| !sits_still(base, rvas, ped, in_it)) {
+    // Leonida: not while the title is not done with them (`leonida_whole.rs`), or in their seat (`leonida_way_out.rs`).
+    if !is_at_rest(base, rvas, ped) || read_ped_vehicle_ptr(base, rvas, ped).is_some_and(|in_it| !sits_still(base, rvas, ped, in_it)) {
         is_taken_later(ped, entity_number(rvas, ped));
         return true;
     }
@@ -28981,8 +28981,16 @@ fn destroy_vehicle_safe(base: u64, rvas: &RvaTable, veh: u64) -> bool {
         || (rvas.fn_delete_vehicle_helper == 0 && rvas.fn_destroy_entity == 0)
         || read_current_vehicle(base, rvas) == Some(veh)
         || !trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, veh)
-        || !may_be_taken(base, rvas, veh, entity_number(rvas, veh)) // Leonida: the one gate.
     {
+        return false;
+    }
+    // Leonida: later, while the title is not done with it (`leonida_whole.rs`).
+    if !is_at_rest(base, rvas, veh) {
+        is_taken_later(veh, entity_number(rvas, veh));
+        return true;
+    }
+    // Leonida: the one gate.
+    if !may_be_taken(base, rvas, veh, entity_number(rvas, veh)) {
         return false;
     }
     let _ = call_damage_proof(base, rvas, veh, false);
@@ -31426,6 +31434,7 @@ fn despawn_any_entities(
                 continue;
             }
             count_after_a_jump(1, 0);
+            keep_what_was_asked(rvas, "a vehicle asked away", ptr);
             let _ = call_damage_proof(base, rvas, ptr, false);
             if let Some(del_veh) = delete_veh_helper {
                 // Exact engine `DELETE_VEHICLE` helper: sets pop_type=5, clears seated occupants,
@@ -31455,6 +31464,7 @@ fn despawn_any_entities(
                 continue;
             }
             count_after_a_jump(1, 0);
+            keep_what_was_asked(rvas, "a character asked away", ptr);
             if let Some(dp) = destroy_ped_def {
                 dp(ptr);
             } else if let Some(d) = destroy_fallback {
@@ -31593,6 +31603,7 @@ fn drain_all_coop_world_sync_ptrs() -> Vec<u64> {
         js.clear();
     }
     out.extend(take_passengers()); // Leonida: (`leonida_drivers.rs`).
+    out.extend(take_who_got_out()); // (`leonida_riders_out.rs`).
     // Leonida: and the host's own cars that waited to be part of it (`leonida_streets.rs`).
     let left = std::mem::take(&mut *LEFT.lock().unwrap_or_else(|e| e.into_inner()));
     out.extend(left.into_iter().filter(|l| l.net_id == 0).map(|l| l.veh));
@@ -43586,7 +43597,9 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             if cmd.net_ent_id == 0 || cmd.damage <= 0.0 {
                 continue;
             }
-            let mut target_ped = host_net_entity(base, rvas, cmd.net_ent_id, false)
+            // Leonida: who sits in a car goes by a number of their own (`leonida_riders_harm.rs`).
+            let mut target_ped = the_rider(base, rvas, cmd.net_ent_id)
+                .or_else(|| host_net_entity(base, rvas, cmd.net_ent_id, false))
                 .filter(|&pp| pp != ped)
                 .unwrap_or(0);
             if target_ped == 0 {
@@ -43758,36 +43771,9 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         for pid in stale_veh_pids {
             release_coop_veh_pin_for_peer(base, rvas, pid);
         }
-        let mut stale_ped_pids: Vec<u64> = Vec::new();
-        if let Ok(ppins) = COOP_PED_PINS.try_lock() {
-            for &(pid, _, _, req_t) in ppins.iter() {
-                if !coop_is_world_sync_spawn_key(pid) {
-                    if !actions
-                        .peers
-                        .iter()
-                        .any(|p| coop_peer_spawn_key(p.peer_id) == pid)
-                    {
-                        stale_ped_pids.push(pid);
-                    }
-                } else if tick.saturating_sub(req_t) >= 240
-                    || !active_ws_ids.iter().any(|&(iv, id)| !iv && id == pid)
-                {
-                    stale_ped_pids.push(pid);
-                }
-            }
-        }
-        for pid in stale_ped_pids {
-            release_coop_ped_pin_for_peer(base, rvas, pid);
-            // Gone altogether (not only its pin run out): what it waits for in the queue goes too.
-            let gone = if coop_is_world_sync_spawn_key(pid) {
-                !active_ws_ids.iter().any(|&(iv, id)| !iv && id == pid)
-            } else {
-                true
-            };
-            if gone {
-                crate::creation::cancel(pid);
-            }
-        }
+        // Leonida: who sits in the host's cars is waited for too (`leonida_model_pins.rs`).
+        let players: Vec<u64> = actions.peers.iter().map(|p| coop_peer_spawn_key(p.peer_id)).collect();
+        let_go_of_ped_models(base, rvas, tick, &players, &active_ws_ids);
     }
 
     // Collect peer entity pointers for Host world-sync exclusion list.
@@ -48008,6 +47994,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             states_to_apply.extend(pend.drain(..).map(|(c, _)| c));
         }
         states_to_apply.extend(actions.world_npc_combat_states.iter().copied());
+        // Leonida: of those who sit in the host's cars (`leonida_riders_harm.rs`).
+        states_to_apply.retain(|st| !hurts_a_rider(base, rvas, st.net_ent_id, st.health_pct));
         if !states_to_apply.is_empty()
             && let Ok(mut ws) = COOP_WORLD_SYNC_ENTS.try_lock()
         {
@@ -48033,7 +48021,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     if trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, slot.ent_ptr) {
                         if slot.outfit_hash != 0
                             && slot.applied_outfit_hash != slot.outfit_hash
-                            // Leonida: not while the title makes them, or takes them away (`leonida_whole.rs`).
+                            // Leonida: not while the title makes them, or takes them away (`leonida_all_there.rs`).
                             && person_is_all_there(base, rvas, slot.ent_ptr, entity_number(rvas, slot.ent_ptr))
                             && ped_has_metaped(base, rvas, slot.ent_ptr)
                         {
@@ -48226,6 +48214,14 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                         continue;
                     }
                     slot.last_spawn_try_tick = tick;
+                    // Leonida: somebody who got out of a car here a moment ago (`leonida_riders_out.rs`).
+                    if let Some(one) = one_who_got_out(base, rvas, slot.model_hash, slot.target_pos) {
+                        crate::creation::cancel(coop_world_sync_spawn_key(slot.net_id));
+                        host_thing_made(false, slot.net_id);
+                        (slot.ent_ptr, slot.spawned_at_tick, slot.applied_outfit_hash) = (one, tick, slot.outfit_hash);
+                        slot.last_hp = read_ped_health(base, rvas, one).map_or(200.0, |(is, _)| is);
+                        continue;
+                    }
                     let ent_ptr = spawn_coop_peer_ped_ex(
                         base,
                         rvas,
@@ -48467,14 +48463,17 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                         // as soon as they drove off, until the host's last word of it was old.
                         slot.model_hash = 0;
                     }
-                    despawn_ws_driver_for_vehicle(
-                        base,
-                        rvas,
-                        old_ptr,
-                        ped,
-                        local_veh,
-                        &peer_exclusions,
-                    );
+                    // Leonida: whom a player pulled out stands there (`leonida_riders_out.rs`).
+                    if !hands_over_who_drove(base, rvas, old_ptr, pos, now_mono_ms) {
+                        despawn_ws_driver_for_vehicle(
+                            base,
+                            rvas,
+                            old_ptr,
+                            ped,
+                            local_veh,
+                            &peer_exclusions,
+                        );
+                    }
                     if let Ok(mut dp) = COOP_WS_DRIVER_PEDS.try_lock() {
                         dp.retain(|&(id, vp, _)| id != slot.net_id && vp != old_ptr);
                     }
@@ -48911,52 +48910,10 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     }
     // `v4.2.6` Guest Synced Vehicle Driver Damage Forwarding & Claim Keepalive:
     if !cutscene_paused && !crate::coop::is_world_sync_authority() {
-        if tick % 6 == 0
-            && let Ok(mut dhp) = COOP_WS_DRIVER_HP.try_lock()
-        {
-            dhp.retain_mut(|(veh_nid, drv_ped, last_hp)| {
-                if *drv_ped <= 0x10000
-                    || !trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, *drv_ped)
-                {
-                    return false;
-                }
-                let dead_now = is_ped_dead_safe(base, rvas, *drv_ped);
-                // Leonida: harm this player did not do is not told, and what is left of them counts from here.
-                if !driver_harm_is_theirs(rvas, *drv_ped, now_mono_ms) {
-                    if let Some((cur_hp, _)) = read_ped_health(base, rvas, *drv_ped) {
-                        *last_hp = cur_hp;
-                    }
-                    return !dead_now;
-                }
-                if let Some((cur_hp, _)) = read_ped_health(base, rvas, *drv_ped) {
-                    let drop = *last_hp - cur_hp;
-                    if (drop >= 1.0 && drop <= 5000.0) || dead_now {
-                        let lethal = cur_hp <= 0.5 || dead_now;
-                        let dmg = if drop >= 1.0 && drop <= 5000.0 {
-                            drop
-                        } else {
-                            last_hp.clamp(1.0, 500.0)
-                        };
-                        let _ = crate::coop::send_world_npc_damage(
-                            *veh_nid ^ 0x4000_0000,
-                            dmg,
-                            weapon_hash,
-                            lethal,
-                        );
-                        *last_hp = cur_hp;
-                        return !lethal;
-                    }
-                    *last_hp = cur_hp;
-                } else if dead_now {
-                    let _ = crate::coop::send_world_npc_damage(
-                        *veh_nid ^ 0x4000_0000,
-                        last_hp.clamp(1.0, 500.0),
-                        weapon_hash,
-                        true,
-                    );
-                    return false;
-                }
-                true
+        // Leonida: and of who sits beside a driver (`leonida_riders_harm.rs`).
+        if tick % 6 == 0 {
+            tell_harm_of_riders(base, rvas, now_mono_ms, |who, harm, lethal| {
+                crate::coop::send_world_npc_damage(who, harm, weapon_hash, lethal)
             });
         }
         if tick % 15 == 0
@@ -51773,7 +51730,7 @@ fn is_coop_managed_proxy_entity(ent: u64) -> bool {
     {
         return true;
     }
-    is_a_passenger(ent) // Leonida.
+    is_a_passenger(ent) || is_waiting_to_be_told_of(ent) // Leonida.
 }
 
 /// Stage 2 (`#1294` §1) + `v4.2.6` fix: Zero-false-positive mission entity check
@@ -57258,6 +57215,7 @@ include!("../leonida_seats.rs");
 include!("../leonida_way_out.rs");
 include!("../leonida_costs.rs");
 include!("../leonida_jump.rs");
+include!("../leonida_whole.rs");
 include!("../leonida_model.rs");
 include!("../leonida_proxy.rs");
 include!("../leonida_height.rs");
@@ -57304,11 +57262,14 @@ include!("../leonida_all.rs");
 include!("../leonida_leans.rs");
 include!("../leonida_pins.rs");
 include!("../leonida_drivers.rs");
+include!("../leonida_model_pins.rs");
+include!("../leonida_riders_harm.rs");
+include!("../leonida_riders_out.rs");
 include!("../leonida_shocks.rs");
 include!("../leonida_blows.rs");
 include!("../leonida_holds.rs");
 include!("../leonida_kept_off.rs");
-include!("../leonida_whole.rs");
+include!("../leonida_all_there.rs");
 include!("../leonida_pinned.rs");
 include!("../leonida_dress.rs");
 include!("../leonida_taken.rs");

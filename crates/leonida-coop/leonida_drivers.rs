@@ -120,6 +120,7 @@ pub(crate) fn leonida_forget_faces() {
     WOULD_NOT.lock().unwrap_or_else(|e| e.into_inner()).clear();
     WAIT_FOR_DRIVERS.lock().unwrap_or_else(|e| e.into_inner()).clear();
     SAID_WAIT.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    riders_awaited().clear();
 }
 
 /// In updates: a car that gets its driver back within this gets the same one.
@@ -205,7 +206,7 @@ fn drivers_wanted(
     // (A mission of the title's own may need those places: as many go as there are too many, if they take any.)
     let over = scripts_hold.filter(|_| people_take_places()).map_or(0, |held| held.saturating_sub(DRIVERS_HELD_FULL) as usize);
     let most = if full { most.min(seated.len().saturating_sub(over.saturating_sub(ride))) } else { most };
-    let passengers = match most == go && go > 0 {
+    let passengers = match most == go {
         false => 0,
         true if held[1] => ride.saturating_sub(over),
         true => places_left(seated.len() + ride, people).saturating_sub(most).min(PASSENGERS_MOST),
@@ -337,14 +338,15 @@ fn sits_down(base: u64, rvas: &RvaTable, ped: u64, one: &RiderWanted) -> Result<
     }
     apply_entity_visible_native(base, rvas, ped, true);
     set_ped_config_flag(base, rvas, ped, PCF_DISABLE_VEHICLE_TRANSITIONS, true);
-    // A driver is hurt by this player's rounds, which are then told to the host; a passenger is not, for they are not told.
-    call_damage_proof(base, rvas, ped, one.seat != 0);
+    // They are hurt by this player's rounds, which are then told to the host (`leonida_riders_harm.rs`); but no passenger of an
+    // older host, that would not hear of it.
+    if one.seat == 0 || passengers_can_be_hurt() {
+        can_be_hurt(base, rvas, one.net_id, one.seat, ped);
+    } else {
+        call_damage_proof(base, rvas, ped, true);
+    }
     if one.seat == 0 {
         drivers_here().push((one.net_id, one.veh, ped));
-        let health = read_ped_health(base, rvas, ped).map_or(200.0, |(is, _)| is);
-        let mut all = COOP_WS_DRIVER_HP.lock().unwrap_or_else(|e| e.into_inner());
-        all.retain(|d| d.0 != one.net_id);
-        all.push((one.net_id, ped, health));
     } else {
         passengers().push((one.net_id, one.veh, one.seat, ped));
     }
@@ -392,8 +394,12 @@ fn riders_wanted(slots: &[CoopWorldSyncSlot], drivers: &Drivers, player: [f32; 3
     let cars: std::collections::BTreeMap<u32, &CoopWorldSyncSlot> =
         slots.iter().filter(|s| s.is_veh && s.ent_ptr > 0x10000).map(|s| (s.net_id, s)).collect();
     let ride: std::collections::BTreeSet<u64> = passengers().iter().map(|p| p.1).collect();
+    let until = |veh: u64| if ride.contains(&veh) { PASSENGERS_UNTIL_M } else { PASSENGERS_WITHIN_M };
     let (mut all, mut others) = (Vec::new(), Vec::new());
-    for slot in drivers.to_have.iter().filter_map(|net_id| cars.get(net_id)) {
+    // (Who sat beside a driver that got out sits there still.)
+    let left_alone = |s: &&CoopWorldSyncSlot| !is_driven_there(s) && on_the_map(s.target_pos, player) <= until(s.ent_ptr);
+    let left_alone = cars.values().copied().filter(left_alone);
+    for slot in drivers.to_have.iter().filter_map(|net_id| cars.get(net_id).copied()).chain(left_alone) {
         let said = crate::coop::leonida_riders_of(slot.net_id).unwrap_or_default();
         let one = |seat: u8, said| RiderWanted {
             net_id: slot.net_id,
@@ -403,9 +409,10 @@ fn riders_wanted(slots: &[CoopWorldSyncSlot], drivers: &Drivers, player: [f32; 3
             heading: slot.last_hdg,
             said,
         };
-        all.push(one(0, said.iter().find(|r| r.seat == 0).map(|r| (r.model, r.outfit))));
-        let until_m = if ride.contains(&slot.ent_ptr) { PASSENGERS_UNTIL_M } else { PASSENGERS_WITHIN_M };
-        if on_the_map(slot.target_pos, player) <= until_m {
+        if is_driven_there(slot) {
+            all.push(one(0, said.iter().find(|r| r.seat == 0).map(|r| (r.model, r.outfit))));
+        }
+        if on_the_map(slot.target_pos, player) <= until(slot.ent_ptr) {
             others.extend(said.iter().filter(|r| r.seat != 0).map(|r| one(r.seat, Some((r.model, r.outfit)))));
         }
     }
@@ -418,13 +425,26 @@ fn riders_wanted(slots: &[CoopWorldSyncSlot], drivers: &Drivers, player: [f32; 3
 fn step_drivers(base: u64, rvas: &RvaTable, slots: &[CoopWorldSyncSlot], now: &GuestNow<'_>) -> Vec<u64> {
     let drivers = drivers_wanted(base, rvas, slots, now.player, |model| is_an_ordinary_driver(rvas, model, now.own_model, now.models));
     for veh in &drivers.lose {
-        despawn_ws_driver_for_vehicle(base, rvas, *veh, now.ped, now.vehicle, now.others);
+        // (Who got out at the host's gets out here: `leonida_riders_out.rs`.)
+        let left = slots.iter().any(|s| s.ent_ptr == *veh && !is_driven_there(s));
+        if !(left && hands_over_who_drove(base, rvas, *veh, now.player, now.now_ms)) {
+            despawn_ws_driver_for_vehicle(base, rvas, *veh, now.ped, now.vehicle, now.others);
+        }
+    }
+    let ride = passengers().clone();
+    for (net_id, veh, seat, ped) in ride {
+        let left = crate::coop::leonida_riders_of(net_id).is_some_and(|all| all.iter().all(|r| r.seat != seat));
+        if left && slots.iter().any(|s| s.ent_ptr == veh && s.net_id == net_id) {
+            lets_out(base, rvas, ped, now.player, now.now_ms);
+        }
     }
     if now.tick % SITS_LOOKED_AT == 0 {
         put_back_who_got_out(base, rvas, now.player, now.tick);
     }
     let wanted = riders_wanted(slots, &drivers, now.player);
     let mut gone = let_the_others_go(&wanted);
+    gone.extend(share_the_fate_of_the_hosts(base, rvas, slots, now.tick, now.now_ms));
+    gone.extend(step_who_got_out(base, rvas, now.now_ms));
     // (And one whose car is not that one of the host's any more. Another may be where it was, and had no driver for as long.)
     let stand: std::collections::BTreeSet<(u32, u64)> = slots.iter().filter(|s| s.is_veh).map(|s| (s.net_id, s.ent_ptr)).collect();
     drivers_here().retain(|&(net_id, veh, ped)| {
@@ -540,6 +560,7 @@ fn ask_for(base: u64, rvas: &RvaTable, one: &RiderWanted, drivers: &Drivers, now
     if ped <= 0x10000 {
         // (It waits in the queue: before the passers-by, for a car goes by empty until it comes.)
         crate::creation::before_the_passersby(one.key());
+        riders_awaited().insert(one.key(), now.tick);
         return Vec::new();
     }
     let came = with_ws_seating(|q| q.arrived(one.key(), one.veh, ped, now.tick));
@@ -659,44 +680,75 @@ fn say_who_drives(base: u64, rvas: &RvaTable, slots: &[CoopWorldSyncSlot], drive
 // ---- The host's side ----
 
 const RIDERS_LOOKED_AT_MS: u64 = 500;
+/// Whether any of them died, oftener: a guest who sees them shot is not to wait for it.
+const DEATHS_LOOKED_AT_MS: u64 = 100;
 const RIDERS_WITHIN_M: f32 = 700.0;
 
 /// Now and then, for a host with guests.
 fn say_who_rides(base: u64, rvas: &RvaTable, host: [f32; 3], not: &NotTold<'_>, own_ped: u64) {
-    static LOOKED_MS: AtomicU64 = AtomicU64::new(0);
+    static LOOKED_MS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
     let now_ms = hook_monotonic_ms();
-    if now_ms.saturating_sub(LOOKED_MS.load(Ordering::Relaxed)) < RIDERS_LOOKED_AT_MS || !crate::coop::somebody_is_there() {
+    let is_time = |which: usize, every_ms: u64| {
+        let is = now_ms.saturating_sub(LOOKED_MS[which].load(Ordering::Relaxed)) >= every_ms;
+        if is {
+            LOOKED_MS[which].store(now_ms, Ordering::Relaxed);
+        }
+        is
+    };
+    if !crate::coop::somebody_is_there() {
         return;
     }
-    LOOKED_MS.store(now_ms, Ordering::Relaxed);
-    crate::coop::leonida_say_riders(who_rides(base, rvas, host, not, own_ped));
+    if is_time(0, RIDERS_LOOKED_AT_MS) {
+        let (said, rode) = who_rides(base, rvas, host, not, own_ped);
+        *rides() = rode;
+        crate::coop::leonida_say_riders(said);
+    }
+    if is_time(1, DEATHS_LOOKED_AT_MS) {
+        crate::coop::leonida_say_dead_riders(&who_is_dead(base, rvas));
+        crate::coop::leonida_say_hurt_riders(&who_is_hurt(base, rvas));
+    }
 }
 
-/// Who sits in the cars around, by seat, model and clothes. Not those the players drive, nor any player.
-fn who_rides(base: u64, rvas: &RvaTable, host: [f32; 3], not: &NotTold<'_>, own_ped: u64) -> Vec<crate::coop::Riders> {
+/// Who sits in the cars around, by seat, model and clothes, and who that is here. Not those the players drive, nor any
+/// player.
+fn who_rides(
+    base: u64,
+    rvas: &RvaTable,
+    host: [f32; 3],
+    not: &NotTold<'_>,
+    own_ped: u64,
+) -> (Vec<crate::coop::Riders>, Vec<Rides>) {
     let around = trainer::find_nearby_entities_in_pool(base, rvas, rvas.vehicle_pool, host, RIDERS_WITHIN_M, not.vehicles, usize::MAX);
-    let mut all = Vec::new();
+    // (Nobody is looked for in the hundreds that are parked, but in those that had a driver a moment ago.)
+    let had: std::collections::BTreeSet<u32> = rides().iter().map(|r| r.car).collect();
+    let (mut all, mut rode) = (Vec::new(), Vec::new());
     for (_, veh) in around {
         let wheel = resolve_driver_seat_idx(base, rvas, veh);
-        let Some(driver) = read_veh_seat_ped_safe(base, rvas, veh, wheel).filter(|d| *d != own_ped && !not.people.contains(d)) else { continue };
-        let number = entity_number(rvas, veh);
-        if number == 0 {
+        let (driver, number) = (read_veh_seat_ped_safe(base, rvas, veh, wheel), entity_number(rvas, veh));
+        let a_players = driver.is_some_and(|d| d == own_ped || not.people.contains(&d));
+        if a_players || number == 0 || driver.is_none() && !had.contains(&number) {
             continue;
         }
-        let rider = |seat: u8, ped: u64| {
-            let outfit = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize).map_or(0, |id| read_active_ped_outfit_state(base, rvas, id).1);
-            Some(crate::coop::Rider { seat, model: read_entity_model_hash64(ped), outfit }).filter(|r| r.model != 0)
+        let mut rider = |seat: u8, ped: u64| {
+            let is = entity_number(rvas, ped);
+            let outfit = if is == 0 { 0 } else { read_active_ped_outfit_state(base, rvas, is).1 };
+            let one = Some(crate::coop::Rider { seat, model: read_entity_model_hash64(ped), outfit }).filter(|r| r.model != 0)?;
+            rode.push(Rides { car: number, seat, ped, number: is });
+            Some(one)
         };
-        let mut riders: Vec<_> = rider(0, driver).into_iter().collect();
+        let mut riders: Vec<_> = driver.and_then(|driver| rider(0, driver)).into_iter().collect();
         let seats = read_veh_max_seats(base, rvas, veh).min(menyoo_mp_proto::riders::SEATS_MOST as i32);
         for seat in (1..seats).filter(|seat| *seat != wheel) {
-            let rides = |p: &u64| *p != own_ped && !not.people.contains(p) && !is_ped_dead_safe(base, rvas, *p) && !is_an_animal(base, rvas, *p);
+            // (One who is dead still sits there.)
+            let rides = |p: &u64| *p != own_ped && !not.people.contains(p) && !is_an_animal(base, rvas, *p);
             let sits = read_veh_seat_ped_safe(base, rvas, veh, seat).filter(rides);
             riders.extend(sits.and_then(|ped| rider(seat as u8, ped)));
         }
-        all.push(crate::coop::Riders { net_id: number, all: riders });
+        if !riders.is_empty() {
+            all.push(crate::coop::Riders { net_id: number, all: riders });
+        }
     }
-    all
+    (all, rode)
 }
 
 #[cfg(test)]
@@ -704,7 +756,7 @@ mod leonida_drivers_tests {
     use super::fake_title::{BASE, Kind, title};
     use super::*;
 
-    const HERE: [f32; 3] = [100.0, 100.0, 20.0];
+    pub(super) const HERE: [f32; 3] = [100.0, 100.0, 20.0];
 
     const GULL: u64 = 0x6011;
 
@@ -721,16 +773,16 @@ mod leonida_drivers_tests {
     }
 
     /// A street of the host's at a guest's, and the title that makes who is asked for, one an update.
-    struct Street {
-        t: fake_title::Title,
+    pub(super) struct Street {
+        pub(super) t: fake_title::Title,
         me: u64,
-        slots: Vec<CoopWorldSyncSlot>,
+        pub(super) slots: Vec<CoopWorldSyncSlot>,
         tick: u64,
-        asked: Vec<u64>,
+        pub(super) asked: Vec<u64>,
     }
 
     impl Street {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             let mut t = title();
             t.makes_characters();
             t.seats_people(0);
@@ -758,11 +810,11 @@ mod leonida_drivers_tests {
             self.slots.last().unwrap().ent_ptr
         }
 
-        fn car(&mut self, away: f32) -> u64 {
+        pub(super) fn car(&mut self, away: f32) -> u64 {
             self.thing(true, away, 0xCA2)
         }
 
-        fn updates(&mut self, n: usize) {
+        pub(super) fn updates(&mut self, n: usize) {
             for _ in 0..n {
                 self.tick += 1;
                 crate::creation::begin_update();
@@ -794,7 +846,13 @@ mod leonida_drivers_tests {
             }
         }
 
-        fn sits(&self, veh: u64, seat: i32) -> Option<u64> {
+        /// What the engine does with the models once a second.
+        fn a_second_is_over(&self) {
+            let there: Vec<_> = self.slots.iter().map(|s| (s.is_veh, coop_world_sync_spawn_key(s.net_id))).collect();
+            let_go_of_ped_models(BASE, &self.t.table, self.tick, &[], &there);
+        }
+
+        pub(super) fn sits(&self, veh: u64, seat: i32) -> Option<u64> {
             read_veh_seat_ped_safe(BASE, &self.t.table, veh, seat)
         }
 
@@ -816,6 +874,7 @@ mod leonida_drivers_tests {
         take_passengers();
         drivers_here().clear();
         COOP_WS_DRIVER_HP.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        DEAD_ALONE.lock().unwrap_or_else(|e| e.into_inner()).clear();
         with_ws_seating(|q| q.clear());
         crate::coop::leonida_forget_riders_for_tests();
         *BROUGHT.lock().unwrap_or_else(|e| e.into_inner()) = Brought { took_us: 0.0, part: 1.0 };
@@ -904,6 +963,43 @@ mod leonida_drivers_tests {
         fake_title::give_seating_part(driver);
         s.updates(2);
         assert_eq!(s.sits(car, 0), Some(driver));
+    }
+
+    /// The model of the host's driver takes a second and a half to come. It is held for all that time, and it is them who sit
+    /// down; it was let go after a second, and somebody of this street was put there. Of a car that goes meanwhile it is let
+    /// go, and nobody is made for it.
+    #[test]
+    fn the_model_of_a_driver_is_waited_for_until_it_comes_or_the_car_goes() {
+        use crate::coop::{Rider, leonida_riders_for_tests as say};
+        let mut s = Street::new();
+        s.t.has_models_to_come();
+        s.tick = 119;
+        let car = s.car(40.0);
+        say(1, vec![Rider { seat: 0, model: 0xD21, outfit: 0 }]);
+        for _ in 0..3 {
+            s.updates(30);
+            assert_eq!((fake_title::models_held(), fake_title::models_let_go()), (1, 0));
+            s.a_second_is_over();
+        }
+        assert_eq!((fake_title::models_held(), fake_title::models_let_go()), (1, 0));
+        fake_title::the_models_are_there();
+        s.updates(6);
+        assert_eq!(s.sits(car, 0).map(read_entity_model_hash64), Some(0xD21));
+        assert_eq!(fake_title::models_held(), 0, "who has it is there");
+        // Another, whose car is gone before it comes.
+        s.t.has_models_to_come();
+        s.car(50.0);
+        say(2, vec![Rider { seat: 0, model: 0xD22, outfit: 0 }]);
+        s.updates(10);
+        assert_eq!(fake_title::models_held(), 1);
+        s.slots.remove(1);
+        s.updates(RIDER_IS_AWAITED as usize + 1);
+        s.a_second_is_over();
+        assert_eq!(fake_title::models_held(), 0);
+        let asked = s.asked.len();
+        fake_title::the_models_are_there();
+        s.updates(10);
+        assert_eq!((s.asked.len(), crate::creation::busy()), (asked, false));
     }
 
     /// The host says who drives and who sits beside: it is them, in their seats; they go when the host's got out, and with
@@ -1132,7 +1228,7 @@ mod leonida_drivers_tests {
         t.is_an_animal(sits(street, 1, 0xD06));
         [mine, friends, street, parked].iter().for_each(|car| t.seats(*car, 4));
         let not = NotTold { vehicles: &[friends], people: &[friend], places: &[], models: &[], own_model: 0, driven: &[] };
-        let all = who_rides(BASE, &t.table, HERE, &not, me);
+        let (all, _) = who_rides(BASE, &t.table, HERE, &not, me);
         let rider = |seat, model| crate::coop::Rider { seat, model, outfit: 0 };
         let street = crate::coop::Riders { net_id: entity_number(&t.table, street), all: vec![rider(0, 0xD21), rider(2, 0xBAC)] };
         assert_eq!(all, [street]);

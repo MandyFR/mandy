@@ -192,6 +192,8 @@ pub fn run(
         let s = v.trim();
         s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true")
     });
+    // `LEONIDA_HOST_GENERATION=ampere`: as on NVIDIA's cards of that generation (`leonida_gpu::by_generation`).
+    let nvidia = leonida_gpu::by_generation::as_on() || nvidia;
     leonida_shader::emit::set_host_nvidia(nvidia);
     // `LEONIDA_HOST_AMD=1` (and `LEONIDA_HOST_RDNA2=1` for an RX 6000 card): translate
     // with the AMD forms as an AMD host has them (`leonida_shader::emit::amd`).

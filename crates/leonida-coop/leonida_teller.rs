@@ -198,8 +198,8 @@ fn tell_at_once(picture: &Glance, guests: &[crate::coop::FarGuest]) {
     say_what_is_told(views, guests, picture.now_ms);
 }
 
-/// For a test with a session: `pictures` of a car that drives past the guest, one each 20 ms, by the thread; and after half
-/// of them the host's game hangs for `hangs_ms`.
+/// For a test with a session: `pictures` of a car that drives past the guest, one each 20 ms or as soon as the thread has told
+/// of the one before, on a PC that is slow at it; and after half of them the host's game hangs for `hangs_ms`.
 #[cfg(test)]
 pub(crate) fn leonida_hand_pictures_for_tests(guest: crate::coop::FarGuest, pictures: u32, hangs_ms: u64) {
     let turned = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
@@ -211,11 +211,11 @@ pub(crate) fn leonida_hand_pictures_for_tests(guest: crate::coop::FarGuest, pict
         }
         let at = [guest.at[0] + 10.0, guest.at[1] + 0.3 * i as f32, guest.at[2]];
         let place = PlaceRead { number: 77, at, turned, goes: [0.0, 15.0, 0.0], by_its_way: false };
-        let (model, sort, state) = (11, SeenSort::Car, SeenState::default());
+        let (model, sort, state, at_ms) = (11, SeenSort::Car, SeenState::default(), crate::coop::leonida_now_ms());
         let new = StateRead { place, entity: 0x20_0000, model, sort, state, drives: true };
         let picture = Glance {
             now_ms: from + u64::from(i) * 20 + hung_ms,
-            at_ms: crate::coop::leonida_now_ms(),
+            at_ms,
             host: guest.at,
             players: vec![guest.at],
             states: if i == 0 { vec![new] } else { Vec::new() },
@@ -224,6 +224,8 @@ pub(crate) fn leonida_hand_pictures_for_tests(guest: crate::coop::FarGuest, pict
         };
         hand_to_the_teller(picture, vec![guest]);
         std::thread::sleep(Duration::from_millis(20));
+        let told = || crate::coop::leonida_sent_last(guest.id).is_some_and(|last| last.wrapping_sub(at_ms) as i32 >= 0);
+        (0..100).take_while(|_| !told()).for_each(|_| std::thread::sleep(Duration::from_millis(5)));
     }
     hand_to_the_teller(Glance::default(), Vec::new());
 }

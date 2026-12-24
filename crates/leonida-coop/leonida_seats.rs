@@ -24,6 +24,9 @@ static SEATINGS_PUT_OFF: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)]
 
 /// Whether the title can put `ped` into `veh` now, both live: its own condition, and no more, for a seating asked for once.
 fn ped_can_be_seated(base: u64, rvas: &RvaTable, ped: u64, veh: u64) -> bool {
+    if !is_at_rest(base, rvas, veh) || !is_at_rest(base, rvas, ped) {
+        return !seating_put_off(!in_one_place(ped, veh));
+    }
     has_its_seats(base, rvas, veh) && (in_one_place(ped, veh) || ped_is_complete(base, rvas, ped) || !seating_put_off(true))
 }
 

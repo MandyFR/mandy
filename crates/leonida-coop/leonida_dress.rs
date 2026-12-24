@@ -317,7 +317,7 @@ impl LooksTold {
             // (It went or goes, or is no vehicle: nothing is told, and nothing more asked once it is off the list.)
             let (_, entity) = the_hosts_own(number).filter(|one| one.0)?;
             if !vehicle_is_all_there(base, rvas, entity, number) {
-                let is_made = wait && matches!(standing(base, rvas, entity, number), Standing::Whole | Standing::Loose);
+                let is_made = wait && matches!(standing(base, rvas, entity, number), Standing::Whole | Standing::Making | Standing::Loose);
                 return is_made.then_some(None);
             }
             Some(look_of_vehicle(base, rvas, entity, number, read_entity_model_hash64(entity), wait))

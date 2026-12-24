@@ -70,8 +70,13 @@ const CHANGED_MS: u64 = 750;
 /// What flies is said this often, and what rests or that there is nothing, this often.
 const FLIES_EVERY_MS: u64 = 33;
 const NOTHING_EVERY_MS: u64 = 2_000;
-/// A player who burns says so as long; this long after the last word of it they burn no more.
-const ALIGHT_LASTS_MS: u64 = 3_500;
+/// Who burned, and what burned in the streets, is said to be out for so long: what was heard last stands until another word
+/// comes or the player is gone, and one who hears nothing for [`PEER_SILENCE_TIMEOUT`] has them gone.
+///
+/// It stood for three and a half seconds. A host whose game stood still for three (a loading, a hitch on top of a lost
+/// packet) had all that burned in its streets go out in the others' games and be lit again; so had one of whom three words
+/// in a row were lost.
+const OUT_SAID_FOR_MS: u64 = PEER_SILENCE_TIMEOUT.as_millis() as u64 + 10_000;
 /// How far from a player's character their fires and what they threw are believed.
 const BURNS_REACH_M: f32 = 300.0;
 
@@ -83,17 +88,15 @@ struct TheirBurns {
     thrown: Vec<Thrown>,
     thrown_stamp: Option<u32>,
     thrown_ms: u32,
-    /// Whether they burn themselves, and when that was heard.
+    /// Whether they burn themselves.
     alight: bool,
     alight_stamp: Option<u32>,
-    alight_ms: u64,
     clouds: Vec<Cloud>,
     clouds_stamp: Option<u32>,
     clouds_ms: u64,
     /// What burns in the streets, if they are the host.
     streets: Vec<u32>,
     streets_stamp: Option<u32>,
-    streets_ms: u64,
 }
 
 impl TheirBurns {
@@ -107,13 +110,11 @@ impl TheirBurns {
             thrown_ms: 0,
             alight: false,
             alight_stamp: None,
-            alight_ms: 0,
             clouds: Vec::new(),
             clouds_stamp: None,
             clouds_ms: 0,
             streets: Vec::new(),
             streets_stamp: None,
-            streets_ms: 0,
         }
     }
 }
@@ -144,6 +145,17 @@ impl Word {
         }
         self.said_ms = now_ms;
         true
+    }
+
+    /// How often what is said does so while nothing changes: that it burns, or that it does no more. Who never burned says
+    /// nothing.
+    fn again_ms(&self, burns: bool, now_ms: u64) -> u64 {
+        let burned = self.changed_ms != 0 && now_ms.saturating_sub(self.changed_ms) < OUT_SAID_FOR_MS;
+        match (burns, burned) {
+            (true, _) => FIRES_AGAIN_MS,
+            (false, true) => NOTHING_EVERY_MS,
+            (false, false) => u64::MAX,
+        }
     }
 }
 
@@ -208,9 +220,7 @@ pub fn leonida_say_alight(burns: bool) {
 
 /// The others who burn.
 pub fn leonida_others_alight() -> Vec<u32> {
-    let now_ms = coop_now_ms();
-    let burns = |o: &&TheirBurns| o.alight && now_ms.saturating_sub(o.alight_ms) < ALIGHT_LASTS_MS;
-    self::burns().others.iter().filter(burns).map(|o| o.peer_id).collect()
+    burns().others.iter().filter(|o| o.alight).map(|o| o.peer_id).collect()
 }
 
 /// What burns in this game's streets, which are the others' too: by the numbers they know them by.
@@ -220,10 +230,7 @@ pub fn leonida_say_who_burns_there(all: Vec<u32>) {
 
 /// What burns in the host's streets.
 pub fn leonida_streets_alight() -> Vec<u32> {
-    let now_ms = coop_now_ms();
-    let burns = burns();
-    let heard = burns.others.iter().filter(|o| now_ms.saturating_sub(o.streets_ms) < ALIGHT_LASTS_MS);
-    heard.flat_map(|o| o.streets.iter().copied()).collect()
+    burns().others.iter().flat_map(|o| o.streets.iter().copied()).collect()
 }
 
 /// The smoke and the gas of this player's that hang in this game.
@@ -270,7 +277,7 @@ pub(crate) fn leonida_heard_fires(peer_id: u32, fires: Vec<Fire>) {
 pub(crate) fn leonida_heard_alight(peer_id: u32, alight: bool) {
     let mut burns = burns();
     burns.others.retain(|o| o.peer_id != peer_id);
-    burns.others.push(TheirBurns { alight, alight_ms: coop_now_ms(), ..TheirBurns::none(peer_id) });
+    burns.others.push(TheirBurns { alight, ..TheirBurns::none(peer_id) });
 }
 
 #[cfg(test)]
@@ -291,7 +298,7 @@ pub(crate) fn leonida_heard_clouds(peer_id: u32, clouds: Vec<Cloud>) {
 pub(crate) fn leonida_heard_streets(peer_id: u32, streets: Vec<u32>) {
     let mut burns = burns();
     burns.others.retain(|o| o.peer_id != peer_id);
-    burns.others.push(TheirBurns { streets, streets_ms: coop_now_ms(), ..TheirBurns::none(peer_id) });
+    burns.others.push(TheirBurns { streets, ..TheirBurns::none(peer_id) });
 }
 
 #[cfg(test)]
@@ -328,12 +335,15 @@ pub fn leonida_forget_burns() {
 
 /// Says both, when it is time. In a session with a door only: an older engine has no use for the packet.
 fn say_burns(rt: &CoopRuntime, now_ms: u64) {
+    let mut burns = burns();
+    let burns = &mut *burns;
+    // (The last one's with them, too.)
+    burns.others.retain(|o| rt.peers.iter().any(|p| p.peer_id == o.peer_id));
     if rt.door.is_none() || rt.peers.is_empty() {
         return;
     }
-    let mut burns = burns();
-    let burns = &mut *burns;
-    burns.others.retain(|o| rt.peers.iter().any(|p| p.peer_id == o.peer_id));
+    // (Of who was the host and is it no more.)
+    burns.others.iter_mut().filter(|o| !speaks_for_host(rt, o.peer_id)).for_each(|o| o.streets.clear());
     let packet = |msg| BurnsPacket { peer_id: rt.local_peer_id, at_ms: now_ms as u32, msg };
     let fires: Vec<u16> = burns.fires.iter().map(|f| f.id).collect();
     let again = if fires.is_empty() { NOTHING_EVERY_MS } else { FIRES_AGAIN_MS };
@@ -357,8 +367,7 @@ fn say_burns(rt: &CoopRuntime, now_ms: u64) {
         send_raw_to_all_locked(rt, &packet(BurnsMsg::Thrown(burns.thrown.clone())).encode());
         (burns.thrown_said, burns.thrown_said_ms) = (thrown, now_ms);
     }
-    // (Who does not burn says so for a moment after they did, and no more.)
-    let again = if burns.alight { FIRES_AGAIN_MS } else { u64::MAX };
+    let again = burns.alight_word.again_ms(burns.alight, now_ms);
     if burns.alight_word.is_due(burns.alight != burns.alight_said, again, now_ms) {
         send_raw_to_all_locked(rt, &packet(BurnsMsg::Alight(burns.alight)).encode());
         burns.alight_said = burns.alight;
@@ -371,7 +380,7 @@ fn say_burns(rt: &CoopRuntime, now_ms: u64) {
         burns.clouds_said = clouds;
     }
     burns.streets.truncate(MAX_STREETS);
-    let again = if burns.streets.is_empty() { u64::MAX } else { FIRES_AGAIN_MS };
+    let again = burns.streets_word.again_ms(!burns.streets.is_empty(), now_ms);
     if burns.streets_word.is_due(burns.streets != burns.streets_said, again, now_ms) {
         send_raw_to_all_locked(rt, &packet(BurnsMsg::Streets(burns.streets.clone())).encode());
         burns.streets_said = burns.streets.clone();
@@ -408,14 +417,14 @@ fn hear_burns(rt: &CoopRuntime, heard: BurnsPacket, passes_on: bool) {
         }
         // (The streets are the host's to speak of.)
         BurnsMsg::Streets(all) if newer(theirs.streets_stamp) && speaks_for_host(rt, heard.peer_id) => {
-            (theirs.streets, theirs.streets_stamp, theirs.streets_ms) = (all, Some(heard.at_ms), coop_now_ms());
+            (theirs.streets, theirs.streets_stamp) = (all, Some(heard.at_ms));
         }
         BurnsMsg::Clouds(all) if newer(theirs.clouds_stamp) => {
             theirs.clouds = all.into_iter().filter(|c| near(c.pos)).collect();
             (theirs.clouds_stamp, theirs.clouds_ms) = (Some(heard.at_ms), coop_now_ms());
         }
         BurnsMsg::Alight(alight) if newer(theirs.alight_stamp) => {
-            (theirs.alight, theirs.alight_stamp, theirs.alight_ms) = (alight, Some(heard.at_ms), coop_now_ms());
+            (theirs.alight, theirs.alight_stamp) = (alight, Some(heard.at_ms));
         }
         _ => {}
     }
@@ -424,6 +433,27 @@ fn hear_burns(rt: &CoopRuntime, heard: BurnsPacket, passes_on: bool) {
 #[cfg(test)]
 mod leonida_burns_net_tests {
     use super::*;
+
+    /// Who burned says that they do no more for longer than anybody who does not hear it has them there; who never did says
+    /// nothing.
+    #[test]
+    fn that_it_is_out_is_said_for_as_long_as_it_may_not_have_been_heard() {
+        let mut word = Word::NONE;
+        let mut said = |from: u64, to: u64, burns: bool| -> Vec<u64> {
+            let due = |ms: &u64| {
+                let again = word.again_ms(burns, *ms);
+                word.is_due(*ms == from && from > 1, again, *ms)
+            };
+            (from..to).filter(due).collect()
+        };
+        assert_eq!(said(1, 5_000, false), []);
+        assert_eq!(said(5_000, 8_000, true), [5_000, 5_150, 5_300, 5_450, 5_600, 6_600, 7_600]);
+        let out = said(8_000, 100_000, false);
+        assert_eq!(out[..6], [8_000, 8_150, 8_300, 8_450, 8_600, 10_600]);
+        assert!(out.windows(2).all(|w| w[1] - w[0] <= NOTHING_EVERY_MS));
+        let last = out[out.len() - 1] - 8_000;
+        assert!(last > PEER_SILENCE_TIMEOUT.as_millis() as u64 && last < OUT_SAID_FOR_MS, "{last}");
+    }
 
     /// Who never burned, and never threw anything that smokes, says nothing of it: from the first moment on.
     #[test]

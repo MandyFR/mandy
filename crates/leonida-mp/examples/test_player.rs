@@ -51,6 +51,8 @@ mod skid;
 mod spoken;
 #[path = "test_player/streets.rs"]
 mod streets;
+#[path = "test_player/tape.rs"]
+mod tape;
 #[path = "test_player/throws.rs"]
 mod throws;
 #[path = "test_player/visit.rs"]
@@ -59,6 +61,7 @@ mod visit;
 mod wears;
 
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -134,8 +137,15 @@ Faux joueur de test pour le multijoueur.
                       l'ouest si l'invité n'y arrive pas (de l'eau, un toit)
     --separes N       secondes séparés avant chaque appel (20)
     --ensemble N      secondes côte à côte après (25)
+    --rejoue FICHIER  redit la rue d'un vrai hôte, enregistrée avec --enregistre, aux mêmes instants et en boucle
+                      (4 s de rue vide entre deux tours). L'endroit où l'invité doit être est dit au début ; l'hôte
+                      l'y appelle, et le rappelle quand il s'arrête à plus de 300 m de lui. Avec --ping, --gigue,
+                      --perte et --gel (0,3 s figé toutes les 4 s) au choix
   test_player --self-test                      vérifie les échanges avec un hôte simulé, sans le jeu
 
+  --enregistre FICHIER  écrit dans ce nouveau fichier ce que l'hôte dit de lui et de sa rue, pour --rejoue : pas de nom, pas
+                      de message, rien de l'invitation ni des autres joueurs ; une heure ou 400 Mo au plus. Le
+                      mieux : --scenario passager, qui suit l'hôte à pied et en voiture
   --name NOM          nom affiché, 12 octets au plus (Testeur)
   --seconds N         durée avant de partir (60)
   --players N         nombre de faux joueurs en même temps, 1 à 7 (1)
@@ -336,6 +346,8 @@ pub struct Config {
     pub places: u8,
     pub ride: Option<Duration>,
     pub line: Quality,
+    /// Where what the host tells of its street is written (`tape.rs`).
+    pub record: Option<PathBuf>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -386,6 +398,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
     let (mut aircraft, mut parked) = (player::HELICOPTER, None);
     let (mut full, mut models, mut cars, mut walkers, mut turnover, mut freezes) = (false, None, 120, 100, 5, false);
     let (mut jumps, mut jumps_to, mut apart, mut together) = (None, None, 20, 25);
+    let (mut record, mut tape) = (None, None);
     while let Some(arg) = args.next() {
         let mut value = || {
             args.next()
@@ -417,6 +430,8 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
             "--voitures" => cars = number(&arg, &value()?, 0, 400)?,
             "--va-et-vient" => turnover = number(&arg, &value()?, 0, 50)?,
             "--gel" => freezes = true,
+            "--enregistre" => record = Some(PathBuf::from(value()?)),
+            "--rejoue" => tape = Some(PathBuf::from(value()?)),
             "--ping" => line.ping_ms = number(&arg, &value()?, 0, 2_000)?,
             "--gigue" => line.jitter_ms = number(&arg, &value()?, 0, 1_000)?,
             "--perte" => line.loss_pct = number(&arg, &value()?, 0, 90)?,
@@ -492,6 +507,12 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
             _ => return Err(format!("option inconnue : {arg}")),
         }
     }
+    if tape.is_some() && (hosts.is_none() || full || jumps.is_some()) {
+        return Err("--rejoue : avec --heberge, sans --scenario rue ni --sauts".to_owned());
+    }
+    if record.is_some() && (hosts.is_some() || players != 1) {
+        return Err("--enregistre : chez un vrai hôte, avec un seul faux joueur".to_owned());
+    }
     if full && hosts.is_none() {
         return Err("--scenario rue : seulement avec --heberge".to_owned());
     }
@@ -508,7 +529,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
         };
         let parked = parked.unwrap_or(0).min(150);
         let jumps = jumps.map(|many| jumps::Wanted { many, to: jumps_to, apart_s: apart as f32, together_s: together as f32 });
-        return Ok(Command::Host(Hosting { port, secret, seconds, frames, line, people, aircraft, parked, burns, brawls, carries, street, freezes, jumps }));
+        return Ok(Command::Host(Hosting { port, secret, seconds, frames, line, people, aircraft, parked, burns, brawls, carries, street, freezes, jumps, tape }));
     }
     if jumps.is_some() {
         return Err("--sauts : seulement avec --heberge".to_owned());
@@ -528,6 +549,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
         places,
         ride,
         line,
+        record,
     }))
 }
 
@@ -621,8 +643,11 @@ pub fn run(config: &Config, print: bool) -> std::io::Result<Vec<Player>> {
         if now >= next_line {
             next_line += Duration::from_secs(1);
             if print {
-                for p in &players {
+                for p in &mut players {
                     println!("[{:3} s] {}", start.elapsed().as_secs(), p.status(now));
+                    if let Some(said) = p.tape().filter(|_| start.elapsed().as_secs().is_multiple_of(5)) {
+                        println!("        {said}");
+                    }
                 }
             }
         }
@@ -644,10 +669,10 @@ fn join(config: &Config) -> ExitCode {
         "{} faux joueur(s) vers {}, scénario {:?}, {} s",
         config.players, config.to, config.scenario, config.seconds
     );
-    let players = match run(config, true) {
+    let mut players = match run(config, true) {
         Ok(players) => players,
         Err(e) => {
-            eprintln!("impossible d'ouvrir le port du joueur : {e}");
+            eprintln!("impossible d'ouvrir le port du joueur, ou le fichier de --enregistre (il doit être nouveau) : {e}");
             return ExitCode::FAILURE;
         }
     };
@@ -659,8 +684,11 @@ fn join(config: &Config) -> ExitCode {
             " sans prévenir l'hôte"
         }
     );
-    for p in &players {
+    for p in &mut players {
         println!("  {}", p.verdict());
+        if let Some(said) = p.tape() {
+            println!("  {said}");
+        }
     }
     if players.iter().all(Player::met_host) {
         ExitCode::SUCCESS
@@ -692,7 +720,7 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
             Err(e) => {
-                eprintln!("impossible d'ouvrir le port {} : {e}", with.port);
+                eprintln!("impossible d'ouvrir la partie (port {}) : {e}", with.port);
                 ExitCode::FAILURE
             }
         },

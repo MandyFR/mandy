@@ -10699,7 +10699,8 @@ fn find_nearby_entities_in_pool_inner(
         let dy = pos[1] - center[1];
         let dz = pos[2] - center[2];
         let d2 = dx * dx + dy * dy + dz * dz;
-        if d2 <= max_d2 {
+        // Leonida: what the title is still making is not there yet, for anybody (`leonida_whole.rs`).
+        if d2 <= max_d2 && !crate::hook::leonida_is_being_made(base, rvas, ent) {
             hits.push((d2.sqrt(), ent));
             if hits.len() >= early_cap {
                 break;

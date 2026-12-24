@@ -48,6 +48,7 @@ fn packet_speaker(packet: &MycpPacket) -> u32 {
         MycpPacket::Room(p) => p.peer_id,
         MycpPacket::Turned(p) => p.host_peer_id,
         MycpPacket::Riders(p) => p.host_peer_id,
+        MycpPacket::DeadRiders(p) => p.host_peer_id,
         MycpPacket::Blows(p) => p.peer_id,
         MycpPacket::Holds(p) => p.peer_id,
         MycpPacket::Pins(p) => p.peer_id,
