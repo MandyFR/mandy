@@ -122,9 +122,15 @@ pub(crate) enum Count {
     /// Tables of another layout than the one before, whose layout's last list
     /// was kept (`crate::draw`, `SlotTable::turn_to`).
     LayoutKept,
+    /// Tables whose list was not kept: how many other layouts were bound at the root slot since the
+    /// last of theirs (`SlotTable::look_back`); and those of a layout new there in the title's list.
+    LayoutTo7,
+    LayoutTo15,
+    LayoutTo31,
+    LayoutNew,
 }
 
-pub(crate) const COUNTS: usize = 12;
+pub(crate) const COUNTS: usize = 16;
 const COUNT_NAMES: [&str; COUNTS] = [
     "entries",
     "entries carried",
@@ -138,7 +144,17 @@ const COUNT_NAMES: [&str; COUNTS] = [
     "constant views",
     "same table bound again",
     "of a layout whose last list was kept",
+    "of a layout 4 to 7 back",
+    "8 to 15 back",
+    "16 to 31 back",
+    "new to the slot",
 ];
+
+/// Whether the job this thread is in is counted.
+#[inline]
+pub(crate) fn counting() -> bool {
+    ON.load(Ordering::Relaxed) && mine(|m| m.on)
+}
 
 /// Adds `n` to `what` of the job this thread is in.
 #[inline]
@@ -594,6 +610,6 @@ mod tests {
     fn every_kind_has_a_name() {
         assert_eq!(Kind::Wait as usize + 1, KINDS);
         assert!(NAMES.iter().all(|n| !n.is_empty()));
-        assert_eq!(Count::LayoutKept as usize + 1, COUNTS);
+        assert_eq!(Count::LayoutNew as usize + 1, COUNTS);
     }
 }
