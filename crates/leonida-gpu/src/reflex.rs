@@ -70,6 +70,9 @@
 //! to a tick, an origin event or a present, so NVAPI is first called where
 //! the host device is sure to be there, and is not loaded at all while the
 //! mode stays off.
+//!
+//! While the title draws next to nothing the card is held at its highest clock
+//! too, with the mode at on ([`lift`], [`crate::cardawake`]).
 
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -227,9 +230,76 @@ fn api() -> Option<&'static Api> {
     if ACTIVE.load(Relaxed) { API.get()?.as_ref().ok() } else { None }
 }
 
-/// Held while a mode, or a pause of it ([`pause_driver`]), is given to the
-/// driver.
+/// Held while a mode, a pause of it ([`pause_driver`]) or a lift ([`lift`])
+/// is given to the driver.
 static GIVING: Mutex<()> = Mutex::new(());
+
+/// The card is held at its highest clock whatever the mode asks ([`lift`]).
+static LIFTED: AtomicBool = AtomicBool::new(false);
+
+/// What the driver is told for `mode`, `paused` while the processor is the
+/// limit ([`pause_driver`]) and `lifted` ([`lift`]): whether its low latency
+/// mode is on, and whether the card is held at its highest clock. Neither
+/// with the mode off.
+const fn told(mode: u8, paused: bool, lifted: bool) -> (bool, bool) {
+    let on = mode != Mode::Off as u8;
+    (on && !paused, on && (lifted || (!paused && mode == Mode::Boost as u8)))
+}
+
+/// Tells the driver, through Streamline or NVAPI: 0 when it took it.
+fn tell(api: &Api, (low_latency, boost): (bool, bool)) -> i32 {
+    if api.streamline {
+        return crate::slfg::reflex_set(if low_latency { 1 + u32::from(boost) } else { 0 });
+    }
+    let mut mode = SleepMode {
+        version: version::<SleepMode>(),
+        low_latency: u8::from(low_latency),
+        boost: u8::from(boost),
+        minimum_interval_us: 0,
+        use_markers: 1,
+        use_min_queue_time: 0,
+        reserved: [0; 30],
+    };
+    // SAFETY: the host device and a structure of the version it names. The
+    // mode is the device's: a swap chain made later takes it.
+    unsafe { (api.set_sleep_mode)(api.device as *mut c_void, &mut mode) }
+}
+
+/// Has the driver hold the card at its highest clock whatever the load, or
+/// no longer: the boost of the mode beside whatever was asked for, which
+/// stays as it is. Only while the mode is on in the driver: nothing is loaded
+/// or told for a player who has it off. Called at every present
+/// ([`crate::cardawake`]).
+pub(crate) fn lift(awake: bool) {
+    let awake = awake && ACTIVE.load(Relaxed);
+    if LIFTED.load(Relaxed) == awake {
+        return;
+    }
+    let _one = GIVING.lock().unwrap_or_else(PoisonError::into_inner);
+    LIFTED.store(awake, Relaxed);
+    let Some(api) = active_api() else { return };
+    let (mode, paused) = (GIVEN.load(Relaxed), crate::reflex_cpu::skips_sleep());
+    let now = told(mode, paused, awake);
+    if now == told(mode, paused, !awake) {
+        return;
+    }
+    let status = tell(api, now);
+    if status != 0 {
+        REFUSED.fetch_add(1, Relaxed);
+        // Asked again at the next present: the card is not left awake for a
+        // refusal. A refused lift waits for the next stretch.
+        LIFTED.store(LIFTED.load(Relaxed) || !awake, Relaxed);
+    }
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    if SAID.fetch_add(1, Relaxed) < 16 {
+        tracing::info!(
+            awake,
+            status,
+            "card clocks: {} (LEONIDA_CARD_AWAKE)",
+            if awake { "kept up while the title draws next to nothing" } else { "the driver's again" }
+        );
+    }
+}
 
 /// Gives the mode asked for to the driver: one thread at a time.
 #[cold]
@@ -251,23 +321,7 @@ fn give(wanted: u8) {
         }
         Some(Ok(api)) => {
             let boost = wanted == Mode::Boost as u8;
-            let mut mode = SleepMode {
-                version: version::<SleepMode>(),
-                low_latency: u8::from(on),
-                boost: u8::from(boost),
-                minimum_interval_us: 0,
-                use_markers: 1,
-                use_min_queue_time: 0,
-                reserved: [0; 30],
-            };
-            // SAFETY: the host device and a structure of the version it
-            // names. The mode is the device's: a swap chain made later
-            // takes it.
-            let status = if api.streamline {
-                crate::slfg::reflex_set(u32::from(on) + u32::from(boost))
-            } else {
-                unsafe { (api.set_sleep_mode)(api.device as *mut c_void, &mut mode) }
-            };
+            let status = tell(api, told(wanted, false, LIFTED.load(Relaxed)));
             if status != 0 {
                 tracing::warn!(status, "Reflex: NvAPI_D3D_SetSleepMode refused the low latency mode (status -3: the driver has none)");
                 false
@@ -299,18 +353,7 @@ fn pause_driver(api: &Api, paused: bool, generation: u64) {
     if !ACTIVE.load(Relaxed) || crate::reflex_cpu::generation() != generation {
         return;
     }
-    let boost = !paused && GIVEN.load(Relaxed) == Mode::Boost as u8;
-    let mut mode = SleepMode {
-        version: version::<SleepMode>(),
-        low_latency: u8::from(!paused),
-        boost: u8::from(boost),
-        minimum_interval_us: 0,
-        use_markers: 1,
-        use_min_queue_time: 0,
-        reserved: [0; 30],
-    };
-    // SAFETY: the host device and a structure of the version it names.
-    let status = unsafe { (api.set_sleep_mode)(api.device as *mut c_void, &mut mode) };
+    let status = tell(api, told(GIVEN.load(Relaxed), paused, LIFTED.load(Relaxed)));
     if status != 0 {
         REFUSED.fetch_add(1, Relaxed);
         // Once: a refused return is asked again at each frame (counted in
@@ -1098,7 +1141,7 @@ pub(crate) mod testing {
 #[cfg(test)]
 mod tests {
     use super::{Kind, Mode, Placement, Steps, Submitting, ends_at_flip, every_frame, parse_placement, parse_sleep_enabled, paused_for_xefg};
-    use super::{SlSleep, parse_sl_sleep, sl_sleeps};
+    use super::{Api, SleepMode, SlSleep, parse_sl_sleep, sl_sleeps, tell, told};
 
     #[test]
     fn the_streamline_sleep_policy_defaults_to_every_tick() {
@@ -1125,6 +1168,44 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A lift adds the highest clock to the mode the player has, also while
+    /// the mode is paused for the processor's sake, and takes nothing from
+    /// it; with the mode off it asks for nothing.
+    #[test]
+    fn a_lift_adds_the_highest_clock_to_whatever_mode_is_on() {
+        let [off, on, boost] = [Mode::Off, Mode::On, Mode::Boost].map(|m| m as u8);
+        for lifted in [false, true] {
+            assert_eq!(told(off, false, lifted), (false, false));
+            assert_eq!(told(on, false, lifted), (true, lifted));
+            assert_eq!(told(boost, false, lifted), (true, true));
+            assert_eq!(told(on, true, lifted), (false, lifted));
+            assert_eq!(told(boost, true, lifted), (false, lifted));
+        }
+    }
+
+    #[test]
+    fn the_driver_is_told_both_apart() {
+        static SEEN: std::sync::Mutex<Vec<(u8, u8)>> = std::sync::Mutex::new(Vec::new());
+        unsafe extern "C" fn mode(_: *mut std::ffi::c_void, mode: *mut SleepMode) -> i32 {
+            // SAFETY: the structure `tell` made.
+            let mode = unsafe { &*mode };
+            SEEN.lock().unwrap().push((mode.low_latency, mode.boost));
+            assert_eq!((mode.minimum_interval_us, mode.use_markers), (0, 1));
+            0
+        }
+        unsafe extern "C" fn sleep(_: *mut std::ffi::c_void) -> i32 {
+            0
+        }
+        unsafe extern "C" fn marker(_: *mut std::ffi::c_void, _: *mut super::Marker) -> i32 {
+            0
+        }
+        let api = Api { streamline: false, device: 0, set_sleep_mode: mode, sleep, marker, latency: None };
+        for (low_latency, boost) in [(true, false), (true, true), (false, true), (false, false)] {
+            assert_eq!(tell(&api, (low_latency, boost)), 0);
+        }
+        assert_eq!(*SEEN.lock().unwrap(), [(1, 0), (1, 1), (0, 1), (0, 0)]);
     }
 
     #[test]

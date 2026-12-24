@@ -214,16 +214,21 @@ static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 struct Free {
     local: bool,
     gi_ultra: bool,
+    trees: bool,
 }
 
 impl Free {
-    /// `LEONIDA_RT_LOCAL_SHADOWS_ABOVE_RETAIL` and `LEONIDA_RT_GI_ULTRA`, read
-    /// once.
+    /// `LEONIDA_RT_LOCAL_SHADOWS_ABOVE_RETAIL`, `LEONIDA_RT_GI_ULTRA` and
+    /// `LEONIDA_TREES_ABOVE_MEDIUM`, read once.
     fn now() -> Free {
         static FREE: OnceLock<Free> = OnceLock::new();
         *FREE.get_or_init(|| {
             let on = |var: &str| std::env::var(var).is_ok_and(|v| v.trim() == "1");
-            Free { local: on("LEONIDA_RT_LOCAL_SHADOWS_ABOVE_RETAIL"), gi_ultra: on("LEONIDA_RT_GI_ULTRA") }
+            Free {
+                local: on("LEONIDA_RT_LOCAL_SHADOWS_ABOVE_RETAIL"),
+                gi_ultra: on("LEONIDA_RT_GI_ULTRA"),
+                trees: on("LEONIDA_TREES_ABOVE_MEDIUM"),
+            }
         })
     }
 }
@@ -236,6 +241,11 @@ impl Free {
 /// - `rt_local_shadows`: above Low, lamps cast blocky tiles and dark spots
 ///   indoors, whatever value the title starts with.
 /// - `global_illumination_quality`: at Ultra, white fog outdoors.
+/// - `tree_quality`: above Medium, trees at some distance are gone. The title
+///   has a tree give way to its flat stand-in 1, 1, 1.5 and 2 times as far at
+///   its four levels (a table at +0x62034b8, one reader at +0xdc576f), and
+///   nothing keeps the tree itself that much longer. `imposter_quality` only
+///   picks a finer picture for the stand-in and is free.
 fn held(key: &str, _title: Option<f64>, free: Free) -> Option<(f64, &'static str, &'static str)> {
     match key {
         // Low, the console's own: the title's value read at its first apply
@@ -246,6 +256,9 @@ fn held(key: &str, _title: Option<f64>, free: Free) -> Option<(f64, &'static str
         }
         "global_illumination_quality" if !free.gi_ultra => {
             Some((2.0, "above it outdoor white fog appears", "LEONIDA_RT_GI_ULTRA"))
+        }
+        "tree_quality" if !free.trees => {
+            Some((1.0, "above it trees are gone before their flat stand-ins are there", "LEONIDA_TREES_ABOVE_MEDIUM"))
         }
         _ => None,
     }
@@ -2709,7 +2722,6 @@ mod tests {
         assert_eq!(clamp_ultra_setting("rt_local_shadows", Some(3.0), Some(0.0), local), Some(3.0));
         for key in [
             "rt_directional_shadows",
-            "tree_quality",
             "imposter_quality",
             "alpha_transmission",
             "shadow_soft_shadows",
@@ -2723,18 +2735,58 @@ mod tests {
     /// above; an option nothing holds keeps both.
     #[test]
     fn a_kept_value_above_a_hold_comes_down_and_is_not_shown() {
-        let keys = ["global_illumination_quality", "rt_local_shadows", "tree_quality"];
+        let keys = ["global_illumination_quality", "rt_local_shadows", "tree_quality", "imposter_quality"];
         let opts = options_with(&keys.map(|key| (key, "ultra")));
         let (after, s) = applied(opts, &keys.map(|key| (key, 1.0)));
         // rt_local_shadows at Low though the title started at medium.
-        assert_eq!(after, [2.0, 0.0, 3.0]);
+        assert_eq!(after, [2.0, 0.0, 1.0, 3.0]);
         let now = |key: &str| {
             let o = &s.opts[at(&s.opts, key)];
             (o.wanted.map(|i| o.def.choices[i].text), o.running == o.wanted, o.shown())
         };
         assert_eq!(now("global_illumination_quality"), (Some("high"), true, 3));
         assert_eq!(now("rt_local_shadows"), (Some("low"), true, 1));
-        assert_eq!(now("tree_quality"), (Some("ultra"), true, 4));
+        assert_eq!(now("tree_quality"), (Some("medium"), true, 2));
+        assert_eq!(now("imposter_quality"), (Some("ultra"), true, 4));
+    }
+
+    /// Trees are kept at Medium, also from a value the title saved in its own settings in an earlier run, and stay at
+    /// Low where that is asked for or is the console's.
+    #[test]
+    fn trees_are_held_at_medium() {
+        use super::{Free, clamp_ultra_setting};
+        let trees = |written, title, trees| {
+            clamp_ultra_setting("tree_quality", written, title, Free { trees, ..Free::default() })
+        };
+        assert_eq!(trees(Some(3.0), Some(0.0), false), Some(1.0));
+        assert_eq!(trees(Some(2.0), Some(1.0), false), Some(1.0));
+        assert_eq!(trees(None, Some(2.0), false), Some(1.0));
+        assert_eq!(trees(Some(1.0), Some(0.0), false), Some(1.0));
+        assert_eq!(trees(Some(0.0), Some(1.0), false), Some(0.0));
+        assert_eq!(trees(None, Some(0.0), false), None);
+        assert_eq!(trees(Some(3.0), Some(0.0), true), Some(3.0));
+    }
+
+    /// A player who had taken Ultra gets Medium in the title and in the menu; the settings file keeps what they wrote,
+    /// comment and all, also once another option is changed.
+    #[test]
+    fn a_tree_quality_kept_above_medium_stays_in_the_file() {
+        let dir = std::env::temp_dir().join(format!("leonida-trees-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let text = "[picture]\ngamma = 18\n\n[untested]\ntree_quality = ultra ; mine\n";
+        let opts = options_with(&[("gamma", "18"), ("tree_quality", "ultra")]);
+        let (after, mut s) = applied(opts, &[("tree_quality", 0.0)]);
+        assert_eq!(after, [1.0]);
+        let trees = &s.opts[at(&s.opts, "tree_quality")];
+        assert_eq!(trees.wanted.map(|i| trees.def.choices[i].text), Some("medium"));
+        s.path = dir.join("settings.ini");
+        s.file = file::File::parse(text);
+        let gamma = at(&s.opts, "gamma");
+        let other = parse(s.opts[gamma].def, "20").expect("a gamma");
+        menu::change(&mut s, gamma, other);
+        let kept = std::fs::read_to_string(&s.path).expect("written");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(kept, text.replace("gamma = 18", "gamma = 20"));
     }
 
     #[test]
