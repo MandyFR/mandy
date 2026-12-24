@@ -47401,10 +47401,17 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             .try_lock()
             .map(|hc| hc.iter().filter(|e| e.2 <= 0).map(|e| e.1).collect())
             .unwrap_or_default();
+        // Leonida: the players' own vehicles by what they are, and by where only one that is not known here yet.
+        let own = [local_veh, last_local_veh_opt.map_or(0, |(p, _)| p)];
+        let own = own.into_iter().chain(coop_peer_veh_exclusions.iter().map(|v| v.0)).filter(|v| *v > 0x10000);
+        let own: Vec<u64> = peer_exclusions.iter().copied().chain(own).collect();
+        let not_known = coop_peer_veh_exclusions.iter().filter(|v| v.0 <= 0x10000).map(|v| v.1);
+        let places: Vec<([f32; 3], f32)> =
+            not_known.chain(crate::coop::local_recently_exited_veh_pos()).map(|at| (at, VERY_PLACE_M)).collect();
         let not = NotTold {
-            vehicles: &peer_exclusions,
+            vehicles: &own,
             people: &ws_ped_exclusions,
-            places: &ws_protected_zones,
+            places: &places,
             models: &active_peer_models,
             own_model: local_ped_model_hash,
             driven: &driven,
@@ -57727,6 +57734,8 @@ include!("../leonida_deeds.rs");
 include!("../leonida_parked.rs");
 include!("../leonida_handles.rs");
 include!("../leonida_far.rs");
+include!("../leonida_eye.rs");
+include!("../leonida_teller.rs");
 include!("../leonida_all.rs");
 include!("../leonida_leans.rs");
 include!("../leonida_pins.rs");

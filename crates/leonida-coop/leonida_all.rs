@@ -40,20 +40,22 @@ fn all_for(
     eye: [f32; 3],
     (centre, stands): ([i32; 2], u16),
     had: impl Fn(&SeenThing) -> bool,
+    comes_first: impl Fn(&SeenThing) -> bool,
     (vehicles, people): (usize, usize),
     aircraft: usize,
 ) -> (Vec<usize>, [f32; 4]) {
     let centre = [centre[0] as f32, centre[1] as f32, 0.0];
     let mut sorts: [Vec<(u8, f32, usize)>; 3] = Default::default();
+    let mut pinned_there = [0; 3];
     for (i, t) in things.iter().enumerate() {
         let far = t.sort == SeenSort::Aircraft || t.sort == SeenSort::Boat && t.moves;
-        let (away, had) = (on_the_map(t.at, eye), had(t));
+        let (away, had, pinned) = (on_the_map(t.at, eye), had(t), comes_first(t));
         let (from, until) = seen_from(t.sort, t.moves, true);
         let stands_there = !far && !t.moves && t.sort != SeenSort::Person;
-        if away > if had { until } else { from }
+        let out_of_reach = away > if had { until } else { from }
             || !far && (t.at[2] - eye[2]).abs() > HIGH_M
-            || stands_there && on_the_map(t.at, centre) > f32::from(stands)
-        {
+            || stands_there && on_the_map(t.at, centre) > f32::from(stands);
+        if out_of_reach && !pinned {
             continue;
         }
         // (Aircraft before what sails; what goes, what is parked, what is moored.)
@@ -65,11 +67,15 @@ fn all_for(
             SeenSort::Car => (1, 1),
             SeenSort::Boat => (1, 2),
         };
+        // (Beside somebody who plays, or held by one: before all, and whatever there is room for.)
+        let first = if pinned { 0 } else { first + 1 };
+        pinned_there[which] += usize::from(pinned);
         sorts[which].push((first, away - if had { HAD_NEARER_M } else { 0.0 }, i));
     }
     let (mut all, mut whole) = (Vec::new(), [f32::INFINITY; 4]);
     let vehicles = vehicles.saturating_sub(sorts[0].len().min(aircraft));
-    for (mut of, most) in sorts.into_iter().zip([aircraft, vehicles, people]) {
+    for ((mut of, most), pinned) in sorts.into_iter().zip([aircraft, vehicles, people]).zip(pinned_there) {
+        let most = most.max(pinned);
         of.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
         for (.., i) in of.split_off(of.len().min(most)) {
             let until = &mut whole[things[i].sort as usize];
@@ -96,14 +102,22 @@ pub(crate) struct LineNow {
 struct Line {
     now: LineNow,
     was: LineNow,
+    /// The shortest way there and back lately, in milliseconds.
+    best_ms: f32,
 }
 
 impl Line {
-    /// Once a second: whether more than one in twenty-five was lost in the last.
-    fn loses(&mut self) -> bool {
+    /// Once a second: whether it is full. What the host sends waits in its line first, and the way there and back grows by
+    /// it; what is lost of the guests' own places, more than one in twenty-five, says it only of the other way.
+    fn is_full(&mut self) -> bool {
+        let is_late = self.now.rtt_ms.is_some_and(|ms| {
+            let ms = ms as f32;
+            self.best_ms = if self.best_ms == 0.0 { ms } else { (self.best_ms * 1.01 + 0.1).min(ms) };
+            ms > self.best_ms * 1.5 + 25.0
+        });
         let (came, lost) = (self.now.came.saturating_sub(self.was.came), self.now.lost.saturating_sub(self.was.lost));
         self.was = self.now;
-        lost >= 3 && lost * 25 > came
+        is_late || lost >= 3 && lost * 25 > came
     }
 }
 
@@ -125,9 +139,32 @@ fn holds_back(did: bool, taken: u32, which: usize) -> bool {
     taken >= TABLE_FULL[which] || did && taken >= TABLE_AGAIN[which]
 }
 
-/// How many vehicles and people there are in the title's tables.
+/// How many vehicles and people there are in the title's tables: as many as make nothing far be made, of one that cannot be
+/// read. (None were taken to be there then, and there was room for everything.)
 fn table_has(base: u64, rvas: &RvaTable) -> [u32; 2] {
-    [rvas.vehicle_pool, rvas.ped_pool].map(|pool| census_room(base, rvas, pool).0)
+    let of = |pool: u64, which: usize| match census_room(base, rvas, pool) {
+        (_, 0) => cannot_be_read(which, TABLE_FULL[which]),
+        (taken, _) => taken,
+    };
+    [of(rvas.vehicle_pool, 0), of(rvas.ped_pool, 1)]
+}
+
+/// How many entities the title's scripts hold; so many that no more people are made, if that cannot be read.
+fn held_now(base: u64, rvas: &RvaTable) -> u32 {
+    if rvas.g_script_entity_ext_pool == 0 {
+        return 0;
+    }
+    held_by_scripts(base, rvas).unwrap_or_else(|| cannot_be_read(2, HELD_FULL[1]))
+}
+
+/// One of the title's tables says nothing: the log has it once, and it counts for `so_many`.
+fn cannot_be_read(which: usize, so_many: u32) -> u32 {
+    static SAID: [AtomicBool; 3] = [const { AtomicBool::new(false) }; 3];
+    if !SAID[which].swap(true, Ordering::Relaxed) {
+        let what = ["vehicles", "people", "what scripts hold"][which];
+        tracing::warn!("online: the title's table of {what} cannot be read: it is taken to have {so_many}, and little is made");
+    }
+    so_many
 }
 
 /// What the title's scripts hold has a table of its own, of 400 places, and the title ends when that is full. Cars of ours
@@ -140,7 +177,7 @@ const HELD_AGAIN: u32 = 270;
 static HELD_STOPS: Mutex<[bool; 2]> = Mutex::new([false; 2]);
 
 fn held_stops(base: u64, rvas: &RvaTable) -> [bool; 2] {
-    let held = held_by_scripts(base, rvas).unwrap_or(0);
+    let held = held_now(base, rvas);
     let mut stops = HELD_STOPS.lock().unwrap_or_else(|e| e.into_inner());
     let now: [bool; 2] = std::array::from_fn(|i| held >= HELD_FULL[i] || stops[i] && held >= HELD_AGAIN);
     if now != *stops {
@@ -289,7 +326,7 @@ fn room_for_all(base: u64, rvas: &RvaTable, here: [usize; 2]) -> (usize, usize) 
     });
     let room = |i: usize| (TABLE_FULL[i] as usize).saturating_sub((taken[i] as usize).saturating_sub(here[i]));
     // (And as if each of the host's people took a place among what scripts hold.)
-    let held = held_by_scripts(base, rvas).unwrap_or(0) as usize;
+    let held = held_now(base, rvas) as usize;
     let more = |i: usize| here[i] + (HELD_FULL[i] as usize).saturating_sub(held);
     let vehicles = room(0).min(VEHICLES_OF_ALL).min(if held < HELD_FULL[0] as usize { usize::MAX } else { here[0] });
     let people = room(1).min(PEOPLE_OF_ALL).min(more(1));
@@ -411,16 +448,16 @@ mod leonida_all_tests {
     #[test]
     fn beside_the_host_a_guest_has_all_that_the_host_has() {
         let things = street();
-        let (chosen, whole) = all_for(&things, HOST, stands_within(HOST, HOST), |_| false, ROOM, AIRCRAFT_MOST);
+        let (chosen, whole) = all_for(&things, HOST, stands_within(HOST, HOST), |_| false, |_| false, ROOM, AIRCRAFT_MOST);
         assert_eq!(of_each(&things, &chosen), [35, 252, 96, 214]);
         assert_eq!(whole, [f32::INFINITY; 4], "nothing was left out");
         // As it was before.
         let most = Most { cars: CARS_MOST, people: PEOPLE_FOR_ONE, aircraft: AIRCRAFT_MOST };
-        let (before, _) = chosen_for(&things, HOST, true, |_| false, most);
+        let (before, _) = chosen_for(&things, HOST, true, |_| false, |_| false, most);
         assert!(before.len() < 210, "{:?}", of_each(&things, &before));
     }
 
-    /// Two hundred and forty parked cars: sixty at a time, the nearest first, three times over and then rarely; and one that
+    /// Two hundred and forty parked cars: a few at each picture, the nearest first, three times over and then rarely; and one that
     /// drives off is told at once.
     #[test]
     fn a_street_of_parked_cars_comes_a_few_at_a_time_and_is_said_once() {
@@ -430,31 +467,25 @@ mod leonida_all_tests {
         cars.iter().for_each(|car| fake_title::set_model(*car, 11));
         let not = NotTold { vehicles: &[], people: &[], places: &[], models: &[], own_model: 5, driven: &[] };
         let guest = crate::coop::FarGuest { id: 9, at: HOST, room: 900, all: Some(ROOM) };
-        let mut views = Views { slow: 1.0, ..Views::default() };
+        let mut side = HostSide::new();
         let mut said: Vec<(u64, Vec<u32>)> = Vec::new();
-        for ms in (1_000..41_000).step_by(100) {
-            if ms % 200 == 0 {
-                views.look(BASE, &t.table, HOST, &not);
-                views.choose(&guest, HOST, ms, &not);
-            }
-            if ms == 40_000 {
+        for ms in (1_000..41_000u64).step_by(33) {
+            if (39_990..40_023).contains(&ms) {
                 fake_title::set_place(cars[200], [HOST[0] + 405.0, HOST[1] + 3.0, HOST[2]]);
             }
-            let news = views.news(BASE, &t.table, &guest, ms);
+            let news = side.picture(&t.table, HOST, &not, &[guest], ms).remove(0);
             said.push((ms, news.cars.iter().map(|c| c.net_id).collect()));
         }
-        let first: Vec<&Vec<u32>> = said.iter().map(|s| &s.1).filter(|of| !of.is_empty()).take(4).collect();
-        for (i, of) in first.iter().enumerate().take(1) {
-            let nearest: Vec<u32> = cars[i * 60..(i + 1) * 60].iter().map(|car| fake_title::number(*car)).collect();
-            assert!(of.len() == 60 && nearest.iter().all(|n| of.contains(n)), "{of:?}");
-        }
+        let first = said.iter().map(|s| &s.1).find(|of| !of.is_empty()).unwrap();
+        let nearest: Vec<u32> = cars[..60].iter().map(|car| fake_title::number(*car)).collect();
+        assert!(first.len() <= FIRST_AT_ONCE && first.iter().all(|n| nearest.contains(n)), "{first:?}");
         assert!(said.iter().filter(|s| s.0 < 2_000).flat_map(|s| &s.1).collect::<std::collections::BTreeSet<_>>().len() == 240);
         let times = |car: usize, from: u64, to: u64| {
             let number = fake_title::number(cars[car]);
             said.iter().filter(|s| (from..to).contains(&s.0)).flat_map(|s| &s.1).filter(|n| **n == number).count()
         };
-        assert!((100..240).step_by(7).all(|car| times(car, 0, 6_000) == 3 && times(car, 6_000, 40_000) <= 2));
-        assert!(times(200, 40_000, 41_000) >= 1, "it was put elsewhere");
+        assert!((100..240).step_by(7).all(|car| times(car, 0, 6_000) == 3 && times(car, 6_000, 39_990) <= 2));
+        assert!(times(200, 39_990, 40_030) == 1, "it was put elsewhere");
     }
 
     /// The session was in use when a parked car, somebody and the list were to be said: all of it is said at the next step,
@@ -468,17 +499,19 @@ mod leonida_all_tests {
         }
         let not = NotTold { vehicles: &[], people: &[], places: &[], models: &[], own_model: 5, driven: &[] };
         let guest = crate::coop::FarGuest { id: 9, at: HOST, room: 900, all: Some(ROOM) };
-        let mut views = Views { slow: 1.0, ..Views::default() };
-        for _ in 0..2 {
-            views.look(BASE, &t.table, HOST, &not);
+        let mut side = HostSide::new();
+        for ms in [900, 933, 966] {
+            let picture = side.look(&t.table, HOST, &not, &[guest], ms);
+            side.views.take(&picture);
         }
-        views.choose(&guest, HOST, 1_000, &not);
+        let at = |ms: u64| Glance { now_ms: ms, host: HOST, players: vec![HOST], ..Glance::default() };
+        side.views.choose(&guest, &at(1_000));
         let said = |news: &crate::coop::StreetNews| (news.cars.len(), news.people.len(), news.states.len(), news.named.is_some());
-        let first = views.news(BASE, &t.table, &guest, 1_000);
+        let first = side.views.news(&guest, &at(1_000));
         assert_eq!(said(&first), (1, 1, 1, true));
-        views.was_not_said(guest.id, &first);
-        assert_eq!(said(&views.news(BASE, &t.table, &guest, 1_100)), (1, 1, 1, true));
-        assert_eq!(said(&views.news(BASE, &t.table, &guest, 1_200)), (0, 0, 0, false), "it went out");
+        side.views.was_not_said(guest.id, &first);
+        assert_eq!(said(&side.views.news(&guest, &at(1_033))), (1, 1, 1, true));
+        assert_eq!(said(&side.views.news(&guest, &at(1_066))), (0, 0, 0, false), "it went out");
     }
 
     /// Six hundred things around a host whose game hitches again and again, who walks along the parked cars with a guest
@@ -503,7 +536,7 @@ mod leonida_all_tests {
         parked.extend((0..160).map(|_| make(Kind::Vehicle, 11, 20.0 + roll(460.0), 20.0 + roll(300.0))));
         let mut goes: Vec<u64> = (0..60).map(|_| make(Kind::Vehicle, 12, roll(250.0), 10.0 + roll(200.0))).collect();
         (0..260).for_each(|_| _ = make(Kind::Ped, 14, roll(260.0), 5.0 + roll(100.0)));
-        let mut views = Views { slow: 1.0, ..Views::default() };
+        let mut side = HostSide::new();
         let (mut there, mut made, mut gone) = (std::collections::BTreeSet::<u32>::new(), 0usize, 0usize);
         let (mut came, mut went, mut slowest) = (600usize, 0usize, 1.0f32);
         for (step, ms) in (1_000..181_000u64).step_by(100).enumerate() {
@@ -526,15 +559,11 @@ mod leonida_all_tests {
                 vehicles: &[], people: &[], places: &[(host, 2.6), (eye, 2.6)], models: &[], own_model: 5, driven: &[],
             };
             let guest = crate::coop::FarGuest { id: 9, at: eye, room: 900, all: Some(ROOM) };
-            if step % 2 == 0 {
-                views.look(BASE, &t.table, host, &not);
-                views.choose(&guest, host, ms, &not);
-            }
-            views.weigh(if (step / 50) % 4 == 3 { 9_000.0 } else { 1_400.0 }, ms);
-            slowest = slowest.max(views.slow);
-            let news = views.news(BASE, &t.table, &guest, ms);
+            side.views.weigh(if (step / 100) % 4 == 3 { 9_000.0 } else { 600.0 }, ms);
+            slowest = slowest.max(side.views.slow);
+            let news = side.picture(&t.table, host, &not, &[guest], ms).remove(0);
             if step % 50 == 49 {
-                views.was_not_said(guest.id, &news);
+                side.views.was_not_said(guest.id, &news);
                 continue;
             }
             for word in news.cars.iter().chain(&news.people).filter(|_| roll(30.0) >= 1.0) {
@@ -550,12 +579,85 @@ mod leonida_all_tests {
         assert_eq!((made, gone, there.len()), (came, went, 600));
     }
 
+    /// Everything that goes is said at every picture of the host's game, near and far, on foot, on wheels and in the air; one
+    /// that stands is not. A stop is said at that very picture and twice again, a start at the first picture of it.
+    #[test]
+    fn what_goes_is_said_at_every_picture() {
+        let mut t = title();
+        t.table.model_info_veh_type = 0x100;
+        t.player(HOST);
+        let mut make = |kind, model, x: f32| {
+            let one = t.make(kind, [HOST[0] + x, HOST[1], HOST[2]]);
+            fake_title::set_model(one, model);
+            one
+        };
+        let [near_car, far_car, walks, flies, parked] = [
+            make(Kind::Vehicle, 11, 20.0), make(Kind::Vehicle, 12, 500.0), make(Kind::Ped, 13, 180.0),
+            make(Kind::Vehicle, 14, 1_500.0), make(Kind::Vehicle, 15, 30.0),
+        ];
+        let kind = trainer::safe_read::<u64>((flies + 0x20) as usize).unwrap();
+        assert!(trainer::safe_write::<u8>((kind + 0x100) as usize, 1));
+        let not = NotTold { vehicles: &[], people: &[], places: &[], models: &[], own_model: 5, driven: &[] };
+        let guest = crate::coop::FarGuest { id: 9, at: HOST, room: 900, all: Some(ROOM) };
+        let mut side = HostSide::new();
+        let mut said: Vec<(u64, u32, bool)> = Vec::new();
+        let speeds = [(near_car, 14.0), (far_car, 9.0), (walks, 1.2), (flies, 70.0)];
+        for ms in (1_000..9_000u64).step_by(25) {
+            // The near one stops at a light from 4 to 7 s.
+            let stops = (4_000..7_000).contains(&ms);
+            for (one, mps) in speeds {
+                let mps = if one == near_car && stops { 0.0 } else { mps };
+                let is = fake_title::place(one);
+                fake_title::set_place(one, [is[0], is[1] + mps * 0.025, is[2]]);
+                fake_title::set_speed_of(one, [0.0, mps, 0.0]);
+            }
+            if ms == 7_500 {
+                side.views.slow = SLOWEST;
+            }
+            let news = side.picture(&t.table, HOST, &not, &[guest], ms).remove(0);
+            said.extend(news.cars.iter().chain(&news.people).map(|w| (ms, w.net_id, near(w.vel, [0.0; 3], 0.0))));
+        }
+        let of = |one: u64, from: u64, to: u64| -> Vec<(u64, bool)> {
+            let its = said.iter().filter(|s| s.1 == fake_title::number(one) && (from..to).contains(&s.0));
+            its.map(|s| (s.0, s.2)).collect()
+        };
+        for one in [near_car, far_car, walks, flies] {
+            assert_eq!(of(one, 2_000, 4_000).len(), 80, "at each of eighty pictures");
+        }
+        assert!(of(parked, 1_000, 9_000).len() <= 5);
+        assert_eq!(of(near_car, 4_000, 7_000), [(4_000, true), (4_200, true), (5_200, true)]);
+        assert_eq!(of(near_car, 7_000, 7_050), [(7_000, false), (7_025, false)]);
+        // The host's game labours: what is near goes on at every picture, what is far ten times a second.
+        assert_eq!(of(near_car, 7_500, 8_500).len(), 40);
+        assert!((10..=13).contains(&of(far_car, 7_500, 8_500).len()), "{}", of(far_car, 7_500, 8_500).len());
+    }
+
+    /// Whoever stands within 25 m of somebody who plays is on the list whatever room there is, before all that goes; and so
+    /// is one beside another player, out of this one's reach.
+    #[test]
+    fn who_is_beside_a_player_is_told_before_all_and_always() {
+        let things = street();
+        let far_player = [HOST[0] + 900.0, HOST[1], HOST[2]];
+        let mut all = things.clone();
+        let beside = |i: u32, x: f32, sort| SeenThing { entity: 9_000 + u64::from(i), number: 9_000 + i, sort, at: [HOST[0] + x, HOST[1], HOST[2]], moves: false };
+        all.push(beside(1, 905.0, SeenSort::Person));
+        all.push(beside(2, 895.0, SeenSort::Car));
+        let first = |t: &SeenThing| [HOST, far_player].iter().any(|p| near(*p, t.at, BESIDE_M));
+        let due: Vec<u32> = all.iter().filter(|t| first(t)).map(|t| t.number).collect();
+        assert!(due.len() > 20, "{}", due.len());
+        for room in [(0, 0), (10, 5), ROOM] {
+            let (chosen, _) = all_for(&all, HOST, stands_within(HOST, HOST), |_| false, first, room, AIRCRAFT_MOST);
+            let told: Vec<u32> = chosen.iter().map(|i| all[*i].number).collect();
+            assert!(due.iter().all(|n| told.contains(n)), "{room:?}");
+        }
+    }
+
     /// With less room what goes is told first, then what is parked by how far it is, and the boats last.
     #[test]
     fn what_goes_comes_first_then_the_parked_and_the_moored_last() {
         let things = street();
         let with = |vehicles, people| {
-            let (chosen, whole) = all_for(&things, HOST, stands_within(HOST, HOST), |_| false, (vehicles, people), AIRCRAFT_MOST);
+            let (chosen, whole) = all_for(&things, HOST, stands_within(HOST, HOST), |_| false, |_| false, (vehicles, people), AIRCRAFT_MOST);
             (of_each(&things, &chosen), chosen, whole)
         };
         let (of, _, whole) = with(300, 400);
@@ -577,7 +679,7 @@ mod leonida_all_tests {
         for apart in [0.0, 60.0, 120.0, 200.0, 235.0] {
             let eye = [HOST[0] + apart, HOST[1], HOST[2]];
             let (centre, stands) = stands_within(HOST, eye);
-            let (chosen, whole) = all_for(&things, eye, (centre, stands), |_| false, ROOM, AIRCRAFT_MOST);
+            let (chosen, whole) = all_for(&things, eye, (centre, stands), |_| false, |_| false, ROOM, AIRCRAFT_MOST);
             let told = ([centre[0] as f32, centre[1] as f32], f32::from(stands));
             let (point, far) = nothing_parks_where(eye, told, seen_from(SeenSort::Car, false, true).1.min(whole[2]));
             for (i, t) in things.iter().enumerate().filter(|(_, t)| t.sort == SeenSort::Car && !t.moves) {
@@ -646,6 +748,23 @@ mod leonida_all_tests {
         assert_eq!(drivers_wanted(BASE, &t.table, &car, HOST, |_| true).most, 0);
         fake_title::set_held_by_scripts(40);
         assert!(drivers_wanted(BASE, &t.table, &car, HOST, |_| true).most > 0);
+    }
+
+    /// A table of the title's that cannot be read has no room, where it had all.
+    #[test]
+    fn a_table_that_cannot_be_read_has_no_room() {
+        let mut t = title();
+        t.table.leonida_set_rva("script_handles", 0);
+        let nowhere = t.table.object_pool + 48;
+        assert!(room_for_all(BASE, &t.table, [100, 50]).0 > 400);
+        (t.table.vehicle_pool, t.table.ped_pool) = (nowhere, nowhere);
+        assert_eq!(table_has(BASE, &t.table), TABLE_FULL);
+        assert_eq!(room_for_all(BASE, &t.table, [100, 50]), (100, 50));
+        t.table.g_script_entity_ext_pool = nowhere;
+        assert_eq!(held_now(BASE, &t.table), HELD_FULL[1]);
+        assert_eq!(held_stops(BASE, &t.table), [false, true]);
+        t.table.g_script_entity_ext_pool = 0;
+        assert_eq!(held_stops(BASE, &t.table), [false; 2]);
     }
 
     /// People who take a place each among what scripts hold are found by that, once; those who take none are not.

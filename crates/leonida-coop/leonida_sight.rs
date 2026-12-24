@@ -145,6 +145,8 @@ pub(crate) fn streets_are_shared(host: [f32; 3], at: [f32; 3], were: bool) -> bo
 /// What one guest is told at one moment.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct StreetNews {
+    /// When the places in it were read, on the session's clock; now, if it is not said.
+    pub(crate) read_ms: Option<u32>,
     pub(crate) cars: Vec<WorldSyncEntity>,
     pub(crate) people: Vec<WorldSyncEntity>,
     /// Said until it came: how a car was harmed. And once: how somebody is, which is said again anyway.
@@ -164,21 +166,25 @@ pub(crate) struct StreetNews {
     pub(crate) stands: Option<([i32; 2], u16)>,
 }
 
+/// The session's clock, as a packet has it.
+pub(crate) fn leonida_now_ms() -> u32 {
+    coop_now_ms() as u32
+}
+
 /// Tells guest `to`. How many bytes that was; `None`: the session is held by another thread, and nothing was said.
 pub(crate) fn leonida_tell_streets(to: u32, news: &StreetNews) -> Option<usize> {
     static SEQ: AtomicU16 = AtomicU16::new(0);
     let mut rt = COOP_RUNTIME.try_lock().ok()?;
-    let (me, now_ms) = (rt.local_peer_id, coop_now_ms() as u32);
+    let (me, now_ms) = (rt.local_peer_id, news.read_ms.unwrap_or_else(leonida_now_ms));
     if !rt.peers.iter().any(|p| p.peer_id == to) {
         return Some(0);
     }
-    let mut packets = Vec::new();
-    if !news.cars.is_empty() || !news.people.is_empty() {
-        let own_speed = |c: &&WorldSyncEntity| !news.by_their_way.contains(&c.net_id);
-        let tell: Vec<WorldSyncEntity> = news.cars.iter().filter(own_speed).copied().collect();
-        let at_ms = moment_of_the_streets(&mut rt, now_ms, &tell);
-        packets = menyoo_mp_proto::streets::encode(me, &news.cars, &news.people, at_ms);
-    }
+    let own_speed = |c: &&WorldSyncEntity| !news.by_their_way.contains(&c.net_id);
+    let tell: Vec<WorldSyncEntity> = news.cars.iter().filter(own_speed).copied().collect();
+    let says = !news.cars.is_empty() || !news.people.is_empty();
+    let at_ms = if says { moment_of_the_streets(&mut rt, now_ms, &tell) } else { now_ms };
+    drop(rt);
+    let mut packets = if says { menyoo_mp_proto::streets::encode(me, &news.cars, &news.people, at_ms) } else { Vec::new() };
     if let Some((vehicles, people, shares)) = news.named.clone() {
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
         let reach = news.reach.map(|m| if m < f32::from(WHOLE) { m as u16 } else { WHOLE });
@@ -205,11 +211,17 @@ pub(crate) fn leonida_tell_streets(to: u32, news: &StreetNews) -> Option<usize> 
         };
         CoopEvent { peer_id: me, kind }.encode()
     }));
+    // (The packing took the longest: the title's thread, which wants the session at every picture, has it meanwhile.)
     let mut bytes = 0;
     for packet in &packets {
         bytes += packet.len();
+        let rt = COOP_RUNTIME.try_lock().ok()?;
         send_raw_to_peer_locked(&rt, to, None, packet);
     }
+    if news.harm.is_empty() && bytes == 0 {
+        return Some(0);
+    }
+    let mut rt = COOP_RUNTIME.try_lock().ok()?;
     for (net_ent_id, snap) in &news.harm {
         let kind = CoopEventKind::VehDamage {
             net_ent_id: *net_ent_id,
