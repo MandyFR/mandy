@@ -57,6 +57,9 @@ struct WhoTakes {
     by: std::collections::BTreeMap<String, u32>,
     said: u32,
     said_ms: u64,
+    /// Those the host has no more, or says no more of, since the last line: how many, within 100 m of this player, within 200,
+    /// and how many of these the camera looked at.
+    unsaid: [u32; 4],
 }
 
 static WHO_TAKES: Mutex<Option<WhoTakes>> = Mutex::new(None);
@@ -165,6 +168,26 @@ fn note_how_it_is(base: u64, rvas: &RvaTable, slot: &CoopWorldSyncSlot, host: [f
     });
 }
 
+/// One of the host's things goes here because the host has it no more, or says no more of it.
+fn went_unsaid(base: u64, rvas: &RvaTable, at: [f32; 3], player: [f32; 3]) {
+    if !who_takes_is_asked() {
+        return;
+    }
+    let away = on_the_map(at, player);
+    let looks = away < 200.0 && trainer::read_camera_mat34(base, rvas).is_some_and(|(_, ahead, _, eye)| is_looked_at((eye, ahead), at));
+    who_takes(|w| {
+        let is = [true, away < 100.0, away < 200.0, looks];
+        w.unsaid.iter_mut().zip(is).for_each(|(n, is)| *n += u32::from(is));
+    });
+}
+
+/// Whether a camera, by where it is and where it looks, has `at` in view.
+fn is_looked_at((eye, ahead): ([f32; 3], [f32; 3]), at: [f32; 3]) -> bool {
+    let to: [f32; 3] = std::array::from_fn(|i| at[i] - eye[i]);
+    let far = to.iter().map(|v| v * v).sum::<f32>().sqrt().max(0.01);
+    (0..3).map(|i| to[i] * ahead[i]).sum::<f32>() / far > 0.7
+}
+
 /// In words: an address in the title's code, or in this program.
 fn in_words(base: u64, size: u64, at: usize) -> String {
     match (at as u64).checked_sub(base).filter(|rva| *rva < size) {
@@ -218,11 +241,7 @@ fn who_took(
         *w.by.entry(short).or_default() += 1;
         w.said += 1;
         (w.said <= WENT_SAID_MOST).then(|| {
-            let looks = camera.map(|(eye, ahead)| {
-                let to: [f32; 3] = std::array::from_fn(|i| was.at[i] - eye[i]);
-                let far = to.iter().map(|v| v * v).sum::<f32>().sqrt().max(0.01);
-                (0..3).map(|i| to[i] * ahead[i]).sum::<f32>() / far > 0.7
-            });
+            let looks = camera.map(|camera| is_looked_at(camera, was.at));
             let apart = |a: [f32; 3], b: [f32; 3]| (a[0] - b[0]).hypot(a[1] - b[1]);
             let when = asked.iter().map(|a| format!("{} {} ms before", if a.now { "taken" } else { "asked for" }, now_ms.saturating_sub(a.ms))).collect::<Vec<_>>();
             format!(
@@ -264,7 +283,12 @@ fn count_who_took(now_ms: u64) {
         w.was.retain(|_, was| now_ms.saturating_sub(was.ms) < 60_000);
         let mut by: Vec<_> = std::mem::take(&mut w.by).into_iter().collect();
         by.sort_by_key(|one| std::cmp::Reverse(one.1));
-        (!by.is_empty()).then(|| by.iter().map(|(who, n)| format!("{n} by {who}")).collect::<Vec<_>>().join("; "))
+        let [all, in_100, in_200, looked] = std::mem::take(&mut w.unsaid);
+        (!by.is_empty() || all > 0).then(|| {
+            let taken = by.iter().map(|(who, n)| format!("{n} by {who}")).collect::<Vec<_>>().join("; ");
+            let taken = if taken.is_empty() { "nobody" } else { &taken };
+            format!("{taken}. And {all} went for the host has them no more, {in_100} within 100 m of this player, {in_200} within 200, {looked} of these where the camera looks")
+        })
     });
     if let Some(said) = said {
         tracing::info!(target: "leonida_coop::meter", "online, who took the host's things here in the last 10 s: {said}");

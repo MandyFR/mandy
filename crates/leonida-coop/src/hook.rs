@@ -47690,6 +47690,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 if !keep {
                     if s.ent_ptr > 0x10000 {
                         crate::meter::went(s.is_veh, s.net_id, crate::meter::Why::NoWord);
+                        went_unsaid(base, rvas, s.target_pos, pos); // Leonida.
                         if !s.is_veh
                             && s.last_dead
                             && trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, s.ent_ptr)
@@ -48239,6 +48240,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     if !keep {
                         if s.ent_ptr > 0x10000 {
                             crate::meter::went(s.is_veh, s.net_id, crate::meter::Why::NoWord);
+                            went_unsaid(base, rvas, s.target_pos, pos); // Leonida.
                             if !s.is_veh
                                 && s.last_dead
                                 && trainer::is_entity_live_in_pool(
