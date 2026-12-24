@@ -13,6 +13,7 @@ struct Ways {
     foot: Course,
     vehicle: Course,
     clock: PeerClock,
+    drawn: DrawnWay,
     /// The last moment they gave, of their clock and of this PC's.
     said: Option<(u32, u32)>,
     /// When they were last asked for the time.
@@ -27,36 +28,27 @@ const ASK_MS: u64 = 1_000;
 const ELSEWHERE_M: f32 = 50.0;
 
 /// `LEONIDA_ONLINE_AHEAD=0`: the others are drawn late, as they were, by as much as their packets need.
+/// `LEONIDA_ONLINE_TURNS=0`: how one turns is not foreseen, as before.
+/// `LEONIDA_ONLINE_HALTS=0`: who plays on a PC that stands still for a moment stands in the middle of the street, as before.
 fn reach_of(vehicle: bool) -> &'static Reach {
-    const LATE: [Reach; 2] = [
-        Reach {
-            ahead_ms: 0.0,
-            ..ON_FOOT
-        },
-        Reach {
-            ahead_ms: 0.0,
-            ..IN_VEHICLE
-        },
-    ];
-    static AHEAD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let ahead = *AHEAD.get_or_init(|| {
-        let off = std::env::var("LEONIDA_ONLINE_AHEAD").is_ok_and(|v| v.trim() == "0");
-        if off {
-            tracing::info!("online: the others are drawn late (LEONIDA_ONLINE_AHEAD=0)");
-        }
-        !off
-    });
-    // `LEONIDA_ONLINE_TURNS=0`: how one turns is not foreseen, as before.
-    const AS_BEFORE: Reach = Reach {
-        hardest_turn: 0.0,
-        ..IN_VEHICLE
-    };
-    match (ahead, vehicle) {
-        (true, true) if !crate::hook::turns_with_theirs() => &AS_BEFORE,
-        (true, true) => &IN_VEHICLE,
-        (true, false) => &ON_FOOT,
-        (false, _) => &LATE[usize::from(vehicle)],
-    }
+    static REACHES: std::sync::OnceLock<[Reach; 2]> = std::sync::OnceLock::new();
+    &REACHES.get_or_init(|| {
+        let off = |name: &str, what: &str| {
+            let off = std::env::var(name).is_ok_and(|v| v.trim() == "0");
+            if off {
+                tracing::info!("online: {what} ({name}=0)");
+            }
+            off
+        };
+        let late = off("LEONIDA_ONLINE_AHEAD", "the others are drawn late");
+        let stands = off("LEONIDA_ONLINE_HALTS", "the others stand while their games do");
+        [ON_FOOT, IN_VEHICLE].map(|reach| Reach {
+            ahead_ms: if late { 0.0 } else { reach.ahead_ms },
+            hardest_turn: if late || crate::hook::turns_with_theirs() { reach.hardest_turn } else { 0.0 },
+            slows_ms: if stands { 0.0 } else { reach.slows_ms },
+            ..reach
+        })
+    })[usize::from(vehicle)]
 }
 
 /// The host's cars and people are said ten times a second, and turn less than a player.
@@ -68,6 +60,8 @@ const IN_THE_STREETS: Reach = Reach {
     jolt_m: 0.06,
     jump_m: 9.0,
     hardest_turn: 0.0,
+    // (A host says nothing for its cars while its game stands still.)
+    slows_ms: 0.0,
 };
 
 /// The way of one of the host's cars or people.
@@ -120,15 +114,11 @@ impl StreetWay {
     }
 
     fn reach() -> &'static Reach {
-        const LATE: Reach = Reach {
-            ahead_ms: 0.0,
+        static REACH: std::sync::OnceLock<Reach> = std::sync::OnceLock::new();
+        REACH.get_or_init(|| Reach {
+            ahead_ms: if reach_of(true).ahead_ms > 0.0 { IN_THE_STREETS.ahead_ms } else { 0.0 },
             ..IN_THE_STREETS
-        };
-        if reach_of(true).ahead_ms > 0.0 {
-            &IN_THE_STREETS
-        } else {
-            &LATE
-        }
+        })
     }
 }
 
@@ -223,6 +213,8 @@ fn hear_places(ways: &mut Ways, at: &Places, pkt: &CoopPacket) {
             course.forget();
         }
         course.hear(place, at.came_ms, reach_of(vehicle));
+        // (The word of a game that stands still is no place they were at.)
+        course.newest().is_some_and(|last| last.stamp_ms == at.at_ms)
     };
     let foot = PoseSnapshot {
         stamp_ms: at.at_ms,
@@ -233,7 +225,9 @@ fn hear_places(ways: &mut Ways, at: &Places, pkt: &CoopPacket) {
         roll_deg: 0.0,
         yaw_rate_deg_s: 0.0,
     };
-    hear(&mut ways.foot, foot, false);
+    if hear(&mut ways.foot, foot, false) && at.vehicle.is_none() {
+        ways.drawn.truly(at.at_ms, foot.pos, foot.vel, false);
+    }
     if let Some(pos) = at.vehicle {
         let vehicle = PoseSnapshot {
             pos,
@@ -243,7 +237,9 @@ fn hear_places(ways: &mut Ways, at: &Places, pkt: &CoopPacket) {
             yaw_rate_deg_s: pkt.veh_yaw_rate_deg_s,
             ..foot
         };
-        hear(&mut ways.vehicle, vehicle, true);
+        if hear(&mut ways.vehicle, vehicle, true) {
+            ways.drawn.truly(at.at_ms, vehicle.pos, vehicle.vel, true);
+        }
     }
 }
 
@@ -391,6 +387,28 @@ fn hear_the_time(rt: &mut CoopRuntime, heard: &TimePacket, came_ms: u64) {
 /// sends less by itself.
 fn near_at_every_frame(rtt_ms: u32, others: usize) -> bool {
     rtt_ms < 120 && others <= 4
+}
+
+/// `LEONIDA_ONLINE_OFTEN=0`: a player's place is said more seldom from 50 m on, and ten times a second at rest, as before.
+fn tells_often() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let off = std::env::var("LEONIDA_ONLINE_OFTEN").is_ok_and(|v| v.trim() == "0");
+        if off {
+            tracing::info!("online: this player's place is said as often as before (LEONIDA_ONLINE_OFTEN=0)");
+        }
+        !off
+    })
+}
+
+/// Who is nearer than this is told at every picture ([`near_at_every_frame`]): wherever this player is drawn at theirs.
+fn always_told_within_m() -> f32 {
+    if tells_often() { 300.0 } else { 50.0 }
+}
+
+/// How often a place is said while nothing of it changes: whoever sets off is known to do so by the next word.
+fn at_rest_every_ms() -> u64 {
+    if tells_often() { 33 } else { 100 }
 }
 
 /// Whether a packet is due after `every_ms`, `since_ms` after the last one, in a game whose frame took `frame_s`: a frame

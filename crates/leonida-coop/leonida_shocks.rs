@@ -7,7 +7,7 @@
 // is that, but for the road and the springs: how much that is is counted here, and beside it what it is as this player's
 // vehicle is against it ([`look_for_a_shock`]). At the host's the true cars around a friend's vehicle are looked at, which
 // runs into them there as well: whether they are moved by it ([`look_for_a_friends_shock`]). And how far from the host its
-// cars are in the title's physics at all: one that is not would not be moved by anything ([`Views::in_the_physics`]).
+// cars are in the title's physics at all: one that is not would not be moved by anything ([`Eye::in_the_physics`]).
 //
 // A tool of research, off for players: the host's looks through all the title's vehicles at every update for each friend who
 // drives. `LEONIDA_ONLINE_SHOCKS=1`, on the PC whose log is wanted, has it. It goes once the shock itself is told.
@@ -305,7 +305,7 @@ fn look_for_a_friends_shock(base: u64, rvas: &RvaTable, theirs: &[u64], me: [f32
     }
 }
 
-/// The host's lines. `physics`: what [`Views::in_the_physics`] finds, asked when it is time.
+/// The host's lines. `physics`: what [`Eye::in_the_physics`] finds, asked when it is time.
 fn step_shocks_of_the_host(physics: impl FnOnce() -> Option<String>, now_ms: u64) {
     if !shocks_are_measured() {
         return;
@@ -318,18 +318,14 @@ fn step_shocks_of_the_host(physics: impl FnOnce() -> Option<String>, now_ms: u64
     say_lines(lines);
 }
 
-impl Views {
+impl Eye {
     /// How far from the host its cars that go are in the title's physics, and from where on they are not.
     fn in_the_physics(&self, host: [f32; 3]) -> Option<String> {
-        let cars: Vec<(&SeenThing, &SeenBefore)> = self
-            .vehicles
-            .iter()
-            .filter(|t| t.sort == SeenSort::Car && t.moves)
-            .filter_map(|t| Some((t, self.known.get(&t.number).filter(|k| k.at_ms != 0)?)))
-            .collect();
+        let goes = |k: &&Watched| k.sort == SeenSort::Car && !near(k.goes, [0.0; 3], STANDS_MPS);
+        let cars: Vec<&Watched> = self.kept.values().filter(goes).collect();
         let away = |without: bool| {
-            let of = cars.iter().filter(move |(_, k)| k.by_its_way == without);
-            of.map(|(t, _)| on_the_map(t.at, host)).collect::<Vec<f32>>()
+            let of = cars.iter().filter(move |k| k.by_its_way == without);
+            of.map(|k| on_the_map(k.at, host)).collect::<Vec<f32>>()
         };
         let (within, without) = (away(false), away(true));
         let most = within.iter().copied().fold(0.0, f32::max);

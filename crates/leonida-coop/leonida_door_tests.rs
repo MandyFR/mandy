@@ -1657,6 +1657,32 @@ fn direct_only_players_of_the_session_are_in_a_race() {
     assert_eq!(std::mem::take(&mut rt.race_first_finish_ms), 11);
 }
 
+/// A car of the host's drives past a guest for a second, told by the thread of its own: the guest gets a word of each
+/// picture, each with a time of its own that is later than the one before, and nothing after the session has nobody.
+#[test]
+fn direct_the_thread_tells_a_guest_of_every_picture() {
+    let (_shut, host, secret) = Shut::direct();
+    let mut newer = Pal::comes(OTHER, host, Some(secret));
+    assert!(until(&mut [&mut newer], |p| p[0].hears_us() && there().len() == 1));
+    newer.send(Way::Straight(host), &RoomPacket::all(OTHER, 468, 300).encode());
+    assert!(until(&mut [&mut newer], |_| leonida_far_guests().is_some_and(|g| g.len() == 1)));
+    let guest = FarGuest { at: SPOT, ..leonida_far_guests().unwrap()[0] };
+    newer.heard.clear();
+    let tells = std::thread::spawn(move || crate::hook::leonida_hand_pictures_for_tests(guest, 50));
+    go(&mut [&mut newer], 1_400);
+    tells.join().unwrap();
+    go(&mut [&mut newer], 200);
+    let said: Vec<(u32, f32)> = newer
+        .heard
+        .iter()
+        .filter_map(|(_, p)| Some((menyoo_mp_proto::streets::at_ms(p)?, decode_world_sync_packet(p)?.1[0].pos[1])))
+        .collect();
+    assert!((40..=50).contains(&said.len()), "{}", said.len());
+    assert!(said.windows(2).all(|w| w[1].0 > w[0].0 && w[1].1 > w[0].1), "{said:?}");
+    assert!(newer.heard.iter().filter_map(|(_, p)| NamedPacket::decode(p)).any(|n| n.vehicles == [77]));
+    rooms().others.clear();
+}
+
 /// Two words of a host that tells all come between two updates of a slow guest: all of both is kept, the newest place of
 /// each; and what there is no room for is counted.
 #[test]

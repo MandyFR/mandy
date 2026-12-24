@@ -48,18 +48,28 @@ fn still_stands(base: u64, rvas: &RvaTable, entity: u64, number: u32) -> bool {
         && entity_number(rvas, entity) == number
 }
 
-/// The title's calls below follow the entity's body without looking at it, and one that is being made or taken away has
-/// none: it is left as it is, and looked at again later.
+/// Whether an entity has a body. One that is being made or taken away has none, or what leads nowhere: whoever moves it,
+/// hits it or takes hold of it leaves it alone, for the title follows the body there without looking at it.
 fn has_a_body(rvas: &RvaTable, entity: u64) -> bool {
     rvas.entity_ph_inst == 0
-        || trainer::safe_read::<u64>((entity + rvas.entity_ph_inst) as usize)
-            .is_some_and(|body| body == 0 || leonida_points_somewhere(body))
+        || trainer::safe_read::<u64>((entity + rvas.entity_ph_inst) as usize).is_some_and(leonida_points_somewhere)
 }
 
-/// Whether an entity is a wagon the title is done with but for its place in the tables (`leonida_removal.rs`).
-fn is_torn(base: u64, rvas: &RvaTable, entity: u64) -> bool {
-    trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, entity)
-        && standing(base, rvas, entity, entity_number(rvas, entity)) == Standing::Gone
+/// Whether the title can have a vehicle or a character out of sight and out of the way, or back, right now; if not it is
+/// left as it is, and looked at again later. The one question before either, for whoever is hidden: they are nobody the
+/// title is still making or already taking away, and no wagon it cannot follow. (No body at all is no hindrance here: these
+/// calls look for that. What leads nowhere is.)
+fn can_go_out_of_sight(base: u64, rvas: &RvaTable, entity: u64) -> bool {
+    let body = || trainer::safe_read::<u64>((entity + rvas.entity_ph_inst) as usize);
+    if rvas.entity_ph_inst != 0 && !body().is_some_and(|body| body == 0 || leonida_points_somewhere(body)) {
+        return false;
+    }
+    if trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, entity) {
+        let is = standing(base, rvas, entity, entity_number(rvas, entity));
+        return !matches!(is, Standing::Going | Standing::Gone) && sight_can_change(base, rvas, entity);
+    }
+    trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, entity)
+        && !is_ped_destroying_or_missing_ecs_comp(base, rvas, entity)
 }
 
 fn set_in_sight(base: u64, rvas: &RvaTable, entity: u64, seen: bool) {
@@ -90,14 +100,12 @@ fn put_out_of_sight(base: u64, rvas: &RvaTable, entity: u64) {
     }
     for one in all {
         // (The title has something unseen by a script's handle: with none left, it stays as it is.)
-        if get_entity_script_handle(base, rvas, one).is_none() {
+        if !can_go_out_of_sight(base, rvas, one) || get_entity_script_handle(base, rvas, one).is_none() {
             continue;
         }
         let known = (one, entity_number(rvas, one));
         let mut hidden = OUT_OF_SIGHT.lock().unwrap_or_else(|e| e.into_inner());
-        let going = trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, one)
-            && matches!(standing(base, rvas, one, known.1), Standing::Going | Standing::Gone);
-        if hidden.contains(&known) || going || !has_a_body(rvas, one) || is_torn(base, rvas, one) {
+        if hidden.contains(&known) {
             continue;
         }
         hidden.push(known);
@@ -129,7 +137,7 @@ fn show_own_streets(base: u64, rvas: &RvaTable) {
     SEEN.lock().unwrap_or_else(|e| e.into_inner()).clear();
     let hidden = std::mem::take(&mut *OUT_OF_SIGHT.lock().unwrap_or_else(|e| e.into_inner()));
     let there = |h: &(u64, u32)| {
-        still_stands(base, rvas, h.0, h.1) && has_a_body(rvas, h.0) && !is_torn(base, rvas, h.0)
+        still_stands(base, rvas, h.0, h.1) && can_go_out_of_sight(base, rvas, h.0)
     };
     for (entity, _) in hidden.into_iter().filter(there) {
         set_in_sight(base, rvas, entity, true);

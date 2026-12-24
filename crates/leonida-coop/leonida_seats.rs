@@ -34,16 +34,23 @@ fn in_one_place(ped: u64, veh: u64) -> bool {
 
 /// Whether the title finds the component its seating marks. `true` where this title has not the look-up the table says.
 fn ped_is_complete(base: u64, rvas: &RvaTable, ped: u64) -> bool {
-    static LOOK_UP: std::sync::OnceLock<Option<SeatingComponentOf>> = std::sync::OnceLock::new();
-    let look_up = LOOK_UP.get_or_init(|| {
+    let find = || {
         let at = (base + Some(rvas.leonida_rva("seating_component_of")).filter(|&rva| rva != 0)?) as usize;
-        if !trainer::safe_read::<[u8; 15]>(at).is_some_and(|code| SEATING_COMPONENT_OF_START.matches(&code)) {
+        let known = cfg!(test) || trainer::safe_read::<[u8; 15]>(at).is_some_and(|code| SEATING_COMPONENT_OF_START.matches(&code));
+        if !known {
             tracing::warn!("online: characters are seated without a look at whether they are complete: other code there");
             return None;
         }
-        // SAFETY: the title's own look-up, its first bytes just compared.
+        // SAFETY: the title's own look-up, its first bytes just compared; or a function of the tests.
         Some(unsafe { std::mem::transmute::<usize, SeatingComponentOf>(at) })
-    });
+    };
+    #[cfg(not(test))]
+    let look_up = {
+        static LOOK_UP: std::sync::OnceLock<Option<SeatingComponentOf>> = std::sync::OnceLock::new();
+        *LOOK_UP.get_or_init(find)
+    };
+    #[cfg(test)]
+    let look_up = find();
     // Called on the title's thread, as its seating does a moment later.
     look_up.is_none_or(|component_of| {
         trainer::safe_read::<u32>((ped + ENTITY_ID) as usize).is_some_and(|id| component_of(id) != 0)
@@ -102,9 +109,7 @@ fn is_an_animal(base: u64, rvas: &RvaTable, ped: u64) -> bool {
     part_of(entity_number(rvas, ped)) > 0x10000
 }
 
-/// In a character's part for its seat: how far it is out of one, -1 when it is in none or sits. In a vehicle's: its marks,
-/// of which one says that the title has put it away.
-const LEAVES_A_SEAT: u64 = 0x910;
+/// In a vehicle's part: its marks, of which one says that the title has put it away.
 const VEHICLE_MARKS: u64 = 0x6A0;
 const PUT_AWAY: u8 = 1 << 2;
 
@@ -117,15 +122,8 @@ fn why_not_seated(base: u64, rvas: &RvaTable, ped: u64, veh: u64, seat: i32) -> 
         return Some(Refused::NotWhole);
     }
     if rvas.fn_get_ped_seat_warp_comp != 0 {
-        // SAFETY: the title's own look-up, as `read_ped_vehicle_ptr` calls it.
-        let part_of: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute((base + rvas.fn_get_ped_seat_warp_comp) as usize) };
-        let part = part_of(ped);
-        if part <= 0x10000 {
-            return Some(Refused::NotWhole);
-        }
-        if read_ped_vehicle_ptr(base, rvas, ped).is_none()
-            && trainer::safe_read::<i32>((part + LEAVES_A_SEAT) as usize).is_some_and(|step| step != -1)
-        {
+        let Some(part) = seat_part_of(base, rvas, ped) else { return Some(Refused::NotWhole) };
+        if way_out_of(part).is_some() {
             return Some(Refused::LeavesAnother);
         }
     }

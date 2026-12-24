@@ -12261,7 +12261,8 @@ fn detach_ped_from_vehicle(base: u64, rvas: &RvaTable, ped: u64) {
         let get_comp: extern "system" fn(u64) -> u64 =
             unsafe { std::mem::transmute((base + rvas.fn_get_ped_seat_warp_comp) as usize) };
         let comp = get_comp(ped);
-        if comp > 0x10000 {
+        // Leonida: only who the title can take out now (`leonida_way_out.rs`).
+        if comp > 0x10000 && can_be_taken_out(base, rvas, ped) {
             let detach: extern "system" fn(u64, u64) =
                 unsafe { std::mem::transmute((base + rvas.fn_ped_detach_from_vehicle) as usize) };
             detach(comp, 0x0000_0004_0000_0000u64);
@@ -24617,7 +24618,8 @@ fn apply_entity_collision_native(base: u64, rvas: &RvaTable, ent: u64, enable: b
 }
 
 fn apply_entity_visible_native(base: u64, rvas: &RvaTable, ent: u64, visible: bool) {
-    if ent <= 0x10000 || rvas.fn_entity_set_visible == 0 {
+    // Leonida: no wagon the title cannot follow to the first of its train (`leonida_removal.rs`).
+    if ent <= 0x10000 || rvas.fn_entity_set_visible == 0 || !sight_can_change(base, rvas, ent) {
         return;
     }
     if let Some(sh) = get_entity_script_handle(base, rvas, ent) {
@@ -31629,7 +31631,7 @@ fn despawn_any_entities(
     // Pass 1: detach any ped being destroyed AND EVERY occupant across ALL seats (`0..max_seats`)
     // of a vehicle being destroyed; NEVER destroy a vehicle while `local_ped` is seated or mid-exit!
     let mut skip_destroy_vehs: Vec<u64> = Vec::new();
-    for &(ptr, _) in &numbered {
+    for &(ptr, number) in &numbered {
         if ptr <= 0x10000
             || ptr == local_ped
             || ptr == local_veh
@@ -31640,7 +31642,13 @@ fn despawn_any_entities(
             continue;
         }
         if trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, ptr) {
-            if read_ped_vehicle_ptr(base, rvas, ptr).is_some() {
+            if let Some(in_it) = read_ped_vehicle_ptr(base, rvas, ptr) {
+                // Leonida: at an update after this, if the title is not done with them (`leonida_way_out.rs`).
+                if !sits_still(base, rvas, ptr, in_it) {
+                    is_taken_later(ptr, number);
+                    skip_destroy_vehs.push(ptr);
+                    continue;
+                }
                 detach_ped_from_vehicle(base, rvas, ptr);
             }
             if let Some(clr) = clear_tasks {
@@ -31653,10 +31661,18 @@ fn despawn_any_entities(
                 local_ped > 0x10000 && read_ped_vehicle_ptr(base, rvas, local_ped) == Some(ptr);
             let (_, max_seats_raw) = read_veh_occupied_seats_mask(base, rvas, ptr, &[]);
             let max_seats = i32::from(max_seats_raw.clamp(4, 16));
-            for seat in 0..max_seats {
-                let Some(occ_ped) = read_veh_seat_ped_safe(base, rvas, ptr, seat) else {
-                    continue;
-                };
+            let in_it: Vec<u64> = (0..max_seats).filter_map(|seat| read_veh_seat_ped_safe(base, rvas, ptr, seat)).collect();
+            // Leonida: the same for who sits in it; one the title is taking away already goes with it.
+            if in_it.iter().any(|&one| {
+                one != local_ped
+                    && !is_ped_destroying_or_missing_ecs_comp(base, rvas, one)
+                    && !sits_still(base, rvas, one, ptr)
+            }) {
+                is_taken_later(ptr, number);
+                skip_destroy_vehs.push(ptr);
+                continue;
+            }
+            for occ_ped in in_it {
                 if occ_ped == local_ped {
                     local_in_this_veh = true;
                 } else if !is_ped_destroying_or_missing_ecs_comp(base, rvas, occ_ped) {
@@ -31721,6 +31737,7 @@ fn despawn_any_entities(
             if !may_be_taken(base, rvas, ptr, number) {
                 continue;
             }
+            count_after_a_jump(1, 0);
             let _ = call_damage_proof(base, rvas, ptr, false);
             if let Some(del_veh) = delete_veh_helper {
                 // Exact engine `DELETE_VEHICLE` helper: sets pop_type=5, clears seated occupants,
@@ -31749,6 +31766,7 @@ fn despawn_any_entities(
             if !can_go_as(base, rvas, ptr, number) {
                 continue;
             }
+            count_after_a_jump(1, 0);
             if let Some(dp) = destroy_ped_def {
                 dp(ptr);
             } else if let Some(d) = destroy_fallback {
@@ -36712,7 +36730,10 @@ fn take_own_streets_away(
         192,
     );
     note_seen(rvas, nearby_peds.iter().map(|p| p.1), tick); // Leonida.
+    // Leonida: so many go at one look, who sits in the cars among them (`leonida_jump.rs`); the other cars the next time.
+    let at_once = cars_at_once + people_at_once;
     if !culled_vehs.is_empty() {
+        let mut sit: Vec<(u64, u64)> = Vec::new();
         for &(_, pp) in &nearby_peds {
             if is_mission_entity(base, rvas, pp) || to_cull.contains(&pp) || stays_with_the_guest(base, rvas, pp) {
                 continue;
@@ -36720,13 +36741,16 @@ fn take_own_streets_away(
             if let Some(pv) = read_ped_vehicle_ptr(base, rvas, pp)
                 && culled_vehs.contains(&pv)
             {
-                to_cull.push(pp);
+                sit.push((pv, pp));
             }
         }
+        culled_vehs.truncate(cars_that_go(culled_vehs.iter().map(|v| sit.iter().filter(|s| s.0 == *v).count()), at_once));
+        to_cull.retain(|v| culled_vehs.contains(v));
+        to_cull.extend(sit.iter().filter(|s| culled_vehs.contains(&s.0)).map(|s| s.1));
     }
     let mut ped_culled = 0usize;
     for (dist, pp) in nearby_peds {
-        if ped_culled >= people_at_once {
+        if ped_culled >= people_at_once || to_cull.len() >= at_once {
             break;
         }
         if dist < 3.0
@@ -40641,13 +40665,8 @@ fn ensure_coop_vehicle_visible_and_lod0_ex(
             unsafe { std::mem::transmute((base + rvas.fn_reset_entity_alpha) as usize) };
         reset_alpha(veh_ptr);
     }
-    if need_vis
-        && rvas.fn_entity_set_visible != 0
-        && let Some(vh) = get_entity_script_handle(base, rvas, veh_ptr)
-    {
-        let set_vis: extern "system" fn(*const trainer::ScriptHandle, u8) =
-            unsafe { std::mem::transmute((base + rvas.fn_entity_set_visible) as usize) };
-        set_vis(&vh, 1);
+    if need_vis {
+        apply_entity_visible_native(base, rvas, veh_ptr, true); // Leonida: by the one place that looks first.
     }
     if rvas.fn_get_veh_mod_comp != 0
         && rvas.fn_veh_comp_set_forced_lod != 0
@@ -42691,6 +42710,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         }
     }
 
+    note_where(local_frame.pos); // Leonida: whether that is far off all at once (`leonida_jump.rs`).
     now_in("online: the doors around"); // Leonida: so below, before each part.
     look_at_doors(base, rvas, local_frame.pos);
     now_in("online: the packets");
@@ -43802,11 +43822,12 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     // Note: `actions.incoming_gunshots` is dispatched right AFTER the peer spawn/weapon-equip loop
     // below (`P1-3`) so newly equipped peer weapons have loaded audio banks before firing!
     if !actions.cutscene_paused {
+        let reach_m = blasts_are_made_within(crate::coop::is_world_sync_authority()); // Leonida.
         for cmd in &actions.incoming_explosions {
             let d2 = (cmd.pos[0] - pos[0]).powi(2)
                 + (cmd.pos[1] - pos[1]).powi(2)
                 + (cmd.pos[2] - pos[2]).powi(2);
-            if d2 <= 250.0 * 250.0 {
+            if d2 <= reach_m * reach_m {
                 if d2 <= 15.0 * 15.0 {
                     COOP_LAST_NEARBY_EXPLOSION_MS.store(hook_monotonic_ms(), Ordering::Relaxed);
                 }
@@ -47381,10 +47402,17 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             .try_lock()
             .map(|hc| hc.iter().filter(|e| e.2 <= 0).map(|e| e.1).collect())
             .unwrap_or_default();
+        // Leonida: the players' own vehicles by what they are, and by where only one that is not known here yet.
+        let own = [local_veh, last_local_veh_opt.map_or(0, |(p, _)| p)];
+        let own = own.into_iter().chain(coop_peer_veh_exclusions.iter().map(|v| v.0)).filter(|v| *v > 0x10000);
+        let own: Vec<u64> = peer_exclusions.iter().copied().chain(own).collect();
+        let not_known = coop_peer_veh_exclusions.iter().filter(|v| v.0 <= 0x10000).map(|v| v.1);
+        let places: Vec<([f32; 3], f32)> =
+            not_known.chain(crate::coop::local_recently_exited_veh_pos()).map(|at| (at, VERY_PLACE_M)).collect();
         let not = NotTold {
-            vehicles: &peer_exclusions,
+            vehicles: &own,
             people: &ws_ped_exclusions,
-            places: &ws_protected_zones,
+            places: &places,
             models: &active_peer_models,
             own_model: local_ped_model_hash,
             driven: &driven,
@@ -48357,7 +48385,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     }
     // Continuous Priority-0 spawn retry pass for unspawned (`ent_ptr == 0`) world-sync slots:
     // Named Story companions & mission actors spawn FIRST, retrying every 6 ticks while models stream!
-    if COOP_DIAG_WORLD_SYNC_ENTS.load(Ordering::Relaxed) > 0 && !spawn_and_bridge_suspended {
+    // Leonida: once the streets there had their time (`leonida_jump.rs`).
+    if the_hosts_may_come(spawn_and_bridge_suspended) {
         let claimed_guest_veh_ids: Vec<u32> = COOP_GUEST_CLAIMED_WS_VEHS
             .try_lock()
             .map(|mut gc| {
@@ -57511,6 +57540,8 @@ include!("../leonida_share_objects.rs");
 include!("../leonida_share_weapons.rs");
 include!("../leonida_share_people.rs");
 include!("../leonida_seats.rs");
+include!("../leonida_way_out.rs");
+include!("../leonida_jump.rs");
 include!("../leonida_model.rs");
 include!("../leonida_proxy.rs");
 include!("../leonida_height.rs");
@@ -57550,6 +57581,8 @@ include!("../leonida_deeds.rs");
 include!("../leonida_parked.rs");
 include!("../leonida_handles.rs");
 include!("../leonida_far.rs");
+include!("../leonida_eye.rs");
+include!("../leonida_teller.rs");
 include!("../leonida_all.rs");
 include!("../leonida_leans.rs");
 include!("../leonida_pins.rs");

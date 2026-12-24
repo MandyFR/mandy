@@ -1,12 +1,12 @@
 //! The F4 menu's Together page (`together.*`), in a session with other players only, and what this player took of what
 //! they hold out: given here, on the title's thread, by the same functions as the menu's own Weapons and Player pages.
+//! With the menu or without it (`online.rs`): what a friend gives is taken with a key or in F1.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use leonida_hle::online::share::{self, ObjectSaid};
 use leonida_hle::online::together::{self, Gift, Given, Offer, OfferKind, Taken, TogetherSaid, pocket};
-use leonida_menu::knobs::tell;
 use leonida_menu::model::Value;
 use leonida_menu::together as page;
 
@@ -17,6 +17,15 @@ const LOOK_EVERY: u64 = 10;
 
 /// The page showed a session at the last look.
 static SHOWN: AtomicBool = AtomicBool::new(false);
+
+/// What came of something asked: in the menu while it is open, over the game for who asked in F1.
+fn tell(line: &str, warns: bool) {
+    if leonida_menu::is_open() {
+        leonida_menu::knobs::tell(line, warns);
+    } else {
+        together::tell(leonida_menu::i18n_trainer::tr(line));
+    }
+}
 
 /// Whether the page is to be looked at: in a session, and once after it. Lock-free.
 pub(super) fn waits(frame: u64) -> bool {
@@ -73,15 +82,18 @@ pub(super) unsafe fn step(game: &Game, frame: u64) {
     if let Some(waits) = *money {
         if let Some(there) = waits.look(pocket().map(|p| p.1), frame) {
             *money = None;
-            log(&format!("update {frame}: a gift of cash: {}", if there { "there" } else { "the game did not give it" }));
+            let what = if there { "there" } else { "the game did not give it" };
+            log(&format!("update {frame}: a gift of cash: {what}"));
+            tracing::info!("online: a gift of cash: {what}");
             together::given(waits.taken, there);
         }
         return;
     }
     if let Some(taken) = together::taken() {
         // SAFETY: forwarded from this function's contract.
-        let done = unsafe { take(game, taken.offer) };
+        let done = unsafe { take(game, taken.offer, frame) };
         log(&format!("update {frame}: a gift taken: {done:?}"));
+        tracing::info!("online: a gift taken ({:?}): {done:?}", taken.offer.kind);
         match done {
             Ok(Took::Later { before }) => *money = Some(Money { taken, before, until: frame + MONEY_WAIT }),
             Ok(Took::There(_)) => together::given(taken, true),
@@ -123,7 +135,7 @@ impl Money {
 
 /// # Safety
 /// As [`step`].
-unsafe fn take(game: &Game, offer: Offer) -> Result<Took, String> {
+unsafe fn take(game: &Game, offer: Offer, frame: u64) -> Result<Took, String> {
     match offer.kind {
         OfferKind::Weapon => {
             // SAFETY: forwarded from this function's contract.
@@ -132,8 +144,8 @@ unsafe fn take(game: &Game, offer: Offer) -> Result<Took, String> {
         }
         OfferKind::Money => cash(game, offer.amount),
         OfferKind::Health => {
-            super::ask(super::Request::Cheat(super::CHEAT_HEALTH));
-            Ok(Took::There("health and armour".into()))
+            // SAFETY: as above. (Here, and not asked of the menu's own work: that one is there with the menu alone.)
+            unsafe { game.perform(&super::Request::Cheat(super::CHEAT_HEALTH), frame) }.map(Took::There)
         }
         other => Err(format!("{other:?} is not given")),
     }
@@ -247,8 +259,29 @@ pub(super) fn apply(id: &str, value: Value) -> Option<Result<Option<String>, Str
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    /// A session was on at the last look.
+    pub(in crate::game_actions) fn as_after_a_session() {
+        SHOWN.store(true, Ordering::Relaxed);
+    }
+
+    /// Health is there when it is taken, whoever has the menu: it was asked of the menu's own work, which nobody did
+    /// without it. A title without its cheats is not asked, and the player hears that it was not given.
+    #[test]
+    fn health_that_is_taken_is_given_at_once_and_refused_where_the_title_cannot() {
+        use super::super::online::tests::{RUN, title_without};
+        let offer = Offer { kind: OfferKind::Health, item: 0, amount: 0 };
+        // SAFETY: a title of the tests' own.
+        let done = unsafe { take(&title_without(&[]), offer, 7) };
+        assert!(matches!(done, Ok(Took::There(_))), "{done:?}");
+        assert_eq!(RUN.swap(u32::MAX, Ordering::SeqCst), super::super::CHEAT_HEALTH);
+        let bare = Game { sites: Default::default(), ..title_without(&[]) };
+        // SAFETY: as above.
+        assert!(unsafe { take(&bare, offer, 7) }.is_err());
+        assert_eq!(RUN.load(Ordering::SeqCst), u32::MAX);
+    }
 
     /// The title gives the cash some updates after it was asked, or not at all.
     #[test]

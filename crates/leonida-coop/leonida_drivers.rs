@@ -714,7 +714,7 @@ mod leonida_drivers_tests {
                     now_ms: 33 * self.tick,
                 };
                 for gone in step_drivers(BASE, &self.t.table, &self.slots, &now) {
-                    self.t.gets_out(gone);
+                    fake_title::is_out(gone);
                     fake_title::remove(gone);
                 }
                 if let Some(order) = crate::creation::next_async(|_| true) {
@@ -820,6 +820,27 @@ mod leonida_drivers_tests {
         assert_eq!([why(gull, car), why(one, car), why(one, other)], [Some(Refused::Animal), None, Some(Refused::Taken)]);
         fake_title::remove(two);
         assert_eq!(why(one, other), Some(Refused::TakenByOneWhoGoes));
+        fake_title::begins_to_get_out(one, Some(other));
+        assert_eq!(why(one, car), Some(Refused::LeavesAnother));
+        fake_title::take_seating_part(one);
+        assert_eq!(why(one, car), Some(Refused::NotWhole));
+    }
+
+    /// One the title is not done with yet is not seated, for the game ended by that; it waits, and that is no failure.
+    #[test]
+    fn a_driver_who_is_not_whole_yet_waits_for_that_alone() {
+        let mut s = Street::new();
+        let car = s.car(40.0);
+        while s.asked.is_empty() {
+            s.updates(1);
+        }
+        let driver = (0..60).map(|i| s.t.nth(Kind::Ped, i)).find(|p| *p != s.me && s.t.live(*p)).unwrap();
+        fake_title::take_seating_part(driver);
+        s.updates(90);
+        assert_eq!((s.sits(car, 0), s.t.live(driver), s.asked.len()), (None, true, 1));
+        fake_title::give_seating_part(driver);
+        s.updates(2);
+        assert_eq!(s.sits(car, 0), Some(driver));
     }
 
     /// The host says who drives and who sits beside: it is them, in their seats; they go when the host's got out, and with
@@ -890,12 +911,12 @@ mod leonida_drivers_tests {
         let (car, near) = (s.car(60.0), s.car(4.0));
         s.updates(20);
         let was = [car, near].map(|car| s.sits(car, 0).unwrap());
-        was.iter().for_each(|ped| s.t.gets_out(*ped));
+        was.iter().for_each(|ped| fake_title::is_out(*ped));
         let asked = s.asked.len();
         s.updates(SITS_LOOKED_AT as usize + 3);
         assert_eq!(([car, near].map(|car| s.sits(car, 0)), s.asked.len()), ([Some(was[0]), None], asked));
         // And one the title took away is made anew.
-        s.t.gets_out(was[0]);
+        fake_title::is_out(was[0]);
         fake_title::remove(was[0]);
         s.updates(SITS_LOOKED_AT as usize + 8);
         assert!(s.sits(car, 0).is_some());

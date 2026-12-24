@@ -146,6 +146,13 @@ fn tell_the_blasts_that_wait() {
     });
 }
 
+/// How far from this player a friend's explosion is made. The host's streets are around a guest who is up to 235 m away
+/// (`leonida_sight.rs`), and none of what they hit there is harmed but in the host's game: a rocket at a car a hundred
+/// metres further on did nothing.
+const fn blasts_are_made_within(streets_are_mine: bool) -> f32 {
+    if streets_are_mine { 500.0 } else { 250.0 }
+}
+
 /// For the log: this game's that the others were told of, those they were not (a friend's was there), and the others' that
 /// were made here.
 const BLASTS_TOLD: usize = 0;
@@ -187,23 +194,28 @@ fn player_of(character: u64) -> Option<u32> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MadeBy {
     Me,
-    /// The character that stands for a friend: they told of it, or it is one of its own that nobody is to hear of.
+    /// The character that stands for a friend: they told of it, or it is one of its own that nobody is to hear of. Or
+    /// somebody else, or a vehicle, that only stands here for one of another game.
     Friend,
     Other,
 }
 
-/// Who made an explosion just seen.
+/// Who made an explosion just seen. What a passer-by of the host's throws in a guest's game by itself is nobody's to tell:
+/// the host has them do so, or not. What a vehicle fires is of who drives it.
 fn made_by(base: u64, rvas: &RvaTable, reader: &mut trainer::FastSafeReader, blast: u64, at: [f32; 3]) -> MadeBy {
     let by = reader.read::<u64>((blast + BLAST_BY) as usize).unwrap_or(0);
     if by <= 0x10000 {
         return MadeBy::Other;
     }
-    if Some(by) == read_local_ped(base, rvas) {
+    // (Not that of a friend's vehicle this player rides in.)
+    let my_vehicle = || read_current_vehicle(base, rvas) == Some(by) && !is_theirs(by);
+    if Some(by) == read_local_ped(base, rvas) || my_vehicle() {
         crate::coop::leonida_blast_is_mine(at);
         note_a_blast_of_mine(at, hook_monotonic_ms());
         return MadeBy::Me;
     }
-    if STAND_FOR_THE_OTHERS.iter().any(|c| c.load(Ordering::Acquire) == by) { MadeBy::Friend } else { MadeBy::Other }
+    let is_a_friends = STAND_FOR_THE_OTHERS.iter().any(|c| c.load(Ordering::Acquire) == by) || made_here(rvas, by);
+    if is_a_friends { MadeBy::Friend } else { MadeBy::Other }
 }
 
 #[cfg(test)]
@@ -341,11 +353,26 @@ mod leonida_blasts_tests {
             scan_local_active_explosions_for_coop(base, &table, [200.0, 100.0, 20.0], 0);
             crate::coop::leonida_blasts_told() - before
         };
-        let told = [told(me, 300.0), told(passer_by, 300.0), told(passer_by, 90.0)];
+        let by_them = [told(me, 300.0), told(passer_by, 300.0), told(passer_by, 90.0)];
+        // One of the host's who only stands here; the tank this player drives, and a friend's they ride in.
+        let theirs = t.make(Kind::Ped, [230.0, 100.0, 20.0]);
+        let [tank, friends] = [200.0, 210.0].map(|x| t.make(Kind::Vehicle, [x, 100.0, 20.0]));
+        [theirs, friends].into_iter().for_each(|e| note_made(&t.table, e));
+        let by_what_stands_here = told(theirs, 80.0);
+        t.sit(me, tank, 0);
+        let by_the_tank = told(tank, 280.0);
+        t.sit(me, friends, 1);
+        THEIRS_NUMBERS[0].store(entity_number(&t.table, friends), Ordering::Release);
+        THEIRS_NOW[0].store(friends, Ordering::Release);
+        let by_the_friends = told(friends, 70.0);
+        THEIRS_NOW[0].store(0, Ordering::Release);
         crate::coop::leave_lobby();
         COOP_SEEN_EXPLOSION_PTRS.lock().unwrap().clear();
         COOP_EXPLOSION_SCAN_SEEDED.store(false, Ordering::Release);
-        assert_eq!(told, [1, 0, 1]);
+        assert_eq!(by_them, [1, 0, 1]);
+        assert_eq!([by_what_stands_here, by_the_tank, by_the_friends], [0, 1, 0]);
+        // A guest 235 m away fires at one of the host's cars that far again.
+        assert!(blasts_are_made_within(true) >= 2.0 * 235.0 && blasts_are_made_within(false) == 250.0);
     }
 
     #[test]

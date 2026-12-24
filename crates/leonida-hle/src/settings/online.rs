@@ -48,6 +48,12 @@ pub(super) enum Row {
     Stars,
     Streets,
     World,
+    /// Yes or no to what a friend holds out to this player, or calls them for.
+    Accept,
+    Refuse,
+    /// This player beside the one with this number, and the others beside this player: as the F4 menu's Together page.
+    GoTo(u32),
+    Bring,
     /// Gives up the connection being made.
     Cancel,
     /// Yes or no to the story the host plays, which joining alone is not.
@@ -161,7 +167,14 @@ struct Now {
     chosen: Mode,
     /// Whether the story can be chosen, and said yes to (`LEONIDA_ONLINE_STORY=0`: not).
     story_open: bool,
+    /// Something is held out to this player.
+    held: bool,
+    /// The others, by the engine's number of them.
+    friends: [Option<u32>; FRIENDS],
 }
+
+/// So many of the others have a row to go to them.
+const FRIENDS: usize = 8;
 
 fn now(s: &State) -> Now {
     #[cfg(test)]
@@ -187,7 +200,23 @@ fn now(s: &State) -> Now {
         streets: online::streets_chosen(),
         chosen: lock(&CHOSEN).mode,
         story_open: online::story_open(),
+        held: on && online::without_menu() && online::together::held().is_some(),
+        friends: if on && online::without_menu() { numbers(&online::together::friends()) } else { [None; FRIENDS] },
     }
+}
+
+fn numbers(friends: &[(u32, String)]) -> [Option<u32>; FRIENDS] {
+    std::array::from_fn(|i| friends.get(i).map(|f| f.0))
+}
+
+/// The others: the engine's number of each and the name.
+fn friends(s: &State) -> Vec<(u32, String)> {
+    #[cfg(test)]
+    if let Some(p) = &s.menu.look.online.pretended {
+        return (0..).zip(p.with.clone()).collect();
+    }
+    let _ = s;
+    online::together::friends()
 }
 
 fn page(now: &Now, place: &Place) -> Page {
@@ -227,6 +256,9 @@ fn rows(now: &Now, place: &Place) -> Vec<Row> {
         Page::Session => Vec::new(),
     };
     out.extend((asked && !place.no_story).then_some(Row::Story));
+    if now.held {
+        out.extend([Row::Accept, Row::Refuse]);
+    }
     out.extend(now.invite.then_some(Row::Invite));
     out.push(Row::Say);
     if now.host {
@@ -238,6 +270,9 @@ fn rows(now: &Now, place: &Place) -> Vec<Row> {
     }
     out.extend([Row::Leave, Row::More]);
     if place.more {
+        let friends = now.friends.into_iter().flatten();
+        out.extend(friends.clone().map(Row::GoTo));
+        out.extend(friends.clone().next().map(|_| Row::Bring));
         out.push(Row::Untouched);
         if now.host {
             out.extend(everybodys(now.mode.unwrap_or_default()));
@@ -561,6 +596,10 @@ fn key(row: Row) -> &'static str {
         Row::Stars => "stars",
         Row::Streets => "traffic",
         Row::World => "world",
+        Row::Accept => "accept",
+        Row::Refuse => "refuse",
+        Row::GoTo(_) => "goto",
+        Row::Bring => "bring",
         Row::Cancel => "cancel",
         Row::Story => "story",
         Row::Invite => "invite",
@@ -584,6 +623,11 @@ pub(super) fn label(s: &State, row: Row) -> String {
         // The same thing, whoever decides.
         Row::RaceTold => t("online.race.label").to_owned(),
         Row::ShootTold => t("online.shoot.label").to_owned(),
+        Row::Accept => online::together::held().unwrap_or_else(|| t("online.do.accept").to_owned()),
+        Row::GoTo(id) => {
+            let name = friends(s).into_iter().find(|f| f.0 == id).map_or_else(|| "?".to_owned(), |f| f.1);
+            format("online.goto.label", &[&name])
+        }
         // In the words of the card that tells everybody ([`active`]).
         Row::Stars | Row::Streets | Row::World => t(&format!("online.active.{}", key(row))).to_owned(),
         _ => t(&format!("online.{}.label", key(row))).to_owned(),
@@ -611,6 +655,10 @@ pub(super) fn shown(s: &State, row: Row) -> String {
         Row::Cancel => "online.do.cancel",
         Row::Invite => "online.do.invite",
         Row::Say => "online.do.write",
+        Row::Accept => "online.do.accept",
+        Row::Refuse => "online.do.refuse",
+        Row::GoTo(_) => "online.do.go",
+        Row::Bring => "online.do.bring",
         Row::Race if now(s).racing => "online.do.stop",
         Row::Race => "online.do.start",
         Row::RaceTold => "online.race.on",
@@ -792,6 +840,18 @@ pub(super) fn run(s: &mut State, row: Row) {
         }
         Row::Race => {
             online::race(!now(s).racing);
+            None
+        }
+        Row::Accept | Row::Refuse => {
+            online::together::answer(row == Row::Accept);
+            None
+        }
+        Row::GoTo(id) => {
+            online::together::go_to(id);
+            None
+        }
+        Row::Bring => {
+            online::together::bring();
             None
         }
         Row::HostCode | Row::HostDirect => {
@@ -1381,6 +1441,11 @@ pub(super) mod tests {
         Now { on: true, mode: Some(Mode::Free), ..Now::default() }
     }
 
+    /// With the two others [`put`] has there.
+    fn with_two(now: Now) -> Now {
+        Now { friends: numbers(&[(0, String::new()), (1, String::new())]), ..now }
+    }
+
     fn host() -> Now {
         Now { host: true, invite: true, traffic: true, streets: true, world: true, ..free() }
     }
@@ -1450,9 +1515,13 @@ pub(super) mod tests {
         put(s, Now { mode: Some(Mode::Story(2)), ..host() }, Row::Invite);
         shot(s, "hote-histoire");
         s.menu.look.online.more = true;
-        put(s, host(), Row::Race);
+        put(s, with_two(host()), Row::Race);
         shot(s, "hote-plus");
+        on(s, Row::GoTo(1));
+        shot(s, "hote-rejoindre");
         s.menu.look.online.more = false;
+        put(s, Now { held: true, ..with_two(guest()) }, Row::Accept);
+        shot(s, "invite-cadeau");
         put(s, guest(), Row::Say);
         shot(s, "invite");
         put(s, Now { shooting: true, untouched: false, racing: true, ..guest() }, Row::ShootTold);
@@ -1677,6 +1746,33 @@ pub(super) mod tests {
         }
     }
 
+    /// Who has no F4 menu goes to a friend, calls them and answers them here; alone there is nobody to go to.
+    #[test]
+    fn a_friend_is_joined_and_answered_from_the_tab_without_the_f4_menu() {
+        use Row::*;
+        for now in [host(), guest()] {
+            let [page, more] = both(with_two(now), false);
+            assert_eq!(page, both(now, false)[0], "folded away");
+            assert_eq!(more[page.len()..page.len() + 4], [GoTo(0), GoTo(1), Bring, Untouched]);
+            assert!(!both(now, false)[1].iter().any(|row| matches!(row, GoTo(_) | Bring)), "nobody is there");
+        }
+        let [held, _] = both(Now { held: true, ..guest() }, false);
+        assert_eq!(held[..2], [Accept, Refuse], "over the rest");
+        let mut s = state();
+        put(&mut s, with_two(host()), Say);
+        s.menu.look.online.more = true;
+        follow(&mut s);
+        on(&mut s, GoTo(1));
+        assert!(label(&s, GoTo(0)).contains("Alex") && label(&s, GoTo(1)).contains("Sam"), "{}", label(&s, GoTo(1)));
+        for row in [Accept, Refuse, GoTo(1), Bring] {
+            assert!(!row.has_values() && control(&s, row) == Control::Button && !shown(&s, row).is_empty(), "{row:?}");
+        }
+        // (No session of the engine's is on: what is asked is dropped there.)
+        run(&mut s, GoTo(1));
+        assert_eq!(s.menu.note, None);
+        s.menu.look.online.pretended = None;
+    }
+
     #[test]
     fn the_hosts_story_is_one_question_over_the_rest() {
         use Row::*;
@@ -1898,6 +1994,10 @@ pub(super) mod tests {
             Row::Stars,
             Row::Streets,
             Row::World,
+            Row::Accept,
+            Row::Refuse,
+            Row::GoTo(1),
+            Row::Bring,
             Row::Cancel,
             Row::Story,
             Row::Invite,
@@ -1916,13 +2016,14 @@ pub(super) mod tests {
             has(&format!("online.{}.about", key(row)));
             if matches!(row, Row::Stars | Row::Streets | Row::World) {
                 has(&format!("online.active.{}", key(row)));
-            } else if !matches!(row, Row::RaceTold | Row::ShootTold) {
+            } else if !matches!(row, Row::RaceTold | Row::ShootTold | Row::Accept) {
                 has(&format!("online.{}.label", key(row)));
             }
         }
         let words = "tab back home.title home.text create.text connecting.text cancel.text alone.text with mode.free mode.story \
             mode.about_story mode.closed story.about_beside story.asked story.until story.beside \
             shoot_told.out race.on do.join do.create do.host do.cancel do.invite do.write do.start do.stop do.leave \
+            do.accept do.refuse do.go do.bring \
             hud.race hud.race.go hud.race.finish hud.race.won hud.shoot.on hud.shoot.off \
             err.no_point err.no_race err.no_story hud.joined hud.left hud.you hud.more hud.key hud.write \
             warning partly typing done.copied done.left done.ended status.off status.connecting status.alone \

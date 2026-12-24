@@ -16367,6 +16367,7 @@ pub fn update_peer_live_world_positions(entries: &[(u32, [f32; 3])]) {
                 }
                 peer.live_world_pos = Some(p);
                 peer.live_world_pos_ms = now_ms;
+                peer.ways.drawn.is_at(now_ms as u32, p, peer.in_vehicle); // Leonida.
             }
         }
         if any_moved {
@@ -19264,7 +19265,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                                 peer_id: evt.peer_id,
                                 pos: *pos,
                                 explosion_tag: *explosion_tag,
-                                dmg_scale: *dmg_scale,
+                                dmg_scale: dmg_scale.min(1.0), // Leonida: all that a game tells of are as the title has them.
                             });
                         }
                         continue;
@@ -21532,7 +21533,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
             }
             let pp = if p.in_vehicle { p.interp_veh_pos } else { p.interp_pos };
             let d = dist3(local.pos, pp);
-            if lan_fast_eligible && is_direct_lan && d < 50.0 {
+            if lan_fast_eligible && is_direct_lan && d < always_told_within_m() {
                 has_close_lan_direct_peer = true;
                 best_ms = best_ms.min(16);
             } else {
@@ -21597,7 +21598,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
     {
         active_interval_ms
     } else {
-        100u64.max(nearest_peer_tier_ms)
+        at_rest_every_ms().max(nearest_peer_tier_ms) // Leonida.
     };
     let since_tx_ms = |prev: Instant| now.duration_since(prev).as_millis() as u64;
     let should_tx = rt.last_tx.map_or(true, |prev| is_due(since_tx_ms(prev), tx_interval_ms, dt));
@@ -21730,7 +21731,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                 } else {
                     let pp = if peer.in_vehicle { peer.interp_veh_pos } else { peer.interp_pos };
                     let d = dist3(local.pos, pp);
-                    if lan_fast_eligible && is_direct_lan && d < 50.0 {
+                    if lan_fast_eligible && is_direct_lan && d < always_told_within_m() {
                         16
                     } else {
                         distance_tiered_tx_interval_ms(d)
@@ -22110,6 +22111,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
                     if peer.in_vehicle { peer.last_veh_pos } else { peer.last_pos },
                 ),
             });
+            crate::meter::truth(peer.peer_id, peer.ways.drawn.take());
         }
         let target_horiz_spd = target_vel[0].hypot(target_vel[1]);
         let cur_horiz_spd = peer.interp_vel[0].hypot(peer.interp_vel[1]);
@@ -22371,6 +22373,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
 
 include!("../leonida_rx.rs");
 include!("../leonida_course.rs");
+include!("../leonida_truth.rs");
 include!("../leonida_moment.rs");
 include!("../leonida_sure.rs");
 include!("../leonida_halt.rs");
@@ -22394,6 +22397,7 @@ mod leonida_duo_tests {
     include!("../leonida_duo_tests.rs");
     include!("../leonida_slide_tests.rs");
     include!("../leonida_traffic_tests.rs");
+    include!("../leonida_ways_tests.rs");
     include!("../leonida_doors_tests.rs");
     include!("../leonida_wheel_tests.rs");
 }

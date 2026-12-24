@@ -158,8 +158,12 @@ Faux joueur de test pour le multijoueur.
                                  à 5 s : 12 feux, un seul après 1 s, éteint à 15 s), une grenade 12 m
                                  devant (à 22 s, éclate à 25 s), une bombe collante 10 m devant (à 30 s,
                                  éclate à 35 s) ; vise l'endroit 1,2 s avant et fait le geste ; un tour
-                                 de 40 s, recommencé. L'objet qui vole a le modèle du
-                                 dernier que l'hôte a lancé : lancez-en un d'abord, ou --objet 0xCLE
+                                 de 40 s, recommencé. Il a en main ce qu'il va lancer, bien avant le
+                                 geste. Si l'hôte a lancé quelque chose, il prend et lance la même
+                                 chose ; l'objet en vol n'a un modèle qu'à partir de là, ou avec
+                                 --objet 0xCLE
+                        --arme 0xCLE l'arme qu'il a en main pour les trois, par sa clé de 32 bits
+                                     (cocktail 0x517AB3F0, grenade 0xC24E18BF, bombe 0x25EAE03C)
                       brule      marche puis court en cercle à 4 m de l'hôte, et brûle de 4 s à 12 s :
                                  son personnage doit être en flammes chez l'hôte, et continuer son
                                  chemin ; un tour de 20 s, recommencé
@@ -297,6 +301,8 @@ pub struct Config {
     pub object: Option<u64>,
     /// The move of [`Scenario::Brawl`], by the title's key; without one, the last the host made.
     pub blow: Option<u32>,
+    /// What is in the hand of [`Scenario::Throw`], by the title's key; without it, what the host threw last or its own.
+    pub weapon: Option<u32>,
     pub outfit: Outfit,
     /// Those of the host's vehicle, for [`Scenario::Ride`], and how long a ride is.
     pub places: u8,
@@ -343,7 +349,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
     let mut players = 1;
     let mut scenario = Scenario::Walk;
     let mut object = None;
-    let (mut blow, mut brawls, mut carries) = (None, false, false);
+    let (mut blow, mut weapon, mut brawls, mut carries) = (None, None, false, false);
     let mut outfit = Outfit::Own;
     let mut places = PLACES;
     let mut ride = None;
@@ -401,6 +407,10 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
                 let key = model(&arg, &value()?)?;
                 blow = Some(u32::try_from(key).map_err(|_| "--coup : une clé de 32 bits".to_owned())?);
             }
+            "--arme" => {
+                let key = model(&arg, &value()?)?;
+                weapon = Some(u32::try_from(key).map_err(|_| "--arme : une clé de 32 bits".to_owned())?);
+            }
             "--bagarre" => brawls = true,
             "--porte" => carries = true,
             "--passants" => people = Some(model(&arg, &value()?)?),
@@ -446,6 +456,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
         scenario,
         object,
         blow,
+        weapon,
         outfit,
         places,
         ride,

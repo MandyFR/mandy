@@ -35,6 +35,8 @@ pub struct Guest {
     pub running: u32,
     pub driving: u32,
     pub aiming: u32,
+    /// States that name no weapon.
+    pub empty_handed: u32,
     pub trigger: u32,
     pub jumping: u32,
     pub tumbling: u32,
@@ -450,6 +452,7 @@ fn new_guest(s: &CoopStatePacket, addr: SocketAddr, now: Instant) -> Guest {
         running: 0,
         driving: 0,
         aiming: 0,
+        empty_handed: 0,
         trigger: 0,
         jumping: 0,
         tumbling: 0,
@@ -545,6 +548,8 @@ fn note_state(g: &mut Guest, s: &CoopStatePacket, host: [f32; 3], now: Instant) 
     }
     if s.weapon_hash != 0 {
         note(&mut g.weapons, s.weapon_hash);
+    } else {
+        g.empty_handed += 1;
     }
     note(&mut g.models, s.ped_model);
     let away = (s.pos[0] - host[0]).hypot(s.pos[1] - host[1]);
