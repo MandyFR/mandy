@@ -288,11 +288,12 @@ impl LooksTold {
     }
 }
 
-/// At each update of a host's: the guests that asked are told what this game's vehicles look like; and whom they have to do
-/// with is held.
+/// At each update of a host's: the guests that asked are told what this game's vehicles look like; whom they have to do with
+/// is held; and what the people around wear is counted.
 fn step_what_they_look_like(base: u64, rvas: &RvaTable, host: [f32; 3]) {
     let now_ms = hook_monotonic_ms();
     hold_for_the_guests(base, rvas, host);
+    say_what_they_wear(base, rvas, now_ms);
     if !crate::coop::leonida_looks_are_told() {
         return;
     }

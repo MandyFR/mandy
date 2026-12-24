@@ -57744,6 +57744,7 @@ include!("../leonida_blows.rs");
 include!("../leonida_holds.rs");
 include!("../leonida_pinned.rs");
 include!("../leonida_dress.rs");
+include!("../leonida_wears.rs");
 #[cfg(test)]
 include!("../leonida_fake_title.rs");
 include!("../leonida_fake_fires.rs");
