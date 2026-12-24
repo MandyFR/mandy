@@ -17,6 +17,8 @@ use std::process::{Child, Command, Stdio};
 /// Set for the process that is one of the engines: where its orders come from.
 const ORDERS: &str = "MANDY_DUO_ORDERS";
 const CAR: u64 = 0x7237_3068_D9E0_599E;
+/// No player drives one of these.
+const STREET_CAR: u64 = CAR ^ 0x51;
 const GUN: u32 = 0x6370_1876;
 const FIST: u32 = 0xA271_9263;
 /// The place in memory of the one vehicle the engines claim, the same in each.
@@ -247,7 +249,7 @@ fn duo_engine() {
             .map(|_| WorldSyncEntity {
                 net_id: m.n() as u32,
                 is_veh: true,
-                model_hash: CAR,
+                model_hash: STREET_CAR,
                 pos: m.v(),
                 vel: m.v(),
                 heading_deg: m.f(),
