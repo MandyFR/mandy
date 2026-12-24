@@ -225,6 +225,7 @@ fn set_sort_of(base: u64, rvas: &RvaTable, entity: u64, is_veh: bool, sort: u32)
 /// The session is over: nobody is held any more.
 fn let_go_of_the_guests(base: u64, rvas: &RvaTable) {
     forget_what_is_seen();
+    *THEIRS_LAST.lock().unwrap_or_else(|e| e.into_inner()) = None;
     let held = std::mem::take(&mut *HELD_FOR_GUESTS.lock().unwrap_or_else(|e| e.into_inner()));
     for (entity, number, is_veh, was) in held {
         if entity_is_all_there(base, rvas, entity, number, is_veh) && u32::from(read_entity_pop_type(entity, rvas)) == VEH_POP_TYPE_PERMANENT {
@@ -235,11 +236,28 @@ fn let_go_of_the_guests(base: u64, rvas: &RvaTable) {
 
 /// As a host, at each update: whom the guests have to do with, and what they see (`leonida_seen_by.rs`), is not given up by the
 /// title for being far from its own player, and is what it was before once it is over.
+///
+/// Not at each: all of them are looked through for that, a hundred and fifty as a rule, and each is asked of the title. Only when
+/// the guests have to do with others than before, at once, and when it was looked for whom they see, four times a second.
 fn hold_for_the_guests(base: u64, rvas: &RvaTable, host: [f32; 3]) {
+    let began = Instant::now();
     let theirs = pinned().theirs.clone();
-    let seen = held_for_they_are_seen(base, rvas, host, hook_monotonic_ms());
+    let (seen, looked) = held_for_they_are_seen(base, rvas, host, hook_monotonic_ms());
+    let others = {
+        let mut last = THEIRS_LAST.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::replace(&mut *last, Some(theirs.clone())).as_ref() != Some(&theirs)
+    };
+    if !looked && !others {
+        return;
+    }
     hold_these(base, rvas, host, &theirs, &seen);
+    if looked {
+        note_a_look_took(began.elapsed());
+    }
 }
+
+/// Whom the guests had to do with when they were held last.
+static THEIRS_LAST: Mutex<Option<Vec<u32>>> = Mutex::new(None);
 
 /// `theirs`: whom the guests have to do with, by number; `seen`: what they see.
 fn hold_these(base: u64, rvas: &RvaTable, host: [f32; 3], theirs: &[u32], seen: &[OneOfTheHosts]) {
@@ -278,14 +296,17 @@ fn hold_these(base: u64, rvas: &RvaTable, host: [f32; 3], theirs: &[u32], seen: 
         new.extend(to_hold(*one));
     }
     held.retain(|&(entity, number, is_veh, was)| {
-        // (One the title takes away all the same is its own.)
-        let there = entity_is_all_there(base, rvas, entity, number, is_veh);
-        let over = !named.contains(&number);
+        // (One the title takes away all the same is its own. Nothing is asked of one that stays held but whether it is there.)
+        if named.contains(&number) {
+            return is_in_its_table(base, rvas, (is_veh, entity, number));
+        }
         // (What a mission or a player took meanwhile is theirs.)
-        if there && over && u32::from(read_entity_pop_type(entity, rvas)) == VEH_POP_TYPE_PERMANENT {
+        if entity_is_all_there(base, rvas, entity, number, is_veh)
+            && u32::from(read_entity_pop_type(entity, rvas)) == VEH_POP_TYPE_PERMANENT
+        {
             set_sort_of(base, rvas, entity, is_veh, u32::from(was));
         }
-        there && !over
+        false
     });
     for (entity, number, is_veh, was) in new {
         set_sort_of(base, rvas, entity, is_veh, VEH_POP_TYPE_PERMANENT);
@@ -372,6 +393,7 @@ mod leonida_pinned_tests {
     fn afresh() {
         crate::coop::leonida_forget_pins_for_tests();
         HELD_FOR_GUESTS.lock().unwrap().clear();
+        *THEIRS_LAST.lock().unwrap() = None;
         *deeds() = Deeds::NONE;
     }
 
