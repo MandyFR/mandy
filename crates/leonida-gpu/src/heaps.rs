@@ -1212,6 +1212,32 @@ pub(crate) fn counts() -> [u64; 5] {
 mod tests {
     use super::*;
 
+    /// The thread that lets the frame's buffers go (`leonida-reaper`) gives their
+    /// pieces back under [`POOLS`]: level with the threads that wait for it.
+    #[test]
+    fn the_thread_that_gives_pieces_back_is_not_below_the_title() {
+        struct Gone(std::sync::mpsc::Sender<(String, i32)>);
+        impl Drop for Gone {
+            fn drop(&mut self) {
+                use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
+                let name = std::thread::current().name().unwrap_or_default().to_owned();
+                // SAFETY: the pseudo-handle is the calling thread's.
+                let _ = self.0.send((name, unsafe { GetThreadPriority(GetCurrentThread()) }));
+            }
+        }
+        if !crate::perf_flags::opt_release_held() {
+            return;
+        }
+        // (Let go here where that thread's queue is full, by the other tests.)
+        let (gone, seen) = std::sync::mpsc::channel();
+        let at = (0..100).find_map(|_| {
+            crate::host::reap_now(0, Gone(gone.clone()));
+            let (name, priority) = seen.recv().unwrap();
+            (name == "leonida-reaper").then_some(priority)
+        });
+        assert_eq!(at, Some(windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL));
+    }
+
     #[test]
     fn a_heap_made_ahead_is_empty_and_holds_its_largest_piece_from_the_start() {
         let free = Free::first_taken(HEAP, 0);

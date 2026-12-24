@@ -3085,13 +3085,12 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
         std::thread::Builder::new()
             .name("leonida-reaper".into())
             .spawn(move || {
-                #[cfg(windows)]
-                unsafe {
-                    use windows::Win32::System::Threading::{
-                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
-                    };
-                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-                }
+                // Not below the title's threads: a placed buffer let go here gives its
+                // piece back under the pools' lock (`crate::heaps`), which every placed
+                // buffer the frame makes takes. A thread below them that a busy
+                // processor puts off its core there keeps it until nothing else wants
+                // the core. It does nothing else, and little: while driving some 130 host
+                // copies are made in a second, and as many go.
                 while let Ok((bytes, batch)) = rx.recv() {
                     drop(batch);
                     if bytes != 0 {
