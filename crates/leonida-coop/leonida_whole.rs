@@ -39,23 +39,24 @@ enum Made {
     NoState,
     /// A character that has its state and was never put in the world.
     NotInTheWorld,
+    /// A character that has a state still, and no more the part of theirs that everything else goes by: the title is taking
+    /// them apart. Asked whether they go, it says no of such a one, and would make them any part we ask for, by that one.
+    HalfGone,
     Whole,
 }
 
 fn how_far(base: u64, rvas: &RvaTable, entity: u64) -> Made {
     let at = entity as usize;
     let (Some(is), Some(states)) = (updated_entity(at), States::of(at)) else { return Made::Whole };
-    let never_put = || {
-        let character = trainer::safe_read::<u8>(at + ENTITY_KIND) == Some(3);
-        part_that_says(base, rvas, is.id, character)
-            .and_then(|part| trainer::safe_read::<u8>(part + IN_THE_WORLD))
-            .is_some_and(|marks| marks & DONE == 0)
-    };
-    match states.has {
-        0 => Made::NoState,
-        _ if never_put() => Made::NotInTheWorld,
-        _ => Made::Whole,
+    if states.has == 0 {
+        return Made::NoState;
     }
+    if trainer::safe_read::<u8>(at + ENTITY_KIND) != Some(3) || rvas.fn_get_ped_player_comp == 0 {
+        return Made::Whole;
+    }
+    let Some(part) = part_that_says(base, rvas, is.id, true) else { return Made::HalfGone };
+    let never_put = trainer::safe_read::<u8>(part + IN_THE_WORLD).is_some_and(|marks| marks & DONE == 0);
+    if never_put { Made::NotInTheWorld } else { Made::Whole }
 }
 
 /// Whether the title is still making an entity that is in its tables.
@@ -90,11 +91,12 @@ fn is_still_made(all: &mut Vec<BeingMade>, one: (u64, u32), far: Made, now_ms: u
         a.told = true;
         let what = match far {
             Made::NoState => "has no state of the title's: it is left where it is",
+            Made::HalfGone => "has lost the part it goes by: it is left where it is",
             _ => "was never put in the world by the title: it counts as whole",
         };
         tracing::warn!("online: after {BEING_MADE_MOST_MS} ms number {:#x} {what}", one.1);
     }
-    far == Made::NoState || !long
+    matches!(far, Made::NoState | Made::HalfGone) || !long
 }
 
 /// Whether the title may be asked something of an entity that is there: it is made, and not on its way from one state to
@@ -155,6 +157,12 @@ enum Later {
     Seen(bool),
     /// Something runs into it, or goes through it.
     Solid(bool),
+    /// A character never falls off what they ride, or may as ever.
+    StaysOn(bool),
+    /// A weapon a character is to have, and in hand.
+    Armed(u32),
+    /// A vehicle's doors.
+    Locked(bool),
 }
 
 struct DoneLater {
@@ -194,14 +202,11 @@ fn drop_what_it_replaces(all: &mut Vec<DoneLater>, one: (u64, u32), what: &Later
     all.retain_mut(|l| {
         (l.entity, l.number) != one
             || match (&mut l.what, what) {
-                (Later::Place { .. }, Later::Place { .. })
-                | (Later::Seen(_), Later::Seen(_))
-                | (Later::Solid(_), Later::Solid(_)) => false,
                 (Later::Harm { bits, .. }, Later::Harm { bits: new, .. }) => {
                     *bits &= !new;
                     *bits != 0
                 }
-                _ => true,
+                (was, new) => std::mem::discriminant(was) != std::mem::discriminant(new),
             }
     });
 }
@@ -242,12 +247,84 @@ fn do_what_waited_by(base: u64, rvas: &RvaTable, now_ms: u64) {
     });
     ANY_DONE_LATER.store(!done_later().is_empty(), Ordering::Release);
     for (whole, what) in now {
-        match what {
-            Later::Place { to, basis, still } => _ = teleport_whole(base, rvas, whole, to, basis, still),
-            Later::Harm { bits, on } => _ = harm_does(base, rvas, whole, bits, on),
-            Later::Seen(on) => seen_whole(base, rvas, whole, on),
-            Later::Solid(on) => solid_whole(base, rvas, whole, on),
+        does(base, rvas, whole, what);
+    }
+}
+
+fn does(base: u64, rvas: &RvaTable, whole: Whole, what: Later) {
+    match what {
+        Later::Place { to, basis, still } => _ = teleport_whole(base, rvas, whole, to, basis, still),
+        Later::Harm { bits, on } => _ = harm_does(base, rvas, whole, bits, on),
+        Later::Seen(on) => seen_whole(base, rvas, whole, on),
+        Later::Solid(on) => solid_whole(base, rvas, whole, on),
+        Later::StaysOn(always) => holds_on_whole(base, rvas, whole, always),
+        Later::Armed(weapon) => _ = arm_ped_with_weapon(base, rvas, whole.entity(), weapon),
+        Later::Locked(on) => locked_whole(base, rvas, whole, on),
+    }
+}
+
+/// Does it now, or as soon as the title is done making the entity.
+fn ask(base: u64, rvas: &RvaTable, entity: u64, what: Later) {
+    match when(base, rvas, entity) {
+        When::Now(whole) => {
+            is_done_now(rvas, entity, what);
+            does(base, rvas, whole, what);
         }
+        When::Later => do_later(rvas, entity, what),
+        When::Never => {}
+    }
+}
+
+// ---- What the title makes a part for ----
+//
+// Asked for any of these, the title makes the part it is kept in for whoever has none, and goes by the one everything of
+// theirs goes by to do so, without a look: with that one gone already, the game ended there.
+
+/// Whether the title is to make a character's health for who has none, as its look-up of it takes it: not for one who has
+/// lost the part it would go by.
+fn makes_their_health(base: u64, rvas: &RvaTable, ped: u64) -> u8 {
+    u8::from(can_be_given_parts(base, rvas, ped))
+}
+
+/// Whether a character falls off what they ride: never, or as ever.
+fn holds_on(base: u64, rvas: &RvaTable, ped: u64, always: bool) {
+    ask(base, rvas, ped, Later::StaysOn(always));
+}
+
+fn holds_on_whole(base: u64, rvas: &RvaTable, whole: Whole, always: bool) {
+    if rvas.fn_set_ped_can_be_knocked_off_vehicle != 0 {
+        // SAFETY: the title's own call, for a character it is done making. 1: never; 0: as ever.
+        let set: extern "system" fn(u64, u32) =
+            unsafe { std::mem::transmute((base + rvas.fn_set_ped_can_be_knocked_off_vehicle) as usize) };
+        set(whole.entity(), u32::from(always));
+    }
+}
+
+/// Has a character take a weapon they have in hand, at once, wherever they are.
+fn puts_in_hand(base: u64, rvas: &RvaTable, whole: Whole, weapon: u32, hand: i32) {
+    if rvas.fn_equip_ped_weapon != 0 {
+        // SAFETY: as above.
+        let equip: extern "system" fn(u64, u32, u8, i32, u8, u8, u32) =
+            unsafe { std::mem::transmute((base + rvas.fn_equip_ped_weapon) as usize) };
+        equip(whole.entity(), weapon, 1, hand, 0, 1, 0);
+    }
+}
+
+/// Locks a vehicle, or unlocks it.
+fn lock_vehicle(base: u64, rvas: &RvaTable, veh: u64, on: bool) {
+    ask(base, rvas, veh, Later::Locked(on));
+}
+
+fn locked_whole(base: u64, rvas: &RvaTable, whole: Whole, on: bool) {
+    let has_its_part = || PartsOf::of(base, rvas).vehicle.is_none_or(|part_of| part_of(entity_number(rvas, whole.entity())) > 0x10000);
+    if rvas.fn_veh_set_lock_flag == 0 || !has_its_part() {
+        return;
+    }
+    if let Some(handle) = get_entity_script_handle(base, rvas, whole.entity()) {
+        // SAFETY: as above.
+        let set: extern "system" fn(*const trainer::ScriptHandle, u32) =
+            unsafe { std::mem::transmute((base + rvas.fn_veh_set_lock_flag) as usize) };
+        set(&handle, u32::from(veh_lock_flag_arg(on)));
     }
 }
 
@@ -314,25 +391,11 @@ fn solid_whole(base: u64, rvas: &RvaTable, whole: Whole, on: bool) {
 }
 
 fn apply_entity_collision_native(base: u64, rvas: &RvaTable, ent: u64, enable: bool) {
-    match when(base, rvas, ent) {
-        When::Now(whole) => {
-            is_done_now(rvas, ent, Later::Solid(enable));
-            solid_whole(base, rvas, whole, enable);
-        }
-        When::Later => do_later(rvas, ent, Later::Solid(enable)),
-        When::Never => {}
-    }
+    ask(base, rvas, ent, Later::Solid(enable));
 }
 
 fn apply_entity_visible_native(base: u64, rvas: &RvaTable, ent: u64, visible: bool) {
-    match when(base, rvas, ent) {
-        When::Now(whole) => {
-            is_done_now(rvas, ent, Later::Seen(visible));
-            seen_whole(base, rvas, whole, visible);
-        }
-        When::Later => do_later(rvas, ent, Later::Seen(visible)),
-        When::Never => {}
-    }
+    ask(base, rvas, ent, Later::Seen(visible));
 }
 
 /// Puts an entity somewhere else, the title's own way for its kind. One the title is still making is there as soon as it is
@@ -476,6 +539,94 @@ mod leonida_whole_tests {
         whole.sort_unstable();
         assert_eq!(gone, whole);
         assert!(!ANY_WAITS.load(Ordering::SeqCst));
+    }
+
+    /// A character that has a state still and not the part everything of theirs goes by: asked for any other part of theirs,
+    /// the title makes it by that one. They are nobody for whoever goes through the tables, however long they are there.
+    #[test]
+    fn who_is_half_gone_is_not_found_in_the_titles_tables() {
+        let (t, me) = fresh();
+        let [whole, half] = [10.0, 12.0].map(|m| t.make(Kind::Ped, at(m)));
+        let found = || {
+            let near = trainer::find_nearby_entities_in_pool(BASE, &t.table, t.table.ped_pool, HERE, 100.0, &[me], 64);
+            near.iter().map(|one| one.1).collect::<Vec<u64>>()
+        };
+        assert_eq!(found().len(), 2);
+        fake_title::take_parts(half);
+        assert_eq!(found(), [whole]);
+        BEING_MADE.lock().unwrap().iter_mut().for_each(|a| a.since_ms = 0);
+        assert!(found() == [whole] && !is_at_rest(BASE, &t.table, half) && is_at_rest(BASE, &t.table, whole));
+    }
+
+    /// A guest hits a passer-by of the host's who dies there in the same moment; a friend whose health is looked at.
+    #[test]
+    fn nobody_who_is_half_gone_is_made_a_health() {
+        let (t, me) = fresh();
+        let ped = t.make(Kind::Ped, at(10.0));
+        assert!(ensure_read_ped_health(BASE, &t.table, ped).is_some());
+        fake_title::take_parts(ped);
+        assert_eq!(ensure_read_ped_health(BASE, &t.table, ped), None);
+        assert!(!apply_network_damage_to_ped(BASE, &t.table, ped, 50.0, false));
+        assert!(!apply_attributed_network_damage_to_ped(BASE, &t.table, ped, me, 50.0, 0, true));
+    }
+
+    /// The title as it is for the tests of what it makes a part for.
+    fn that_makes_parts() -> (Title, u64) {
+        let (mut t, me) = fresh();
+        fake_title::makes_parts(&mut t.table);
+        done_later().clear();
+        (t, me)
+    }
+
+    #[test]
+    fn who_is_half_gone_is_not_told_to_stay_on_what_they_ride() {
+        let (t, _) = that_makes_parts();
+        let [ped, player] = [10.0, 12.0].map(|m| t.make(Kind::Ped, at(m)));
+        [ped, player].into_iter().for_each(fake_title::take_parts);
+        holds_on(BASE, &t.table, ped, true);
+        // (The player's own, who was a passenger and is so no more: they died there.)
+        COOP_LOCAL_PASSENGER_KNOCKOFF_LOCKED.store(true, Ordering::Release);
+        unlock_local_passenger_knockoff(BASE, &t.table, player);
+        do_what_waited(BASE, &t.table);
+        assert!(done_later().is_empty() && !fake_title::rides_with(ped).0);
+    }
+
+    #[test]
+    fn nothing_is_put_in_the_hand_of_who_is_half_gone() {
+        let (t, _) = that_makes_parts();
+        let ped = t.make(Kind::Ped, at(10.0));
+        fake_title::take_parts(ped);
+        assert_eq!(sync_coop_peer_weapon(BASE, &t.table, ped, 0), None, "asked again a little later");
+        assert!(!arm_ped_with_weapon(BASE, &t.table, ped, 0xF157));
+        do_what_waited(BASE, &t.table);
+        assert!(done_later().is_empty() && fake_title::rides_with(ped).1 == 0);
+    }
+
+    #[test]
+    fn the_doors_of_a_vehicle_that_is_half_gone_are_left_alone() {
+        let (t, _) = that_makes_parts();
+        let car = t.make(Kind::Vehicle, at(20.0));
+        fake_title::take_parts(car);
+        ensure_warped_vehicle_ready(BASE, &t.table, car);
+        do_what_waited(BASE, &t.table);
+        assert!(!fake_title::is_unlocked(car));
+    }
+
+    /// The same of who is still being made: as soon as they are.
+    #[test]
+    fn who_is_being_made_rides_and_holds_as_told_once_made() {
+        let (t, _) = that_makes_parts();
+        let [ped, car] = [(Kind::Ped, 30.0), (Kind::Vehicle, 40.0)].map(|(kind, m)| t.make(kind, at(m)));
+        [ped, car].iter().for_each(|one| fake_title::has_state(*one, 0, 12));
+        holds_on(BASE, &t.table, ped, true);
+        lock_vehicle(BASE, &t.table, car, false);
+        assert_eq!(sync_coop_peer_weapon(BASE, &t.table, ped, 0), None);
+        do_what_waited(BASE, &t.table);
+        assert!(fake_title::rides_with(ped) == (false, 0) && !fake_title::is_unlocked(car), "nothing is asked for them yet");
+        [ped, car].iter().for_each(|one| fake_title::has_state(*one, 12, 12));
+        do_what_waited(BASE, &t.table);
+        assert_eq!(sync_coop_peer_weapon(BASE, &t.table, ped, 0), Some(0));
+        assert!(fake_title::rides_with(ped) == (true, 0xF157) && fake_title::is_unlocked(car) && done_later().is_empty());
     }
 
     /// Things a mission or the menu made, and the vehicles the menu's effects throw: they went past the gate.

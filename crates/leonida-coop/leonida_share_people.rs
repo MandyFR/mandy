@@ -44,7 +44,7 @@ fn make_person(title: &Title<'_>, uid: u32, thing: &Thing) -> Make {
         heading: thing.turn[0],
         rank: crate::creation::Rank::Passerby,
     };
-    match crate::creation::poll(order) {
+    match made_for(title.base, title.rvas, order) {
         crate::creation::Poll::Pending => Make::InLine,
         crate::creation::Poll::Ready { entity, .. } => {
             lockdown_coop_proxy_ped_ai(title.base, title.rvas, entity);
