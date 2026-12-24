@@ -181,8 +181,8 @@ fn no_longer_kept_from_harm(base: u64, rvas: &RvaTable, entity: u64) {
 
 /// The engine of one of the host's cars here: what this player did to it is announced, and the rest undone.
 fn street_car_harm(base: u64, rvas: &RvaTable, slot: &mut CoopWorldSyncSlot, player: [f32; 3], tick: u64, now_ms: u64) {
-    // (What is left of a wreck burns out by itself.)
-    if slot.veh_flags & crate::coop::WORLD_ENT_FLAG_VEH_WRECKED != 0 {
+    // (What is left of a wreck burns out by itself; one that blew up by the host's word may not be said to be one yet.)
+    if (slot.veh_flags | slot.applied_veh_flags) & crate::coop::WORLD_ENT_FLAG_VEH_WRECKED != 0 {
         return;
     }
     let burns = slot.veh_flags & crate::coop::WORLD_ENT_FLAG_VEH_ON_FIRE != 0;
@@ -351,13 +351,53 @@ fn stands_up_again(
 const STOOD_HERE: u64 = 30;
 
 /// The host says for the first time that one of its cars is a wreck: the one here blows up too, once, for the host's own
-/// explosion does it nothing. Neither `ped` nor `vehicle`, this player's, are hurt by it: they were by that one.
-fn the_hosts_car_blew_up(base: u64, rvas: &RvaTable, slot: &CoopWorldSyncSlot, tick: u64, (ped, vehicle): (u64, u64)) {
+/// explosion does it nothing. `spared`: this player and the vehicle they are in, where the players leave each other alone.
+/// (They were spared always, and by that from the rocket that hit the car as well: who stood beside it had nothing.)
+fn the_hosts_car_blew_up(base: u64, rvas: &RvaTable, slot: &CoopWorldSyncSlot, tick: u64, spared: Option<(u64, u64)>) {
     if !harm_has_a_doer() || tick.saturating_sub(slot.spawned_at_tick) < STOOD_HERE {
         return;
     }
-    shield_from_blast(base, rvas, ped, vehicle);
+    if let Some((ped, vehicle)) = spared {
+        shield_from_blast(base, rvas, ped, vehicle);
+    }
     blow_up(base, rvas, slot.ent_ptr);
+}
+
+/// The one here of a car the host told of is this near to where that blew up: it goes some tenths of a second behind.
+const WENT_UP_WITHIN_M: f32 = 3.0;
+
+/// The host tells of the explosion of one of its cars at `at`: whether that car stands here. It blows up now, and not again
+/// when the host says that it is a wreck, half a second later; nor is there an explosion beside it, which made two.
+fn the_hosts_car_goes_up(
+    base: u64,
+    rvas: &RvaTable,
+    at: [f32; 3],
+    tick: u64,
+    in_it: u64,
+    spared: Option<(u64, u64)>,
+) -> bool {
+    use crate::coop::WORLD_ENT_FLAG_VEH_WRECKED;
+    if !harm_has_a_doer() || crate::coop::is_world_sync_authority() {
+        return false;
+    }
+    let Ok(mut slots) = COOP_WORLD_SYNC_ENTS.try_lock() else { return false };
+    let off = |slot: &CoopWorldSyncSlot| {
+        let stands = slot.is_veh
+            && slot.ent_ptr != in_it
+            && tick.saturating_sub(slot.spawned_at_tick) >= STOOD_HERE
+            && trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, slot.ent_ptr);
+        let is = if stands { trainer::read_entity_basis_and_pos(slot.ent_ptr, rvas) } else { None };
+        is.map(|(_, _, _, is)| dist3m(is, at)).filter(|m| *m <= WENT_UP_WITHIN_M)
+    };
+    let nearest = slots.iter_mut().filter_map(|slot| Some((off(slot)?, slot))).min_by(|a, b| a.0.total_cmp(&b.0));
+    let Some((_, slot)) = nearest else { return false };
+    if slot.applied_veh_flags & WORLD_ENT_FLAG_VEH_WRECKED == 0 {
+        call_damage_proof(base, rvas, slot.ent_ptr, false);
+        apply_coop_remote_veh_engine_audio(base, rvas, slot.ent_ptr, false);
+        the_hosts_car_blew_up(base, rvas, slot, tick, spared);
+        slot.applied_veh_flags |= WORLD_ENT_FLAG_VEH_WRECKED;
+    }
+    true
 }
 
 fn set_engine_health(base: u64, rvas: &RvaTable, veh: u64, to: f32) {
@@ -548,19 +588,54 @@ mod leonida_deeds_tests {
         assert_eq!(how_many_are_kept(BASE, &t.table), 1);
         // The host's blew up: so does this one, and its harm is nobody's to undo.
         its.veh_flags = crate::coop::WORLD_ENT_FLAG_VEH_WRECKED;
-        the_hosts_car_blew_up(BASE, &t.table, &its, 200, (0, 0));
+        the_hosts_car_blew_up(BASE, &t.table, &its, 200, None);
         assert_eq!(*WENT_UP.lock().unwrap(), [car]);
         set_health_to(car, 0.0);
         street_car_harm(BASE, &t.table, &mut its, HERE, 206, 7_300);
         assert_eq!(health(car), 0.0);
         // One that was a wreck already when it was made here is not blown up a second time.
         (its.ent_ptr, its.spawned_at_tick) = (t.make(Kind::Vehicle, at(15.0)), 200);
-        the_hosts_car_blew_up(BASE, &t.table, &its, 206, (0, 0));
+        the_hosts_car_blew_up(BASE, &t.table, &its, 206, None);
         assert_eq!(*WENT_UP.lock().unwrap(), [car]);
         // One far down the street has no part made for it.
         let far = t.make(Kind::Vehicle, at(90.0));
         street_car_harm(BASE, &t.table, &mut slot(far, true), HERE, 124, 7_300);
         assert_eq!((fake_title::proofs(far), how_many_are_kept(BASE, &t.table)), (0, 1));
+    }
+
+    /// A rocket hits one of the host's cars beside the guest: that explosion hurts the guest, and the car's, which goes up
+    /// at once and only once, does not keep them from it. Where the players leave each other alone neither does.
+    #[test]
+    fn a_car_the_host_told_of_goes_up_once_and_spares_only_who_is_to_be() {
+        use crate::coop::WORLD_ENT_FLAG_VEH_WRECKED;
+        let mut t = title();
+        t.table.leonida_set_rva("vehicle_blow_up", goes_up as *const () as u64 - BASE);
+        WENT_UP.lock().unwrap().clear();
+        *deeds() = Deeds::NONE;
+        forget_harm(BASE, &t.table);
+        let me = t.player(HERE);
+        let [beside, further] = [3.0, 9.0].map(|m| t.make(Kind::Vehicle, at(m)));
+        *COOP_WORLD_SYNC_ENTS.lock().unwrap() = vec![slot(further, true), slot(beside, true)];
+        let told = |m: f32, tick: u64, spared| the_hosts_car_goes_up(BASE, &t.table, at(m), tick, 0, spared);
+        let went_up = || std::mem::take(&mut *WENT_UP.lock().unwrap());
+        assert!(!told(30.0, 100, None) && !told(3.0, 20, None) && went_up().is_empty(), "none is there, or not for long");
+        assert!(told(4.2, 100, None));
+        assert_eq!((went_up(), fake_title::proofs(me) & BLASTS), (vec![beside], 0), "it does not keep them from anything");
+        // Told of again, or a wreck by the host's word at last: it lies there.
+        assert!(told(3.0, 110, None) && went_up().is_empty());
+        {
+            let mut slots = COOP_WORLD_SYNC_ENTS.lock().unwrap();
+            let its = &mut slots[1];
+            set_health_to(beside, 0.0);
+            street_car_harm(BASE, &t.table, its, HERE, 112, 9_000);
+            assert_eq!(health(beside), 0.0, "before the host says so, it is not made whole");
+            its.veh_flags = WORLD_ENT_FLAG_VEH_WRECKED;
+            assert_eq!(its.veh_flags & !its.applied_veh_flags, 0, "it is no news");
+        }
+        assert!(told(9.0, 120, Some((me, 0))));
+        assert_eq!((went_up(), fake_title::proofs(me) & BLASTS), (vec![further], BLASTS));
+        COOP_WORLD_SYNC_ENTS.lock().unwrap().clear();
+        forget_harm(BASE, &t.table);
     }
 
     /// It blew up here alone: it is made again, once the host had the time to say that its own did too.

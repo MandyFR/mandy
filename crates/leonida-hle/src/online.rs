@@ -1045,6 +1045,14 @@ pub mod share {
         hook::leonida_own_people(people);
     }
 
+    /// The player has the title make an explosion at `at`, right after this: theirs, for the others, though the title
+    /// notes nobody as who made it.
+    pub fn makes_an_explosion(at: [f32; 3]) {
+        if on() {
+            hook::leonida_asks_for_a_blast(at);
+        }
+    }
+
     /// Whether this player sees what the others make appear.
     pub fn sees() -> bool {
         share::sees()

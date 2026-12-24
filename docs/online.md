@@ -373,7 +373,8 @@ way first (`crates/leonida-coop/leonida_parked.rs`).
 **The host decides what becomes of its streets.** A guest announces what they did to a car or a passer-by of the host's - a
 round, a blow, somebody run over - and nothing else; what happens to one in the guest's game alone is undone there. A
 crash with one of the host's cars and an explosion happen in the host's game too, and count there. One the host says is a
-wreck blows up at the guest's as well
+wreck blows up at the guest's as well: as soon as the host tells of its explosion, once, and it hurts who stands beside it
+unless the players leave each other alone
 (`crates/leonida-coop/leonida_deeds.rs`).
 
 **Explosions and fire** are made in each game, at the same place and at the same moment: every one a player causes is told
@@ -381,7 +382,10 @@ once, however close they come, and the log says of each that it was told, or mad
 those were that the title gives a time to last (steam, smoke, jets of flame): of a grenade's, a bottle's, a rocket's or a
 tank's nobody else heard. Those that one of the host's passers-by makes in a guest's game by themselves are told to nobody:
 the host's game has that passer-by. A friend's are made within 250 m of you, and in the host's game within 500 m, since the
-host's cars are harmed there alone and a guest may be 235 m away.
+host's cars are harmed there alone and a guest may be 235 m away. What nobody did, a pump or a script, the host alone tells
+of: each game has those by itself. The "Explosion" of the F1 menu is its player's. A car of a street that is not shared
+blows up untold. One that is no weapon's own - a pump beside which a grenade burst - waits a quarter of a second in the
+others' games for theirs to blow up by itself, and is made only where it did not.
 Where the players may shoot each other, each is hurt by them on their own PC, by what
 burns there and where they stand, and not on the PC of who threw it: nobody burns in a fire they do not see
 (`crates/leonida-coop/leonida_blasts.rs`; `LEONIDA_ONLINE_BLASTS=0`: as before). A round is still found by who fires it.
@@ -393,10 +397,10 @@ character's own goes at once.
 **What flies and what lies there** - a bottle, a grenade, a charge on a wall, a rocket - is shown to the others where it is
 at who threw it: their game says where each is and how fast it goes, thirty times a second while one flies, and in the
 others' games an object of the same model goes that way, from the hand of the character on. Who draws back the arm is said to
-aim, and to fire when they let the trigger go: the title says neither of who throws. The character turns to where they throw
+aim, and to fire when they let the trigger go, if the thing is drawn back still: the title says neither of who throws. The character turns to where they throw
 and does the throw itself, as the title has one do that is told to shoot with such a thing in its hand. It hits nothing and never bursts by itself: what it does at its end
 is told as an explosion, and it goes at that moment. A charge stays until it is set off, also for who joins later. 12 a
-player and 24 in all at most, within 200 m (`crates/leonida-coop/leonida_thrown.rs`; `LEONIDA_ONLINE_THROWN=0`: only what the
+player and 24 in all at most, eight new ones of a player's a second, within 200 m (`crates/leonida-coop/leonida_thrown.rs`; `LEONIDA_ONLINE_THROWN=0`: only what the
 character of a friend throws by itself is seen, for 0.4 s).
 
 **The flames on the ground** are those of who threw the bottle: their game says which burn, where, how they spread and when
