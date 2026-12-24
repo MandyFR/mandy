@@ -261,7 +261,10 @@ struct ToldOf {
 #[derive(Debug, Default)]
 struct View {
     guest: u32,
+    edge: Edge,
     shares: bool,
+    /// What a change of that was like (`leonida_change.rs`).
+    change: StreetChange,
     told: std::collections::BTreeMap<u32, ToldOf>,
     named_ms: u64,
     changed: bool,
@@ -394,11 +397,13 @@ impl Views {
             self.of.len() - 1
         });
         let view = &mut self.of[i];
-        let shares = crate::coop::streets_are_shared(host, guest.at, view.shares);
+        let (apart, high) = (on_the_map(host, guest.at), (host[2] - guest.at[2]).abs());
+        let keeps = guest.all.is_some() && crate::coop::leonida_keeps_its_own(guest.id);
+        let shares = view.edge.follow(apart, high, keeps, now_ms);
         view.changed |= shares != view.shares;
         view.shares = shares;
         let had = |t: &SeenThing| view.told.get(&t.number).is_some_and(|o| o.entity == t.entity);
-        view.stands = guest.all.map(|_| if shares { stands_within(host) } else { ([0; 2], 0) });
+        view.stands = guest.all.map(|_| if shares { stands_for(host, keeps) } else { ([0; 2], 0) });
         let (chosen, whole) = match (guest.all, view.stands) {
             (Some(room), Some(stands)) if shares => {
                 let asked = Most::asked_of_all();
@@ -409,9 +414,15 @@ impl Views {
         };
         view.whole = Some(view.whole.map_or(whole, |was| std::array::from_fn(|i| whole[i].min(was[i]))));
         let stays: std::collections::BTreeSet<u32> = chosen.iter().map(|i| things[*i].number).collect();
+        let away = |at: [f32; 3]| on_the_map(at, guest.at);
+        let goes = view.told.iter().filter(|(n, _)| !stays.contains(n)).filter_map(|(_, one)| one.word);
+        let went: Vec<f32> = goes.map(|word| away(word.pos)).collect();
         let before = view.told.len();
         view.told.retain(|n, _| stays.contains(n));
         view.changed |= view.told.len() != before;
+        let new = chosen.iter().map(|i| things[*i]).filter(|t| !view.told.contains_key(&t.number));
+        let came: Vec<f32> = new.map(|t| away(t.at)).collect();
+        view.note_the_change(&came, &went, apart, keeps, now_ms);
         for t in chosen.into_iter().map(|i| things[i]) {
             let new = ToldOf {
                 entity: t.entity,
@@ -966,6 +977,10 @@ fn own_goes_from(base: u64, rvas: &RvaTable, veh: u64, at: [f32; 3]) -> f32 {
     if let Some((centre, stands)) = crate::coop::leonida_told_all().filter(|_| !driven && sort != SeenSort::Aircraft)
         && on_the_map(at, [centre[0], centre[1], 0.0]) > stands
     {
+        return 0.0;
+    }
+    // (Nor does what goes where the host's game has nothing that goes, or what the guest looks at: `leonida_edge.rs`.)
+    if driven && sort != SeenSort::Aircraft && own_goes_on(at, false) {
         return 0.0;
     }
     own_reach(sort, driven)

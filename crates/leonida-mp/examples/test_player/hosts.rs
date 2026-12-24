@@ -16,6 +16,7 @@ use leonida_mp::*;
 
 use crate::crowd::{Counts, Crowd, Models};
 use crate::jumps::{Does, Jumps, Wanted};
+use crate::leaves::Leaves;
 use crate::line::{Line, Quality};
 use crate::player::{CAR, PISTOL, PROTAGONISTS};
 use crate::spoken::Spoken;
@@ -58,6 +59,8 @@ pub struct Hosting {
     pub carries: bool,
     /// Instead of all these, a full street (`crowd.rs`): how many of each, and their models.
     pub street: Option<(Counts, Models)>,
+    /// With it: the host leaves the guest and comes back, this fast, in km/h (`leaves.rs`).
+    pub leaves: Option<u32>,
     /// Whether its game stands still now and then.
     pub freezes: bool,
     /// Instead of all that, the street of a real host, from this file (`tape.rs`).
@@ -117,6 +120,8 @@ fn round(t: f32) -> (Doing, f32) {
 
 struct Guest {
     id: u32,
+    /// What their game says it can do (`leonida_mp::able`).
+    marks: u32,
     addr: SocketAddr,
     heard: Instant,
     pos: [f32; 3],
@@ -473,6 +478,7 @@ impl Host {
                     let (id, addr, pos) = (s.peer_id, src, [0.0; 3]);
                     self.guests.push(Guest {
                         id,
+                        marks: 0,
                         addr,
                         heard: now,
                         pos,
@@ -516,6 +522,14 @@ impl Host {
                 }
                 if to_all {
                     self.pass_on(e.peer_id, bytes, now);
+                }
+            }
+            MycpPacket::Able(a) => {
+                if let Some(g) = who.map(|i| &mut self.guests[i]).filter(|g| g.id == a.peer_id)
+                    && std::mem::replace(&mut g.marks, a.marks) != a.marks
+                {
+                    let both = a.marks & leonida_mp::able::KEEPS_ITS_OWN != 0;
+                    say(if both { "l'invité garde sa rue à côté de celle de l'hôte" } else { "l'invité a une rue à la fois" });
                 }
             }
             MycpPacket::Holds(h) => {
@@ -681,6 +695,7 @@ pub fn run(with: &Hosting) -> std::io::Result<bool> {
     let (mut seq, mut sent, mut doing_was) = (0u16, 0u32, Doing::Stands);
     let mut me: Option<(Me, Instant)> = None;
     let mut jumps: Option<Jumps> = None;
+    let mut leaves: Option<Leaves> = None;
     let mut silent = false;
     let (mut shot, mut met, mut burned) = (0u32, false, 0);
     let mut fallen = (0u32, false, false);
@@ -726,6 +741,7 @@ pub fn run(with: &Hosting) -> std::io::Result<bool> {
             };
             me = Some((Me::new(is), now));
             crowd = with.street.clone().map(|(counts, models)| Crowd::new(at, counts, models));
+            leaves = with.leaves.map(|kmh| Leaves::new(at, kmh));
             met = true;
         }
         let Some((who, since)) = &mut me else {
@@ -733,7 +749,7 @@ pub fn run(with: &Hosting) -> std::io::Result<bool> {
         };
         let t = now.duration_since(*since).as_secs_f32();
         let (doing, wanted) = round(t);
-        if doing != doing_was {
+        if doing != doing_was && with.leaves.is_none() {
             say(&format!("l'hôte : {doing:?}"));
             doing_was = doing;
         }
@@ -765,11 +781,24 @@ pub fn run(with: &Hosting) -> std::io::Result<bool> {
             .first()
             .map_or(who.middle, |g| [g.pos[0], g.pos[1] + 3.0, g.pos[2] - 0.9]);
         seq = seq.wrapping_add(1);
-        let state = CoopStatePacket {
+        let mut state = CoopStatePacket {
             seq,
             tx_stamp_ms: host.ms(now) as u32,
             ..who.state(doing, target)
         };
+        if let Some(l) = &mut leaves {
+            let mut says = vec![l.step(dt)];
+            state = l.state(state);
+            if let Some((guest, marks)) = host.guests.first().map(|g| (g.pos, g.marks)) {
+                let (stands, of_the_street) = l.shares(guest, marks, host.ms(now));
+                shares = stands.is_some();
+                says.push(of_the_street);
+                if let Some(crowd) = &mut crowd {
+                    crowd.follows(l.place(), guest, stands);
+                }
+            }
+            says.into_iter().flatten().for_each(|what| say(&what));
+        }
         host.pass_on(HOST_ID, &state.encode(), now);
         sent += 1;
         if calls {
@@ -777,7 +806,7 @@ pub fn run(with: &Hosting) -> std::io::Result<bool> {
             let kind = CoopEventKind::SummonAll { pos: state.pos };
             host.pass_on(HOST_ID, &CoopEvent { peer_id: HOST_ID, kind }.encode(), now);
         }
-        if shares && doing == (Doing::Aims { trigger: true }) && (t * 4.0) as u32 != shot {
+        if shares && leaves.is_none() && doing == (Doing::Aims { trigger: true }) && (t * 4.0) as u32 != shot {
             shot = (t * 4.0) as u32;
             let origin = [state.pos[0], state.pos[1], state.pos[2] + 0.6];
             let kind = CoopEventKind::Gunshot {
@@ -850,7 +879,7 @@ pub fn run(with: &Hosting) -> std::io::Result<bool> {
             let msg = BurnsMsg::Streets(burn.to_vec());
             host.pass_on(HOST_ID, &BurnsPacket { peer_id: HOST_ID, at_ms: host.ms(now) as u32, msg }.encode(), now);
         }
-        let (car_at, car_yaw) = who.car();
+        let (car_at, car_yaw) = leaves.as_ref().map_or_else(|| who.car(), Leaves::car);
         if crowd.is_none() && seq.is_multiple_of((with.frames / 10).max(1) as u16) {
             let (cars, people): (Vec<_>, Vec<_>) = around.iter().partition(|e| e.is_veh);
             // (What stands is said once a second.)
@@ -905,6 +934,9 @@ pub fn run(with: &Hosting) -> std::io::Result<bool> {
                     crowd.came,
                     crowd.went,
                 );
+                if let Some((l, g)) = leaves.as_ref().zip(host.guests.first()) {
+                    println!("[{:3} s] l'hôte est à {:.0} m de l'invité", born.elapsed().as_secs(), l.apart(g.pos));
+                }
                 crowd_bytes = 0;
             }
             for (i, g) in host.guests.iter().enumerate() {
@@ -934,6 +966,7 @@ pub fn run(with: &Hosting) -> std::io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use leonida_mp::able::{AblePacket, KEEPS_ITS_OWN};
 
     #[test]
     fn the_car_stops_before_a_guest_and_drives_away_from_one() {
@@ -1031,6 +1064,7 @@ mod tests {
             brawls: true,
             carries: true,
             street: None,
+            leaves: None,
             jumps: None,
             freezes: false,
             tape: None,
@@ -1043,7 +1077,7 @@ mod tests {
     /// host's, so a bare socket plays the guest here.
     fn joins(with: Hosting, mut done: impl FnMut(Vec<MycpPacket>) -> bool) {
         let port = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port();
-        let (secret, seconds) = (with.secret.clone(), with.seconds);
+        let (secret, seconds, both) = (with.secret.clone(), with.seconds, with.leaves.is_some());
         let host = std::thread::spawn(move || run(&Hosting { port, ..with }).unwrap());
         let to = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
         let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -1070,6 +1104,10 @@ mod tests {
             if let Some(id) = door.at(to) {
                 let state = CoopStatePacket { peer_id: 7, pos: [50.0, 60.0, 20.0], ..Default::default() };
                 sock.send_to(&door.seals(id, &state.encode()).unwrap(), to).unwrap();
+                if both {
+                    let able = AblePacket { peer_id: 7, marks: KEEPS_ITS_OWN }.encode();
+                    sock.send_to(&door.seals(id, &able).unwrap(), to).unwrap();
+                }
             }
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -1098,6 +1136,26 @@ mod tests {
         });
         assert!(states >= 30 && cars == 8, "{states} states, {cars} cars");
         assert!(there, "whom the host carries is where the host is: {held:?}");
+    }
+
+    /// The host that leaves drives, has its street around it, and tells a guest whose own goes on beside it that what is
+    /// parked is the host's within 300 m.
+    #[test]
+    fn a_host_that_leaves_goes_by_what_the_guests_game_can() {
+        let models = Models { cars: vec![1], people: vec![2], aircraft: vec![3], boats: vec![4] };
+        let counts = Counts { cars: 40, people: 30, parked: 40, turnover: 5.0 };
+        let (mut stands, mut drives) = (Vec::new(), false);
+        joins(Hosting { street: Some((counts, models)), leaves: Some(100), frames: 30, ..hosting(6) }, |came| {
+            for packet in came {
+                match packet {
+                    MycpPacket::State(s) if s.flags & FLAG_IS_HOST != 0 => drives |= s.flags & FLAG_IN_VEHICLE != 0,
+                    MycpPacket::Named(n) => stands.extend(n.long.map(|l| (n.shares, l.stands_m, l.centre))),
+                    _ => {}
+                }
+            }
+            drives && stands.last().is_some_and(|s| s.1 == 300)
+        });
+        assert_eq!(stands.last(), Some(&(true, 300, [58, 110])), "{stands:?}");
     }
 
     /// A street on tape is told to whoever comes, again and again, with what is said until it is there; a guest far from it is

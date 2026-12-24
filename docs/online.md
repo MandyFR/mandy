@@ -356,6 +356,22 @@ are held against the way as well: one that is said wrong all along, or not at al
 
 On the bench, at 20 to 40 uneven frames a second and 5 % of the packets lost: 1 cm from the true way as a rule and 5 at the
 most, where it was 1 to 16 and 25. `LEONIDA_ONLINE_PATH=0`: carried on from the last word, as before.
+**Two streets at the same time** (`LEONIDA_ONLINE_TWO_STREETS=1` on both PCs; off until it was tried). A guest has the host's
+street within 200 m of the host, until 235 m: 6.5 s behind at 130 km/h, and the whole street changes at once each time. A
+game makes a street around its own player only, cars that go as far as 300 m and people as far as 150 m, so to share the
+host's farther out alone would leave the guest in an empty one. With the switch it begins at 560 m and ends 8 s after 600 m,
+or at 800 m, and the guest's title goes on beside it: within 300 m of the host cars are the host's, those that are parked
+too, and people within 150 m; farther from the host they are the guest's own, as many as the part of the guest's circle that
+lies outside. One of the guest's own that drives before their eyes into the host's circle stays until they do not see it.
+The guest's game says that it can (`crates/leonida-mp/src/able.rs`), and one that does not is told as before. Two guests who
+are together far from the host still have a street each (`crates/leonida-coop/leonida_edge.rs`, `crates/leonida-mp/src/edge.rs`).
+
+**Each change of street is in the log** of both games, with and without that switch: whose the street is from then on and how
+far apart the two are, and ten seconds later what came and went - how many cars and people, how far from the guest the
+nearest was, and the nearest where the camera looked - with the same of the ten seconds before it, for a title makes and
+takes away its own all the time (`crates/leonida-coop/leonida_change.rs`). To see them with one game:
+`test_player --heberge SECRET --scenario rue --s-eloigne KMH --modeles FILE` is a host that drives from 50 m to 800 m and back,
+its street with it (`crates/leonida-mp/examples/test_player/leaves.rs`).
 
 **How they are turned** is told as well where it is not as the ground has it: an aircraft that banks or climbs, a boat
 with its bow up, a car on its side or its roof (`crates/leonida-coop/leonida_leans.rs`, `crates/leonida-mp/src/turned.rs`).

@@ -2017,3 +2017,52 @@ fn direct_a_blow_is_heard_once_and_a_deed_by_the_host_alone() {
     assert!(said.len() == 3 && said.iter().all(|b| b.who == Who::Player(us) && b.blow == 0xCD && *b == said[0]), "{said:?}");
     forget_blows();
 }
+
+/// A guest whose own street goes on says so, and the host knows it of that one alone, with the switch on its own PC; a host
+/// says nothing of the kind.
+#[test]
+fn direct_whose_own_street_goes_on_is_known_to_the_host() {
+    use menyoo_mp_proto::able::{AblePacket, KEEPS_ITS_OWN, PKT_ABLE};
+    let two = |on: bool| crate::hook::TWO_FOR_TESTS.store(on, Ordering::SeqCst);
+    let (_shut, host, secret) = Shut::direct();
+    forget_able();
+    let mut older = Pal::comes(FRIEND, host, Some(secret.clone()));
+    let mut newer = Pal::comes(OTHER, host, Some(secret));
+    assert!(until(&mut [&mut older, &mut newer], |p| p[0].hears_us() && p[1].hears_us() && there().len() == 2));
+    newer.send(Way::Straight(host), &AblePacket { peer_id: OTHER, marks: KEEPS_ITS_OWN }.encode());
+    // (Marks that this version does not know, and a word for another player.)
+    older.send(Way::Straight(host), &AblePacket { peer_id: FRIEND, marks: !KEEPS_ITS_OWN }.encode());
+    older.send(Way::Straight(host), &AblePacket { peer_id: OTHER, marks: 0 }.encode());
+    go(&mut [&mut older, &mut newer], 200);
+    assert!(!leonida_keeps_its_own(OTHER), "not without the switch here");
+    two(true);
+    assert!(leonida_keeps_its_own(OTHER) && !leonida_keeps_its_own(FRIEND));
+    go(&mut [&mut older, &mut newer], 1_000);
+    two(false);
+    let of_kind = |pal: &Pal| pal.heard.iter().filter(|(_, p)| p.get(5) == Some(&PKT_ABLE)).count();
+    assert_eq!(of_kind(&older) + of_kind(&newer), 0);
+    forget_able();
+}
+
+/// This engine as a guest: three times when it comes and then rarely, and nothing without the switch.
+#[test]
+fn direct_a_guest_whose_own_street_goes_on_says_so() {
+    use menyoo_mp_proto::able::{AblePacket, KEEPS_ITS_OWN};
+    let two = |on: bool| crate::hook::TWO_FOR_TESTS.store(on, Ordering::SeqCst);
+    let _shut = Shut::new();
+    forget_able();
+    let mut host = Pal::hosts(FRIEND, wrong());
+    leonida_carry(Some(wrong()));
+    join_lobby(&host.here().to_string(), OURS).expect("join");
+    host.to = us().0;
+    assert!(until(&mut [&mut host], |p| p[0].hears_us() && there() == [FRIEND]));
+    let said = |pal: &Pal| pal.heard.iter().filter_map(|(_, p)| AblePacket::decode(p)).collect::<Vec<_>>();
+    go(&mut [&mut host], 900);
+    assert_eq!(said(&host), []);
+    two(true);
+    go(&mut [&mut host], 3_500);
+    two(false);
+    let peer_id = COOP_RUNTIME.lock().unwrap().local_peer_id;
+    assert_eq!(said(&host), [AblePacket { peer_id, marks: KEEPS_ITS_OWN }; 3]);
+    forget_able();
+}

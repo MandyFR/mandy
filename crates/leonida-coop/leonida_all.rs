@@ -34,6 +34,13 @@ fn stands_within(host: [f32; 3]) -> ([i32; 2], u16) {
     ([host[0] as i32, host[1] as i32], STANDS_M)
 }
 
+/// The same for a guest whose own street goes on beside the host's (`leonida_edge.rs`): as far as the host's game parks
+/// many. Beyond that it had 19 of 252, and the guest would drive through a street without a car at its side.
+fn stands_for(host: [f32; 3], keeps_its_own: bool) -> ([i32; 2], u16) {
+    let (centre, stands) = stands_within(host);
+    (centre, if keeps_its_own { CARS_GO_M as u16 } else { stands })
+}
+
 /// While the streets are the host's the guest's title makes nothing of its own, and that went for parked cars too, wherever
 /// they were: past the host's circle there was not one. As long as the title has the order that nothing parks within that
 /// circle, it parks its own beyond it again.

@@ -20481,6 +20481,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
             MycpPacket::Blows(heard) => hear_blows(&rt, heard, is_direct_host_relay, now_ms), // Leonida.
             MycpPacket::Holds(heard) => hear_holds(&rt, heard, is_direct_host_relay, now_ms), // Leonida.
             MycpPacket::Heard(heard) => hear_heard(&rt, heard, now_ms),               // Leonida.
+            MycpPacket::Able(heard) => hear_able(&rt, heard),                         // Leonida.
             MycpPacket::Time(heard) => hear_the_time(&mut rt, &heard, arrival_ms), // Leonida.
             MycpPacket::Share(share) => {
                 leonida_shared(&rt, is_direct_host_relay, share, &mut actions);
@@ -21781,6 +21782,7 @@ pub fn tick_network_and_peers(local: &LocalCoopFrame) -> CoopTickActions {
     say_blows(&rt, now_ms);
     say_holds(&rt, now_ms);
     say_heard(&rt, now_ms);
+    say_able(&rt, now_ms);
     say_doors(&rt, now_ms);
     say_riders(&rt, now_ms); // Leonida.
     say_burns(&rt, now_ms);
@@ -22386,6 +22388,7 @@ include!("../leonida_sight.rs");
 include!("../leonida_blows_net.rs");
 include!("../leonida_holds_net.rs");
 include!("../leonida_heard_net.rs");
+include!("../leonida_edge_net.rs");
 include!("../leonida_riders_net.rs");
 include!("../leonida_door.rs");
 include!("../leonida_hud.rs");
