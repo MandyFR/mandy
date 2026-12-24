@@ -630,8 +630,7 @@ fn vehicle_state(base: u64, rvas: &RvaTable, veh: u64) -> SeenState {
     };
     let harm = read_veh_damage_snapshot(base, rvas, veh, true);
     let driver = read_veh_driver_ped_safe(base, rvas, veh);
-    let marks = trainer::safe_read::<u32>((veh + rvas.veh_siren_flags) as usize).unwrap_or(0);
-    let siren = rvas.veh_siren_flags != 0 && marks & 1 != 0;
+    let siren = siren_is_on(base, rvas, veh);
     let flags = [
         (driver.is_some(), WORLD_ENT_FLAG_HAS_DRIVER),
         (driver.is_some_and(|d| is_law_or_emergency_driver(base, rvas, veh, d)), WORLD_ENT_FLAG_COP_DRIVER),
