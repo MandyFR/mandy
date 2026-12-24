@@ -277,6 +277,13 @@ pub struct Sites {
 }
 
 impl Sites {
+    /// The sites of a made-up title, for the tests of what goes by them.
+    pub fn of(all: &[(Site, usize)]) -> Sites {
+        let mut sites = Sites::default();
+        all.iter().for_each(|(site, at)| sites.found[*site as usize] = Some(*at));
+        sites
+    }
+
     /// The site's offset in the image, or its number.
     pub fn get(&self, site: Site) -> Option<usize> {
         self.found[site as usize]

@@ -734,7 +734,8 @@ mod leonida_all_tests {
         assert_eq!(waits(340), [true; 3]);
         assert_eq!(waits(270), [true; 3]);
         assert_eq!(waits(269), [false; 3]);
-        // The host is asked for no more people than there are places for, nor for any more drivers.
+        // The host is asked for no more people than there are places for. Drivers come before the passers-by, and stop before
+        // the cars do.
         t.table.leonida_set_rva("script_handles", 0);
         let mut room = |held| {
             fake_title::set_held_by_scripts(held);
@@ -742,12 +743,18 @@ mod leonida_all_tests {
         };
         assert_eq!((room(46), room(280), room(300)), ((540, 304), (540, 70), (540, 50)));
         assert_eq!(room(345), (100, 50));
-        fake_title::set_held_by_scripts(310);
+        fake_title::set_held_by_scripts(DRIVERS_HELD_FULL);
         let mut car = [slot(1, true, t.make(Kind::Vehicle, HOST), 9.0)];
         car[0].veh_flags = crate::coop::WORLD_ENT_FLAG_HAS_DRIVER;
         assert_eq!(drivers_wanted(BASE, &t.table, &car, HOST, |_| true).most, 0);
-        fake_title::set_held_by_scripts(40);
-        assert!(drivers_wanted(BASE, &t.table, &car, HOST, |_| true).most > 0);
+        fake_title::set_held_by_scripts(345);
+        assert_eq!(held_stops(BASE, &t.table), [true; 2]);
+        fake_title::set_held_by_scripts(310);
+        assert_eq!(drivers_wanted(BASE, &t.table, &car, HOST, |_| true).most, 0, "nothing at all until it is under 270");
+        for held in [40, 310] {
+            fake_title::set_held_by_scripts(held);
+            assert_eq!(drivers_wanted(BASE, &t.table, &car, HOST, |_| true).most, 1, "with {held}");
+        }
     }
 
     /// A table of the title's that cannot be read has no room, where it had all.

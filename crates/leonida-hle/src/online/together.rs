@@ -141,6 +141,24 @@ pub fn held() -> Option<String> {
     offer.or_else(|| gifts::feet().map(weapon_words))
 }
 
+/// What [`held`] is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeldAs {
+    Gift,
+    /// A friend calls this player to them.
+    Call,
+    /// A weapon on the ground, which nobody asks anything about.
+    Ground,
+}
+
+pub fn held_as() -> Option<HeldAs> {
+    match gifts::held() {
+        Some((_, offer)) if offer.kind == OfferKind::Come => Some(HeldAs::Call),
+        Some(_) => Some(HeldAs::Gift),
+        None => gifts::feet().map(|_| HeldAs::Ground),
+    }
+}
+
 fn weapon_words(hash: u32) -> String {
     words(Offer { kind: OfferKind::Weapon, item: hash, amount: 0 })
 }
@@ -177,6 +195,11 @@ pub fn answer(yes: bool) -> bool {
 /// The next of what this player took, once.
 pub fn taken() -> Option<Taken> {
     TAKEN.try_lock().ok().and_then(|mut t| t.pop_front())
+}
+
+/// Says over the game what came of something asked in F1, or in the F4 menu since closed.
+pub fn tell(what: String) {
+    crate::online_hud::tell(what);
 }
 
 /// What was taken is there, or the game could not give it: both players are told, over the game.
@@ -221,6 +244,8 @@ pub(super) fn step() {
     let tell = crate::online_hud::tell;
     let ask = |what: String| match key_text() {
         Some(key) => format!("{what} ({})", format("online.hud.accept", &[&key])),
+        // (F1 asks it too, for who has no F4 menu.)
+        None if !leonida_menu::enabled() => format!("{what} ({})", mouse::key_name(mouse::menu_key())),
         None => format!("{what} ({})", crate::settings::trainer_key_text()),
     };
     let now = Instant::now();
@@ -334,7 +359,7 @@ mod tests {
 
     #[test]
     fn alone_there_is_nobody_and_nothing_is_done() {
-        assert!(friends().is_empty() && held().is_none() && !answer(true) && taken().is_none());
+        assert!(friends().is_empty() && held().is_none() && held_as().is_none() && !answer(true) && taken().is_none());
         assert_eq!(give(5, Gift::Heal), Given::Waits);
         assert!(!set_tagging(true) && !tagging() && !stars_shared());
         share_stars(true);

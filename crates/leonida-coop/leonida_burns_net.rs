@@ -2,8 +2,8 @@
 
 /// Two explosions of one kind this near each other, a moment apart, are one that is told twice.
 const SAME_BLAST_M: f32 = 0.5;
-/// How many explosions of this player's are told in a second: as many as the others take of one player.
-const BLASTS_A_SECOND: usize = RxClass::Blast.per_second() as usize;
+/// How many explosions of this player's are told in a second: as many as the others take of one player, each said twice.
+const BLASTS_A_SECOND: usize = RxClass::Blast.per_second() as usize / 2;
 
 /// Where this player's own were that are about to be told.
 static MADE_BY_ME: Mutex<Vec<[f32; 3]>> = Mutex::new(Vec::new());
@@ -48,14 +48,15 @@ use menyoo_mp_proto::burns::{
     BurnsMsg, BurnsPacket, Cloud, Fire, MAX_CLOUDS, MAX_FIRES, MAX_STREETS, MAX_THROWN, Thrown,
 };
 
-/// Fires are said when one begins or ends, this long after the last word at the soonest, a few times more in case that is
-/// lost, and again now and then.
-const FIRES_SOONEST_MS: u64 = 150;
+/// Fires are said when one begins or ends, this long after the last word at the soonest, a few times more, this far apart, in
+/// case that is lost, and again now and then.
+const FIRES_SOONEST_MS: u64 = 50;
+const FIRES_REPEATED_MS: u64 = 150;
 const FIRES_AGAIN_MS: u64 = 1_000;
 /// For this long after a change it is said again as often as may be.
 const CHANGED_MS: u64 = 750;
 /// What flies is said this often, and what rests or that there is nothing, this often.
-const FLIES_EVERY_MS: u64 = 66;
+const FLIES_EVERY_MS: u64 = 33;
 const NOTHING_EVERY_MS: u64 = 2_000;
 /// A player who burns says so as long; this long after the last word of it they burn no more.
 const ALIGHT_LASTS_MS: u64 = 3_500;
@@ -118,7 +119,12 @@ impl Word {
     /// Whether it is to be said now: soon after a change and a few times more, and every `unchanged_ms` after that.
     fn is_due(&mut self, changed: bool, unchanged_ms: u64, now_ms: u64) -> bool {
         let fresh = changed || self.changed_ms != 0 && now_ms.saturating_sub(self.changed_ms) < CHANGED_MS;
-        if now_ms.saturating_sub(self.said_ms) < if fresh { FIRES_SOONEST_MS } else { unchanged_ms } {
+        let soonest_ms = match (changed, fresh) {
+            (true, _) => FIRES_SOONEST_MS,
+            (false, true) => FIRES_REPEATED_MS,
+            (false, false) => unchanged_ms,
+        };
+        if now_ms.saturating_sub(self.said_ms) < soonest_ms {
             return false;
         }
         if changed {

@@ -77,6 +77,34 @@ fn traffic(s: &mut Session, net: Net, fps: [f64; 2], drives: bool) -> [([f32; 2]
     })
 }
 
+/// A guest sits in their car, the host's cars drive and stand beside it. (Whatever was within 2.6 m was not heard of.)
+#[test]
+fn the_hosts_cars_beside_a_guests_own_are_heard_of() {
+    let mut s = Session::new(1, 7);
+    s.net = FRIENDS;
+    let aside = |metres: f32| add(lane(1), [metres, 0.0, 0.0]);
+    let mut seen_of = std::collections::BTreeSet::new();
+    s.run(
+        4_000,
+        |i, _| {
+            let mut me = standing(i);
+            if i == 0 {
+                // One beside it, one that runs into it, and the very one the guest sits in.
+                me.cars = [(1, 2.1), (2, -1.2), (3, 0.3)].map(|(id, m)| (id, aside(m), [0.0; 3], 0.0)).to_vec();
+            } else {
+                (me.in_vehicle, me.seat, me.flags) = (true, 0, ACT_IN_VEH);
+            }
+            Some(me)
+        },
+        |i, _, seen| {
+            if i == 1 {
+                seen_of.extend(seen.cars.iter().map(|c| c.0));
+            }
+        },
+    );
+    assert_eq!(seen_of.into_iter().collect::<Vec<_>>(), [1, 2]);
+}
+
 /// The host stands about on foot.
 #[test]
 fn the_hosts_cars_go_as_smoothly_as_they_do_there() {

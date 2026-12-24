@@ -226,7 +226,7 @@ fn set_sort_of(base: u64, rvas: &RvaTable, entity: u64, is_veh: bool, sort: u32)
 fn let_go_of_the_guests(base: u64, rvas: &RvaTable) {
     let held = std::mem::take(&mut *HELD_FOR_GUESTS.lock().unwrap_or_else(|e| e.into_inner()));
     for (entity, number, is_veh, was) in held {
-        if still_stands(base, rvas, entity, number) && u32::from(read_entity_pop_type(entity, rvas)) == VEH_POP_TYPE_PERMANENT {
+        if entity_is_all_there(base, rvas, entity, number, is_veh) && u32::from(read_entity_pop_type(entity, rvas)) == VEH_POP_TYPE_PERMANENT {
             set_sort_of(base, rvas, entity, is_veh, u32::from(was));
         }
     }
@@ -238,7 +238,8 @@ fn hold_for_the_guests(base: u64, rvas: &RvaTable, host: [f32; 3]) {
     let theirs = pinned().theirs.clone();
     let mut held = HELD_FOR_GUESTS.lock().unwrap_or_else(|e| e.into_inner());
     held.retain(|&(entity, number, is_veh, was)| {
-        let there = still_stands(base, rvas, entity, number);
+        // (One the title takes away all the same is its own.)
+        let there = entity_is_all_there(base, rvas, entity, number, is_veh);
         let over = !theirs.contains(&number);
         // (What a mission or a player took meanwhile is theirs.)
         if there && over && u32::from(read_entity_pop_type(entity, rvas)) == VEH_POP_TYPE_PERMANENT {
@@ -251,7 +252,7 @@ fn hold_for_the_guests(base: u64, rvas: &RvaTable, host: [f32; 3]) {
             break;
         }
         let Some((is_veh, entity)) = the_hosts_own(number).filter(|_| held.iter().all(|h| h.1 != number)) else { continue };
-        let at = trainer::read_entity_basis_and_pos(entity, rvas).filter(|_| still_stands(base, rvas, entity, number));
+        let at = trainer::read_entity_basis_and_pos(entity, rvas).filter(|_| entity_is_all_there(base, rvas, entity, number, is_veh));
         if at.is_none_or(|(_, _, _, at)| near(at, host, HELD_FROM_M)) || made_here(rvas, entity) {
             continue;
         }
@@ -480,7 +481,7 @@ mod leonida_pinned_tests {
         t.table.entity_pop_type_flags_off = 0xE8;
         t.player(HERE);
         let people = [120.0, 130.0, 6.0].map(|x| t.make(Kind::Ped, at(x)));
-        people.iter().for_each(|ped| fake_title::set_kind(*ped, 4));
+        people.iter().for_each(|ped| (fake_title::set_kind(*ped, 4), fake_title::set_model(*ped, 14)).0);
         let [fought, other, beside] = people;
         let map = people.map(|ped| (fake_title::number(ped), (false, ped, fake_title::number(ped))));
         *COOP_WS_HOST_NET_MAP.lock().unwrap() = Some(map.into_iter().collect());
@@ -497,6 +498,14 @@ mod leonida_pinned_tests {
         assert_eq!(kinds(), [4, 6, 4]);
         let_go_of_the_guests(BASE, &t.table);
         assert_eq!(kinds(), [4, 4, 4]);
+        // One the title is still making, or takes away, is not touched, neither to be held nor to be let go.
+        pinned().theirs = vec![fake_title::number(fought), fake_title::number(other)];
+        fake_title::take_parts(fought);
+        hold_for_the_guests(BASE, &t.table, HERE);
+        assert_eq!(kinds(), [4, 6, 4]);
+        fake_title::mark_going(other);
+        let_go_of_the_guests(BASE, &t.table);
+        assert_eq!(kinds(), [4, 6, 4]);
         *COOP_WS_HOST_NET_MAP.lock().unwrap() = None;
         afresh();
     }

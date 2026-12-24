@@ -11,7 +11,8 @@
 // To the title who burned is dead, whatever their health: a second after the flames are out the character lies down, for
 // good, and offers itself to be searched. It was dragged along after its player, and burned the next time lying on the
 // ground, or was not to be seen at all. So what it does is ended with its flames ([`ends_with_its_flames`]), and one that lies there
-// all the same while its player is on their feet is made anew ([`fell_after_fire`]).
+// all the same while its player is on their feet is made anew ([`fell_after_fire`]); so is one whose player comes back to
+// life long after the flames ([`is_owed_another`]).
 //
 // The title lights none that flames cannot harm: the character is open to them for the call that lights it, and no
 // longer. It loses nothing by them.
@@ -91,9 +92,15 @@ fn is_a_person(entity: u64) -> bool {
     trainer::safe_read::<u8>((entity + 0x30) as usize) == Some(3)
 }
 
+/// Whether the title is taking this character away. It keeps its place and its number for a moment more, and flames that end
+/// because it goes end just then: nothing is asked of the title about it any more.
+fn is_on_its_way_out(base: u64, rvas: &RvaTable, ped: u64) -> bool {
+    is_ped_destroying_or_missing_ecs_comp(base, rvas, ped) || !has_a_body(rvas, ped)
+}
+
 /// The flames of `ped` are out: what the title has it do in them ends as well, before it lies down of it.
 fn ends_with_its_flames(base: u64, rvas: &RvaTable, ped: u64) {
-    if !is_down_for_the_title(base, rvas, ped) {
+    if !is_on_its_way_out(base, rvas, ped) && !is_down_for_the_title(base, rvas, ped) {
         apply_remote_ped_ragdoll(base, rvas, ped, false);
     }
 }
@@ -106,12 +113,35 @@ fn fell_after_fire(rvas: &RvaTable, ped: u64) -> bool {
     !fell.is_empty() && fell.contains(&(ped, entity_number(rvas, ped)))
 }
 
+/// The characters that lay dead here when their players came back to life, with the title's number of each. Another is not
+/// made at once: it is asked for, and there some updates later.
+static OWED: Mutex<Vec<(u64, u32)>> = Mutex::new(Vec::new());
+
+fn has_no_life_left(base: u64, rvas: &RvaTable, ped: u64) -> bool {
+    is_ped_dead_safe(base, rvas, ped) || read_ped_health_inner(base, rvas, ped, 0).is_some_and(|(hp, _)| hp <= 1.0)
+}
+
+/// A friend is alive again: whether what stands for them here lies there dead, of a blow or of flames that left its health
+/// whole. It is remembered until there is another in its place, for this is asked once.
+fn is_owed_another(base: u64, rvas: &RvaTable, ped: u64) -> bool {
+    let lies_dead = has_no_life_left(base, rvas, ped) || is_down_for_the_title(base, rvas, ped);
+    if lies_dead {
+        let mut owed = OWED.lock().unwrap_or_else(|e| e.into_inner());
+        owed.retain(|o| o.0 != ped && still_stands(base, rvas, o.0, o.1));
+        owed.push((ped, entity_number(rvas, ped)));
+    }
+    lies_dead
+}
+
+fn waits_for_another(base: u64, rvas: &RvaTable, ped: u64) -> bool {
+    let owed = OWED.lock().unwrap_or_else(|e| e.into_inner()).contains(&(ped, entity_number(rvas, ped)));
+    owed && (has_no_life_left(base, rvas, ped) || is_down_for_the_title(base, rvas, ped))
+}
+
 /// Whether a friend's character is dead here, or as good as, and its player is not: looked at now and then.
 fn is_to_be_made_anew(base: u64, rvas: &RvaTable, ped: u64, tick: u64) -> bool {
-    let dead = || {
-        is_ped_dead_safe(base, rvas, ped) || read_ped_health_inner(base, rvas, ped, 0).is_some_and(|(hp, _)| hp <= 1.0)
-    };
-    tick % 60 == 0 && dead() || tick % 10 == 0 && fell_after_fire(rvas, ped)
+    tick % 60 == 0 && has_no_life_left(base, rvas, ped)
+        || tick % 10 == 0 && (fell_after_fire(rvas, ped) || waits_for_another(base, rvas, ped))
 }
 
 /// Looked after for this long once they do not burn any more.
@@ -142,10 +172,11 @@ fn as_the_title_has_it(base: u64, rvas: &RvaTable, ped: u64) -> AsTheTitleHasIt 
     }
 }
 
-/// Whether the host has said that the one of its people who is `ped` here is dead, or that cannot be told just now.
-fn the_hosts_is_dead(ped: u64) -> bool {
-    let Ok(streets) = COOP_WORLD_SYNC_ENTS.try_lock() else { return true };
-    streets.iter().any(|s| s.ent_ptr == ped && (s.last_dead || s.pending_dead))
+/// Whether `ped` stands here for one of the host's people who is alive. Not one the host names no more, whose body may be
+/// left where it lies; nor where that cannot be told just now.
+fn the_hosts_is_alive(ped: u64) -> bool {
+    let Ok(streets) = COOP_WORLD_SYNC_ENTS.try_lock() else { return false };
+    streets.iter().any(|s| s.ent_ptr == ped && !s.last_dead && !s.pending_dead)
 }
 
 /// Lights an entity the title keeps from flames, which it stays kept from. One of the streets' people is from now on: near
@@ -231,9 +262,12 @@ impl Flames {
         }
         let on_their_feet = |w: &AfterFire| match w.who {
             Who::Player(peer) => now.others.iter().any(|o| (o.peer, o.character) == (peer, w.character) && !o.lies),
-            Who::OfTheStreets(_) => !the_hosts_is_dead(w.character),
+            Who::OfTheStreets(_) => the_hosts_is_alive(w.character),
         };
-        self.after_fire.retain(|w| now_ms < w.until_ms && still_stands(base, rvas, w.character, w.number));
+        self.after_fire.retain(|w| {
+            let there = still_stands(base, rvas, w.character, w.number) && !is_on_its_way_out(base, rvas, w.character);
+            now_ms < w.until_ms && there
+        });
         let mut fell = Vec::new();
         for w in &mut self.after_fire {
             let lies = is_down_for_the_title(base, rvas, w.character) && on_their_feet(w);
@@ -388,6 +422,7 @@ mod leonida_alight_tests {
             LIVES_AT.store(list.as_ptr() as u64, Ordering::SeqCst);
             ENDED.store(0, Ordering::SeqCst);
             FELL_AFTER_FIRE.lock().unwrap().clear();
+            OWED.lock().unwrap().clear();
             self.t.table.leonida_set_rva("life_states", LIVES_AT.as_ptr() as u64 - BASE);
             self.t.table.fn_clear_ped_tasks_both = ends as *const () as u64 - BASE;
         }
@@ -571,6 +606,82 @@ mod leonida_alight_tests {
         assert!(w.anew(w.friend));
         forget_flames(BASE, &w.t.table);
         assert!(!w.anew(w.friend));
+    }
+
+    /// It dies of the flames with its player, who comes back to life here a minute later: nothing looks after what burned that
+    /// long, and another is not made in the update that asks for it. It is asked for until it is there.
+    #[test]
+    fn who_comes_back_long_after_the_flames_gets_another_character() {
+        let mut w = World::new();
+        w.has_lives();
+        crate::coop::leonida_heard_alight(FRIEND, true);
+        w.plays(false, 1_000, 2_000);
+        w.lies.set(true);
+        w.is(w.friend, 5);
+        crate::coop::leonida_heard_alight(FRIEND, false);
+        w.plays(false, 2_000, 60_000);
+        w.lies.set(false);
+        w.plays(false, 60_000, 61_000);
+        assert!(!w.anew(w.friend), "nothing says it of what burned");
+        let another = |w: &World| is_owed_another(BASE, &w.t.table, w.friend);
+        assert!(another(&w) && !is_ped_dead_safe(BASE, &w.t.table, w.friend));
+        w.plays(false, 61_000, 90_000);
+        assert!(w.anew(w.friend), "asked for still");
+        // Not of one the title has on its feet by then, nor of the one that comes in its place.
+        w.is(w.friend, 0);
+        assert!(!w.anew(w.friend) && !another(&w));
+        w.is(w.friend, 5);
+        assert!(w.anew(w.friend));
+        let before = std::mem::replace(&mut w.friend, w.t.make(Kind::Ped, HERE));
+        super::fake_title::remove(before);
+        assert!(!w.anew(w.friend) && !another(&w));
+        // At the end of the session nothing is left of it.
+        w.is(w.friend, 5);
+        assert!(another(&w) && w.anew(w.friend));
+        forget_flames(BASE, &w.t.table);
+        assert!(!w.anew(w.friend));
+    }
+
+    /// Flames often end because who burned is taken away: the title still has them in their place, and is asked nothing about
+    /// them any more.
+    #[test]
+    fn who_is_being_taken_away_does_not_end_with_the_flames() {
+        let mut w = World::new();
+        w.has_lives();
+        for (from, taken, ends) in [(1_000, false, 1), (20_000, true, 1)] {
+            crate::coop::leonida_heard_alight(FRIEND, true);
+            w.plays(false, from, from + 1_000);
+            if taken {
+                super::fake_title::mark_going(w.friend);
+            }
+            crate::coop::leonida_heard_alight(FRIEND, false);
+            w.plays(false, from + 1_000, from + 2_000);
+            assert_eq!(ended(), ends, "taken away: {taken}");
+        }
+    }
+
+    /// The body of a passer-by the host names no more is left where it lies: nobody stands it up, nor has it made anew.
+    #[test]
+    fn a_body_the_host_names_no_more_is_left_alone() {
+        let mut w = World::new();
+        w.t.has_bodies();
+        w.has_lives();
+        let person = w.t.make(Kind::Ped, HERE);
+        let mut slot = leonida_streets_tests::slot(41, HERE);
+        (slot.ent_ptr, slot.is_veh, slot.last_hp) = (person, false, 200.0);
+        *COOP_WORLD_SYNC_ENTS.lock().unwrap() = vec![slot];
+        crate::coop::leonida_heard_streets(FRIEND, vec![41]);
+        w.plays(false, 1_000, 2_000);
+        crate::coop::leonida_heard_streets(FRIEND, Vec::new());
+        w.plays(false, 2_000, 2_500);
+        let once = ended();
+        COOP_WORLD_SYNC_ENTS.lock().unwrap().clear();
+        super::fake_title::set_body(person, 6);
+        w.plays(false, 2_500, 6_000);
+        assert_eq!(ended(), once);
+        w.is(person, 5);
+        w.plays(false, 6_000, 9_000);
+        assert!(!fell_after_fire(&w.t.table, person));
     }
 
     /// The same of one of the host's passers-by, unless the host's is dead of it; and a car that burnt is no person.

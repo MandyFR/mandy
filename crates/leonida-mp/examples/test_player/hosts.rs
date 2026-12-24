@@ -13,6 +13,7 @@ use leonida_mp::blows::BlowsPacket;
 use leonida_mp::burns::{BurnsMsg, BurnsPacket};
 use leonida_mp::*;
 
+use crate::jumps::{Does, Jumps, Wanted};
 use crate::line::{Line, Quality};
 use crate::player::{CAR, PISTOL, PROTAGONISTS};
 use crate::spoken::Spoken;
@@ -52,6 +53,8 @@ pub struct Hosting {
     pub brawls: bool,
     /// Whether the host has one of them in its arms now and then (`carry.rs`).
     pub carries: bool,
+    /// The host calls the guest across the map to it, so many times (`jumps.rs`); it then goes on until that is done.
+    pub jumps: Option<Wanted>,
 }
 
 /// What the host does at a moment of its round.
@@ -126,7 +129,7 @@ struct Me {
 }
 
 /// A place on a circle around `middle`, `m` metres along it, with the way ahead in degrees.
-fn on_circle(middle: [f32; 3], radius: f32, m: f32) -> ([f32; 3], f32) {
+pub fn on_circle(middle: [f32; 3], radius: f32, m: f32) -> ([f32; 3], f32) {
     let angle = m / radius;
     let (sin, cos) = angle.sin_cos();
     (
@@ -139,7 +142,7 @@ fn on_circle(middle: [f32; 3], radius: f32, m: f32) -> ([f32; 3], f32) {
     )
 }
 
-fn ahead(yaw: f32, speed: f32) -> [f32; 3] {
+pub fn ahead(yaw: f32, speed: f32) -> [f32; 3] {
     let (sin, cos) = yaw.to_radians().sin_cos();
     [-sin * speed, cos * speed, 0.0]
 }
@@ -551,7 +554,12 @@ pub fn invitation(port: u16, secret: &Secret) -> String {
     leonida_invite::whole(&format!("127.0.0.1:{port}"), secret)
 }
 
-/// Hosts until its time is over. Whether a guest came and said where they are.
+/// A guest who is called across the map has this long to join, and nothing goes on while they said nothing for the second.
+const JOINS_WITHIN: Duration = Duration::from_secs(1_800);
+const SAYS_NOTHING: Duration = Duration::from_secs(4);
+
+/// Hosts until its time is over. Whether a guest came and said where they are; and of one who was called across the map,
+/// whether they came each time and are still there.
 pub fn run(with: &Hosting) -> std::io::Result<bool> {
     let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, with.port))?;
     sock.set_nonblocking(true)?;
@@ -576,10 +584,17 @@ pub fn run(with: &Hosting) -> std::io::Result<bool> {
     let (mut next, mut last, mut line_at) = (born, born, born);
     let (mut seq, mut sent, mut doing_was) = (0u16, 0u32, Doing::Stands);
     let mut me: Option<(Me, Instant)> = None;
+    let mut jumps: Option<Jumps> = None;
+    let mut silent = false;
     let (mut shot, mut met, mut burned) = (0u32, false, 0);
     let mut fallen = (0u32, false, false);
     let mut holds = crate::carry::Says::default();
-    while born.elapsed() < Duration::from_secs(with.seconds) {
+    let goes_on = |jumps: &Option<Jumps>, there: bool| match (with.jumps, jumps) {
+        (None, _) => born.elapsed() < Duration::from_secs(with.seconds),
+        (Some(_), None) => born.elapsed() < JOINS_WITHIN,
+        (Some(_), Some(j)) => !j.over && there,
+    };
+    while goes_on(&jumps, !host.guests.is_empty()) {
         std::thread::sleep(Duration::from_millis(1));
         let now = Instant::now();
         host.receive(now);
@@ -594,8 +609,20 @@ pub fn run(with: &Hosting) -> std::io::Result<bool> {
         if me.is_none()
             && let Some(at) = host.guests.iter().find(|g| g.states > 0).map(|g| g.pos)
         {
-            say("l'invité a dit où il est : l'hôte joue à côté de lui");
-            me = Some((Me::new([at[0] + ASIDE_M, at[1], at[2]]), now));
+            let is = match with.jumps {
+                None => {
+                    say("l'invité a dit où il est : l'hôte joue à côté de lui");
+                    [at[0] + ASIDE_M, at[1], at[2]]
+                }
+                Some(wanted) => {
+                    let first = Jumps::new(wanted, [at[0] + ASIDE_M, at[1], at[2]], 0.0);
+                    let is = first.place();
+                    say(&format!("l'invité a dit où il est : l'hôte est dans une autre rue, à ({:.0}, {:.0}, {:.0})", is[0], is[1], is[2]));
+                    jumps = Some(first);
+                    is
+                }
+            };
+            me = Some((Me::new(is), now));
             met = true;
         }
         let Some((who, since)) = &mut me else {
@@ -606,6 +633,26 @@ pub fn run(with: &Hosting) -> std::io::Result<bool> {
         if doing != doing_was {
             say(&format!("l'hôte : {doing:?}"));
             doing_was = doing;
+        }
+        let mut calls = false;
+        // Whether the guest's streets are the host's: always, but for one who is far away between two jumps.
+        let mut shares = true;
+        if let Some(j) = &mut jumps {
+            let heard = host.guests.first().map(|g| now.duration_since(g.heard));
+            let quiet = heard.is_some_and(|ago| ago > SAYS_NOTHING);
+            if quiet != std::mem::replace(&mut silent, quiet) {
+                let of = format!("saut {}", j.called);
+                say(&if quiet { format!("{of} : PLUS RIEN de l'invité depuis {SAYS_NOTHING:?} : planté ?") } else { format!("{of} : l'invité parle de nouveau") });
+            }
+            let guest = host.guests.first().filter(|_| !quiet).map(|g| g.pos);
+            for does in j.step(t, guest) {
+                match does {
+                    Does::Goes(to) => *who = Me::new(to),
+                    Does::Calls => calls = true,
+                    Does::Says(what) => say(&what),
+                }
+            }
+            shares = j.shares(host.guests.first().map(|g| g.pos));
         }
         let guests: Vec<_> = host.guests.iter().map(|g| g.pos).collect();
         who.step(doing, wanted, dt, &guests);
@@ -622,7 +669,12 @@ pub fn run(with: &Hosting) -> std::io::Result<bool> {
         };
         host.pass_on(HOST_ID, &state.encode(), now);
         sent += 1;
-        if doing == (Doing::Aims { trigger: true }) && (t * 4.0) as u32 != shot {
+        if calls {
+            // (The menu's "Bring everybody to me".)
+            let kind = CoopEventKind::SummonAll { pos: state.pos };
+            host.pass_on(HOST_ID, &CoopEvent { peer_id: HOST_ID, kind }.encode(), now);
+        }
+        if shares && doing == (Doing::Aims { trigger: true }) && (t * 4.0) as u32 != shot {
             shot = (t * 4.0) as u32;
             let origin = [state.pos[0], state.pos[1], state.pos[2] + 0.6];
             let kind = CoopEventKind::Gunshot {
@@ -641,8 +693,14 @@ pub fn run(with: &Hosting) -> std::io::Result<bool> {
                 now,
             );
         }
-        let mut around = around(who.middle, t, with.people);
-        around.extend(crate::streets::from_afar(who.middle, t, with.aircraft, with.parked));
+        let mut around = match &jumps {
+            Some(j) if shares => crate::jumps::street(who.middle, t, j.street(), with.people),
+            Some(_) => Vec::new(),
+            None => around(who.middle, t, with.people),
+        };
+        if jumps.is_none() {
+            around.extend(crate::streets::from_afar(who.middle, t, with.aircraft, with.parked));
+        }
         if with.carries && with.people.is_some() {
             let held = crate::carry::host_holds(t).then_some(leonida_mp::holds::Held { net_id: PASSERS_BY + 2, place: 0 });
             if let Some(one) = around.iter_mut().find(|e| held.is_some_and(|h| h.net_id == e.net_id)) {
@@ -692,11 +750,14 @@ pub fn run(with: &Hosting) -> std::io::Result<bool> {
             for chunk in leonida_mp::streets::encode(HOST_ID, &cars, &people, host.ms(now) as u32) {
                 host.pass_on(HOST_ID, &chunk, now);
             }
-            let turned = crate::streets::turned(HOST_ID, host.ms(now) as u32, t, with.parked);
-            host.pass_on(HOST_ID, &turned.encode(), now);
+            if jumps.is_none() {
+                let turned = crate::streets::turned(HOST_ID, host.ms(now) as u32, t, with.parked);
+                host.pass_on(HOST_ID, &turned.encode(), now);
+            }
         }
         if seq.is_multiple_of(with.frames.max(1) as u16) {
-            host.pass_on(HOST_ID, &crate::streets::names(HOST_ID, seq, &around).encode(), now);
+            let names = leonida_mp::named::NamedPacket { shares, ..crate::streets::names(HOST_ID, seq, &around) };
+            host.pass_on(HOST_ID, &names.encode(), now);
             host.pass_on(HOST_ID, &crate::streets::colours(HOST_ID, &around).encode(), now);
         }
         // The car it drives is one it made appear: there before it gets in and after it is out.
@@ -745,6 +806,13 @@ pub fn run(with: &Hosting) -> std::io::Result<bool> {
         ..Default::default()
     };
     host.pass_on(HOST_ID, &bye.encode(), Instant::now());
+    if let Some(j) = &jumps {
+        let there = !host.guests.is_empty() && !silent;
+        if !there {
+            say(&format!("{} ; il s'est TU après le saut {}", j.verdict(), j.called));
+        }
+        return Ok(there && j.came == j.called);
+    }
     Ok(met)
 }
 
@@ -855,6 +923,7 @@ mod tests {
             burns: true,
             brawls: true,
             carries: true,
+            jumps: None,
         };
         let port = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
             .unwrap()

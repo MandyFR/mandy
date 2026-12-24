@@ -171,6 +171,8 @@ pub struct GameHook {
 }
 
 static GAME: OnceLock<GameHook> = OnceLock::new();
+/// [`provide_session`].
+static SESSION: OnceLock<GameHook> = OnceLock::new();
 
 /// What came of something asked, known only after the menu had answered: the line and whether it warns.
 static TOLD: Mutex<Option<(String, bool)>> = Mutex::new(None);
@@ -193,6 +195,17 @@ pub fn provide_game(hook: GameHook) {
 /// The game hook, when the runtime provided one.
 pub fn game() -> Option<&'static GameHook> {
     GAME.get()
+}
+
+/// The runtime can do what the Together page asks, in a run whose game actions did not start with the game (once; later
+/// calls change nothing): the page is there as soon as the trainer is turned on, and the rest of the menu says why not.
+pub fn provide_session(hook: GameHook) {
+    let _ = SESSION.set(hook);
+}
+
+/// Who may answer for an item, the first one asked first.
+pub(crate) fn hooks() -> impl Iterator<Item = &'static GameHook> {
+    GAME.get().into_iter().chain(SESSION.get())
 }
 
 /// What a mod's script can ask of the title beyond the menu's items (`leonida.game`, `leonida.natives`,

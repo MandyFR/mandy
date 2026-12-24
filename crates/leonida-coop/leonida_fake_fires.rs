@@ -16,6 +16,9 @@ pub(crate) mod fake_fires {
         fires: [[u8; FIRE_EACH as usize]; PLACES],
     }
 
+    /// How long one that a script lit has to burn still, in seconds.
+    const FUEL: u64 = 0x190;
+
     static NEXT: AtomicU32 = AtomicU32::new(40);
     /// The title lights none for a script for now, and how often it was asked.
     static REFUSES: AtomicBool = AtomicBool::new(false);
@@ -58,7 +61,7 @@ pub(crate) mod fake_fires {
     extern "system" fn light(new: *const NewFire) -> i32 {
         // SAFETY: what the engine gives the title.
         let new = unsafe { &*new };
-        assert!(new.size > 0.0, "of a size");
+        assert!(new.burns_s > 0.0, "for some time");
         ASKED.fetch_add(1, Ordering::SeqCst);
         // Nor does it light what flames, or anything, cannot harm.
         let proof = new.on != 0 && super::fake_title::proofs(new.on) & (FIRE | ANYTHING) != 0;
@@ -74,7 +77,19 @@ pub(crate) mod fake_fires {
         let at = if new.on == 0 { [new.at[0], new.at[1], new.at[2]] } else { super::fake_title::place(new.on) };
         let fire = begin(at, NOBODY, number, BURNS | A_SCRIPTS);
         put(fire, FIRE_ON, on.unwrap_or(NOBODY));
+        put(fire, FUEL, if new.on == 0 { new.burns_s } else { f32::MAX });
         number as i32
+    }
+
+    /// The title burns what each was given: one a script lit on the ground is out once that is over.
+    pub(crate) fn time_goes(s: f32) {
+        for fire in burning().into_iter().filter(|f| at::<u32>(*f, FIRE_MARKS) & A_SCRIPTS != 0) {
+            let left = at::<f32>(fire, FUEL) - s;
+            put(fire, FUEL, left);
+            if left <= 0.0 {
+                end(fire);
+            }
+        }
     }
 
     extern "system" fn out(number: u32) {

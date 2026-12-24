@@ -15,6 +15,8 @@
 // has that part, and nothing waits in it. It is not seen before, for half a second at the most (`leonida_fresh.rs`). As many
 // are seen to at an update as there is time for. A vehicle of the guest's own game, or that a player had, is left as it is;
 // and nothing is unlocked: what is put on goes with the copy.
+//
+// Only a vehicle that is all there is touched, and that is asked at each look ([`can_be_dressed`]).
 
 /// In the part with a vehicle's items: the vehicle itself, the number that chance is taken from, which of its model's colours
 /// it has, and the two lists of what waits to be put on and taken off, each with its length.
@@ -28,14 +30,17 @@ const DIRT: u64 = 0xA4;
 /// It is put on when it is off by this much, of 255.
 const DIRT_STEP: u8 = 24;
 
-/// What of an update the host's looks may take there, and here, in microseconds. One vehicle is seen to in any case.
-const LOOKS_SAID_US: u128 = 700;
-const DRESSED_US: u128 = 600;
+/// What of an update the host's looks may take there, and here, in microseconds: before each vehicle it is asked whether
+/// there is time for one more like the last ones ([`LookTakes`]). One is seen to in any case.
+const LOOKS_SAID_US: f32 = 600.0;
+const DRESSED_US: f32 = 600.0;
 /// And so many at the most here: the title has its own work with each at its next look at it.
 const DRESSED_AT_ONCE: usize = 6;
 /// A vehicle's look is read again after this, and so many of those at one update: a spray shop is all that changes it.
 const LOOK_AGAIN_MS: u64 = 10_000;
 const LOOKED_AGAIN_AT_ONCE: usize = 2;
+/// One that was looked at in vain so often comes after the others.
+const IN_VAIN: u32 = 8;
 /// What was asked for is asked for again after this.
 const ASKED_AGAIN_MS: u64 = 500;
 /// The title takes this long at the most for what is asked of it; what is not on then is asked for again, so many times.
@@ -45,6 +50,8 @@ const PUT_ON_TIMES: u8 = 3;
 const TITLE_SEES_WITHIN_MS: u64 = 3_000;
 /// What is on the plate is read from no farther than this.
 const PLATE_READ_M: f32 = 30.0;
+/// More presets than the title has.
+const PRESETS_MOST: u32 = 4_096;
 
 const PART_OF: PrologueKey<34> = PrologueKey::new("get_veh_mod_comp", 0xb196_5990_c1e6_a2b0);
 const PUT_ON: PrologueKey<34> = PrologueKey::new("veh_mod_comp_apply_item", 0xa5e9_619a_fe23_cd57);
@@ -52,6 +59,23 @@ const TAKE_OFF: PrologueKey<34> = PrologueKey::new("veh_mod_comp_remove_item", 0
 const SET_KIT: PrologueKey<34> = PrologueKey::new("veh_mod_comp_set_kit_hash", 0x5e41_919c_511d_0425);
 const SET_COMBO: PrologueKey<34> = PrologueKey::new("veh_set_color_combo", 0xf090_567a_1192_2158);
 const PAINT_ANEW: PrologueKey<34> = PrologueKey::new("veh_flush_visual_colors", 0x7500_4ebd_86fa_4b21);
+
+/// How long this update's part has taken, and what one vehicle takes: the dearest of late, which counts for less with time.
+#[derive(Clone, Copy, Debug, Default)]
+struct LookTakes {
+    one_us: f32,
+}
+
+impl LookTakes {
+    /// Whether there is time for one more within `budget_us`. The first is always seen to.
+    fn has_time(&self, began: Instant, first: bool, budget_us: f32) -> bool {
+        first || began.elapsed().as_secs_f32() * 1e6 + self.one_us <= budget_us
+    }
+
+    fn took(&mut self, since: Instant) {
+        self.one_us = (self.one_us * 0.9).max(since.elapsed().as_secs_f32() * 1e6);
+    }
+}
 
 /// What the title's own way to give a vehicle a look calls. An item, a kit or a colour it does not have is nothing to them.
 #[derive(Clone, Copy)]
@@ -111,6 +135,13 @@ fn item_part(base: u64, rvas: &RvaTable, veh: u64) -> Option<u64> {
     (trainer::safe_read::<u64>((part + ITEMS_OF) as usize)? & !0xF == veh).then_some(part)
 }
 
+/// The same, of a vehicle that is all there, with all that the calls above follow without a look: the only ones they are made
+/// for.
+fn can_be_dressed(base: u64, rvas: &RvaTable, veh: u64, number: u32) -> Option<u64> {
+    let whole = vehicle_is_all_there(base, rvas, veh, number) && dirt_part(base, rvas, veh).is_some();
+    whole.then(|| item_part(base, rvas, veh)).flatten()
+}
+
 /// Whether nothing waits to be put on or taken off: the title has seen to it since.
 fn is_settled(part: u64) -> bool {
     ITEMS_WAIT.iter().all(|at| {
@@ -138,6 +169,33 @@ fn items_on(rvas: &RvaTable, part: u64) -> Option<Vec<u32>> {
     let of = bytes.chunks_exact(8).map(|item| u64::from_le_bytes(item.try_into().unwrap_or_default()));
     let key = |item: u64| reader.read::<u32>((item + or(rvas.veh_mod_item_hash_off, 0x20)) as usize).filter(|key| *key != 0);
     of.filter(|item| *item > 0x10000).map(key).collect()
+}
+
+/// Which kits are whose, `(the model, the kit)`, by the title's list of its presets, read once: each preset says of which
+/// model it is, and which kit it goes with. (Asked for each model as it came it was read once for each.)
+fn kits_of_models(base: u64, rvas: &RvaTable) -> std::collections::BTreeSet<(u64, u32)> {
+    let mut all = std::collections::BTreeSet::new();
+    if rvas.veh_mod_preset_store == 0 || rvas.g_meta_pool_base == 0 {
+        return all;
+    }
+    let mut reader = trainer::FastSafeReader::new();
+    let mut at = |of: u64| reader.read::<u64>(of as usize).filter(|at| *at > 0x10000);
+    let (store, pool) = (at(base + rvas.veh_mod_preset_store), at(base + rvas.g_meta_pool_base));
+    let (Some(store), Some(pool)) = (store, pool) else { return all };
+    let Some(list) = at(store + 0x18) else { return all };
+    let many = reader.read::<u32>((store + 0x14) as usize).unwrap_or(0).min(PRESETS_MOST);
+    for i in 0..u64::from(many) {
+        let Some(from) = reader.read::<u32>((list + 4 * i) as usize) else { break };
+        let entry = pool + u64::from(from);
+        if from == 0 || reader.read::<u8>((entry + 0x19) as usize) != Some(1) {
+            continue;
+        }
+        let model = reader.read::<u64>((entry + 0x28) as usize).filter(|model| *model != 0);
+        let data = reader.read::<u64>((entry + 0x10) as usize).filter(|data| *data > 0x10000);
+        let kit = data.and_then(|data| reader.read::<u32>((data + 0x10) as usize)).filter(|kit| *kit != 0);
+        all.extend(model.zip(kit));
+    }
+    all
 }
 
 fn kit_of(rvas: &RvaTable, part: u64) -> u32 {
@@ -208,6 +266,7 @@ struct LooksTold {
     nothing: usize,
     again: usize,
     took_us: u128,
+    takes: LookTakes,
 }
 
 static LOOKS_TOLD: Mutex<Option<LooksTold>> = Mutex::new(None);
@@ -215,8 +274,9 @@ static LOOKS_TOLD: Mutex<Option<LooksTold>> = Mutex::new(None);
 impl LooksTold {
     /// Guest `id` asked for these. (One that was told already was lost on the way.)
     fn asked(&mut self, id: u32, numbers: &[u32]) {
+        let mut due: std::collections::BTreeSet<u32> = self.due.iter().filter(|due| due.0 == id).map(|due| due.1).collect();
         for number in numbers {
-            if self.due.iter().any(|due| (due.0, due.1) == (id, *number)) {
+            if !due.insert(*number) {
                 continue;
             }
             self.again += usize::from(self.told.remove(&(id, *number)).is_some());
@@ -229,28 +289,42 @@ impl LooksTold {
     fn answers(&mut self, base: u64, rvas: &RvaTable, id: u32, now_ms: u64, began: Instant) -> Vec<crate::coop::CarLook> {
         let mut looks: Vec<crate::coop::CarLook> = Vec::new();
         let look_at = |number: u32, wait: bool| {
-            // (It went, or is no vehicle: nothing is told, and nothing more asked once it is off the list.)
-            let (_, entity) = the_hosts_own(number).filter(|one| one.0 && still_stands(base, rvas, one.1, number))?;
+            // (It went or goes, or is no vehicle: nothing is told, and nothing more asked once it is off the list.)
+            let (_, entity) = the_hosts_own(number).filter(|one| one.0)?;
+            if !vehicle_is_all_there(base, rvas, entity, number) {
+                let is_made = wait && matches!(standing(base, rvas, entity, number), Standing::Whole | Standing::Loose);
+                return is_made.then_some(None);
+            }
             Some(look_of_vehicle(base, rvas, entity, number, read_entity_model_hash64(entity), wait))
         };
-        let mut waits = std::collections::VecDeque::new();
+        // (One that waits for the title goes behind the others.)
+        let (mut waits, mut later) = (std::collections::VecDeque::new(), Vec::new());
+        let mut first = true;
         while let Some(due) = self.due.pop_front() {
             let (whose, number, since_ms) = due;
-            if whose != id || !looks.is_empty() && began.elapsed().as_micros() > LOOKS_SAID_US {
+            if whose != id || !self.takes.has_time(began, first, LOOKS_SAID_US) {
                 waits.push_back(due);
                 continue;
             }
+            let one = Instant::now();
             match look_at(number, since_ms == 0 || now_ms.saturating_sub(since_ms) < TITLE_SEES_WITHIN_MS) {
                 Some(Some(look)) => looks.push(look),
-                Some(None) => waits.push_back((whose, number, if since_ms == 0 { now_ms.max(1) } else { since_ms })),
+                Some(None) => later.push((whose, number, if since_ms == 0 { now_ms.max(1) } else { since_ms })),
                 None => {}
             }
+            self.takes.took(one);
+            first = false;
         }
+        waits.extend(later);
         self.due = waits;
         let long_ago = |told: &(u64, u64)| now_ms.saturating_sub(told.1) >= LOOK_AGAIN_MS;
         let mut old: Vec<(u64, u32)> = self.told.iter().filter(|(who, told)| who.0 == id && long_ago(told)).map(|(who, told)| (told.1, who.1)).collect();
         old.sort_unstable();
         for (_, number) in old.into_iter().take(LOOKED_AGAIN_AT_ONCE) {
+            if !self.takes.has_time(began, first, LOOKS_SAID_US) {
+                break;
+            }
+            first = false;
             match look_at(number, true) {
                 Some(Some(look)) if self.told.get(&(id, number)).is_some_and(|told| told.0 != look_mark(&look)) => looks.push(look),
                 Some(_) => self.told.get_mut(&(id, number)).into_iter().for_each(|told| told.1 = now_ms),
@@ -332,6 +406,10 @@ enum Wears {
 struct Dressed {
     number: u32,
     net_id: u32,
+    /// It was all there at an update before.
+    whole: bool,
+    /// How often it was looked at in vain since there was work with it.
+    waits: u32,
     /// [`look_mark`] of the look it has or was asked to have.
     mark: u64,
     wears: Wears,
@@ -351,6 +429,8 @@ impl Dressed {
         Self {
             number,
             net_id,
+            whole: false,
+            waits: 0,
             mark: 0,
             wears: Wears::Whatever,
             since_ms,
@@ -371,12 +451,14 @@ struct Wardrobe {
     asked: std::collections::BTreeMap<u32, u64>,
     turn: u32,
     /// The kits of each model, by the title's list of its presets.
-    kits: std::collections::BTreeMap<u64, Vec<u32>>,
+    kits: Option<std::collections::BTreeSet<(u64, u32)>>,
     said_ms: u64,
     cars: usize,
     put: usize,
     off: usize,
     took_us: u128,
+    takes: LookTakes,
+    one_us: f32,
     waited_ms: Vec<u64>,
 }
 
@@ -415,23 +497,21 @@ impl Wardrobe {
     }
 
     /// Whether `kit` is one of that model's: a kit of another's has other parts.
-    fn is_a_kit_of(&mut self, base: u64, rvas: &RvaTable, model: u64, kit: u32) -> bool {
-        let find = || collect_model_owned_veh_kits(base, rvas, model).into_iter().map(|k| k.0).collect();
-        self.kits.entry(model).or_insert_with(find).contains(&kit)
+    fn is_a_kit_of(&self, model: u64, kit: u32) -> bool {
+        self.kits.as_ref().is_some_and(|kits| kits.contains(&(model, kit)))
     }
 
-    /// Asks the title to give `veh` that look. How many items are put on and taken off; `None`: it is not ready for any, and
-    /// there is time to `wait`.
-    fn put_on(&mut self, base: u64, rvas: &RvaTable, veh: u64, look: &crate::coop::CarLook, wait: bool) -> Option<(usize, usize)> {
+    /// Asks the title to give `veh`, whose `part` it is, that look. How many items are put on and taken off; `None`: it is not
+    /// ready for any, and there is time to `wait`.
+    fn put_on(&self, base: u64, rvas: &RvaTable, (veh, part): (u64, u64), look: &crate::coop::CarLook, wait: bool) -> Option<(usize, usize)> {
         let calls = LookCalls::of(base, rvas)?;
-        let part = item_part(base, rvas, veh)?;
         let has = items_on(rvas, part).filter(|_| !wait || is_settled(part))?;
         let mut changes = (0, 0);
         // (Nothing was said of what is on it: it stays as it is.)
         if !look.items.is_empty() {
             if look.kit != 0
                 && look.kit != kit_of(rvas, part)
-                && self.is_a_kit_of(base, rvas, look.model, look.kit)
+                && self.is_a_kit_of(look.model, look.kit)
             {
                 (calls.kit)(part, look.kit);
             }
@@ -476,7 +556,7 @@ impl Wardrobe {
     }
 
     /// One goes on with it: `veh` here stands for `net_id` of the host's, or for the vehicle of that player's, of `model`.
-    /// Whether that was any work.
+    /// Whether that was any work. Nothing is asked of the title for one that is not all there, or was not before this update.
     fn goes_on(&mut self, base: u64, rvas: &RvaTable, (veh, net_id, model): (u64, u32, u64), friends: bool, now_ms: u64) -> bool {
         let number = entity_number(rvas, veh);
         let same = |d: &Dressed| (d.number, d.net_id, d.friends) == (number, net_id, friends);
@@ -490,16 +570,27 @@ impl Wardrobe {
         if one.mark != mark {
             (one.mark, one.wears, one.times, one.has_plate) = (mark, Wears::Whatever, 0, false);
         }
-        let mut worked = true;
-        match one.wears {
-            // (A vehicle of this game's own world, that a player had: it is as it was.)
-            Wears::Whatever if one.times == 0 && !made_here(rvas, veh) => one.wears = Wears::Done,
-            // (Nothing is known of how it looks there.)
-            Wears::Whatever if look.items.is_empty() && look.combo == 0xFF => {
-                one.wears = Wears::Done;
+        // (Nothing is known of how it looks there; or it is a vehicle of this game's own world, that a player had, and is as it
+        // was.)
+        let unknown = look.items.is_empty() && look.combo == 0xFF;
+        if one.wears == Wears::Whatever && (unknown || one.times == 0 && !made_here(rvas, veh)) {
+            if unknown {
                 has_its_paint(veh);
             }
-            Wears::Whatever => match self.put_on(base, rvas, veh, &look, now_ms.saturating_sub(one.since_ms) < TITLE_SEES_WITHIN_MS) {
+            one.wears = Wears::Done;
+            self.all.insert(veh, one);
+            return true;
+        }
+        let part = can_be_dressed(base, rvas, veh, number);
+        let was_whole = std::mem::replace(&mut one.whole, part.is_some());
+        let Some(part) = part.filter(|_| was_whole) else {
+            self.all.insert(veh, one);
+            return false;
+        };
+        self.kits.get_or_insert_with(|| kits_of_models(base, rvas));
+        let mut worked = true;
+        match one.wears {
+            Wears::Whatever => match self.put_on(base, rvas, (veh, part), &look, now_ms.saturating_sub(one.since_ms) < TITLE_SEES_WITHIN_MS) {
                 Some((on, off)) => {
                     (one.wears, one.asked_ms, one.times) = (Wears::Asked, now_ms, one.times + 1);
                     (self.cars, self.put, self.off) = (self.cars + usize::from(one.times == 1), self.put + on, self.off + off);
@@ -507,8 +598,7 @@ impl Wardrobe {
                 None => worked = false,
             },
             Wears::Asked => {
-                let settled = item_part(base, rvas, veh).is_some_and(is_settled);
-                if settled || now_ms.saturating_sub(one.asked_ms) >= PUT_ON_WITHIN_MS {
+                if is_settled(part) || now_ms.saturating_sub(one.asked_ms) >= PUT_ON_WITHIN_MS {
                     (one.lacks, one.same_paint) = self.look_it_over(base, rvas, veh, number, &look);
                     has_its_paint(veh);
                     if one.times == 1 {
@@ -544,11 +634,11 @@ impl Wardrobe {
         tracing::info!(
             "online, the host's vehicles in the host's look: {} of {} here, {unsaid} not said yet; the first colour is read as \
              there on {}; {lacking} lack {lacks} items; {} items put on and {} taken off in {} vehicles, {median} ms after they \
-             were made ({} at most); {} us an update at most",
+             were made ({} at most); {} us an update at most, {:.0} for one vehicle",
             done.len(), here.len(), done.iter().filter(|d| d.same_paint).count(), self.put, self.off, self.cars,
-            self.waited_ms.last().copied().unwrap_or(0), self.took_us,
+            self.waited_ms.last().copied().unwrap_or(0), self.took_us, self.one_us,
         );
-        (self.said_ms, self.cars, self.put, self.off, self.took_us) = (now_ms, 0, 0, 0, 0);
+        (self.said_ms, self.cars, self.put, self.off, self.took_us, self.one_us) = (now_ms, 0, 0, 0, 0, 0.0);
         self.waited_ms.clear();
     }
 }
@@ -595,8 +685,8 @@ fn light_under_it(bag: &crate::coop::BagKind) -> crate::coop::BagKind {
     bag
 }
 
-/// At each update of a guest's: the host's vehicles here get the looks the host said, the nearest first, and what was not said
-/// is asked for. `mine`: this player's vehicle, and the last one: those are left as they are.
+/// At each update of a guest's: the host's vehicles here get the looks the host said, the nearest first, as many as there is
+/// time for, and what was not said is asked for. `mine`: this player's vehicle, and the last one: those are left as they are.
 fn dress_the_hosts_cars(base: u64, rvas: &RvaTable, slots: &[CoopWorldSyncSlot], player: [f32; 3], mine: [u64; 2]) {
     if !crate::coop::leonida_named_by_the_host() || !crate::coop::leonida_looks_are_told() {
         return;
@@ -613,10 +703,11 @@ fn dress_the_hosts_cars(base: u64, rvas: &RvaTable, slots: &[CoopWorldSyncSlot],
     if turn % 3 == 0 {
         all.ask(slots, player, now_ms);
     }
-    let mut due: Vec<(f32, usize)> = Vec::new();
+    let mut due: Vec<(u32, f32, usize)> = Vec::new();
     for (i, s) in slots.iter().enumerate().filter(|(_, s)| s.is_veh && s.ent_ptr > 0x10000 && !mine.contains(&s.ent_ptr)) {
         let away = || on_the_map(s.target_pos, player);
-        let is_due = match all.all.get(&s.ent_ptr) {
+        let known = all.all.get(&s.ent_ptr);
+        let is_due = match known {
             // (One that is done is looked at now and then: the host may have it sprayed.)
             Some(d) if d.wears == Wears::Done => {
                 s.net_id.wrapping_add(turn) % 64 == 0 && (d.has_plate || away() < PLATE_READ_M || crate::coop::leonida_look_of_car(s.net_id).is_some_and(|look| look_mark(&look) != d.mark))
@@ -624,17 +715,26 @@ fn dress_the_hosts_cars(base: u64, rvas: &RvaTable, slots: &[CoopWorldSyncSlot],
             _ => true,
         };
         if is_due {
-            due.push((away(), i));
+            due.push((known.map_or(0, |d| d.waits / IN_VAIN), away(), i));
         }
     }
-    due.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // (Those that wait, for the host's word or for the title, do not take the time of the others for ever.)
+    due.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
     let mut worked = 0;
-    for (_, i) in due {
-        if worked >= DRESSED_AT_ONCE || worked > 0 && began.elapsed().as_micros() > DRESSED_US {
+    for (n, (.., i)) in due.into_iter().enumerate() {
+        if worked >= DRESSED_AT_ONCE || !all.takes.has_time(began, n == 0, DRESSED_US) {
             break;
         }
-        let s = &slots[i];
-        worked += usize::from(all.goes_on(base, rvas, (s.ent_ptr, s.net_id, s.model_hash), false, now_ms));
+        let (s, one) = (&slots[i], Instant::now());
+        let did = all.goes_on(base, rvas, (s.ent_ptr, s.net_id, s.model_hash), false, now_ms);
+        if did {
+            worked += 1;
+            all.takes.took(one);
+            all.one_us = all.one_us.max(one.elapsed().as_secs_f32() * 1e6);
+        }
+        if let Some(d) = all.all.get_mut(&s.ent_ptr) {
+            d.waits = if did { 0 } else { d.waits + 1 };
+        }
     }
     all.took_us = all.took_us.max(began.elapsed().as_micros());
     all.say(slots, now_ms);
@@ -719,7 +819,16 @@ mod leonida_dress_tests {
     }
 
     extern "system" fn combo(veh: u64, to: u8) {
+        assert!(dirt_of(fake_title::number(veh)) != 0 && read_entity_model_hash64(veh) != 0, "the title follows both without looking");
         put(part_of(fake_title::number(veh)), COMBO, to);
+    }
+
+    /// The numbers of the vehicles whose part with their dirt is not there.
+    static NO_DIRT: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+    extern "system" fn dirt_of(number: u32) -> u64 {
+        static DIRT_PART: [u64; 32] = [0; 32];
+        if NO_DIRT.lock().unwrap().contains(&number) { 0 } else { DIRT_PART.as_ptr() as u64 }
     }
 
     extern "system" fn paint(_: u64) {
@@ -757,7 +866,9 @@ mod leonida_dress_tests {
         ] {
             t.table.leonida_set_rva(key.name, call as u64 - BASE);
         }
+        t.table.fn_get_veh_dirt_comp = dirt_of as *const () as u64 - BASE;
         PARTS.lock().unwrap().clear();
+        NO_DIRT.lock().unwrap().clear();
         fresh_cars().clear();
         leonida_forget_looks();
         crate::coop::leonida_forget_looks_for_tests();
@@ -818,7 +929,7 @@ mod leonida_dress_tests {
         (0..5).for_each(|_| update(&t, &slots));
         assert!(!fake_title::is_there_for_all(mine)[1], "it is not seen in whatever it has");
         let part = give_part(mine, &[0x102, 0x203, 0x601, 0x4FF], 99, 1);
-        (0..3).for_each(|_| update(&t, &slots));
+        (0..5).for_each(|_| update(&t, &slots));
         assert_eq!(worn(mine), items);
         assert_eq!((get::<u32>(part, SEED), get::<u8>(part, COMBO)), (4_711, 5));
         assert!(!is_unpainted(mine) && fake_title::is_there_for_all(mine)[1], "seen, as it is there");
@@ -841,12 +952,16 @@ mod leonida_dress_tests {
         let slots: Vec<_> = (1..=60).rev().map(|id| car(&t, id, 2.0 * id as f32)).collect();
         slots.iter().for_each(|s| _ = give_part(s.ent_ptr, &[0x103, 0x202], 1, 1));
         let done = || slots.iter().filter(|s| worn(s.ent_ptr) == [0x101, 0x202]).map(|s| s.net_id).collect::<Vec<_>>();
-        update(&t, &slots);
-        the_title_sees_to_it();
-        let first = done();
+        // (Each is to be all there at two updates in a row.)
+        let first = (0..60).find_map(|_| {
+            update(&t, &slots);
+            the_title_sees_to_it();
+            Some(done()).filter(|done| !done.is_empty())
+        });
+        let first = first.expect("the nearest are dressed soon");
         assert!((1..=DRESSED_AT_ONCE).contains(&first.len()) && first.iter().all(|id| *id <= first.len() as u32), "{first:?}");
         // (Each is work twice: it is asked for, and looked over.)
-        (0..60 * 2).for_each(|_| update(&t, &slots));
+        (0..60 * 4).for_each(|_| update(&t, &slots));
         assert_eq!(done().len(), 60);
         assert!(slots.iter().all(|s| !is_unpainted(s.ent_ptr)));
         over();
@@ -872,6 +987,59 @@ mod leonida_dress_tests {
         assert!((one.lacks, one.wears) == (1, Wears::Done), "{one:?}");
         drop(all);
         over();
+    }
+
+    /// The title is still making one, has begun to take it away, or has not given it a part that its own calls follow without a
+    /// look: nothing is asked for it, and it is dressed at the updates after it is all there.
+    #[test]
+    fn one_that_is_not_all_there_is_left_alone() {
+        let t = street();
+        for id in 1..=6 {
+            crate::coop::leonida_look_for_tests(CarLook { kit: 9, ..look(id, &[0x101]) });
+        }
+        let slots: Vec<_> = (1..=6).map(|id| car(&t, id, 5.0 * id as f32)).collect();
+        let ptr = |i: usize| slots[i].ent_ptr;
+        slots.iter().for_each(|s| _ = give_part(s.ent_ptr, &[0x103], 1, 1));
+        fake_title::set_model(ptr(0), 0);
+        fake_title::take_parts(ptr(1));
+        fake_title::mark_going(ptr(2));
+        NO_DIRT.lock().unwrap().push(fake_title::number(ptr(3)));
+        let part = PARTS.lock().unwrap().remove(&fake_title::number(ptr(4))).unwrap();
+        let before = PAINTED.load(Ordering::SeqCst);
+        (0..40).for_each(|_| update(&t, &slots));
+        assert_eq!(PAINTED.load(Ordering::SeqCst) - before, 1, "one of the six is all there");
+        assert_eq!(worn(ptr(5)), [0x101]);
+        PARTS.lock().unwrap().insert(fake_title::number(ptr(4)), part);
+        fake_title::set_model(ptr(0), MODEL);
+        NO_DIRT.lock().unwrap().clear();
+        update(&t, &slots);
+        assert_eq!(PAINTED.load(Ordering::SeqCst) - before, 1, "the title has one update to itself with it");
+        (0..40).for_each(|_| update(&t, &slots));
+        assert_eq!([0, 1, 2, 3, 4].map(|i| worn(ptr(i))[0]), [0x101, 0x103, 0x103, 0x101, 0x101]);
+        // At the host's nothing is read of such a one either.
+        let cars = the_hosts(&t, 3);
+        cars.iter().for_each(|car| _ = give_part(*car, &[0x100], 1, 1));
+        fake_title::mark_going(cars[0]);
+        fake_title::set_model(cars[1], 0);
+        let mut told = LooksTold::default();
+        told.asked(9, &[0, 1, 2].map(|i| fake_title::number(cars[i])));
+        let mut said = |ms: u64| (0..5).flat_map(|_| told.answers(BASE, &t.table, 9, ms, Instant::now())).map(|look| look.net_id).collect::<Vec<_>>();
+        assert_eq!(said(1_000), [fake_title::number(cars[2])]);
+        fake_title::set_model(cars[1], MODEL);
+        assert_eq!(said(1_100), [fake_title::number(cars[1])], "once it is all there");
+        over();
+    }
+
+    /// Before each vehicle it is asked whether there is time for one like the dearest of late; the first is always seen to.
+    #[test]
+    fn there_is_time_for_one_more_or_there_is_not() {
+        let mut takes = LookTakes::default();
+        let ago = |us: u64| Instant::now().checked_sub(Duration::from_micros(us)).unwrap();
+        assert!(takes.has_time(ago(100), false, 600.0) && !takes.has_time(ago(700), false, 600.0) && takes.has_time(ago(9_000), true, 600.0));
+        takes.took(ago(400));
+        assert!(!takes.has_time(ago(300), false, 600.0), "it would be over it");
+        (0..30).for_each(|_| takes.took(ago(1)));
+        assert!(takes.has_time(ago(300), false, 600.0), "one dear vehicle does not count for ever");
     }
 
     /// What was not heard is asked for, the nearest first, whether it is made already or not; and with a host that never said

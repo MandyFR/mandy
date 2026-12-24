@@ -25,6 +25,8 @@ mod doors;
 mod dress;
 #[path = "test_player/hosts.rs"]
 mod hosts;
+#[path = "test_player/jumps.rs"]
+mod jumps;
 #[path = "test_player/line.rs"]
 mod line;
 #[path = "test_player/player.rs"]
@@ -108,6 +110,16 @@ Faux joueur de test pour le multijoueur.
     --porte           avec --passants : l'hôte a le troisième passant dans les bras de 3 s à 12 s de chaque
                       demi-minute
     --feu             de 10 s à 20 s de chaque demi-minute, deux passants et une des voitures garées brûlent
+    --sauts N         l'hôte est à 800 m de l'invité, dans une rue pleine (60 voitures avec conducteur, 40
+                      passants), et l'appelle à lui par le message du menu (« Amener tout le monde ici ») ; il
+                      reste à côté de lui, s'en va d'où il venait, et recommence : N appels (500 au plus).
+                      Séparés, l'invité a ses propres rues. Chaque saut est dit : appelé, arrivé, pas venu,
+                      plus rien de lui depuis 4 s. --seconds ne compte pas. Code 0 si l'invité est
+                      venu chaque fois et parle encore
+    --vers X,Y,Z      l'autre endroit des sauts ; sans lui, 800 m au nord, puis à l'est, au sud et à
+                      l'ouest si l'invité n'y arrive pas (de l'eau, un toit)
+    --separes N       secondes séparés avant chaque appel (20)
+    --ensemble N      secondes côte à côte après (25)
   test_player --self-test                      vérifie les échanges avec un hôte simulé, sans le jeu
 
   --name NOM          nom affiché, 12 octets au plus (Testeur)
@@ -157,10 +169,15 @@ Faux joueur de test pour le multijoueur.
                       objets     fait apparaître une voiture à 2 s et un objet à 4 s près de
                                  l'hôte, les redit chaque seconde, les enlève 4 s avant la fin
                       lance      à 4 m de l'hôte, lance un cocktail molotov 8 m devant lui (à 4 s, il éclate
-                                 à 5 s, 5 feux puis 6, tous éteints à 20 s), une grenade 12 m devant (à
-                                 22 s, éclate à 25 s), une bombe collante 10 m devant (à 30 s, éclate à
-                                 35 s) ; un tour de 40 s, recommencé. L'objet qui vole a le modèle du
-                                 dernier que l'hôte a lancé : lancez-en un d'abord, ou --objet 0xCLE
+                                 à 5 s : 12 feux, un seul après 1 s, éteint à 15 s), une grenade 12 m
+                                 devant (à 22 s, éclate à 25 s), une bombe collante 10 m devant (à 30 s,
+                                 éclate à 35 s) ; vise l'endroit 1,2 s avant et fait le geste ; un tour
+                                 de 40 s, recommencé. Il a en main ce qu'il va lancer, bien avant le
+                                 geste. Si l'hôte a lancé quelque chose, il prend et lance la même
+                                 chose ; l'objet en vol n'a un modèle qu'à partir de là, ou avec
+                                 --objet 0xCLE
+                        --arme 0xCLE l'arme qu'il a en main pour les trois, par sa clé de 32 bits
+                                     (cocktail 0x517AB3F0, grenade 0xC24E18BF, bombe 0x25EAE03C)
                       brule      marche puis court en cercle à 4 m de l'hôte, et brûle de 4 s à 12 s :
                                  son personnage doit être en flammes chez l'hôte, et continuer son
                                  chemin ; un tour de 20 s, recommencé
@@ -298,6 +315,8 @@ pub struct Config {
     pub object: Option<u64>,
     /// The move of [`Scenario::Brawl`], by the title's key; without one, the last the host made.
     pub blow: Option<u32>,
+    /// What is in the hand of [`Scenario::Throw`], by the title's key; without it, what the host threw last or its own.
+    pub weapon: Option<u32>,
     pub outfit: Outfit,
     /// Those of the host's vehicle, for [`Scenario::Ride`], and how long a ride is.
     pub places: u8,
@@ -344,13 +363,14 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
     let mut players = 1;
     let mut scenario = Scenario::Walk;
     let mut object = None;
-    let (mut blow, mut brawls, mut carries) = (None, false, false);
+    let (mut blow, mut weapon, mut brawls, mut carries) = (None, None, false, false);
     let mut outfit = Outfit::Own;
     let mut places = PLACES;
     let mut ride = None;
     let mut line = Quality::default();
     let (mut hosts, mut port, mut frames, mut people, mut burns) = (None, HOSTING_PORT, 28, None, false);
     let (mut aircraft, mut parked) = (player::HELICOPTER, 0u32);
+    let (mut jumps, mut jumps_to, mut apart, mut together) = (None, None, 20, 25);
     while let Some(arg) = args.next() {
         let mut value = || {
             args.next()
@@ -402,12 +422,20 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
                 let key = model(&arg, &value()?)?;
                 blow = Some(u32::try_from(key).map_err(|_| "--coup : une clé de 32 bits".to_owned())?);
             }
+            "--arme" => {
+                let key = model(&arg, &value()?)?;
+                weapon = Some(u32::try_from(key).map_err(|_| "--arme : une clé de 32 bits".to_owned())?);
+            }
             "--bagarre" => brawls = true,
             "--porte" => carries = true,
             "--passants" => people = Some(model(&arg, &value()?)?),
             "--avion" => aircraft = model(&arg, &value()?)?,
             "--garees" => parked = value()?.parse().map_err(|_| "--garees : un nombre".to_owned())?,
             "--feu" => burns = true,
+            "--sauts" => jumps = Some(number(&arg, &value()?, 1, 500)?),
+            "--vers" => jumps_to = Some(place(&arg, &value()?)?),
+            "--separes" => apart = number(&arg, &value()?, 1, 3_600)?,
+            "--ensemble" => together = number(&arg, &value()?, 1, 3_600)?,
             "--tenue" => {
                 outfit = match value()?.as_str() {
                     "hote" | "hôte" => Outfit::Host,
@@ -435,7 +463,11 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
     }
     if let Some(secret) = hosts {
         let parked = parked.min(150);
-        return Ok(Command::Host(Hosting { port, secret, seconds, frames, line, people, aircraft, parked, burns, brawls, carries }));
+        let jumps = jumps.map(|many| jumps::Wanted { many, to: jumps_to, apart_s: apart as f32, together_s: together as f32 });
+        return Ok(Command::Host(Hosting { port, secret, seconds, frames, line, people, aircraft, parked, burns, brawls, carries, jumps }));
+    }
+    if jumps.is_some() {
+        return Err("--sauts : seulement avec --heberge".to_owned());
     }
     let to = to.ok_or("il manque --invite INVITATION, ou --to ADRESSE[:PORT]")?;
     Ok(Command::Join(Config {
@@ -447,6 +479,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
         scenario,
         object,
         blow,
+        weapon,
         outfit,
         places,
         ride,
@@ -456,6 +489,12 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Command, String> {
 
 fn number(of: &str, v: &str, least: u32, most: u32) -> Result<u32, String> {
     v.parse().ok().filter(|n| (least..=most).contains(n)).ok_or_else(|| format!("{of} : un nombre de {least} à {most}"))
+}
+
+/// Three numbers, as the menu says a place.
+fn place(of: &str, v: &str) -> Result<[f32; 3], String> {
+    let all: Vec<f32> = v.split(',').filter_map(|n| n.trim().parse().ok()).filter(|n: &f32| n.is_finite()).collect();
+    <[f32; 3]>::try_from(all).map_err(|_| format!("{of} : X,Y,Z comme -1334.2,819.0,4.2"))
 }
 
 /// A model's 64-bit key.
@@ -603,7 +642,9 @@ fn main() -> ExitCode {
         Ok(Command::Host(with)) => match hosts::run(&with) {
             Ok(true) => ExitCode::SUCCESS,
             Ok(false) => {
-                println!("Personne n'est venu dire où il est.");
+                if with.jumps.is_none() {
+                    println!("Personne n'est venu dire où il est.");
+                }
                 ExitCode::FAILURE
             }
             Err(e) => {
@@ -720,6 +761,10 @@ mod tests {
             "--to 127.0.0.1 --perte 95",
             "--heberge ZZ99",
             "--heberge 4HTQ-XB7P --port 0",
+            "--heberge 4HTQ-XB7P --sauts 0",
+            "--heberge 4HTQ-XB7P --sauts 3 --vers 1,2",
+            "--heberge 4HTQ-XB7P --sauts 3 --vers 1,2,NaN",
+            "--to 127.0.0.1 --sauts 3",
             "--to",
         ] {
             assert!(parse(no).is_err(), "{no}");
@@ -734,6 +779,12 @@ mod tests {
         assert_eq!((h.port, h.seconds, h.frames), (HOSTING_PORT, 300, 28));
         assert_eq!(h.line, Quality { ping_ms: 80, jitter_ms: 20, loss_pct: 2 });
         assert_eq!(hosts::invitation(h.port, &h.secret), "127.0.0.1:7790#4HTQ-XB7P");
+        assert_eq!(h.jumps, None);
+        let Ok(Command::Host(j)) = parse("--heberge 4htqxb7p --sauts 30 --vers -1334.2,819.0,4.2 --separes 12") else {
+            panic!("jumps must be read");
+        };
+        let to = Some([-1334.2, 819.0, 4.2]);
+        assert_eq!(j.jumps, Some(jumps::Wanted { many: 30, to, apart_s: 12.0, together_s: 25.0 }));
         assert!(!format!("{h:?}").contains("4HTQ"));
         let Ok(Command::Join(c)) = parse("--to 127.0.0.1 --perte 5") else { panic!("a bad line must be read") };
         assert_eq!(c.line, Quality { loss_pct: 5, ..Quality::default() });

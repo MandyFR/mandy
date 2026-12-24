@@ -317,7 +317,7 @@ impl Views {
                 }
             }
         }
-        if let Some((people, there)) = &picture.there {
+        for (people, there) in &picture.there {
             let there: std::collections::BTreeSet<u32> = there.iter().copied().collect();
             self.known.retain(|n, k| (k.sort == SeenSort::Person) != *people || there.contains(n));
         }
@@ -336,7 +336,8 @@ impl Views {
             .iter()
             .map(|(number, k)| SeenThing { entity: k.entity, number: *number, sort: k.sort, at: k.place.at, moves: moves(k) })
             .collect();
-        let first = |t: &SeenThing| is_pinned(t.number) || picture.players.iter().any(|p| near(*p, t.at, BESIDE_M));
+        let pins = pinned_now();
+        let first = |t: &SeenThing| pins.binary_search(&t.number).is_ok() || picture.players.iter().any(|p| near(*p, t.at, BESIDE_M));
         let most = Most::asked().within(guest.room);
         let i = self.of.iter().position(|v| v.guest == guest.id).unwrap_or_else(|| {
             self.of.push(View { guest: guest.id, ..View::default() });
@@ -623,9 +624,10 @@ fn step_far_streets(base: u64, rvas: &RvaTable, host: [f32; 3], not: &NotTold<'_
     let Some(guests) = crate::coop::leonida_far_guests() else { return };
     LAST_MS.store(now_ms, Ordering::Relaxed);
     let mut eye = EYE.lock().unwrap_or_else(|e| e.into_inner());
-    let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
     if guests.is_empty() {
-        (*eye, *views) = (None, None);
+        if eye.take().is_some() {
+            hand_to_the_teller(Glance::default(), guests);
+        }
         return;
     }
     let eye = eye.get_or_insert_with(Eye::default);
@@ -633,18 +635,12 @@ fn step_far_streets(base: u64, rvas: &RvaTable, host: [f32; 3], not: &NotTold<'_
     let mut picture = eye.look(base, rvas, host, not, now_ms);
     picture.at_ms = crate::coop::leonida_now_ms();
     picture.players = guests.iter().map(|g| g.at).chain([host]).chain(crate::coop::leonida_players_places()).collect();
-    if picture.there.is_some() {
+    if !picture.there.is_empty() {
         eye.note_whom_the_host_has();
     }
-    let looked_us = began.elapsed().as_micros() as f32;
-    let views = views.get_or_insert_with(|| Views { slow: 1.0, ..Views::default() });
-    views.step(&picture, &guests);
-    if let Some(line) = crate::coop::leonida_line() {
-        views.line.now = line;
-    }
-    views.weigh(looked_us, now_ms);
-    say_what_is_told(views, &guests, now_ms);
+    picture.looked_us = began.elapsed().as_nanos() as f32 / 1_000.0;
     step_shocks_of_the_host(|| eye.in_the_physics(host), now_ms);
+    if tells_on_its_own() { hand_to_the_teller(picture, guests) } else { tell_at_once(&picture, &guests) }
 }
 
 // ---- A guest's side ----
@@ -1224,7 +1220,8 @@ mod leonida_far_tests {
         for (name, all) in ["looks (the title's thread)", "takes and chooses", "says", "packs"].into_iter().zip(&mut parts) {
             all.sort_by(f32::total_cmp);
             let (sum, most) = (all.iter().sum::<f32>(), all.last().copied().unwrap_or(0.0));
-            println!("  {name}: {:.0} us in the middle, {most:.0} at most, {:.0} us a second", all[all.len() / 2], sum / 30.0);
+            let (middle, high) = (all[all.len() / 2], all[all.len() * 99 / 100]);
+            println!("  {name}: {middle:.0} us in the middle, {high:.0} at one in a hundred, {most:.0} at most, {:.0} us a second", sum / 30.0);
         }
         (bytes as f32 / 30.0 / 1_000.0, took / steps as f32, longest, most)
     }

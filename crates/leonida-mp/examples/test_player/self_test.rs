@@ -52,6 +52,14 @@ const CASES: &[Case] = &[
         players: 1,
         check: aim,
     },
+    // The bottle, a second after the host is met and three more; then the grenade is in the hand.
+    Case {
+        title: "lance",
+        scenario: Scenario::Throw,
+        seconds: 8,
+        players: 1,
+        check: throws,
+    },
     Case {
         title: "vehicule",
         scenario: Scenario::Drive,
@@ -255,6 +263,7 @@ fn run_case(case: &Case) -> Result<String, String> {
         scenario: case.scenario,
         object: (case.scenario == Scenario::Things).then_some(0x0B1E),
         blow: None,
+        weapon: None,
         outfit: match case.title {
             AS_THE_HOST => Outfit::Host,
             BARE => Outfit::Bare,
@@ -365,6 +374,15 @@ fn walk(_: &[Player], guests: &[Guest]) -> Result<(), String> {
         "il ne doit que marcher",
     )?;
     ensure(g.said_bye, "départ non annoncé")
+}
+
+/// Never with empty hands, though the host threw nothing: the bottle, held long before the throw, and the grenade after it.
+fn throws(_: &[Player], guests: &[Guest]) -> Result<(), String> {
+    let g = &guests[0];
+    ensure(g.weapons == [0x517A_B3F0, 0xC24E_18BF], &format!("en main : {:x?}", g.weapons))?;
+    ensure(g.empty_handed == 0, &format!("{} états sans rien en main", g.empty_handed))?;
+    let whole = (30..=70).contains(&g.aiming) && (4..=15).contains(&g.trigger);
+    ensure(whole, &format!("{} états qui visent, {} où le bras part", g.aiming, g.trigger))
 }
 
 fn aim(_: &[Player], guests: &[Guest]) -> Result<(), String> {
@@ -686,6 +704,7 @@ fn turned_away(secret: Option<Secret>) -> Result<String, String> {
         scenario: Scenario::Walk,
         object: None,
         blow: None,
+        weapon: None,
         outfit: Outfit::Own,
         places: 4,
         ride: None,
@@ -711,6 +730,7 @@ fn no_host() -> Result<String, String> {
         scenario: Scenario::Walk,
         object: None,
         blow: None,
+        weapon: None,
         outfit: Outfit::Own,
         places: 4,
         ride: None,

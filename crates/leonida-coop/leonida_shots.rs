@@ -278,13 +278,16 @@ fn flags_without_own_shots(flags: u16, rounds_come: bool) -> u16 {
 }
 
 /// [`flags_without_own_shots`] for the weapon they hold. A rocket or a grenade is not sent as a round: the character goes on
-/// firing it itself, to be seen doing it, and what that one does here hurts nobody (`leonida_blasts.rs`). A bottle that
-/// burns, or smoke, it does not throw: there would be flames where its player has none.
+/// firing it itself, to be seen doing it, and what that one does here hurts nobody (`leonida_blasts.rs`). What leaves fire
+/// or smoke it does not fire: there would be flames where its player has none. A bottle it does throw, and that goes out of
+/// the air at once (`step_the_air`).
 fn flags_for_character(base: u64, rvas: &RvaTable, flags: u16, weapon: u32) -> u16 {
     let rounds_come = (flags & crate::coop::ACT_FIRE) != 0
         && weapon != 0
         && (!is_coop_explosive_or_projectile_weapon(base, rvas, weapon)
-            || blasts_are_found_at_home() && leaves_fire_or_smoke(base, rvas, weapon));
+            || blasts_are_found_at_home()
+                && leaves_fire_or_smoke(base, rvas, weapon)
+                && !(thrown_are_shared() && is_to_throw(base, rvas, weapon)));
     flags_without_own_shots(flags, rounds_come)
 }
 

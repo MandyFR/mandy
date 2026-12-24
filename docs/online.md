@@ -141,8 +141,8 @@ of a free roam session, stays in free roam. A host too old to say a mode is free
 - **A weapon you put down** (F4 > Weapons > Drop this weapon, or the game's own gesture) lies there for the others as
   well. Who comes to it takes it with the key, the first one gets it. The game's own pickup stays on your side.
 - **Gifts** (F4 > Together > Give something): the weapon in your hand, health and armour, money. The other one is told
-  « Tweek gives you: ... » and says yes with **U** (`online_accept` in F1 > Keys) or in F4 > Together, within 20
-  seconds. Nothing is taken from you, and nothing enters anybody's pockets without their yes. If their game cannot give it
+  « Tweek gives you: ... » and says yes with **U** (`online_accept` in F1 > Keys), in F1 > Online or in F4 > Together, within
+  20 seconds. Nothing is taken from you, and nothing enters anybody's pockets without their yes. If their game cannot give it
   (they carry that weapon already, or all the money they may), both of you are told.
 
 The others' things go at the end of the session, or as soon as *Share everything* is turned off, and so do the objects you
@@ -177,6 +177,20 @@ or walk).
 The F4 menu's **Together** page is there only during a session: go to a player, bring everyone, give, and for the host
 the effects, the game of tag (who is « it » passes it on by coming within 5.5 m) and shared stars.
 
+### Without the F4 menu
+
+The menu is off until the player turns it on, and its hook in the game is there only if it was on as the game started. A
+session does not need it. The hook a session puts in for itself does the same, at the same place of the same call of the
+game (`apps/leonida/src/game_actions/online.rs`): the characters, getting in and out of a vehicle as it happens (and so that
+nobody throws a friend out of theirs), the indicators of both, and what a friend gives. What it goes by is looked for in the
+game at the first session, and the log has a line for each: `online, without the F4 menu: ... as with it`, or `not ...: not
+found in this game: ...`, and then nothing is asked of the game for that one.
+
+*F1 > Online > Go to a friend* opens on who is there: each row puts you beside them, and one calls everybody; what is held out
+to you stands over the rest, with yes and no, for who has a pad or no key for it. Giving, the effects, the game of
+tag and copied objects are the menu's own: turned on in F1 during a session, its Together page works at once, and the rest of
+the menu from the next start on. `LEONIDA_ONLINE_WITHOUT_MENU=0`: all of this only with the menu, but the characters.
+
 ## In game
 
 - **Names**: each other player's name over their head with a thin bar of health (pink under a quarter), smaller and
@@ -198,9 +212,11 @@ off). No name shows over the pause menu or the map.
 
 ## Where the others are drawn
 
-A player gives their place to who is within 50 m at every frame of their game, up to 60 times a second (with more than four
-others, or 120 ms there and back, 25 times), and more seldom from farther: 30 times a second up to 150 m, 20 up to 260 m, 8
-beyond; 10 while nothing of theirs moves. Each place has the time of their own clock. Past 260 m their character and vehicle
+A player gives their place to who is within 300 m at every frame of their game, up to 60 times a second, and 30 times while
+nothing of theirs moves (with more than four others, or 120 ms there and back: 25 times up to 35 m, 30 up to 150 m, 20 up to
+260 m; and 8 beyond). It was so within 50 m alone, and 10 times at rest (`LEONIDA_ONLINE_OFTEN=0`: as before). More often than
+their frames there is nothing to say: a game moves its player once a frame, and no thread finds them anywhere else in between.
+Each place has the time of their own clock. Past 260 m their character and vehicle
 are taken away here, and only the mark says where they are; they are made again, as they are by then, once they are within
 245 m. This PC asks the others what their clock shows, once a second, and carries the last place it heard on to this
 very moment: with the speed it had and with how that speed was changing (`crates/leonida-mp/src/course.rs`). So a friend's
@@ -208,7 +224,30 @@ car beside yours is where your friend has it, at any speed, and how unevenly the
 foreseen wrong - somebody brakes, turns on the spot - fades within a tenth of a second, and never by a step the eye takes for a jump (6 cm from one frame to the next for a vehicle). Nobody is foreseen
 further than 0.26 s in a vehicle and 0.12 s on foot: with a friend that far away (about 400 ms there and back) they are
 drawn late by the rest. A player whose packets stop slows down and stands. A game that stands still (a loading, the map, a
-hitch) says so for its player, who then stands at the others' and stays in the session however long it takes.
+hitch) says so for its player, who stays in the session however long it takes.
+
+**A hitch of theirs is no stop.** That word came a tenth of a second into every hitch, and was believed: a friend's car stood
+still in the middle of the street, and set off again as from a light, up to three metres off for more than half a second; an
+aircraft was put back 13 m, stood in the air, and leapt 38 m. Whoever goes is now taken to go on, ever slower (to a third in
+0.3 s), and what was shown too far of them is made good over as long; only after six tenths of a second is it a loading, and
+they stand where they will be. Who says so again within a fifth of a second did run into a wall (`LEONIDA_ONLINE_HALTS=0`: as
+before).
+
+With a hitch of 0.26 s every four, on the bench: 601 jolts of over 40 m/s² a minute became 165, the hardest 8.7 m/s became 1.6;
+an aircraft is 16 m off at the most, and was 38. A car is not nearer to where it is for it (0.3 m as a rule and 2.9 at the
+most, where it was 0.2 and 2.2): it goes on in front of theirs, instead of standing behind them.
+
+**A car beside a player is not that player's** (`leonida_beside.rs`). Whatever the host had within 2.6 m of a player, or of a
+vehicle of theirs, was neither heard of by a guest's game, nor made, nor moved: a parked car one walked along was not there,
+and one that brushed somebody stood still and was then put further on. The host does not say its players' vehicles among its
+streets; only a car whose middle is within 0.8 m of one is taken for it, or one of the same model within 2.6 m: that is how
+the car a player has just got into looks by a word of a moment ago. One that is not here yet is made as soon as its box stands
+in nobody's (`LEONIDA_ONLINE_BESIDE=0`: as before).
+
+**Why the players are not shown a little late, on the way they truly took.** While their packets come, being where they are now
+costs 1 to 3 cm, 12 at the most, with 20 to 40 uneven frames a second and 5 % of the packets lost. A tenth of a second late
+costs 2 m at 20 m/s, and to both: of two who drive side by side each would see themselves ahead, and the one be touched by a
+car that the other sees behind them. And it would not hide a hitch of a quarter of a second.
 
 **Who falls is seen falling** (`leonida_fall.rs`). A player goes down faster than 2.5 m/s and this PC has no ground under
 them: their character lets go of its walk and gets their speed at every update, with what it takes to come up to them, and
@@ -271,7 +310,8 @@ game has less room. Nothing goes off a guest's list for want of time or of line,
 and whoever is within 25 m of somebody who plays comes before all others. What goes is said at every picture of the host's
 game, cars, people, boats and aircraft, however far; only while that game labours at it (1 ms a picture) or its line is
 full what is farther than 150 m is said less often, ten times a second at the least. What stands is said when it comes to
-stand, twice again, and then now and then. The host's game is read a little at each picture (`leonida_eye.rs`);
+stand, twice again, and then now and then. The host's game is read a little at each picture (`leonida_eye.rs`),
+and all the rest is done on a thread of ours (`leonida_teller.rs`);
 once a second the host says by number which there are, so that none stays that is gone. Further than 235 m from the
 host the streets are the guest's own again, and only what flies or sails is the host's. For an older game everything goes
 as it did: 16 cars and 12 people within 140 m (`crates/leonida-coop/leonida_far.rs`, `leonida_sight.rs`,
@@ -312,9 +352,17 @@ with its bow up, a car on its side or its roof (`crates/leonida-coop/leonida_lea
 What stands on its wheels is told by its heading alone: the slope and the springs are the guest's own game's. A car that
 was knocked over at the guest's alone is put as the host's is after half a second.
 
-**Who sits at the wheel**: the 44 nearest of the host's cars that drive, within 130 m, have a driver at the guest's, as many
-as drive within 150 m in a busy street; fewer when the guest's game labours or has little room for people. They are not the
-host's very people, but some of those around, and not the same for every car (`leonida_drivers.rs`).
+**Who sits in the cars**: every car of the host's that goes has a driver at the guest's, as far off as the car is told of,
+the nearest first and before the passers-by; there are fewer only when the guest's game labours or has little room for people
+(no more are made with 325 entities held by scripts). The host says who sits in which seat, by model and clothes, half a
+second after it changed at the latest, passengers too, who are there within 120 m; of a host that does not say it, a driver is
+one of the people around, and not the same for every car. An animal is none of them: the title has no seat for one, and says
+nothing when it is asked. A driver the title refuses is asked for again, another one after four tries, and one who fell out of
+the seat is put back unless a player stands at the car. A car that was just made, more than 12 m from the player, is not seen
+before its driver is in it, for two and a half seconds at the most. Every ten seconds the guest's log says how many of the
+cars that go have a driver, how far off, and why the title refused some (`crates/leonida-coop/leonida_drivers.rs`,
+`leonida_seats.rs`, `leonida_riders_net.rs`, `crates/leonida-mp/src/riders.rs`). A passenger here cannot be hurt: only the
+driver is told of as somebody a guest can harm.
 
 **Blows, and who goes down by them**: each move of a player's fight is made again by the character that stands for them, by
 the title's own number of it, and so is each move of the host's people around the players, theirs when they are struck among
@@ -343,22 +391,32 @@ wreck blows up at the guest's as well
 (`crates/leonida-coop/leonida_deeds.rs`).
 
 **Explosions and fire** are made in each game, at the same place and at the same moment: every one a player causes is told
-once, however close they come. Where the players may shoot each other, each is hurt by them on their own PC, by what
+once, however close they come, and the log says of each that it was told, or made here, and its kind. Until 24 December only
+those were that the title gives a time to last (steam, smoke, jets of flame): of a grenade's, a bottle's, a rocket's or a
+tank's nobody else heard. Those that one of the host's passers-by makes in a guest's game by themselves are told to nobody:
+the host's game has that passer-by. A friend's are made within 250 m of you, and in the host's game within 500 m, since the
+host's cars are harmed there alone and a guest may be 235 m away.
+Where the players may shoot each other, each is hurt by them on their own PC, by what
 burns there and where they stand, and not on the PC of who threw it: nobody burns in a fire they do not see
 (`crates/leonida-coop/leonida_blasts.rs`; `LEONIDA_ONLINE_BLASTS=0`: as before). A round is still found by who fires it.
 A friend whose version is older than this one hurts you with theirs once too, and is not hurt by yours. A rocket or a
 grenade is seen leaving the hands of the character that stands for a friend, and is taken out of the air 0.4 s later, before
-it can hit something their player may have missed: only the explosion they tell of bursts.
+it can hit something their player may have missed: only the explosion they tell of bursts. A bottle or a smoke grenade of the
+character's own goes at once.
 
 **What flies and what lies there** - a bottle, a grenade, a charge on a wall, a rocket - is shown to the others where it is
-at who threw it: their game says where each is and how fast it goes, fifteen times a second while one flies, and in the
-others' games an object of the same model goes that way. It hits nothing and never bursts by itself: what it does at its end
+at who threw it: their game says where each is and how fast it goes, thirty times a second while one flies, and in the
+others' games an object of the same model goes that way, from the hand of the character on. Who draws back the arm is said to
+aim, and to fire when they let the trigger go: the title says neither of who throws. The character turns to where they throw
+and does the throw itself, as the title has one do that is told to shoot with such a thing in its hand. It hits nothing and never bursts by itself: what it does at its end
 is told as an explosion, and it goes at that moment. A charge stays until it is set off, also for who joins later. 12 a
 player and 24 in all at most, within 200 m (`crates/leonida-coop/leonida_thrown.rs`; `LEONIDA_ONLINE_THROWN=0`: only what the
 character of a friend throws by itself is seen, for 0.4 s).
 
 **The flames on the ground** are those of who threw the bottle: their game says which burn, where, how they spread and when
-they go out, and the others' games light one at each place and put it out with theirs. Who joins later, or comes nearer than
+they go out, and the others' games light one at each place at once and put it out with theirs, though not before it burned
+for a second: of a bottle's dozen most are over sooner, and two or three go on for ten seconds. What the bottle's own burst
+lights in the others' games stays as long as anything of theirs burns within 6 m of it. Who joins later, or comes nearer than
 90 m, sees those that still burn. Where the players leave each other alone, a friend's flames do nothing to you nor to the
 vehicle you drive. 48 a player at most, in one packet of 738 bytes, said once a second and at each change (`crates/leonida-coop/leonida_flames.rs`;
 `LEONIDA_ONLINE_FLAMES=0`: each game has its own).
@@ -440,7 +498,8 @@ goes another way than its nose does:
 The numbers: `cargo test -p leonida-coop --lib -- --ignored --nocapture duo_the_slides`.
 
 `LEONIDA_ONLINE_AHEAD=0` draws the others late, as before, to compare. The numbers behind it come from two engines face to
-face through a network made for the test: `cargo test -p leonida-coop --lib -- --ignored --nocapture duo_the_table`.
+face through a network made for the test: `cargo test -p leonida-coop --lib -- --ignored --nocapture duo_the_table`; with hard
+braking, corners, lights, an aircraft and the hitches of a game: `duo_the_ways`.
 
 ## The relay in this repository
 
@@ -473,7 +532,10 @@ for a round trip first. The game uses Menyoo's public relays.
   pulled and no gun was in the hand, and says how the players got into each vehicle: by the door, or put in the seat.
 - **What a session comes to.** Every 10 s of a session with somebody in it the log has one line, « online, the last 10 s »:
   how long a word takes there and back, the places lost, and for each other player (a number, no name) how far they are, how
-  many places a second came, the longest wait for one, how late they are shown and how far from the last place they gave; the host's
+  many places a second came, the longest wait for one, how late they are shown and how far from the last place they gave (no
+  fault: who drives is past it by the time it is there); *in truth*, how far their body was drawn from where they were at that
+  same moment, as they said later: as a rule, one time in twenty and at the most, how long behind them, how far beside their
+  way, and how often it was jolted; the host's
   cars and people that are here, were made and went, and why, and how many came back within 5 s; and what of a guest's
   own streets was asked away or is kept out of sight; how often a part of the game waited for the session, and in vain
   (that should be 0). After « we did not see the same thing », send the logs of both.
@@ -604,7 +666,8 @@ of the first tries, so that friends take several attempts to get in.
 
 - **To a direct host.** Anyone may knock at the port. They get a question, no longer than what they sent, a few times,
   and the sentence for an older player; no place in the session, nobody's position.
-- **To a player.** Explosions count only within 500 m of the character of the player who sends them, four a second. For 3
+- **To a player.** Explosions count only within 500 m of the character of the player who sends them, of the kinds a game
+  tells of, as strong as the title has them, and sixteen a second at the most (a game tells of eight, each twice). For 3
   seconds after a character jumped further than it could go - on foot, driven, flown, or caught up after a cut - its
   explosions do not count: a player cannot appear beside everyone in turn. Being brought to a friend is such a jump too,
   and changes nothing else.

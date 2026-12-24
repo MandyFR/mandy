@@ -352,6 +352,7 @@ fn forget_what_another_has<'p>(rvas: &RvaTable, peers: impl Iterator<Item = (u32
     if let Ok(mut drivers) = COOP_WS_DRIVER_PEDS.try_lock() {
         drivers.retain(|&(_, _, driver)| !look.another_has(driver, || true));
     }
+    passengers().retain(|p| !look.another_has(p.3, || true));
     *kept = look.now;
 }
 

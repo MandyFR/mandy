@@ -1215,7 +1215,7 @@ pub(super) unsafe fn add_cash_of(game: &Game, inventory: usize, dollars: u32) ->
 
 /// 1.0.2.1: where the title keeps its local player's ped; the places below are this build's only, so a build whose
 /// player place is elsewhere (or an image too small to hold it) is not this one.
-const BUILD_PLAYER_PED: usize = 0x0AB5_6E38;
+pub(super) const BUILD_PLAYER_PED: usize = 0x0AB5_6E38;
 
 pub(super) fn known_build(game: &Game) -> bool {
     game.sites.get(crate::game_actions::Site::PlayerPed) == Some(BUILD_PLAYER_PED)

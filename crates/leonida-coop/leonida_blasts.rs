@@ -64,6 +64,7 @@ fn note_a_told_blast(base: u64, rvas: &RvaTable, character: u64, at: [f32; 3]) {
         told.push((character, now_ms));
     }
     take_from_the_air(base, rvas, character);
+    note_a_blast_of_theirs(at, hook_monotonic_ms());
     if let Some(peer) = player_of(character) {
         thrown_bursts(base, rvas, peer, at);
     }
@@ -120,6 +121,57 @@ fn blast_id(reader: &mut trainer::FastSafeReader, blast: u64) -> u64 {
     blast ^ u64::from(born).rotate_left(40)
 }
 
+/// Those of this game that could not be told at once, the session being busy: again at the next update, so many times.
+static BLASTS_WAITING: Mutex<Vec<([f32; 3], i32, u8)>> = Mutex::new(Vec::new());
+const BLAST_TOLD_WITHIN: u8 = 3;
+
+fn tell_a_blast(at: [f32; 3], kind: i32) {
+    if crate::coop::report_local_explosion(at, kind, 1.0) {
+        count_a_blast(BLASTS_TOLD, kind);
+    } else if crate::coop::is_active() {
+        BLASTS_WAITING.lock().unwrap_or_else(|e| e.into_inner()).push((at, kind, BLAST_TOLD_WITHIN));
+    }
+}
+
+fn tell_the_blasts_that_wait() {
+    BLASTS_WAITING.lock().unwrap_or_else(|e| e.into_inner()).retain_mut(|(at, kind, left)| {
+        *left -= 1;
+        let told = crate::coop::report_local_explosion(*at, *kind, 1.0);
+        if told {
+            count_a_blast(BLASTS_TOLD, *kind);
+        } else if *left == 0 {
+            count_a_blast(BLASTS_KEPT, *kind);
+        }
+        !told && *left > 0
+    });
+}
+
+/// How far from this player a friend's explosion is made. The host's streets are around a guest who is up to 235 m away
+/// (`leonida_sight.rs`), and none of what they hit there is harmed but in the host's game: a rocket at a car a hundred
+/// metres further on did nothing.
+const fn blasts_are_made_within(streets_are_mine: bool) -> f32 {
+    if streets_are_mine { 500.0 } else { 250.0 }
+}
+
+/// For the log: this game's that the others were told of, those they were not (a friend's was there), and the others' that
+/// were made here.
+const BLASTS_TOLD: usize = 0;
+const BLASTS_KEPT: usize = 1;
+const BLASTS_MADE: usize = 2;
+
+fn count_a_blast(which: usize, kind: i32) {
+    static SO_FAR: Mutex<[u32; 3]> = Mutex::new([0; 3]);
+    let mut so_far = SO_FAR.lock().unwrap_or_else(|e| e.into_inner());
+    so_far[which] += 1;
+    let (now, all) = (["told to the others", "of this game's not told", "of the others' made here"][which], *so_far);
+    let kind = kind & !OF_A_VEHICLE;
+    tracing::info!(
+        target: "leonida_coop::meter",
+        "online: an explosion of kind {kind} {now}; so far {} told, {} not, {} of the others' made here",
+        all[0], all[1], all[2]
+    );
+}
+
 /// The characters that stand for the others here, by address, for what the title does in their name; and whose each is.
 static STAND_FOR_THE_OTHERS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
 static STAND_FOR: [AtomicU32; 16] = [const { AtomicU32::new(0) }; 16];
@@ -142,23 +194,28 @@ fn player_of(character: u64) -> Option<u32> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MadeBy {
     Me,
-    /// The character that stands for a friend: they told of it, or it is one of its own that nobody is to hear of.
+    /// The character that stands for a friend: they told of it, or it is one of its own that nobody is to hear of. Or
+    /// somebody else, or a vehicle, that only stands here for one of another game.
     Friend,
     Other,
 }
 
-/// Who made an explosion just seen.
+/// Who made an explosion just seen. What a passer-by of the host's throws in a guest's game by itself is nobody's to tell:
+/// the host has them do so, or not. What a vehicle fires is of who drives it.
 fn made_by(base: u64, rvas: &RvaTable, reader: &mut trainer::FastSafeReader, blast: u64, at: [f32; 3]) -> MadeBy {
     let by = reader.read::<u64>((blast + BLAST_BY) as usize).unwrap_or(0);
     if by <= 0x10000 {
         return MadeBy::Other;
     }
-    if Some(by) == read_local_ped(base, rvas) {
+    // (Not that of a friend's vehicle this player rides in.)
+    let my_vehicle = || read_current_vehicle(base, rvas) == Some(by) && !is_theirs(by);
+    if Some(by) == read_local_ped(base, rvas) || my_vehicle() {
         crate::coop::leonida_blast_is_mine(at);
         note_a_blast_of_mine(at, hook_monotonic_ms());
         return MadeBy::Me;
     }
-    if STAND_FOR_THE_OTHERS.iter().any(|c| c.load(Ordering::Acquire) == by) { MadeBy::Friend } else { MadeBy::Other }
+    let is_a_friends = STAND_FOR_THE_OTHERS.iter().any(|c| c.load(Ordering::Acquire) == by) || made_here(rvas, by);
+    if is_a_friends { MadeBy::Friend } else { MadeBy::Other }
 }
 
 #[cfg(test)]
@@ -265,7 +322,7 @@ mod leonida_blasts_tests {
         assert!(is_theirs_to_find(base, &table, 0xB077), "a bottle");
         assert!(!is_theirs_to_find(base, &table, 0x6370), "a pistol");
         assert!(!is_theirs_to_find(base, &table, 0));
-        // Their character fires a rocket to be seen doing it, and throws no bottle of its own.
+        // Their character fires a rocket to be seen doing it, and no smoke; a bottle it throws, for the same.
         let fires = |weapon| flags_for_character(base, &table, crate::coop::ACT_FIRE, weapon) & crate::coop::ACT_FIRE != 0;
         assert!(leaves_fire_or_smoke(base, &table, 0xB077) && !leaves_fire_or_smoke(base, &table, 0x6370));
         assert!(!fires(0xB077) && fires(0x60C4) && !fires(0x6370));
@@ -286,7 +343,8 @@ mod leonida_blasts_tests {
         let mut told = |by: u64, m: f32| {
             let mut blast = vec![0u8; 0x1B00];
             blast[0x08..0x10].copy_from_slice(&by.to_le_bytes());
-            for (at, v) in [(0x60, 200.0 + m), (0x64, 100.0), (0x68, 20.0), (0x110C, 1.0f32)] {
+            // (Nothing at 0x110C, how long it is to last: the title gives a grenade, a bottle or a rocket no time.)
+            for (at, v) in [(0x60, 200.0 + m), (0x64, 100.0), (0x68, 20.0f32)] {
                 blast[at..at + 4].copy_from_slice(&v.to_le_bytes());
             }
             slots[all.len()] = blast.as_ptr() as u64;
@@ -295,11 +353,26 @@ mod leonida_blasts_tests {
             scan_local_active_explosions_for_coop(base, &table, [200.0, 100.0, 20.0], 0);
             crate::coop::leonida_blasts_told() - before
         };
-        let told = [told(me, 300.0), told(passer_by, 300.0), told(passer_by, 90.0)];
+        let by_them = [told(me, 300.0), told(passer_by, 300.0), told(passer_by, 90.0)];
+        // One of the host's who only stands here; the tank this player drives, and a friend's they ride in.
+        let theirs = t.make(Kind::Ped, [230.0, 100.0, 20.0]);
+        let [tank, friends] = [200.0, 210.0].map(|x| t.make(Kind::Vehicle, [x, 100.0, 20.0]));
+        [theirs, friends].into_iter().for_each(|e| note_made(&t.table, e));
+        let by_what_stands_here = told(theirs, 80.0);
+        t.sit(me, tank, 0);
+        let by_the_tank = told(tank, 280.0);
+        t.sit(me, friends, 1);
+        THEIRS_NUMBERS[0].store(entity_number(&t.table, friends), Ordering::Release);
+        THEIRS_NOW[0].store(friends, Ordering::Release);
+        let by_the_friends = told(friends, 70.0);
+        THEIRS_NOW[0].store(0, Ordering::Release);
         crate::coop::leave_lobby();
         COOP_SEEN_EXPLOSION_PTRS.lock().unwrap().clear();
         COOP_EXPLOSION_SCAN_SEEDED.store(false, Ordering::Release);
-        assert_eq!(told, [1, 0, 1]);
+        assert_eq!(by_them, [1, 0, 1]);
+        assert_eq!([by_what_stands_here, by_the_tank, by_the_friends], [0, 1, 0]);
+        // A guest 235 m away fires at one of the host's cars that far again.
+        assert!(blasts_are_made_within(true) >= 2.0 * 235.0 && blasts_are_made_within(false) == 250.0);
     }
 
     #[test]
@@ -323,7 +396,6 @@ mod leonida_blasts_tests {
         let table = RvaTable { g_active_explosions: slots.as_ptr() as u64 - base, ..RvaTable::default() };
         let mut born = |ms: u32, x: f32| {
             blast[0x60..0x64].copy_from_slice(&x.to_le_bytes());
-            blast[0x110C..0x1110].copy_from_slice(&1.0f32.to_le_bytes());
             blast[0x1A68..0x1A6C].copy_from_slice(&ms.to_le_bytes());
         };
         let _alone = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
