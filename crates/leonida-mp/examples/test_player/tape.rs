@@ -60,6 +60,8 @@ pub fn is_kept(bytes: &[u8], host: u32) -> Option<Vec<u8>> {
         MycpPacket::Riders(p) => (p.host_peer_id, true),
         MycpPacket::DeadRiders(p) => (p.host_peer_id, true),
         MycpPacket::Pins(p) => (p.peer_id, true),
+        MycpPacket::Busy(p) => (p.host_peer_id, true),
+        MycpPacket::Clothes(p) => (p.host_peer_id, true),
         // (Not the vehicle the player is in: what is on its plate may be theirs.)
         MycpPacket::Cars(p) => (p.host_peer_id, p.cars.iter().all(|car| car.net_id != leonida_mp::cars::PLAYERS_OWN)),
         MycpPacket::Event(e) => (e.peer_id, is_of_the_street(&e.kind)),
@@ -465,6 +467,16 @@ impl Replay {
                 c.host_peer_id = to.host;
                 c.cars.iter_mut().for_each(|car| car.net_id = id(car.net_id));
                 one(MycpPacket::Cars(c))
+            }
+            MycpPacket::Clothes(mut c) => {
+                c.host_peer_id = to.host;
+                c.people.iter_mut().for_each(|one| one.net_id = id(one.net_id));
+                one(MycpPacket::Clothes(c))
+            }
+            MycpPacket::Busy(mut b) => {
+                (b.host_peer_id, b.at_ms) = (to.host, at(b.at_ms));
+                b.people.iter_mut().for_each(|one| one.net_id = id(one.net_id));
+                one(MycpPacket::Busy(b))
             }
             MycpPacket::Pins(mut p) => {
                 (p.peer_id, p.seq) = (to.host, follows(pins::PKT_PINS, p.seq));

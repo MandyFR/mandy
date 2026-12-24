@@ -1752,6 +1752,14 @@
   "ped_worn_part": "0x4dd490",
   "ped_take_off_parachute": "0xd303a0",
   "parachute_task_table": "0x63b60c0",
-  "veh_mod_lists": "0x92e1398"
+  "veh_mod_lists": "0x92e1398",
+  "scenario_part_of": "0x4e23bb0",
+  "scenario_kind_of": "0x4483250",
+  "scenario_point_of": "0x5130f70",
+  "scenario_place_of": "0x20f3110",
+  "scenario_turned_of": "0x20f33f0",
+  "task_start_scenario_at_position": "0x44ddb80",
+  "scenario_ends": "0x447ee40",
+  "scenario_ends_now": "0x447ee60"
  }
 }

@@ -267,6 +267,7 @@ pub fn job_start(id: u32) -> Option<Job> {
     let phase = PHASE.replace(slot as u16 + 1);
     let draws = DRAWS.replace(0);
     let work = crate::phasework::job_start(slot);
+    crate::phasedelay::begins(slot);
     Some(Job { slot: slot as u16, at, phase, draws, outermost, work })
 }
 
@@ -391,6 +392,8 @@ pub fn run_start() -> Option<Run> {
     FRAME_END.run_started();
     let at = now();
     crate::betweenruns::run_started(at);
+    crate::phasedelay::frame(at);
+    crate::phasedelay::begins(crate::phasedelay::RUN);
     Some(Run { at, own: OWN.get() })
 }
 

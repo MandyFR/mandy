@@ -817,6 +817,13 @@ pub(crate) struct Read {
     /// texture what the twin holds ahead of the second (not where the
     /// other layout is UNDEFINED: nothing is held).
     twins: Vec<(bool, usize, std::sync::Arc<crate::resource::Twin>, [u32; 6])>,
+    /// With `LEONIDA_TWIN_READ_HOLD`: the places in `twins` of the entries
+    /// that take a depth texture out of UNORDERED_ACCESS into a layout that
+    /// holds reads alone ([`left_read_only`]).
+    held: Vec<usize>,
+    /// A group of the call was not read ([`FULL`] stands for it): what it
+    /// says of which texture is not known.
+    unread: bool,
     /// The entries that let go of a ray reconstruction guide still to be read
     /// (`crate::rr::gbuffer::let_go_too_soon`): the guide's slot, the title's
     /// resource, its place in `copies` and the host layout it is in.
@@ -854,6 +861,8 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.says.clear();
     read.zeroed.clear();
     read.twins.clear();
+    read.held.clear();
+    read.unread = false;
     read.buffers.clear();
     read.refused = 0;
     #[cfg(feature = "diagnostics")]
@@ -865,6 +874,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
         #[cfg(feature = "diagnostics")]
         stats::add(stats::UNKNOWN_GROUPS, 1);
         read.keep(FULL);
+        read.unread = true;
     } else {
         // SAFETY: the title passes `count` groups.
         let groups = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) };
@@ -881,6 +891,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
                 #[cfg(feature = "diagnostics")]
                 stats::add(stats::UNKNOWN_GROUPS, 1);
                 read.keep(FULL);
+                read.unread = true;
                 continue;
             }
             match group.kind {
@@ -931,6 +942,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
                     #[cfg(feature = "diagnostics")]
                     stats::add(stats::UNKNOWN_GROUPS, 1);
                     read.keep(FULL);
+                    read.unread = true;
                 }
             }
         }
@@ -1109,6 +1121,9 @@ impl Read {
                 if to == LAYOUT_UNORDERED_ACCESS && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
                     self.twins.push((true, at, twin.clone(), r.sub));
                 } else if from == LAYOUT_UNORDERED_ACCESS && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
+                    if left_read_only(r) && twins::read_hold() {
+                        self.held.push(self.twins.len());
+                    }
                     self.twins.push((false, at, twin.clone(), r.sub));
                 }
             }
@@ -1410,6 +1425,50 @@ pub(crate) fn unordered_layout(layout: u32) -> bool {
 /// in unordered access by its layout or its access.
 fn twin_written(r: &TextureRecord) -> bool {
     (0..2).any(|i| unordered_layout(r.layout[i]) || r.access[i] != ACCESS_NO_ACCESS && r.access[i] & ACCESS_UNORDERED_ACCESS != 0)
+}
+
+/// Whether an entry `r` leaves its texture where no command may write it:
+/// in a layout the specification gives read accesses alone (GENERIC_READ,
+/// DEPTH_STENCIL_READ, SHADER_RESOURCE, COPY_SOURCE, RESOLVE_SOURCE,
+/// SHADING_RATE_SOURCE and the direct and compute queues' own of the
+/// first, third and fourth), with no access but reads. Not the common
+/// layouts: a copy may write a texture in one, and shaders may in a
+/// queue's own.
+fn left_read_only(r: &TextureRecord) -> bool {
+    const READS: u32 = ACCESS_DEPTH_STENCIL_READ
+        | ACCESS_SHADER_RESOURCE
+        | ACCESS_COPY_SOURCE
+        | ACCESS_RESOLVE_SOURCE
+        | ACCESS_SHADING_RATE_SOURCE;
+    matches!(r.layout[1], 1 | 5 | 6 | 7 | 9 | 11 | 19 | 21 | 22 | 25 | 27 | 28)
+        && (r.access[1] == ACCESS_NO_ACCESS || r.access[1] & !READS == 0)
+}
+
+/// The pair a copy between depth texture `depth` and `twin` over the
+/// subresources `sub` makes equal, as the list knows it
+/// (`crate::host::HostList::twin_in`); none where it knows none.
+fn twin_pair(depth: &crate::resource::HostTexture, twin: &crate::resource::Twin, sub: [u32; 6]) -> Option<twins::TwinSync> {
+    let (depth_raw, colour_raw) = (depth.texture.as_raw() as usize, twin.colour.texture.as_raw() as usize);
+    twins::TwinSync::for_copy(depth_raw, colour_raw, sub, depth.shape(), twin.plane.is_some())
+}
+
+/// With `LEONIDA_TWIN_READ_HOLD`, behind the title call `read` on `list`:
+/// the pairs its entries leave equal with the depth texture in a layout
+/// that holds reads alone are held (`twins`). Only where the call names
+/// the depth texture once: no other entry of it says otherwise of a part.
+/// And not a depth texture in the alias pool's heap: a draw into a texture
+/// that has the same memory writes it without naming it.
+fn hold_twins(list: &HostList, read: &Read) {
+    for &place in &read.held {
+        let (_, at, twin, sub) = &read.twins[place];
+        let depth = &read.copies[*at];
+        if depth.pooled() || read.says.iter().filter(|says| says.0 == *at).count() != 1 {
+            continue;
+        }
+        if let Some(within) = twin_pair(depth, twin, *sub) {
+            list.list.twins_hold(within);
+        }
+    }
 }
 
 /// Whether an entry `r` of a depth texture with a colour twin needs the
@@ -1743,7 +1802,17 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         }
         // (Ahead of the copies too: what this call discards is no longer equal.)
         list.list.discarded(&read.textures);
+        // (And a depth texture it names is held for reads no longer; nor is any
+        // where not all it says was read.)
+        list.list.named(&read.textures);
+        if read.unread {
+            list.list.twins_let_go();
+        }
+        let counted = twins::read_hold();
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
+            if counted {
+                twins::asked(twin_pair(&read.copies[*at], twin, *sub), &list.list.twins());
+            }
             list.twin_out(&read.copies[*at], twin, *sub);
         }
         // (Left out entries would move the others' places, and one left out
@@ -1769,12 +1838,19 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             recorded(list, stats::SITE_TITLE);
         }
         for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
+            if counted {
+                twins::asked(twin_pair(&read.copies[*at], twin, *sub), &list.list.twins());
+            }
             list.twin_in(&read.copies[*at], twin, *sub);
+        }
+        if !read.held.is_empty() {
+            hold_twins(list, read);
         }
         // (The list holds the textures from here: `HostList::stated`.)
         read.textures.clear();
         read.copies.clear();
         read.twins.clear();
+        read.held.clear();
         read.orders_indirect
     })
 }
@@ -2849,6 +2925,38 @@ mod tests {
             [ACCESS_NO_ACCESS, ACCESS_DEPTH_STENCIL_WRITE],
             [SYNC_NONE, SYNC_DEPTH_STENCIL]
         )));
+    }
+
+    /// `LEONIDA_TWIN_READ_HOLD`: a depth texture is held equal to its twin only
+    /// in the layouts that hold no write, by the specification's table of the
+    /// accesses each layout is compatible with.
+    #[test]
+    fn a_texture_is_left_for_reads_in_the_layouts_that_hold_no_write() {
+        let left = |layout, access| {
+            let (layout, access) = ([LAYOUT_UNORDERED_ACCESS, layout], [ACCESS_COMMON, access]);
+            left_read_only(&TextureRecord { sync: [SYNC_ALL; 2], access, layout, resource: 0, sub: WHOLE, flags: 0, _pad: 0 })
+        };
+        // Read by shaders, by the depth test, by a copy or a resolve, and the queues' own of those.
+        for layout in [1, 5, 6, 7, 9, 11, 19, 21, 22, 25, 27, 28] {
+            assert!(left(layout, ACCESS_COMMON) && left(layout, ACCESS_NO_ACCESS), "{layout}");
+            assert!(left(layout, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE | ACCESS_DEPTH_STENCIL_READ), "{layout}");
+            // (What a layout does not hold is refused all the same where the title names it.)
+            for writes in [ACCESS_UNORDERED_ACCESS, ACCESS_DEPTH_STENCIL_WRITE, ACCESS_COPY_DEST, ACCESS_RENDER_TARGET, 0x1000] {
+                assert!(!left(layout, ACCESS_SHADER_RESOURCE | writes), "{layout} {writes:#x}");
+            }
+            assert!(!written_layout(layout) && !unordered_layout(layout), "{layout}");
+        }
+        // Any use (a copy may write it; shaders may, in a queue's own), every written layout, none, the display's.
+        for layout in [0, 18, 24, 2, 3, 4, 8, 10, 20, 23, 26, 29, 30, LAYOUT_DISPLAYED, LAYOUT_UNDEFINED] {
+            assert!(!left(layout, ACCESS_COMMON) && !left(layout, ACCESS_SHADER_RESOURCE), "{layout}");
+        }
+        // A state of the title's legacy barriers: left for reads by read states alone.
+        for state in [0x40, 0x80, 0xc0, 0x20, 0xe0, 0x800, 0x8c0] {
+            assert!(left(state_layout(state), ACCESS_COMMON), "{state:#x}");
+        }
+        for state in [0, 0x4, 0x8, 0x10, 0x400, 0x1000] {
+            assert!(!left(state_layout(state), ACCESS_COMMON), "{state:#x}");
+        }
     }
 
     /// The narrowed waits around a buffer copy are ones D3D12 takes, hold

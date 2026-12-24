@@ -231,6 +231,11 @@ pub(crate) mod fake_title {
         by_number(number).filter(there).map_or(0, |p| beside(p) + PED_PART as u64)
     }
 
+    /// A character's own part is there.
+    pub(crate) fn has_all_parts(ped: u64) -> bool {
+        ped_part_of(number(ped)) != 0
+    }
+
     fn delete_marked(vehicle: u64) {
         let marks = at::<u32>(beside(vehicle), GOING);
         if marks & 1 != 0 {

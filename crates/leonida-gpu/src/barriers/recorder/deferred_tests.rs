@@ -687,6 +687,169 @@ fn a_call_that_may_write_a_texture_ends_what_twins_hold_alike() {
     assert!(!r.twins_equal() && r.twins().is_empty());
 }
 
+/// `LEONIDA_TWIN_READ_HOLD` (`super::super::twins`): a pair the title's barriers hold
+/// for reads lasts through the title's draws and dispatches, which end the pairs that
+/// are not held, and ends with those at every other call that may write a texture.
+#[test]
+fn a_held_pair_lasts_through_the_titles_draws_and_no_other_write() {
+    use crate::barriers::twins::TwinSync;
+    let whole = crate::barriers::WHOLE;
+    let pair = |depth: usize| TwinSync::for_copy(depth, depth + 1, whole, [1, 1, 1], false).unwrap();
+    let (held, other) = (pair(0x10), pair(0x20));
+    let names = |depth: usize| {
+        let resource = depth as *mut c_void;
+        Texture { sync: [1, 2], access: [3, 4], layout: [5, 6], resource, sub: whole, flags: 0 }
+    };
+    let objects = Objects::new();
+    let mock = MockList::new();
+    let r = mock.recorder(false);
+    // Both pairs equal, the first held or not.
+    let begin = |hold: bool| {
+        r.forget();
+        let mut twins = r.twins();
+        twins.record(held);
+        twins.record(other);
+        r.twins_are(&twins);
+        drop(twins);
+        if hold {
+            r.twins_hold(held);
+        }
+        assert!(r.twins_equal() && r.twins_held() == hold);
+        assert!(r.twins().covers(held) && r.twins().covers(other));
+    };
+    // A draw or dispatch of the title's, as `crate::draw` records each.
+    let titles = |n: u64| {
+        let held = r.twins_held();
+        let (signature, args): (ID3D12CommandSignature, ID3D12Resource) = (objects.get(0), objects.get(1));
+        // SAFETY: the mock's.
+        unsafe {
+            match n {
+                0 => r.DrawInstanced(3, 1, 0, 0),
+                1 => r.DrawIndexedInstanced(3, 1, 0, 0, 0),
+                2 => r.Dispatch(1, 1, 1),
+                3 => r.DispatchMesh(1, 1, 1),
+                _ => r.ExecuteIndirect(&signature, 1, &args, 0, None, 0),
+            }
+        }
+        if held {
+            r.twins_held_on();
+        }
+    };
+    for n in 0..5 {
+        begin(true);
+        titles(n);
+        titles(4 - n);
+        assert!(r.twins_held() && !r.twins_equal(), "{n}");
+        assert!(r.twins().covers(held) && !r.twins().covers(other), "{n}");
+        // Not held, it ends there as the other does.
+        begin(false);
+        titles(n);
+        assert!(!r.twins_held() && !r.twins_equal() && r.twins().is_empty(), "{n}");
+    }
+    // Any other call that may write a texture ends it, however it is made.
+    let mut d = Draw(0x2545_f491_4f6c_dd1d);
+    let (mut kept, mut ended) = (0, 0);
+    for _ in 0..20_000 {
+        begin(true);
+        titles(d.below(5));
+        mock.taken();
+        call(&r, &objects, &mut d);
+        let made: Vec<String> = mock
+            .taken()
+            .iter()
+            .map(|c| String::from_utf8_lossy(c.split(|&b| b == 0).next().unwrap_or_default()).into_owned())
+            .collect();
+        let state = |n: &String| {
+            ["Set", "IASet", "RSSet", "OMSet", "BeginEvent", "EndEvent", "Barrier"].iter().any(|s| n.starts_with(s))
+        };
+        let query = |n: &String| n.contains("Query");
+        if made.iter().any(|n| !state(n) && !query(n)) {
+            assert!(!r.twins_held() && r.twins().is_empty(), "{made:?}");
+            ended += 1;
+        } else if made.iter().all(state) {
+            assert!(r.twins_held() && r.twins().covers(held) && !r.twins().covers(other), "{made:?}");
+            kept += 1;
+        }
+    }
+    assert!(kept > 5_000 && ended > 5_000, "{kept} kept, {ended} ended");
+    begin(true);
+    let _: &ID3D12GraphicsCommandList = &r;
+    assert!(!r.twins_held() && r.twins().is_empty());
+    // A barrier of the title's that names the depth texture lets go of it: equal still, as
+    // the other is, until the next draw.
+    begin(true);
+    r.named(&[names(0x20), names(0x99), names(0x11)]);
+    assert!(r.twins_held());
+    r.named(&[names(0x99), names(0x10)]);
+    assert!(!r.twins_held() && r.twins_equal() && r.twins().covers(held) && r.twins().covers(other));
+    titles(0);
+    assert!(!r.twins_equal() && r.twins().is_empty());
+    // Let go of behind a draw, it alone is equal.
+    begin(true);
+    titles(1);
+    r.named(&[names(0x10)]);
+    assert!(!r.twins_held() && r.twins_equal() && r.twins().covers(held) && !r.twins().covers(other));
+    titles(1);
+    assert!(r.twins().is_empty());
+    // A barrier that leaves any texture with nothing known in it ends it.
+    for (layout, flags) in [([LAYOUT_UNDEFINED, 5], 0), ([5, LAYOUT_UNDEFINED], 0), ([5, 6], 1)] {
+        begin(true);
+        r.barrier(&[], &[Texture { layout, flags, ..names(0x99) }]);
+        assert!(!r.twins_held() && r.twins().is_empty(), "{layout:?} {flags}");
+    }
+    // A command of the title's that writes either texture ends that pair, and no other.
+    for raw in [0x10, 0x11] {
+        begin(true);
+        r.texture_written(raw);
+        assert!(!r.twins_held() && r.twins_equal() && !r.twins().covers(held) && r.twins().covers(other));
+        begin(true);
+        titles(2);
+        r.texture_written(0x20);
+        assert!(r.twins_held() && r.twins().covers(held));
+        r.texture_written(raw);
+        assert!(!r.twins_held() && !r.twins_equal() && r.twins().is_empty());
+    }
+    // What writes no texture keeps it. Let go of by hand (a shader of ours follows), it is
+    // not held again: not by a barrier nothing looked at, not by the pairs being told.
+    begin(true);
+    // SAFETY: the mock's.
+    r.keeping(|| unsafe { r.CopyBufferRegion(&objects.get(0), 0, &objects.get(1), 0, 64) });
+    assert!(r.twins_held() && r.twins_equal());
+    r.twins_let_go();
+    assert!(!r.twins_held() && r.twins_equal());
+    r.named(&[names(0x99)]);
+    let twins = r.twins();
+    r.twins_are(&twins);
+    drop(twins);
+    assert!(!r.twins_held() && r.twins().covers(held));
+    titles(0);
+    assert!(r.twins().is_empty());
+    // A pair made equal behind a draw stands beside the held one.
+    begin(true);
+    titles(0);
+    let mut twins = r.twins();
+    assert!(!twins.covers(other));
+    twins.record(other);
+    r.twins_are(&twins);
+    drop(twins);
+    assert!(r.twins_held() && r.twins_equal() && r.twins().covers(held) && r.twins().covers(other));
+    // Nothing is held where the pair is not equal, or is so beyond what the barrier names.
+    r.forget();
+    r.twins_hold(held);
+    assert!(!r.twins_held() && r.twins().is_empty());
+    let mut twins = r.twins();
+    twins.record(other);
+    r.twins_are(&twins);
+    drop(twins);
+    r.twins_hold(held);
+    assert!(!r.twins_held() && r.twins_equal());
+    // A new recording knows nothing of the last.
+    begin(true);
+    titles(0);
+    r.forget();
+    assert!(!r.twins_held() && !r.twins_equal() && r.twins().is_empty());
+}
+
 /// Until the clear the noted calls hold what they name: the card may run the
 /// list.
 #[test]

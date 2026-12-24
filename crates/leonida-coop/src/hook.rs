@@ -4901,11 +4901,9 @@ fn call_damage_proof(base: u64, rvas: &RvaTable, entity: u64, enable: bool) -> u
         if enable {
             return set_harm(base, rvas, entity, harms, true);
         }
+        // (What still waits to be turned on is not to be: there is no part to turn it off in.)
+        is_done_now(rvas, entity, Later::Harm { bits: harms, on: false });
         let comp = {
-            if ANY_DONE_LATER.load(Ordering::Acquire) && matches!(when(base, rvas, entity), When::Later) {
-                do_later(rvas, entity, Later::Harm { bits: harms, on: false });
-                return 0;
-            }
             let Some(ent_id) = trainer::safe_read::<u32>((entity + rvas.ped_entity_id) as usize)
             else {
                 return 0;
@@ -19937,23 +19935,13 @@ fn stash_authentic_protag_ped(
     if read_ped_vehicle_ptr(base, rvas, orig_ped).is_some() {
         detach_ped_from_vehicle(base, rvas, orig_ped);
     }
-    if rvas.fn_set_entity_collision != 0 {
-        let set_col: extern "system" fn(u64, u8, u8, u8) =
-            unsafe { std::mem::transmute((base + rvas.fn_set_entity_collision) as usize) };
-        set_col(orig_ped, 0, 1, 1);
-    }
+    apply_entity_collision_native(base, rvas, orig_ped, false); // Leonida: (`leonida_whole.rs`).
     if rvas.fn_phys_freeze != 0 {
         let freeze: extern "system" fn(u64) =
             unsafe { std::mem::transmute((base + rvas.fn_phys_freeze) as usize) };
         freeze(orig_ped);
     }
-    if rvas.fn_entity_set_visible != 0
-        && let Some(sh) = get_entity_script_handle(base, rvas, orig_ped)
-    {
-        let set_vis: extern "system" fn(*const trainer::ScriptHandle, u8) =
-            unsafe { std::mem::transmute((base + rvas.fn_entity_set_visible) as usize) };
-        set_vis(&sh, 0);
-    }
+    apply_entity_visible_native(base, rvas, orig_ped, false); // Leonida: (`leonida_whole.rs`).
     call_damage_proof(base, rvas, orig_ped, true);
     let hover = [anchor_pos[0], anchor_pos[1], anchor_pos[2] + 45.0];
     let _ = teleport_entity_native(base, rvas, orig_ped, hover, None, true);
@@ -24282,27 +24270,6 @@ fn write_entity_matrix_3d_safe(
 }
 
 /// REAL native collision toggle (`fn_set_entity_collision` `0x020833e0`, fixing legacy freeze bug!).
-fn apply_entity_collision_native(base: u64, rvas: &RvaTable, ent: u64, enable: bool) {
-    if ent <= 0x10000 || rvas.fn_set_entity_collision == 0 {
-        return;
-    }
-    let set_col: extern "system" fn(u64, u8, u8, u8) =
-        unsafe { std::mem::transmute((base + rvas.fn_set_entity_collision) as usize) };
-    set_col(ent, u8::from(enable), 1, 1);
-}
-
-fn apply_entity_visible_native(base: u64, rvas: &RvaTable, ent: u64, visible: bool) {
-    // Leonida: no wagon the title cannot follow to the first of its train (`leonida_removal.rs`).
-    if ent <= 0x10000 || rvas.fn_entity_set_visible == 0 || !sight_can_change(base, rvas, ent) {
-        return;
-    }
-    if let Some(sh) = get_entity_script_handle(base, rvas, ent) {
-        let set_vis: extern "system" fn(*const trainer::ScriptHandle, u8) =
-            unsafe { std::mem::transmute((base + rvas.fn_entity_set_visible) as usize) };
-        set_vis(&sh, u8::from(visible));
-    }
-}
-
 fn apply_entity_fireproof_native(base: u64, rvas: &RvaTable, ent: u64, fireproof: bool) {
     if ent <= 0x10000 || rvas.fn_set_damage_proof_comp_flag == 0 {
         return;
@@ -24312,6 +24279,7 @@ fn apply_entity_fireproof_native(base: u64, rvas: &RvaTable, ent: u64, fireproof
         set_harm(base, rvas, ent, 1 << 1, true);
         return;
     }
+    is_done_now(rvas, ent, Later::Harm { bits: 1 << 1, on: false });
     let comp = if rvas.fn_get_damage_proof_comp != 0
         && let Some(eid) = trainer::safe_read::<u32>((ent + rvas.ped_entity_id) as usize)
         && eid != 0
@@ -29065,12 +29033,7 @@ fn apply_ghost_preview_vehicle(base: u64, rvas: &RvaTable, veh: u64, hash64: u64
         let _ = teleport_entity_native(base, rvas, veh, hover_pos, Some((rot_right, rot_fwd)), true);
     }
     // 2. Disable collision while keeping physics transform handle (`keep_physics = 1`) so per-tick spins update cleanly!
-    if rvas.fn_set_entity_collision != 0 {
-        // SAFETY: verified 4-arg `CEntity::SetCollision(entity, toggle=0, keep_physics=1, record=1)`.
-        let set_col: extern "system" fn(u64, u8, u8, u8) =
-            unsafe { std::mem::transmute((base + rvas.fn_set_entity_collision) as usize) };
-        set_col(veh, 0, 1, 1);
-    }
+    apply_entity_collision_native(base, rvas, veh, false); // Leonida: (`leonida_whole.rs`).
     // 3. Freeze physics so it hovers cleanly without dropping.
     if rvas.fn_phys_freeze != 0 {
         let freeze: extern "system" fn(u64) =
@@ -39854,7 +39817,7 @@ fn drive_world_sync_npc_locomotion(
     // `v4.2.7` Swimming NPC Anti-Lag Guard: never spam ground-nav `TASK_GO_STRAIGHT_TO_COORD` in water!
     if read_ped_swimming_active(base, rvas, ped_ptr) {
         if let Ok(mut loco) = COOP_WS_NPC_LOCO_STATE.try_lock()
-            && let Some(entry) = loco.iter_mut().find(|e| e.peer_id == net_id)
+            && let Some(entry) = stride_of(&mut loco, net_id) // Leonida: (`leonida_strides.rs`).
             && entry.was_moving
         {
             entry.was_moving = false;
@@ -39880,11 +39843,7 @@ fn drive_world_sync_npc_locomotion(
     let (prev_tier, was_moving) = COOP_WS_NPC_LOCO_STATE
         .try_lock()
         .ok()
-        .and_then(|v| {
-            v.iter()
-                .find(|e| e.peer_id == net_id)
-                .map(|e| (e.last_blend_tier, e.was_moving))
-        })
+        .and_then(|mut v| stride_of(&mut v, net_id).map(|e| (e.last_blend_tier, e.was_moving))) // Leonida.
         .unwrap_or((0, false));
     let (desired_blend, blend_tier) =
         quantize_coop_ped_move_blend(0, horiz_speed, dist, false, false, prev_tier);
@@ -39916,7 +39875,7 @@ fn drive_world_sync_npc_locomotion(
         let mut should_issue = false;
         let mut tier_changed = false;
         if let Ok(mut loco) = COOP_WS_NPC_LOCO_STATE.try_lock() {
-            if let Some(entry) = loco.iter_mut().find(|e| e.peer_id == net_id) {
+            if let Some(entry) = stride_of(&mut loco, net_id) { // Leonida.
                 let ped_to_goal_d2 = (entry.goal_pos[0] - cur_pos[0]).powi(2)
                     + (entry.goal_pos[1] - cur_pos[1]).powi(2);
                 let elapsed_ms = now_inst.saturating_duration_since(entry.last_dispatch).as_millis() as u64;
@@ -39936,10 +39895,7 @@ fn drive_world_sync_npc_locomotion(
                     should_issue = true;
                 }
             } else {
-                if loco.len() >= 96 {
-                    loco.remove(0);
-                }
-                loco.push(CoopPeerLocoEntry {
+                keep_stride(&mut loco, CoopPeerLocoEntry { // Leonida: there was room for 96 of them.
                     peer_id: net_id,
                     goal_pos: lead_pos,
                     last_dispatch: now_inst,
@@ -40024,7 +39980,7 @@ fn drive_world_sync_npc_locomotion(
         return true;
     }
     if let Ok(mut loco) = COOP_WS_NPC_LOCO_STATE.try_lock()
-        && let Some(entry) = loco.iter_mut().find(|e| e.peer_id == net_id)
+        && let Some(entry) = stride_of(&mut loco, net_id) // Leonida.
         && entry.was_moving
     {
         entry.was_moving = false;
@@ -41013,7 +40969,10 @@ fn spawn_coop_peer_ped_ex(
     } else {
         0
     };
-    let (mp_comp, applied_oh) = if ped_has_metaped(base, rvas, new_ped) {
+    // Leonida: one of the host's whose outfit has no key keeps the one it was made in until the host's is put together
+    // (`leonida_clothes.rs`): another one was drawn by chance here.
+    let as_made = is_world_sync && preferred_outfit_hash == 0 && keeps_what_they_have(base, rvas, new_ped);
+    let (mp_comp, applied_oh) = if !as_made && ped_has_metaped(base, rvas, new_ped) {
         apply_metaped_outfit_for_ped(base, rvas, new_ped, preferred_oh)
     } else {
         (0, 0)
@@ -47137,6 +47096,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         step_far_streets(base, rvas, pos, &not);
         step_what_they_look_like(base, rvas, pos); // Leonida: and whom a guest has to do with (`leonida_dress.rs`).
         say_who_rides(base, rvas, pos, &not, ped);
+        say_what_they_do(base, rvas);
         look_for_a_friends_shock(base, rvas, &peer_exclusions, pos, now_mono_ms);
     }
     if crate::coop::is_world_sync_authority()
@@ -47669,6 +47629,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         keep_what_is_named(&mut ws, now_ws);
         keep_the_pinned(&mut ws, now_ws, now_mono_ms);
         dress_the_hosts_cars(base, rvas, &ws, pos, [local_veh, last_local_veh_opt.map_or(0, |(p, _)| p)]);
+        clothe_the_hosts_people(base, rvas, &mut ws, pos); // (`leonida_clothes.rs`)
+        occupy_the_hosts_people(base, rvas, &ws, pos); // (`leonida_busy.rs`)
     }
     if let Some(ents) = actions.world_sync_entities {
         let mut stale_ptrs: Vec<u64> = Vec::new();
@@ -47677,21 +47639,15 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             // Pass 1: Update already-tracked slots FIRST (preserving live entities & resetting slots
             // whose `model_hash` changed so Guest respawns the true model!).
             let mut new_incoming: Vec<&crate::coop::WorldSyncEntity> = Vec::new();
+            let place = where_they_are(&ws); // Leonida: (`leonida_numbers.rs`).
             for e in &ents {
-                if let Ok(mut jslots) = COOP_WS_JITTER_SLOTS.try_lock() {
-                    if let Some(je) = jslots.iter_mut().find(|x| x.0 == e.is_veh && x.1 == e.net_id) {
-                        je.2.hear(now_ws_ms32, streets_age_ms, e.pos, e.vel, e.heading_deg);
-                    } else if jslots.len() < max_ws_slots.saturating_mul(2).max(64) {
-                        let mut js = crate::coop::StreetWay::new();
-                        js.hear(now_ws_ms32, streets_age_ms, e.pos, e.vel, e.heading_deg);
-                        jslots.push((e.is_veh, e.net_id, js));
-                    }
+                if let Ok(mut jslots) = COOP_WS_JITTER_SLOTS.try_lock()
+                    && let Some(way) = way_of(&mut jslots, (e.is_veh, e.net_id), max_ws_slots.saturating_mul(2).max(64))
+                {
+                    way.hear(now_ws_ms32, streets_age_ms, e.pos, e.vel, e.heading_deg);
                 }
                 let is_mission_ent = (e.flags & crate::coop::WORLD_ENT_FLAG_MISSION) != 0;
-                if let Some(slot) = ws
-                    .iter_mut()
-                    .find(|s| s.is_veh == e.is_veh && s.net_id == e.net_id)
-                {
+                if let Some(slot) = place.get(&(e.is_veh, e.net_id)).and_then(|i| ws.get_mut(*i)) {
                     let rx_dt_s = now_ws.saturating_duration_since(slot.last_rx_instant).as_secs_f32();
                     let disp_horiz = (e.pos[0] - slot.target_pos[0]).hypot(e.pos[1] - slot.target_pos[1]);
                     slot.last_disp_speed = if rx_dt_s >= 0.016 && rx_dt_s <= 1.2 {
@@ -48232,6 +48188,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     if ent_ptr > 0x10000 {
                         host_thing_made(false, slot.net_id);
                         slot.ent_ptr = ent_ptr;
+                        waits_for_their_clothes(base, rvas, slot, pos); // Leonida: (`leonida_clothes.rs`).
                         slot.spawned_at_tick = tick;
                         slot.last_hp = read_ped_health(base, rvas, ent_ptr)
                             .map(|(h, _)| h)
@@ -48569,10 +48526,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     crate::coop::leonida_street_body_is(slot.net_id, at, flies); // For the log.
                 }
                 let jitter_sample = COOP_WS_JITTER_SLOTS.try_lock().ok().filter(|_| path.is_none()).and_then(|mut jslots| {
-                    jslots
-                        .iter_mut()
-                        .find(|x| x.0 == slot.is_veh && x.1 == slot.net_id)
-                        .and_then(|x| x.2.look(now_ws_ms32))
+                    way_known(&mut jslots, (slot.is_veh, slot.net_id)).and_then(|way| way.look(now_ws_ms32)) // Leonida.
                 });
                 let (pred_pos, pred_hdg, pred_vel) = if let Some(is) = path {
                     (is.pos, is.yaw_deg, is.vel)
@@ -48808,8 +48762,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     // `v4.1.5` (#1606 #3): Drive moving world-sync NPCs through real animated
                     // `TASK_GO_STRAIGHT_TO_COORD` via isolated `COOP_WS_NPC_LOCO_STATE`!
                     apply_coop_ped_clone_reset_flags(base, rvas, slot.ent_ptr);
-                    if makes_a_move(slot.ent_ptr, now_mono_ms) {
-                        continue; // Leonida: in the middle of a fight.
+                    if makes_a_move(slot.ent_ptr, now_mono_ms) || is_busy_here(slot.ent_ptr) {
+                        continue; // Leonida: in the middle of a fight, or at something where they stand.
                     }
                     if !drive_world_sync_npc_locomotion(
                         base,
@@ -54058,18 +54012,8 @@ fn step_guest_local_partner_suppression(
         if read_ped_vehicle_ptr(base, rvas, pp).is_some() {
             detach_ped_from_vehicle(base, rvas, pp);
         }
-        if rvas.fn_entity_set_visible != 0
-            && let Some(sh) = get_entity_script_handle(base, rvas, pp)
-        {
-            let set_vis: extern "system" fn(*const trainer::ScriptHandle, u8) =
-                unsafe { std::mem::transmute((base + rvas.fn_entity_set_visible) as usize) };
-            set_vis(&sh, 0);
-        }
-        if rvas.fn_set_entity_collision != 0 {
-            let set_col: extern "system" fn(u64, u8, u8, u8) =
-                unsafe { std::mem::transmute((base + rvas.fn_set_entity_collision) as usize) };
-            set_col(pp, 0, 1, 1);
-        }
+        apply_entity_visible_native(base, rvas, pp, false); // Leonida: (`leonida_whole.rs`).
+        apply_entity_collision_native(base, rvas, pp, false); // Leonida: (`leonida_whole.rs`).
         if rvas.fn_phys_freeze != 0 {
             let frz: extern "system" fn(u64) =
                 unsafe { std::mem::transmute((base + rvas.fn_phys_freeze) as usize) };
@@ -54117,18 +54061,8 @@ fn restore_guest_suppressed_partner_ped(base: u64, rvas: &RvaTable, local_ped: u
             unsafe { std::mem::transmute((base + rvas.fn_phys_unfreeze) as usize) };
         unfrz(eff_pp);
     }
-    if rvas.fn_set_entity_collision != 0 {
-        let set_col: extern "system" fn(u64, u8, u8, u8) =
-            unsafe { std::mem::transmute((base + rvas.fn_set_entity_collision) as usize) };
-        set_col(eff_pp, 1, 1, 1);
-    }
-    if rvas.fn_entity_set_visible != 0
-        && let Some(sh) = get_entity_script_handle(base, rvas, eff_pp)
-    {
-        let set_vis: extern "system" fn(*const trainer::ScriptHandle, u8) =
-            unsafe { std::mem::transmute((base + rvas.fn_entity_set_visible) as usize) };
-        set_vis(&sh, 1);
-    }
+    apply_entity_collision_native(base, rvas, eff_pp, true); // Leonida: (`leonida_whole.rs`).
+    apply_entity_visible_native(base, rvas, eff_pp, true); // Leonida: (`leonida_whole.rs`).
     restore_story_partner_buddy_ai(base, rvas, eff_pp, saved);
     call_damage_proof(base, rvas, eff_pp, false);
     if local_ped > 0x10000
@@ -56193,13 +56127,7 @@ fn apply_guest_mission_objects(
             }
             if slot.last_flags != o.flags {
                 let inv = (o.flags & crate::coop::MISSION_OBJ_FLAG_INVISIBLE) != 0;
-                if rvas.fn_entity_set_visible != 0
-                    && let Some(sh) = get_entity_script_handle(base, rvas, slot.ent_ptr)
-                {
-                    let set_vis: extern "system" fn(*const trainer::ScriptHandle, u8) =
-                        unsafe { std::mem::transmute((base + rvas.fn_entity_set_visible) as usize) };
-                    set_vis(&sh, u8::from(!inv));
-                }
+                apply_entity_visible_native(base, rvas, slot.ent_ptr, !inv); // Leonida: (`leonida_whole.rs`).
                 slot.last_flags = o.flags;
             }
         }
@@ -57291,6 +57219,10 @@ include!("../leonida_pinned.rs");
 include!("../leonida_dress.rs");
 include!("../leonida_taken.rs");
 include!("../leonida_wears.rs");
+include!("../leonida_clothes.rs");
+include!("../leonida_busy.rs");
+include!("../leonida_strides.rs");
+include!("../leonida_numbers.rs");
 #[cfg(test)]
 include!("../leonida_fake_title.rs");
 include!("../leonida_fake_fires.rs");

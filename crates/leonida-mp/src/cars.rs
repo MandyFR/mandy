@@ -161,23 +161,43 @@ impl CarsPacket {
 const ASKS_HEAD: usize = 13;
 pub const ASKS_MOST: usize = 120;
 
-/// The vehicles of the host's whose looks a guest has not heard; or none now and then, so that the host knows that this
-/// guest's game has a use for them still.
+/// What a guest has not heard how it looks: a vehicle of the host's or somebody on foot, by the number; or who rides in that
+/// vehicle at a seat, 0 for the wheel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct LookOf {
+    pub net_id: u32,
+    pub seat: Option<u8>,
+}
+
+impl LookOf {
+    const BYTES: usize = 5;
+
+    /// The vehicle, or the one on foot, of that number.
+    pub fn itself(net_id: u32) -> Self {
+        Self { net_id, seat: None }
+    }
+}
+
+/// All of that ([`CarsPacket`], [`clothes`](crate::clothes)); or nothing now and then, so that the host knows that this
+/// guest's game has a use for it still.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AsksPacket {
     pub peer_id: u32,
-    pub net_ids: Vec<u32>,
+    pub all: Vec<LookOf>,
 }
 
 impl AsksPacket {
     pub fn encode(&self) -> Vec<u8> {
-        let net_ids = &self.net_ids[..self.net_ids.len().min(ASKS_MOST)];
-        let mut w = WireWriter::with_capacity(ASKS_HEAD + 4 * net_ids.len());
+        let all = &self.all[..self.all.len().min(ASKS_MOST)];
+        let mut w = WireWriter::with_capacity(ASKS_HEAD + LookOf::BYTES * all.len());
         w.write_bytes(&COOP_MAGIC);
         w.write_bytes(&[COOP_PROTO_VER, PKT_ASKS, MARK, VERSION]);
         w.write_u32(self.peer_id);
-        w.write_u8(net_ids.len() as u8);
-        net_ids.iter().for_each(|id| w.write_u32(*id));
+        w.write_u8(all.len() as u8);
+        for one in all {
+            w.write_u32(one.net_id);
+            w.write_u8(one.seat.map_or(0, |seat| seat.saturating_add(1)));
+        }
         w.into_vec()
     }
 
@@ -187,11 +207,12 @@ impl AsksPacket {
         }
         let mut r = WireReader::new(&buf[8..]);
         let (peer_id, count) = (r.read_u32()?, usize::from(r.read_u8()?));
-        if peer_id == 0 || count > ASKS_MOST || buf.len() != ASKS_HEAD + 4 * count {
+        if peer_id == 0 || count > ASKS_MOST || buf.len() != ASKS_HEAD + LookOf::BYTES * count {
             return None;
         }
-        let net_ids = (0..count).map(|_| r.read_u32()).collect::<Option<Vec<u32>>>()?;
-        Some(Self { peer_id, net_ids })
+        let one = |_| Some(LookOf { net_id: r.read_u32()?, seat: r.read_u8()?.checked_sub(1) });
+        let all = (0..count).map(one).collect::<Option<Vec<LookOf>>>()?;
+        Some(Self { peer_id, all })
     }
 }
 
@@ -242,14 +263,14 @@ mod tests {
     #[test]
     fn what_is_asked_for_is_read_as_it_was_written() {
         for n in [0, 1, ASKS_MOST as u32] {
-            let one = AsksPacket { peer_id: 9, net_ids: (100..100 + n).collect() };
+            let one = AsksPacket { peer_id: 9, all: (100..100 + n).map(|i| LookOf { net_id: i, seat: (i as u8 % 9).checked_sub(1) }).collect() };
             let bytes = one.encode();
             assert!(bytes.len() + leonida_invite::SEALING <= MAX_RELAY_INNER_PAYLOAD);
             assert_eq!(AsksPacket::decode(&bytes), Some(one));
             (0..bytes.len()).for_each(|n| assert_eq!(AsksPacket::decode(&bytes[..n]), None));
         }
-        let many = AsksPacket { peer_id: 9, net_ids: alloc::vec![5; 400] };
-        assert_eq!(AsksPacket::decode(&many.encode()).map(|p| p.net_ids.len()), Some(ASKS_MOST));
+        let many = AsksPacket { peer_id: 9, all: alloc::vec![LookOf::itself(5); 400] };
+        assert_eq!(AsksPacket::decode(&many.encode()).map(|p| p.all.len()), Some(ASKS_MOST));
         assert_eq!(AsksPacket::decode(&AsksPacket::default().encode()), None);
     }
 }
