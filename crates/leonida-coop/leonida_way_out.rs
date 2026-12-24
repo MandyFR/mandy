@@ -337,6 +337,36 @@ mod leonida_way_out_tests {
         assert!(!t.live(car) && !t.live(driver));
     }
 
+    /// To seat somebody, or have them cry out, the title makes them a part, by another of theirs that it does not look for:
+    /// it is asked for nobody who has lost that one.
+    #[test]
+    fn the_title_makes_a_part_for_nobody_who_comes_apart() {
+        static MADE: AtomicU32 = AtomicU32::new(0);
+        extern "system" fn makes_one(_ped: u64) -> u64 {
+            MADE.fetch_add(1, Ordering::SeqCst);
+            0
+        }
+        extern "system" fn nothing(_: u64) {}
+        let mut t = title();
+        let of = |f: *const ()| f as u64 - BASE;
+        t.table.fn_get_ped_seat_warp_comp = of(makes_one as *const ());
+        t.table.fn_warp_ped_into_vehicle = of(nothing as *const ());
+        t.table.fn_get_ped_pain_comp = of(makes_one as *const ());
+        t.table.fn_pain_params_init = of(nothing as *const ());
+        t.table.fn_play_pain_direct = of(nothing as *const ());
+        let [ped, car] = [Kind::Ped, Kind::Vehicle].map(|kind| t.make(kind, [100.0, 100.0, 20.0]));
+        let asks = |what: &dyn Fn()| {
+            MADE.store(0, Ordering::SeqCst);
+            what();
+            MADE.load(Ordering::SeqCst)
+        };
+        let seats = || _ = warp_any_ped_into_vehicle(BASE, &t.table, ped, car, 0);
+        let cries = || _ = play_ped_pain_real(BASE, &t.table, ped, 4);
+        assert_eq!((asks(&seats), asks(&cries)), (1, 1), "one who is whole");
+        fake_title::take_parts(ped);
+        assert_eq!((asks(&seats), asks(&cries)), (0, 0));
+    }
+
     /// `LEONIDA_TITLE_EXE`: the title's own program, which is only read. Its call that makes the part looks it up first, by
     /// the very look-up that is asked here.
     #[test]
