@@ -13,6 +13,7 @@
 //! hold: a launcher that knows no note (2.1.4) may have updated the folder since, and its work is not undone.
 
 use std::{
+    cell::Cell,
     fs::{self, File},
     io::{self, Write},
     path::{Component, Path, PathBuf},
@@ -28,6 +29,8 @@ pub const NOTE: &str = "mandy-update.json";
 /// An antivirus opens a file just written, for a moment.
 const TRIES: u32 = 15;
 const PAUSE: Duration = Duration::from_millis(200);
+/// How many of these a refusal is given before the launcher's name goes missing for a moment.
+const ONE_STEP_TRIES: u32 = 5;
 
 #[derive(Debug, Deserialize, Serialize)]
 struct Entry {
@@ -170,14 +173,21 @@ impl<'a> Swap<'a> {
         if self.entries[n].old.is_none() {
             return rename(&new, &at);
         }
+        let refused = Cell::new(0);
         patiently(|| {
             // Windows replaces a program that runs (the launcher itself) only where its file has another name too.
             // `ReplaceFileW` takes two steps: between them the name is missing.
             if fs::hard_link(&at, &old).is_ok() {
                 let Err(error) = fs::rename(&new, &at) else { return Ok(()) };
                 fs::remove_file(&old)?;
-                // The new one is being read, by an antivirus for instance: once more.
-                if error.raw_os_error() == Some(32) {
+                // One of the two is being read, by an antivirus for instance: once more. A refusal alone (5) is that too, or a
+                // file that stays held or is read-only: it is not waited for to the end, nor at all when it is read-only.
+                let again = match error.raw_os_error() {
+                    Some(32) => true,
+                    Some(5) => refused.replace(refused.get() + 1) < ONE_STEP_TRIES && !read_only(&at),
+                    _ => false,
+                };
+                if again {
                     return Err(error);
                 }
             }
@@ -259,6 +269,10 @@ fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut file = File::create(path)?;
     file.write_all(bytes)?;
     file.sync_all()
+}
+
+fn read_only(file: &Path) -> bool {
+    fs::metadata(file).is_ok_and(|meta| meta.permissions().readonly())
 }
 
 fn rename(from: &Path, to: &Path) -> io::Result<()> {
@@ -395,9 +409,9 @@ mod tests {
         let over = AtomicBool::new(false);
         let missing = std::thread::scope(|scope| {
             let looks = scope.spawn(|| {
-                let mut missing = 0;
+                let mut missing = Vec::new();
                 while !over.load(Ordering::Relaxed) {
-                    missing += u32::from(fs::metadata(&launcher).is_err());
+                    missing.extend(fs::metadata(&launcher).err().map(|error| error.to_string()));
                 }
                 missing
             });
@@ -414,7 +428,7 @@ mod tests {
         });
         runs.kill().unwrap();
         runs.wait().unwrap();
-        assert_eq!(missing, 0);
+        assert!(missing.is_empty(), "{} times: {missing:?}", missing.len());
         assert_eq!(fs::read(&launcher).unwrap(), b"version 19");
     }
 
@@ -459,6 +473,23 @@ mod tests {
             assert_eq!(all(dir.path()), before, "{note}");
             assert!(file.is_file());
         }
+    }
+
+    /// Refused for good in one step, so not waited for: a copy of a CD or a zip can have every file like that.
+    #[cfg(windows)]
+    #[test]
+    fn a_read_only_file_is_replaced_without_a_wait() {
+        let dir = install();
+        let file = dir.path().join("leonida.exe");
+        let mut rights = fs::metadata(&file).unwrap().permissions();
+        rights.set_readonly(true);
+        fs::set_permissions(&file, rights).unwrap();
+        let start = std::time::Instant::now();
+        let swap = Swap::begin(dir.path(), &update()).unwrap();
+        swap.stage(&update(), &mut |_, _| {}).unwrap();
+        swap.place(0).unwrap();
+        assert!(start.elapsed() < PAUSE * ONE_STEP_TRIES, "{:?}", start.elapsed());
+        assert_eq!(fs::read(&file).unwrap(), b"new leonida.exe");
     }
 
     /// A file held open by another program: those before it are put back, and it is named.
