@@ -692,11 +692,15 @@ for a round trip first. The game uses Menyoo's public relays.
 Nothing in a session writes a save by itself, but the game goes on saving as usual, and what happened stays: joining
 moves you next to the host, and what you spend, lose or do counts. So before each session the saves are copied to
 `online\saves-<date>` beside `settings.ini`, unless they are byte for byte those of the newest copy. The first copy of
-each of the last seven days with one is kept, the save from before that day's sessions, and the five newest: twelve at
-the most, each as large as the `saves` folder (about 0.3 MB for one autosave). A folder there whose name ends in `.new` is
-a copy being made or taken away, and is not to be used. If the copy fails, the session does not start; an antivirus that
-looks at it is waited for, for 8 seconds. If there is no save to copy yet, the session starts and F1 says that there is no
-copy. To go back: close the game, and put the content of that folder in place of the `saves` folder beside `settings.ini`.
+each of the last seven days with one is kept, the save from before that day's sessions, the last one of each, which stands
+for the next day when nothing was saved in between, and the five newest: eighteen at the most, each as large as the `saves`
+folder (about 0.3 MB for one autosave). If the copy fails, the session does not start; an antivirus that looks at it is
+waited for, for 8 seconds. If there is no save to copy yet, the session starts and F1 says that there is no copy.
+
+To go back, close the game. The launcher does the rest: *PC Setup*, *Import saves*, where these copies are listed as « Before
+an online game » with their date; the saves there are kept aside. By hand: put the content of that folder in place of the
+`saves` folder beside `settings.ini`. A folder whose name ends in `.new` is a copy being made or taken away, and is not to be
+used.
 
 What you accept is yours and is saved: a weapon, money (20 000 $ at most on you, the game's own limit), health. So are the
 kills and the damage of what you do together, and where you are when you are brought somewhere. The others' vehicles and
