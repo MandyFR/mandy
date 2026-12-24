@@ -548,7 +548,7 @@ pub(crate) struct State {
     /// The card's address of each such chunk, and of the constants at each single slot made a raw
     /// view of them, with the bytes from there to their buffer's end.
     chunk_gpus: crate::host::FastMap<usize, u64>,
-    constant_places: crate::host::FastMap<u32, (u64, u64)>,
+    constant_places: crate::host::FastMap<u32, (u64, u64, u64)>,
     /// What [`leonida_shader::emit::USER_CONSTANT_ROWS`] reads in the stage being bound.
     constant_rows: u32,
     /// With `LEONIDA_PACKED_SHIFTS_CHECK`, the slots the lists written name ([`shiftcheck`]).
@@ -8176,11 +8176,21 @@ impl State {
                 None => None,
                 Some(w) if w & leonida_shader::emit::CONSTANTS_IN_HEAP != 0 => crate::heapfeed::card_place().map(|(gpu, len)| {
                     let offset = u64::from(w & !leonida_shader::emit::CONSTANTS_IN_HEAP) * 16;
-                    (gpu + offset, len.saturating_sub(offset))
+                    // (Those of the title's pool that end before the reads do are elsewhere already:
+                    // [`constend`].)
+                    (gpu + offset, len.saturating_sub(offset), u64::MAX)
                 }),
                 Some(w) => self.constant_places.get(&w).copied(),
             };
-            let (mut gpu, mut row) = place.and_then(|(gpu, room)| root_constants_at(gpu, room, of.end)).unwrap_or((zeros, 0));
+            // A view of them would end; a root view does not.
+            let place = match place {
+                Some((_, _, shown)) if shown < u64::from(of.end) => self
+                    .past_the_view(list, compute, (of.table, of.entry), (shown, of.end), &stage.shader.hash)
+                    .map(|gpu| (gpu, u64::from(of.end), u64::MAX))
+                    .or(place),
+                place => place,
+            };
+            let (mut gpu, mut row) = place.and_then(|(gpu, room, _)| root_constants_at(gpu, room, of.end)).unwrap_or((zeros, 0));
             // Rows named in the code: a copy on 256 bytes, as a replacement's constants get.
             if of.named && row != 0 {
                 gpu = self.view_constants(list, compute, of.table, u32::from(of.entry), Some(of.end)).unwrap_or(zeros);
@@ -8548,7 +8558,7 @@ impl State {
             if leonida_shader::emit::root_tables() {
                 // SAFETY: a live buffer.
                 let (gpu, width) = unsafe { (buffer.GetGPUVirtualAddress(), buffer.GetDesc().Width) };
-                state.constant_places.insert(index, (gpu + offset, width.saturating_sub(offset)));
+                state.constant_places.insert(index, (gpu + offset, width.saturating_sub(offset), len));
             }
             if leonida_shader::emit::constants_cbv_views() {
                 host.constants_at(index + 1, buffer, offset, size);
