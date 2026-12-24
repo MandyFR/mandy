@@ -271,6 +271,16 @@ fn give_to_do(base: u64, rvas: &RvaTable, calls: &ScenarioCalls, ped: u64, is: &
 }
 
 impl Occupations {
+    /// The host does not say any more what its people do: whoever is at something here gets up, and goes where the host has
+    /// them as before. Whether that was all.
+    fn all_end(&mut self, base: u64, rvas: &RvaTable) -> bool {
+        self.all.retain(|ped, one| still_stands(base, rvas, *ped, one.number));
+        let Some(calls) = ScenarioCalls::of(base, rvas) else { return true };
+        let all: Vec<u64> = self.all.keys().copied().collect();
+        all.into_iter().for_each(|ped| self.ends(base, rvas, &calls, ped, false));
+        self.all.is_empty()
+    }
+
     /// The one here stops, by itself or at once.
     fn ends(&mut self, base: u64, rvas: &RvaTable, calls: &ScenarioCalls, ped: u64, at_once: bool) {
         if let Some(one) = self.all.remove(&ped).filter(|one| person_is_all_there(base, rvas, ped, one.number)) {
@@ -349,11 +359,17 @@ impl Occupations {
 
 /// At each update of a guest's: the host's people here do what they do there.
 fn occupy_the_hosts_people(base: u64, rvas: &RvaTable, slots: &[CoopWorldSyncSlot], player: [f32; 3]) {
-    if !crate::coop::leonida_named_by_the_host() || !crate::coop::leonida_busy_is_told() {
+    let (now_ms, began) = (hook_monotonic_ms(), Instant::now());
+    let tells = crate::coop::leonida_named_by_the_host() && crate::coop::leonida_busy_is_told();
+    let mut all = OCCUPATIONS.lock().unwrap_or_else(|e| e.into_inner());
+    if !tells {
+        // (In a mission that is shared the host names nobody. Who sat stayed there for all of it: nobody is moved who is at
+        // something.)
+        if all.as_mut().is_some_and(|all| all.all_end(base, rvas)) {
+            *all = None;
+        }
         return;
     }
-    let (now_ms, began) = (hook_monotonic_ms(), Instant::now());
-    let mut all = OCCUPATIONS.lock().unwrap_or_else(|e| e.into_inner());
     let all = all.get_or_insert_default();
     all.turn = all.turn.wrapping_add(1);
     if all.turn % BUSY_TURN == 1 {
@@ -555,6 +571,25 @@ mod leonida_busy_tests {
         says(1, 0, 20.0);
         look(&t, &slots);
         assert!(!is_busy_here(ped) && DOES.lock().unwrap().is_empty());
+        over();
+    }
+
+    /// The host's list stops, as in a mission that is shared: who sat here gets up, and is walked about as before.
+    #[test]
+    fn when_the_hosts_list_stops_they_get_up() {
+        let t = street();
+        t.player(HERE);
+        let slots = [somebody(&t, 1, 10.0), somebody(&t, 2, 12.0)];
+        [(1, 10.0), (2, 12.0)].into_iter().for_each(|(id, away)| says(id, BENCH, away));
+        look(&t, &slots);
+        assert!(slots.iter().all(|s| is_busy_here(s.ent_ptr)));
+        crate::coop::leonida_the_hosts_streets_for_tests(false);
+        look(&t, &slots);
+        assert!(slots.iter().all(|s| !is_busy_here(s.ent_ptr)) && DOES.lock().unwrap().is_empty());
+        // It is back, and they sit again.
+        crate::coop::leonida_the_hosts_streets_for_tests(true);
+        look(&t, &slots);
+        assert!(slots.iter().all(|s| is_busy_here(s.ent_ptr)));
         over();
     }
 

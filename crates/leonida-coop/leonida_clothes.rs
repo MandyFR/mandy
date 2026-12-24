@@ -570,6 +570,13 @@ fn clothe_the_hosts_people(base: u64, rvas: &RvaTable, slots: &mut [CoopWorldSyn
     let mut all = CLOTHING.lock().unwrap_or_else(|e| e.into_inner());
     let tells = crate::coop::leonida_named_by_the_host() && crate::coop::leonida_clothes_are_told();
     if !tells || !others_are_dressed() || !has_metaped_composer_rvas(rvas) {
+        // (In a mission that is shared the host names nobody: of who goes meanwhile nothing is held either.)
+        if let Some(all) = all.as_mut() {
+            all.turn = all.turn.wrapping_add(1);
+            if all.turn % LOOKED_FOR_AT == 1 {
+                all.lets_go(base, rvas, |ped, one| !still_stands(base, rvas, ped, one.number));
+            }
+        }
         show_the_clothed(base, rvas, None, now_ms);
         return;
     }
@@ -934,6 +941,24 @@ mod leonida_clothes_tests {
         assert_eq!(trainer::safe_read::<u32>(at + RECIPE_OVER), Some(0));
         let recipe = all_at(at, 1, RECIPE_LONG).unwrap();
         assert_eq!(lists_in(&recipe, RECIPE_KEYS)[0].1.len(), 32);
+        over();
+    }
+
+    /// The host's list stops, as in a mission that is shared: nobody more is dressed, who is keeps it on, and of who goes
+    /// nothing is held.
+    #[test]
+    fn when_the_hosts_list_stops_nothing_is_held_of_who_goes() {
+        let t = street();
+        (1..=3).for_each(|id| crate::coop::leonida_clothes_for_tests(outfit(id, 5)));
+        let mut slots = [somebody(&t, 1, 40.0), somebody(&t, 2, 41.0)];
+        updates(&t, &mut slots, 12);
+        assert_eq!((DRESSED.lock().unwrap().len(), USED.lock().unwrap().len()), (2, 2));
+        crate::coop::leonida_the_hosts_streets_for_tests(false);
+        let mut slots = [slots[0].clone(), somebody(&t, 3, 42.0)];
+        fake_title::remove(slots[0].ent_ptr);
+        updates(&t, &mut slots, 12);
+        assert_eq!((DRESSED.lock().unwrap().len(), USED.lock().unwrap().len()), (2, 1));
+        assert!(fake_title::is_there_for_all(slots[1].ent_ptr)[1], "nobody is waited for");
         over();
     }
 
