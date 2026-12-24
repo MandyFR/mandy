@@ -8,6 +8,8 @@ use super::*;
 pub(in super::super) static TEST_SERIAL: Mutex<()> = Mutex::new(());
 /// The next decommit is refused.
 pub(in super::super) static FAIL_DECOMMIT: AtomicBool = AtomicBool::new(false);
+/// The most bytes of the arena the system commits: past it a commit is refused.
+pub(in super::super) static COMMIT_MOST: AtomicU64 = AtomicU64::new(u64::MAX);
 
 static TEST_TITLE_LOCK: AtomicBool = AtomicBool::new(false);
 static TEST_USED: AtomicU64 = AtomicU64::new(0);
@@ -92,6 +94,7 @@ impl Drop for TestArena {
     fn drop(&mut self) {
         use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
         FAIL_DECOMMIT.store(false, Relaxed);
+        COMMIT_MOST.store(u64::MAX, Relaxed);
         write_ends();
         let closed = state().take();
         if let Some(mut st) = closed {
@@ -195,6 +198,62 @@ impl Drop for WarmCapHooks {
         TEST_INSTALLED.store(u64::MAX, Relaxed);
         TEST_ARENA_KEEP.store(TEST_ARENA_KEEP_FROM_ENV, Relaxed);
     }
+}
+
+/// Windows has no pages left: what is kept goes back, tails of live blocks too, and the hand-out is tried again. It is
+/// refused, once, only where that is not enough or nothing was kept.
+#[test]
+fn a_hand_out_the_system_has_no_pages_for_gives_back_what_is_kept_and_asks_again() {
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let page = PAGE as u64;
+    let arena = TestArena::open(32, 32 * page);
+    let committed0 = COMMITTED.load(Relaxed);
+    let refused = || FRAME[REFUSED_ROOM].load(Relaxed);
+    let refused0 = refused();
+    let map = |pages: u64| single_virtual_map(pages * page);
+    // SAFETY: single-chunk maps in the test arena.
+    unsafe {
+        // Four pages kept, and no more to be had: two of another order come once those went.
+        let (mut four, mut two) = (map(4), map(2));
+        assert!(alloc_map(four.as_mut_ptr()));
+        free_map(four.as_mut_ptr());
+        COMMIT_MOST.store(committed0 + 4 * page, Relaxed);
+        assert!(alloc_map(two.as_mut_ptr()));
+        assert_eq!((COMMITTED.load(Relaxed), kept_bytes()), (committed0 + 2 * page, Some(0)));
+        free_map(two.as_mut_ptr());
+
+        // A kept block that must grow, and another kept beside it.
+        let (mut three, mut one) = (map(3), map(1));
+        assert!(alloc_map(three.as_mut_ptr()), "in the place of the two kept");
+        assert!(alloc_map(one.as_mut_ptr()));
+        free_map(three.as_mut_ptr());
+        free_map(one.as_mut_ptr());
+        assert_eq!(kept_bytes(), Some(4 * page));
+        assert!(alloc_map(four.as_mut_ptr()));
+        assert_eq!((COMMITTED.load(Relaxed), kept_bytes()), (committed0 + 4 * page, Some(0)));
+        free_map(four.as_mut_ptr());
+
+        // The tail of a live block goes too; the block keeps its own pages.
+        assert!(alloc_map(three.as_mut_ptr()));
+        std::ptr::write_bytes(map_dest(&three) as *mut u8, 0x5a, 3 * PAGE);
+        assert_eq!((state().as_ref().unwrap().tail_bytes, COMMITTED.load(Relaxed)), (page, committed0 + 4 * page));
+        assert!(alloc_map(one.as_mut_ptr()));
+        assert_eq!((state().as_ref().unwrap().tail_bytes, COMMITTED.load(Relaxed)), (0, committed0 + 4 * page));
+        assert_eq!((map_dest(&three) as *const u8).add(3 * PAGE - 1).read(), 0x5a);
+        assert_eq!(refused(), refused0, "none of these was refused");
+
+        // Nothing kept: refused at once, and nothing of the map stays.
+        assert!(!alloc_map(two.as_mut_ptr()));
+        assert_eq!((refused(), TEST_USED.load(Relaxed)), (refused0 + 1, 4 * page));
+        free_map(one.as_mut_ptr());
+        // One page kept, not enough: it goes, and the map is refused once.
+        assert!(!alloc_map(two.as_mut_ptr()));
+        assert_eq!((refused(), kept_bytes()), (refused0 + 2, Some(0)));
+        assert_eq!((COMMITTED.load(Relaxed), TEST_USED.load(Relaxed)), (committed0 + 3 * page, 3 * page));
+        free_map(three.as_mut_ptr());
+    }
+    drop(arena);
+    assert_eq!(COMMITTED.load(Relaxed), committed0);
 }
 
 /// Switched off, a block given back is on nobody's list: its pages go at once,

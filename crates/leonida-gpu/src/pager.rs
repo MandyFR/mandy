@@ -877,6 +877,10 @@ impl State {
         let _zone = leonida_tracy::zone_fine!("streamed: arena pages committed");
         let started = std::time::Instant::now();
         let (at, len) = (self.address(page), pages as usize * PAGE);
+        #[cfg(test)]
+        if COMMITTED.load(Relaxed) + len as u64 > keep::tests::COMMIT_MOST.load(Relaxed) {
+            return false;
+        }
         // SAFETY: inside the arena's reservation, which is ours.
         let done = unsafe { VirtualAlloc(at as *const _, len, MEM_COMMIT, PAGE_READWRITE) };
         add(SYSTEM_NS, started.elapsed().as_nanos() as u64);
@@ -885,7 +889,8 @@ impl State {
                 at = format_args!("{at:#x}"),
                 len = format_args!("{len:#x}"),
                 error = std::io::Error::last_os_error().to_string(),
-                "streamed memory: the host refused to commit pages of the arena; the hand-out is refused"
+                "streamed memory: the host refused to commit pages of the arena; the hand-out is tried again once the \
+                 pages kept for reuse went back, if there are any, and refused otherwise"
             );
             return false;
         }
@@ -1127,8 +1132,8 @@ fn no_room(error: &TakeError, bytes: u64) {
 /// How a map's hand-out went.
 enum Handed {
     Done,
-    /// Undone: kept blocks are in the way of a block of this order.
-    ReclaimAndRetry(usize),
+    /// Undone, to be tried again: as [`TakeError::ReclaimAndRetry`].
+    ReclaimAndRetry(Option<usize>),
     Refused,
 }
 

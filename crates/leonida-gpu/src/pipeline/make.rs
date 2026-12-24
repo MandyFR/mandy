@@ -3249,9 +3249,9 @@ impl Drop for Leaving<'_> {
     fn drop(&mut self) {
         self.queue.lock().unwrap_or_else(|e| e.into_inner()).done(self.worker);
         if self.worker == 0 {
-            // The one that always goes on ([`admission::Gate::holds`]) is gone: the memory holds back none of the
-            // others any more.
-            *MEMORY.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            // The one that always goes on ([`admission::Pool`]) is gone: the memory holds back none of the others any
+            // more.
+            MEMORY.lock().unwrap_or_else(|e| e.into_inner()).first_leaves();
         }
     }
 }
@@ -3360,9 +3360,9 @@ fn next(worker: usize) -> Arc<Pending> {
     })
 }
 
-/// The memory's say over the workers while the title loads ([`admission`]); `None` until they are started, and with
+/// The memory's say over the workers while the title loads ([`admission`]): none until they are started, and with
 /// `LEONIDA_PIPELINE_RECOVERY=0`.
-static MEMORY: Mutex<Option<admission::Gate>> = Mutex::new(None);
+static MEMORY: Mutex<admission::Pool> = Mutex::new(admission::Pool::new());
 /// A loading asked [`MEMORY`] since the last play.
 static MEMORY_ASKED: AtomicBool = AtomicBool::new(false);
 
@@ -3370,9 +3370,8 @@ static MEMORY_ASKED: AtomicBool = AtomicBool::new(false);
 /// takes one: one look at the memory every 100 ms, whoever asks.
 fn memory_holds(worker: usize) -> bool {
     let mut memory = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(gate) = memory.as_mut() else { return false };
     MEMORY_ASKED.store(true, Ordering::Relaxed);
-    let (holds, change) = gate.holds(worker, || super::headroom::sample(super::headroom::MAX_AGE), Instant::now());
+    let (holds, change) = memory.holds(worker, || super::headroom::sample(super::headroom::MAX_AGE), Instant::now());
     if let Some(c) = change {
         tracing::info!(
             workers = c.workers,
@@ -3388,10 +3387,8 @@ fn memory_holds(worker: usize) -> bool {
 
 /// The title plays: its next loading is looked at anew.
 fn memory_rests() {
-    if MEMORY_ASKED.swap(false, Ordering::Relaxed)
-        && let Some(gate) = MEMORY.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
-    {
-        gate.rest();
+    if MEMORY_ASKED.swap(false, Ordering::Relaxed) {
+        MEMORY.lock().unwrap_or_else(|e| e.into_inner()).rest();
     }
 }
 
@@ -3674,7 +3671,7 @@ fn workers() -> bool {
         // Read and said here, not first under the queue's lock where the workers look at it ([`next`]).
         let _ = in_game_worker_cap();
         let (count, fit) = worker_count();
-        let mut started = 0;
+        let (mut started, mut first) = (0, false);
         for i in 0..count {
             let mut builder = std::thread::Builder::new().name(format!("leonida-pipelines-{i}"));
             if let Some(stack) = worker_stack() {
@@ -3758,18 +3755,22 @@ fn workers() -> bool {
                 WORKERS.fetch_add(1, Ordering::Relaxed);
                 running = true;
                 started += 1;
+                first |= i == 0;
             }
         }
         if admission::on() {
-            let mut gate = admission::Gate::new();
-            let working = gate.opened(fit, started);
-            tracing::info!(
-                workers = working,
-                of = started,
-                "host pipeline workers: while the title loads, this many at first by the memory free \
-                 (LEONIDA_PIPELINE_RECOVERY)"
-            );
-            *MEMORY.lock().unwrap_or_else(|e| e.into_inner()) = Some(gate);
+            match MEMORY.lock().unwrap_or_else(|e| e.into_inner()).opens(fit, started, first) {
+                Some(working) => tracing::info!(
+                    workers = working,
+                    of = started,
+                    "host pipeline workers: while the title loads, this many at first by the memory free \
+                     (LEONIDA_PIPELINE_RECOVERY)"
+                ),
+                None => tracing::warn!(
+                    of = started,
+                    "host pipeline workers: the first is not there, so none waits for memory"
+                ),
+            }
         }
         running
     })

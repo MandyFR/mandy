@@ -14,8 +14,8 @@
 //! - **Which**: of the newest blocks of the order, the one whose pages fit best. One longer than the chunk keeps its
 //!   tail, within a quarter of the cap; tails and kept blocks are not on the title's count.
 //! - **Room**: a hand-out that finds no block makes room by giving back the kept blocks of one window
-//!   ([`State::reclaim_window`]), then all of them, before it is refused: what was refused before is refused now, and
-//!   nothing else.
+//!   ([`State::reclaim_window`]), then all of them, before it is refused; one Windows refuses pages for gives back all
+//!   that is kept and asks again. What was refused before is refused now, and nothing else.
 //! - **Off the locks**: the pages that do go back go after both locks are given back ([`finish_decommits`]), those side by
 //!   side in one call; their block is free again once they are gone.
 //!
@@ -559,8 +559,10 @@ impl Attempt {
 pub(super) enum TakeError {
     /// Refused, and counted where it is known why.
     Refused,
-    /// Kept blocks are in the way of a block of this order.
-    ReclaimAndRetry(usize),
+    /// Tried again once kept pages went back: the kept blocks in the way of a
+    /// block of this order, or all that is kept, where the system had no
+    /// pages to give.
+    ReclaimAndRetry(Option<usize>),
 }
 
 /// Whether a block given back may be kept ([`Caps`]).
@@ -711,10 +713,23 @@ impl State {
 
     /// Makes room after a map met [`TakeError::ReclaimAndRetry`]: the kept
     /// blocks in the way at the `first` try, or where the map still does not
-    /// fit, or no window can be cleared, all of them.
-    pub(super) fn make_room(&mut self, order: usize, first: bool) {
-        if !(first && self.reclaim_window(order)) {
-            self.warm.evict_over(0, &mut self.pending_decommits);
+    /// fit, or no window can be cleared, all of them. For want of pages, all
+    /// that is kept, live blocks' tails too.
+    pub(super) fn make_room(&mut self, order: Option<usize>, first: bool) {
+        match order {
+            Some(order) if first && self.reclaim_window(order) => {}
+            Some(_) => self.warm.evict_over(0, &mut self.pending_decommits),
+            None => self.enforce_cap(0),
+        }
+    }
+
+    /// The system gave no pages for a hand-out: it is tried again with what
+    /// is kept given back, if anything is.
+    fn no_pages(&self, attempt: &Attempt) -> TakeError {
+        if attempt.allow_reclaim && (self.kept() != 0 || !self.pending_decommits.is_empty()) {
+            TakeError::ReclaimAndRetry(None)
+        } else {
+            TakeError::Refused
         }
     }
 
@@ -797,7 +812,7 @@ impl State {
             if committed < needed {
                 if !self.commit(page + committed, needed - committed) {
                     self.pending_decommits.push(PendingDecommit { page, order: Some(order), committed });
-                    return Err(TakeError::Refused);
+                    return Err(self.no_pages(attempt));
                 }
             } else if committed > needed {
                 let tail = committed - needed;
@@ -822,13 +837,13 @@ impl State {
                     || self.warm.bytes != 0
                     || self.pending_decommits.iter().any(|p| p.order.is_some()))
             {
-                return Err(TakeError::ReclaimAndRetry(order));
+                return Err(TakeError::ReclaimAndRetry(Some(order)));
             }
             return Err(TakeError::Refused);
         };
         if !self.commit(page, needed) {
             self.buddy.give(page, order);
-            return Err(TakeError::Refused);
+            return Err(self.no_pages(attempt));
         }
         Ok((page, 0))
     }
