@@ -507,7 +507,7 @@ mod leonida_parachute_tests {
                 c.next(theirs[turn], AIR_NONE, worn, || true, 1_000 + ms)
             });
             let told: Vec<_> = told.collect();
-            assert_eq!(told.iter().filter(|what| **what != Told::Upright).count(), usize::from(TOLD_IN_ALL), "{told:?}");
+            assert_eq!(told.iter().filter(|what| **what != Told::Upright).count(), 40, "{told:?}");
         }
     }
 
@@ -664,7 +664,7 @@ mod leonida_parachute_tests {
         // They take so long that it comes down upright by then: it opens once they are there.
         let went = jump(60, |_| fake_title::loads_a_parachute_in(3_900.0));
         assert!((7_800..8_000).contains(&went.when("opens")), "{went:?}");
-        assert!(went.free_beside_ms <= 2 * OPENS_WITHIN_MS && went.words().contains(&"stops"), "{went:?}");
+        assert!(went.free_beside_ms <= 8_000 && went.words().contains(&"stops"), "{went:?}");
         // The first two jumps are over by themselves, as was seen.
         let went = jump(60, |_| fake_title::ends_jumps(2));
         assert!(went.when("opens") < 5_000 && went.open_ms > 10_000, "{went:?}");
@@ -678,7 +678,8 @@ mod leonida_parachute_tests {
     fn without_a_pack_it_comes_down_upright() {
         let went = jump(60, |_| fake_title::makes_packs(false));
         assert!(!went.words().contains(&"opens") && went.open_ms == 0, "{went:?}");
-        assert!(went.free_beside_ms <= 2 * OPENS_WITHIN_MS + 400 && went.off_m < 1.5, "{went:?}");
+        // (Four seconds each time theirs is open, and theirs is so twice.)
+        assert!(went.free_beside_ms <= 8_400 && went.off_m < 1.5, "{went:?}");
         assert!(went.words().iter().filter(|what| **what == "jumps").count() <= 3, "{went:?}");
     }
 
