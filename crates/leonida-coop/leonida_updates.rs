@@ -35,7 +35,7 @@ pub(crate) const UPDATE_ENTITY_NOW_PROLOGUE: PrologueKey<15> = PrologueKey::new(
 static UPDATE_NOW_HOOK: Mutex<Option<ActiveInlineHookN<15>>> = Mutex::new(None);
 static UPDATE_NOW_TRAMP: AtomicUsize = AtomicUsize::new(0);
 
-/// In an entity: its id, the state asked for and the one it has (two 16-bit numbers side by side).
+/// In an entity: its id; and the state it has and the one asked for, two 16-bit numbers side by side ([`States`]).
 const UPDATED_ID: usize = 0x9C;
 const UPDATED_STATES: usize = 0xC0;
 /// The entities followed at once, and the updates of the game after which one is said not to have come to its state.
@@ -385,8 +385,25 @@ struct UpdatedEntity {
 
 fn updated_entity(entity: usize) -> Option<UpdatedEntity> {
     let id = trainer::safe_read::<u32>(entity + UPDATED_ID)?;
-    let [asked, has] = trainer::safe_read::<[u16; 2]>(entity + UPDATED_STATES)?;
-    Some(UpdatedEntity { id, has_its_state: asked == has })
+    let states = States::of(entity)?;
+    Some(UpdatedEntity { id, has_its_state: states.asked == states.has })
+}
+
+/// The two states of an entity. This is the one place that reads them, so that nobody has them the wrong way round. Which is
+/// which is seen from who writes them in the title: what makes an entity writes the one it was asked for in the second; as
+/// it comes to its state the second is copied to the first; and what begins to take it away copies the first to the second.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct States {
+    /// 0: none yet, and no parts.
+    has: u16,
+    asked: u16,
+}
+
+impl States {
+    fn of(entity: usize) -> Option<Self> {
+        let [has, asked] = trainer::safe_read::<[u16; 2]>(entity + UPDATED_STATES)?;
+        Some(Self { has, asked })
+    }
 }
 
 static UPDATES_LEFT_OUT: Mutex<UpdatesLeftOut> = Mutex::new(UpdatesLeftOut::NONE);
@@ -622,6 +639,8 @@ mod leonida_updates_tests {
         entity[UPDATED_STATES] = 0xC;
         let seen = |entity: &[u8]| updated_entity(entity.as_ptr() as usize).map(|e| (e.id, e.has_its_state));
         assert_eq!(seen(&entity), Some((9, false)));
+        // The first is the one it has: a new one has none, and is asked for one.
+        assert_eq!(States::of(entity.as_ptr() as usize), Some(States { has: 0xC, asked: 0 }));
         entity[UPDATED_STATES + 2] = 0xC;
         assert_eq!(seen(&entity), Some((9, true)));
         assert!(updated_entity(0).is_none());

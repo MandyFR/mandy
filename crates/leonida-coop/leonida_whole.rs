@@ -25,16 +25,14 @@ static BEING_MADE: Mutex<Vec<(u64, u32, u64, u64)>> = Mutex::new(Vec::new());
 /// Whether an entity has no state yet, or is a character that was never put in the world.
 fn has_no_state_yet(base: u64, rvas: &RvaTable, entity: u64) -> bool {
     let at = entity as usize;
-    let (Some(is), Some([has, _])) = (updated_entity(at), trainer::safe_read::<[u16; 2]>(at + UPDATED_STATES)) else {
-        return false;
-    };
+    let (Some(is), Some(states)) = (updated_entity(at), States::of(at)) else { return false };
     let never_put = || {
         let character = trainer::safe_read::<u8>(at + ENTITY_KIND) == Some(3);
         part_that_says(base, rvas, is.id, character)
             .and_then(|part| trainer::safe_read::<u8>(part + IN_THE_WORLD))
             .is_some_and(|marks| marks & DONE == 0)
     };
-    has == 0 || never_put()
+    states.has == 0 || never_put()
 }
 
 /// Whether the title is still making an entity that is in its tables.
@@ -72,7 +70,7 @@ fn is_at_rest(base: u64, rvas: &RvaTable, entity: u64) -> bool {
 /// What is asked of the title for one that may be its own is kept for whoever looks at a game that ended
 /// (`leonida_loader::last_steps`): what, the entity's number, and the states it has and is to have.
 fn keep_what_was_asked(rvas: &RvaTable, what: &str, entity: u64) {
-    let [has, asked] = trainer::safe_read::<[u16; 2]>(entity as usize + UPDATED_STATES).unwrap_or_default();
+    let States { has, asked } = States::of(entity as usize).unwrap_or(States { has: 0, asked: 0 });
     let ours = if made_here(rvas, entity) { "the session's" } else { "the title's" };
     leonida_loader::last_steps::said(format_args!("online: {what}: {ours} {:#x}, state {has} of {asked}", entity_number(rvas, entity)));
 }
@@ -113,6 +111,24 @@ mod leonida_whole_tests {
         fake_title::has_state(car, 20, 20);
         look(8);
         assert_eq!(t.deleted(), [car, new]);
+    }
+
+    /// Whoever asks reads the two states the same way: the loops, what is followed, the tables, what is asked away.
+    #[test]
+    fn a_new_vehicle_is_new_for_all_who_look() {
+        let (t, _) = fresh();
+        let car = t.make(Kind::Vehicle, at(10.0));
+        let seen = |has, asked| {
+            fake_title::has_state(car, has, asked);
+            BEING_MADE.lock().unwrap().clear();
+            let states = States::of(car as usize).unwrap();
+            assert_eq!((states.has, states.asked), (has, asked));
+            (is_made_whole(car as usize, None), leonida_is_being_made(BASE, &t.table, car), is_at_rest(BASE, &t.table, car))
+        };
+        assert_eq!(seen(0, 20), (false, true, false), "new");
+        assert_eq!(seen(20, 20), (true, false, true), "there");
+        // (On the way out of its last state, not new: the other way round it would be the new one.)
+        assert_eq!(seen(20, 0), (false, false, false), "there, and asked for none");
     }
 
     #[test]
