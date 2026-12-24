@@ -347,6 +347,14 @@ it and not the first two dozen items. A vehicle is not seen before, for half a s
 the guest's own, or that a player had, stays as it is (`crates/leonida-coop/leonida_dress.rs`,
 `crates/leonida-mp/src/cars.rs`; `LEONIDA_ONLINE_COLOURS=0`: each game gives them what it likes).
 
+**What you take is as your own game made it.** A copy of a friend's vehicle, or of one of the host's streets, can have parts
+and paints you do not have, and some come with an edition of the game. From the moment you have its wheel it has what your
+game gave it when it was made, its own kit, plate and lights included, and nothing of your friend's: only the colour its
+model is made in stays. It keeps that for as long as it stands, so what you drive into a garage has no part of anybody
+else's; at your friend's nothing changes. And whatever a friend does with a vehicle of your world, no part or paint is put on
+it by their word (`crates/leonida-coop/leonida_taken.rs`). What the game itself keeps off a vehicle is never put on, by
+anybody (`crates/leonida-coop/leonida_kept_off.rs`).
+
 **Whom a player has to do with comes first**: whom they strike, aim at, shoot, carry or touch, who is after a player, and the
 car they stand at or are about to run into. Each game finds that out for its own player and says it to the others. They are
 on every guest's list, whatever there is room for, said at each update of the host's game, made before anybody else, and not

@@ -2106,7 +2106,6 @@ pub struct RvaTable {
     // Schema v57 Wave 4 (`v3.5.0` core engine fixes: persistent inventory rebind, weapon wheel sync,
     // early bank & workshops unlock, live fitness comp & protag handle sync, safehouse weapon strip
     // guards, per-wheel suspension stance, and window tint flush):
-    pub g_unlock_mgr: u64,
     pub g_data_binding_mgr: u64,
     pub g_veh_physics_wake_tag: u64,
     pub slotid_banks: u32,
@@ -2125,11 +2124,6 @@ pub struct RvaTable {
     pub fn_get_ped_wep_guid_at_attach: u64,
     pub fn_get_wep_guid_equipped_in_inv: u64,
     pub fn_wep_inv_sync_wheel_cache: u64,
-    pub fn_unlock_mgr_lookup_ptr: u64,
-    pub fn_unlock_mgr_ensure_entry: u64,
-    pub fn_unlock_mgr_write_flags_byte: u64,
-    pub fn_unlock_mgr_set_flags: u64,
-    pub fn_unlock_mgr_mark_persist: u64,
     pub fn_get_or_create_ped_fitness_comp: u64,
     pub fn_get_ped_fitness_comp: u64,
     pub fn_build_ped_fitness_data: u64,
@@ -4868,7 +4862,6 @@ impl RvaTable {
             .or_else(|| rva_hex!("fn_hide_ped_equipped_weapons"))
             .unwrap_or(0);
         // Schema v57 Wave 4 (`v3.5.0`)
-        t.g_unlock_mgr = rva_hex!("g_unlock_mgr").unwrap_or(0);
         t.g_data_binding_mgr = rva_hex!("g_data_binding_mgr").unwrap_or(0);
         t.g_veh_physics_wake_tag = rva_hex!("g_veh_physics_wake_tag").unwrap_or(0);
         t.slotid_banks = rva_hex!("slotid_banks").unwrap_or(0) as u32;
@@ -4902,21 +4895,6 @@ impl RvaTable {
             .unwrap_or(0);
         t.fn_wep_inv_sync_wheel_cache = rva_hex!("wep_inv_sync_wheel_cache")
             .or_else(|| rva_hex!("fn_wep_inv_sync_wheel_cache"))
-            .unwrap_or(0);
-        t.fn_unlock_mgr_lookup_ptr = rva_hex!("unlock_mgr_lookup_ptr")
-            .or_else(|| rva_hex!("fn_unlock_mgr_lookup_ptr"))
-            .unwrap_or(0);
-        t.fn_unlock_mgr_ensure_entry = rva_hex!("unlock_mgr_ensure_entry")
-            .or_else(|| rva_hex!("fn_unlock_mgr_ensure_entry"))
-            .unwrap_or(0);
-        t.fn_unlock_mgr_write_flags_byte = rva_hex!("unlock_mgr_write_flags_byte")
-            .or_else(|| rva_hex!("fn_unlock_mgr_write_flags_byte"))
-            .unwrap_or(0);
-        t.fn_unlock_mgr_set_flags = rva_hex!("unlock_mgr_set_flags")
-            .or_else(|| rva_hex!("fn_unlock_mgr_set_flags"))
-            .unwrap_or(0);
-        t.fn_unlock_mgr_mark_persist = rva_hex!("unlock_mgr_mark_persist")
-            .or_else(|| rva_hex!("fn_unlock_mgr_mark_persist"))
             .unwrap_or(0);
         t.fn_get_or_create_ped_fitness_comp = rva_hex!("get_or_create_ped_fitness_comp")
             .or_else(|| rva_hex!("fn_get_or_create_ped_fitness_comp"))
@@ -6989,7 +6967,6 @@ impl RvaTable {
             self.fn_veh_comp_set_forced_lod,
             self.fn_get_veh_composite_holder,
             self.fn_hide_ped_equipped_weapons,
-            self.g_unlock_mgr,
             self.g_data_binding_mgr,
             self.g_veh_physics_wake_tag,
             u64::from(self.slotid_banks),
@@ -7008,11 +6985,6 @@ impl RvaTable {
             self.fn_get_ped_wep_guid_at_attach,
             self.fn_get_wep_guid_equipped_in_inv,
             self.fn_wep_inv_sync_wheel_cache,
-            self.fn_unlock_mgr_lookup_ptr,
-            self.fn_unlock_mgr_ensure_entry,
-            self.fn_unlock_mgr_write_flags_byte,
-            self.fn_unlock_mgr_set_flags,
-            self.fn_unlock_mgr_mark_persist,
             self.fn_get_or_create_ped_fitness_comp,
             self.fn_get_ped_fitness_comp,
             self.fn_build_ped_fitness_data,

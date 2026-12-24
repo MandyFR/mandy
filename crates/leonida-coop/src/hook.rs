@@ -925,8 +925,6 @@ pub enum MainThreadCmd {
     SetPlayerAttributeRank { attr_id: i32, rank: i32 },
     // Schema v56 (`v3.4.5`): Native Manual Transmission Shift (`+1` up, `-1` down, `0` sync).
     ManualShiftGear(i8),
-    // Schema v57 (`v3.5.0`): Early Bank Account (`slotid_banks` unfreeze + checking/savings) & Workshops (`g_UnlockMgr`) unlock.
-    UnlockBankAndWorkshops,
     // Schema v59 (`v3.6.1`): 1-click Combat Focus / Special Ability recovery (restores rank + refills special cores).
     RepairCombatFocus,
     // Wave 9 (`v3.7.2`, `#ticket-0016`): Manual snapshot & clear for Closet-Safe Custom Hair & Grooming Lock.
@@ -9003,91 +9001,6 @@ pub(crate) fn veh_mod_comp_blocked_bit_slot(bit_idx: u16) -> Option<(u64, u32)> 
     Some((word_off, mask))
 }
 
-/// Unlocks a specific MetaVehicle mod item's slot bit (`*(u16*)(item_ptr + 0x6c)`) inside
-/// `CVehicleModComp`'s blocked-mod bitset (`[mc + 0x3d0..0x454]`) and refcount overflow array
-/// (`[mc + 0x45c]` len / `[mc + 0x460]` ptr), then marks `[mc + 0x4e9] |= 0x10` so Police /
-/// N.O.O.S.E. cruisers & locked kits NEVER silently drop user body/wheel paint or saved mods (`GH #51`)!
-fn unlock_veh_mod_item_blocked_bit(
-    base: u64,
-    rvas: &RvaTable,
-    mc: u64,
-    item_hash: u32,
-) -> bool {
-    if mc <= 0x10000
-        || item_hash == 0
-        || rvas.g_veh_shop_item_store == 0
-        || rvas.item_info_base == 0
-    {
-        return false;
-    }
-    let mut reader = trainer::FastSafeReader::new();
-    let Some(shop_store) = reader
-        .read::<u64>((base + rvas.g_veh_shop_item_store) as usize)
-        .filter(|&p| p > 0x10000)
-    else {
-        return false;
-    };
-    let Some(item_base) = reader
-        .read::<u64>((base + rvas.item_info_base) as usize)
-        .filter(|&p| p > 0x10000)
-    else {
-        return false;
-    };
-    let Some(item_ptr) =
-        lookup_veh_store_entry_by_hash(&mut reader, shop_store, item_base, item_hash)
-    else {
-        return false;
-    };
-    if reader.read::<u8>((item_ptr + 0x19) as usize) != Some(1) {
-        return false;
-    }
-    let Some(bit_idx) = reader.read::<u16>((item_ptr + 0x6c) as usize) else {
-        return false;
-    };
-    let Some((word_off, mask)) = veh_mod_comp_blocked_bit_slot(bit_idx) else {
-        return false;
-    };
-    let word_addr = (mc + word_off) as usize;
-    let Some(cur_word) = trainer::safe_read::<u32>(word_addr) else {
-        return false;
-    };
-    if (cur_word & mask) == 0 {
-        return false;
-    }
-    if let (Some(rc_len), Some(rc_ptr)) = (
-        trainer::safe_read::<u32>((mc + 0x45c) as usize),
-        trainer::safe_read::<u64>((mc + 0x460) as usize),
-    ) && rc_len > 0
-        && rc_len <= 2048
-        && rc_ptr > 0x10000
-    {
-        let mut write_idx = 0u32;
-        let target_u32 = u32::from(bit_idx);
-        for read_idx in 0..rc_len {
-            if let Some(v) =
-                trainer::safe_read::<u32>((rc_ptr + u64::from(read_idx) * 4) as usize)
-                && v != target_u32
-            {
-                if write_idx != read_idx {
-                    let _ = trainer::safe_write::<u32>(
-                        (rc_ptr + u64::from(write_idx) * 4) as usize,
-                        v,
-                    );
-                }
-                write_idx += 1;
-            }
-        }
-        if write_idx != rc_len {
-            let _ = trainer::safe_write::<u32>((mc + 0x45c) as usize, write_idx);
-        }
-    }
-    let _ = trainer::safe_write::<u32>(word_addr, cur_word & !mask);
-    if let Some(flags) = trainer::safe_read::<u8>((mc + 0x4e9) as usize) {
-        let _ = trainer::safe_write::<u8>((mc + 0x4e9) as usize, flags | 0x10);
-    }
-    true
-}
-
 /// Pure pending-add queue headroom calculator for `CVehicleModComp`'s fixed-capacity add buffer
 /// (`[mc + 0x288]`: `+0x08 cap`, `+0x0c len`) so large 160+ mod saved vehicles never overflow it!
 #[inline]
@@ -11518,7 +11431,7 @@ fn add_weapon_via_wep_inv(base: u64, rvas: &RvaTable, inv: u64, weapon_hash32: u
 
 /// Directly adds one or more weapons into ANY live ped's `CPedInventory` via the engine's
 /// `CInventory::CreateBatchTx -> CLoadOutWeapon::AddToTx -> CInventory::SubmitBatchTx` pipeline
-/// (used by both local player `give_weapons_batch_native` and `arm_ped_with_weapon` proxy fallback).
+/// (used by the `arm_ped_with_weapon` proxy fallback).
 fn give_weapons_batch_for_ped(
     base: u64,
     rvas: &RvaTable,
@@ -11598,19 +11511,6 @@ fn give_weapons_batch_for_ped(
     out_tx_id
 }
 
-/// Directly adds one or more weapons (with max ammo via `flags = 4`) into Story Mode `CPedInventory`
-/// using Engine's own `CInventory::CreateBatchTx` -> `CLoadOutWeapon::AddToTx` -> `CInventory::SubmitBatchTx`
-/// pipeline — completely bypassing `CInventoryAwardDatabase` shop/entitlement gating!
-fn give_weapons_batch_native(base: u64, rvas: &RvaTable, weapon_hashes: &[u32]) -> u32 {
-    if weapon_hashes.is_empty() {
-        return 0;
-    }
-    let Some((ped, _ent_id, inv)) = read_local_ped_inventory_alt(base, rvas) else {
-        return 0;
-    };
-    give_weapons_batch_for_ped(base, rvas, ped, inv, weapon_hashes, true)
-}
-
 fn schedule_deferred_weapon_equip(hashes: &[u32]) {
     let mut arr = [0u32; 8];
     let mut count = 0usize;
@@ -11630,52 +11530,6 @@ fn schedule_deferred_weapon_equip(hashes: &[u32]) {
             ticks_left: 24,
         });
         HAS_PENDING_WEP_EQUIP.store(true, Ordering::Release);
-    }
-}
-
-fn give_single_weapon(
-    base: u64,
-    rvas: &RvaTable,
-    hash32: u32,
-    award_hash32: u32,
-    ammo_award_hash32: u32,
-    equip: bool,
-) {
-    if hash32 == 0 {
-        return;
-    }
-    let Some((ped, _ent_id, inv)) = read_local_ped_inventory_alt(base, rvas) else {
-        return;
-    };
-    if rvas.fn_inv_add_weapon != 0 {
-        let tx = add_weapon_via_wep_inv(base, rvas, inv, hash32);
-        if tx == 0
-            && rvas.fn_loadout_weapon_add_to_tx != 0
-            && rvas.fn_inv_create_batch_tx != 0
-            && rvas.fn_inv_submit_batch_tx != 0
-        {
-            let _ = give_weapons_batch_native(base, rvas, &[hash32]);
-        }
-    } else if rvas.fn_loadout_weapon_add_to_tx != 0
-        && rvas.fn_inv_create_batch_tx != 0
-        && rvas.fn_inv_submit_batch_tx != 0
-    {
-        let _tx = give_weapons_batch_native(base, rvas, &[hash32]);
-    } else {
-        let grant_hash = if award_hash32 != 0 {
-            award_hash32
-        } else {
-            hash32
-        };
-        let _tx = add_inventory_item_by_hash(base, rvas, inv, grant_hash);
-        if ammo_award_hash32 != 0 && ammo_award_hash32 != grant_hash {
-            let _ammo_tx = add_inventory_item_by_hash(base, rvas, inv, ammo_award_hash32);
-        }
-        WEAPONS_GIVEN.fetch_add(1, Ordering::Relaxed);
-    }
-    if equip && !force_equip_weapon_in_hand(base, rvas, ped, hash32) {
-        // Inventory transaction commits asynchronously 1-3 ticks later — retry hand equip smoothly!
-        schedule_deferred_weapon_equip(&[hash32]);
     }
 }
 
@@ -13218,26 +13072,6 @@ pub(crate) fn is_persistent_story_inv_id(inv_id: u32) -> bool {
     matches!(inv_id, 0xc000_0002..=0xc000_0008)
 }
 
-/// Verified cleanroom workshop / modshop / garage unlock hashes (`CUnlockManager` @ `g_unlock_mgr`).
-pub(crate) const WORKSHOP_UNLOCK_HASHES: [u32; 9] = [
-    0x5c8b_c9a8,
-    0x43a5_885a,
-    0xa18d_fe8c,
-    0x2d93_46e8,
-    0x79d5_15fe,
-    0xbea2_814c,
-    0x7355_b3ad,
-    0xbed5_a563,
-    0x461c_3e5c,
-];
-
-/// Wave 5 (`qyzdo`): Additional verified `CUnlockManager` hashes for Pay-n-Spray & Phone Banking app.
-pub(crate) const BANK_EXTRA_UNLOCK_HASHES: [u32; 3] = [
-    0x3da6_786c, // payandspray (`0x0574a4c3`)
-    0x3eb4_e114, // bank app service (`0x00b7ce23`)
-    0x2498_fa9a, // payment app flow
-];
-
 /// Verified inventory child slot hash (`slotid_currency_cash_container`) inside `bank_checking`,
 /// `bank_savings`, and `currency_container_wallet` where bank cash-tier items reside.
 const SLOTID_CURRENCY_CASH_CONTAINER: u32 = 0x58dd_14da;
@@ -13247,113 +13081,6 @@ const BANK_CHECKING_TIER1_ITEM: u32 = 0x2645_7c8e;
 
 /// Verified Tier-1 Story Savings capacity child item (`0xcfefdcf1`, `$5,000` leaf `0x937a1270`).
 const BANK_SAVINGS_TIER1_ITEMS: [u32; 1] = [0xcfef_dcf1];
-
-/// Pure `v4.1.1` (RE-1A): Preserves ALL existing `CUnlockManager` flag bits (`0x01`/`0x08`/`0x10`/`0x80`)
-/// instead of raw `0x06` overwrite!
-/// - Phone bank app hashes (`0x3eb4_e114` `buckme`, `0x2498_fa9a` `app_payment`): ensures
-///   `UF_UNLOCKED (0x02) | UF_VISIBLE (0x04) | UNLOCK_IS_UNLOCK_FLAG_SET (0x08) | UF_PERSIST (0x80)` (`0x8E`).
-/// - Workshops / pay-n-spray: ensures `UF_UNLOCKED (0x02) | UF_VISIBLE (0x04) | UF_PERSIST (0x80)` (`0x86`).
-#[inline]
-pub(crate) fn compute_preserved_unlock_flags(old_flags: u8, is_bank_app: bool) -> u8 {
-    if is_bank_app {
-        old_flags | 0x8E
-    } else {
-        old_flags | 0x86
-    }
-}
-
-/// Pure `v4.1.1` (RE-1D): Detects a previously unlocked `CUnlockManager` entry whose `0x08` / `0x80`
-/// bits were clobbered to raw `0x06` (e.g. by legacy `v3.5..v4.1.0` `Unlock Bank & Workshops`), returning
-/// the repaired flags byte (`old | 0x8E` for bank apps, `old | 0x86` for workshops) WITHOUT unlocking
-/// legitimately locked entries (`(old & 0x02) == 0`)!
-#[inline]
-pub(crate) fn should_repair_clobbered_unlock_flags(old_flags: u8, is_bank_app: bool) -> Option<u8> {
-    if (old_flags & 0x02) == 0 {
-        return None;
-    }
-    let required = if is_bank_app { 0x8E } else { 0x86 };
-    if (old_flags & required) == required {
-        None
-    } else {
-        Some(old_flags | required)
-    }
-}
-
-/// Safe bitwise-OR `CUnlockManager` updater (`v4.1.1` RE-1A/RE-1D):
-/// - Prefers SRWLOCK-protected `lookup_ptr` (`0x0093e950`) before unlocked `ensure_entry`.
-/// - Reads live `old_flags` and preserves ALL existing engine bits (`0x08`/`0x10`/`0x80`).
-/// - Calls `CUnlockMgr::SetFlags(mgr, hash, entry, new_flags)` (`0x02b25a80`) so listener
-///   notifications (`0x02b25960`) fire cleanly, then calls `mark_persist(mgr, hash)` (`0x02b25f00`,
-///   which now succeeds because bit `0x80` is set!).
-fn set_unlock_entry_flags_preserving(
-    base: u64,
-    rvas: &RvaTable,
-    mgr: u64,
-    hash: u32,
-    is_bank_app: bool,
-    repair_only: bool,
-) -> bool {
-    if mgr <= 0x10000 || hash == 0 {
-        return false;
-    }
-    let lookup_opt: Option<extern "system" fn(u64, u32) -> u64> =
-        (rvas.fn_unlock_mgr_lookup_ptr != 0).then(|| unsafe {
-            std::mem::transmute((base + rvas.fn_unlock_mgr_lookup_ptr) as usize)
-        });
-    let ensure_opt: Option<extern "system" fn(u64, u32) -> u64> =
-        (!repair_only && rvas.fn_unlock_mgr_ensure_entry != 0).then(|| unsafe {
-            std::mem::transmute((base + rvas.fn_unlock_mgr_ensure_entry) as usize)
-        });
-    let mut entry = lookup_opt.map(|f| f(mgr, hash)).unwrap_or(0);
-    if entry <= 0x10000
-        && let Some(ens) = ensure_opt
-    {
-        entry = ens(mgr, hash);
-    }
-    if entry <= 0x10000 || entry == mgr {
-        return false;
-    }
-    let old_flags = trainer::safe_read::<u8>(entry as usize).unwrap_or(0);
-    let new_flags = if repair_only {
-        let Some(repaired) = should_repair_clobbered_unlock_flags(old_flags, is_bank_app) else {
-            return false;
-        };
-        repaired
-    } else {
-        compute_preserved_unlock_flags(old_flags, is_bank_app)
-    };
-    if new_flags == old_flags {
-        // Still ensure persistent flag table entry is marked when bit `0x80` is set.
-        if !repair_only && (new_flags & 0x80) != 0 && rvas.fn_unlock_mgr_mark_persist != 0 {
-            let mark_persist: extern "system" fn(u64, u32) = unsafe {
-                std::mem::transmute((base + rvas.fn_unlock_mgr_mark_persist) as usize)
-            };
-            mark_persist(mgr, hash);
-        }
-        return false;
-    }
-    let wrote = if rvas.fn_unlock_mgr_set_flags != 0 {
-        let set_flags: extern "system" fn(u64, u32, u64, u8) = unsafe {
-            std::mem::transmute((base + rvas.fn_unlock_mgr_set_flags) as usize)
-        };
-        set_flags(mgr, hash, entry, new_flags);
-        true
-    } else if rvas.fn_unlock_mgr_write_flags_byte != 0 {
-        let write_flags: extern "system" fn(u64, u32, u8) = unsafe {
-            std::mem::transmute((base + rvas.fn_unlock_mgr_write_flags_byte) as usize)
-        };
-        write_unlock_entry_flags_checked(write_flags, mgr, entry, hash, new_flags)
-    } else {
-        false
-    };
-    if wrote && rvas.fn_unlock_mgr_mark_persist != 0 {
-        let mark_persist: extern "system" fn(u64, u32) = unsafe {
-            std::mem::transmute((base + rvas.fn_unlock_mgr_mark_persist) as usize)
-        };
-        mark_persist(mgr, hash);
-    }
-    wrote
-}
 
 fn query_inv_currency_balance(base: u64, rvas: &RvaTable, inv: u64, slot_hash: u32) -> i64 {
     if base <= 0x10000
@@ -13374,29 +13101,6 @@ fn query_inv_currency_balance(base: u64, rvas: &RvaTable, inv: u64, slot_hash: u
 #[inline]
 pub(crate) fn is_valid_inv_tx(tx: u32, invalid_tx: u32) -> bool {
     tx != 0 && (invalid_tx == 0 || tx != invalid_tx)
-}
-
-/// Wave 4 (`qyzdo` / Schema v57): 1-click Early Bank Account & Workshops Unlock!
-/// 1. Removes the early-game frozen-bank blocker item (`item_bank_frozen`) from `slotid_banks` and
-///    grants both `item_bank_checking` & `item_bank_savings` across both persistent Story protagonist
-///    inventories (`0xc0000006` / `0xc0000007`), immediately publishing Phone Banking UI balances.
-/// Pure M5 ABI guardrail for `CUnlockManager::WriteFlagsByte` (`0x02b25ae0`):
-/// Disassembly (`0x02b25ae6: mov byte ptr [rcx], r8b`, caller `0x02b25aa3`) proves the exact
-/// signature is `fn(entry_flags_ptr: u64, hash: u32, new_flags: u8)`. Passing `mgr` as arg 1
-/// corrupts `[mgr + 0]` hash-table capacity and deadlocks `lookup_ptr` (`0x0093e950`) under SRWLOCK!
-#[inline]
-pub(crate) fn write_unlock_entry_flags_checked(
-    write_fn: extern "system" fn(u64, u32, u8),
-    mgr: u64,
-    entry: u64,
-    hash: u32,
-    new_flags: u8,
-) -> bool {
-    if entry <= 0x10000 || entry == mgr || hash == 0 {
-        return false;
-    }
-    write_fn(entry, hash, new_flags);
-    true
 }
 
 /// Strict explicit-slot inventory item grant (`slot_def = target_slot_hash` ONLY, NEVER falling
@@ -14089,30 +13793,6 @@ struct BuckMeBootstrapState {
 static BUCKME_BOOTSTRAP_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 static BUCKME_BOOTSTRAP_STATE: Mutex<Option<BuckMeBootstrapState>> = Mutex::new(None);
-
-/// Unlocks workshops, modshops & phone banking app in `CUnlockManager` (`g_unlock_mgr`) via safe
-/// bitwise-OR `SetFlags` + `mark_persist`, preserving ALL existing engine bits (`RE-1A`).
-fn unlock_bank_and_workshop_flags_only(base: u64, rvas: &RvaTable) -> u32 {
-    let mut ops = 0u32;
-    if rvas.g_unlock_mgr != 0
-        && (rvas.fn_unlock_mgr_set_flags != 0 || rvas.fn_unlock_mgr_write_flags_byte != 0)
-        && let Some(mgr) = trainer::safe_read::<u64>((base + rvas.g_unlock_mgr) as usize)
-        && mgr > 0x10000
-    {
-        for &h in &WORKSHOP_UNLOCK_HASHES {
-            if set_unlock_entry_flags_preserving(base, rvas, mgr, h, false, false) {
-                ops = ops.saturating_add(1);
-            }
-        }
-        for &h in &BANK_EXTRA_UNLOCK_HASHES {
-            let is_bank_app = h == 0x3eb4_e114 || h == 0x2498_fa9a;
-            if set_unlock_entry_flags_preserving(base, rvas, mgr, h, is_bank_app, false) {
-                ops = ops.saturating_add(1);
-            }
-        }
-    }
-    ops
-}
 
 fn start_buckme_async_bootstrap(
     primary_inv: u64,
@@ -16038,7 +15718,7 @@ fn apply_add_story_cash_account_inner(
     let live_cap = read_account_live_cap_on_inv(base, rvas, primary_inv, account);
     let stacks_pre = locate_primary_account_cash_stacks(base, rvas, primary_inv, account);
     // `GH #137`: Early-game or fresh saves with uninitialized BuckMe Checking/Savings (`live_cap == 0`
-    // and zero existing cash stacks): unlock `CUnlockManager` flags, submit missing container (with
+    // and zero existing cash stacks): submit missing container (with
     // root fallback), and arm the async 3-stage BuckMe bootstrapper to submit Tier-1 and then credit!
     if allow_buckme_bootstrap
         && (account == 1 || account == 2)
@@ -16046,7 +15726,6 @@ fn apply_add_story_cash_account_inner(
         && stacks_pre.is_empty()
         && before <= 0
     {
-        let _ = unlock_bank_and_workshop_flags_only(base, rvas);
         let reason = if rvas.add_item_reason != 0 {
             rvas.add_item_reason
         } else {
@@ -27334,7 +27013,7 @@ fn apply_vehicle_body_paint_rgb(
     let model_hash = read_ped_model_hash64(veh).unwrap_or(0);
     let (tier, swatches) = resolve_vehicle_paint_swatches(base, rvas, ent_id, model_hash, slot_idx);
 
-    if let Some((best_hash, chosen_rgb, dist_sq)) = pick_nearest_paint_swatch(&swatches, target_rgb)
+    if let Some((best_hash, chosen_rgb, dist_sq)) = pick_paint_that_goes_on(base, rvas, ent_id, &swatches, target_rgb)
         && rvas.fn_veh_add_mod_item_native != 0
         && let Some(vh) = get_entity_script_handle(base, rvas, veh)
     {
@@ -27377,8 +27056,7 @@ fn apply_vehicle_body_paint_rgb(
                     let mut arr = EngineAtArrayU32::default();
                     get_items(ent_id, type_cat, &mut arr);
                     let avail = copy_and_free_engine_u32_array(base, rvas, &mut arr);
-                    if avail.contains(&finish_hash) {
-                        let _ = unlock_veh_mod_item_blocked_bit(base, rvas, mc_ptr, finish_hash);
+                    if avail.contains(&finish_hash) && !the_title_keeps_off(base, rvas, mc_ptr, finish_hash) {
                         add_mod(&vh, finish_hash);
                         if let Ok(mut active) = ACTIVE_VEH_LSC_MODS.lock() {
                             record_active_veh_lsc_mod_in(&mut active, type_cat, finish_hash);
@@ -27387,17 +27065,15 @@ fn apply_vehicle_body_paint_rgb(
                 }
             }
         }
-        let _ = unlock_veh_mod_item_blocked_bit(base, rvas, mc_ptr, best_hash);
         add_mod(&vh, best_hash);
         if let Some(spec_cat) = veh_body_specular_cat_for_slot(slot_idx) {
             // Also paint companion `paint{1,2,3}_specular` (`bit4` metallic/pearlescent coat) so
             // metallic-spawned cars never retain their factory orange/blue/silver specular sheen
             // over newly applied black or vivid diffuse paint!
             let spec_sw = collect_paint_swatches_for_category(base, rvas, ent_id, spec_cat);
-            if let Some((sh, _, _)) = pick_nearest_paint_swatch(&spec_sw, target_rgb)
+            if let Some((sh, _, _)) = pick_paint_that_goes_on(base, rvas, ent_id, &spec_sw, target_rgb)
                 && sh != 0
             {
-                let _ = unlock_veh_mod_item_blocked_bit(base, rvas, mc_ptr, sh);
                 add_mod(&vh, sh);
                 if let Ok(mut active) = ACTIVE_VEH_LSC_MODS.lock() {
                     record_active_veh_lsc_mod_in(&mut active, spec_cat, sh);
@@ -27423,11 +27099,10 @@ fn apply_vehicle_body_paint_rgb(
                     continue;
                 }
                 let extra_sw = collect_paint_swatches_for_category(base, rvas, ent_id, extra_cat);
-                if let Some((eh, _, _)) = pick_nearest_paint_swatch(&extra_sw, target_rgb)
+                if let Some((eh, _, _)) = pick_paint_that_goes_on(base, rvas, ent_id, &extra_sw, target_rgb)
                     && eh != 0
                     && eh != best_hash
                 {
-                    let _ = unlock_veh_mod_item_blocked_bit(base, rvas, mc_ptr, eh);
                     add_mod(&vh, eh);
                     if let Ok(mut active) = ACTIVE_VEH_LSC_MODS.lock() {
                         record_active_veh_lsc_mod_in(&mut active, extra_cat, eh);
@@ -27455,6 +27130,11 @@ fn apply_vehicle_body_paint_rgb(
     }
 
     // Tier 4 fallback: stock factory colour combination (`veh_set_color_combo`) for non-customizable vehicles.
+    apply_vehicle_factory_colours(base, rvas, veh, preset_id_hint, target_rgb);
+}
+
+/// One of the colours vehicles of this model are made in (Leonida: apart, for `execute_timed_randomizer_effect`).
+fn apply_vehicle_factory_colours(base: u64, rvas: &RvaTable, veh: u64, preset_id_hint: u8, target_rgb: [u8; 3]) {
     if rvas.fn_veh_set_color_combo != 0 {
         let combo_count = if rvas.fn_veh_get_color_combo_count != 0
             && let Some(mi) = trainer::safe_read::<u64>((veh + 0x20) as usize)
@@ -29973,6 +29653,17 @@ fn apply_vehicle_lsc_item(base: u64, rvas: &RvaTable, cat_hash: u32, item_hash: 
     let Some(veh) = active_or_last_vehicle(base, rvas) else {
         return;
     };
+    // Leonida: what the title keeps off this vehicle stays off, and what it has stays on.
+    if rvas.fn_get_veh_mod_comp != 0
+        && let Some(ent_id) = trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize)
+        && ent_id != 0
+    {
+        let get_mc: extern "system" fn(u32) -> u64 =
+            unsafe { std::mem::transmute((base + rvas.fn_get_veh_mod_comp) as usize) };
+        if the_title_keeps_off(base, rvas, get_mc(ent_id), item_hash) {
+            return;
+        }
+    }
     let live_h64 = read_entity_model_hash64(veh);
     let _ = sync_active_veh_lsc_owner(veh, live_h64);
     let Some(h) = get_entity_script_handle(base, rvas, veh) else {
@@ -30013,15 +29704,6 @@ fn apply_vehicle_lsc_item(base: u64, rvas: &RvaTable, cat_hash: u32, item_hash: 
         }
     }
     if need_apply_new {
-        if rvas.fn_get_veh_mod_comp != 0
-            && let Some(ent_id) = trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize)
-            && ent_id != 0
-        {
-            let get_mc: extern "system" fn(u32) -> u64 =
-                unsafe { std::mem::transmute((base + rvas.fn_get_veh_mod_comp) as usize) };
-            let mc = get_mc(ent_id);
-            let _ = unlock_veh_mod_item_blocked_bit(base, rvas, mc, item_hash);
-        }
         let add_mod: extern "system" fn(*const trainer::ScriptHandle, u32) -> u8 =
             unsafe { std::mem::transmute((base + add_rva) as usize) };
         let _ = add_mod(&h, item_hash);
@@ -33575,9 +33257,9 @@ fn commit_vehicle_color_state_to_shader(
 }
 
 /// Fast 1:1 proxy vehicle RGB paint applier (`v4.1.3` + `v4.2.8` `P0-4` live-gate fix):
-/// uses full 3-tier `resolve_vehicle_paint_swatches`, unlocks blocked mod bits via
-/// `unlock_veh_mod_item_blocked_bit` before `add_mod`, respects `[mc + 0x288]` pending mod queue
-/// capacity, unlocks painted rim finish for wheel slots, NEVER falls through to `[fx + 0x154]`
+/// uses full 3-tier `resolve_vehicle_paint_swatches`, takes no paint or rim finish the title keeps off
+/// the vehicle ([`the_title_keeps_off`]), respects `[mc + 0x288]` pending mod queue
+/// capacity, NEVER falls through to `[fx + 0x154]`
 /// (neon RGB!) while a close MetaVehicle swatch is still draining asynchronously, and verifies
 /// live swatch readback!
 fn apply_coop_proxy_paint_rgb_fast_ex(
@@ -33614,7 +33296,7 @@ fn apply_coop_proxy_paint_rgb_fast_ex(
         let model_hash = read_ped_model_hash64(veh).unwrap_or(0);
         let (tier, swatches) = resolve_vehicle_paint_swatches(base, rvas, ent_id, model_hash, slot_idx);
         applied_tier = tier;
-        if let Some((best_hash, chosen_rgb, _dist_sq)) = pick_nearest_paint_swatch(&swatches, target_rgb)
+        if let Some((best_hash, chosen_rgb, _dist_sq)) = pick_paint_that_goes_on(base, rvas, ent_id, &swatches, target_rgb)
             && let Some(vh) = get_entity_script_handle(base, rvas, veh)
         {
             applied_rgb = chosen_rgb;
@@ -33644,8 +33326,7 @@ fn apply_coop_proxy_paint_rgb_fast_ex(
                     let mut arr = EngineAtArrayU32::default();
                     get_items(ent_id, type_cat, &mut arr);
                     let avail = copy_and_free_engine_u32_array(base, rvas, &mut arr);
-                    if avail.contains(&finish_hash) {
-                        let _ = unlock_veh_mod_item_blocked_bit(base, rvas, mc_ptr, finish_hash);
+                    if avail.contains(&finish_hash) && !the_title_keeps_off(base, rvas, mc_ptr, finish_hash) {
                         add_mod(&vh, finish_hash);
                         free_q = free_q.saturating_sub(1);
                     }
@@ -33655,7 +33336,6 @@ fn apply_coop_proxy_paint_rgb_fast_ex(
                 && rvas.fn_get_veh_mod_by_cat != 0
                 && read_live_veh_paint_swatch(base, rvas, ent_id, slot_idx) == best_hash;
             if !already_live && free_q > 0 {
-                let _ = unlock_veh_mod_item_blocked_bit(base, rvas, mc_ptr, best_hash);
                 add_mod(&vh, best_hash);
                 free_q = free_q.saturating_sub(1);
             }
@@ -33667,7 +33347,7 @@ fn apply_coop_proxy_paint_rgb_fast_ex(
                 && rvas.fn_get_veh_mod_by_cat != 0
             {
                 let spec_sw = collect_paint_swatches_for_category(base, rvas, ent_id, spec_cat);
-                if let Some((sh, _, _)) = pick_nearest_paint_swatch(&spec_sw, target_rgb)
+                if let Some((sh, _, _)) = pick_paint_that_goes_on(base, rvas, ent_id, &spec_sw, target_rgb)
                     && sh != 0
                 {
                     let get_cur: extern "system" fn(*mut u32, u32, u32) -> *mut u32 = unsafe {
@@ -33677,7 +33357,6 @@ fn apply_coop_proxy_paint_rgb_fast_ex(
                     let _ = get_cur(&mut live_spec, ent_id, spec_cat);
                     if live_spec != sh {
                         if free_q > 0 {
-                            let _ = unlock_veh_mod_item_blocked_bit(base, rvas, mc_ptr, sh);
                             add_mod(&vh, sh);
                             free_q = free_q.saturating_sub(1);
                         }
@@ -33708,7 +33387,7 @@ fn apply_coop_proxy_paint_rgb_fast_ex(
                         break;
                     }
                     let extra_sw = collect_paint_swatches_for_category(base, rvas, ent_id, extra_cat);
-                    if let Some((eh, _, _)) = pick_nearest_paint_swatch(&extra_sw, target_rgb)
+                    if let Some((eh, _, _)) = pick_paint_that_goes_on(base, rvas, ent_id, &extra_sw, target_rgb)
                         && eh != 0
                         && eh != best_hash
                     {
@@ -33717,7 +33396,6 @@ fn apply_coop_proxy_paint_rgb_fast_ex(
                             let _ = gc(&mut live_eh, ent_id, extra_cat);
                         }
                         if live_eh != eh {
-                            let _ = unlock_veh_mod_item_blocked_bit(base, rvas, mc_ptr, eh);
                             add_mod(&vh, eh);
                             free_q = free_q.saturating_sub(1);
                         }
@@ -33924,7 +33602,7 @@ pub(crate) fn should_commit_remote_veh_appearance(
 }
 
 /// Applies a remote `BagKind::VehicleAppearance` onto a proxy vehicle (`v4.2.8` `P0-4` + `P1-7`):
-/// kit, all up to 24 unlocked native mods, primary/secondary/pearl/wheel RGB (incl. pitch-black
+/// kit, all up to 24 native mods the title lets on it, primary/secondary/pearl/wheel RGB (incl. pitch-black
 /// `[0,0,0]`), underglow neon RGB + channels, and custom license plate. Returns `true` ONLY once
 /// requested paint & neon actually commit (including post-mod rebake confirmation!) so
 /// `COOP_APPLIED_VEH_BAGS` and `mark_peer_veh_bag_applied` never prematurely lock a silver/unlit car!
@@ -34102,7 +33780,7 @@ fn apply_remote_veh_appearance_bag(
     } else {
         (true, 0, [0, 0, 0], 0)
     };
-    // 3. Apply ALL up to `MAX_VEH_MOD_ITEMS` (24) unlocked native mods on pass 1 (throttled to
+    // 3. Apply up to `MAX_VEH_MOD_ITEMS` (24) native mods the title lets on it on pass 1 (throttled to
     //    remaining `[mc + 0x288]` pending queue headroom so body/wheel paint is never crowded out!).
     let mut mods_applied = 0usize;
     if apply_pass == 1
@@ -34114,8 +33792,7 @@ fn apply_remote_veh_appearance_bag(
             unsafe { std::mem::transmute((base + rvas.fn_veh_add_mod_item_native) as usize) };
         let mut free_q = veh_mod_pending_queue_free_slots(mc_ptr).saturating_sub(2);
         for m in mods.iter().take(crate::coop::MAX_VEH_MOD_ITEMS) {
-            if m.mod_hash != 0 && free_q > 0 {
-                let _ = unlock_veh_mod_item_blocked_bit(base, rvas, mc_ptr, m.mod_hash);
+            if m.mod_hash != 0 && free_q > 0 && !the_title_keeps_off(base, rvas, mc_ptr, m.mod_hash) {
                 add_mod(&vh, m.mod_hash);
                 mods_applied += 1;
                 free_q = free_q.saturating_sub(1);
@@ -42456,6 +42133,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
     let drives = cur_veh.filter(|_| seat_idx <= 0).map(|veh| (veh, veh_pos, read_entity_velocity_direct(base, rvas, veh).unwrap_or([0.0; 3])));
     note_what_they_do(is_melee.then_some((pos, fwd)), drives, now_mono_ms);
     let my_vehicle = drives; // Leonida: for `leonida_shocks.rs`, further down.
+    step_taken(base, rvas, drives.map(|(veh, ..)| veh), ped); // Leonida.
     let last_round_ms = LAST_ROUND_MS.load(Ordering::Relaxed);
     let weapon_said = weapon_to_say(weapon_hash, in_hand, last_round_ms, now_mono_ms, rvas.weapon_unarmed_human);
     say_own_looks(base, rvas, tick, cur_veh.filter(|_| seat_idx <= 0), (weapon_hash, weapon_said), || {
@@ -46390,6 +46068,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     if peer.pending_veh_bag.is_some() {
                         crate::coop::mark_peer_veh_bag_applied(peer.peer_id, v_ptr);
                     }
+                } else if friends_parts(base, rvas, v_ptr) != FriendsParts::GoOn {
+                    // Leonida: not before it is known what the title gave it (`leonida_taken.rs`).
                 } else if let Some(ref veh_bag) = peer.pending_veh_bag {
                     if apply_remote_veh_appearance_bag(base, rvas, peer.peer_id, v_ptr, veh_bag, tick, peer_dist) {
                         crate::coop::mark_peer_veh_bag_applied(peer.peer_id, v_ptr);
@@ -46407,8 +46087,8 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                 }
                 if peer.has_veh_rgb
                     && dressed.is_none() // Leonida.
-                    && !keeps_its_look(rvas, v_ptr) // Leonida.
                     && tick % 10 == 0
+                    && friends_parts(base, rvas, v_ptr) == FriendsParts::GoOn // Leonida.
                     && let Ok(mut applied) = COOP_PEER_APPLIED_RGB.try_lock()
                 {
                     let already = applied
@@ -50994,35 +50674,9 @@ static TIMED_RAND_TEMP_WOBBLY_VISION: AtomicBool = AtomicBool::new(false);
 static TIMED_RAND_SCHEDULER: Mutex<TimedRandomizerScheduler> =
     Mutex::new(TimedRandomizerScheduler::new());
 
-static RAND_SHOT_LAST_HASH: AtomicU32 = AtomicU32::new(0);
-
 #[inline]
 fn hook_monotonic_ms() -> u64 {
     (hook_monotonic_us() / 1000).saturating_add(1)
-}
-
-/// Gives and equips a random named catalog weapon (filtering out unarmed & previous hash).
-fn apply_give_random_catalog_weapon(base: u64, rvas: &RvaTable) {
-    if IS_ANIMAL_PLAYER.load(Ordering::Relaxed)
-        || read_local_ped(base, rvas).is_some_and(|ped| !ped_has_metaped(base, rvas, ped))
-    {
-        return;
-    }
-    let prev = RAND_SHOT_LAST_HASH.load(Ordering::Relaxed);
-    let mut chosen = 0u32;
-    for _ in 0..6 {
-        let cand = pick_random_chaos_weapon_hash();
-        if cand != 0 && cand != rvas.weapon_unarmed_human {
-            chosen = cand;
-            if cand != prev {
-                break;
-            }
-        }
-    }
-    if chosen != 0 {
-        RAND_SHOT_LAST_HASH.store(chosen, Ordering::Relaxed);
-        give_single_weapon(base, rvas, chosen, 0, 0, true);
-    }
 }
 
 /// 1-click `Randomize Current Vehicle (Mods + Paint + Plate)`: rolls random primary/secondary/
@@ -51111,6 +50765,10 @@ fn revert_timed_randomizer_effect(base: u64, rvas: &RvaTable, eid: u8) {
 }
 
 fn execute_timed_randomizer_effect(base: u64, rvas: &RvaTable, eid: u8, tick: u64) {
+    // Leonida: not those that give a weapon, parts of a vehicle or clothes by chance out of all the title has.
+    if !crate::guard::EFFECTS.contains(&eid) {
+        return;
+    }
     match eid {
         0 => {
             // 1. Randomize Current Vehicle Mods & Paint (falls back to Spawn Random Vehicle if on foot!)
@@ -51121,10 +50779,6 @@ fn execute_timed_randomizer_effect(base: u64, rvas: &RvaTable, eid: u8, tick: u6
         1 => {
             // 2. Spawn Random Painted Vehicle Nearby (reuses <= 6 Chaos FIFO ring!)
             step_chaos_street_vehicles(base, rvas);
-        }
-        2 => {
-            // 3. Give Random Weapon
-            apply_give_random_catalog_weapon(base, rvas);
         }
         3 => {
             // 4. Randomize Player Model & Outfit
@@ -51164,8 +50818,9 @@ fn execute_timed_randomizer_effect(base: u64, rvas: &RvaTable, eid: u8, tick: u6
                     if !vehicle_is_road_class_safe(v, rvas) || is_somebodys(base, rvas, v) {
                         continue;
                     }
-                    let (preset, rgb) = pick_vivid_chaos_paint();
-                    apply_vehicle_body_paint_rgb(base, rvas, v, 0, rgb, preset, true);
+                    // Nor a paint out of all the title has: the player may take the car. One its model is made in.
+                    let (_, rgb) = pick_vivid_chaos_paint();
+                    apply_vehicle_factory_colours(base, rvas, v, next_wave2_rng() as u8, rgb);
                 }
             }
         }
@@ -57636,9 +57291,11 @@ include!("../leonida_riders_out.rs");
 include!("../leonida_shocks.rs");
 include!("../leonida_blows.rs");
 include!("../leonida_holds.rs");
+include!("../leonida_kept_off.rs");
 include!("../leonida_all_there.rs");
 include!("../leonida_pinned.rs");
 include!("../leonida_dress.rs");
+include!("../leonida_taken.rs");
 include!("../leonida_wears.rs");
 #[cfg(test)]
 include!("../leonida_fake_title.rs");
