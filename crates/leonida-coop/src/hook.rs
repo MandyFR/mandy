@@ -6947,6 +6947,10 @@ fn set_entity_velocity_native(base: u64, rvas: &RvaTable, ent: u64, vel: [f32; 3
     {
         return;
     }
+    // Leonida: the title's call follows the body, and looks for no more than whether there is any (`leonida_streets.rs`).
+    if !has_a_body(rvas, ent) {
+        return;
+    }
     let Some(ph_inst) = trainer::safe_read::<u64>((ent + rvas.entity_ph_inst) as usize) else {
         return;
     };
@@ -6993,6 +6997,9 @@ fn teleport_whole(
     reset_vel: bool,
 ) -> bool {
     let ent = whole.entity();
+    if its_body_leads_nowhere(rvas, ent) {
+        return false;
+    }
     let Some((orig_r, orig_f, orig_u, orig_pos)) = trainer::read_entity_basis_and_pos(ent, rvas) else {
         return false;
     };
@@ -36661,6 +36668,9 @@ fn move_coop_vehicle_with_correction(
     if veh_ptr <= 0x10000 || !trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, veh_ptr) {
         return false;
     }
+    if its_body_leads_nowhere(rvas, veh_ptr) {
+        return false; // Leonida.
+    }
     let (right, fwd_v, up_v) = crate::coop::quat_to_basis_axes(eval.rot_quat);
     let Some((cur_right, cur_fwd, cur_up, cur_pos)) = trainer::read_entity_basis_and_pos(veh_ptr, rvas) else {
         return move_coop_entity_smooth_3d(
@@ -38869,6 +38879,9 @@ fn drive_coop_peer_ped_locomotion(
     if ped_ptr <= 0x10000 || !trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, ped_ptr) {
         return false;
     }
+    if its_body_leads_nowhere(rvas, ped_ptr) {
+        return false; // Leonida.
+    }
     // Wave 10 (`#1277` §3): Seated Ped Lock (`CanBlend == false`!) — NEVER fight parent vehicle seat!
     if read_ped_vehicle_ptr(base, rvas, ped_ptr).is_some() {
         return false;
@@ -40055,6 +40068,10 @@ fn move_coop_entity_smooth_3d(
     dt_s: f32,
 ) -> bool {
     if ent_ptr <= 0x10000 || !trainer::is_entity_live_in_pool(base, rvas, pool_rva, ent_ptr) {
+        return false;
+    }
+    // Leonida: nor one whose body leads nowhere, which the title follows as it is put somewhere (`leonida_streets.rs`).
+    if its_body_leads_nowhere(rvas, ent_ptr) {
         return false;
     }
     let is_veh = pool_rva == rvas.vehicle_pool;

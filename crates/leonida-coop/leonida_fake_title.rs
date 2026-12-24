@@ -548,7 +548,13 @@ pub(crate) mod fake_title {
         TAKES_SPEED.store(on, Ordering::SeqCst);
     }
 
+    /// The title follows an entity's body, once there is any.
+    fn follows_its_body(body: u64) {
+        assert!(body == 0 || trainer::safe_read::<u64>(body as usize).is_some(), "the title follows a body that leads nowhere: the game ends");
+    }
+
     extern "system" fn move_other(entity: u64, to: *const trainer::Mat34V, _: u8, _: u8, _: u8) {
+        follows_its_body(at::<u64>(entity, INSTANCE));
         // SAFETY: as above.
         let to = unsafe { &*to };
         for (i, axis) in [to.right, to.forward, to.up].iter().enumerate() {
@@ -710,7 +716,8 @@ pub(crate) mod fake_title {
 
     // ---- What has weight ----
 
-    extern "system" fn set_velocity(_body: u64, number: u32, to: *const trainer::Vec4A, _: u8) {
+    extern "system" fn set_velocity(body: u64, number: u32, to: *const trainer::Vec4A, _: u8) {
+        follows_its_body(body);
         // SAFETY: what the engine gives the title.
         let [x, y, z, _] = unsafe { (*to).0 };
         if let Some(entity) = by_number(number).filter(|_| TAKES_SPEED.load(Ordering::SeqCst)) {
