@@ -17,10 +17,12 @@
 // So, in a session, what has not its state yet is not ready ([`finishes`]): nothing of the title's is left out, nothing
 // waits, and nobody meets a thing that is half made. Those that wait are followed until they have it, for the log to say so.
 //
-// A mark taken away and put back is safe for this alone: in the title's list of a frame's tasks each loop is one task, there
-// once, and nothing else runs it, so there are never two at it. What was asked for is made, and marked as ready, by a task
-// that comes before the group starts; the loops come after the one that waits for it. Should one come to a thing that is not
-// whole all the same, the log says so ([`update_entity_now_detour`]): it is the title's to deal with then, as it always was.
+// A mark taken away and put back is safe for this: in the title's list of a frame's tasks each loop is one task, there once,
+// and nothing else runs it, so there are never two at it. The list has them after the task that waits for the group, and the
+// one that makes what was asked for, and marks it as ready, before the group's start. But the list is not the order they run
+// in: of a game that stopped, one thread was starting the group for the frame, and another, in the vehicles' loop, for one
+// vehicle. So nothing here goes by that order. Should a loop come to a thing that is not whole all the same, one marked as
+// ready while it runs, the log says so ([`update_entity_now_detour`]): it is the title's to deal with then, as it always was.
 //
 // What is made at once, and not asked for, does not go through the loops: whoever makes it has the title bring it to its
 // state there and then. The title does so for its own; here it is only done where the title's creation was not found, or for
@@ -156,8 +158,8 @@ fn entity_of_number(base: u64, rvas: &RvaTable, pool: u64, number: u32) -> Optio
     (place < places && entity_number(rvas, entity) == number).then_some(entity)
 }
 
-/// The title's thread that is in one of the loops now; 0: none.
-static IN_A_LOOP: AtomicU32 = AtomicU32::new(0);
+/// The title's thread that is in each of the loops now, the vehicles' and the characters'; 0: none.
+static IN_A_LOOP: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
 
 /// What a loop does in a session.
 fn finishes_what_is_whole<const N: usize>(which: &'static Finishing<N>, characters: bool, factory: u64) -> u64 {
@@ -171,10 +173,11 @@ fn finishes_what_is_whole<const N: usize>(which: &'static Finishing<N>, characte
         is_made_whole(entity as usize, part_that_says(*base, rvas, number, characters))
     };
     let (did, wait) = finishes(factory as usize, which.in_a_request, is_whole, || {
+        let here = &IN_A_LOOP[usize::from(characters)];
         // SAFETY: it only says which thread this is.
-        IN_A_LOOP.store(unsafe { GetCurrentThreadId() }, Ordering::Release);
+        here.store(unsafe { GetCurrentThreadId() }, Ordering::Release);
         let did = title(factory);
-        IN_A_LOOP.store(0, Ordering::Release);
+        here.store(0, Ordering::Release);
         did
     });
     if !wait.is_empty() {
@@ -276,7 +279,7 @@ extern "system" fn update_entity_now_detour(entities: u64, entity: u64, info: u6
         let done = if left_out { "left out" } else { "let through" };
         format!("{done}: {entity:#x}, kind {kind:?} (2 vehicle, 3 character), the group running {runs}, {others} others at it, thread {thread}")
     };
-    if !left_out && IN_A_LOOP.load(Ordering::Acquire) == thread {
+    if !left_out && IN_A_LOOP.iter().any(|l| l.load(Ordering::Acquire) == thread) {
         tracing::warn!("online: a thing that is not whole was finished all the same, {}", what());
     } else {
         let ran = OUTSIDE[1].fetch_add(u32::from(runs), Ordering::Relaxed) + u32::from(runs);
@@ -290,6 +293,22 @@ extern "system" fn update_entity_now_detour(entities: u64, entity: u64, info: u6
     let did = update_entity_now_or_not(entities, entity, info, left_out);
     AT_ONCE.fetch_sub(1, Ordering::AcqRel);
     did
+}
+
+/// At the beginning of the engine's own update, in a session: whether the group is at work then. The title runs that update
+/// among its cheats, and nothing says when that is. Said at the first time it is, and every few minutes.
+fn note_the_group(base: u64, rvas: &RvaTable) {
+    static LOOKS: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+    let at = rvas.leonida_rva("entities_and_their_states");
+    if at == 0 || !crate::coop::is_active() {
+        return;
+    }
+    let runs = trainer::safe_read::<usize>((base + at) as usize).is_some_and(entities_are_updated_now);
+    let ran = LOOKS[1].fetch_add(u32::from(runs), Ordering::Relaxed) + u32::from(runs);
+    let n = LOOKS[0].fetch_add(1, Ordering::Relaxed) + 1;
+    if runs && ran == 1 || n.is_multiple_of(16_384) {
+        tracing::info!("online: the title was bringing its things to their state at the beginning of {ran} of {n} updates of ours");
+    }
 }
 
 /// The engine makes a character at once in a session, and does not have the title make it: said now and then.
