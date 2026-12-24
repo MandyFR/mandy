@@ -628,7 +628,8 @@ would leave nothing to try there either, with a shorter secret; it needs one mor
 
 Somebody who fails is made to wait, never shut out, and who is in is never counted: while secrets are tried from other
 addresses, a friend gets in and stays. Two limits to that: a friend behind the same public address as who tries (one
-home, some mobile networks) waits with them, up to half a minute; and hundreds of addresses at once can fill the queue
+home, some mobile networks) waits with them, up to half a minute, and then has the next try, before whoever failed more
+often than they did (`crates/leonida-invite/src/limits.rs`); and hundreds of addresses at once can fill the queue
 of the first tries, so that friends take several attempts to get in.
 
 **What it does not protect:**
