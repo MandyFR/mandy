@@ -2422,6 +2422,32 @@ mod tests {
         assert_eq!(of(0x191e_caed_66ee_a3b1), [false; 3]);
     }
 
+    /// No source of `shaders/replace` joins values of several lanes in group shared memory (`Interlocked*`) without a
+    /// barrier: the lanes of a host wave promise no order, and one reads before another has added its own.
+    #[test]
+    fn a_source_that_joins_lanes_in_group_shared_memory_has_a_barrier() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        let mut bare = Vec::new();
+        for path in std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()) {
+            if path.extension().is_none_or(|e| e != "hlsl" && e != "hlsli") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            let code: String = text.lines().flat_map(|l| [l.split("//").next().unwrap_or_default(), "\n"]).collect();
+            let shared = code.split("groupshared ").skip(1);
+            let names: Vec<&str> =
+                shared.filter_map(|s| s.split(['[', ';']).next()?.split_whitespace().last()).collect();
+            let joins = code.split("Interlocked").skip(1).filter_map(|call| call.split_once('(')).any(|(_, to)| {
+                let to = to.trim_start().split(['[', ',', '.']).next().unwrap_or_default();
+                names.contains(&to.trim())
+            });
+            if joins && !code.contains("MemoryBarrier") {
+                bare.push(path.file_name().unwrap().to_owned());
+            }
+        }
+        assert!(bare.is_empty(), "no barrier: {bare:?}");
+    }
+
     /// `WAVE32_ONLY` is the compute sources of `shaders/replace` the build compiles whose code, or an include's,
     /// declares `[WaveSize(32)]`, and no other.
     #[test]
