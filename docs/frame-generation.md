@@ -20,7 +20,7 @@ second shown through Streamline at 2x, 32.0 on the own path. The default of each
 
 | | Path |
 |---|---|
-| `LEONIDA_FG_BACKEND` set, or a path picked in the menu (**Frame generation pacing**) | that one, always |
+| `LEONIDA_FG_BACKEND` set, or a path picked in the menu (Advanced, **Spacing of the generated frames**) | that one, always |
 | RTX 40/50, Windows, Streamline's files complete | Streamline (RTX 40: 3x and up with the MFG Unlocker, below) |
 | RTX 40/50, a file missing | own path; the log, the menu and the launcher name the file |
 | RTX 40/50, Streamline showed nothing at an earlier start (`LEONIDA_SL_GIVE_UP=0`: never kept) | own path, until the driver, Streamline or Mandy changes |

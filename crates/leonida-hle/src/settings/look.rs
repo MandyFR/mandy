@@ -38,6 +38,12 @@ pub(super) struct Place {
     pub(super) online: super::online::Place,
     /// The rows that show those they keep ([`FOLDS`]), by their place there; all shut as the game starts.
     pub(super) open: std::collections::BTreeSet<usize>,
+    /// Where the page's list was as it was last clicked: its first entry in view (the top of a page just come to).
+    pub(super) from: usize,
+    /// It stays right there: the pointer is on it. Until the cursor is moved by other means.
+    pub(super) held: bool,
+    /// When a click last opened or shut a row, which moved those under it.
+    pub(super) folded: Option<std::time::Instant>,
 }
 
 /// A slider held by the mouse: its row, and the value the mouse is at.
@@ -122,7 +128,10 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.preset", &["*recommend", "*console", "+graphics_preset"]),
             ("look.section.upscaler", &["upscaler", "upscaler_mode", "upscaler_sharpening"]),
             ("look.section.smooth", &["frame_generation", "frame_generator", "frame_rate", "frame_pacer", "reflex"]),
-            ("look.section.dlss", &["+dlss_preset", "dlss_rr", "neural_rendering", ">look.fold.neural.label"]),
+            (
+                "look.section.dlss",
+                &["+dlss_preset", "dlss_rr", "+rr_preset", "neural_rendering", ">look.fold.neural.label"],
+            ),
         ],
     ),
     (
@@ -166,10 +175,11 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "look.tab.display",
         &[
             ("look.section.output", &["resolution", "+display_mode", "+stretch"]),
-            ("look.section.menu", &["language", "*menu_size", "*menu_opacity", "*see", "perf_alerts", "trainer"]),
-            ("look.section.settings", &["+skip_intro", "*export", "*import", "*restart"]),
             ("look.section.hdr", &["hdr", "hdr_brightness", "hdr_peak_brightness", "hdr_black_level", "hdr_paper_white"]),
             ("look.section.wide", &["hud_placement", "hud_scale"]),
+            ("look.section.menu", &["language", "*menu_size", "*menu_opacity", "*see", "perf_alerts", "trainer"]),
+            ("look.section.sound", &["+steadier_sound"]),
+            ("look.section.settings", &["+skip_intro", "*export", "*import", "*restart"]),
         ],
     ),
     (
@@ -203,6 +213,13 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         &[
             ("look.section.layout", &["*layout", "*key_reset"]),
             (
+                "look.section.pad_buttons",
+                &[
+                    ">look.section.pad_foot", ">look.section.pad_drive", ">look.section.pad_boat", ">look.section.pad_fly",
+                    ">look.section.pad_edge",
+                ],
+            ),
+            (
                 "look.section.on_foot",
                 &["=move_up", "=move_down", "=move_left", "=move_right", "=crouch", "=walk", "=sprint", "=reload"],
             ),
@@ -216,24 +233,17 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.puzzle", &["=left_stick_drag", "=right_stick_drag", "=right_stick_mouse"]),
             ("look.section.function_keys", &["=menu_key", "=panel_key", "=first_person_key", "=trainer_key"]),
             ("online.tab", &["=online_chat", "=online_accept"]),
-            (
-                "look.section.pad_buttons",
-                &[
-                    ">look.section.pad_foot", ">look.section.pad_drive", ">look.section.pad_boat", ">look.section.pad_fly",
-                    ">look.section.pad_edge",
-                ],
-            ),
         ],
     ),
     // The last tab: also where every option without a place of its own goes.
     (
         "look.tab.advanced",
         &[
-            ("look.section.trouble", &["+steadier_sound", "*heap", "+advisor"]),
+            ("look.section.trouble", &["*heap", "+advisor"]),
             ("look.section.memory", &["+stream_budget", "+card_budget", "nvapi_cvv"]),
             ("look.section.generation", &["+fg_backend", "+mfg_unlocker"]),
             ("look.section.warp", &["frame_warp", "frame_warp_reach"]),
-            ("look.section.engine", &["scaling_mode", "taa", "+rr_preset", "sync_interval"]),
+            ("look.section.engine", &["scaling_mode", "taa", "sync_interval"]),
             (
                 "look.section.untested",
                 &[
@@ -701,12 +711,52 @@ pub(super) fn select(s: &mut State, tab: usize, row: usize) {
     let n = tabs(s).len();
     s.menu.look.row.resize(n, 0);
     if tab < n {
-        s.menu.look.tab = tab;
+        go_to_tab(s, tab);
         s.menu.look.row[tab] = row;
     }
+    s.menu.look.held = false;
     s.menu.note = None;
     s.menu.look.choosing = None;
 }
+
+/// Tab `tab` is the one shown, from its top on if it was not.
+fn go_to_tab(s: &mut State, tab: usize) {
+    if s.menu.look.tab != tab {
+        s.menu.look.from = 0;
+    }
+    s.menu.look.tab = tab;
+}
+
+/// The page was clicked with its list on `first`, the first entry in view, where its rows were `was` and tab `tab` shown:
+/// the list stays there, so that what the pointer is on does not go away under it and the next click is on the same row.
+/// Where the click opened or shut the row it was on, it moves no more than it takes to show what comes after that row.
+pub(super) fn clicked(s: &mut State, first: usize, tab: usize, was: &[Item]) {
+    if s.menu.look.tab != tab {
+        return;
+    }
+    let now = tabs(s).get(tab).map(rows).unwrap_or_default();
+    let row = s.menu.look.row.get(tab).copied().unwrap_or(0);
+    let same = now == was;
+    if same || row < now.len() && now.get(..=row) == was.get(..=row) {
+        s.menu.look.from = first;
+        s.menu.look.held = same;
+        if !same {
+            s.menu.look.folded = Some(std::time::Instant::now());
+        }
+    } else {
+        // Another page of the tab.
+        s.menu.look.from = 0;
+    }
+}
+
+/// Whether a click opened or shut a row so lately that this one may be the second half of a double click on it: what is
+/// under the pointer by now is not what was aimed at.
+pub(super) fn just_folded(s: &State) -> bool {
+    s.menu.look.folded.is_some_and(|at| at.elapsed() < DOUBLE_CLICK)
+}
+
+/// As the Online tab counts it (`super::online::just_turned`).
+const DOUBLE_CLICK: std::time::Duration = std::time::Duration::from_millis(350);
 
 /// Whether the Online tab is the one shown.
 pub(super) fn on_online(s: &State) -> bool {
@@ -730,6 +780,7 @@ pub(super) fn wheel(s: &mut State, notches: i32) -> bool {
         return false;
     }
     s.menu.look.row.resize(n, 0);
+    s.menu.look.held = false;
     let tab = s.menu.look.tab.min(n - 1);
     let list = rows(&tabs[tab]);
     if list.is_empty() {
@@ -863,6 +914,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     let tabs = tabs(s);
     let n = tabs.len();
     s.menu.look.row.resize(n, 0);
+    s.menu.look.held = false;
     s.menu.look.tab = s.menu.look.tab.min(n - 1);
     let tab = s.menu.look.tab;
     let list = rows(&tabs[tab]);
@@ -917,9 +969,9 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     } else if act & DOWN != 0 {
         s.menu.look.row[tab] = (at + 1) % list.len();
     } else if act & PREV_PAGE != 0 {
-        s.menu.look.tab = (tab + n - 1) % n;
+        go_to_tab(s, (tab + n - 1) % n);
     } else if act & NEXT_PAGE != 0 {
-        s.menu.look.tab = (tab + 1) % n;
+        go_to_tab(s, (tab + 1) % n);
     } else if act & RESET_ALL != 0 {
         s.menu.look.ask_reset = true;
     } else if act & CONFIRM != 0
@@ -1445,7 +1497,9 @@ fn status(s: &State, item: Item) -> Vec<(String, Tone)> {
             {
                 // Which of its values this card has: the others are faded.
                 let most = c.list.iter().filter(|x| menu::offered(s, o, menu::pick(x.raw))).count();
-                say(leonida_core::i18n::format("status.fg_most", &[&most]), Tone::Info);
+                for text in most_words(most, leonida_gpu::slfg::most_times() == Some(2) && !unlocker_on(s)) {
+                    say(text, Tone::Info);
+                }
             }
             if s.manager.is_none() && opt.def.target.in_block() && !cfg!(test) {
                 say(t("menu.status.no_hooks").to_owned(), Tone::Warn);
@@ -1520,6 +1574,24 @@ fn budget_words(asked: Option<u64>, card: u64, starving: bool) -> Vec<String> {
         said.push(t("look.budget.starving").to_owned());
     }
     said
+}
+
+/// What is said of frame generation that goes no further than `most` times here, and where there is more to be had, where
+/// it `can_be_raised`.
+fn most_words(most: usize, can_be_raised: bool) -> Vec<String> {
+    use leonida_core::i18n::format;
+    let mut said = vec![format("status.fg_most", &[&most])];
+    if can_be_raised {
+        let page = t(page_of("+mfg_unlocker").unwrap_or_default());
+        said.push(format("status.fg_more_unlocker", &[&page, &t("look.start.mfg_unlocker.label")]));
+    }
+    said
+}
+
+/// Whether the MFG Unlocker is on, or not the menu's to turn on.
+fn unlocker_on(s: &State) -> bool {
+    super::extra::start("mfg_unlocker")
+        .is_none_or(|i| super::extra::fixed(i) || super::extra::STARTS[i].values[super::extra::current(s, i)].0 == "1")
 }
 
 /// Whether the picture is sharpened by the upscaler too: the final sharpening
@@ -1909,6 +1981,7 @@ mod tests {
             ("notice.budget.menu", "+stream_budget", "look.start.stream_budget.label", 1, 2),
             ("status.fg_sl_no_frames", "+fg_backend", "look.start.fg_backend.label", 0, 1),
             ("status.fg_sl_remembered", "+fg_backend", "look.start.fg_backend.label", 0, 1),
+            ("status.fg_more_unlocker", "+mfg_unlocker", "look.start.mfg_unlocker.label", 0, 1),
             ("look.res.render_scale", "scaling_mode", "setting.scaling_mode.label", 0, 1),
         ];
         assert_eq!(page_of("+card_budget"), page_of("+stream_budget"), "one page is named for the two");
@@ -1929,6 +2002,9 @@ mod tests {
                 for at in [page_at, name_at] {
                     assert!(text.contains(&format!("{{{at}}}")), "{file:?}: {text}");
                 }
+                // (In the middle of a sentence, a name with a colon breaks it in two.)
+                let [page, name] = [page, name].map(&line);
+                assert!(![page, name].iter().any(|n| n.contains([':', '\u{ff1a}'])), "{file:?}: {text}");
             }
             languages += 1;
             if !file.ends_with("en.json") {
@@ -1958,6 +2034,14 @@ mod tests {
             let said = advice.text();
             assert!(!said.contains('{') && names.iter().all(|n| said.contains(t(n))), "{said}");
         }
+        // The one that says how to have more frames says where, and only where there are more to be had.
+        assert_eq!(most_words(2, false), [leonida_core::i18n::format("status.fg_most", &[&2])]);
+        let said = most_words(2, true);
+        assert!(said.len() == 2 && said[1].contains(t("look.start.mfg_unlocker.label")), "{said:?}");
+        let mut s = super::super::cards::tests::state(None);
+        assert!(!unlocker_on(&s));
+        super::super::extra::set(&mut s, super::super::extra::start("mfg_unlocker").unwrap(), 1);
+        assert!(unlocker_on(&s));
     }
 
     /// Every text of the menu's own is in the catalogs: none is shown as its key.

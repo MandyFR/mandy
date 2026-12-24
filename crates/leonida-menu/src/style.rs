@@ -428,8 +428,11 @@ pub fn wrap(atlas: &Atlas, text: &str, width: f32) -> Vec<String> {
     for word in text.split(|c: char| c.is_whitespace() && !matches!(c, '\u{a0}' | '\u{202f}')) {
         match words.last_mut() {
             _ if word.is_empty() => {}
-            // (Nor before a sign that French sets apart from the word it follows.)
-            Some(last) if word.chars().all(|c| matches!(c, ';' | ':' | '!' | '?' | '\u{bb}')) => {
+            // (Nor before a sign that French sets apart from the word it follows, or after the quote it opens.)
+            Some(last)
+                if last.ends_with('\u{ab}')
+                    || word.chars().all(|c| matches!(c, ';' | ':' | '!' | '?' | '\u{bb}' | '.' | ',')) =>
+            {
                 last.push(' ');
                 last.push_str(word);
             }
@@ -469,6 +472,8 @@ mod tests {
         assert_eq!(wrap(atlas, "use  \u{ab}\u{a0}Nothing", width), ["use", "\u{ab}\u{a0}Nothing"]);
         assert_eq!(wrap(atlas, "a pied ; Space", atlas.measure("a pied") as f32), ["a", "pied ;", "Space"]);
         assert_eq!(wrap(atlas, "; a", width), ["; a"]);
+        let width = atlas.measure("use \u{ab} Not") as f32;
+        assert_eq!(wrap(atlas, "use \u{ab} Not \u{bb}.", width), ["use", "\u{ab} Not \u{bb}."]);
     }
 
     #[test]

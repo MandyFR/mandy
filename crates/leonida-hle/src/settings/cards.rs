@@ -127,6 +127,8 @@ pub(super) fn menu_view(s: &State) -> MenuView {
         lang: Lang::En,
         detail: v.detail,
         hover: s.menu.look.hover,
+        first: Some(s.menu.look.from).filter(|_| s.menu.look.held),
+        from: s.menu.look.from,
         live: Some(Live { fps, vram }),
         opacity: Some(super::menu::menu_opacity(s)),
         // Space (the pad's X) for the row's default, F (the pad's Y) for the page's.
@@ -551,8 +553,18 @@ pub(super) fn apply(s: &mut State, act: MouseAct, at: &Pointed) -> (bool, bool) 
     if act == MouseAct::Click && look::on_online(s) && super::online::just_turned(s) {
         return (true, false);
     }
+    // Nor is the one on what a row that opened has moved, a click on the row that is there by now.
+    let on_a_row = matches!(at.hit, Some(Hit::Entry(_) | Hit::Choice { .. } | Hit::Slide { .. } | Hit::Step { .. }));
+    if act == MouseAct::Click && on_a_row && look::just_folded(s) {
+        return (true, false);
+    }
+    let tab = s.menu.look.tab;
+    let rows = look::tabs(s).get(tab).map(look::rows).unwrap_or_default();
     let done = mouse_on(s, act, at.hit, at.spot);
     if act == MouseAct::Click {
+        if let (Some(_), Some(on)) = (at.hit, &at.on) {
+            look::clicked(s, on.layout.first, tab, &rows);
+        }
         s.menu.look.drag = match (at.hit, &at.on) {
             (Some(Hit::Slide { entry, .. }), Some(on)) => {
                 on.layout.sliders.iter().find(|l| l.entry == entry).map(|&slide| look::Drag {
@@ -1369,7 +1381,10 @@ pub(super) mod tests {
 
     /// The picture of the tab shown, laid out for a 1920 x 1080 output as the player sees it.
     fn seen(s: &State) -> Arc<Laid> {
-        let (w, h) = (1920, 1080);
+        seen_on(s, (1920, 1080))
+    }
+
+    fn seen_on(s: &State, (w, h): (u32, u32)) -> Arc<Laid> {
         let v = menu_view(s);
         let mut fonts = Type::new(Box::new(leonida_menu::font::Dots));
         let (cards, _, layout) = leonida_menu::settings::paint_scaled(&v, scale_at(w, h, 1.0), &mut fonts);
@@ -1410,6 +1425,96 @@ pub(super) mod tests {
         // Let go: a move is only a move.
         s.menu.look.drag = None;
         assert!(!drag(&mut s, fx, fy) && !dragged(&mut s));
+    }
+
+    /// A click where the pointer is, on what the player sees.
+    fn click(s: &mut State, laid: &Arc<Laid>, hit: Hit) -> (bool, bool) {
+        let at = Pointed { hit: Some(hit), spot: None, shown: shown(s), stamp: maps().stamp, on: Some(Arc::clone(laid)) };
+        apply(s, MouseAct::Click, &at)
+    }
+
+    /// Whichever row in view is clicked, the list does not move: the same row is under the pointer for the next click,
+    /// and an arrow clicked twice works its own row twice. The keys go on from there.
+    #[test]
+    fn a_click_leaves_the_list_where_it_is() {
+        let mut s = state(None);
+        let seen = |s: &State| seen_on(s, (1280, 720));
+        for tab in 0..look::tabs(&s).len() {
+            let rows = look::rows(&look::tabs(&s)[tab]);
+            // From the top, and from a list the keys have scrolled.
+            for from in [0, rows.len() * 2 / 3] {
+                look::select(&mut s, tab, 0);
+                (s.menu.look.from, s.menu.look.held) = (0, false);
+                look::select(&mut s, tab, from);
+                let laid = seen(&s);
+                for &(entry, _) in &laid.layout.cards {
+                    let row = row_of(&menu_view(&s), entry).expect("a row");
+                    let item = rows[row];
+                    if matches!(item, Item::Bind(_) | Item::Export | Item::Import | Item::Recommend | Item::Online(_) | Item::Fold(_)) {
+                        continue;
+                    }
+                    assert_eq!(click(&mut s, &laid, Hit::Entry(entry)), (true, true), "{item:?}");
+                    let after = seen(&s);
+                    assert_eq!((picked_row(&s), &after.layout.cards), (row, &laid.layout.cards), "{item:?}");
+                    // Its arrow, twice. (Of the title's own values: the others are the process's, and other tests' too.)
+                    let own = matches!(item, Item::Opt(o) if s.opts[o].def.page == Page::Untested);
+                    if own && laid.layout.steps.iter().any(|step| step.0 == entry) {
+                        for step in [1, 1, -1, -1] {
+                            click(&mut s, &after, Hit::Step { entry, step });
+                        }
+                        assert_eq!((picked_row(&s), &seen(&s).layout.cards), (row, &laid.layout.cards), "{item:?}");
+                    }
+                }
+                // The next key moves the list by a row at most.
+                if let Some(&(last, _)) = laid.layout.cards.last()
+                    && !look::on_online(&s)
+                {
+                    let row = row_of(&menu_view(&s), last).unwrap();
+                    look::select(&mut s, tab, row);
+                    look::clicked(&mut s, laid.layout.first, tab, &rows);
+                    look::act_on(&mut s, menu::UP);
+                    let (was, now) = (laid.layout.first, seen(&s).layout.first);
+                    assert!(now >= was && now <= was + 2, "{was} {now}");
+                }
+            }
+        }
+        // Another page begins at its top.
+        look::select(&mut s, 1, 0);
+        assert_eq!((s.menu.look.from, s.menu.look.held), (0, false));
+    }
+
+    /// A row that opens stays in view with what it opens, and the second half of a double click on it does nothing.
+    #[test]
+    fn a_double_click_on_a_row_that_opens_opens_it() {
+        let mut s = state(None);
+        let seen = |s: &State| seen_on(s, (1280, 720));
+        let tabs = look::tabs(&s);
+        for (tab, row) in tabs.iter().enumerate().flat_map(|(tab, t)| {
+            let rows = look::rows(t).into_iter().enumerate();
+            rows.filter(|(_, i)| matches!(i, Item::Fold(_))).map(move |(row, _)| (tab, row)).collect::<Vec<_>>()
+        }) {
+            look::select(&mut s, tab, row);
+            s.menu.look.folded = None;
+            let laid = seen(&s);
+            let entry = menu_view(&s).selected.unwrap();
+            let long = look::rows(&look::tabs(&s)[tab]).len();
+            click(&mut s, &laid, Hit::Entry(entry));
+            let open = look::rows(&look::tabs(&s)[tab]).len();
+            assert!(open > long);
+            let now = seen(&s);
+            assert!(now.layout.first <= entry && now.layout.last > entry + 2, "{entry}: {}..{}", now.layout.first, now.layout.last);
+            // Wherever the pointer is by now.
+            for other in [entry, now.layout.cards[0].0] {
+                s.menu.look.folded = Some(std::time::Instant::now());
+                assert_eq!(click(&mut s, &now, Hit::Entry(other)), (true, false));
+            }
+            assert_eq!((look::rows(&look::tabs(&s)[tab]).len(), picked_row(&s)), (open, row));
+            // A click later on shuts it.
+            s.menu.look.folded = None;
+            let on = seen(&s);
+            click(&mut s, &on, Hit::Entry(entry));
+            assert_eq!(look::rows(&look::tabs(&s)[tab]).len(), long);
+        }
     }
 
     #[test]
