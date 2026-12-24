@@ -104,6 +104,141 @@ fn is_at_rest(base: u64, rvas: &RvaTable, entity: u64) -> bool {
         || !leonida_is_being_made(base, rvas, entity) && updated_entity(entity as usize).is_none_or(|e| e.has_its_state)
 }
 
+/// What a call of the title's takes that follows the parts of an entity: that the entity was found whole just now. Nothing
+/// but [`when`] makes one, so such a call cannot be made without a look.
+mod proof {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct Whole(u64);
+
+    impl Whole {
+        pub(super) fn entity(self) -> u64 {
+            self.0
+        }
+
+        /// (For [`super::when`] alone.)
+        pub(super) fn found(entity: u64, is: impl FnOnce() -> bool) -> Option<Self> {
+            is().then_some(Self(entity))
+        }
+    }
+}
+use proof::Whole;
+
+/// When something may be asked of the title for an entity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum When {
+    Now(Whole),
+    /// The title is still making it: at an update after this.
+    Later,
+    /// It is not there, or the title is taking it away.
+    Never,
+}
+
+fn when(base: u64, rvas: &RvaTable, entity: u64) -> When {
+    let is_in = |pool| trainer::is_entity_live_in_pool(base, rvas, pool, entity);
+    let (vehicle, character) = (is_in(rvas.vehicle_pool), is_in(rvas.ped_pool));
+    if !vehicle && !character && !is_in(rvas.object_pool)
+        || character && is_ped_destroying_or_missing_ecs_comp(base, rvas, entity)
+        || vehicle && matches!(standing(base, rvas, entity, entity_number(rvas, entity)), Standing::Gone | Standing::Going)
+    {
+        return When::Never;
+    }
+    Whole::found(entity, || !leonida_is_being_made(base, rvas, entity)).map_or(When::Later, When::Now)
+}
+
+/// What was asked for a thing the title was still making: it is done as soon as it can be, and nothing of it is lost.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Later {
+    /// It is somewhere else: where, turned how, and whether it stands still there.
+    Place { to: [f32; 3], basis: Option<([f32; 3], [f32; 3])>, still: bool },
+}
+
+struct DoneLater {
+    entity: u64,
+    number: u32,
+    since_ms: u64,
+    what: Later,
+}
+
+static DONE_LATER: Mutex<Vec<DoneLater>> = Mutex::new(Vec::new());
+static ANY_DONE_LATER: AtomicBool = AtomicBool::new(false);
+const DONE_LATER_MOST: usize = 256;
+
+fn done_later() -> std::sync::MutexGuard<'static, Vec<DoneLater>> {
+    DONE_LATER.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The last word counts: a place takes that of the place before.
+fn do_later(rvas: &RvaTable, entity: u64, what: Later) {
+    let (number, now_ms) = (entity_number(rvas, entity), hook_monotonic_ms());
+    let mut all = done_later();
+    let since_ms = all.iter().find(|l| (l.entity, l.number) == (entity, number)).map_or(now_ms, |l| l.since_ms);
+    all.retain(|l| (l.entity, l.number) != (entity, number) || std::mem::discriminant(&l.what) != std::mem::discriminant(&what));
+    if all.len() >= DONE_LATER_MOST {
+        tracing::warn!("online: {what:?} is not done for number {number:#x}: {DONE_LATER_MOST} others wait for the title already");
+        return;
+    }
+    all.push(DoneLater { entity, number, since_ms, what });
+    ANY_DONE_LATER.store(true, Ordering::Release);
+}
+
+/// At each update: what waited for the title.
+fn do_what_waited(base: u64, rvas: &RvaTable) {
+    if ANY_DONE_LATER.load(Ordering::Acquire) {
+        do_what_waited_by(base, rvas, hook_monotonic_ms());
+    }
+}
+
+fn do_what_waited_by(base: u64, rvas: &RvaTable, now_ms: u64) {
+    let mut now = Vec::new();
+    done_later().retain(|l| {
+        // (Another has its address, or it goes: there is nothing left to do it for.)
+        if entity_number(rvas, l.entity) != l.number {
+            return false;
+        }
+        match when(base, rvas, l.entity) {
+            When::Never => false,
+            When::Later if now_ms.saturating_sub(l.since_ms) < ASKED_AGAIN_MS => true,
+            When::Later => {
+                tracing::warn!("online: {:?} is given up for number {:#x}: the title was never done making it", l.what, l.number);
+                false
+            }
+            When::Now(whole) => {
+                now.push((whole, l.what));
+                false
+            }
+        }
+    });
+    ANY_DONE_LATER.store(!done_later().is_empty(), Ordering::Release);
+    for (whole, what) in now {
+        match what {
+            Later::Place { to, basis, still } => _ = teleport_whole(base, rvas, whole, to, basis, still),
+        }
+    }
+}
+
+/// Puts an entity somewhere else, the title's own way for its kind. One the title is still making is there as soon as it is
+/// made: that counts as done.
+fn teleport_entity_native(
+    base: u64,
+    rvas: &RvaTable,
+    ent: u64,
+    pos: [f32; 3],
+    basis_override: Option<([f32; 3], [f32; 3])>,
+    reset_vel: bool,
+) -> bool {
+    if ent < 0x10000 || !pos.iter().all(|v| v.is_finite() && v.abs() < 100_000.0) {
+        return false;
+    }
+    match when(base, rvas, ent) {
+        When::Now(whole) => teleport_whole(base, rvas, whole, pos, basis_override, reset_vel),
+        When::Later => {
+            do_later(rvas, ent, Later::Place { to: pos, basis: basis_override, still: reset_vel });
+            true
+        }
+        When::Never => false,
+    }
+}
+
 /// What is asked of the title for one that may be its own is kept for whoever looks at a game that ended
 /// (`leonida_loader::last_steps`): what, the entity's number, and the states it has and is to have.
 fn keep_what_was_asked(rvas: &RvaTable, what: &str, entity: u64) {
@@ -255,6 +390,39 @@ mod leonida_whole_tests {
         take_away(BASE, &t.table, thrown);
         assert_eq!(t.deleted(), [thrown]);
         nobody_waits();
+    }
+
+    #[test]
+    fn who_is_put_somewhere_while_being_made_is_there_once_made() {
+        let (t, _) = fresh();
+        done_later().clear();
+        for kind in [Kind::Ped, Kind::Vehicle, Kind::Object] {
+            let one = t.make(kind, at(10.0));
+            fake_title::has_state(one, 0, 12);
+            // The last word counts.
+            assert!(teleport_entity_native(BASE, &t.table, one, at(50.0), None, true));
+            assert!(teleport_entity_native(BASE, &t.table, one, at(60.0), None, true));
+            do_what_waited(BASE, &t.table);
+            assert_eq!((fake_title::place(one), t.did()), (at(10.0), vec![]), "{kind:?}");
+            assert!(ANY_DONE_LATER.load(Ordering::SeqCst) && leonida_needs_tick());
+            fake_title::has_state(one, 12, 12);
+            do_what_waited(BASE, &t.table);
+            assert!(length(minus(fake_title::place(one), at(60.0))) < 0.1, "{kind:?}: {:?}", fake_title::place(one));
+            assert!(!ANY_DONE_LATER.load(Ordering::SeqCst));
+            let _ = t.did();
+        }
+        // Never for one that goes, or whose place another has; and not for ever.
+        let [goes, gone, never] = [10.0, 20.0, 30.0].map(|m| t.make(Kind::Ped, at(m)));
+        [goes, gone, never].iter().for_each(|one| fake_title::has_state(*one, 0, 12));
+        [goes, gone, never].iter().for_each(|one| _ = teleport_entity_native(BASE, &t.table, *one, at(50.0), None, true));
+        fake_title::mark_going(goes);
+        fake_title::renumber(gone);
+        do_what_waited(BASE, &t.table);
+        assert_eq!(done_later().iter().map(|l| l.entity).collect::<Vec<_>>(), [never]);
+        let since = done_later()[0].since_ms;
+        do_what_waited_by(BASE, &t.table, since + ASKED_AGAIN_MS);
+        assert!(done_later().is_empty() && t.did().is_empty());
+        assert!(!teleport_entity_native(BASE, &t.table, goes, at(50.0), None, true));
     }
 
     #[test]

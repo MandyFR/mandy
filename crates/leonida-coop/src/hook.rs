@@ -6983,17 +6983,16 @@ pub(crate) fn read_entity_mat34_scale_w(ent: u64) -> [f32; 3] {
     [read_w(0x4c), read_w(0x5c), read_w(0x6c)]
 }
 
-fn teleport_entity_native(
+/// (Leonida: by [`teleport_entity_native`], in `leonida_whole.rs`, that looks whether the title is done making it.)
+fn teleport_whole(
     base: u64,
     rvas: &RvaTable,
-    ent: u64,
+    whole: Whole,
     pos: [f32; 3],
     basis_override: Option<([f32; 3], [f32; 3])>,
     reset_vel: bool,
 ) -> bool {
-    if ent < 0x10000 || !pos.iter().all(|v| v.is_finite() && v.abs() < 100_000.0) {
-        return false;
-    }
+    let ent = whole.entity();
     let Some((orig_r, orig_f, orig_u, orig_pos)) = trainer::read_entity_basis_and_pos(ent, rvas) else {
         return false;
     };
