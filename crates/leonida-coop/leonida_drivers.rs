@@ -211,6 +211,8 @@ fn drivers_wanted(
         true if held[1] => ride.saturating_sub(over),
         true => places_left(seated.len() + ride, people).saturating_sub(most).min(PASSENGERS_MOST),
     };
+    // (Of the places the title has for people the drivers have theirs before the passengers: `leonida_places.rs`.)
+    let (most, passengers) = riders_there_may_be(places_for_people(base, rvas), (most, passengers), (seated.len(), ride));
     let (to_have, lose) = who_has_a_driver(&cars, most);
     let mut faces: Vec<u64> = Vec::new();
     if to_have.len() > cars.iter().filter(|c| c.has).count() - lose.len() {
@@ -442,7 +444,7 @@ fn step_drivers(base: u64, rvas: &RvaTable, slots: &[CoopWorldSyncSlot], now: &G
         put_back_who_got_out(base, rvas, now.player, now.tick);
     }
     let wanted = riders_wanted(slots, &drivers, now.player);
-    let mut gone = let_the_others_go(&wanted);
+    let mut gone = let_the_others_go(rvas, &wanted);
     gone.extend(share_the_fate_of_the_hosts(base, rvas, slots, now.tick, now.now_ms));
     gone.extend(step_who_got_out(base, rvas, now.now_ms));
     // (And one whose car is not that one of the host's any more. Another may be where it was, and had no driver for as long.)
@@ -559,7 +561,7 @@ fn ask_for(base: u64, rvas: &RvaTable, one: &RiderWanted, drivers: &Drivers, now
     let ped = spawn_coop_peer_ped_ex(base, rvas, now.ped, one.key(), model, one.at, one.heading, now.tick, outfit);
     if ped <= 0x10000 {
         // (It waits in the queue: before the passers-by, for a car goes by empty until it comes.)
-        crate::creation::before_the_passersby(one.key());
+        crate::creation::before_the_passersby(one.key(), one.seat == 0 || !places_are_shared_out());
         riders_awaited().insert(one.key(), now.tick);
         return Vec::new();
     }
@@ -575,7 +577,7 @@ fn ask_for(base: u64, rvas: &RvaTable, one: &RiderWanted, drivers: &Drivers, now
 
 /// Those that wait for a seat they are not to have any more, and the passengers who are to go: the host's got out, the car is
 /// too far off, or is gone.
-fn let_the_others_go(wanted: &[RiderWanted]) -> Vec<u64> {
+fn let_the_others_go(rvas: &RvaTable, wanted: &[RiderWanted]) -> Vec<u64> {
     let seats: std::collections::BTreeSet<(u64, u64)> = wanted.iter().map(|w| (w.key(), w.veh)).collect();
     let key = |net_id, seat| RiderWanted { net_id, veh: 0, seat, at: [0.0; 3], heading: 0.0, said: None }.key();
     let mut gone = Vec::new();
@@ -585,6 +587,7 @@ fn let_the_others_go(wanted: &[RiderWanted]) -> Vec<u64> {
     passengers().retain(|&(net_id, veh, seat, ped)| {
         let stays = seats.contains(&(key(net_id, seat), veh));
         if !stays {
+            gives_up_its_place(rvas, 1, ped);
             gone.push(ped);
         }
         stays
@@ -832,6 +835,7 @@ mod leonida_drivers_tests {
                     fake_title::is_out(gone);
                     fake_title::remove(gone);
                 }
+                look_for_room_for_people(BASE, &self.t.table);
                 if let Some(order) = crate::creation::next_async(|_| true) {
                     crate::creation::asked(order.key, self.tick as i32);
                     let ped = self.t.make(Kind::Ped, order.place);
@@ -867,7 +871,7 @@ mod leonida_drivers_tests {
         }
     }
 
-    fn forget_all() {
+    pub(super) fn forget_all() {
         crate::creation::clear();
         crate::creation::nobody_drains();
         leonida_forget_faces();

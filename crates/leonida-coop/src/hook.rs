@@ -37626,6 +37626,171 @@ fn request_coop_peer_vehicle_spawn(
     true
 }
 
+/// Leonida: what an update knows of a guest's game when the host's cars and people that are not here yet are made.
+struct MakesNow<'a> {
+    pos: [f32; 3],
+    ped: u64,
+    vehicle: u64,
+    last_veh: u64,
+    /// The other players' vehicles, by address and place; and where all of the players' own are.
+    peer_vehicles: &'a [(u64, [f32; 3])],
+    their_vehicles: &'a [[f32; 3]],
+    protected_zones: &'a [([f32; 3], f32)],
+    /// The host's cars this player took.
+    claimed: &'a [u32],
+    tick: u64,
+    now_ws: Instant,
+}
+
+/// The host's cars and people that are not here yet are asked for, and those that were made since are taken. (Leonida: this was
+/// in the middle of the session's step, where no test came to it.)
+fn makes_the_hosts(base: u64, rvas: &RvaTable, ws: &mut [CoopWorldSyncSlot], now: &MakesNow<'_>) {
+    let MakesNow { pos, ped, tick, now_ws, claimed: claimed_guest_veh_ids, .. } = *now;
+    let comes_and_goes = come_and_go();
+    let held = crate::coop::leonida_who_holds(); // Leonida.
+    let full = the_table(base, rvas, ws, pos); // Leonida: (`leonida_all.rs`).
+    let pins = if is_made_all_the_same(base, rvas) { pinned_now() } else { Vec::new() }; // Leonida.
+    let counts = |s: &CoopWorldSyncSlot| pins.binary_search(&s.net_id).is_ok();
+    // Leonida: who has a place already, for the title is at them or done, is taken whatever waits for one by now.
+    let coming = if places_are_shared_out() { crate::creation::coming() } else { Vec::new() };
+    let comes = |s: &CoopWorldSyncSlot| !s.is_veh && coming.binary_search(&coop_world_sync_spawn_key(s.net_id)).is_ok();
+    let mut unspawned_order: Vec<(usize, u8, f32)> = ws
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| {
+            s.ent_ptr <= 0x10000
+                && s.model_hash != 0
+                // Leonida: not one the host has stopped naming: it would go again before it is well there.
+                && now_ws.saturating_duration_since(s.last_rx_instant) <= WORD_IS_FRESH
+                // Leonida: nor one that went at once the last time (`leonida_again.rs`).
+                && (counts(s) || !is_to_wait(&comes_and_goes, (s.is_veh, s.net_id), s.is_mission, hook_monotonic_ms()))
+                && (!s.is_veh || !claimed_guest_veh_ids.contains(&s.net_id))
+                // Leonida: or whom a player has in their arms (`leonida_holds.rs`).
+                && (counts(s) || comes(s) || !waits_for_room(s, full, pos))
+                && (!is_left_out_dead(s) || held.iter().any(|(_, h)| h.net_id == s.net_id))
+                && (s.last_spawn_try_tick == 0
+                    || tick.saturating_sub(s.last_spawn_try_tick) >= if counts(s) { 1 } else { 6 })
+        })
+        .map(|(i, s)| {
+            let d = (s.target_pos[0] - pos[0]).hypot(s.target_pos[1] - pos[1]);
+            let prio = made_before(s, counts(s), pos); // Leonida: whom a player has to do with (`leonida_places.rs`).
+            (i, prio, d)
+        })
+        .collect();
+    drop(comes_and_goes);
+    unspawned_order.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.total_cmp(&b.2)));
+    let mut ped_spawns = 0usize;
+    let mut veh_reqs = 0usize;
+    // Leonida: the cars that stand for none of the host's (`leonida_streets.rs`), looked for once.
+    let others = if unspawned_order.iter().any(|&(i, _, _)| ws[i].is_veh) {
+        let traffic: Vec<u64> = ws.iter().filter(|s| s.is_veh && s.ent_ptr > 0x10000).map(|s| s.ent_ptr).collect();
+        cars_of_others(base, rvas, pos, crate::coop::WORLD_SYNC_RADIUS_M * 1.6, &traffic)
+    } else {
+        Vec::new()
+    };
+    let last_veh = now.last_veh;
+    // Leonida: what a player has beside it is in nobody's way (`leonida_beside.rs`).
+    let theirs = |veh: u64| veh == now.vehicle || veh == last_veh || now.peer_vehicles.iter().any(|p| p.0 == veh);
+    let their_ptrs: Vec<u64> = others.iter().map(|o| o.0).filter(|veh| theirs(*veh)).collect();
+    let players = players_take(rvas, pos, &their_ptrs);
+    let others: Vec<_> = others.into_iter().filter(|o| !beside_is_no_players() || !theirs(o.0)).collect();
+    for (idx, _, _) in unspawned_order {
+        if ped_spawns >= 2 && veh_reqs >= 2 {
+            break;
+        }
+        let Some(slot) = ws.get_mut(idx) else {
+            continue;
+        };
+        if slot.is_veh {
+            if veh_reqs >= 2 {
+                continue;
+            }
+            slot.last_spawn_try_tick = tick;
+            // Leonida: one car in one place: the very one a player left, or none while another stands there.
+            if !coop_veh_is_inflight(coop_world_sync_spawn_key(slot.net_id), tick) {
+                let its = (slot.net_id, slot.model_hash, slot.target_pos);
+                match for_the_hosts_car(base, rvas, its, (pos, last_veh), &others) {
+                    ForIt::This(veh) => {
+                        becomes_traffic(base, rvas, slot, veh, tick);
+                        host_thing_made(true, slot.net_id);
+                        continue;
+                    }
+                    ForIt::NotYet => continue,
+                    ForIt::Nothing => {}
+                }
+            }
+            if !is_a_players_own(slot.target_pos, now.their_vehicles, now.protected_zones, 0, None)
+                && !(beside_is_no_players()
+                    && (is_the_same_car(slot.target_pos, slot.model_hash, &their_ptrs, rvas)
+                        || would_stand_in_somebody(base, rvas, slot, &players)))
+                && request_coop_peer_vehicle_spawn(
+                    base,
+                    rvas,
+                    coop_world_sync_spawn_key(slot.net_id),
+                    slot.model_hash,
+                    slot.target_pos,
+                    slot.last_hdg,
+                    0.0,
+                    0.0,
+                    tick,
+                )
+            {
+                veh_reqs += 1;
+            }
+        } else {
+            if ped_spawns >= 2 {
+                continue;
+            }
+            slot.last_spawn_try_tick = tick;
+            // Leonida: somebody who got out of a car here a moment ago (`leonida_riders_out.rs`).
+            if let Some(one) = one_who_got_out(base, rvas, slot.model_hash, slot.target_pos) {
+                crate::creation::cancel(coop_world_sync_spawn_key(slot.net_id));
+                host_thing_made(false, slot.net_id);
+                (slot.ent_ptr, slot.spawned_at_tick, slot.applied_outfit_hash) = (one, tick, slot.outfit_hash);
+                slot.last_hp = read_ped_health(base, rvas, one).map_or(200.0, |(is, _)| is);
+                continue;
+            }
+            let ent_ptr = spawn_coop_peer_ped_ex(
+                base,
+                rvas,
+                ped,
+                coop_world_sync_spawn_key(slot.net_id),
+                slot.model_hash,
+                slot.target_pos,
+                slot.last_hdg,
+                tick,
+                slot.outfit_hash,
+            );
+            if slot.is_mission && ent_ptr <= 0x10000 && places_are_shared_out() {
+                crate::creation::is_of_a_mission(coop_world_sync_spawn_key(slot.net_id)); // Leonida.
+            }
+            if ent_ptr > 0x10000 {
+                host_thing_made(false, slot.net_id);
+                slot.ent_ptr = ent_ptr;
+                waits_for_their_clothes(base, rvas, slot, pos); // Leonida: (`leonida_clothes.rs`).
+                slot.spawned_at_tick = tick;
+                slot.last_hp = read_ped_health(base, rvas, ent_ptr)
+                    .map(|(h, _)| h)
+                    .unwrap_or(200.0);
+                if slot.outfit_hash != 0 {
+                    slot.applied_outfit_hash = slot.outfit_hash;
+                }
+                if slot.last_weapon_hash != 0 {
+                    let _ = arm_ped_with_weapon(base, rvas, ent_ptr, slot.last_weapon_hash);
+                }
+                if slot.pending_dead {
+                    let _ = apply_network_damage_to_ped(base, rvas, ent_ptr, 500.0, true);
+                    slot.last_dead = true;
+                    slot.dead_at.get_or_insert(now_ws);
+                    slot.last_hp = 0.0;
+                    slot.pending_dead = false;
+                }
+                ped_spawns += 1;
+            }
+        }
+    }
+}
+
 /// Moves a live remote Co-Op entity (`CPed*` or `CVehicle*`) smoothly with O(1) pool liveness check
 /// right before `SetMatrix(vtable+0x170)` (zero UAF window, `< 50 ns` liveness check!).
 /// Exact `32`-byte 16B-aligned params struct for fallback pavement walk task (`+0x18` arrival radius,
@@ -48067,146 +48232,19 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
             })
             .unwrap_or_default();
         if let Ok(mut ws) = COOP_WORLD_SYNC_ENTS.try_lock() {
-            let comes_and_goes = come_and_go();
-            let held = crate::coop::leonida_who_holds(); // Leonida.
-            let full = the_table(base, rvas, &ws, pos); // Leonida: (`leonida_all.rs`).
-            let pins = if is_made_all_the_same(base, rvas) { pinned_now() } else { Vec::new() }; // Leonida.
-            let counts = |s: &CoopWorldSyncSlot| pins.binary_search(&s.net_id).is_ok();
-            let mut unspawned_order: Vec<(usize, u8, f32)> = ws
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| {
-                    s.ent_ptr <= 0x10000
-                        && s.model_hash != 0
-                        // Leonida: not one the host has stopped naming: it would go again before it is well there.
-                        && now_ws.saturating_duration_since(s.last_rx_instant) <= WORD_IS_FRESH
-                        // Leonida: nor one that went at once the last time (`leonida_again.rs`).
-                        && (counts(s) || !is_to_wait(&comes_and_goes, (s.is_veh, s.net_id), s.is_mission, hook_monotonic_ms()))
-                        && (!s.is_veh || !claimed_guest_veh_ids.contains(&s.net_id))
-                        // Leonida: or whom a player has in their arms (`leonida_holds.rs`).
-                        && (counts(s) || !waits_for_room(s, full, pos))
-                        && (!is_left_out_dead(s) || held.iter().any(|(_, h)| h.net_id == s.net_id))
-                        && (s.last_spawn_try_tick == 0
-                            || tick.saturating_sub(s.last_spawn_try_tick) >= if counts(s) { 1 } else { 6 })
-                })
-                .map(|(i, s)| {
-                    let d = (s.target_pos[0] - pos[0]).hypot(s.target_pos[1] - pos[1]);
-                    let prio = made_before(s, counts(s), pos); // Leonida: whom a player has to do with (`leonida_places.rs`).
-                    (i, prio, d)
-                })
-                .collect();
-            drop(comes_and_goes);
-            unspawned_order.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.total_cmp(&b.2)));
-            let mut ped_spawns = 0usize;
-            let mut veh_reqs = 0usize;
-            // Leonida: the cars that stand for none of the host's (`leonida_streets.rs`), looked for once.
-            let others = if unspawned_order.iter().any(|&(i, _, _)| ws[i].is_veh) {
-                let traffic: Vec<u64> = ws.iter().filter(|s| s.is_veh && s.ent_ptr > 0x10000).map(|s| s.ent_ptr).collect();
-                cars_of_others(base, rvas, pos, crate::coop::WORLD_SYNC_RADIUS_M * 1.6, &traffic)
-            } else {
-                Vec::new()
+            let now = MakesNow {
+                pos,
+                ped,
+                vehicle: local_veh,
+                last_veh: last_local_veh_opt.map_or(0, |(p, _)| p),
+                peer_vehicles: &coop_peer_veh_exclusions,
+                their_vehicles: &their_vehicles,
+                protected_zones: &ws_protected_zones,
+                claimed: &claimed_guest_veh_ids,
+                tick,
+                now_ws,
             };
-            let last_veh = last_local_veh_opt.map_or(0, |(p, _)| p);
-            // Leonida: what a player has beside it is in nobody's way (`leonida_beside.rs`).
-            let theirs = |veh: u64| veh == local_veh || veh == last_veh || coop_peer_veh_exclusions.iter().any(|p| p.0 == veh);
-            let their_ptrs: Vec<u64> = others.iter().map(|o| o.0).filter(|veh| theirs(*veh)).collect();
-            let players = players_take(rvas, pos, &their_ptrs);
-            let others: Vec<_> = others.into_iter().filter(|o| !beside_is_no_players() || !theirs(o.0)).collect();
-            for (idx, _, _) in unspawned_order {
-                if ped_spawns >= 2 && veh_reqs >= 2 {
-                    break;
-                }
-                let Some(slot) = ws.get_mut(idx) else {
-                    continue;
-                };
-                if slot.is_veh {
-                    if veh_reqs >= 2 {
-                        continue;
-                    }
-                    slot.last_spawn_try_tick = tick;
-                    // Leonida: one car in one place: the very one a player left, or none while another stands there.
-                    if !coop_veh_is_inflight(coop_world_sync_spawn_key(slot.net_id), tick) {
-                        let its = (slot.net_id, slot.model_hash, slot.target_pos);
-                        match for_the_hosts_car(base, rvas, its, (pos, last_veh), &others) {
-                            ForIt::This(veh) => {
-                                becomes_traffic(base, rvas, slot, veh, tick);
-                                host_thing_made(true, slot.net_id);
-                                continue;
-                            }
-                            ForIt::NotYet => continue,
-                            ForIt::Nothing => {}
-                        }
-                    }
-                    if !is_a_players_own(slot.target_pos, &their_vehicles, &ws_protected_zones, 0, None)
-                        && !(beside_is_no_players()
-                            && (is_the_same_car(slot.target_pos, slot.model_hash, &their_ptrs, rvas)
-                                || would_stand_in_somebody(base, rvas, slot, &players)))
-                        && request_coop_peer_vehicle_spawn(
-                            base,
-                            rvas,
-                            coop_world_sync_spawn_key(slot.net_id),
-                            slot.model_hash,
-                            slot.target_pos,
-                            slot.last_hdg,
-                            0.0,
-                            0.0,
-                            tick,
-                        )
-                    {
-                        veh_reqs += 1;
-                    }
-                } else {
-                    if ped_spawns >= 2 {
-                        continue;
-                    }
-                    slot.last_spawn_try_tick = tick;
-                    // Leonida: somebody who got out of a car here a moment ago (`leonida_riders_out.rs`).
-                    if let Some(one) = one_who_got_out(base, rvas, slot.model_hash, slot.target_pos) {
-                        crate::creation::cancel(coop_world_sync_spawn_key(slot.net_id));
-                        host_thing_made(false, slot.net_id);
-                        (slot.ent_ptr, slot.spawned_at_tick, slot.applied_outfit_hash) = (one, tick, slot.outfit_hash);
-                        slot.last_hp = read_ped_health(base, rvas, one).map_or(200.0, |(is, _)| is);
-                        continue;
-                    }
-                    let ent_ptr = spawn_coop_peer_ped_ex(
-                        base,
-                        rvas,
-                        ped,
-                        coop_world_sync_spawn_key(slot.net_id),
-                        slot.model_hash,
-                        slot.target_pos,
-                        slot.last_hdg,
-                        tick,
-                        slot.outfit_hash,
-                    );
-                    if slot.is_mission && ent_ptr <= 0x10000 {
-                        crate::creation::is_of_a_mission(coop_world_sync_spawn_key(slot.net_id)); // Leonida.
-                    }
-                    if ent_ptr > 0x10000 {
-                        host_thing_made(false, slot.net_id);
-                        slot.ent_ptr = ent_ptr;
-                        waits_for_their_clothes(base, rvas, slot, pos); // Leonida: (`leonida_clothes.rs`).
-                        slot.spawned_at_tick = tick;
-                        slot.last_hp = read_ped_health(base, rvas, ent_ptr)
-                            .map(|(h, _)| h)
-                            .unwrap_or(200.0);
-                        if slot.outfit_hash != 0 {
-                            slot.applied_outfit_hash = slot.outfit_hash;
-                        }
-                        if slot.last_weapon_hash != 0 {
-                            let _ = arm_ped_with_weapon(base, rvas, ent_ptr, slot.last_weapon_hash);
-                        }
-                        if slot.pending_dead {
-                            let _ = apply_network_damage_to_ped(base, rvas, ent_ptr, 500.0, true);
-                            slot.last_dead = true;
-                            slot.dead_at.get_or_insert(now_ws);
-                            slot.last_hp = 0.0;
-                            slot.pending_dead = false;
-                        }
-                        ped_spawns += 1;
-                    }
-                }
-            }
+            makes_the_hosts(base, rvas, &mut ws, &now);
         }
     }
     // `v4.1.5` Apply incoming `EVT_VEH_DAMAGE = 17` updates onto remote player & synced world vehicles!
