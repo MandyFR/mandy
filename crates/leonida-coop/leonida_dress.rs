@@ -1361,6 +1361,16 @@ mod leonida_dress_tests {
             step_taken(BASE, &t.table, Some(veh), me);
         }
         assert_eq!((worn(veh), GIVES_PARTS_BACK.load(Ordering::SeqCst)), (own.to_vec(), false));
+        // Also when all that is on it is its own, and a friend's waits.
+        let other = car(&t, 10, 9.0).ent_ptr;
+        give_part(other, &own, 1, 1);
+        assert_eq!(friends_parts(BASE, &t.table, other), FriendsParts::GoOn);
+        on(part_of(fake_title::number(other)), 0x5EE);
+        for _ in 0..4 {
+            step_taken(BASE, &t.table, Some(other), me);
+            the_title_sees_to_it();
+        }
+        assert_eq!(worn(other), own);
         // One of this game's own world that the player drives is theirs, with all it has.
         let mine = t.make(Kind::Vehicle, HERE);
         give_part(mine, &[0x909], 1, 1);
