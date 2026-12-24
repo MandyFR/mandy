@@ -131,6 +131,9 @@ fn a_tiles_lanes_take_its_place_from_the_lane_that_made_it() {
         let text = replacement(&format!("{hash}.compute.hlsl"));
         assert!(text.contains("[WaveSize(32)]") && text.contains("[numthreads(32, 1, 1)]"), "{hash}");
         assert_eq!(text.matches("tile_entry = ").count(), 2, "{hash}: none, then the one made");
+        // The figures of the two with several tiles are of that many: two ranges and the sums.
+        let figures = leader.strip_suffix(" << 3u").map(|tile| format!(", {tile}, {tiles}u);"));
+        assert_eq!(figures.map_or(0, |last| text.matches(&last).count()), if tiles > 1 { 3 } else { 0 }, "{hash}");
         let (made, used) = text.split_once(&format!("uint atlas_entry = shadow_rays_tile_entry(tile_entry, {leader});")).unwrap();
         assert!(made.contains("uint tile_entry = 0u;") && !made.contains("atlas_entry"), "{hash}");
         assert!(used.contains("255u < atlas_entry") && used.contains("4294967040u + atlas_entry"), "{hash}");

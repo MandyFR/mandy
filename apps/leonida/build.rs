@@ -17,7 +17,9 @@
 //! `LEONIDA_HLSL_COMMITTED_GUARD` (its ray queries' committed hit getters read
 //! only on a committed triangle hit) is also compiled with it defined 0 into
 //! `committed-unguarded/` (and its `heap-2097152/`): the reads as they were
-//! before, which the layer takes with `LEONIDA_HLSL_COMMITTED_GUARD=0`.
+//! before, which the layer takes with `LEONIDA_HLSL_COMMITTED_GUARD=0`. A source
+//! with one of the switches of `crates/leonida-gpu/src/title_forms.rs` likewise,
+//! into the folder named there.
 //! A compiled file of an older source, or of a variant its source no longer
 //! has, is taken out of the folder, which a release is made of.
 //!
@@ -110,6 +112,10 @@ fn main() {
 }
 
 include!("../../crates/leonida-gpu/src/retired_shaders.rs");
+include!("../../crates/leonida-gpu/src/title_forms.rs");
+
+/// The switch of the committed-read guard, and the folder of the programs compiled without it.
+const COMMITTED_GUARD: (&str, &str) = ("LEONIDA_HLSL_COMMITTED_GUARD", "committed-unguarded");
 
 /// The list of the files made here, one path in the folder a line
 /// (`crates/leonida-gpu/src/shader_replace.rs`, `MADE_LIST`).
@@ -202,7 +208,7 @@ fn compile(
     profile: &str,
     heap_size: Option<u32>,
     opt_flag: &str,
-    unguarded: bool,
+    off: Option<&str>,
 ) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let mut command = Command::new(dxc);
@@ -212,8 +218,8 @@ fn compile(
         // 1.9, and the DXIL it emits is what every existing replacement uses.
         command.arg(format!("-DLEONIDA_VIEW_HEAP_SIZE={size}u"));
     }
-    if unguarded {
-        command.arg("-DLEONIDA_HLSL_COMMITTED_GUARD=0");
+    if let Some(switch) = off {
+        command.arg(format!("-D{switch}=0"));
     }
     let run = command
         .arg(from)
@@ -227,11 +233,10 @@ fn compile(
     std::fs::rename(&part, to).map_err(|e| format!("{}: {e}", to.display()))
 }
 
-/// Whether a replacement source has the committed-read guard
-/// (`#ifndef LEONIDA_HLSL_COMMITTED_GUARD`): it is compiled a second time with
-/// the guard off, for `committed-unguarded/`.
-fn committed_guarded(source: &str) -> bool {
-    source.lines().any(|line| line.trim() == "#ifndef LEONIDA_HLSL_COMMITTED_GUARD")
+/// Whether a replacement source has the switch `switch` (`#ifndef <switch>`): it is compiled a second time with the
+/// switch 0, for a folder of its own.
+fn has_switch(source: &str, switch: &str) -> bool {
+    source.lines().any(|line| line.trim().strip_prefix("#ifndef ") == Some(switch))
 }
 
 /// How many dxc runs go at once. Large sources need no serial pass: dxc peaks
@@ -303,7 +308,7 @@ fn replacements() {
         include = include.max(modified(&compiler));
     }
     let mut failed: Vec<String> = Vec::new();
-    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str, bool)> = Vec::new();
+    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str, Option<&str>)> = Vec::new();
     // Every file of a replacement this build makes, made again now or not.
     let mut made: Vec<PathBuf> = Vec::new();
     let in_place = files.iter().map(|p| (p, &sources, &out));
@@ -351,27 +356,28 @@ fn replacements() {
             line.trim_start().starts_with("#include") && line.contains("view_heap_layout.hlsli")
         });
         let needs_nvidia_od = name == "191ecaed66eea3b1.compute";
-        let unguarded = committed_guarded(&source).then(|| out.join("committed-unguarded"));
-        let variants: Vec<(PathBuf, Option<u32>, &str, bool)> = [
-            (out.clone(), uses_layout.then_some(1_000_000), "-O3", false),
-        ]
-        .into_iter()
-        .chain(uses_layout.then(|| (out.join("heap-2097152"), Some(2_097_152), "-O3", false)))
-        .chain(needs_nvidia_od.then(|| (out.join("nvidia-od"), uses_layout.then_some(1_000_000), "-Od", false)))
-        .chain((needs_nvidia_od && uses_layout).then(|| {
-            (out.join("nvidia-od").join("heap-2097152"), Some(2_097_152), "-Od", false)
-        }))
-        .chain(unguarded.clone().map(|dir| (dir, uses_layout.then_some(1_000_000), "-O3", true)))
-        .chain(unguarded.filter(|_| uses_layout).map(|dir| (dir.join("heap-2097152"), Some(2_097_152), "-O3", true)))
-        .collect();
-        for (dir, heap_size, opt_flag, unguarded) in variants {
+        let mut variants: Vec<(PathBuf, Option<u32>, &str, Option<&str>)> = Vec::new();
+        let switched = std::iter::once(&COMMITTED_GUARD).chain(TITLE_FORMS).filter(|(switch, _)| has_switch(&source, switch));
+        for (dir, off) in
+            std::iter::once((out.clone(), None)).chain(switched.map(|&(switch, dir)| (out.join(dir), Some(switch))))
+        {
+            for (dir, opt_flag) in
+                [(dir.clone(), "-O3")].into_iter().chain(needs_nvidia_od.then(|| (dir.join("nvidia-od"), "-Od")))
+            {
+                variants.push((dir.clone(), uses_layout.then_some(1_000_000), opt_flag, off));
+                if uses_layout {
+                    variants.push((dir.join("heap-2097152"), Some(2_097_152), opt_flag, off));
+                }
+            }
+        }
+        for (dir, heap_size, opt_flag, off) in variants {
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             let to = dir.join(format!("{name}.dxil"));
             made.push(to.clone());
             if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
                 continue;
             }
-            jobs.push((path.as_path(), to, profile, heap_size, opt_flag, unguarded));
+            jobs.push((path.as_path(), to, profile, heap_size, opt_flag, off));
         }
     }
     if !jobs.is_empty() {
@@ -386,10 +392,10 @@ fn replacements() {
                 scope.spawn(|| {
                     loop {
                         let index = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(&(from, ref to, profile, heap_size, opt_flag, unguarded)) = jobs.get(index) else {
+                        let Some(&(from, ref to, profile, heap_size, opt_flag, off)) = jobs.get(index) else {
                             break;
                         };
-                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag, unguarded) {
+                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag, off) {
                             compile_failed.lock().unwrap().push((index, e));
                         }
                     }

@@ -15,14 +15,20 @@ use super::*;
 /// what it sets for the whole process (the library's folder, the book, the replacements, the environment) is no
 /// other test's, and no other test's is its.
 fn alone(test: &str, body: fn()) {
+    alone_with(test, &[], body);
+}
+
+/// [`alone`] with the variables `vars` in that process: what it said; `None` in that process itself.
+fn alone_with(test: &str, vars: &[(&str, &str)], body: fn()) -> Option<String> {
     const CHILD: &str = "BOOK_TEST_ALONE";
     if std::env::var(CHILD).as_deref() == Ok(test) {
         body();
-        return;
+        return None;
     }
     let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
         .args(["--exact", &format!("pipeline::known::base_tests::{test}"), "--nocapture", "--include-ignored"])
         .env(CHILD, test)
+        .envs(vars.iter().copied())
         .output()
         .expect("the test binary started again");
     let said = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
@@ -30,6 +36,7 @@ fn alone(test: &str, body: fn()) {
     assert!(said.contains("1 passed"), "{test} ran: {said}");
     // (Shown with --nocapture: the device's name, where a test says it.)
     eprintln!("{said}");
+    Some(said)
 }
 
 /// A graphics state of one target, as the title's.
@@ -528,6 +535,57 @@ fn precompile_translates() {
     assert!(named[0].is_some() && named[1].is_none(), "{named:?}");
 }
 
+/// A switch of what we add to a title's program (`title_forms.rs`), off: the program is the build without it, and the
+/// first start's note is another, which follows that build's bytes and, with the switch on, does not. Each start is a
+/// process of its own.
+#[test]
+fn a_program_without_what_we_add_is_taken_and_told_where_it_is_asked_for() {
+    const TEST: &str = "a_program_without_what_we_add_is_taken_and_told_where_it_is_asked_for";
+    let start = |value: &str, changed: &str| -> Option<Vec<String>> {
+        let said = alone_with(TEST, &[("LEONIDA_STEADY_AMBIENT", value), (TITLE_FORM, changed)], title_form)?;
+        let line = said.lines().find_map(|l| l.split_once("title form: ")).expect("it says what it found").1;
+        Some(line.split_whitespace().map(str::to_owned).collect())
+    };
+    // (`None`: this is that process.)
+    let Some(on) = start("1", "no") else { return };
+    let start = |value, changed| start(value, changed).expect("a process of its own");
+    let off = start("0", "no");
+    assert_ne!(on[0], off[0], "the note's id");
+    assert_eq!(start("1", "yes")[0], on[0], "the other build changed, and not taken");
+    assert_ne!(start("0", "yes")[0], off[0], "the build taken changed");
+    if on[1] == "unseen" {
+        eprintln!("no host GPU here; the programs are left out");
+    } else {
+        assert_eq!((&on[1][..], &off[1][..]), ("ours", "title"));
+    }
+}
+
+const TITLE_FORM: &str = "BOOK_TEST_TITLE_FORM";
+
+fn title_form() {
+    let compute = shader("compute", &compute_container(&[0xBF81_0000], 4, 4 << 1, [1, 1, 1])); // s_endpgm
+    let temp = tempfile::tempdir().unwrap();
+    let folder = temp.path().join("replace");
+    let (ours, title) = (no_bitcode(0), no_bitcode(1));
+    std::fs::create_dir_all(folder.join("title-ambient")).unwrap();
+    let file = format!("{}.compute.dxil", compute.hash);
+    std::fs::write(folder.join(&file), &ours).unwrap();
+    std::fs::write(folder.join("title-ambient").join(&file), &title).unwrap();
+    if std::env::var(TITLE_FORM).as_deref() == Ok("yes") {
+        std::fs::write(folder.join("title-ambient").join("0000000000000001.compute.dxil"), &title).unwrap();
+    }
+    // SAFETY: on Windows the standard library sets the variable under its own lock.
+    unsafe { std::env::set_var("LEONIDA_SHADER_REPLACE", &folder) };
+    use_translations(temp.path().join("shaders"));
+    crate::shader_replace::open().expect("the folder reads");
+    let taken = crate::host::host().map(|_| {
+        let translated = compute.translated().expect("translates");
+        assert!(translated.replaced, "the replacement is in use");
+        [("ours", &ours), ("title", &title)].iter().find(|(_, b)| b.len() == translated.host.dxil.len()).expect("one of the two").0
+    });
+    println!("title form: {} {}", blake3::Hash::from(crate::shader_replace::identity()), taken.unwrap_or("unseen"));
+}
+
 /// A replacement whose container reads, and whose program the driver cannot take (a DXIL part with no bitcode): the
 /// pipeline is made as translated, its root signature without the constant view only the replacement declares, and its
 /// blob kept under the translation's name. The precompile tells it apart, and finds the blob the next time.
@@ -537,9 +595,12 @@ fn a_replacement_the_driver_refuses_gives_the_pipeline_its_translation() {
     alone("a_replacement_the_driver_refuses_gives_the_pipeline_its_translation", refused_replacement);
 }
 
-fn refused_replacement() {
+/// A compute container that reads, with a DXIL part that has no bitcode but its first word and `more` of zeros.
+fn no_bitcode(more: u32) -> Vec<u8> {
     let words = |words: &[u32]| words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
-    let dxil = words(&[0x5_0066, 7, u32::from_le_bytes(*b"DXIL"), 0x106, 16, 4, u32::from_le_bytes(*b"BC\xC0\xDE")]);
+    let head = [0x5_0066, 7 + more, u32::from_le_bytes(*b"DXIL"), 0x106, 16, 4 + 4 * more, u32::from_le_bytes(*b"BC\xC0\xDE")];
+    let mut dxil = words(&head);
+    dxil.resize(dxil.len() + 4 * more as usize, 0);
     let psv = words(&[0, 0]);
     let (first, second) = (40, 40 + 8 + dxil.len() as u32);
     let mut bad = b"DXBC".to_vec();
@@ -550,7 +611,11 @@ fn refused_replacement() {
         bad.extend((part.len() as u32).to_le_bytes());
         bad.extend(part);
     }
+    bad
+}
 
+fn refused_replacement() {
+    let bad = no_bitcode(0);
     let compute = shader("compute", &compute_container(&[0xBF81_0000], 4, 4 << 1, [1, 1, 1])); // s_endpgm
     let temp = tempfile::tempdir().unwrap();
     let (folder, book) = (temp.path().join("replace"), temp.path().join("pipelines"));

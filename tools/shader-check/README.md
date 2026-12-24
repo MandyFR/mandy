@@ -22,7 +22,8 @@ answers. No path, no user name.
 
 The folder's own shaders and the raw ones are presented to every card. The large heap's (`heap-2097152`) are presented too on a
 card that holds 2,097,152 views and is not AMD's: Mandy takes them there in place of the folder's own, but only once each
-shader has one (`missing_wide_variants` in its log is 0). The root signature is made from
+shader has one (`missing_wide_variants` in its log is 0). The builds without what we add to a program (`title-ambient` and
+its like) are presented as those they stand in for. The root signature is made from
 what each shader declares: it is not the game's, so a refusal in the game that comes from the game's own is not seen here.
 
 ## Building
