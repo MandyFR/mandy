@@ -218,7 +218,7 @@ pub fn leonida_tick() {
         MAIN_TICKS.store(tick, Ordering::Release);
         return;
     };
-    let began = Instant::now();
+    let began = a_step_begins();
     // Another session was begun before the end of the one before was seen to: first that, while there is nothing of the new one.
     if let Some(black) = crate::coop::leonida_end_owed() {
         now_in("online: what the session before left");
@@ -254,7 +254,9 @@ pub fn leonida_tick() {
         show_who_is_left(base, &rvas);
         do_what_waited(base, &rvas);
         now_in("online: this player");
+        cost_from(Part::Player);
         step_coop_main_tick(base, &rvas, tick);
+        cost_from(Part::Rest);
         now_in("online: a character to make");
         {
             let _part = cost_of(Part::Makes);
@@ -267,6 +269,7 @@ pub fn leonida_tick() {
         try_parked(base, &rvas);
     }
     now_in("online: what the players made appear");
+    cost_from(Part::Things);
     if has_coop || shares {
         step_share(base, &rvas, tick);
     }
@@ -277,6 +280,7 @@ pub fn leonida_tick() {
     now_in("online: what is given back");
     step_lent(base, &rvas);
     give_back_to_character(base, &rvas);
+    cost_from(Part::Rest);
     // « Share everything » was turned off: what came of it goes at once.
     let all = crate::guard::everything();
     if WAS_ALL.swap(all, Ordering::AcqRel) && !all {
@@ -293,7 +297,7 @@ pub fn leonida_tick() {
         crate::coop::leonida_over();
     }
     if has_coop {
-        step_costs(began);
+        step_costs(&began);
     }
     now_in("the runtime's work, after the session's");
     MAIN_TICKS.store(tick, Ordering::Release);

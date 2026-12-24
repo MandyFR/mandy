@@ -7524,7 +7524,39 @@ static SAFE_MEM_TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU6
 
 static SAFE_MEM_VOLATILE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-static SAFE_MEM_VQ_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Leonida: what a thread asked the system about memory since it last looked ([`take_asked`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Asked {
+    /// How often it was asked what may be read, and what may be written.
+    pub to_read: u32,
+    pub to_write: u32,
+    /// How long it took to say, in microseconds: all of them, and the one that took longest.
+    pub us: f32,
+    pub longest_us: f32,
+}
+
+impl Asked {
+    pub(crate) fn and(self, other: Self) -> Self {
+        Self {
+            to_read: self.to_read + other.to_read,
+            to_write: self.to_write + other.to_write,
+            us: self.us + other.us,
+            longest_us: self.longest_us.max(other.longest_us),
+        }
+    }
+}
+
+impl Asked {
+    pub(crate) const NOTHING: Self = Self { to_read: 0, to_write: 0, us: 0.0, longest_us: 0.0 };
+}
+
+// (Plain numbers, with nothing to do at the end of a thread, as below.)
+thread_local!(static ASKED: std::cell::Cell<Asked> = const { std::cell::Cell::new(Asked::NOTHING) });
+
+/// Leonida: what this thread asked since the last call.
+pub(crate) fn take_asked() -> Asked {
+    ASKED.take()
+}
 
 /// Called once per title main tick to advance tiered volatile page-cache TTLs without flushing
 /// every frame (`GH #128`).
@@ -7628,7 +7660,7 @@ fn query_page_cached(cur: usize, need_write: bool) -> Option<(usize, usize)> {
     }
 
     let mut mbi = MEMORY_BASIC_INFORMATION::default();
-    SAFE_MEM_VQ_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let began = std::time::Instant::now(); // Leonida: what it costs is counted, for the kernel walks the region's pages.
     // SAFETY: `VirtualQuery` only inspects VM page metadata without dereferencing `cur`.
     let n = unsafe {
         VirtualQuery(
@@ -7637,6 +7669,8 @@ fn query_page_cached(cur: usize, need_write: bool) -> Option<(usize, usize)> {
             size_of::<MEMORY_BASIC_INFORMATION>(),
         )
     };
+    let us = began.elapsed().as_secs_f32() * 1_000_000.0;
+    ASKED.set(ASKED.get().and(Asked { to_read: u32::from(!need_write), to_write: u32::from(need_write), us, longest_us: us }));
     if n == 0 || mbi.State != MEM_COMMIT || mbi.RegionSize == 0 {
         return None;
     }
