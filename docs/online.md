@@ -521,8 +521,9 @@ crash with one of the host's cars and an explosion happen in the host's game too
 wreck blows up at the guest's as well: as soon as the host tells of its explosion, once, and it hurts who stands beside it
 unless the players leave each other alone
 (`crates/leonida-coop/leonida_deeds.rs`). Somebody who falls at a guest's alone - off a pier, or where that game has no ground
-yet - is made anew where the host has them, and not left to die under the street; so is one who is hurt there and whom the title
-does not mend (`crates/leonida-coop/leonida_fell.rs`).
+yet - is made anew where the host has them, and not left to die under the street; so is one who is hurt there by nobody's doing and
+whom the title does not mend (`crates/leonida-coop/leonida_fell.rs`). Whom the guest shot, ran over or knocked down is theirs for
+ten seconds more after each loss: whoever bleeds, or comes down again farther on, dies of that.
 
 **Explosions and fire** are made in each game, at the same place and at the same moment: every one a player causes is told
 once, however close they come, and the log says of each that it was told, or made here, and its kind. Until 24 December only

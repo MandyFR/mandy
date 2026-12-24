@@ -56,6 +56,7 @@ mod leonida_fell_tests {
             *deeds() = Deeds::NONE;
             who_lies().clear();
             OTHERWISE.lock().unwrap().clear();
+            HURT_BY_THEM.lock().unwrap().clear();
             // (Another test's character had the address of this one's, with another number.)
             KEPT.lock().unwrap_or_else(|e| e.into_inner()).clear();
             t.player(HERE);
@@ -89,6 +90,17 @@ mod leonida_fell_tests {
 
         fn told(&self) -> u32 {
             crate::coop::leonida_told_harm_for_tests() - self.told
+        }
+
+        /// They have so much left now, and some updates find it.
+        fn has_left(&mut self, health: f32) {
+            set_health_to(self.one, health);
+            self.updates(4);
+        }
+
+        /// Whether the host was told that they died of it: they lie here then, and nothing is asked of them any more.
+        fn is_told_dead(&self) -> bool {
+            COOP_WORLD_SYNC_ENTS.lock().unwrap().iter().any(|s| s.net_id == 7 && s.last_dead && s.ent_ptr == self.one)
         }
 
         /// Who stands for them now, and whether the first is on their way out.
@@ -129,6 +141,56 @@ mod leonida_fell_tests {
         assert_eq!((g.told(), health(g.one)), (1, 120.0), "a round of theirs");
     }
 
+    /// This player's round leaves them next to nothing, which the title does not give back; they go down, bleed, and die of it
+    /// seconds later. All of that is this player's doing: they are not made anew on their feet before who shot them.
+    #[test]
+    fn who_dies_later_of_what_this_player_did_is_theirs_too() {
+        let mut g = Guest::new();
+        fake_title::takes_health_back(false);
+        note_round(HERE, [HERE[0] + 20.0, HERE[1], HERE[2]], hook_monotonic_ms());
+        g.has_left(20.0);
+        assert_eq!(g.told(), 1);
+        std::thread::sleep(Duration::from_millis(700));
+        g.has_left(15.0);
+        assert_eq!((g.told(), g.stands()), (2, g.one), "they bleed");
+        g.for_a_while(|g| g.stands() != g.one);
+        assert_eq!(g.stands(), g.one, "nor are they made anew for being hurt that long");
+        g.has_left(0.0);
+        assert_eq!((g.told(), g.is_told_dead()), (3, true));
+    }
+
+    /// Run over, and down on the street again ten metres on, half a second later.
+    #[test]
+    fn who_is_run_over_and_comes_down_later_is_theirs_too() {
+        let mut g = Guest::new();
+        fake_title::takes_health_back(false);
+        let at = fake_title::place(g.one);
+        note_what_they_do(None, Some((g.one, [at[0] - 2.0, at[1], at[2]], [15.0, 0.0, 0.0])), hook_monotonic_ms());
+        g.has_left(150.0);
+        assert_eq!(g.told(), 1);
+        fake_title::set_body(g.one, 6);
+        fake_title::set_place(g.one, [at[0] + 14.0, at[1], at[2]]);
+        std::thread::sleep(Duration::from_millis(500));
+        g.has_left(40.0);
+        assert_eq!(g.told(), 2);
+        // What a fall under the street takes from them after that is not.
+        fake_title::set_place(g.one, [at[0] + 14.0, at[1], at[2] - 9.0]);
+        g.has_left(5.0);
+        assert_eq!(g.told(), 2);
+    }
+
+    /// Hurt here, and the host has them lying as well: by its next word they would be put down again, over and over.
+    #[test]
+    fn who_lies_at_the_hosts_too_is_not_made_anew_for_being_hurt() {
+        let mut g = Guest::new();
+        fake_title::takes_health_back(false);
+        let number = fake_title::number(g.one);
+        who_lies().push(Fallen { net_id: 7, ped: g.one, number, word_ms: hook_monotonic_ms(), loose_ms: None, up_ms: None, dead: false });
+        g.has_left(20.0);
+        g.for_a_while(|g| g.stands() != g.one);
+        assert_eq!((g.stands(), g.told()), (g.one, 0));
+    }
+
     /// Somebody who sits in a car of the host's mission is hurt here by nobody's doing, dies of it, and is hit by this player.
     #[test]
     fn of_who_sits_in_a_missions_car_the_host_hears_no_more() {
@@ -153,10 +215,26 @@ mod leonida_fell_tests {
         set_health_to(g.one, 60.0);
         looks();
         assert_eq!((g.told(), health(g.one)), (1, 60.0), "a round of theirs");
+        // They die of it seconds later.
         *deeds() = Deeds::NONE;
         set_health_to(g.one, 0.0);
         looks();
-        assert_eq!((g.told(), sits()), (1, 0), "another is to sit there");
+        assert_eq!((g.told(), sits(), COOP_GUEST_SEATED_OCC_PEDS.lock().unwrap()[0].last_dead), (2, g.one, true));
+        // Another dies by nobody's doing: whoever did it may be told of yet, so it takes as long as in any other car.
+        let other = g.t.make(Kind::Ped, HERE);
+        {
+            let mut all = COOP_GUEST_SEATED_OCC_PEDS.lock().unwrap();
+            (all[0].ped_ptr, all[0].last_hp, all[0].last_dead) = (other, 200.0, false);
+        }
+        set_health_to(other, 0.0);
+        let began = Instant::now();
+        while sits() == other && began.elapsed() < Duration::from_secs(5) {
+            looks();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let took = began.elapsed().as_millis() as u64;
+        assert_eq!((g.told(), sits()), (2, 0), "another is to sit there");
+        assert!((DEAD_ALONE_MS..DEAD_ALONE_MS + 1_000).contains(&took), "{took}");
         COOP_GUEST_SEATED_OCC_PEDS.lock().unwrap().clear();
     }
 

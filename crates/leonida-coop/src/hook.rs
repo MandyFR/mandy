@@ -56564,11 +56564,16 @@ fn apply_guest_seated_mission_occupants(
         let dead_now = is_ped_dead_safe(base, rvas, s.ped_ptr);
         // Leonida: what this player did to them, and nothing else, as of any other who sits in the host's cars.
         let is_hurt = dead_now || read_ped_health(base, rvas, s.ped_ptr).is_some_and(|(is, _)| s.last_hp - is >= 1.0);
-        if is_hurt && !driver_harm_is_theirs(rvas, s.ped_ptr, hook_monotonic_ms()) {
-            note_undone();
-            if dead_now {
+        let now_ms = hook_monotonic_ms();
+        let is_nobodys = is_hurt && !driver_harm_is_theirs(rvas, s.ped_ptr, now_ms);
+        // (As long as in any other of the host's cars: whoever did it may be told of yet.)
+        let dead_for = dead_alone_for(s.ped_ptr, entity_number(rvas, s.ped_ptr), dead_now && is_nobodys, now_ms);
+        if is_nobodys {
+            if dead_for >= DEAD_ALONE_MS {
+                note_undone();
                 to_despawn.push(std::mem::take(&mut s.ped_ptr));
-            } else {
+            } else if !dead_now {
+                note_undone();
                 set_character_health(base, rvas, s.ped_ptr, s.last_hp);
             }
             continue;
