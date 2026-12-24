@@ -1494,7 +1494,8 @@ fn how_often_a_place_is_given_goes_by_the_distance_and_not_by_the_line() {
         let (from, sent) = (s.t, std::cell::Cell::new(0));
         // (Far away a third of it is no place: how they are, what they wear, the time, there and back, each by a clock of its
         // own of two, three and a half or twelve seconds, that falls into ten seconds once more or less. It was 11.8 to 12.1
-        // that way. Over thirty seconds it is a third of that; a higher most would let one more such clock pass unseen.)
+        // that way. Over thirty seconds it is 11.9 to 12.0; with one more clock of two seconds it would be 12.4, which is to
+        // be seen here.)
         let over_s = if away > 300.0 { 30 } else { 10 };
         s.run(
             3_000 + over_s * 1_000,
@@ -1516,7 +1517,7 @@ fn how_often_a_place_is_given_goes_by_the_distance_and_not_by_the_line() {
         sent.get() as f32 / over_s as f32
     };
     // (At 200 m it is 24.0, give or take the one packet that falls on either side of the ten seconds.)
-    for (away, least, most) in [(20.0, 55.0, 70.0), (100.0, 25.0, 36.0), (200.0, 16.0, 25.0), (400.0, 7.0, 12.0)] {
+    for (away, least, most) in [(20.0, 55.0, 70.0), (100.0, 25.0, 36.0), (200.0, 16.0, 25.0), (400.0, 7.0, 12.2)] {
         for ping_ms in [10, 24, 28, 80] {
             let rate = rate(ping_ms, away);
             println!("{away} m apart, {ping_ms} ms: {rate} packets a second");
