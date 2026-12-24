@@ -48197,26 +48197,12 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         }
     }
     // `v4.1.5` Apply incoming `EVT_VEH_DAMAGE = 17` updates onto remote player & synced world vehicles!
-    if !actions.incoming_veh_damage.is_empty() && !cutscene_paused {
-        for cmd in &actions.incoming_veh_damage {
-            // Leonida: (a player's own vehicle is seen to in `leonida_owner.rs`.)
-            if cmd.net_ent_id != 0
-                && let Ok(mut ws) = COOP_WORLD_SYNC_ENTS.try_lock()
-                && let Some(slot) = ws
-                    .iter_mut()
-                    .find(|s| s.is_veh && s.net_id == cmd.net_ent_id && s.ent_ptr > 0x10000)
-            {
-                let vptr = slot.ent_ptr;
-                apply_remote_veh_damage_snapshot(
-                    base,
-                    rvas,
-                    vptr,
-                    &mut slot.applied_dmg,
-                    &mut slot.repair_latched,
-                    cmd.snap,
-                );
-            }
-        }
+    // Leonida: kept until its car is there (`leonida_harm.rs`). (A player's own vehicle is seen to in `leonida_owner.rs`.)
+    for cmd in actions.incoming_veh_damage.iter().filter(|cmd| cmd.net_ent_id != 0) {
+        hear_a_cars_harm(cmd.net_ent_id, cmd.snap, now_mono_ms);
+    }
+    if !cutscene_paused && let Ok(mut ws) = COOP_WORLD_SYNC_ENTS.try_lock() {
+        show_the_cars_harm(base, rvas, &mut ws, tick);
     }
     if COOP_DIAG_WORLD_SYNC_ENTS.load(Ordering::Relaxed) > 0 && spawn_and_bridge_suspended {
         // Extend world-sync slot TTLs cleanly during cutscenes & world transitions so mission &
@@ -48575,20 +48561,10 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     if tick % 6 == 0 {
                         street_car_harm(base, rvas, slot, pos, tick, now_mono_ms);
                     }
-                    // Mirror Host NPC vehicle destruction, fire & burst tires (`WorldSyncEntity.flags`)!
+                    // Mirror Host NPC vehicle destruction & fire (`WorldSyncEntity.flags`)!
+                    // Leonida: which of its tyres burst is told with its harm. By this mark all four went for one.
                     let vdiff = slot.veh_flags & !slot.applied_veh_flags;
                     if vdiff != 0 {
-                        if (vdiff & crate::coop::WORLD_ENT_FLAG_VEH_TIRES_BURST) != 0
-                            && rvas.fn_veh_set_tyre_burst != 0
-                            && let Some(vh) = get_entity_script_handle(base, rvas, slot.ent_ptr)
-                        {
-                            let burst: extern "system" fn(*const trainer::ScriptHandle, i32, u8, f32) = unsafe {
-                                std::mem::transmute((base + rvas.fn_veh_set_tyre_burst) as usize)
-                            };
-                            for ti in 0..4i32 {
-                                burst(&vh, ti, 1, 1000.0);
-                            }
-                        }
                         if (vdiff & crate::coop::WORLD_ENT_FLAG_VEH_ON_FIRE) != 0 {
                             call_damage_proof(base, rvas, slot.ent_ptr, false);
                             if !start_entity_fire_safe(base, rvas, slot.ent_ptr) {
@@ -57175,6 +57151,7 @@ include!("../leonida_pause.rs");
 include!("../leonida_again.rs");
 include!("../leonida_lamps.rs");
 include!("../leonida_sirens.rs");
+include!("../leonida_harm.rs");
 include!("../leonida_doors_title.rs");
 include!("../leonida_fresh.rs");
 include!("../leonida_steps.rs");
