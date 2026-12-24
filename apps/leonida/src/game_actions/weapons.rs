@@ -25,7 +25,7 @@ use crate::player::mem;
 use super::Game;
 
 /// HAS_PED_GOT_WEAPON (Ped, Hash, int, BOOL) and SET_CURRENT_PED_WEAPON (Ped, Hash, BOOL now, int, BOOL, BOOL, int).
-const HAS_PED_GOT_WEAPON: u64 = 0x770B_D743_7213_4FD0;
+pub(super) const HAS_PED_GOT_WEAPON: u64 = 0x770B_D743_7213_4FD0;
 const SET_CURRENT_PED_WEAPON: u64 = 0xAB68_83F3_5209_6D4D;
 const MAKE_PED_DROP_WEAPON: u64 = 0x1AFD_2C98_310B_39A2;
 
