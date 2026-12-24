@@ -4,14 +4,22 @@
 // which packets, and the sending. The title's thread hands a picture over and goes on; it never waits. When the thread is
 // two pictures behind the next ones are put together ([`Glance::and_then`]) until it takes them: nothing is left out, and
 // each thing is where it was read last.
+//
+// And it goes on when the title's thread does not: while the host's game loads, stalls or is held no picture comes, the
+// guests drew everything on by its last speed, and what was on no list any more went. After a quarter of a second it says
+// that everything stands where it was, which is so, and the list goes on.
 
-use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
 
 /// A picture, for these guests; for none: the session has nobody any more.
 type ForTheTeller = (Glance, Vec<crate::coop::FarGuest>);
 
 /// So many pictures may wait for it.
 const PICTURES_WAIT: usize = 2;
+/// Without a picture for this long the host's game hangs; and for so long the thread goes on for it: a mission's film, in
+/// which the host tells nothing of its streets, is to be over before they are the guest's own again.
+const HANGS_MS: u64 = 250;
+const HANGS_MOST_MS: u64 = 10_000;
 
 struct ToTheTeller {
     hands: SyncSender<ForTheTeller>,
@@ -68,10 +76,56 @@ fn hand_to_the_teller(picture: Glance, guests: Vec<crate::coop::FarGuest>) {
     }
 }
 
-/// What the thread does: each picture as it comes, for as long as the game runs.
+/// What the thread does: each picture as it comes, for as long as the game runs; and one of its own now and then while none
+/// comes.
 fn tell_the_guests(takes: &Receiver<ForTheTeller>) {
-    while let Ok((picture, guests)) = takes.recv() {
-        tell_at_once(&picture, &guests);
+    // The last that came, without what it said, and when.
+    let mut last: Option<(Glance, Vec<crate::coop::FarGuest>, Instant)> = None;
+    let mut stood_ms = 0;
+    loop {
+        let next = match &last {
+            Some(_) => takes.recv_timeout(Duration::from_millis(HANGS_MS / 5)),
+            None => takes.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        };
+        match next {
+            Ok((picture, guests)) => {
+                tell_at_once(&picture, &guests);
+                let Glance { now_ms, at_ms, host, looked_us, .. } = picture;
+                let as_it_was = Glance { now_ms, at_ms, host, looked_us, players: picture.players, ..Glance::default() };
+                last = (!guests.is_empty()).then(|| (as_it_was, guests, Instant::now()));
+                stood_ms = 0;
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                let Some((was, guests, since)) = &last else { continue };
+                let passed = since.elapsed().as_millis() as u64;
+                // (That nobody is left may be what the title's thread could not hand over.)
+                let nobody = passed >= HANGS_MS && crate::coop::leonida_far_guests().is_some_and(|there| there.is_empty());
+                if nobody || passed > HANGS_MOST_MS {
+                    if nobody {
+                        *VIEWS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    }
+                    last = None;
+                } else if passed >= stood_ms + HANGS_MS {
+                    stood_ms = passed;
+                    tell_at_once(&while_it_hangs(was, passed), guests);
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}
+
+/// A picture of a game that shows none, `passed` ms after the last: everything stands where it was.
+fn while_it_hangs(was: &Glance, passed: u64) -> Glance {
+    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    Glance {
+        now_ms: was.now_ms + passed,
+        at_ms: was.at_ms.wrapping_add(passed as u32),
+        host: was.host,
+        players: was.players.clone(),
+        places: views.as_ref().map_or_else(Vec::new, Views::come_to_a_stand),
+        looked_us: was.looked_us,
+        ..Glance::default()
     }
 }
 
@@ -91,18 +145,23 @@ fn tell_at_once(picture: &Glance, guests: &[crate::coop::FarGuest]) {
     say_what_is_told(views, guests, picture.now_ms);
 }
 
-/// For a test with a session: `pictures` of a car that drives past the guest, one each 20 ms, by the thread.
+/// For a test with a session: `pictures` of a car that drives past the guest, one each 20 ms, by the thread; and after half
+/// of them the host's game hangs for `hangs_ms`.
 #[cfg(test)]
-pub(crate) fn leonida_hand_pictures_for_tests(guest: crate::coop::FarGuest, pictures: u32) {
+pub(crate) fn leonida_hand_pictures_for_tests(guest: crate::coop::FarGuest, pictures: u32, hangs_ms: u64) {
     let turned = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
     let from = hook_monotonic_ms();
     for i in 0..pictures {
+        let hung_ms = if i >= pictures / 2 { hangs_ms } else { 0 };
+        if i == pictures / 2 {
+            std::thread::sleep(Duration::from_millis(hangs_ms));
+        }
         let at = [guest.at[0] + 10.0, guest.at[1] + 0.3 * i as f32, guest.at[2]];
         let place = PlaceRead { number: 77, at, turned, goes: [0.0, 15.0, 0.0], by_its_way: false };
         let (model, sort, state) = (11, SeenSort::Car, SeenState::default());
         let new = StateRead { place, entity: 0x20_0000, model, sort, state, drives: true, colours: [None; 2] };
         let picture = Glance {
-            now_ms: from + u64::from(i) * 20,
+            now_ms: from + u64::from(i) * 20 + hung_ms,
             at_ms: crate::coop::leonida_now_ms(),
             host: guest.at,
             players: vec![guest.at],

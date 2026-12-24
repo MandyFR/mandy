@@ -665,6 +665,52 @@ mod leonida_all_tests {
         assert!((10..=13).contains(&of(far_car, 7_500, 8_500).len()), "{}", of(far_car, 7_500, 8_500).len());
     }
 
+    /// The host opens the pause menu, in which its game goes on and its world does not, for two seconds; and later its game
+    /// hangs for three. Everything that went stands meanwhile, once told, and nobody goes off the list; then it goes on, at
+    /// the very picture, on wheels, on foot and out of the physics.
+    #[test]
+    fn a_host_that_is_held_or_hangs_loses_nobody() {
+        let t = title();
+        t.player(HOST);
+        let mut make = |kind, model, x: f32| {
+            let one = t.make(kind, [HOST[0] + x, HOST[1], HOST[2]]);
+            fake_title::set_model(one, model);
+            one
+        };
+        let [drives, walks, far] = [make(Kind::Vehicle, 11, 20.0), make(Kind::Ped, 13, 25.0), make(Kind::Vehicle, 12, 250.0)];
+        let not = NotTold { vehicles: &[], people: &[], places: &[], models: &[], own_model: 5, driven: &[] };
+        let guest = crate::coop::FarGuest { id: 9, at: HOST, room: 900, all: Some(ROOM) };
+        let mut side = HostSide::new();
+        let (mut said, mut lists): (Vec<(u64, u32, f32, f32)>, Vec<(u64, usize)>) = Default::default();
+        let mut ms = 1_000u64;
+        while ms < 14_000 {
+            let held = (4_000..6_000).contains(&ms);
+            for (one, mps) in [(drives, 14.0), (walks, 1.4), (far, 11.0)] {
+                let is = fake_title::place(one);
+                if !held {
+                    fake_title::set_place(one, [is[0], is[1] + mps * 0.025, is[2]]);
+                }
+                // (One so far off is not in the physics: it has no speed there.)
+                fake_title::set_speed_of(one, [0.0, if one == far { 0.0 } else { mps }, 0.0]);
+            }
+            let news = side.picture(&t.table, HOST, &not, &[guest], ms).remove(0);
+            said.extend(news.cars.iter().chain(&news.people).map(|w| (ms, w.net_id, w.pos[1], w.vel[1])));
+            lists.extend(news.named.map(|(cars, people, _)| (ms, cars.len() + people.len())));
+            ms += if ms == 9_000 { 3_000 } else { 25 };
+        }
+        assert!(lists.iter().filter(|l| l.0 > 2_500).all(|l| l.1 == 3), "{lists:?}");
+        for one in [drives, walks, far] {
+            let of = |from: u64, to: u64| said.iter().filter(move |s| s.1 == fake_title::number(one) && (from..to).contains(&s.0));
+            let stops: Vec<u64> = of(3_900, 6_000).filter(|s| s.3 == 0.0).map(|s| s.0).collect();
+            assert!((2..=3).contains(&stops.len()) && (4_150..4_350).contains(&stops[0]), "{stops:?}");
+            let goes_on = of(6_000, 7_000).find(|s| s.3 != 0.0).unwrap().0;
+            assert!(goes_on <= if one == far { 6_125 } else { 6_025 }, "{goes_on}");
+            // After the three seconds: at the first picture, as fast as before.
+            let (before, after) = (of(8_900, 9_001).last().unwrap(), of(12_000, 12_050).next().unwrap());
+            assert!((after.3 - before.3).abs() < 1.5 && after.0 == 12_000, "{before:?} {after:?}");
+        }
+    }
+
     /// Whoever stands within 25 m of somebody who plays is on the list whatever room there is, before all that goes; and so
     /// is one beside another player, out of this one's reach.
     #[test]

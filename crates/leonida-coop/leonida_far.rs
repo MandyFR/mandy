@@ -311,6 +311,12 @@ fn is_pinned(_number: u32) -> bool {
 }
 
 impl Views {
+    /// All that went when the host's game showed the last picture, where it was, and none of it goes.
+    fn come_to_a_stand(&self) -> Vec<PlaceRead> {
+        let went = self.known.values().map(|k| k.place).filter(|place| place.goes != [0.0; 3]);
+        went.map(|place| PlaceRead { goes: [0.0; 3], ..place }).collect()
+    }
+
     /// What a picture of the host's game says.
     fn take(&mut self, picture: &Glance) {
         for read in &picture.states {

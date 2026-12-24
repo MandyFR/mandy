@@ -1712,7 +1712,7 @@ fn direct_the_thread_tells_a_guest_of_every_picture() {
     assert!(until(&mut [&mut newer], |_| leonida_far_guests().is_some_and(|g| g.len() == 1)));
     let guest = FarGuest { at: SPOT, ..leonida_far_guests().unwrap()[0] };
     newer.heard.clear();
-    let tells = std::thread::spawn(move || crate::hook::leonida_hand_pictures_for_tests(guest, 50));
+    let tells = std::thread::spawn(move || crate::hook::leonida_hand_pictures_for_tests(guest, 50, 0));
     go(&mut [&mut newer], 1_400);
     tells.join().unwrap();
     go(&mut [&mut newer], 200);
@@ -1724,6 +1724,42 @@ fn direct_the_thread_tells_a_guest_of_every_picture() {
     assert!((40..=50).contains(&said.len()), "{}", said.len());
     assert!(said.windows(2).all(|w| w[1].0 > w[0].0 && w[1].1 > w[0].1), "{said:?}");
     assert!(newer.heard.iter().filter_map(|(_, p)| NamedPacket::decode(p)).any(|n| n.vehicles == [77]));
+    rooms().others.clear();
+}
+
+/// The host's game hangs for a second and a half while a car of its street drives past a guest. The guest is told after a
+/// quarter of a second that it stands where it was, the list goes on and has it, and when the game goes on so does the car,
+/// from there: it never goes back, and is never gone.
+#[test]
+fn direct_a_host_whose_game_hangs_has_its_street_stand_still() {
+    let (_shut, host, secret) = Shut::direct();
+    let mut newer = Pal::comes(OTHER, host, Some(secret));
+    assert!(until(&mut [&mut newer], |p| p[0].hears_us() && there().len() == 1));
+    newer.send(Way::Straight(host), &RoomPacket::all(OTHER, 468, 300).encode());
+    assert!(until(&mut [&mut newer], |_| leonida_far_guests().is_some_and(|g| g.len() == 1)));
+    let guest = FarGuest { at: SPOT, ..leonida_far_guests().unwrap()[0] };
+    newer.heard.clear();
+    let tells = std::thread::spawn(move || crate::hook::leonida_hand_pictures_for_tests(guest, 40, 2_500));
+    go(&mut [&mut newer], 3_600);
+    tells.join().unwrap();
+    go(&mut [&mut newer], 200);
+    let words: Vec<(u32, f32, f32)> = newer
+        .heard
+        .iter()
+        .filter_map(|(_, p)| {
+            let car = decode_world_sync_packet(p)?.1.remove(0);
+            Some((menyoo_mp_proto::streets::at_ms(p)?, car.pos[1], car.vel[1]))
+        })
+        .collect();
+    assert!(words.windows(2).all(|w| w[1].0 > w[0].0 && w[1].1 >= w[0].1), "{words:?}");
+    let stood: Vec<_> = words.iter().filter(|w| w.2 == 0.0).collect();
+    assert!((2..=3).contains(&stood.len()), "{words:?}");
+    let before = words.iter().rev().find(|w| w.0 < stood[0].0).unwrap();
+    assert!(stood.iter().all(|w| w.1 == before.1) && (200..450).contains(&(stood[0].0 - before.0)), "{before:?} {stood:?}");
+    assert!(words.last().unwrap().2 > 0.0 && words.iter().filter(|w| w.0 > stood[0].0 + 1_500 && w.2 > 0.0).count() > 12);
+    // (Once in a second and a quarter while it hangs: the guest keeps what was on the last for more than four seconds.)
+    let lists: Vec<NamedPacket> = newer.heard.iter().filter_map(|(_, p)| NamedPacket::decode(p)).collect();
+    assert!(lists.len() >= 3 && lists.iter().all(|n| n.vehicles == [77]), "{}", lists.len());
     rooms().others.clear();
 }
 
