@@ -352,8 +352,14 @@ that has not all its parts yet, of which the title would read one that is not th
 from the player and a second and a half before the two meet, is not seen before its driver is in it, for two and a half seconds
 at the most. Every ten seconds the guest's log says how many of the
 cars that go have a driver, how far off, and why the title refused some (`crates/leonida-coop/leonida_drivers.rs`,
-`leonida_seats.rs`, `leonida_riders_net.rs`, `crates/leonida-mp/src/riders.rs`). A passenger here cannot be hurt: only the
-driver is told of as somebody a guest can harm.
+`leonida_seats.rs`, `leonida_riders_net.rs`, `crates/leonida-mp/src/riders.rs`).
+
+**Who is shot in them** is shot for all. What a guest's rounds do to a driver or a passenger of the host's is told to the
+host, by a number each has by their car and seat, and the host's own are hurt and die of it. Who died there, by whoever's
+hand, is said a tenth of a second later at the most, by a second form of the same packet that an older game drops; they die
+in their seat at every guest's. One who is dead at a guest's alone, in a crash that was none at the host's, is made again after
+three seconds, but not in a wreck. With an older host a passenger cannot be hurt, for it would not hear of it
+(`crates/leonida-coop/leonida_riders_harm.rs`).
 
 **What it costs**: all of this is done on the title's thread, and a picture waits for it. Every ten seconds the log of either
 PC has a line `the session's step takes ... ms of an update`: on average and at the worst, and how much of it is making the

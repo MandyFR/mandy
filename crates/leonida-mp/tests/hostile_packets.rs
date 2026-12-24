@@ -255,6 +255,9 @@ fn check_mycp(p: &MycpPacket) {
             assert!(r.host_peer_id != 0);
             assert!(r.cars.iter().all(|c| c.net_id != 0 && c.all.len() <= leonida_mp::riders::SEATS_MOST && c.all.iter().all(|one| one.model != 0)));
         }
+        MycpPacket::DeadRiders(r) => {
+            assert!(r.host_peer_id != 0 && r.cars.iter().all(|c| c.0 != 0));
+        }
         MycpPacket::Named(n) => {
             assert!(n.host_peer_id != 0);
             assert!(n.vehicles.len() + n.people.len() <= leonida_mp::named::NAMED_MOST);
@@ -403,6 +406,10 @@ fn headers() -> Vec<Vec<u8>> {
         h.extend([COOP_PROTO_VER, kind, b'M', 1, 9, 0, 0, 0, 7, 0, 0, 0]);
         v.push(h);
     }
+    // (Its second form.)
+    let mut dead = COOP_MAGIC.to_vec();
+    dead.extend([COOP_PROTO_VER, leonida_mp::riders::PKT_RIDERS, b'M', 2, 9, 0, 0, 0, 7, 0, 0, 0]);
+    v.push(dead);
     for doors in [1, 4, leonida_mp::doors::MOST as u8] {
         let mut h = COOP_MAGIC.to_vec();
         h.extend([COOP_PROTO_VER, leonida_mp::doors::PKT_DOORS, b'M', 1, 9, 0, 0, 0, 7, 0, 1, doors]);

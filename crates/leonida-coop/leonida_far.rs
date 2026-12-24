@@ -694,7 +694,8 @@ fn step_far_streets(base: u64, rvas: &RvaTable, host: [f32; 3], not: &NotTold<'_
     let eye = eye.get_or_insert_with(Eye::default);
     let began = Instant::now();
     let mut picture = eye.look(base, rvas, host, not, now_ms);
-    picture.at_ms = crate::coop::leonida_now_ms();
+    let own_speed = picture.places.iter().filter(|p| !p.by_its_way).map(|p| (p.number, p.at, p.goes));
+    picture.at_ms = crate::coop::leonida_moment_of_streets(own_speed);
     picture.players = guests.iter().map(|g| g.at).chain([host]).chain(crate::coop::leonida_players_places()).collect();
     if !picture.there.is_empty() {
         eye.note_whom_the_host_has();

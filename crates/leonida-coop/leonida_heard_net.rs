@@ -114,6 +114,20 @@ impl GuestHears {
     }
 }
 
+/// The time `at_ms` of places for a guest, or right after that of the last they were sent: of two of one time they keep the
+/// first.
+fn after_the_last(guest: u32, at_ms: u32) -> u32 {
+    let all = guests_hear();
+    let last = all.iter().find(|g| g.guest == guest).and_then(|g| g.sent.back()).map(|s| s.0);
+    last.filter(|last| (0..250).contains(&(last.wrapping_sub(at_ms) as i32))).map_or(at_ms, |last| last.wrapping_add(1))
+}
+
+/// When what a guest was sent last was read.
+#[cfg(test)]
+pub(crate) fn leonida_sent_last(guest: u32) -> Option<u32> {
+    guests_hear().iter().find(|g| g.guest == guest).and_then(|g| g.sent.back()).map(|s| s.0)
+}
+
 /// So many packets with places of this time went to a guest.
 fn note_sent(guest: u32, at_ms: u32, packets: usize) {
     let mut all = guests_hear();
