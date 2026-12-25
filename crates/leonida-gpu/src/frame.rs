@@ -141,9 +141,14 @@ pub fn comes_with_steady(variable: &str) -> bool {
     pacer::comes_along(variable)
 }
 
-/// Whether the steady pacer is the one that paces now: `frame_pacer` in F1 turns it off and on while the title runs.
+/// Whether the steady pacer is the one that paces now: `frame_pacer` in F1 turns it off and on while the title runs, and
+/// it holds nothing while frames are generated.
 pub fn steady_now() -> bool {
-    pacer::mode() == pacer::Mode::Steady
+    paces_steady(pacer::mode(), steady::generating())
+}
+
+fn paces_steady(mode: pacer::Mode, generating: bool) -> bool {
+    mode == pacer::Mode::Steady && !generating
 }
 
 /// The interval to pace by; the caller holds the clock's lock.
@@ -616,6 +621,15 @@ pub(crate) extern "system" fn statistics(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_steady_pacer_paces_nothing_while_frames_are_generated() {
+        assert!(paces_steady(pacer::Mode::Steady, false));
+        assert!(!paces_steady(pacer::Mode::Steady, true));
+        for mode in [pacer::Mode::Even, pacer::Mode::Off] {
+            assert!(!paces_steady(mode, false) && !paces_steady(mode, true));
+        }
+    }
 
     #[test]
     fn the_cap_paces_in_place_of_a_stale_interval() {

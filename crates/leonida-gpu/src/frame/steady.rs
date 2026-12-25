@@ -271,11 +271,15 @@ fn complete(
     LAST[index].fetch_max(plan.tick, Ordering::Relaxed);
 }
 
+/// Frames are generated: the flips are not this pacer's to hold.
+pub(super) fn generating() -> bool {
+    crate::dlssfg::generator_effective() || crate::xefg::presents()
+}
+
 /// Waits for the event `kind`, `limit` at most.
 pub(super) fn wait(kind: u32, limit: Duration) -> Waited {
     let index = (kind as usize).min(EVENT_KINDS - 1);
-    let generating =
-        kind == FLIP && (crate::dlssfg::generator_effective() || crate::xefg::presents());
+    let generating = kind == FLIP && generating();
     let gated = kind == FLIP && cadence::enabled() && direct(generating);
     let (start, interval_us, generation, mut plan, now, controller, reserve) = {
         let mut clock = super::clock();
