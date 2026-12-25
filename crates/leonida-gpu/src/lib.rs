@@ -140,6 +140,7 @@ mod phasedelay;
 pub mod phasestats;
 pub mod phasework;
 mod fillclose;
+mod flicker;
 mod formatviews;
 mod hairtables;
 mod halves;

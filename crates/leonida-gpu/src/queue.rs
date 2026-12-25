@@ -1337,6 +1337,7 @@ extern "system" fn present(
             // SAFETY: each plane lists `count` resources.
             .filter_map(|(_, plane)| crate::resource::host_copy(unsafe { *plane.resources }))
             .collect();
+        crate::flicker::presented(host, texture, frame);
         let reflex = crate::reflex::present_begin();
         let shown = host.present(texture, &over, frame, gate);
         crate::reflex::present_end(reflex);

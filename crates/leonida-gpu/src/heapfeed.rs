@@ -175,7 +175,8 @@ pub(crate) fn write_back_late() -> bool {
     let Some(tell) = LATE.get().filter(|_| on()) else {
         return false;
     };
-    let does = *ON.get_or_init(|| leonida_core::switch::on_by_default("LEONIDA_LATE_WRITE_BACK"));
+    let does = crate::flicker::turn("LEONIDA_LATE_WRITE_BACK")
+        .unwrap_or_else(|| *ON.get_or_init(|| leonida_core::switch::on_by_default("LEONIDA_LATE_WRITE_BACK")));
     if does {
         tell();
     }

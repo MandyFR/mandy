@@ -147,6 +147,9 @@ fn variant_awaited(this: This, fits: impl FnOnce(&HostPipeline) -> bool) -> bool
 
 /// `LEONIDA_FAINT_FADE` (on; takes effect on restart).
 fn faint_fade() -> bool {
+    if let Some(on) = crate::flicker::turn("LEONIDA_FAINT_FADE") {
+        return on;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::perf_flags::default_on("LEONIDA_FAINT_FADE").0)
 }
