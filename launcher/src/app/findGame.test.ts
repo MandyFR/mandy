@@ -22,7 +22,6 @@ const GAME = 'D:\\Games\\GTA6'
 beforeEach(() => {
   i18n.setLang('en')
   localStorage.clear()
-  localStorage.setItem('mandy.setupSeen', '1')
 })
 
 test('a first start is on screen while the game is looked for, and shows the folder found', async () => {

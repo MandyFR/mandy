@@ -2,15 +2,18 @@
 import type {
   Bootstrap,
   Config,
+  CurrentSave,
   FgTools,
   GivenZip,
   Hardware,
-  LaunchOptions,
   LauncherStats,
+  LaunchOptions,
   LogLine,
   Package,
   PrepareState,
   ProcessStatus,
+  SavesAnswer,
+  SaveSource,
   SentReport,
   SetupCheck,
   StartCheck,
@@ -23,6 +26,10 @@ import { definitions } from './definitions'
 
 export const SCENARIO_NAMES = [
   'first-run',
+  'first-steps',
+  'first-steps-nothing',
+  'first-steps-refused',
+  'saves-elsewhere',
   'update-ready',
   'ready',
   'first-start',
@@ -108,6 +115,13 @@ export interface Scenario {
   startOnLoad: boolean
   /** How long the game takes to stop after STOP, so the Stopping screen can be seen. */
   stopDelayMs: number
+  /** Mandy's own save. */
+  currentSave: CurrentSave
+  /** The saves found on the PC, and how long the search takes; null: the long sample list. */
+  foundSaves: SaveSource[] | null
+  searchMs: number
+  /** What an import is refused for. */
+  importRefused: SavesAnswer | null
 }
 
 const defaultLaunch: LaunchOptions = {
@@ -140,6 +154,55 @@ const sampleConfig: Config = {
   shortcutsAsked: true,
   newsSeen: '2.2.0',
 }
+
+/** A first opening: the launcher made this config by itself, and found the game. */
+const firstConfig: Config = { ...sampleConfig, shortcutsAsked: false, firstSteps: true }
+
+const noSave: CurrentSave = { slots: 0, newest: 0, title: null, auto: false }
+
+/** What other programs left on a made-up PC. */
+function elsewhere(folder: string, save: Partial<SaveSource>): SaveSource {
+  return {
+    savesDir: `${folder}\\7952987A\\saves`,
+    kind: 'folder',
+    label: folder.split('\\').at(-2) ?? '',
+    slots: 1,
+    newest: 1_765_000_000,
+    copied: 0,
+    bytes: 0,
+    title: null,
+    auto: false,
+    current: false,
+    dataDir: null,
+    ...save,
+  }
+}
+const otherSaves: SaveSource[] = [
+  elsewhere('C:\\Example\\Player\\AppData\\Roaming\\app.sample.game\\data', {
+    slots: 6,
+    newest: 1_766_600_000,
+    title: 'Sample chapter four',
+  }),
+  elsewhere('D:\\Games\\OtherLauncher\\data', { slots: 2, newest: 1_766_100_000, title: 'Sample chapter two' }),
+  elsewhere('C:\\Example\\Player\\AppData\\Local\\Leonida\\d3d12\\data', {
+    kind: 'mandy15',
+    label: '',
+    newest: 1_764_000_000,
+    title: 'Sample prologue',
+  }),
+]
+
+/** A first opening on a PC with all of the game found, and `saves` left by other programs. */
+const opening = (saves: SaveSource[], more: Partial<Scenario> = {}): Scenario =>
+  scenario({
+    bootstrap: bootstrap(firstConfig),
+    prepareState: 'not_prepared',
+    stats: freshStats,
+    currentSave: noSave,
+    foundSaves: saves,
+    searchMs: 300,
+    ...more,
+  })
 
 const emptyConfig: Config = {
   ...sampleConfig,
@@ -458,6 +521,10 @@ function scenario(overrides: Partial<Scenario>): Scenario {
     statusScript: playScript,
     startOnLoad: false,
     stopDelayMs: 600,
+    currentSave: { slots: 3, newest: 1_765_000_000, title: 'Sample chapter', auto: true },
+    foundSaves: null,
+    searchMs: 0,
+    importRefused: null,
     ...overrides,
   }
 }
@@ -544,7 +611,15 @@ export const scenarios: Record<ScenarioName, Scenario> = {
     prepareState: 'unknown',
     stats: freshStats,
     checks: problemChecks,
+    currentSave: noSave,
+    foundSaves: [],
   }),
+  'first-steps': opening(otherSaves),
+  'first-steps-nothing': opening([]),
+  'first-steps-refused': opening(otherSaves, {
+    importRefused: { code: 'held', folder: null, listed: false, detail: null },
+  }),
+  'saves-elsewhere': scenario({ currentSave: noSave, foundSaves: otherSaves }),
   'update-ready': scenario({ update: newerRelease }),
   'sites-silent': scenario({
     sitesSilent: '[unreachable] at git.forge.example/team/mandy, mandy.example;: sample',

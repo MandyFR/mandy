@@ -22,7 +22,6 @@ const env: MotionEnv = {
 beforeEach(() => {
   i18n.setLang('en')
   localStorage.clear()
-  localStorage.setItem('mandy.setupSeen', '1')
 })
 
 async function start(config: Partial<Config> = {}, liveCount = true) {
@@ -30,7 +29,7 @@ async function start(config: Partial<Config> = {}, liveCount = true) {
     bootstrap: (boot) => ({
       ...boot,
       liveCount,
-      config: { ...boot.config, shortcutsAsked: true, savesOffered: true, ...config },
+      config: { ...boot.config, shortcutsAsked: true, ...config },
     }),
   })
   render(App, { backend: handle.backend, motionEnv: env })

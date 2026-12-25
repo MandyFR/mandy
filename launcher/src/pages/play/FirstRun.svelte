@@ -1,16 +1,18 @@
 <script lang="ts">
-  import { untrack } from 'svelte'
+  import { onMount, untrack } from 'svelte'
   import type { Paths } from '../../lib/backend/types'
   import { t, tBackend, type MessageId } from '../../lib/i18n/index.svelte'
   import { useNavigate, useStores } from '../../lib/state/context'
   import { setupProblems, WRITTEN_FOLDERS } from '../../lib/state/setupRules'
+  import { createShortcuts } from '../../lib/state/shortcuts'
   import Button from '../../lib/ui/Button.svelte'
   import Lnk from './Lnk.svelte'
+  import SavesStep from './SavesStep.svelte'
   import { messageOf } from '../../lib/util'
 
   let { oncontinue, el = $bindable() }: { oncontinue: () => void; el?: HTMLElement } = $props()
 
-  const { settings, dialogs, notices } = useStores()
+  const { settings, dialogs, notices, commands, saves, firstSteps } = useStores()
   const navigate = useNavigate()
 
   // Written out so that `pnpm i18n` sees every id.
@@ -49,6 +51,29 @@
     }),
   )
 
+  onMount(() => firstSteps.hold())
+
+  /** The saves Continue imports first; null: none. */
+  let save = $state<string | null>(null)
+  /** The first start's question about the shortcuts is one of the steps: their only one with nothing to show. */
+  const asksShortcuts = $derived(!settings.config.shortcutsAsked)
+  let shortcuts = $state(true)
+
+  /** Imports the saves chosen, then goes on; a refusal is said in their step, and nothing else happens. */
+  async function go(): Promise<void> {
+    if (save !== null) {
+      await saves.import(save)
+      if (saves.results[save]?.failed) return
+      // PLAY's line says it, right under the button.
+      void saves.readCurrent()
+    }
+    if (asksShortcuts) {
+      settings.markShortcutsAsked()
+      if (shortcuts) void createShortcuts(commands, (notice) => void notices.push(notice))
+    }
+    oncontinue()
+  }
+
   async function choose(): Promise<void> {
     try {
       const picked = await dialogs.pickFolder(paths.gameDir || undefined, t('firstrun.folder.title'))
@@ -70,7 +95,7 @@
 
 <section class="firstrun" data-testid="first-run" bind:this={el} aria-label={t('play.headline.welcome')}>
   <div class="step" class:on={!folderOk} class:ok={folderOk}>
-    <span class="num">1</span>
+    <span class="num">{folderOk ? '✓' : 1}</span>
     <div>
       <div class="tt">{t('firstrun.folder.title')}</div>
       <div class="dd" class:bad={!!folderError}>
@@ -83,7 +108,7 @@
     </Button>
   </div>
   <div class="step" class:on={folderOk && !filesOk} class:ok={filesOk}>
-    <span class="num">2</span>
+    <span class="num">{filesOk ? '✓' : 2}</span>
     <div>
       <div class="tt">{t('firstrun.files.title')}</div>
       <div class="dd" class:bad={folderOk && !checking && !filesOk}>
@@ -110,9 +135,16 @@
       </Lnk>
     </div>
   {/if}
+  <SavesStep bind:chosen={save} active={ready} />
+  {#if asksShortcuts}
+    <label class="shortcuts">
+      <input type="checkbox" bind:checked={shortcuts} />
+      <span>{t('firstrun.shortcuts')}</span>
+    </label>
+  {/if}
   <div class="go">
-    <Button variant={ready ? 'primary' : 'ghost'} disabled={!ready} onclick={oncontinue}>
-      {t('firstrun.continue')}
+    <Button variant={ready ? 'primary' : 'ghost'} disabled={!ready || saves.busy !== null} onclick={() => void go()}>
+      {t(save === null ? 'firstrun.continue' : 'firstrun.import')}
     </Button>
   </div>
 </section>
@@ -132,7 +164,7 @@
     border-radius: var(--r-panel);
     box-shadow: var(--shadow-panel);
   }
-  .step {
+  .firstrun :global(.step) {
     display: grid;
     grid-template-columns: 30px 1fr auto;
     align-items: center;
@@ -140,10 +172,10 @@
     padding: 12px 0;
     border-top: 1px solid var(--line);
   }
-  .step:first-of-type {
+  .firstrun > :global(.step:first-of-type) {
     border-top: 0;
   }
-  .num {
+  .firstrun :global(.num) {
     width: 24px;
     height: 24px;
     border-radius: var(--r-round);
@@ -154,26 +186,26 @@
     box-shadow: inset 0 0 0 1px var(--step-ring);
     color: var(--mute);
   }
-  .on .num {
+  .firstrun :global(.step.on .num) {
     background: var(--cream);
     color: var(--ink);
     box-shadow: none;
   }
-  .ok .num {
+  .firstrun :global(.step.ok .num) {
     background: var(--ok-bg);
     color: var(--ok);
     box-shadow: none;
   }
-  .tt {
+  .firstrun :global(.tt) {
     font-size: var(--fs-notice-title);
     font-weight: var(--fw-label);
   }
-  .dd {
+  .firstrun :global(.dd) {
     font-size: var(--fs-hint);
     color: var(--mute);
     overflow-wrap: anywhere;
   }
-  .dd.bad {
+  .firstrun :global(.dd.bad) {
     color: var(--bad);
   }
   .paths {
@@ -184,6 +216,21 @@
     padding: 12px 0 0;
     border-top: 1px solid var(--line);
     font-size: var(--fs-hint);
+  }
+  .shortcuts {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding-top: 12px;
+    margin-top: 8px;
+    border-top: 1px solid var(--line);
+    font-size: var(--fs-hint);
+    color: var(--mute);
+    cursor: pointer;
+  }
+  .shortcuts input {
+    margin: 0;
+    accent-color: var(--accent);
   }
   /* Continue spans the panel, as the mockup's button does (it is a direct child of its flex column there). */
   .go {

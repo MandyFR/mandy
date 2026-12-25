@@ -6,7 +6,6 @@
   import { playControl } from '../../lib/state/playControl'
   import type { PlayScreen } from '../../lib/state/playScreen'
   import { compileSteps, headlineId, isSummaryScreen, notOpacity } from '../../lib/state/playView'
-  import { takeFirstSetupVisit } from '../../lib/state/setupSeen'
   import { setupIssues } from '../../lib/state/setupView'
   import PlayButton from '../../lib/ui/PlayButton.svelte'
   import FirstRun from './FirstRun.svelte'
@@ -19,6 +18,8 @@
   import RecommendCard from './RecommendCard.svelte'
   import RecommendedHint from './RecommendedHint.svelte'
   import RunNotice from './RunNotice.svelte'
+  import SavesDrawer from './SavesDrawer.svelte'
+  import SavesLine from './SavesLine.svelte'
   import StatusLine from './StatusLine.svelte'
   import UnderLine from './UnderLine.svelte'
 
@@ -27,13 +28,7 @@
   /** The PLAY button's state, the one the bar of the other pages shows too. */
   const control = playControl(stores)
 
-  // The first-run panel stays until its Continue is pressed: the screen of the stores leaves first-run as soon as both
-  // paths are good, and the player should see the two steps done first.
-  let held = $state(false)
-  $effect(() => {
-    if (stores.screen === 'first-run') held = true
-  })
-  const screen = $derived<PlayScreen>(held ? 'first-run' : stores.screen)
+  const screen = $derived<PlayScreen>(stores.screen)
 
   const steps = $derived(compileSteps(prepare.state))
   /** The run as the steps show it: a new driver's shaders phase is the start of its one step (`shownRun`). */
@@ -48,6 +43,7 @@
   const problems = $derived(setupIssues(stores).map((row) => row.title))
 
   let drawerOpen = $state(false)
+  let savesOpen = $state(false)
 
   /** The shell owns the route (with its view transition and the intro's guard). */
   const navigate = useNavigate()
@@ -116,15 +112,14 @@
     {/if}
   </div>
 
-  {#if screen === 'first-run'}
+  {#if screen === 'first-run' && stores.selfInstall.shown}
+    <!-- The install box is up: the steps come after it (Mandy starts again from where it was installed). -->
+  {:else if screen === 'first-run'}
     <FirstRun
       bind:el={entering}
       oncontinue={() => {
-        held = false
-        // The very first Continue goes on to PC SETUP, once: the checks and fixes a new PC needs (the previous
-        // launcher opened it on its first opening). Later ones stay on PLAY.
-        if (takeFirstSetupVisit()) navigate('setup')
-        else void focusPlay()
+        stores.firstSteps.close()
+        void focusPlay()
       }}
     />
   {:else}
@@ -155,12 +150,16 @@
         onchange={() => (drawerOpen = true)}
         oncancel={() => void run.stop()}
       />
+      {#if isSummaryScreen(screen)}
+        <SavesLine onopen={() => (savesOpen = true)} />
+      {/if}
       {#if isSummaryScreen(screen) && !installing}
         <RecommendedHint waits={run.active || stores.profileActive.current || recommend.busy} />
       {/if}
     </div>
   {/if}
 
+  <SavesDrawer open={savesOpen} onclose={() => (savesOpen = false)} />
   <QuickSettings open={drawerOpen} onclose={() => (drawerOpen = false)} onsettings={allSettings} />
 </div>
 

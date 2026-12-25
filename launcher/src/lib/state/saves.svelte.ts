@@ -24,10 +24,10 @@ export class SavesStore {
   #results = $state<Record<string, { text: string; failed: boolean }>>({})
   /** The folder the player browsed to: looked in again by every later search. */
   #extra: string | null = null
+  /** A search answered since the start. */
+  #searched = false
   /** The newest search: an older one's answer is dropped. */
   #request = 0
-  /** The start's notice asked to bring the import card into view when PC SETUP opens. */
-  #reveal = false
   readonly #deps: SavesDeps
 
   constructor(deps: SavesDeps) {
@@ -63,16 +63,17 @@ export class SavesStore {
     return this.#results
   }
 
-  /** Asks the import card to come into view the next time it shows (the start's notice opened PC SETUP for it). */
-  requestReveal(): void {
-    this.#reveal = true
+  /** Reads Mandy's own story save alone: quick, where a search goes through the disks. A failure leaves it unknown. */
+  async readCurrent(): Promise<void> {
+    const dataDir = this.#deps.dataDir()
+    const now = dataDir ? await this.#deps.commands.currentSave?.(dataDir).catch(() => null) : null
+    if (dataDir === this.#deps.dataDir()) this.#current = now ?? null
   }
 
-  /** Whether the card was asked to come into view; the ask is used up. */
-  takeReveal(): boolean {
-    const reveal = this.#reveal
-    this.#reveal = false
-    return reveal
+  /** What PLAY's line says: Mandy's own save, and with none, whether there are some to import. */
+  async look(): Promise<void> {
+    await this.readCurrent()
+    if (this.#current?.slots === 0 && !this.#searched) await this.find()
   }
 
   /** Looks for saves on this PC and in `extra` (kept for the next searches); only the newest search counts. */
@@ -93,6 +94,7 @@ export class SavesStore {
       const now = await current
       if (request !== this.#request) return
       this.#sources = sources
+      this.#searched = true
       this.#current = now
       this.#error = null
     } catch (error) {

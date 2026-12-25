@@ -7,6 +7,7 @@ import { ConsoleStore } from './console.svelte'
 import type { Navigate } from './context'
 import { FgToolsStore } from './fgtools.svelte'
 import { MessageStore } from './message.svelte'
+import { FirstSteps } from './firstSteps.svelte'
 import { GameFilesStore } from './gamefiles.svelte'
 import { GivenZipStore } from './givenZip.svelte'
 import { Flag, Loaded } from './loaded.svelte'
@@ -36,6 +37,8 @@ export interface Stores {
   run: RunStore
   settings: SettingsStore
   setup: SetupStore
+  /** The first steps, on PLAY. */
+  firstSteps: FirstSteps
   gamefiles: GameFilesStore
   runtimes: RuntimesStore
   /** The Mods page: the catalogue and the mods folder. */
@@ -174,6 +177,7 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
       void prepare.refresh()
       void stats.refresh()
       void setup.refresh()
+      void saves.readCurrent()
       // The game's own menu can change settings.ini while it runs.
       void settings.loadValues()
       // The packages that could not install themselves while the run was on.
@@ -216,21 +220,29 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
     () => motion.seen,
   )
 
+  const saves: SavesStore = new SavesStore({
+    commands,
+    dataDir: () => settings.config.paths.dataDir,
+    gameDir: () => settings.config.paths.gameDir,
+    // Changed only once it is written.
+    setDataDir: async (folder) => (await settings.setPath('dataDir', folder)) ?? settings.error,
+    processActive,
+  })
+  const firstSteps = new FirstSteps({
+    due: () => settings.config.firstSteps === true,
+    needsSetup: () => setup.needsSetup,
+    markDone: () => settings.markFirstSteps(),
+  })
+
   return {
     run,
     settings,
     setup,
+    firstSteps,
     gamefiles: new GameFilesStore({ commands, events, config }),
     runtimes,
     mods,
-    saves: new SavesStore({
-      commands,
-      dataDir: () => settings.config.paths.dataDir,
-      gameDir: () => settings.config.paths.gameDir,
-      // Changed only once it is written.
-      setDataDir: async (folder) => (await settings.setPath('dataDir', folder)) ?? settings.error,
-      processActive,
-    }),
+    saves,
     selfInstall: new SelfInstallStore(
       {
         commands,
@@ -285,7 +297,7 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
     goThrough: (shell) => (navigate = shell),
     get screen() {
       return playScreen({
-        setupDone: !setup.needsSetup,
+        setupDone: !firstSteps.open,
         run: shownRun(run.state, prepare.state),
         prepare: prepare.state,
         update: update.state.kind,

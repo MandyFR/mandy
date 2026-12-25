@@ -127,10 +127,10 @@ pub struct Config {
     /// so that the saves left there are found again.
     #[serde(rename = "dataDirsUsed", skip_serializing_if = "Vec::is_empty")]
     pub data_dirs_used: Vec<PathBuf>,
-    /// The start's notice "Saves found on this PC: import them?" was closed or used: it is not shown again. A config
-    /// saved before the notice existed reads false.
-    #[serde(rename = "savesOffered")]
-    pub saves_offered: bool,
+    /// The window's first steps (the game's folder, Mandy's files, the player's saves) are still to be shown: until their
+    /// Continue, and in a first config alone. One saved by an older launcher reads false: its player has been here before.
+    #[serde(rename = "firstSteps", skip_serializing_if = "std::ops::Not::not")]
+    pub first_steps: bool,
     /// HDR was on in the launcher and off in F1 when the two became one setting ([`move_hdr`]): the window says that it is
     /// off now, until that notice is closed.
     #[serde(rename = "hdrLeftOff", skip_serializing_if = "std::ops::Not::not")]
@@ -169,7 +169,7 @@ impl Default for Config {
             shortcuts_asked: false,
             install_dir: PathBuf::new(),
             data_dirs_used: Vec::new(),
-            saves_offered: false,
+            first_steps: false,
             hdr_left_off: false,
             ps5_pro_replaced: None,
             own_settings: None,
@@ -223,6 +223,7 @@ impl Config {
                 ..LaunchOptions::default()
             },
             news_seen: crate::updater::CURRENT_VERSION.into(),
+            first_steps: true,
             ..Self::default()
         }
     }
@@ -1248,18 +1249,23 @@ mod tests {
         assert_eq!(read, config);
     }
 
+    /// The first steps are for a first config alone, until their Continue: a player who updates does not see them, whatever
+    /// the older launcher asked or not.
     #[test]
-    fn saves_offered_is_false_by_default_and_in_an_older_config_and_is_kept() {
+    fn the_first_steps_are_shown_once_and_to_a_new_player_only() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config::initial(dir.path());
-        assert!(!config.saves_offered);
-        let older: Config = serde_json::from_str(r#"{"shortcutsAsked": true}"#).unwrap();
-        assert!(!older.saves_offered);
-        config.saves_offered = true;
+        assert!(config.first_steps);
+        for older in [r#"{"launch": {"console": "series-x"}}"#, r#"{"shortcutsAsked": true, "savesOffered": true}"#] {
+            assert!(!serde_json::from_str::<Config>(older).unwrap().first_steps, "{older}");
+        }
+        // Kept while they are not gone through: the install box starts Mandy again before them.
         config.save(dir.path()).unwrap();
-        let text = fs::read_to_string(dir.path().join("launcher-config.json")).unwrap();
-        assert!(text.contains("\"savesOffered\": true"), "{text}");
-        assert!(Config::load(dir.path()).unwrap().saves_offered);
+        assert!(Config::load(dir.path()).unwrap().first_steps);
+        config.first_steps = false;
+        config.save(dir.path()).unwrap();
+        assert!(!fs::read_to_string(dir.path().join("launcher-config.json")).unwrap().contains("firstSteps"));
+        assert!(!Config::load(dir.path()).unwrap().first_steps);
     }
 
     /// The install folder: empty in a new config and in one saved before the field existed; a saved one is kept.

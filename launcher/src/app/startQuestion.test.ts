@@ -21,7 +21,6 @@ const env: MotionEnv = {
 beforeEach(() => {
   i18n.setLang('en')
   localStorage.clear()
-  localStorage.setItem('mandy.setupSeen', '1')
 })
 afterEach(() => vi.restoreAllMocks())
 
