@@ -884,9 +884,13 @@ fn make(set: Set) -> Option<ID3D12Heap> {
     };
     crate::hostmem::heap(crate::hostmem::Pool::Copies, &heap);
     // The priority the committed buffers of the set had (`Host::uav_buffer`,
-    // `Host::shared_buffer`); the owned copies' heaps keep the default.
+    // `Host::shared_buffer`); the owned copies' heaps keep the default, but
+    // where the ranks go by what Windows gives such buffers.
     match set {
-        Set::Owned => {}
+        Set::Owned if !crate::residency::as_windows() => {}
+        Set::Owned => {
+            crate::residency::set_heap(&host.device, &heap, crate::residency::Priority::Elevated);
+        }
         Set::Card | Set::Mapped => {
             crate::residency::set_heap(&host.device, &heap, crate::residency::Priority::Elevated);
         }
