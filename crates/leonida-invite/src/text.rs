@@ -97,11 +97,22 @@ pub fn split(text: &str) -> (String, Found) {
 /// The invitation: where to go (a room's code, alone or behind its relay's address, or a host's
 /// address) with `secret` behind it.
 pub fn whole(to: &str, secret: &Secret) -> String {
+    let to = to.trim();
     let last = to.rsplit(char::is_whitespace).next().unwrap_or_default();
     let is_code = last.len() == CODE_LEN + 1
         && last.as_bytes()[CODE_LEN / 2] == b'-'
         && letters(last).is_some_and(|l| l.len() == CODE_LEN);
-    format!("{to}{}{}", if is_code { '-' } else { '#' }, secret.text())
+    if is_code {
+        let head = to.strip_suffix(last).unwrap_or_default().trim_end();
+        let code = if head.is_empty() {
+            last.to_owned()
+        } else {
+            format!("{head} {last}")
+        };
+        format!("{code}-{}", secret.text())
+    } else {
+        format!("{to}#{}", secret.text())
+    }
 }
 
 #[cfg(test)]
@@ -202,5 +213,43 @@ mod tests {
                 ("K7M-9P2".to_owned(), Found::Whole(s))
             );
         }
+    }
+
+    #[test]
+    fn whole_trims_padding_and_keeps_the_code_separated_by_a_dash() {
+        let s = secret();
+        for (to, expected, read_back) in [
+            ("K7M-9P2 ", "K7M-9P2-4HTQ-XB7P", "K7M-9P2"),
+            (" K7M-9P2", "K7M-9P2-4HTQ-XB7P", "K7M-9P2"),
+            (" \tK7M-9P2  \n", "K7M-9P2-4HTQ-XB7P", "K7M-9P2"),
+            (
+                "192.168.1.40:27019   K7M-9P2",
+                "192.168.1.40:27019 K7M-9P2-4HTQ-XB7P",
+                "192.168.1.40:27019 K7M-9P2",
+            ),
+            (
+                " 192.168.1.40:27019\t K7M-9P2  ",
+                "192.168.1.40:27019 K7M-9P2-4HTQ-XB7P",
+                "192.168.1.40:27019 K7M-9P2",
+            ),
+            ("1.2.3.4:7788 ", "1.2.3.4:7788#4HTQ-XB7P", "1.2.3.4:7788"),
+            (" 1.2.3.4:7788", "1.2.3.4:7788#4HTQ-XB7P", "1.2.3.4:7788"),
+            (" ", "#4HTQ-XB7P", ""),
+        ] {
+            let invitation = whole(to, &s);
+            assert_eq!(invitation, expected, "{to:?}");
+            assert_eq!(
+                split(&invitation),
+                (read_back.to_owned(), Found::Whole(s.clone())),
+                "{to:?}"
+            );
+        }
+        // A destination that is not a room code keeps its internal spacing.
+        let invitation = whole("  my   room  ", &s);
+        assert_eq!(invitation, "my   room#4HTQ-XB7P");
+        assert_eq!(
+            split(&invitation),
+            ("my   room".to_owned(), Found::Whole(s))
+        );
     }
 }
