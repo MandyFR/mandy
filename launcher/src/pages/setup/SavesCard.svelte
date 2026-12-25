@@ -367,6 +367,13 @@
   .list.every {
     max-height: 300px;
   }
+  .list::-webkit-scrollbar {
+    width: 8px;
+  }
+  .list::-webkit-scrollbar-thumb {
+    background: var(--ui-scroll-thumb);
+    border-radius: var(--r-bar);
+  }
   .older {
     padding: 0;
     font-size: var(--fs-hint);
