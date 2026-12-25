@@ -19,6 +19,8 @@
 //
 // Promoted bindings: ud[1].z carries the byte offset of the exposure view. See the sidecars.
 
+#include "view_heap_layout.hlsli"   // (nothing of it is used: the build makes the larger heap's copy where it is read)
+
 cbuffer UserData : register(b0, space0) { uint4 ud[2]; };
 cbuffer CbGrade  : register(b128, space1) { float4 cb[16]; };   // table 1 entry 4
 

@@ -33,6 +33,8 @@
 //   are capped at 65504.
 // - The composite (local exposure * color + bloom) is sanitized the same way before grading.
 
+#include "view_heap_layout.hlsli"   // (nothing of it is used: the build makes the larger heap's copy where it is read)
+
 cbuffer UserData : register(b0, space0) { uint4 ud[3]; };
 cbuffer Composite : register(b128, space1) { float4 c[85]; };    // table B + 0x540
 cbuffer Display : register(b129, space1) { float4 display[4]; }; // table B + 0x500
