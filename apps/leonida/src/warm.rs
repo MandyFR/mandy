@@ -381,7 +381,7 @@ fn drive(
 }
 
 /// A step's progress for the launcher's bar (`MANDY_LAUNCHER=1`): `@progress <what> <made> <all> <seconds left>`
-/// (`pipelines`, `shaders`), which the launcher reads and never shows as a line.
+/// (`pipelines`, `shaders`; 0 s left: not known yet, or all made), which the launcher reads and never shows as a line.
 pub(crate) fn progress_line(what: &str, made: usize, all: usize, _secs: f64, left: f64) -> String {
     format!("@progress {what} {made} {all} {:.0}", left.max(0.0))
 }
@@ -392,39 +392,72 @@ pub(crate) fn for_launcher() -> bool {
     std::env::var_os("MANDY_LAUNCHER").is_some_and(|v| v == "1")
 }
 
+/// What a pipeline an earlier run drew with (`early-pipelines.txt`) takes, in the time of one of the others: they are
+/// the scene's larger programs. Measured over a whole first precompile (RTX 4070 Laptop, 14 processes, 82,908
+/// pipelines, 28 min): the first 4,300, those, at 9 a second, the 78,600 others at 65 a second.
+const DRAWN_WORK: f64 = 7.5;
+
 /// When the progress line goes out, and the time left it says. A line goes out at once for the first pipeline,
-/// then at most every 250 ms, and always for the last one. The time left is from the pace of the last 30 s, not
-/// from the start: the slowest pipelines are made first (`pipeline_tags`), and the start's pace made a precompile of
-/// about 25 min read as seven hours.
+/// then at most every 250 ms, and always for the last one. The time left is from the pace of the last minute, not
+/// from the start, and in the work left, not in pipelines: those earlier runs drew with go first and take several
+/// times the others' time ([`DRAWN_WORK`]), and their pace given to all the others said three hours for a precompile
+/// of 28 min. None is said (0) until the pace is known: a few pipelines made while the processes start said days.
 pub(crate) struct ProgressClock {
     /// What the lines count (`pipelines`, `shaders`).
     what: &'static str,
-    /// When the last line went out (seconds since the start).
+    /// The first line's time, and the last one's (seconds since the start).
+    first: Option<f64>,
     last: Option<f64>,
-    /// (seconds since the start, pipelines made) at each line of the last 30 s.
-    seen: std::collections::VecDeque<(f64, usize)>,
+    /// (seconds since the start, work done) at each line of the last minute.
+    seen: std::collections::VecDeque<(f64, f64)>,
+    /// The time left last said.
+    left: Option<f64>,
 }
 
 impl ProgressClock {
     const EVERY: f64 = 0.25;
-    const WINDOW: f64 = 30.0;
+    const WINDOW: f64 = 60.0;
+    /// No time left is said before this long after the first line.
+    const SETTLES: f64 = 15.0;
+    /// The time left said moves to the one the pace gives in about this long, so that it counts down evenly.
+    const EASE: f64 = 20.0;
 
     pub(crate) fn new(what: &'static str) -> Self {
-        Self { what, last: None, seen: std::collections::VecDeque::new() }
+        Self { what, first: None, last: None, seen: std::collections::VecDeque::new(), left: None }
     }
 
+    /// The line of `made` of `all`, each the same work.
     pub(crate) fn tick(&mut self, made: usize, all: usize, secs: f64) -> Option<String> {
+        self.tick_work(made, all, made as f64, all as f64, secs)
+    }
+
+    /// The line of `made` of `all`, which are `work` of `whole` in work.
+    pub(crate) fn tick_work(&mut self, made: usize, all: usize, work: f64, whole: f64, secs: f64) -> Option<String> {
         if made < all && self.last.is_some_and(|l| secs - l < Self::EVERY) {
             return None;
         }
+        let since = self.last.map_or(0.0, |l| secs - l);
         self.last = Some(secs);
-        self.seen.push_back((secs, made));
+        self.seen.push_back((secs, work));
         while self.seen.len() > 2 && self.seen.front().is_some_and(|&(t, _)| secs - t > Self::WINDOW) {
             self.seen.pop_front();
         }
-        let (t0, m0) = self.seen.front().copied().unwrap_or((0.0, 0));
-        let (dt, dm) = if secs - t0 >= 1.0 && made > m0 { (secs - t0, made - m0) } else { (secs, made) };
-        let left = if made == 0 || all <= made || dt <= 0.0 { 0.0 } else { (all - made) as f64 * dt / dm as f64 };
+        let (from, before) = self.seen.front().copied().unwrap_or((secs, work));
+        let settled = secs - *self.first.get_or_insert(secs) >= Self::SETTLES;
+        let left = if all <= made {
+            0.0
+        } else if settled && work > before {
+            let now = (whole - work).max(0.0) * (secs - from) / (work - before);
+            // (Never 0 while some are left: 0 says that the time is not known.)
+            let said = self.left.map_or(now, |said| {
+                let said = (said - since).max(0.0);
+                said + (now - said) * (since / Self::EASE).min(1.0)
+            });
+            self.left = Some(said);
+            said.max(1.0)
+        } else {
+            0.0
+        };
         Some(progress_line(self.what, made, all, secs, left))
     }
 }
@@ -614,6 +647,9 @@ pub fn run(
     let made_learned = AtomicUsize::new(0);
     let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
     let clock = Mutex::new(ProgressClock::new("pipelines"));
+    // Those earlier runs drew with, which take longer: the time left counts them so ([`DRAWN_WORK`]).
+    let drawn_all = all.iter().filter(|&&n| early.contains(keys[n].as_str())).count();
+    let drawn_made = AtomicUsize::new(0);
     let for_launcher = for_launcher();
     let done_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&done_file)?);
     // (Read back by the runs: these are made beside the others, not before.)
@@ -668,6 +704,9 @@ pub fn run(
                                 if there && n >= learned_from {
                                     made_learned.fetch_add(1, Ordering::Relaxed);
                                 }
+                                if early.contains(keys[n].as_str()) {
+                                    drawn_made.fetch_add(1, Ordering::Relaxed);
+                                }
                                 let mut state = lock(&state);
                                 state.0.push(ms);
                                 state.1 += usize::from(!there);
@@ -676,7 +715,8 @@ pub fn run(
                                 // one is ready, at most four times a second, and for the last one). In a console:
                                 // a line every 1,000, as before.
                                 let secs = began.elapsed().as_secs_f64();
-                                if let Some(line) = progress_said(count, all.len(), secs, for_launcher, &clock) {
+                                let drawn = (drawn_made.load(Ordering::Relaxed), drawn_all);
+                                if let Some(line) = progress_said(count, all.len(), drawn, secs, for_launcher, &clock) {
                                     say!("{line}");
                                 }
                                 drop(state);
@@ -902,10 +942,19 @@ fn new_marks(done: &str, mark: &str, keys: &[String], there: &[usize]) -> String
 }
 
 /// Leonida (this base): the line said after `count` of `all` pipelines (in `secs`): the launcher's `@progress` line
-/// when started by it (`for_launcher`, at most four a second, [`ProgressClock`]), else a line every 1,000.
-fn progress_said(count: usize, all: usize, secs: f64, for_launcher: bool, clock: &Mutex<ProgressClock>) -> Option<String> {
+/// when started by it (`for_launcher`, at most four a second, [`ProgressClock`]), else a line every 1,000. `drawn`:
+/// how many of those made, and of all, earlier runs drew with ([`DRAWN_WORK`]).
+fn progress_said(
+    count: usize,
+    all: usize,
+    drawn: (usize, usize),
+    secs: f64,
+    for_launcher: bool,
+    clock: &Mutex<ProgressClock>,
+) -> Option<String> {
     if for_launcher {
-        lock(clock).tick(count, all, secs)
+        let work = |n: usize, drawn: usize| n as f64 + drawn.min(n) as f64 * (DRAWN_WORK - 1.0);
+        lock(clock).tick_work(count, all, work(count, drawn.0), work(all, drawn.1), secs)
     } else {
         count.is_multiple_of(1000).then(|| format!("{count} of {all}, {secs:.0} s"))
     }
@@ -2542,7 +2591,7 @@ pub(crate) mod tests {
     }
 
     /// The line goes out for the first pipeline, then at most every 250 ms and always for the last; the time left
-    /// follows the pace of the last 30 s, not the slow start.
+    /// follows the pace of the last minute, not the slow start.
     #[test]
     fn the_progress_clock_follows_each_pipeline_and_the_recent_pace() {
         let mut c = super::ProgressClock::new("pipelines");
@@ -2555,10 +2604,53 @@ pub(crate) mod tests {
         for s in 1..=40 {
             c.tick(10 + s * 100, 10_000, 100.0 + s as f64);
         }
-        let line = c.tick(4_100, 10_000, 141.0).unwrap();
-        // 5,900 left at 100 a second: about a minute, not the 10 minutes the start's pace says.
-        assert!(line.ends_with(" 59") || line.ends_with(" 60"), "{line}");
-        assert!(c.tick(10_000, 10_000, 141.05).is_some(), "the last one always");
+        let line = c.tick(4_110, 10_000, 141.0).unwrap();
+        // 5,890 left at 100 a second: about a minute, not the 10 minutes the start's pace says.
+        assert!((58..=60).contains(&left(&line)), "{line}");
+        assert_eq!(left(&c.tick(10_000, 10_000, 141.05).expect("the last one always")), 0);
+    }
+
+    /// The seconds left a progress line says.
+    fn left(line: &str) -> u64 {
+        line.rsplit(' ').next().unwrap().parse().unwrap()
+    }
+
+    /// No time is said while the processes start: the first pipeline made after 8 s, of 95,000, said nine days.
+    #[test]
+    fn no_time_left_is_said_before_the_pace_is_known() {
+        let mut c = super::ProgressClock::new("pipelines");
+        assert_eq!(left(&c.tick(1, 95_000, 8.0).unwrap()), 0);
+        for s in 1..15 {
+            assert_eq!(left(&c.tick(1 + s, 95_000, 8.0 + s as f64).unwrap()), 0, "{s} s after the first");
+        }
+        assert!(left(&c.tick(16, 95_000, 23.0).unwrap()) > 0);
+        // Known and not all made: never 0, which would say it is not known.
+        for s in 16..1000 {
+            let made = (s * 100).min(94_999);
+            assert!(left(&c.tick(made, 95_000, 8.0 + s as f64).unwrap()) > 0, "{made}");
+        }
+    }
+
+    /// The precompile measured on an RTX 4070 Laptop: 4,300 pipelines earlier runs drew with at 9 a second, then 78,600
+    /// at 65 a second. The time left said stays within a third of the true one, from the first said to the last minute.
+    #[test]
+    fn the_time_left_counts_the_pipelines_drawn_before_as_longer() {
+        let (drawn, all) = (4_300_usize, 82_900_usize);
+        let end = 4_300.0 / 9.0 + 78_600.0 / 65.0;
+        let clock = Mutex::new(ProgressClock::new("pipelines"));
+        let mut highest = 0;
+        for s in 0..(end as usize) {
+            let secs = s as f64;
+            let made = if secs < 4_300.0 / 9.0 { secs * 9.0 } else { 4_300.0 + (secs - 4_300.0 / 9.0) * 65.0 };
+            let made = (made as usize).max(1);
+            let said = left(&progress_said(made, all, (made.min(drawn), drawn), secs, true, &clock).unwrap());
+            highest = highest.max(said);
+            let truly = end - secs;
+            if s >= 15 && truly > 60.0 {
+                assert!((said as f64 - truly).abs() < truly / 3.0, "{s} s: {said} said, {truly:.0} left");
+            }
+        }
+        assert!(highest < 40 * 60, "{highest} s said at most, of {end:.0}");
     }
 
     /// A process the player stopped from the launcher (its marker written before `taskkill /F`) ends as an
@@ -3756,12 +3848,12 @@ d x
     #[test]
     fn the_progress_goes_to_the_console_or_to_the_launcher() {
         let clock = Mutex::new(ProgressClock::new("pipelines"));
-        assert_eq!(progress_said(999, 5000, 12.0, false, &clock), None);
-        assert_eq!(progress_said(990, 5000, 12.0, false, &clock), None);
-        assert_eq!(progress_said(1000, 5000, 12.0, false, &clock).as_deref(), Some("1000 of 5000, 12 s"));
-        let first = progress_said(1, 5000, 1.0, true, &clock).unwrap();
+        assert_eq!(progress_said(999, 5000, (0, 0), 12.0, false, &clock), None);
+        assert_eq!(progress_said(990, 5000, (0, 0), 12.0, false, &clock), None);
+        assert_eq!(progress_said(1000, 5000, (0, 0), 12.0, false, &clock).as_deref(), Some("1000 of 5000, 12 s"));
+        let first = progress_said(1, 5000, (0, 0), 1.0, true, &clock).unwrap();
         assert!(first.starts_with("@progress pipelines 1 5000 "), "{first}");
-        assert!(progress_said(1000, 5000, 12.0, true, &clock).is_some_and(|l| l.starts_with("@progress")));
+        assert!(progress_said(1000, 5000, (0, 0), 12.0, true, &clock).is_some_and(|l| l.starts_with("@progress")));
     }
 
     /// Leonida (this base): a pipeline that ended a process is written in `warm-bad.txt`, its key first.
