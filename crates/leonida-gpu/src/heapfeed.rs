@@ -158,6 +158,30 @@ pub fn hooked() {
     HOOKED.store(true, Ordering::Relaxed);
 }
 
+/// What tells of the frame's heaps in place of the title's job that writes them back
+/// ([`write_back_late`]).
+static LATE: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Sets what [`write_back_late`] calls: the hooks' side knows where the frame's heaps are.
+pub fn set_late_write_back(tell: fn()) {
+    let _ = LATE.set(tell);
+}
+
+/// `LEONIDA_LATE_WRITE_BACK` (on; `0` turns it off): a present that comes before the title's job has
+/// written the frame's heaps back tells of them itself (`crate::queue`). Whether it did.
+/// Adapted from a GPL-3.0-or-later port (docs/credits.md).
+pub(crate) fn write_back_late() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let Some(tell) = LATE.get().filter(|_| on()) else {
+        return false;
+    };
+    let does = *ON.get_or_init(|| leonida_core::switch::on_by_default("LEONIDA_LATE_WRITE_BACK"));
+    if does {
+        tell();
+    }
+    does
+}
+
 /// Whether the heap is fed here (or is to be, once its title buffer is
 /// asked for): otherwise a hook has nothing to tell.
 pub fn on() -> bool {
