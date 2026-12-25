@@ -467,7 +467,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             let named = s.choices.iter().find(|c| c.text == t).map(|c| c.value);
             named.or_else(|| t.parse::<f64>().ok().filter(|v| (0.25..=1.0).contains(v)))
         }
-        Target::FrameWarp | Target::RayReconstruction | Target::FramePacer => match text.trim().to_ascii_lowercase().as_str() {
+        Target::FrameWarp | Target::RayReconstruction | Target::RawReflections | Target::FramePacer => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
             // (On, by the other rules: `leonida_gpu::frame` reads which.)
@@ -647,6 +647,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FrameWarp => leonida_gpu::framewarp::ask(value == Some(1.0)),
         Target::FrameWarpReach => leonida_gpu::framewarp::ask_reach(value.map(|v| v as f32)),
         Target::RayReconstruction => leonida_gpu::rr::ask(value == Some(1.0)),
+        Target::RawReflections => leonida_gpu::rr::raw::ask(value == Some(1.0)),
         Target::Exposure => leonida_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
         Target::Color(part) => leonida_gpu::color::ask(color_part(part), value),
         Target::HudPlacement => leonida_gpu::hud_layout::ask_placement(value.unwrap_or(0.0)),
@@ -762,6 +763,7 @@ fn ours_status(target: Target) -> String {
         Target::NeuralLevel => leonida_gpu::dlssnr::level_status(),
         Target::FrameWarp => leonida_gpu::framewarp::status(),
         Target::RayReconstruction => leonida_gpu::rr::status(),
+        Target::RawReflections => leonida_gpu::rr::raw::status(),
         Target::Exposure => leonida_gpu::planes::exposure_status(),
         Target::Color(_) => leonida_gpu::color::status(),
         Target::HudPlacement | Target::HudScale => String::new(),
@@ -983,6 +985,14 @@ pub fn no_letterbox() -> bool {
 pub fn full_reflections() -> bool {
     let guard = state();
     guard.as_ref().is_some_and(|s| on_in(&s.opts, Target::FullReflections))
+}
+
+/// Whether this run is to give its reflections to Ray Reconstruction as their rays gave them (the `raw_reflections`
+/// option, `LEONIDA_RR_RAW_REFLECTIONS`, with `dlss_rr` on), as asked at the start: what the shaders are made ready for.
+/// Later changes go to `leonida_gpu::rr::raw::ask`.
+pub fn raw_reflections() -> bool {
+    let guard = state();
+    guard.as_ref().is_some_and(|s| on_in(&s.opts, Target::RawReflections) && on_in(&s.opts, Target::RayReconstruction))
 }
 
 /// Whether this PC's card has more than 8 GB of its own (they report a little less or more than their name): where
@@ -1633,6 +1643,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FrameWarp
             | Target::FrameWarpReach
             | Target::RayReconstruction
+            | Target::RawReflections
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
@@ -1709,6 +1720,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FrameWarp
             | Target::FrameWarpReach
             | Target::RayReconstruction
+            | Target::RawReflections
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure

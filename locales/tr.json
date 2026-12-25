@@ -792,6 +792,8 @@
         "setting.directional_shadow_quality.label": "Güneş gölge kalitesi",
         "setting.dlss_rr.about": "Işın izlemeli ışık ve yansımalardaki greni temizler. Kare hızına mal olur. DLSS’li NVIDIA RTX.",
         "setting.dlss_rr.label": "DLSS Ray Reconstruction",
+        "setting.raw_reflections.label": "Ham yansımalar",
+        "setting.raw_reflections.about": "Daha keskin yansımalar: oyunun filtreleri olmadan yalnızca Ray Reconstruction temizler. Deneysel. Yalnızca Ray Reconstruction ile. Kare hızını düşürür ve biraz ekran kartı belleği kullanır. Değişince görüntü yaklaşık bir saniye durur.",
         "setting.exposure.about": "Tüm görüntüyü koyulaştırır ya da açar. 0 hiçbir şeyi değiştirmez.",
         "setting.exposure.label": "Parlaklık",
         "setting.first_person.about": "Karakterinin gözünden gör, yaya ve araçta.",

@@ -793,6 +793,8 @@
         "setting.directional_shadow_quality.label": "Calidad de las sombras del sol",
         "setting.dlss_rr.about": "Limpia el grano de las luces y reflejos con ray tracing. Cuesta imágenes por segundo. NVIDIA RTX con DLSS.",
         "setting.dlss_rr.label": "DLSS Ray Reconstruction",
+        "setting.raw_reflections.label": "Reflejos sin filtrar",
+        "setting.raw_reflections.about": "Reflejos más nítidos: Ray Reconstruction los limpia sola, sin los filtros del juego. Experimental. Solo con Ray Reconstruction. Cuesta fotogramas y algo de memoria de la tarjeta. La imagen se para cerca de un segundo al cambiarlo.",
         "setting.exposure.about": "Oscurece o aclara toda la imagen. 0 no cambia nada.",
         "setting.exposure.label": "Brillo",
         "setting.first_person.about": "Mira por los ojos de tu personaje, a pie y al volante.",

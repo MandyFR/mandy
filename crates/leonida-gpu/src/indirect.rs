@@ -621,6 +621,8 @@ struct Lighting {
 
 /// [`Lighting`], a bit each.
 static LIGHTING: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// The raw reflections hold the title on the full grid, whatever [`LIGHTING`] says of it.
+static GRID_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Before the title runs: its reflections may be traced on the full grid (`full_grid`), or its global illumination be
 /// at the level above the console's (`above_console`, which has the full grid too).
@@ -629,9 +631,17 @@ pub fn lighting(full_grid: bool, above_console: bool) {
     LIGHTING.store(bits, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// At the title's frame reset: the raw reflections hold its reflections on the full grid from here on, or no more.
+pub fn grid_held(full: bool) {
+    GRID_HELD.store(full, std::sync::atomic::Ordering::Relaxed);
+}
+
 fn lit() -> Lighting {
-    let bits = LIGHTING.load(std::sync::atomic::Ordering::Relaxed);
-    Lighting { full_grid: bits & 1 != 0, above_console: bits & 2 != 0 }
+    lighting_of(LIGHTING.load(std::sync::atomic::Ordering::Relaxed), GRID_HELD.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+fn lighting_of(bits: u32, held: bool) -> Lighting {
+    Lighting { full_grid: bits & 1 != 0 || held, above_console: bits & 2 != 0 }
 }
 
 /// The largest picture the title told its upscaler it renders or asks for,
@@ -847,7 +857,7 @@ const LONG: &[(&str, Groups)] = &[
 
 #[cfg(test)]
 mod parts_tests {
-    use super::{Groups, LONG, Lighting, PART, SPLIT, bounded, long, parts_in, picture_of, widest};
+    use super::{Groups, LONG, Lighting, PART, SPLIT, bounded, lighting_of, long, parts_in, picture_of, widest};
 
     const CONSOLE: Lighting = Lighting { full_grid: false, above_console: false };
     const FULL_GRID: Lighting = Lighting { full_grid: true, above_console: false };
@@ -883,6 +893,13 @@ mod parts_tests {
         // The last group of a part, and the first of the next.
         assert_eq!([65_535, 65_536].map(|n| Tile8.parts([8 * n, 8], CONSOLE)), [1, 2]);
         assert_eq!([16_383, 16_384].map(|n| Tiles(4).parts([16 * n, 16], CONSOLE)), [1, 2]);
+    }
+
+    #[test]
+    fn a_grid_the_raw_reflections_hold_counts_as_the_full_one() {
+        assert!(lighting_of(0, false) == CONSOLE && lighting_of(0, true) == FULL_GRID);
+        assert!(lighting_of(1, false) == FULL_GRID && lighting_of(1, true) == FULL_GRID);
+        assert!(lighting_of(3, false) == ABOVE && lighting_of(3, true) == ABOVE);
     }
 
     /// `full_reflections` in F1: four times the groups. At 1920x1080 and below nothing passes a part; at 2560x1440 the

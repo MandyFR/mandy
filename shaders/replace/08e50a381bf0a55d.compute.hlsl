@@ -83,6 +83,13 @@
 // - the candidates come in another order than the console's walk visits them: the records the bodies keep
 //   and site 3's nearest front t depend on that order as the console's own do.
 
+// The build compiles this source twice: with 0 into whole-places/, which the layer takes where the reflections are
+// traced on every pixel (LEONIDA_RR_RAW_REFLECTIONS). A float holds every whole number up to 2^24 alone, and the
+// title counts the place of a pixel's words in one: past 5,592,405 pixels every other one is a word off.
+#ifndef LEONIDA_COUNT_IN_FLOATS
+#define LEONIDA_COUNT_IN_FLOATS 1
+#endif
+
 // Two-query facing walk: Adapted from another port (GPL-3.0-or-later; docs/credits.md).
 #include "view_heap_layout.hlsli"
 // The atomics of the title's typed buffers, typed ones on an Intel card.
@@ -5791,8 +5798,12 @@ void comp_main()
                             }
                             uint _17988 = min((((_169 + 512u) >> 5u) << 2u), 2147483584u);
                             float _17992 = mad(asfloat(_17984), float(_241), float(_240));
+#if LEONIDA_COUNT_IN_FLOATS
                             float _17993 = 3.0f * _17992;
                             uint _17997 = uint((_17992 == 0.0f) ? 0.0f : _17993);
+#else
+                            uint _17997 = 3u * uint(_17992);
+#endif
                             bool _17998 = 0u == _17906;
                             uint _18126;
                             uint _18127;

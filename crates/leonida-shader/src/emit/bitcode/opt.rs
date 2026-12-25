@@ -53,6 +53,9 @@ mod quad_gradients;
 mod trial;
 mod guarded_facts;
 mod bitcode_passes;
+// option-only: begin
+mod pixel_places;
+// option-only: end
 // amd-only: begin
 pub mod shared_values;
 // amd-only: end

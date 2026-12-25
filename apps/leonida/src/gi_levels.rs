@@ -15,7 +15,8 @@
 //!   and view in the second one's slots. Back at a lower level it makes each list from the object
 //!   its slot holds: one buffer for both, and a pass that reads one list finds the other's tiles
 //!   (reflections in squares until the next start). The second list gets its own objects back
-//!   before the title's set-up runs ([`with_own_lists`]).
+//!   before the title's set-up runs ([`with_own_lists`]). Also from the first time on that the raw
+//!   reflections put the title on the full grid (`crate::raw_reflections`).
 //!
 //! Without the switches nothing is written. Where F1 may turn the full-detail reflections on in play, the table is kept in
 //! mind and the lists' set-up is detoured at the start, and the change is a change of level like any other to the title:
@@ -79,9 +80,12 @@ pub fn resetting() {
     if table == 0 || WRITTEN.swap(full, Relaxed) == full {
         return;
     }
-    // SAFETY: the title's table, checked at the start, in its writable data; nothing draws while the reset runs, on
-    // this thread, and the reset reads it further on.
-    unsafe { switch_grids(table, full) };
+    // (The raw reflections, whose turn came just before, may hold the full grid: they give this back then.)
+    if !crate::raw_reflections::held_grid(full) {
+        // SAFETY: the title's table, checked at the start, in its writable data; nothing draws while the reset runs, on
+        // this thread, and the reset reads it further on.
+        unsafe { switch_grids(table, full) };
+    }
     leonida_gpu::indirect::lighting(full, ULTRA.load(Relaxed));
     tracing::info!(full, "global illumination: the reflections' grid changed by F1, at the title's frame reset (full_reflections)");
 }
@@ -128,10 +132,10 @@ pub fn install(blake3_hex: &str, base: usize) {
     }
     // (From the full grid back to the half one the lists are to be two again, as from Ultra to a level below.)
     let kept_apart = (ultra || changes)
-        && match hooks.and_then(|h| h.reflection_lists) {
-            Some(lists) => tile_lists(&lists, base),
-            None => {
-                tracing::warn!("reflections: no tile lists known for this build, they can break into squares after Ultra");
+        && match keep_lists_apart(blake3_hex, base) {
+            Ok(()) => true,
+            Err(why) => {
+                tracing::warn!("reflections: they can break into squares after Ultra: {why}");
                 false
             }
         };
@@ -199,23 +203,30 @@ fn ranges(table: &[u8]) -> Option<Vec<Change>> {
     })
 }
 
-/// Detours the title's set-up of its reflections. Whether it is.
-fn tile_lists(lists: &ReflectionLists, base: usize) -> bool {
+/// Has the title's set-up of its reflections keep their two lists of tiles apart from here on, once.
+/// Before the title runs, or on the thread that is about to run the set-up, which no other does.
+pub(crate) fn keep_lists_apart(blake3_hex: &str, base: usize) -> Result<(), &'static str> {
+    if SETUP.load(Acquire) != 0 {
+        return Ok(());
+    }
+    let lists = leonida_game::hooks::hooks(blake3_hex).and_then(|h| h.reflection_lists);
+    tile_lists(&lists.ok_or("no tile lists are known for this build")?, base)
+}
+
+/// Detours the title's set-up of its reflections.
+fn tile_lists(lists: &ReflectionLists, base: usize) -> Result<(), &'static str> {
     let _ = SLOTS.set(lists.slots.map(|(first, second)| (base + first, base + second)));
     let f = &lists.setup;
     // SAFETY: the table is for this exact image (its hash), mapped at `base`, its entry compared by
-    // the call; the replacement has the function's signature and no title code runs yet.
+    // the call; the replacement has the function's signature and nobody runs it (the caller).
     match unsafe { leonida_loader::detour(base + f.rva, &f.entry, f.rip_relative, set_up as *const () as usize, &SETUP) } {
         Ok(()) => {
-            tracing::info!("hook: the reflections' set-up at title+{:#x} (their two tile lists kept apart after the full grid)", f.rva);
-            true
+            tracing::info!("hook: the reflections' set-up at title+{:#x} (their two tile lists kept apart behind the full grid)", f.rva);
+            Ok(())
         }
         Err(e) => {
-            tracing::warn!(
-                "hook: the reflections' set-up at title+{:#x} not placed: {e}; reflections can break into squares after Ultra",
-                f.rva
-            );
-            false
+            tracing::warn!("hook: the reflections' set-up at title+{:#x} not placed: {e}", f.rva);
+            Err("the set-up of the title's reflections could not be hooked")
         }
     }
 }

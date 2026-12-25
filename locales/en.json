@@ -792,6 +792,8 @@
         "setting.directional_shadow_quality.label": "Sun shadow quality",
         "setting.dlss_rr.about": "Cleans the grain of ray-traced light and reflections. Costs some frames a second. NVIDIA RTX cards with DLSS.",
         "setting.dlss_rr.label": "DLSS Ray Reconstruction",
+        "setting.raw_reflections.label": "Raw reflections",
+        "setting.raw_reflections.about": "Sharper reflections: Ray Reconstruction alone cleans them, not the game’s own filters. Experimental. Only with Ray Reconstruction. Costs frames a second and some of the card’s memory. The picture stops for about a second when it changes.",
         "setting.exposure.about": "Makes the whole picture darker or brighter. 0 leaves it as it is.",
         "setting.exposure.label": "Brightness",
         "setting.first_person.about": "See through your character’s eyes, on foot and driving.",

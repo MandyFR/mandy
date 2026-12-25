@@ -1082,13 +1082,13 @@ impl Read {
         let mut let_go = None;
         if r.layout[1] == LAYOUT_UNDEFINED
             && r.layout[0] != LAYOUT_UNDEFINED
-            && let Some(slot) = crate::rr::gbuffer::guide_slot(r.resource)
+            && let Some((slot, bound_at)) = crate::rr::gbuffer::guide_slot(r.resource)
         {
             use crate::rr::gbuffer;
             if gbuffer::keeps_guide_layout(r.layout, r.flags, copy.pooled(), crate::resource::alias_of(resource).is_some()) {
                 after = let_go_readable(before.0);
                 gbuffer::guide_layout_kept(slot);
-            } else if gbuffer::let_go_too_soon() {
+            } else if gbuffer::let_go_too_soon(bound_at) {
                 let_go = Some(slot);
             }
         }

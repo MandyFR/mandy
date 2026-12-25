@@ -168,6 +168,11 @@ pub(crate) struct Translated {
 }
 
 impl Shader {
+    /// The container the title passed.
+    pub(crate) fn container(&self) -> &[u8] {
+        &self.container
+    }
+
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
