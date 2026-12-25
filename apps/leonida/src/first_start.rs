@@ -20,7 +20,7 @@
 //! disk ([`due_now`]): a new translation or driver makes the first start due again (a new driver has a blobs folder
 //! of its own, empty, and the whole list is compiled again: Mandy's precompile also made it again then, its marks
 //! followed the driver), and so do pipelines the game met while playing that no precompile has made yet
-//! ([`met_due`]). A precompile that left pipelines unmade or not kept is noted `failed`. `run` starts the step at
+//! ([`met_due`]). A precompile that left pipelines unmade or not kept is noted `not-made`. `run` starts the step at
 //! every start with a shipped list; its own process finds whether it is due.)
 
 use std::path::{Path, PathBuf};
@@ -33,8 +33,12 @@ use crate::room::{self, NoRoom};
 
 /// The shipped list's file name.
 const LIST: &str = "pipeline-recipes.bin";
-/// The note of lists made (`done <id>`) and of attempts that failed (`failed <id>`), one a line.
+/// The note of lists made (`done <id>`) and of attempts that failed (`not-made <id>`, [`FAILED`]), one a line.
 const MARK: &str = "recipes-done.txt";
+/// The word of an attempt that failed. Builds up to 2.2.0 wrote `failed`, which is not counted any more: they noted it
+/// too for a list made whole but for pipelines the host refuses (issue 4010), and a PC that gave up for those is to look
+/// at the list again.
+const FAILED: &str = "not-made";
 /// Failed attempts for one list after which the game starts without it.
 const TRIES: usize = 2;
 
@@ -49,16 +53,16 @@ enum Due {
     GaveUp,
 }
 
-/// Each attempt writes `started <id>` before it begins, `done <id>` once it ended well and `failed <id>` when the
-/// precompile returned an error. Only `failed` counts towards giving up: an attempt the player closed (the window,
-/// the launcher's Stop) leaves its `started` alone and is simply made again, so closing it twice never lets the game
+/// Each attempt writes `started <id>` before it begins, `done <id>` once it ended well and `not-made <id>` when the
+/// precompile returned an error. Only that one ([`FAILED`]) counts towards giving up: an attempt the player closed
+/// (the window, the launcher's Stop) leaves its `started` alone and is simply made again, so closing it twice never lets the game
 /// start without the list (it did: two closes on a 4070, 2026-12-09).
 fn due(note: &str, id: &str) -> Due {
     let mut tried = 0;
     for line in note.lines() {
         match line.split_once(' ') {
             Some(("done", x)) if x.trim() == id => return Due::Done,
-            Some(("failed", x)) if x.trim() == id => tried += 1,
+            Some((FAILED, x)) if x.trim() == id => tried += 1,
             _ => {}
         }
     }
@@ -532,7 +536,7 @@ fn keys_from(bytes: &[u8], from: u64) -> Vec<String> {
 }
 
 /// The note after the precompile of the list `id` ended with `made` (Leonida, this base: in a function of its own
-/// for its test): `done`, `failed`, or nothing when it was interrupted ([`note_after`]).
+/// for its test): `done`, `not-made`, or nothing when it was interrupted ([`note_after`]).
 fn note_end(path: &Path, id: &str, made: anyhow::Result<()>) {
     match (note_after(&made, crate::warm::was_interrupted()), made) {
         (Some(_), Ok(())) => {
@@ -540,7 +544,7 @@ fn note_end(path: &Path, id: &str, made: anyhow::Result<()>) {
             say!("The pipeline list is made: later starts make only what is missing.");
         }
         (Some(_), Err(e)) => {
-            note(path, &format!("failed {id}"));
+            note(path, &format!("{FAILED} {id}"));
             say!("The pipeline list's precompile failed ({e:#}); the next start tries again.");
         }
         (None, _) => say!("The pipeline list's precompile was stopped: the next start goes on."),
@@ -681,13 +685,13 @@ fn folder_lock(dir: &Path, wait: bool) -> Option<std::fs::File> {
     }
 }
 
-/// What the note gets after a precompile that ended with `made`: `done`, `failed`, or nothing when it was
+/// What the note gets after a precompile that ended with `made`: `done`, `not-made`, or nothing when it was
 /// interrupted (the player's stop, Ctrl+C): that attempt leaves its `started` line alone ([`due`]).
 fn note_after(made: &anyhow::Result<()>, interrupted: bool) -> Option<&'static str> {
     match (interrupted, made) {
         (true, _) => None,
         (false, Ok(())) => Some("done"),
-        (false, Err(_)) => Some("failed"),
+        (false, Err(_)) => Some(FAILED),
     }
 }
 
@@ -752,23 +756,26 @@ mod tests {
     fn a_list_is_made_once_and_given_up_after_two_failures() {
         assert_eq!(due("", "a"), Due::Make);
         assert_eq!(due("done b\n", "a"), Due::Make, "another list");
-        assert_eq!(due("failed a\n", "a"), Due::Make);
-        assert_eq!(due("failed a\nfailed a\n", "a"), Due::GaveUp);
-        assert_eq!(due("failed a\nfailed b\n", "a"), Due::Make);
-        assert_eq!(due("failed a\ndone a\n", "a"), Due::Done);
+        assert_eq!(due("not-made a\n", "a"), Due::Make);
+        assert_eq!(due("not-made a\nnot-made a\n", "a"), Due::GaveUp);
+        // What builds up to 2.2.0 noted, for pipelines the host refuses too (issue 4010): looked at again.
+        assert_eq!(due("failed a\nfailed a\n", "a"), Due::Make);
+        assert_eq!(due("failed a\nfailed a\nnot-made a\n", "a"), Due::Make);
+        assert_eq!(due("not-made a\nnot-made b\n", "a"), Due::Make);
+        assert_eq!(due("not-made a\ndone a\n", "a"), Due::Done);
         assert_eq!(due("done a\r\n", "a"), Due::Done, "a line ending of Windows");
         assert_eq!(due("nonsense\n", "a"), Due::Make);
         // An attempt that crashed or was closed leaves only its `started` line.
         assert_eq!(due("started a\n", "a"), Due::Make);
         assert_eq!(due("started a\nstarted a\n", "a"), Due::Make, "closed twice: made again");
-        assert_eq!(due("started a\nstarted a\nstarted a\nfailed a\n", "a"), Due::Make, "one error");
-        assert_eq!(due("started a\nfailed a\nstarted a\nfailed a\n", "a"), Due::GaveUp, "two errors");
+        assert_eq!(due("started a\nstarted a\nstarted a\nnot-made a\n", "a"), Due::Make, "one error");
+        assert_eq!(due("started a\nnot-made a\nstarted a\nnot-made a\n", "a"), Due::GaveUp, "two errors");
         assert_eq!(due("started a\ndone a\n", "a"), Due::Done);
         assert_eq!(due("started b\nstarted b\n", "a"), Due::Make, "another list's attempts");
     }
 
     /// A precompile the player stopped (or one whose processes were interrupted) is noted neither `done` nor
-    /// `failed`: the next start makes it again, and a stop never counts towards giving up. It used to be noted
+    /// `not-made`: the next start makes it again, and a stop never counts towards giving up. It used to be noted
     /// `done` when the interrupt hit only the workers (the warm-up then returned well).
     #[test]
     fn an_interrupted_precompile_is_noted_neither_done_nor_failed() {
@@ -776,7 +783,7 @@ mod tests {
         let badly: anyhow::Result<()> = Err(anyhow::anyhow!("no folder"));
         assert_eq!(note_after(&well, false), Some("done"));
         assert_eq!(note_after(&well, true), None);
-        assert_eq!(note_after(&badly, false), Some("failed"));
+        assert_eq!(note_after(&badly, false), Some(FAILED));
         assert_eq!(note_after(&badly, true), None);
     }
 
@@ -803,7 +810,7 @@ mod tests {
         );
         assert_eq!(due_now("", "L-a", || panic!("not looked at")), Due::Make);
         assert_eq!(
-            due_now("failed L-a\nfailed L-a\n", "L-a", || panic!(
+            due_now("not-made L-a\nnot-made L-a\n", "L-a", || panic!(
                 "not looked at"
             )),
             Due::GaveUp
@@ -945,7 +952,7 @@ mod tests {
 
     /// Leonida (this base): with no blobs folder the store keeps nothing, by design: as `warm::store_as_blobs` counts
     /// after its process, a store that ended well leaves none unkept, so the precompile fails no first start (each
-    /// would be noted `failed`, and the list given up after two); one that did not end well still leaves all of them.
+    /// would be noted `not-made`, and the list given up after two); one that did not end well still leaves all of them.
     /// With this device's blobs folder (the store set up as `warm::run` sets up its folder), what it did not keep
     /// counts. (Beta's test of this count had the warm manifest switched off; this base has no manifest, and the store
     /// keeps nothing by design only with no blobs folder: the device is asked, so it needs one.)
@@ -979,7 +986,7 @@ mod tests {
         assert_eq!(note, "started L;done L;seen L 0 0");
     }
 
-    /// Leonida (this base): a start whose note holds two failures for this list, fingerprint and naming (`failed <id>`
+    /// Leonida (this base): a start whose note holds two failures for this list, fingerprint and naming (`not-made <id>`
     /// twice) gives up, as `ensure` runs it: nothing asked but the identity (no pipelines made, the blobs' look not
     /// taken), nothing noted, and the "failed twice" line said, not the line of a start with nothing to make.
     #[test]
@@ -993,7 +1000,7 @@ mod tests {
             .unwrap_or_else(|| panic!("{text}"));
         assert_eq!(
             said.trim(),
-            "identity+locked+folder#failed L-B1-N1;failed L-B1-N1",
+            "identity+locked+folder#not-made L-B1-N1;not-made L-B1-N1",
             "{text}"
         );
         let gave_up = text
@@ -1254,7 +1261,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Leonida (this base): after an interrupted precompile the note gets neither `done` nor `failed`, as
+    /// Leonida (this base): after an interrupted precompile the note gets neither `done` nor `not-made`, as
     /// `ensure` writes it ([`note_end`]); after one that ended well, `done`.
     #[test]
     fn the_note_after_an_interrupt_holds_no_end() {
@@ -1268,11 +1275,11 @@ mod tests {
         crate::warm::note_interrupted(false);
         note_end(&path, "a", Ok(()));
         note_end(&path, "b", Err(anyhow::anyhow!("no folder")));
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "done a\nfailed b\n");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "done a\nnot-made b\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Leonida (this base): a precompile that left pipelines unmade or not kept by the store is noted `failed`, not
+    /// Leonida (this base): a precompile that left pipelines unmade or not kept by the store is noted `not-made`, not
     /// `done`: the next start tries again, and after two such ends for this list and build the game starts without
     /// it (Mandy's `due`, `TRIES = 2`). It was noted `done`, and that held for this build.
     #[test]
@@ -1301,7 +1308,7 @@ mod tests {
         );
         note_end(&path, "b", crate::warm::ended(0, 0));
         assert_eq!(due(&read(), "b"), Due::Done);
-        assert_eq!(read(), "failed a\nfailed a\ndone b\n");
+        assert_eq!(read(), "not-made a\nnot-made a\ndone b\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1442,7 +1449,7 @@ mod tests {
         let root = sides_root("ends");
         let said = side(&root, "ends", "ends", &[]);
         let _ = std::fs::remove_dir_all(&root);
-        assert_eq!(said, "started L-B1-N1;failed L-B1-N1;started L-B1-N1;started L-B1-N1;done L-B1-N1;seen L-B1-N1 0 0");
+        assert_eq!(said, "started L-B1-N1;not-made L-B1-N1;started L-B1-N1;started L-B1-N1;done L-B1-N1;seen L-B1-N1 0 0");
     }
 
     /// The shipped list on this PC with an empty cache: the count and the bytes a first start asks for are those of the
@@ -1738,7 +1745,7 @@ mod tests {
 
     /// Leonida (this base): a precompile (`leonida warm`, as the first start runs it) that left planned pipelines
     /// unmade, or that its store did not keep, ends with an error that counts them: the first start then notes
-    /// `failed`. Two pipelines in the book; each process ends before it begins one (it is this test program, which runs
+    /// `not-made`. Two pipelines in the book; each process ends before it begins one (it is this test program, which runs
     /// no test on `warm --these`; the retry switch on, so none is blamed, and about 30 s of pauses a side). None made
     /// before: 2 unmade, and the store is given none. Both marked made before: this device's blobs folder holds no blob,
     /// so the marks are not trusted and both are made again (2 unmade); the store is given both (they are marked) and
@@ -1865,7 +1872,7 @@ mod tests {
             let hash = list_id(&list).unwrap();
             let path = note_path(&game).unwrap();
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(&path, format!("failed {hash}-B1-N1\nfailed {hash}-B1-N1\n")).unwrap();
+            std::fs::write(&path, format!("not-made {hash}-B1-N1\nnot-made {hash}-B1-N1\n")).unwrap();
             let mut steps = Noted {
                 identity: "B1",
                 naming: "N1",
