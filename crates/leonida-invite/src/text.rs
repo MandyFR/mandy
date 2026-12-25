@@ -61,12 +61,22 @@ pub fn split(text: &str) -> (String, Found) {
     }
     // A room: one word of a longer text, with its dashes; alone they may be missing.
     let alone = !text.contains(char::is_whitespace);
-    for word in text.split_whitespace().map(|w| w.trim_matches(not_ours)) {
+    let mut to = String::with_capacity(text.len());
+    for part in text.split_inclusive(char::is_whitespace) {
+        let token = part.trim_end_matches(char::is_whitespace);
+        let word = token.trim_matches(not_ours);
         if (alone || word.contains(between))
             && let Some((code, secret)) = letters(word).as_deref().and_then(code_and_secret)
         {
-            return (text.replacen(word, &code, 1), Found::Whole(secret));
+            // Replace only the word we matched, not an earlier substring equal to it.
+            let start = token.len() - token.trim_start_matches(not_ours).len();
+            to.push_str(&token[..start]);
+            to.push_str(&code);
+            to.push_str(&token[start + word.len()..]);
+            to.push_str(&part[token.len()..]);
+            return (to, Found::Whole(secret));
         }
+        to.push_str(part);
     }
     // The same in several words, as it was read out; behind the address of a relay or not.
     let (relay, rest) = match text.split_once(char::is_whitespace) {
@@ -202,5 +212,48 @@ mod tests {
                 ("K7M-9P2".to_owned(), Found::Whole(s))
             );
         }
+    }
+
+    #[test]
+    fn only_the_word_that_carried_the_invitation_is_replaced() {
+        let is = |text: &str, to: &str| {
+            assert_eq!(
+                split(text),
+                (to.to_owned(), Found::Whole(secret())),
+                "{text}"
+            );
+            assert_eq!(
+                split(&whole(to, &secret())),
+                (to.to_owned(), Found::Whole(secret())),
+                "round-trip of {to}"
+            );
+        };
+        // An earlier word embeds the invitation as a substring; it must stay untouched.
+        is(
+            "re:K7M-9P2-4HTQ-XB7P-tail K7M-9P2-4HTQ-XB7P",
+            "re:K7M-9P2-4HTQ-XB7P-tail K7M-9P2",
+        );
+        // The same with the invitation as a prefix, and as a suffix, of an earlier word.
+        is(
+            "K7M-9P2-4HTQ-XB7P-tail K7M-9P2-4HTQ-XB7P",
+            "K7M-9P2-4HTQ-XB7P-tail K7M-9P2",
+        );
+        is(
+            "re:K7M-9P2-4HTQ-XB7P K7M-9P2-4HTQ-XB7P",
+            "re:K7M-9P2-4HTQ-XB7P K7M-9P2",
+        );
+        // Controls: the invitation appears once, decorated or on its own.
+        is("Viens ! **K7M-9P2-4HTQ-XB7P**.", "Viens ! **K7M-9P2**.");
+        is("hi K7M-9P2-4HTQ-XB7P", "hi K7M-9P2");
+        is(
+            "192.168.1.40:27019 K7M-9P2-4HTQ-XB7P",
+            "192.168.1.40:27019 K7M-9P2",
+        );
+        is("K7M-9P2-4HTQ-XB7P", "K7M-9P2");
+        // The whitespace between words keeps its original shape.
+        is(
+            "re:K7M-9P2-4HTQ-XB7P-tail\t  K7M-9P2-4HTQ-XB7P",
+            "re:K7M-9P2-4HTQ-XB7P-tail\t  K7M-9P2",
+        );
     }
 }
