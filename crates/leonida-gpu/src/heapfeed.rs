@@ -5426,6 +5426,7 @@ mod tests {
     fn what_finds_no_upload_memory_is_named_and_not_lost() {
         static LOCKS: [Mutex<Feed>; 2] = [const { Mutex::new(Feed::empty()) }; 2];
         static FLIGHT: WritesInFlight = WritesInFlight::new();
+        let _counted = counted();
         let title: &'static [u8] = leaked(6 << 20, |i| (i * 3 + i / 4096 + 9) as u8);
         let own: &'static [u8] = leaked((4 << 20) + 16, |_| UNWRITTEN);
         let start = title.as_ptr() as usize;
