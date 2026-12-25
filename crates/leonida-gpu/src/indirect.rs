@@ -36,7 +36,8 @@
 //!
 //! A dispatch of the title's may ask for more groups in x than Direct3D 12 allows (65,535). A card
 //! may run them all the same, and is asked at the start ([`whole`]); where it does not, the programs
-//! whose record can pass the limit ([`LONG`]) run in parts ([`bound_split`]).
+//! whose record can pass the limit ([`LONG`]) run in parts ([`bound_split`]). What a record asks in
+//! play is looked at now and then ([`watch`]).
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -46,6 +47,7 @@ use windows::core::s;
 use crate::barriers::ComputePass;
 use crate::host::{HostList, host};
 
+pub(crate) mod watch;
 mod whole;
 
 // Written for both compilers `D3DCompile` may be: Microsoft's and, under
@@ -355,6 +357,7 @@ pub(crate) fn warm() {
     }
     if let Some(host) = host() {
         whole::ask(&host.device);
+        watch::warm(host);
     }
 }
 
@@ -533,7 +536,7 @@ pub(crate) enum Bound {
     Screen = 2,
     /// No bound is read for it, and nothing read says its record can pass
     /// the limit (it is not one of [`LONG`]); a diagnostics build checks
-    /// every such record ([`record_check`]).
+    /// every such record ([`record_check`]), and every build some ([`watch`]).
     Unread = 3,
 }
 

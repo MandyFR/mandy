@@ -9387,6 +9387,16 @@ impl State {
             // binds a compute pipeline of its own and copies clamped active
             // records into a place of a scratch buffer.
             let unclamped = parts.is_none();
+            // (One in some two hundred: how many groups it asks for, for the log.)
+            let looked = program.is_some_and(|program| {
+                let parts = if parts.is_some() { split } else { 1 };
+                crate::indirect::watch::look(list, (&buffer, offset), program, parts)
+            });
+            // (It bound its own compute pipeline and root.)
+            if looked {
+                self.host_pipeline = 0;
+                self.host_roots[1] = 0;
+            }
             let bounded = if parts.is_some() {
                 crate::indirect::bound_split(list, (&buffer, offset)).map(|(own, at)| (HeldByList::new(&own), at, Some(own)))
             } else {

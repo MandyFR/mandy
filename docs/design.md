@@ -506,4 +506,5 @@ limit loses nothing on the first two, and its last tiles, the bottom of the pict
 Each start asks the card (`indirect/whole.rs`), and the 121 run in parts only where it cuts, each part told the number of
 its first group (`USER_GROUP_BASE`) and only as many parts as the size the title renders at can fill. A dispatch in parts
 charges nothing to the list's budget of the argument clamp: a list with the reflections, the gather and the resolves of a
-3840x2160 picture would spend it before its last programs.
+3840x2160 picture would spend it before its last programs. What the records ask in play is looked at now and then
+(`indirect/watch.rs`), and a program past the limit is named in the log.
