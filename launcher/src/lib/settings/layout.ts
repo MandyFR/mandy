@@ -127,6 +127,7 @@ const action = (key: Extract<OwnSource, { kind: 'action' }>['key']): OwnSource =
 const FRAME_GENERATION_OFF: DimCondition = { id: 'frame_generation', is: ['default', 'off'] }
 const UPSCALER_OFF: DimCondition = { id: 'upscaler', is: 'off' }
 const NOT_DLSS: DimCondition = { id: 'upscaler', is: ['off', 'fsr'] }
+const RECONSTRUCTION_OFF: DimCondition = { id: 'dlss_rr', is: ['default', 'off'] }
 const MOTION_BLUR_OFF: DimCondition = { id: 'motion_blur', is: 'off' }
 
 /**
@@ -159,6 +160,7 @@ export const SETTINGS_LAYOUT: Record<SettingsTabId, LayoutSection[]> = {
       row('texture_detail', setting('texture_detail'), 'stepper'),
       row('upscaler_sharpening', setting('upscaler_sharpening'), 'stepper', { dimWhen: UPSCALER_OFF }),
       row('dlss_rr', setting('dlss_rr'), 'switch', { dimWhen: NOT_DLSS }),
+      row('raw_reflections', setting('raw_reflections'), 'switch', { dimWhen: [NOT_DLSS, RECONSTRUCTION_OFF] }),
       own(
         'dlssPreset',
         launch('dlssPreset'),
@@ -399,12 +401,7 @@ export const SETTINGS_LAYOUT: Record<SettingsTabId, LayoutSection[]> = {
     ]),
     section('warp', 'settings.advanced.section.warp', [], ['frame_warp', 'frame_warp_reach']),
     section('detail', 'settings.advanced.section.detail', [], ['sharp_at_speed']),
-    section(
-      'light',
-      'settings.advanced.section.light',
-      [],
-      ['full_reflections', 'reflection_sparkles', 'raw_reflections'],
-    ),
+    section('light', 'settings.advanced.section.light', [], ['full_reflections', 'reflection_sparkles']),
     section(
       'effects',
       'settings.advanced.section.effects',
