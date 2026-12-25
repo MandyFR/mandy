@@ -757,9 +757,10 @@ fn the_copies_line_is_lower_only_on_a_tight_card_or_where_said() {
 
 /// Whether the host copies of the title's alias pool share memory as the
 /// title's resources share pages (`crate::poolheap`): on a card whose
-/// budget before a small card's margin is under [`SHARE_UNDER`]
-/// ([`shares`]). Sharing saves memory and nothing else, so a card with room
-/// keeps a host copy of its own for each resource.
+/// budget before a small card's margin is under [`SHARE_UNDER`], or under the
+/// line `LEONIDA_ALIAS_SHARE_UNDER_GB` says where the copies are laid out in
+/// tiles ([`shares`]). Sharing saves memory and nothing else, so a card with
+/// room keeps a host copy of its own for each resource.
 /// `LEONIDA_ALIAS_SHARE=1` or `0` (also `true`/`on`/`yes` or `false`/`off`/`no`)
 /// says it for the run, whatever the card.
 pub(crate) fn share_pool() -> bool {
@@ -781,7 +782,31 @@ pub(crate) fn share_pool() -> bool {
 /// the line (an integrated one can be) keeps a host copy for each
 /// resource.
 fn shares(f: &Figures) -> bool {
-    shares_under(f.unplanned)
+    let line = share_line(std::env::var("LEONIDA_ALIAS_SHARE_UNDER_GB").ok().as_deref());
+    let share = shares_under(f.unplanned, line, crate::poolheap::tiles_expected);
+    if line != SHARE_UNDER {
+        tracing::info!(
+            share,
+            under_gb = line >> 30,
+            budget_mb = f.unplanned >> 20,
+            "alias pool: the budget under which its host copies share memory (LEONIDA_ALIAS_SHARE_UNDER_GB; past 10 GB in \
+             tiles alone)"
+        );
+    }
+    share
+}
+
+/// The line `LEONIDA_ALIAS_SHARE_UNDER_GB` says, a whole number of GiB from 10 to
+/// 24, else [`SHARE_UNDER`].
+fn share_line(value: Option<&str>) -> u64 {
+    let Some(said) = value.map(str::trim).filter(|v| !v.is_empty()) else { return SHARE_UNDER };
+    match said.parse::<u64>().ok().filter(|gb| (10..=24).contains(gb)) {
+        Some(gb) => gb << 30,
+        None => {
+            tracing::warn!("LEONIDA_ALIAS_SHARE_UNDER_GB: {said:?} is no whole number from 10 to 24; ignored");
+            SHARE_UNDER
+        }
+    }
 }
 
 /// Parses `LEONIDA_ALIAS_SHARE` using the shared switch words (case-insensitive,
@@ -796,9 +821,15 @@ fn parse_alias_share_override(value: Option<&std::ffi::OsStr>) -> Option<bool> {
 }
 
 /// Whether a card of `budget` bytes (the system's budget for the process)
-/// shares the alias pool's host copies: under [`SHARE_UNDER`].
-fn shares_under(budget: u64) -> bool {
-    budget < SHARE_UNDER
+/// shares the alias pool's host copies: under [`SHARE_UNDER`], and from there to
+/// `line` where they are laid out `in_tiles`. A copy each came to 2,556 MB at
+/// 1440p DLSS Quality and 3,886 at 4K where the shared heap takes 744 and 1,236:
+/// a card of 12 GB (a budget of some 11) goes past the use from which its copies
+/// of title memory stay in the PC's. The placed layout, which others than NVIDIA
+/// have, lets two members overlap further than the title does and stays for the
+/// cards that have no choice.
+fn shares_under(budget: u64, line: u64, in_tiles: impl FnOnce() -> bool) -> bool {
+    budget < SHARE_UNDER || budget < line && in_tiles()
 }
 
 /// The budget under which the alias pool's host copies share memory
@@ -1530,7 +1561,7 @@ mod margin_tests {
 
 #[cfg(test)]
 mod share_tests {
-    use super::{SHARE_UNDER, figures_of, shares, shares_under};
+    use super::{SHARE_UNDER, figures_of, share_line, shares, shares_under};
 
     #[test]
     fn the_alias_pool_shares_by_the_budget_before_a_small_cards_margin() {
@@ -1550,12 +1581,27 @@ mod share_tests {
         assert_eq!(SHARE_UNDER, 10 << 30);
         // Under 10 GiB, by a byte too; a budget of 10 GiB or more keeps a
         // host copy each, as a card of 12 or 16 GB does.
+        let shares_under = |budget| shares_under(budget, SHARE_UNDER, || unreachable!("not asked"));
         assert!(shares_under(6 << 30));
         assert!(shares_under(8 << 30));
         assert!(shares_under((10 << 30) - 1));
         assert!(!shares_under(10 << 30));
         assert!(!shares_under(12 << 30));
         assert!(!shares_under(16 << 30));
+    }
+
+    #[test]
+    fn a_line_said_further_up_is_for_the_hosts_that_lay_the_pool_out_in_tiles() {
+        const GB: u64 = 1 << 30;
+        // A card of 12 GB: Windows gives it some 11,226 MB.
+        let budget = 11_226 << 20;
+        assert!(shares_under(budget, 12 * GB, || true));
+        assert!(!shares_under(budget, 12 * GB, || false));
+        assert!(shares_under(7 * GB, 12 * GB, || unreachable!("shared whichever the layout")));
+        assert!(!shares_under(12 * GB, 12 * GB, || true));
+        for (said, gb) in [(None, 10), (Some(""), 10), (Some(" 12 "), 12), (Some("24"), 24), (Some("9"), 10), (Some("25"), 10), (Some("on"), 10)] {
+            assert_eq!(share_line(said), gb * GB, "{said:?}");
+        }
     }
 }
 

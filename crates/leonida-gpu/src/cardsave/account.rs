@@ -101,6 +101,12 @@ pub(crate) fn second() {
         twins: TWINS.look(),
         late: crate::resource::latetwin::made(),
         heaps: crate::heaps::card_heaps().map(|[_, bytes, taken]| bytes.saturating_sub(taken)),
+        heaps_made: crate::heaps::made_lately(),
+        pieces: crate::pieces::alive(),
+        traced: {
+            let ([positions, structures], ([leased, buffers, _], _)) = (crate::sparse::ray_tracing_held(), crate::rt::prebuilt_memory());
+            [positions, structures, leased, buffers]
+        },
     };
     tracing::info!("{}", crate::hostmem::continued(&text(&seen)));
 }
@@ -135,9 +141,16 @@ struct Seen {
     twins: [u64; 2],
     /// `crate::resource::latetwin::made`.
     late: [u64; 3],
-    /// The free space of `crate::heaps`' card heaps: any buffer's, ray tracing's,
-    /// geometry's.
-    heaps: [u64; 3],
+    /// The free space of `crate::heaps`' card heaps: any buffer's, ray tracing's (geometry's
+    /// too with `LEONIDA_CARD_HEAPS_SNUG`), geometry's, ray tracing's small ones.
+    heaps: [u64; 4],
+    /// `crate::heaps::made_lately`.
+    heaps_made: [u64; 3],
+    /// The bytes of streamed geometry's pieces, in their chunks.
+    pieces: u64,
+    /// Ray tracing's chunks of positions and of the title's structures; its prebuilt
+    /// structures and the buffers they share.
+    traced: [u64; 4],
 }
 
 fn mb(bytes: u64) -> u64 {
@@ -155,6 +168,7 @@ fn text(seen: &Seen) -> String {
         format!("{} in the shared pool for {} of the title's pages, ", mb(pool), mb(seen.title_pages))
     };
     let free = seen.account.free[Place::Card as usize].saturating_sub(seen.account.streamed_free);
+    let [any, buffers, geometry, small] = seen.heaps;
     let others = [Pool::FrameGen, Pool::Sharpen, Pool::Upload, Pool::ReadBack, Pool::Diagnostics].map(card);
     let parts = [
         format!(
@@ -184,17 +198,31 @@ fn text(seen: &Seen) -> String {
             seen.texture_heaps,
             mb(pictures)
         ),
-        format!("geometry {}, ray tracing {}", mb(card(Pool::Geometry)), mb(card(Pool::RayTracing))),
+        format!(
+            "geometry {} (its pieces {}), ray tracing {} (positions {}, structures {}, prebuilt ones {} in buffers of {})",
+            mb(card(Pool::Geometry)),
+            mb(seen.pieces),
+            mb(card(Pool::RayTracing)),
+            mb(seen.traced[0]),
+            mb(seen.traced[1]),
+            mb(seen.traced[2]),
+            mb(seen.traced[3])
+        ),
         format!(
             "copies of title memory {}, the title's graphics heap {}, tables and lists' scratch {}, unused in the buffers' \
-             heaps {} ({} geometry's, {} ray tracing's, {} the copies')",
+             heaps {} ({} geometry's, {} ray tracing's, {} the copies', {} any buffer's), {} of them made since the \
+             last line in {:.1} ms, the longest {:.1}",
             mb(card(Pool::Copies)),
             mb(card(Pool::FedHeap)),
             mb(card(Pool::Bind)),
             mb(free),
-            mb(seen.heaps[2]),
-            mb(seen.heaps[1]),
-            mb(free.saturating_sub(seen.heaps.iter().sum()))
+            mb(geometry),
+            mb(buffers + small),
+            mb(free.saturating_sub(seen.heaps.iter().sum())),
+            mb(any),
+            seen.heaps_made[0],
+            seen.heaps_made[1] as f64 / 1e3,
+            seen.heaps_made[2] as f64 / 1e3
         ),
         format!("frame generation, sharpening, transfers and timing {}", mb(others.iter().sum())),
         format!(
@@ -272,7 +300,10 @@ mod tests {
             ],
             twins: [30 * MB, 9 * MB],
             late: [3, 1_260, 700],
-            heaps: [5 * MB, 20 * MB, 40 * MB],
+            heaps: [5 * MB, 17 * MB, 40 * MB, 3 * MB],
+            heaps_made: [12, 3_400, 900],
+            pieces: 1_010 * MB,
+            traced: [90, 120, 60, 100].map(|mb| mb * MB),
         }
     }
 
@@ -289,13 +320,15 @@ mod tests {
         assert_eq!(parts[1], "targets 1539: 939 in the shared pool for 397 of the title's pages, 600 on their own");
         assert_eq!(parts[2], "depth textures' twins 200 (30 of it ever used, 9 since the last line, 3 made at their first use in 1.3 ms, the longest 0.7), buffers to copy through 65");
         assert_eq!(parts[3], "textures 1679: 1128 streamed (4 of it shown by nothing), 151 unused in their 40 heaps, 400 made as objects");
-        assert!(parts[5].ends_with("unused in the buffers' heaps 75 (40 geometry's, 20 ray tracing's, 10 the copies')"), "{said}");
+        assert_eq!(parts[4], "geometry 1160 (its pieces 1010), ray tracing 350 (positions 90, structures 120, prebuilt ones 60 in buffers of 100)");
+        assert!(parts[5].ends_with("unused in the buffers' heaps 75 (40 geometry's, 20 ray tracing's, 10 the copies', 5 any buffer's), 12 of them made since the last line in 3.4 ms, the longest 0.9"), "{said}");
         assert_eq!(parts[7], "in no pool 878, 148 of it the upscaler's (the driver, pipelines, the swap chain, the upscaler)");
         assert_eq!(parts[8], "the largest texture objects outside the pools: 1 target 2048x2048x6 3 mips f40 600, 12 pictures 4096x4096 f98 400, 2 twins 1707x960 f39 200");
         // Every MB of the use is in one part.
         let sum: u64 = [1, 3, 6, 7].map(|i| number(parts[i])).iter().sum::<u64>()
             + [number(parts[2]), 65].iter().sum::<u64>()
-            + parts[4].split(", ").chain(parts[5].split(", ").take(4)).map(number).sum::<u64>();
+            + [1_160, 350].iter().sum::<u64>()
+            + parts[5].split(", ").take(4).map(number).sum::<u64>();
         assert_eq!(sum, 7_110);
         assert!(crate::hostmem::continued(&said).lines().all(|line| line.len() <= 200), "{said}");
     }

@@ -727,6 +727,15 @@ pub(crate) fn texheap_narrow_search() -> bool {
     env_default_on(&ON, "LEONIDA_TEXHEAP_NARROW_SEARCH", "placed textures' heap search narrowed to the lists that fit")
 }
 
+/// Whether the placed textures' heaps are kept in order of their free space, so that a
+/// texture goes to the fullest that has room (`LEONIDA_TEXHEAP_SORTED`,
+/// `d3d12ma/D3D12MemAlloc.cpp`; on by default, `0` turns it off). Where a texture lies
+/// changes, not what it holds.
+pub(crate) fn texheap_sorted() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_TEXHEAP_SORTED", "placed textures' heaps kept in order, the fullest first")
+}
+
 /// Whether the device's answer to `GetResourceAllocationInfo` for a placed
 /// texture's description is kept and given again, and the texture's bytes
 /// taken from its placing instead of asked a second time
@@ -889,6 +898,14 @@ pub(crate) fn stream_keep_commit() -> bool {
 pub(crate) fn card_heap_kinds() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_default_on(&ON, "LEONIDA_CARD_HEAP_KINDS", "the card's heaps of placed buffers by use")
+}
+
+/// Whether the chunks of streamed geometry and of ray tracing have heaps nearer their
+/// size, so that less of them stands empty (`LEONIDA_CARD_HEAPS_SNUG`, `crate::heaps`; off
+/// by default). Only with [`card_heap_kinds`].
+pub(crate) fn card_heaps_snug() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_CARD_HEAPS_SNUG", "heaps nearer the size of geometry's and ray tracing's chunks")
 }
 
 /// Whether the small host copies in the card's memory go to heaps of 4 MiB
