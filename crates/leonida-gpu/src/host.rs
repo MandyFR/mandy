@@ -23895,20 +23895,7 @@ impl Host {
     pub(crate) fn pipeline_identity(&self) -> Option<crate::pipeline::BlobScope> {
         // SAFETY: a plain query on the adapter kept with this device.
         let desc = unsafe { self.adapter.as_ref()?.GetDesc1() }.ok()?;
-        let driver = self.driver();
-        if driver == 0 {
-            return None;
-        }
-        let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
-        Some(crate::pipeline::BlobScope {
-            description: String::from_utf16_lossy(&desc.Description[..len]),
-            vendor: desc.VendorId,
-            device: desc.DeviceId,
-            subsystem: desc.SubSysId,
-            revision: desc.Revision,
-            driver: driver as u64,
-            runtime: crate::d3d12_runtime::other(),
-        })
+        crate::pipeline::BlobScope::of(&desc, self.driver())
     }
 }
 

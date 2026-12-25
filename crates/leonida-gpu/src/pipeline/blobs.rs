@@ -58,6 +58,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use leonida_pipeline::generations;
+use windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_DESC1;
 
 /// The card and driver a blob was made by: blobs of each are kept in a folder
 /// of their own ([`crate::host::Host::pipeline_identity`]).
@@ -76,6 +77,24 @@ pub(crate) struct BlobScope {
 }
 
 impl BlobScope {
+    /// The card `desc` describes with the driver `driver`, on the Direct3D 12 runtime this process runs on. `None`
+    /// where the driver's version is not known (0). To be asked with a device made.
+    pub(crate) fn of(desc: &DXGI_ADAPTER_DESC1, driver: i64) -> Option<BlobScope> {
+        if driver == 0 {
+            return None;
+        }
+        let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+        Some(BlobScope {
+            description: String::from_utf16_lossy(&desc.Description[..len]),
+            vendor: desc.VendorId,
+            device: desc.DeviceId,
+            subsystem: desc.SubSysId,
+            revision: desc.Revision,
+            driver: driver as u64,
+            runtime: crate::d3d12_runtime::other(),
+        })
+    }
+
     /// `blobs-<vendor>-<device>-<driver>-<hash>`: the ids and the driver's
     /// version to be read by a person, and a hash of all of it (the
     /// description, subsystem and revision included) to tell apart two cards
@@ -1360,6 +1379,14 @@ mod tests {
         assert_ne!(windows.folder(), next.folder());
         assert!(is_blob_folder(&windows.folder()));
         assert_eq!(a.folder(), "blobs-10de-2786-0020001000163b52-3941a90b4054");
+        // The scope of a card has the runtime of this process in it.
+        let card = DXGI_ADAPTER_DESC1 { VendorId: 0x10de, DeviceId: 0x2786, ..Default::default() };
+        let next = Some([1, 621, 0, 0]);
+        for runtime in [None, next] {
+            let scope = crate::d3d12_runtime::with_other(runtime, || BlobScope::of(&card, 5)).unwrap();
+            assert_eq!((scope.vendor, scope.device, scope.driver, scope.runtime), (0x10de, 0x2786, 5, runtime));
+        }
+        assert!(BlobScope::of(&card, 0).is_none());
         assert_eq!(file_of(Path::new("x"), NAME), Path::new("x").join("0f").join(format!("{NAME}.pso")));
     }
 

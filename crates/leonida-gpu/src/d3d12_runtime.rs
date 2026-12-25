@@ -22,6 +22,10 @@ const UNNAMED: [u16; 4] = [1, 620, 2, 0];
 /// cannot be read, and under Wine, whose Direct3D 12 is vkd3d-proton: its
 /// pipelines are not this library's. To be asked with a device made.
 pub(crate) fn other() -> Option<[u16; 4]> {
+    #[cfg(test)]
+    if let Some(runtime) = TESTED.get() {
+        return runtime;
+    }
     static OTHER: OnceLock<Option<[u16; 4]>> = OnceLock::new();
     *OTHER.get_or_init(|| {
         let loaded = crate::overlay::dll_version("D3D12Core.dll");
@@ -43,8 +47,38 @@ pub(crate) fn bytes(version: [u16; 4]) -> [u8; 8] {
 }
 
 #[cfg(test)]
+thread_local! {
+    static TESTED: std::cell::Cell<Option<Option<[u16; 4]>>> = const { std::cell::Cell::new(None) };
+}
+
+/// `f` with `runtime` as what [`other`] says on this thread.
+#[cfg(test)]
+pub(crate) fn with_other<T>(runtime: Option<[u16; 4]>, f: impl FnOnce() -> T) -> T {
+    TESTED.set(Some(runtime));
+    let out = f();
+    TESTED.set(None);
+    out
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The launcher downloads the runtime [`UNNAMED`] is of. This fails when it moves to another: [`UNNAMED`] stays
+    /// (everyone's pipelines are then prepared again once, as they must be), the version here changes, and the texts
+    /// that speak of the bundled runtime are read again (`docs/environment-variables.md`, `LEONIDA_AGILITY`; the
+    /// warning in `pipeline::blobs::store`).
+    #[test]
+    fn the_launcher_downloads_the_unnamed_runtime() {
+        let shipped = UNNAMED;
+        let runtimes = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../launcher/src-tauri/src/runtimes.rs");
+        let text = std::fs::read_to_string(runtimes).unwrap();
+        let [major, minor, patch, _] = shipped;
+        let title = format!("Direct3D 12 Agility SDK {major}.{minor}.{patch}\"");
+        let package = format!("microsoft.direct3d.d3d12.{major}.{minor}.{patch}.nupkg\"");
+        assert!(text.contains(&title) && text.contains(&package), "the launcher ships another Direct3D 12 runtime");
+        assert_eq!(text.matches("Direct3D 12 Agility SDK ").count(), 1);
+    }
 
     #[test]
     fn only_another_runtime_on_windows_is_kept_apart() {
