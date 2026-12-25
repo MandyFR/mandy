@@ -148,7 +148,7 @@ pub mod hwinfo;
 pub(crate) mod hudless;
 mod host;
 pub mod nvapi;
-mod indirect;
+pub mod indirect;
 pub mod list;
 #[cfg(feature = "diagnostics")]
 mod loopreport;

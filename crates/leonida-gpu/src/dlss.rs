@@ -1794,7 +1794,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         last_rr: Mutex::new(None),
         fsr,
     };
-    crate::indirect::renders([ctx.max_render, ctx.max_upscale]);
+    crate::indirect::upscaler_made(ctx.max_render, ctx.max_upscale);
     crate::rr::gbuffer::try_again();
     tracing::info!(
         upscaler = name(upscaler),
@@ -1822,7 +1822,9 @@ pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const
         return FFX_PARAMETER;
     }
     // SAFETY: made by `create_context`; the title destroys it once.
-    drop(unsafe { Box::from_raw(ctx.cast::<Context>()) });
+    let ctx = unsafe { Box::from_raw(ctx.cast::<Context>()) };
+    crate::indirect::upscaler_gone(ctx.max_render);
+    drop(ctx);
     // SAFETY: the title's slot.
     unsafe { context.write(std::ptr::null_mut()) };
     tracing::debug!("upscaler: the title destroyed its FidelityFX context");
