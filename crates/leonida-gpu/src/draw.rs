@@ -97,10 +97,11 @@ thread_local! {
     };
 }
 
-/// The pixel shaders of the title's decoration bake (the title:
-/// `PS_BakeDecorations_*`), by the first 16 hex digits of their hash as the
-/// frame listings print it. They draw into a 256x256 corner of 2048x2048
-/// targets and name no texture in a table.
+/// Pixel shaders whose one draw the title keeps, by the first 16 hex digits
+/// of their hash as the frame listings print it: six forms of a character's
+/// decorations (every form is known by its name too, `pipeline::make`'s
+/// `decorates`; they draw into a 256x256 corner of 2048x2048 targets and name
+/// no texture in a table) and six tables of the lighting.
 pub(crate) const BAKE_PIXEL_SHADERS: [&str; 12] = [
     // PS_BakeDecorations_*
     "c0a7fe77b1862e10",

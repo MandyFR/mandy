@@ -91,6 +91,8 @@ pub(crate) struct Pending {
     /// ([`Queue::starved`]), its worker raised as for a thread that waits while among the oldest starved
     /// ([`starved_turn`], [`boost_on_pop`], [`boost_maker`]).
     starved: AtomicBool,
+    /// Whether it draws once what the title then keeps ([`Pending::bakes`]), once asked.
+    bakes: OnceLock<bool>,
 }
 
 /// [`Pending::skips`].
@@ -158,6 +160,7 @@ impl Pending {
             waiters: AtomicU32::new(0),
             backlog: AtomicBool::new(false),
             starved: AtomicBool::new(false),
+            bakes: OnceLock::new(),
         }
     }
 
@@ -184,6 +187,7 @@ impl Pending {
             waiters: AtomicU32::new(0),
             backlog: AtomicBool::new(false),
             starved: AtomicBool::new(false),
+            bakes: OnceLock::new(),
         }
     }
 
@@ -414,8 +418,18 @@ impl Pending {
     /// results are read by later passes and frames, and the title's
     /// decoration bake draws its characters' skin once, while it loads.
     fn lasting(&self) -> bool {
-        self.computes()
-            || self.shaders.iter().any(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()))
+        self.computes() || self.bakes()
+    }
+
+    /// Whether it draws something once that the title then keeps: a table listed by its hash
+    /// ([`crate::draw::BAKE_PIXEL_SHADERS`]), or a character's tattoos, badges and dirt, whichever of
+    /// the title's forms draws them ([`decorates`]).
+    fn bakes(&self) -> bool {
+        *self.bakes.get_or_init(|| {
+            self.shaders.iter().any(|s| {
+                crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()) || s.stage == "pixel" && decorates(&s.container)
+            })
+        })
     }
 
     /// Its graphics state: its own, or its base's for a quad mask variant (which has none of its own).
@@ -456,6 +470,16 @@ impl Pending {
 /// quad mask variant): what counts for the render size (`crate::draw`).
 pub(crate) fn draws_geometry(p: &Pending) -> bool {
     p.graphics_state().is_some_and(GraphicsState::is_depth_tested_geometry)
+}
+
+/// Whether the pixel program in `container` draws decorations onto a character's skin or clothes, by the
+/// name the title's compiler left in it: 322 of its programs are `PS_BakeDecorations_*` and 17
+/// `PS_DecorationBlend_*`, over its two consoles, and which of them a player's characters need shows only
+/// as they load. Adapted from a GPL-3.0-or-later port (docs/credits.md).
+fn decorates(container: &[u8]) -> bool {
+    [&b"PS_BakeDecorations_"[..], b"PS_DecorationBlend_"]
+        .into_iter()
+        .any(|name| container.windows(name.len()).any(|w| w == name))
 }
 
 /// [`Pending::is_async_geometry`] of a pipeline whose loss lasts or not (`lasting`), that draws depth-tested
@@ -5677,6 +5701,30 @@ mod tests {
         assert!(!bake.is_async_geometry(), "a bake: its loss lasts");
         assert!(Pending::quad_of(&geometry).is_async_geometry(), "a quad mask variant: its base's state");
         assert!(!Pending::quad_of(&graphics("p", state(true, true, 0))).is_async_geometry());
+    }
+
+    /// Every form of a character's decorations is waited for, by its name; a program drawn each frame is not,
+    /// nor the vertices of a decoration alone.
+    #[test]
+    fn a_character_s_decorations_are_waited_for_whichever_form_draws_them() {
+        let drawn = |stage, name: &str| {
+            let mut s = Arc::into_inner(shader(stage, "of no list")).expect("one owner");
+            s.container = format!("DXBC..\0{name}_Wrapped\0..").into_bytes();
+            Arc::new(Pending::new(vec![shader("vertex", "v"), Arc::new(s)], Some(Arc::new(state(true, true, 1)))))
+        };
+        let forms = (0..16).flat_map(|n| {
+            [format!("PS_BakeDecorations_{n:04b}_583f45fe"), format!("PS_DecorationBlend_{n:04b}_ff00f5de")]
+        });
+        for form in forms.chain(["PS_BakeDecorations_0656b4af".to_owned()]) {
+            let p = drawn("pixel", &form);
+            assert!(p.lasting() && !p.is_async_geometry(), "{form}");
+            assert!(Pending::quad_of(&p).lasting(), "{form}, its quad mask variant");
+        }
+        for name in ["PS_DeferredTextured_c5fd36bb", "PS_Decal_Dynamic_Forward_0123abcd", "PS_Bake"] {
+            let p = drawn("pixel", name);
+            assert!(!p.lasting() && p.is_async_geometry(), "{name}");
+        }
+        assert!(!drawn("mesh", "MSNC_VS_BakeDecorations_b1e4d949").lasting());
     }
 
     /// `LEONIDA_QUAD_VARIANT_WAIT=1` keeps every quad mask variant waited for, geometry or not; other
