@@ -125,6 +125,96 @@ fn heap_size_for(
     }
 }
 
+/// The empty heaps kept (`LEONIDA_HEAP_SPARES`): of each kind of the card's memory, and of
+/// upload memory.
+///
+/// A heap is made on the thread that finds no room, which waits for the driver, and for a
+/// heap of the PC's memory for Windows to commit and clear 128 MiB; one emptied beside the
+/// spare goes back. Where buffers come and go around a heap's edge the same is made again
+/// and again: the textures' upload arenas, 32 MiB each, were made 140 to 290 times a minute
+/// in play. On an RTX 4070 Laptop, outside the game, 128 MiB take 6 to 28 ms to make on the
+/// card (by its clocks) and 10 to 30 in upload memory. A player with an RTX 5080 and
+/// another port went from 10 freezes in 99 minutes to none in 2 and 9 hours with 16 in
+/// place of one. A PC with room keeps more; those past the first go back while the card's
+/// use is over its target or the RAM is short ([`trim_spares`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Spares {
+    card: usize,
+    upload: usize,
+}
+
+impl Spares {
+    const ONE: Spares = Spares { card: 1, upload: 1 };
+
+    /// What is `asked`, one number for both or the card's and the upload's with a comma
+    /// between, 1 to 32 each; else by the card's own memory and the PC's, in bytes: a PC of
+    /// 16 GB, or a card of 12, keeps one as before.
+    fn of(asked: Option<&str>, card: u64, ram: u64) -> Spares {
+        const GIB: u64 = 1 << 30;
+        // (A card of 16 GB has 15.9 of its own, one of 20 has 19.6; Windows has 31 of 32.)
+        let by = |bytes: u64, some: (u64, usize), more: (u64, usize)| match bytes {
+            b if b >= more.0 * GIB => more.1,
+            b if b >= some.0 * GIB => some.1,
+            _ => 1,
+        };
+        let own = Spares { card: by(card, (15, 4), (19, 6)), upload: by(ram, (30, 3), (60, 6)) };
+        let Some(asked) = asked.map(str::trim).filter(|v| !v.is_empty()) else { return own };
+        let mut said = asked.split(',').map(|n| n.trim().parse::<usize>().ok().map(|n| n.clamp(1, 32)));
+        let card = said.next().flatten();
+        let upload = said.next().map_or(card, |n| n);
+        Spares { card: card.unwrap_or(own.card), upload: upload.unwrap_or(own.upload) }
+    }
+
+    /// How many empty heaps of `kind` stay beside each other.
+    fn kept(self, kind: usize) -> usize {
+        match kind {
+            kind if on_card(kind) => self.card,
+            kind if kind == Kind::Upload as usize => self.upload,
+            _ => 1,
+        }
+    }
+}
+
+/// [`Spares`] of this run.
+fn spares() -> Spares {
+    static KEPT: std::sync::OnceLock<Spares> = std::sync::OnceLock::new();
+    if let Some(&kept) = KEPT.get() {
+        return kept;
+    }
+    // (Not kept while there is no host: it asks for heaps as it is made.)
+    let Some(host) = crate::host::host_if_initialized() else { return Spares::ONE };
+    *KEPT.get_or_init(|| {
+        let asked = std::env::var("LEONIDA_HEAP_SPARES").ok();
+        let (card, ram) = (host.adapter_memory(), installed_ram());
+        let kept = Spares::of(asked.as_deref(), card, ram);
+        tracing::info!(
+            card = kept.card,
+            upload = kept.upload,
+            asked = asked.is_some(),
+            card_mb = card >> 20,
+            ram_mb = ram >> 20,
+            "placed buffers: empty heaps kept of each kind of the card's memory and of upload memory (LEONIDA_HEAP_SPARES)"
+        );
+        kept
+    })
+}
+
+/// The PC's memory, in bytes; 0 where Windows does not say.
+fn installed_ram() -> u64 {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: a plain structure of integers.
+    let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    status.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: a structure of the length it says.
+    if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 { 0 } else { status.ullTotalPhys }
+}
+
+/// Whether a heap left empty beside `others` empty ones of its kind goes back, `kept` of
+/// them being kept ([`spares`]).
+fn goes_beside(others: usize, kept: usize) -> bool {
+    others >= kept
+}
+
 /// [`heap_size_for`] on this run and card.
 fn heap_size(kind: Kind) -> u64 {
     heap_size_for(
@@ -379,6 +469,87 @@ fn heap_name(kind: Kind, size: u64) -> String {
     format!("placed buffer heap {kind:?} gen={generation} bytes={size}")
 }
 
+/// What a minute did with a kind's heaps: how many were made, the microseconds that took
+/// their takers and the longest; how many went back, and the longest.
+struct Churn([AtomicU64; 5]);
+
+static CHURN: [Churn; KINDS] = [const { Churn([const { AtomicU64::new(0) }; 5]) }; KINDS];
+
+impl Churn {
+    fn made(&self, us: u64) {
+        self.0[0].fetch_add(1, Ordering::Relaxed);
+        self.0[1].fetch_add(us, Ordering::Relaxed);
+        self.0[2].fetch_max(us, Ordering::Relaxed);
+    }
+
+    fn released(&self, us: u64) {
+        self.0[3].fetch_add(1, Ordering::Relaxed);
+        self.0[4].fetch_max(us, Ordering::Relaxed);
+    }
+}
+
+/// A heap that takes this long to make is said at once, with the thread that waited.
+const LONG_US: u64 = 20_000;
+
+fn long_made(kind: Kind, size: u64, us: u64) {
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    let n = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 20 || crate::perf_flags::worth_saying(n) {
+        let thread = std::thread::current();
+        tracing::info!(
+            ?kind,
+            mb = size >> 20,
+            ms = us / 1000,
+            thread = thread.name().unwrap_or("one of the title's"),
+            long_so_far = n,
+            "placed buffers: a heap was long to make, and its thread waited (LEONIDA_HEAP_SPARES)"
+        );
+    }
+}
+
+/// Once a second (`crate::hostmem::second`): once a minute, what the last did with the
+/// heaps of each kind, where anything.
+pub(crate) fn churn_line() {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let next = NEXT.load(Ordering::Relaxed);
+    if now < next || NEXT.compare_exchange(next, now + 60_000, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+        return;
+    }
+    let did: [[u64; 5]; KINDS] = std::array::from_fn(|k| std::array::from_fn(|i| CHURN[k].0[i].swap(0, Ordering::Relaxed)));
+    let there: [[usize; 2]; KINDS] = {
+        let pools = pools();
+        std::array::from_fn(|k| {
+            let heaps = || pools[k].heaps.iter().flatten();
+            [heaps().count(), heaps().filter(|h| h.empty()).count()]
+        })
+    };
+    if let Some(text) = churn_text(&did, &there) {
+        tracing::info!("{}", crate::hostmem::continued(&text));
+    }
+}
+
+/// [`churn_line`]'s text; none for a minute that made and let go nothing.
+fn churn_text(did: &[[u64; 5]; KINDS], there: &[[usize; 2]; KINDS]) -> Option<String> {
+    const NAMES: [&str; KINDS] = ["the card's", "upload", "read-back", "shared", "ray tracing's 4 MB", "geometry's"];
+    let ms = |us: u64| us as f64 / 1e3;
+    let kinds: Vec<String> = (0..KINDS)
+        .filter(|&k| did[k][0] + did[k][3] != 0)
+        .map(|k| {
+            let ([made, took, longest, gone, gone_longest], [heaps, empty]) = (did[k], there[k]);
+            format!(
+                "{} {made} made in {:.1} ms, the longest {:.1}, {gone} let go, the longest {:.1}, {heaps} there, {empty} of them \
+                 empty",
+                NAMES[k],
+                ms(took),
+                ms(longest),
+                ms(gone_longest)
+            )
+        })
+        .collect();
+    (!kinds.is_empty()).then(|| format!("placed buffers' heaps in the last minute (LEONIDA_HEAP_SPARES): {}", kinds.join("; ")))
+}
+
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
 /// private data), heaps released.
 static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
@@ -485,8 +656,14 @@ fn make(device: &ID3D12Device, kind: Kind, ahead: bool) -> Option<ID3D12Heap> {
     };
     let mut heap: Option<ID3D12Heap> = None;
     let _noted = crate::stall::in_driver();
+    let began = std::time::Instant::now();
     // SAFETY: plain creation.
     let made = unsafe { device.CreateHeap(&desc, &mut heap) };
+    let us = began.elapsed().as_micros() as u64;
+    CHURN[kind as usize].made(us);
+    if us >= LONG_US {
+        long_made(kind, size, us);
+    }
     let error = made.as_ref().err().map(windows::core::Error::code);
     let Some(heap) = made.ok().and(heap) else {
         if ahead {
@@ -686,8 +863,10 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
         if h.empty() {
             h.empty_since = Some(crate::host::now_ms());
         }
-        let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
-        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
+        let others_empty = || pool.heaps.iter().enumerate().filter(|&(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty)).count();
+        // (An upload heap past the first is not kept while the PC is short of memory.)
+        let kept = if later { 1 } else { spares().kept(kind) };
+        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && goes_beside(others_empty(), kept) {
             left = later;
             if later { None } else { pool.heaps[heap].take() }
         } else {
@@ -742,7 +921,9 @@ fn release(kind: usize, released: Option<Heap>) {
         crate::hostmem::heap_of_pieces_gone(place, h.size);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         // Here, or on a thread of its own (`LEONIDA_HEAP_DEFER_RELEASE`).
+        let began = std::time::Instant::now();
         crate::heapreap::release(h.heap, h.size);
+        CHURN[kind].released(began.elapsed().as_micros() as u64);
     }
 }
 
@@ -933,9 +1114,29 @@ pub(crate) fn look(short: bool, relief: Relief) {
     let trim = spare_trim();
     let kept = trim == SpareTrim::Off && crate::cardmem::heap_defaults().spare_trim_why == crate::cardmem::DefaultWhy::Explicit;
     let relief = if kept { Relief::None } else { relief };
-    if trim != SpareTrim::Off || relief != Relief::None {
+    if trim != SpareTrim::Off || relief != Relief::None || spares() != Spares::ONE {
         // (Asked of nobody: no frame's thread waits for this one's question.)
         trim_spares(trim, crate::cardmem::figures_held(), short && trim == SpareTrim::All, relief);
+    }
+}
+
+/// What of the empty heaps kept past the first may go back now: the card's, idle for that
+/// long, and the upload memory's.
+struct Extra {
+    card: Option<u64>,
+    upload: bool,
+}
+
+impl Extra {
+    /// How long an empty heap of `kind` must have been so to go back, and how many stay
+    /// whatever it is; `all`: that of every empty one of the kind ([`spare_idle_ms`]).
+    fn goes(&self, kind: usize, all: Option<u64>) -> Option<(u64, usize)> {
+        let extra = || match kind {
+            kind if on_card(kind) => self.card,
+            kind if kind == Kind::Upload as usize && self.upload => Some(0),
+            _ => None,
+        };
+        all.map(|idle| (idle, 0)).or_else(|| extra().map(|idle| (idle, 1)))
     }
 }
 
@@ -944,18 +1145,23 @@ fn trim_spares(trim: SpareTrim, figures: Option<crate::cardmem::Figures>, short:
     if short || relief != Relief::None {
         SPARES[2].fetch_add(1, Ordering::Relaxed);
     }
-    if card.is_some() || short || relief != Relief::None {
+    // The spares past the first go back under pressure, the switch off too.
+    let more = Extra { card: card_idle_ms(figures).filter(|_| spares().card > 1), upload: short || relief != Relief::None };
+    if card.is_some() || more.card.is_some() || short || relief != Relief::None {
         let now = crate::host::now_ms();
         let released: Vec<(usize, Heap)> = {
             let mut pools = pools();
             let mut out = Vec::new();
             for (kind, pool) in pools.iter_mut().enumerate() {
-                let Some(idle) = spare_idle_ms(kind, card, short, relief) else { continue };
+                let Some((idle, stay)) = more.goes(kind, spare_idle_ms(kind, card, short, relief)) else { continue };
                 let growth = pool.growth;
+                let mut empty = pool.heaps.iter().flatten().filter(|h| h.empty()).count();
                 for slot in &mut pool.heaps {
-                    if slot.as_ref().is_some_and(|h| h.empty() && spare_goes(growth, h.empty_since, now, idle))
+                    if empty > stay
+                        && slot.as_ref().is_some_and(|h| h.empty() && spare_goes(growth, h.empty_since, now, idle))
                         && let Some(h) = slot.take()
                     {
+                        empty -= 1;
                         out.push((kind, h));
                     }
                 }
@@ -1323,6 +1529,67 @@ mod tests {
         for kind in [Kind::Upload, Kind::ReadBack, Kind::Shared] {
             assert_eq!(heap_size_for(kind, true, || true, no_geometry), HEAP);
         }
+    }
+
+    #[test]
+    fn a_pc_with_room_keeps_more_empty_heaps_and_the_switch_says_how_many() {
+        const MIB: u64 = 1 << 20;
+        let of = |asked, card: u64, ram: u64| {
+            let s = Spares::of(asked, card * MIB, ram * MIB);
+            (s.card, s.upload)
+        };
+        // Cards of 8, 12, 16, 20 and 24 GB; PCs of 16, 24, 32 and 64.
+        for (card, ram, kept) in [
+            (0, 0, (1, 1)),
+            (7_948, 16_268, (1, 1)),
+            (12_002, 24_400, (1, 1)),
+            (7_948, 40_469, (1, 3)),
+            (16_303, 32_585, (4, 3)),
+            (20_053, 16_268, (6, 1)),
+            (24_142, 65_310, (6, 6)),
+        ] {
+            assert_eq!(of(None, card, ram), kept, "{card} {ram}");
+        }
+        for (asked, kept) in [
+            ("16", (16, 16)),
+            (" 2 , 5 ", (2, 5)),
+            ("0", (1, 1)),
+            ("99,1", (32, 1)),
+            ("many", (4, 3)),
+            ("8,", (8, 3)),
+            (",8", (4, 8)),
+        ] {
+            assert_eq!(of(Some(asked), 16_303, 32_585), kept, "{asked:?}");
+        }
+        // The read-back and the shared heaps keep one.
+        let kept = ALL.map(|kind| Spares { card: 6, upload: 3 }.kept(kind as usize));
+        assert_eq!(kept, [6, 3, 1, 1, 6, 6]);
+        assert_eq!([(0, 1), (1, 1), (3, 4), (4, 4)].map(|(others, kept)| goes_beside(others, kept)), [false, true, false, true]);
+    }
+
+    #[test]
+    fn heaps_kept_past_the_first_go_back_under_pressure_and_one_stays() {
+        let (card, upload, shared) = (Kind::Card as usize, Kind::Upload as usize, Kind::Shared as usize);
+        let calm = Extra { card: None, upload: false };
+        assert_eq!([card, upload, shared].map(|k| calm.goes(k, None)), [None; 3]);
+        let pressed = Extra { card: Some(5_000), upload: true };
+        assert_eq!([card, upload, shared].map(|k| pressed.goes(k, None)), [Some((5_000, 1)), Some((0, 1)), None]);
+        assert_eq!(pressed.goes(upload, Some(RAM_IDLE_MS)), Some((RAM_IDLE_MS, 0)), "the last one too, when all may go");
+    }
+
+    #[test]
+    fn the_minutes_line_says_what_was_made_and_let_go_and_nothing_for_a_calm_minute() {
+        let (mut did, mut there) = ([[0u64; 5]; KINDS], [[0usize; 2]; KINDS]);
+        assert_eq!(churn_text(&did, &there), None);
+        did[Kind::Upload as usize] = [12, 402_300, 61_200, 11, 9_400];
+        there[Kind::Upload as usize] = [3, 1];
+        assert_eq!(
+            churn_text(&did, &there).as_deref(),
+            Some(
+                "placed buffers' heaps in the last minute (LEONIDA_HEAP_SPARES): upload 12 made in 402.3 ms, the longest 61.2, 11 \
+                 let go, the longest 9.4, 3 there, 1 of them empty"
+            )
+        );
     }
 
     #[test]
