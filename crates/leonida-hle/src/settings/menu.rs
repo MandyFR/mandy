@@ -784,14 +784,17 @@ pub(super) fn bound_note(control: usize, done: Result<(), String>) -> String {
     }
 }
 
-/// Changes keyboard driving. The hook reads this preference at title
-/// startup, so the row is marked as restart-required.
+/// Changes keyboard driving, at once where the title's build is known
+/// (`crate::vehicle::keyboard_driving_follows`); else the note says that it
+/// takes a restart.
 pub(super) fn set_keyboard_driving(s: &mut State, on: bool) {
     s.menu.note = Some(match mouse::set_keyboard_driving(on) {
         Ok(p) => {
             let value = leonida_core::i18n::text(if on { "menu.choice.on" } else { "menu.choice.off" });
             let file = p.file_name().unwrap_or_default().to_string_lossy();
-            let msg = leonida_core::i18n::format("controls.saved.keyboard_driving", &[&value, &file]);
+            let now = crate::vehicle::keyboard_driving_follows();
+            let key = if now { "controls.saved.keyboard_driving_now" } else { "controls.saved.keyboard_driving" };
+            let msg = leonida_core::i18n::format(key, &[&value, &file]);
             println!("controls       menu: {msg}");
             msg
         }

@@ -912,7 +912,9 @@ fn resume_carry(context: ContextWords, channels: usize, rate: u32) -> Option<xma
 /// ring, in milliseconds (0 to 500; 0: nothing, as before). Unset, 150 with
 /// steadier sound ([`super::audiothreads::steadier`]), else 60 where
 /// few processors of one kind are shared
-/// ([`super::placement::few_like_cores`]) and 0 elsewhere. Read once.
+/// ([`super::placement::few_like_cores`]) and 0 elsewhere. Read again as F1
+/// changes steadier sound: a longer reserve is filled as the decoder has the
+/// time, and one no longer kept is played first.
 ///
 /// The ring holds little more than what the mixer takes at once, every
 /// 5.3 ms. A decoder that gets its turn later than that, on a processor the
@@ -923,8 +925,7 @@ fn resume_carry(context: ContextWords, channels: usize, rate: u32) -> Option<xma
 /// sooner.
 /// Adapted from a GPL-3.0-or-later port (docs/credits.md).
 fn lead_ms() -> usize {
-    static MS: OnceLock<usize> = OnceLock::new();
-    *MS.get_or_init(|| {
+    static MS: leonida_core::live::Live = leonida_core::live::Live::new(|| {
         let few = super::placement::few_like_cores();
         let steadier = super::audiothreads::steadier();
         let ms = lead_ms_from(std::env::var("LEONIDA_XMA_LEAD_MS").ok().as_deref(), few, steadier);
@@ -934,8 +935,9 @@ fn lead_ms() -> usize {
             steadier,
             "XMA decoder: samples kept ahead of the mixer (LEONIDA_XMA_LEAD_MS, LEONIDA_STEADIER_SOUND)"
         );
-        ms
-    })
+        ms as u32
+    });
+    MS.get() as usize
 }
 
 /// [`lead_ms`] for the variable's text, on `few` processors of one kind or not, with `steadier` sound or not.
@@ -1782,6 +1784,7 @@ fn wake_decoder() {
                 super::audiothreads::decoder_thread();
                 let mut busy = Vec::new();
                 loop {
+                    super::audiothreads::goes_on();
                     DIRTY.store(false, Ordering::SeqCst);
                     #[cfg(feature = "diagnostics")]
                     voice_log(&xma());

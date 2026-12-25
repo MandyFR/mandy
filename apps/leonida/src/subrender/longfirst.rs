@@ -993,6 +993,8 @@ extern "system" fn exec(task: usize, context: usize, compute: usize) -> u64 {
     // SAFETY: the title's task, which it is about to read.
     let (number, phase, at) = unsafe { (order.places.number(task), order.places.phase(task), order.places.phase_of(task)) };
     let part = phase.as_ref().and_then(|p| super::split::begin(at, p.function.wrapping_sub(order.base), context, compute));
+    // (The lists of this phase may be recorded by a thread of the layer's: `LEONIDA_LISTS_NOTED`.)
+    let id = phase.as_ref().map(|p| p.id);
     let key = phase.map(|p| order.key_of(&p));
     // Told only where the order changes: else the layer's once a frame work
     // stays as it was.
@@ -1011,6 +1013,7 @@ extern "system" fn exec(task: usize, context: usize, compute: usize) -> u64 {
     if raised.is_some() {
         live.raised.fetch_add(1, Ordering::Relaxed);
     }
+    let noted_lists = id.and_then(leonida_gpu::notes::phase);
     let began = Instant::now();
     let result = original(task, context, compute);
     let blocked = part.as_ref().map_or(0, super::split::Part::blocked_us);
@@ -1019,8 +1022,15 @@ extern "system" fn exec(task: usize, context: usize, compute: usize) -> u64 {
     leonida_gpu::turns::recorded(u64::from(us));
     drop(part);
     drop(raised);
+    // A phase whose lists others record is still the one the frame waits for, and asks for the pass where they do.
+    let (us, asks) = match &noted_lists {
+        Some(lists) => (us.max(leonida_gpu::notes::COUNTS_AS_US), lists.asks()),
+        None => (us, false),
+    };
+    drop(noted_lists);
     if let Some(key) = key {
-        let noted = recording.as_ref().map_or_else(Noted::default, |r| r.noted());
+        let mut noted = recording.as_ref().map_or_else(Noted::default, |r| r.noted());
+        noted.asked |= asks;
         if order.times.add(key, us, noted, order.frame.load(Ordering::Relaxed)) {
             tracing::info!(
                 "long phases first: phase {} builds ray-tracing structures; from now on it starts after earlier ones that do",
@@ -1200,7 +1210,7 @@ pub(super) fn install(s: &Subrender, base: usize, threads: usize, splits: bool) 
     let few = few(text.as_deref());
     let priority = leonida_core::switch::on("LEONIDA_PHASE_PRIORITY");
     let cores = leonida_core::switch::on("LEONIDA_PHASE_CORES") && leonida_hle::modules::placement::spreads();
-    if few == 0 && !priority && !cores && !splits {
+    if few == 0 && !priority && !cores && !splits && !leonida_gpu::notes::on() {
         return false;
     }
     let q = &s.phase_queue;

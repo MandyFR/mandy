@@ -143,7 +143,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.smooth", &["frame_generation", "frame_generator", "frame_rate", "frame_pacer", "reflex"]),
             (
                 "look.section.dlss",
-                &["+dlss_preset", "dlss_rr", "+rr_preset", "neural_rendering", ">look.fold.neural.label"],
+                &["+dlss_preset", "dlss_rr", "raw_reflections", "+rr_preset", "neural_rendering", ">look.fold.neural.label"],
             ),
         ],
     ),
@@ -1221,6 +1221,7 @@ pub(super) fn start_is_live(s: &State, key: &str) -> bool {
         "display_mode" | "ds_trigger_strength" | "ds_lightbar" | "sensitivity" | "invert_y" | "wheel_invert" | "gas_rise_ms"
     )
         || super::extra::pad_option(key).is_some()
+        || super::live::now(key)
         || (key == "ds_haptics" && crate::modules::gameinput::dualsense_haptics_live())
         || (key == "vehicle_auto_center" && crate::vehicle::auto_center_hook_active())
 }
@@ -1322,7 +1323,8 @@ fn at_next_start(s: &State, item: Item) -> Option<bool> {
     Some(match item {
         Item::Opt(o) => matches!(s.opts[o].when(s.live), When::Start(_)) || given_and_waits(&s.opts[o]),
         Item::Start(i) => !start_is_live(s, super::extra::STARTS[i].key),
-        Item::Console | Item::Heap | Item::KeyboardDriving => true,
+        Item::KeyboardDriving => !crate::vehicle::keyboard_driving_follows(),
+        Item::Console | Item::Heap => true,
         Item::Look | Item::See | Item::MenuSize | Item::MenuOpacity | Item::Layout | Item::Bind(_) => false,
         Item::Export | Item::Import | Item::Recommend | Item::Restart | Item::KeyReset | Item::Online(_) => return None,
         Item::OtherKeys => return None,
@@ -1449,6 +1451,7 @@ const NEEDS: &[(&str, &str)] = &[
     ("neural_skin", "neural_rendering"),
     ("neural_auto_mask", "neural_rendering"),
     ("+rr_preset", "dlss_rr"),
+    ("raw_reflections", "dlss_rr"),
     ("+gas_rise_ms", "*keyboard_driving"),
     ("+ds_trigger_strength", "+ds_triggers"),
     ("+ds_trigger_aim", "+ds_triggers"),
@@ -1612,6 +1615,29 @@ fn facts(s: &State, item: Item, c: Option<&Choices>) -> Vec<(String, String)> {
     out
 }
 
+/// Why a change of the row has to wait for the next start, in a sentence; none for one that is taken in play, and for one
+/// that is not to be changed here.
+fn why_later(s: &State, item: Item) -> Option<&'static str> {
+    at_next_start(s, item).filter(|&later| later && !fixed(s, item))?;
+    let key = match item {
+        Item::Opt(o) => s.opts[o].def.key,
+        Item::Start(i) => super::extra::STARTS[i].key,
+        Item::Console => return Some("look.why.console"),
+        _ => return None,
+    };
+    WHY_LATER.iter().find(|(keys, _)| keys.contains(&key)).map(|(_, why)| *why)
+}
+
+/// The rows that cannot be changed in play, by what stands in the way.
+const WHY_LATER: &[(&[&str], &str)] = &[
+    (&["resolution"], "look.why.size"),
+    (&["hdr"], "look.why.hdr"),
+    (&["depth_of_field", "heat_haze"], "look.why.shaders"),
+    (&["nvapi_cvv", "card_budget"], "look.why.memory"),
+    (&["mfg_unlocker", "fg_backend"], "look.why.nvidia"),
+    (&["skip_intro"], "look.why.film"),
+];
+
 /// How a row stands: what waits, what does not work here, what it needs.
 fn status(s: &State, item: Item) -> Vec<(String, Tone)> {
     let mut out: Vec<(String, Tone)> = Vec::new();
@@ -1625,6 +1651,9 @@ fn status(s: &State, item: Item) -> Vec<(String, Tone)> {
     }
     if let Some(why) = idle(s, item) {
         say(why, Tone::Warn);
+    }
+    if let Some(why) = why_later(s, item) {
+        say(t(why).to_owned(), Tone::Info);
     }
     if let Item::Start(i) = item
         && super::extra::STARTS[i].key == "stream_budget"
@@ -1788,6 +1817,7 @@ fn says_how_it_runs(target: Target) -> bool {
             | Target::Reflex
             | Target::FrameWarp
             | Target::RayReconstruction
+            | Target::RawReflections
             | Target::NeuralRendering
             | Target::NeuralLevel
             | Target::TextureDetail
@@ -1979,7 +2009,7 @@ mod tests {
         "motion_blur_scale", "hud_placement", "hud_scale", "depth_of_field", "heat_haze", "crowd_density", "traffic_density", "perf_alerts", "+steadier_sound", "+skip_intro", "+dlss_preset", "+rr_preset",
         "hdr", "hdr_brightness", "hdr_peak_brightness", "hdr_black_level", "hdr_paper_white",
         "neural_scale", "neural_local_tone", "neural_auto_mask", "frame_warp_reach",
-        "full_reflections", "reflection_sparkles", "effect_vignettes",
+        "full_reflections", "raw_reflections", "reflection_sparkles", "effect_vignettes",
     ];
 
     /// The key a row had in the layout's notation.

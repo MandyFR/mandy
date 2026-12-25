@@ -195,10 +195,10 @@ struct File {
     /// own `wide` beside it): the committed hit getters read as before the guard. Taken only
     /// when the variable turns the guard off ([`committed_guard`]).
     unguarded: Option<Box<File>>,
-    /// The switch the source has of [`TITLE_FORMS`], and the same source compiled with it 0 (its folder there, its own
-    /// `wide` and `od` beside it): the program without what we added to the title's. Taken only when the variable says so
-    /// ([`steady`]).
-    title: Option<(&'static str, Box<File>)>,
+    /// The switches the source has of [`TITLE_FORMS`] and [`ASKED_FORMS`], and for each the same source compiled with
+    /// it 0 (its folder there, its own `wide` and `od` beside it): the program without what we added to the title's. The
+    /// first whose switch is off is taken ([`takes_its_own`]).
+    title: Vec<(&'static str, Box<File>)>,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -348,10 +348,13 @@ fn identity_of(dir: &Path, subs: &[&str]) -> [u8; 32] {
 }
 
 /// The list of what the build made ([`MADE_LIST`]) as every card's identity takes it: without the builds that are an
-/// Intel card's alone ([`RAW_ATOMICS`]), for which no other card is to go over its pipelines again.
+/// Intel card's alone ([`RAW_ATOMICS`]) or an option's ([`ASKED_FORMS`]), for which nobody else is to go over their
+/// pipelines again.
 fn without_typed(list: &[u8]) -> Vec<u8> {
-    let folder = TITLE_FORMS.iter().find(|(switch, _)| *switch == RAW_ATOMICS).map_or("", |(_, folder)| folder);
-    let theirs = |line: &&[u8]| line.strip_prefix(folder.as_bytes()).is_some_and(|rest| rest.starts_with(b"/"));
+    let folders: Vec<&str> =
+        TITLE_FORMS.iter().filter(|(switch, _)| *switch == RAW_ATOMICS).chain(ASKED_FORMS).map(|(_, folder)| *folder).collect();
+    let within = |line: &[u8], folder: &str| line.strip_prefix(folder.as_bytes()).is_some_and(|rest| rest.starts_with(b"/"));
+    let theirs = |line: &&[u8]| folders.iter().any(|folder| within(line, folder));
     list.split_inclusive(|&b| b == b'\n').filter(|line| !theirs(line)).collect::<Vec<_>>().concat()
 }
 
@@ -603,7 +606,27 @@ fn entry(hash: &str, stage: &str) -> Option<&'static File> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
     let hash = ReplacementHash::parse(hash)?;
     let file = files().get(&(hash, stage))?;
-    (host_allows(hash.0, stage, &Host::now()) && !left_to_translation(hash.0, Left::now())).then_some(file)
+    (host_allows(hash.0, stage, &Host::now()) && !left_to_translation(hash.0, Left::now()) && !has_second_way(hash.0))
+        .then_some(file)
+}
+
+/// Whether program `hash` runs as its translation because the player asked, at the start, for the reflections as their
+/// rays gave them: its second translation (`leonida_shader::emit::raw_reflections::PROGRAMS`) stands beside that, and
+/// the hand-written one has none.
+fn has_second_way(hash: u64) -> bool {
+    use leonida_shader::emit::raw_reflections;
+    raw_reflections::from_the_start() && raw_reflections::PROGRAMS.contains(&hash)
+}
+
+/// What the raw reflections asked for at the start change of the replacements ([`has_second_way`], [`ASKED_FORMS`]):
+/// the programs set aside, by hash, and how many run in the build that counts in whole numbers. For the line said then.
+pub fn raw_reflections_change() -> (Vec<String>, usize) {
+    let Some(Ok(files)) = FOLDER.get() else { return Default::default() };
+    let aside = leonida_shader::emit::raw_reflections::PROGRAMS.into_iter().filter(|&hash| has_second_way(hash));
+    let aside = aside.filter(|&hash| files.contains_key(&(ReplacementHash(hash), "compute")));
+    let asked = |switch: &str| ASKED_FORMS.iter().any(|(asked, _)| *asked == switch) && !takes_its_own(switch);
+    let whole = files.values().filter(|f| f.title.iter().any(|(switch, _)| asked(switch)));
+    (aside.map(|hash| format!("{hash:016x}")).collect(), whole.count())
 }
 
 /// The replaced programs that hold a screen effect the player can leave out (`leonida_shader::emit::postfx`): depth of
@@ -846,6 +869,14 @@ fn steady(switch: &str) -> bool {
     steady_from(std::env::var(switch).ok().as_deref())
 }
 
+/// [`steady`], and for one of [`ASKED_FORMS`] whether the player's option leaves the folder's own build.
+fn takes_its_own(switch: &str) -> bool {
+    if ASKED_FORMS.iter().any(|(asked, _)| *asked == switch) {
+        return !leonida_shader::emit::raw_reflections::places_whole();
+    }
+    steady(switch)
+}
+
 fn steady_from(value: Option<&str>) -> bool {
     !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
@@ -860,18 +891,16 @@ fn without_title_forms(there: impl Iterator<Item = &'static str>, on: impl Fn(&s
         .collect()
 }
 
-/// The build of `file` its switch of [`TITLE_FORMS`] takes: the one without what the switch adds where `on` says it is
-/// off and there is one; else `file`.
+/// The build of `file` its switches of [`TITLE_FORMS`] and [`ASKED_FORMS`] take: the one without what a switch adds,
+/// of the first `on` says is off and there is one for; else `file`.
 fn pick_title_form(file: &File, on: impl Fn(&str) -> bool) -> &File {
-    match &file.title {
-        Some((switch, title)) if !on(switch) => title,
-        _ => file,
-    }
+    file.title.iter().find(|(switch, _)| !on(switch)).map_or(file, |(_, title)| title)
 }
 
-/// The build of `file` the switches of its source take (no source has the guard and one of [`TITLE_FORMS`]).
+/// The build of `file` the switches of its source take (no source has the guard and one of [`TITLE_FORMS`] or
+/// [`ASKED_FORMS`]).
 fn pick_switched_variant(file: &File) -> &File {
-    pick_title_form(pick_guard_variant(file), steady)
+    pick_title_form(pick_guard_variant(file), takes_its_own)
 }
 
 /// Tells the translator which programs have a replacement (`programs`, their hashes): it keeps those
@@ -931,7 +960,7 @@ pub fn open() -> Result<(), String> {
                 );
                 let _ = LEFT_OUT.set(out);
             }
-            for why in without_title_forms(files.values().filter_map(|f| f.title.as_ref()).map(|t| t.0), steady) {
+            for why in without_title_forms(files.values().flat_map(|f| &f.title).map(|t| t.0), steady) {
                 tracing::warn!(folder = %dir.display(), "shader replacements: {why}");
             }
             // They take a table list's word as a slot alone, and their lists through one raw view.
@@ -1296,7 +1325,7 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         with_structure_views = files.values().filter(|f| !f.views.is_empty()).count(),
         with_interface = files.values().filter(|f| f.interface.is_some()).count(),
         with_promoted_bindings = files.values().filter(|f| f.promoted.is_some()).count(),
-        with_a_title_form = files.values().filter(|f| f.title.is_some()).count(),
+        with_a_title_form = files.values().filter(|f| !f.title.is_empty()).count(),
         refused,
         "shader replacements: folder read"
     );
@@ -1430,13 +1459,13 @@ fn attach_variants(made: &Made, files: &mut HashMap<(String, &'static str), File
                     .map(Box::new);
             file.unguarded = Some(Box::new(unguarded));
         }
-        for &(switch, folder) in TITLE_FORMS {
+        for &(switch, folder) in TITLE_FORMS.iter().chain(ASKED_FORMS) {
             let dir = dir.join(folder);
             let Some(mut title) = load_variant(made, &dir.join(&fname), file, folder, refused) else { continue };
             let wide = dir.join("heap-2097152").join(&fname);
             title.wide = load_variant(made, &wide, file, &format!("{folder} wide"), refused).map(Box::new);
             title.od = load_od(made, &dir, &fname, file, &format!("{folder} -Od"), refused);
-            file.title = Some((switch, Box::new(title)));
+            file.title.push((switch, Box::new(title)));
         }
     }
 }
@@ -1655,7 +1684,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         wide: None,
         od: None,
         unguarded: None,
-        title: None,
+        title: Vec::new(),
     };
     Ok(((hash, stage), file))
 }
@@ -2911,7 +2940,7 @@ mod tests {
             let list = [both, plain].map(|hash| name(hash) + "\n").concat();
             std::fs::write(dir.path().join(super::MADE_LIST), list).unwrap();
             let files = super::read(dir.path()).unwrap();
-            assert!(files.values().all(|f| f.title.is_none()), "an older package's are not taken");
+            assert!(files.values().all(|f| f.title.is_empty()), "an older package's are not taken");
             // Which is said, where it is asked for alone.
             let said = super::without_title_forms(std::iter::empty(), off);
             assert!(said.len() == 1 && said[0].contains(switch) && said[0].contains(folder), "{said:?}");
@@ -2971,6 +3000,40 @@ mod tests {
         assert!(super::TITLE_FORMS.iter().all(|(switch, _)| !named(switch).is_empty()));
     }
 
+    /// The reflections' programs that count the places of their words in floats have a build that counts in whole
+    /// numbers, all of them (one that did not would write where no other reads), taken with the option alone.
+    #[test]
+    fn every_program_that_counts_places_has_its_build_in_whole_numbers() {
+        use leonida_shader::emit::raw_reflections::{COUNTING, PROGRAMS, places_whole};
+        let [(switch, folder)] = super::ASKED_FORMS else { panic!("one option") };
+        assert_eq!((*switch, *folder), ("LEONIDA_COUNT_IN_FLOATS", "whole-places"));
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        let source = |hash: u64| std::fs::read_to_string(dir.join(format!("{hash:016x}.compute.hlsl"))).ok();
+        let mut found = 0;
+        for text in COUNTING.into_iter().filter(|hash| !PROGRAMS.contains(hash)).filter_map(source) {
+            let lines: Vec<&str> = text.lines().map(str::trim_end).collect();
+            let at = lines.iter().position(|l| *l == format!("#ifndef {switch}")).expect("a source with the switch");
+            assert_eq!(lines[at + 1..at + 3], [&format!("#define {switch} 1")[..], "#endif"]);
+            let ifs = lines.iter().filter(|l| **l == format!("#if {switch}")).count();
+            assert!((1..=2).contains(&ifs), "{ifs}");
+            assert_eq!(text.matches("= 3u * uint(").count() + text.matches("= min(3u * uint(").count(), 1);
+            // (An Intel card's typed atomics are another build of some of them: never both, as no such card has Ray
+            // Reconstruction.)
+            assert!(!text.contains("LEONIDA_STEADY_") && !text.contains("LEONIDA_HLSL_COMMITTED_GUARD"), "one switch a source");
+            found += 1;
+        }
+        assert_eq!(found, 12);
+        // The materials' masks have a hand-written program, and the option's own translation beside the title's.
+        assert!(source(0xf0c9_1b4d_2578_f5bf).is_some());
+        assert!(!places_whole() && super::takes_its_own(switch) && !super::has_second_way(0xf0c9_1b4d_2578_f5bf));
+        // (No other start goes over its list again for a folder it does not take.)
+        let empty = tempfile::tempdir().unwrap();
+        let before = (super::folder_identity(empty.path()), super::title_identity(empty.path(), |_| false));
+        std::fs::create_dir_all(empty.path().join(folder)).unwrap();
+        std::fs::write(empty.path().join(folder).join("0000000000000001.compute.dxil"), b"another").unwrap();
+        assert_eq!((super::folder_identity(empty.path()), super::title_identity(empty.path(), |_| false)), before);
+    }
+
     /// No replacement takes an atomic of the view heap's from a raw view alone, which an Intel card loses where the title's
     /// view is typed: it goes through `HEAP_ATOMICS`. Three programs' buffers are raw ones in the title (`PSV0`), and
     /// the counts of `rt_counts` are our own root view's.
@@ -3003,6 +3066,8 @@ mod tests {
         assert_eq!(super::without_typed(with.as_bytes()), list.as_bytes());
         assert_eq!(super::without_typed(list.as_bytes()), list.as_bytes());
         assert_eq!(super::without_typed(b"typed-atomics-of-another\n"), b"typed-atomics-of-another\n");
+        // Nor those of an option that is asked for at the start.
+        assert_eq!(super::without_typed(b"a.dxil\nwhole-places/a.dxil\nwhole-places/heap-2097152/a.dxil\n"), b"a.dxil\n");
     }
 
     #[test]

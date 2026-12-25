@@ -133,6 +133,7 @@ pub mod reflect;
 pub mod vignette;
 // option-only: begin
 pub mod postfx;
+pub mod raw_reflections;
 // option-only: end
 mod wave;
 

@@ -24,6 +24,7 @@ mod extra;
 mod file;
 mod fps_panel;
 pub mod highlights;
+mod live;
 mod look;
 mod looks;
 mod menu;
@@ -142,6 +143,7 @@ impl Opt {
             When::Now | When::Reset if !live && self.def.target.in_block() => {
                 When::Start("no hook of the condition of the settings manager's update")
             }
+            When::Now | When::Reset if let Some(why) = live::waits(self.def.target) => When::Start(why),
             When::Reset if matches!(self.def.target, Target::Upscaler | Target::UpscalerScale) && !leonida_gpu::dlss::live() => {
                 When::Start("neither DLSS nor FSR is there, no hook of the title's frame reset, or a change waits for the next start on this card (LEONIDA_UPSCALER_RESET_LATER)")
             }
@@ -465,7 +467,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             let named = s.choices.iter().find(|c| c.text == t).map(|c| c.value);
             named.or_else(|| t.parse::<f64>().ok().filter(|v| (0.25..=1.0).contains(v)))
         }
-        Target::FrameWarp | Target::RayReconstruction | Target::FramePacer => match text.trim().to_ascii_lowercase().as_str() {
+        Target::FrameWarp | Target::RayReconstruction | Target::RawReflections | Target::FramePacer => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
             // (On, by the other rules: `leonida_gpu::frame` reads which.)
@@ -645,6 +647,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FrameWarp => leonida_gpu::framewarp::ask(value == Some(1.0)),
         Target::FrameWarpReach => leonida_gpu::framewarp::ask_reach(value.map(|v| v as f32)),
         Target::RayReconstruction => leonida_gpu::rr::ask(value == Some(1.0)),
+        Target::RawReflections => leonida_gpu::rr::raw::ask(value == Some(1.0)),
         Target::Exposure => leonida_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
         Target::Color(part) => leonida_gpu::color::ask(color_part(part), value),
         Target::HudPlacement => leonida_gpu::hud_layout::ask_placement(value.unwrap_or(0.0)),
@@ -657,15 +660,15 @@ fn ours(target: Target, value: Option<f64>) {
         Target::HdrPaperWhite => leonida_gpu::hdr::ask_paper_white(value.map(|v| v as f32)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::FirstPersonFov => crate::firstperson::set_fov(value),
-        // Taken before the title runs ([`no_vignette`], [`effect_vignettes`], [`no_letterbox`], [`full_reflections`],
-        // [`effects_kept`], [`sharp_at_speed`]).
+        // Asked for before the title runs ([`no_vignette`], [`effect_vignettes`], [`no_letterbox`], [`full_reflections`],
+        // [`sharp_at_speed`]), and taken by their hooks as they change ([`taken_by`]).
         Target::NoVignette
         | Target::EffectVignettes
         | Target::NoLetterbox
         | Target::FullReflections
-        | Target::DepthOfField
-        | Target::HeatHaze
-        | Target::SharpAtSpeed => {}
+        | Target::SharpAtSpeed => live::tell(target, value),
+        // Taken before the title runs ([`effects_kept`]).
+        Target::DepthOfField | Target::HeatHaze => {}
         Target::ReflectionSparkles => leonida_gpu::ask_reflection_sparkles(value.map(|v| v != 0.0)),
         Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
@@ -760,6 +763,7 @@ fn ours_status(target: Target) -> String {
         Target::NeuralLevel => leonida_gpu::dlssnr::level_status(),
         Target::FrameWarp => leonida_gpu::framewarp::status(),
         Target::RayReconstruction => leonida_gpu::rr::status(),
+        Target::RawReflections => leonida_gpu::rr::raw::status(),
         Target::Exposure => leonida_gpu::planes::exposure_status(),
         Target::Color(_) => leonida_gpu::color::status(),
         Target::HudPlacement | Target::HudScale => String::new(),
@@ -805,6 +809,19 @@ fn hdr_note(key: &str) -> String {
 }
 
 pub use extra::{set_by_menu, shader_heap_is};
+pub use live::{VARIABLES, advice_by, follows, taken_by};
+
+/// Whether F1 may change the option of `target` while the title runs: no variable fixes it, and
+/// `LEONIDA_LIVE_SETTINGS` is not off. For what has to be put in the title's code before it runs ([`taken_by`]).
+pub fn changes(target: Target) -> bool {
+    leonida_core::live::on()
+        && state().as_ref().is_some_and(|s| s.opts.iter().any(|o| o.def.target == target && o.env.is_none()))
+}
+
+/// NVIDIA's shader heap as it was read at the start ([`shader_heap_is`]).
+pub fn shader_heap() -> Option<Option<u32>> {
+    extra::heap()
+}
 
 /// The menu's own file beside the settings file (`menu::menu_file`).
 fn menu_path(settings: &Path) -> PathBuf {
@@ -970,10 +987,23 @@ pub fn full_reflections() -> bool {
     guard.as_ref().is_some_and(|s| on_in(&s.opts, Target::FullReflections))
 }
 
+/// Whether this run is to give its reflections to Ray Reconstruction as their rays gave them (the `raw_reflections`
+/// option, `LEONIDA_RR_RAW_REFLECTIONS`, with `dlss_rr` on), as asked at the start: what the shaders are made ready for.
+/// Later changes go to `leonida_gpu::rr::raw::ask`.
+pub fn raw_reflections() -> bool {
+    let guard = state();
+    guard.as_ref().is_some_and(|s| on_in(&s.opts, Target::RawReflections) && on_in(&s.opts, Target::RayReconstruction))
+}
+
 /// Whether this PC's card has more than 8 GB of its own (they report a little less or more than their name): where
 /// finer textures at speed have room.
 fn large_card() -> bool {
     recommend::hardware().vram_mb > SMALL_CARD_MB
+}
+
+/// Whether the option of finer textures at speed may be changed in play on this PC: the menu has it on a large card alone.
+pub fn sharp_at_speed_changes() -> bool {
+    changes(Target::SharpAtSpeed) && large_card()
 }
 
 /// 8.5 GiB, in MiB, as the reads' workers count a small card (`crate::modules::dstorage`).
@@ -1613,6 +1643,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FrameWarp
             | Target::FrameWarpReach
             | Target::RayReconstruction
+            | Target::RawReflections
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
@@ -1689,6 +1720,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FrameWarp
             | Target::FrameWarpReach
             | Target::RayReconstruction
+            | Target::RawReflections
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
@@ -2574,7 +2606,36 @@ mod tests {
             assert!(!on_in(&env_off, target), "{variable}=0 over the file's on");
             let no = SETTINGS.iter().find(|s| s.key == key).expect("the option");
             assert_eq!((no.env, no.target.layer_default(), no.target.in_block()), (Some(variable), Some("off"), false));
-            assert!(matches!(no.when, leonida_game::settings::When::Start(_)), "applied before the title runs");
+        }
+    }
+
+    /// An option whose hooks are not in the title (another build, the switch off) waits for the next start, as the menu
+    /// says then; one that is taken changes at once, and what takes it is told the value.
+    #[test]
+    fn an_option_changes_in_play_only_where_something_takes_it() {
+        use super::When;
+        use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+        static TOLD: AtomicU32 = AtomicU32::new(0);
+        let when = |key: &str| {
+            let opts = options();
+            opts[at(&opts, key)].when(true)
+        };
+        for key in ["effect_vignettes", "no_letterbox", "sharp_at_speed", "full_reflections"] {
+            assert!(matches!(when(key), When::Start(_)), "{key}: nothing of the title is there");
+        }
+        super::taken_by(Target::NoVignette, |value| {
+            TOLD.store(value.map_or(9, |v| v as u32), Relaxed);
+        });
+        assert_eq!(when("no_vignette"), When::Now);
+        for (value, told) in [(Some(1.0), 1), (Some(0.0), 0), (None, 9)] {
+            super::ours(Target::NoVignette, value);
+            assert_eq!(TOLD.load(Relaxed), told, "{value:?}");
+        }
+        // The samplers are the layer's own to make again.
+        assert_eq!((when("texture_sharpness"), when("anisotropic_16")), (When::Now, When::Now));
+        // Made once, as the title starts: these say so whatever is there.
+        for key in ["resolution", "hdr", "depth_of_field", "heat_haze", PICTURE_PRESET, "nvapi_cvv"] {
+            assert!(matches!(when(key), When::Start(_)), "{key}");
         }
     }
 

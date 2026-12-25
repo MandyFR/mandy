@@ -2963,11 +2963,12 @@ const HOOKS: &[Hooks] = &[Hooks {
     no_vignette: Some(NoVignette {
         skips: [
             // cmp byte [rip+...], 1; jne +27h; lea rcx, [profiles]; mov edx, joaat("spotmeter_aiming").
-            ProfileSkip { jne: 0x49_6AB6, rel8: 0x27, hash_at: 0x49_6AC0, hash: 0x1791_BD90 },
+            ProfileSkip { jne: 0x49_6AB6, rel8: 0x27, hash_at: 0x49_6AC0, hash: 0x1791_BD90, blend: 0x49_6ADA },
             // test cl, 1; jne +43h; mov ecx, ...; xor edx, edx; call ...; test al, al; mov eax, ...;
             // mov edx, joaat("spotmeter_fast").
-            ProfileSkip { jne: 0x49_6B51, rel8: 0x43, hash_at: 0x49_6B67, hash: 0xF2B6_FE6C },
+            ProfileSkip { jne: 0x49_6B51, rel8: 0x43, hash_at: 0x49_6B67, hash: 0xF2B6_FE6C, blend: 0x49_6B8B },
         ],
+        blend: 0x52A_9890,
     }),
     picture_values: Some(PictureValues {
         build_call: 0x162_DDA4,
@@ -3074,17 +3075,21 @@ const HOOKS: &[Hooks] = &[Hooks {
 /// `joaat` of its lower-case name: one for each camera state that is on,
 /// the default last. `spotmeter_aiming` and `spotmeter_fast` bring the
 /// vignette and move the spot the exposure is metered on. Each one's lookup
-/// and blend sits behind a short `jne` that is taken when its state is off;
-/// made a `jmp` with the same displacement, the block is never entered and
-/// the other profiles stay as they are. The composite's own vignette, drawn
+/// and blend sits behind a short `jne` that is taken when its state is off, and
+/// ends with the blend: the profile looked up, its weight and a -1. With that one
+/// call left out nothing of the profile reaches the picture, and the other
+/// profiles stay as they are. The composite's own vignette, drawn
 /// by a shader, is not this and is not changed.
 #[derive(Debug, Clone, Copy)]
 pub struct NoVignette {
     /// The aiming profile's block, then the fast one's.
     pub skips: [ProfileSkip; 2],
+    /// Offset in the image of the function that blends a profile in:
+    /// `fn(profile, weight: f32, -1)`, whose result is not read.
+    pub blend: usize,
 }
 
-/// One exposure profile's block skipped by [`NoVignette`].
+/// One exposure profile's block, left out by [`NoVignette`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProfileSkip {
     /// Offset in the image of the `jne rel8` over the block.
@@ -3096,6 +3101,8 @@ pub struct ProfileSkip {
     pub hash_at: usize,
     /// `joaat` of the profile's lower-case name.
     pub hash: u32,
+    /// Offset in the image of the block's call of [`NoVignette::blend`].
+    pub blend: usize,
 }
 
 impl ProfileSkip {
@@ -3104,9 +3111,10 @@ impl ProfileSkip {
         [0x75, self.rel8]
     }
 
-    /// The two bytes that skip the block: `jmp rel8`.
-    pub const fn skipped(&self) -> [u8; 2] {
-        [0xEB, self.rel8]
+    /// The block's call of the blend at `blend`.
+    pub const fn call(&self, blend: usize) -> [u8; 5] {
+        let [a, b, c, d] = ((blend as i64 - self.blend as i64 - 5) as i32).to_le_bytes();
+        [0xE8, a, b, c, d]
     }
 }
 
@@ -3124,6 +3132,10 @@ impl NoVignette {
             let hash = read(s.hash_at, 4);
             if hash != s.hash.to_le_bytes() {
                 return Some(format!("title+{:#x} is {hash:02x?}, not the profile hash {:#010x}", s.hash_at, s.hash));
+            }
+            let call = read(s.blend, 5);
+            if call != s.call(self.blend) {
+                return Some(format!("title+{:#x} is {call:02x?}, not the call of title+{:#x}", s.blend, self.blend));
             }
         }
         None
@@ -3478,11 +3490,11 @@ mod tests {
         h.wrapping_add(h << 15)
     }
 
-    /// The two skipped blocks are the aiming and the fast profiles, by
-    /// their names' hashes; each jump goes forward past the hash it skips;
-    /// the patch only turns `jne` into `jmp`.
+    /// The two blocks are the aiming and the fast profiles, by their names'
+    /// hashes; each jump goes forward past the hash, and past the call of the
+    /// blend that ends the block.
     #[test]
-    fn the_vignette_skips_jump_over_the_two_named_profiles() {
+    fn the_vignette_s_blocks_are_the_two_named_profiles_and_end_with_the_blend() {
         assert_eq!(joaat("a"), 0xCA2E_9442);
         let p = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
             .and_then(|h| h.no_vignette)
@@ -3492,8 +3504,13 @@ mod tests {
             assert!(s.rel8 < 0x80, "{name}: a jump forward");
             assert!(s.jne + 2 + usize::from(s.rel8) >= s.hash_at + 4, "{name}: past the profile's lookup");
             assert!(s.hash_at > s.jne, "{name}");
-            assert_eq!((s.stock()[0], s.skipped()[0], s.stock()[1]), (0x75, 0xEB, s.skipped()[1]));
+            assert!(s.blend >= s.hash_at + 4, "{name}: once it is looked up");
+            // (Behind it the block may read again what it kept, before the jump's end.)
+            assert!(s.blend + 5 <= s.jne + 2 + usize::from(s.rel8), "{name}: inside the block");
         }
+        let there = p.skips[0].call(p.blend);
+        let to = i32::from_le_bytes([there[1], there[2], there[3], there[4]]);
+        assert_eq!((there[0], p.skips[0].blend as i64 + 5 + i64::from(to)), (0xE8, p.blend as i64));
     }
 
     /// A made-up code image with both places as the table says is
@@ -3507,6 +3524,7 @@ mod tests {
         for s in &p.skips {
             code[s.jne..s.jne + 2].copy_from_slice(&s.stock());
             code[s.hash_at..s.hash_at + 4].copy_from_slice(&s.hash.to_le_bytes());
+            code[s.blend..s.blend + 5].copy_from_slice(&s.call(p.blend));
         }
         let read = |code: &[u8]| {
             let code = code.to_vec();
@@ -3514,14 +3532,14 @@ mod tests {
         };
         assert_eq!(p.mismatch(read(&code)), None);
         for s in &p.skips {
-            for at in [s.jne, s.jne + 1, s.hash_at, s.hash_at + 3] {
+            for at in [s.jne, s.jne + 1, s.hash_at, s.hash_at + 3, s.blend, s.blend + 1, s.blend + 4] {
                 let mut other = code.clone();
                 other[at] ^= 0x01;
                 assert!(p.mismatch(read(&other)).is_some(), "title+{at:#x}");
             }
-            // Already skipped (a second run in the same process) is not the stock code either.
+            // Already another's (a second run in the same process) is not the stock code either.
             let mut done = code.clone();
-            done[s.jne] = 0xEB;
+            done[s.blend..s.blend + 5].copy_from_slice(&s.call(0x1000));
             assert!(p.mismatch(read(&done)).is_some());
         }
     }

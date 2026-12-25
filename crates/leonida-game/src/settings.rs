@@ -128,6 +128,8 @@ pub enum Target {
     /// DLSS Ray Reconstruction in place of DLSS Super Resolution
     /// (`leonida_gpu::rr`): 0 off, 1 on.
     RayReconstruction,
+    /// The title's reflections given to it as their rays gave them (`leonida_gpu::rr::raw`): 0 off, 1 on.
+    RawReflections,
     /// Live exposure brightness offset in EV (`leonida_gpu::planes`): -2.0 to +2.0.
     Exposure,
     /// One of the colour filters on the finished picture
@@ -162,16 +164,16 @@ pub enum Target {
     FirstPersonFov,
     /// The dark corners the title adds while aiming and at speed
     /// (`apps/leonida` `hooks.rs` `no_vignette`): 0 kept, 1 left out.
-    /// Applied once, before the title runs.
+    /// Asked at each frame.
     NoVignette,
     /// The vignettes the title's effects ask for, with [`Target::NoVignette`] on (`apps/leonida` `dark_edges.rs`):
     /// 0 left out with the others, 1 kept. Applied once, before the title runs.
     EffectVignettes,
     /// The black bars of the title's cutscenes (`apps/leonida` `hooks.rs` `no_letterbox`): 0 kept,
-    /// 1 left out. Applied once, before the title runs.
+    /// 1 left out. Asked at each frame.
     NoLetterbox,
     /// The ray-traced reflections on the full grid at every quality level, as the title's Ultra has them
-    /// (`apps/leonida` `gi_levels.rs`): 0 the level's own, 1 the full grid. Applied once, before the title runs.
+    /// (`apps/leonida` `gi_levels.rs`): 0 the level's own, 1 the full grid. Applied at the title's frame reset.
     FullReflections,
     /// The points that flash in reflections bounded by what the pixel had before, ahead of DLSS
     /// (`leonida_gpu::ask_reflection_sparkles`): 0 as they come, 1 bounded.
@@ -189,12 +191,12 @@ pub enum Target {
     /// (`leonida_gpu::overlay::advisor`): 0 never, 1 a problem that lasts, 2 at all times.
     PerfAlerts,
     /// The title's limit on how fine a texture is loaded while the player drives fast (`apps/leonida`
-    /// `stream_speed.rs`): 0 kept, 1 let go while the card has room, 2 let go. Applied once, before the title runs.
+    /// `stream_speed.rs`): 0 kept, 1 let go while the card has room, 2 let go. Asked for each texture.
     SharpAtSpeed,
     /// The title's bias for its upscaler, which makes its textures as fine as the picture calls for
-    /// (`leonida_gpu::ask_texture_sharpness`): 0 left out, 1 softened, 2 whole. Read with the title's first sampler.
+    /// (`leonida_gpu::ask_texture_sharpness`): 0 left out, 1 softened, 2 whole. Its samplers are made again as it changes.
     TextureSharpness,
-    /// The title's anisotropic samplers at 16 to 1 (`leonida_gpu::ask_aniso_16`): 0 its own ratio, 1 16. Read as
+    /// The title's anisotropic samplers at 16 to 1 (`leonida_gpu::ask_aniso_16`): 0 its own ratio, 1 16. As
     /// [`Target::TextureSharpness`].
     Anisotropic16,
     /// The trainer menu (`leonida-menu`, F4): 0 off, 1 on. Off, F4 opens
@@ -230,7 +232,7 @@ impl Target {
             Target::NeuralAutoMask => Some("off"),
             Target::FrameWarp => Some("off"),
             Target::FrameWarpReach => Some("1.9"),
-            Target::RayReconstruction => Some("off"),
+            Target::RayReconstruction | Target::RawReflections => Some("off"),
             Target::Exposure => Some("0.0 EV"),
             Target::Color(Color::Saturation | Color::Contrast) => Some("1.0"),
             Target::Color(Color::Warmth) => Some("0.0"),
@@ -290,6 +292,7 @@ impl Target {
             | Target::FrameWarp
             | Target::FrameWarpReach
             | Target::RayReconstruction
+            | Target::RawReflections
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
@@ -926,6 +929,16 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LEONIDA_DLSS_RR"),
     },
     Setting {
+        key: "raw_reflections",
+        page: Page::Picture,
+        label: "Raw reflections",
+        about: "While DLSS Ray Reconstruction runs, the game sends a ray for every pixel that shows a reflection, leaves its own filters out, and Ray Reconstruction alone cleans the reflections: sharper ones on water, glass, wet ground and paint. Experimental. Does nothing without Ray Reconstruction. Costs frames a second and some of the card's memory. The game makes its reflections again when it changes: the picture stops for about a second. Game build 1.0.2.1 only.",
+        target: Target::RawReflections,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LEONIDA_RR_RAW_REFLECTIONS"),
+    },
+    Setting {
         key: "frame_warp",
         page: Page::Picture,
         label: "Frame Warp (Reflex 2)",
@@ -1332,14 +1345,15 @@ pub const SETTINGS: &[Setting] = &[
         key: "no_vignette",
         page: Page::Picture,
         label: "No vignette",
-        // `apps/leonida` `hooks.rs` `no_vignette`: two jumps of the title's
-        // exposure profile blend made unconditional, before the title runs, and
-        // the composite's vignette out of its translation (`leonida-shader`
-        // `emit/vignette.rs`).
-        about: "Takes away the dark edges of the picture: the faint vignette always there, the darker top, bottom and sides of some hours, and what the game adds while you aim and when you go fast (the brightness no longer shifts then either; all but the first need game build 1.0.2.1). Takes effect at the next start.",
+        // `apps/leonida` `hooks.rs` `no_vignette`: two of the title's exposure
+        // profiles not blended in, and the shades' values made to do nothing as
+        // it makes its settings from them (`dark_edges.rs`), asked each frame;
+        // where that cannot be placed, the composite's vignette is left out of its
+        // translation (`leonida-shader` `emit/vignette.rs`), at the next start then.
+        about: "Takes away the dark edges of the picture: the faint vignette always there, the darker top, bottom and sides of some hours, and what the game adds while you aim and when you go fast (the brightness no longer shifts then either; all but the first need game build 1.0.2.1).",
         target: Target::NoVignette,
         choices: SWITCH,
-        when: When::Start("the game's code is changed once, before it runs"),
+        when: When::Now,
         env: Some("LEONIDA_NO_VIGNETTE"),
     },
     Setting {
@@ -1347,31 +1361,31 @@ pub const SETTINGS: &[Setting] = &[
         page: Page::Picture,
         label: "Keep the vignettes of effects",
         // `apps/leonida` `dark_edges.rs`: the entries of the title's two tables of vignettes asked for, which its
-        // screen effects fill, are left alone.
-        about: "With No vignette on, leaves the dark edges the game's own passing screen effects ask for. Off, the default: they go with the others. Takes effect at the next start. Game build 1.0.2.1 only.",
+        // screen effects fill, are left alone; asked each frame.
+        about: "With No vignette on, leaves the dark edges the game's own passing screen effects ask for. Off, the default: they go with the others. Game build 1.0.2.1 only.",
         target: Target::EffectVignettes,
         choices: SWITCH,
-        when: When::Start("the game's code is changed once, before it runs"),
+        when: When::Now,
         env: Some("LEONIDA_EFFECT_VIGNETTES"),
     },
     Setting {
         key: "no_letterbox",
         page: Page::Picture,
         label: "Cutscenes without black bars",
-        about: "Leaves out the black bars the game draws above and below its cutscenes. They were framed with the bars: things meant to stay unseen can show at the edges. Off by default. Takes effect at the next start. Game build 1.0.2.1 only.",
+        about: "Leaves out the black bars the game draws above and below its cutscenes. They were framed with the bars: things meant to stay unseen can show at the edges. Off by default. Game build 1.0.2.1 only.",
         target: Target::NoLetterbox,
         choices: SWITCH,
-        when: When::Start("the game's code is changed once, before it runs"),
+        when: When::Now,
         env: Some("LEONIDA_NO_LETTERBOX"),
     },
     Setting {
         key: "full_reflections",
         page: Page::Picture,
         label: "Reflections in full detail",
-        about: "Ray-traced reflections on water, glass, wet ground and paint are traced on the full grid at every quality level of the global illumination, as the game does at Ultra alone. Costs frames a second. Off by default. Takes effect at the next start. Game build 1.0.2.1 only.",
+        about: "Ray-traced reflections on water, glass, wet ground and paint are traced on the full grid at every quality level of the global illumination, as the game does at Ultra alone. Costs frames a second. Off by default. Game build 1.0.2.1 only.",
         target: Target::FullReflections,
         choices: SWITCH,
-        when: When::Start("the game's table of quality levels is changed once, before it runs"),
+        when: When::Reset,
         env: Some("LEONIDA_FULL_REFLECTIONS"),
     },
     Setting {
@@ -1440,30 +1454,30 @@ pub const SETTINGS: &[Setting] = &[
         key: "sharp_at_speed",
         page: Page::Picture,
         label: "Sharp textures at high speed",
-        about: "While you drive fast the game loads its textures coarser than it wants them. Auto: that is let go while the card's memory and the reads have room. Always: at all times. Off, the default: the game's own. Takes memory of the card: offered on a card of more than 8 GB alone, and left aside on another. Takes effect at the next start. Game build 1.0.2.1 only.",
+        about: "While you drive fast the game loads its textures coarser than it wants them. Auto: that is let go while the card's memory and the reads have room. Always: at all times. Off, the default: the game's own. Takes memory of the card: offered on a card of more than 8 GB alone, and left aside on another. Game build 1.0.2.1 only.",
         target: Target::SharpAtSpeed,
         choices: &[c("off", 0.0), c("auto", 1.0), c("always", 2.0)],
-        when: When::Start("the game's code is changed once, before it runs"),
+        when: When::Now,
         env: Some("LEONIDA_SHARP_AT_SPEED"),
     },
     Setting {
         key: "texture_sharpness",
         page: Page::Picture,
         label: "Texture sharpness",
-        about: "How fine the game's textures are drawn while DLSS or FSR scales the picture up. Soft, the default: as fine as the output calls for. Full: one level finer still, as the game asks its own upscaler, which can make lit roads sparkle at night. Off: as fine as the smaller picture. Taken into account at the next start.",
+        about: "How fine the game's textures are drawn while DLSS or FSR scales the picture up. Soft, the default: as fine as the output calls for. Full: one level finer still, as the game asks its own upscaler, which can make lit roads sparkle at night. Off: as fine as the smaller picture.",
         target: Target::TextureSharpness,
         choices: TEXTURE_SHARPNESS,
-        when: When::Start("the game's samplers are made once, at its start"),
+        when: When::Now,
         env: Some("LEONIDA_SECONDARY_MIP_BIAS"),
     },
     Setting {
         key: "anisotropic_16",
         page: Page::Picture,
         label: "16x anisotropic filtering",
-        about: "Keeps roads, floors and walls sharp far away and at a low angle, for a little of the card's time. On by default. Taken into account at the next start.",
+        about: "Keeps roads, floors and walls sharp far away and at a low angle, for a little of the card's time. On by default.",
         target: Target::Anisotropic16,
         choices: SWITCH,
-        when: When::Start("the game's samplers are made once, at its start"),
+        when: When::Now,
         env: Some("LEONIDA_ANISO_16"),
     },
     Setting {

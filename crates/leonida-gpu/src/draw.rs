@@ -3440,6 +3440,9 @@ fn vertices_fit(first: u32, count: u32, stride: u64, size: u64) -> bool {
     }
 }
 
+/// The render targets a list sets at once at most (D3D12's own limit).
+pub(crate) const TARGETS_MOST: usize = 8;
+
 fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
     let slot = slot as usize;
     if roots.len() <= slot {
@@ -4011,7 +4014,35 @@ impl State {
         if crate::host::host().is_none() {
             return;
         }
-        let unchanged = self.targets_unchanged(list, handles, depth);
+        let mut few = [None; TARGETS_MOST];
+        let more: Vec<Option<crate::descriptor::RtvRecord>>;
+        let views = match few.get_mut(..handles.len()) {
+            Some(few) => {
+                few.iter_mut().zip(handles).for_each(|(view, &h)| *view = crate::descriptor::rtv_record(h));
+                &*few
+            }
+            None => {
+                more = handles.iter().map(|&h| crate::descriptor::rtv_record(h)).collect();
+                &more
+            }
+        };
+        self.set_viewed_targets(list, handles, views, depth, crate::descriptor::dsv_record(depth));
+    }
+
+    /// [`State::set_targets`] of handles whose views were read before: `views`
+    /// has the view at each handle, `depth_view` the one at `depth`.
+    pub(crate) fn set_viewed_targets(
+        &mut self,
+        list: &HostList,
+        handles: &[u64],
+        views: &[Option<crate::descriptor::RtvRecord>],
+        depth: u64,
+        depth_view: Option<crate::descriptor::RtvRecord>,
+    ) {
+        if crate::host::host().is_none() {
+            return;
+        }
+        let unchanged = self.targets_unchanged(list, views, depth_view.as_ref());
         self.target_handles.clear();
         self.target_handles.extend_from_slice(handles);
         self.depth_handle = depth;
@@ -4034,16 +4065,16 @@ impl State {
         }
         self.targets_set = true;
         self.target_views.clear();
-        for &h in handles {
-            match crate::descriptor::rtv_record(h) {
-                Some(record) => self.target_views.push(record),
+        for (h, view) in handles.iter().zip(views) {
+            match view {
+                Some(record) => self.target_views.push(*record),
                 None => once!(
                     handle = format_args!("{h:#x}"),
                     "render target: no recorded view"
                 ),
             }
         }
-        self.depth_view = crate::descriptor::dsv_record(depth);
+        self.depth_view = depth_view;
         if self.depth_view.is_some_and(|record| crate::resource::depth_and_unordered(record.resource)) {
             crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
         }
@@ -4056,21 +4087,22 @@ impl State {
     /// state keeps of the targets stands (the handles too: the views they
     /// name are the same). Not with DLSS Ray Reconstruction's watch of the
     /// G-buffer, which sees every set.
-    fn targets_unchanged(&mut self, list: &HostList, handles: &[u64], depth: u64) -> bool {
-        const MOST: usize = 8;
-        if !omdedup::on() || !self.targets_set || handles.len() > MOST || crate::rr::gbuffer::watching() {
+    fn targets_unchanged(
+        &mut self,
+        list: &HostList,
+        named: &[Option<crate::descriptor::RtvRecord>],
+        depth_view: Option<&crate::descriptor::RtvRecord>,
+    ) -> bool {
+        if !omdedup::on() || !self.targets_set || named.len() > TARGETS_MOST || crate::rr::gbuffer::watching() {
             return false;
         }
-        let mut views = [None; MOST];
+        let mut views = [None; TARGETS_MOST];
         let mut n = 0;
-        for &h in handles {
-            if let Some(record) = crate::descriptor::rtv_record(h) {
-                views[n] = Some(record);
-                n += 1;
-            }
+        for view in named.iter().filter(|view| view.is_some()) {
+            views[n] = *view;
+            n += 1;
         }
         let views = &views[..n];
-        let depth_view = crate::descriptor::dsv_record(depth);
         let host_of = |record: &crate::descriptor::RtvRecord| {
             crate::resource::host_resource(record.resource).map_or(0, |t| t.as_raw() as usize)
         };
@@ -4081,9 +4113,9 @@ impl State {
             &self.target_views,
             self.depth_view.as_ref(),
             views,
-            depth_view.as_ref(),
+            depth_view,
             views.iter().map(|v| v.as_ref().map_or(0, host_of)),
-            depth_view.as_ref().map_or(0, host_of),
+            depth_view.map_or(0, host_of),
         )
     }
 
@@ -4574,6 +4606,38 @@ impl State {
         crate::rr::water::keep(list, bound.map(|(surface, depth)| [surface, depth]));
     }
 
+    /// In a frame whose reflections go raw (`crate::rr::raw::live`), behind a dispatch of compute
+    /// pipeline `p` (by `count`, if the title's goes by one): where it is one of the programs that gather
+    /// the title's reflections over time, their samples are written over what it gathered.
+    #[cold]
+    fn raw_reflections(&mut self, list: &HostList, p: &HostPipeline, count: crate::rr::raw::Count<'_>) {
+        use crate::rr::raw;
+        let Some(layer) = p.stages.first().and_then(|s| raw::Layer::of(&s.shader.hash)) else { return };
+        let frame = self.constants_on_card(list, raw::FRAME);
+        let exposures = (layer == raw::Layer::Scene).then(|| self.constants_on_card(list, raw::EXPOSURES)).flatten();
+        // (Memory the title placed is followed where a texture the host writes lies there.)
+        let view = |place| self.rr_view(place).map(|view| crate::descriptor::host::placed_texture(&view).unwrap_or(view));
+        raw::gathered(list, layer, &view, &raw::Numbers { frame, exposures }, count);
+        self.after_foreign(list);
+    }
+
+    /// Where the card reads the first `len` bytes of the constants the title's compute tables have at
+    /// `place`, as a program that is bound with them does ([`table_constants`]): the buffer, and the byte
+    /// there. None for no such view.
+    fn constants_on_card(&mut self, list: &HostList, (place, len): ((usize, u64), u32)) -> Option<(ID3D12Resource, u64)> {
+        let Some(View::Constant(address, size)) = self.rr_view(place) else { return None };
+        if address == 0 || size < len || self.heaps[0] == 0 {
+            return None;
+        }
+        let host = crate::descriptor::heap(self.heaps[0] as This).host()?;
+        // (Outside a bind: `HostList::card_constants_at`.)
+        list.owe_card_copy_wait();
+        match table_constants(list, host, &mut self.memo, &mut self.constants_once, address, len)? {
+            Constants::At(buffer, offset) => Some((buffer, offset)),
+            Constants::InHeap(units) => crate::heapfeed::card_buffer().map(|(buffer, ..)| (buffer, u64::from(units) * 16)),
+        }
+    }
+
     /// The view `dwords` dwords into the title's compute root table `slot`, for ray
     /// reconstruction's guides: only of a record that lies in a bound heap.
     fn rr_view(&self, (slot, dwords): (usize, u64)) -> Option<View> {
@@ -4922,11 +4986,15 @@ impl State {
         });
         // A program of the shadows whose chain goes raw runs its raw pipeline, made under the same
         // root signature (`crate::raw_shadows`).
-        let raw = if compute && crate::raw_shadows::armed() {
+        let mut raw = if compute && crate::raw_shadows::armed() {
             self.raw_chains.bind_pipeline(p)
         } else {
             crate::raw_shadows::Bound::default()
         };
+        // So does one of the reflections' that go raw (`crate::rr::raw`).
+        if compute && crate::rr::raw::armed() && raw.pso.is_none() {
+            raw.pso = crate::rr::raw::program(p);
+        }
         let pso = raw.pso.as_ref().map_or(&p.pso, |made| &made.0);
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
@@ -6236,8 +6304,9 @@ impl State {
             list.first_use_end(false);
             return;
         }
-        // One relaxed load without `LEONIDA_RR_HIT_DISTANCE` and ray reconstruction.
-        if crate::rr::hit::armed() {
+        // One relaxed load without `LEONIDA_RR_HIT_DISTANCE` and ray reconstruction. (Raw reflections
+        // leave the distances themselves, behind the dispatch.)
+        if crate::rr::hit::armed() && !crate::rr::raw::live() {
             self.observe_rr_hit(list, p);
         }
         if crate::rr::water::armed() {
@@ -6301,6 +6370,9 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
         crate::counts::add(crate::counts::Of::Dispatched);
+        if crate::rr::raw::live() {
+            self.raw_reflections(list, p, None);
+        }
     }
 
     /// Ahead of a direct dispatch of `groups` thread groups of `p`, its tables bound, with copies into depth
@@ -9565,7 +9637,7 @@ impl State {
             why("prepare failed");
             return false;
         }
-        if kind == DISPATCH && crate::rr::hit::armed() {
+        if kind == DISPATCH && crate::rr::hit::armed() && !crate::rr::raw::live() {
             self.observe_rr_hit(list, p);
         }
         if kind == DISPATCH && crate::rr::water::armed() {
@@ -9643,6 +9715,9 @@ impl State {
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
             crate::counts::add(crate::counts::Of::Dispatched);
+            if crate::rr::raw::live() {
+                self.raw_reflections(list, p, counter.as_ref().map(|(buffer, at)| (&**buffer, *at)));
+            }
         } else {
             crate::counts::add(crate::counts::Of::Drawn);
         }
@@ -9802,6 +9877,11 @@ impl<T> Signatures<T> {
             }
         }
     }
+}
+
+/// The signature of a dispatch by a buffer that holds one.
+pub(crate) fn dispatch_signature() -> Option<&'static ID3D12CommandSignature> {
+    host_signature(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH.0 as u32, size_of::<[u32; 3]>() as u32)
 }
 
 fn host_signature_made(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {

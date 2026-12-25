@@ -1402,8 +1402,9 @@ mod tests {
         assert!(!core.is_empty());
         // option-only: begin
         // (and the options' own file, `emit::postfx`, in the key of what it changes alone)
-        assert_eq!(scoped.len(), 9);
-        assert!(!core.contains(&scoped[8]) && !aux.contains(&scoped[8]));
+        // (and the reflections' second translation, `emit::raw_reflections`, likewise)
+        assert_eq!(scoped.len(), 12);
+        assert!(scoped[8..].iter().all(|s| !core.contains(s) && !aux.contains(s)));
         let scoped = &scoped[..8];
         // option-only: end
         assert_eq!(scoped.len(), 8);

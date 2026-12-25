@@ -42,6 +42,7 @@ mod out;
 mod phasesample;
 mod phone_exposure;
 mod pool_take;
+mod raw_reflections;
 mod player;
 mod pieces;
 #[cfg(windows)]
@@ -475,6 +476,7 @@ fn main() -> Result<()> {
             let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
             if let Some(host) = host {
                 advisor::check(heap);
+                advisor::again_from_the_menu();
                 mods::load_all(host);
             }
             #[cfg(windows)]

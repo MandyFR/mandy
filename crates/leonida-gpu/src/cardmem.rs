@@ -129,6 +129,24 @@ pub fn ask(budget: Option<u64>) {
     }
 }
 
+/// The budget asked for, by the launch or by the menu since ([`change`]), in bytes; 0: none.
+pub(crate) fn asked() -> u64 {
+    ASKED.load(Relaxed)
+}
+
+/// The menu's budget of the card while the title runs, in bytes (none: the system's): the next frame's figures go by
+/// it, and with them all that places memory or gives it back, and a small card's own streaming budget.
+pub fn change(budget: Option<u64>) {
+    ask(budget);
+    crate::pager::card_budget_changed();
+}
+
+/// Whether [`change`] is all there is to it in this run. On a card of 10 GB or more the budget of the start also
+/// chooses how the title's pool of targets is laid out ([`share_pool`]), which is for good: a change waits there.
+pub fn change_follows() -> bool {
+    tight_budget()
+}
+
 /// The card's memory as the layer goes by it, in bytes.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Figures {

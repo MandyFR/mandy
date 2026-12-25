@@ -3,6 +3,7 @@
 //! * [`config`]: where the user's files live (never inside the repository).
 //! * [`policy`]: the runtime half of rule #1, refusing to write
 //!   game-derived data into the source tree.
+//! * [`live`]: variables the settings menu changes while the title runs.
 //! * [`logging`]: one tracing setup for all binaries.
 //! * [`runinfo`]: facts about the run that the log's summaries repeat.
 //! * [`title_code`]: the title's code compared without keeping its bytes.
@@ -10,6 +11,7 @@
 
 pub mod config;
 pub mod i18n;
+pub mod live;
 pub mod logging;
 pub mod pad;
 pub mod policy;
