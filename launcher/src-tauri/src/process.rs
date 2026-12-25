@@ -69,6 +69,8 @@ struct Status {
     removed: Option<String>,
     /// It crashed in the shader compiler of NVIDIA's driver.
     nvidia_compiler: bool,
+    /// PLAY only: DLSS's frame generation was on and made no picture in all this game ([`generated_none`]).
+    generated_none: bool,
 }
 
 /// The cause of a failed run, as a code the interface words itself (the English message stays in `message`).
@@ -946,6 +948,21 @@ fn unmade(text: &str) -> Option<Unmade> {
     }
 }
 
+/// What a line of the game says of DLSS's frame generation: true, that it was on for hundreds of frames in front of the
+/// player and made none (it is not said with the window behind another, nor with OptiScaler, which makes them itself);
+/// false, that it made some, or that another generator took over (crates/leonida-gpu/src/slfg.rs and slfg/choice.rs).
+/// It goes by what was measured: many a card whose maker does not offer it makes them with MFG Unlocker.
+fn generated_none(text: &str) -> Option<bool> {
+    if text.contains("DLSS Frame Generation is on, but no generated frame was shown") {
+        return Some(true);
+    }
+    if text.contains("DLSS frame generation goes through leonida's own path") {
+        return Some(false);
+    }
+    let made = text.split_once("frames shown by DLSS-G of which ")?.1.split(' ').next()?.parse::<u64>().ok()?;
+    (made > 0).then_some(false)
+}
+
 /// What such a note gives as its reason, between its parentheses: "… precompile failed (<why>); the next start …". The
 /// reason may have some of its own.
 fn unmade_why(text: &str) -> Option<&str> {
@@ -1320,6 +1337,8 @@ struct Taken {
     unmade: Option<Unmade>,
     /// PLAY only: how much of the card's memory this game takes, for the record.
     memory: Option<video_memory::Watch>,
+    /// Generated frames were shown in this game: it is no longer one that made none.
+    generated: bool,
 }
 
 impl Taken {
@@ -1337,6 +1356,7 @@ impl Taken {
             precompile: Precompile::default(),
             unmade: None,
             memory: None,
+            generated: false,
         }
     }
 
@@ -1407,6 +1427,10 @@ impl Taken {
         if let Some(how) = unmade(text) {
             self.unmade = Some(how);
             status.unmade_why = unmade_why(text).map(str::to_owned);
+        }
+        if self.play && let Some(none) = generated_none(text) {
+            self.generated |= !none;
+            status.generated_none = none && !self.generated;
         }
         (line_status(status, ended, text), changed)
     }
@@ -1566,6 +1590,7 @@ impl Runner {
                 unmade_why: None,
                 removed: None,
                 nvidia_compiler: false,
+                generated_none: false,
             },
             taken: Taken::new(kind, base, Instant::now()),
         };
@@ -2159,6 +2184,43 @@ mod tests {
         assert_eq!(crash_reason(None, false), CrashReason::Other);
     }
 
+    /// "Frame generation made no picture" is said of a whole game in which it made none: not of one in which it did for a
+    /// while, whatever the card, nor once another generator took over.
+    #[test]
+    fn a_game_without_one_generated_frame_is_told_as_that() {
+        const NONE: &str = "WARN leonida_gpu::slfg: Streamline: DLSS Frame Generation is on, but no generated frame was shown: the generator did not start; a presents=600";
+        const OWN: &str = "WARN leonida_gpu::slfg::choice: frame generation: Streamline showed no generated frame, off-and-on cycles included; DLSS frame generation goes through leonida's own path (NGX) from here on";
+        let period = |made: u32| format!("  Streamline frame generation: 77 presents of the title's, 77 with DLSS-G on (1 generated asked, 5 most), 77 frames shown by DLSS-G of which {made} generated; 77 tagged");
+        let (some, none) = (period(53), period(0));
+        for (lines, said) in [
+            (vec![NONE, &none], true),
+            (vec![&none, &none], false),
+            (vec![NONE, &some], false),
+            (vec![&some, &none, NONE], false),
+            (vec![NONE, OWN], false),
+            (vec!["57 fps"], false),
+        ] {
+            for kind in [Kind::Play, Kind::Shaders] {
+                let temp = tempfile::tempdir().unwrap();
+                let mut taken = Taken::new(kind, temp.path(), Instant::now());
+                let mut status = active(kind);
+                for line in &lines {
+                    taken.line(&mut status, Instant::now(), line);
+                }
+                assert_eq!(status.generated_none, said && kind == Kind::Play, "{lines:?}");
+            }
+        }
+        // The game's own words, as it writes them.
+        let game = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/leonida-gpu/src");
+        for (file, words) in [
+            ("slfg.rs", "DLSS Frame Generation is on, but no generated frame was shown"),
+            ("slfg.rs", "frames shown by DLSS-G of which {} generated"),
+            ("slfg/choice.rs", "DLSS frame generation goes through leonida's own path"),
+        ] {
+            assert!(fs::read_to_string(game.join(file)).unwrap().contains(words), "{file}: {words}");
+        }
+    }
+
     #[test]
     fn a_lost_card_is_given_its_makers_advice() {
         let lost = Some(0x887A_0005_u32 as i32);
@@ -2221,6 +2283,7 @@ mod tests {
             unmade_why: None,
             removed: None,
             nvidia_compiler: false,
+            generated_none: false,
         };
         let fresh = serde_json::to_value(&status).unwrap();
         assert!(fresh["reason"].is_null());
@@ -2484,6 +2547,7 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
                 unmade_why: None,
                 removed: None,
                 nvidia_compiler: false,
+                generated_none: false,
             };
             let failure = Err(anyhow::anyhow!("Starting leonida.exe"));
             let message = run_end(kind, false, failure, None, &mut status, temp.path(), temp.path());
@@ -2514,6 +2578,7 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
             unmade_why: None,
             removed: None,
             nvidia_compiler: false,
+            generated_none: false,
         }
     }
 
@@ -4338,6 +4403,7 @@ mod run_end_and_precompile_lines {
             unmade_why: None,
             removed: None,
             nvidia_compiler: false,
+            generated_none: false,
         }
     }
 

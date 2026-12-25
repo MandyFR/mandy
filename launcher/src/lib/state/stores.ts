@@ -164,6 +164,8 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
     startCheck: () => commands.startCheck(config(), prepare.state),
     withdraw: (key) => notices.withdraw(key),
     openSetup: () => navigate('setup'),
+    turnGenerationOff: () => settings.setValue('frame_generation', 'off'),
+    openGeneration: () => navigate('settings', 'image'),
     chooseGame,
     usesPackage: (id) => runtimeNeeded(id, hardware.current),
     onPlaying: () => playWindow.playing(),

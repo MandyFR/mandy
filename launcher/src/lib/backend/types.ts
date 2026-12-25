@@ -646,6 +646,8 @@ export interface ProcessStatus {
   removed?: string | null
   /** It crashed in the shader compiler of NVIDIA's driver. */
   nvidiaCompiler?: boolean
+  /** PLAY only: DLSS's frame generation was on and made no picture in all this game. */
+  generatedNone?: boolean
 }
 
 /** `start_check`: what the player is asked before a start. */

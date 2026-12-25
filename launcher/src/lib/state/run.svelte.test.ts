@@ -979,6 +979,19 @@ describe('why the shaders were not prepared', () => {
     })
   })
 
+  test('a game in which frame generation made no picture says so at its end, once, with the way out', async () => {
+    const s = await telling()
+    await s.store.play()
+    s.emit({ message: 'Starting Play' })
+    s.emit({ message: 'Game running', generatedNone: true })
+    expect(s.notices).toHaveLength(0)
+    s.emit({ active: false, generatedNone: true })
+    expect(s.notices).toHaveLength(1)
+    expect(s.notices[0]).toMatchObject({ tone: 'warn', title: 'Frame generation made no picture' })
+    s.emit({ kind: 'shaders', active: false, generatedNone: false })
+    expect(s.notices).toHaveLength(1)
+  })
+
   test('a Compile only says it with its end', async () => {
     const s = await telling()
     const end = (message: string, unmadeWhy?: string) => {

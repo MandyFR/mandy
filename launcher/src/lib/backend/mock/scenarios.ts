@@ -37,6 +37,7 @@ export const SCENARIO_NAMES = [
   'card-hung',
   'card-compiler',
   'card-refused',
+  'none-generated',
   'files-missing',
   'no-game',
   'sites-silent',
@@ -589,6 +590,8 @@ export const scenarios: Record<ScenarioName, Scenario> = {
   stopping: scenario({ startOnLoad: true, stopDelayMs: 5000 }),
   failed: scenario(crashed),
   // The card gave up: why, and the driver's own compiler at fault.
+  // The game ended well, and frame generation made no picture in it.
+  'none-generated': scenario(endedWith({ failed: false, reason: null, message: 'Play finished', generatedNone: true })),
   'card-hung': scenario({ ...endedWith({ removed: 'DXGI_ERROR_DEVICE_HUNG (0x887A0006)' }), hardware: arc12 }),
   'card-compiler': scenario(endedWith({ reason: 'access_violation', nvidiaCompiler: true })),
   'card-refused': scenario(refusedCard),
