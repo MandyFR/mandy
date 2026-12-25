@@ -8,7 +8,9 @@
 //!
 //! Adapted from a GPL-3.0-or-later port (docs/credits.md).
 
-use super::{Host, HostList, LINE, at_once, fail, flights_of};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use super::{Flight, Host, HostList, LINE, at_once, fail, flights_of};
 
 /// The pipelines of one list, or none where another thread holds them.
 type Names = Option<Vec<String>>;
@@ -23,13 +25,104 @@ fn check(completed: [u64; 2], query: impl FnOnce() -> windows::core::Result<()>)
     completed.contains(&u64::MAX) || query().is_err()
 }
 
+/// Whether the device was found removed, by whoever asked first.
+static GONE: AtomicBool = AtomicBool::new(false);
+
+fn reached(host: &Host) -> [u64; 2] {
+    // SAFETY: plain queries on our fences.
+    host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() })
+}
+
 /// [`check`], of the host's device.
 pub(crate) fn gone(host: &Host) -> bool {
-    // SAFETY: plain queries on our fences and device.
-    let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
-    // SAFETY: as above.
-    check(completed, || unsafe { host.device.GetDeviceRemovedReason() })
+    // SAFETY: a plain query on our device.
+    let gone = check(reached(host), || unsafe { host.device.GetDeviceRemovedReason() });
+    if gone {
+        GONE.store(true, Ordering::Relaxed);
+    }
+    gone
 }
+
+/// Whether the device is known to be gone with nothing asked of the driver: it was found so before, or its fences say it.
+/// Never makes the device to ask it.
+pub(crate) fn known() -> bool {
+    GONE.load(Ordering::Relaxed) || super::host_if_initialized().is_some_and(|host| reached(host).contains(&u64::MAX))
+}
+
+/// The report's first part, from memory alone and waiting for no thread: what happened around the game, what the layer did
+/// last, and the flights still in the line with how the card stood to each of their lists (`crate::standing`).
+///
+/// It came last, behind what is asked of the driver, and an Arc B580's never came: the driver kept the thread that asked it
+/// for the fault, the run was ended thirteen seconds later, and the one submission that had been named was one the card had
+/// run whole. The lists it stood in were in the line.
+#[cold]
+pub(crate) fn say_first() {
+    // Windows writes its own part a moment after the loss; another thread reads it.
+    crate::outside::card_lost();
+    tracing::error!("{}", crate::outside::said());
+    super::log_removal_context();
+}
+
+/// Of the flights in the line, oldest first and each with its queue: the first of each queue. A queue runs its flights one
+/// after the other, so that a card that stands does in one of these.
+fn firsts<T: Copy>(flights: impl Iterator<Item = (usize, T)>) -> Vec<T> {
+    let mut seen = Vec::new();
+    flights.filter(|(queue, _)| !seen.contains(queue) && { seen.push(*queue); true }).map(|(_, flight)| flight).collect()
+}
+
+/// The lines for a flight the card has not finished: each of its lists that binds something or that the card has begun.
+fn standing_lines(flight: &Flight) -> Vec<String> {
+    let mut lines = Vec::new();
+    for (k, &i) in flight.order.iter().enumerate() {
+        let Some(list) = flight.lists.get(i).map(|l| l.host()) else { continue };
+        let (stood, names) = (list.list.stood(), names(list));
+        if stood.is_empty() && names.as_ref().is_some_and(Vec::is_empty) {
+            continue;
+        }
+        let names = names.map_or_else(|| "not known, another thread holds them".to_owned(), |names| format!("{names:?}"));
+        lines.push(format!(
+            "submission {} ({} queue), list {i} ({} of {} as they run): {stood}pipelines {names}",
+            flight.number,
+            crate::queues::name(flight.queue),
+            k + 1,
+            flight.order.len()
+        ));
+    }
+    lines
+}
+
+/// The card has been waited for `ms` and has not answered: says what it was given and has not finished, and what happened
+/// around the game, while there is still a process to say it. Windows resets a card after two seconds, and a driver may end
+/// the process with it: a player's report of a card that stood for ten seconds had not one word of what it stood in.
+#[cold]
+pub(crate) fn say_standing(ms: u64) {
+    let started = super::started();
+    let head = format!("the card has not answered for {ms} ms: submissions started {started}, finished {}", super::finished());
+    // (Read whole before a line is written: a log that stands must not keep the line of flights with it.)
+    let lines = at_once(&LINE).map(|line| {
+        let flights = flights_of(&line);
+        firsts(flights.iter().map(|&f| (f.queue, f))).into_iter().flat_map(standing_lines).collect::<Vec<_>>()
+    });
+    tracing::warn!("{head}; {}", crate::outside::said());
+    match lines {
+        None => tracing::warn!("not answered: what it was given is not said, another thread holds the line"),
+        Some(lines) if lines.is_empty() => tracing::warn!("not answered: no submission in the line that binds anything"),
+        Some(lines) => {
+            let mut left = STANDING_LIMIT;
+            for line in lines {
+                if line.len() > left {
+                    tracing::warn!("not answered: more lists (cut)");
+                    break;
+                }
+                left -= line.len();
+                tracing::warn!("not answered: {line}");
+            }
+        }
+    }
+}
+
+/// The bytes of the lines of a card that stands.
+const STANDING_LIMIT: usize = 48 << 10;
 
 /// The lines that name the pipelines of `lists`, [`LIMIT`] bytes of them at most.
 fn lines(lists: impl Iterator<Item = Names>) -> Vec<String> {
@@ -57,6 +150,7 @@ fn names(list: &HostList) -> Names {
 /// This thread reports the failure `text`; what was on the card is in the log before the driver is asked anything.
 #[cold]
 fn claim(text: &str, lists: impl FnOnce() -> Vec<Names>) {
+    GONE.store(true, Ordering::Relaxed);
     crate::ending::claim(text);
     for line in lines(lists().into_iter()) {
         tracing::error!("{line}");
@@ -99,6 +193,14 @@ mod tests {
     }
 
     #[test]
+    fn a_card_stands_in_the_first_flight_of_a_queue() {
+        // Oldest first: the graphics queue's 7 and 9, the compute queue's 8 and 10.
+        assert_eq!(firsts([(0, 7), (1, 8), (0, 9), (1, 10)].into_iter()), [7, 8]);
+        assert_eq!(firsts([(1, 3), (1, 4)].into_iter()), [3]);
+        assert!(firsts(std::iter::empty::<(usize, u32)>()).is_empty());
+    }
+
+    #[test]
     fn the_lists_are_named_up_to_a_limit() {
         let named = |name: &str| Some(vec![name.to_owned()]);
         let said = lines([named("a"), None].into_iter());
@@ -136,7 +238,7 @@ mod tests {
             .unwrap();
         let start = Instant::now();
         while child.try_wait().unwrap().is_none() {
-            if start.elapsed() > Duration::from_secs(8) {
+            if start.elapsed() > Duration::from_secs(20) {
                 let _ = child.kill();
                 let _ = child.wait();
                 panic!("stuck removal report outlived the deadline");
@@ -148,6 +250,11 @@ mod tests {
         assert_eq!(out.status.code().map(|c| c as u32), Some(0x887A_0005), "{log}");
         let (saved, _) = log.split_once("query entered").expect("the fake query ran");
         assert!(saved.contains("saved: relay fences"), "{log}");
+        // The first part is there though the driver never answers: the layer's last steps, then the line of flights.
+        for part in ["around the game", "device removal: the submitting thread was"] {
+            assert!(saved.contains(part), "{part}: {log}");
+        }
+        assert_eq!(log.matches("device removal: the submitting thread was").count(), 1, "said once");
         assert!(saved.contains("list 0: pipelines [\"test-pipeline\"]"), "{log}");
     }
 }

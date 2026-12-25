@@ -589,6 +589,7 @@ unsafe extern "system" fn hook_spatial_init(
         let force_stereo_ptr = FORCE_STEREO_ADDR.load(Ordering::Acquire) as *const u8;
         // SAFETY: the title's own flag byte in its mapped image, or null.
         let force_stereo = (!force_stereo_ptr.is_null()).then(|| unsafe { force_stereo_ptr.read_volatile() });
+        leonida_gpu::outside::note("the title set its sound up again, as when Windows' playback devices change");
         tracing::info!(
             headphones,
             device_changed,

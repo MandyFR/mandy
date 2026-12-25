@@ -16,7 +16,10 @@
 //! One run stopped for 4 min 30 s with nothing said; this says who waits for
 //! whom. A shorter one gets a single line ([`freeze`]), a wait of a tenth of a
 //! second for a lock the frame needs another ([`held`]), and from the first
-//! report on the device is asked whether it is still there ([`lost`]).
+//! report on the device is asked whether it is still there ([`lost`]). A card
+//! that has not answered for a second and a half is said with what it was given
+//! ([`Unanswered`]): after two Windows resets it, and there may be nobody left
+//! to say it.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 
@@ -337,8 +340,42 @@ fn shaders_hold(slots: &[Slot], ms: u64) -> bool {
 
 /// The seconds the longest of `what` under way has stood at `now`, from 5 s on.
 fn longest_in(slots: &[Slot], now: u64, what: &[Doing]) -> Option<u64> {
+    longest_ms(slots, now, what).map(|ms| ms / 1000).filter(|&s| s >= 5)
+}
+
+/// The same in ms, whatever it is; `None` where nothing of `what` is under way.
+fn longest_ms(slots: &[Slot], now: u64, what: &[Doing]) -> Option<u64> {
     let stand = slots.iter().filter(|s| what.iter().any(|&w| s.what.load(Relaxed) == w as u32));
-    stand.map(|s| now.saturating_sub(s.since.load(Relaxed)) / 1000).max().filter(|&s| s >= 5)
+    stand.map(|s| now.saturating_sub(s.since.load(Relaxed))).max()
+}
+
+/// A wait for the card this long is said with what the card was given ([`crate::host::removal::say_standing`]): before the
+/// two seconds after which Windows resets it.
+const UNANSWERED_MS: u64 = 1_500;
+/// Between two such reports, and how many a run has: some thirty lines each.
+const UNANSWERED_EVERY_MS: u64 = 60_000;
+const UNANSWERED_MOST: u32 = 12;
+/// From when on, in ms without a new frame, the device's fences are looked at. (Only them: the driver, which can stand once
+/// the device is lost, is not asked before the first report.)
+const FENCES_MS: u64 = 2_000;
+
+/// The waits for the card that were said.
+#[derive(Default)]
+struct Unanswered {
+    last: Option<u64>,
+    said: u32,
+}
+
+impl Unanswered {
+    /// Whether a wait for the card of `waited` ms, in a frame begun `ms` ago, is to be said at `now`.
+    fn due(&mut self, now: u64, ms: u64, waited: Option<u64>) -> bool {
+        let long = ms >= UNANSWERED_MS && waited.is_some_and(|waited| waited >= UNANSWERED_MS);
+        if !long || self.said >= UNANSWERED_MOST || self.last.is_some_and(|last| now.saturating_sub(last) < UNANSWERED_EVERY_MS) {
+            return false;
+        }
+        (self.last, self.said) = (Some(now), self.said + 1);
+        true
+    }
 }
 
 /// Whether the device is asked now if it is still there, `s` seconds into a frame that does not end, a report of which
@@ -393,6 +430,25 @@ mod tests {
         assert!(!card_holds(&slots, 90_100), "a long pipeline is no card that stands");
         assert!(shaders_hold(&slots, 5_000) && !shaders_hold(&slots, 4_999));
         assert!(!shaders_hold(&[Slot::free()], 60_000));
+    }
+
+    #[test]
+    fn a_card_that_does_not_answer_is_said_before_windows_resets_it_and_not_at_every_look() {
+        let mut card = Unanswered::default();
+        // A frame that waits for something else, and one that waits for the card a moment.
+        assert!(!card.due(10_000, 9_000, None) && !card.due(10_000, 9_000, Some(1_400)));
+        // A wait noted long ago, as a thread that sleeps on a fence between two frames has it.
+        assert!(!card.due(10_000, 100, Some(60_000)));
+        // Ten looks a second: said once, under two seconds.
+        let said: Vec<u64> = (0..300).map(|n| n * 100).filter(|&ms| card.due(10_000 + ms, ms, Some(ms))).collect();
+        assert_eq!(said, [1_500]);
+        assert!(!card.due(45_000, 2_000, Some(2_000)), "another one of the same minute");
+        assert!(card.due(80_000, 2_000, Some(2_000)));
+        let mut rest = 0;
+        for minute in 2..100u64 {
+            rest += u32::from(card.due(minute * 80_000, 2_000, Some(2_000)));
+        }
+        assert_eq!(rest + 2, UNANSWERED_MOST);
     }
 
     /// In a process of its own, a device of the card taken away: the stall thread's look and a thread whose copy is
@@ -466,6 +522,7 @@ pub(crate) fn start() {
         return;
     }
     ONCE.call_once(|| {
+        crate::outside::start();
         COARSE.store(now_ms(), Relaxed);
         let _ = std::thread::Builder::new().name("leonida-stall".into()).spawn(|| {
             let mut frame = crate::frame::current();
@@ -478,6 +535,7 @@ pub(crate) fn start() {
             let mut freeze = freeze::Freeze::default();
             let mut frozen = frozen::Frozen::default();
             let mut held = held::Waits::default();
+            let mut unanswered = Unanswered::default();
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 COARSE.store(now_ms(), Relaxed);
@@ -486,6 +544,7 @@ pub(crate) fn start() {
                     tracing::warn!("{text}");
                 }
                 held.look();
+                crate::outside::say_due();
                 let now = crate::frame::current();
                 let ms = since.elapsed().as_millis() as u64;
                 let slots = &SLOT[..(TAKEN.load(Relaxed) as usize).min(SLOTS)];
@@ -500,6 +559,13 @@ pub(crate) fn start() {
                 }
                 freeze.look(ms);
                 let s = ms / 1000;
+                let waited = longest_ms(slots, now_ms(), &[Doing::CardWait]);
+                if unanswered.due(now_ms(), ms, waited) {
+                    crate::host::removal::say_standing(waited.unwrap_or_default());
+                }
+                if ms >= FENCES_MS && crate::host::removal::known() {
+                    lost(s, frame);
+                }
                 if ask_the_device(after_s(), s, asked) {
                     asked = s;
                     lost(s, frame);
