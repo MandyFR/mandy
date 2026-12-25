@@ -104,7 +104,8 @@ impl std::fmt::Debug for Shader {
 static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
 
 /// For the memory lines: containers kept and their bytes, translations
-/// kept and the bytes of their host code. None of them is ever let go.
+/// kept and the bytes of their host code. None but the last is ever let go
+/// ([`code`]).
 static KEPT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// What the shader table keeps in memory: containers and their bytes,
@@ -149,7 +150,10 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
 
 /// A translated shader and the console resources its code reads.
 pub(crate) struct Translated {
+    /// (Its `dxil` is empty: the code is in `code`.)
     pub(crate) host: leonida_shader::emit::HostShader,
+    /// The host code, asked for by [`Shader::code`].
+    code: code::Code,
     pub(crate) used: Vec<leonida_shader::UsedResource>,
     /// Whether the shader's code can store to buffer memory ([`stores`]);
     /// true when its code is not known.
@@ -168,6 +172,11 @@ pub(crate) struct Translated {
 }
 
 impl Shader {
+    /// The container the title passed.
+    pub(crate) fn container(&self) -> &[u8] {
+        &self.container
+    }
+
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
@@ -392,7 +401,7 @@ impl Shader {
             stage,
             hash,
             container,
-            translated: OnceLock::from(Some(translated)),
+            translated: OnceLock::from(Some(translated.apart())),
             quad: OnceLock::new(),
             unpacked: OnceLock::new(),
             quad_unpacked: OnceLock::new(),
@@ -459,7 +468,7 @@ fn timed(cell: &OnceLock<Option<Translated>>, init: impl FnOnce() -> Option<Tran
     let mut made_here = false;
     let t = cell.get_or_init(|| {
         made_here = true;
-        init()
+        init().map(Translated::apart)
     });
     let ns = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
     TRANSLATION_NS[usize::from(!made_here)].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
@@ -490,7 +499,7 @@ fn depth_first(container: &[u8]) -> bool {
 /// its first stage `first` (`leonida_shader::emit::quad_mask_ps`): it reads
 /// nothing of the title's and stores nothing.
 pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
-    let host = match leonida_shader::emit::quad_mask_ps(&first.translated()?.host.dxil) {
+    let host = match leonida_shader::emit::quad_mask_ps(&first.code(Form::Plain)?) {
         Ok(host) => host,
         Err(e) => {
             tracing::warn!(first = %first.hash, error = %e, "quad mask variant: no pixel stage made");
@@ -499,6 +508,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
     };
     let translated = Translated {
         host,
+        code: code::Code::default(),
         used: Vec::new(),
         stores: false,
         stores_by_address: false,
@@ -571,7 +581,16 @@ fn native_half(host: leonida_shader::emit::HostShader, programs: Vec<leonida_sha
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false }
+    Translated {
+        host,
+        code: code::Code::default(),
+        used,
+        stores,
+        stores_by_address,
+        stores_images,
+        threads,
+        replaced: false,
+    }
 }
 
 /// The console's ray-tracing structure builder (`XboxBvhBuilder.dll`; its programs are the
@@ -791,6 +810,12 @@ pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready(p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host))))
 }
 
+/// Whether the quad mask variant of a title pipeline was asked for and its making ended without a
+/// pipeline: [`quad_pipeline`] gives none for good, not for as long as one is being made.
+pub(crate) fn quad_refused(this: This) -> bool {
+    !this.is_null() && pipeline(this).quad.get().is_some_and(|p| make::refused(p))
+}
+
 /// Host pipelines queued and not made yet.
 pub(crate) fn making() -> u64 {
     make::waiting()
@@ -875,6 +900,16 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
 /// lists it (`make::listed_out`): its draws and dispatches are dropped for that.
 pub(crate) fn is_listed_out(this: This) -> bool {
     !this.is_null() && make::listed_out(&pipeline(this).host)
+}
+
+/// Leonida (tests): [`listed_title_pipeline_for_test`], whose quad mask variant was refused as well.
+#[cfg(test)]
+pub(crate) fn refused_variant_for_test(key: &str) -> This {
+    let this = listed_title_pipeline_for_test(key);
+    assert!(!quad_refused(this), "not asked for yet");
+    assert!(pipeline(this).quad.set(make::refused_for_a_list(key)).is_ok());
+    assert!(quad_refused(this) && !quad_refused(std::ptr::null()));
+    this
 }
 
 /// Leonida (tests): a title pipeline, as the title holds one (never freed), whose host pipeline is refused because
@@ -1171,7 +1206,7 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
     object::answer(PIPELINE, iid, found, out)
 }
 extern "system" fn release(this: This) -> u32 {
-    object::release_boxed::<Pipeline>(this)
+    object::release_boxed_later::<Pipeline>(this, PIPELINE, |_| Some(Default::default()))
 }
 
 /// IUnknown 3, object 4, device child 1, pipeline 3.
@@ -1186,7 +1221,9 @@ static FUNCTIONS: Table<24> = {
 /// How many workers prepare pipelines while the PC's memory changes, and the look at it they share.
 mod admission;
 mod blobs;
+mod code;
 mod compiler_guard;
+mod entry;
 pub(crate) use blobs::BlobScope;
 pub(crate) mod first_bind;
 mod guard;
@@ -1216,6 +1253,7 @@ pub(crate) mod samplers;
 pub mod tags;
 mod vignette;
 mod vkd3d;
+mod worked;
 
 /// The pipeline makings' part of the report when the host device is
 /// removed (`library::removal_note`).
@@ -1494,7 +1532,7 @@ mod form_tests {
                     Form::QuadMaskedUnpacked => (true, true),
                 };
                 assert_eq!(quad_mask(t), quad, "pixel, {form:?}: the quad mask");
-                assert_eq!(inputs_packed(&t.host.dxil), !unpacked, "pixel, {form:?}: the inputs packed");
+                assert_eq!(inputs_packed(&ps.code(form).unwrap()), !unpacked, "pixel, {form:?}: the inputs packed");
                 assert!(std::ptr::eq(ps.translation(form).unwrap(), t), "pixel, {form:?} again");
             }
         });

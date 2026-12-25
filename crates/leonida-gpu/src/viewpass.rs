@@ -5,7 +5,9 @@
 //! One by one on the thread whose draw met the pass first, 5,000 to 8,000
 //! slots took 16 to 33 ms of a frame in town (docs/credits.md says where that
 //! was measured, and whose idea the threads are). What each slot was found to
-//! read is put back in the slots' order ([`look_in_order`]).
+//! read is put back in the slots' order ([`Looks::in_order`]). What came of it
+//! goes into the pass's indexes on the threads too (`crate::draw`, `books`),
+//! and the asks of its list are made beside the looks ([`asks_beside`]).
 //!
 //! **A look that writes nothing** (the slot was made from the record it has
 //! now, its memory has its copy) was all the threads made at first. The rest
@@ -26,6 +28,10 @@
 
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+
+use windows_sys::Win32::System::Threading::{
+    GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+};
 
 /// The threads at most (`LEONIDA_VIEW_PASS_THREADS`, 1 to 4): 4 by
 /// default, 1 the pass on its own thread alone, as before. A diagnostics
@@ -177,6 +183,9 @@ impl Crew {
                         .name(format!("leonida-viewpass-{n}"))
                         .spawn(|| {
                             crate::host::frame_thread();
+                            if raised() {
+                                set_priority(THREAD_PRIORITY_ABOVE_NORMAL);
+                            }
                             CREW.serve();
                         });
                     if let Err(e) = &made {
@@ -261,16 +270,68 @@ impl Crew {
 
 static CREW: Crew = Crew::new();
 
+/// `LEONIDA_VIEW_PASS_RAISED` (on): the threads at work on a pass are above the
+/// title's for Windows, which are held at normal: the [`Crew`]'s, and the
+/// pass's own until it is over ([`raised_here`]). With every core busy, one of
+/// them that loses its core with some slots in hand keeps the pass, and all
+/// who wait for it, until Windows gives it another. They are at work for a few
+/// milliseconds of a frame. Beside 22 threads that never rest on 22 cores, the
+/// same 1,300 slots take 3.4 to 5.1 ms in the middle with the crew at normal
+/// and 1.7 with it above (`bench_a_pass_beside_busy_threads`).
+fn raised() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = leonida_core::switch::on_by_default("LEONIDA_VIEW_PASS_RAISED");
+        tracing::info!(on, "perf: heap buffer views pass, its threads above the title's (LEONIDA_VIEW_PASS_RAISED)");
+        on
+    })
+}
+
+/// This thread above those at normal until dropped, then where it was: for the
+/// one that does the pass ([`raised`]).
+#[must_use]
+pub(crate) fn raised_here() -> RaisedHere {
+    // SAFETY: this thread's own handle. (An error is a number above every
+    // priority.)
+    let was = if raised() { unsafe { GetThreadPriority(GetCurrentThread()) } } else { THREAD_PRIORITY_ABOVE_NORMAL };
+    let lower = was < THREAD_PRIORITY_ABOVE_NORMAL;
+    if lower {
+        set_priority(THREAD_PRIORITY_ABOVE_NORMAL);
+    }
+    RaisedHere(lower.then_some(was))
+}
+
+/// [`raised_here`]'s: the priority the thread goes back to, if it left it.
+pub(crate) struct RaisedHere(Option<i32>);
+
+impl Drop for RaisedHere {
+    fn drop(&mut self) {
+        if let Some(was) = self.0 {
+            set_priority(was);
+        }
+    }
+}
+
+/// Puts this thread at `priority`.
+fn set_priority(priority: i32) {
+    // SAFETY: this thread's own handle.
+    unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+}
+
 /// `probe` of each of `items`, in their order, on up to `threads` threads
 /// with `share` items at least each: the pass's own and the [`Crew`]'s, each
 /// taking the next [`TAKE`] until none are left. Empty where one thread would
 /// look at them all (the caller then looks at every item itself). A panic of a
 /// thread is the caller's.
+///
+/// `beside` is done by the first of them, once, where there are others: the
+/// others look at its share of the items meanwhile.
 pub(crate) fn spread<T: Sync, R: Send>(
     items: &[T],
     threads: usize,
     share: usize,
     probe: impl Fn(&T) -> R + Sync,
+    beside: impl Fn() + Sync,
 ) -> Vec<R> {
     let parts = parts(items.len(), threads, share);
     if parts <= 1 {
@@ -280,9 +341,13 @@ pub(crate) fn spread<T: Sync, R: Send>(
     // (Few items to a thread: each takes no more than its share at once.)
     let take = TAKE.min(share.max(1));
     let next = AtomicUsize::new(0);
+    let begun = AtomicBool::new(false);
     let found: Mutex<Vec<(usize, Vec<R>)>> =
         Mutex::new(Vec::with_capacity(items.len().div_ceil(take)));
     CREW.run(others, &|| {
+        if !begun.swap(true, Relaxed) {
+            beside();
+        }
         loop {
             let from = next.fetch_add(take, Relaxed);
             let Some(part) = items.get(from..).filter(|rest| !rest.is_empty()) else {
@@ -299,28 +364,69 @@ pub(crate) fn spread<T: Sync, R: Send>(
     out
 }
 
-/// Each of `items` in their order, as the one-thread pass looks at them:
-/// `apply(n, item, probed)` with `probed` what [`spread`]'s `probe` found
-/// of it (`Some`), `None` where the caller must look at it itself, there, as
-/// the one-thread pass does. On one thread (`threads` 1, or too few items)
-/// every item is `None`.
-pub(crate) fn look_in_order<T: Sync, P: Send>(
+/// Each of `jobs` done once, on this thread and on as many of the [`Crew`] as
+/// make `threads` with it: over when all are. A panic of one is the caller's.
+pub(crate) fn each<'f>(jobs: &mut [&mut (dyn FnMut() + Send + 'f)], threads: usize) {
+    let others = threads.min(jobs.len()).saturating_sub(1);
+    let others = if others == 0 { 0 } else { others.min(Crew::hands()) };
+    if others == 0 {
+        jobs.iter_mut().for_each(|job| (**job)());
+        return;
+    }
+    let next = AtomicUsize::new(0);
+    let jobs: Vec<_> = jobs.iter_mut().map(|job| Mutex::new(&mut **job)).collect();
+    CREW.run(others, &|| {
+        while let Some(job) = jobs.get(next.fetch_add(1, Relaxed)) {
+            // (Each is taken once: the lock is only for the borrow.)
+            let mut job = locked(job);
+            (**job)();
+        }
+    });
+}
+
+/// What the threads found of a pass's items ([`look`]), for
+/// [`Looks::in_order`].
+pub(crate) struct Looks<P> {
+    /// Empty where one thread looks at them all.
+    probed: Vec<Option<P>>,
+    started: std::time::Instant,
+    spread_us: u64,
+}
+
+/// `probe` of each of `items` on the threads, with `beside` done once
+/// meanwhile ([`spread`]). On one thread (`threads` 1, or too few items)
+/// neither is done.
+pub(crate) fn look<T: Sync, P: Send>(
     items: &[T],
     threads: usize,
     share: usize,
     probe: impl Fn(&T) -> Option<P> + Sync,
-    mut apply: impl FnMut(usize, &T, Option<P>),
-) {
+    beside: impl Fn() + Sync,
+) -> Looks<P> {
     let started = std::time::Instant::now();
-    let mut probed = spread(items, threads, share, probe);
-    let shared = !probed.is_empty();
+    let probed = spread(items, threads, share, probe, beside);
     let spread_us = started.elapsed().as_micros() as u64;
-    let answered = probed.iter().filter(|p| p.is_some()).count() as u64;
-    for (n, item) in items.iter().enumerate() {
-        apply(n, item, probed.get_mut(n).and_then(Option::take));
+    Looks { probed, started, spread_us }
+}
+
+impl<P> Looks<P> {
+    /// Each of `items` (those looked at) in their order, as the one-thread
+    /// pass looks at them: `apply(n, item, probed)` with `probed` what
+    /// `probe` found of it (`Some`), `None` where the caller must look at it
+    /// itself, there, as the one-thread pass does.
+    pub(crate) fn in_order<T>(self, items: &[T], mut apply: impl FnMut(usize, &T, Option<P>)) {
+        let Looks { mut probed, started, spread_us } = self;
+        let shared = !probed.is_empty();
+        let answered = probed.iter().filter(|p| p.is_some()).count() as u64;
+        for (n, item) in items.iter().enumerate() {
+            apply(n, item, probed.get_mut(n).and_then(Option::take));
+        }
+        counted(items.len() as u64, shared, answered, spread_us, started.elapsed().as_micros() as u64);
     }
-    let total_us = started.elapsed().as_micros() as u64;
-    let items = items.len() as u64;
+}
+
+/// A pass's looks at `items` slots, counted for [`line`].
+fn counted(items: u64, shared: bool, answered: u64, spread_us: u64, total_us: u64) {
     let add = |at: usize, n: u64| COUNTS[at].fetch_add(n, Relaxed);
     add(PASSES, 1);
     add(LOOK_US, total_us);
@@ -334,10 +440,22 @@ pub(crate) fn look_in_order<T: Sync, P: Send>(
     }
 }
 
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+
+/// `LEONIDA_VIEW_PASS_ASKS` (on): what the pass asks of its list is made
+/// beside its looks ([`look`]), of the spans as they were, and what the looks
+/// moved is asked behind them. Off: one copy after the other behind the looks.
+pub(crate) fn asks_beside() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = leonida_core::switch::on_by_default("LEONIDA_VIEW_PASS_ASKS");
+        tracing::info!(on, "perf: heap buffer views pass, its asks made beside its looks (LEONIDA_VIEW_PASS_ASKS)");
+        on
+    })
+}
 
 /// The passes' counts since the last line ([`line`]), at these indices.
-static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+static COUNTS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 /// Passes, and those shared out to threads.
 const PASSES: usize = 0;
 const SHARED: usize = 1;
@@ -353,10 +471,25 @@ const ANSWERED: usize = 4;
 const AGAIN: usize = 5;
 const ALONE: usize = 6;
 const WROTE: usize = 7;
+/// Slots whose answer changed, and the microseconds until the pass's indexes
+/// had them ([`booked`]).
+const CHANGED: usize = 8;
+const BOOKS_US: usize = 9;
 
 /// `n` of the slots a thread answered were looked at with the writes.
 pub(crate) fn wrote(n: u64) {
     COUNTS[WROTE].fetch_add(n, Relaxed);
+}
+
+/// `tell`, which tells the pass's indexes of `changed` slots, timed: a part of
+/// the pass's looks, as in the versions that did it between them.
+pub(crate) fn booked(changed: usize, tell: impl FnOnce()) {
+    let started = std::time::Instant::now();
+    tell();
+    let us = started.elapsed().as_micros() as u64;
+    COUNTS[CHANGED].fetch_add(changed as u64, Relaxed);
+    COUNTS[BOOKS_US].fetch_add(us, Relaxed);
+    COUNTS[LOOK_US].fetch_add(us, Relaxed);
 }
 
 /// The line of the passes over `frames` frames (the logged report's, at
@@ -375,6 +508,8 @@ pub(crate) fn line(frames: f64) {
         again,
         alone,
         wrote,
+        changed,
+        books_us,
     ] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
     if passes == 0 || frames <= 0.0 {
         return;
@@ -382,7 +517,8 @@ pub(crate) fn line(frames: f64) {
     tracing::info!(
         "heap buffer views pass per frame ({} threads): {:.1} passes ({:.1} shared out), {:.2} ms looking ({:.2} ms \
          the threads' part); slots {:.0} answered on the threads, {:.0} looked at again on the pass's thread, {:.0} \
-         in passes on one thread; {:.0} of those answered were made there",
+         in passes on one thread; {:.0} of those answered were made there; {:.0} changed, {:.2} ms to put them in the \
+         books",
         threads(),
         passes as f64 / frames,
         shared as f64 / frames,
@@ -392,6 +528,8 @@ pub(crate) fn line(frames: f64) {
         again as f64 / frames,
         alone as f64 / frames,
         wrote as f64 / frames,
+        changed as f64 / frames,
+        books_us as f64 / 1e3 / frames,
     );
 }
 
@@ -419,6 +557,17 @@ pub(crate) mod tests {
         );
     }
 
+    /// The looks and what is made of them, in one.
+    fn look_in_order<T: Sync, P: Send>(
+        items: &[T],
+        threads: usize,
+        share: usize,
+        probe: impl Fn(&T) -> Option<P> + Sync,
+        apply: impl FnMut(usize, &T, Option<P>),
+    ) {
+        look(items, threads, share, probe, || ()).in_order(items, apply);
+    }
+
     #[test]
     fn variables() {
         assert_eq!(threads_of(None), 4);
@@ -444,6 +593,105 @@ pub(crate) mod tests {
         assert_eq!(parts(8000, 4, 0), 4);
     }
 
+    /// Every job is done once, whoever does it, and is over at the return.
+    #[test]
+    fn each_job_is_done_once() {
+        for threads in 0..=5 {
+            for count in 0..=5 {
+                let mut done = vec![0; count];
+                let mut jobs: Vec<Box<dyn FnMut() + Send>> =
+                    done.iter_mut().map(|n| Box::new(move || *n += 1) as Box<dyn FnMut() + Send>).collect();
+                each(&mut jobs.iter_mut().map(|job| &mut **job).collect::<Vec<_>>(), threads);
+                drop(jobs);
+                assert_eq!(done, vec![1; count], "{threads} threads");
+            }
+        }
+    }
+
+    /// The pass's own thread is above normal for the pass alone, and one that is higher already stays there.
+    #[test]
+    fn the_passs_thread_goes_back_to_its_priority() {
+        use windows_sys::Win32::System::Threading::{THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_HIGHEST};
+        // SAFETY: this thread's own handle.
+        let now = || unsafe { GetThreadPriority(GetCurrentThread()) };
+        for (was, within) in [(THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_ABOVE_NORMAL), (0, THREAD_PRIORITY_ABOVE_NORMAL), (THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_HIGHEST)] {
+            set_priority(was);
+            let raised = raised_here();
+            assert_eq!(now(), within);
+            drop(raised);
+            assert_eq!(now(), was);
+        }
+        set_priority(0);
+    }
+
+    /// The pass beside threads that keep every core busy, 1,300 slots of the same work each: its threads at the title's
+    /// priority, the crew above it, and the pass's own thread too, by turns.
+    /// `cargo test --release -p leonida-gpu --lib bench_a_pass_beside_busy_threads -- --ignored --nocapture`
+    #[test]
+    #[ignore = "microbenchmark; keeps every core busy for some seconds"]
+    fn bench_a_pass_beside_busy_threads() {
+        use windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL;
+        let work = |n: u64| (0..n).fold(1u64, |x, i| std::hint::black_box(x.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ i));
+        let cores = std::thread::available_parallelism().map_or(8, |n| n.get());
+        let items = vec![3_000u64; 1_300];
+        let (me, hands) = (std::thread::current().id(), Crew::hands());
+        // Each of the crew at `priority`, whenever it comes round to it.
+        let at = |priority: i32| {
+            let (set, own) = (AtomicUsize::new(0), Mutex::new(Vec::new()));
+            while set.load(Relaxed) < hands {
+                CREW.run(hands, &|| {
+                    let id = std::thread::current().id();
+                    if id == me {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    } else if !locked(&own).contains(&id) {
+                        locked(&own).push(id);
+                        set_priority(priority);
+                        set.fetch_add(1, Relaxed);
+                    }
+                });
+            }
+        };
+        for busy in [0, cores / 2, cores, cores * 2] {
+            let over = AtomicBool::new(false);
+            let mut times: [Vec<f64>; 3] = Default::default();
+            std::thread::scope(|s| {
+                for _ in 0..busy {
+                    s.spawn(|| {
+                        while !over.load(Relaxed) {
+                            work(100_000);
+                        }
+                    });
+                }
+                for turn in 0..30 {
+                    at(if turn % 3 == 0 { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY_ABOVE_NORMAL });
+                    for _ in 0..30 {
+                        std::thread::sleep(std::time::Duration::from_millis(4));
+                        let began = std::time::Instant::now();
+                        let _own = (turn % 3 == 2).then(raised_here);
+                        std::hint::black_box(spread(&items, MOST, SHARE, |&n| work(n), || ()));
+                        times[turn % 3].push(began.elapsed().as_secs_f64() * 1e3);
+                    }
+                }
+                over.store(true, Relaxed);
+            });
+            for (times, how) in times.iter_mut().zip(["as the title's", "above them", "and the pass above them"]) {
+                times.sort_by(f64::total_cmp);
+                let at = |part: f64| times[((times.len() - 1) as f64 * part) as usize];
+                println!(
+                    "{busy} busy threads on {cores} cores, the crew {how}: {:.2} ms in the middle, 90 % under {:.2}, 99 % under \
+                     {:.2}, the longest {:.2}; {} of {} over 20 ms",
+                    at(0.5),
+                    at(0.9),
+                    at(0.99),
+                    at(1.0),
+                    times.iter().filter(|&&ms| ms > 20.0).count(),
+                    times.len()
+                );
+            }
+        }
+        at(THREAD_PRIORITY_NORMAL);
+    }
+
     /// Every item probed once, the answers in the items' order.
     #[test]
     fn spread_keeps_order() {
@@ -456,10 +704,15 @@ pub(crate) mod tests {
                         .map(|i| i.wrapping_mul(2_654_435_761))
                         .collect();
                     let calls = AtomicUsize::new(0);
-                    let out = spread(&items, threads, share, |&i| {
+                    let besides = AtomicUsize::new(0);
+                    let beside = || _ = besides.fetch_add(1, Ordering::Relaxed);
+                    let look = |&i: &u32| {
                         calls.fetch_add(1, Ordering::Relaxed);
                         u64::from(i) * 3
-                    });
+                    };
+                    let out = spread(&items, threads, share, look, beside);
+                    // Once, and over with the looks; where one thread looks at them all, not at all.
+                    assert_eq!(besides.into_inner(), usize::from(parts(count, threads, share) > 1));
                     if parts(count, threads, share) <= 1 {
                         assert!(out.is_empty());
                         assert_eq!(calls.load(Ordering::Relaxed), 0);
@@ -484,7 +737,7 @@ pub(crate) mod tests {
                 s.spawn(move || {
                     for count in (2..400usize).step_by(7) {
                         let items: Vec<u64> = (0..count as u64).collect();
-                        let out = spread(&items, 4, 1, |&i| i * 1000 + salt);
+                        let out = spread(&items, 4, 1, |&i| i * 1000 + salt, || ());
                         assert_eq!(
                             out,
                             items.iter().map(|&i| i * 1000 + salt).collect::<Vec<_>>()
@@ -504,7 +757,7 @@ pub(crate) mod tests {
             let by = spread(&items, 4, 1, |_| {
                 std::thread::sleep(std::time::Duration::from_millis(1));
                 std::thread::current().id()
-            });
+            }, || ());
             by.iter().any(|&id| id != by[0])
         });
         assert!(shared);
@@ -521,10 +774,10 @@ pub(crate) mod tests {
                     assert!(i != at, "this look");
                     std::thread::sleep(std::time::Duration::from_micros(20));
                     i
-                })
+                }, || ())
             });
             assert!(said.is_err());
-            assert_eq!(spread(&items, 4, 1, |&i| i), items);
+            assert_eq!(spread(&items, 4, 1, |&i| i, || ()), items);
         }
     }
 

@@ -107,6 +107,7 @@ pub fn changes(container: &[u8]) -> bool {
 pub fn keyed(container: &[u8], rules: [u8; 32]) -> [u8; 32] {
     // option-only: begin
     let rules = super::postfx::keyed(container, rules);
+    let rules = super::raw_reflections::keyed(container, rules);
     // option-only: end
     if !changes(container) {
         return rules;

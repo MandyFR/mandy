@@ -57,9 +57,12 @@ pub(crate) static PASS: Gate = Gate::new();
 static AGAIN: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy)]
-struct Task {
+pub(crate) struct Task {
     run: u64,
     number: u16,
+    /// Which of the task's lists this is, from 1, where they are not carried
+    /// out one after the other by one thread ([`Task::list`]); else 0.
+    list: u8,
     /// It was started ahead of its turn: lower ones wait to be.
     ahead: bool,
     /// It is in [`Gate::coming`], until it asks or ends.
@@ -80,20 +83,64 @@ thread_local! {
     static TASK: Cell<Option<Task>> = const { Cell::new(None) };
 }
 
-/// Task `number` of run `run` (from 1), as [`Gate`] keeps it.
-const fn packed(run: u64, number: u16) -> u64 {
-    run << 16 | number as u64
+impl Task {
+    /// Its place in the order the lists are submitted in: by the task's
+    /// number, then by its list's.
+    fn place(self) -> u32 {
+        (self.number as u32) << 8 | self.list as u32
+    }
+
+    /// The same task for its list `n` (from 1), which another thread may carry
+    /// out beside the lists before it: a pass that one of a higher number took
+    /// is in a list submitted later, whoever began first.
+    pub(crate) fn list(self, n: u32) -> Self {
+        Self { list: n.clamp(1, 255) as u8, ahead: true, coming: false, ..self }
+    }
+
+    /// The same task on another thread, its lists one after the other there.
+    pub(crate) fn elsewhere(self) -> Self {
+        Self { coming: false, ..self }
+    }
 }
 
-/// Whether task `number` of run `run` is submitted before `carrier`, a task
+/// What this thread records, to be recorded by another in its name
+/// ([`records`]).
+pub(crate) fn here() -> Option<Task> {
+    TASK.get()
+}
+
+/// This thread records for `task` from here on: what it recorded for before,
+/// with what is noted of it.
+pub(crate) fn records(task: Option<Task>) -> Option<Task> {
+    TASK.replace(task)
+}
+
+/// A task as a test compares it: its number, its list's, whether it was started
+/// ahead of its turn, whether one waits for it.
+#[cfg(test)]
+pub(crate) fn said_for_test(task: Task) -> (u16, u8, bool, bool) {
+    (task.number, task.list, task.ahead, task.coming)
+}
+
+/// Whether a list of `task`'s asked for the pass.
+pub(crate) fn asked(task: Option<Task>) -> bool {
+    task.is_some_and(|t| t.noted.asked)
+}
+
+/// The place `at` ([`Task::place`]) of run `run` (from 1), as [`Gate`] keeps it.
+const fn packed(run: u64, at: u32) -> u64 {
+    run << 24 | at as u64
+}
+
+/// Whether the place `at` of run `run` is submitted before `carrier`, one
 /// of the same run that took the pass.
-const fn precedes(carrier: u64, run: u64, number: u16) -> bool {
-    carrier != 0 && carrier >> 16 == run && number < (carrier & 0xFFFF) as u16
+const fn precedes(carrier: u64, run: u64, at: u32) -> bool {
+    carrier != 0 && carrier >> 24 == run && (at as u64) < carrier & 0xFF_FFFF
 }
 
-/// The carrier to keep when task `number` of run `run` takes the pass.
-const fn kept(carrier: u64, run: u64, number: u16) -> u64 {
-    if carrier >> 16 == run && carrier != 0 && (carrier & 0xFFFF) as u16 <= number { carrier } else { packed(run, number) }
+/// The carrier to keep when the place `at` of run `run` takes the pass.
+const fn kept(carrier: u64, run: u64, at: u32) -> u64 {
+    if carrier >> 24 == run && carrier != 0 && carrier & 0xFF_FFFF <= at as u64 { carrier } else { packed(run, at) }
 }
 
 /// The title's render thread begins to run a frame's render phases: the
@@ -146,7 +193,7 @@ pub fn recording(number: u32, ahead: bool) -> Recording {
     let task = u16::try_from(number)
         .ok()
         .filter(|_| run != 0)
-        .map(|number| Task { run, number, ahead, coming, noted: Noted::default() });
+        .map(|number| Task { run, number, list: 0, ahead, coming, noted: Noted::default() });
     Recording { before: TASK.replace(task) }
 }
 
@@ -267,7 +314,7 @@ impl Gate {
     /// list submitted no later: it was taken, and not only by tasks behind
     /// the one this thread records.
     fn served(&self, frame: u64) -> bool {
-        self.taken(frame) && !TASK.get().is_some_and(|t| precedes(self.carrier.load(Ordering::Acquire), t.run, t.number))
+        self.taken(frame) && !TASK.get().is_some_and(|t| precedes(self.carrier.load(Ordering::Acquire), t.run, t.place()))
     }
 
     /// A list of this thread needs the pass for `frame`: `None` if it is
@@ -341,8 +388,8 @@ impl Gate {
         // The carrier first: who finds the frame's pass taken finds by whom.
         if let Some(t) = TASK.get() {
             // (One at its turn counts as the lowest: no task is to be started that is behind it and submitted before it.)
-            let number = if t.ahead { t.number } else { 0 };
-            self.carrier.store(kept(self.carrier.load(Ordering::Relaxed), t.run, number), Ordering::Release);
+            let at = if t.ahead { t.place() } else { 0 };
+            self.carrier.store(kept(self.carrier.load(Ordering::Relaxed), t.run, at), Ordering::Release);
         }
         crate::draw::admit_heap_pass_frame(&self.frame, frame);
         // (Only now: who waits for this task finds the frame's pass taken.)
@@ -382,7 +429,7 @@ mod tests {
     /// What this thread records: a task of a run of the test's own, started
     /// ahead of its turn.
     fn records(run: u64, number: u16) {
-        TASK.set(Some(Task { run, number, ahead: true, coming: false, noted: Noted::default() }));
+        TASK.set(Some(Task { run, number, list: 0, ahead: true, coming: false, noted: Noted::default() }));
     }
 
     #[test]
@@ -393,7 +440,7 @@ mod tests {
             let took: Vec<u16> = asked
                 .iter()
                 .filter(|&&(number, ahead)| {
-                    TASK.set(Some(Task { run: 3, number, ahead, coming: false, noted: Noted::default() }));
+                    TASK.set(Some(Task { run: 3, number, list: 0, ahead, coming: false, noted: Noted::default() }));
                     gate.take(10).is_some()
                 })
                 .map(|t| t.0)
@@ -465,6 +512,29 @@ mod tests {
         assert_eq!(seen, 720);
     }
 
+    /// The lists of one task, carried out by several threads: one submitted before the list that took the pass takes it
+    /// again, one behind it does not, and a task at its turn has them all behind it.
+    #[test]
+    fn a_list_of_the_task_submitted_before_the_one_that_took_it_takes_it_again() {
+        let task = |number, ahead| Task { run: 3, number, list: 0, ahead, coming: false, noted: Noted::default() };
+        let takes = |gate: &Gate, tasks: &[Task]| -> Vec<bool> {
+            let took = tasks.iter().map(|&task| {
+                let before = super::records(Some(task));
+                let took = gate.take(10).is_some();
+                assert!(asked(super::records(before)));
+                took
+            });
+            took.collect()
+        };
+        let lists = [7, 9, 3, 3, 1, 2].map(|n| task(40, false).list(n));
+        assert_eq!(takes(&Gate::new(), &lists), [true, false, true, false, true, false]);
+        assert_eq!(takes(&Gate::new(), &[task(40, true).list(2), task(41, true), task(4, true), task(40, true).list(1)]), [
+            true, false, true, false
+        ]);
+        assert_eq!(takes(&Gate::new(), &[task(41, true), task(40, true).list(9), task(40, true).list(300)]), [true, true, false]);
+        assert_eq!(takes(&Gate::new(), &[task(41, false), task(40, true).list(1)]), [true, false]);
+    }
+
     #[test]
     fn a_thread_that_says_nothing_never_takes_it_again() {
         let gate = Gate::new();
@@ -480,7 +550,7 @@ mod tests {
     /// ask for `gate`'s pass.
     fn comes_to(gate: &Gate, number: u16) {
         gate.coming.add(u32::from(number));
-        TASK.set(Some(Task { run: 3, number, ahead: false, coming: true, noted: Noted::default() }));
+        TASK.set(Some(Task { run: 3, number, list: 0, ahead: false, coming: true, noted: Noted::default() }));
     }
 
     #[test]

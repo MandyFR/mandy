@@ -1120,6 +1120,45 @@ fn lean() -> bool {
     })
 }
 
+/// `LEONIDA_XMEM_RESERVE=1` (off by default, read once): the title's large allocations of physical pages are not
+/// charged to Windows' commit limit at once: each page is as it is first mapped ([`commit`]), as in an allocation the
+/// limit refused. For PCs whose physical memory and page files together are short; what it spares is not measured, and
+/// a refusal can then come while the title plays, where whole sections are refused as it starts.
+fn reserve_large() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = leonida_core::switch::on("LEONIDA_XMEM_RESERVE");
+        if on {
+            tracing::info!("physical pages: large allocations are charged page by page, as they are mapped (LEONIDA_XMEM_RESERVE)");
+        }
+        on
+    })
+}
+
+/// Whether an allocation of `size` bytes is made reserved, with `on` ([`reserve_large`]): from 64 MiB on; what is
+/// smaller is charged whole, as without.
+fn reserved_from_the_start(size: usize, on: bool) -> bool {
+    on && size >= 64 * MIB
+}
+
+/// Physical pages of [`reserve_large`]'s allocations: asked for, and charged so far.
+static RESERVED_PAGES: AtomicUsize = AtomicUsize::new(0);
+static CHARGED_PAGES: AtomicUsize = AtomicUsize::new(0);
+
+/// Says how much of [`RESERVED_PAGES`] is charged, once `more` pages passed another 256 MiB.
+fn say_charged(more: usize) {
+    const STEP: usize = 256 * MIB / PAGE;
+    let before = CHARGED_PAGES.fetch_add(more, Ordering::Relaxed);
+    if before / STEP != (before + more) / STEP {
+        let asked = RESERVED_PAGES.load(Ordering::Relaxed);
+        tracing::info!(
+            "physical pages: {} MiB charged of the {} MiB the title asked for in large allocations (LEONIDA_XMEM_RESERVE)",
+            (before + more) * PAGE / MIB,
+            asked * PAGE / MIB
+        );
+    }
+}
+
 /// `count` is in and out (pages wanted, pages given); all or nothing here.
 pub extern "system" fn XMemAllocatePhysicalPages(
     flags: u64,
@@ -1154,9 +1193,10 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         }
     };
     let pool = n == ALIAS_POOL_PAGES.load(std::sync::atomic::Ordering::Relaxed);
-    let mut handle = if pool { make(SEC_RESERVE) } else { make(SEC_COMMIT) };
-    let whole = !pool && !handle.is_null();
-    if !whole && !pool {
+    let reserved = pool || reserved_from_the_start(size, reserve_large());
+    let mut handle = if reserved { make(SEC_RESERVE) } else { make(SEC_COMMIT) };
+    let whole = !reserved && !handle.is_null();
+    if !whole && !reserved {
         let error = std::io::Error::last_os_error();
         tracing::warn!(
             n,
@@ -1177,6 +1217,9 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         flags = format_args!("{flags:#x}"),
         "XMemAllocatePhysicalPages: allocated"
     );
+    if reserved && !pool {
+        RESERVED_PAGES.fetch_add(n, Ordering::Relaxed);
+    }
     // Every page of a section committed whole is committed.
     let committed = (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(if whole { u64::MAX } else { 0 })).collect();
     let section = Arc::new(Section(handle, committed, size, Mutex::default(), pool));
@@ -1830,8 +1873,10 @@ fn commit(base: usize, len: usize, slice: &Slice) -> bool {
     }
     // SAFETY: `[base, base + len)` is a view of a reserved section.
     if !unsafe { VirtualAlloc(base as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null() {
-        for (word, mask) in words {
-            committed[word].fetch_or(mask, Release);
+        let fresh = |(word, mask): (usize, u64)| (mask & !committed[word].fetch_or(mask, Release)).count_ones() as usize;
+        let fresh = words.map(fresh).sum();
+        if reserve_large() {
+            say_charged(fresh);
         }
         return true;
     }
@@ -2596,6 +2641,14 @@ mod tests {
             page = (page + len) % 128;
         }
         physical
+    }
+
+    /// `LEONIDA_XMEM_RESERVE`: only large allocations are charged page by page, and none with the switch off.
+    #[test]
+    fn large_allocations_are_reserved_only_where_asked() {
+        assert!(reserved_from_the_start(6 << 30, true) && reserved_from_the_start(64 * MIB, true));
+        assert!(!reserved_from_the_start(64 * MIB - 1, true));
+        assert!(!reserved_from_the_start(6 << 30, false));
     }
 
     /// The view kept between two asks changes no answer, whatever the order

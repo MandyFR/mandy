@@ -1,0 +1,209 @@
+{
+  "version": "2.2.1",
+  "texts": {
+    "en": {
+      "title": "Smoother, and your saves in sight",
+      "lead": "The first start prepares part of the shaders again, once only.",
+      "items": [
+        {
+          "name": "Smoothness",
+          "text": "More frames a second in town and when driving, with an NVIDIA card and a processor of 6 cores or more"
+        },
+        {
+          "name": "F1 settings",
+          "text": "Almost all of them now change in the middle of a game, without starting it again"
+        },
+        {
+          "name": "Your saves",
+          "text": "Found at the first opening, shown on PLAY, and they no longer get mixed up"
+        },
+        {
+          "name": "A bug?",
+          "text": "Press “Bug?” at the top of any page to send a report"
+        },
+        {
+          "name": "Raw reflections",
+          "text": "With Ray Reconstruction (“Beer RR”), on RTX cards. Off to begin with: F1 › Picture"
+        },
+        {
+          "name": "Picture",
+          "text": "Wet ground and windows at night closer to the console, cleaner bullet marks"
+        },
+        {
+          "name": "Mouse",
+          "text": "It turns the camera more evenly"
+        }
+      ]
+    },
+    "fr": {
+      "title": "Plus fluide, et tes sauvegardes en vue",
+      "lead": "Le premier démarrage prépare de nouveau une partie des shaders, une seule fois.",
+      "items": [
+        {
+          "name": "Fluidité",
+          "text": "Plus d’images par seconde en ville et en voiture, avec une carte NVIDIA et un processeur à 6 cœurs ou plus"
+        },
+        {
+          "name": "Réglages de F1",
+          "text": "Presque tous changent maintenant en pleine partie, sans relancer le jeu"
+        },
+        {
+          "name": "Tes sauvegardes",
+          "text": "Trouvées à la première ouverture, visibles sur Jouer, et elles ne se mélangent plus"
+        },
+        {
+          "name": "Un bug ?",
+          "text": "Appuie sur « Un bug ? » en haut de n’importe quelle page pour envoyer un rapport"
+        },
+        {
+          "name": "Reflets bruts",
+          "text": "Avec Ray Reconstruction (« Beer RR »), sur les cartes RTX. Éteints d’office : F1 › Image"
+        },
+        {
+          "name": "Image",
+          "text": "Sol mouillé et fenêtres la nuit plus proches de la console, impacts de balles plus propres"
+        },
+        {
+          "name": "Souris",
+          "text": "Elle tourne la caméra plus régulièrement"
+        }
+      ]
+    },
+    "de": {
+      "title": "Flüssiger, Spielstände im Blick",
+      "lead": "Der erste Start bereitet einen Teil der Shader noch einmal vor, nur einmal.",
+      "items": [
+        {
+          "name": "Flüssiges Bild",
+          "text": "Mehr Bilder pro Sekunde in der Stadt und im Auto, mit NVIDIA-Karte und Prozessor ab 6 Kernen"
+        },
+        {
+          "name": "Einstellungen in F1",
+          "text": "Fast alle ändern sich jetzt mitten im Spiel, ohne Neustart"
+        },
+        {
+          "name": "Ihre Spielstände",
+          "text": "Beim ersten Öffnen gefunden, auf „Spielen“ zu sehen, und sie geraten nicht mehr durcheinander"
+        },
+        {
+          "name": "Ein Bug?",
+          "text": "Mit „Bug?“ oben auf jeder Seite senden Sie einen Bericht"
+        },
+        {
+          "name": "Rohe Spiegelungen",
+          "text": "Mit Ray Reconstruction („Beer RR“), auf RTX-Karten. Anfangs aus: F1 › Bild"
+        },
+        {
+          "name": "Bild",
+          "text": "Nasser Boden und Fenster bei Nacht näher an der Konsole, sauberere Einschusslöcher"
+        },
+        {
+          "name": "Maus",
+          "text": "Sie dreht die Kamera gleichmäßiger"
+        }
+      ]
+    },
+    "es": {
+      "title": "Más fluido, y tus partidas a la vista",
+      "lead": "El primer inicio prepara de nuevo una parte de los shaders, una sola vez.",
+      "items": [
+        {
+          "name": "Fluidez",
+          "text": "Más imágenes por segundo en la ciudad y en coche, con tarjeta NVIDIA y procesador de 6 núcleos o más"
+        },
+        {
+          "name": "Ajustes de F1",
+          "text": "Casi todos cambian ahora en plena partida, sin reiniciar el juego"
+        },
+        {
+          "name": "Tus partidas",
+          "text": "Encontradas al abrir por primera vez, a la vista en Jugar, y ya no se mezclan"
+        },
+        {
+          "name": "¿Un bug?",
+          "text": "Pulsa «¿Un bug?» arriba en cualquier página para enviar un informe"
+        },
+        {
+          "name": "Reflejos sin filtrar",
+          "text": "Con Ray Reconstruction («Beer RR»), en tarjetas RTX. Desactivados al principio: F1 › Imagen"
+        },
+        {
+          "name": "Imagen",
+          "text": "Suelo mojado y ventanas de noche más cerca de la consola, impactos de bala más limpios"
+        },
+        {
+          "name": "Ratón",
+          "text": "Gira la cámara con más regularidad"
+        }
+      ]
+    },
+    "pt": {
+      "title": "Mais fluido, e seus jogos salvos à vista",
+      "lead": "O primeiro início prepara de novo uma parte dos shaders, uma única vez.",
+      "items": [
+        {
+          "name": "Fluidez",
+          "text": "Mais quadros por segundo na cidade e ao dirigir, com placa NVIDIA e processador de 6 núcleos ou mais"
+        },
+        {
+          "name": "Ajustes do F1",
+          "text": "Quase todos mudam agora no meio da partida, sem reiniciar o jogo"
+        },
+        {
+          "name": "Seus jogos salvos",
+          "text": "Encontrados na primeira abertura, à vista em Jogar, e não se misturam mais"
+        },
+        {
+          "name": "Um bug?",
+          "text": "Clique em “Um bug?” no alto de qualquer página para enviar um relatório"
+        },
+        {
+          "name": "Reflexos brutos",
+          "text": "Com o Ray Reconstruction (“Beer RR”), em placas RTX. Desligados no início: F1 › Imagem"
+        },
+        {
+          "name": "Imagem",
+          "text": "Chão molhado e janelas à noite mais próximos do console, marcas de bala mais limpas"
+        },
+        {
+          "name": "Mouse",
+          "text": "Ele gira a câmera com mais regularidade"
+        }
+      ]
+    },
+    "ru": {
+      "title": "Плавнее, и сохранения на виду",
+      "lead": "Первый запуск заново готовит часть шейдеров, только один раз.",
+      "items": [
+        {
+          "name": "Плавность",
+          "text": "Больше кадров в секунду в городе и за рулём: карта NVIDIA и процессор от 6 ядер"
+        },
+        {
+          "name": "Настройки F1",
+          "text": "Почти все теперь меняются прямо во время игры, без перезапуска"
+        },
+        {
+          "name": "Ваши сохранения",
+          "text": "Находятся при первом открытии, видны на странице «Играть» и больше не перемешиваются"
+        },
+        {
+          "name": "Баг?",
+          "text": "Нажмите «Баг?» вверху любой страницы, чтобы отправить отчёт"
+        },
+        {
+          "name": "Отражения без фильтров",
+          "text": "С Ray Reconstruction («Beer RR»), на картах RTX. Сначала выключены: F1 › Изображение"
+        },
+        {
+          "name": "Изображение",
+          "text": "Мокрая земля и окна ночью ближе к консоли, следы от пуль чище"
+        },
+        {
+          "name": "Мышь",
+          "text": "Она поворачивает камеру ровнее"
+        }
+      ]
+    }
+  }
+}

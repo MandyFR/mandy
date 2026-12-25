@@ -2,14 +2,15 @@
 //! of Send, and the window shows what will, word for word. `tools/live-count/README.md` ("Bug reports") has the relay
 //! and the format.
 //!
-//! Sent: the version, which bug it is, the PC in a few lines, the end of the last game's log, and what the player wrote.
+//! Sent: the version, which bug it is, the PC in a few lines, the last game's log without its middle (`report_log.rs`),
+//! and what the player wrote.
 //! What names the player or belongs to the game is taken out first (`scrub.rs`). The report shown is kept here and is
 //! the one sent. A development build builds it and shows it, but sends nothing (`live_count::released`); a launcher built
 //! without the relay's address (`address_book::relay`) can only save it as a file ([`can_send`]).
 
 use std::{
     fs,
-    io::Read,
+    io::{BufReader, Read},
     path::{Path, PathBuf},
     sync::LazyLock,
     time::Duration,
@@ -26,7 +27,8 @@ use crate::{
     device_removed,
     diagnostics::{self, PcFacts},
     live_count, pcsetup,
-    process::{Kind, RUNS},
+    process::Kind,
+    report_log::Run,
     scrub::Private,
     settings::{self, Values},
     updater,
@@ -256,12 +258,12 @@ pub fn prepare(config: &Config, base: &Path, diagnostic: bool, crash: Option<&Cr
     let values = settings::load(&config.paths.data_dir).unwrap_or_default();
     let cpu = pcsetup::reg_value(r"HKLM\HARDWARE\DESCRIPTION\System\CentralProcessor\0", "ProcessorNameString");
     let pc = pc_text(&diagnostics::pc_facts(), cpu.as_deref(), config, &values, diagnostic);
-    let logs = diagnostics::read_tail(&base.join("logs").join("launcher.log"), 8 << 20).unwrap_or_default();
-    let log = last_run(&logs, crash.map_or(Kind::Play, |crash| crash.kind));
-    build(updater::CURRENT_VERSION, crash, &pc, log, &Private::of(config, base))
+    let kind = crash.map_or(Kind::Play, |crash| crash.kind);
+    let log = fs::File::open(base.join("logs").join("launcher.log")).and_then(|log| Run::last(BufReader::new(log), kind, MAX_LOG));
+    build(updater::CURRENT_VERSION, crash, &pc, &log.unwrap_or_default(), &Private::of(config, base))
 }
 
-fn build(version: &str, crash: Option<&Crash>, pc: &str, log: &str, private: &Private) -> Report {
+fn build(version: &str, crash: Option<&Crash>, pc: &str, log: &Run, private: &Private) -> Report {
     let (bug, title) =
         crash.map_or_else(|| ("manual".to_owned(), "Sent by a player".to_owned()), |crash| crash.named(private));
     let mut report = Report {
@@ -271,12 +273,11 @@ fn build(version: &str, crash: Option<&Crash>, pc: &str, log: &str, private: &Pr
         pc: plain(&private.scrub(pc), MAX_PC, true),
         log: String::new(),
     };
-    // Cleaned first, then cut: a name that the cut goes through would no longer be known. Twice the end is plenty, and
-    // a very long log is not read whole for it.
-    let near = tail(log, 2 * MAX_LOG, usize::MAX);
-    let log: String = private.scrub(near).chars().filter(|&c| !c.is_control() || matches!(c, '\n' | '\t')).collect();
+    let clean = |text: &str| -> String {
+        private.scrub(text).chars().filter(|&c| !c.is_control() || matches!(c, '\n' | '\t')).collect()
+    };
     let others = escaped(&serde_json::to_string(&report).unwrap_or_default());
-    report.log = tail(log.trim_end(), MAX_LOG, MAX_REPORT.saturating_sub(others + ROOM)).to_owned();
+    report.log = log.text(clean, MAX_LOG, MAX_REPORT.saturating_sub(others + ROOM));
     report
 }
 
@@ -302,45 +303,6 @@ fn pc_text(pc: &PcFacts, cpu: Option<&str>, config: &Config, values: &Values, di
         lines.push(format!("Changed: {}", changed.join(", ")));
     }
     lines.join("\n")
-}
-
-/// The lines of the last run of `kind` in the launcher's log; all of it when its start is further back.
-fn last_run(log: &str, kind: Kind) -> &str {
-    let starts = |line: &str, kind: Kind| {
-        line.strip_prefix("[launcher] ").and_then(|line| line.strip_prefix(kind.label())).is_some_and(|line| line.starts_with(" • "))
-    };
-    let (mut from, mut to, mut at) = (0, log.len(), 0);
-    for line in log.split_inclusive('\n') {
-        if starts(line, kind) {
-            (from, to) = (at, log.len());
-        } else if to == log.len() && RUNS.iter().any(|&other| starts(line, other)) {
-            to = at;
-        }
-        at += line.len();
-    }
-    if to < from { &log[from..] } else { &log[from..to] }
-}
-
-/// The end of `text`, from the start of a line: `most` UTF-16 units at most, and `room` once written as JSON.
-fn tail(text: &str, most: usize, room: usize) -> &str {
-    let (mut units, mut written) = (0, 0);
-    for (at, c) in text.char_indices().rev() {
-        units += c.len_utf16();
-        written += escaped_char(c);
-        if units > most || written > room {
-            let kept = &text[at + c.len_utf8()..];
-            return kept.split_once('\n').map_or(kept, |(_, whole)| whole);
-        }
-    }
-    text
-}
-
-fn escaped_char(c: char) -> usize {
-    match c {
-        '"' | '\\' | '\n' | '\r' | '\t' | '\u{8}' | '\u{c}' => 2,
-        c if c < ' ' => 6,
-        c => c.len_utf16(),
-    }
 }
 
 /// The UTF-16 units of `json`, which is written already.
@@ -540,37 +502,29 @@ mod tests {
         assert_eq!(step.named(&nobody()), named("prepare-exit:3", "Preparing shaders: Ended with exit code 3"));
     }
 
-    const LOG: &str = "[launcher] Play • C:\\a.exe\n[stdout] first\n[launcher] Play • C:\\a.exe\n[stdout] second\n\
-        [launcher] Play finished\n[launcher] Prepare Shaders • C:\\a.exe\n[stdout] third\n";
-
-    #[test]
-    fn the_log_is_that_of_the_last_run_of_its_kind() {
-        assert_eq!(last_run(LOG, Kind::Play), "[launcher] Play • C:\\a.exe\n[stdout] second\n[launcher] Play finished\n");
-        assert_eq!(last_run(LOG, Kind::Shaders), "[launcher] Prepare Shaders • C:\\a.exe\n[stdout] third\n");
-        // Its start is further back than what was read, up to where another run starts.
-        assert_eq!(last_run("[stdout] x\n", Kind::Play), "[stdout] x\n");
-        assert_eq!(last_run("[stdout] x\n[launcher] Prepare Shaders • a\n", Kind::Play), "[stdout] x\n");
-        assert_eq!(last_run("", Kind::Play), "");
-    }
-
     /// Nobody's PC: nothing but the rules that need no name.
     fn nobody() -> Private {
         Private::of(&Config::default(), Path::new(""))
     }
 
+    fn run(log: &str) -> Run {
+        Run::last(log.as_bytes(), Kind::Play, MAX_LOG).unwrap()
+    }
+
     fn report(log: &str) -> Report {
-        build("2.2.0", None, "GPU: a card", log, &nobody())
+        build("2.2.0", None, "GPU: a card", &run(log), &nobody())
     }
 
     #[test]
-    fn a_long_log_keeps_its_end_within_the_relays_limits() {
+    fn a_long_log_keeps_both_ends_within_the_relays_limits() {
         // Quotes and backslashes take two characters each once written.
-        for line in ["plain line of the log\n".to_owned(), "\"\\\"\\\"\\ \\\"\\\"\\\"\n".to_owned(), "é😀 \u{1b}[0m\n".to_owned()] {
-            let log = format!("first\n{}last", line.repeat(400_000 / line.len()));
-            let report = report(&log);
-            assert!(report.log.ends_with("last") && !report.log.contains("first"));
+        for line in ["plain line of the log\n", "\"\\\"\\\"\\ \\\"\\\"\\\"\n", "é😀 \u{1b}[0m\n"] {
+            // (Lines that differ by their words: like ones are counted, not kept.)
+            let lines: String = (0..800_000 / line.len()).map(|n| format!("{}{line}", ["a ", "b ", "c "][n % 3])).collect();
+            let report = report(&format!("first\n{lines}last"));
+            assert!(report.log.starts_with("first\na ") && report.log.ends_with("last"), "{line}");
+            assert_eq!(report.log.matches(" lines left out]\n").count(), 1);
             assert!(!report.log.contains('\u{1b}'));
-            assert!(report.log.starts_with(line.replace('\u{1b}', "").trim_end()), "it starts with a line: {line}");
             let units = report.log.encode_utf16().count();
             assert!(units <= MAX_LOG, "{units}");
             let worst = "\\".repeat(MAX_SAID);
@@ -626,7 +580,7 @@ mod tests {
         let private = "at 192.168.1.20, token=abc, room K7M-9P2, C:\\Users\\Jane\\x.log";
         let end = Ending { code: Some(1), error: Some(format!("Error: {private}")), ..Ending::default() };
         let crash = Crash::of(Kind::Play, end).unwrap();
-        let report = build("2.2.0", Some(&crash), private, &format!("{private}\n  code 48 8b 01\n"), &nobody());
+        let report = build("2.2.0", Some(&crash), private, &run(&format!("{private}\n  code 48 8b 01\n")), &nobody());
         let clean = "at <address>, token=<removed>, room <invite>, <folder>\\x.log";
         assert_eq!(report.pc, clean);
         assert_eq!(report.title, "Error: at <address>, token=<removed>, room <invite>, <folder>_");

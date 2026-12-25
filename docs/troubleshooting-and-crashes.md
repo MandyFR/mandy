@@ -87,6 +87,7 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 - **What it means:** no picture has begun for ten seconds and the graphics card has not finished its work, or its driver holds the game: the last picture stays on the screen, often with the sound going on. It can come back, and the box goes then. If not, the game closes by itself after 30 seconds without a picture (`+0x23cf683` in section 3), or up to two and a half minutes while the driver makes room on a full card.
 - **Fix:** restart the game, update the graphics driver, and take off any overclock of the card. If it happens again, send the report: `play.log` says where the card stands (`card wait:`).
 - **Switch:** `LEONIDA_CARD_NOTICE=0` never shows it.
+- **"The game is not frozen: it is still preparing shaders":** the same window, after five seconds. The game needs shaders that are not ready on this PC (a new version or graphics driver, or they were never prepared) and goes on by itself. Windows no longer offers to close it meanwhile. **Compile only** in the launcher prepares them before the game.
 
 ### I. On-screen warning: "Your saves cannot be written" or "The shaders cannot be kept"
 - **What it means:** the folder named on the second line takes no file. Without the saves' folder, what you play is lost when the game closes; without the shaders', the game stutters at every start.
@@ -155,6 +156,11 @@ Match the **`+0x...`** offset after `dll` to the table below:
 - **Seen on:** any card, with `0xC0000005`. `+0x3de5030` reads `0x2c` or `0x30`, mostly as the mission with the game console begins; `+0x4aad563` reads `0x8`.
 - **Exact Cause:** The game's own code reads through something that is not there: a script lets go of two handles it was started without, or a search among entities meets one without a model. Why they are missing is not known.
 - **Fix:** Since Leonida 2.2.0 both go on as the game does when there is nothing (`LEONIDA_SCRIPT_GUARD`, on). `play.log` says `script guard: went on past ...` when it happens. If a mission then stays stuck, load your save from before it and tell us, with `play.log` and `last-steps.txt`.
+
+### `+0x3de5cea` or `+0x3de39f1` — Crashes in a Mission's Script
+- **Seen on:** any card, with `0xC0000005`. `+0x3de5cea` reads `0x0`; `+0x3de39f1` reads `0x8`, once before the world was there.
+- **Exact Cause:** The game's script interpreter calls a method of an object that is gone, or reads an entry of a list that is not there, and looks for neither.
+- **Fix:** Since Leonida 2.2.1 the script gets 0 for an answer, "no", and goes its own way for that (`LEONIDA_SCRIPT_GUARD`, on). `play.log` says `answered 0 for a call on an object that is gone N times`, with the script. A call whose answer the script does not look at next still ends the game: send us the report.
 
 ### `+0x2279daa` — Crashes Minutes Into Play at a Scripted Streaming Wait
 - **Seen on:** 6 GB and 8 GB cards with the streaming budget set well below the title's own.

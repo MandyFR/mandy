@@ -52,7 +52,8 @@
     const [before, after] = around(id, 'done', { total: formatCount(run.total) })
     return { before, done: formatCount(run.done), after }
   })
-  const left = $derived(run.kind === 'preparing' && run.secondsLeft !== null ? formatLeft(run.secondsLeft) : null)
+  // 0 s: the game does not know the time left yet (or all is made): only the count is shown.
+  const left = $derived(run.kind === 'preparing' && run.secondsLeft ? formatLeft(run.secondsLeft) : null)
   const session = $derived(around('play.under.session', 'time', {}))
 </script>
 

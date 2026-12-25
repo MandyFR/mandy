@@ -83,7 +83,6 @@ beforeEach(() => {
   localStorage.clear()
   localStorage.setItem('mfgDefaultApplied', '1')
   // PC SETUP was opened once on this PC already: the app starts on PLAY.
-  localStorage.setItem('mandy.setupSeen', '1')
 })
 afterEach(() => {
   vi.useRealTimers()
@@ -1182,9 +1181,9 @@ describe('the count of the games', () => {
 
   test('is shown by a launcher that has a relay, on, and saved when turned off', async () => {
     await open({ tab: /^Launcher/, bootstrap: (boot) => ({ ...boot, definitions, liveCount: true }) })
-    const toggle = within(rowOf('Count my games')).getByRole('switch')
+    const toggle = within(rowOf('Count me as a player')).getByRole('switch')
     expect(toggle).toBeChecked()
-    fireEvent.pointerDown(rowOf('Count my games'))
+    fireEvent.pointerDown(rowOf('Count me as a player'))
     flushSync()
     expect(screen.getByTestId('help-card')).toHaveTextContent('No name, nothing about your PC')
     await userEvent.setup().click(toggle)
@@ -1195,9 +1194,9 @@ describe('the count of the games', () => {
 
   test('is not there without one, nor found by a search', async () => {
     await open({ tab: /^Launcher/ })
-    expect(screen.queryByText('Count my games')).not.toBeInTheDocument()
+    expect(screen.queryByText('Count me as a player')).not.toBeInTheDocument()
     await userEvent.setup().type(screen.getByRole('searchbox', { name: 'Search settings' }), 'count my')
-    expect(screen.queryByText('Count my games')).not.toBeInTheDocument()
+    expect(screen.queryByText('Count me as a player')).not.toBeInTheDocument()
   })
 })
 
@@ -1840,6 +1839,47 @@ describe('search', () => {
     await goTab(/^Launcher/)
     expect(screen.getByRole('searchbox', { name: 'Search settings' })).toHaveValue('')
     expect(screen.getByText('Theme', { selector: 'b' })).toBeInTheDocument()
+  })
+
+  describe('the controls, which are in the game', () => {
+    const WHERE = 'Controls, keys and button icons are in the game: press F1, then Controls or Keys'
+    const panel = () => within(screen.getByTestId('settings-panel'))
+
+    test('are said beside the tabs, whichever is open', async () => {
+      await open()
+      expect(screen.getByTestId('controls-hint')).toHaveTextContent(WHERE)
+      await goTab(/^Launcher/)
+      expect(screen.getByTestId('controls-hint')).toHaveTextContent(WHERE)
+      expect(panel().queryByText(WHERE)).not.toBeInTheDocument()
+    })
+
+    test.each(['controls', 'keyboard', 'mouse', 'PlayStation', 'icons', 'sensitivity', 'bindings'])(
+      'are the answer to a search for "%s"',
+      async (word) => {
+        await open()
+        await userEvent.setup().type(screen.getByRole('searchbox', { name: 'Search settings' }), word)
+        expect(panel().getByRole('heading', { name: 'Controls' })).toBeInTheDocument()
+        expect(panel().getByText(WHERE)).toBeInTheDocument()
+        expect(screen.queryByText(/No setting matches/)).not.toBeInTheDocument()
+      },
+    )
+
+    test('are found in the language of the window and in English, and not by any other search', async () => {
+      await open()
+      const user = userEvent.setup()
+      stores.settings.setLanguage('fr')
+      const box = await screen.findByRole('searchbox', { name: 'Rechercher un réglage' })
+      for (const [word, found] of [
+        ['manette', true],
+        ['icones', true],
+        ['keyboard', true],
+        ['netteté', false],
+      ] as const) {
+        await user.clear(box)
+        await user.type(box, word)
+        expect(panel().queryByText(/appuie sur F1, puis Commandes ou Touches/) !== null, word).toBe(found)
+      }
+    })
   })
 
   test('finds DLSS 5, which is no row of the layout', async () => {

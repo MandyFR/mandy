@@ -369,7 +369,9 @@ off has the rest: none more is made with fewer than 40 places left until there a
 moored boats first and then from the farthest in, and people who walk where the camera does not look. Nothing of the streets is asked for with 25 left; of the
 people who sits at a wheel comes first, then who is on foot near by, then passengers, of whom no more come with 33 left:
 the guest's own missions make their people from the same tables. What a mission of theirs has taken is not given up, and what
-the players make appear themselves waits for nothing here. The guest's line of the log says which table is the
+the players make appear themselves waits for nothing here. For people the table that fills is none of those that every asking
+takes a place in, but one of the parts of a person: of three of them there are 150, and all that a session makes have them,
+where most of its own streets have none. They are read as well (`LEONIDA_ONLINE_PEOPLE_PARTS=0`: not). The guest's line of the log says which table is the
 fullest, how often something waited for it and how many gave up their place. `LEONIDA_ONLINE_PLACES=0`: first come, first
 served, as before. And each vehicle is asked for once: the title asks before it makes it whether it is wanted still, and drops
 it when the host has it no more or the session is over; one made all the same goes again (`leonida_askings.rs`;
@@ -632,7 +634,8 @@ up - is found in their game alone and told to the others, whose games show it an
 - That it is a wreck is read from the title's own mark that it blew up (`has_blown_up`). Another mark was read for it until
   2.2.0, which says that the ignition is on: every car whose engine ran was a wreck for the others. So that a game of
   before does no such harm, a wreck with somebody alive at its wheel is not believed; who blows up with theirs is dead some
-  updates later, and it blows up in your game then. The log says of each that blows up by whose word it does.
+  updates later, and it blows up in your game then. Whom nothing can hurt sits in it unharmed: if they get out and it is a
+  wreck still a second later, it blows up in your game too, late and once. The log says of each that blows up by whose word it does.
 - Its explosion is told to nobody. Before, a friend's car could burn and blow up in your game alone, and that explosion was
   told to them as one beside them: they died in a car that had nothing.
 - What you truly do to it counts, at theirs: your rounds and rockets are fired there too (with *Shoot each other* on), and

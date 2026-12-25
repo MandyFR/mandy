@@ -147,11 +147,37 @@ fn parse_trigger_setting(raw: Option<&str>) -> TriggerSetting {
     }
 }
 
+/// `LEONIDA_DS_TRIGGERS`, as F1 has it now (`leonida_core::live`).
 fn trigger_setting() -> TriggerSetting {
-    static SETTING: std::sync::LazyLock<TriggerSetting> = std::sync::LazyLock::new(|| {
-        parse_trigger_setting(std::env::var("LEONIDA_DS_TRIGGERS").ok().as_deref())
+    static SETTING: leonida_core::live::Live = leonida_core::live::Live::new(|| {
+        parse_trigger_setting(std::env::var(DS_TRIGGERS).ok().as_deref()) as u32
     });
-    *SETTING
+    trigger_setting_of(SETTING.get())
+}
+
+/// The setting kept as that `number`.
+fn trigger_setting_of(number: u32) -> TriggerSetting {
+    [TriggerSetting::Off, TriggerSetting::ForceOn, TriggerSetting::Test, TriggerSetting::Demo]
+        .into_iter()
+        .find(|s| *s as u32 == number)
+        .unwrap_or(TriggerSetting::Auto)
+}
+
+/// The variable of "Triggers that push back" in F1.
+const DS_TRIGGERS: &str = "LEONIDA_DS_TRIGGERS";
+
+/// F1 changed it: the hooks follow at once, and an effect held in the triggers is let go where they are off now.
+#[cfg(windows)]
+pub(super) fn triggers_changed() {
+    if !enabled() {
+        clear_effects();
+    }
+    sync_active_hooks();
+}
+
+/// Whether F1's change can reach the triggers in this run: the title's effects are hooked.
+pub(super) fn triggers_live() -> bool {
+    effects_hooked()
 }
 
 /// Trimmed boolean flag parser (`1`/`on`/`true`/`yes`).
@@ -185,11 +211,12 @@ static RELEASING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 
 /// Whether the startup trigger/notch/rumble hooks should be placed (active
 /// immediately if a pad is present or forced on, otherwise in standby until a
-/// PlayStation pad connects). `false` when `LEONIDA_DS_TRIGGERS=0`, or in auto
-/// mode when `LEONIDA_DUALSENSE=0`.
+/// PlayStation pad connects). `false` when the player set `LEONIDA_DS_TRIGGERS=0`
+/// themselves, or in auto mode when `LEONIDA_DUALSENSE=0`: turned off in F1 they are
+/// placed in standby, so that F1 can turn them on.
 pub(super) fn hooks_enabled() -> bool {
     match trigger_setting() {
-        TriggerSetting::Off => false,
+        TriggerSetting::Off => crate::settings::follows(DS_TRIGGERS),
         TriggerSetting::ForceOn | TriggerSetting::Test | TriggerSetting::Demo => true,
         TriggerSetting::Auto => {
             #[cfg(windows)]
@@ -1795,7 +1822,7 @@ mod host {
         HidD_GetSerialNumberString, HidP_GetCaps,
     };
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_IO_PENDING, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
+        CloseHandle, ERROR_IO_INCOMPLETE, ERROR_IO_PENDING, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
         INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
     };
     use windows_sys::Win32::Storage::FileSystem::{
@@ -1825,8 +1852,7 @@ mod host {
     /// switched off or out of range, and a read then waits for ever.
     const QUIET_MS: u32 = 500;
 
-    /// The longest a reader waits for a rumble report to go out before it
-    /// gives up on it and reads on.
+    /// The longest an output report may take to go out before it is given up.
     const WRITE_MS: u32 = 100;
 
     /// How often a DualSense on the cable is told that its haptics are on:
@@ -2185,6 +2211,182 @@ mod host {
             GetOverlappedResult(handle, &overlapped, &mut put, 1);
         }
         false
+    }
+
+    /// What became of the last output report.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Sending {
+        /// None is on its way.
+        Free,
+        /// Still going out: the next one waits.
+        Busy,
+        /// It went out whole (`true`) or not, as [`write`] tells it.
+        Ended(bool),
+    }
+
+    /// The output report on its way to the pad, one at a time, while the
+    /// reader reads on. Waiting for each here held the input back, up to
+    /// [`WRITE_MS`]: in a fight the motors, the trigger effects and the light
+    /// bar change nearly every frame, and over Bluetooth a report can take many
+    /// input reports' time, so presses came late the more the pad had to shake.
+    ///
+    /// Adapted from a GPL-3.0-or-later port (docs/credits.md).
+    struct Outgoing {
+        handle: HANDLE,
+        event: HANDLE,
+        /// Boxed, and the report not touched while it goes out: Windows reads
+        /// and writes both until the write ends.
+        overlapped: Box<OVERLAPPED>,
+        report: Vec<u8>,
+        /// When the one on its way was started.
+        started: Option<Instant>,
+    }
+
+    impl Outgoing {
+        /// `event`: a manual-reset event no other write uses meanwhile.
+        fn new(handle: HANDLE, event: HANDLE) -> Self {
+            // SAFETY: plain data.
+            let overlapped = Box::new(unsafe { std::mem::zeroed() });
+            Self { handle, event, overlapped, report: Vec::new(), started: None }
+        }
+
+        /// Starts `report`, while none is on its way; `false` when it cannot be.
+        fn start(&mut self, report: Vec<u8>) -> bool {
+            self.stop();
+            self.report = report;
+            // SAFETY: plain data; only the event is set.
+            *self.overlapped = unsafe { std::mem::zeroed() };
+            self.overlapped.hEvent = self.event;
+            // SAFETY: the report and `overlapped` stay as they are until the
+            // write ended: `check` and `stop` alone clear `started`, and
+            // dropping this stops it first.
+            let started = unsafe {
+                WriteFile(
+                    self.handle,
+                    self.report.as_ptr(),
+                    self.report.len() as u32,
+                    std::ptr::null_mut(),
+                    &mut *self.overlapped,
+                )
+            };
+            // SAFETY: plain query.
+            if started == 0 && unsafe { GetLastError() } != ERROR_IO_PENDING {
+                return false;
+            }
+            self.started = Some(Instant::now());
+            true
+        }
+
+        /// Looks at the last report without waiting for it; one that took
+        /// longer than [`WRITE_MS`] is given up. How it ended is told once.
+        fn check(&mut self) -> Sending {
+            let Some(started) = self.started else {
+                return Sending::Free;
+            };
+            let mut put = 0;
+            // SAFETY: the write started in `start`.
+            if unsafe { GetOverlappedResultEx(self.handle, &*self.overlapped, &mut put, 0, 0) } != 0 {
+                self.started = None;
+                return Sending::Ended(put as usize >= self.report.len());
+            }
+            // SAFETY: plain query.
+            if matches!(unsafe { GetLastError() }, ERROR_IO_INCOMPLETE | WAIT_TIMEOUT) {
+                if started.elapsed() < Duration::from_millis(u64::from(WRITE_MS)) {
+                    return Sending::Busy;
+                }
+                self.stop();
+            }
+            self.started = None;
+            Sending::Ended(false)
+        }
+
+        /// Gives up the report on its way, if one is, and waits for it to end.
+        fn stop(&mut self) {
+            if self.started.take().is_none() {
+                return;
+            }
+            let mut put = 0;
+            // SAFETY: the write started in `start`; nothing reads the report
+            // or `overlapped` once this returned.
+            unsafe {
+                CancelIoEx(self.handle, &*self.overlapped);
+                GetOverlappedResult(self.handle, &*self.overlapped, &mut put, 1);
+            }
+        }
+    }
+
+    impl Drop for Outgoing {
+        fn drop(&mut self) {
+            self.stop();
+        }
+    }
+
+    /// A pipe nobody reads from yet stands for a pad whose link is busy.
+    #[cfg(test)]
+    #[test]
+    fn an_output_report_under_way_does_not_hold_up_the_input() {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateNamedPipeW(
+                name: *const u16,
+                open: u32,
+                mode: u32,
+                instances: u32,
+                out_size: u32,
+                in_size: u32,
+                timeout: u32,
+                security: *const std::ffi::c_void,
+            ) -> HANDLE;
+        }
+        const DUPLEX: u32 = 3;
+        let name = format!(r"\\.\pipe\leonida-pad-output-{}", std::process::id());
+        let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        // SAFETY: a NUL-terminated name, no security attributes; no buffers,
+        // so a write is under way until the far end reads it.
+        let pad = unsafe { CreateNamedPipeW(name.as_ptr(), DUPLEX | FILE_FLAG_OVERLAPPED, 0, 1, 0, 0, 0, std::ptr::null()) };
+        assert_ne!(pad, INVALID_HANDLE_VALUE);
+        // SAFETY: as above.
+        let far = unsafe {
+            CreateFileW(name.as_ptr(), GENERIC_READ | GENERIC_WRITE, 0, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut())
+        };
+        assert_ne!(far, INVALID_HANDLE_VALUE);
+        // SAFETY: unnamed manual-reset events; no security attributes.
+        let [event, wrote] = [(); 2].map(|()| unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) });
+        let mut output = Outgoing::new(pad, wrote);
+        assert_eq!(output.check(), Sending::Free);
+        assert!(output.start(vec![1; 48]));
+
+        // An input report gets through while the output one is under way.
+        // SAFETY: plain data; the buffer and `overlapped` outlive the read.
+        let (mut overlapped, mut input): (OVERLAPPED, _) = (unsafe { std::mem::zeroed() }, [0u8; 8]);
+        overlapped.hEvent = event;
+        let mut count = 0;
+        // SAFETY: as above.
+        unsafe {
+            ReadFile(pad, input.as_mut_ptr(), 8, std::ptr::null_mut(), &mut overlapped);
+            assert_ne!(WriteFile(far, [7u8; 8].as_ptr(), 8, &mut count, std::ptr::null_mut()), 0);
+            assert_ne!(GetOverlappedResultEx(pad, &overlapped, &mut count, 5_000, 0), 0);
+        }
+        assert_eq!((count, input), (8, [7; 8]));
+        assert!(matches!(output.check(), Sending::Busy | Sending::Ended(false)), "the output report went out unread");
+
+        // It is given up after a while, which is told once, and the next goes out whole.
+        output.stop();
+        assert_eq!(output.check(), Sending::Free);
+        assert!(output.start(vec![3; 48]));
+        std::thread::sleep(Duration::from_millis(u64::from(WRITE_MS) + 20));
+        assert_eq!([output.check(), output.check()], [Sending::Ended(false), Sending::Free]);
+        assert!(output.start(vec![2; 48]));
+        let mut got = [0u8; 48];
+        // SAFETY: the buffer is as long as we say.
+        assert_ne!(unsafe { ReadFile(far, got.as_mut_ptr(), 48, &mut count, std::ptr::null_mut()) }, 0);
+        assert_eq!((count, got), (48, [2; 48]));
+        assert_eq!([output.check(), output.check()], [Sending::Ended(true), Sending::Free]);
+        drop(output);
+        // SAFETY: ours, and nothing uses them any more.
+        for handle in [event, wrote, far, pad] {
+            unsafe { CloseHandle(handle) };
+        }
     }
 
     /// The Bluetooth HID service in a device path.
@@ -2681,6 +2883,9 @@ mod host {
         // Whether the haptics carry this pad's motors.
         let mut carrying = false;
         let mut written = Instant::now();
+        // What the report on its way tells the pad; none for a reminder.
+        let mut output = Outgoing::new(handle, wrote);
+        let mut telling: Option<Output> = None;
         // Clear any leftover adaptive-trigger resistance from a previous
         // session before the title sets new effects (#1285).
         let nothing = PadAudio::new(speaker::Audio::Untouched, false, None);
@@ -2695,6 +2900,18 @@ mod host {
             }
             if event.is_null() {
                 break 'pad "no event";
+            }
+            // How the last report went, before what it told the pad is built on.
+            // While one is on its way the newest waits for the one after it: this
+            // runs again at the pad's next input report.
+            let sending = output.check();
+            let mut failed = false;
+            if let Sending::Ended(went) = sending
+                && let Some(it) = telling.take()
+            {
+                failed = !went;
+                written = Instant::now();
+                told.sent(it, went, written);
             }
             // While this pad plays the haptics its motor bytes are not felt:
             // the haptics carry the motors.
@@ -2726,26 +2943,27 @@ mod host {
                 ),
                 player,
             };
-            if told.due(&next, Instant::now()) && reports.output > 0 && !wrote.is_null() {
-                let went = write(handle, wrote, &told.report(kind, bluetooth, reports.output, &next));
-                written = Instant::now();
-                told.sent(next, went, written);
-                if !went && !write_failed && !RELEASING.load(Ordering::Acquire) {
-                    write_failed = true;
-                    tracing::info!(
-                        pad = kind.name(),
-                        bluetooth,
-                        "a PlayStation pad output report did not go out; it is sent again until one does"
-                    );
+            if sending != Sending::Busy && reports.output > 0 && !wrote.is_null() {
+                if told.due(&next, Instant::now()) {
+                    if output.start(told.report(kind, bluetooth, reports.output, &next)) {
+                        telling = Some(next);
+                    } else {
+                        failed = true;
+                        written = Instant::now();
+                        told.sent(next, false, written);
+                    }
+                } else if usb_haptics && written.elapsed() >= REMIND && super::super::Feedback::current().enabled() {
+                    output.start(super::audio_haptics_report(reports.output, told.tried.motors));
+                    written = Instant::now();
                 }
-            } else if usb_haptics
-                && written.elapsed() >= REMIND
-                && super::super::Feedback::current().enabled()
-                && reports.output > 0
-                && !wrote.is_null()
-            {
-                write(handle, wrote, &super::audio_haptics_report(reports.output, told.tried.motors));
-                written = Instant::now();
+            }
+            if failed && !write_failed && !RELEASING.load(Ordering::Acquire) {
+                write_failed = true;
+                tracing::info!(
+                    pad = kind.name(),
+                    bluetooth,
+                    "a PlayStation pad output report did not go out; it is sent again until one does"
+                );
             }
             // Each turn, not only with a report: another pad may have had the
             // speaker in between.
@@ -2888,6 +3106,12 @@ mod host {
                 asked = speeds;
             }
         };
+        // Before the reports below, which use its event, and before the handles
+        // close. What was on its way may have arrived.
+        drop(output);
+        if let Some(it) = telling.take() {
+            told.sent(it, false, Instant::now());
+        }
         let parting = PadAudio::new(
             speaker::audio(id, told.pad.audio.speaker, true),
             false,
@@ -3977,6 +4201,11 @@ mod tests {
         assert_eq!(parse_trigger_setting(Some(" true ")), TriggerSetting::ForceOn);
         assert_eq!(parse_trigger_setting(Some("2 ")), TriggerSetting::Test);
         assert_eq!(parse_trigger_setting(Some(" 3 ")), TriggerSetting::Demo);
+        // What F1 gives in play is read back as it was said.
+        for said in [None, Some("0"), Some("1"), Some("2"), Some("3")] {
+            let setting = parse_trigger_setting(said);
+            assert_eq!(super::trigger_setting_of(setting as u32), setting, "{said:?}");
+        }
 
         assert_eq!(parse_dualsense_mode(None), Mode::Auto);
         assert_eq!(parse_dualsense_mode(Some("0 ")), Mode::Off);

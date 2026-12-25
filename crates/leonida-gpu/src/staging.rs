@@ -230,11 +230,15 @@ pub(crate) struct Want {
 
 impl Want {
     /// Makes it on the host, with no lock of the user's held (the host's
-    /// call may wait). `None` if the host made no upload buffer.
+    /// call may wait); where there is no memory for an arena, a buffer of
+    /// the piece's own. `None` if the host made no upload buffer.
     pub(crate) fn make(self) -> Option<Made> {
         let host = host()?;
         let bytes = if self.own { self.len } else { ARENA };
-        let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, bytes)?;
+        let Some((buffer, data)) = host.upload_buffer(crate::hostmem::Pool::Upload, bytes) else {
+            // Windows may still have room for the piece alone.
+            return if self.own { None } else { Want { own: true, ..self }.make() };
+        };
         if !self.own {
             let name = self.name;
             crate::host::name(&buffer, || name.into());

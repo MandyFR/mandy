@@ -254,8 +254,13 @@ fn is_synced(path: &Path, sync_dirs: &[PathBuf]) -> bool {
 }
 
 /// The version Windows shows for an exe (`2.1.4`); none for a file without one.
-#[cfg(windows)]
 pub(crate) fn file_version(file: &Path) -> Option<String> {
+    file_numbers(file).map(|[major, minor, patch, _]| format!("{major}.{minor}.{patch}"))
+}
+
+/// The four numbers of the version of an exe or a DLL.
+#[cfg(windows)]
+pub(crate) fn file_numbers(file: &Path) -> Option<[u32; 4]> {
     use windows::{
         Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FIXEDFILEINFO, VerQueryValueW},
         core::{HSTRING, w},
@@ -272,11 +277,11 @@ pub(crate) fn file_version(file: &Path) -> Option<String> {
             .then(|| at.cast::<VS_FIXEDFILEINFO>().read_unaligned())?
     };
     let (high, low) = (info.dwFileVersionMS, info.dwFileVersionLS);
-    Some(format!("{}.{}.{}", high >> 16, high & 0xffff, low >> 16))
+    Some([high >> 16, high & 0xffff, low >> 16, low & 0xffff])
 }
 
 #[cfg(not(windows))]
-pub(crate) fn file_version(_file: &Path) -> Option<String> {
+pub(crate) fn file_numbers(_file: &Path) -> Option<[u32; 4]> {
     None
 }
 
@@ -323,8 +328,9 @@ pub fn free_bytes(path: &Path) -> Option<u64> {
     drive_space(existing).map(|(free, _)| free)
 }
 
+/// The free bytes of a drive, and its size.
 #[cfg(windows)]
-fn drive_space(path: &Path) -> Option<(u64, u64)> {
+pub fn drive_space(path: &Path) -> Option<(u64, u64)> {
     use std::os::windows::ffi::OsStrExt;
     use windows::{Win32::Storage::FileSystem::GetDiskFreeSpaceExW, core::PCWSTR};
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
@@ -335,7 +341,7 @@ fn drive_space(path: &Path) -> Option<(u64, u64)> {
 }
 
 #[cfg(not(windows))]
-fn drive_space(_path: &Path) -> Option<(u64, u64)> {
+pub fn drive_space(_path: &Path) -> Option<(u64, u64)> {
     None
 }
 

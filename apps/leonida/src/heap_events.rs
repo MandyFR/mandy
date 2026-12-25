@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 
-use leonida_game::hooks::{Function, HeapEvents, ViewItems};
+use leonida_game::hooks::{FrameHeapGlobals, Function, HeapEvents, ViewItems};
 use leonida_hle::heapfeed::{self, Event};
 
 /// The build's table and the image's base, set before the first detour is
@@ -244,6 +244,39 @@ extern "system" fn flipping() -> u64 {
         }
     }
     original()
+}
+
+/// What the title's write-back job writes back at each frame: heaps 1 to 3 from their base to
+/// their bottom cursor, and the whole gpupool region.
+///
+/// # Safety
+/// `f` says where the frame heaps' globals are in the image at `image`, which are laid out.
+unsafe fn job_ranges(f: &FrameHeapGlobals, image: usize) -> [(usize, usize); 4] {
+    // SAFETY: by the contract, eight bytes per heap each; the state's low dword is the bottom cursor.
+    let heap = |heap: usize| unsafe {
+        let at = image + size_of::<u64>() * heap;
+        (global::<usize>(at + f.base), global::<u64>(at + f.state) as u32 as usize)
+    };
+    let [a, b, c] = f.written_back.map(heap);
+    // SAFETY: by the contract.
+    let pool = unsafe { (global::<usize>(image + f.gpupool), global::<u64>(image + f.gpupool_size) as usize) };
+    [a, b, c, pool]
+}
+
+/// A present came before the write-back job of its frame ([`heapfeed::set_late_write_back`]): the
+/// job's ranges are told of as it would. Their bytes are final: the title starts its render thread,
+/// which presents, once the frame is built, and moves the heaps on ([`flipping`]) with that thread
+/// idle. The job tells of them again when it comes.
+fn write_back_for_the_job() {
+    let Some((t, image)) = TABLE.get() else {
+        return;
+    };
+    // SAFETY: the table's globals of this image, laid out before its first frame.
+    for (address, len) in unsafe { job_ranges(&t.frame_heaps, *image) } {
+        if address != 0 {
+            heapfeed::written(address, len, Event::WriteBack);
+        }
+    }
 }
 
 /// The names of the frame heaps' buffers, by heap and buffer slot, for the
@@ -1676,6 +1709,7 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
             Err(e) => tracing::debug!("hook: the hit records' builder at title+{:#x} not placed: {e}", f.rva),
         }
     }
+    heapfeed::set_late_write_back(write_back_for_the_job);
     heapfeed::hooked();
     tracing::debug!("hook: heap events: all 17 hooks in; the title's statements that a range of the graphics heap is written are heard");
 }
@@ -1697,6 +1731,35 @@ mod tests {
         // No bytes: the one before the address.
         assert_eq!(last_byte(0x2_4000_0040, 0), 0x2_4000_003F);
         assert_eq!([last_byte(0, 0), last_byte(usize::MAX, 2)], [u64::MAX, 0]);
+    }
+
+    /// The ranges told of for a late write-back job are its three heaps' up to their bottom cursors,
+    /// whatever the top ones are, and the pool's.
+    #[test]
+    fn a_late_jobs_ranges_are_its_heaps_to_their_bottom_cursors_and_the_pool() {
+        const WORDS: usize = 14;
+        let f = FrameHeapGlobals {
+            base: 0,
+            state: 48,
+            buffers: 0,
+            buffer_stride: 0,
+            buffer_slots: 0,
+            sizes: 0,
+            counts: 0,
+            written_back: [1, 2, 3],
+            cards: [4],
+            gpupool: 96,
+            gpupool_size: 104,
+        };
+        let mut image = [0u64; WORDS];
+        for heap in 0..6u64 {
+            image[heap as usize] = 0x10_0000 * (heap + 1);
+            image[6 + heap as usize] = 0x7000 << 32 | 0x100 * heap;
+        }
+        (image[12], image[13]) = (0x900_0000, 0x40_0000);
+        // SAFETY: the words the table above names, all of them there.
+        let ranges = unsafe { job_ranges(&f, image.as_ptr() as usize) };
+        assert_eq!(ranges, [(0x20_0000, 0x100), (0x30_0000, 0x200), (0x40_0000, 0x300), (0x900_0000, 0x40_0000)]);
     }
 
     fn write(address: usize, len: usize, event: Event) {

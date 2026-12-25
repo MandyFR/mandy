@@ -25,6 +25,8 @@ mod freeze;
 mod frozen;
 pub mod held;
 
+pub use frozen::no_ghost;
+
 /// What a thread is doing, as noted in its slot.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u32)]
@@ -326,6 +328,13 @@ fn card_holds(slots: &[Slot], now: u64) -> bool {
     longest_in(slots, now, &[Doing::CardWait, Doing::DriverCall]).is_some()
 }
 
+/// Whether a frame that began `ms` ago, five seconds or more, stands for a pipeline now: one after the other, each may
+/// take less.
+fn shaders_hold(slots: &[Slot], ms: u64) -> bool {
+    let making = |s: &Slot| [Doing::PipelineWait, Doing::PipelineMake].iter().any(|&w| s.what.load(Relaxed) == w as u32);
+    ms >= 5_000 && slots.iter().any(making)
+}
+
 /// The seconds the longest of `what` under way has stood at `now`, from 5 s on.
 fn longest_in(slots: &[Slot], now: u64, what: &[Doing]) -> Option<u64> {
     let stand = slots.iter().filter(|s| what.iter().any(|&w| s.what.load(Relaxed) == w as u32));
@@ -382,6 +391,8 @@ mod tests {
         assert_eq!(card_wait_in(&slots, 90_100), None);
         note(2, Doing::PipelineMake, 1_000);
         assert!(!card_holds(&slots, 90_100), "a long pipeline is no card that stands");
+        assert!(shaders_hold(&slots, 5_000) && !shaders_hold(&slots, 4_999));
+        assert!(!shaders_hold(&[Slot::free()], 60_000));
     }
 
     /// In a process of its own, a device of the card taken away: the stall thread's look and a thread whose copy is
@@ -477,7 +488,9 @@ pub(crate) fn start() {
                 held.look();
                 let now = crate::frame::current();
                 let ms = since.elapsed().as_millis() as u64;
-                frozen.look(now == frame && card_holds(&SLOT[..(TAKEN.load(Relaxed) as usize).min(SLOTS)], now_ms()));
+                let slots = &SLOT[..(TAKEN.load(Relaxed) as usize).min(SLOTS)];
+                let why = || frozen::Why::of(card_holds(slots, now_ms()), shaders_hold(slots, ms));
+                frozen.look((now == frame).then(why).flatten());
                 if now != frame {
                     if let Some(line) = freeze.ended(frame, ms) {
                         tracing::warn!("{line}");

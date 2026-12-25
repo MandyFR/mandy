@@ -15,7 +15,8 @@ use crate::rt_notice::{self, Watch};
 pub(crate) fn second(taken: bool) -> bool {
     static WATCH: Mutex<Watch> = Mutex::new(Watch::new());
     rt_notice::turn(&WATCH, crate::pager::starving_budget(), taken, |mb| {
-        lines(mb, by_command_line(std::env::args()), &crate::overlay::advisor::menu_key_name())
+        let menu = crate::overlay::advisor::menu_key_name();
+        lines(mb, by_command_line(std::env::args()), &menu, leonida_core::live::on())
     })
 }
 
@@ -26,13 +27,14 @@ fn by_command_line(mut args: impl Iterator<Item = String>) -> bool {
 }
 
 /// What is said of a budget of `mb` MB: the way back is through the settings menu, `menu` its key, in the words its rows
-/// have, or through the launcher.
-fn lines(mb: u64, launcher: bool, menu: &str) -> Vec<String> {
+/// have, or through the launcher. `now`: what the menu changes is there at once.
+fn lines(mb: u64, launcher: bool, menu: &str, now: bool) -> Vec<String> {
     let back = if launcher {
         text("notice.budget.launcher").to_owned()
     } else {
         let [page, row, value] = ["look.tab.advanced", "look.start.stream_budget.label", "menu.choice.auto"].map(text);
-        format("notice.budget.menu", &[&menu, &page, &row, &value])
+        let key = if now { "notice.budget.menu_now" } else { "notice.budget.menu" };
+        format(key, &[&menu, &page, &row, &value])
     };
     vec![format("notice.budget.low", &[&mb]), back]
 }
@@ -46,16 +48,21 @@ mod tests {
         let said = |args: &[&str]| by_command_line(args.iter().map(|a| (*a).to_owned()));
         assert!(said(&["leonida", "run", "--stream-budget", "2000"]) && said(&["--stream-budget=2000"]));
         assert!(!said(&["leonida", "run", "game.exe", "--card-budget", "8000"]) && !said(&["--stream-budgets"]));
-        let [what, back]: [String; 2] = lines(2000, false, "F6").try_into().unwrap();
-        assert!(what.contains("2000"), "{what}");
-        assert!(back.contains("F6") && back.contains(text("look.start.stream_budget.label")), "{back}");
-        assert!(!back.contains('{') && !lines(2000, true, "F6")[1].contains("F6"));
+        for now in [false, true] {
+            let [what, back]: [String; 2] = lines(2000, false, "F6", now).try_into().unwrap();
+            assert!(what.contains("2000"), "{what}");
+            assert!(back.contains("F6") && back.contains(text("look.start.stream_budget.label")), "{back}");
+            assert!(!back.contains('{') && !lines(2000, true, "F6", now)[1].contains("F6"));
+        }
+        // A game to start again is asked for only where it takes one.
+        assert_ne!(lines(2000, false, "F6", true), lines(2000, false, "F6", false));
+        assert_eq!(lines(2000, true, "F6", true), lines(2000, true, "F6", false), "the launcher's always does");
     }
 
     /// Each language has its own words, and with everything in its place they fit beside a 4:3 picture.
     #[test]
     fn every_line_is_there_in_every_language_and_fits() {
-        rt_notice::tests::fit(&["notice.budget.low", "notice.budget.menu", "notice.budget.launcher"]);
+        rt_notice::tests::fit(&["notice.budget.low", "notice.budget.menu", "notice.budget.menu_now", "notice.budget.launcher"]);
         let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../locales");
         for file in std::fs::read_dir(folder).unwrap().map(|f| f.unwrap().path()) {
             let all = std::fs::read_to_string(&file).unwrap();

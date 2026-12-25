@@ -1,4 +1,11 @@
 
+// The build compiles this source twice: with 0 into whole-places/, which the layer takes where the reflections are
+// traced on every pixel (LEONIDA_RR_RAW_REFLECTIONS). A float holds every whole number up to 2^24 alone, and the
+// title counts the place of a pixel's words in one: past 5,592,405 pixels every other one is a word off.
+#ifndef LEONIDA_COUNT_IN_FLOATS
+#define LEONIDA_COUNT_IN_FLOATS 1
+#endif
+
 // 47c46db387f30d7e, compute: DeferredGather_Shared_Wave32. Per pixel one ray from the pixel's position, moved 1e-4
 // along the direction, along a direction decoded from the pixel's octahedral word; its closest hit (instance index,
 // geometry, primitive, barycentrics, facing, t) or its miss is written as a three-dword record for the deferred
@@ -1939,8 +1946,12 @@ void comp_main()
         float _5361 = asfloat(_5274);
         float _5362 = 2047.0f * _5361;
         float _5377 = mad(asfloat(heap_ByteAddressBuffer(_5290).Load<uint>((min((_5286 ? (_5284 << 4u) : 0u), 2147483584u) >> 2u) * 4 + 0)), _86, _85);
+#if LEONIDA_COUNT_IN_FLOATS
         float _5378 = 3.0f * _5377;
         uint _5387 = uint((_5377 == 0.0f) ? 0.0f : _5378);
+#else
+        uint _5387 = 3u * uint(_5377);
+#endif
         uint _5395 = min(asuint(asfloat(table_lists.Load<uint>((min((((_79 + 192u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT);
         heap_RWBuffer_float4(_5395)[min(_5387, 134217727u)] = asfloat(((uint((_5361 == 0.0f) ? 0.0f : _5362) << 16u) | (32767u & ((_5271 & 4294901760u) | ((((_5308 > 2139095040u) ? (((_5308 >> 13u) & 1023u) | 32256u) : ((_5308 < 947912704u) ? (_5331 + (((_5330 >> _5332) & 1u) & (uint((_5330 & ((1u << _5332) - 1u)) != 0u) | (_5331 & 1u)))) : ((_5308 == 2139095040u) ? 31744u : ((_5315 >= 31744u) ? 31744u : _5315)))) | ((_5279 >> 16u) & 32768u)) & 65535u)))) | 4160749568u).xxxx;
         heap_RWBuffer_float4(_5395)[min((1u + _5387), 134217727u)] = asfloat((_5272 & 1023u) | (_5273 << 17u)).xxxx;

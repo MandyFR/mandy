@@ -33,6 +33,17 @@ mod halves;
 /// `v_perm_b32` and `v_movrels_b32` lowering, a child module likewise.
 #[path = "lower/perm.rs"]
 mod perm;
+// option-only: begin
+/// The reflections' second translation ([`super::raw_reflections`]), a child module likewise.
+#[path = "lower/raw_reflections.rs"]
+mod raw_reflections;
+// option-only: end
+/// Whole numbers read back from a 16-bit depth (`LEONIDA_DEPTH16_STEPS`), a child module likewise.
+#[path = "depth_steps.rs"]
+mod depth_steps;
+/// The waits for stores that stand alone (`LEONIDA_STORE_WAITS`), a child module likewise.
+#[path = "store_waits.rs"]
+mod store_waits;
 /// A mesh program's own counts (`LEONIDA_MESH_EXACT`, [`super::meshexact`]), a child module.
 #[path = "meshcounts.rs"]
 mod meshcounts;
@@ -379,6 +390,7 @@ struct Fixed<'a> {
     /// are taken by kind ([`Lower::barycentric`]).
     pairs_on: bool,
     writes_uavs: bool,
+    store_waits: HashMap<(usize, usize), u32>,
 }
 
 /// DXIL signature element for each hardware color export. The full-width
@@ -502,6 +514,7 @@ impl<'a> Fixed<'a> {
                 matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
                     && (i.name().contains("store") || i.name().contains("atomic"))
             }),
+            store_waits: store_waits::kept(x),
         }
     }
 
@@ -603,6 +616,13 @@ pub(super) fn computed_with_readers(p: &Program, readers: &Readers, v: Value, de
 }
 
 struct Lower<'a> {
+    // option-only: begin
+    /// What the reflections' second translation has left to change ([`raw_reflections`]).
+    reflections: raw_reflections::Changes,
+    /// While there, the dwords an instruction makes go here and to no register
+    /// ([`Self::constant_at`]).
+    taken: Option<Vec<V>>,
+    // option-only: end
     s: Shader,
     x: &'a Parts<'a>,
     bad: &'a HashMap<Value, Why>,
@@ -684,6 +704,11 @@ struct Lower<'a> {
     flat: Option<V>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: HashSet<usize>,
+    /// The waits for stores that stay, by the instruction each stands ahead of ([`store_waits`]).
+    store_waits: &'a HashMap<(usize, usize), u32>,
+    /// What the program's rules say of its halves (`by_hash::HALVES_MEET`, `by_hash::GROUP_FENCES`).
+    halves_meet: &'static [usize],
+    group_fence: bool,
     /// A group barrier before every LDS access (a console wave run as two host waves), but where
     /// `lds_left` leaves it out.
     split_lds: bool,
@@ -1382,6 +1407,9 @@ struct Span {
 /// program as killed (a pixel discards).
 // shortcut: a genuine loop of more iterations than this is cut short too.
 pub(super) const LOOP_LIMIT: u32 = 1 << 20;
+
+/// What stands for it in a compute program (`Lower::iteration_limit`).
+pub(super) const COMPUTE_LOOP_LIMIT: u32 = 1 << 12;
 
 /// Lane masks read as numbers (`s_bcnt1`, `s_ff1`, `v_mbcnt`, scalar
 /// compares, bit tests) are ballots of the lanes' booleans, taken where the
@@ -4924,6 +4952,10 @@ impl<'a> Lower<'a> {
         };
         super::float_counts::begin();
         Lower {
+            // option-only: begin
+            reflections: raw_reflections::Changes::of_this_program(),
+            taken: None,
+            // option-only: end
             s,
             x,
             bad,
@@ -4965,6 +4997,9 @@ impl<'a> Lower<'a> {
             rpo: vec![usize::MAX; p.blocks.len()],
             tail: vec![None; p.blocks.len()],
             writes_uavs: fixed.writes_uavs,
+            store_waits: &fixed.store_waits,
+            halves_meet: super::by_hash::current_lowering().halves_meet,
+            group_fence: super::by_hash::current_lowering().group_fence,
             src0: None,
             console_lanes,
             split_lds,
@@ -5879,11 +5914,13 @@ impl<'a> Lower<'a> {
             let mut i = 0;
             self.mode16 = self.round16[b];
             while i < p.blocks[b].insts.len() {
+                self.store_wait(b, i);
                 self.inst(b, i)?;
                 self.mode16 = round16_after(&p.blocks[b].insts[i], self.mode16);
                 if let Some(end) = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {
                     self.close_span();
                     for j in i + 1..end {
+                        self.store_wait(b, j);
                         self.section_inst(b, j, i);
                         self.mode16 = round16_after(&p.blocks[b].insts[j], self.mode16);
                     }
@@ -5893,6 +5930,7 @@ impl<'a> Lower<'a> {
                 i += 1;
             }
             self.close_span();
+            self.store_wait(b, i);
             if self.mesh_plan.is_some_and(|plan| plan.block == b) {
                 self.mesh_counts_at().map_err(|w| unsupported(0, w))?;
             }
@@ -5921,6 +5959,9 @@ impl<'a> Lower<'a> {
         {
             return Err(unsupported(0, "a join made after the joins were filled"));
         }
+        // option-only: begin
+        self.reflections.all_made()?;
+        // option-only: end
         if self.one_bank_asked {
             return Err(Stop::OneBank);
         }
@@ -8518,6 +8559,12 @@ impl<'a> Lower<'a> {
 
     /// [`Self::write`] of a dword already placed (SDWA applied).
     fn write_placed(&mut self, inst: &Inst, reg: Reg, x: V, guard: Option<V>) {
+        // option-only: begin
+        if let Some(taken) = &mut self.taken {
+            taken.push(x);
+            return;
+        }
+        // option-only: end
         let Some(new) = inst.write(reg) else { return };
         // (the register's old value is the register's, not what the scalars made)
         let free = std::mem::replace(&mut self.free_on, false);
@@ -10254,7 +10301,7 @@ impl<'a> Lower<'a> {
             && self.s.lds_dwords > 0
             && matches!(inst.fields, Fields::Ds { .. })
             && !(name.starts_with("ds_swizzle") || name.contains("permute"))
-            && super::amd::LDS_WAVE_FENCE.on()
+            && (super::amd::LDS_WAVE_FENCE.on() || self.group_fence)
         {
             self.close_span();
             let mode = self.s.m.i32(GROUP_FENCE_MODE);
@@ -13885,6 +13932,10 @@ impl<'a> Lower<'a> {
                 if name != "v_cvt_i32_f32" && name != "v_cvt_u32_f32" {
                     a = self.unary(27, a);
                 }
+                if let Some(margin) = self.depth_step_margin(inst) {
+                    let margin = self.s.m.f32(margin.to_bits());
+                    a = self.s.m.bin(c, Bin::Add, a, margin);
+                }
                 // D3D's conversions saturate and give 0 for NaN, as the
                 // hardware does (checked on the RX 6700 XT and WARP).
                 let op = if name == "v_cvt_u32_f32" {
@@ -13892,6 +13943,11 @@ impl<'a> Lower<'a> {
                 } else {
                     Cast::FpToSi
                 };
+                // option-only: begin
+                if let Some(r) = self.reflections_whole_place(name, a, guard) {
+                    return int(self, r);
+                }
+                // option-only: end
                 let r = self.s.m.cast(c, op, a, self.s.t.i32);
                 int(self, r)
             }
@@ -13954,6 +14010,9 @@ impl<'a> Lower<'a> {
                     Cast::UiToFp
                 };
                 let r = self.s.m.cast(c, op, a, self.s.t.f32);
+                // option-only: begin
+                let r = self.reflections_ray(inst, r)?;
+                // option-only: end
                 float(self, r)
             }
             "v_fma_mix_f32" | "v_fma_mixlo_f16" | "v_fma_mixhi_f16" => {
@@ -14354,6 +14413,9 @@ impl<'a> Lower<'a> {
             }
             _ => {
                 let r = self.integer(inst, name)?;
+                // option-only: begin
+                let r = self.reflections_place(inst, r)?;
+                // option-only: end
                 int(self, r)
             }
         }
@@ -15938,6 +16000,9 @@ impl<'a> Lower<'a> {
             }
             _ => return Err(inst.name()),
         };
+        // option-only: begin
+        let r = self.reflections_compare(inst, r)?;
+        // option-only: end
         self.lane_bits_for(inst, r);
         Ok(())
     }
@@ -17209,23 +17274,52 @@ impl<'a> Lower<'a> {
                         // two texels beside the first one's place, so a
                         // meshlet three or four texels wide was tested
                         // against a quarter of what it covers.
-                        // shortcut: the level is rounded to a whole one and
-                        // coordinates past the edge are clamped, whatever
-                        // the sampler says.
+                        // Past the level's edge an axis whose sampler has a
+                        // border takes the border's colour, as on the console:
+                        // that culling reads the pyramid so, and a block that
+                        // reaches off the screen meets the border's 0, the
+                        // farthest depth, and is kept. The level stays within
+                        // the sampler's limits and the view's levels.
+                        // shortcut: the level is rounded to a whole one, and an
+                        // axis that wraps or mirrors is clamped (the title's
+                        // gathers at a level all have a border).
+                        let ch = dmask.trailing_zeros();
+                        let sampler = match ss {
+                            Source::Constant(w) if w.len() >= 4 => Some(super::StaticSampler::from_words([w[0], w[1], w[2], w[3]])),
+                            _ => None,
+                        };
                         let lod = addr_packed(self, coord_base, coords)?;
-                        let lod = to_float(self, lod);
+                        let mut lod = to_float(self, lod);
                         let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
                         let zero = self.s.m.f32(0);
+                        if let Some(s) = sampler {
+                            if s.mip_lod_bias != 0.0 {
+                                let bias = self.s.m.f32(s.mip_lod_bias.to_bits());
+                                lod = self.s.m.bin(c, Bin::Add, lod, bias);
+                            }
+                            let most = self.s.m.f32(s.max_lod.to_bits());
+                            lod = self.binary(36, lod, most); // minimum
+                            let least = self.s.m.f32(s.min_lod.to_bits());
+                            lod = self.binary(35, lod, least); // maximum
+                        }
                         let lod = self.binary(35, lod, zero); // maximum
                         let lod = self.unary(26, lod); // round to nearest
                         let mip = self.s.m.cast(c, Cast::FpToUi, lod, i32t);
                         let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+                        let (none, single) = (self.s.m.i32(0), self.s.m.i32(1));
+                        let base = self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, none]);
+                        let levels = self.s.m.extract(c, base, 3);
+                        let last_level = self.s.m.bin(c, Bin::Sub, levels, single);
+                        let mip = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[mip, last_level]); // UMin
                         let d = self
                             .s
                             .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
                         let half = self.s.m.f32(0.5f32.to_bits());
                         let one = self.s.m.f32(1.0f32.to_bits());
+                        let bordered = [0, 1].map(|k| sampler.is_some_and(|s| s.address[k] == 4));
                         let (mut lo, mut hi) = ([iu; 2], [iu; 2]);
+                        // Whether each texel of an axis with a border lies in the level.
+                        let mut inside: [[Option<V>; 2]; 2] = [[None; 2]; 2];
                         for k in 0..2 {
                             let n = self.s.m.extract(c, d, k as u32);
                             let n = self.s.m.cast(c, Cast::UiToFp, n, f32t);
@@ -17237,16 +17331,27 @@ impl<'a> Lower<'a> {
                             let by = self.s.m.cast(c, Cast::SiToFp, os[k], f32t);
                             let first = self.s.m.bin(c, Bin::Add, first, by);
                             let next = self.s.m.bin(c, Bin::Add, first, one);
+                            if bordered[k] {
+                                for (slot, x) in inside[k].iter_mut().zip([first, next]) {
+                                    let from = self.s.m.cmp(c, pred::OGE, x, zero);
+                                    let to = self.s.m.cmp(c, pred::OLE, x, last);
+                                    *slot = Some(self.s.m.bin(c, Bin::And, from, to));
+                                }
+                            }
                             for (slot, x) in [(&mut lo[k], first), (&mut hi[k], next)] {
                                 let x = self.binary(35, x, zero); // maximum
                                 let x = self.binary(36, x, last); // minimum
                                 *slot = self.s.m.cast(c, Cast::FpToSi, x, i32t);
                             }
                         }
-                        let ch = dmask.trailing_zeros();
+                        // The border's channel: opaque white, or opaque black's alpha, is 1.
+                        let border = sampler.is_some_and(|s| s.border == 2 || s.border == 1 && ch == 3);
+                        let border = self.s.m.f32(if border { 1.0f32 } else { 0.0 }.to_bits());
                         let mut g = [fu; 4];
-                        let texels = [(lo[0], hi[1]), (hi[0], hi[1]), (hi[0], lo[1]), (lo[0], lo[1])];
-                        for (slot, (x, y)) in g.iter_mut().zip(texels) {
+                        // (Each texel's place, 0 the first and 1 the next, in x and in y.)
+                        let texels = [(0, 1), (1, 1), (1, 0), (0, 0)];
+                        for (slot, (i, j)) in g.iter_mut().zip(texels) {
+                            let (x, y) = ([lo[0], hi[0]][i], [lo[1], hi[1]][j]);
                             let r = self.s.op(
                                 c,
                                 "textureLoad.f32",
@@ -17255,7 +17360,11 @@ impl<'a> Lower<'a> {
                                 66,
                                 &[h, mip, x, y, iu, iu, iu, iu],
                             );
-                            *slot = self.s.m.extract(c, r, ch);
+                            let mut texel = self.s.m.extract(c, r, ch);
+                            for within in [inside[0][i], inside[1][j]].into_iter().flatten() {
+                                texel = self.s.m.select(c, within, texel, border);
+                            }
+                            *slot = texel;
                         }
                         gathered = Some(g);
                         None
@@ -17912,6 +18021,21 @@ impl<'a> Lower<'a> {
                 _ => None,
             };
             let at = self.begin_guarded(guard);
+            // option-only: begin
+            // On an Intel card, in every program: those of a buffer the title declares with a format, at the element. (What
+            // follows did it for one program alone, and stays for the key of the AMD cards.)
+            if super::amd::TABLE_ATOMICS.on() && used.is_some_and(super::amd::declared_typed) {
+                let two = self.s.m.i32(2);
+                let element = self.s.m.bin(self.cur, Bin::LShr, off, two);
+                let typed = self.handle(site, src, false, (10 | 0x1000, 0x105))?;
+                let r = self.buffer_atomic(op, typed, [element, iu, iu], &vals);
+                let r = self.end_guarded(at, &[(r, old)])[0];
+                if returns {
+                    self.write(inst, Reg::V(reg), r, None);
+                }
+                return Ok(());
+            }
+            // option-only: end
             // amd-only: begin
             // The title's typed atomics through a table's views, of 32-bit unsigned integers.
             if super::by_hash::current_hash() == super::amd::HISTOGRAMS
@@ -18833,7 +18957,10 @@ impl<'a> Lower<'a> {
         let limit = match super::loop_limit() {
             LOOP_LIMIT if self.s.pixel => 1 << 7,
             LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
-            LOOP_LIMIT => 1 << 12,
+            // (The report says at which limit a loop is left, before any is taken for proved: the fewer turns of
+            // `by_hash::ROUNDS` go in here then, and into what is left at the end otherwise.)
+            LOOP_LIMIT if super::loop_report() => super::by_hash::current_lowering().rounds.unwrap_or(COMPUTE_LOOP_LIMIT),
+            LOOP_LIMIT => COMPUTE_LOOP_LIMIT,
             named => named,
         };
         self.s.m.i32(limit)

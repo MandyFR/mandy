@@ -1,4 +1,4 @@
-//! Two places where the title reads through nothing in a story mission, and goes on instead of ending (Series X
+//! Four places where the title reads through nothing in a story mission, and goes on instead of ending (Series X
 //! 1.0.2.1). On unless `LEONIDA_SCRIPT_GUARD=0`.
 //!
 //! 1. A script lets go of two handles (title+0x3de5030, as the mission with the game console begins). It asks of each
@@ -7,13 +7,19 @@
 //!    mission can always be finished afterwards.
 //! 2. A search among entities (title+0x4aad563). One of them has no model, and the search reads through it. It leaves
 //!    by its own "none matches".
+//! 3. Any script calls a method of an object that is gone (title+0x3de5cea): the interpreter reads the object's class
+//!    without looking whether there is one. The call is answered 0, "no", where the script's next step tests the
+//!    answer ([`tests_the_answer`]), and the script goes its own way for that. Where it does not, whether the call has
+//!    an answer at all is not known here, and a stack off by one would do harm later: that stays a crash.
+//! 4. Any script reads an entry of a list that is not there (title+0x3de39f1). It is answered 0, what the interpreter
+//!    itself gives for a number past a list's end.
 //!
-//! Nothing is changed unless the title's code as it stands now, the registers and, for the first, the script's thread
-//! and the very block of the script are the ones known. Anything else is a crash and is reported as one, and so is a
+//! Nothing is changed unless the title's code as it stands now, the registers, the script's thread and, for the first,
+//! the very block of the script are the ones known. Anything else is a crash and is reported as one, and so is a
 //! place that comes back without the title getting on. The handler only counts; [`script_guard_notice`] has another
 //! thread say it.
 //!
-//! Adapted from a GPL-3.0-or-later port (docs/credits.md).
+//! Adapted from GPL-3.0-or-later ports (docs/credits.md).
 
 use std::cell::Cell;
 use std::fmt;
@@ -37,6 +43,15 @@ const BRANCH: usize = 0x3de_7e32;
 /// The search's read, and where it leaves with "none matches".
 const SEARCH: usize = 0x4aa_d563;
 const NO_MATCH: usize = 0x4aa_d5e9;
+/// The method's call: where the registers are made that are asked for below, the read of the object's class, and where
+/// the interpreter goes on after a call that was answered.
+const CALL: usize = 0x3de_5c6e;
+const CALL_FAULT: usize = 0x3de_5cea;
+const AFTER_CALL: usize = 0x3de_5e47;
+/// The list's entry: its beginning, the read of the list's length, and where the entry is on the script's stack.
+const ENTRY: usize = 0x3de_39e2;
+const ENTRY_FAULT: usize = 0x3de_39f1;
+const AFTER_ENTRY: usize = 0x3de_82f7;
 
 /// The script that lets go of the handles; in each of its two blocks, how far the read is and what it reads: the
 /// handle's place in nothing.
@@ -50,6 +65,11 @@ struct Known {
     branch: Code,
     search: Code,
     no_match: Code,
+    call: Code,
+    class_read: Code,
+    after_call: Code,
+    entry: Code,
+    after_entry: Code,
     /// The script's blocks, one for each handle.
     blocks: [Code; 2],
 }
@@ -59,16 +79,26 @@ const KNOWN: Known = Known {
     branch: Code::new(22, 0xd579_15d9_de6a_8297),
     search: Code::new(9, 0x3bd4_e621_8ee8_7866),
     no_match: Code::new(21, 0x8a61_714a_b8c6_6b6f),
+    call: Code::new(45, 0x1838_404b_22eb_088a),
+    class_read: Code::new(9, 0x2f88_de7d_1d8c_0d16),
+    after_call: Code::new(12, 0xe244_8a82_8991_b01b),
+    entry: Code::new(37, 0xb13f_916a_374f_3783),
+    after_entry: Code::new(10, 0xef7d_0e03_dce4_f2e2),
     blocks: [Code::new(50, 0xdfa8_49c3_ba5b_d259), Code::new(50, 0x1708_4f3b_7109_38c6)],
 };
 
 /// Where the known image is, 0 without it or with the guard off.
 static BASE: AtomicUsize = AtomicUsize::new(0);
 
-/// Answers so far: the first handle, the second, searches. Then the places given up.
-static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Answers so far: the first handle, the second, searches, calls, entries. Then the places given up.
+const KINDS: usize = 6;
+static COUNTS: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
 const SEARCHES: usize = 2;
-const GIVEN_UP: usize = 3;
+const CALLS: usize = 3;
+const ENTRIES: usize = 4;
+const GIVEN_UP: usize = 5;
+/// The script of the last answer to one and how far in it that was, its number in the high half; 0: none.
+static LAST_SCRIPT: AtomicU64 = AtomicU64::new(0);
 
 /// Turns the guard on for the image at `base` whose BLAKE3 is `hash`, if it is the one known. Before the title runs.
 pub fn enable_script_guard(hash: &str, base: usize) -> bool {
@@ -77,7 +107,12 @@ pub fn enable_script_guard(hash: &str, base: usize) -> bool {
 
 fn enable(hash: &str, base: usize, known: &Known) -> bool {
     let on =
-        hash.starts_with(crate::hooks::BUILD_1_0_2_1) && base != 0 && known.scripts(base) && known.searches(base);
+        hash.starts_with(crate::hooks::BUILD_1_0_2_1)
+            && base != 0
+            && known.scripts(base)
+            && known.searches(base)
+            && known.calls(base)
+            && known.entries(base);
     BASE.store(if on { base } else { 0 }, Relaxed);
     on
 }
@@ -89,6 +124,16 @@ impl Known {
 
     fn searches(&self, base: usize) -> bool {
         stands(base + SEARCH, &self.search) && stands(base + NO_MATCH, &self.no_match)
+    }
+
+    fn calls(&self, base: usize) -> bool {
+        stands(base + CALL, &self.call)
+            && stands(base + CALL_FAULT, &self.class_read)
+            && stands(base + AFTER_CALL, &self.after_call)
+    }
+
+    fn entries(&self, base: usize) -> bool {
+        stands(base + ENTRY, &self.entry) && stands(base + AFTER_ENTRY, &self.after_entry)
     }
 }
 
@@ -114,20 +159,25 @@ fn script(ctx: &CONTEXT) -> Option<(u32, usize)> {
     Some((id, (ctx.Rsi as usize).checked_sub(word(program.checked_add(0xe8)?)?)?))
 }
 
-struct Counts([u64; 4]);
+struct Counts([u64; KINDS], u64);
 
 fn counts() -> Counts {
-    Counts(std::array::from_fn(|i| COUNTS[i].load(Relaxed)))
+    Counts(std::array::from_fn(|i| COUNTS[i].load(Relaxed)), LAST_SCRIPT.load(Relaxed))
 }
 
 impl fmt::Display for Counts {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let [first, second, searches, given_up] = self.0;
+        let [first, second, searches, calls, entries, given_up] = self.0;
         write!(
             f,
             "script guard: went on past a missing handle {first} + {second} times, past an entity without a model \
-             {searches} times, gave up {given_up} times"
-        )
+             {searches} times, answered 0 for a call on an object that is gone {calls} times, for an entry of a missing \
+             list {entries} times, gave up {given_up} times"
+        )?;
+        match self.1 {
+            0 => Ok(()),
+            last => write!(f, "; last in the script {:#010x} at {:#x}", last >> 32, last as u32),
+        }
     }
 }
 
@@ -150,7 +200,7 @@ pub(crate) fn for_the_report(fault: &EXCEPTION_RECORD, ctx: &CONTEXT) -> Option<
 /// What there is to say since the last time: the first eight of a kind, then each doubling. For the one thread that
 /// asks now and then.
 pub fn script_guard_notice() -> Option<String> {
-    static SAID: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+    static SAID: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
     let now = counts();
     let news = SAID.iter().zip(now.0).any(|(said, n)| {
         let said = said.load(Relaxed);
@@ -176,7 +226,14 @@ fn recover_as(fault: &EXCEPTION_RECORD, ctx: &mut CONTEXT, known: &Known) -> boo
     if base == 0 {
         return false;
     }
+    // (Read ahead: an answer moves the registers this goes by.)
+    let script = script(ctx);
     let Some(kind) = answer(base, known, fault, ctx, Instant::now) else { return false };
+    if kind != SEARCHES
+        && let Some((id, at)) = script
+    {
+        LAST_SCRIPT.store((u64::from(id) << 32) | (at as u64 & 0xffff_ffff), Relaxed);
+    }
     COUNTS[kind].fetch_add(1, Relaxed);
     kind != GIVEN_UP
 }
@@ -220,6 +277,28 @@ fn answer(
             ctx.Rip = (base + NO_MATCH) as u64;
             Some(SEARCHES)
         }
+        CALL_FAULT => {
+            let (thread, top) = gone_object(base, known, address, ctx)?;
+            if !gets_on(ctx.Rsi as usize, now()) {
+                return Some(GIVEN_UP);
+            }
+            // As above, the one thing written of the title's.
+            if !write(ctx.R13 as usize, top) {
+                return None;
+            }
+            (ctx.Rbp, ctx.Rdi) = (thread as u64, ctx.R14 * 8);
+            ctx.Rip = (base + AFTER_CALL) as u64;
+            Some(CALLS)
+        }
+        ENTRY_FAULT => {
+            missing_list(base, known, address, ctx)?;
+            if !gets_on(ctx.Rsi as usize, now()) {
+                return Some(GIVEN_UP);
+            }
+            // (The list lies as the 0 it is where its entry goes.)
+            ctx.Rip = (base + AFTER_ENTRY) as u64;
+            Some(ENTRIES)
+        }
         _ => None,
     }
 }
@@ -260,6 +339,68 @@ fn missing_handle(base: usize, known: &Known, address: usize, ctx: &CONTEXT) -> 
 fn no_model(base: usize, known: &Known, address: usize, ctx: &CONTEXT) -> Option<usize> {
     let sound = address == 8 && (ctx.R14, ctx.R15, ctx.Rbx, ctx.Rbp) == (0, 0x40, 0, 0) && known.searches(base);
     sound.then(|| word((ctx.Rsp as usize).checked_add(0x60)?))?
+}
+
+/// The most arguments a call has (their number is a byte of the step), with the object.
+const MOST_ARGUMENTS: u64 = 255;
+
+/// The number of the step whose two bytes are `step`, as the interpreter finds it.
+fn number([low, high]: [u8; 2]) -> u16 {
+    u16::from_le_bytes([low, high]).wrapping_mul(0x3315)
+}
+
+/// Whether the steps at `next` test the one answer of the call before them: a jump on the top of the stack, or a small
+/// number pushed (0 to 9, or -1: steps without operands) and a jump on the two compared.
+fn tests_the_answer(next: [u8; 4]) -> bool {
+    match number([next[0], next[1]]) {
+        0x9f..=0xa4 => true,
+        0x21..=0x2b => (0xa5..=0xb5).contains(&number([next[2], next[3]])),
+        _ => false,
+    }
+}
+
+/// The script's thread by the interpreter's frame, whose stack `r13` is the place of.
+fn thread(ctx: &CONTEXT) -> Option<usize> {
+    let thread = word((ctx.Rsp as usize).checked_add(0x58)?)?;
+    (thread.checked_add(0x90)? == ctx.R13 as usize && thread.is_multiple_of(8)).then_some(thread)
+}
+
+/// For a method's call on an object that is gone, whose answer the script tests next: the script's thread, and the top
+/// of its stack with the arguments taken off and the answer on it. That is their first place, where the missing object
+/// lies as the 0 it is.
+fn gone_object(base: usize, known: &Known, address: usize, ctx: &CONTEXT) -> Option<(usize, usize)> {
+    let sound = address == 0
+        && ctx.R15 == 0
+        && (1..=MOST_ARGUMENTS).contains(&ctx.R14)
+        && ctx.R12 == ctx.R14.wrapping_neg()
+        && known.calls(base);
+    if !sound {
+        return None;
+    }
+    let thread = thread(ctx)?;
+    let next = ctx.Rsi as usize;
+    let first = word(thread.checked_add(0x90)?)?.checked_sub(ctx.R14 as usize * 8)?;
+    let sound = word(word(thread.checked_add(0x48)?)?)? == next
+        && first.is_multiple_of(8)
+        && word(first)? == 0
+        && read::<10>(next).is_some()
+        && tests_the_answer(read(next)?);
+    sound.then_some((thread, first + 8))
+}
+
+/// `Some` if the entry read is one of a list that is not there: `rcx` is the list's place on the script's stack, the
+/// number is behind it, and the stack's top behind that.
+fn missing_list(base: usize, known: &Known, address: usize, ctx: &CONTEXT) -> Option<()> {
+    if address != 8 || ctx.Rax != 0 || !known.entries(base) {
+        return None;
+    }
+    let (thread, place) = (thread(ctx)?, ctx.Rcx as usize);
+    let sound = word(thread.checked_add(0x90)?)? == place.checked_add(16)?
+        && place.is_multiple_of(8)
+        && word(place)? == 0
+        && word(place + 8)? as u32 == ctx.Rdx as u32
+        && read::<10>(ctx.Rsi as usize).is_some();
+    sound.then_some(())
 }
 
 fn write(at: usize, value: usize) -> bool {
@@ -331,6 +472,11 @@ mod tests {
             branch: Code::of(&ours::<22>(2)),
             search: Code::of(&ours::<9>(3)),
             no_match: Code::of(&ours::<21>(4)),
+            call: Code::of(&ours::<45>(7)),
+            class_read: Code::of(&ours::<9>(8)),
+            after_call: Code::of(&ours::<12>(9)),
+            entry: Code::of(&ours::<37>(10)),
+            after_entry: Code::of(&ours::<10>(11)),
             blocks: [Code::of(&ours::<BLOCK>(5)), Code::of(&ours::<BLOCK>(6))],
         }
     }
@@ -341,6 +487,11 @@ mod tests {
         image[BRANCH..][..22].copy_from_slice(&ours::<22>(2));
         image[SEARCH..][..9].copy_from_slice(&ours::<9>(3));
         image[NO_MATCH..][..21].copy_from_slice(&ours::<21>(4));
+        image[CALL..][..45].copy_from_slice(&ours::<45>(7));
+        image[CALL_FAULT..][..9].copy_from_slice(&ours::<9>(8));
+        image[AFTER_CALL..][..12].copy_from_slice(&ours::<12>(9));
+        image[ENTRY..][..37].copy_from_slice(&ours::<37>(10));
+        image[AFTER_ENTRY..][..10].copy_from_slice(&ours::<10>(11));
         image
     }
 
@@ -418,6 +569,38 @@ mod tests {
             ctx.Rcx = self.values.as_ptr() as u64 + 3 * 8;
             ctx.Rdx = address as u64;
             ctx.Rsi = (self.code.as_ptr() as usize + handle * BLOCK + READ_AT) as u64;
+            (record, ctx)
+        }
+
+        /// The script calls a method on nothing with `arguments`, the object among them, and `next` is what it does
+        /// then.
+        fn calls_on_nothing(&mut self, arguments: usize, next: [u8; 4]) -> (EXCEPTION_RECORD, CONTEXT) {
+            self.values = [7, 0].into_iter().chain(2..=arguments).collect();
+            self.values.push(9);
+            self.set(0x90, self.values.as_ptr() as usize + (1 + arguments) * 8);
+            self.code[20..24].copy_from_slice(&next);
+            // (Where the interpreter leaves how far the script is.)
+            self.frame[0] = self.code.as_ptr() as usize + 20;
+            self.set(0x48, self.frame.as_ptr() as usize);
+            let (record, mut ctx) = fault(self.base + CALL_FAULT, 0);
+            ctx.Rsp = self.frame.as_ptr() as u64;
+            ctx.R13 = self.page as u64 + 0x90;
+            ctx.R14 = arguments as u64;
+            ctx.R12 = ctx.R14.wrapping_neg();
+            ctx.Rsi = self.frame[0] as u64;
+            (record, ctx)
+        }
+
+        /// The script reads the third entry of a list that is not there.
+        fn reads_no_list(&mut self) -> (EXCEPTION_RECORD, CONTEXT) {
+            self.values = vec![7, 0, 0xffff_0000_0000_0003, 9];
+            self.set(0x90, self.values.as_ptr() as usize + 3 * 8);
+            let (record, mut ctx) = fault(self.base + ENTRY_FAULT, 8);
+            ctx.Rsp = self.frame.as_ptr() as u64;
+            ctx.R13 = self.page as u64 + 0x90;
+            ctx.Rcx = self.values.as_ptr() as u64 + 8;
+            ctx.Rdx = 3;
+            ctx.Rsi = self.code.as_ptr() as u64 + 30;
             (record, ctx)
         }
 
@@ -512,6 +695,122 @@ mod tests {
         assert_eq!(answer(base, &known(), &record, &mut { ctx }, Instant::now), Some(0));
     }
 
+    /// Bytes of a step whose number is `number`.
+    fn step(number: u16) -> [u8; 2] {
+        (0..=u16::MAX).map(u16::to_le_bytes).find(|&bytes| super::number(bytes) == number).unwrap()
+    }
+
+    fn steps(first: u16, second: u16) -> [u8; 4] {
+        let ([a, b], [c, d]) = (step(first), step(second));
+        [a, b, c, d]
+    }
+
+    #[test]
+    fn only_steps_that_test_the_answer_count() {
+        for (first, second, tested) in [
+            (0x9f, 0, true),
+            (0xa4, 0, true),
+            (0x21, 0xa5, true),
+            (0x2b, 0xb5, true),
+            (0x9e, 0xa5, false),
+            (0x20, 0xa5, false),
+            (0x2c, 0xa5, false),
+            // A number pushed, then something else.
+            (0x23, 0x23, false),
+            (0x23, 0xb6, false),
+            // A jump on two compared, of which one alone is there.
+            (0xa9, 0x23, false),
+        ] {
+            assert_eq!(tests_the_answer(steps(first, second)), tested, "{first:#x} {second:#x}");
+        }
+    }
+
+    #[test]
+    fn a_call_on_an_object_that_is_gone_is_answered_no_where_the_script_asks() {
+        let mut image = image();
+        let base = image.as_ptr() as usize;
+        let asks = steps(0x23, 0xa9);
+        for arguments in [1, 2, 9, 255] {
+            let mut script = Script::new(base);
+            let (record, mut ctx) = script.calls_on_nothing(arguments, asks);
+            let (rsi, first) = (ctx.Rsi, script.values.as_ptr() as usize + 8);
+            assert_eq!(answer(base, &known(), &record, &mut ctx, Instant::now), Some(CALLS));
+            assert_eq!((ctx.Rip as usize, ctx.Rsi, ctx.Rbp as usize), (base + AFTER_CALL, rsi, script.page as usize));
+            // Its answer alone is on the script's stack, and is 0.
+            assert_eq!((script.top(), script.values[1]), (first + 8, 0));
+        }
+
+        let mut script = Script::new(base);
+        let (record, ctx) = script.calls_on_nothing(4, steps(0x23, 0x23));
+        script.refuses(&record, ctx, "the answer is not asked for");
+        let (mut record, ctx) = script.calls_on_nothing(4, asks);
+        let registers: [(&str, fn(&mut CONTEXT)); 8] = [
+            ("an object", |c| c.R15 = 8),
+            ("no arguments", |c| (c.R14, c.R12) = (0, 0)),
+            ("too many", |c| (c.R14, c.R12) = (256, 256u64.wrapping_neg())),
+            ("another count", |c| (c.R14, c.R12) = (3, 3u64.wrapping_neg())),
+            ("r12", |c| c.R12 += 1),
+            ("r13", |c| c.R13 += 8),
+            ("rsi", |c| c.Rsi += 1),
+            ("no frame", |c| c.Rsp = 0),
+        ];
+        for (what, spoil) in registers {
+            let mut other = ctx;
+            spoil(&mut other);
+            script.refuses(&record, other, what);
+        }
+        record.ExceptionInformation[1] = 8;
+        script.refuses(&record, ctx, "another address");
+        record.ExceptionInformation[1] = 0;
+        for at in [CALL, CALL_FAULT, AFTER_CALL, AFTER_CALL + 11] {
+            image[at] ^= 1;
+            script.refuses(&record, ctx, "other code");
+            image[at] ^= 1;
+        }
+        script.protect(PAGE_READONLY);
+        script.refuses(&record, ctx, "a stack that cannot be written");
+        script.protect(PAGE_READWRITE);
+        assert_eq!(answer(base, &known(), &record, &mut { ctx }, Instant::now), Some(CALLS));
+    }
+
+    #[test]
+    fn an_entry_of_a_list_that_is_not_there_is_0() {
+        let mut image = image();
+        let base = image.as_ptr() as usize;
+        let mut script = Script::new(base);
+        let (mut record, ctx) = script.reads_no_list();
+        let registers: [(&str, fn(&mut CONTEXT)); 7] = [
+            ("a list", |c| c.Rax = 8),
+            ("rcx", |c| c.Rcx += 8),
+            ("rdx", |c| c.Rdx = 4),
+            ("r13", |c| c.R13 += 8),
+            ("rsi", |c| c.Rsi = 0),
+            ("rsp", |c| c.Rsp += 8),
+            ("no frame", |c| c.Rsp = 0),
+        ];
+        for (what, spoil) in registers {
+            let mut other = ctx;
+            spoil(&mut other);
+            script.refuses(&record, other, what);
+        }
+        record.ExceptionInformation[1] = 0;
+        script.refuses(&record, ctx, "another address");
+        record.ExceptionInformation[1] = 8;
+        script.values[1] = 1;
+        script.refuses(&record, ctx, "something on its stack");
+        script.values[1] = 0;
+        for at in [ENTRY, ENTRY_FAULT, AFTER_ENTRY, AFTER_ENTRY + 9] {
+            image[at] ^= 1;
+            script.refuses(&record, ctx, "other code");
+            image[at] ^= 1;
+        }
+        let (mut on, top) = (ctx, script.top());
+        assert_eq!(answer(base, &known(), &record, &mut on, Instant::now), Some(ENTRIES));
+        // The title's own step there takes the number off its stack.
+        assert_eq!((on.Rip as usize, on.Rsi, script.top()), (base + AFTER_ENTRY, ctx.Rsi, top));
+        assert_eq!(script.values, [7, 0, 0xffff_0000_0000_0003, 9]);
+    }
+
     #[test]
     fn a_loop_is_given_up_and_once_a_frame_is_not() {
         let image = image();
@@ -595,6 +894,11 @@ mod tests {
         assert!(!recover_as(&record, &mut { ctx }, &known()));
         let report = for_the_report(&record, &ctx).unwrap();
         assert!(report.contains(&format!("in the script 0x6c653e50 at {:#x}", BLOCK + READ_AT)), "{report}");
+        // An answer to a script names it.
+        let (record, mut ctx) = script.reads_no_list();
+        assert!(recover_as(&record, &mut ctx, &known()));
+        let said = script_guard_notice().unwrap();
+        assert!(said.contains("missing list 1 times") && said.contains("last in the script 0x6c653e50 at 0x1e"), "{said}");
         // Off again, nothing is done.
         assert!(!enable("another build", base, &known()));
         let (record, ctx) = searching(base, &frame);
@@ -646,7 +950,8 @@ mod tests {
         let base = unsafe {
             let base = VirtualAlloc(std::ptr::null(), 0x500_0000, MEM_RESERVE, PAGE_READWRITE) as usize;
             assert_ne!(base, 0);
-            for (at, len) in [(LOAD, 15), (BRANCH, 22), (SEARCH, 9), (NO_MATCH, 21)] {
+            let places = [(LOAD, 15), (BRANCH, 22), (SEARCH, 9), (NO_MATCH, 21), (CALL, 45), (CALL_FAULT, 9)];
+            for (at, len) in places.into_iter().chain([(AFTER_CALL, 12), (ENTRY, 37), (AFTER_ENTRY, 10)]) {
                 let page = (base + at) & !0xfff;
                 assert!(!VirtualAlloc(page as *const _, 0x2000, MEM_COMMIT, PAGE_EXECUTE_READWRITE).is_null());
                 let code = in_file(&file, at, len).unwrap();
@@ -664,9 +969,17 @@ mod tests {
     #[test]
     fn the_places_are_the_titles() {
         let Some(file) = player_copy() else { return };
-        for (at, code) in
-            [(LOAD, KNOWN.load), (BRANCH, KNOWN.branch), (SEARCH, KNOWN.search), (NO_MATCH, KNOWN.no_match)]
-        {
+        for (at, code) in [
+            (LOAD, KNOWN.load),
+            (BRANCH, KNOWN.branch),
+            (SEARCH, KNOWN.search),
+            (NO_MATCH, KNOWN.no_match),
+            (CALL, KNOWN.call),
+            (CALL_FAULT, KNOWN.class_read),
+            (AFTER_CALL, KNOWN.after_call),
+            (ENTRY, KNOWN.entry),
+            (AFTER_ENTRY, KNOWN.after_entry),
+        ] {
             assert!(code.is(in_file(&file, at, code.length()).unwrap()), "{at:#x}");
         }
     }

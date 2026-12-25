@@ -498,10 +498,17 @@ export class SettingsStore {
     void this.#saveConfig()
   }
 
-  /** The start's saves notice was closed or used: saved with config.json, it is not shown again. */
-  markSavesOffered(): void {
-    if (this.#config.savesOffered) return
-    this.#config.savesOffered = true
+  /** The first steps were gone through: they are not shown again for themselves. */
+  markFirstSteps(): void {
+    if (!this.#config.firstSteps) return
+    delete this.#config.firstSteps
+    void this.#saveConfig()
+  }
+
+  /** The notice that the player is counted was closed or used: it is not shown again. */
+  markCountSaid(): void {
+    if (this.#config.countSaid) return
+    this.#config.countSaid = true
     void this.#saveConfig()
   }
 

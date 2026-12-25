@@ -357,7 +357,7 @@ fn replacements() {
         });
         let needs_nvidia_od = name == "191ecaed66eea3b1.compute";
         let mut variants: Vec<(PathBuf, Option<u32>, &str, Option<&str>)> = Vec::new();
-        let switched = std::iter::once(&COMMITTED_GUARD).chain(TITLE_FORMS).filter(|(switch, _)| has_switch(&source, switch));
+        let switched = std::iter::once(&COMMITTED_GUARD).chain(TITLE_FORMS).chain(ASKED_FORMS).filter(|(switch, _)| has_switch(&source, switch));
         for (dir, off) in
             std::iter::once((out.clone(), None)).chain(switched.map(|&(switch, dir)| (out.join(dir), Some(switch))))
         {

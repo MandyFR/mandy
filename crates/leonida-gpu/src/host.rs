@@ -22025,7 +22025,8 @@ impl Host {
             MipLevels: 1,
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+                | placement.map_or(D3D12_RESOURCE_FLAG_NONE, |(_, at)| crate::ownedslab::placed_flags(at, size)),
             ..Default::default()
         };
         let mut buffer: Option<ID3D12Resource> = None;
@@ -22231,7 +22232,7 @@ impl Host {
     }
 
     /// A buffer as [`Host::uav_buffer`]'s of `size` bytes placed at byte
-    /// `from` (a multiple of 64 KiB) of `heap`, a heap of
+    /// `from` (a multiple of 64 KiB, or see `crate::ownedslab::placed_flags`) of `heap`, a heap of
     /// [`Host::uav_buffer_in_heap`]'s: it takes no memory of its own and
     /// shows the heap's bytes from `from` on.
     pub(crate) fn uav_buffer_from(&self, heap: &ID3D12Heap, from: u64, size: u64) -> Option<ID3D12Resource> {
@@ -22246,7 +22247,7 @@ impl Host {
                 Quality: 0,
             },
             Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | crate::ownedslab::placed_flags(from, size),
             ..Default::default()
         };
         let mut buffer: Option<ID3D12Resource> = None;

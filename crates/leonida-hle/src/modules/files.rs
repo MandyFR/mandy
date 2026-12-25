@@ -106,6 +106,14 @@ pub fn mount_at(letter: char, root: &Path) {
     MOUNTED_MASK.fetch_or(1u32 << index, Ordering::Release);
 }
 
+/// The host folder a drive letter of the title's is, by [`mount`] or [`mount_at`].
+pub(crate) fn mounted_at(letter: char) -> Option<std::path::PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    let index = u32::from(letter.to_ascii_uppercase()).checked_sub(u32::from('A')).filter(|i| *i < 26)?;
+    let wide = drives_read()[index as usize].clone()?;
+    Some(std::ffi::OsString::from_wide(&wide).into())
+}
+
 /// `root` as UTF-16, absolute, without trailing separators (a drive root
 /// keeps its own).
 fn root_wide(root: &Path) -> Vec<u16> {

@@ -20,6 +20,7 @@
   } from '../../lib/state/settingsView'
   import { PROFILE_LABEL, shortCard } from '../../lib/state/upscalingLabel'
   import PageTitle from '../PageTitle.svelte'
+  import ControlsHint from './ControlsHint.svelte'
   import DlssNrSection from './DlssNrSection.svelte'
   import FrameWarpSection from './FrameWarpSection.svelte'
   import { HelpTopic, provideHelp } from './help.svelte'
@@ -99,6 +100,8 @@
   const foundFrameWarp = $derived(
     searching && holds('settings.upscaling.section.frame_warp', 'settings.upscaling.frameWarp.hint'),
   )
+  /** The keys, the mouse and the button icons are the game's own menu's: a search for them says where they are. */
+  const foundControls = $derived(searching && holds('settings.controls.title', 'settings.controls.words'))
 
   // "Saved": a write the player's change caused has gone through without an error. A write nobody here asked for (the
   // MFG default) shows nothing.
@@ -229,6 +232,7 @@
         {t('settings.reset_tab')}
       </button>
     {/if}
+    <ControlsHint />
   </div>
 
   <div class="panel" bind:this={panel} data-testid="settings-panel">
@@ -236,7 +240,8 @@
       <p class="error" role="alert">{t('settings.error.save', { message: error })}</p>
     {/if}
     {#if searching}
-      {#if sections.length === 0 && !foundDlssNr && !foundFrameWarp}
+      {#if foundControls}<ControlsHint found />{/if}
+      {#if sections.length === 0 && !foundDlssNr && !foundFrameWarp && !foundControls}
         <p class="empty">{t('settings.search.empty', { query: query.trim() })}</p>
       {/if}
       {#each sections as section (section.tab)}

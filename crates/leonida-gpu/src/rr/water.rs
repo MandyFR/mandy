@@ -98,14 +98,7 @@ void water_guides(uint3 id : SV_DispatchThreadID)
 /// The overlay's shader: the constants and the functions of the decode pass, then [`ENTRY`]. None
 /// if the decode pass's text has no such parts any more.
 pub(super) fn source() -> Option<String> {
-    let text = decode::SOURCE;
-    let part = |from: &str, to: &str| {
-        let start = text.find(from)?;
-        Some(&text[start..start + text[start..].find(to)?])
-    };
-    let constants = part("cbuffer Frame", "Texture2D<float4> g_albedo")?;
-    let functions = part("// 24-bit octahedral normal", "[RootSignature(ROOT)]")?;
-    Some(format!("{constants}{functions}{}{STANDS_HLSL}{ENTRY}", decode::DISTANCE_HLSL))
+    Some(format!("{}{}{STANDS_HLSL}{ENTRY}", decode::shared()?, decode::DISTANCE_HLSL))
 }
 
 /// `LEONIDA_RR_WATER`: on unless `0`, `off`, `false` or `no`. Read once.

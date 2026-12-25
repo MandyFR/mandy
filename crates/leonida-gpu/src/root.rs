@@ -195,7 +195,7 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
     object::answer(ROOT_SIGNATURE, iid, found, out)
 }
 extern "system" fn release(this: This) -> u32 {
-    object::release_boxed::<RootSignature>(this)
+    object::release_boxed_later::<RootSignature>(this, ROOT_SIGNATURE, |_| Some(Default::default()))
 }
 
 /// IUnknown 3, object 4, device child 1.

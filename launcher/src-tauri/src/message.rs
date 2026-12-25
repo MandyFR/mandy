@@ -17,14 +17,16 @@ use serde::{Deserialize, Serialize};
 use crate::{
     address_book::{self, Known},
     config::LANGUAGES,
-    settings, updater,
+    scramble, settings, updater,
 };
 
-/// Its name at every place: on the forge and GitHub, in a branch of its own (`news`), so that a message is not a commit of
-/// the code.
+/// Its name at every place that has no other for it (`place.rs`): on the forge and GitHub, in a branch of its own (`news`),
+/// so that a message is not a commit of the code.
 const FILE: &str = "launcher-message.json";
 
 const MAX_FILE: u64 = 16 * 1024;
+/// The same scrambled (`scramble.rs`): twice as long, with its line breaks.
+const MAX_SENT: u64 = 2 * MAX_FILE + MAX_FILE / 8;
 const MAX_ID: usize = 64;
 const MAX_TITLE: usize = 80;
 const MAX_TEXT: usize = 700;
@@ -151,6 +153,7 @@ fn parse_time(text: &str, end: bool) -> Result<i64> {
 
 /// The file's message, checked whole, with when and to which versions it is shown.
 fn checked(bytes: &[u8], book: &Known) -> Result<(File, Option<i64>, Option<i64>)> {
+    let bytes = &*scramble::plain(bytes);
     ensure!(bytes.len() as u64 <= MAX_FILE, "the file is over {MAX_FILE} bytes");
     let file: File = serde_json::from_slice(settings::without_bom(bytes))?;
     ensure!(
@@ -214,8 +217,8 @@ pub(crate) fn fetch(url: &str, timeout: Duration) -> Result<Option<Vec<u8>>> {
         status => bail!("HTTP {status}"),
     }
     let mut bytes = Vec::new();
-    answer.take(MAX_FILE + 1).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() as u64 <= MAX_FILE, "the file is over {MAX_FILE} bytes");
+    answer.take(MAX_SENT + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64 <= MAX_SENT, "the file is over {MAX_SENT} bytes");
     Ok(Some(bytes))
 }
 
@@ -304,6 +307,9 @@ mod tests {
         // Saved by an editor that writes a mark at the start of the file.
         let marked = [b"\xEF\xBB\xBF".as_slice(), file.to_string().as_bytes()].concat();
         assert!(read(&marked, NOW, "2.2.0", &Known::default()).unwrap().is_some());
+        // Scrambled for a place where a search must not find it.
+        let hidden = scramble::tests::scrambled(&marked, [7; 8]);
+        assert_eq!(read(&hidden, NOW, "2.2.0", &Known::default()).unwrap().unwrap().id, "a");
     }
 
     #[test]
@@ -474,7 +480,7 @@ mod tests {
         };
         assert!(get(vec![answer("404 Not Found", "", "no")]).unwrap().is_none());
         assert!(get(vec![answer("500 Oops", "", "no")]).is_err());
-        assert!(get(vec![answer("200 OK", "", &"x".repeat(MAX_FILE as usize + 1))]).is_err());
+        assert!(get(vec![answer("200 OK", "", &"x".repeat(MAX_SENT as usize + 1))]).is_err());
         // To another host: not followed, and the redirect itself is no file.
         let away = answer("302 Found", "Location: https://evil.example/launcher-message.json\r\n", "");
         assert!(get(vec![away]).is_err());

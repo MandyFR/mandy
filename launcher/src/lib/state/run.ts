@@ -61,6 +61,7 @@ const CRASH_REASONS: readonly CrashReason[] = [
   'fail_fast',
   'internal_error',
   'unsupported_gpu',
+  'not_responding',
   'other',
 ]
 

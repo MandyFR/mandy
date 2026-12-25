@@ -24,6 +24,47 @@ const PLACES_OF: [&[&str]; 2] = [
     ],
     &["places_people_a", "places_people_b"],
 ];
+/// The parts of a person of which the title has few, by which of a person's they are. Before it makes somebody it was asked for
+/// it asks for the places of these too (`0x184a413`, `0x184a8d4` to `0x184ab6c`, `0x184ac2c` to `0x184b17d`), and they are what
+/// fills: read in a running game, of three of them there are 150 (11, 26 and 32). Its own streets have more people than that,
+/// for of those only the ones near the player have such parts; all that a session makes have them. With 4 of 150 taken in the
+/// table that was looked at before, there were 151 people in a guest's game for ten minutes, a hundred askings waited in the
+/// title's queue, and who was to sit at a wheel stood behind them.
+const PARTS_OF_PEOPLE: [u64; 11] = [2, 10, 11, 12, 26, 32, 37, 43, 44, 64, 71];
+/// In what keeps the title's room for what it makes: its sorts of things with their parts, and the tables of those parts.
+const ROOM_SORTS: u64 = 0x40;
+const ROOM_TABLES: u64 = 0xF98;
+/// In the sorts: the parts of people, one after the other, and in each the number of its table.
+const SORT_PEOPLE: u64 = 0xA0;
+const PART_BYTES: u64 = 0x150;
+const PART_TABLE: u64 = 0x134;
+/// In the tables: the list of them, and in each where it is and how many places it has; and there how many are taken.
+const TABLES_LIST: u64 = 0x10;
+const TABLE_BYTES: u64 = 0x18;
+const TABLE_ROOM: u64 = 0x10;
+const TABLE_TAKEN: u64 = 0x10;
+
+/// `LEONIDA_ONLINE_PEOPLE_PARTS=0`: they are not looked at, as before.
+fn parts_of_people_count() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    stays_on(&ON, "LEONIDA_ONLINE_PEOPLE_PARTS")
+}
+
+/// The table of part `which` of a person, as taken and room; both 0 where it cannot be read.
+fn part_room(base: u64, rvas: &RvaTable, which: u64) -> (u32, u32) {
+    let at = |from: u64, off: u64| trainer::safe_read::<u64>((from + off) as usize).filter(|to| *to > 0x10000);
+    let read = || {
+        let room = Some(rvas.leonida_rva("room_for_what_is_made")).filter(|rva| *rva != 0).and_then(|rva| at(base, rva))?;
+        let people = at(at(room, ROOM_SORTS)?, SORT_PEOPLE)?;
+        let number = trainer::safe_read::<i16>((people + which * PART_BYTES + PART_TABLE) as usize).filter(|n| (0..4_096).contains(n))?;
+        let list = at(at(at(room, ROOM_TABLES)?, TABLES_LIST)?, 8)?;
+        let table = list + number as u64 * TABLE_BYTES;
+        let has = trainer::safe_read::<u32>((table + TABLE_ROOM) as usize)?;
+        Some((trainer::safe_read::<u32>((at(table, 0)? + TABLE_TAKEN) as usize)?, has))
+    };
+    read().unwrap_or_default()
+}
+
 /// So many are left to the title, whatever waits: a mission of its own needs some, and it makes nothing that is asked for once
 /// there are ten (`0x184a359`). With a few more than that passengers give theirs up, for who sits at a wheel and who is on
 /// foot near the player come before them, and none is made of who is on foot farther off.
@@ -61,6 +102,8 @@ struct Fullest {
     room: u32,
     /// Which it is: the last letter of its name.
     letter: char,
+    /// Or which part of a person it is of.
+    part: Option<u64>,
 }
 
 /// `which`: 0 of vehicles, 1 of people. `None`: none of them can be read, and nothing is known.
@@ -80,9 +123,15 @@ fn fullest_table(base: u64, rvas: &RvaTable, which: usize) -> Option<Fullest> {
             }
             return None;
         }
-        Some(Fullest { left: room as i32 - taken as i32, taken, room, letter })
+        Some(Fullest { left: room as i32 - taken as i32, taken, room, letter, part: None })
     };
-    PLACES_OF[which].iter().enumerate().filter_map(of).min_by_key(|table| table.left)
+    let of_a_part = |part: &u64| {
+        let (taken, room) = part_room(base, rvas, *part);
+        let is = TABLES_HAVE.contains(&room) && taken <= room;
+        is.then_some(Fullest { left: room as i32 - taken as i32, taken, room, letter: 'p', part: Some(*part) })
+    };
+    let parts = if which == 1 && parts_of_people_count() { &PARTS_OF_PEOPLE[..] } else { &[] };
+    PLACES_OF[which].iter().enumerate().filter_map(of).chain(parts.iter().filter_map(of_a_part)).min_by_key(|table| table.left)
 }
 
 /// What was given up and is not gone yet, of vehicles and of people: it has its place still, and nothing more is to go for that.
@@ -262,7 +311,10 @@ fn say_places(base: u64, rvas: &RvaTable, slots: &[CoopWorldSyncSlot], player: [
         let waits = || slots.iter().filter(|s| usize::from(!s.is_veh) == which && s.ent_ptr <= 0x10000);
         let first = waits().filter(|s| is_seen_first(s, player)).count();
         let table = fullest_table(base, rvas, which)
-            .map_or_else(|| "none can be read".to_owned(), |t| format!("{} left of {} in the fullest ({})", t.left, t.room, t.letter));
+            .map_or_else(|| "none can be read".to_owned(), |t| {
+                let which = t.part.map_or_else(|| t.letter.to_string(), |part| format!("part {part} of a person"));
+                format!("{} left of {} in the fullest ({which})", t.left, t.room)
+            });
         let asked = askings_of_the_title(base, rvas, which).map_or_else(|| "?".to_owned(), |n| n.to_string());
         let [far, any, gave_up] = [0, 1, 2].map(|i| PLACES_SAID[which][i].swap(0, Ordering::Relaxed));
         format!(
@@ -281,7 +333,12 @@ fn all_places(base: u64, rvas: &RvaTable) -> String {
         format!("{} {taken}/{room}", name.chars().next_back().unwrap_or('?'))
     };
     let of = |which: usize| PLACES_OF[which].iter().map(of).collect::<Vec<_>>().join(" ");
-    format!("places for vehicles {}, for people {}", of(0), of(1))
+    let part = |which: &u64| {
+        let (taken, room) = part_room(base, rvas, *which);
+        format!("{which} {taken}/{room}")
+    };
+    let parts = PARTS_OF_PEOPLE.iter().map(part).collect::<Vec<_>>().join(" ");
+    format!("places for vehicles {}, for people {}, for the parts of people {parts}", of(0), of(1))
 }
 
 #[cfg(test)]
@@ -559,6 +616,35 @@ mod leonida_places_tests {
         gone.iter().flatten().for_each(|veh| fake_title::remove(*veh));
         assert_eq!(how_many_leave(BASE, &g.t.table, 0), 0);
         assert_eq!(places_to_give_up(BASE, &g.t.table, 0), 9, "gone, and as many are taken: by others");
+    }
+
+    /// What fills is a table of a part of theirs, and not the one that every asking takes a place in: two hundred people walk
+    /// about when the guest comes, and then forty cars go by.
+    #[test]
+    fn who_sits_at_a_wheel_has_a_place_among_the_parts_of_people() {
+        use crate::coop::{Rider, leonida_riders_for_tests as say};
+        let run = || {
+            let mut g = Guest::new(false);
+            g.t.has_places(150, 600);
+            g.t.has_part_places(PARTS_OF_PEOPLE[4], 150);
+            g.slots = (0..200).map(|i| CoopWorldSyncSlot { is_veh: false, model_hash: 0xF00D, ..slot(1 + i, 10.0 + 1.5 * i as f32, 5.0, 1.4) }).collect();
+            g.updates(400);
+            for i in 0..40 {
+                g.driven(1_000 + i, 20.0 + 6.0 * i as f32);
+                say(1_000 + i, vec![Rider { seat: 0, model: 0xD21, outfit: 0 }]);
+            }
+            g.updates(600);
+            let driven = |s: &&CoopWorldSyncSlot| s.is_veh && read_veh_seat_ped_safe(BASE, &g.t.table, s.ent_ptr, 0).is_some();
+            let fullest = fullest_table(BASE, &g.t.table, 1).unwrap();
+            (g.slots.iter().filter(driven).count(), fullest.part, fullest.room, fake_title::places_taken(1).0)
+        };
+        let (driven, part, room, taken) = run();
+        assert_eq!((driven, part, room), (40, Some(26), 150));
+        assert!(taken <= 125, "{taken} of 150");
+        SAY_NO.with_borrow_mut(|no| no.push("LEONIDA_ONLINE_PEOPLE_PARTS"));
+        let (_, part, _, taken) = run();
+        SAY_NO.with_borrow_mut(Vec::clear);
+        assert!(part.is_none() && taken > 200, "before: it was asked for {taken}, of the 150 it can make");
     }
 
     /// A table that has more taken than there are, or too few places to be one of these, does not close the street.

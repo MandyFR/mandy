@@ -137,14 +137,17 @@ fn map_mouse(value: Option<&str>) -> MapMouse {
 
 static MODE: LazyLock<MapMouse> =
     LazyLock::new(|| map_mouse(std::env::var("LEONIDA_MAP_MOUSE").ok().as_deref()));
-/// Whether mouse cursor/clicks/drag/wheel drive the world map.
-static ON: LazyLock<bool> =
-    LazyLock::new(|| crate::modules::gameinput::mouse::mnk_enabled() && *MODE != MapMouse::Off);
+/// Whether mouse cursor/clicks/drag/wheel drive the world map: asked at each use, for F1 lets the mouse in and out in
+/// play.
+fn mouse_on() -> bool {
+    *MODE != MapMouse::Off && crate::modules::gameinput::mouse::mnk_enabled()
+}
 /// Whether the `MapInputHandler` / `MapCam` hooks should be installed (mouse
-/// on map, or PlayStation capacitive touchpad map pan/pinch-zoom).
+/// on map, now or once F1 lets it in, or PlayStation capacitive touchpad map pan/pinch-zoom).
 static HOOKS_ON: LazyLock<bool> = LazyLock::new(|| {
     *MODE != MapMouse::Off
-        && (*ON || crate::modules::gameinput::playstation_touchpad_map_enabled())
+        && (crate::modules::gameinput::mouse::mnk_may_play()
+            || crate::modules::gameinput::playstation_touchpad_map_enabled())
 });
 /// Virtual pixel scale used only when `RAYCAST_OK` is false for touchpad pan fallback.
 const TOUCHPAD_MAP_PX: f32 = 1280.0;
@@ -152,7 +155,7 @@ const TOUCHPAD_MAP_PX: f32 = 1280.0;
 /// Whether the map takes only the wheel (`LEONIDA_MAP_MOUSE=wheel`): the mouse
 /// is not let go when the map opens.
 pub(crate) fn wheel_only() -> bool {
-    *ON && *MODE == MapMouse::Wheel
+    *MODE == MapMouse::Wheel && mouse_on()
 }
 static WHEEL_INVERT: LazyLock<bool> = LazyLock::new(|| var_is("LEONIDA_MAP_WHEEL_INVERT", "1"));
 static DRAG_INVERT: LazyLock<bool> = LazyLock::new(|| var_is("LEONIDA_MAP_DRAG_INVERT", "1"));
@@ -940,7 +943,7 @@ pub(crate) fn on_touchpad_zoom(delta: i32) {
 
 /// The window's mouse messages (its thread). The title still gets them.
 pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize) {
-    if !*ON || BASE.load(Ordering::Relaxed) == 0 {
+    if BASE.load(Ordering::Relaxed) == 0 || !mouse_on() {
         return;
     }
     let mut ui = lock(&UI);
@@ -1058,7 +1061,7 @@ pub(crate) fn on_focus_lost() {
 /// The map's share of one poll of the pad: the clicks' pulses.
 pub(crate) fn pad() -> MapPad {
     let mut pad = MapPad::default();
-    if !*ON || BASE.load(Ordering::Relaxed) == 0 {
+    if BASE.load(Ordering::Relaxed) == 0 || !mouse_on() {
         return pad;
     }
     let mut ui = lock(&UI);

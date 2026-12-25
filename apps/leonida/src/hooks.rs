@@ -1584,10 +1584,27 @@ extern "system" fn ingame_ticking(state: usize) -> usize {
     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(INGAME_TICK.load(Ordering::Acquire)) };
     // The pipelines know the title is in play (`leonida_gpu::pipeline::ingame_tick`): no loading screen ticks.
     leonida_hle::modules::d3d12x::ingame_tick();
+    // (And that its frame reset may be asked for.)
+    leonida_gpu::playing::ticks();
     leonida_hle::reflex::tick_begin();
     let result = original(state);
     leonida_hle::reflex::tick_end();
+    // SAFETY: the state machine's object, which its caller reads there next.
+    if unsafe { leaves_the_game(state) } {
+        leonida_gpu::playing::over();
+    }
     result
+}
+
+/// Whether the state machine's object at `state` goes on to another state than the one it is in.
+///
+/// # Safety
+/// `state` is that object (`leonida_game::hooks::GameState`).
+unsafe fn leaves_the_game(state: usize) -> bool {
+    use leonida_game::hooks::GameState;
+    // SAFETY: this function's contract; aligned as the title's own reads.
+    let [now, next] = [GameState::NOW, GameState::NEXT].map(|at| unsafe { ((state + at) as *const i16).read_volatile() });
+    now != next
 }
 
 /// `frame_post_frame_token` as it was.
@@ -1603,6 +1620,7 @@ extern "system" fn frame_token_posting(token: u64) -> u64 {
     let original: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(POST_FRAME_TOKEN.load(Ordering::Acquire)) };
     leonida_hle::reflex::frame_posted(token);
     leonida_hle::dlss::render_frame_begins();
+    crate::gi_levels::frame_begins();
     crate::hud_virtual::frame_begins();
     original(token)
 }
@@ -1634,6 +1652,8 @@ pub fn reflex(blake3_hex: &str, base: usize) {
                 tracing::debug!("hook: {name} at title+{:#x} (Reflex)", f.rva);
                 if std::ptr::eq(original, &POST_FRAME_TOKEN) {
                     leonida_hle::dlss::render_thread_hooked();
+                } else {
+                    leonida_gpu::playing::hooked();
                 }
             }
             Err(e) => tracing::warn!("hook: {name} at title+{:#x} not placed: {e}; {without}", f.rva),
@@ -2463,6 +2483,7 @@ pub fn frame_reset_for_hud(base: usize, mode: &leonida_game::hooks::UpscalerMode
 /// callback of the reset after it.
 extern "system" fn reset_sizes() {
     leonida_hle::dlss::resetting();
+    crate::gi_levels::resetting();
     crate::hud_virtual::resetting();
     // SAFETY: what the detour stored before this could be reached: the
     // function as it was, which takes nothing and returns nothing.
@@ -3050,23 +3071,55 @@ pub fn first_person(blake3_hex: &str, base: usize) {
     }
 }
 
+/// Whether the `no_vignette` option has the exposure profiles of aiming and of speed left out now.
+static PROFILES_OUT: AtomicBool = AtomicBool::new(false);
+/// The title's function that blends an exposure profile in.
+static PROFILE_BLEND: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of the title's blend of the aiming profile or of the fast one: the blend, unless the option leaves it out.
+extern "system" fn profile_blended(profile: usize, weight: f32, mode: i32) {
+    if PROFILES_OUT.load(Ordering::Relaxed) {
+        return;
+    }
+    // SAFETY: the function the two calls name, kept before they were redirected, with its own arguments.
+    let blend: extern "system" fn(usize, f32, i32) = unsafe { std::mem::transmute(PROFILE_BLEND.load(Ordering::Relaxed)) };
+    blend(profile, weight, mode);
+}
+
+/// F1 has the `no_vignette` option at `value` now: the next frame's exposure and shades go by it.
+fn vignette_changed(value: Option<f64>) {
+    let out = value == Some(1.0);
+    PROFILES_OUT.store(out, Ordering::Relaxed);
+    crate::dark_edges::changed(out);
+}
+
 /// Leaves out the dark edges the title gives the picture while aiming and
-/// at speed, in the image at `base`, when the `no_vignette` option is on
-/// (`leonida_hle::settings::no_vignette`) and it is a build we have it for
-/// (`leonida_game::hooks::NoVignette`): the `jne rel8` over each of the two
-/// exposure profiles' blocks becomes a `jmp rel8`. Every place is compared
+/// at speed, in the image at `base`, while the `no_vignette` option is on
+/// (`leonida_hle::settings::no_vignette`), if it is a build we have it for
+/// (`leonida_game::hooks::NoVignette`): the calls that blend the two exposure
+/// profiles in go through [`profile_blended`], which asks at each. Every place is compared
 /// before either is written. The option also takes the permanent vignette and
 /// the dark top, bottom and sides away, where the title makes them
 /// (`crate::dark_edges`); where that cannot be placed, the composites'
 /// vignette is left out of their translation instead
 /// (`leonida_shader::emit::vignette`), which then runs in place of the
-/// hand-written ones (`shader_replace`). Call before the title runs, after the
+/// hand-written ones (`shader_replace`). With the option off all of it is placed
+/// too where F1 may turn it on in play, and changes nothing until then. Call before the title runs, after the
 /// settings are loaded and the replacements opened.
 pub fn no_vignette(blake3_hex: &str, base: usize) {
+    use leonida_game::settings::Target;
     let option = leonida_hle::settings::no_vignette();
+    let changes = leonida_hle::settings::changes(Target::NoVignette);
     // The permanent vignette and the dark edges, at their source: no program changes.
-    let at_its_source = crate::dark_edges::install(blake3_hex, base, option);
-    if !option {
+    // (The title's screen effects have vignettes of their own, which `effect_vignettes` keeps.)
+    let effects = leonida_hle::settings::effect_vignettes();
+    let at_its_source = crate::dark_edges::install(blake3_hex, base, option, effects, changes);
+    if at_its_source && leonida_core::live::on() {
+        leonida_hle::settings::taken_by(Target::EffectVignettes, |value| {
+            crate::dark_edges::effects_changed(value == Some(1.0));
+        });
+    }
+    if !option && !(changes && at_its_source) {
         return;
     }
     // Else the composites' permanent vignette, in the translator (before the first translation; on
@@ -3092,23 +3145,30 @@ pub fn no_vignette(blake3_hex: &str, base: usize) {
         tracing::warn!("hook: vignette while aiming kept: {why}");
         return;
     }
+    PROFILE_BLEND.store(base + p.blend, Ordering::Relaxed);
+    PROFILES_OUT.store(option, Ordering::Relaxed);
     let [aim, fast] = p.skips;
+    let hook = profile_blended as *const () as usize;
     // SAFETY: the table is for this exact image, mapped at `base`, every place compared above,
-    // and no title code runs yet; each write is a whole `jne rel8` made a `jmp rel8` with the
-    // same displacement, and the second's failure puts the first back.
+    // and no title code runs yet; the hook has the signature of the function the two calls name,
+    // whose result neither reads. (One of the two alone does what the option says of it.)
     let done = unsafe {
-        leonida_loader::patch(base + aim.jne, &aim.stock(), &aim.skipped()).and_then(|()| {
-            leonida_loader::patch(base + fast.jne, &fast.stock(), &fast.skipped()).inspect_err(|_| {
-                let _ = leonida_loader::patch(base + aim.jne, &aim.skipped(), &aim.stock());
-            })
-        })
+        leonida_loader::call_site(base + aim.blend, &aim.call(p.blend), hook)
+            .and_then(|()| leonida_loader::call_site(base + fast.blend, &fast.call(p.blend), hook))
     };
     match done {
-        Ok(()) => tracing::info!(
-            "hook: vignette while aiming and at speed left out (no_vignette): jne -> jmp at title+{:#x} and title+{:#x}",
-            aim.jne,
-            fast.jne
-        ),
+        Ok(()) => {
+            tracing::info!(
+                left_out = option,
+                follows_f1 = changes && at_its_source,
+                "hook: vignette while aiming and at speed (no_vignette): the blends at title+{:#x} and title+{:#x}",
+                aim.blend,
+                fast.blend
+            );
+            if changes && at_its_source {
+                leonida_hle::settings::taken_by(Target::NoVignette, vignette_changed);
+            }
+        }
         Err(e) => tracing::warn!("hook: vignette while aiming kept: {e}"),
     }
 }
@@ -3129,23 +3189,70 @@ pub fn screen_effects() {
     }
 }
 
+/// Whether the `no_letterbox` option has the bars' height made 0 now: a byte the title's own code reads
+/// ([`bars_stub`]).
+static BARS_OUT: AtomicBool = AtomicBool::new(false);
+
+/// F1 has the `no_letterbox` option at `value` now: the next frame's bars go by it.
+fn letterbox_changed(value: Option<f64>) {
+    BARS_OUT.store(value == Some(1.0), Ordering::Relaxed);
+}
+
+/// Code for the title's last instructions of the bars' height, `own` (whole ones, none of which names a place by its
+/// distance): they run, and what they leave in xmm0 is made 0 while the byte at `flag` is not 0. rax comes back as it
+/// was; the flags do not, which the title's code there no longer needs.
+fn bars_stub(own: &[u8], flag: usize) -> Vec<u8> {
+    let mut stub = own.to_vec();
+    // push rax; mov rax, flag
+    stub.extend([0x50, 0x48, 0xB8]);
+    stub.extend((flag as u64).to_le_bytes());
+    // cmp byte ptr [rax], 0; pop rax; je over the next; vxorps xmm0, xmm0, xmm0; ret
+    stub.extend([0x80, 0x38, 0x00, 0x58, 0x74, 0x04, 0xC5, 0xF8, 0x57, 0xC0, 0xC3]);
+    stub
+}
+
 /// Leaves out the black bars above and below the title's cutscenes, in the
-/// image at `base`, when the `no_letterbox` option is on
-/// (`leonida_hle::settings::no_letterbox`) and it is a build we have it for
+/// image at `base`, while the `no_letterbox` option is on
+/// (`leonida_hle::settings::no_letterbox`), if it is a build we have it for
 /// (`leonida_game::hooks::Hooks::letterbox`): the height the title works out for
 /// them each frame is 0. Off by default: the scenes were framed with the bars,
-/// and what they hide was never meant to be seen. Call before the title runs,
-/// after the settings are loaded.
+/// and what they hide was never meant to be seen. Where F1 may change the option in
+/// play, the title's code asks a byte of ours each frame, and is as it was while that
+/// says so. Call before the title runs, after the settings are loaded.
 ///
 /// Adapted from a GPL-3.0 port (see docs/credits.md).
 pub fn no_letterbox(blake3_hex: &str, base: usize) {
-    if !leonida_hle::settings::no_letterbox() {
+    let option = leonida_hle::settings::no_letterbox();
+    let changes = leonida_hle::settings::changes(leonida_game::settings::Target::NoLetterbox);
+    if !option && !changes {
         return;
     }
     let Some(l) = leonida_game::hooks::hooks(blake3_hex).and_then(|h| h.letterbox) else {
         tracing::warn!("hook: none for this build (cutscene bars): the no_letterbox option does nothing");
         return;
     };
+    if changes {
+        BARS_OUT.store(option, Ordering::Relaxed);
+        // SAFETY: the table is for this exact image (its hash), mapped at `base`: its code, compared before it is used.
+        let code = unsafe { leonida_core::title_code::Expected::read(&l.old, base + l.rva) };
+        // The instructions ahead of the store, the last a `vmulps`, whose two last bytes `at` is of.
+        let own = code.map(|code| code[..l.at + l.to.len()].to_vec());
+        let placed = own.ok_or_else(|| "the code is not the one expected".to_owned()).and_then(|own| {
+            leonida_loader::movable(&own, base + l.rva)?;
+            let stub = bars_stub(&own, BARS_OUT.as_ptr() as usize);
+            // SAFETY: as above; whole instructions that none of the title's branches enters, the stub runs them itself
+            // and changes nothing they leave but xmm0, and no title code runs yet.
+            unsafe { leonida_loader::call_stub(base + l.rva, own.as_slice(), &stub) }.map_err(|e| e.to_string())
+        });
+        match placed {
+            Ok(()) => {
+                leonida_hle::settings::taken_by(leonida_game::settings::Target::NoLetterbox, letterbox_changed);
+                tracing::info!(left_out = option, "hook: cutscenes' black bars go by F1 (no_letterbox, title+{:#x})", l.rva);
+            }
+            Err(e) => tracing::warn!("hook: cutscene bars at title+{:#x} kept: {e}", l.rva),
+        }
+        return;
+    }
     // SAFETY: the table is for this exact image (its hash), mapped at `base`, no title code runs
     // yet and the patch compares the code first; one whole instruction becomes another of its length.
     match unsafe { leonida_loader::patch_part(base + l.rva, &l.old, l.at, l.to) } {
@@ -3827,6 +3934,92 @@ mod tests {
         FENCE_WAIT_TIMEOUT_MS, GLOBAL_TABLE_LOOP, GLOBAL_TABLE_WRITTEN, HELD_GLOBAL_SHARDS, Ordering, fence_reached,
         global_table_bound_with_mode, lock_shard_from, map_upscaler_mode, nested_bind_loops, should_report_audio_change,
     };
+
+    /// The tick that leaves the game is told by the state it leaves for.
+    #[test]
+    fn a_tick_that_leaves_the_game_is_told_by_the_next_state() {
+        use leonida_game::hooks::GameState;
+        let mut object = [0i16; 16];
+        for (now, next, leaves) in [(3, 3, false), (3, 4, true), (3, 5, true)] {
+            (object[GameState::NOW / 2], object[GameState::NEXT / 2]) = (now, next);
+            // SAFETY: an object of ours with both states in it.
+            assert_eq!(unsafe { super::leaves_the_game(object.as_ptr() as usize) }, leaves, "{now} to {next}");
+        }
+    }
+
+    /// With the player's own copy at `LEONIDA_GAME_DIR`; skipped without. It is only read, and no byte of it is said:
+    /// the state machine compares the two states where `GameState` says they are, and calls the tick.
+    #[test]
+    fn the_title_s_state_machine_keeps_its_states_there() {
+        use iced_x86::{Decoder, DecoderOptions, Mnemonic};
+        use leonida_game::hooks::GameState;
+        let Some(file) = leonida_core::title_code::player_copy() else {
+            return;
+        };
+        let code = |rva: usize, len: usize| {
+            let bytes = leonida_core::title_code::in_file(&file, rva, len).expect("in the file");
+            Decoder::with_ip(64, bytes, rva as u64, DecoderOptions::NONE).into_iter().collect::<Vec<_>>()
+        };
+        let machine = code(0x53E_BED8, 11);
+        assert_eq!(machine.iter().map(|i| i.mnemonic()).collect::<Vec<_>>(), [Mnemonic::Movzx, Mnemonic::Movsx, Mnemonic::Cmp]);
+        assert_eq!([1, 0].map(|i| machine[i].memory_displacement64() as usize), [GameState::NOW, GameState::NEXT]);
+        let tick = leonida_game::hooks::hooks(super::RETAIL_BUILD).and_then(|h| h.ingame_tick).expect("the tick");
+        assert_eq!(code(0x53E_C03B, 5)[0].near_branch64() as usize, tick.rva);
+    }
+
+    /// The code put at the bars' height, run as the title runs it: its own instructions' answer while the byte says
+    /// so, 0 while the option leaves the bars out, from one call to the next; and rax is the title's again.
+    #[cfg(windows)]
+    #[test]
+    fn the_bars_height_goes_by_a_byte_from_one_frame_to_the_next() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        static OUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        // vmulps xmm0, xmm0, xmm0; vaddps xmm0, xmm0, xmm0
+        let own = [0xC5, 0xF8, 0x59, 0xC0, 0xC5, 0xF8, 0x58, 0xC0];
+        // vmovaps xmm0, xmm1; mov eax, 77; <own>; mov [rcx], eax; ret
+        let mut code = vec![0xC5, 0xF8, 0x28, 0xC1, 0xB8, 77, 0, 0, 0];
+        let at = code.len();
+        code.extend(own);
+        code.extend([0x89, 0x01, 0xC3]);
+        // SAFETY: a page of our own, made executable and freed here; the code follows the ABI, and the stub is put over
+        // whole instructions that no branch enters.
+        unsafe {
+            let page = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+            assert!(!page.is_null());
+            std::ptr::copy_nonoverlapping(code.as_ptr(), page.cast(), code.len());
+            let stub = super::bars_stub(&own, OUT.as_ptr() as usize);
+            leonida_loader::call_stub(page as usize + at, own.as_slice(), &stub).expect("placed");
+            let height: extern "system" fn(*mut u32, f32) -> f32 = std::mem::transmute(page);
+            for (out, expected) in [(false, 18.0), (true, 0.0), (false, 18.0)] {
+                OUT.store(out, Ordering::Relaxed);
+                let mut rax = 0u32;
+                assert_eq!(height(&mut rax, 3.0), expected);
+                assert_eq!(rax, 77, "what the title had in rax");
+            }
+            VirtualFree(page, 0, MEM_RELEASE);
+        }
+    }
+
+    /// With the player's own copy at `LEONIDA_GAME_DIR`; skipped without. It is only read, and no byte of it is said:
+    /// the calls and the code that F1's two options stand on are where the tables say, and may be moved.
+    #[test]
+    fn the_title_s_own_code_is_what_the_vignette_and_the_bars_stand_on() {
+        let Some(file) = leonida_core::title_code::player_copy() else {
+            return;
+        };
+        let there = |rva: usize, len: usize| leonida_core::title_code::in_file(&file, rva, len).expect("in the file");
+        let hooks = leonida_game::hooks::hooks(super::RETAIL_BUILD).expect("the build's entry");
+        let vignette = hooks.no_vignette.expect("the vignette's places");
+        assert_eq!(vignette.mismatch(|at, len| there(at, len).to_vec()), None);
+        let bars = hooks.letterbox.expect("the bars' place");
+        let code = there(bars.rva, bars.old.length());
+        assert!(bars.old.is(&code));
+        let own = &code[..bars.at + bars.to.len()];
+        assert_eq!(leonida_loader::movable(own, bars.rva), Ok(()));
+        assert!(own.len() < code.len(), "the store behind them, by its distance, stays where it is");
+    }
 
     #[test]
     fn sharded_global_table_reentrant_same_and_distinct_shards_do_not_deadlock() {

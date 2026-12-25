@@ -55,6 +55,8 @@ namespace D3D12MA {
 extern std::atomic<bool> g_LeonidaNarrowSearch;
 extern std::atomic<UINT64> g_LeonidaNarrowed;
 extern std::atomic<UINT64> g_LeonidaWorstCaseLists;
+// The same: a pool's heaps kept in order of their free space.
+extern std::atomic<bool> g_LeonidaKeepSorted;
 }
 
 // `leonida_d3d12ma_create`'s flags (`texheap.rs`).
@@ -62,6 +64,8 @@ static const UINT32 INFO_CACHE = 1;
 static const UINT32 NARROW_SEARCH = 2;
 // The account of the bytes each heap holds (`Held`), for the compaction (`LEONIDA_TEX_COMPACT`).
 static const UINT32 ACCOUNT = 4;
+// The pools' heaps kept in order, the fullest first (`LEONIDA_TEXHEAP_SORTED`).
+static const UINT32 KEEP_SORTED = 8;
 
 // A resource description as a key of the answers kept (`allocation_info`): each of its fields in
 // words of its own, so two descriptions are one key only when every field is the same.
@@ -239,6 +243,7 @@ extern "C" HRESULT leonida_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* ad
         return hr;
     }
     D3D12MA::g_LeonidaNarrowSearch.store((flags & NARROW_SEARCH) != 0, std::memory_order_relaxed);
+    D3D12MA::g_LeonidaKeepSorted.store((flags & KEEP_SORTED) != 0, std::memory_order_relaxed);
     Heaps* made = nullptr;
     try {
         made = new Heaps();
@@ -684,8 +689,8 @@ extern "C" UINT64 leonida_d3d12ma_heap_of(Heaps* heaps, ID3D12Resource* texture)
 // A texture like `old` (its description, alignment and pool), in the copy destination state, placed
 // in the free space of a heap there is that holds more than `old`'s: no heap is made for it. `old`
 // is left as it is; the caller copies it into the new texture and lets it go. `bytes` is the new
-// piece's size. Fails (E_FAIL) without the account (nothing looked at), where there is no such place,
-// or `old` is not in a pool's heap (a target's pool is never asked: its textures are the title's to
+// piece's size. Fails without the account (nothing looked at), where no heap has a place for it
+// (E_OUTOFMEMORY), where the first that has one holds no more than `old`'s (E_ABORT), or `old` is not in a pool's heap (a target's pool is never asked: its textures are the title's to
 // write).
 static HRESULT relocate(Heaps* heaps, ID3D12Device* device, ID3D12Resource* old, ID3D12Resource** texture,
                         UINT64* bytes) {
@@ -727,7 +732,7 @@ static HRESULT relocate(Heaps* heaps, ID3D12Device* device, ID3D12Resource* old,
     }
     if (!denser) {
         piece->Release();
-        return E_FAIL;
+        return E_ABORT;
     }
     *bytes = piece->GetSize();
     return made_in(heaps, device, piece, pool, &desc, D3D12_RESOURCE_STATE_COPY_DEST, texture);

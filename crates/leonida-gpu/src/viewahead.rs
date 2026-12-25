@@ -41,7 +41,7 @@
 //!   by that pass and by the next (`Early::again`).
 //! - The asks made ahead are of the spans as they were then. From then on
 //!   every copy whose span comes, goes or moves is noted
-//!   (`Picks::span_moved`), left out of them, and asked as it is at the
+//!   (`Picks::note`, `books`), left out of them, and asked as it is at the
 //!   pass. An ask reads no title memory: it names a copy and a range, whose
 //!   bytes are read at the submission, as before. The asks that look at
 //!   something when they are made (a buffer object's open lock) are made at

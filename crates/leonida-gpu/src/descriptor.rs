@@ -181,6 +181,23 @@ fn shader_heaps_change(f: impl FnOnce(&mut Vec<(u64, u64, usize)>)) {
     SHADER_HEAPS_READ.store(read, std::sync::atomic::Ordering::Release);
 }
 
+/// Makes every sampler the title has written into a shader-visible heap again, as the options are now
+/// (`crate::sampler`): how many. Called with the host queues settled. The list of heaps is held, so none goes meanwhile.
+pub(crate) fn samplers_again() -> usize {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut made = 0;
+    for &(_, _, heap) in heaps.iter() {
+        // SAFETY: registered heaps are live (removed when dropped).
+        let heap = unsafe { &*(heap as *const Heap) };
+        if heap.samplers()
+            && let Some(Some(host)) = heap.host.get()
+        {
+            made += host.samplers_again();
+        }
+    }
+    made
+}
+
 /// The shader-visible heap holding `handle`, and the descriptor's index.
 fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
     // SAFETY: null, or a list published for the run.

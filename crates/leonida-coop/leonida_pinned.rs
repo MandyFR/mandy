@@ -395,6 +395,9 @@ mod leonida_pinned_tests {
         HELD_FOR_GUESTS.lock().unwrap().clear();
         *THEIRS_LAST.lock().unwrap() = None;
         *deeds() = Deeds::NONE;
+        // (The tests before leave some in somebody's arms, and the memory of those is given again.)
+        *HELD_BY_ME.lock().unwrap() = None;
+        held_here().clear();
     }
 
     /// As a guest, with somebody of the host's (77) five metres away and a friend beside them.

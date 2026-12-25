@@ -224,6 +224,7 @@ const TOPIC: Record<string, CheckTopic> = {
   nvprofile: 'card',
   gpupref: 'card',
   hags: 'windows',
+  rebar: 'card',
   pagefile: 'windows',
   memory: 'windows',
   memory_channels: 'windows',

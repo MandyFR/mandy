@@ -44,14 +44,15 @@ pub(crate) fn line() {
 
 /// What the layer's own heaps hold, a part each.
 fn parts() -> Vec<String> {
-    let [shared, fixed, geometry] = crate::heaps::card_heaps();
+    let [shared, fixed, geometry, small] = crate::heaps::card_heaps();
     let heaps = |[n, bytes, taken]: [u64; 3]| format!("{n} heaps {} taken {}", mb(bytes), mb(taken));
     let placed = format!(
-        "placed buffers: {}, ray tracing's {}, geometry's {}, nothing in them {}",
+        "placed buffers: {}, ray tracing's {}, geometry's {}, ray tracing's small ones {}, nothing in them {}",
         heaps(shared),
         heaps(fixed),
         heaps(geometry),
-        mb([shared, fixed, geometry].iter().map(|h| h[1] - h[2]).sum()),
+        heaps(small),
+        mb([shared, fixed, geometry, small].iter().map(|h| h[1] - h[2]).sum()),
     );
     let [owned, objects] = crate::ownedslab::card_slabs();
     let (live, kept) = crate::copyslab::stats();

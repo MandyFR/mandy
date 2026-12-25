@@ -103,6 +103,7 @@ use windows::core::Interface;
 
 use crate::host::HostList;
 
+pub(crate) mod duetwins;
 pub(crate) mod exposure;
 mod recorder;
 pub(crate) mod twins;
@@ -1081,13 +1082,13 @@ impl Read {
         let mut let_go = None;
         if r.layout[1] == LAYOUT_UNDEFINED
             && r.layout[0] != LAYOUT_UNDEFINED
-            && let Some(slot) = crate::rr::gbuffer::guide_slot(r.resource)
+            && let Some((slot, bound_at)) = crate::rr::gbuffer::guide_slot(r.resource)
         {
             use crate::rr::gbuffer;
             if gbuffer::keeps_guide_layout(r.layout, r.flags, copy.pooled(), crate::resource::alias_of(resource).is_some()) {
                 after = let_go_readable(before.0);
                 gbuffer::guide_layout_kept(slot);
-            } else if gbuffer::let_go_too_soon() {
+            } else if gbuffer::let_go_too_soon(bound_at) {
                 let_go = Some(slot);
             }
         }
@@ -1113,8 +1114,7 @@ impl Read {
             // not there (`crate::resource::latetwin`).
             let used = twin_written(r);
             let [from, to] = r.layout;
-            let enters = unordered_layout(to) && !unordered_layout(from);
-            if let Some(twin) = if used { crate::resource::twin_at(resource, enters) } else { late.there() } {
+            if let Some(twin) = if used { crate::resource::twin_at(resource, twin_entered(r)) } else { late.there() } {
                 if used {
                     twin.taken_into_use();
                 }
@@ -1424,7 +1424,20 @@ pub(crate) fn unordered_layout(layout: u32) -> bool {
 /// Whether an entry `r` of a depth texture has shaders write it, before or after:
 /// in unordered access by its layout or its access.
 fn twin_written(r: &TextureRecord) -> bool {
-    (0..2).any(|i| unordered_layout(r.layout[i]) || r.access[i] != ACCESS_NO_ACCESS && r.access[i] & ACCESS_UNORDERED_ACCESS != 0)
+    (0..2).any(|i| unordered_layout(r.layout[i]) || unordered_access(r.access[i]))
+}
+
+fn unordered_access(access: u32) -> bool {
+    access != ACCESS_NO_ACCESS && access & ACCESS_UNORDERED_ACCESS != 0
+}
+
+/// Whether an entry `r` of a depth texture takes it into unordered access, where a twin the
+/// card had no room for is asked for again: into the layout (the copy into the twin stands
+/// there, whatever the access before), or by its access alone in one any use may have (no
+/// copy stands there, and none is owed from the layout before).
+fn twin_entered(r: &TextureRecord) -> bool {
+    let [from, to] = r.layout.map(unordered_layout);
+    !from && (to || unordered_access(r.access[1]) && !unordered_access(r.access[0]))
 }
 
 /// Whether an entry `r` leaves its texture where no command may write it:
@@ -1614,16 +1627,40 @@ pub(crate) fn is_far_windows(stage: &str, hash: &str) -> bool {
     stage == "pixel" && hash.eq_ignore_ascii_case("a09dcf112c9345a7")
 }
 
-/// `LEONIDA_FAR_WINDOWS_WAIT` (on; `0`: the title's barriers alone), read
-/// once, at the first such draw.
-#[cold]
+/// `LEONIDA_FAR_WINDOWS_WAIT` (on; `0`: the title's barriers alone).
 pub(crate) fn far_windows_wait() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = leonida_core::switch::on_by_default("LEONIDA_FAR_WINDOWS_WAIT");
-        tracing::info!(on, "distant windows: a wait for their culling before their indirect draws (LEONIDA_FAR_WINDOWS_WAIT)");
-        on
+    far_windows().0
+}
+
+/// Whether the distant windows wait, and at every draw (`each`, as in 2.2.0; else [`far_windows_wait_due`]). Read once,
+/// at the first such draw.
+fn far_windows() -> (bool, bool) {
+    static HOW: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    *HOW.get_or_init(|| {
+        const NAME: &str = "LEONIDA_FAR_WINDOWS_WAIT";
+        let each = std::env::var(NAME).is_ok_and(|v| v.trim().eq_ignore_ascii_case("each"));
+        let on = each || leonida_core::switch::on_by_default(NAME);
+        tracing::info!(on, each, "distant windows: a wait for their culling before their indirect draws (LEONIDA_FAR_WINDOWS_WAIT)");
+        (on, each)
     })
+}
+
+/// Whether a draw of distant windows into the host list `list` waits for their culling ([`Wait::FarWindows`]), where
+/// `waited` is the list whose draws are behind such a wait, with no dispatch since (0: none), and is kept so. The title
+/// draws the windows in some tens of draws one after another, and each wait lets the card run dry of the draws before
+/// it. `LEONIDA_FAR_WINDOWS_WAIT=each`: at every draw, as in 2.2.0. The draws and the waits are said at 1,024 draws and
+/// each time they double. Adapted from a GPL-3.0-or-later port (docs/credits.md).
+pub(crate) fn far_windows_wait_due(waited: &mut u64, list: u64) -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static SEEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    let due = far_windows().1 || *waited != list;
+    *waited = list;
+    let draws = SEEN[0].fetch_add(1, Relaxed) + 1;
+    let waits = SEEN[1].fetch_add(u64::from(due), Relaxed) + u64::from(due);
+    if draws >= 1 << 10 && draws.is_power_of_two() {
+        tracing::info!(draws, waits, "distant windows: their draws so far, and the waits for their culling ahead of them");
+    }
+    due
 }
 
 /// [`Wait::CopyBefore`] on `list`, ahead of one buffer copy that
@@ -1791,6 +1828,8 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         });
         #[cfg(feature = "diagnostics")]
         stated(list, read);
+        // The copies into twins the list owes that cannot wait behind this call go ahead of all it records.
+        let unreached = duetwins::ahead_of(list, read);
         for (slot, resource, at, layout) in read.let_go.drain(..) {
             crate::rr::gbuffer::copy_let_go(list, slot, resource, &read.copies[at], layout);
         }
@@ -1809,9 +1848,13 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             list.list.twins_let_go();
         }
         let counted = twins::read_hold();
-        for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
+        for (place, (_, at, twin, sub)) in read.twins.iter().enumerate().filter(|(_, t)| !t.0) {
             if counted {
                 twins::asked(twin_pair(&read.copies[*at], twin, *sub), &list.list.twins());
+            }
+            if unreached.contains(&place) {
+                duetwins::out_unreached(list, &read.copies[*at], twin);
+                continue;
             }
             list.twin_out(&read.copies[*at], twin, *sub);
         }
@@ -1840,6 +1883,9 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
             if counted {
                 twins::asked(twin_pair(&read.copies[*at], twin, *sub), &list.list.twins());
+            }
+            if duetwins::wait(list, &read.copies[*at], twin, *sub) {
+                continue;
             }
             list.twin_in(&read.copies[*at], twin, *sub);
         }
@@ -2756,6 +2802,21 @@ mod tests {
         assert_eq!(g.access, [D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32, reads as u32]);
     }
 
+    /// The draws of distant windows that follow one another in a host list share one wait; a dispatch between them
+    /// (which empties the note), another host list and a list opened again each ask for one of their own.
+    #[test]
+    fn distant_windows_wait_once_a_list_until_a_dispatch() {
+        let mut waited = 0;
+        assert!(far_windows_wait_due(&mut waited, 7));
+        assert!(!far_windows_wait_due(&mut waited, 7));
+        assert!(!far_windows_wait_due(&mut waited, 7));
+        waited = 0;
+        assert!(far_windows_wait_due(&mut waited, 7), "a dispatch came between");
+        assert!(far_windows_wait_due(&mut waited, 8), "another list");
+        assert!(far_windows_wait_due(&mut waited, 7), "and back");
+        assert!(!far_windows_wait_due(&mut waited, 7));
+    }
+
     #[test]
     fn only_the_distant_windows_pixel_shader_asks_for_the_wait() {
         assert!(is_far_windows("pixel", "a09dcf112c9345a7") && is_far_windows("pixel", "A09DCF112C9345A7"));
@@ -2919,6 +2980,24 @@ mod tests {
         }
         let access = [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_UNORDERED_ACCESS];
         assert!(!twin_written(&drawn) && twin_written(&entry([write, LAYOUT_COMMON], access, drawn.sync)));
+        // One refused for want of room is asked for again on the way in, by the layout or the access.
+        let entered = |layout, access| twin_entered(&entry(layout, access, drawn.sync));
+        let (shaders, common) = (ACCESS_UNORDERED_ACCESS, LAYOUT_COMMON);
+        for (layout, access, expected) in [
+            ([write, LAYOUT_UNORDERED_ACCESS], drawn.access, true),
+            ([write, LAYOUT_UNORDERED_ACCESS], [shaders; 2], true),
+            ([write, common], access, true),
+            ([common, common], [ACCESS_NO_ACCESS, shaders], true),
+            ([common, common], [shaders; 2], false),
+            ([common, read], [shaders, ACCESS_SHADER_RESOURCE], false),
+            ([common, common], [shaders, ACCESS_NO_ACCESS], false),
+            // Already in the layout: what the twin should hold went by.
+            ([LAYOUT_UNORDERED_ACCESS, common], [ACCESS_COMMON, shaders], false),
+            ([LAYOUT_UNORDERED_ACCESS, read], drawn.access, false),
+            ([write, read], drawn.access, false),
+        ] {
+            assert_eq!(entered(layout, access), expected, "{layout:?} {access:x?}");
+        }
         assert!(twin_used(&entry([LAYOUT_COMMON, read], [ACCESS_COMMON, ACCESS_SHADER_RESOURCE], [SYNC_ALL, SYNC_PIXEL_SHADING])));
         assert!(!twin_used(&entry(
             [LAYOUT_COMMON, write],

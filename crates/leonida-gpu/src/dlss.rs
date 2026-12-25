@@ -39,6 +39,8 @@
 //! builds the next frame, which is then recorded with pointers the reset
 //! freed (the cascade shadows' shader instance, for one). Raised on the
 //! render thread at its frame's begin, the request is there at the first test.
+//! And only while the title's game ticks ([`raise_reset`], `crate::playing`):
+//! a change made before, as it starts or loads, waits for that.
 //!
 //! NGX is called by function pointer from the driver's core library
 //! (`_nvngx.dll`), not linked: nothing of NVIDIA's is part of this program.
@@ -55,6 +57,8 @@ use windows::core::Interface;
 
 use crate::object::This;
 use crate::roomfirst::ask::Room;
+
+mod model;
 
 /// The title's upscaler is answered by DLSS or FSR where the host has one
 /// (checked when the title loads; with neither, the title keeps its own).
@@ -262,6 +266,12 @@ pub fn live() -> bool {
         && !reset_later()
 }
 
+/// Whether the title's frame reset can be asked for in play ([`reset_again`]), for what is taken there besides the
+/// upscaler's: it is hooked, and a change does not wait for the next start on this card.
+pub fn resets_in_play() -> bool {
+    RESET_REQUEST.load(Relaxed) != 0 && RENDER_THREAD.load(Relaxed) && !reset_later()
+}
+
 /// AMD's PCI vendor id.
 const AMD: u32 = 0x1002;
 
@@ -461,6 +471,7 @@ fn taken() -> u64 {
 /// taken it.
 pub fn render_frame_begins() {
     crate::roomfirst::frame_begins();
+    crate::rr::raw::frame_begins();
     if reset_later() {
         return;
     }
@@ -472,6 +483,11 @@ pub fn render_frame_begins() {
     let asked = asked_for();
     // (What was asked of the textures for another choice, or for one taken back.)
     crate::roomfirst::ask::frame((asked != taken).then_some(asked));
+    // (Nor is the card's room looked at before: the world is not on it yet.)
+    if asked != taken && !crate::playing::may_reset() {
+        crate::playing::hold();
+        return;
+    }
     let room = |asks: bool| {
         if never_later() {
             return Room::There;
@@ -482,25 +498,37 @@ pub fn render_frame_begins() {
         crate::roomfirst::room(crate::roomfirst::Choice { id: asked, from, to, besides }, asks)
     };
     if due(asked, taken, Instant::now(), room) {
-        // SAFETY: the title's global in its mapped image, a byte its own
-        // code sets to 1 (`frame_reset_request`) and reads on its update
-        // and render threads.
-        unsafe { (request as *mut u8).write_volatile(1) };
+        raise_reset();
     }
+}
+
+/// Raises the title's request for its frame reset, on its render thread as it begins a frame, if the title can have
+/// one now (`crate::playing`). `false`: it cannot, or the reset is not hooked; whoever wants it asks again at the
+/// next frame. The one place that writes the request.
+pub fn raise_reset() -> bool {
+    let request = RESET_REQUEST.load(Relaxed);
+    if request == 0 {
+        return false;
+    }
+    if !crate::playing::may_reset() {
+        crate::playing::hold();
+        return false;
+    }
+    crate::playing::asked();
+    // SAFETY: the title's global in its mapped image, a byte its own
+    // code sets to 1 (`frame_reset_request`) and reads on its update
+    // and render threads.
+    unsafe { (request as *mut u8).write_volatile(1) };
+    true
 }
 
 /// Asks the title for its frame reset with nothing changed: it makes its
 /// render targets again (`crate::roomfirst`). On the render thread as it begins
 /// a frame, as the request for a change ([`render_frame_begins`]). `false`: not
-/// where the reset is not hooked, nor where a change waits for the next start.
-pub(crate) fn reset_again() -> bool {
-    let request = RESET_REQUEST.load(Relaxed);
-    if reset_later() || request == 0 || TAKEN.load(Relaxed) == NOT_TAKEN {
-        return false;
-    }
-    // SAFETY: as in `render_frame_begins`.
-    unsafe { (request as *mut u8).write_volatile(1) };
-    true
+/// where the reset is not hooked, nor where a change waits for the next start,
+/// nor yet while the title starts or loads ([`raise_reset`]).
+pub fn reset_again() -> bool {
+    !reset_later() && TAKEN.load(Relaxed) != NOT_TAKEN && raise_reset()
 }
 
 /// The upscaler that answers as the title was last told, or as asked
@@ -543,6 +571,7 @@ pub fn resetting() {
         // Only DLSS's dispatches let the guides of ray reconstruction go, and none comes now.
         crate::rr::idle();
     }
+    crate::rr::raw::resetting();
     if was != asked {
         tracing::info!(
             upscaler = name(upscaler_of(asked)),
@@ -1035,7 +1064,6 @@ pub(crate) struct Ngx {
     pub(crate) evaluate: EvaluateFeature,
     pub(crate) release: ReleaseFeature,
     pub(crate) layout: Layout,
-    preset: Preset,
     negate_jitter: bool,
     /// Why DLSS Ray Reconstruction cannot run on this card and driver (no
     /// `nvngx_dlssd.dll`, an old driver); `None` where it can.
@@ -1269,7 +1297,8 @@ fn preset_for(arch: crate::mfg::Arch, quality: i32) -> u32 {
 }
 
 /// The preset asked (`LEONIDA_DLSS_PRESET`: a letter, the number or `auto`), else K.
-/// Read once, at NGX's start: a value it does not know is said once.
+/// Read at NGX's start, and as a feature is made after the menu gave it another
+/// ([`model`]).
 fn preset() -> Preset {
     let value = std::env::var("LEONIDA_DLSS_PRESET").ok();
     asked_preset(value.as_deref()).unwrap_or_else(|v| {
@@ -1452,7 +1481,6 @@ pub fn prepare() -> Result<String, String> {
         evaluate,
         release,
         layout,
-        preset,
         negate_jitter,
         rr_missing: rr_missing.clone(),
     });
@@ -1501,6 +1529,10 @@ struct Feature {
     /// Render and output size it was made for.
     render: [u32; 2],
     output: [u32; 2],
+    /// Its perf-quality value ([`perf_quality`]) and the model it was made with
+    /// ([`model`]).
+    quality: i32,
+    model: u32,
     /// Made to find the exposure itself (the context's flag, or a dispatch
     /// without an exposure texture).
     auto_exposure: bool,
@@ -1649,9 +1681,11 @@ struct Context {
     /// Includes dispatches for which the title's list or inputs were unavailable.
     dispatches: AtomicU64,
     /// What the last feature that could not be made was asked for (render
-    /// and output size, auto exposure): not tried again as long as the
-    /// title asks the same.
-    refused: Mutex<Option<([u32; 2], [u32; 2], bool)>>,
+    /// and output size, auto exposure, model): not tried again as long as the
+    /// title and the menu ask the same.
+    refused: Mutex<Option<([u32; 2], [u32; 2], bool, u32)>>,
+    /// The feature let go for another model of the menu's, until no list holds it.
+    outgoing: model::Outgoing,
     /// The last picture ray reconstruction made ([`RrPicture`]).
     last_rr: Mutex<Option<RrPicture>>,
     /// Made for FSR: the runtime's side ([`crate::fsr`]); none, for DLSS.
@@ -1791,10 +1825,11 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         rr_feature: Mutex::new(None),
         dispatches: AtomicU64::new(0),
         refused: Mutex::new(None),
+        outgoing: model::Outgoing::default(),
         last_rr: Mutex::new(None),
         fsr,
     };
-    crate::indirect::renders([ctx.max_render, ctx.max_upscale]);
+    crate::indirect::upscaler_made(ctx.max_render, ctx.max_upscale);
     crate::rr::gbuffer::try_again();
     tracing::info!(
         upscaler = name(upscaler),
@@ -1822,7 +1857,9 @@ pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const
         return FFX_PARAMETER;
     }
     // SAFETY: made by `create_context`; the title destroys it once.
-    drop(unsafe { Box::from_raw(ctx.cast::<Context>()) });
+    let ctx = unsafe { Box::from_raw(ctx.cast::<Context>()) };
+    crate::indirect::upscaler_gone(ctx.max_render);
+    drop(ctx);
     // SAFETY: the title's slot.
     unsafe { context.write(std::ptr::null_mut()) };
     tracing::debug!("upscaler: the title destroyed its FidelityFX context");
@@ -1959,6 +1996,11 @@ fn perf_quality(ratio: f32) -> i32 {
     }
 }
 
+/// [`perf_quality`] of a feature's sizes.
+fn perf_quality_of(render: [u32; 2], output: [u32; 2]) -> i32 {
+    perf_quality(render[0] as f32 / output[0].max(1) as f32)
+}
+
 /// The last feature made: its render and output sizes, its perf-quality
 /// value ([`perf_quality`]) and its preset, for the F3 panel
 /// (`crate::overlay::panel`); `None` before the first.
@@ -2005,7 +2047,7 @@ fn make_feature(
         return None;
     }
     let map = Map { params, layout: ngx.layout };
-    let quality = perf_quality(render[0] as f32 / output[0].max(1) as f32);
+    let quality = perf_quality_of(render, output);
     let mut flags = 0;
     if ctx.flags & FFX_HDR != 0 {
         flags |= DLSS_IS_HDR;
@@ -2032,7 +2074,7 @@ fn make_feature(
     map.set_i32(c"DLSS.Feature.Create.Flags", flags);
     map.set_i32(c"DLSS.Enable.Output.Subrects", 0);
     map.set_i32(c"FreeMemOnReleaseFeature", 1);
-    let preset = ngx.preset.at(quality);
+    let preset = model::now(false, quality);
     for hint in [
         c"DLSS.Hint.Render.Preset.DLAA",
         c"DLSS.Hint.Render.Preset.Quality",
@@ -2043,15 +2085,15 @@ fn make_feature(
     ] {
         map.set_u32(hint, preset);
     }
+    // Ray reconstruction's own presets (D, E, F): E at every quality,
+    // unless LEONIDA_DLSS_RR_PRESET asks another.
+    let model = if rr { model::now(true, quality) } else { preset };
     if rr {
         // One network for upscaling and denoising; roughness packed in the
         // normals' alpha; depth as the hardware wrote it.
         map.set_i32(c"DLSS.Denoise.Mode", 1);
         map.set_u32(c"DLSS.Roughness.Mode", 1);
         map.set_u32(c"DLSS.Use.HW.Depth", 1);
-        // Ray reconstruction's own presets (D, E, F): E at every quality,
-        // unless LEONIDA_DLSS_RR_PRESET asks another.
-        let preset = rr_preset();
         for hint in [
             c"RayReconstruction.Hint.Render.Preset.DLAA",
             c"RayReconstruction.Hint.Render.Preset.UltraQuality",
@@ -2060,7 +2102,7 @@ fn make_feature(
             c"RayReconstruction.Hint.Render.Preset.Performance",
             c"RayReconstruction.Hint.Render.Preset.UltraPerformance",
         ] {
-            map.set_u32(hint, preset);
+            map.set_u32(hint, model);
         }
     }
     let mut handle = std::ptr::null_mut();
@@ -2094,6 +2136,7 @@ fn make_feature(
         return None;
     }
     CREATED.fetch_add(1, Relaxed);
+    model::made(rr, model);
     note_feature(render, output, quality, preset);
     let held = features_bytes(ngx, rr);
     FEATURE_BYTES.store(held.unwrap_or_default(), Relaxed);
@@ -2104,7 +2147,7 @@ fn make_feature(
         preset = preset_name(preset),
         flags = format_args!("{flags:#x}"),
         ray_reconstruction = rr,
-        ray_reconstruction_preset = rr.then(|| preset_name(rr_preset())),
+        ray_reconstruction_preset = rr.then(|| preset_name(model)),
         others_alive = CREATED.load(Relaxed).saturating_sub(RELEASED.load(Relaxed) + 1),
         "DLSS: feature made"
     );
@@ -2120,6 +2163,8 @@ fn make_feature(
         history: History::default(),
         render,
         output,
+        quality,
+        model,
         auto_exposure,
         camera: Mutex::new([[[0.0; 4]; 4]; 2]),
         seen: Mutex::new(None),
@@ -2129,9 +2174,10 @@ fn make_feature(
 /// The last picture ray reconstruction made: the context's dispatch, the
 /// presents so far, and the texture it is in.
 ///
-/// Super Resolution's feature is not kept while ray reconstruction answers. A
-/// single frame without guides made it again, a stall and a picture with no
-/// history, and ray reconstruction's own history began again behind it. Where
+/// Super Resolution's feature is not kept while ray reconstruction answers, or
+/// has had no picture for a while ([`stays_beside`]). A single frame without
+/// guides made it again, a stall and a picture with no history, and ray
+/// reconstruction's own history began again behind it. Where
 /// the miss is that short, nothing is recorded and the output keeps the last
 /// picture ([`Self::stays`]). Adapted from a GPL-3.0-or-later port
 /// (docs/credits.md).
@@ -2142,6 +2188,19 @@ struct RrPicture {
     output: usize,
 }
 
+/// The room a card has to have under its target for Super Resolution's feature to stay beside ray
+/// reconstruction's: what it takes itself (85 MB at 1920x1080, 400 at 3840x2160), and some for the
+/// title to grow into.
+const BESIDE_ROOM: u64 = 512 << 20;
+
+/// Whether Super Resolution's feature is kept while ray reconstruction answers, on a card that uses
+/// `used` bytes of its `target`: made anew at each return, a map or a menu closed cost a frame of some
+/// 60 ms. A card without the room (one of 8 GB as a rule) lets it go as before, and so does one whose
+/// figures are not known.
+fn stays_beside(figures: Option<(u64, u64)>) -> bool {
+    figures.is_some_and(|(used, target)| used.saturating_add(BESIDE_ROOM) <= target)
+}
+
 /// Frames held so far.
 static RR_HELD: AtomicU64 = AtomicU64::new(0);
 
@@ -2149,7 +2208,8 @@ impl RrPicture {
     /// Whether the picture stays for `dispatch`: within `most` dispatches of
     /// it, and two presents whatever `most` is (a loading screen presents
     /// hundreds of frames between two dispatches), in the same texture, and
-    /// with no Super Resolution at hand to upscale the frame instead.
+    /// with no Super Resolution that goes on from the frame before (`sr_there`) to
+    /// upscale the frame instead.
     fn stays(self, most: u64, dispatch: u64, present: u64, output: usize, sr_there: bool) -> bool {
         !sr_there
             && output == self.output
@@ -2468,6 +2528,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     }
     let Some(ngx) = NGX.get() else { return FFX_ERROR };
     let dispatch = ctx.dispatches.fetch_add(1, Relaxed).wrapping_add(1);
+    // What ray reconstruction is given is noted as the title's lists are recorded, by the number of the upscale they come
+    // ahead of. Lists another thread still records (`LEONIDA_LISTS_NOTED`) are recorded before that number goes on.
+    if crate::rr::wanted() {
+        crate::list::notes::before_an_end();
+    }
     let upscale_no = crate::rr::begin_upscale();
     if reset {
         crate::rr::hit::cut(upscale_no);
@@ -2516,10 +2581,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             crate::firefly::record(list, state, colour, render)
         });
         let color = clamped.as_ref().map_or(color, ID3D12Resource::as_raw);
-        // With `LEONIDA_UPSCALER_SPIKE_CLAMP`, the colour's spikes over its
-        // own reprojected history bounded into a texture of ours, given in
-        // its place (after the spatial clamp, where that is on too).
-        let spiked = crate::firefly::temporal::settings().and_then(|_| {
+        // With `reflection_sparkles` (`LEONIDA_UPSCALER_SPIKE_CLAMP`), the
+        // colour's spikes over its own reprojected history bounded into a
+        // texture of ours, given in its place (after the spatial clamp, where
+        // that is on too). Off, it gives back what it had made.
+        let spiked = crate::firefly::temporal::now().and_then(|_| {
             // SAFETY: host textures alive while the title's resources are,
             // through this call (the colour, or the spatial clamp's, which
             // `clamped` holds).
@@ -2580,16 +2646,43 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             crate::rr::idle();
             None
         };
+        // The frame's depth, motion vectors and camera, for the frame
+        // generated at its present.
+        let generate_from = |reset: bool| {
+            crate::dlssfg::dispatched(
+                list,
+                title_list,
+                &crate::dlssfg::Dispatched {
+                    depth: title_depth,
+                    vectors: title_vectors,
+                    render,
+                    upscale,
+                    vectors_scale: scale,
+                    jitter,
+                    reset,
+                    planes: [read(desc, 0x19C), read(desc, 0x1A0)],
+                    fov: read(desc, 0x1A4),
+                    depth_inverted: ctx.flags & FFX_DEPTH_INVERTED != 0,
+                    vectors_jittered: ctx.flags & FFX_MV_JITTERED != 0,
+                    vectors_at_output: ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0,
+                },
+            );
+        };
         // A frame or two without guides: the last picture stays.
         if rr_inputs.is_none() && crate::rr::wanted() {
             let last = *ctx.last_rr.lock().unwrap_or_else(|e| e.into_inner());
-            let sr_there = ctx.feature.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+            let goes_on = |sr: &Arc<Feature>| !sr.history.needs_reset(dispatch, reset, now_ms());
+            let sr_there = ctx.feature.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(goes_on);
             let present = crate::queue::presented();
             if last.is_some_and(|last| last.stays(rr_hold_frames(), dispatch, present, out as usize, sr_there)) {
                 let held = RR_HELD.fetch_add(1, Relaxed) + 1;
                 if held <= 5 || held.is_multiple_of(100) {
                     tracing::info!(held, "DLSS Ray Reconstruction: a frame without its guides, the last picture stays");
                 }
+                // The frame's depth and motion vectors for the frames generated behind it, as every frame's:
+                // without them frame generation is switched off for this present and on again at the next, a
+                // hitch of its own. As the first of a history: the picture is the one before's.
+                generate_from(true);
                 code = FFX_OK;
                 return;
             }
@@ -2607,18 +2700,23 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     && if rr { f.render == wanted_render } else { render[0] <= f.render[0] && render[1] <= f.render[1] }
                     && (f.auto_exposure || !auto_exposure)
             });
-            if fits {
+            // Nor, once it stands, one of another model than the menu's.
+            let model = slot.as_ref().map(|f| (f.model, model::now(rr, f.quality))).filter(|&(made, now)| !model::stays(rr, made, now));
+            if fits && model.is_none() {
                 return (slot.clone(), None);
             }
-            let asked = (wanted_render, upscale, auto_exposure);
+            let asked = (wanted_render, upscale, auto_exposure, model::now(rr, perf_quality_of(wanted_render, upscale)));
             let mut refused = ctx.refused.lock().unwrap_or_else(|e| e.into_inner());
             if !rr && *refused == Some(asked) {
                 return (None, slot.take());
             }
             // The context's own share of the one it replaces goes first; with no list left that
             // holds it, the feature too.
+            if let (Some(old), Some((_, to))) = (&*slot, model) {
+                ctx.outgoing.leaves(old, to);
+            }
             let given_up = slot.take().filter(|old| Arc::strong_count(old) > 1);
-            if remake_waits() {
+            if ctx.outgoing.waits(remake_wait_ms()) || remake_waits() {
                 return (None, given_up);
             }
             made_here.set(true);
@@ -2627,8 +2725,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 let _held = lock();
                 make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure, rr)
             };
+            // (One of another model than the last is made of that one again, at the next frame.)
+            let another = made.is_none() && model::failed(rr, asked.3);
             if !rr {
-                *refused = made.is_none().then_some(asked);
+                *refused = (made.is_none() && !another).then_some(asked);
             }
             let feature = made_on(list, made);
             slot.clone_from(&feature);
@@ -2639,6 +2739,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             drop(old);
             feature
         });
+        // Its old model is on its way out: the last picture stays, and no Super Resolution is made for a frame or two.
+        if rr_inputs.is_some() && rr_feature.is_none() && ctx.outgoing.waits(remake_wait_ms()) {
+            code = FFX_OK;
+            return;
+        }
         // The guides decoded for the frame, where the feature is there.
         let rr = rr_feature.zip(rr_inputs).and_then(|(feature, (targets, albedo_srgb, view, camera, [there, back]))| {
             // SAFETY: the host texture of the title's depth, alive while the title's resource is,
@@ -2682,6 +2787,12 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                         // Read: back in the title's state.
                         drop(glass_held);
                     }
+                    // With `LEONIDA_RR_RAW_REFLECTIONS`, the panes of glass over all of that.
+                    if crate::rr::raw::live() {
+                        // SAFETY: as the depth.
+                        let vectors = unsafe { ID3D12Resource::from_raw_borrowed(&vectors) };
+                        crate::rr::raw::glass(list, &outputs, vectors, &camera, upscale_no);
+                    }
                     Some((feature, outputs, camera))
                 }
                 Err(why) => {
@@ -2692,9 +2803,16 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         });
         let (feature, old) = match &rr {
             Some((feature, ..)) => {
-                // Super Resolution's feature is not kept while ray
-                // reconstruction answers (made again for a frame without guides).
-                let old = ctx.feature.lock().unwrap_or_else(|e| e.into_inner()).take();
+                // Super Resolution's feature stays beside ray reconstruction's where the card
+                // has room and it is one for these sizes; else it is made again for the frames
+                // without guides.
+                let beside = stays_beside(crate::cardmem::figures().map(|f| (f.used, f.target())));
+                let fits = |sr: &Arc<Feature>| {
+                    sr.output == upscale && render[0] <= sr.render[0] && render[1] <= sr.render[1]
+                };
+                let mut sr = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
+                let old = if beside && sr.as_ref().is_some_and(fits) { None } else { sr.take() };
+                drop(sr);
                 (Some(feature.clone()), old)
             }
             None => take_feature(false),
@@ -2702,6 +2820,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         // The context's share of a feature replaced goes outside the lock.
         drop(old);
         let Some(feature) = feature else {
+            if ctx.outgoing.waits(remake_wait_ms()) {
+                code = FFX_OK;
+            }
             if made_here.get() || rr.is_some() {
                 // A failed creation may have set heaps, a root signature or
                 // a pipeline of NGX's: the title's next draw sets its own.
@@ -2803,6 +2924,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 crate::rr::evaluated();
                 crate::rr::hit::evaluated(&decoded.given);
                 crate::rr::check::evaluated(upscale_no, decoded);
+                crate::rr::raw::evaluated(upscale_no);
                 crate::raw_shadows::took(true);
             } else {
                 crate::raw_shadows::stopped();
@@ -2849,26 +2971,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 },
             );
             crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0);
-            // The frame's depth, motion vectors and camera, for the frame
-            // generated at its present.
-            crate::dlssfg::dispatched(
-                list,
-                title_list,
-                &crate::dlssfg::Dispatched {
-                    depth: title_depth,
-                    vectors: title_vectors,
-                    render,
-                    upscale,
-                    vectors_scale: scale,
-                    jitter,
-                    reset,
-                    planes: [read(desc, 0x19C), read(desc, 0x1A0)],
-                    fov: read(desc, 0x1A4),
-                    depth_inverted: ctx.flags & FFX_DEPTH_INVERTED != 0,
-                    vectors_jittered: ctx.flags & FFX_MV_JITTERED != 0,
-                    vectors_at_output: ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0,
-                },
-            );
+            generate_from(reset);
         } else {
             once_failed("evaluating", result);
         }
@@ -3065,6 +3168,21 @@ mod tests {
         assert!(!last.stays(8, 100, 200, 1, false) && !last.stays(8, 101, 199, 1, false));
     }
 
+    /// Super Resolution's feature beside ray reconstruction's: on a card with room to spare alone.
+    #[test]
+    fn super_resolution_stays_beside_ray_reconstruction_where_there_is_room() {
+        use super::stays_beside;
+        let gb = |n: u64| n << 30;
+        assert!(stays_beside(Some((gb(7), gb(11)))));
+        // A card of 8 GB that is full, or over: as before.
+        assert!(!stays_beside(Some((gb(7) - (256 << 20), gb(7)))) && !stays_beside(Some((gb(8), gb(7)))));
+        assert!(!stays_beside(None) && !stays_beside(Some((u64::MAX, gb(7)))));
+        // One kept that has had nothing for a while is no upscaler at hand: the last picture stays first.
+        let sr = History::default();
+        sr.evaluated(100, 1, 0);
+        assert!(!sr.needs_reset(101, false, 10) && sr.needs_reset(140, false, 10));
+    }
+
     use super::{History, Preset, asked_preset, newer_model_of, parse_negate_jitter, parse_preset, perf_quality, preset_for, preset_name, rr_preset_for};
     use super::{MaskPlan, mask_plan, parse_reactive, texture_state};
 
@@ -3236,6 +3354,7 @@ mod tests {
             rr_feature: Mutex::new(None),
             dispatches: AtomicU64::new(0),
             refused: Mutex::new(None),
+            outgoing: model::Outgoing::default(),
             last_rr: Mutex::new(None),
             fsr: None,
         };

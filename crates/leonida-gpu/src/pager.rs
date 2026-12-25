@@ -109,6 +109,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
+mod change;
+pub(crate) use change::again as card_budget_changed;
+pub use change::{ask, follows as budget_follows};
 mod keep;
 use keep::{Attempt, TakeError};
 pub(crate) use keep::{kept_bytes, reclaim_kept};
@@ -340,6 +343,13 @@ fn lower_budget() {
     // SAFETY: the title's pool budget, eight bytes in its mapped image.
     let own = unsafe { (t.budget as *const u64).read_volatile() };
     BY_ITSELF.store(by_itself(own, auto_stream_budget(0, process, physical)), Relaxed);
+    change::start(change::Own {
+        pool: own,
+        // SAFETY: the title's ten budgets, eight bytes each, in its mapped image.
+        categories: std::array::from_fn(|i| unsafe { ((t.categories + i * 8) as *const u64).read_volatile() }),
+        system: crate::cardmem::figures().map_or(0, |f| f.system),
+        physical,
+    });
     if asked == 0 {
         return;
     }
@@ -2053,6 +2063,7 @@ fn elastic_apply(l: &Locked, step: impl FnOnce(u64, u64) -> u64) -> (u64, u64) {
 /// eight bytes is whole, and a higher budget cannot leave the pool's use
 /// over it. Only a step down takes the lock, to look at the use again.
 pub(crate) fn frame_begins() {
+    change::frame_begins();
     let Some([floor, ceiling]) = elastic_armed(&ELASTIC) else { return };
     let mut e = match ELASTIC_FRAMES.try_lock() {
         Ok(e) => e,

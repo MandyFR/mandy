@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 /// before all that was played with others that day, however often the player left and joined again. The last is that for the
 /// next day too, as long as nothing was saved in between: no other copy is made then. A day is one on which a copy was made,
 /// so that who does not play for a week finds theirs. Eighteen are kept at the most, the newest being the last of its day,
-/// each as large as the saves: about 0.3 MB for one autosave, 256 MB if the title used all it may.
+/// each as large as the saves: about 0.6 MB for one autosave (with the one before it), 256 MB if the title used all it may.
 const NEWEST: usize = 5;
 const DAYS: usize = 7;
 

@@ -24,3 +24,12 @@ coverage counts reports containing each metric. Queue waits may overlap.
 When the log includes the card-memory summary, the CSV also records per-window
 VRAM and shared GPU-memory use and budgets. The JSON reports peak VRAM and
 shared-memory use, their peak budget percentages, and per-field coverage.
+
+# Compare two runs with their draws beside them
+
+    python -I draws_beside_fps.py --last 172 --slice 43 first.log second.log
+
+Frames a second alone do not say which of two runs is faster: one that draws
+a fifth less, because its world came in late, looks faster and is not. This
+gives both, slice by slice, and marks the slices whose draws are more than
+5 % apart. `--after TEXT` begins at the first line of each log with that text.

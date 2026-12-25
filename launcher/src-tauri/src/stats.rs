@@ -78,7 +78,14 @@ pub struct PreparedFor {
     /// The cache folder as configured; "" in records from before it was kept (and when none was configured).
     #[serde(default)]
     pub cache_dir: String,
+    /// The Direct3D 12 the game ran on ([`direct3d`]); "" in records from before it was kept.
+    #[serde(default)]
+    pub direct3d: String,
 }
+
+/// What a record that names no Direct3D 12 was made on: the one Mandy brought until it was kept. It stays that one when
+/// Mandy brings another, as in the game (leonida-gpu `d3d12_runtime.rs`, `UNNAMED`).
+const DIRECT3D_BEFORE: &str = "1.620.2.0";
 
 /// The exe, card and driver of now, and the configured cache folder; a part that could not be read (or a cache
 /// folder not configured) is `None`.
@@ -90,6 +97,31 @@ pub struct Identity {
     pub cache_dir: Option<PathBuf>,
     /// The card's ids and its driver's version, which name the folder of its pipeline blobs; `None` when not read.
     pub card: Option<Card>,
+    /// The Direct3D 12 the game would run on now ([`direct3d`]).
+    pub direct3d: Option<String>,
+}
+
+/// The version of the Direct3D 12 this leonida.exe runs on: Mandy's own beside it (`D3D12\D3D12Core.dll`), or Windows'
+/// where that file is not there, taken by an antivirus say. Each one refuses the pipelines the other made, and the game
+/// keeps those of each apart (leonida-gpu `d3d12_runtime.rs`).
+fn direct3d(exe: &Path) -> Option<String> {
+    let version = |file: PathBuf| crate::selfinstall::file_numbers(&file);
+    let ours = exe.parent().and_then(|dir| version(dir.join("D3D12").join("D3D12Core.dll")));
+    let windows = std::env::var_os("SystemRoot").map(|dir| PathBuf::from(dir).join("System32").join("D3D12Core.dll"));
+    direct3d_of(ours, windows.and_then(version))
+}
+
+/// The one of the two the game asks for (apps/leonida `agility.rs`): a file beside it that is no Agility SDK runtime
+/// (`1.<600 or more>`) is passed over.
+fn direct3d_of(ours: Option<[u32; 4]>, windows: Option<[u32; 4]>) -> Option<String> {
+    // To a program that does not say it knows Windows 10, Windows gives its own files as 6.2 (and their true build): the
+    // record must not depend on which of the two this launcher is.
+    let windows = windows.map(|[major, minor, build, patch]| match (major, minor) {
+        (6, 2) => [10, 0, build, patch],
+        _ => [major, minor, build, patch],
+    });
+    let [a, b, c, d] = ours.filter(|[major, minor, ..]| *major == 1 && *minor >= 600).or(windows)?;
+    Some(format!("{a}.{b}.{c}.{d}"))
 }
 
 /// A card and its driver as the game names the folder it keeps their pipeline blobs in (leonida-gpu
@@ -142,6 +174,7 @@ impl Identity {
             driver: hardware.driver().map(str::to_owned),
             cache_dir: (!cache_dir.as_os_str().is_empty()).then(|| cache_dir.to_owned()),
             card: hardware.ids().and_then(|(vendor, device, driver)| Card::of(vendor, device, driver)),
+            direct3d: direct3d(exe),
         }
     }
 }
@@ -233,7 +266,8 @@ fn same_folder(a: &Path, b: &Path) -> bool {
 /// their cache key following the translator, not the driver version, so the game's shaders step only reads them back
 /// before the pipelines are made again; the key also holds two values the device reports, the largest shader-visible
 /// view heap the driver accepts and the wave mode, and a driver that changes one of them has the shaders translated
-/// again, which the interface shows under its one pipelines step), then a new exe alone (`Unknown`: the mark follows
+/// again, which the interface shows under its one pipelines step; another Direct3D 12 is the same, [`direct3d`]), then a
+/// new exe alone (`Unknown`: the mark follows
 /// the translation, driver and naming, not the exe, so a new exe alone may have nothing to make). Nothing changed, the
 /// folder decides last: blobs of this card under another driver only are the list to make again (`NotPrepared`), and
 /// pipelines kept outside it cannot be looked at (`Unknown`). One case the record cannot see: going back to a
@@ -261,7 +295,11 @@ pub fn prepare_state(record: &Stats, now: &Identity) -> PrepareState {
     let (Some(exe), Some(gpu), Some(driver)) = (&now.exe_sha256, &now.gpu, &now.driver) else {
         return PrepareState::Unknown;
     };
-    let (new_card, new_driver, new_exe) = (*gpu != made.gpu, *driver != made.driver, *exe != made.exe_sha256);
+    let made_on = if made.direct3d.is_empty() { DIRECT3D_BEFORE } else { &made.direct3d };
+    let new_direct3d = now.direct3d.as_deref().is_some_and(|direct3d| direct3d != made_on);
+    let (new_card, new_exe) = (*gpu != made.gpu, *exe != made.exe_sha256);
+    // (Another Direct3D 12 is for the pipelines what another driver is: they are made again, the shaders stay.)
+    let new_driver = *driver != made.driver || new_direct3d;
     if new_card || (new_driver && new_exe) {
         PrepareState::NotPrepared
     } else if new_driver {
@@ -625,6 +663,7 @@ mod tests {
             driver: driver.map(Into::into),
             cache_dir: None,
             card: None,
+            direct3d: None,
         }
     }
 
@@ -646,9 +685,56 @@ mod tests {
                 gpu: gpu.into(),
                 driver: driver.into(),
                 cache_dir: cache_dir.into(),
+                direct3d: String::new(),
             }),
             ..Stats::default()
         }
+    }
+
+    /// The pipelines of one Direct3D 12 are refused by another: "ready" is for the one they were made on. A record of
+    /// before it was kept was made on Mandy's.
+    #[test]
+    fn another_direct3d_has_the_pipelines_made_again() {
+        use PrepareState::*;
+        const WINDOWS: &str = "10.0.26100.10068";
+        let record = |made_on: &str| {
+            let mut record = prepared("A", "g1", "d1");
+            record.prepared_for.as_mut().unwrap().direct3d = made_on.into();
+            record
+        };
+        let on = |direct3d: Option<&str>, exe| {
+            Identity { direct3d: direct3d.map(str::to_owned), ..identity(Some(exe), Some("g1"), Some("d1")) }
+        };
+        for (made_on, now, expected) in [
+            (DIRECT3D_BEFORE, Some(DIRECT3D_BEFORE), Prepared),
+            ("", Some(DIRECT3D_BEFORE), Prepared),
+            // Mandy's file went, came back, or is another one.
+            (DIRECT3D_BEFORE, Some(WINDOWS), NewDriver),
+            ("", Some(WINDOWS), NewDriver),
+            (WINDOWS, Some(DIRECT3D_BEFORE), NewDriver),
+            (WINDOWS, Some("10.0.26100.10070"), NewDriver),
+            (WINDOWS, Some(WINDOWS), Prepared),
+            // Not read: nothing is said of it.
+            (WINDOWS, None, Prepared),
+        ] {
+            assert_eq!(prepare_state(&record(made_on), &on(now, "A")), expected, "{made_on} {now:?}");
+        }
+        assert_eq!(prepare_state(&record(DIRECT3D_BEFORE), &on(Some(WINDOWS), "B")), NotPrepared, "and a new exe");
+    }
+
+    #[test]
+    fn the_direct3d_beside_the_exe_comes_before_windows() {
+        let (ours, windows) = (Some([1, 620, 2, 0]), Some([10, 0, 26_100, 10_068]));
+        assert_eq!(direct3d_of(ours, windows).as_deref(), Some(DIRECT3D_BEFORE));
+        assert_eq!(direct3d_of(Some([1, 618, 1, 0]), windows).as_deref(), Some("1.618.1.0"));
+        for none in [None, Some([10, 0, 1, 1]), Some([1, 4, 0, 0])] {
+            assert_eq!(direct3d_of(none, windows).as_deref(), Some("10.0.26100.10068"), "{none:?}");
+        }
+        assert_eq!(direct3d_of(None, None), None);
+        assert_eq!(direct3d_of(None, Some([6, 2, 26_100, 10_068])).as_deref(), Some("10.0.26100.10068"));
+        // With no file beside it, on this PC: Windows' own.
+        #[cfg(windows)]
+        assert!(direct3d(&tempfile::tempdir().unwrap().path().join("leonida.exe")).is_some_and(|version| version.starts_with("10.")));
     }
 
     #[test]

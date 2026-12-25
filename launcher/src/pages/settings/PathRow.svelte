@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { t, type MessageId } from '../../lib/i18n/index.svelte'
+  import { t, tBackend, type MessageId } from '../../lib/i18n/index.svelte'
   import { useStores } from '../../lib/state/context'
   import { PATH_FIELDS } from '../../lib/settings/fields'
   import type { LayoutRow } from '../../lib/settings/layout'
@@ -127,7 +127,7 @@
     {/if}
   </span>
   {#if error}
-    <p class="err" role="alert">{error}</p>
+    <p class="err" role="alert">{tBackend(error)}</p>
   {/if}
 </div>
 
