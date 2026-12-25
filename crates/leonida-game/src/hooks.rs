@@ -1618,8 +1618,9 @@ impl RecordSets {
 /// (`apps/leonida` `water_order.rs`).
 #[derive(Debug, Clone, Copy)]
 pub struct WaterOrder {
-    /// The one call of the water pass.
+    /// The one call of the water pass, and the call right after it.
     pub pass: CallSite,
+    pub after_pass: CallSite,
     /// Turns the lists of what stirs the water over, once a frame, on a job
     /// worker: a function of the lists' address.
     pub turn: Function,
@@ -1646,6 +1647,7 @@ pub struct Weather {
     pub update: Function,
     pub state: WeatherState,
     pub rain: RainPlaces,
+    pub ground: GroundPlaces,
     pub schedule: WeatherSchedule,
 }
 
@@ -1778,6 +1780,30 @@ pub struct RainPlaces {
 impl RainPlaces {
     pub const CELLS: usize = 1024;
     pub const CELL_RAIN: usize = 2;
+}
+
+/// The wet ground (`apps/leonida` `weather/ground.rs`): offsets in the image, all of f32.
+///
+/// The ground's wetness on screen is a map of 32 km around the camera the card keeps, wetter each
+/// frame where the clouds rain and drier everywhere, held between two limits of the time cycle's.
+/// The title has one amount more, for the whole place, worked out by the processor once a frame
+/// from the drops (title+0xD74BF0, title+0xD74D60) between the same limits: people, sounds and
+/// the passes that draw puddles' ripples go by that one.
+#[derive(Debug, Clone, Copy)]
+pub struct GroundPlaces {
+    /// Once a frame, with nothing being recorded: copies the time cycle's values to those the
+    /// frame is drawn with. No argument and no result.
+    pub handed_over: Function,
+    /// In the time cycle's values of the moment: the least and the most the ground is wet, the
+    /// least and the most the puddles are full.
+    pub limits: [usize; 4],
+    /// The processor's amounts before the limits: wet, puddles.
+    pub kept: [usize; 2],
+    /// The same two as the title's scripts ask for them; negative for none.
+    pub asked: [usize; 2],
+    /// In the time cycle's values too, what the map goes by: how much of the clouds rains, then
+    /// its paces a second, wet, dry again, puddles full, empty again.
+    pub map: [usize; 5],
 }
 
 /// The hooks of one build.
@@ -2366,6 +2392,7 @@ const HOOKS: &[Hooks] = &[Hooks {
     }),
     water_order: Some(WaterOrder {
         pass: CallSite { rva: 0xA8_DE37, target: 0x262_3BD0 },
+        after_pass: CallSite { rva: 0xA8_DE3C, target: 0xA7_4F40 },
         // push rsi, rdi; sub rsp, 28h.
         turn: Function { rva: 0x39_5990, entry: Code::new(6, 0x8f01_0f00_e3b4_ee83), rip_relative: &[] },
     }),
@@ -2401,6 +2428,14 @@ const HOOKS: &[Hooks] = &[Hooks {
             level: 0xAB4_6204,
             camera: 0xA02_D000,
             camera_dry: 2,
+        },
+        ground: GroundPlaces {
+            // sub rsp, 28h; lea rcx, [the values the frame is drawn with].
+            handed_over: Function { rva: 0x22_9B00, entry: Code::new(11, 0xeb14_8653_a862_f703), rip_relative: &[7] },
+            limits: [0xAB4_9F7C, 0xAB4_9F80, 0xAB4_9F84, 0xAB4_9F88],
+            kept: [0xAB4_6220, 0xAB4_622C],
+            asked: [0xAB4_6410, 0xAB4_6414],
+            map: [0xAB4_9510, 0xAB4_9514, 0xAB4_9518, 0xAB4_9520, 0xAB4_9524],
         },
         schedule: WeatherSchedule {
             // push r14; push rsi; push rdi; push rbx.

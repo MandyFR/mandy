@@ -847,7 +847,7 @@ mod tests {
             }
             // option-only: end
             if without_amd(source).is_none() {
-                assert!(std::ptr::eq(source, text));
+                assert!(source == text, "a text without AMD parts is another in the key");
             }
         }
     }

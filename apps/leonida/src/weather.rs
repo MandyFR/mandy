@@ -3,11 +3,13 @@
 //! meanwhile (`leonida_game::hooks::Weather`).
 //!
 //! - [`rain`]: rain falls in free roam (`LEONIDA_RAIN_FIX`);
+//! - [`ground`]: the ground gets wet under it (`LEONIDA_WET_GROUND`);
 //! - [`schedule`]: the season's weather goes on after a script has changed it
 //!   (`LEONIDA_WEATHER_FIX`).
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+mod ground;
 mod rain;
 mod schedule;
 
@@ -22,7 +24,10 @@ extern "system" fn updated() {
     update();
     schedule::after_update();
     // SAFETY: the title's weather thread, right after its update.
-    unsafe { rain::after_update() };
+    unsafe {
+        let asked = rain::after_update();
+        ground::after_update(asked);
+    }
 }
 
 /// Hooks the weather's update of the image at `base`, if there is a table for its build and a
@@ -36,7 +41,8 @@ pub fn install(blake3_hex: &str, base: usize) {
         on
     };
     let (rain, schedule) = (on("LEONIDA_RAIN_FIX", "the rain"), on("LEONIDA_WEATHER_FIX", "the schedule"));
-    if !rain && !schedule {
+    let ground = on("LEONIDA_WET_GROUND", "how wet the ground gets");
+    if !rain && !schedule && !ground {
         return;
     }
     let Some(table) = leonida_game::hooks::hooks(blake3_hex).and_then(|h| h.weather) else {
@@ -51,7 +57,14 @@ pub fn install(blake3_hex: &str, base: usize) {
         }
     }
     if rain {
-        rain::prepare(&table, base);
+        rain::prepare(&table, base, ground);
+    }
+    if ground {
+        // SAFETY: as above.
+        match unsafe { ground::install(&table, base) } {
+            Ok(()) => tracing::info!("hook: the ground gets wet while it rains in free roam (LEONIDA_WET_GROUND=0 leaves it)"),
+            Err(e) => tracing::warn!("hook: the wet ground: {e}; it may stay dry under the rain"),
+        }
     }
     let f = &table.update;
     // SAFETY: as above, its entry compared by the call; the replacement has the function's signature.
