@@ -114,6 +114,12 @@ fn direct3d(exe: &Path) -> Option<String> {
 /// The one of the two the game asks for (apps/leonida `agility.rs`): a file beside it that is no Agility SDK runtime
 /// (`1.<600 or more>`) is passed over.
 fn direct3d_of(ours: Option<[u32; 4]>, windows: Option<[u32; 4]>) -> Option<String> {
+    // To a program that does not say it knows Windows 10, Windows gives its own files as 6.2 (and their true build): the
+    // record must not depend on which of the two this launcher is.
+    let windows = windows.map(|[major, minor, build, patch]| match (major, minor) {
+        (6, 2) => [10, 0, build, patch],
+        _ => [major, minor, build, patch],
+    });
     let [a, b, c, d] = ours.filter(|[major, minor, ..]| *major == 1 && *minor >= 600).or(windows)?;
     Some(format!("{a}.{b}.{c}.{d}"))
 }
@@ -657,6 +663,7 @@ mod tests {
             driver: driver.map(Into::into),
             cache_dir: None,
             card: None,
+            direct3d: None,
         }
     }
 
@@ -724,6 +731,7 @@ mod tests {
             assert_eq!(direct3d_of(none, windows).as_deref(), Some("10.0.26100.10068"), "{none:?}");
         }
         assert_eq!(direct3d_of(None, None), None);
+        assert_eq!(direct3d_of(None, Some([6, 2, 26_100, 10_068])).as_deref(), Some("10.0.26100.10068"));
         // With no file beside it, on this PC: Windows' own.
         #[cfg(windows)]
         assert!(direct3d(&tempfile::tempdir().unwrap().path().join("leonida.exe")).is_some_and(|version| version.starts_with("10.")));
