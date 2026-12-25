@@ -95,16 +95,55 @@ fn sun_tile_pack_asked(value: Option<&str>) -> bool {
     value.map(str::trim) != Some("0")
 }
 
-/// The rules of [`CODE`] (and [`SUN_TILE_PACK`] when on) for a program's GFX10 code as stored,
-/// on this host, in the table's order: a program may have several, each a stretch of its own.
-pub(super) fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
-    code_rules_with(code.len(), code_key(code), sun_tile_pack())
+/// The see-through surfaces' reflections, the temporal resolve (34992f2b65a789a5): a pane of glass a few pixels wide
+/// keeps its reflection.
+///
+/// These reflections are traced at half the size, each texel for one of its 2 x 2 pixels, another one every frame. In
+/// a narrow pane far away the pick often misses the glass, and that texel has no ray. The program then keeps 98 % of
+/// the pixel's last picture, but holds it to the colours found around the pixel first, which can be another pane's.
+/// And where fewer than five of a group's sixteen 2 x 2 blocks have glass it reads every second texel only, on a grid
+/// that moves with the frame, so that a neighbour's ray passes for the pixel's own; with fewer than five it also took
+/// the filter meant for more than eight, as five less than their count is not below nought to an unsigned test. Either
+/// way the pane went dark for a frame or a few. With these words a pixel without a ray of its own keeps its last
+/// picture as it is, and a group with little glass is read and filtered as one with five to eight blocks.
+///
+/// `LEONIDA_GLASS_STEADY=0` leaves the title's code; only this program's key depends on the switch. The cache of texels
+/// (this program's rules in [`CODE`]) holds what either grid reads.
+// Adapted: see docs/credits.md.
+const GLASS_STEADY: &[Code] = &[
+    // "Fewer than five blocks" is never true: compared with 0 in place of 5.
+    glass(0x184, &[0x0002_1A80]),
+    // "More than eight blocks" is a signed test.
+    glass(0x928, &[0xD481_0008]),
+    // Whether the pixel has a ray of its own, from s[2:3] into vcc, which is free from here to 0x235c (in the room of
+    // a wait, which the host has none of).
+    glass(0x224c, &[0xBEEA_0402]),
+    // Held to the colours around it only then: three selects by vcc in place of three moves.
+    glass(0x2320, &[0x0224_0B12, 0x0226_2D13, 0x0228_0F14]),
+];
+
+const fn glass(from: usize, words: &'static [u32]) -> Code {
+    Code { len: 9728, fnv: 0x4a91_3b36_d8c4_f41d, from, to: from + 4 * words.len(), words, every_host: true }
 }
 
-fn code_rules_with(len: usize, fnv: u64, sun_tiles: bool) -> impl Iterator<Item = &'static Code> {
+/// `LEONIDA_GLASS_STEADY`: on unless `0`.
+fn glass_steady() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| sun_tile_pack_asked(std::env::var("LEONIDA_GLASS_STEADY").ok().as_deref()))
+}
+
+/// The rules of [`CODE`] (and [`SUN_TILE_PACK`] and [`GLASS_STEADY`] when on) for a program's GFX10 code as stored,
+/// on this host, in the table's order: a program may have several, each a stretch of its own.
+pub(super) fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
+    code_rules_with(code.len(), code_key(code), sun_tile_pack(), glass_steady())
+}
+
+fn code_rules_with(len: usize, fnv: u64, sun_tiles: bool, glass: bool) -> impl Iterator<Item = &'static Code> {
     let sun = if sun_tiles { SUN_TILE_PACK } else { &[] };
+    let glass = if glass { GLASS_STEADY } else { &[] };
     CODE.iter()
         .chain(sun)
+        .chain(glass)
         .filter(|r| r.every_host || super::host_uses_wave32())
         .filter(move |r| r.len == len && r.fnv == fnv)
 }
@@ -1873,6 +1912,101 @@ mod tiled_shadow_tests {
 }
 
 #[cfg(test)]
+mod reflection_words_tests {
+    use super::{CODE, Code, GLASS_STEADY, code_rules_with};
+
+    const GLASS: (usize, u64) = (9728, 0x4a91_3b36_d8c4_f41d); // 34992f2b65a789a5
+    const FADE: (usize, u64) = (16512, 0xdba2_8495_e5b3_36c0); // f0c91b4d2578f5bf
+
+    /// The instruction(s) `words` are, as text.
+    fn text(words: &[u32], n: usize) -> Vec<String> {
+        // (the decoder reads up to an s_endpgm)
+        let code: Vec<u8> = words.iter().chain(&[0xBF81_0000]).flat_map(|w| w.to_le_bytes()).collect();
+        crate::gfx10::decode(&code).unwrap()[..n].iter().map(|i| i.text(true)).collect()
+    }
+
+    #[test]
+    fn a_pixel_of_glass_without_a_ray_keeps_its_picture_as_it_is() {
+        let of = |glass| code_rules_with(GLASS.0, GLASS.1, true, glass).collect::<Vec<&Code>>();
+        let (on, off) = (of(true), of(false));
+        assert_eq!(on.len(), off.len() + GLASS_STEADY.len());
+        // No stretch is another rule's.
+        for rule in GLASS_STEADY {
+            assert_eq!(rule.to - rule.from, 4 * rule.words.len());
+            assert!(off.iter().all(|r| r.to <= rule.from || r.from >= rule.to), "{:#x}", rule.from);
+        }
+        assert_eq!(code_rules_with(GLASS.0, GLASS.1 ^ 1, true, true).count(), 0);
+        // Each of the first two is half of a test of two words: the count of blocks is in v13.
+        assert_eq!(text(&[0xD4C4_0034, GLASS_STEADY[0].words[0]], 1), ["v_cmp_gt_u32 s[52:53], 0, v13"]);
+        assert_eq!(text(&[GLASS_STEADY[1].words[0], 0x0002_1A83], 1), ["v_cmp_lt_i32 s[8:9], 3, v13"]);
+        assert!(text(GLASS_STEADY[2].words, 1)[0].starts_with("s_mov_b64 vcc"));
+        let picks = text(GLASS_STEADY[3].words, 3);
+        for (pick, want) in picks.iter().zip(["v18, v18, v5", "v19, v19, v22", "v20, v20, v7"]) {
+            assert!(pick.starts_with("v_cndmask_b32") && pick.contains(want), "{pick}");
+        }
+    }
+
+    #[test]
+    fn the_fade_of_half_rough_floors_reads_the_whole_frame_number() {
+        let rules: Vec<&Code> = CODE.iter().filter(|r| (r.len, r.fnv) == FADE).collect();
+        assert_eq!(
+            rules.iter().map(|r| r.from).collect::<Vec<_>>(),
+            [0x32ac, 0x3368, 0x3428, 0x3690, 0x374c, 0x37fc, 0x39c8, 0x3a84, 0x3b34]
+        );
+        for r in rules {
+            assert!(r.every_host && r.to == r.from + 4, "{:#x}", r.from);
+            let said = &text(r.words, 1)[0];
+            assert!(said.starts_with("s_mov_b32 s") && said.ends_with(", s48"), "{:#x}: {said}", r.from);
+        }
+    }
+
+    /// The noise the fade is compared with, at a pixel in a frame.
+    fn noise(x: f32, y: f32, frame: u32) -> f32 {
+        let shift = 5.588_238 * ((frame + 4) & 0xff) as f32;
+        (52.982_918 * (0.067_110_56 * (x + shift) + 0.005_837_15 * (y + shift)).fract()).fract()
+    }
+
+    /// How far, on average over a block of pixels and three fades, the share of frames that pass a fade is from the fade,
+    /// where one frame in `stride` is seen: as each place of an upscaler's jitter that long sees them.
+    fn off_by(stride: u32, read: fn(u32) -> u32) -> f32 {
+        const FRAMES: u32 = 16;
+        let (mut sum, mut n) = (0.0, 0.0);
+        for (x, y) in (0..48).flat_map(|y| (0..48).map(move |x| (x as f32 + 0.5, y as f32 + 0.5))) {
+            for fade in [0.25, 0.5, 0.75] {
+                let passes = (0..FRAMES).filter(|k| fade > noise(x, y, read(k * stride))).count();
+                sum += (passes as f32 / FRAMES as f32 - fade).abs();
+                n += 1.0;
+            }
+        }
+        sum / n
+    }
+
+    /// The title reads the frame's number modulo 8. The upscalers' jitter comes round after 8 frames times the square of
+    /// the ratio, which is a multiple of 8 at every ratio but Quality's: each place of it then meets one noise for good,
+    /// and the fade stands on the floor as grain.
+    #[test]
+    fn a_frame_number_modulo_eight_never_averages_out_under_an_upscaler() {
+        // DLAA, Balanced, Performance, Ultra Performance (`leonida-gpu` `dlss::phase_count`).
+        for phases in [8, 24, 32, 72] {
+            let (was, is) = (off_by(phases, |n| n & 7), off_by(phases, |n| n));
+            assert!(was > 0.4 && is < 0.05, "{phases}: {was} before, {is} now");
+        }
+        // Quality: as good as before.
+        let (was, is) = (off_by(18, |n| n & 7), off_by(18, |n| n));
+        assert!(is < was + 0.01, "{was} before, {is} now");
+    }
+
+    /// The replacement of the same program reads it the same way.
+    #[test]
+    fn the_replacement_reads_the_whole_frame_number_too() {
+        let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace/f0c91b4d2578f5bf.compute.hlsl");
+        let source = std::fs::read_to_string(file).unwrap();
+        assert_eq!(source.matches("eval_ign(pCenter, (float)((frameIdx5504 + 4u) & 255u))").count(), 1);
+        assert!(!source.contains("frameIdx5504 & 7u"));
+    }
+}
+
+#[cfg(test)]
 mod sun_tile_pack_tests {
     use super::{CODE, Code, SUN_TILE_PACK, apply_rules, code_rules_with, sun_tile_pack_asked};
 
@@ -1891,12 +2025,12 @@ mod sun_tile_pack_tests {
     /// Both words, on every host, for the one program only, and only with the switch on.
     #[test]
     fn the_two_words_apply_to_the_packer_alone() {
-        let on: Vec<&Code> = code_rules_with(LEN, FNV, true).collect();
+        let on: Vec<&Code> = code_rules_with(LEN, FNV, true, true).collect();
         assert_eq!(on.len(), 2);
         assert!(on.iter().all(|r| r.every_host));
-        assert_eq!(code_rules_with(LEN, FNV, false).count(), 0);
-        assert_eq!(code_rules_with(LEN, FNV ^ 1, true).count(), 0);
-        assert_eq!(code_rules_with(LEN + 4, FNV, true).count(), 0);
+        assert_eq!(code_rules_with(LEN, FNV, false, true).count(), 0);
+        assert_eq!(code_rules_with(LEN, FNV ^ 1, true, true).count(), 0);
+        assert_eq!(code_rules_with(LEN + 4, FNV, true, true).count(), 0);
         // No rule of the main table touches the packer, so the two cannot overlap another stretch.
         assert!(!CODE.iter().any(|r| r.len == LEN && r.fnv == FNV));
         let mut code = vec![0u8; LEN];
