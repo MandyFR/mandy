@@ -8,10 +8,11 @@ import { advancedCacheDir } from '../settings/rules'
 import { gameRecommendation } from './gameRecommendation'
 import type { Stores } from './stores'
 
-/** The same pipelines record: made for the same exe, card, driver and cache folder (or no record on either side). */
+/** The same pipelines record: made for the same exe, card, driver, cache folder and Direct3D (or no record on either side). */
 function samePrepared(a: PreparedFor | null, b: PreparedFor | null): boolean {
   if (a === null || b === null) return a === b
-  return a.exeSha256 === b.exeSha256 && a.gpu === b.gpu && a.driver === b.driver && a.cacheDir === b.cacheDir
+  const same = (part: keyof PreparedFor): boolean => a[part] === b[part]
+  return (['exeSha256', 'gpu', 'driver', 'cacheDir', 'direct3d'] as const).every(same)
 }
 
 /**
@@ -169,6 +170,15 @@ export function watchPaths(stores: Stores): () => void {
         void stores.prepare.refresh()
         void stores.ditto.refresh()
       })
+    })
+    // Mandy's Direct3D 12 went, or was installed again: the pipelines there are may be another one's (stats.rs `direct3d`).
+    const direct3d = (): string | undefined => stores.runtimes.packages.find(({ id }) => id === 'agility')?.status
+    let had = untrack(direct3d)
+    $effect(() => {
+      const has = direct3d()
+      if (has === had) return
+      if (had !== undefined) untrack(() => void stores.prepare.refresh())
+      had = has
     })
     // A LEONIDA_CACHE_DIR typed in Advanced is the cache folder a run uses (process.rs `run_cache_dir`): the pipelines'
     // state and the PC checks (its drive's free space) are read again when the folder it names changes, not at each

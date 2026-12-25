@@ -68,26 +68,39 @@ impl Hardware {
     }
 }
 
+/// The build of Windows; `None` where it is not told.
+#[cfg(windows)]
+pub fn windows_build() -> Option<u32> {
+    version().map(|version| version.dwBuildNumber)
+}
+
+#[cfg(not(windows))]
+pub fn windows_build() -> Option<u32> {
+    None
+}
+
+#[cfg(windows)]
+fn version() -> Option<windows::Win32::System::SystemInformation::OSVERSIONINFOW> {
+    use windows::{Wdk::System::SystemServices::RtlGetVersion, Win32::System::SystemInformation::OSVERSIONINFOW};
+    let mut version = OSVERSIONINFOW { dwOSVersionInfoSize: size_of::<OSVERSIONINFOW>() as u32, ..Default::default() };
+    // SAFETY: ntdll fills the sized version structure.
+    unsafe { RtlGetVersion(&mut version) }.is_ok().then_some(version)
+}
+
 #[cfg(windows)]
 pub fn detect() -> Hardware {
     use windows::{
-        Wdk::System::SystemServices::RtlGetVersion,
         Win32::{
             Graphics::Dxgi::{
                 CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
                 DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1,
                 IDXGIFactory6,
             },
-            System::SystemInformation::OSVERSIONINFOW,
         },
         core::Interface,
     };
 
-    let mut version = OSVERSIONINFOW {
-        dwOSVersionInfoSize: std::mem::size_of::<OSVERSIONINFOW>() as u32,
-        ..Default::default()
-    };
-    // DXGI fills the adapter descriptor and ntdll fills the sized version structure.
+    // DXGI fills the adapter descriptor.
     let adapter = unsafe {
         CreateDXGIFactory1::<IDXGIFactory1>()
             .ok()
@@ -121,7 +134,7 @@ pub fn detect() -> Hardware {
     let adapter = adapter.map(|(_, desc)| desc);
     let driver = adapter.as_ref().zip(umd).map(|(desc, umd)| driver_text(desc.VendorId, umd));
     let ids = adapter.as_ref().zip(umd).map(|(desc, umd)| (desc.VendorId, desc.DeviceId, umd));
-    let os = if unsafe { RtlGetVersion(&mut version) }.is_ok() {
+    let os = if let Some(version) = version() {
         let name = if version.dwBuildNumber >= 22000 {
             "Windows 11"
         } else {

@@ -84,6 +84,7 @@ describe('connectStores', () => {
       gpu: 'Sample GPU 12 GB',
       driver: '999.99',
       cacheDir: 'C:\\Example\\Cache',
+      direct3d: '1.620.2.0',
     }
 
     async function connected() {
@@ -117,6 +118,7 @@ describe('connectStores', () => {
       ['card', { gpu: 'Other GPU' }],
       ['driver', { driver: '999.98' }],
       ['cache folder', { cacheDir: 'C:\\Example\\Other' }],
+      ['Direct3D', { direct3d: '10.0.26100.10068' }],
     ])('a record for another %s reads it again', async (_what, change) => {
       const { emit, calls, asked } = await connected()
       emit.stats({ preparedFor: made })
@@ -514,6 +516,28 @@ describe('watchPaths', () => {
     expect(counts()).toEqual(more(3))
     await commit('LEONIDA_X=2')
     expect(counts()).toEqual(more(3))
+  })
+
+  test('Mandy’s Direct3D gone, or installed again, reads the pipelines status again, and no other package does', async () => {
+    const files = (status: 'Verified' | 'Missing', other: 'Verified' | 'Missing' = 'Verified') =>
+      [
+        { id: 'agility', status },
+        { id: 'fsr', status: other },
+      ].map((p) => ({ ...p, title: p.id, detail: '', folder: '', missing: [], mismatched: [] }))
+    let packages = files('Missing')
+    const { stores, calls } = await setup({ commands: { runtimeStatus: () => Promise.resolve(packages) } })
+    offs.push(watchPaths(stores))
+    await stores.runtimes.refresh()
+    flushSync()
+    const before = count(calls, 'prepareStatus')
+    packages = files('Verified')
+    await stores.runtimes.refresh()
+    flushSync()
+    expect(count(calls, 'prepareStatus')).toBe(before + 1)
+    packages = files('Verified', 'Missing')
+    await stores.runtimes.refresh()
+    flushSync()
+    expect(count(calls, 'prepareStatus')).toBe(before + 1)
   })
 
   test('after a path change the settings values, runtimes, pipelines status and PC checks are read again', async () => {

@@ -20,6 +20,7 @@ mod pcsetup;
 mod place;
 mod playtime;
 mod process;
+mod rebar;
 mod replace;
 mod report;
 mod report_log;

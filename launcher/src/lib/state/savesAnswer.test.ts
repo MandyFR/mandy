@@ -27,6 +27,13 @@ describe('what the backend answers about the saves', () => {
     }
   })
 
+  test('one save put back says so of that save alone', () => {
+    const kept = 'C:\\Mandy\\data\\7952987A\\saves-set-aside\\SARC0001~x.1'
+    const said = (folder: string | null) => savesSentence({ code: 'putBack', folder, listed: true, detail: null })
+    expect(said(kept)).toBe(`The save is back in its place. The one it replaced is kept in ${kept}.`)
+    expect(said(null)).toBe('The save is back in its place.')
+  })
+
   test('an import says where the saves of before are, when there were some', () => {
     i18n.setLang('fr')
     const kept = 'C:\\Mandy\\data\\7952987A\\saves-backup-1766000000'

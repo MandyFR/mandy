@@ -1,7 +1,7 @@
 import type { Commands } from '../backend/commands'
 import type { Events, Unlisten } from '../backend/events'
 import type { Config, ProcessKind, StartCheck } from '../backend/types'
-import { t } from '../i18n/index.svelte'
+import { t, type MessageId } from '../i18n/index.svelte'
 import type { Notify, StoreNotice } from './notify'
 import { parseShadersEnd, type ShadersEnd } from './progress'
 import { reduceRun, type RunEvent, type RunState } from './run'
@@ -31,6 +31,10 @@ export interface RunDeps {
   chooseGame?: () => Promise<boolean>
   /** Goes to PC SETUP, for a question whose remedy is there. */
   openSetup?: () => void
+  /** Turns frame generation off for the next game. */
+  turnGenerationOff?: () => void
+  /** Goes to SETTINGS where frame generation is. */
+  openGeneration?: () => void
   /** Whether this card uses the runtime package with this id. */
   usesPackage?: (id: string) => boolean
   /** Takes the notice with this key away. */
@@ -171,6 +175,7 @@ export class RunStore {
       if (status.kind === 'play' && status.unmadeWhy && !this.#unmadeTold) {
         this.#deps.notify(unmadeNotice(status.unmadeWhy))
       }
+      if (status.kind === 'play' && !status.active && status.generatedNone) this.#tellNoneGenerated()
       this.#unmadeTold = status.active && (this.#unmadeTold || !!status.unmadeWhy)
     })
     let offLog: Unlisten
@@ -188,6 +193,29 @@ export class RunStore {
       offStatus()
       offLog()
     }
+  }
+
+  /** Frame generation was on through the game that ended and made no picture: it cost frames for nothing. */
+  #tellNoneGenerated(): void {
+    const { turnGenerationOff, openGeneration } = this.#deps
+    const key = 'run.none_generated'
+    const button = (label: MessageId, act?: () => void) => {
+      const onclick = (): void => {
+        this.#deps.withdraw?.(key)
+        act?.()
+      }
+      return act ? [{ label: t(label), onclick }] : []
+    }
+    this.#deps.notify({
+      tone: 'warn',
+      title: t('run.none_generated.title'),
+      body: t('run.none_generated.body'),
+      key,
+      actions: [
+        ...button('run.none_generated.off', turnGenerationOff),
+        ...button('play.notice.open_paths', openGeneration),
+      ],
+    })
   }
 
   async #check(): Promise<StartCheck | null> {
