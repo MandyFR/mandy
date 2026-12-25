@@ -256,10 +256,42 @@ describe('a report on a crash', () => {
 })
 
 describe('a report made by hand', () => {
+  const entry = () => within(screen.getByRole('banner')).getByRole('button', { name: 'Report a bug' })
+
+  test('opens from the bar on every page, about no crash, and nothing leaves by itself', async () => {
+    await start()
+    expect(entry()).toHaveTextContent('Bug?')
+    expect(entry()).toHaveAttribute('title', 'Report a bug')
+    const pages = screen.getAllByRole('tab')
+    expect(pages.length).toBeGreaterThan(4)
+    for (const tab of pages) {
+      await user.click(tab)
+      await waitFor(() => expect(tab).toHaveAttribute('aria-selected', 'true'))
+      await user.click(entry())
+      expect(screen.getByRole('dialog', { name: 'Report a bug' })).toBeInTheDocument()
+      await waitFor(() => expect(button('Send')).toBeInTheDocument())
+      await user.click(button('Cancel'))
+      await waitFor(() => expect(dialog()).not.toBeInTheDocument())
+    }
+    expect(calls('prepareReport').map((args) => args.slice(1))).toEqual(pages.map(() => [false, false]))
+    expect(calls('sendReport')).toEqual([])
+  })
+
+  test('opens from the bar while the game runs, which goes on', async () => {
+    await start()
+    handle.emit.status(processStatus({ kind: 'play', active: true, message: 'Game running' }))
+    flushSync()
+    await user.click(entry())
+    expect(screen.getByRole('dialog', { name: 'Report a bug' })).toBeInTheDocument()
+    expect(calls('stopProcess')).toEqual([])
+    expect(stores.run.active).toBe(true)
+  })
+
   test('opens from PC SETUP’s help card, about no crash', async () => {
     await start()
     await user.click(screen.getByRole('tab', { name: 'PC Setup' }))
-    await user.click(await screen.findByRole('button', { name: /Report a bug/ }))
+    const card = (await screen.findByRole('heading', { name: 'Something wrong?' })).closest('section') as HTMLElement
+    await user.click(within(card).getByRole('button', { name: /Report a bug/ }))
     expect(screen.getByRole('dialog', { name: 'Report a bug' })).toBeInTheDocument()
     await waitFor(() => expect(calls('prepareReport').map((args) => args.slice(1))).toEqual([[false, false]]))
     // The logs' own button is still there.

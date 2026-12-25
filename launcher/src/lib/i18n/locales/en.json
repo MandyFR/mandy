@@ -1921,6 +1921,7 @@
   "time.about_h_min": "about {n} h {m} min",
   "time.about_min": "about {n} min",
   "time.about_s": "about {n} s",
+  "top.bug": "Bug?",
   "top.checking": "Checking…",
   "top.diagnostic": "Diagnostic mode",
   "top.discord": "Mandy on Discord: help and news",

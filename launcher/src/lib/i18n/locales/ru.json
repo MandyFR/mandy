@@ -1943,6 +1943,7 @@
   "time.about_h_min": "около {n} ч {m} мин",
   "time.about_min": "около {n} мин",
   "time.about_s": "около {n} с",
+  "top.bug": "Баг?",
   "top.checking": "Проверка…",
   "top.diagnostic": "Режим диагностики",
   "top.discord": "Mandy в Discord: помощь и новости",
