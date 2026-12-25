@@ -92,9 +92,34 @@ const NAMING_SOURCES: [&[u8]; 3] = [include_bytes!("host.rs"), include_bytes!("s
 /// ([`NAMING_SOURCES`]), 12 hex digits. The first start's note follows it with the book's fingerprint: a build that
 /// names the blobs otherwise, its translation unchanged, makes the first start go over the list again before the
 /// title (Mandy's marks followed the translation and the driver alone).
-pub fn naming() -> &'static str {
-    static NAMING: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    NAMING.get_or_init(|| naming_of(NAMING_SOURCES.iter().copied()))
+///
+/// Another where the static samplers have their places under Wine (NVIDIA): the names hold them there. To be asked with
+/// the device made.
+pub fn naming() -> String {
+    naming_with(sources(), super::samplers::claimed())
+}
+
+fn naming_with(sources: &str, places_under_wine: bool) -> String {
+    if places_under_wine {
+        naming_of([sources.as_bytes(), b"static samplers' places under Wine"].into_iter())
+    } else {
+        sources.to_owned()
+    }
+}
+
+/// The hash of [`NAMING_SOURCES`], or the one it is taken for ([`AS_BEFORE`]).
+fn sources() -> &'static str {
+    static SOURCES: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SOURCES.get_or_init(|| as_before(naming_of(NAMING_SOURCES.iter().copied())))
+}
+
+/// The hash of [`NAMING_SOURCES`] with the static samplers' places under Wine, and the one of 2.2.1 it is taken for: but
+/// for what [`naming`] says of those places, both name every blob alike, and nobody's list is to be gone over again. A
+/// later change of one of the files gives a hash that is not here, as it should; this and [`as_before`] can then go.
+const AS_BEFORE: (&str, &str) = ("7c3b9cdcba32", "1a95a0b46c99");
+
+fn as_before(hash: String) -> String {
+    if hash == AS_BEFORE.0 { AS_BEFORE.1.to_owned() } else { hash }
 }
 
 /// The hash [`naming`] gives the sources `parts`, line ends aside (a checkout with CRLF names the blobs as one with
@@ -266,15 +291,30 @@ mod tests {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("pipeline");
         let files: Vec<Vec<u8>> =
             ["host.rs", "samplers.rs", "library.rs"].iter().map(|f| std::fs::read(dir.join(f)).unwrap()).collect();
-        assert_eq!(naming(), naming_of(files.iter().map(Vec::as_slice)));
-        assert_eq!(naming().len(), 12);
+        let now = naming_of(files.iter().map(Vec::as_slice));
+        assert_eq!(sources(), as_before(now.clone()));
+        assert_eq!(sources().len(), 12);
         let mut changed = files.clone();
         changed[0].push(b' ');
-        assert_ne!(naming(), naming_of(changed.iter().map(Vec::as_slice)), "a file changed");
+        assert_ne!(now, naming_of(changed.iter().map(Vec::as_slice)), "a file changed");
         let crlf: Vec<Vec<u8>> = files
             .iter()
             .map(|f| f.iter().filter(|&&b| b != b'\r').flat_map(|&b| if b == b'\n' { vec![b'\r', b'\n'] } else { vec![b] }).collect())
             .collect();
-        assert_eq!(naming(), naming_of(crlf.iter().map(Vec::as_slice)), "CRLF line ends");
+        assert_eq!(now, naming_of(crlf.iter().map(Vec::as_slice)), "CRLF line ends");
+    }
+
+    /// What 2.2.1 made stays made but where the static samplers have their places under Wine, whose list is gone over
+    /// again once; sources changed since have a hash of their own.
+    #[test]
+    fn only_places_under_wine_are_another_naming_than_2_2_1s() {
+        let now = as_before(AS_BEFORE.0.to_owned());
+        assert_eq!(naming_with(&now, false), "1a95a0b46c99");
+        let places = naming_with(&now, true);
+        assert_ne!(places, "1a95a0b46c99");
+        assert_eq!((places.len(), &places), (12, &naming_with(&now, true)));
+        let later = as_before("0123456789ab".to_owned());
+        assert_eq!(naming_with(&later, false), "0123456789ab");
+        assert_ne!(naming_with(&later, true), places);
     }
 }

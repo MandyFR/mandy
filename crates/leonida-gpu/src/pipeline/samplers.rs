@@ -1,4 +1,4 @@
-//! Static samplers given to NVIDIA's Windows driver in one order in every run.
+//! Static samplers given to NVIDIA's driver in one order in every run.
 //!
 //! The driver gives each distinct static sampler a place in a table of the
 //! device's when a root signature with it is made, first come first served,
@@ -22,8 +22,15 @@
 //! their pipelines are compiled again, once, in the same order and places.
 //! Only leonida's own blob names change: the serialized root signatures stay
 //! byte for byte the same, so the driver's own shader cache still serves
-//! what it holds, and pipelines without static samplers, AMD, Intel and Wine
+//! what it holds, and pipelines without static samplers, AMD and Intel
 //! are as before.
+//!
+//! Under Wine NVIDIA's Linux driver gives a sampler its place when the first pipeline with it is made, so a pipeline is
+//! made for each too ([`Claim`]). Measured on an RTX 3060, driver 620.85.02, GE-Proton11-16, with vkd3d-proton's
+//! descriptor heaps: the places are part of the key the driver finds a blob by, so with other places nothing was drawn
+//! wrong, but the pipeline was compiled again at every load. Of 950 blobs written by one run, the 729 without static
+//! samplers had the same key in every run and the 221 with them hardly ever. 964 pipelines loaded by a later run in
+//! another order: 167 s of work before this, 29 of them over 1 s, the longest 11.5 s; 25 s with it, the longest 0.6 s.
 //!
 //! The same idea as Darner's static sampler order (TrustNo1/Darner,
 //! GPL-3.0-or-later) and its Wine version in mandy/leonida #1008.
@@ -81,35 +88,58 @@ const GENERATION: u32 = 1;
 struct Made {
     samplers: Vec<Words>,
     _roots: Vec<ID3D12RootSignature>,
+    /// Under Wine, a pipeline for each ([`Claim`]).
+    claims: Vec<ID3D12PipelineState>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; these are only held.
 unsafe impl Send for Made {}
 
-/// Set by [`prime`] where the order matters (NVIDIA, native Windows).
+/// Set by [`prime`] where the order matters (NVIDIA, on Windows and under Wine).
 static MADE: OnceLock<Mutex<Made>> = OnceLock::new();
 
 /// Makes the title's samplers in their order. Called right after the device
 /// is made, before anything else has a static sampler.
 pub(crate) fn prime(device: &ID3D12Device) {
-    if crate::host::on_wine() || !nvidia(device) {
+    if !nvidia(device) {
         return;
     }
+    let claim = match crate::host::on_wine().then(Claim::new).transpose() {
+        Ok(claim) => claim,
+        Err(e) => {
+            // The names are then without places, as where the order does not matter.
+            tracing::warn!(error = %e, "static samplers: no shader to claim their places with, pipelines with any may be compiled at every start");
+            return;
+        }
+    };
     let mut roots = Vec::with_capacity(TITLE.len());
+    let mut pipelines = Vec::new();
     for w in &TITLE {
-        match root_with(device, w) {
+        let made = root_with(device, w).and_then(|root| {
+            if let Some(claim) = &claim {
+                pipelines.push(claim.pipeline(device, &root, w)?);
+            }
+            Ok(root)
+        });
+        match made {
             Ok(root) => roots.push(root),
             Err(e) => {
                 // The places after it would be off: [`places`] then names
                 // every blob for this run alone.
                 tracing::warn!(error = %e, sampler = ?w, "static samplers: one was refused, pipelines with any are not kept");
-                let _ = MADE.set(Mutex::new(Made { samplers: Vec::new(), _roots: roots }));
+                let _ = MADE.set(Mutex::new(Made { samplers: Vec::new(), _roots: roots, claims: Vec::new() }));
                 return;
             }
         }
     }
-    tracing::info!(samplers = roots.len(), "static samplers: made first, in a fixed order (NVIDIA)");
-    let _ = MADE.set(Mutex::new(Made { samplers: TITLE.to_vec(), _roots: roots }));
+    tracing::info!(samplers = roots.len(), pipelines = pipelines.len(), "static samplers: made first, in a fixed order (NVIDIA)");
+    let _ = MADE.set(Mutex::new(Made { samplers: TITLE.to_vec(), _roots: roots, claims: pipelines }));
+}
+
+/// Whether the samplers have their places under Wine: the names of the blobs with static samplers hold them there,
+/// which those of 2.2.0 did not ([`super::precompile::naming`]). To be asked with the device made.
+pub(crate) fn claimed() -> bool {
+    MADE.get().is_some_and(|made| !made.lock().unwrap_or_else(|e| e.into_inner()).claims.is_empty())
 }
 
 /// What the name of a blob takes besides its root signature: the places of
@@ -122,7 +152,7 @@ pub(crate) fn places(device: &ID3D12Device, samplers: &[StaticSampler]) -> Vec<u
         return Vec::new();
     };
     let mut made = made.lock().unwrap_or_else(|e| e.into_inner());
-    let Made { samplers: list, _roots: roots } = &mut *made;
+    let Made { samplers: list, _roots: roots, .. } = &mut *made;
     places_in(
         list,
         samplers,
@@ -207,7 +237,45 @@ fn words(s: &StaticSampler) -> Words {
     ]
 }
 
-/// A root signature with the one static sampler `w`.
+/// Under Wine a root signature alone gives its samplers no place: with descriptor heaps vkd3d-proton only writes them
+/// down and hands them to the driver with each pipeline (`pEmbeddedSampler`), so the driver places a sampler when the
+/// first pipeline with it is made. These are the shaders of a small pipeline for each, made in the same order.
+struct Claim {
+    plain: Vec<u8>,
+    comparison: Vec<u8>,
+}
+
+impl Claim {
+    fn new() -> windows::core::Result<Self> {
+        use windows::core::s;
+        const PLAIN: &str = "Texture2D<float4> t : register(t0); SamplerState s : register(s0); \
+            RWByteAddressBuffer o : register(u0); \
+            [numthreads(1, 1, 1)] void main() { o.Store4(0, asuint(t.SampleLevel(s, float2(0.5, 0.5), 0))); }";
+        const COMPARISON: &str = "Texture2D<float> t : register(t0); SamplerComparisonState s : register(s0); \
+            RWByteAddressBuffer o : register(u0); \
+            [numthreads(1, 1, 1)] void main() { o.Store(0, asuint(t.SampleCmpLevelZero(s, float2(0.5, 0.5), 0.5))); }";
+        Ok(Self {
+            plain: crate::host::compile(PLAIN, s!("main"), s!("cs_5_1"))?,
+            comparison: crate::host::compile(COMPARISON, s!("main"), s!("cs_5_1"))?,
+        })
+    }
+
+    /// The pipeline that samples through `w`, the static sampler of `root`.
+    fn pipeline(&self, device: &ID3D12Device, root: &ID3D12RootSignature, w: &Words) -> windows::core::Result<ID3D12PipelineState> {
+        // D3D12_FILTER_REDUCTION_TYPE_COMPARISON, in the filter's bits 7 and 8.
+        let code = if w[0] >> 7 & 3 == 1 { &self.comparison } else { &self.plain };
+        // SAFETY: the root signature and the code are borrowed for the call and outlive it.
+        unsafe {
+            device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(root),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                ..Default::default()
+            })
+        }
+    }
+}
+
+/// A root signature with the one static sampler `w`, and room for a [`Claim`]'s texture and buffer.
 fn root_with(device: &ID3D12Device, w: &Words) -> windows::core::Result<ID3D12RootSignature> {
     let sampler = D3D12_STATIC_SAMPLER_DESC {
         Filter: D3D12_FILTER(w[0] as i32),
@@ -224,8 +292,28 @@ fn root_with(device: &ID3D12Device, w: &Words) -> windows::core::Result<ID3D12Ro
         RegisterSpace: 0,
         ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
     };
-    let desc = D3D12_ROOT_SIGNATURE_DESC { NumStaticSamplers: 1, pStaticSamplers: &sampler, ..Default::default() };
-    // SAFETY: the description points at `sampler`, which lives through the
+    let texture = D3D12_DESCRIPTOR_RANGE { RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV, NumDescriptors: 1, ..Default::default() };
+    let params = [
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE { NumDescriptorRanges: 1, pDescriptorRanges: &texture },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+            Anonymous: D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 0, RegisterSpace: 0 } },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+    ];
+    let mut desc = D3D12_ROOT_SIGNATURE_DESC { NumStaticSamplers: 1, pStaticSamplers: &sampler, ..Default::default() };
+    // On Windows the sampler alone.
+    if crate::host::on_wine() {
+        desc.NumParameters = params.len() as u32;
+        desc.pParameters = params.as_ptr();
+    }
+    // SAFETY: the description points at `sampler`, `params` and `texture`, which live through the
     // call; the blob is read before it is released.
     unsafe {
         let mut blob: Option<ID3DBlob> = None;
@@ -341,15 +429,15 @@ mod tests {
         assert_eq!(named(&none), super::super::library::name("compute", root, &[b"code"], ""));
     }
 
-    /// Needs an NVIDIA card on native Windows, where [`prime`] makes the
+    /// Needs an NVIDIA card, where [`prime`] makes the
     /// list: every listed sampler is accepted and has its index as its place;
     /// one not listed gets a name of this run's own. Skipped elsewhere.
     #[test]
-    #[ignore = "needs an NVIDIA card on native Windows"]
+    #[ignore = "needs an NVIDIA card"]
     fn places_are_the_lists() {
         let device = &crate::host::host().expect("a device").device;
-        if crate::host::on_wine() || !nvidia(device) {
-            eprintln!("not NVIDIA on native Windows, static samplers are not primed; skipped");
+        if !nvidia(device) {
+            eprintln!("not NVIDIA, static samplers are not primed; skipped");
             return;
         }
         for (i, w) in TITLE.iter().enumerate() {
