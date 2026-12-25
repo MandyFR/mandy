@@ -301,29 +301,25 @@ fn invites(line: &str) -> String {
 // Folders, secrets, addresses
 // ---------------------------------------------------------------------------
 
+/// What stands before a path: the start of a line, a space or a mark, or a word and its colon (not a drive's letter).
+const BEFORE: &str = r"(^|[\s\x22'`=(\[{<|,;]|\w\w:)";
+
 /// The device prefixes and namespaces Windows puts in front of a path, written as an ordinary path: `\\?\C:\...` and
 /// `\??\C:\...` become `C:\...`, `\\?\UNC\server\share\...` becomes `\\server\share\...`, and a volume of
-/// `\Device\` becomes `<folder>` so its folders go with the others.
+/// `\Device\` becomes `<folder>` so its folders go with the others. A path written as code has each bar twice.
 fn unwrap_device_paths(line: &str) -> String {
-    static EXT_UNC: LazyLock<Regex> = LazyLock::new(|| {
-        compiled(concat!(
-            r"(?i)(^|[\s\x22'=(\[,;])(?:\\\\\?\\|\\\\\.\\|\\\?\?\\|\\GLOBAL\?\?)UNC[\\/]"
-        ))
+    static RULES: LazyLock<[(Regex, &str); 5]> = LazyLock::new(|| {
+        let after = |pattern: &str| compiled(&format!("(?i){BEFORE}{pattern}"));
+        [
+            (after(r"\\+(?:\?\??|\.|GLOBAL\?\?)\\+UNC\\+"), r"${1}\\"),
+            (after(r"(?:\\+(?:\?\??|GLOBAL\?\?)|\\\\+\.)\\+"), "${1}"),
+            (after(r"\\*GLOBALROOT\\+"), r"${1}\"),
+            (after(r"\\*DosDevices\\+"), "${1}"),
+            // A device such as `\Device\HarddiskVolume3` stands for a drive: its folders go, its file name stays.
+            (after(r"(?:\\*Volume\{[^}]+\}|\\+Device\\+[^\\/\s\x22<>|*?:]+)"), "${1}<folder>"),
+        ]
     });
-    static PREFIX: LazyLock<Regex> =
-        LazyLock::new(|| compiled(r"(?i)(^|[\s\x22'=(\[,;])(?:\\\\\?\\|\\\\\.\\|\\\?\?\\|\\GLOBAL\?\?\\)"));
-    static GLOBALROOT: LazyLock<Regex> = LazyLock::new(|| compiled(r"(?i)(^|[\s\x22'=(\[,;])\\?GLOBALROOT([\\/])"));
-    static DOSDEVICES: LazyLock<Regex> = LazyLock::new(|| compiled(r"(?i)(^|[\s\x22'=(\[,;])\\?DosDevices[\\/]"));
-    static VOLUME: LazyLock<Regex> = LazyLock::new(|| compiled(r"(?i)(^|[\s\x22'=(\[,;])Volume\{[^}]+\}([\\/])"));
-    // A device such as `\Device\HarddiskVolume3` stands for a drive: its folders go, its file name stays.
-    static DEVICE: LazyLock<Regex> =
-        LazyLock::new(|| compiled(r"(?i)(^|[\s\x22'=(\[,;])\\?Device[\\/][^\\/\s\x22<>|*?:\t]+"));
-    let line = EXT_UNC.replace_all(line, |found: &Captures| format!("{}{}", &found[1], r"\\"));
-    let line = PREFIX.replace_all(&line, |found: &Captures| found[1].to_owned());
-    let line = GLOBALROOT.replace_all(&line, |found: &Captures| format!("{}{}", &found[1], &found[2]));
-    let line = DOSDEVICES.replace_all(&line, |found: &Captures| found[1].to_owned());
-    let line = VOLUME.replace_all(&line, |found: &Captures| format!("{}{FOLDER}{}", &found[1], &found[2]));
-    DEVICE.replace_all(&line, |found: &Captures| format!("{}{FOLDER}", &found[1])).into_owned()
+    RULES.iter().fold(line.to_owned(), |line, (pattern, instead)| pattern.replace_all(&line, *instead).into_owned())
 }
 
 /// The folders of every full path but Mandy's, Windows' own and the installed programs': a file's name stays, the name
@@ -332,12 +328,12 @@ fn paths(line: &str) -> String {
     // A path goes on over spaces and commas, which its folders may have: up to what no path contains.
     static DRIVE: LazyLock<Regex> = LazyLock::new(|| compiled(r"(?:\b[A-Za-z]:|<folder>)[\\/]"));
     static SHARE: LazyLock<Regex> =
-        LazyLock::new(|| compiled(r"(^|[\s\x22'=(\[,;])\\\\[\w$-][^\\/\x22<>|*?:\t]*[\\/][^\x22<>|*?:\t]*"));
+        LazyLock::new(|| compiled(&format!(r"{BEFORE}\\\\+[\w$-][^\\/\x22<>|*?:\t]*[\\/][^\x22<>|*?:\t]*")));
     static SYSTEM: LazyLock<Regex> =
         LazyLock::new(|| compiled(r"(?i)^(?:[a-z]:)?[\\/]+(?:windows|program files(?: \(x86\))?)[\\/]"));
     // A path rooted on the current drive: `\Users\Alice\x.log`, `\Windows\a.dll`.
     static ROOTED: LazyLock<Regex> = LazyLock::new(|| {
-        compiled(r"(?i)(^|[\s\x22'=(\[,;])\\+(?:users|home|windows|program files(?: \(x86\))?)[\\/][^\x22<>|*?:\t]*")
+        compiled(&format!(r"(?i){BEFORE}\\+(?:users|home|windows|program files(?: \(x86\))?)[\\/][^\x22<>|*?:\t]*"))
     });
     static FILE: LazyLock<Regex> = LazyLock::new(|| compiled(r"^[^,;]*?\.\w{1,8}(?:\W|$)"));
     // Where the sentence goes on after a name that may have spaces.
@@ -546,9 +542,24 @@ mod tests {
             (r"\DosDevices\C:\Users\Alice\secret.ini", r"<folder>\secret.ini"),
             (r"\Users\Alice\secret.ini", r"<folder>\secret.ini"),
             (r"\Windows\System32\winmm.dll", r"\Windows\System32\winmm.dll"),
+            (r"\GLOBAL??\UNC\fileserver\share\Alice\secret.ini", r"<folder>\secret.ini"),
+            (r"\\?\Volume{12345678-1234-1234-1234-123456789abc}\Alice\secret.ini", r"<folder>\secret.ini"),
+            // After a word and its colon, in angle brackets, and as Rust writes a path between quotes.
+            (r"error:\\?\UNC\fileserver\share\Alice\secret.ini", r"error:<folder>\secret.ini"),
+            (r"opening:\\fileserver\share\Alice\x.ini", r"opening:<folder>\x.ini"),
+            (r"in <\\?\C:\Users\Alice\x.ini>", r"in <<folder>\x.ini>"),
+            (r#"open "\\\\?\\UNC\\fileserver\\share\\Alice\\secret.ini" failed"#, r#"open "<folder>\secret.ini" failed"#),
+            (r#"path="\\\\fileserver\\share\\Alice\\x.ini""#, r#"path="<folder>\x.ini""#),
+            (r#"path="\\\\?\\D:\\Films\\Alice\\x.mkv""#, r#"path="<folder>\x.mkv""#),
+            (r#"path="C:\\Windows\\System32\\winmm.dll""#, r#"path="C:\\Windows\\System32\\winmm.dll""#),
+            // Words of a sentence, and what is no path.
+            ("waits for the device/adapter queue", "waits for the device/adapter queue"),
+            (r"DXGI device\buffer, 3 of them", r"DXGI device\buffer, 3 of them"),
+            (r"D:\a\.\b.txt", r"<folder>\b.txt"),
             // A known folder keeps its replacement under a device prefix.
             (r"\\?\D:\Jeux de Jane (perso)\Mandy\DATA\7952987A\crashes.log", r"<data>\7952987A\crashes.log"),
             (r"\\?\C:\Users\Jane Doe\Mandy\bin\dlss, 3 files", r"<mandy>\bin\dlss, 3 files"),
+            (r#""\\\\?\\C:\\Users\\Jane Doe\\Mandy\\bin\\dlss""#, r#""<mandy>\\bin\\dlss""#),
             (r"\\?\C:\WINDOWS\SYSTEM32\WINMM.dll", r"C:\WINDOWS\SYSTEM32\WINMM.dll"),
             // Controls: ordinary paths, URLs, relative paths and version strings are unchanged by the new rules.
             (r"\\fileserver\share\Alice\secret.ini", r"<folder>\secret.ini"),
