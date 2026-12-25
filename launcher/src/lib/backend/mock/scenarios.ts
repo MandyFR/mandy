@@ -600,8 +600,8 @@ const message: TeamMessage = {
 
 /** A launcher just updated: its last news closed were an older version's. */
 const updated: Bootstrap = {
-  ...bootstrap({ ...sampleConfig, newsSeen: '2.1.4' }),
-  appVersion: '2.2.0',
+  ...bootstrap({ ...sampleConfig, newsSeen: '2.2.0' }),
+  appVersion: '2.2.1',
   liveCount: true,
 }
 

@@ -215,8 +215,9 @@ sharing it: it must not hold game files.
 Version 2 has a new launcher. **Install it once**, as above: the earlier launcher does not update to version 2, and
 it is not updated any more. Then:
 
-- your story saves: on the new launcher's PC Setup page, *Saves from another install?* finds Mandy's saves on this
-  PC (or pick the earlier install's folder) and copies them over, your current ones backed up first;
+- your story saves: the new launcher looks for them the first time it opens, and lists what it finds with its folder
+  (or pick the earlier install's folder). Later, the line about your save under *PLAY* opens the same list. They are
+  copied over, your current ones kept apart first;
 - expect the shader preparation on the first start of version 2, as on any new install;
 - remove the earlier launcher from Windows' installed apps when you no longer need it.
 
