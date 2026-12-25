@@ -442,7 +442,7 @@ export function sliderText(row: LayoutRow, value: number): string {
     case 'motion_blur_scale':
       return `${value.toFixed(2)}×`
     case 'upscaler_sharpening':
-      return value === 0 ? tId(choiceId('upscaler_sharpening', 'off'), 'off') : value.toFixed(1)
+      return value === 0 ? tId(choiceId('upscaler_sharpening', 'off'), 'off') : value.toFixed(value < 0.1 ? 2 : 1)
     default:
       return String(value)
   }
