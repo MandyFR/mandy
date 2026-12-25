@@ -169,6 +169,7 @@ export function watchPaths(stores: Stores): () => void {
         })
         void stores.prepare.refresh()
         void stores.ditto.refresh()
+        void stores.saves.readCurrent()
       })
     })
     // Mandy's Direct3D 12 went, or was installed again: the pipelines there are may be another one's (stats.rs `direct3d`).

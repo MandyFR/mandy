@@ -36,7 +36,6 @@ beforeEach(() => {
   i18n.setLang('en')
   localStorage.clear()
   // PC SETUP was opened once on this PC already: the app starts on PLAY (the first opening has its own tests).
-  localStorage.setItem('mandy.setupSeen', '1')
   paused = true
   vi.spyOn(HTMLMediaElement.prototype, 'play').mockImplementation(() => {
     paused = false
@@ -1626,64 +1625,11 @@ describe('the first run', () => {
     expect(screen.getByTestId('first-run')).not.toHaveTextContent(stores.version)
   })
 
-  test('the very first Continue opens PC SETUP, once, as the previous launcher did on its first opening', async () => {
-    localStorage.removeItem('mandy.setupSeen')
-    await start({ scenario: 'first-run' })
-    await picked()
-    await waitFor(() => expect(stores.settings.config.paths.gameDir).not.toBe(''))
-    expect(await stores.settings.setPath('leonidaExe', 'C:\\Example\\Leonida\\leonida.exe')).toBeNull()
-    const go = within(screen.getByTestId('first-run')).getByRole('button', { name: 'Continue' })
-    await waitFor(() => expect(go).toBeEnabled())
-    await userEvent.setup().click(go)
-    await waitFor(() => expect(screen.getByRole('tab', { name: /PC Setup/ })).toHaveAttribute('aria-selected', 'true'))
-    expect(screen.getByTestId('app-frame')).toHaveAttribute('data-page', 'setup')
-    expect(localStorage.getItem('mandy.setupSeen')).toBe('1')
-  })
-
   test('a folder the backend refuses shows why and keeps Continue disabled', async () => {
     await start({ scenario: 'first-run', commands: { checkPath: () => Promise.reject('Not a game folder (sample).') } })
     await picked()
     await waitFor(() => expect(screen.getByTestId('first-run')).toHaveTextContent('Not a game folder (sample).'))
     expect(screen.getByRole('button', { name: 'Continue' })).toBeDisabled()
-  })
-})
-
-describe('PC SETUP on the very first opening, as the previous launcher did', () => {
-  const page = () => screen.getByTestId('app-frame').getAttribute('data-page')
-
-  beforeEach(() => localStorage.removeItem('mandy.setupSeen'))
-
-  test('with both paths found (no welcome) it opens at once, once, and is noted', async () => {
-    await start()
-    await waitFor(() => expect(page()).toBe('setup'))
-    expect(screen.getByRole('tab', { name: /PC Setup/ })).toHaveAttribute('aria-selected', 'true')
-    expect(localStorage.getItem('mandy.setupSeen')).toBe('1')
-  })
-
-  test('with motion on it waits for the intro to end: no page changes under the intro', async () => {
-    await start({ reduced: false })
-    const frame = screen.getByTestId('app-frame')
-    expect(frame).toHaveClass('introing')
-    await tick()
-    expect(page()).toBe('play')
-    expect(localStorage.getItem('mandy.setupSeen')).toBeNull()
-    await fireEvent.pointerDown(screen.getByTestId('intro'))
-    await waitFor(() => expect(page()).toBe('setup'))
-  })
-
-  test('with the welcome on screen nothing opens behind it or over it before its Continue', async () => {
-    await start({ scenario: 'first-run' })
-    await tick()
-    expect(page()).toBe('play')
-    expect(screen.getByTestId('first-run')).toBeInTheDocument()
-    expect(localStorage.getItem('mandy.setupSeen')).toBeNull()
-  })
-
-  test('a later start, once it was opened, stays on PLAY', async () => {
-    localStorage.setItem('mandy.setupSeen', '1')
-    await start()
-    await tick()
-    expect(page()).toBe('play')
   })
 })
 

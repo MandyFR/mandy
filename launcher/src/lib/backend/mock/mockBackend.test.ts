@@ -135,6 +135,10 @@ describe('mock backend', () => {
     expect([...SCENARIO_NAMES].sort()).toEqual(
       [
         'first-run',
+        'first-steps',
+        'first-steps-nothing',
+        'first-steps-refused',
+        'saves-elsewhere',
         'update-ready',
         'ready',
         'first-start',

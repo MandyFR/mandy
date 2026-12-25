@@ -498,10 +498,10 @@ export class SettingsStore {
     void this.#saveConfig()
   }
 
-  /** The start's saves notice was closed or used: saved with config.json, it is not shown again. */
-  markSavesOffered(): void {
-    if (this.#config.savesOffered) return
-    this.#config.savesOffered = true
+  /** The first steps were gone through: they are not shown again for themselves. */
+  markFirstSteps(): void {
+    if (!this.#config.firstSteps) return
+    delete this.#config.firstSteps
     void this.#saveConfig()
   }
 

@@ -40,7 +40,6 @@ const user = userEvent.setup()
 beforeEach(() => {
   i18n.setLang('en')
   localStorage.clear()
-  localStorage.setItem('mandy.setupSeen', '1')
 })
 
 async function start(sent: SentReport | Error = { kind: 'sent', number: 3 }, commands: Partial<Commands> = {}) {

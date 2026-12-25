@@ -40,7 +40,6 @@ let handle: ReturnType<typeof testBackend>
 beforeEach(() => {
   i18n.setLang('en')
   localStorage.clear()
-  localStorage.setItem('mandy.setupSeen', '1')
 })
 afterEach(() => {
   vi.useRealTimers()

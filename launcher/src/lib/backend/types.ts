@@ -112,11 +112,8 @@ export interface Config {
    * folder, or not installed yet.
    */
   installDir?: string
-  /**
-   * The start's notice "Saves found on this PC: import them?" was closed or used: not shown again. An older config
-   * without it reads false.
-   */
-  savesOffered?: boolean
+  /** The first steps are still to be shown: in a first config alone, until their Continue. */
+  firstSteps?: boolean
   /** HDR was on in the launcher and off in F1 when the two became one setting: said until the notice is closed. */
   hdrLeftOff?: boolean
   /**

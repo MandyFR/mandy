@@ -22,12 +22,11 @@ const env: MotionEnv = {
 beforeEach(() => {
   i18n.setLang('en')
   localStorage.clear()
-  localStorage.setItem('mandy.setupSeen', '1')
 })
 
 async function start(config: Partial<Config>) {
   const handle = testBackend({
-    bootstrap: (boot) => ({ ...boot, config: { ...boot.config, shortcutsAsked: true, savesOffered: true, ...config } }),
+    bootstrap: (boot) => ({ ...boot, config: { ...boot.config, shortcutsAsked: true, ...config } }),
   })
   render(App, { backend: handle.backend, motionEnv: env })
   await screen.findByRole('tablist')

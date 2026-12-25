@@ -83,7 +83,6 @@ beforeEach(() => {
   localStorage.clear()
   localStorage.setItem('mfgDefaultApplied', '1')
   // PC SETUP was opened once on this PC already: the app starts on PLAY.
-  localStorage.setItem('mandy.setupSeen', '1')
 })
 afterEach(() => {
   vi.useRealTimers()
