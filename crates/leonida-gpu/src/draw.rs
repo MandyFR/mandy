@@ -135,8 +135,21 @@ fn faint(pixels: u32, stores: bool) -> bool {
     pixels <= 1 && !stores
 }
 
+/// Whether the title pipeline `this` has no quad mask variant that `fits` a draw and may still get
+/// one: a variant whose making ended without a pipeline is not waited for.
+/// Adapted from a GPL-3.0-or-later port (docs/credits.md).
+fn variant_awaited(this: This, fits: impl FnOnce(&HostPipeline) -> bool) -> bool {
+    match crate::pipeline::quad_pipeline(this) {
+        Some(variant) => !fits(variant),
+        None => !crate::pipeline::quad_refused(this),
+    }
+}
+
 /// `LEONIDA_FAINT_FADE` (on; takes effect on restart).
 fn faint_fade() -> bool {
+    if let Some(on) = crate::flicker::turn("LEONIDA_FAINT_FADE") {
+        return on;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::perf_flags::default_on("LEONIDA_FAINT_FADE").0)
 }
@@ -3841,7 +3854,8 @@ impl State {
     /// character appearing, still in the pose before its animation; a level
     /// of detail going). Drawn whole, as the other masks are meanwhile, it
     /// flashes opaque for some frames, which an upscaler or frame generation
-    /// then smears into a ghost. `LEONIDA_FAINT_FADE=0`: drawn whole.
+    /// then smears into a ghost. `LEONIDA_FAINT_FADE=0`: drawn whole, and so is one whose variant
+    /// was refused: none comes, and what stays so faint would never be seen ([`variant_awaited`]).
     fn faint_unmade(&mut self, p: &HostPipeline) -> bool {
         if !faint_fade() {
             return false;
@@ -3851,7 +3865,7 @@ impl State {
         };
         let stores = p.stages.first().is_some_and(|s| s.translated().stores || s.translated().stores_images);
         faint(pixels.count_ones(), stores)
-            && crate::pipeline::quad_pipeline(self.pipeline as This).is_none_or(|v| v.rects != p.rects || v.mesh != p.mesh)
+            && variant_awaited(self.pipeline as This, |v| v.rects == p.rects && v.mesh == p.mesh)
     }
 
     /// The host pipeline a draw with `p`, the bound pipeline's, runs with:
@@ -10629,6 +10643,14 @@ mod tests {
         assert!(faint(0, false) && faint(1, false));
         assert!(!faint(2, false) && !faint(3, false) && !faint(4, false), "seen well enough: drawn whole meanwhile");
         assert!(!faint(0, true) && !faint(1, true), "what the first stage stores is needed");
+    }
+
+    /// A nearly invisible fade does not wait for a variant that was refused: it would never be drawn.
+    #[test]
+    fn a_fade_does_not_wait_for_a_variant_that_was_refused() {
+        let this = crate::pipeline::refused_variant_for_test("0123456789abcdef0123456789abcd03");
+        assert!(crate::pipeline::quad_pipeline(this).is_none());
+        assert!(!variant_awaited(this, |_| true));
     }
 
     #[test]

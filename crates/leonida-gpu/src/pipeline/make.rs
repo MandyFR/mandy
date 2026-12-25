@@ -2922,6 +2922,11 @@ pub(crate) fn listed_out(p: &Pending) -> bool {
     p.listed.load(Ordering::Relaxed)
 }
 
+/// Whether the making of `p` ended without a host pipeline.
+pub(crate) fn refused(p: &Pending) -> bool {
+    matches!(p.made.get(), Some(None))
+}
+
 /// One left the queue made.
 fn finished() {
     FINISHED.fetch_add(1, Ordering::Relaxed);
