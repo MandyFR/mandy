@@ -1059,9 +1059,48 @@ unsafe fn clean(game: &Game) -> Result<String, String> {
 /// The way to the cash carried below is fraustiz/fro-trainer's (`samples/trainer/trainer.hpp`, `trainer::cash`,
 /// MIT licence), found from the title's balance native; rewritten here, not copied.
 const CASH_MANAGER: usize = 0x0A92_2BD8;
-/// The player's inventory (Jason), and the title's cap on cash carried.
-const CASH_INVENTORY: u32 = 0xC000_0003;
+/// 1.0.2.1: the inventories of the two characters' pockets (the co-op engine's `collect_cash_cap_inventories`
+/// names them too; their banks are 0xC000_0006 and 0xC000_0007). Both share one item map: Lucia's cash is the
+/// one filed under 0xC000_0002's tag, Jason's the one under 0xC000_0003's.
+const LUCIA_POCKET: u32 = 0xC000_0002;
+const JASON_POCKET: u32 = 0xC000_0003;
+/// The two characters' models (`player_story000_00` and `_01`, as `leonida-menu`'s `peds.rs` has them).
+const LUCIA_MODEL: u64 = 0x6b13_b6b4_3f95_9856;
+const JASON_MODEL: u64 = 0xfbf1_dae4_1545_b75d;
+/// The title's cap on cash carried.
 const CASH_CAP: u32 = 20_000;
+
+/// The pocket of the character played, and their name: by the played ped's model, or, when it is neither
+/// character's (none seen yet: the menu's skins do nothing on 1.0.2.1), by the model of the character not played.
+/// Jason's when neither tells, as before Lucia's was known.
+fn pocket_of(played: Option<u64>, other: Option<u64>) -> (u32, &'static str) {
+    match (played, other) {
+        (Some(JASON_MODEL), _) => (JASON_POCKET, "Jason"),
+        (Some(LUCIA_MODEL), _) | (_, Some(JASON_MODEL)) => (LUCIA_POCKET, "Lucia"),
+        _ => (JASON_POCKET, "Jason"),
+    }
+}
+
+/// The pocket of the character played now ([`pocket_of`]).
+///
+/// # Safety
+/// On the title's thread, from the deferred call.
+unsafe fn played_pocket(game: &Game) -> (u32, &'static str) {
+    let model = |of: [u64; 2]| {
+        // SAFETY: forwarded from this function's contract; GET_ENTITY_MODEL takes the ped's two slots.
+        unsafe { game.native(super::peds::GET_ENTITY_MODEL, &of) }
+            .ok()
+            .map(|out| out[0])
+    };
+    // SAFETY: forwarded from this function's contract.
+    let played = unsafe { game.player_ref() }.ok().and_then(model);
+    let other = match played {
+        Some(LUCIA_MODEL | JASON_MODEL) => None,
+        // SAFETY: as above.
+        _ => unsafe { second(game) }.ok().and_then(model),
+    };
+    pocket_of(played, other)
+}
 
 /// In a map of `count` groups of 16 control bytes then 16 slots of `slot` bytes (a control byte with its top bit
 /// set is an empty slot), each slot's 64-bit value at `value_at`, with its first 32-bit word.
@@ -1092,11 +1131,12 @@ fn map_slots(groups: usize, count: u32, slot: usize, value_at: usize) -> Vec<(u3
 
 /// Where the cash the player carries is counted (a u32), found the way the title's balance native finds it: the
 /// inventory manager's map (count +0x77C8, groups +0x77D0, slots of {u32 id, u64 inventory}) gives the player's
-/// inventory; its tag at +0x0C and its item map at +0x10 (count +0x60, groups +0x68, slots of {16-byte id, u64
-/// item}); an item's amount at +0x18, its parent at +0x30, its definition at +0x38 (name +0x08, category +0x10),
-/// its place in its parent at +0x40. The item map is shared with another inventory that has cash of its own: the
-/// player's is the "currency_cash" item filed, up its parents, under the one whose place is the player's tag.
-fn cash_amount_at(base: usize) -> Option<usize> {
+/// inventory `pocket` ([`pocket_of`]); its tag at +0x0C and its item map at +0x10 (count +0x60, groups +0x68, slots
+/// of {16-byte id, u64 item}); an item's amount at +0x18, its parent at +0x30, its definition at +0x38 (name +0x08,
+/// category +0x10), its place in its parent at +0x40. The item map is shared with another inventory that has cash
+/// of its own: the pocket's is the "currency_cash" item filed, up its parents, under the one whose place is the
+/// pocket's tag.
+fn cash_amount_at(base: usize, pocket: u32) -> Option<usize> {
     use crate::player::mem;
     let word =
         |at: usize| mem::read_vec(at, 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
@@ -1109,7 +1149,7 @@ fn cash_amount_at(base: usize) -> Option<usize> {
     let inventories = map_slots(ptr(manager + 0x77D0)?, word(manager + 0x77C8)?, 16, 8);
     let inventory = inventories
         .iter()
-        .find(|&&(id, _)| id == CASH_INVENTORY)
+        .find(|&&(id, _)| id == pocket)
         .map(|&(_, at)| at)?;
     cash_amount_in(inventory)
 }
@@ -1162,20 +1202,23 @@ pub(super) unsafe fn add_cash(game: &Game, dollars: u32) -> Result<String, Strin
     if !known_build(game) {
         return Err("Not this build: the inventory's places are known on 1.0.2.1 only.".into());
     }
-    let at = cash_amount_at(game.base).ok_or("the player's cash was not found in the inventory")?;
+    // SAFETY: forwarded from this function's contract.
+    let (pocket, who) = unsafe { played_pocket(game) };
+    let at = cash_amount_at(game.base, pocket)
+        .ok_or_else(|| format!("{who}'s cash was not found in the inventory"))?;
     let before = mem::read_vec(at, 4)
         .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
         .ok_or("unreadable")?;
     if before >= CASH_CAP {
         return Ok(format!(
-            "cash already {before} $ (the game's cap is {CASH_CAP})"
+            "{who}'s cash already {before} $ (the game's cap is {CASH_CAP})"
         ));
     }
     let after = before.saturating_add(dollars).min(CASH_CAP);
     if !mem::write(at, &after.to_le_bytes()) {
         return Err("the cash could not be written".into());
     }
-    Ok(format!("cash {before} -> {after} $"))
+    Ok(format!("{who}'s cash {before} -> {after} $"))
 }
 
 /// Cash written over what an inventory held.
@@ -1581,5 +1624,32 @@ mod tests {
             0xCB84_DF29,
             "the vehicle's name hash seen next to its item list"
         );
+    }
+
+    #[test]
+    fn the_cash_filled_is_the_played_characters() {
+        let lucia = (LUCIA_POCKET, "Lucia");
+        let jason = (JASON_POCKET, "Jason");
+        // Another model the menu has (`cs_mandy`).
+        let skin = 0x9546_0bfd_b390_7738;
+        assert_eq!(pocket_of(Some(LUCIA_MODEL), Some(JASON_MODEL)), lucia);
+        assert_eq!(pocket_of(Some(LUCIA_MODEL), None), lucia);
+        assert_eq!(pocket_of(Some(JASON_MODEL), Some(LUCIA_MODEL)), jason);
+        assert_eq!(pocket_of(Some(JASON_MODEL), None), jason);
+        // Another model worn, or the played one unread: the character not played tells.
+        assert_eq!(pocket_of(Some(skin), Some(JASON_MODEL)), lucia);
+        assert_eq!(pocket_of(Some(skin), Some(LUCIA_MODEL)), jason);
+        assert_eq!(pocket_of(None, Some(JASON_MODEL)), lucia);
+        assert_eq!(pocket_of(None, Some(LUCIA_MODEL)), jason);
+        // Nothing tells: Jason's, as before.
+        assert_eq!(pocket_of(Some(skin), None), jason);
+        assert_eq!(pocket_of(None, None), jason);
+    }
+
+    #[test]
+    fn the_characters_models_are_the_menus() {
+        let model = |key| leonida_menu::peds::with_key(key).map(|p| p.model);
+        assert_eq!(model(LUCIA_MODEL), Some("player_story000_00"));
+        assert_eq!(model(JASON_MODEL), Some("player_story000_01"));
     }
 }
