@@ -19,6 +19,10 @@
 //! has water), a wait is in vain: after [`IN_VAIN`] of those in a row none is
 //! tried for the next [`REST`] turns.
 //!
+//! And a turn that comes while a pass is under way waits for its end, as long
+//! at most: the pass reads how many records the shown list has at several
+//! places, and would go on with the other list's count.
+//!
 //! On by default. `LEONIDA_WATER_ORDER=0` leaves the title's order;
 //! `LEONIDA_WATER_ORDER=probe` too, and says the counts every [`SAY_EVERY`]
 //! turns: one pass a turn is the console's order; turns that had two, with as
@@ -78,6 +82,10 @@ struct Order {
     /// none is tried again.
     in_vain: AtomicU32,
     rests_until: AtomicU32,
+    /// Passes under way, the turns since the last line that came in the middle
+    /// of one, and those that were not waited for to the end.
+    under_way: AtomicU32,
+    amid: [AtomicU32; 2],
 }
 
 impl Order {
@@ -89,6 +97,8 @@ impl Order {
             waited: [const { AtomicU64::new(0) }; 3],
             in_vain: AtomicU32::new(0),
             rests_until: AtomicU32::new(0),
+            under_way: AtomicU32::new(0),
+            amid: [const { AtomicU32::new(0) }; 2],
         }
     }
 
@@ -125,7 +135,33 @@ impl Order {
                 self.rests_until.store(turn.wrapping_add(REST), Ordering::Relaxed);
             }
         }
+        // (Not before the wait: a turn does not wait for a pass that waits for it.)
+        self.under_way.fetch_add(1, Ordering::AcqRel);
         self.passes.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// The pass is over.
+    fn over(&self) {
+        // (Never under none, should only this hook have been placed.)
+        let _ = self.under_way.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
+    }
+
+    /// The lists are about to be turned over: with `wait`, not in the middle
+    /// of a pass.
+    fn turns(&self, wait: Option<Duration>) {
+        if self.under_way.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        self.amid[0].fetch_add(1, Ordering::Relaxed);
+        let Some(longest) = wait else { return };
+        let began = Instant::now();
+        while self.under_way.load(Ordering::Acquire) != 0 {
+            if began.elapsed() >= longest {
+                self.amid[1].fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            std::thread::yield_now();
+        }
     }
 
     /// The banks have been turned over; the line's text when one is due:
@@ -139,13 +175,15 @@ impl Order {
         }
         let [none, one, two, more] = self.had.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
         let [waited, in_vain, micros] = self.waited.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+        let [amid, cut] = self.amid.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
         // (Under the menus and while a place loads there is no water pass: turns without one alone say nothing.)
-        if !always && turns != SAY_EVERY && two + more == 0 && waited == 0 {
+        if !always && turns != SAY_EVERY && two + more + amid == 0 && waited == 0 {
             return None;
         }
         Some(format!(
             "water order: of the last {SAY_EVERY} turns of the water's lists, {one} had one water pass, {none} none, \
-             {two} two, {more} more; passes that waited for a turn: {waited} ({in_vain} in vain), {:.2} ms in all",
+             {two} two, {more} more; passes that waited for a turn: {waited} ({in_vain} in vain), {:.2} ms in all; turns \
+             that came in the middle of a pass: {amid} ({cut} not waited for to its end)",
             micros as f64 / 1e3
         ))
     }
@@ -153,15 +191,26 @@ impl Order {
 
 static ORDER: Order = Order::new();
 
+/// How long to wait, if at all.
+fn wait() -> Option<Duration> {
+    (MODE.get() == Some(&Mode::Wait)).then_some(LONGEST)
+}
+
 /// Runs before the title's water pass, on its thread.
 unsafe extern "C" fn before_pass(_: *mut Regs) {
-    ORDER.pass((MODE.get() == Some(&Mode::Wait)).then_some(LONGEST));
+    ORDER.pass(wait());
+}
+
+/// Runs before the call that follows the pass, on its thread.
+unsafe extern "C" fn after_pass(_: *mut Regs) {
+    ORDER.over();
 }
 
 /// The title's turn, then the count: a pass let go by it finds the new bank.
 extern "system" fn turn(lists: usize) {
     // SAFETY: stored by the detour before this hook can be reached; the title's own function and argument.
     let original: extern "system" fn(usize) = unsafe { std::mem::transmute(ORIGINAL.load(Ordering::Acquire)) };
+    ORDER.turns(wait());
     original(lists);
     if let Some(line) = ORDER.turned(MODE.get() == Some(&Mode::Probe)) {
         tracing::info!("{line}");
@@ -191,7 +240,10 @@ pub fn install(blake3_hex: &str, base: usize) {
         )
         .map_err(|e| e.to_string())
         .and_then(|()| {
-            redirect_call(base + table.pass.rva, base + table.pass.target, before_pass).map_err(|e| e.to_string())
+            // (The end first: a pass is never begun without one.)
+            let (pass, next) = (table.pass, table.after_pass);
+            redirect_call(base + next.rva, base + next.target, after_pass).map_err(|e| e.to_string())?;
+            redirect_call(base + pass.rva, base + pass.target, before_pass).map_err(|e| e.to_string())
         })
     };
     match placed {
@@ -276,6 +328,44 @@ mod tests {
         order.pass(brief);
         order.pass(brief);
         assert_eq!(waits(), IN_VAIN + 1);
+    }
+
+    #[test]
+    fn a_turn_waits_for_a_pass_under_way_and_never_for_long() {
+        let order = Order::new();
+        let amid = || order.amid.each_ref().map(|n| n.load(Ordering::Relaxed));
+        order.turns(Some(Duration::from_secs(5)));
+        assert_eq!(amid(), [0, 0], "none is under way");
+        order.pass(None);
+        order.turns(None);
+        assert_eq!(amid(), [1, 0], "only counted");
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(20));
+                order.over();
+            });
+            order.turns(Some(Duration::from_secs(5)));
+        });
+        assert_eq!((amid(), order.under_way.load(Ordering::Relaxed)), ([2, 0], 0));
+        order.pass(None);
+        order.turns(Some(LONGEST));
+        assert_eq!(amid(), [3, 1]);
+    }
+
+    #[test]
+    fn a_pass_that_waits_for_its_turn_is_not_waited_for_by_it() {
+        let order = Order::new();
+        order.pass(None);
+        order.over();
+        std::thread::scope(|s| {
+            s.spawn(|| order.pass(Some(Duration::from_secs(5))));
+            while order.under_way.load(Ordering::Acquire) == 0 && order.turns.load(Ordering::Acquire) == 0 {
+                std::thread::sleep(Duration::from_millis(10));
+                order.turns(Some(Duration::from_secs(5)));
+                order.turned(true);
+            }
+        });
+        assert_eq!(order.waited[1].load(Ordering::Relaxed), 0, "not in vain");
     }
 
     #[test]

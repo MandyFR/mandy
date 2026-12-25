@@ -1618,8 +1618,9 @@ impl RecordSets {
 /// (`apps/leonida` `water_order.rs`).
 #[derive(Debug, Clone, Copy)]
 pub struct WaterOrder {
-    /// The one call of the water pass.
+    /// The one call of the water pass, and the call right after it.
     pub pass: CallSite,
+    pub after_pass: CallSite,
     /// Turns the lists of what stirs the water over, once a frame, on a job
     /// worker: a function of the lists' address.
     pub turn: Function,
@@ -2391,6 +2392,7 @@ const HOOKS: &[Hooks] = &[Hooks {
     }),
     water_order: Some(WaterOrder {
         pass: CallSite { rva: 0xA8_DE37, target: 0x262_3BD0 },
+        after_pass: CallSite { rva: 0xA8_DE3C, target: 0xA7_4F40 },
         // push rsi, rdi; sub rsp, 28h.
         turn: Function { rva: 0x39_5990, entry: Code::new(6, 0x8f01_0f00_e3b4_ee83), rip_relative: &[] },
     }),
