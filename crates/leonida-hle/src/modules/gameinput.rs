@@ -163,6 +163,17 @@ pub fn dualsense_haptics_live() -> bool {
     }
 }
 
+/// F1 turned the DualSense's adaptive triggers on or off (`LEONIDA_DS_TRIGGERS`): their hooks follow.
+pub(crate) fn dualsense_triggers_changed() {
+    #[cfg(windows)]
+    playstation::triggers_changed();
+}
+
+/// Whether that reaches the triggers in this run.
+pub(crate) fn dualsense_triggers_live() -> bool {
+    playstation::triggers_live()
+}
+
 /// Updates the DualSense adaptive trigger effect intensity live from the F10 menu
 /// (`"strong"`, `"medium"`, `"weak"`, or `"off"`).
 pub fn set_dualsense_trigger_intensity(spec: &str) {
@@ -1965,14 +1976,17 @@ static SDL: LazyLock<Option<std::sync::Arc<sdl::Shared>>> = LazyLock::new(|| mat
 
 /// What the prompts of `LEONIDA_PROMPTS=auto` show: the last device used, and
 /// until one is, the pad connected (a PlayStation one first), else the
-/// keyboard when the mouse and keyboard play.
-pub fn auto_prompt_input() -> impl Fn() -> LastInput {
+/// keyboard when the mouse and keyboard play. With `pads_alone`, F1's "Gamepad",
+/// the keyboard and mouse are passed over: the pad used before them.
+pub fn auto_prompt_input() -> impl Fn(bool) -> LastInput {
     let native = playstation_pad_present();
     let xbox = !native && xinput_pad_present();
-    let keys = mouse::mnk_enabled();
     // Wait for the first SDL enumeration here, never inside the movie hook.
     let mapped = if native || xbox { None } else { SDL.as_deref() };
-    move || prompt_input(last_input(), native, xbox, keys, || mapped.and_then(sdl::Shared::prompt_pad))
+    move |pads_alone| {
+        let last = if pads_alone { LastInput::from_code(LAST_PAD.load(Ordering::Relaxed)) } else { last_input() };
+        prompt_input(last, native, xbox, mouse::mnk_enabled(), || mapped.and_then(sdl::Shared::prompt_pad))
+    }
 }
 
 fn prompt_input(

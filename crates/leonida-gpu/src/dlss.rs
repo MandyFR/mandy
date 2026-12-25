@@ -56,6 +56,8 @@ use windows::core::Interface;
 use crate::object::This;
 use crate::roomfirst::ask::Room;
 
+mod model;
+
 /// The title's upscaler is answered by DLSS or FSR where the host has one
 /// (checked when the title loads; with neither, the title keeps its own).
 /// `LEONIDA_UPSCALER=off` (or `0`, its number) leaves the title's own, unhooked.
@@ -260,6 +262,12 @@ pub fn live() -> bool {
         && RESET_REQUEST.load(Relaxed) != 0
         && RENDER_THREAD.load(Relaxed)
         && !reset_later()
+}
+
+/// Whether the title's frame reset can be asked for in play ([`reset_again`]), for what is taken there besides the
+/// upscaler's: it is hooked, and a change does not wait for the next start on this card.
+pub fn resets_in_play() -> bool {
+    RESET_REQUEST.load(Relaxed) != 0 && RENDER_THREAD.load(Relaxed) && !reset_later()
 }
 
 /// AMD's PCI vendor id.
@@ -493,7 +501,7 @@ pub fn render_frame_begins() {
 /// render targets again (`crate::roomfirst`). On the render thread as it begins
 /// a frame, as the request for a change ([`render_frame_begins`]). `false`: not
 /// where the reset is not hooked, nor where a change waits for the next start.
-pub(crate) fn reset_again() -> bool {
+pub fn reset_again() -> bool {
     let request = RESET_REQUEST.load(Relaxed);
     if reset_later() || request == 0 || TAKEN.load(Relaxed) == NOT_TAKEN {
         return false;
@@ -1035,7 +1043,6 @@ pub(crate) struct Ngx {
     pub(crate) evaluate: EvaluateFeature,
     pub(crate) release: ReleaseFeature,
     pub(crate) layout: Layout,
-    preset: Preset,
     negate_jitter: bool,
     /// Why DLSS Ray Reconstruction cannot run on this card and driver (no
     /// `nvngx_dlssd.dll`, an old driver); `None` where it can.
@@ -1269,7 +1276,8 @@ fn preset_for(arch: crate::mfg::Arch, quality: i32) -> u32 {
 }
 
 /// The preset asked (`LEONIDA_DLSS_PRESET`: a letter, the number or `auto`), else K.
-/// Read once, at NGX's start: a value it does not know is said once.
+/// Read at NGX's start, and as a feature is made after the menu gave it another
+/// ([`model`]).
 fn preset() -> Preset {
     let value = std::env::var("LEONIDA_DLSS_PRESET").ok();
     asked_preset(value.as_deref()).unwrap_or_else(|v| {
@@ -1452,7 +1460,6 @@ pub fn prepare() -> Result<String, String> {
         evaluate,
         release,
         layout,
-        preset,
         negate_jitter,
         rr_missing: rr_missing.clone(),
     });
@@ -1501,6 +1508,10 @@ struct Feature {
     /// Render and output size it was made for.
     render: [u32; 2],
     output: [u32; 2],
+    /// Its perf-quality value ([`perf_quality`]) and the model it was made with
+    /// ([`model`]).
+    quality: i32,
+    model: u32,
     /// Made to find the exposure itself (the context's flag, or a dispatch
     /// without an exposure texture).
     auto_exposure: bool,
@@ -1649,9 +1660,11 @@ struct Context {
     /// Includes dispatches for which the title's list or inputs were unavailable.
     dispatches: AtomicU64,
     /// What the last feature that could not be made was asked for (render
-    /// and output size, auto exposure): not tried again as long as the
-    /// title asks the same.
-    refused: Mutex<Option<([u32; 2], [u32; 2], bool)>>,
+    /// and output size, auto exposure, model): not tried again as long as the
+    /// title and the menu ask the same.
+    refused: Mutex<Option<([u32; 2], [u32; 2], bool, u32)>>,
+    /// The feature let go for another model of the menu's, until no list holds it.
+    outgoing: model::Outgoing,
     /// The last picture ray reconstruction made ([`RrPicture`]).
     last_rr: Mutex<Option<RrPicture>>,
     /// Made for FSR: the runtime's side ([`crate::fsr`]); none, for DLSS.
@@ -1791,6 +1804,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         rr_feature: Mutex::new(None),
         dispatches: AtomicU64::new(0),
         refused: Mutex::new(None),
+        outgoing: model::Outgoing::default(),
         last_rr: Mutex::new(None),
         fsr,
     };
@@ -1961,6 +1975,11 @@ fn perf_quality(ratio: f32) -> i32 {
     }
 }
 
+/// [`perf_quality`] of a feature's sizes.
+fn perf_quality_of(render: [u32; 2], output: [u32; 2]) -> i32 {
+    perf_quality(render[0] as f32 / output[0].max(1) as f32)
+}
+
 /// The last feature made: its render and output sizes, its perf-quality
 /// value ([`perf_quality`]) and its preset, for the F3 panel
 /// (`crate::overlay::panel`); `None` before the first.
@@ -2007,7 +2026,7 @@ fn make_feature(
         return None;
     }
     let map = Map { params, layout: ngx.layout };
-    let quality = perf_quality(render[0] as f32 / output[0].max(1) as f32);
+    let quality = perf_quality_of(render, output);
     let mut flags = 0;
     if ctx.flags & FFX_HDR != 0 {
         flags |= DLSS_IS_HDR;
@@ -2034,7 +2053,7 @@ fn make_feature(
     map.set_i32(c"DLSS.Feature.Create.Flags", flags);
     map.set_i32(c"DLSS.Enable.Output.Subrects", 0);
     map.set_i32(c"FreeMemOnReleaseFeature", 1);
-    let preset = ngx.preset.at(quality);
+    let preset = model::now(false, quality);
     for hint in [
         c"DLSS.Hint.Render.Preset.DLAA",
         c"DLSS.Hint.Render.Preset.Quality",
@@ -2045,15 +2064,15 @@ fn make_feature(
     ] {
         map.set_u32(hint, preset);
     }
+    // Ray reconstruction's own presets (D, E, F): E at every quality,
+    // unless LEONIDA_DLSS_RR_PRESET asks another.
+    let model = if rr { model::now(true, quality) } else { preset };
     if rr {
         // One network for upscaling and denoising; roughness packed in the
         // normals' alpha; depth as the hardware wrote it.
         map.set_i32(c"DLSS.Denoise.Mode", 1);
         map.set_u32(c"DLSS.Roughness.Mode", 1);
         map.set_u32(c"DLSS.Use.HW.Depth", 1);
-        // Ray reconstruction's own presets (D, E, F): E at every quality,
-        // unless LEONIDA_DLSS_RR_PRESET asks another.
-        let preset = rr_preset();
         for hint in [
             c"RayReconstruction.Hint.Render.Preset.DLAA",
             c"RayReconstruction.Hint.Render.Preset.UltraQuality",
@@ -2062,7 +2081,7 @@ fn make_feature(
             c"RayReconstruction.Hint.Render.Preset.Performance",
             c"RayReconstruction.Hint.Render.Preset.UltraPerformance",
         ] {
-            map.set_u32(hint, preset);
+            map.set_u32(hint, model);
         }
     }
     let mut handle = std::ptr::null_mut();
@@ -2096,6 +2115,7 @@ fn make_feature(
         return None;
     }
     CREATED.fetch_add(1, Relaxed);
+    model::made(rr, model);
     note_feature(render, output, quality, preset);
     let held = features_bytes(ngx, rr);
     FEATURE_BYTES.store(held.unwrap_or_default(), Relaxed);
@@ -2106,7 +2126,7 @@ fn make_feature(
         preset = preset_name(preset),
         flags = format_args!("{flags:#x}"),
         ray_reconstruction = rr,
-        ray_reconstruction_preset = rr.then(|| preset_name(rr_preset())),
+        ray_reconstruction_preset = rr.then(|| preset_name(model)),
         others_alive = CREATED.load(Relaxed).saturating_sub(RELEASED.load(Relaxed) + 1),
         "DLSS: feature made"
     );
@@ -2122,6 +2142,8 @@ fn make_feature(
         history: History::default(),
         render,
         output,
+        quality,
+        model,
         auto_exposure,
         camera: Mutex::new([[[0.0; 4]; 4]; 2]),
         seen: Mutex::new(None),
@@ -2610,18 +2632,23 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     && if rr { f.render == wanted_render } else { render[0] <= f.render[0] && render[1] <= f.render[1] }
                     && (f.auto_exposure || !auto_exposure)
             });
-            if fits {
+            // Nor, once it stands, one of another model than the menu's.
+            let model = slot.as_ref().map(|f| (f.model, model::now(rr, f.quality))).filter(|&(made, now)| !model::stays(rr, made, now));
+            if fits && model.is_none() {
                 return (slot.clone(), None);
             }
-            let asked = (wanted_render, upscale, auto_exposure);
+            let asked = (wanted_render, upscale, auto_exposure, model::now(rr, perf_quality_of(wanted_render, upscale)));
             let mut refused = ctx.refused.lock().unwrap_or_else(|e| e.into_inner());
             if !rr && *refused == Some(asked) {
                 return (None, slot.take());
             }
             // The context's own share of the one it replaces goes first; with no list left that
             // holds it, the feature too.
+            if let (Some(old), Some((_, to))) = (&*slot, model) {
+                ctx.outgoing.leaves(old, to);
+            }
             let given_up = slot.take().filter(|old| Arc::strong_count(old) > 1);
-            if remake_waits() {
+            if ctx.outgoing.waits(remake_wait_ms()) || remake_waits() {
                 return (None, given_up);
             }
             made_here.set(true);
@@ -2630,8 +2657,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 let _held = lock();
                 make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure, rr)
             };
+            // (One of another model than the last is made of that one again, at the next frame.)
+            let another = made.is_none() && model::failed(rr, asked.3);
             if !rr {
-                *refused = made.is_none().then_some(asked);
+                *refused = (made.is_none() && !another).then_some(asked);
             }
             let feature = made_on(list, made);
             slot.clone_from(&feature);
@@ -2642,6 +2671,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             drop(old);
             feature
         });
+        // Its old model is on its way out: the last picture stays, and no Super Resolution is made for a frame or two.
+        if rr_inputs.is_some() && rr_feature.is_none() && ctx.outgoing.waits(remake_wait_ms()) {
+            code = FFX_OK;
+            return;
+        }
         // The guides decoded for the frame, where the feature is there.
         let rr = rr_feature.zip(rr_inputs).and_then(|(feature, (targets, albedo_srgb, view, camera, [there, back]))| {
             // SAFETY: the host texture of the title's depth, alive while the title's resource is,
@@ -2705,6 +2739,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         // The context's share of a feature replaced goes outside the lock.
         drop(old);
         let Some(feature) = feature else {
+            if ctx.outgoing.waits(remake_wait_ms()) {
+                code = FFX_OK;
+            }
             if made_here.get() || rr.is_some() {
                 // A failed creation may have set heaps, a root signature or
                 // a pipeline of NGX's: the title's next draw sets its own.
@@ -3239,6 +3276,7 @@ mod tests {
             rr_feature: Mutex::new(None),
             dispatches: AtomicU64::new(0),
             refused: Mutex::new(None),
+            outgoing: model::Outgoing::default(),
             last_rr: Mutex::new(None),
             fsr: None,
         };

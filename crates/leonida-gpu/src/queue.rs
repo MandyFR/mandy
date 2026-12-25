@@ -809,6 +809,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
         leonida_tracy::title_thread_name("title: submits");
+        crate::sampler::before_lists();
         let _between = crate::betweenruns::call();
         // This thread hands the title's lists over in this frame: its
         // write-lock closes count as the submitters' (`crate::submitpath`).

@@ -147,11 +147,37 @@ fn parse_trigger_setting(raw: Option<&str>) -> TriggerSetting {
     }
 }
 
+/// `LEONIDA_DS_TRIGGERS`, as F1 has it now (`leonida_core::live`).
 fn trigger_setting() -> TriggerSetting {
-    static SETTING: std::sync::LazyLock<TriggerSetting> = std::sync::LazyLock::new(|| {
-        parse_trigger_setting(std::env::var("LEONIDA_DS_TRIGGERS").ok().as_deref())
+    static SETTING: leonida_core::live::Live = leonida_core::live::Live::new(|| {
+        parse_trigger_setting(std::env::var(DS_TRIGGERS).ok().as_deref()) as u32
     });
-    *SETTING
+    trigger_setting_of(SETTING.get())
+}
+
+/// The setting kept as that `number`.
+fn trigger_setting_of(number: u32) -> TriggerSetting {
+    [TriggerSetting::Off, TriggerSetting::ForceOn, TriggerSetting::Test, TriggerSetting::Demo]
+        .into_iter()
+        .find(|s| *s as u32 == number)
+        .unwrap_or(TriggerSetting::Auto)
+}
+
+/// The variable of "Triggers that push back" in F1.
+const DS_TRIGGERS: &str = "LEONIDA_DS_TRIGGERS";
+
+/// F1 changed it: the hooks follow at once, and an effect held in the triggers is let go where they are off now.
+#[cfg(windows)]
+pub(super) fn triggers_changed() {
+    if !enabled() {
+        clear_effects();
+    }
+    sync_active_hooks();
+}
+
+/// Whether F1's change can reach the triggers in this run: the title's effects are hooked.
+pub(super) fn triggers_live() -> bool {
+    effects_hooked()
 }
 
 /// Trimmed boolean flag parser (`1`/`on`/`true`/`yes`).
@@ -185,11 +211,12 @@ static RELEASING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 
 /// Whether the startup trigger/notch/rumble hooks should be placed (active
 /// immediately if a pad is present or forced on, otherwise in standby until a
-/// PlayStation pad connects). `false` when `LEONIDA_DS_TRIGGERS=0`, or in auto
-/// mode when `LEONIDA_DUALSENSE=0`.
+/// PlayStation pad connects). `false` when the player set `LEONIDA_DS_TRIGGERS=0`
+/// themselves, or in auto mode when `LEONIDA_DUALSENSE=0`: turned off in F1 they are
+/// placed in standby, so that F1 can turn them on.
 pub(super) fn hooks_enabled() -> bool {
     match trigger_setting() {
-        TriggerSetting::Off => false,
+        TriggerSetting::Off => crate::settings::follows(DS_TRIGGERS),
         TriggerSetting::ForceOn | TriggerSetting::Test | TriggerSetting::Demo => true,
         TriggerSetting::Auto => {
             #[cfg(windows)]
@@ -4174,6 +4201,11 @@ mod tests {
         assert_eq!(parse_trigger_setting(Some(" true ")), TriggerSetting::ForceOn);
         assert_eq!(parse_trigger_setting(Some("2 ")), TriggerSetting::Test);
         assert_eq!(parse_trigger_setting(Some(" 3 ")), TriggerSetting::Demo);
+        // What F1 gives in play is read back as it was said.
+        for said in [None, Some("0"), Some("1"), Some("2"), Some("3")] {
+            let setting = parse_trigger_setting(said);
+            assert_eq!(super::trigger_setting_of(setting as u32), setting, "{said:?}");
+        }
 
         assert_eq!(parse_dualsense_mode(None), Mode::Auto);
         assert_eq!(parse_dualsense_mode(Some("0 ")), Mode::Off);
