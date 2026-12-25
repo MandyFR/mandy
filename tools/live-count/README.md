@@ -30,9 +30,28 @@ day that total began, are those who were never counted before or only before it.
 
 The sender's address reaches Cloudflare as with any web request. The relay holds it in memory (of an IPv6 one, its first
 64 bits) to refuse floods, for ten minutes, or an hour for a bug report, and two more at most; it writes it nowhere and
-has request logs off. A launcher whose player turned the count off sends nothing.
+has request logs off.
 
 Somebody who wants to can send made-up counts: these are figures to look at, not proof of anything.
+
+### A player who does not want to be counted
+
+Turning the count off, in the launcher's notice or its settings, sends one `POST /v1/refused`:
+
+```json
+{ "refused": true }
+```
+
+It says that somebody refused, and nothing else: no version (its `User-Agent` leaves it out), no day, no name or number.
+After it the launcher tells nothing of this player. One who turns the count on again is told of once too,
+`{ "refused": false }`, so that the refusals less those who came back are the ones that stand. Each is sent once in the
+life of a launcher, whatever the player does with the switch afterwards; one that did not get through is sent again at
+the next start, until the relay answers `{ "counted": true }`. (If that answer alone is lost, the refusal is counted
+twice: nothing here could tell.)
+
+The launchers up to 2.2.1 did not say that a refusal is counted, so who refused in one of them is not told of, then or
+later: the number is that of the refusals since the version that says it. The relay holds a refusal to the same limits
+as a game, counts it under the day in Paris, and keeps the numbers of each day.
 
 ## Bug reports
 
@@ -65,7 +84,8 @@ The relay keeps, for a bug, its title, versions and number, and nothing of the r
 
 - `GET /v1/now`, open to all: `{ "playing": 31, "today": 185, "everyone": 185, "since": "2026-12-25", "days": [...] }`.
 - `GET /v1/counts` and `GET /v1/reports?since=<seconds>`, with `Authorization: Bearer <READ_KEY>`: what is behind the
-  counts, and the last reports read back from Discord. `POST /v1/reports` with `{ "done": "<bug>" }` puts a mark on a bug
+  counts, with the refusals (`"refusals": { "refused": 12, "back": 3, "days": [["2026-12-26", 12, 3]] }`: in all, then
+  refused and back for each of the last sixty days that had any), and the last reports read back from Discord. `POST /v1/reports` with `{ "done": "<bug>" }` puts a mark on a bug
   that was looked into; it goes when the bug is reported again. Without the secret `READ_KEY` (32 characters or more)
   nobody reads them.
 

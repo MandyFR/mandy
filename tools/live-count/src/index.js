@@ -5,6 +5,9 @@
 // counted under now. Nothing tells one player from another: who plays now is the number of messages of the last ten
 // minutes, and a day's players are the messages whose `last` is another day.
 //
+// A player who asks not to be counted is told of once, by `{"refused": true}` and nothing else, and once more if they
+// change their mind (`false`): how many refused, less how many came back, is how many stand by it. Only the team reads it.
+//
 // A sender's address is held in memory for at most ten minutes, to refuse floods, and is never written or logged.
 
 import { MAX_REPORT, Reports, readReport } from './reports.js'
@@ -12,6 +15,7 @@ import { Watch } from './watch.js'
 
 const PLAY = '/v1/play'
 const REPORT = '/v1/report'
+const REFUSED = '/v1/refused'
 /** The team reads the reports back here, with the key `READ_KEY` holds; without that secret the page does not exist. */
 const READ = '/v1/reports'
 /** And, with the same key, what is behind the counts: numbers alone, never an address. */
@@ -35,6 +39,8 @@ const FIRST_REFRESH_MS = 20_000
 const MAX_VERSIONS = 40
 const REST = 'other'
 const KEPT_DAYS = 400
+/** The days given with the counts, at most. */
+const SHOWN_DAYS = 60
 
 const VERSION = /^\d{1,2}\.\d{1,2}\.\d{1,3}$/
 const DAY = /^\d{4}-\d{2}-\d{2}$/
@@ -60,6 +66,26 @@ export function readPlay(text) {
   const last = play.last ?? null
   if (last !== null && (typeof last !== 'string' || !DAY.test(last))) return null
   return { version: play.v, last }
+}
+
+/** Whether the player refused or came back, or null for anything else: a refusal says nothing more, so nothing more is taken. */
+export function readRefused(text) {
+  if (text.length > MAX_BODY) return null
+  let said
+  try {
+    said = JSON.parse(text)
+  } catch {
+    return null
+  }
+  if (typeof said?.refused !== 'boolean' || Object.keys(said).length !== 1) return null
+  return { refused: said.refused }
+}
+
+/** What is sent here, by path: its most bytes, what reads it, and where it goes in the object. */
+const SENT = {
+  [PLAY]: { most: MAX_BODY, read: readPlay, to: 'https://counts/' },
+  [REFUSED]: { most: MAX_BODY, read: readRefused, to: 'https://counts/refused' },
+  [REPORT]: { most: 2 * MAX_REPORT, read: readReport, to: 'https://counts/report' },
 }
 
 /** What `/v1/now` last said, for this long. */
@@ -108,15 +134,15 @@ export default {
       }
       return answer(200, now.body)
     }
-    const report = url.pathname === REPORT
-    if (!report && url.pathname !== PLAY) return answer(404)
+    const sent = SENT[url.pathname]
+    if (!sent) return answer(404)
     if (request.method !== 'POST') return answer(405)
-    const text = await textOf(request, report ? 2 * MAX_REPORT : MAX_BODY)
+    const text = await textOf(request, sent.most)
     if (text === null) return answer(413)
-    const read = report ? readReport(text) : readPlay(text)
+    const read = sent.read(text)
     if (!read) return answer(400)
     const counts = env.COUNTS.get(env.COUNTS.idFromName('all'))
-    return counts.fetch(report ? 'https://counts/report' : 'https://counts/', {
+    return counts.fetch(sent.to, {
       method: 'POST',
       body: JSON.stringify({ ...read, from: householdOf(request.headers.get('cf-connecting-ip') ?? '') }),
     })
@@ -176,6 +202,10 @@ export class Counts {
     this.sql.exec(
       'CREATE TABLE IF NOT EXISTS days (day TEXT, version TEXT, players INTEGER NOT NULL, PRIMARY KEY (day, version)) WITHOUT ROWID',
     )
+    // One row a day, never deleted: their sum is the total.
+    this.sql.exec(
+      'CREATE TABLE IF NOT EXISTS refusals (day TEXT PRIMARY KEY, refused INTEGER NOT NULL, back INTEGER NOT NULL) WITHOUT ROWID',
+    )
     this.sql.exec('CREATE TABLE IF NOT EXISTS kept (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID')
     this.reports = new Reports(
       this.sql,
@@ -223,7 +253,7 @@ export class Counts {
       const { playing, versions } = this.numbers(this.now())
       const since = this.everyoneSince(dayOf(this.now(), this.zone))
       const today = versions.reduce((sum, v) => sum + v.players, 0)
-      const days = this.sql.exec('SELECT day, SUM(players) AS n FROM days GROUP BY day ORDER BY day DESC LIMIT 60').toArray()
+      const days = this.sql.exec('SELECT day, SUM(players) AS n FROM days GROUP BY day ORDER BY day DESC LIMIT ?', SHOWN_DAYS).toArray()
       return answer(200, { playing, today, everyone: Number(this.kept('everyone')), since, days: days.map(d => [d.day, d.n]).reverse() })
     }
     if (url.pathname === '/counted') {
@@ -231,7 +261,8 @@ export class Counts {
       const sent = [...this.senders.by.values()]
       return answer(200, {
         ...this.numbers(at),
-        // Since this window began (ten minutes at most, or less after a start): who sent, as numbers.
+        refusals: this.refusals(),
+        // Since this window began (ten minutes at most, or less after a start): who sent, games and refusals, as numbers.
         window: { seconds: Math.round((at - this.senders.since) / 1000), plays: this.senders.all, senders: sent.length, most: Math.max(0, ...sent) },
         minutes: this.sql.exec('SELECT slot / 6 AS minute, SUM(plays) AS n FROM slots GROUP BY slot / 6 ORDER BY minute').toArray().map(m => m.n),
         looked: JSON.parse(this.kept('looked') ?? 'null'),
@@ -265,6 +296,18 @@ export class Counts {
         console.error(`report: ${error?.name ?? 'error'}`)
         return answer(503)
       }
+    }
+    if (url.pathname === '/refused') {
+      const { refused, from } = await request.json()
+      const at = this.now()
+      if (!this.allowed(from, at)) return answer(429)
+      this.sql.exec(
+        'INSERT INTO refusals VALUES (?, ?, ?) ON CONFLICT (day) DO UPDATE SET refused = refused + excluded.refused, back = back + excluded.back',
+        dayOf(at, this.zone),
+        refused ? 1 : 0,
+        refused ? 0 : 1,
+      )
+      return answer(200, { counted: true })
     }
     const { version, last, from } = await request.json()
     const at = this.now()
@@ -301,6 +344,13 @@ export class Counts {
       day,
       version,
     )
+  }
+
+  /** Who refused to be counted and who came back: in all, and `[day, refused, back]` for each of the last days with any. */
+  refusals() {
+    const all = this.sql.exec('SELECT SUM(refused) AS refused, SUM(back) AS back FROM refusals').toArray()[0]
+    const days = this.sql.exec('SELECT day, refused, back FROM refusals ORDER BY day DESC LIMIT ?', SHOWN_DAYS).toArray()
+    return { refused: all.refused ?? 0, back: all.back ?? 0, days: days.map(d => [d.day, d.refused, d.back]).reverse() }
   }
 
   numbers(at) {
