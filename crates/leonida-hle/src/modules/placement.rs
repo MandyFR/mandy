@@ -461,6 +461,18 @@ fn few_alike(logical: usize, cores: &[(u8, u64)]) -> bool {
     (1..=16).contains(&logical) && !cores.is_empty() && !hybrid(cores)
 }
 
+/// The host's cores of its fastest kind: all of them where they are of one kind. `None` where it does not describe them in
+/// one group.
+pub fn fast_cores() -> Option<usize> {
+    classed_cores().ok().map(|cores| of_the_fastest_kind(&cores))
+}
+
+/// How many of these `cores` (class, processors) are of the fastest class.
+fn of_the_fastest_kind(cores: &[(u8, u64)]) -> usize {
+    let fastest = cores.iter().map(|core| core.0).max();
+    cores.iter().filter(|core| Some(core.0) == fastest).count()
+}
+
 /// The processors a recording thread may run on while it records a phase the frame does not wait for
 /// (`LEONIDA_PHASE_CORES`): those it is bound to ([`bound_to`]) and the efficiency cores ([`wide`]). `None` where
 /// nothing is bound or there are no such cores.
@@ -1167,6 +1179,14 @@ mod tests {
         let mixed: Vec<_> = of(6, 1).into_iter().chain(of(4, 0)).collect();
         assert!(!few_alike(16, &mixed));
         assert!(!few_alike(0, &of(8, 0)) && !few_alike(8, &[]));
+    }
+
+    #[test]
+    fn the_fast_cores_are_those_of_the_fastest_kind() {
+        let of = |cores: usize, class: u8| vec![(class, 0b11u64); cores];
+        assert_eq!(super::of_the_fastest_kind(&of(8, 0)), 8);
+        assert_eq!(super::of_the_fastest_kind(&[of(8, 0), of(6, 1), of(2, 0)].concat()), 6);
+        assert_eq!(super::of_the_fastest_kind(&[]), 0);
     }
 
     /// Only `GenuineIntel` with CPUID's hybrid bit and cores of two classes
