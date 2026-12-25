@@ -109,6 +109,12 @@ static CAMERA_SENS: LazyLock<f32> = LazyLock::new(|| {
         .unwrap_or(DEFAULT_CAMERA_SENS)
 });
 
+/// The angle a count of the mouse turns the camera by with `sensitivity = 1`; none where the mouse does not turn it
+/// itself.
+pub(crate) fn radians_per_count() -> Option<f32> {
+    WANTED.then(|| *CAMERA_SENS)
+}
+
 thread_local! {
     /// Calls of `look_pull` under way on this thread: `(real_ret, block)`.
     static LOOK_CALLS: RefCell<Vec<(u64, u64)>> = const { RefCell::new(Vec::new()) };

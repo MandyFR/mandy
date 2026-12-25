@@ -312,6 +312,7 @@ pub(super) fn of(s: &State, item: Item) -> Option<Choices> {
         | Item::Recommend
         | Item::Restart
         | Item::KeyReset
+        | Item::OtherKeys
         | Item::Compare
         | Item::LookReset
         | Item::Bind(_)

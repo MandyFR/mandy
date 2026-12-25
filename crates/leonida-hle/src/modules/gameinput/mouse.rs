@@ -33,6 +33,8 @@ use super::{
     UP, VIEW, X, Y, KeyState,
 };
 
+pub(crate) mod other_keys;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ControlsMode {
     Auto,

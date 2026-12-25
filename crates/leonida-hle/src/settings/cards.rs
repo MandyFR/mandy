@@ -438,7 +438,7 @@ fn mouse_on(s: &mut State, act: MouseAct, hit: Option<Hit>, spot: Option<Spot>) 
             let item = look::rows(&look::tabs(s)[tab]).get(row).copied();
             // The button of a row that asks for a second press: a click on it is one once the row is picked (so that a
             // double click is not both).
-            if matches!(item, Some(Item::Restart | Item::KeyReset | Item::LookReset))
+            if matches!(item, Some(Item::Restart | Item::KeyReset | Item::LookReset | Item::OtherKeys))
                 && matches!(hit, Some(Hit::Choice { .. }))
                 && was_on == Some(row)
             {
@@ -2228,6 +2228,9 @@ pub(super) mod tests {
         out.push(format("look.key.taken", &[&"F10"]));
         out.push(format("look.key_reset.again", &[&look::confirm_key(s)]));
         out.push(format("look.layout.again", &[&look::confirm_key(s)]));
+        out.push(format("look.other_keys.again", &[&37, &look::confirm_key(s)]));
+        out.push(format("look.other_keys.done", &[&37, &"controls.before-import.ini"]));
+        out.push(format("look.other_keys.none", &[&"bindings.ini"]));
         out.push(format("look.waiting.many", &[&12]));
         out.push(format("menu.note.fixed_by_env", &[&"LEONIDA_FRAME_GENERATION"]));
         out.push(format("recommend.applied", &[&12]));
@@ -2261,6 +2264,32 @@ pub(super) mod tests {
         crate::modules::gameinput::mouse::set_capturing_rebind(false);
     }
 
+    /// The keys of another port's file are told before they are taken: where they are, how many, what this side has none of.
+    #[test]
+    fn keys_found_are_told_before_they_are_taken() {
+        let mut s = state(None);
+        let tab = look::tabs(&s).iter().position(|t| look::rows(t).contains(&Item::OtherKeys)).unwrap();
+        let row = look::rows(&look::tabs(&s)[tab]).iter().position(|i| *i == Item::OtherKeys).unwrap();
+        look::select(&mut s, tab, row);
+        let said = |s: &State| look::view(s).detail.unwrap().status.into_iter().map(|(text, _)| text).collect::<Vec<_>>();
+        assert_eq!(said(&s), Vec::<String>::new());
+        s.menu.look.other_keys = Some(look::found_keys());
+        let format = leonida_core::i18n::format;
+        assert_eq!(
+            said(&s),
+            [
+                format("look.other_keys.found", &[&r"C:\Games\Another port of the game\bindings.ini"]),
+                // The four that move, and the ten an action has by itself in such a file.
+                format("look.other_keys.keys", &[&14]),
+                format(
+                    "look.other_keys.left",
+                    &[&"Sprint, QuickThrow, SwitchShoulder, Dive, VehicleAim, LookUp, LookDown, LookLeft (+2)"],
+                ),
+                format("look.other_keys.unread", &[&1]),
+            ]
+        );
+    }
+
     /// Every heading, name, quiet word and sentence of the menu is whole in every language, none cut to its room, with every
     /// row open and the values that make rows idle: `cargo test -p leonida-hle --lib every_text_is_whole -- --ignored`,
     /// alone (it changes the language).
@@ -2276,6 +2305,7 @@ pub(super) mod tests {
             let mut s = sampled();
             s.live = true;
             look::open_all(&mut s);
+            s.menu.look.other_keys = Some(look::found_keys());
             let scale = scale_at(1920, 1080, 1.0);
             let px = |v: f32| (v * scale).round() as u32;
             let mut fonts = Type::new(font_source());
