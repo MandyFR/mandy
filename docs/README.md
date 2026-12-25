@@ -30,6 +30,7 @@ from source.
 | [pipeline-recipes.md](pipeline-recipes.md) | the shipped pipeline list, the first start, when it runs again, the file's format |
 | [environment-variables.md](environment-variables.md) | every `leonida.exe` subcommand and `LEONIDA_*` variable |
 | [dstorage-submit-benchmark.md](dstorage-submit-benchmark.md) | a DirectStorage submission benchmark |
+| [dot-tracker-submissions.md](dot-tracker-submissions.md) | DOT tracker: written process for port and benchmark submissions, the issue form and the maintainer checks |
 | [where-is-mandy.md](where-is-mandy.md), [where-is-mandy.example.json](where-is-mandy.example.json) | where the launcher finds Mandy when the forge or GitHub is gone: the address book, its places, what to do at each release |
 | [launcher-message.md](launcher-message.md), [launcher-message.example.json](launcher-message.example.json) | the team's message to every player in the launcher: the file, its limits, how to publish one |
 | [mandy-restore.md](mandy-restore.md) | (in French) the features of Mandy's earlier runtime and whether each is back in this version, with measurements |

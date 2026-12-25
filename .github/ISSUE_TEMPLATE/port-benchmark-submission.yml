@@ -1,0 +1,171 @@
+name: Port or benchmark submission
+description: Submit a port or a benchmark run to the DOT tracker with a public source and the measurement fields.
+title: "[Submission]: "
+labels: []
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Submit a port or a benchmark run to the DOT tracker. Complete every required field. All information here is public: do not include game files, executables, captures, shaders, keys, download links to them, or anyone's personal data. This is a written issue submission; no account or web form beyond this issue is required.
+  - type: input
+    id: repository
+    attributes:
+      label: Public repository URL
+      description: "The public repository root for the port. Private repositories, private links and repositories that require credentials are not accepted. Do not include an access token or a link with embedded credentials."
+      placeholder: "https://example.invalid/owner/port"
+    validations:
+      required: true
+  - type: input
+    id: licence
+    attributes:
+      label: Licence
+      description: The licence the port is distributed under, with a public link or SPDX identifier. Do not upload a licence file or binary.
+      placeholder: "SPDX identifier or public licence URL"
+    validations:
+      required: true
+  - type: input
+    id: port
+    attributes:
+      label: Port (`port`)
+      description: "Schema field `port`: the port or target build measured, as plain text (up to 160 characters). A port is not a GPU name or a game version."
+      placeholder: "Synthetic port fixture"
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version (`version`)
+      description: "Schema field `version`: the port's version, build tag or commit identifier used for the run, as plain text (up to 160 characters)."
+      placeholder: "0.0-test-fixture"
+    validations:
+      required: true
+  - type: input
+    id: machine_gpu
+    attributes:
+      label: GPU (`machine.gpu`)
+      description: "Schema field `machine.gpu`: graphics card model that rendered the run, as plain text. Name the model, not only the vendor."
+      placeholder: "Synthetic GPU model (fixture)"
+    validations:
+      required: true
+  - type: input
+    id: machine_cpu
+    attributes:
+      label: CPU (`machine.cpu`)
+      description: "Schema field `machine.cpu`: processor model, specific enough to tell classes or revisions apart, as plain text."
+      placeholder: "Synthetic CPU model (fixture)"
+    validations:
+      required: true
+  - type: input
+    id: machine_ram
+    attributes:
+      label: RAM in GB (`machine.ram`)
+      description: "Schema field `machine.ram`: installed system memory as a JSON number in GB, 1 to 4096 inclusive. Fractions are allowed; write 32 for 32 GB, not '32 GB'."
+      placeholder: "32"
+    validations:
+      required: true
+  - type: input
+    id: machine_driver
+    attributes:
+      label: Graphics driver (`machine.driver`)
+      description: "Schema field `machine.driver`: driver used, including its version and vendor or branch when there is one, as plain text."
+      placeholder: "Synthetic driver 1.2-test"
+    validations:
+      required: true
+  - type: input
+    id: setting_output
+    attributes:
+      label: Output (`setting.output`)
+      description: "Schema field `setting.output`: output resolution or the port's own output label, as plain text."
+      placeholder: "1440p synthetic"
+    validations:
+      required: true
+  - type: input
+    id: setting_upscaler
+    attributes:
+      label: Upscaler (`setting.upscaler`)
+      description: "Schema field `setting.upscaler`: upscaling implementation in use, or the port's explicit disabled value, as plain text."
+      placeholder: "none (synthetic)"
+    validations:
+      required: true
+  - type: input
+    id: setting_upscaler_mode
+    attributes:
+      label: Upscaler mode (`setting.upscaler_mode`)
+      description: "Schema field `setting.upscaler_mode`: selected mode or quality preset as plain text. Record the explicit not-applicable value even when the upscaler is off."
+      placeholder: "not applicable (synthetic)"
+    validations:
+      required: true
+  - type: input
+    id: setting_rt
+    attributes:
+      label: Ray tracing (`setting.rt`)
+      description: "Schema field `setting.rt`: ray-tracing setting as configured (off, on or a named mode), as plain text."
+      placeholder: "Off synthetic"
+    validations:
+      required: true
+  - type: input
+    id: setting_frame_generation
+    attributes:
+      label: Frame generation (`setting.frame_generation`)
+      description: "Schema field `setting.frame_generation`: frame-generation setting as configured (off, on, 2x or a named mode), as plain text. Do not leave this implicit."
+      placeholder: "Off synthetic"
+    validations:
+      required: true
+  - type: input
+    id: scene
+    attributes:
+      label: Scene (`scene`)
+      description: "Schema field `scene`: the repeated scene, area, route or workload label, specific enough to reproduce the run, as plain text."
+      placeholder: "Synthetic test scene"
+    validations:
+      required: true
+  - type: input
+    id: run_length
+    attributes:
+      label: Run length in seconds (`run_length`)
+      description: "Schema field `run_length`: measured duration as a JSON number greater than 0 and no more than 86400 (24 hours). Fractions are allowed; write seconds only, without a unit."
+      placeholder: "120.5"
+    validations:
+      required: true
+  - type: input
+    id: source
+    attributes:
+      label: Public source (`source`)
+      description: "Schema field `source`: an absolute public http(s) link to where the run can be checked, or a chat-bridge reference like bridge:123456 (positive decimal message number, no leading zeros). Private links are not accepted."
+      placeholder: "https://example.invalid/runs/1"
+    validations:
+      required: true
+  - type: input
+    id: date
+    attributes:
+      label: Date (`date`)
+      description: "Schema field `date`: the calendar date the measurement was taken, in YYYY-MM-DD form (a real date)."
+      placeholder: "2036-01-31"
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Additional context (optional)
+      description: Anything else a maintainer should know about the run, such as whether it was cut short by a crash or how the source records the figures. Do not paste game files, captures, logs that quote game content, keys, binaries, personal data, or private messages.
+      placeholder: "Optional notes, metadata only."
+    validations:
+      required: false
+  - type: checkboxes
+    id: declarations
+    attributes:
+      label: Declarations
+      description: Tick every box. A submission with an unticked declaration is not ready for review.
+      options:
+        - label: The repository and source are public and checkable, and the licence is stated above.
+          required: true
+        - label: The values are from a real run I am submitting accurately, not invented or copied from an unrelated run. (Clearly labelled synthetic examples are for demonstrating the form only and will not be admitted as measurements.)
+          required: true
+        - label: I have not included game files, derived game content, executables, binaries, captures, keys, decryption or protection workarounds, download links to such material, or anyone's personal data in this submission or any attachment.
+          required: true
+        - label: I understand a maintainer will check the public source, licence, repository, schema fields and provenance before any figure is added to the tracker, and may refuse or ask for correction.
+          required: true
+  - type: markdown
+    attributes:
+      value: |
+        By submitting, you confirm the material above is metadata and public provenance only. Maintainers record a measurement only after the repository, licence, source, schema fields and absence of game data have been checked. Do not open a pull request that edits the tracker's data file directly; use the written process in `docs/dot-tracker-submissions.md`.
