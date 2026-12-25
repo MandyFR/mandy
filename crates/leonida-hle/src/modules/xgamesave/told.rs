@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use super::Version;
+use super::{Files, Version};
 
 /// How long the title's own thread waits for a save that cannot be read just now, in one call and once a run for each save
 /// (again once it could be read since). It asks for its saves as it starts and in its menus, and what it is not shown it
@@ -26,25 +26,20 @@ pub(super) struct Known {
     pub is_late: bool,
     /// When it asked last, it was told that there is nothing, or nothing that can be read.
     pub is_hidden: bool,
-    /// The folders that may go: of its own versions that a later one took the place of, and of what is set aside already;
-    /// another program held them.
-    pub replaced: BTreeSet<PathBuf>,
-    /// Those that are not its own and could not be set aside, whatever their name.
-    pub others: BTreeSet<PathBuf>,
+    /// The folders that may go as long as they hold nothing but these files: of its own versions that a later one took the
+    /// place of, and of what is set aside already; another program held them.
+    pub replaced: BTreeMap<PathBuf, Files>,
 }
 
 impl Known {
-    /// Whether `version` is the title's own (the one before the newest is, whatever became of that one), and it has it in
-    /// mind: what it saves takes its place.
+    /// Whether `version` is the title's own (or the one before it, where its own is damaged), and it has it in mind: what it
+    /// saves takes its place.
     pub fn goes_on_from(&self, version: &Version) -> bool {
-        let is_own = version.is_kept || self.own.as_ref().is_some_and(|own| own.is(version));
-        is_own && !self.is_hidden && !self.is_late
+        self.has(version) && !self.is_hidden && !self.is_late
     }
 
-    /// Whether what is in the version folder `dir` is not needed any more once there is another save: `is_kept`, by its name
-    /// it is the one before the newest.
-    pub fn was_own(&self, dir: &Path, is_kept: bool) -> bool {
-        self.replaced.contains(dir) || (is_kept && !self.others.contains(dir))
+    fn has(&self, version: &Version) -> bool {
+        self.own.as_ref().is_some_and(|own| own.is(version) || version.next == Some(own.id()))
     }
 }
 
@@ -91,13 +86,12 @@ impl Told {
 
     /// The title is shown that `dir` holds `version`, or has read it.
     pub fn shown(&mut self, dir: &Path, version: &Version, has_read: bool) {
-        let is_first = self.of(dir).is_none();
+        let is_expected = self.of(dir).is_none_or(|known| known.has(version));
         let known = self.containers.entry(dir.to_owned()).or_default();
         known.is_hidden = false;
         // One that is shown beside its own is not what its game goes on from; one that it reads is.
         if known.own.as_ref().is_none_or(|own| has_read && !own.is(version)) {
-            // (The one before the newest is its own game's.)
-            (known.own, known.is_late) = (Some(version.clone()), !is_first && !version.is_kept);
+            (known.own, known.is_late) = (Some(version.clone()), !is_expected);
         }
     }
 
@@ -201,8 +195,13 @@ fn what_its_game_goes_on_from_is_the_titles_own_and_what_came_since_is_late() {
     told.deleted(&b);
     told.shown(&b, &version(4), true);
     assert_eq!(own(&told, &b), Some((Some(4), true, false)), "somebody put it back");
-    told.shown(&b, &Version { is_kept: true, ..version(3) }, true);
+    let before = |number, of| Version { next: Some(version(of).id()), ..version(number) };
+    told.wrote(&b, Known { own: Some(version(4)), ..Known::default() });
+    told.shown(&b, &before(3, 4), true);
     assert_eq!(own(&told, &b), Some((Some(3), false, false)), "the newest was damaged: the one before it is its own too");
+    told.wrote(&b, Known { own: Some(version(4)), ..Known::default() });
+    told.shown(&b, &before(3, 5), true);
+    assert_eq!(own(&told, &b), Some((Some(3), true, false)), "another PC's one before");
     // Asked for by its name and not there, then made.
     let alone = PathBuf::from("other").join("a");
     told.nothing(&alone);
