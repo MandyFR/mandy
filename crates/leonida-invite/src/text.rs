@@ -65,7 +65,8 @@ pub fn split(text: &str) -> (String, Found) {
         if (alone || word.contains(between))
             && let Some((code, secret)) = letters(word).as_deref().and_then(code_and_secret)
         {
-            return (text.replacen(word, &code, 1), Found::Whole(secret));
+            // (Wherever it stands: a longer word before it may have it whole, secret and all.)
+            return (text.replace(word, &code), Found::Whole(secret));
         }
     }
     // The same in several words, as it was read out; behind the address of a relay or not.
@@ -201,6 +202,19 @@ mod tests {
                 split(&whole("K7M-9P2", &s)),
                 ("K7M-9P2".to_owned(), Found::Whole(s))
             );
+        }
+    }
+
+    /// The first place that has the letters may be inside a longer word: what is left must have the secret nowhere.
+    #[test]
+    fn the_secret_stays_in_no_word_around_the_invitation() {
+        for (text, to) in [
+            ("re:K7M-9P2-4HTQ-XB7P_tail K7M-9P2-4HTQ-XB7P", "re:K7M-9P2_tail K7M-9P2"),
+            ("K7M-9P2-4HTQ-XB7P, re:K7M-9P2-4HTQ-XB7P", "K7M-9P2, re:K7M-9P2"),
+            ("Viens !\t **K7M-9P2-4HTQ-XB7P**.", "Viens !\t **K7M-9P2**."),
+        ] {
+            assert_eq!(split(text), (to.to_owned(), Found::Whole(secret())), "{text}");
+            assert!(!to.contains("4HTQ"));
         }
     }
 }
