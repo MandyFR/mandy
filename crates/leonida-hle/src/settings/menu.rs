@@ -871,6 +871,7 @@ pub(super) fn change_all(s: &mut State, to: &[(usize, Pick)]) {
             }
             When::Start(why) => format!("at the next start ({why})"),
         };
+        leonida_gpu::outside::note(format!("a setting changed: {}", def.key));
         println!(
             "settings       menu: {} {} -> {}, {when}; {saved}",
             def.key,

@@ -81,6 +81,11 @@ pub(crate) fn claim(what: &str) {
     if turn != Turn::Again && let Some(note) = NOTE.get() {
         note(what);
     }
+    // What is known without the driver, before anybody asks it: a report stood there for good, with the lists the card had
+    // still to run, one of which it stood in, not said yet.
+    if turn == Turn::First && crate::host::removal::known() {
+        crate::host::removal::say_first();
+    }
 }
 
 /// [`claim`], for the thread that writes the report from here on. One that fails again in it ends the run: the cause is

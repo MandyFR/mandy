@@ -40,6 +40,8 @@ fn host_gpu_failed(what: &str) -> ! {
     leonida_loader::log_crash(&format!("leonida: host GPU failure: {what}"));
     // The pipelines noted in the last seconds, for the next run (Mandy's).
     leonida_gpu::pipeline::known::flush_on_gpu_failure();
+    // What Windows' own log says of the card is written, and read by a thread of its own, a moment after the loss.
+    leonida_gpu::outside::windows_log_said(std::time::Duration::from_millis(3000));
     const DXGI_ERROR_DEVICE_REMOVED: u32 = 0x887A_0005;
     // SAFETY: ends our own process.
     unsafe { TerminateProcess(GetCurrentProcess(), DXGI_ERROR_DEVICE_REMOVED) };
