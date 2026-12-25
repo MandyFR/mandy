@@ -14,10 +14,14 @@
 //! behind an address the card would read (tables of views, constants, arguments) is read when the call is carried out, a
 //! few milliseconds later than before and still long before the card would: the console reads it later than both.
 //!
-//! **The order.** With one carrier, the default, the lists are carried out one after the other as the title recorded them,
-//! so that whatever a list leaves for the next one stands as it did. With `LEONIDA_LISTS_NOTED_THREADS` at 2 or more,
-//! lists are carried out side by side; the one thing known to go by their order, the pass over the view heap's buffers,
-//! then goes by their numbers (`crate::phaseorder::Task::list`).
+//! **The order.** The lists of one recording of a phase are a row: they are carried out one after the other as the title
+//! recorded them, so that whatever a list leaves for the next one stands as it did. Rows are carried out side by side, by
+//! a carrier for each phase that is noted, as the title records those phases side by side. With more carriers than phases
+//! (`LEONIDA_LISTS_NOTED_THREADS`) the lists of a row are carried out side by side too; the one thing known to go by their
+//! order, the pass over the view heap's buffers, then goes by their numbers (`crate::phaseorder::Task::list`).
+//!
+//! **Which phases.** The lighting; with `LEONIDA_LISTS_NOTED_MORE` (off by default) the two longest after it as well, which
+//! the frame waits for once the lighting's thread is free.
 //!
 //! **What waits.**
 //! - A submission waits until the calls on its lists are carried out ([`done_all`]).
@@ -53,44 +57,62 @@ pub(super) use calls::{LIST_FUNCTIONS, NEWER_LIST_FUNCTIONS};
 pub(crate) use ends::{Place, make_room, puts_off};
 
 static NOTED: crate::turns::Switch = crate::turns::Switch::on_where("LEONIDA_LISTS_NOTED", &rule::ROOM);
+/// The [`NEXT`] too.
+static MORE: crate::turns::Switch = crate::turns::Switch::off_by_default("LEONIDA_LISTS_NOTED_MORE");
 /// The lists of a submission that owe nothing go to the card while the others are waited for.
 static READY_FIRST: crate::turns::Switch = crate::turns::Switch::off_by_default("LEONIDA_LISTS_NOTED_READY_FIRST");
 
 /// The title's lighting.
 const LIGHTING: u32 = 1;
-
-/// A phase whose lists are noted counts as this long at least where the longest go first
-/// (`LEONIDA_PHASES_LONG_FIRST`): the title's thread is through it in a few milliseconds, and the frame still waits for it.
-pub const COUNTS_AS_US: u32 = 25_000;
+/// The longest phases after it, some 15 ms each where the lighting takes 28 (driving, RTX 4070 Laptop).
+const NEXT: [u32; 2] = [11, 69];
 
 /// Whether lists are noted in this run, or can be at another turn.
 pub fn on() -> bool {
     NOTED.ever_on()
 }
 
-/// Whether lists can be noted in this run, and the phases whose lists are: `LEONIDA_LISTS_NOTED_PHASES`, numbers between
-/// commas, the lighting unless it says so.
-fn phases() -> &'static [u32] {
-    static PHASES: OnceLock<Vec<u32>> = OnceLock::new();
+/// The phases whose lists are noted.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Phases {
+    /// `LEONIDA_LISTS_NOTED_PHASES`, numbers between commas: the lighting unless it says so.
+    first: Vec<u32>,
+    /// The [`NEXT`] that are not among them, with [`MORE`].
+    more: Vec<u32>,
+}
+
+impl Phases {
+    fn count(&self) -> usize {
+        self.first.len() + self.more.len()
+    }
+}
+
+/// Those of this run; none: no list is noted.
+fn phases() -> &'static Phases {
+    static PHASES: OnceLock<Phases> = OnceLock::new();
     PHASES.get_or_init(|| {
         if !on() {
-            return Vec::new();
+            return Phases::default();
         }
         if crate::deferrec::on() || std::env::var("LEONIDA_PHASE_SPLIT").is_ok_and(|v| !matches!(v.trim(), "" | "0")) {
             tracing::warn!("LEONIDA_LISTS_NOTED: not with LEONIDA_DEFERRED_RECORD or LEONIDA_PHASE_SPLIT; no list is noted");
-            return Vec::new();
+            return Phases::default();
         }
-        let phases = phases_of(std::env::var("LEONIDA_LISTS_NOTED_PHASES").ok().as_deref());
-        let threads = carriers::count();
+        let first = phases_of(std::env::var("LEONIDA_LISTS_NOTED_PHASES").ok().as_deref());
+        let more = NEXT.iter().filter(|id| MORE.ever_on() && !first.contains(id)).copied().collect();
+        let phases = Phases { first, more };
+        let threads = carriers::start(phases.count());
         if threads == 0 {
             tracing::warn!("LEONIDA_LISTS_NOTED: no thread to carry the calls out; no list is noted");
-            return Vec::new();
+            return Phases::default();
         }
         tracing::info!(
             threads,
-            "command lists: the title's calls on the lists of phases {phases:?} are noted and carried out by threads of ours{} \
-             (LEONIDA_LISTS_NOTED)",
-            if threads == 1 { ", one list after the other in the title's order" } else { ", several lists at once" }
+            "command lists: the title's calls on the lists of phases {:?} are noted and carried out by threads of ours{} \
+             (LEONIDA_LISTS_NOTED; of phases {:?} too: LEONIDA_LISTS_NOTED_MORE)",
+            phases.first,
+            if carriers::side_by_side() { ", several lists at once" } else { ", each phase's one after the other in the title's order" },
+            phases.more,
         );
         phases
     })
@@ -109,32 +131,57 @@ fn phases_of(value: Option<&str>) -> Vec<u32> {
     }
 }
 
+/// What a thread that records a noted phase resets lists for.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+struct Here {
+    /// The number of the next list in the phase, from 1. 0: the lists this thread resets are not noted.
+    list: u32,
+    phase: u32,
+    /// Tells this recording of the phase from every other ([`Row`]).
+    row: u32,
+}
+
+/// The lists that are carried out one after the other, as they were noted: those of one recording of a phase, by the number
+/// of the recording; or one list, where they are carried out side by side. 0: no list's.
+type Row = u32;
+
+/// The next row's number.
+fn a_row() -> Row {
+    static ROWS: AtomicU32 = AtomicU32::new(0);
+    ROWS.fetch_add(1, Ordering::Relaxed) % (u32::MAX - 1) + 1
+}
+
 thread_local! {
-    /// The lists this thread resets are noted, the next one with this number in its phase (0: they are not).
-    static HERE: Cell<u32> = const { Cell::new(0) };
+    static HERE: Cell<Here> = const { Cell::new(Here { list: 0, phase: 0, row: 0 }) };
     /// The notes this thread carries out now.
     static CARRIED: Cell<*const Notes> = const { Cell::new(std::ptr::null()) };
 }
 
 /// The title's thread records a phase, until this is dropped.
 pub struct Phase {
-    before: u32,
+    before: Here,
+    phase: u32,
     began: Instant,
 }
 
 /// This thread begins to record phase `id`: whether the lists it resets are noted goes with it. `None`: they are not.
 pub fn phase(id: u32) -> Option<Phase> {
-    if !phases().contains(&id) || !NOTED.on() {
-        return None;
-    }
-    Some(Phase { before: HERE.replace(1), began: Instant::now() })
+    let phases = phases();
+    let noted = NOTED.on() && (phases.first.contains(&id) || phases.more.contains(&id) && MORE.on());
+    noted.then(|| Phase { before: HERE.replace(Here { list: 1, phase: id, row: a_row() }), phase: id, began: Instant::now() })
 }
 
 impl Phase {
     /// Whether the phase's lists asked for the pass over the view heap's buffers, the last time any was carried out: the
     /// thread that notes them cannot tell (`crate::phaseorder::Recording::noted`).
     pub fn asks(&self) -> bool {
-        ASKS.load(Ordering::Relaxed)
+        asks_of(self.phase).load(Ordering::Relaxed)
+    }
+
+    /// What the phase counts as where the longest go first (`LEONIDA_PHASES_LONG_FIRST`), its thread `us` in it: the thread
+    /// is through it in a few milliseconds, and the frame still waits for it.
+    pub fn counts_as(&self, us: u32) -> u32 {
+        us.max(if self.phase == LIGHTING { 25_000 } else { 12_000 })
     }
 }
 
@@ -145,8 +192,11 @@ impl Drop for Phase {
     }
 }
 
-/// [`Phase::asks`].
-static ASKS: AtomicBool = AtomicBool::new(false);
+/// [`Phase::asks`], by the phase's number (those past the last share one).
+fn asks_of(phase: u32) -> &'static AtomicBool {
+    static ASKS: [AtomicBool; 128] = [const { AtomicBool::new(false) }; 128];
+    &ASKS[phase.min(127) as usize]
+}
 
 // ---- what a call reads of the thread that makes it ----
 
@@ -159,15 +209,17 @@ struct Around {
     what: Option<&'static str>,
     /// The processor's floating-point mode, without its sticky flags.
     float: u32,
+    /// The phase, by its number.
+    phase: u32,
 }
 
 impl Around {
-    /// This thread's, for the phase's list `n` (from 1).
-    fn here(n: u32) -> Self {
+    /// This thread's, for the phase's next list.
+    fn here(here: Here) -> Self {
         let what = crate::cardzones::title_records(None);
         crate::cardzones::title_records(what);
-        let task = crate::phaseorder::here().map(|task| if carriers::count() > 1 { task.list(n) } else { task.elsewhere() });
-        Around { task, what, float: float_mode() }
+        let task = crate::phaseorder::here().map(|task| if carriers::side_by_side() { task.list(here.list) } else { task.elsewhere() });
+        Around { task, what, float: float_mode(), phase: here.phase }
     }
 }
 
@@ -198,6 +250,7 @@ impl Carrying {
             task: crate::phaseorder::records(its.task),
             what: crate::cardzones::title_records(its.what),
             float: float_mode(),
+            phase: its.phase,
         };
         if its.float != 0 && its.float != around.float {
             set_float_mode(its.float);
@@ -263,8 +316,11 @@ pub(super) struct Notes {
     lock: Mutex<()>,
     rung: Condvar,
     around: Cell<Around>,
+    /// The [`Row`] the list is in now.
+    row: AtomicU32,
     /// The title's list.
     list: AtomicUsize,
+    carriers: &'static carriers::Carriers,
 }
 
 // SAFETY: the cells of `title` and the tape's writer are the title thread's that records the list, one at a time by the
@@ -285,7 +341,7 @@ fn of<'a>(this: This) -> Option<&'a Arc<Notes>> {
 
 /// For a new list: its notes, where lists can be noted in this run.
 pub(super) fn made() -> Option<Arc<Notes>> {
-    (!phases().is_empty()).then(|| Arc::new(Notes::new()))
+    (phases().count() != 0).then(|| Arc::new(Notes::new()))
 }
 
 /// The list these notes are for is made, at the address it stays at.
@@ -372,6 +428,10 @@ fn end_waits() {
 
 impl Notes {
     fn new() -> Self {
+        Notes::carried_by(&carriers::OURS)
+    }
+
+    fn carried_by(carriers: &'static carriers::Carriers) -> Self {
         Notes {
             tape: Tape::new(),
             title: Title { open: Cell::new(false), works: Cell::new(0) },
@@ -381,16 +441,19 @@ impl Notes {
             lock: Mutex::new(()),
             rung: Condvar::new(),
             around: Cell::new(Around::default()),
+            row: AtomicU32::new(0),
             list: AtomicUsize::new(0),
+            carriers,
         }
     }
 
     /// The title resets the list in a phase whose lists are noted: from here on its calls are. Everything noted before was
     /// carried out.
-    fn begin(self: &Arc<Self>, n: u32) {
+    fn begin(self: &Arc<Self>, here: Here) {
         self.hold();
         self.tape.begin();
-        self.around.set(Around::here(n));
+        self.around.set(Around::here(here));
+        self.row.store(if self.carriers.side_by_side() { a_row() } else { here.row }, Ordering::Relaxed);
         self.let_go();
         self.title.works.set(0);
         self.title.open.set(true);
@@ -447,7 +510,7 @@ impl Notes {
             std::thread::yield_now();
         }
         if self.turn.load(Ordering::SeqCst) == FREE {
-            carriers::ask(self);
+            self.carriers.ask(self);
         }
     }
 
@@ -517,7 +580,7 @@ impl Notes {
     /// Until every call noted by now is carried out. By this thread where the lists may be carried out side by side and no
     /// other is at this one; else by the carrier, in its order.
     fn finish(self: &Arc<Self>) {
-        self.finish_by(carriers::count() > 1);
+        self.finish_by(self.carriers.side_by_side());
     }
 
     /// [`Notes::finish`], `side_by_side` or not.
@@ -572,7 +635,7 @@ impl Notes {
     /// whose turn it is.
     fn over(&self) {
         if crate::phaseorder::asked(crate::phaseorder::here()) {
-            ASKS.store(true, Ordering::Relaxed);
+            asks_of(self.around.get().phase).store(true, Ordering::Relaxed);
         }
         live::end(self);
     }

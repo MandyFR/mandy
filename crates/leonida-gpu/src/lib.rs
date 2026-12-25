@@ -319,6 +319,6 @@ mod texture_first_use;
 pub mod turns;
 /// The title's calls noted on a list and carried out by another thread (`crate::list`'s notes).
 pub mod notes {
-    pub use crate::list::notes::{COUNTS_AS_US, Phase, on, phase, rule};
+    pub use crate::list::notes::{Phase, on, phase, rule};
 }
 pub mod hud_layout;

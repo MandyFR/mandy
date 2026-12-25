@@ -11,7 +11,7 @@ use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 
 use super::super::{self as list, Barrier, CopyLocation, Rect, state};
 use super::tape::{all, one, read, read_long};
-use super::{HERE, Notes, of};
+use super::{HERE, Here, Notes, of};
 use crate::descriptor::RtvRecord;
 use crate::draw::{IndexView, TARGETS_MOST, VertexView};
 use crate::object::{E_INVALIDARG, HRESULT, S_OK, Table, This};
@@ -506,15 +506,15 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     };
     // (A recording that was never submitted: what it still owes is carried out before it goes.)
     super::settle(this);
-    let n = HERE.get();
-    if n == 0 {
+    let here = HERE.get();
+    if here.list == 0 {
         notes.leave();
         heard!(reset, pipeline);
         return list::reset(this, allocator, pipeline);
     }
-    HERE.set(n.saturating_add(1));
+    HERE.set(Here { list: here.list.saturating_add(1), ..here });
     list::empty(this);
-    notes.begin(n);
+    notes.begin(here);
     notes.tape.write(play, pipeline);
     S_OK
 }
