@@ -485,6 +485,12 @@ fn a_title_that_knows_a_part_of_two_versions_saves_all_or_nothing() {
     assert_eq!((look(&["b"]), save_blobs(&saves, &[("a", Some("two"))], NOW)), (Ok(1), NO_ACCESS));
     assert_eq!((look(&["a"]), save_blobs(&saves, &[("a", Some("two"))], NOW)), (Ok(1), S_OK));
     assert_eq!(blobs_of(&saves), ["a: two", "b: theirs", "c: theirs"]);
+    // All that this one has is the blob that it reads: what it knew of the other is in the version set aside.
+    begin();
+    theirs(24, &[("a", "theirs")]);
+    let aside = saves.aside().len();
+    assert_eq!((look(&["a"]), save_blobs(&saves, &[("a", Some("two"))], NOW)), (Ok(1), S_OK));
+    assert_eq!((blobs_of(&saves), saves.aside().len()), (vec!["a: two".to_owned()], aside + 1));
     // The rest is the same in both.
     begin();
     theirs(29, &[("a", "theirs"), ("b", "one")]);

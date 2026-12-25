@@ -24,8 +24,10 @@
 //!   title read or wrote them: they are kept in memory for that ([`Version::data`]), whatever has become of the files. Those
 //!   that it was only told of are read, as long as their file is as it was then. Never those of another version, be it the
 //!   one before; where neither can be had, or the title knows a part of two versions, the update is refused
-//!   ([`Update::ground`]). A title that never asked goes on from
-//!   what is there. No two versions share a file: what another program writes into one stays in it.
+//!   ([`Update::ground`]). A blob that the title knows from before and that its own version has not at all is no such part:
+//!   it is not in the next save either (the version it is in is set aside, and the title writes all of its blobs at every
+//!   save). A title that never asked goes on from what is there. No two versions share a file: what another program writes
+//!   into one stays in it.
 //! - *Putting away* ([`Update::put_away`]). Then the title's own becomes `v<N>.old-<which took its place>`, which only the
 //!   next save removes: it is the save where the new one is damaged after all. Everything else goes to `saves-set-aside` as it
 //!   is, and so does the title's own where it was told, the last time it asked, that there is none; the player is told. What
@@ -2645,11 +2647,12 @@ fn read_for(
     };
     let blob = |name: String| version.data.get(&name).map(|data| data.to_vec()).map(|data| (name, data)).ok_or(BLOB_NOT_FOUND);
     let blobs: Result<Vec<_>, HRESULT> = names.into_iter().map(blob).collect();
-    if version.data.len() < version.blobs.len() {
+    let is_given = blobs.as_ref().is_ok_and(|blobs| !blobs.is_empty() && takes(blobs));
+    if is_given && version.data.len() < version.blobs.len() {
         let (asked, of) = (version.data.len(), version.blobs.len());
         tracing::info!(container = %c.name, asked, of, "game save: the game read a part");
     }
-    Told::now().shown(&c.dir, &version, blobs.as_ref().is_ok_and(|blobs| !blobs.is_empty() && takes(blobs)));
+    Told::now().shown(&c.dir, &version, is_given);
     blobs
 }
 
