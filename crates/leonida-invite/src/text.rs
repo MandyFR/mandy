@@ -61,12 +61,25 @@ pub fn split(text: &str) -> (String, Found) {
     }
     // A room: one word of a longer text, with its dashes; alone they may be missing.
     let alone = !text.contains(char::is_whitespace);
-    for word in text.split_whitespace().map(|w| w.trim_matches(not_ours)) {
-        if (alone || word.contains(between))
-            && let Some((code, secret)) = letters(word).as_deref().and_then(code_and_secret)
-        {
-            // (Wherever it stands: a longer word before it may have it whole, secret and all.)
-            return (text.replace(word, &code), Found::Whole(secret));
+    let whole = |text: &str| {
+        text.split_whitespace()
+            .map(|w| w.trim_matches(not_ours))
+            .filter(|word| alone || word.contains(between))
+            .find_map(|word| {
+                let (code, secret) = letters(word).as_deref().and_then(code_and_secret)?;
+                Some((word.to_owned(), code, secret))
+            })
+    };
+    if let Some((mut word, mut code, secret)) = whole(text) {
+        // Wherever it stands, inside a longer word too, then each other word that is an invitation (the same one, written
+        // another way). The text gets shorter each round.
+        let mut to = text.to_owned();
+        loop {
+            to = to.replace(&word, &code);
+            match whole(&to) {
+                Some(next) => (word, code, _) = next,
+                None => return (to, Found::Whole(secret)),
+            }
         }
     }
     // The same in several words, as it was read out; behind the address of a relay or not.
@@ -212,6 +225,8 @@ mod tests {
             ("re:K7M-9P2-4HTQ-XB7P_tail K7M-9P2-4HTQ-XB7P", "re:K7M-9P2_tail K7M-9P2"),
             ("K7M-9P2-4HTQ-XB7P, re:K7M-9P2-4HTQ-XB7P", "K7M-9P2, re:K7M-9P2"),
             ("Viens !\t **K7M-9P2-4HTQ-XB7P**.", "Viens !\t **K7M-9P2**."),
+            ("K7M-9P2-4HTQ-XB7P k7m-9p2-4htq-xb7p", "K7M-9P2 K7M-9P2"),
+            ("k7m-9p2-4htq-xb7p, K7M-9P2-4HTQXB7P !", "K7M-9P2, K7M-9P2 !"),
         ] {
             assert_eq!(split(text), (to.to_owned(), Found::Whole(secret())), "{text}");
             assert!(!to.contains("4HTQ"));

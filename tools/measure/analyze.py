@@ -118,20 +118,30 @@ def _hostname() -> str | None:
 # that starts with "-" or "--" and holds no "/" or "\", so a folder named "-b" inside a path does not end it.
 _PATH_END = r"""(?:[^"'\r\n](?!\s+--?[A-Za-z][^\s\\/=]*(?:[\s=]|$)))*[^"'\r\n]?"""
 # Candidate IPv6 literals (optionally bracketed and with a zone id); ipaddress
-# validates each candidate so version strings, hashes and words stay untouched.
-_IPV6_CANDIDATE_RE = re.compile(r"\[?[0-9A-Fa-f:.]{2,}(?:%[A-Za-z0-9._-]+)?\]?")
+# validates each. Never begun inside a word nor ended in one: "std::vector" has
+# "d::" in it, a valid address.
+_IPV6_CANDIDATE_RE = re.compile(r"(?<![\w.%])\[?[0-9A-Fa-f:.]{2,}(?:%[A-Za-z0-9._-]+)?\]?(?!\w)")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$", re.IGNORECASE)
 
 
 def _redact_ipv6(text: str) -> str:
     def replace(match: re.Match[str]) -> str:
         literal = match.group(0)
-        candidate = literal.strip("[]").split("%", 1)[0]
-        try:
-            ipaddress.IPv6Address(candidate)
-        except ValueError:
-            return literal
-        return "<IP>"
+        address, _, zone = literal.strip("[]").partition("%")
+        # Punctuation beside an address ("ip:2001:db8::1", "2001:db8::1.") is no part of it.
+        for lead in ("", ":"):
+            for tail in ("",) if zone else ("", ".", ":", ":.", ".:"):
+                if not (address.startswith(lead) and address.endswith(tail)):
+                    continue
+                candidate = address[len(lead):len(address) - len(tail)]
+                if not re.search(r"[0-9A-Fa-f]", candidate):
+                    continue
+                try:
+                    ipaddress.IPv6Address(candidate)
+                except ValueError:
+                    continue
+                return f"{lead}<IP>{tail}"
+        return literal
 
     return _IPV6_CANDIDATE_RE.sub(replace, text)
 

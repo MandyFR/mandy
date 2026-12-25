@@ -483,6 +483,24 @@ class AnalyzeTests(unittest.TestCase):
         for leak in ("Alice", "secret.ini", "private", "2001:db8", "C:\\\\", "D:\\\\"):
             self.assertNotIn(leak, text)
 
+    def test_ipv6_is_found_beside_punctuation_and_words_are_left_alone(self):
+        for text, clean in {
+            "peer 2001:db8::1.": "peer <IP>.",
+            "ip:2001:db8::1": "ip:<IP>",
+            "addr=2001:db8::1:": "addr=<IP>:",
+            "[2001:db8::1]:7788": "<IP>:7788",
+            "fe80::1%eth0 up": "<IP> up",
+            "(2001:db8:0:0:0:0:0:1)": "(<IP>)",
+            "::1": "<IP>",
+            "::ffff:192.168.1.5": "<IP>",
+        }.items():
+            self.assertEqual(analyze._redact_ipv6(text), clean, text)
+        for text in (
+            "std::vector", "leonida_gpu::overlay::oncard", "a :: b", "05:38:17", "v2.9.0.0",
+            "32.0.16.2140", "mods::fade", "10:20", "::", "deadbeef",
+        ):
+            self.assertEqual(analyze._redact_ipv6(text), text)
+
     def test_sha256_keys_only_exempt_64_hex_digests(self):
         # Any env key ending _sha256 must not become a bypass for paths or IPv6;
         # only an actual 64-hex-character digest survives verbatim.
