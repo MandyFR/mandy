@@ -8,11 +8,15 @@
 //! So on a PC that lost its card in one of the last runs ([`crate::lostbefore`]) the card itself writes a number as it
 //! begins each of the title's lists and another once all of the list's work is done. The memory is ours, lent to the
 //! device, and is still there when the device is not. The report then says of each list whether the card had begun it and
-//! whether it had finished it: it stood in one that it had begun and not finished. (Half of those lists bind nothing, the
-//! largest 145 to 298 programs: where it is that one, a run with `LEONIDA_D3D12_DRED=1` is the next step.)
+//! whether it had finished it: it stood in one that it had begun and not finished. Half of those lists bind nothing, the
+//! largest 145 to 298 programs, so of that one the report also says the program the card went on with last: a third number,
+//! written as each of the title's programs is bound, and at the layer's ray-tracing builds. The card's front end writes it
+//! and stops at the first wait for the work before it: the program named is the one that stands, or one of the few that ran
+//! beside it.
 //!
-//! Two writes a list. On any other PC nothing is written and nothing is asked but whether that is so. The layer's own
-//! lists (uploads, copies between card copies) have no mark.
+//! Two writes a list and one a program bound. On any other PC nothing is written and nothing is asked but whether that is
+//! so. The layer's own lists (uploads, copies between card copies) have no mark. `LEONIDA_CARD_MARKS=1` marks on any PC, so
+//! that a first loss is told as well as a second one; `0` on none.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -22,9 +26,14 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 use windows::core::Interface;
 
-/// The memory of the marks: two numbers a list.
-const BYTES: usize = 64 << 10;
-const LISTS: usize = BYTES / 8;
+/// The memory of the marks: four numbers a list, the last not used.
+const BYTES: usize = 128 << 10;
+const LISTS: usize = BYTES / MARK as usize;
+const MARK: u64 = 16;
+/// A list's numbers: written as it begins, once it is done, and as it goes on with a program (0: with none yet).
+const BEGUN: usize = 0;
+const ENDED: usize = 1;
+const PROGRAM: usize = 2;
 
 /// How the card stood to a list at the last look.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,6 +52,32 @@ impl Stood {
             Stood::Done => "finished by the card, ",
         }
     }
+
+    /// The same, with the program the card went on with last (`program`, as [`number_of`] gives it) where it stood in the
+    /// list.
+    fn said(self, program: u32) -> String {
+        match (self, program) {
+            (Stood::In, 0) => format!("{}none of its programs begun, ", self.words()),
+            (Stood::In, RT_BUILDS) => format!("{}the last it went on with: the layer's ray-tracing builds, ", self.words()),
+            (Stood::In, _) => format!("{}the last program it went on with: {program:08x}..., ", self.words()),
+            _ => self.words().to_owned(),
+        }
+    }
+}
+
+/// What the layer's own ray-tracing builds are called where a list binds them.
+pub(crate) const RT_BUILDS_NAME: &str = "[layer: host ray-tracing builds]";
+/// Their number: no title program's (the least is 16).
+const RT_BUILDS: u32 = 1;
+
+/// The number of a program by the name the report gives it (`[compute 0123456789abcdef]`, `[mesh ..., pixel ...]`): the first
+/// eight digits of its last shader's hash, so that the number alone finds it among the list's.
+fn number_of(name: &str) -> u32 {
+    if name == RT_BUILDS_NAME {
+        return RT_BUILDS;
+    }
+    let last = name.trim_end_matches(']').rsplit(' ').next().unwrap_or_default();
+    last.get(..8).and_then(|digits| u32::from_str_radix(digits, 16).ok()).unwrap_or(0).max(16)
 }
 
 struct Marks {
@@ -103,9 +138,10 @@ impl Marks {
         }
     }
 
-    fn word(&self, place: usize, end: bool) -> &AtomicU32 {
+    /// The number `which` ([`BEGUN`], [`ENDED`], [`PROGRAM`]) of the list at `place`.
+    fn word(&self, place: usize, which: usize) -> &AtomicU32 {
         // SAFETY: inside the memory: `place` is below `LISTS`.
-        unsafe { &*self.words.add(2 * place + usize::from(end)) }
+        unsafe { &*self.words.add(MARK as usize / 4 * place + which) }
     }
 
     /// Whether the device takes the marks in `list`.
@@ -124,7 +160,7 @@ impl Marks {
         }
         // (0 is what a word holds before the card ever wrote it.)
         *number = self.number.fetch_add(1, Relaxed).wrapping_add(1).max(1);
-        Some((self.gpu + 8 * *place as u64, *number))
+        Some((self.gpu + MARK * *place as u64, *number))
     }
 
     fn of(&self, address: usize) -> Option<(usize, u32)> {
@@ -139,36 +175,44 @@ impl Marks {
         }
     }
 
-    fn stood(&self, list: &ID3D12GraphicsCommandList7) -> Option<Stood> {
+    /// How the card stood to `list`, and the number of the program it went on with last.
+    fn stood(&self, list: &ID3D12GraphicsCommandList7) -> Option<(Stood, u32)> {
         let (place, number) = self.of(list.as_raw() as usize)?;
-        let wrote = |end| self.word(place, end).load(Relaxed) == number;
-        Some(match (wrote(false), wrote(true)) {
+        let wrote = |which| self.word(place, which).load(Relaxed) == number;
+        let stood = match (wrote(BEGUN), wrote(ENDED)) {
             (_, true) => Stood::Done,
             (true, false) => Stood::In,
             (false, false) => Stood::NotBegun,
-        })
+        };
+        Some((stood, self.word(place, PROGRAM).load(Relaxed)))
     }
 
-    fn write(list: &ID3D12GraphicsCommandList7, at: u64, number: u32, mode: D3D12_WRITEBUFFERIMMEDIATE_MODE) {
-        let write = D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: at, Value: number };
-        // SAFETY: an open list that this thread records; four bytes of the marks' buffer.
-        unsafe { list.WriteBufferImmediate(1, &write, Some(&mode)) }
-    }
-
-    fn begins(&self, list: &ID3D12GraphicsCommandList7) {
-        if self.takes(list)
-            && let Some((at, number)) = self.opens(list.as_raw() as usize) {
-            // Written once what comes before it in the queue has begun.
-            Marks::write(list, at, number, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_IN);
+    /// Where the card writes the program `list` goes on with; `None`: the list has no mark.
+    fn begins(&self, list: &ID3D12GraphicsCommandList7) -> Option<u64> {
+        if !self.takes(list) {
+            return None;
         }
+        let (at, number) = self.opens(list.as_raw() as usize)?;
+        let program = at + 4 * PROGRAM as u64;
+        // Both written once what comes before them in the queue has begun: no program of this recording yet, then the list.
+        writes(list, program, 0, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_IN);
+        writes(list, at + 4 * BEGUN as u64, number, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_IN);
+        Some(program)
     }
 
     fn ends(&self, list: &ID3D12GraphicsCommandList7) {
         if let Some((place, number)) = self.of(list.as_raw() as usize) {
             // Written once all that comes before it is done.
-            Marks::write(list, self.gpu + 8 * place as u64 + 4, number, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT);
+            let at = self.gpu + MARK * place as u64 + 4 * ENDED as u64;
+            writes(list, at, number, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT);
         }
     }
+}
+
+fn writes(list: &ID3D12GraphicsCommandList7, at: u64, number: u32, mode: D3D12_WRITEBUFFERIMMEDIATE_MODE) {
+    let write = D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: at, Value: number };
+    // SAFETY: an open list that this thread records; four bytes of the marks' buffer.
+    unsafe { list.WriteBufferImmediate(1, &write, Some(&mode)) }
 }
 
 /// Whether a device that takes the writes in lists of `kinds` (a bit for each kind, by its number) does in one of `kind`.
@@ -188,7 +232,18 @@ fn wanted() -> bool {
     #[cfg(test)]
     return tests::MARKED.load(Relaxed);
     #[cfg(not(test))]
-    crate::lostbefore::lately()
+    {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| asked(std::env::var_os("LEONIDA_CARD_MARKS").as_deref(), crate::lostbefore::lately))
+    }
+}
+
+/// `LEONIDA_CARD_MARKS`: on or off on any PC, or unset, where one of the last runs lost the card (`lately`).
+fn asked(value: Option<&std::ffi::OsStr>, lately: impl FnOnce() -> bool) -> bool {
+    match value.filter(|v| !v.to_string_lossy().trim().is_empty()) {
+        Some(value) => leonida_core::switch::value_on("LEONIDA_CARD_MARKS", Some(value)),
+        None => lately(),
+    }
 }
 
 /// The marks, where one of the last runs lost the card.
@@ -203,8 +258,8 @@ fn marks(list: &ID3D12GraphicsCommandList7) -> Option<&'static Marks> {
             let made = device_of(list).and_then(|device| Marks::new(&device));
             match &made {
                 Ok(_) => tracing::info!(
-                    "one of the last runs lost the card: it notes in which of the title's lists it is, for the report \
-                     should it be lost again (LEONIDA_D3D12_DRED=0: it does not)"
+                    "the card notes in which of the title's lists and at which program it is, for the report should it be \
+                     lost: on a PC whose last runs lost it, or with LEONIDA_CARD_MARKS=1 (0: it does not)"
                 ),
                 Err(e) => tracing::warn!(error = %e, "no memory for the card to note in which of the title's lists it is"),
             }
@@ -221,12 +276,24 @@ pub(crate) fn made(list: &ID3D12GraphicsCommandList7) {
     }
 }
 
-/// `list` was opened, and nothing is recorded into it yet.
+/// `list` was opened, and nothing is recorded into it yet: where the card writes the program it goes on with
+/// ([`program`]), 0 where the list has no mark.
 #[inline]
-pub(crate) fn begins(list: &ID3D12GraphicsCommandList7) {
-    if let Some(marks) = marks(list) {
-        marks.begins(list);
-    }
+pub(crate) fn begins(list: &ID3D12GraphicsCommandList7) -> u64 {
+    marks(list).and_then(|marks| marks.begins(list)).unwrap_or(0)
+}
+
+/// The list whose program is written at `at` ([`begins`]) goes on with the program `name`: what is to be written, by
+/// [`goes_on`] when the list's turn comes.
+#[inline]
+pub(crate) fn program(at: u64, name: &str) -> Option<(u64, u32)> {
+    (at != 0).then(|| (at, number_of(name)))
+}
+
+/// Has the card write what [`program`] gave, once it begins what comes next in `list`, by the thread that records it.
+#[inline]
+pub(crate) fn goes_on(list: &ID3D12GraphicsCommandList7, (at, number): (u64, u32)) {
+    writes(list, at, number, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_IN);
 }
 
 /// `list` is about to be closed, by the thread that calls.
@@ -238,8 +305,8 @@ pub(crate) fn ends(list: &ID3D12GraphicsCommandList7) {
 }
 
 /// For the report on a lost card: how it stood to `list`, as words ahead of what the list binds.
-pub(crate) fn said(list: &ID3D12GraphicsCommandList7) -> &'static str {
-    marks(list).and_then(|marks| marks.stood(list)).map_or("", Stood::words)
+pub(crate) fn said(list: &ID3D12GraphicsCommandList7) -> String {
+    marks(list).and_then(|marks| marks.stood(list)).map_or_else(String::new, |(stood, program)| stood.said(program))
 }
 
 #[cfg(test)]
@@ -267,8 +334,11 @@ mod tests {
             };
             let (ran, stands, waits, unmarked) = (list()?, list()?, list()?, list()?);
             let marks = Marks::new(&device_of(&ran.1)?)?;
+            const NAME: &str = "[mesh 0123456789abcdef, pixel a1b2c3d4e5f60718]";
             for l in [&ran, &stands, &waits] {
-                marks.begins(&l.1);
+                let at = marks.begins(&l.1).expect("a direct list has marks");
+                goes_on(&l.1, program(at, "[compute 1111111122222222]").unwrap());
+                goes_on(&l.1, program(at, NAME).unwrap());
             }
             for l in [&ran, &waits] {
                 marks.ends(&l.1);
@@ -281,18 +351,22 @@ mod tests {
             queue.Signal(&fence, 1)?;
             fence.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default())?;
             let all = || [&ran, &stands, &waits, &unmarked].map(|l| marks.stood(&l.1));
-            let told = [Some(Stood::Done), Some(Stood::In), Some(Stood::NotBegun), None];
+            // The last of the two programs it went on with; the list never sent went on with none.
+            let last = number_of(NAME);
+            let told = [Some((Stood::Done, last)), Some((Stood::In, last)), Some((Stood::NotBegun, 0)), None];
             assert_eq!(all(), told);
             // Recorded again: what the card wrote for the time before counts no more.
             ran.0.Reset()?;
             ran.1.Reset(&ran.0, None)?;
-            marks.begins(&ran.1);
+            assert!(marks.begins(&ran.1).is_some());
             marks.ends(&ran.1);
             ran.1.Close()?;
-            assert_eq!(marks.stood(&ran.1), Some(Stood::NotBegun));
+            assert_eq!(marks.stood(&ran.1).map(|s| s.0), Some(Stood::NotBegun));
             queue.ExecuteCommandLists(&[Some(ran.1.cast()?)]);
             queue.Signal(&fence, 2)?;
             fence.SetEventOnCompletion(2, windows::Win32::Foundation::HANDLE::default())?;
+            // This time it went on with no program: that of the time before counts no more either.
+            let told = [Some((Stood::Done, 0)), told[1], told[2], None];
             assert_eq!(all(), told);
             marks.made(waits.1.as_raw() as usize);
             assert_eq!(marks.stood(&waits.1), None, "another list at its address");
@@ -306,6 +380,37 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn the_program_said_is_found_among_the_lists_own() {
+        // As `say_flights` names them, and as the report then says where the card stood.
+        for (name, digits) in [
+            ("[compute 38a52b258e5d26bb]", "38a52b25"),
+            ("[mesh b7a81f5b96f4ca93, pixel 0ee78da686236452]", "0ee78da6"),
+            ("[mesh db875f50a166bd91]", "db875f50"),
+        ] {
+            assert!(name.contains(digits));
+            assert_eq!(
+                Stood::In.said(number_of(name)),
+                format!("BEGUN BY THE CARD AND NOT FINISHED, the last program it went on with: {digits}..., ")
+            );
+        }
+        assert_eq!(Stood::In.said(number_of(RT_BUILDS_NAME)).matches("ray-tracing builds").count(), 1);
+        assert!(Stood::In.said(0).contains("none of its programs begun"));
+        assert_eq!(Stood::Done.said(0x38a5_2b25), "finished by the card, ", "only where it stood");
+        assert_ne!(number_of("[compute 0000000000000000]"), 0, "0 is none");
+        assert_ne!(number_of("no hash at all"), RT_BUILDS);
+        assert_eq!(program(0, "[compute 38a52b258e5d26bb]"), None, "a list without a mark");
+    }
+
+    #[test]
+    fn a_list_is_marked_after_a_loss_or_where_it_is_asked_for() {
+        use std::ffi::OsStr;
+        assert!(asked(None, || true) && !asked(None, || false));
+        assert!(asked(Some(OsStr::new(" ")), || true), "empty is unset");
+        assert!(asked(Some(OsStr::new("1 ")), || panic!("the last runs do not matter")));
+        assert!(!asked(Some(OsStr::new("0")), || panic!("nor here")));
     }
 
     #[test]

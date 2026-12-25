@@ -5024,7 +5024,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     }
     // (With `parallel` the post-build buffer is left in the common state, which the builds'
     // first write to it takes it out of by itself: a buffer is promoted.)
-    l.used_pipeline("[layer: host ray-tracing builds]");
+    l.used_pipeline(crate::standing::RT_BUILDS_NAME);
+    l.list.goes_on_with(crate::standing::RT_BUILDS_NAME);
     // The copies of the positions, from what the builds read.
     if !writes.is_empty() {
         write_copies(&ready.copies, l, &jobs, &writes);

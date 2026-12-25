@@ -447,6 +447,9 @@ pub(crate) struct Recorder {
     /// to a command while nothing is.
     armed: AtomicBool,
     pending: Mutex<Pending>,
+    /// Where the card writes the program it goes on with, for the report on a lost device (`crate::standing`); 0 on a
+    /// list with no mark.
+    program_at: AtomicU64,
     /// What notes the calls on a list of the title's for a thread of ours
     /// (`LEONIDA_DEFERRED_RECORD`); none on any other, or with the switch off.
     stream: Option<Arc<Stream>>,
@@ -655,6 +658,7 @@ impl Recorder {
             list7,
             armed: AtomicBool::new(false),
             pending: Mutex::default(),
+            program_at: AtomicU64::new(0),
             stream: None,
             rest: crate::meshrest::pipeline(),
             mesh: AtomicU8::new(NO_MESH),
@@ -684,9 +688,21 @@ impl Recorder {
 
     /// The list was opened.
     pub(crate) fn opened(&self) {
-        crate::standing::begins(&self.list7);
+        self.program_at.store(crate::standing::begins(&self.list7), Ordering::Relaxed);
         if let Some(stream) = &self.stream {
             stream.begin();
+        }
+    }
+
+    /// The list goes on with the program `name`: noted by the card on a list with marks, and nothing but a look at one
+    /// number on any other.
+    #[inline]
+    pub(crate) fn goes_on_with(&self, name: &str) {
+        let Some(mark) = crate::standing::program(self.program_at.load(Ordering::Relaxed), name) else { return };
+        // (Not behind a mesh pipeline, as any command but state: an Arc stopped there, `crate::meshrest`.)
+        self.leave_mesh();
+        if !self.note(|_| Command::GoesOn(mark)) {
+            crate::standing::goes_on(&self.list7, mark);
         }
     }
 
@@ -775,7 +791,7 @@ impl Recorder {
     }
 
     /// How the card stood to the list, for a report on a lost device ([`crate::standing`]).
-    pub(crate) fn stood(&self) -> &'static str {
+    pub(crate) fn stood(&self) -> String {
         crate::standing::said(&self.list7)
     }
 
