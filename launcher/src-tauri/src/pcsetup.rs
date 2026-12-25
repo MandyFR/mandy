@@ -170,7 +170,7 @@ fn elevated_powershell(script: &str) -> Result<()> {
 #[derive(Debug, Default)]
 pub(crate) struct Facts {
     pub(crate) gpu: String,
-    vendor: u32,
+    pub(crate) vendor: u32,
     device: u32,
     pub(crate) vram_gb: f64,
     /// NVIDIA's driver version (e.g. 572.16), from the user-mode driver version.

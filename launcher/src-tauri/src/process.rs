@@ -439,6 +439,16 @@ fn online_reads(set: Option<std::ffi::OsString>) -> std::ffi::OsString {
     set.filter(|value| !value.is_empty()).unwrap_or_else(|| "1".into())
 }
 
+/// The lighting's lists recorded by a thread more, which the game turns on by the processor. It was played on NVIDIA cards
+/// alone before 2.2.1: on another card PLAY says no, until it has been tried on one.
+const LISTS_NOTED: &str = "LEONIDA_LISTS_NOTED";
+
+/// What PLAY says for [`LISTS_NOTED`] on a card of `vendor` (its PCI number, 0 where none was found): the player's own word
+/// when they set the variable in Windows (`set`), nothing on an NVIDIA card, where the game goes by its rule, else no.
+fn lists_noted(set: Option<std::ffi::OsString>, vendor: u32) -> Option<std::ffi::OsString> {
+    set.filter(|value| !value.is_empty()).or_else(|| (vendor != 0x10de).then(|| "0".into()))
+}
+
 /// The child with what PLAY says to the game in its environment (and, for the shader and profile tools, their
 /// arguments too); `prepare_command` adds PLAY's own arguments.
 fn prepare_env(config: &Config, root: &Path, kind: Kind) -> Result<Command> {
@@ -581,6 +591,9 @@ fn env_for(config: &Config, root: &Path, kind: Kind, writes: bool) -> Result<Com
         child.env("LEONIDA_DISPLAY", display);
     }
     child.env(ONLINE_READS, online_reads(std::env::var_os(ONLINE_READS)));
+    if let Some(noted) = lists_noted(std::env::var_os(LISTS_NOTED), crate::pcsetup::facts().vendor) {
+        child.env(LISTS_NOTED, noted);
+    }
     // The advanced options last, so a variable typed there wins over the launcher's own (as in Mandy). The cache
     // folder is set above already, from them too (`run_cache_dir`: an empty one is not passed).
     for (name, value) in parse_advanced(&launch.advanced).0 {
@@ -3615,6 +3628,28 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         config.launch.advanced = String::new();
         let shaders = prepare_command(&config, &root, Kind::Shaders).unwrap();
         assert_eq!(env_value(&shaders, ONLINE_READS), None);
+    }
+
+    /// The thread more for the lighting's lists is left to the game on an NVIDIA card, and turned off on the others, unless
+    /// the player says otherwise: in Windows' own variables, or in the advanced options, which go over them.
+    #[test]
+    fn play_leaves_the_lightings_thread_to_the_game_on_nvidia_cards_alone() {
+        assert_eq!(lists_noted(None, 0x10de), None);
+        for other in [0x1002, 0x8086, 0] {
+            assert_eq!(lists_noted(None, other), Some("0".into()), "{other:#x}");
+            assert_eq!(lists_noted(Some("".into()), other), Some("0".into()), "an empty variable says nothing");
+            assert_eq!(lists_noted(Some("1".into()), other), Some("1".into()), "set in Windows, it is kept");
+        }
+        assert_eq!(lists_noted(Some("0".into()), 0x10de), Some("0".into()));
+
+        let temp = tempfile::tempdir().unwrap();
+        let (mut config, root) = play_config(temp.path());
+        config.launch.advanced = "LEONIDA_LISTS_NOTED=1".into();
+        let play = prepare_command(&config, &root, Kind::Play).unwrap();
+        assert_eq!(env_value(&play, LISTS_NOTED).as_deref(), Some("1"), "typed in the advanced options, it wins");
+        config.launch.advanced = String::new();
+        let shaders = prepare_command(&config, &root, Kind::Shaders).unwrap();
+        assert_eq!(env_value(&shaders, LISTS_NOTED), None);
     }
 
     /// A PLAY config on a temporary game folder, and the launcher folder to start it from.
