@@ -1,6 +1,6 @@
 //! The time played in games started from here, all games together. It stays on this PC: `playtime.json` beside the
 //! launcher's config is read by the window alone. It is never part of the config, of the logs, of a report to the team,
-//! nor of what "Count my games" tells.
+//! nor of what "Count me as a player" tells.
 //!
 //! Adapted from a GPL-3.0-or-later launcher (docs/credits.md).
 use std::{

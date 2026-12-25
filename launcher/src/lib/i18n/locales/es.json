@@ -1,4 +1,8 @@
 {
+  "count.said.body": "Mandy muestra cuánta gente está jugando, y tú también cuentas. Es anónimo: ni nombre, ni nada sobre tu PC",
+  "count.said.no": "No contarme",
+  "count.said.ok": "OK",
+  "count.said.title": "¿Cuánta gente está jugando?",
   "firstrun.folder.searching": "Buscándola en este PC… También puedes elegirla tú.",
   "game.found.body": "Mandy usa ahora {folder}: en la carpeta anterior faltaban archivos o eran distintos.",
   "game.found.title": "Se encontró el juego completo",
@@ -1535,7 +1539,7 @@
   "settings.help.reset": "Volver al valor por defecto",
   "settings.image.mode": "Modo de upscaling",
   "settings.launcher.countPlays.hint": "Envía solo la versión de Mandy y el día mientras juegas, y la página Jugar muestra cuánta gente está jugando. Ningún nombre, nada sobre tu PC",
-  "settings.launcher.countPlays.label": "Contar mis partidas",
+  "settings.launcher.countPlays.label": "Contarme entre los jugadores",
   "settings.launcher.givenZip.button": "Elegir un zip…",
   "settings.launcher.givenZip.hint": "Un zip de Mandy que te han dado. También puedes soltarlo en esta ventana.",
   "settings.launcher.givenZip.label": "Instalar desde un archivo",

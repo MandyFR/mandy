@@ -128,6 +128,8 @@ export interface Config {
   messagesSeen?: string[]
   /** Count this player's games by version (live_count.rs); absent reads as on. */
   countPlays?: boolean
+  /** The notice that says so was closed or used. */
+  countSaid?: boolean
 }
 
 /**
