@@ -611,10 +611,21 @@ pub struct InstanceList {
     /// `append(instance) -> u64`: writes one record at the next-record
     /// pointer and moves it on. The two known callers ignore what it returns.
     pub append: Function,
+    /// `add(job, batch)`: writes what one visibility job found, up to 320
+    /// records that lie at `batch + 0x10`, their number (u32) at `batch + 4`,
+    /// and notes the batch. The job's first word is its settings.
+    pub batch: Function,
+    /// In a job's settings: the address of the next-record pointer of the list
+    /// the job adds to.
+    pub settings_next_at: usize,
     /// The first record, in the image.
     pub first: usize,
     /// The next-record pointer, in the image, right after the last record.
     pub next_at: usize,
+    /// The batches (16 bytes each: address, number), in the image, and their
+    /// count (u32), right after the last.
+    pub batches: usize,
+    pub batches_used: usize,
 }
 
 /// The title's pool of 48-byte draw records (the records
@@ -2865,8 +2876,13 @@ const HOOKS: &[Hooks] = &[Hooks {
     // array of 47,500 records of 32 bytes, followed by the next-record pointer.
     instance_list: Some(InstanceList {
         append: Function { rva: 0x25E_6310, entry: Code::new(8, 0x7c2f_bb71_ea54_ebd9), rip_relative: &[] },
+        // push rsi; push rdi; push rbx; sub rsp, 20h.
+        batch: Function { rva: 0x4F2_AAD0, entry: Code::new(7, 0xe38b_79e4_3fe6_f432), rip_relative: &[] },
+        settings_next_at: 0x2_8578,
         first: 0x940_BFF0,
         next_at: 0x957_F170,
+        batches: 0x93F_6820,
+        batches_used: 0x940_BFE0,
     }),
     // The frame heaps' layout, called at title+0xCBA720, and the draw-record
     // pool's allocator: 20,000 records of 48 bytes at start. From VODKA's
@@ -3430,7 +3446,7 @@ mod tests {
         for &(rva, code) in &all {
             assert!(there(rva, code.length()).is_some_and(|found| code.is(found)), "title+{rva:#x}");
         }
-        assert_eq!(all.len(), 258);
+        assert_eq!(all.len(), 261);
         let p = h.audio_mix_unlock.unwrap();
         assert_eq!(there(p.rva, 6), p.stock().as_ref().map(|je| &je[..]), "the early return");
         for &rva in h.constant_alignments {
