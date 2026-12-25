@@ -618,6 +618,39 @@ mod tests {
         }
     }
 
+    /// A hand that turns the mouse steadily, 1,000 reports a second, at sixty frames: the title empties its window on one
+    /// thread and asks for its camera on another, each a little early or late. `heard`: the motion the camera can have at
+    /// `now`, the window last emptied at `emptied`.
+    fn a_minute_of_mouse_look(heard: impl Fn(u64, u64) -> u64) -> super::steps::Steps {
+        let (mut steps, mut shares) = (super::steps::Steps::new(), super::shares::Shares::new());
+        let mut seed = 1u64;
+        let mut early_or_late = || {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % 3_000
+        };
+        let (mut emptied, mut line) = (0, None);
+        for frame in 1..=3_700u64 {
+            let (empties, asks) = (frame * 16_667 + early_or_late(), frame * 16_667 + early_or_late());
+            if empties <= asks {
+                emptied = empties;
+            }
+            let ([dx, _], _) = shares.take(0x1000, frame as u32, [heard(asks, emptied) as i64, 0], frame > 1);
+            line = steps.ask(asks, dx as u64, 0).or(line);
+            emptied = empties;
+        }
+        line.expect("a minute's line")
+    }
+
+    #[test]
+    fn motion_taken_as_it_comes_does_not_beat_with_the_frames() {
+        let with_the_window = a_minute_of_mouse_look(|_, emptied| emptied / 1_000);
+        let as_it_comes = a_minute_of_mouse_look(|now, _| now / 1_000);
+        println!("with the window: {} stops of {}, {} % of change; as it comes: {} stops, {} %",
+            with_the_window.stops, with_the_window.asks, with_the_window.change(), as_it_comes.stops, as_it_comes.change());
+        assert!(with_the_window.stops > with_the_window.asks / 10 && with_the_window.change() > 60);
+        assert!(as_it_comes.stops == 0 && as_it_comes.change() < 15);
+    }
+
     #[test]
     fn direct_camera_defaults_on_with_stick_opt_out() {
         assert!(parse_direct_camera(None));
