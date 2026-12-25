@@ -181,8 +181,10 @@ pub(crate) struct Facts {
     /// NVIDIA's driver version (e.g. 572.16), from the user-mode driver version.
     nvidia_driver: Option<(u32, u32)>,
     /// Human-readable driver string on Linux (e.g. "Mesa 26.3.2" or "575.51.02").
+    #[cfg(target_os = "linux")]
     driver_label: Option<String>,
     /// Whether Vulkan hardware ray tracing extensions are advertised (Linux).
+    #[cfg(target_os = "linux")]
     has_rt: Option<bool>,
     /// Hardware (non-software) adapters.
     adapters: usize,
@@ -650,6 +652,7 @@ fn check_memory(facts: &Facts, cache_dir: &Path, free: impl FnOnce(&Path) -> Opt
 // Linux-specific PC Setup checks
 // ---------------------------------------------------------------------------
 
+#[cfg(target_os = "linux")]
 const MIN_MAX_MAP_COUNT: u64 = 1_048_576;
 
 #[cfg(target_os = "linux")]
@@ -707,6 +710,7 @@ fn check_swap(swap: &crate::linux::SwapInfo) -> Check {
     check.facts(measured, expected)
 }
 
+#[cfg(target_os = "linux")]
 fn check_max_map_count(count: Option<u64>) -> Check {
     let title = "Memory mappings (vm.max_map_count)";
     let expected = fact("{count} or higher", [("count", MIN_MAX_MAP_COUNT.to_string())]);
@@ -788,6 +792,7 @@ fn check_d3dcompiler(config: &Config, base: &Path) -> Check {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn check_linux_driver(facts: &Facts) -> Option<Check> {
     if facts.vendor == 0x10de
         && let Some(check) = check_driver(facts)
@@ -811,6 +816,7 @@ fn check_linux_driver(facts: &Facts) -> Option<Check> {
     Some(check.facts(Some(measured), expected))
 }
 
+#[cfg(target_os = "linux")]
 fn check_linux_gpupref(facts: &Facts) -> Option<Check> {
     if facts.adapters < 2 {
         return None;
@@ -826,14 +832,17 @@ fn check_linux_gpupref(facts: &Facts) -> Option<Check> {
     )
 }
 
+#[cfg(target_os = "linux")]
 const LINUX_REMAPPERS: &[(&str, &str)] = &[
     ("antimicrox", "AntiMicroX"),
     ("input-remapper", "Input Remapper"),
     ("sc-controller", "SC Controller"),
     ("joycond", "joycond"),
 ];
+#[cfg(target_os = "linux")]
 const LINUX_OVERLAYS: &[(&str, &str)] = &[("mangohud", "MangoHud")];
 
+#[cfg(target_os = "linux")]
 fn linux_running(list: &[(&str, &'static str)], procs: &[String]) -> Vec<&'static str> {
     let mut found: Vec<&'static str> = list
         .iter()
@@ -844,6 +853,7 @@ fn linux_running(list: &[(&str, &'static str)], procs: &[String]) -> Vec<&'stati
     found
 }
 
+#[cfg(target_os = "linux")]
 fn check_linux_controllers(procs: &[String]) -> Check {
     let title = "Controller remappers";
     let found = linux_running(LINUX_REMAPPERS, procs);
@@ -869,6 +879,7 @@ fn check_linux_controllers(procs: &[String]) -> Check {
     check.facts(Some(measured), fact("None running", []))
 }
 
+#[cfg(target_os = "linux")]
 fn check_linux_overlays(procs: &[String]) -> Option<Check> {
     let mut found = linux_running(LINUX_OVERLAYS, procs);
     if std::env::var_os("MANGOHUD").is_some_and(|v| v == "1") && !found.contains(&"MangoHud") {

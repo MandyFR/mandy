@@ -131,6 +131,7 @@
   "crash.device_lost": "Le pilote graphique s’est réinitialisé (0x887A0005).",
   "play.notice.removed_why": "Windows donne cette raison : {why}.",
   "crash.fail_fast": "Le jeu s’est arrêté sur une erreur fatale (0xC0000409). Causes fréquentes : mémoire vidéo ou virtuelle épuisée, ou GPU intégré utilisé. Configuration PC vérifie le fichier d’échange et la carte graphique utilisée par leonida.exe ; la Series S demande moins de mémoire vidéo.",
+  "play.notice.fail_fast_linux": "Le jeu s’est arrêté sur une erreur fatale (0xC0000409). Causes fréquentes : mémoire vidéo ou virtuelle épuisée, ou GPU intégré utilisé. Configuration PC vérifie le swap et vm.max_map_count ; la Series S demande moins de mémoire vidéo.",
   "crash.internal_error": "Mandy a rencontré une erreur interne.",
   "play.notice.nvidia_compiler": "Le jeu a planté dans le compilateur de shaders du pilote NVIDIA, un défaut connu de la version 621.47. Installe une autre version du pilote. Couper la génération d’images peut le rendre plus rare.",
   "crash.other": "Le jeu s’est fermé avec une erreur.",

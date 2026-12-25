@@ -5,6 +5,7 @@ import type { Config, PrepareState, Values } from '../backend/types'
 import { t, tBackend, tId, tn, type MessageId } from '../i18n/index.svelte'
 import { choiceId } from '../settings/choices'
 import { PS5_PRO, graphicsPreset } from '../settings/profile'
+import { onLinux } from '../util'
 import { gameSaid } from './gameSaid'
 import type { PlayScreen } from './playScreen'
 import { crashMessageId, type RunState } from './run'
@@ -170,9 +171,11 @@ export function crashBody(run: Failed, reachedPlaying: boolean): string {
     ? gameSaid(run.said)
     : run.nvidiaCompiler
       ? t('play.notice.nvidia_compiler')
-      : own
-        ? tBackend(run.message)
-        : tId(crashMessageId(run.processKind, run.reason), run.message)
+      : run.reason === 'fail_fast' && onLinux()
+        ? t('play.notice.fail_fast_linux')
+        : own
+          ? tBackend(run.message)
+          : tId(crashMessageId(run.processKind, run.reason), run.message)
   const minutes = crashMinutes(run, reachedPlaying)
   const parts = [reason]
   if (run.removed) parts.push(t('play.notice.removed_why', { why: run.removed }))

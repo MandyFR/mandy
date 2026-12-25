@@ -5,6 +5,7 @@
   import poster from '../assets/img/05-beach-poster.jpg'
   import logo from '../assets/logo/mandy-logo-full.svg'
   import beachLoop from '../assets/video/05-beach-loop.mp4'
+  import { onLinux } from '../lib/util'
   import type { Page } from './routes'
 
   let {
@@ -33,7 +34,7 @@
 
   // WebKitGTK shows the loop green or grey on some cards (seen on NVIDIA), whichever decoder it uses: on Linux PLAY has
   // the loop's still. Read from the page's own user agent, so that no video starts before the hardware is known.
-  const still = navigator.userAgent.includes('X11; Linux')
+  const still = onLinux()
 
   let video = $state<HTMLVideoElement>()
 

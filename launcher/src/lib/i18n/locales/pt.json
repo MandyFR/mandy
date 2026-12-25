@@ -131,6 +131,7 @@
   "crash.device_lost": "O driver de vídeo foi reiniciado (0x887A0005).",
   "play.notice.removed_why": "O Windows dá este motivo: {why}.",
   "crash.fail_fast": "O jogo parou por um erro grave (0xC0000409). Causas comuns: memória de vídeo ou virtual esgotada, ou a placa integrada em uso. A Configuração do PC verifica o arquivo de paginação e a placa de vídeo usada pelo leonida.exe; o Series S precisa de menos memória de vídeo.",
+  "play.notice.fail_fast_linux": "O jogo parou por um erro grave (0xC0000409). Causas comuns: memória de vídeo ou virtual esgotada, ou a placa integrada em uso. A Configuração do PC verifica o swap e o vm.max_map_count; o Series S precisa de menos memória de vídeo.",
   "crash.internal_error": "O Mandy encontrou um erro interno.",
   "play.notice.nvidia_compiler": "O jogo travou no compilador de shaders do driver da NVIDIA, uma falha conhecida da versão 621.47. Instale outra versão do driver. Desligar a geração de quadros pode torná-la mais rara.",
   "crash.other": "O jogo fechou com um erro.",

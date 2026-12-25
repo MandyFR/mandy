@@ -131,6 +131,7 @@
   "crash.device_lost": "El controlador gráfico se reinició (0x887A0005).",
   "play.notice.removed_why": "Windows da este motivo: {why}.",
   "crash.fail_fast": "El juego se detuvo por un error grave (0xC0000409). Causas frecuentes: memoria de vídeo o virtual agotada, o la tarjeta integrada en uso. Configuración del PC revisa el archivo de paginación y la tarjeta gráfica que usa leonida.exe; Series S necesita menos memoria de vídeo.",
+  "play.notice.fail_fast_linux": "El juego se detuvo por un error grave (0xC0000409). Causas frecuentes: memoria de vídeo o virtual agotada, o la tarjeta integrada en uso. Configuración del PC revisa el swap y vm.max_map_count; Series S necesita menos memoria de vídeo.",
   "crash.internal_error": "Mandy tuvo un error interno.",
   "play.notice.nvidia_compiler": "El juego falló en el compilador de shaders del controlador de NVIDIA, un fallo conocido de la versión 621.47. Instala otra versión del controlador. Sin generación de fotogramas puede ocurrir menos.",
   "crash.other": "El juego se cerró con un error.",

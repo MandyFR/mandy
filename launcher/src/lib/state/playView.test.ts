@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { beforeEach, describe, expect, test } from 'vitest'
+import { beforeEach, describe, expect, test, vi } from 'vitest'
 import type { ProcessStatus } from '../backend/types'
 import { i18n } from '../i18n/index.svelte'
 import { statusChip } from './chip'
@@ -376,6 +376,15 @@ describe('the crash notice text', () => {
         'épuisée, ou GPU intégré utilisé. Configuration PC vérifie le fichier d’échange et la carte graphique utilisée ' +
         'par leonida.exe ; la Series S demande moins de mémoire vidéo.',
     )
+  })
+
+  test('on Linux a fail-fast names what PC Setup checks there', () => {
+    i18n.setLang('en')
+    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15')
+    const body = crashBody(failed({ reason: 'fail_fast', playedSecs: null }), false)
+    vi.restoreAllMocks()
+    expect(body).toContain('PC Setup checks swap and vm.max_map_count')
+    expect(body).not.toContain('pagefile')
   })
 
   test('a shader preparation’s access violation has its own advice', () => {

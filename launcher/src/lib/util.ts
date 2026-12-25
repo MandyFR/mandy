@@ -9,6 +9,9 @@ export function messageOf(error: unknown): string {
 
 const pad = (n: number): string => String(n).padStart(2, '0')
 
+/** The page is shown by WebKitGTK: the launcher runs on Linux. Read from the page's own user agent, known at once. */
+export const onLinux = (): boolean => navigator.userAgent.includes('X11; Linux')
+
 /**
  * Puts `text` on the clipboard. The Clipboard API first; when the webview refuses it (WebKitGTK on Linux denies it
  * outside a direct user gesture, e.g. after an await), a hidden text area and `execCommand('copy')`, which it allows.

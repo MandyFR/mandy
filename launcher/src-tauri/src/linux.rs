@@ -551,8 +551,9 @@ fn nvidia_vkd3d_config(diagnostic: bool) -> String {
 
 /// What the drivers are told for the card the game runs on, the first of `gpus`: which one it is when there are more
 /// (by its ids for Mesa, whose `DRI_PRIME=1` is any card but the default one: the processor's graphics on a desktop
-/// PC), and NVIDIA's own shader cache. A value the player sets, in the environment or in the advanced options, stays.
-fn card_variables(gpus: &[LinuxGpu]) -> Vec<(&'static str, String)> {
+/// PC), and NVIDIA's own shader cache. A variable the player has `chosen`, in the environment or in the advanced options,
+/// is left out: theirs stays.
+fn card_variables(gpus: &[LinuxGpu], chosen: impl Fn(&str) -> bool) -> Vec<(&'static str, String)> {
     let mut variables = Vec::new();
     let Some(card) = gpus.first() else { return variables };
     match card.vendor {
@@ -575,7 +576,19 @@ fn card_variables(gpus: &[LinuxGpu]) -> Vec<(&'static str, String)> {
         }
         _ => {}
     }
+    variables.retain(|(name, _)| !chosen(name));
     variables
+}
+
+/// Whether a card is the processor's graphics, for a PC without `vulkaninfo`: Intel's are always at this PCI place, and
+/// amdgpu's `gpu_metrics` starts with its size (two bytes) and its layout, 1 for a card of its own and 2 or 3 for a
+/// processor (the kernel's `kgd_pp_interface.h`: they hold the temperatures of its cores).
+fn processor_graphics(vendor: u32, slot: &str, gpu_metrics: &[u8]) -> bool {
+    match vendor {
+        0x8086 => slot.ends_with(":00:02.0"),
+        0x1002 => matches!(gpu_metrics.get(2), Some(2 | 3)),
+        _ => false,
+    }
 }
 
 /// The card the game runs on first: one of its own before the processor's graphics, then the one with the most memory,
@@ -755,11 +768,7 @@ pub fn wrap_windows_command(
         cmd.env("VKD3D_CONFIG", nvidia_vkd3d_config(diagnostic));
     }
     let chosen = |name: &str| std::env::var_os(name).is_some() || envs.iter().any(|(key, _)| key == name);
-    for (name, value) in card_variables(&gpus) {
-        if !chosen(name) {
-            cmd.env(name, value);
-        }
-    }
+    cmd.envs(card_variables(&gpus, chosen));
 
     // Put child in its own process group so stopping the launcher/run terminates Wine/wineserver children cleanly.
     {
@@ -785,7 +794,7 @@ pub fn kill_process_group(child: &mut Child) {
             libc::kill(-pid, libc::SIGTERM);
         }
         for _ in 0..10 {
-            // The wrapper may end before what it started: the group is gone only when nobody is left in it.
+            // Proton's or Wine's own process may end before what it started: the group is gone when nobody is left in it.
             let ended = !matches!(child.try_wait(), Ok(None));
             // SAFETY: signal 0 only asks whether the group still has a process.
             if ended && unsafe { libc::kill(-pid, 0) } != 0 {
@@ -989,7 +998,7 @@ fn read_nvidia_smi() -> Option<(String, String, usize)> {
 
 /// Detects real PCI GPUs on Linux (`/sys/class/drm`, enriched via `vulkaninfo` / `nvidia-smi` / `lspci`).
 pub fn detect_gpus() -> Vec<LinuxGpu> {
-    let mut sysfs_cards: Vec<(String, u32, u32, Option<usize>)> = Vec::new();
+    let mut sysfs_cards: Vec<(u32, u32, Option<usize>, bool)> = Vec::new();
     let mut seen_slots = HashSet::new();
     if let Ok(entries) = fs::read_dir("/sys/class/drm") {
         let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
@@ -1028,7 +1037,8 @@ pub fn detect_gpus() -> Vec<LinuxGpu> {
             let vram = fs::read_to_string(dev_dir.join("mem_info_vram_total"))
                 .ok()
                 .and_then(|s| s.trim().parse::<usize>().ok());
-            sysfs_cards.push((slot, vendor, device, vram));
+            let metrics = fs::read(dev_dir.join("gpu_metrics")).unwrap_or_default();
+            sysfs_cards.push((vendor, device, vram, processor_graphics(vendor, &slot, &metrics)));
         }
     }
 
@@ -1049,7 +1059,7 @@ pub fn detect_gpus() -> Vec<LinuxGpu> {
         .map(|o| parse_vulkaninfo_rt(&String::from_utf8_lossy(&o.stdout)))
         .unwrap_or_default();
 
-    let nvidia_info = if sysfs_cards.iter().any(|(_, v, _, _)| *v == 0x10de) {
+    let nvidia_info = if sysfs_cards.iter().any(|(v, _, _, _)| *v == 0x10de) {
         read_nvidia_smi()
     } else {
         None
@@ -1061,7 +1071,7 @@ pub fn detect_gpus() -> Vec<LinuxGpu> {
         .filter(|s| !s.is_empty());
 
     let mut gpus: Vec<LinuxGpu> = Vec::new();
-    for (slot, vendor, device, mut vram_bytes) in sysfs_cards {
+    for (vendor, device, mut vram_bytes, in_processor) in sysfs_cards {
         let vk = vk_summary
             .iter()
             .find(|v| v.vendor == vendor && (v.device == device || device == 0))
@@ -1102,11 +1112,10 @@ pub fn detect_gpus() -> Vec<LinuxGpu> {
 
         let has_rt = vk_rt.iter().find(|(n, _)| n == &name).map(|(_, rt)| *rt);
 
-        // Without vulkaninfo: Intel's processor graphics are always at this place.
-        let integrated = match vk_summary.iter().find(|v| v.vendor == vendor && v.device == device) {
-            Some(vk) => !vk.is_discrete,
-            None => vendor == 0x8086 && slot.ends_with("00:02.0"),
-        };
+        let integrated = vk_summary
+            .iter()
+            .find(|v| v.vendor == vendor && v.device == device)
+            .map_or(in_processor, |vk| !vk.is_discrete);
 
         let driver_id = encode_driver_id(vendor, driver.as_deref().unwrap_or(&driver_ver_raw));
         gpus.push(LinuxGpu {
@@ -1550,6 +1559,22 @@ pub fn mounted_drives() -> Vec<Drive> {
 // Tests
 // ---------------------------------------------------------------------------
 
+/// Whether process `pid` is gone within five seconds, or dead and not collected yet.
+#[cfg(test)]
+pub(crate) fn ended_soon(pid: &str) -> bool {
+    let running = || {
+        fs::read_to_string(format!("/proc/{pid}/stat"))
+            .is_ok_and(|stat| !stat.rsplit(')').next().unwrap_or("").trim_start().starts_with('Z'))
+    };
+    (0..250).any(|_| {
+        let ended = !running();
+        if !ended {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        ended
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1773,7 +1798,7 @@ GPU1:
     fn mesa_is_told_the_card_itself_and_not_the_other_one() {
         let of = |mut gpus: Vec<LinuxGpu>| {
             best_card_first(&mut gpus);
-            card_variables(&gpus).into_iter().find(|(name, _)| *name == "DRI_PRIME").map(|(_, value)| value)
+            card_variables(&gpus, |_| false).into_iter().find(|(name, _)| *name == "DRI_PRIME").map(|(_, value)| value)
         };
         let radeon = || card(0x1002, 0x73bf, Some(16), false);
         assert_eq!(of(vec![card(0x1002, 0x164e, Some(2), true), radeon()]).as_deref(), Some("1002:73bf"));
@@ -1786,11 +1811,24 @@ GPU1:
     #[test]
     fn nvidia_offload_is_asked_for_only_beside_another_card() {
         let nvidia = || card(0x10de, 0x2504, Some(12), false);
-        let names = |gpus: &[LinuxGpu]| card_variables(gpus).into_iter().map(|(name, _)| name).collect::<Vec<_>>();
+        let names = |gpus: &[LinuxGpu]| card_variables(gpus, |_| false).into_iter().map(|(name, _)| name).collect::<Vec<_>>();
         assert!(!names(&[nvidia()]).contains(&"__NV_PRIME_RENDER_OFFLOAD"));
         assert!(names(&[nvidia()]).contains(&"VKD3D_DISABLE_EXTENSIONS"));
         assert!(names(&[nvidia(), card(0x8086, 0xa780, None, true)]).contains(&"__NV_PRIME_RENDER_OFFLOAD"));
         assert!(names(&[]).is_empty());
+        let kept = card_variables(&[nvidia()], |name| name == "VKD3D_DISABLE_EXTENSIONS");
+        assert!(!kept.is_empty() && kept.iter().all(|(name, _)| *name != "VKD3D_DISABLE_EXTENSIONS"), "the player's stays");
+    }
+
+    #[test]
+    fn the_processors_graphics_are_known_without_vulkaninfo() {
+        assert!(processor_graphics(0x8086, "0000:00:02.0", &[]));
+        assert!(!processor_graphics(0x8086, "0000:03:00.0", &[]));
+        for (layout, in_processor) in [(1, false), (2, true), (3, true)] {
+            assert_eq!(processor_graphics(0x1002, "0000:0c:00.0", &[0x80, 0, layout, 1]), in_processor, "layout {layout}");
+        }
+        assert!(!processor_graphics(0x1002, "0000:0c:00.0", &[]), "a card that is asleep gives nothing");
+        assert!(!processor_graphics(0x10de, "0000:01:00.0", &[]));
     }
 
     #[test]
@@ -1810,30 +1848,21 @@ GPU1:
         for (full, left) in [(true, false), (false, true)] {
             let temp = tempfile::tempdir().unwrap();
             let at = |name: &str| temp.path().join(name);
-            fs::create_dir(at("bin")).unwrap();
-            let end = if full { "exit 1" } else { "exit 0" };
-            for (name, body) in [
-                ("swapon", "exit 0".to_owned()),
-                ("swapoff", "exit 0".to_owned()),
-                ("mkswap", "exit 0".to_owned()),
-                ("stat", "echo ext4".to_owned()),
-                ("fallocate", format!("echo part > \"$3\"; {end}")),
-                ("dd", format!("echo part > \"${{2#of=}}\"; {end}")),
-            ] {
-                fs::write(at("bin").join(name), format!("#!/bin/sh\n{body}\n")).unwrap();
-                fs::set_permissions(at("bin").join(name), fs::Permissions::from_mode(0o755)).unwrap();
-            }
+            let end = if full { "return 1" } else { "return 0" };
+            let stand_ins = format!(
+                "swapon() {{ :; }}\nswapoff() {{ :; }}\nmkswap() {{ :; }}\nstat() {{ echo ext4; }}\n\
+                 fallocate() {{ echo part > \"$3\"; {end}; }}\ndd() {{ echo part > \"${{2#of=}}\"; {end}; }}\n"
+            );
             fs::write(at("fstab"), "# none\n").unwrap();
             let script = swap_script(&at("swap").to_string_lossy(), &at("fstab").to_string_lossy(), 16);
-            let path = format!("{}:/usr/bin:/bin", at("bin").display());
-            let out = Command::new("sh").args(["-c", &script]).env("PATH", path).output().unwrap();
+            let out = Command::new("sh").args(["-c", &(stand_ins + &script)]).output().unwrap();
             assert_eq!(out.status.success(), left, "{}", String::from_utf8_lossy(&out.stderr));
             assert_eq!(at("swap/mandy.swap").exists(), left);
             assert_eq!(fs::read_to_string(at("fstab")).unwrap().contains("mandy.swap none swap"), left);
         }
     }
 
-    /// The wrapper ends at once and leaves a process that ignores the polite signal, as Wine may be left by `umu-run`.
+    /// The wrapper ends at once and leaves a process of its group that ignores the polite signal.
     #[test]
     fn stopping_a_wrapper_stops_what_it_started() {
         use std::os::unix::process::CommandExt;
@@ -1852,15 +1881,7 @@ GPU1:
         let pid = fs::read_to_string(&pid_file).unwrap().trim().to_owned();
         kill_process_group(&mut child);
         let _ = child.wait();
-        // Gone, or dead and not collected yet.
-        let running = || {
-            fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| !stat.rsplit(')').next().unwrap_or("").trim_start().starts_with('Z'))
-        };
-        let stopped = std::time::Instant::now();
-        while running() && stopped.elapsed() < Duration::from_secs(5) {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        assert!(!running(), "process {pid} is still there");
+        assert!(ended_soon(&pid), "process {pid} is still there");
     }
 
     #[test]

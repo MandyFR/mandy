@@ -639,9 +639,9 @@ fn wrap_prepared(
     )
 }
 
-/// Stops a question asked of leonida.exe. On Linux the child is a wrapper (`umu-run`, `gamemoderun`) with Wine and
-/// leonida.exe behind it, in one process group (`wrap_windows_command`): all of it is stopped, so that nothing is
-/// written after the answer was given up.
+/// Stops a question asked of leonida.exe. On Linux the child is a wrapper with Wine and leonida.exe behind it, and all of
+/// it is stopped, so that nothing is written after the answer was given up: Proton, Wine and `gamemoderun` keep them in
+/// the wrapper's process group, and `umu-run`, which gives them a session of their own, passes the signal on to them.
 fn stop_question(child: &mut Child) {
     #[cfg(target_os = "linux")]
     crate::linux::kill_process_group(child);
@@ -1323,6 +1323,7 @@ struct RunReport {
     /// Why the graphics card was lost, when the game said it (`device_removed.rs`).
     removed: Option<String>,
     /// The game said that the graphics card was lost, with a reason or without one.
+    #[cfg_attr(windows, allow(dead_code, reason = "Windows gives the whole exit code"))]
     card_lost: bool,
     /// The last `Error: …` leonida.exe gave up with.
     error: Option<String>,
@@ -2443,6 +2444,20 @@ mod tests {
         let out = output_within(&mut sleeper(30), Duration::from_millis(200)).unwrap();
         assert!(out.is_none(), "stopped, no answer");
         assert!(start.elapsed() < Duration::from_secs(5), "returned at the limit, not when the child ended: {:?}", start.elapsed());
+    }
+
+    /// What runs on Linux is a wrapper: leonida.exe behind it must not go on, and write settings, after the limit.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_question_stopped_at_the_limit_leaves_nothing_of_its_own_running() {
+        use std::os::unix::process::CommandExt;
+        let temp = tempfile::tempdir().unwrap();
+        let pid_file = temp.path().join("pid");
+        let mut wrapper = Command::new("sh");
+        wrapper.args(["-c", "sleep 60 & echo $! > \"$0\"; wait"]).arg(&pid_file).process_group(0);
+        assert!(output_within(&mut wrapper, Duration::from_secs(2)).unwrap().is_none());
+        let pid = fs::read_to_string(&pid_file).unwrap();
+        assert!(crate::linux::ended_soon(pid.trim()), "process {pid} is still there");
     }
 
     /// The sleeper of [`a_process_left_holding_the_pipes_does_not_hold_the_answer_past_the_limit`] works in the

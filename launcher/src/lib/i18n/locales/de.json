@@ -131,6 +131,7 @@
   "crash.device_lost": "Der Grafiktreiber wurde zurückgesetzt (0x887A0005).",
   "play.notice.removed_why": "Windows nennt diesen Grund: {why}.",
   "crash.fail_fast": "Das Spiel wurde durch einen schweren Fehler beendet (0xC0000409). Häufige Ursachen: Video- oder virtueller Speicher erschöpft, oder die integrierte GPU wird genutzt. Die PC-Einrichtung prüft die Auslagerungsdatei und die von leonida.exe genutzte Grafikkarte; Series S braucht weniger Videospeicher.",
+  "play.notice.fail_fast_linux": "Das Spiel wurde durch einen schweren Fehler beendet (0xC0000409). Häufige Ursachen: Video- oder virtueller Speicher erschöpft, oder die integrierte GPU wird genutzt. Die PC-Einrichtung prüft Swap und vm.max_map_count; Series S braucht weniger Videospeicher.",
   "crash.internal_error": "In Mandy ist ein interner Fehler aufgetreten.",
   "play.notice.nvidia_compiler": "Das Spiel ist im Shader-Compiler des NVIDIA-Treibers abgestürzt, ein bekannter Fehler der Version 621.47. Installieren Sie eine andere Treiberversion. Ohne Frame-Generierung kann er seltener auftreten.",
   "crash.other": "Das Spiel wurde mit einem Fehler beendet.",
