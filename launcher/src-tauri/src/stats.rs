@@ -445,7 +445,11 @@ impl Stats {
                 self.write(run, check);
             }
             Event::Checked { secs } => {
-                self.last_check_secs = Some(secs);
+                let check = Stats {
+                    last_check_secs: Some(secs),
+                    ..Stats::default()
+                };
+                self.write(run, check);
             }
             // Not the precompile's own line (its wording is not fixed, and it can come where no end follows): never held.
             Event::Summary { count, secs } => {
@@ -602,6 +606,32 @@ mod tests {
         assert_eq!(stats.last_check_secs, Some(36.0));
         // The same line again changes nothing.
         assert!(!stats.apply(&mut run, parse("93505 of 93505 kept as pipeline blobs, in 36 s").unwrap(), 1060));
+    }
+
+    /// The checked line is a precompile's line like the counts and the full precompile: in a first start it waits in
+    /// the run and is dropped when its list is not made, and reaches the record when it is made or no run holds it.
+    #[test]
+    fn a_checked_line_waits_in_the_run_like_the_other_precompile_lines() {
+        let mut stats = Stats::default();
+        let mut run = Run::default();
+        run.until_made();
+        assert!(!stats.apply(&mut run, Event::Checked { secs: 2.35 }, 10));
+        assert_eq!(stats.last_check_secs, None);
+        assert!(!stats.ended(&mut run, false, 20));
+        assert_eq!(stats.last_check_secs, None);
+
+        // The same line in a run that holds nothing is taken at once.
+        let mut run = Run::default();
+        assert!(stats.apply(&mut run, Event::Checked { secs: 2.35 }, 30));
+        assert_eq!(stats.last_check_secs, Some(2.35));
+
+        // And when a first start does make its list, the held check reaches the record.
+        let mut stats = Stats::default();
+        let mut run = Run::default();
+        run.until_made();
+        assert!(!stats.apply(&mut run, Event::Checked { secs: 2.35 }, 40));
+        assert!(stats.ended(&mut run, true, 50));
+        assert_eq!(stats.last_check_secs, Some(2.35));
     }
 
     #[test]
