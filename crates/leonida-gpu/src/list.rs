@@ -1163,7 +1163,7 @@ extern "system" fn allocator_query(this: This, iid: *const Iid, out: *mut This) 
     object::answer(ALLOCATOR, iid, found, out)
 }
 extern "system" fn allocator_release(this: This) -> u32 {
-    object::release_boxed::<Allocator>(this)
+    object::release_boxed_unnamed::<Allocator>(this)
 }
 /// Nothing is recorded, so there is nothing to free.
 extern "system" fn allocator_reset(_: This) -> HRESULT {

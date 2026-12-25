@@ -2267,6 +2267,102 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             0x7D88_3B1C,
         ],
     },
+    // f0c91b4d2578f5bf, which marks what the reflections are traced for. It fades them out with roughness by a noise that
+    // moves with the frame's number modulo 8. The upscalers' jitter comes round after 8 frames or a multiple of them at
+    // every ratio but Quality's, so each of its places met one noise for good, and the fade stood on half-rough floors as
+    // grain. The nine reads take the whole number; the code adds 4 to it and uses the low byte, so the noise comes round
+    // after 256 frames. Nothing reads the condition bit the title's instructions set before it is set again.
+    // (Adapted: see docs/credits.md.)
+    Code {
+        len: 16512,
+        fnv: 0xdba2_8495_e5b3_36c0,
+        from: 0x32ac,
+        to: 0x32b0,
+        every_host: true,
+        words: &[
+            0xBE97_0330, // 32ac s_mov_b32 s23, s48
+        ],
+    },
+    Code {
+        len: 16512,
+        fnv: 0xdba2_8495_e5b3_36c0,
+        from: 0x3368,
+        to: 0x336c,
+        every_host: true,
+        words: &[
+            0xBE97_0330, // 3368 s_mov_b32 s23, s48
+        ],
+    },
+    Code {
+        len: 16512,
+        fnv: 0xdba2_8495_e5b3_36c0,
+        from: 0x3428,
+        to: 0x342c,
+        every_host: true,
+        words: &[
+            0xBE97_0330, // 3428 s_mov_b32 s23, s48
+        ],
+    },
+    Code {
+        len: 16512,
+        fnv: 0xdba2_8495_e5b3_36c0,
+        from: 0x3690,
+        to: 0x3694,
+        every_host: true,
+        words: &[
+            0xBE97_0330, // 3690 s_mov_b32 s23, s48
+        ],
+    },
+    Code {
+        len: 16512,
+        fnv: 0xdba2_8495_e5b3_36c0,
+        from: 0x374c,
+        to: 0x3750,
+        every_host: true,
+        words: &[
+            0xBE97_0330, // 374c s_mov_b32 s23, s48
+        ],
+    },
+    Code {
+        len: 16512,
+        fnv: 0xdba2_8495_e5b3_36c0,
+        from: 0x37fc,
+        to: 0x3800,
+        every_host: true,
+        words: &[
+            0xBE97_0330, // 37fc s_mov_b32 s23, s48
+        ],
+    },
+    Code {
+        len: 16512,
+        fnv: 0xdba2_8495_e5b3_36c0,
+        from: 0x39c8,
+        to: 0x39cc,
+        every_host: true,
+        words: &[
+            0xBE94_0330, // 39c8 s_mov_b32 s20, s48
+        ],
+    },
+    Code {
+        len: 16512,
+        fnv: 0xdba2_8495_e5b3_36c0,
+        from: 0x3a84,
+        to: 0x3a88,
+        every_host: true,
+        words: &[
+            0xBE94_0330, // 3a84 s_mov_b32 s20, s48
+        ],
+    },
+    Code {
+        len: 16512,
+        fnv: 0xdba2_8495_e5b3_36c0,
+        from: 0x3b34,
+        to: 0x3b38,
+        every_host: true,
+        words: &[
+            0xBE84_0330, // 3b34 s_mov_b32 s4, s48
+        ],
+    },
     // The lighting tiles' lists (34 programs: the two that write a list, and their 32 readers). A tile of
     // 16 x 16 pixels is one word, its column in bits 0-7, its row in 8-15 and its flags in 16-31, so that the
     // columns past 255, the pixels past 4096, came back as others and the sun and its shadows were missing in a
@@ -2348,5 +2444,6 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
         words: &[0x9382_FF01, 0x0009_0000, 0x9388_FF01, 0x0008_0009, 0x9003_9001, 0x8803_8103] },
     Code { len: 115072, fnv: 0xeea0_1d78_0b42_dd7c, every_host: true, from: 0xe0, to: 0x100,
         words: &[0x9380_FF01, 0x0009_0000, 0x9382_FF01, 0x0008_0009, 0x8F00_8400, 0x8F02_8402, 0x9001_9001, 0x8801_8101] },
+    // (The lighting tiles' lists end here.)
 ]
 }

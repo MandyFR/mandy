@@ -500,6 +500,8 @@
         "menu.value.default": "predefinito",
         "notice.card.stopped": "La scheda grafica non risponde più: l’immagine è bloccata.",
         "notice.card.what_to_do": "Se non torna, il gioco si chiude da solo: riavvialo e inviaci il rapporto.",
+        "notice.shaders.being_made": "Il gioco non è bloccato: sta ancora preparando gli shader.",
+        "notice.shaders.what_to_do": "Riprenderà da solo. “Compile only” nel launcher li prepara prima di giocare.",
         "notice.disk.free_some": "Libera spazio su {0} e riavvia il gioco: fino ad allora andrà a scatti a ogni avvio.",
         "notice.budget.low": "Mancano oggetti e texture: il budget di streaming è troppo basso ({0} MB).",
         "notice.budget.menu": "Metti {0} > {1} > {2} su {3}, poi riavvia il gioco.",

@@ -25,16 +25,22 @@ const STALL: u64 = 250_000_000;
 /// The pairs of windows between two lines.
 const SAID_EVERY: usize = 8;
 
-/// A switch that can go by turns, by its variable's name: off unless that says otherwise.
+/// A switch that can go by turns, by its variable's name.
 pub struct Switch {
     name: &'static str,
+    /// What it is unless its variable says otherwise.
+    usual: bool,
     /// None: it goes by turns.
     set: OnceLock<Option<bool>>,
 }
 
 impl Switch {
     pub const fn off_by_default(name: &'static str) -> Self {
-        Self { name, set: OnceLock::new() }
+        Self { name, usual: false, set: OnceLock::new() }
+    }
+
+    pub const fn on_by_default(name: &'static str) -> Self {
+        Self { name, usual: true, set: OnceLock::new() }
     }
 
     /// Whether it is on now.
@@ -54,7 +60,7 @@ impl Switch {
             tracing::info!("{}: on and off by turns of {WINDOW} frames (LEONIDA_TURNS)", self.name);
             return None;
         }
-        Some(leonida_core::switch::on(self.name))
+        Some(if self.usual { leonida_core::switch::on_by_default(self.name) } else { leonida_core::switch::on(self.name) })
     }
 }
 

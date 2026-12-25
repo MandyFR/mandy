@@ -168,6 +168,7 @@ fn the_rules_are_in_the_table_for_every_program() {
     let ours = table
         .split("// The lighting tiles' lists")
         .nth(1)
+        .and_then(|after| after.split("// (The lighting tiles' lists end here.)").next())
         .expect("the entries");
     let entries: Vec<&str> = ours.split("    Code { len: ").skip(1).collect();
     assert_eq!(entries.len(), 36, "two programs have two stretches");

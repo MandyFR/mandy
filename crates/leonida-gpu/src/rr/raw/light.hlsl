@@ -9,8 +9,8 @@ cbuffer Set : register(b0)
 };
 Texture2D<float4> t_samples : register(t0);
 Texture2D<uint> t_words : register(t1);  // the title's word for each pixel's ray, all ones where there is none
-RWTexture2D<uint> o_light : register(u0);
-RWTexture2D<uint> o_second : register(u1);
+RWTexture2D<uint> o_packed : register(u0);
+RWTexture2D<float4> o_plain : register(u1);
 
 [RootSignature(ROOT)]
 [numthreads(8, 8, 1)]
@@ -24,8 +24,11 @@ void light(uint3 id : SV_DispatchThreadID)
     // What is no number goes, and a bright sky stays: it is brighter than any lamp.
     if (!all(sent > -65000.0 && sent <= 65504.0))
         sent = 0.0;
-    uint word = packed_light(sent);
-    o_light[id.xy] = word;
-    if (outputs == 2u)
-        o_second[id.xy] = word;
+    if (keeps_it_packed())
+    {
+        if (outputs & PACKED)
+            o_packed[id.xy] = packed_light(sent);
+    }
+    else if (outputs & PLAIN)
+        o_plain[id.xy] = float4(max(sent, 0.0), 0.0);
 }

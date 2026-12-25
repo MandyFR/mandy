@@ -502,6 +502,8 @@
         "menu.value.default": "預設",
         "notice.card.stopped": "顯示卡已停止回應：畫面已凍結。",
         "notice.card.what_to_do": "如果沒有恢復，遊戲會自行關閉：請重新啟動，並把報告傳給我們。",
+        "notice.shaders.being_made": "遊戲沒有當掉：仍在準備著色器。",
+        "notice.shaders.what_to_do": "它會自行繼續。啟動器中的「Compile only」可在遊戲前準備好它們。",
         "notice.disk.free_some": "請在 {0} 上騰出空間並重新啟動遊戲：否則每次啟動都會卡頓。",
         "notice.budget.low": "物體和紋理缺失：串流預算過低（{0} MB）。",
         "notice.budget.menu": "將 {0} > {1} > {2} 設為{3}，然後重新啟動遊戲。",

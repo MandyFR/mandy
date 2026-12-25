@@ -1206,7 +1206,7 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
     object::answer(PIPELINE, iid, found, out)
 }
 extern "system" fn release(this: This) -> u32 {
-    object::release_boxed::<Pipeline>(this)
+    object::release_boxed_later::<Pipeline>(this, PIPELINE, |_| Some(Default::default()))
 }
 
 /// IUnknown 3, object 4, device child 1, pipeline 3.
@@ -1223,6 +1223,7 @@ mod admission;
 mod blobs;
 mod code;
 mod compiler_guard;
+mod entry;
 pub(crate) use blobs::BlobScope;
 pub(crate) mod first_bind;
 mod guard;
@@ -1252,6 +1253,7 @@ pub(crate) mod samplers;
 pub mod tags;
 mod vignette;
 mod vkd3d;
+mod worked;
 
 /// The pipeline makings' part of the report when the host device is
 /// removed (`library::removal_note`).

@@ -21,8 +21,8 @@
 //!
 //! **What waits.**
 //! - A submission waits until the calls on its lists are carried out ([`done_all`]).
-//! - An object the title lets go of may be named by a call that is still to be carried out: its last reference waits for
-//!   the calls noted by then ([`before_an_end`]).
+//! - An object the title lets go of may be named by a call that is still to be carried out: it ends when the calls noted by
+//!   then are ([`ends`]); the few kinds that cannot be kept wait for them ([`before_an_end`]).
 //!   Memory the title gives back is not waited for: it keeps what a list names until the card has run the list, on the
 //!   console as here, and that is long after the call was carried out.
 //! - A call made on a noted list in another way (a hook of the layer's that records into it) finds everything before it
@@ -36,6 +36,7 @@
 
 mod calls;
 mod carriers;
+mod ends;
 mod tape;
 
 use std::cell::Cell;
@@ -48,6 +49,7 @@ use crate::object::This;
 use tape::Tape;
 
 pub(super) use calls::{LIST_FUNCTIONS, NEWER_LIST_FUNCTIONS};
+pub(crate) use ends::{Place, make_room, puts_off};
 
 static NOTED: crate::turns::Switch = crate::turns::Switch::off_by_default("LEONIDA_LISTS_NOTED");
 
@@ -314,6 +316,7 @@ pub(super) fn settle(this: This) {
 /// A submission is given `lists`: the calls noted on them are carried out first.
 pub(crate) fn done_all(lists: &[This]) {
     if live::none() {
+        ends::look();
         return;
     }
     let began = Instant::now();
@@ -325,6 +328,7 @@ pub(crate) fn done_all(lists: &[This]) {
     if owed {
         waited(N::Submitted, began);
     }
+    ends::look();
 }
 
 /// The title lets go of an object for the last time: the calls noted by now, which may name it, are carried out first. Not
@@ -424,14 +428,18 @@ impl Notes {
         while self.turn.load(Ordering::SeqCst) == LEAVING {
             std::thread::yield_now();
         }
-        if self.turn.load(Ordering::SeqCst) != FREE {
-            return;
+        if self.turn.load(Ordering::SeqCst) == FREE {
+            carriers::ask(self);
         }
+    }
+
+    /// The turn is the carriers', if it is free: the number the list is asked for by. Under the lock of their queue, where
+    /// the list goes before it is let go: whoever finds the list asked for takes it to stand there, and the title begins the
+    /// next one.
+    fn asked_for(&self) -> Option<u32> {
         static ASKS: AtomicU32 = AtomicU32::new(0);
         let asked = ASKED + ASKS.fetch_add(1, Ordering::Relaxed) % (u32::MAX - ASKED);
-        if self.turn.compare_exchange(FREE, asked, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
-            carriers::ask(Arc::clone(self), asked);
-        }
+        self.turn.compare_exchange(FREE, asked, Ordering::SeqCst, Ordering::SeqCst).ok().map(|_| asked)
     }
 
     /// A draw or a dispatch was noted: the carriers are asked now and then, not at each.
@@ -610,9 +618,23 @@ enum N {
     Settled,
     SettledNs,
     SettledMost,
+    /// Something was made where an object was still to end.
+    Reused,
+    ReusedNs,
+    ReusedMost,
+    /// Objects that ended behind the calls, and how long they were kept.
+    Later,
+    LaterNs,
 }
-const COUNTS: usize = N::SettledMost as usize + 1;
+const COUNTS: usize = N::LaterNs as usize + 1;
 static COUNTED: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
+
+/// [`N::Later`] by the object's kind.
+static LATER_OF: [AtomicU64; crate::object::KINDS.len()] = [const { AtomicU64::new(0) }; crate::object::KINDS.len()];
+
+fn later_of(kind: usize) {
+    LATER_OF[kind].fetch_add(1, Ordering::Relaxed);
+}
 
 #[inline]
 fn add(n: N, by: u64) {
@@ -643,17 +665,27 @@ pub(crate) fn line(frames: f64) {
         let at = n as usize;
         format!("{:.2} times, {:.3} ms (longest {:.2})", c[at] as f64 / frames, c[at + 1] as f64 / 1e6 / frames, c[at + 2] as f64 / 1e6)
     };
+    let kinds: Vec<String> = std::iter::zip(crate::object::KINDS, &LATER_OF)
+        .map(|(name, n)| (name, n.swap(0, Ordering::Relaxed)))
+        .filter(|&(_, n)| n != 0)
+        .map(|(name, n)| format!("{name} {n}"))
+        .collect();
+    let kinds = if kinds.is_empty() { "none".to_owned() } else { kinds.join(", ") };
     tracing::info!(
         "lists noted (LEONIDA_LISTS_NOTED), per frame over {frames:.0} frames: {:.1} lists with {:.0} draws and dispatches; the \
          title's thread {:.2} ms in their phases, the carriers {:.2} ms at their calls; waited for them: submissions {}, \
-         objects let go {}, other calls on the lists {}",
+         objects let go {}, their place used again {}, other calls on the lists {}; {:.2} objects ended behind the calls, kept \
+         {:.2} ms each ({kinds})",
         each(N::Lists),
         each(N::Works),
         ms(N::PhaseNs) / frames,
         ms(N::CarriedNs) / frames,
         wait(N::Submitted),
         wait(N::Ended),
+        wait(N::Reused),
         wait(N::Settled),
+        each(N::Later),
+        ms(N::LaterNs) / (c[N::Later as usize] as f64).max(1.0),
     );
 }
 

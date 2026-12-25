@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
-use super::Notes;
+use super::{Notes, ends};
 
 /// Looks at the queue before a carrier sleeps: some 20 microseconds, less than what Windows takes to wake it. The next
 /// draws are often noted by then.
@@ -55,10 +55,11 @@ fn wanted(value: Option<&str>) -> usize {
     value.and_then(|v| v.trim().parse::<usize>().ok()).map_or(1, |n| n.clamp(1, MOST))
 }
 
-/// Puts a list whose turn was made `asked` ([`super::ASKED`]) into the queue.
-pub(super) fn ask(notes: Arc<Notes>, asked: u32) {
+/// Puts a list into the queue, unless it is there or a thread has its turn.
+pub(super) fn ask(notes: &Arc<Notes>) {
     let mut queue = queue();
-    queue.lists.push_back((notes, asked));
+    let Some(asked) = notes.asked_for() else { return };
+    queue.lists.push_back((Arc::clone(notes), asked));
     LEFT.store(queue.lists.len(), Ordering::SeqCst);
     let wake = queue.asleep > 0;
     drop(queue);
@@ -68,6 +69,10 @@ pub(super) fn ask(notes: Arc<Notes>, asked: u32) {
 }
 
 fn next() -> (Arc<Notes>, u32) {
+    // (Behind the lists carried out last, and only with nothing asked for: the frame waits for this thread.)
+    if LEFT.load(Ordering::SeqCst) == 0 {
+        ends::look();
+    }
     for _ in 0..LOOKS {
         if LEFT.load(Ordering::Relaxed) != 0 {
             let mut queue = queue();
@@ -107,5 +112,24 @@ mod tests {
     fn there_is_one_carrier_unless_more_are_asked_for() {
         use super::wanted;
         assert_eq!([None, Some(""), Some("x"), Some("0"), Some("3"), Some(" 5 "), Some("99")].map(wanted), [1, 1, 1, 1, 3, 5, 6]);
+    }
+
+    /// Another thread may ask for a list while the title notes it (an object's end does): the title finds it asked for only
+    /// when it stands in the queue, or the list it begins next would stand ahead of it.
+    #[test]
+    fn a_list_is_asked_for_as_it_goes_into_the_queue() {
+        use super::super::FREE;
+        use super::*;
+        let notes = Arc::new(Notes::new());
+        notes.tape.begin();
+        std::thread::scope(|scope| {
+            let queue = queue();
+            let asks = scope.spawn(|| notes.ask());
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let turn = notes.turn.load(Ordering::SeqCst);
+            drop(queue);
+            asks.join().unwrap();
+            assert_eq!(turn, FREE, "asked for, and nowhere in the queue");
+        });
     }
 }

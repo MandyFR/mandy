@@ -126,7 +126,7 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
     )
 }
 extern "system" fn release(this: This) -> u32 {
-    object::release_boxed::<Heap>(this)
+    object::release_boxed_later::<Heap>(this, QUERY_HEAP, |_| Some(Default::default()))
 }
 
 /// IUnknown 3, object 4, device child 1.

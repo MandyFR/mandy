@@ -29,7 +29,9 @@
 //!   `fgdilated <0|1>` and `fgformats <0|1>` change what DLSS frame generation is told while the game runs, in place
 //!   of `LEONIDA_FG_SEPARATION` (0: DLSS-G's own), `LEONIDA_FG_DILATED` and `LEONIDA_FG_FORMATS`, to compare its
 //!   pictures within one run; these and `menu world.empty <0|1>` a mod can ask for too, with
-//!   `LEONIDA_GAME_ACTIONS=1` ([`test_command`]).
+//!   `LEONIDA_GAME_ACTIONS=1` ([`test_command`]). `setting <key> <value>` gives a row of F1 a value by the words of
+//!   `settings.ini` and of the menu's file, as if it was picked there, and logs what it had, what it has and whether that
+//!   is taken now or waits for the next start: with `LEONIDA_GAME_ACTIONS=1` alone, and never for a mod ([`setting`]).
 //! - `LEONIDA_GAME_ACTIONS_FILE=<path>` does the lines added to that file as they come, the same commands.
 //! - `LEONIDA_GAME_ACTIONS_WARP=1` lets a teleport write the ped's position on the title's thread: an
 //!   experiment, the title's own function for moving a ped was not found.
@@ -979,6 +981,8 @@ enum Command {
     Online(String),
     /// Another setting of DLSS frame generation, from the next frame on.
     Compare(leonida_hle::dlssfg::Compared),
+    /// A row of F1 by its key in the settings files, and the value it is given, as written there.
+    Setting(String, String),
 }
 
 fn parse_command(text: &str) -> Result<Command, String> {
@@ -1096,6 +1100,12 @@ fn parse_command(text: &str) -> Result<Command, String> {
             return Ok(Command::Menu((*id).to_owned(), value));
         }
         "check" => return Ok(Command::Check),
+        "setting" => {
+            return match rest[..] {
+                [key, value] => Ok(Command::Setting(key.to_owned(), value.to_owned())),
+                _ => Err("setting: a key and a value, as in settings.ini".into()),
+            };
+        }
         "fgsep" => {
             let setting = leonida_hle::dlssfg::Compared::separation(float(0)?);
             return setting.map(Command::Compare).ok_or_else(|| "fgsep: 0, or 0.05 to 100 metres".to_owned());
@@ -1196,10 +1206,31 @@ fn run_command(command: Command) {
             leonida_hle::dlssfg::compare(what);
             return log(&format!("frame generation: {what:?}"));
         }
+        Command::Setting(key, value) => {
+            return log(&match setting(&key, &value, tests()) {
+                Ok(done) => format!("setting {key}: {done}"),
+                Err(why) => format!("setting {key} {value}: refused: {why}"),
+            });
+        }
     };
     log(&format!("asking {request:?} (updates so far: {})", FRAMES.load(Ordering::Relaxed)));
     ask(request);
 }
+
+/// Whether the run is a test's: `LEONIDA_GAME_ACTIONS=1`, not the trainer alone.
+fn tests() -> bool {
+    places::wanted_with(std::env::var_os(places::ENV).as_deref(), false)
+}
+
+/// F1's row `key` given the `value`, for a test (`tests`): the way a player's pick goes, the settings file written too.
+fn setting(key: &str, value: &str, tests: bool) -> Result<String, String> {
+    if !tests {
+        return Err(FOR_A_TEST.into());
+    }
+    leonida_hle::settings::set_by_words(key, value)
+}
+
+const FOR_A_TEST: &str = "for a test: LEONIDA_GAME_ACTIONS=1 allows it";
 
 /// `LEONIDA_GAME_ACTIONS_FILE`: the lines added to that file are commands, done as they come (a test that looks at
 /// what each did before it asks the next).
@@ -2702,7 +2733,7 @@ fn test_command(command: &Command, tests: bool) -> Option<Result<(), String>> {
         return None;
     }
     if !tests {
-        return Some(Err("for a test: LEONIDA_GAME_ACTIONS=1 allows it".into()));
+        return Some(Err(FOR_A_TEST.into()));
     }
     Some(match command {
         Command::Compare(what) => {
@@ -2720,8 +2751,7 @@ fn test_command(command: &Command, tests: bool) -> Option<Result<(), String>> {
 /// `leonida.game(text)`: one of the commands of `LEONIDA_GAME_ACTIONS_RUN`, queued.
 fn script_command(text: &str) -> Result<(), String> {
     let command = parse_command(text)?;
-    let tests = places::wanted_with(std::env::var_os(places::ENV).as_deref(), false);
-    if let Some(done) = test_command(&command, tests) {
+    if let Some(done) = test_command(&command, tests()) {
         log(&format!("a script asks {command:?}: {done:?}"));
         return done;
     }
@@ -2736,8 +2766,8 @@ fn script_command(text: &str) -> Result<(), String> {
                 found.ok_or_else(|| format!("the title has no weather type named {name}"))? as u32,
             )
         }
-        Command::Menu(..) | Command::Check | Command::Online(..) | Command::Compare(..) => {
-            return Err("menu, check and online are for tests, not for a script".into());
+        Command::Menu(..) | Command::Check | Command::Online(..) | Command::Compare(..) | Command::Setting(..) => {
+            return Err("menu, check, online and setting are for tests, not for a script".into());
         }
     };
     let spawn = matches!(request, Request::Spawn(_));
@@ -4203,6 +4233,17 @@ mod tests {
         }
         // A mod starts no session of its own.
         assert!(script_command("online host").is_err());
+        // A setting of F1: two words, for a test alone, and not for a mod even there.
+        let asked = Command::Setting("rr_preset".into(), "F".into());
+        assert_eq!(parse_command("setting  rr_preset F "), Ok(Command::Setting("rr_preset".into(), "F".into())));
+        for wrong in ["setting", "setting stretch", "setting stretch 1 2"] {
+            assert!(parse_command(wrong).is_err(), "{wrong:?}");
+        }
+        assert_eq!(setting("rr_preset", "F", false), Err(FOR_A_TEST.to_owned()));
+        // (No settings are loaded in a test: it is asked of them, and says so.)
+        assert_eq!(setting("rr_preset", "F", true), Err("the settings are not there".to_owned()));
+        assert_eq!(test_command(&asked, true), None);
+        assert!(script_command("setting rr_preset F").is_err());
         assert_eq!(parse_command(" cheat 2 "), d(Request::Cheat(2)));
         assert_eq!(parse_command("wanted 3"), d(Request::Wanted(3)));
         assert_eq!(
