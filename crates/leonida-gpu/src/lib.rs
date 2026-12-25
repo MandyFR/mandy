@@ -312,4 +312,5 @@ pub use watch::{
 
 #[cfg(feature = "diagnostics")]
 mod texture_first_use;
+pub mod turns;
 pub mod hud_layout;

@@ -604,6 +604,9 @@ pub(crate) struct State {
     /// True only right after [`State::clear_for_recycle`], so [`State::reset`]
     /// on an untouched spare state can skip a redundant [`State::clear`].
     recycled_clean: bool,
+    /// Holds nothing but what a closed list's submission rests on
+    /// ([`State::leaves_to`]): no list is recorded into it.
+    bare: bool,
 }
 
 /// What a recording of the vertex buffers or the index buffer on a host list
@@ -968,6 +971,12 @@ impl Drop for State {
             crate::descriptor::release_dynamic(heap, first, n);
         }
     }
+}
+
+/// Whether a list's state is read when the list goes to the card: then it stays
+/// with the list (`crate::list::rooms`).
+pub(crate) fn state_read_when_sent() -> bool {
+    shiftcheck::on()
 }
 
 impl State {
@@ -3545,6 +3554,7 @@ impl State {
             input_index,
             input_copies,
             recycled_clean,
+            bare,
         } = self;
         // (Before the slots it names are given back.)
         if shiftcheck::on() {
@@ -3635,6 +3645,59 @@ impl State {
         *input_index = None;
         input_copies.reuse();
         *recycled_clean = false;
+        *bare = false;
+    }
+
+    /// A state that holds nothing, for a closed list ([`State::leaves_to`]).
+    pub(crate) fn bare() -> Box<Self> {
+        let mut state = Box::<Self>::default();
+        state.clear_for_recycle();
+        state.bare = true;
+        state
+    }
+
+    pub(crate) fn is_bare(&self) -> bool {
+        self.bare
+    }
+
+    /// The list recorded in this state is closed: what has to stand until the
+    /// card has run it goes to `bare`, which holds nothing and goes with the
+    /// list. That is the view slots it took, the host objects it holds for the
+    /// views in them, its place in the order of lists (the staged views its
+    /// tables name stay what they show), and whether the slots were given back
+    /// already. Every other field serves the recording alone:
+    /// - what the title set, what the host list was given, the bits, the memos
+    ///   and the tables' lists are read by binds only;
+    /// - the host copies some of them count (`memo`, `input_copies`,
+    ///   `root_uav_slots`) are held by the host list from their first use on it
+    ///   (`crate::shadow::Shadow::refresh`), as `Memo::find` says of its own;
+    /// - the list's scratch and upload memory is the host list's, or in the
+    ///   title list's `uploads`, which go with the submission.
+    pub(crate) fn leaves_to(&mut self, bare: &mut State) {
+        debug_assert!(bare.bare && bare.dynamic.is_empty() && bare.held.is_empty() && bare.live.serial() == 0);
+        std::mem::swap(&mut self.dynamic, &mut bare.dynamic);
+        std::mem::swap(&mut self.held, &mut bare.held);
+        std::mem::swap(&mut self.live, &mut bare.live);
+        std::mem::swap(&mut self.tables_gone, &mut bare.tables_gone);
+    }
+
+    /// The list this state went to the card with has run, or never will: the
+    /// state holds nothing again. A bare one stays bare.
+    pub(crate) fn has_run(&mut self) {
+        if !self.bare || !self.recycled_clean {
+            let bare = self.bare;
+            self.clear_for_recycle();
+            self.bare = bare;
+            return;
+        }
+        // As [`State::clear`] does, in its order: the slots before what they
+        // showed.
+        for (heap, first, n) in self.dynamic.drain(..) {
+            crate::descriptor::release_dynamic(heap, first, n);
+        }
+        self.held.clear();
+        self.live.end();
+        self.tables_gone = false;
     }
 
     /// The list handed `[at, at + len)` out to the title (`list.rs`,
@@ -10986,6 +11049,92 @@ mod tests {
         assert!(!state.recycled_clean);
         assert!(state.upload_blocks.is_empty());
         assert_eq!(state.pipeline, 0x5678);
+    }
+
+    /// What a closed list keeps for the card stands until it has run, whatever
+    /// the state it was recorded in is used for meanwhile.
+    #[test]
+    fn a_closed_list_keeps_what_the_card_needs_and_nothing_else() {
+        use super::State;
+
+        let mut state = Box::<State>::default();
+        state.set_pipeline(0x1234 as crate::object::This);
+        state.upload_block(0x1000, 64);
+        // (Slots of no heap there is: given back to nobody.)
+        state.dynamic.push((7, 16, 4));
+        let serial = state.live.begin();
+        state.tables_gone = true;
+        let mut bare = State::bare();
+        state.leaves_to(&mut bare);
+        state.clear_for_recycle();
+        assert!(state.dynamic.is_empty() && state.live.serial() == 0 && !state.tables_gone && !state.is_bare());
+        assert!(state.upload_blocks.is_empty() && state.pipeline == 0);
+        assert!(bare.is_bare() && bare.dynamic == [(7, 16, 4)] && bare.live.serial() == serial && bare.tables_gone);
+
+        // The next list in the same state has a place of its own in the order of lists.
+        let next = state.live.begin();
+        assert!(next > serial && bare.live.serial() == serial);
+        bare.has_run();
+        assert!(bare.is_bare() && bare.dynamic.is_empty() && bare.live.serial() == 0 && !bare.tables_gone);
+        assert_eq!(state.live.serial(), next);
+
+        // One that something was set on after all is emptied whole, and stays bare.
+        bare.set_pipeline(0x5678 as crate::object::This);
+        bare.mark_used();
+        bare.has_run();
+        assert!(bare.is_bare() && bare.pipeline == 0 && bare.recycled_clean);
+        state.live.end();
+    }
+
+    /// What the bits of a list's views cost on memory that came back from the
+    /// card two frames later, and on that of the thread's list before: eight
+    /// threads, each list's views named, asked for and emptied again.
+    #[test]
+    #[ignore = "micro-bench"]
+    fn what_a_list_costs_in_a_state_long_gone_and_in_a_warm_one() {
+        use super::State;
+        use std::collections::VecDeque;
+
+        const LISTS: usize = 6_000;
+        // Two and a half frames of 230 lists, among eight threads.
+        const AWAY: usize = 72;
+        let run = |away: usize| -> f64 {
+            let threads: Vec<_> = (0..8u64)
+                .map(|t| {
+                    std::thread::spawn(move || {
+                        let mut states: VecDeque<Box<State>> = (0..away).map(|_| Box::default()).collect();
+                        let mut seed = 0x9E37_79B9_7F4A_7C15u64 ^ t;
+                        let began = std::time::Instant::now();
+                        for _ in 0..LISTS {
+                            let mut state = states.pop_front().unwrap();
+                            state.reset(std::ptr::null());
+                            for _ in 0..60 {
+                                // A table's views lie together, somewhere in the title's heap.
+                                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                                let table = (seed >> 33) as usize % 900_000;
+                                for n in table..table + 19 {
+                                    if !state.seen.named.test(n) {
+                                        state.seen.named.set(n);
+                                        state.seen.read.set(n);
+                                    } else {
+                                        std::hint::black_box(state.seen.texture.test(n));
+                                    }
+                                    state.seen.kept_texture.set(n);
+                                }
+                                state.scratch.words.extend(0..19);
+                            }
+                            state.clear_for_recycle();
+                            states.push_back(state);
+                        }
+                        began.elapsed().as_secs_f64() / LISTS as f64
+                    })
+                })
+                .collect();
+            threads.into_iter().map(|t| t.join().unwrap()).sum::<f64>() / 8.0 * 1e6
+        };
+        let [long, warm] = [run(AWAY), run(1)];
+        println!("a list of 60 tables of 19 views: {long:.1} us in a state long gone, {warm:.1} in the one before");
+        assert!(warm < long);
     }
 
     #[test]
