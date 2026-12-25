@@ -141,6 +141,11 @@ pub fn comes_with_steady(variable: &str) -> bool {
     pacer::comes_along(variable)
 }
 
+/// Whether the steady pacer is the one that paces now: `frame_pacer` in F1 turns it off and on while the title runs.
+pub fn steady_now() -> bool {
+    pacer::mode() == pacer::Mode::Steady
+}
+
 /// The interval to pace by; the caller holds the clock's lock.
 fn current_interval() -> Duration {
     if pacer::mode() == pacer::Mode::Steady
