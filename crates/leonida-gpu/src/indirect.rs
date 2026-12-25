@@ -559,6 +559,8 @@ enum Groups {
     Probes(u32),
     /// Four for each 16x16 tile of a picture a tile wider on each side.
     Scattered,
+    /// That many at any size.
+    Fixed(u32),
     /// By what the picture shows: no bound by its size.
     Content,
 }
@@ -569,6 +571,7 @@ impl Groups {
     /// ([`parts_in`]) by content, or where the size is not known.
     fn parts(self, [width, height]: [u32; 2], lit: Lighting) -> u32 {
         let most = match self {
+            Groups::Fixed(groups) => u128::from(groups),
             Groups::Content => return parts_in([width, height]),
             _ if width == 0 || height == 0 => return parts_in([width, height]),
             _ => {
@@ -713,6 +716,7 @@ const LONG: &[(&str, Groups)] = &[
     ("09a73f5bcb3ee2e8", Groups::Reflected(1)), // RayBudgeting_Fill
     ("0b66319d2ec8ee68", Groups::Tiles(8)), // Primary_GenerateShaderBins
     ("0ea6fac38d096770", Groups::Content), // DenoiseShadowMaskLDSPacked
+    ("0f303afc7d91c03a", Groups::Fixed(65_536)), // TrailMapBlitBlurCombineFade_indirect
     ("0f9382de73901605", Groups::Probes(1)), // ScreenProbes_TraceRays_BVH_Shared_ShaderBinning
     ("0fa0a1fcb90a8d21", Groups::Reflected(2)), // RaytraceVBuffer_ShaderBinning
     ("0ffd3b911e35e7d0", Groups::Tiles(4)), // TemporalResolve1_Opaque_FrameStatistics
@@ -894,6 +898,16 @@ mod parts_tests {
         for hash in ["63381c3250b287fa", "ff6fdf23ce0b9048"] {
             assert_eq!(long(hash), None, "{hash}");
         }
+    }
+
+    /// The trail map's last pass: its writer adds the groups of each of its tiles, 65,536 for all of them, one over.
+    #[test]
+    fn the_trail_map_s_group_over_has_a_part_at_every_size() {
+        let trail = long("0f303afc7d91c03a").expect("in the table");
+        for size in [[0, 0], [1280, 720], [1920, 1080], [3840, 2160]] {
+            assert_eq!(trail.parts(size, CONSOLE), 2, "{size:?}");
+        }
+        assert_eq!([65_535, 65_536].map(|n| Groups::Fixed(n).parts([1920, 1080], CONSOLE)), [1, 2]);
     }
 
     #[test]

@@ -473,7 +473,7 @@ key; off, nothing is made or recorded.
 
 Direct3D 12 allows 65,535 thread groups in each dimension of a dispatch. The console has no such limit, and 893 of the
 title's 2,682 compute programs read their group's number in x alone: they go through a list, of screen tiles, rays or
-probes among others. What a group does with its number says how many a picture can ask for; 120 programs can pass the
+probes among others. What a group does with its number says how many a picture can ask for; 121 programs can pass the
 limit at a render size the layer gives (`LONG` in `crates/leonida-gpu/src/indirect.rs`). Read from the title's code, the
 worst case at each size (every tile of the picture in the list), past the limit in bold. (Five sessions of play at the
 console's settings bound 41 of them.)
@@ -488,8 +488,9 @@ console's settings bound 41 of them.)
 | The same on the full grid | 8 | 65,280 | **115,200** | **259,200** |
 | The screen probes' sorted rays (seen: 25,920 at 1712x960, as reckoned) | 4 | 32,736 | 57,720 | **130,880** |
 | The same at the level above the console's (seen: 520,092 at 3840x2160) | 16 | **130,680** | **232,320** | **522,480** |
+| The trail map's last pass | none: the map's own tiles | **65,536** | **65,536** | **65,536** |
 
-The 120 run in parts, each part told the number of its first
+The 121 run in parts, each part told the number of its first
 group (`USER_GROUP_BASE`), and only as many parts as the size the title renders at can fill. A dispatch in parts
 charges nothing to the list's budget of the argument clamp: a list with the reflections, the gather and the resolves of a
 3840x2160 picture would spend it before its last programs.
