@@ -432,6 +432,42 @@ describe('the rows', () => {
     await waitFor(() => expect(row('Shader memory (NVIDIA)')).toHaveTextContent('Access refused'))
   })
 
+  test('Set up now on Linux shows how far the download is, and Stop ends it', async () => {
+    const runner: SetupCheck = {
+      id: 'runner',
+      title: 'Proton / Wine runner',
+      status: 'warn',
+      detail: 'No Proton',
+      fix: 'Set up now',
+      admin: false,
+      reboot: false,
+      measured: { text: 'Not found', vars: {} },
+    }
+    let end: (why: string) => void = () => {}
+    const { user, t } = await openSetup({
+      checks: [GPU, runner],
+      commands: {
+        pcFix: () => new Promise<string>((_, reject) => (end = reject)),
+        cancelPcFix: () => {
+          end('Operation canceled')
+          return Promise.resolve()
+        },
+      },
+    })
+    const proton = () => row('Proton / Wine runner')
+    await user.click(await within(proton()).findByRole('button', { name: 'Set up now' }))
+    await waitFor(() => expect(t.calls.pcFix).toHaveLength(1))
+    t.emit.pcFixProgress({ id: 'runner', message: 'Downloading', bytes: 150 * 1024 ** 2, total: 600 * 1024 ** 2 })
+    await waitFor(() => expect(proton()).toHaveTextContent('Downloading · 150 of 600 MB'))
+    expect(within(proton()).getByRole('progressbar')).toHaveAttribute('aria-valuenow', '25')
+    const stop = within(proton()).getByRole('button', { name: 'Stop' })
+    expect(stop).toBeEnabled()
+    await user.click(stop)
+    await waitFor(() => expect(within(proton()).getByRole('button', { name: 'Set up now' })).toBeEnabled())
+    expect(t.calls.cancelPcFix).toHaveLength(1)
+    expect(proton()).not.toHaveTextContent('Operation canceled')
+  })
+
   test('Compile now waits while runtime packages install', async () => {
     await openSetup({
       scenario: 'first-start',

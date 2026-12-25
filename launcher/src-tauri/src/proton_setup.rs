@@ -11,8 +11,12 @@ use std::{
     os::unix::{fs::PermissionsExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::Mutex,
-    time::Duration,
+    sync::{
+        Arc, Mutex, MutexGuard, TryLockError,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, RecvTimeoutError},
+    },
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -24,6 +28,7 @@ use crate::{
     runtimes,
 };
 
+#[derive(Clone, Copy)]
 struct Download {
     name: &'static str,
     url: &'static str,
@@ -44,8 +49,8 @@ const UMU: Download = Download {
     sha256: "eb590691841f7fad3fc3ad8fd5db4ccb87849fe7948e62b28ece7a4ee48cc851",
     size: 430_080,
 };
-/// Microsoft's file, from the copy in Mozilla's fxc2 repository at one commit (the one winetricks installs, with its
-/// SHA-256): Microsoft offers it only inside its SDK's installer.
+/// Microsoft's file, from the copy in Mozilla's fxc2 repository at one commit: Microsoft offers it only inside its SDK's
+/// installer (where winetricks takes its own from).
 const D3DCOMPILER_64: Download = Download {
     name: "d3dcompiler_47.dll",
     url: "https://raw.githubusercontent.com/mozilla/fxc2/807d26f4e4e9e9d0d0d6c1e05493b28eafb20e91/dll/d3dcompiler_47.dll",
@@ -55,6 +60,25 @@ const D3DCOMPILER_64: Download = Download {
 
 /// One setup at a time: PLAY and a PC Setup fix may ask together, and two would write one prefix.
 static SETUP: Mutex<()> = Mutex::new(());
+
+/// What a set-up is doing, for the interface: a line, and the share of a download that is done (bytes, and of how many).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Step {
+    pub message: String,
+    pub bytes: u64,
+    pub total: Option<u64>,
+}
+
+impl From<String> for Step {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            ..Self::default()
+        }
+    }
+}
+
+const CANCELED: &str = "Operation canceled";
 
 /// Where the launcher keeps the Proton and umu-launcher it downloaded (`~/.local/share/mandy/compat`).
 pub fn compat_dir() -> Option<PathBuf> {
@@ -72,16 +96,16 @@ pub fn own_umu() -> Option<PathBuf> {
         .filter(|path| linux::is_executable_file(path))
 }
 
-/// A file that refuses the next write once the operation is canceled: how Stop ends a download.
-struct Stoppable<'a> {
+/// A file that refuses the next write once the download it is for was given up ([`stoppable`]).
+struct Stoppable {
     file: NamedTempFile,
-    canceled: &'a dyn Fn() -> bool,
+    given_up: Arc<AtomicBool>,
 }
 
-impl Write for Stoppable<'_> {
+impl Write for Stoppable {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if (self.canceled)() {
-            return Err(std::io::Error::other("Operation canceled"));
+        if self.given_up.load(Ordering::SeqCst) {
+            return Err(std::io::Error::other(CANCELED));
         }
         self.file.write(buf)
     }
@@ -90,38 +114,82 @@ impl Write for Stoppable<'_> {
     }
 }
 
-impl Seek for Stoppable<'_> {
+impl Seek for Stoppable {
     fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
         self.file.seek(to)
     }
+}
+
+/// Runs `fetch` on a thread of its own, passing on the bytes it tells (and of how many), until it ends or the operation
+/// is canceled: Stop does not wait for a server that no longer answers, which is given up after minutes only. The fetch
+/// left behind then ends at its next write, or with its connection, and takes its unfinished file with it.
+fn stoppable<T: Send + 'static>(
+    fetch: impl FnOnce(Arc<AtomicBool>, &mut dyn FnMut(u64, Option<u64>)) -> Result<T> + Send + 'static,
+    on_progress: &mut dyn FnMut(u64, Option<u64>),
+    canceled: &dyn Fn() -> bool,
+) -> Result<T> {
+    let given_up = Arc::new(AtomicBool::new(false));
+    let (tell, told) = mpsc::channel();
+    let fetching = std::thread::spawn({
+        let given_up = given_up.clone();
+        move || {
+            fetch(given_up, &mut |bytes, total| {
+                let _ = tell.send((bytes, total));
+            })
+        }
+    });
+    loop {
+        if canceled() {
+            given_up.store(true, Ordering::SeqCst);
+            bail!(CANCELED);
+        }
+        match told.recv_timeout(Duration::from_millis(100)) {
+            Ok((bytes, total)) => on_progress(bytes, total),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    fetching
+        .join()
+        .unwrap_or_else(|_| bail!("The download ended unexpectedly"))
 }
 
 /// Downloads `what` beside its destination and checks it: a file that differs from its pin is never kept.
 fn download(
     what: &Download,
     dir: &Path,
-    say: &mut dyn FnMut(String),
+    say: &mut dyn FnMut(Step),
     canceled: &dyn Fn() -> bool,
 ) -> Result<NamedTempFile> {
     fs::create_dir_all(dir).with_context(|| format!("Creating {}", dir.display()))?;
-    let target = Stoppable {
-        file: NamedTempFile::new_in(dir)?,
-        canceled,
-    };
+    let file = NamedTempFile::new_in(dir)?;
     let mut shown = u64::MAX;
-    let got = runtimes::fetch_up_to(
-        &runtimes::client()?,
-        what.url,
-        what.name,
-        target,
-        what.size,
+    let wanted = *what;
+    // Before the server has said anything, which can take minutes: the window shows its Stop from the first step on.
+    say(format!("Downloading {}", what.name).into());
+    let got = stoppable(
+        move |given_up, on_progress| {
+            runtimes::fetch_up_to(
+                &runtimes::client()?,
+                wanted.url,
+                wanted.name,
+                Stoppable { file, given_up },
+                wanted.size,
+                on_progress,
+            )
+        },
         &mut |bytes, total| {
             let percent = total.filter(|t| *t > 0).map_or(0, |t| bytes * 100 / t);
             if percent != shown {
                 shown = percent;
-                say(format!("Downloading {} ({percent}%)", what.name));
+                say(Step {
+                    message: format!("Downloading {} ({percent}%)", what.name),
+                    bytes,
+                    total,
+                });
             }
         },
+        canceled,
     )?;
     runtimes::verify(
         &runtimes::hash_up_to(got.file.as_file(), what.size)?,
@@ -150,7 +218,7 @@ fn run_logged(mut command: Command, log: &Path, canceled: &dyn Fn() -> bool) -> 
         if canceled() {
             linux::kill_process_group(&mut child);
             let _ = child.wait();
-            bail!("Operation canceled");
+            bail!(CANCELED);
         }
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -203,7 +271,7 @@ fn missing(setting: &str, has_proton: bool, has_umu: bool, has_python: bool) -> 
 fn ensure_runner(
     config: &Config,
     log: &Path,
-    say: &mut dyn FnMut(String),
+    say: &mut dyn FnMut(Step),
     canceled: &dyn Fn() -> bool,
 ) -> Result<DetectedRunner> {
     let (proton, umu) = missing(
@@ -218,9 +286,10 @@ fn ensure_runner(
             "Mandy sets Proton up on x86-64 PCs only: choose a runner in Settings."
         );
         let dir = compat_dir().context("No home folder to install Proton in")?;
+        clean_up(&dir);
         if proton {
             let archive = download(&PROTON, &dir, say, canceled)?;
-            say(format!("Unpacking {}", PROTON.name));
+            say(format!("Unpacking {}", PROTON.name).into());
             unpack(archive.path(), &dir, PROTON_DIR, log, canceled)?;
         }
         if umu {
@@ -239,7 +308,7 @@ fn ensure_runner(
 /// replaced, never written through.
 fn ensure_d3dcompiler(
     prefix: &Path,
-    say: &mut dyn FnMut(String),
+    say: &mut dyn FnMut(Step),
     canceled: &dyn Fn() -> bool,
 ) -> Result<()> {
     if linux::check_d3dcompiler_47(prefix) == linux::D3dCompilerState::Native {
@@ -248,6 +317,7 @@ fn ensure_d3dcompiler(
     let system32 = linux::drive_c(prefix)
         .context("The Wine prefix has no drive_c")?
         .join("windows/system32");
+    clean_up(&system32);
     let file = download(&D3DCOMPILER_64, &system32, say, canceled)?;
     fs::set_permissions(file.path(), fs::Permissions::from_mode(0o644))?;
     file.persist(system32.join("d3dcompiler_47.dll"))
@@ -255,15 +325,70 @@ fn ensure_d3dcompiler(
     Ok(())
 }
 
+/// Waits for the set-up under way to end, if there is one: it may be a download of ten minutes, and Stop ends the wait too.
+fn one_at_a_time(
+    say: &mut dyn FnMut(Step),
+    canceled: &dyn Fn() -> bool,
+) -> Result<MutexGuard<'static, ()>> {
+    let mut told = false;
+    loop {
+        match SETUP.try_lock() {
+            Ok(held) => return Ok(held),
+            Err(TryLockError::Poisoned(held)) => return Ok(held.into_inner()),
+            Err(TryLockError::WouldBlock) => {}
+        }
+        ensure!(!canceled(), CANCELED);
+        if !std::mem::replace(&mut told, true) {
+            say("Setting up Proton".to_owned().into());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Waits for a canceled set-up to have ended what it started, `limit` at most. Nothing to wait for when none is under way.
+pub fn wait_for_its_end(limit: Duration) {
+    let since = Instant::now();
+    while matches!(SETUP.try_lock(), Err(TryLockError::WouldBlock)) && since.elapsed() < limit {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// What a set-up that was cut short (the launcher killed, the PC turned off) left in the launcher's own folder (up to
+/// 2 GB) or in the prefix. Called while no other runs.
+fn clean_up(dir: &Path) {
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let _ = if name.starts_with(".unpacking-") {
+            fs::remove_dir_all(entry.path())
+        } else if crate::updater::is_unfinished(&name) {
+            fs::remove_file(entry.path())
+        } else {
+            Ok(())
+        };
+    }
+}
+
+/// Whether the runner setting waits for a Proton to be downloaded: before the next start, or from PC Setup.
+pub fn wants_proton(config: &Config) -> bool {
+    missing(
+        &config.launch.linux_runner,
+        linux::has_proton(config),
+        true,
+        true,
+    )
+    .0
+}
+
 /// Everything leonida.exe needs from Linux, in order. `say` gets a line for the interface at each step that has
 /// something to do; `canceled` is asked during the long ones.
 pub fn ensure_ready(
     config: &Config,
     base: &Path,
-    say: &mut dyn FnMut(String),
+    say: &mut dyn FnMut(Step),
     canceled: &dyn Fn() -> bool,
 ) -> Result<DetectedRunner> {
-    let _one = SETUP.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = one_at_a_time(say, canceled)?;
     let logs = base.join("logs");
     fs::create_dir_all(&logs)?;
     let log = logs.join("proton-setup.log");
@@ -272,11 +397,12 @@ pub fn ensure_ready(
     fs::create_dir_all(&prefix)
         .with_context(|| format!("Creating Wine prefix {}", prefix.display()))?;
     if linux::prefix_needs_sync(&runner, &prefix) {
-        say(if runner.kind == RunnerKind::Umu {
-            "Setting up Proton (the first time also downloads the Steam runtime)".to_owned()
+        let first = if runner.kind == RunnerKind::Umu {
+            " (the first time also downloads the Steam runtime)"
         } else {
-            "Setting up Proton".to_owned()
-        });
+            ""
+        };
+        say(format!("Setting up Proton{first}").into());
         let ended_well = run_logged(linux::prefix_command(&runner, &prefix), &log, canceled)
             .context("Setting up the Wine prefix")?;
         // The prefix itself is what counts: umu-run's exit code is the empty program's, not the set-up's.
@@ -320,9 +446,94 @@ mod tests {
     fn a_canceled_download_stops_at_the_next_write() {
         let mut target = Stoppable {
             file: NamedTempFile::new().unwrap(),
-            canceled: &|| true,
+            given_up: Arc::new(AtomicBool::new(true)),
         };
         assert!(target.write_all(b"x").is_err());
+    }
+
+    /// The network goes in the middle: Stop ends the wait at once, and what was left behind is told to end.
+    #[test]
+    fn a_download_that_stalls_can_be_stopped() {
+        let (server, silence) = mpsc::channel::<()>();
+        let (tell, left_behind) = mpsc::channel();
+        let seen = std::cell::Cell::new(0);
+        let started = Instant::now();
+        let stopped = stoppable(
+            move |given_up, on_progress| {
+                on_progress(200, Some(600));
+                let _ = silence.recv_timeout(Duration::from_secs(20));
+                tell.send(given_up.load(Ordering::SeqCst)).unwrap();
+                Ok(())
+            },
+            &mut |bytes, _| seen.set(bytes),
+            &|| seen.get() == 200,
+        );
+        assert_eq!(stopped.unwrap_err().to_string(), CANCELED);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        drop(server);
+        assert!(left_behind.recv_timeout(Duration::from_secs(5)).unwrap());
+    }
+
+    /// The server takes the connection and says nothing: the step is told all the same, and Stop ends the wait.
+    #[test]
+    fn a_download_no_server_answers_is_told_and_can_be_stopped() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("https://{}/a", server.local_addr().unwrap());
+        let what = Download {
+            url: Box::leak(url.into_boxed_str()),
+            ..PROTON
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let told = std::cell::RefCell::new(Vec::new());
+        let started = Instant::now();
+        let ended = download(
+            &what,
+            dir.path(),
+            &mut |step| told.borrow_mut().push(step.message),
+            &|| started.elapsed() > Duration::from_millis(400),
+        );
+        assert_eq!(ended.unwrap_err().to_string(), CANCELED);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(told.into_inner(), [format!("Downloading {}", PROTON.name)]);
+    }
+
+    /// Taken by the tests that hold [`SETUP`]: they run side by side.
+    static HOLDS_SETUP: Mutex<()> = Mutex::new(());
+
+    /// Closing the launcher waits for the set-up it stops, and never for long.
+    #[test]
+    fn closing_waits_for_a_set_up_to_end() {
+        let _alone = HOLDS_SETUP.lock().unwrap_or_else(|held| held.into_inner());
+        let held = SETUP.lock().unwrap_or_else(|held| held.into_inner());
+        let since = Instant::now();
+        wait_for_its_end(Duration::from_millis(200));
+        assert!(since.elapsed() >= Duration::from_millis(200));
+        let waiting = std::thread::spawn(|| {
+            let since = Instant::now();
+            wait_for_its_end(Duration::from_secs(20));
+            since.elapsed()
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        drop(held);
+        assert!(waiting.join().unwrap() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_download_that_ends_gives_its_file_or_its_error() {
+        let mut told = Vec::new();
+        let done = stoppable(
+            |_, on_progress| {
+                on_progress(1, None);
+                on_progress(2, Some(2));
+                Ok("file")
+            },
+            &mut |bytes, total| told.push((bytes, total)),
+            &|| false,
+        );
+        assert_eq!(done.unwrap(), "file");
+        assert_eq!(told, [(1, None), (2, Some(2))]);
+        let failed = stoppable::<()>(|_, _| bail!("no network"), &mut |_, _| {}, &|| false);
+        assert_eq!(failed.unwrap_err().to_string(), "no network");
     }
 
     #[test]
@@ -367,6 +578,46 @@ mod tests {
         );
     }
 
+    /// PC Setup's button while PLAY sets Proton up: it says so, and its Stop does not wait for the other to end.
+    #[test]
+    fn a_second_setup_waits_and_can_be_stopped() {
+        let _alone = HOLDS_SETUP.lock().unwrap_or_else(|held| held.into_inner());
+        let first = one_at_a_time(&mut |_| panic!("nothing to wait for"), &|| false).unwrap();
+        let asked = std::cell::Cell::new(0);
+        let mut told = Vec::new();
+        let stopped = one_at_a_time(&mut |step| told.push(step.message), &|| {
+            asked.replace(asked.get() + 1) > 1
+        });
+        assert_eq!(stopped.unwrap_err().to_string(), CANCELED);
+        assert_eq!(told, ["Setting up Proton"]);
+        drop(first);
+        assert!(one_at_a_time(&mut |_| {}, &|| true).is_ok());
+    }
+
+    #[test]
+    fn what_a_setup_cut_short_left_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        for folder in [
+            ".unpacking-a1B2c3/GE-Proton11-19-x86_64",
+            "GE-Proton11-19-x86_64",
+            "umu",
+        ] {
+            fs::create_dir_all(at(folder)).unwrap();
+            fs::write(at(folder).join("file"), "x").unwrap();
+        }
+        fs::write(at(".tmpQ4t9Zz"), "part of an archive").unwrap();
+        fs::write(at("notes.tmp"), "the player's").unwrap();
+        clean_up(dir.path());
+        let mut left: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["GE-Proton11-19-x86_64", "notes.tmp", "umu"]);
+        assert!(at("umu/file").is_file());
+    }
+
     #[test]
     fn a_canceled_command_is_stopped() {
         let dir = tempfile::tempdir().unwrap();
@@ -385,7 +636,8 @@ mod tests {
         let base = PathBuf::from(std::env::var_os("MANDY_TEST_BASE").unwrap());
         let mut config = Config::default();
         let mut steps = Vec::new();
-        let runner = ensure_ready(&config, &base, &mut |s| steps.push(s), &|| false).unwrap();
+        let runner =
+            ensure_ready(&config, &base, &mut |s| steps.push(s.message), &|| false).unwrap();
         eprintln!("{runner:?}\n{steps:#?}");
         let prefix = linux::effective_wine_prefix(&config, &base);
         assert!(linux::prefix_is_ready(&runner, &prefix));
@@ -394,7 +646,7 @@ mod tests {
             linux::D3dCompilerState::Native
         );
         let mut again = Vec::new();
-        ensure_ready(&config, &base, &mut |s| again.push(s), &|| false).unwrap();
+        ensure_ready(&config, &base, &mut |s| again.push(s.message), &|| false).unwrap();
         assert!(
             again.is_empty(),
             "a second set-up has nothing to do: {again:?}"

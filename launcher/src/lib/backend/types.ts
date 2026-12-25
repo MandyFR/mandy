@@ -226,6 +226,8 @@ export interface UpdateInfo {
   releaseUrl: string
   notes: string
   assetSize: number | null
+  /** After an install that leaves this launcher open (Linux): the game's runtime that is there now. */
+  installed?: string
 }
 
 /** A Mandy zip the player gave (updater.rs `GivenZip`). */

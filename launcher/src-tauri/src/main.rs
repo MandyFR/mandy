@@ -32,7 +32,8 @@ mod scrub;
 mod selfinstall;
 mod settings;
 mod shortcuts;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
+#[cfg_attr(target_os = "linux", path = "single_instance_linux.rs")]
 mod single_instance;
 mod start_check;
 mod start_error;
@@ -67,6 +68,8 @@ struct Launcher {
     file_check: Arc<AtomicBool>,
     /// Asks the running full check to stop.
     file_check_cancel: Arc<AtomicBool>,
+    /// Asks PC Setup's fix under way to stop: the ones that download (Linux).
+    fix_cancel: Arc<AtomicBool>,
     /// The report the window shows, the one that is sent or saved (`report.rs`).
     report: Arc<Mutex<Option<report::Report>>>,
 }
@@ -96,7 +99,8 @@ struct Bootstrap {
     sends_reports: bool,
 }
 
-#[tauri::command]
+/// Off the window's thread: a first start reads the card's memory, which takes a second or two on Linux.
+#[tauri::command(async)]
 fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
     let (config, notice) = match Config::load(&state.base) {
         Ok(config) => (config, None),
@@ -128,8 +132,8 @@ async fn find_game(state: State<'_, Launcher>, config: Config) -> Reply<Option<c
 }
 
 #[tauri::command]
-fn hardware_info() -> hardware::Hardware {
-    hardware::detect()
+async fn hardware_info() -> Reply<hardware::Hardware> {
+    async_runtime::spawn_blocking(hardware::detect).await.map_err(|error| error.to_string())
 }
 
 /// Whether the launcher's window, or a window it owns, is the foreground window: the starting focus of the front end's
@@ -721,9 +725,15 @@ async fn look_at_zip(state: State<'_, Launcher>, path: PathBuf) -> Reply<updater
     .map_err(|error| error.to_string())?
 }
 
-/// Installs the zip looked at last, as an update.
+/// Installs the zip looked at last, as an update. The launcher starts again; on Linux it goes on, and gets the game's
+/// runtime that is there now.
 #[tauri::command]
-async fn install_zip(app: AppHandle, state: State<'_, Launcher>, path: PathBuf, leonida_exe: PathBuf) -> Reply<()> {
+async fn install_zip(
+    app: AppHandle,
+    state: State<'_, Launcher>,
+    path: PathBuf,
+    leonida_exe: PathBuf,
+) -> Reply<Option<PathBuf>> {
     let state = state.inner().clone();
     async_runtime::spawn_blocking(move || {
         let answer = reply((|| {
@@ -770,6 +780,7 @@ async fn pc_checks(state: State<'_, Launcher>, config: Config, console: String, 
         .map_err(|error| error.to_string())
 }
 
+#[cfg(windows)]
 #[tauri::command]
 async fn pc_fix(state: State<'_, Launcher>, config: Config, id: String) -> Reply<String> {
     let root = runtime_root(&state, &config);
@@ -778,6 +789,38 @@ async fn pc_fix(state: State<'_, Launcher>, config: Config, id: String) -> Reply
         .await
         .map_err(|error| error.to_string())?;
     reply(result)
+}
+
+/// Setting Proton up downloads up to 600 MB: what it does goes to the window as `pcfix-progress` events, and
+/// [`cancel_pc_fix`] ends it.
+#[cfg(not(windows))]
+#[tauri::command]
+async fn pc_fix(app: AppHandle, state: State<'_, Launcher>, config: Config, id: String) -> Reply<String> {
+    #[derive(Clone, Serialize)]
+    struct Progress<'a> {
+        id: &'a str,
+        message: String,
+        bytes: u64,
+        total: Option<u64>,
+    }
+    let (base, cancel) = (state.base.clone(), state.fix_cancel.clone());
+    cancel.store(false, Ordering::SeqCst);
+    let result = async_runtime::spawn_blocking(move || {
+        use tauri::Emitter;
+        let mut say = |step: proton_setup::Step| {
+            let _ = app.emit("pcfix-progress", Progress { id: &id, message: step.message, bytes: step.bytes, total: step.total });
+        };
+        pcsetup::apply(&id, &config, &base, &mut say, &|| cancel.load(Ordering::SeqCst))
+    })
+    .await
+    .map_err(|error| error.to_string())?;
+    reply(result)
+}
+
+/// Stop, on a fix that shows its progress. The others end by themselves.
+#[tauri::command]
+fn cancel_pc_fix(state: State<'_, Launcher>) {
+    state.fix_cancel.store(true, Ordering::SeqCst);
 }
 
 /// Whether DittoSR's file is there: its choices are offered only then.
@@ -923,8 +966,9 @@ struct SelfInstallTarget {
 #[tauri::command]
 fn self_install_target(state: State<'_, Launcher>, dir: PathBuf) -> Reply<SelfInstallTarget> {
     reply((|| {
-        let config = Config::load(&state.base).unwrap_or_else(|_| Config::initial(&state.base));
-        let places = selfinstall::Places::of_this_process(&config.install_dir)?;
+        // This runs on the window's thread: the card, which a first start's settings go by, is not asked.
+        let installed = Config::saved_in(&state.base).map(|config| config.install_dir).unwrap_or_default();
+        let places = selfinstall::Places::of_this_process(&installed)?;
         let mode = selfinstall::status(&places).mode.context("Mandy is already installed")?;
         let dir = selfinstall::resolve_target(&dir, &places, mode, &selfinstall::forbidden_of_this_pc())?;
         Ok(SelfInstallTarget { free_bytes: selfinstall::free_bytes(&dir), dir })
@@ -1060,7 +1104,7 @@ fn run_self_install(app: &AppHandle, state: &Launcher, chosen: &Path) -> Result<
     #[cfg(not(windows))]
     let launcher = target.join(selfinstall::NATIVE_LAUNCHER);
     progress("restarting", "Starting the installed Mandy…".to_owned(), 0, None);
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     single_instance::release();
     process::command(&launcher)
         .args(leftover.map(|l| l.args()).unwrap_or_default())
@@ -1179,6 +1223,9 @@ fn clear_shader_cache(state: State<'_, Launcher>, config: config::Config) -> Rep
     let _guard = state.operations.lock().unwrap_or_else(|e| e.into_inner());
     reply((|| {
         anyhow::ensure!(!state.runner.busy(), "Close the game first: its cache is in use.");
+        // Windows keeps the files of a game started elsewhere from being deleted; Linux does not.
+        #[cfg(target_os = "linux")]
+        anyhow::ensure!(!updater::any_game_runs(), "Close the game first: its cache is in use.");
         #[cfg(windows)]
         let profile = std::env::var_os("USERPROFILE").map(PathBuf::from);
         #[cfg(not(windows))]
@@ -1344,7 +1391,8 @@ fn main() {
     // Before GTK and any thread: it may start the launcher's window in another process.
     #[cfg(target_os = "linux")]
     let drawing = render::choose();
-    #[cfg(windows)]
+    // On Linux after the drawing is chosen: the process that only watches the window's holds nothing.
+    #[cfg(any(windows, target_os = "linux"))]
     if !single_instance::claim() {
         return;
     }
@@ -1385,6 +1433,7 @@ fn main() {
                 benchmark: Arc::default(),
                 file_check: Arc::default(),
                 file_check_cancel: Arc::default(),
+                fix_cancel: Arc::default(),
                 report: Arc::default(),
             });
             let window = &app.config().app.windows[0];
@@ -1428,12 +1477,26 @@ fn main() {
                 let _ = window.show();
                 let _ = window.set_focus();
             });
+            #[cfg(target_os = "linux")]
+            single_instance::listen(move |token| {
+                let front = window.clone();
+                let _ = window.run_on_main_thread(move || {
+                    linux::use_activation_token(&token);
+                    let _ = front.unminimize();
+                    let _ = front.show();
+                    let _ = front.set_focus();
+                });
+            });
             Ok(())
         })
         .on_window_event(|window, event| {
             if matches!(event, WindowEvent::CloseRequested { .. }) {
                 let _ = window.state::<Launcher>().runner.stop();
                 window.state::<Launcher>().benchmark.cancel.store(true, Ordering::Release);
+                window.state::<Launcher>().fix_cancel.store(true, Ordering::SeqCst);
+                // The launcher ends right after: what sets Proton up (tar, umu-run) is stopped first, not left behind.
+                #[cfg(target_os = "linux")]
+                proton_setup::wait_for_its_end(std::time::Duration::from_secs(4));
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -1489,6 +1552,7 @@ fn main() {
             finish_self_install,
             pc_checks,
             pc_fix,
+            cancel_pc_fix,
             ditto_found,
             fg_tools,
             recommend,
@@ -1515,7 +1579,7 @@ fn window_size(screen_w: f64, screen_h: f64) -> (f64, f64) {
 #[cfg(test)]
 mod tests {
     /// A launcher as at its start: it started no game.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     fn launcher(base: &std::path::Path) -> super::Launcher {
         use std::sync::Arc;
         super::Launcher {
@@ -1526,24 +1590,16 @@ mod tests {
             benchmark: Arc::default(),
             file_check: Arc::default(),
             file_check_cancel: Arc::default(),
+            fix_cancel: Arc::default(),
             report: Arc::default(),
         }
     }
 
-    /// A leonida.exe in `dir` that nobody's launcher started: it waits for its input.
-    #[cfg(windows)]
-    fn a_game(dir: &std::path::Path) -> std::process::Child {
-        use std::{path::Path, process::Stdio};
-        let exe = dir.join("leonida.exe");
-        std::fs::copy(Path::new(&std::env::var("SystemRoot").unwrap()).join("System32").join("cmd.exe"), &exe).unwrap();
-        super::process::command(&exe).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap()
-    }
-
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn nothing_changes_in_the_mods_folder_while_a_game_runs_whoever_started_it() {
         let dir = tempfile::tempdir().unwrap();
-        let mut game = a_game(dir.path());
+        let mut game = super::updater::tests::a_game(dir.path());
         let mut touched = false;
         let refused = super::mod_operation(&launcher(dir.path()), &dir.path().join("leonida.exe"), |_| {
             touched = true;
@@ -1556,7 +1612,7 @@ mod tests {
     }
 
     /// A download takes its time: a game started meanwhile is seen before a file of the mods folder is touched.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn a_game_started_during_the_download_of_a_mod_holds_its_install() {
         let dir = tempfile::tempdir().unwrap();
@@ -1564,7 +1620,7 @@ mod tests {
         let entry = super::mods::find("x3gps").unwrap();
         let mut game = None;
         let refused = super::install_downloaded(&launcher(dir.path()), entry, &mods, &mut |_| {
-            game = Some(a_game(dir.path()));
+            game = Some(super::updater::tests::a_game(dir.path()));
             Ok(tempfile::tempfile()?)
         });
         let mut game = game.expect("its file is downloaded");

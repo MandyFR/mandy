@@ -204,11 +204,32 @@ mod linux_desktop {
     const ICON_PNG: &[u8] = include_bytes!("../icons/icon.png");
     const ICON_NAME: &str = "app.mandy.launcher";
 
+    /// A path as a value of a desktop entry: a bar begins an escape there.
+    fn value(path: &Path) -> String {
+        path.to_string_lossy().replace('\\', r"\\").replace('\n', r"\n").replace('\t', r"\t").replace('\r', r"\r")
+    }
+
+    /// A path as the program of an `Exec` line, as it is when nothing in it means something there. Between quotes, four
+    /// characters are escaped, before those of any value; `%` begins a field code everywhere in it.
+    fn program(path: &Path) -> String {
+        if path.to_string_lossy().chars().all(|c| c.is_alphanumeric() || "/._-+,:@".contains(c)) {
+            return value(path);
+        }
+        let mut quoted = "\"".to_owned();
+        for c in path.to_string_lossy().chars() {
+            match c {
+                '"' | '`' | '$' | '\\' => quoted.extend(['\\', c]),
+                '%' => quoted.push_str("%%"),
+                c => quoted.push(c),
+            }
+        }
+        quoted.push('"');
+        // GNOME and KDE look for the program under its escaped name, with both signs: `env` has it as an argument.
+        let through = if quoted.contains('%') { "env " } else { "" };
+        format!("{through}{}", value(Path::new(&quoted)))
+    }
+
     pub fn render_desktop_entry(exe: &Path, working_dir: &Path, icon_path: &Path) -> String {
-        let quote = |p: &Path| {
-            let s = p.to_string_lossy();
-            if s.contains(' ') { format!("\"{s}\"") } else { s.into_owned() }
-        };
         format!(
             "[Desktop Entry]\n\
              Type=Application\n\
@@ -219,10 +240,11 @@ mod linux_desktop {
              Icon={}\n\
              Terminal=false\n\
              Categories=Game;\n\
+             StartupNotify=true\n\
              StartupWMClass=Mandy\n",
-            quote(exe),
-            working_dir.to_string_lossy(),
-            icon_path.to_string_lossy(),
+            program(exe),
+            value(working_dir),
+            value(icon_path),
         )
     }
 
@@ -421,6 +443,22 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn a_folder_with_special_characters_is_escaped_in_a_desktop_entry() {
+        let entry = |dir: &str| linux_desktop::render_desktop_entry(&Path::new(dir).join("Mandy"), Path::new(dir), Path::new("/i.png"));
+        for (dir, exec, path) in [
+            ("/opt/Mandy-2.2", "/opt/Mandy-2.2/Mandy", "/opt/Mandy-2.2"),
+            ("/opt/My Games", r#""/opt/My Games/Mandy""#, "/opt/My Games"),
+            ("/opt/Rock & Roll; #1", r#""/opt/Rock & Roll; #1/Mandy""#, "/opt/Rock & Roll; #1"),
+            ("/opt/100%", r#"env "/opt/100%%/Mandy""#, "/opt/100%"),
+            (r#"/opt/a"b`c$d\e"#, r#""/opt/a\\"b\\`c\\$d\\\\e/Mandy""#, r#"/opt/a"b`c$d\\e"#),
+        ] {
+            let entry = entry(dir);
+            assert!(entry.contains(&format!("\nExec={exec}\nPath={path}\nIcon=/i.png\n")), "{dir}: {entry}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn linux_desktop_entries_and_icon_are_written_and_executable() {
         use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
@@ -436,7 +474,7 @@ mod tests {
         for file in written {
             let text = fs::read_to_string(&file).unwrap();
             assert!(text.contains("[Desktop Entry]"), "{text}");
-            assert!(text.contains(&format!("Exec={}", exe.display())), "{text}");
+            assert!(text.contains(&format!("\nExec={}\nPath={}\n", exe.display(), root.path().display())), "{text}");
             let mode = fs::metadata(&file).unwrap().permissions().mode();
             assert_ne!(mode & 0o111, 0, "{file:?} should be executable");
         }

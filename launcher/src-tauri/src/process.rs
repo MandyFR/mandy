@@ -653,7 +653,7 @@ fn stop_question(child: &mut Child) {
 /// The child's output, or None when it has not ended within `limit` (it is then stopped): a question that hangs
 /// leaves its card unshown instead of holding a thread. The pipes are read only until the same limit too: a child
 /// that ended while a process it started still holds them gives what was read by then.
-fn output_within(child: &mut Command, limit: Duration) -> std::io::Result<Option<std::process::Output>> {
+pub(crate) fn output_within(child: &mut Command, limit: Duration) -> std::io::Result<Option<std::process::Output>> {
     let mut running = child.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     let (done, finished) = mpsc::channel();
     let stdout = read_pipe(running.stdout.take(), done.clone());
@@ -1774,7 +1774,7 @@ impl Runner {
             let runner = crate::proton_setup::ensure_ready(
                 config,
                 base,
-                &mut |step| output.message(step),
+                &mut |step| output.message(step.message),
                 &|| self.active.lock().unwrap().cancelled,
             )?;
             output.note(format!("Linux: {}", runner.label));
@@ -4520,7 +4520,7 @@ mod real_run {
         let base = PathBuf::from(std::env::var_os("MANDY_TEST_BASE").unwrap());
         let config = Config::load(&base).unwrap();
         config.validate().unwrap();
-        crate::proton_setup::ensure_ready(&config, &base, &mut |s| println!("{s}"), &|| false).unwrap();
+        crate::proton_setup::ensure_ready(&config, &base, &mut |s| println!("{}", s.message), &|| false).unwrap();
         let root = runtime_dir(&config.paths.leonida_exe).unwrap();
         let kind = if std::env::var("MANDY_TEST_KIND").unwrap() == "play" { Kind::Play } else { Kind::Shaders };
         let mut first = prepare_command(&config, &root, kind).unwrap();

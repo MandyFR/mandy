@@ -1,5 +1,6 @@
 import type { Commands } from '../backend/commands'
-import type { Hardware, Paths, SavedLogs, SetupCheck } from '../backend/types'
+import type { Events } from '../backend/events'
+import type { Hardware, Paths, RuntimeProgress, SavedLogs, SetupCheck } from '../backend/types'
 import { t, tBackend } from '../i18n/index.svelte'
 import type { Notify } from './notify'
 import type { SettingsStore } from './settings.svelte'
@@ -7,7 +8,8 @@ import { setupProblems } from './setupRules'
 import { copyText, messageOf } from '../util'
 
 export interface SetupDeps {
-  commands: Pick<Commands, 'pcChecks' | 'pcFix' | 'openLink' | 'copyInfo' | 'saveLogs' | 'openLogs'>
+  commands: Pick<Commands, 'pcChecks' | 'pcFix' | 'cancelPcFix' | 'openLink' | 'copyInfo' | 'saveLogs' | 'openLogs'>
+  events: Pick<Events, 'onPcFixProgress'>
   settings: Pick<SettingsStore, 'config' | 'values' | 'setLaunch' | 'setValue' | 'flush'>
   hardware: () => Hardware | null
   notify: Notify
@@ -37,12 +39,18 @@ export function recommendedPreset(hardware: Hardware | null): { console: string;
 /** The page's own links are not fixes: "Fix all" leaves them to their buttons. */
 const LINK_CHECKS: Readonly<Record<string, string>> = { gpu: 'mandy-releases', driver: 'nvidia-driver' }
 
+/** The fixes that set Proton up (Linux): a download of minutes, with its progress and a Stop. */
+const LONG_FIXES: ReadonlySet<string> = new Set(['runner', 'd3dcompiler'])
+
 /** The PC checks (PC Setup), their fixes, and the help tools (copy info, save logs). */
 export class SetupStore {
   #checks = $state<SetupCheck[]>([])
   #loading = $state(false)
   #busy = $state<string | null>(null)
   #results = $state<Record<string, FixResult>>({})
+  #fixProgress = $state<RuntimeProgress | null>(null)
+  /** Stop was pressed on the fix under way: the ones after it ("Fix all") are left too. */
+  #stopped = $state(false)
   /** "Diagnostic mode" for the next PLAY and for copy and save logs. */
   diagnostic = $state(false)
   readonly #deps: SetupDeps
@@ -66,6 +74,16 @@ export class SetupStore {
   /** The check being fixed, or null. */
   get busy(): string | null {
     return this.#busy
+  }
+
+  /** What the fix under way is doing, when it is one that says it; null otherwise. */
+  get fixProgress(): RuntimeProgress | null {
+    return this.#fixProgress
+  }
+
+  /** Stop was pressed, and the fix is ending. */
+  get stopping(): boolean {
+    return this.#stopped && this.#busy !== null
   }
 
   /** What each fix answered (Rust's text, or its message when it failed), by check id. */
@@ -126,6 +144,7 @@ export class SetupStore {
 
   /** Applies one fix, then checks again. Never rejects: a refusal comes back as its message (and is marked failed). */
   async fix(id: string): Promise<string> {
+    this.#stopped = false
     const result = await this.#fix(id)
     await this.refresh()
     return result?.text ?? ''
@@ -136,12 +155,15 @@ export class SetupStore {
     const fixable = this.#checks.filter((c) => c.fix && !(c.id in LINK_CHECKS))
     const failures: string[] = []
     let reboot = false
+    this.#stopped = false
     for (const check of fixable) {
       const result = await this.#fix(check.id)
       if (result?.failed) failures.push(`${tBackend(check.title)}: ${result.text}`)
       else if (check.reboot) reboot = true
+      if (this.#stopped) break
     }
     await this.refresh()
+    if (this.#stopped && failures.length === 0) return
     if (failures.length > 0) {
       this.#deps.notify({ tone: 'error', title: t('setup.notice.fixes_failed'), body: failures.join('\n') })
     } else if (reboot) {
@@ -149,6 +171,18 @@ export class SetupStore {
       this.#deps.notify({ tone: 'warn', title: t('setup.notice.fixes_applied'), body: t('setup.notice.fixes_restart') })
     } else {
       this.#deps.notify({ tone: 'info', title: t('setup.notice.fixes_applied') })
+    }
+  }
+
+  /** Stops the fix under way: what it was downloading is dropped, and its row offers it again. */
+  async stopFix(): Promise<void> {
+    if (this.#busy === null || this.#stopped) return
+    this.#stopped = true
+    try {
+      await this.#deps.commands.cancelPcFix()
+    } catch {
+      // It goes on, and Stop can be pressed again.
+      this.#stopped = false
     }
   }
 
@@ -194,17 +228,25 @@ export class SetupStore {
     }
   }
 
-  /** One fix; null when the check only opens a page (nothing to report). */
+  /** One fix; null when the check only opens a page, or the player stopped it (nothing to report). */
   async #fix(id: string): Promise<FixResult | null> {
     this.#busy = id
     let result: FixResult | null
+    let unlisten: (() => void) | undefined
     try {
+      if (LONG_FIXES.has(id)) {
+        unlisten = await this.#deps.events.onPcFixProgress((progress) => {
+          if (this.#busy === id && progress.id === id) this.#fixProgress = progress
+        })
+      }
       const text = await this.#runFix(id)
       result = text === null ? null : { text, failed: false }
     } catch (error) {
-      result = { text: messageOf(error), failed: true }
+      result = this.#stopped ? null : { text: messageOf(error), failed: true }
     } finally {
+      unlisten?.()
       this.#busy = null
+      this.#fixProgress = null
     }
     if (result) this.#results = { ...this.#results, [id]: result }
     return result

@@ -29,6 +29,7 @@ windows = { version = "0.61", features = ["Win32_Devices_Display", "Win32_Founda
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.19"
+gdkwayland-sys = "0.19"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

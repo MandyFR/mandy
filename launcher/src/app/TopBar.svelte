@@ -3,7 +3,7 @@
   import { i18n, t } from '../lib/i18n/index.svelte'
   import { useStores } from '../lib/state/context'
   import { setupIssues } from '../lib/state/setupView'
-  import { PAGES, PAGE_LABEL, panelId, tabId, type Page } from './routes'
+  import { PAGE_LABEL, pagesHere, panelId, tabId, type Page } from './routes'
   import StatusChip from './StatusChip.svelte'
   import UpdatePill from './UpdatePill.svelte'
   import WindowButtons from './WindowButtons.svelte'
@@ -25,6 +25,7 @@
   } = $props()
 
   const stores = useStores()
+  const pages = pagesHere()
 
   /** Mandy's Discord server in the browser (a link the backend knows by name). */
   async function openDiscord(): Promise<void> {
@@ -80,12 +81,12 @@
   })
 
   function onkeydown(event: KeyboardEvent, from: Page): void {
-    const at = PAGES.indexOf(from)
+    const at = pages.indexOf(from)
     let next: Page | undefined
-    if (event.key === 'ArrowRight') next = PAGES[(at + 1) % PAGES.length]
-    else if (event.key === 'ArrowLeft') next = PAGES[(at + PAGES.length - 1) % PAGES.length]
-    else if (event.key === 'Home') next = PAGES[0]
-    else if (event.key === 'End') next = PAGES[PAGES.length - 1]
+    if (event.key === 'ArrowRight') next = pages[(at + 1) % pages.length]
+    else if (event.key === 'ArrowLeft') next = pages[(at + pages.length - 1) % pages.length]
+    else if (event.key === 'Home') next = pages[0]
+    else if (event.key === 'End') next = pages[pages.length - 1]
     if (!next) return
     event.preventDefault()
     onnavigate(next)
@@ -112,7 +113,7 @@
       aria-label={t('top.pages')}
       data-vt-moves
     >
-      {#each PAGES as id (id)}
+      {#each pages as id (id)}
         <button
           type="button"
           role="tab"

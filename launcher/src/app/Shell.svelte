@@ -10,6 +10,7 @@
   import type { Stores } from '../lib/state/stores'
   import { zoomFor } from '../lib/state/zoom'
   import { dueNews, latestNews, type News } from '../lib/news'
+  import { onLinux } from '../lib/util'
   import { withViewTransition } from '../lib/ui/viewTransition'
   import Intro from './Intro.svelte'
   import GivenZipPrompt from './GivenZipPrompt.svelte'
@@ -41,7 +42,8 @@
 
   let size = $state({ width: window.innerWidth, height: window.innerHeight })
   let logicalSize = $state<{ width: number; height: number } | null>(null)
-  const isLinux = $derived(stores.hardware.current?.platform === 'linux')
+  // Not the backend's answer, which takes a second or two there: the first pages would be laid out for Windows.
+  const isLinux = onLinux()
   const zoom = $derived(
     zoomFor(
       isLinux && logicalSize ? logicalSize.width : size.width,

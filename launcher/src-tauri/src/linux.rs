@@ -10,10 +10,14 @@ use std::{
     collections::{BTreeSet, HashSet},
     ffi::OsString,
     fs,
-    os::unix::fs::PermissionsExt,
+    os::unix::{
+        ffi::{OsStrExt, OsStringExt},
+        fs::PermissionsExt,
+    },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    time::Duration,
+    sync::Mutex,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -37,21 +41,6 @@ pub fn to_wine_path(path: &Path) -> String {
     }
     let trimmed = raw.trim_start_matches('/');
     format!("Z:\\{}", trimmed.replace('/', "\\"))
-}
-
-/// Converts a Wine `Z:\...` (or `z:/...`) path back to a Linux `/...` path.
-/// Other paths are returned with `/` separators.
-pub fn from_wine_path(text: &str) -> PathBuf {
-    let trimmed = text.trim();
-    let bytes = trimmed.as_bytes();
-    if bytes.len() >= 2 && bytes[0].eq_ignore_ascii_case(&b'z') && bytes[1] == b':' {
-        let rest = trimmed[2..].replace('\\', "/");
-        if rest.is_empty() || rest == "/" {
-            return PathBuf::from("/");
-        }
-        return PathBuf::from(format!("/{}", rest.trim_start_matches('/')));
-    }
-    PathBuf::from(trimmed.replace('\\', "/"))
 }
 
 /// Converts a Wine path (`X:\...`, `C:\...`, `Z:\...`) back to a Linux path using the prefix's
@@ -86,6 +75,62 @@ pub fn from_wine_path_in_prefix(prefix: &Path, text: &str) -> PathBuf {
 }
 
 // ---------------------------------------------------------------------------
+// Running games (`/proc`)
+// ---------------------------------------------------------------------------
+
+/// What the launcher asks leonida.exe itself, a few seconds each under Wine: no game runs, and nothing it holds open
+/// is lost when its file is replaced.
+const QUESTIONS: &[&[u8]] = &[b"config", b"fg-tools", b"recommend", b"zip-logs"];
+
+/// The path a leonida.exe was started with, from its `/proc/<pid>/cmdline`. Wine writes the Windows command line there
+/// (`X:\Mandy\leonida.exe`, `run`, ...) while the process is named after its thread, and its file is Wine's own. The
+/// wrappers around it (umu-run, Proton's script, `start.exe`) name leonida.exe too, further on.
+fn leonida_started_as(cmdline: &[u8]) -> Option<String> {
+    let mut words = cmdline.split(|byte| *byte == 0);
+    let path = String::from_utf8_lossy(words.next()?).into_owned();
+    let name = path.rsplit(['/', '\\']).next()?;
+    // Its command may follow an option (`--lang en zip-logs`); what follows `--` is the game's.
+    let question = words.take_while(|word| *word != b"--").any(|word| QUESTIONS.contains(&word));
+    (name.eq_ignore_ascii_case("leonida.exe") && !question).then_some(path)
+}
+
+/// The folder of the leonida.exe that process `proc` (`/proc/<pid>`) started as `path`: through the drives of its own
+/// prefix, else the folder it runs in, which the launcher makes leonida.exe's. None when Linux does not say it
+/// (another user's).
+fn game_folder(proc: &Path, path: &str) -> Option<PathBuf> {
+    let environ = fs::read(proc.join("environ")).unwrap_or_default();
+    let value = |key: &str| {
+        environ.split(|byte| *byte == 0).find_map(|entry| {
+            let value = entry.strip_prefix(key.as_bytes())?.strip_prefix(b"=")?;
+            (!value.is_empty()).then(|| PathBuf::from(OsString::from_vec(value.to_vec())))
+        })
+    };
+    // Wine's own default, for one started by hand.
+    let prefix = value("WINEPREFIX")
+        .or_else(|| value("STEAM_COMPAT_DATA_PATH"))
+        .or_else(|| value("HOME").map(|home| home.join(".wine")))
+        .unwrap_or_default();
+    let exe = from_wine_path_in_prefix(&prefix, path);
+    let folder = exe.parent().filter(|dir| dir.is_absolute() && dir.is_dir()).map(Path::to_owned);
+    folder.or_else(|| fs::read_link(proc.join("cwd")).ok())
+}
+
+/// The folder of each leonida.exe that plays or prepares the game on this PC, whoever started it (none when Linux does
+/// not say it).
+pub fn running_games() -> Vec<Option<PathBuf>> {
+    let mut games = Vec::new();
+    for entry in fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let is_process = entry.file_name().as_encoded_bytes().iter().all(u8::is_ascii_digit);
+        let proc = entry.path();
+        // One that has ended, waited for by nobody yet, has no command line.
+        if is_process && let Some(path) = fs::read(proc.join("cmdline")).ok().and_then(|line| leonida_started_as(&line)) {
+            games.push(game_folder(&proc, &path));
+        }
+    }
+    games
+}
+
+// ---------------------------------------------------------------------------
 // Compatibility runner detection (`umu-run`, Proton, Wine)
 // ---------------------------------------------------------------------------
 
@@ -94,16 +139,6 @@ pub enum RunnerKind {
     Umu,
     Proton,
     Wine,
-}
-
-impl RunnerKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Umu => "umu",
-            Self::Proton => "proton",
-            Self::Wine => "wine",
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -142,7 +177,13 @@ pub fn is_valid_proton_dir(dir: &Path) -> bool {
         && (dir.join("files").is_dir() || dir.join("dist").is_dir())
 }
 
-/// Searches standard Steam, Flatpak Steam, and system compatibility-tool directories for Proton installations.
+/// The oldest Proton taken by itself. The vkd3d-proton of Proton 10 knows nothing of the descriptor heap the game runs
+/// with on NVIDIA ([`nvidia_vkd3d_config`]); the game was played with GE-Proton11. A build chosen in Settings is used
+/// whatever its version: PC Setup says so.
+pub const MIN_PROTON: u64 = 11;
+
+/// Searches standard Steam, Flatpak Steam, and system compatibility-tool directories for Proton installations of
+/// [`MIN_PROTON`] or newer. One that does not say its version is left to the player's own choice.
 pub fn find_proton_dirs() -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = vec![PathBuf::from("/usr/share/steam/compatibilitytools.d")];
     roots.extend(crate::proton_setup::compat_dir());
@@ -155,15 +196,19 @@ pub fn find_proton_dirs() -> Vec<PathBuf> {
             home.join(".var/app/com.valvesoftware.Steam/data/Steam/steamapps/common"),
         ]);
     }
+    protons_in(&roots)
+}
+
+fn protons_in(roots: &[PathBuf]) -> Vec<PathBuf> {
     let mut found = Vec::new();
     let mut seen = HashSet::new();
     for root in roots {
-        let Ok(entries) = fs::read_dir(&root) else {
+        let Ok(entries) = fs::read_dir(root) else {
             continue;
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            if !path.is_dir() || !is_valid_proton_dir(&path) {
+            if !path.is_dir() || !is_valid_proton_dir(&path) || proton_major(&path).is_none_or(|major| major < MIN_PROTON) {
                 continue;
             }
             let key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
@@ -177,12 +222,12 @@ pub fn find_proton_dirs() -> Vec<PathBuf> {
 }
 
 /// The version a Proton build is of (11 for `GE-Proton11-19` and `cachyos-11.0-…`): the first number in the name its
-/// `version` file gives after the build's time, else in its folder's name.
-fn proton_major(dir: &Path) -> u64 {
+/// `version` file gives after the build's time, else in its folder's name. A date (`hotfix-20261201`) is no version.
+fn proton_major(dir: &Path) -> Option<u64> {
     let number = |name: &str| {
         let from = name.find(|c: char| c.is_ascii_digit())?;
         let digits = &name[from..];
-        digits[..digits.find(|c: char| !c.is_ascii_digit()).unwrap_or(digits.len())].parse().ok()
+        digits[..digits.find(|c: char| !c.is_ascii_digit()).unwrap_or(digits.len())].parse().ok().filter(|major| *major < 1000)
     };
     let version = fs::read_to_string(dir.join("version")).unwrap_or_default();
     version
@@ -190,7 +235,11 @@ fn proton_major(dir: &Path) -> u64 {
         .nth(1)
         .and_then(number)
         .or_else(|| number(&dir.file_name()?.to_string_lossy()))
-        .unwrap_or(0)
+}
+
+/// Whether `runner` is a Proton known to be older than [`MIN_PROTON`]: one chosen in Settings.
+pub fn is_too_old(runner: &DetectedRunner) -> bool {
+    runner.proton_dir.as_deref().and_then(proton_major).is_some_and(|major| major < MIN_PROTON)
 }
 
 /// The newest version first, GE-Proton before the others of the same one.
@@ -634,8 +683,9 @@ pub fn wrap_windows_command(
     let prefix = effective_wine_prefix(config, base);
     // Made by `proton_setup::ensure_ready` before PLAY and the shader preparation. The questions the launcher asks
     // leonida.exe in between come here too, and must not start a download or a set-up of their own.
+    // umu-run without a Proton would fetch one of its own choice.
     ensure!(
-        prefix_is_ready(&runner, &prefix),
+        prefix_is_ready(&runner, &prefix) && (runner.kind != RunnerKind::Umu || runner.proton_dir.is_some()),
         "Proton is not set up yet: PLAY or Prepare Shaders does it."
     );
 
@@ -811,6 +861,20 @@ pub fn kill_process_group(child: &mut Child) {
     let _ = child.kill();
 }
 
+/// Lets the next `set_focus` bring the window to the front on Wayland, with the `token` the desktop gave for a click
+/// elsewhere (Mandy's icon, while it runs): without one, a compositor may only say that the window is ready. To be
+/// called on the window's thread.
+pub fn use_activation_token(token: &str) {
+    use gtk::{gdk, glib::translate::ToGlibPtr, prelude::*};
+    let Some(display) = gdk::Display::default() else { return };
+    let (true, false, Ok(token)) = (display.backend().is_wayland(), token.is_empty(), std::ffi::CString::new(token)) else {
+        return;
+    };
+    let display: *mut gdk::ffi::GdkDisplay = display.to_glib_none().0;
+    // SAFETY: the display is a Wayland one, and GDK copies the text.
+    unsafe { gdk_wayland_sys::gdk_wayland_display_set_startup_notification_id(display.cast(), token.as_ptr()) };
+}
+
 // ---------------------------------------------------------------------------
 // Hardware, OS, GPU, Driver & Ray Tracing detection
 // ---------------------------------------------------------------------------
@@ -858,8 +922,8 @@ pub fn detect_os() -> String {
     }
 }
 
-#[derive(Clone, Debug, Default)]
-struct VulkanDeviceSummary {
+#[derive(Clone, Debug, Default, PartialEq)]
+struct VulkanDevice {
     vendor: u32,
     device: u32,
     name: String,
@@ -867,94 +931,76 @@ struct VulkanDeviceSummary {
     driver_info: String,
     is_cpu: bool,
     is_discrete: bool,
+    /// Whether it has `VK_KHR_ray_tracing_pipeline` and `VK_KHR_ray_query`; none when the extensions were not listed.
+    has_rt: Option<bool>,
+    /// Its largest memory of its own, in bytes; 0 when it was not said.
+    local_memory: usize,
 }
 
-/// Parses `vulkaninfo --summary` `Devices:` blocks.
-fn parse_vulkaninfo_summary(text: &str) -> Vec<VulkanDeviceSummary> {
-    let mut out = Vec::new();
-    let mut cur: Option<VulkanDeviceSummary> = None;
+/// The cards in what `vulkaninfo` prints (the `GPU0:` blocks under "Device Properties and Extensions:"), or in its
+/// `--summary` (those under "Devices:"), without the ones the processor stands in for.
+fn parse_vulkaninfo(text: &str) -> Vec<VulkanDevice> {
+    let mut found: Vec<VulkanDevice> = Vec::new();
     let mut in_devices = false;
-
-    for raw in text.lines() {
-        let line = raw.trim();
-        if line == "Devices:" {
+    let (mut pipeline, mut query, mut heap) = (false, false, None::<usize>);
+    for line in text.lines().map(str::trim) {
+        if matches!(line, "Devices:" | "Device Properties and Extensions:") {
             in_devices = true;
             continue;
         }
         if !in_devices {
             continue;
         }
-        if line.starts_with("GPU") && line.ends_with(':') {
-            if let Some(prev) = cur.take() {
-                out.push(prev);
-            }
-            cur = Some(VulkanDeviceSummary::default());
+        if line.strip_prefix("GPU").and_then(|rest| rest.strip_suffix(':')).is_some_and(|n| n.parse::<u32>().is_ok()) {
+            found.push(VulkanDevice::default());
+            (pipeline, query, heap) = (false, false, None);
             continue;
         }
-        let Some(dev) = cur.as_mut() else {
-            continue;
-        };
-        let Some((key, val)) = line.split_once('=') else {
-            continue;
-        };
-        let (key, val) = (key.trim(), val.trim());
-        match key {
-            "vendorID" => {
-                dev.vendor = u32::from_str_radix(val.trim_start_matches("0x"), 16).unwrap_or(0)
-            }
-            "deviceID" => {
-                dev.device = u32::from_str_radix(val.trim_start_matches("0x"), 16).unwrap_or(0)
-            }
+        let Some(dev) = found.last_mut() else { continue };
+        if line.starts_with("Device Extensions:") {
+            dev.has_rt = Some(false);
+        } else if line.starts_with("VK_KHR_ray_tracing_pipeline ") || line.starts_with("VK_KHR_ray_query ") {
+            pipeline |= line.starts_with("VK_KHR_ray_tracing_pipeline ");
+            query |= line.starts_with("VK_KHR_ray_query ");
+            dev.has_rt = Some(pipeline && query);
+        } else if line.starts_with("memoryHeaps[") {
+            heap = Some(0);
+        } else if line.starts_with("memoryTypes") {
+            heap = None;
+        } else if line == "MEMORY_HEAP_DEVICE_LOCAL_BIT" {
+            dev.local_memory = dev.local_memory.max(heap.unwrap_or(0));
+        }
+        let Some((key, val)) = line.split_once('=') else { continue };
+        let val = val.trim();
+        // The full text gives a number again in brackets: `26.3.1 (109064193)`.
+        let first = val.split_whitespace().next().unwrap_or_default();
+        match key.trim() {
+            "vendorID" => dev.vendor = parse_hex_u32(first).unwrap_or(0),
+            "deviceID" => dev.device = parse_hex_u32(first).unwrap_or(0),
             "deviceName" => dev.name = val.to_owned(),
-            "driverVersion" => dev.driver_version = val.to_owned(),
+            "driverVersion" => dev.driver_version = first.to_owned(),
             "driverInfo" => dev.driver_info = val.to_owned(),
             "deviceType" => {
                 dev.is_cpu = val.contains("CPU");
                 dev.is_discrete = val.contains("DISCRETE");
             }
+            "size" if heap.is_some() => heap = Some(first.parse().unwrap_or(0)),
             _ => {}
         }
     }
-    if let Some(last) = cur {
-        out.push(last);
-    }
-    out.into_iter()
-        .filter(|d| !d.is_cpu && d.vendor != 0)
-        .collect()
+    found.retain(|dev| !dev.is_cpu && dev.vendor != 0);
+    found
 }
 
-/// Checks full `vulkaninfo` output for hardware ray tracing extensions (`VK_KHR_ray_tracing_pipeline` / `VK_KHR_ray_query`)
-/// per `deviceName`.
-fn parse_vulkaninfo_rt(text: &str) -> Vec<(String, bool)> {
-    let mut out = Vec::new();
-    let mut current_name: Option<String> = None;
-    let mut has_rt_pipeline = false;
-    let mut has_rt_query = false;
+/// How long vulkaninfo and nvidia-smi are waited for, together: about two seconds on a PC whose driver works.
+const CARD_ANSWER_LIMIT: Duration = Duration::from_secs(10);
 
-    for raw in text.lines() {
-        let line = raw.trim();
-        if line.starts_with("GPU") && line.ends_with(':') {
-            if let Some(name) = current_name.take() {
-                out.push((name, has_rt_pipeline && has_rt_query));
-            }
-            has_rt_pipeline = false;
-            has_rt_query = false;
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("deviceName")
-            && let Some((_, val)) = rest.split_once('=')
-        {
-            current_name = Some(val.trim().to_owned());
-        } else if line.starts_with("VK_KHR_ray_tracing_pipeline") {
-            has_rt_pipeline = true;
-        } else if line.starts_with("VK_KHR_ray_query") {
-            has_rt_query = true;
-        }
-    }
-    if let Some(name) = current_name {
-        out.push((name, has_rt_pipeline && has_rt_query));
-    }
-    out
+/// What `program` prints, when it is there and ends well before `deadline`.
+fn ask_card(program: &str, args: &[&str], deadline: Instant) -> Option<String> {
+    use std::os::unix::process::CommandExt;
+    let left = deadline.checked_duration_since(Instant::now())?;
+    let out = crate::process::output_within(Command::new(program).args(args).process_group(0), left).ok()??;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 fn parse_hex_u32(text: &str) -> Option<u32> {
@@ -976,19 +1022,8 @@ fn encode_driver_id(vendor: u32, driver_str: &str) -> u64 {
     parts.first().copied().unwrap_or(1)
 }
 
-fn read_nvidia_smi() -> Option<(String, String, usize)> {
-    let out = Command::new("nvidia-smi")
-        .args([
-            "--query-gpu=name,driver_version,memory.total",
-            "--format=csv,noheader,nounits",
-        ])
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
+fn read_nvidia_smi(deadline: Instant) -> Option<(String, String, usize)> {
+    let text = ask_card("nvidia-smi", &["--query-gpu=name,driver_version,memory.total", "--format=csv,noheader,nounits"], deadline)?;
     let first = text.lines().next()?.trim();
     let mut cols = first.split(',').map(str::trim);
     let name = cols.next()?.to_owned();
@@ -997,8 +1032,27 @@ fn read_nvidia_smi() -> Option<(String, String, usize)> {
     Some((name, driver, mib * 1024 * 1024))
 }
 
-/// Detects real PCI GPUs on Linux (`/sys/class/drm`, enriched via `vulkaninfo` / `nvidia-smi`).
+/// This PC's cards, the one to play on first. Asking takes a second or two, and every page, check and start wants to
+/// know: the answer is kept while the launcher runs, or for [`CARDS_AGAIN_AFTER`] when vulkaninfo said nothing (it may
+/// have been installed meanwhile).
 pub fn detect_gpus() -> Vec<LinuxGpu> {
+    static KNOWN: Mutex<Option<(Instant, bool, Vec<LinuxGpu>)>> = Mutex::new(None);
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((asked, complete, gpus)) = &*known
+        && (*complete || asked.elapsed() < CARDS_AGAIN_AFTER)
+    {
+        return gpus.clone();
+    }
+    let (complete, gpus) = ask_gpus();
+    *known = Some((Instant::now(), complete, gpus.clone()));
+    gpus
+}
+
+const CARDS_AGAIN_AFTER: Duration = Duration::from_secs(30);
+
+/// Detects real PCI GPUs on Linux (`/sys/class/drm`, enriched via `vulkaninfo` / `nvidia-smi`), and says whether
+/// vulkaninfo answered.
+fn ask_gpus() -> (bool, Vec<LinuxGpu>) {
     let mut sysfs_cards: Vec<(u32, u32, Option<usize>, bool)> = Vec::new();
     let mut seen_slots = HashSet::new();
     if let Ok(entries) = fs::read_dir("/sys/class/drm") {
@@ -1043,25 +1097,17 @@ pub fn detect_gpus() -> Vec<LinuxGpu> {
         }
     }
 
-    let vk_summary = Command::new("vulkaninfo")
-        .arg("--summary")
-        .stdin(Stdio::null())
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| parse_vulkaninfo_summary(&String::from_utf8_lossy(&o.stdout)))
-        .unwrap_or_default();
-
-    let vk_rt = Command::new("vulkaninfo")
-        .stdin(Stdio::null())
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| parse_vulkaninfo_rt(&String::from_utf8_lossy(&o.stdout)))
+    let deadline = Instant::now() + CARD_ANSWER_LIMIT;
+    // Once, for everything; its short form when the long one fails (it also asks the screen).
+    let vk_devices = [&[][..], &["--summary"]]
+        .into_iter()
+        .filter_map(|args| ask_card("vulkaninfo", args, deadline))
+        .map(|text| parse_vulkaninfo(&text))
+        .find(|devices| !devices.is_empty())
         .unwrap_or_default();
 
     let nvidia_info = if sysfs_cards.iter().any(|(v, _, _, _)| *v == 0x10de) {
-        read_nvidia_smi()
+        read_nvidia_smi(deadline)
     } else {
         None
     };
@@ -1073,10 +1119,10 @@ pub fn detect_gpus() -> Vec<LinuxGpu> {
 
     let mut gpus: Vec<LinuxGpu> = Vec::new();
     for (vendor, device, mut vram_bytes, in_processor) in sysfs_cards {
-        let vk = vk_summary
+        let vk = vk_devices
             .iter()
             .find(|v| v.vendor == vendor && (v.device == device || device == 0))
-            .or_else(|| vk_summary.iter().find(|v| v.vendor == vendor));
+            .or_else(|| vk_devices.iter().find(|v| v.vendor == vendor));
 
         let mut name = vk.map(|v| v.name.clone()).unwrap_or_default();
         let mut driver = vk.map(|v| {
@@ -1111,12 +1157,12 @@ pub fn detect_gpus() -> Vec<LinuxGpu> {
             };
         }
 
-        let has_rt = vk_rt.iter().find(|(n, _)| n == &name).map(|(_, rt)| *rt);
-
-        let integrated = vk_summary
-            .iter()
-            .find(|v| v.vendor == vendor && v.device == device)
-            .map_or(in_processor, |vk| !vk.is_discrete);
+        let itself = vk_devices.iter().find(|v| v.vendor == vendor && v.device == device);
+        let integrated = itself.map_or(in_processor, |vk| !vk.is_discrete);
+        // Only AMD's driver writes it in /sys: an Intel Arc's memory is known through Vulkan. A processor's graphics
+        // have none of their own.
+        let vram_bytes =
+            vram_bytes.or_else(|| itself.filter(|vk| vk.is_discrete && vk.local_memory > 0).map(|vk| vk.local_memory));
 
         let driver_id = encode_driver_id(vendor, driver.as_deref().unwrap_or(&driver_ver_raw));
         gpus.push(LinuxGpu {
@@ -1126,14 +1172,14 @@ pub fn detect_gpus() -> Vec<LinuxGpu> {
             vram_bytes,
             driver: driver.filter(|s| !s.is_empty()),
             driver_id,
-            has_rt,
+            has_rt: vk.and_then(|vk| vk.has_rt),
             integrated,
         });
     }
 
-    if gpus.is_empty() && !vk_summary.is_empty() {
-        for vk in vk_summary {
-            let has_rt = vk_rt.iter().find(|(n, _)| n == &vk.name).map(|(_, rt)| *rt);
+    let complete = !vk_devices.is_empty();
+    if gpus.is_empty() {
+        for vk in vk_devices {
             let drv = if !vk.driver_info.is_empty() {
                 vk.driver_info
             } else {
@@ -1143,17 +1189,17 @@ pub fn detect_gpus() -> Vec<LinuxGpu> {
                 name: vk.name,
                 vendor: vk.vendor,
                 device: vk.device,
-                vram_bytes: None,
+                vram_bytes: (vk.is_discrete && vk.local_memory > 0).then_some(vk.local_memory),
                 driver_id: encode_driver_id(vk.vendor, &vk.driver_version),
                 driver: (!drv.is_empty()).then_some(drv),
-                has_rt,
+                has_rt: vk.has_rt,
                 integrated: !vk.is_discrete,
             });
         }
     }
 
     best_card_first(&mut gpus);
-    gpus
+    (complete, gpus)
 }
 
 /// Parses an NVIDIA Linux driver string like `"575.51.02"` or `"572.16"` into `(major, minor)`.
@@ -1309,23 +1355,39 @@ fn ensure_room_for_swap(free: u64, old: u64, size_gb: u64) -> Result<()> {
 }
 
 /// The script that makes the swapfile in `dir` and lists it in `fstab`. A file it could not finish is removed.
+///
+/// On Btrfs no snapshot can be taken of a subvolume that holds a swapfile in use, and `/var` is often in the system's:
+/// `dir` is made a subvolume of its own (its number is always 256). With SELinux the start of the system may only use a
+/// swapfile labelled as one: a rule keeps the label when the disk is relabelled.
 fn swap_script(dir: &str, fstab: &str, size_gb: u64) -> String {
     format!(
         r#"set -e
-mkdir -p {dir}
-SWAPFILE={dir}/mandy.swap
+DIR={dir}
+SWAPFILE=$DIR/mandy.swap
 if swapon --show=NAME --noheadings | grep -Fxq "$SWAPFILE"; then
   swapoff "$SWAPFILE"
 fi
 rm -f "$SWAPFILE"
-trap 'rm -f "$SWAPFILE"' EXIT
-FS_TYPE=$(stat -f -c %T {dir})
+trap 'rm -f "$SWAPFILE"; rmdir "$DIR" 2>/dev/null || true' EXIT
+if [ "$(stat -f -c %T "${{DIR%/*}}")" = "btrfs" ] && [ "$(stat -c %i "$DIR" 2>/dev/null)" != 256 ]; then
+  # A folder that holds something else stays as it is.
+  if [ ! -e "$DIR" ] || rmdir "$DIR" 2>/dev/null; then
+    btrfs subvolume create "$DIR"
+  fi
+fi
+mkdir -p "$DIR"
+FS_TYPE=$(stat -f -c %T "$DIR")
 if [ "$FS_TYPE" = "btrfs" ]; then
   btrfs filesystem mkswapfile --size {size_gb}g "$SWAPFILE"
 else
   fallocate -l {size_gb}G "$SWAPFILE" || dd if=/dev/zero of="$SWAPFILE" bs=1M count=$(({size_gb} * 1024))
   chmod 0600 "$SWAPFILE"
   mkswap "$SWAPFILE"
+fi
+if command -v selinuxenabled >/dev/null 2>&1 && selinuxenabled; then
+  RULE=$(printf '%s' "$SWAPFILE" | sed 's/\./\\./g')
+  semanage fcontext -a -t swapfile_t "$RULE" 2>/dev/null || semanage fcontext -m -t swapfile_t "$RULE" 2>/dev/null || true
+  chcon -t swapfile_t "$SWAPFILE"
 fi
 swapon "$SWAPFILE"
 trap - EXIT
@@ -1424,10 +1486,23 @@ pub fn open_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The `file://` address of `path`. Every byte that means something in one is written in hexadecimal, and so is the
+/// comma, where `dbus-send` would split it.
+fn file_uri(path: &Path) -> String {
+    path.as_os_str().as_bytes().iter().fold("file://".to_owned(), |mut uri, byte| {
+        match byte {
+            b'/' | b'-' | b'.' | b'_' | b'~' => uri.push(char::from(*byte)),
+            _ if byte.is_ascii_alphanumeric() => uri.push(char::from(*byte)),
+            _ => uri.push_str(&format!("%{byte:02X}")),
+        }
+        uri
+    })
+}
+
 pub fn reveal_path(path: &Path) -> Result<()> {
     if path.is_file() {
         if let Some(dbus) = which("dbus-send") {
-            let uri = format!("file://{}", path.to_string_lossy());
+            let uri = file_uri(path);
             let ok = Command::new(dbus)
                 .args([
                     "--session",
@@ -1456,7 +1531,7 @@ pub fn reveal_path(path: &Path) -> Result<()> {
 
 /// Returns `(free_bytes_for_user, total_bytes)` on the filesystem containing `path` via `libc::statvfs`.
 pub fn statvfs_space(path: &Path) -> Option<(u64, u64)> {
-    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    use std::ffi::CString;
     let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
     // SAFETY: `stat` is zeroed and filled by `libc::statvfs` for a valid NUL-terminated path.
     unsafe {
@@ -1474,7 +1549,7 @@ pub fn statvfs_space(path: &Path) -> Option<(u64, u64)> {
 }
 
 fn is_dir_writable(path: &Path) -> bool {
-    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    use std::ffi::CString;
     let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
         return false;
     };
@@ -1591,12 +1666,95 @@ mod tests {
             to_wine_path(Path::new(r"C:\Mandy\leonida.exe")),
             r"C:\Mandy\leonida.exe"
         );
-        assert_eq!(
-            from_wine_path(r"Z:\home\player\logs\out.zip"),
-            PathBuf::from("/home/player/logs/out.zip")
-        );
-        assert_eq!(from_wine_path("z:/tmp/a"), PathBuf::from("/tmp/a"));
-        assert_eq!(from_wine_path(r"Z:\"), PathBuf::from("/"));
+        let no_prefix = Path::new("/nonexistent");
+        for (wine, linux) in [(r"Z:\home\player\logs\out.zip", "/home/player/logs/out.zip"), ("z:/tmp/a", "/tmp/a"), (r"Z:\", "/")] {
+            assert_eq!(from_wine_path_in_prefix(no_prefix, wine), PathBuf::from(linux));
+        }
+    }
+
+    /// The command lines of a real run under umu-run and GE-Proton11, and of what stands around it.
+    #[test]
+    fn a_game_is_told_from_its_wrappers_and_the_launchers_questions() {
+        let told = |words: &[&str]| leonida_started_as(words.iter().flat_map(|w| [w.as_bytes(), b"\0"].concat()).collect::<Vec<_>>().as_slice());
+        let exe = r"X:\Games\Mandy\leonida.exe";
+        let xex = r"X:\Games\GTA6\default.exe";
+        assert_eq!(told(&[exe, "run", xex, "--execute", "--console", "x", "--", "config", "", ""]).as_deref(), Some(exe));
+        assert_eq!(told(&[exe, "first-start", xex]).as_deref(), Some(exe));
+        assert_eq!(told(&[exe, "warm", "--part", "3"]).as_deref(), Some(exe));
+        assert_eq!(told(&["/opt/Mandy/LEONIDA.EXE"]).as_deref(), Some("/opt/Mandy/LEONIDA.EXE"));
+        assert_eq!(told(&["leonida.exe", "run"]).as_deref(), Some("leonida.exe"));
+        for question in [&["fg-tools", "--json"][..], &["recommend", xex], &["config"], &["--lang", "en", "zip-logs"]] {
+            assert_eq!(told(&[&[exe], question].concat()), None, "{question:?}");
+        }
+        for other in [
+            &["python3", "/usr/bin/umu-run", "/home/player/Mandy/leonida.exe", "run"][..],
+            &[r"C:\windows\system32\start.exe", "/exec", "/home/player/Mandy/leonida.exe", "run"],
+            &["/home/player/Mandy/mandy-launcher"],
+            &[r"X:\Games\Mandy\not-leonida.exe"],
+            &[],
+        ] {
+            assert_eq!(told(other), None, "{other:?}");
+        }
+    }
+
+    /// The same with Wine itself: its `cmd.exe` under the name of leonida.exe, in a prefix of its own.
+    #[test]
+    #[ignore = "makes a Wine prefix; set MANDY_TEST_WINE to a wine program"]
+    fn a_game_under_a_real_wine_is_found() {
+        let wine = PathBuf::from(std::env::var_os("MANDY_TEST_WINE").expect("MANDY_TEST_WINE"));
+        let temp = tempfile::tempdir().unwrap();
+        let (prefix, games) = (temp.path().join("prefix"), temp.path().join("My Games"));
+        fs::create_dir_all(&games).unwrap();
+        let command = |program: &Path| {
+            let mut command = Command::new(program);
+            command.env("WINEPREFIX", &prefix).env("WINEDEBUG", "-all").env("WINEDLLOVERRIDES", "mscoree,mshtml=");
+            command.env_remove("DISPLAY").env_remove("WAYLAND_DISPLAY").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+            command
+        };
+        assert!(command(&wine).args(["wineboot", "-i"]).status().unwrap().success());
+        let exe = games.join("leonida.exe");
+        fs::copy(prefix.join("drive_c/windows/system32/cmd.exe"), &exe).unwrap();
+        let found = || running_games().into_iter().flatten().any(|dir| crate::selfinstall::same_dir(&dir, &games));
+        let soon = |running: bool| {
+            (0..150).any(|_| {
+                std::thread::sleep(Duration::from_millis(100));
+                found() == running
+            })
+        };
+        let before = found();
+        // Started from another folder: its path says where it is.
+        let mut game = command(&wine).arg(&exe).args(["/c", "pause"]).current_dir(temp.path()).stdin(Stdio::piped()).spawn().unwrap();
+        let seen = soon(true);
+        drop(game.stdin.take());
+        let _ = command(&wine.with_file_name("wineserver")).arg("-k").status();
+        let _ = game.wait();
+        assert!(!before && seen, "found before: {before}, while it ran: {seen}");
+        assert!(soon(false), "it is still found after its end");
+    }
+
+    /// The folder comes from the drives of the game's own prefix, or from where it runs.
+    #[test]
+    fn a_running_games_folder_is_found_through_its_prefix() {
+        let temp = tempfile::tempdir().unwrap();
+        let at = |rel: &str| temp.path().join(rel);
+        for dir in ["proc", "home/Games/Mandy", "elsewhere", "compat/pfx/dosdevices"] {
+            fs::create_dir_all(at(dir)).unwrap();
+        }
+        std::os::unix::fs::symlink(at("home"), at("compat/pfx/dosdevices/x:")).unwrap();
+        std::os::unix::fs::symlink(at("elsewhere"), at("proc/cwd")).unwrap();
+        let folder = |path: &str| game_folder(&at("proc"), path);
+        let exe = r"X:\Games\Mandy\leonida.exe";
+        for variable in ["WINEPREFIX", "STEAM_COMPAT_DATA_PATH"] {
+            fs::write(at("proc/environ"), format!("LANG=C\0{variable}={}\0", at("compat").display())).unwrap();
+            assert_eq!(folder(exe), Some(at("home/Games/Mandy")), "{variable}");
+        }
+        // A drive that is not in the prefix, a name alone, and a prefix that is not said.
+        assert_eq!(folder(r"Q:\Mandy\leonida.exe"), Some(at("elsewhere")));
+        assert_eq!(folder("leonida.exe"), Some(at("elsewhere")));
+        fs::remove_file(at("proc/environ")).unwrap();
+        assert_eq!(folder(exe), Some(at("elsewhere")));
+        fs::remove_file(at("proc/cwd")).unwrap();
+        assert_eq!(folder(exe), None);
     }
 
     #[test]
@@ -1680,7 +1838,7 @@ Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority
     }
 
     #[test]
-    fn vulkaninfo_summary_and_rt_skip_cpu_and_read_discrete_gpu() {
+    fn vulkaninfo_tells_the_cards_from_the_processor() {
         let summary = "\
 Devices:
 ========
@@ -1699,27 +1857,108 @@ GPU1:
 \tdeviceType         = PHYSICAL_DEVICE_TYPE_CPU
 \tdeviceName         = llvmpipe (LLVM 23.1.6, 256 bits)
 ";
-        let devs = parse_vulkaninfo_summary(summary);
-        assert_eq!(devs.len(), 1);
-        assert_eq!(devs[0].vendor, 0x1002);
-        assert_eq!(devs[0].device, 0x7550);
-        assert_eq!(devs[0].name, "AMD Radeon RX 9070 XT (RADV GFX1201)");
-        assert_eq!(devs[0].driver_info, "Mesa 26.3.2");
+        let radeon = VulkanDevice {
+            vendor: 0x1002,
+            device: 0x7550,
+            name: "AMD Radeon RX 9070 XT (RADV GFX1201)".to_owned(),
+            driver_version: "26.3.2".to_owned(),
+            driver_info: "Mesa 26.3.2".to_owned(),
+            is_discrete: true,
+            ..VulkanDevice::default()
+        };
+        assert_eq!(parse_vulkaninfo(summary), [radeon]);
+        assert_eq!(parse_vulkaninfo("ERROR: [Loader Message] no driver"), []);
+    }
 
+    /// The full text, cut to the lines around those that are read: an Arc says its memory nowhere else, and the
+    /// part of it the processor sees comes after.
+    #[test]
+    fn the_full_vulkaninfo_gives_ray_tracing_and_the_memory_of_a_card() {
         let full = "\
+Device Groups:
+==============
+Group 0:
+\t\tphysicalDevices: count = 1
+\t\t\tIntel(R) Arc(tm) B580 Graphics (BMG G21) (ID: 0)
+Device Properties and Extensions:
+=================================
 GPU0:
-\tdeviceName        = AMD Radeon RX 9070 XT (RADV GFX1201)
+VkPhysicalDeviceProperties:
+---------------------------
+\tdriverVersion     = 26.3.1 (109064193)
+\tvendorID          = 0x8086
+\tdeviceID          = 0xe20b
+\tdeviceType        = PHYSICAL_DEVICE_TYPE_DISCRETE_GPU
+\tdeviceName        = Intel(R) Arc(tm) B580 Graphics (BMG G21)
+VkPhysicalDeviceVulkan12Properties:
+\tdriverInfo                                           = Mesa 26.3.1-arch3.5
+Device Extensions: count = 3
 \tVK_KHR_ray_query                              : extension revision 1
 \tVK_KHR_ray_tracing_pipeline                   : extension revision 1
+\tVK_KHR_ray_tracing_position_fetch             : extension revision 1
+VkPhysicalDeviceMemoryProperties:
+memoryHeaps: count = 3
+\tmemoryHeaps[0]:
+\t\tsize   = 12733906944 (0x2f7000000) (11.86 GiB)
+\t\tbudget = 11460516249 (0x2ab199999) (10.67 GiB)
+\t\tflags: count = 1
+\t\t\tMEMORY_HEAP_DEVICE_LOCAL_BIT
+\tmemoryHeaps[1]:
+\t\tsize   = 50477672448 (0xbc0b42800) (47.01 GiB)
+\t\tflags:
+\t\t\tNone
+\tmemoryHeaps[2]:
+\t\tsize   = 268435456 (0x10000000) (256.00 MiB)
+\t\tflags: count = 1
+\t\t\tMEMORY_HEAP_DEVICE_LOCAL_BIT
+memoryTypes: count = 1
+\tmemoryTypes[0]:
+\t\theapIndex     = 0
 GPU1:
-\tdeviceName        = Intel(R) UHD Graphics
+VkPhysicalDeviceProperties:
+\tvendorID          = 0x8086
+\tdeviceID          = 0x4680
+\tdeviceType        = PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU
+\tdeviceName        = Intel(R) UHD Graphics 770 (ADL-S GT1)
+Device Extensions: count = 1
+\tVK_KHR_ray_query                              : extension revision 1
 ";
+        let devices = parse_vulkaninfo(full);
+        let facts: Vec<_> =
+            devices.iter().map(|d| (d.device, d.driver_version.as_str(), d.is_discrete, d.has_rt, d.local_memory)).collect();
+        assert_eq!(facts, [(0xe20b, "26.3.1", true, Some(true), 12_733_906_944), (0x4680, "", false, Some(false), 0)]);
+        assert_eq!(devices[0].driver_info, "Mesa 26.3.1-arch3.5");
+    }
+
+    /// The real one of this PC: the card is not asked again, and what is told of it did not change.
+    #[test]
+    #[ignore = "reads this PC's card"]
+    fn the_cards_of_this_pc() {
+        let asked = Instant::now();
+        let gpus = detect_gpus();
+        let first = asked.elapsed();
+        eprintln!("{gpus:#?}\nin {first:?}");
+        let asked = Instant::now();
+        assert_eq!(detect_gpus().len(), gpus.len());
+        assert!(asked.elapsed() < Duration::from_millis(5));
+    }
+
+    #[test]
+    fn a_card_that_does_not_answer_is_not_waited_for() {
+        let started = Instant::now();
+        assert_eq!(ask_card("sleep", &["30"], started + Duration::from_millis(200)), None);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(ask_card("echo", &["late"], started), None, "no time is left");
+        assert_eq!(ask_card("echo", &["in time"], Instant::now() + Duration::from_secs(5)).as_deref(), Some("in time\n"));
+        assert_eq!(ask_card("mandy-no-such-program", &[], Instant::now() + Duration::from_secs(5)), None);
+    }
+
+    #[test]
+    fn a_file_uri_escapes_what_means_something_in_it() {
+        assert_eq!(file_uri(Path::new("/home/player/logs/a-1_2.zip")), "file:///home/player/logs/a-1_2.zip");
         assert_eq!(
-            parse_vulkaninfo_rt(full),
-            vec![
-                ("AMD Radeon RX 9070 XT (RADV GFX1201)".to_owned(), true),
-                ("Intel(R) UHD Graphics".to_owned(), false),
-            ]
+            file_uri(Path::new("/home/player/GTA, 100% & more #1?/é.zip")),
+            "file:///home/player/GTA%2C%20100%25%20%26%20more%20%231%3F/%C3%A9.zip"
         );
     }
 
@@ -1851,15 +2090,48 @@ GPU1:
             let at = |name: &str| temp.path().join(name);
             let end = if full { "return 1" } else { "return 0" };
             let stand_ins = format!(
-                "swapon() {{ :; }}\nswapoff() {{ :; }}\nmkswap() {{ :; }}\nstat() {{ echo ext4; }}\n\
+                "swapon() {{ :; }}\nswapoff() {{ :; }}\nmkswap() {{ :; }}\nstat() {{ echo ext4; }}\nselinuxenabled() {{ return 1; }}\n\
                  fallocate() {{ echo part > \"$3\"; {end}; }}\ndd() {{ echo part > \"${{2#of=}}\"; {end}; }}\n"
             );
             fs::write(at("fstab"), "# none\n").unwrap();
+            fs::create_dir(at("swap")).unwrap();
             let script = swap_script(&at("swap").to_string_lossy(), &at("fstab").to_string_lossy(), 16);
             let out = Command::new("sh").args(["-c", &(stand_ins + &script)]).output().unwrap();
             assert_eq!(out.status.success(), left, "{}", String::from_utf8_lossy(&out.stderr));
             assert_eq!(at("swap/mandy.swap").exists(), left);
             assert_eq!(fs::read_to_string(at("fstab")).unwrap().contains("mandy.swap none swap"), left);
+        }
+    }
+
+    /// On Btrfs the folder is made a subvolume, unless it is one or holds something; with SELinux the file gets its label.
+    #[test]
+    fn a_swapfile_on_btrfs_gets_a_subvolume_and_its_selinux_label() {
+        for (before, subvolume) in [("nothing", true), ("an empty folder", true), ("a full folder", false), ("a subvolume", false)] {
+            let temp = tempfile::tempdir().unwrap();
+            let at = |name: &str| temp.path().join(name);
+            let number = if before == "a subvolume" { 256 } else { 1234 };
+            let stand_ins = format!(
+                "swapon() {{ :; }}\nstat() {{ if [ \"$2\" = %i ]; then echo {number}; else echo btrfs; fi; }}\nselinuxenabled() {{ :; }}\n\
+                 btrfs() {{ echo \"btrfs $1 $2\" >> did; for last; do :; done; if [ $2 = create ]; then mkdir \"$last\"; else : > \"$last\"; fi; }}\n\
+                 semanage() {{ echo \"semanage $2 $5\" >> did; [ $2 = -m ]; }}\nchcon() {{ echo \"chcon $2\" >> did; }}\n"
+            );
+            if before != "nothing" {
+                fs::create_dir(at("swap")).unwrap();
+            }
+            if before == "a full folder" {
+                fs::write(at("swap/other"), "").unwrap();
+            }
+            fs::write(at("fstab"), "").unwrap();
+            let script = swap_script(&at("swap").to_string_lossy(), &at("fstab").to_string_lossy(), 16);
+            let out = Command::new("sh").args(["-c", &(stand_ins + &script)]).current_dir(temp.path()).output().unwrap();
+            assert!(out.status.success(), "{before}: {}", String::from_utf8_lossy(&out.stderr));
+            let did = fs::read_to_string(at("did")).unwrap();
+            let rule = format!("{}/mandy\\.swap", at("swap").to_string_lossy().replace('.', "\\."));
+            let label = format!("btrfs filesystem mkswapfile\nsemanage -a {rule}\nsemanage -m {rule}\nchcon swapfile_t\n");
+            let made = if subvolume { "btrfs subvolume create\n" } else { "" };
+            assert_eq!(did, format!("{made}{label}"), "{before}");
+            assert!(at("swap/mandy.swap").exists());
+            assert_eq!(at("swap/other").exists(), before == "a full folder");
         }
     }
 
@@ -1910,6 +2182,55 @@ GPU1:
             names,
             ["GE-Proton11-16-x86_64", "GE-Proton11-9", "Proton - Experimental", "Proton-CachyOS Latest", "Proton 9.0 (Beta)", "GE-Proton8-25"]
         );
+    }
+
+    /// Steam keeps an old Proton for as long as a game asks for it: it is not taken, not even when it is the only one.
+    #[test]
+    fn an_old_proton_is_not_taken_by_itself() {
+        let temp = tempfile::tempdir().unwrap();
+        let made = |name: &str, version: &str| {
+            let dir = temp.path().join(name);
+            fs::create_dir_all(dir.join("files")).unwrap();
+            fs::write(dir.join("version"), version).unwrap();
+            fs::write(dir.join("proton"), "").unwrap();
+            fs::set_permissions(dir.join("proton"), fs::Permissions::from_mode(0o755)).unwrap();
+            dir
+        };
+        made("GE-Proton8-25", "1700000000 GE-Proton8-25\n");
+        let old = made("Proton 10.0", "1785139158 proton-10.0-4b\n");
+        made("Proton Hotfix", "1797844437 hotfix-20261201\n");
+        let roots = [temp.path().join("nothing here"), temp.path().to_owned()];
+        assert_eq!(protons_in(&roots), [] as [PathBuf; 0]);
+        let new = made("Proton - Experimental", "1797844437 experimental-11.0-20261221-x86_64\n");
+        let ge = made("GE-Proton11-16-x86_64", "1796087067 GE-Proton11-16\n");
+        assert_eq!(protons_in(&roots), [ge, new]);
+        // The player's own choice stands.
+        let mut config = Config::default();
+        config.paths.proton_path = old.clone();
+        config.launch.linux_runner = "proton".to_owned();
+        let runner = detect_runner(&config).unwrap();
+        assert_eq!(runner.proton_dir, Some(old));
+        assert!(has_proton(&config) && is_too_old(&runner));
+    }
+
+    #[test]
+    fn a_protons_version_is_read_from_its_files() {
+        let temp = tempfile::tempdir().unwrap();
+        for (name, version, major) in [
+            ("GE-Proton11-16-x86_64", "1796087067 GE-Proton11-16\n", Some(11)),
+            ("Proton 10.0", "1785139158 proton-10.0-4b\n", Some(10)),
+            ("Proton - Experimental", "1797844437 experimental-11.0-20261221-x86_64\n", Some(11)),
+            ("Proton 9.0 (Beta)", "", Some(9)),
+            ("Proton Hotfix", "1797844437 hotfix-20261201\n", None),
+        ] {
+            let dir = temp.path().join(name);
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("version"), version).unwrap();
+            assert_eq!(proton_major(&dir), major, "{name}");
+            let runner =
+                DetectedRunner { kind: RunnerKind::Umu, binary: PathBuf::new(), proton_dir: Some(dir), label: String::new() };
+            assert_eq!(is_too_old(&runner), major.is_some_and(|major| major < 11), "{name}");
+        }
     }
 
     #[test]

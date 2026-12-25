@@ -156,6 +156,9 @@ pub struct UpdateInfo {
     pub release_url: String,
     pub notes: String,
     pub asset_size: Option<u64>,
+    /// After an install that leaves this launcher open (Linux): the game's runtime that is there now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub installed: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -512,7 +515,7 @@ fn clean_up(dir: &Path, own: &str) {
 }
 
 /// The name `NamedTempFile` gives: `.tmp` and six letters or digits.
-fn is_unfinished(name: &str) -> bool {
+pub(crate) fn is_unfinished(name: &str) -> bool {
     name.strip_prefix(".tmp").is_some_and(|rest| rest.len() == 6 && rest.bytes().all(|b| b.is_ascii_alphanumeric()))
 }
 
@@ -571,7 +574,14 @@ fn game_runs(counts: impl Fn(Option<&Path>) -> bool) -> bool {
     false
 }
 
-#[cfg(not(windows))]
+/// As on Windows, through `/proc`: Linux would let an update replace leonida.exe under the game, and the mods, the saves
+/// and the cache change while it reads and writes them.
+#[cfg(target_os = "linux")]
+fn game_runs(counts: impl Fn(Option<&Path>) -> bool) -> bool {
+    crate::linux::running_games().iter().any(|folder| counts(folder.as_deref()))
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn game_runs(_counts: impl Fn(Option<&Path>) -> bool) -> bool {
     false
 }
@@ -703,6 +713,7 @@ fn check_with(fetch: &dyn Fetch, sides: &Sides, book: &Known, log: Log<'_>) -> R
         release_url: page(book, CURRENT_VERSION),
         notes: String::new(),
         asset_size: None,
+        installed: None,
     };
     if let Some(offer) = &offer {
         info.latest_version = offer.version.clone();
@@ -1630,13 +1641,23 @@ fn install_latest(app: &AppHandle, base: &Path, core_exe: &Path) -> Result<Updat
     let temp = download_verified_zip(app, &client, &offer, &install_dir, base)?;
     // The download takes minutes: started meanwhile, from a shortcut?
     ensure_game_closed(&install_dir)?;
-    apply_and_restart(app, base, &install_dir, temp, &info.latest_version)?;
+    let installed = apply_and_restart(app, base, &install_dir, temp, &info.latest_version)?;
     // Linux: the launcher did not start again, and its window is told that there is nothing left to install.
-    Ok(UpdateInfo { update_available: cfg!(windows), ..info })
+    Ok(UpdateInfo { update_available: cfg!(windows), installed, ..info })
 }
 
-/// Puts the release in `temp`, checked, in `install_dir`, and starts the new launcher in the place of this one.
-fn apply_and_restart(app: &AppHandle, base: &Path, install_dir: &Path, temp: NamedTempFile, version: &str) -> Result<()> {
+/// Puts the release in `temp`, checked, in `install_dir`, and starts the new launcher in the place of this one. On Linux
+/// this one goes on, and gets the game's runtime that is there now.
+fn apply_and_restart(
+    app: &AppHandle,
+    base: &Path,
+    install_dir: &Path,
+    temp: NamedTempFile,
+    version: &str,
+) -> Result<Option<PathBuf>> {
+    // Before the install: it renames the file this process runs from.
+    #[cfg(windows)]
+    let current_exe = std::env::current_exe().context("Locating current launcher executable")?;
     emit_progress(app, "installing", format!("Installing Mandy v{version}…"), 0, None);
     let archive_file = temp.reopen().context("Reopening downloaded update archive")?;
     let (launcher_bytes, installed_mandy_exe) = apply_archive(archive_file, install_dir)?;
@@ -1662,20 +1683,19 @@ fn apply_and_restart(app: &AppHandle, base: &Path, install_dir: &Path, temp: Nam
         let _ = launcher_bytes;
         #[cfg(target_os = "linux")]
         fs::write(base.join(RUNTIME_VERSION_FILE), version).context("Noting the installed version")?;
-        if install_dir.join(GAME_RUNTIME).is_file()
-            && let Ok(mut cfg) = Config::load(base)
+        let runtime = install_dir.join(if installed_mandy_exe { "mandy.exe" } else { GAME_RUNTIME });
+        if let Ok(mut cfg) = Config::load(base)
             && cfg.paths.leonida_exe.as_os_str().is_empty()
         {
-            cfg.paths.leonida_exe = install_dir.join(GAME_RUNTIME);
+            cfg.paths.leonida_exe = runtime.clone();
             let _ = cfg.save(base);
         }
         emit_progress(app, "done", format!("Updated runtime files to v{version}"), 0, None);
-        Ok(())
+        Ok(Some(runtime))
     }
 
     #[cfg(windows)]
     {
-        let current_exe = std::env::current_exe().context("Locating current launcher executable")?;
         let mut relaunch_target = current_exe.clone();
         if let Some(new_launcher) = launcher_bytes {
             relaunch_target = install_dir.join(LAUNCHER_EXE);
@@ -1707,7 +1727,7 @@ fn apply_and_restart(app: &AppHandle, base: &Path, install_dir: &Path, temp: Nam
             .spawn()
             .with_context(|| format!("Relaunching {}", relaunch_target.display()))?;
         app.exit(0);
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -1787,8 +1807,8 @@ fn origin_of(fetch: &dyn Fetch, version: &str, sha256: &str, known: &Known, log:
 }
 
 /// Installs the zip [`look_at_zip`] looked at last, if it is still the same file, as an update: all of it or nothing, and
-/// not while the game runs.
-pub fn install_zip(app: &AppHandle, base: &Path, core_exe: &Path, path: &Path) -> Result<()> {
+/// not while the game runs. What it gives is [`apply_and_restart`]'s.
+pub fn install_zip(app: &AppHandle, base: &Path, core_exe: &Path, path: &Path) -> Result<Option<PathBuf>> {
     let given = GIVEN.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let given = given.filter(|given| given.path == path && given.origin != Origin::Another).context("This file was not looked at")?;
     let install_dir = folder_to_update(core_exe)?;
@@ -1820,6 +1840,7 @@ pub(crate) mod tests {
             release_url: String::new(),
             notes: String::new(),
             asset_size: None,
+            installed: None,
         };
         assert!(against_installed_runtime(info("2.1.5"), base.path()).update_available);
         fs::write(base.path().join(RUNTIME_VERSION_FILE), "2.1.5").unwrap();
@@ -1893,16 +1914,35 @@ pub(crate) mod tests {
         assert!(!at("msvcp140.dll.old").exists());
     }
 
-    /// A leonida.exe that runs from the folder is found, one of another folder is not.
+    /// A leonida.exe in `dir` that no launcher started: it waits for its input.
     #[cfg(windows)]
+    pub(crate) fn a_game(dir: &Path) -> std::process::Child {
+        use std::process::Stdio;
+        let exe = dir.join("leonida.exe");
+        fs::copy(Path::new(&std::env::var("SystemRoot").unwrap()).join("System32").join("cmd.exe"), &exe).unwrap();
+        process::command(&exe).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap()
+    }
+
+    /// As Wine shows one in `/proc`: its Windows path for a command line, over another program's file.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn a_game(dir: &Path) -> std::process::Child {
+        use std::{os::unix::process::CommandExt, process::Stdio};
+        std::process::Command::new("/bin/sh")
+            .arg0(crate::linux::to_wine_path(&dir.join("leonida.exe")))
+            .args(["-c", "read -r line"])
+            .env("WINEPREFIX", dir)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    /// A leonida.exe that runs from the folder is found, one of another folder is not.
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn a_game_that_runs_from_the_folder_holds_the_update() {
         let (dir, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         assert!(ensure_game_closed(dir.path()).is_ok());
-        let exe = dir.path().join("leonida.exe");
-        fs::copy(Path::new(&std::env::var("SystemRoot").unwrap()).join("System32").join("cmd.exe"), &exe).unwrap();
-        // It waits for its input.
-        let mut child = process::command(&exe).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).spawn().unwrap();
+        let mut child = a_game(dir.path());
         let found = (game_runs_in(dir.path()), game_runs_in(other.path()));
         let refused = ensure_game_closed(dir.path());
         // An import of saves waits for any game, from whatever folder.
@@ -1911,6 +1951,7 @@ pub(crate) mod tests {
         child.wait().unwrap();
         assert_eq!((found, any), ((true, false), true));
         assert!(refused.unwrap_err().to_string().starts_with("[game-running] "));
+        assert!(ensure_game_closed(dir.path()).is_ok(), "and it is over with the game");
     }
 
     #[test]

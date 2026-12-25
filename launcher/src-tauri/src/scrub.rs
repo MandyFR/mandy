@@ -66,6 +66,32 @@ const COMMON: &[&str] = &[
     "utilisateur", "windows", "workgroup",
 ];
 
+/// The same on Linux: the names a PC or its account has when nobody chose one, and words of every log.
+#[cfg(target_os = "linux")]
+const COMMON_ON_LINUX: &[&str] = &[
+    "archlinux", "deck", "linux", "live", "localhost", "localhost.localdomain", "pop-os", "proton", "steam",
+    "steamdeck", "wine",
+];
+
+/// The names of the distribution in the text of `/etc/os-release` (`fedora`, `bazzite`, and what they are made from).
+/// Many installers call the PC by it: hidden, a report would not say what it runs on.
+#[cfg(target_os = "linux")]
+fn distribution_names(os_release: &str) -> Vec<String> {
+    os_release
+        .lines()
+        .filter_map(|line| line.trim().split_once('='))
+        .filter(|(key, _)| matches!(*key, "ID" | "ID_LIKE" | "VARIANT_ID" | "NAME" | "DEFAULT_HOSTNAME"))
+        .flat_map(|(_, value)| value.trim_matches(['"', '\'']).split_whitespace().map(str::to_lowercase).collect::<Vec<_>>())
+        .collect()
+}
+
+/// Whether `name`, of this PC or its account, says nothing of anybody on Linux.
+#[cfg(target_os = "linux")]
+fn is_everybodys(name: &str, os_release: &str) -> bool {
+    let name = name.trim().to_lowercase();
+    COMMON_ON_LINUX.contains(&name.as_str()) || distribution_names(os_release).contains(&name)
+}
+
 fn compiled(pattern: &str) -> Regex {
     Regex::new(pattern).expect("a pattern of this file")
 }
@@ -86,6 +112,13 @@ impl Private {
         ];
         let own: Vec<PathBuf> = home.iter().cloned().chain([std::env::temp_dir()]).collect();
         let online = crate::settings::path(&paths.data_dir).with_file_name("online.ini");
+        #[cfg(target_os = "linux")]
+        let somebodys = {
+            let os_release = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
+            move |name: &String| !is_everybodys(name, &os_release)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let somebodys = |_: &String| true;
         Self::new(
             &mandy,
             &own,
@@ -94,12 +127,14 @@ impl Private {
                     .into_iter()
                     .filter_map(var)
                     .chain(home.and_then(|home| Some(home.file_name()?.to_string_lossy().into_owned())))
+                    .filter(&somebodys)
                     .collect(),
                 pc: ["COMPUTERNAME", "USERDOMAIN"]
                     .into_iter()
                     .filter_map(var)
                     // Linux keeps the PC's name there.
                     .chain(std::fs::read_to_string("/proc/sys/kernel/hostname").ok().map(|name| name.trim().to_owned()))
+                    .filter(&somebodys)
                     .collect(),
                 online: std::fs::read_to_string(online).ok().as_deref().and_then(online_name).into_iter().collect(),
                 places: address_book::hidden_hosts().map(str::to_owned).collect(),
@@ -469,6 +504,22 @@ mod tests {
         for (text, want) in cases {
             assert_eq!(&scrubbed(text), want, "{text}");
         }
+    }
+
+    /// A PC called after its distribution, as many installers do, keeps the name of the system in a report.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_pc_called_after_its_distribution_hides_nothing() {
+        let bazzite = "NAME=\"Bazzite\"\nVERSION=\"45.20261201.0 (Kinoite)\"\nID=bazzite\nID_LIKE=\"fedora\"\nVARIANT_ID=bazzite-nvidia-open\n\
+                       PRETTY_NAME=\"Bazzite 45\"\nDEFAULT_HOSTNAME=\"bazzite\"\nHOME_URL=\"https://bazzite.gg\"\n";
+        for name in ["bazzite", "Bazzite", "fedora", "bazzite-nvidia-open", "localhost", "steamdeck", "archlinux", "pop-os"] {
+            assert!(is_everybodys(name, bazzite), "{name}");
+        }
+        for name in ["jerome-pc", "bazzite-of-jerome", "ubuntu", "45", "https://bazzite.gg", ""] {
+            assert!(!is_everybodys(name, bazzite), "{name}");
+        }
+        assert!(is_everybodys("ubuntu", "ID=ubuntu\nID_LIKE=debian"));
+        assert!(!is_everybodys("fedora", ""));
     }
 
     #[test]

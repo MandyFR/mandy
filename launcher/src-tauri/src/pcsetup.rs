@@ -280,8 +280,15 @@ pub(crate) fn nvidia_version(umd: u64) -> (u32, u32) {
     (joined / 100, joined % 100)
 }
 
-/// The oldest NVIDIA driver the Setup tab is happy with.
-const MIN_NVIDIA_DRIVER: (u32, u32) = (572, 16);
+/// The oldest NVIDIA driver the Setup tab is happy with. Linux has numbers of its own: 595.45.04 is the first there with
+/// the descriptor heap vkd3d-proton runs the game with (`linux.rs`), and vkd3d-proton asks for the 595 series.
+const MIN_NVIDIA_DRIVER: (u32, u32) = if cfg!(target_os = "linux") { (595, 45) } else { (572, 16) };
+/// What an older one is replaced for.
+const NEWER_NVIDIA_DRIVER_FOR: &str = if cfg!(target_os = "linux") {
+    "Proton's Direct3D 12 needs it for the game's shaders"
+} else {
+    "for DLSS 4 / Frame Generation and fewer driver resets"
+};
 
 // ---------------------------------------------------------------------------
 // Checks
@@ -367,8 +374,14 @@ fn check_gpu(facts: &Facts) -> Check {
     if facts.gpu.is_empty() {
         return Check::new("gpu", title, Status::Info, "Could not be read.");
     }
-    let vram = format!("{} · {:.0} GB VRAM", facts.gpu, facts.vram_gb);
-    let measured = fact("{gpu} · {gb} GB", [("gpu", facts.gpu.clone()), ("gb", format!("{:.0}", facts.vram_gb))]);
+    // Linux does not always say it (a processor's graphics, no vulkaninfo): nothing is said of it then, not 0 GB.
+    let unknown = cfg!(target_os = "linux") && facts.vram_gb == 0.0;
+    let vram = if unknown { facts.gpu.clone() } else { format!("{} · {:.0} GB VRAM", facts.gpu, facts.vram_gb) };
+    let measured = if unknown {
+        fact("{name}", [("name", facts.gpu.clone())])
+    } else {
+        fact("{gpu} · {gb} GB", [("gpu", facts.gpu.clone()), ("gb", format!("{:.0}", facts.vram_gb))])
+    };
     let check = match facts.vendor {
         0x10de => Check::new("gpu", title, Status::Ok, vram),
         // A note, not a problem: the AMD forms (2.0.3, 2.0.5) let Radeon players start the game.
@@ -384,6 +397,13 @@ fn check_gpu(facts: &Facts) -> Check {
         // The row shows what was measured, not the check's detail: the note goes there, and nothing is "expected".
         let gb = format!("{:.0}", facts.vram_gb);
         let mut check = check;
+        if unknown {
+            check.measured = Some(fact(
+                "{gpu} · AMD support is experimental: the game can start, and your logs help us",
+                [("gpu", facts.gpu.clone())],
+            ));
+            return check;
+        }
         check.measured = Some(fact(
             "{gpu} · {gb} GB · AMD support is experimental: the game can start, and your logs help us",
             [("gpu", facts.gpu.clone()), ("gb", gb)],
@@ -406,7 +426,7 @@ fn check_driver(facts: &Facts) -> Option<Check> {
             "driver",
             title,
             Status::Warn,
-            format!("{detail} Older than {}.{:02}: update for DLSS 4 / Frame Generation and fewer driver resets.", MIN_NVIDIA_DRIVER.0, MIN_NVIDIA_DRIVER.1),
+            format!("{detail} Older than {}.{:02}: update {NEWER_NVIDIA_DRIVER_FOR}.", MIN_NVIDIA_DRIVER.0, MIN_NVIDIA_DRIVER.1),
         )
         .fix("Get the latest driver", false, false)
     };
@@ -740,8 +760,17 @@ fn check_max_map_count(count: Option<u64>) -> Check {
 #[cfg(target_os = "linux")]
 fn check_runner(config: &Config) -> Check {
     let title = "Proton / Wine runner";
-    let expected = fact("umu-run, Proton, or Wine", []);
-    match crate::linux::detect_runner(config) {
+    let expected = fact("Proton {version} or newer, or Wine", [("version", crate::linux::MIN_PROTON.to_string())]);
+    // What the next start downloads comes before what is there: umu-run alone runs nothing.
+    let runner = if crate::proton_setup::wants_proton(config) { None } else { crate::linux::detect_runner(config) };
+    match runner {
+        Some(runner) if crate::linux::is_too_old(&runner) => Check::new(
+            "runner",
+            title,
+            Status::Warn,
+            format!("{}, chosen in Settings, is older than Proton {}: the game may not start.", runner.label, crate::linux::MIN_PROTON),
+        )
+        .facts(Some(fact("{name}", [("name", runner.label)])), expected),
         Some(runner) => Check::new(
             "runner",
             title,
@@ -753,7 +782,7 @@ fn check_runner(config: &Config) -> Check {
             "runner",
             title,
             Status::Warn,
-            "No Proton on this PC yet. Mandy downloads GE-Proton and umu-launcher by itself before the first start (about 600 MB).",
+            "No Proton of version 11 or newer on this PC yet. Mandy downloads GE-Proton and umu-launcher by itself before the first start (about 600 MB).",
         )
         .fix("Set up now", false, false)
         .facts(Some(fact("Not found", [])), expected),
@@ -1017,8 +1046,15 @@ pub fn apply(id: &str, config: &Config, root: &Path, _base: &Path) -> Result<Str
     }
 }
 
+/// `say` and `canceled` are those of the long ones, which set Proton up (`proton_setup::ensure_ready`).
 #[cfg(not(windows))]
-pub fn apply(id: &str, config: &Config, _root: &Path, base: &Path) -> Result<String> {
+pub fn apply(
+    id: &str,
+    config: &Config,
+    base: &Path,
+    say: &mut dyn FnMut(crate::proton_setup::Step),
+    canceled: &dyn Fn() -> bool,
+) -> Result<String> {
     match id {
         "swap" => {
             let ram_gb = facts().ram_gb;
@@ -1027,7 +1063,7 @@ pub fn apply(id: &str, config: &Config, _root: &Path, base: &Path) -> Result<Str
         }
         "maxmap" => crate::linux::apply_max_map_count_fix(),
         "runner" | "d3dcompiler" => {
-            let runner = crate::proton_setup::ensure_ready(config, base, &mut |_| {}, &|| false)?;
+            let runner = crate::proton_setup::ensure_ready(config, base, say, canceled)?;
             Ok(format!("{} is ready.", runner.label))
         }
         other => bail!("Nothing to apply for {other}"),
@@ -2025,6 +2061,55 @@ mod tests {
         assert!(matches!(hags_check("t", Some(1)).status, Status::Warn));
         assert!(matches!(hags_check("t", Some(2)).status, Status::Ok));
         assert!(matches!(hags_check("t", None).status, Status::Ok));
+    }
+
+    /// The Linux driver has numbers of its own, and a card whose memory is not known has no "0 GB".
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_card_and_its_driver_are_told_as_linux_knows_them() {
+        let nvidia = |driver| Facts {
+            gpu: "NVIDIA GeForce RTX 3060".into(),
+            vendor: 0x10de,
+            vram_gb: 12.0,
+            nvidia_driver: Some(driver),
+            ..Facts::default()
+        };
+        for (driver, status) in [((580, 95), Status::Warn), ((595, 44), Status::Warn), ((595, 45), Status::Ok), ((620, 85), Status::Ok)] {
+            let check = check_driver(&nvidia(driver)).unwrap();
+            assert_eq!(check.status, status, "{driver:?}");
+            assert_eq!(check.expected.unwrap().vars["version"], "595.45");
+            assert!(!check.detail.contains("Frame Generation"), "{}", check.detail);
+        }
+        let shown = |facts: &Facts| check_gpu(facts).measured.unwrap();
+        assert_eq!(shown(&nvidia((620, 85))).vars["gb"], "12");
+        for (vendor, text) in [(0x8086, "{name}"), (0x1002, "{gpu} · AMD support is experimental: the game can start, and your logs help us")] {
+            let card = Facts { gpu: "A card".into(), vendor, ..Facts::default() };
+            assert_eq!(shown(&card).text, text);
+            assert!(!check_gpu(&card).detail.contains("GB"), "{}", check_gpu(&card).detail);
+        }
+    }
+
+    /// A Proton older than the game needs, chosen in Settings, is used, and the row says so.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_runner_check_warns_of_an_old_proton() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let chosen = |version: &str| {
+            fs::create_dir_all(temp.path().join("files")).unwrap();
+            fs::write(temp.path().join("version"), version).unwrap();
+            fs::write(temp.path().join("proton"), "").unwrap();
+            fs::set_permissions(temp.path().join("proton"), fs::Permissions::from_mode(0o755)).unwrap();
+            let mut config = Config::default();
+            config.launch.linux_runner = "proton".to_owned();
+            config.paths.proton_path = temp.path().to_owned();
+            check_runner(&config)
+        };
+        let old = chosen("1785139158 proton-10.0-4b\n");
+        assert_eq!(old.status, Status::Warn);
+        assert!(old.fix.is_none(), "a download would not change the player's choice");
+        assert_eq!(old.expected.unwrap().vars["version"], "11");
+        assert_eq!(chosen("1796087067 GE-Proton11-16\n").status, Status::Ok);
     }
 
     #[cfg(target_os = "linux")]

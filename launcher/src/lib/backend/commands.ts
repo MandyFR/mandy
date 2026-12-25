@@ -102,6 +102,7 @@ export const COMMAND_NAMES: readonly string[] = [
   'finish_self_install',
   'pc_checks',
   'pc_fix',
+  'cancel_pc_fix',
   'ditto_found',
   'fg_tools',
   'recommend',
@@ -124,6 +125,8 @@ export interface Commands {
   saveBenchmarkReport(png: number[]): Promise<boolean>
   pcChecks(config: Config, consoleProfile: string, texture: string): Promise<SetupCheck[]>
   pcFix(config: Config, id: string): Promise<string>
+  /** Stops the fix under way, when it is one that shows its progress (`onPcFixProgress`). */
+  cancelPcFix(): Promise<void>
   loadSettings(dataDir: string): Promise<Values>
   saveSettings(dataDir: string, changes: Values): Promise<Values>
   saveConfig(config: Config): Promise<void>
@@ -133,11 +136,12 @@ export interface Commands {
   teamMessage(): Promise<TeamMessage | null>
   /** Opens a message's page: only Mandy's Discord, site, forge and GitHub, checked again by the backend. */
   openMessageLink(url: string): Promise<void>
+  /** The launcher starts again, or goes on with `installed` in the answer (Linux). */
   installUpdate(leonidaExe: string): Promise<UpdateInfo>
   /** What a zip the player gave is; nothing is installed. */
   lookAtZip(path: string): Promise<GivenZip>
-  /** Installs the zip looked at last, then the launcher starts again. */
-  installZip(path: string, leonidaExe: string): Promise<void>
+  /** Installs the zip looked at last. The launcher starts again (null), or goes on with this leonida.exe (Linux). */
+  installZip(path: string, leonidaExe: string): Promise<string | null>
   checkGameFiles(config: Config): Promise<GameFilesCheck>
   cancelGameFilesCheck(): Promise<void>
   hardwareInfo(): Promise<Hardware>
@@ -228,6 +232,7 @@ export function createCommands(invoke: InvokeFn): Commands {
     saveBenchmarkReport: (png) => call('save_benchmark_report', { png }),
     pcChecks: (config, consoleProfile, texture) => call('pc_checks', { config, console: consoleProfile, texture }),
     pcFix: (config, id) => call('pc_fix', { config, id }),
+    cancelPcFix: () => call('cancel_pc_fix'),
     loadSettings: (dataDir) => call('load_settings', { dataDir }),
     saveSettings: (dataDir, changes) => call('save_settings', { dataDir, changes }),
     saveConfig: (config) => call('save_config', { config }),

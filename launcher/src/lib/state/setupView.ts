@@ -26,6 +26,7 @@ export interface CheckRowModel {
   folders?: { id: string; name: string }[]
   action:
     | { kind: 'fix'; label: string }
+    | { kind: 'stop-fix' }
     | { kind: 'compile' }
     | { kind: 'install-runtimes' }
     | { kind: 'reinstall-runtimes'; ids: string[] }
@@ -39,6 +40,8 @@ export interface CheckRowsInput {
   prepare: PrepareState
   stats: LauncherStats | null
   packages: Package[]
+  /** The fix under way, when it says what it is doing (`SetupStore.fixProgress`); null or absent otherwise. */
+  fixProgress?: RuntimeProgress | null
   /** An install of the runtimes just ended with a package still missing: offer to pick its files instead. */
   installFailed?: boolean
   /** An install or import of runtime files is running (the backend's progress events); null or absent otherwise. */
@@ -71,6 +74,26 @@ function backendRow(check: SetupCheck): CheckRowModel {
     flags,
     progress: null,
     action: check.fix ? { kind: 'fix', label: tId(`check.${check.id}.fix`, check.fix) } : null,
+  }
+}
+
+const MB = 1024 * 1024
+const megabytes = (bytes: number): string => formatCount(Math.max(1, Math.round(bytes / MB)))
+
+/** A check whose fix is under way and says what it does: Proton's set-up, which downloads up to 600 MB. */
+function fixingRow(check: SetupCheck, working: RuntimeProgress): CheckRowModel {
+  const { bytes, total } = working
+  const known = total !== null && total > 0
+  return {
+    ...backendRow(check),
+    tone: 'busy',
+    detail: known
+      ? t('update.downloading', { done: megabytes(bytes), size: megabytes(total) })
+      : t('setup.proton.working'),
+    expected: null,
+    flags: [],
+    progress: known ? Math.min(1, Math.max(0, bytes / total)) : null,
+    action: { kind: 'stop-fix' },
   }
 }
 
@@ -205,7 +228,10 @@ function runtimesRow(
 }
 
 export function checkRows(i: CheckRowsInput): CheckRowModel[] {
-  const rows = i.checks.map(backendRow)
+  const { fixProgress } = i
+  const rows = i.checks.map((check) =>
+    fixProgress?.id === check.id ? fixingRow(check, fixProgress) : backendRow(check),
+  )
   rows.push(shadersRow(i.run, i.prepare, i.stats))
   const runtimes = runtimesRow(i.packages, i.installFailed ?? false, i.runtimeProgress ?? null, i.hardware ?? null)
   if (runtimes) rows.push(runtimes)
@@ -267,7 +293,7 @@ export function setupToFix(i: CheckRowsInput): number {
  * counts them and PLAY's status line names them, so both always agree.
  */
 export function setupIssues(s: {
-  setup: Pick<Stores['setup'], 'checks'>
+  setup: Pick<Stores['setup'], 'checks' | 'fixProgress'>
   hardware: Pick<Stores['hardware'], 'current'>
   run: Pick<Stores['run'], 'state'>
   prepare: Pick<Stores['prepare'], 'state'>
@@ -276,6 +302,7 @@ export function setupIssues(s: {
 }): CheckRowModel[] {
   return checkRows({
     checks: s.setup.checks,
+    fixProgress: s.setup.fixProgress,
     run: s.run.state,
     prepare: s.prepare.state,
     stats: s.stats.current,

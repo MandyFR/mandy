@@ -4,6 +4,7 @@
   import { t } from '../lib/i18n/index.svelte'
   import { useStores } from '../lib/state/context'
   import Button from '../lib/ui/Button.svelte'
+  import { onLinux } from '../lib/util'
 
   let {
     version: label = true,
@@ -139,7 +140,7 @@
         <div class="acts">
           <Button variant="ghost" small onclick={() => (open = false)}>{t('update.later')}</Button>
           <Button variant="primary" small disabled={checking || installing} onclick={() => void install()}>
-            {t('update.go')}
+            {t(onLinux() ? 'update.go_on' : 'update.go')}
           </Button>
         </div>
       {/if}

@@ -3,6 +3,7 @@ import type { Bootstrap, GameDisplay, Hardware, LauncherStats } from '../backend
 import type { WindowControls } from '../backend/window'
 import { t } from '../i18n/index.svelte'
 import { runtimeNeeded } from '../settings/rules'
+import { onLinux } from '../util'
 import { ConsoleStore } from './console.svelte'
 import { FgToolsStore } from './fgtools.svelte'
 import { MessageStore } from './message.svelte'
@@ -114,6 +115,7 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
   const prepare = new PrepareStore({ commands, config })
   const setup: SetupStore = new SetupStore({
     commands,
+    events,
     settings,
     hardware: () => hardware.current,
     notify,
@@ -167,16 +169,40 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
     notify,
   })
   const message = new MessageStore({ commands, settings, processActive })
-  const update = new UpdateStore({ commands, events, config, processActive, runtimeBusy: () => runtimes.busy, notify })
+  /** Linux: an install replaced the game's runtime, and this launcher goes on with it. */
+  const installed = async (leonidaExe: string, version: string): Promise<void> => {
+    const same = leonidaExe === config().paths.leonidaExe
+    // The backend wrote it down for a first install; this window saves its own settings over that.
+    const refused = await settings.setPath('leonidaExe', leonidaExe)
+    if (refused === null) notify({ tone: 'info', title: t('update.installed', { version }) })
+    else notify({ tone: 'error', title: t('update.failed'), body: refused })
+    // An update on offer may be this one, given as a zip.
+    if (update.state.kind === 'available') void update.check()
+    // Another path is read anew by itself (wiring.svelte.ts `watchPaths`).
+    if (!same) return
+    void settings.loadValues().then(() => setup.refresh())
+    void runtimes.refresh().then(() => runtimes.autoInstall(hardware.current))
+    void prepare.refresh()
+  }
+  const update = new UpdateStore({
+    commands,
+    events,
+    config,
+    processActive,
+    runtimeBusy: () => runtimes.busy,
+    installed,
+    notify,
+  })
   const givenZip = new GivenZipStore({
     commands,
     dialogs,
     config,
     waits: () => {
       if (processActive()) return t('update.error.process_running')
-      if (update.state.kind === 'installing') return t('play.notice.updating')
+      if (update.state.kind === 'installing') return t(onLinux() ? 'play.notice.updating_on' : 'play.notice.updating')
       return runtimes.busy ? t('update.error.runtime_busy') : null
     },
+    installed,
     notify,
   })
 
