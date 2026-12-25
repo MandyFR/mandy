@@ -86,6 +86,7 @@ export class Counts {
     this.sql.exec(
       'CREATE TABLE IF NOT EXISTS days (day TEXT, version TEXT, players INTEGER NOT NULL, PRIMARY KEY (day, version)) WITHOUT ROWID',
     )
+    this.sql.exec('CREATE TABLE IF NOT EXISTS day_totals (day TEXT PRIMARY KEY, players INTEGER NOT NULL) WITHOUT ROWID')
     this.sql.exec('CREATE TABLE IF NOT EXISTS kept (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID')
     this.reports = new Reports(
       this.sql,
@@ -138,6 +139,11 @@ export class Counts {
   }
 
   countPlayer(day, version) {
+    // Called only when `last` is another day: every unique player raises the day's total, even past MAX_VERSIONS.
+    this.sql.exec(
+      'INSERT INTO day_totals VALUES (?, 1) ON CONFLICT (day) DO UPDATE SET players = players + 1',
+      day,
+    )
     const known = this.sql.exec('SELECT version FROM days WHERE day = ?', day).toArray()
     // Made-up versions do not fill the table.
     if (known.length >= MAX_VERSIONS && !known.some(k => k.version === version)) return
@@ -150,10 +156,12 @@ export class Counts {
 
   numbers(at) {
     const since = Math.floor(at / 60_000) - EVERY
+    const day = dayOf(at, this.zone)
     return {
       playing: this.sql.exec('SELECT SUM(plays) AS n FROM minutes WHERE minute > ?', since).toArray()[0].n ?? 0,
+      today: this.sql.exec('SELECT players FROM day_totals WHERE day = ?', day).toArray()[0]?.players ?? 0,
       versions: this.sql
-        .exec('SELECT version, players FROM days WHERE day = ? ORDER BY players DESC, version DESC', dayOf(at, this.zone))
+        .exec('SELECT version, players FROM days WHERE day = ? ORDER BY players DESC, version DESC', day)
         .toArray(),
     }
   }
@@ -162,7 +170,9 @@ export class Counts {
     const at = this.now()
     const numbers = this.numbers(at)
     this.sql.exec('DELETE FROM minutes WHERE minute <= ?', Math.floor(at / 60_000) - EVERY)
-    this.sql.exec('DELETE FROM days WHERE day < ?', dayOf(at - KEPT_DAYS * 86_400_000, this.zone))
+    const oldest = dayOf(at - KEPT_DAYS * 86_400_000, this.zone)
+    this.sql.exec('DELETE FROM days WHERE day < ?', oldest)
+    this.sql.exec('DELETE FROM day_totals WHERE day < ?', oldest)
     let wait = REFRESH_MS
     let shown = false
     try {
@@ -211,13 +221,13 @@ async function waitOf(response) {
 const number = n => new Intl.NumberFormat('en-US').format(n)
 
 /** The name of each channel: `CHANNEL_PLAYING` and so on hold which one it is. */
-export function names({ playing, versions }) {
-  const today = versions.reduce((sum, v) => sum + v.players, 0)
-  const said = { PLAYING: `Playing now: ${number(playing)}`, TODAY: `Players today: ${number(today)}` }
+export function names({ playing, today, versions }) {
+  const total = today ?? versions.reduce((sum, v) => sum + v.players, 0)
+  const said = { PLAYING: `Playing now: ${number(playing)}`, TODAY: `Players today: ${number(total)}` }
   // (Nobody yet today: yesterday's versions stay.)
-  if (today > 0) {
+  if (total > 0) {
     const [first] = versions
-    const share = Math.round((100 * first.players) / today)
+    const share = Math.round((100 * first.players) / total)
     said.VERSION = `${first.version}: ${share}%`
     said.OTHERS = `Other versions: ${100 - share}%`
   }

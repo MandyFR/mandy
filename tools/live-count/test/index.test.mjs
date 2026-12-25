@@ -173,10 +173,42 @@ test('one address cannot flood, nor made-up versions fill the table', async () =
   assert.equal((await box.play('2.2.0')).status, 429)
   for (let i = 30; i < 60; i++) await box.play(`1.0.${i}`, null, '192.0.2.9')
   await box.ring()
-  assert.equal(box.shown[2], 'Players today: 40')
+  assert.equal(box.shown[2], 'Players today: 60')
+  assert.equal(box.counts.sql.exec('SELECT COUNT(*) AS n FROM days WHERE day = ?', '2026-12-22').toArray()[0].n, 40)
   // The next window starts from nothing.
   box.at = START + 11 * 60_000
   assert.equal((await box.play('2.2.0')).status, 200)
+})
+
+test('players past the version cap still count in the day total and shares', async () => {
+  const box = relay()
+  box.at = Date.UTC(2026, 11, 25, 11, 0, 0)
+  for (let i = 0; i < 40; i++) assert.equal((await box.play(`1.0.${i}`, null, `192.0.2.${i + 1}`)).status, 200)
+  for (let i = 0; i < 10; i++) assert.equal((await box.play('9.9.9', null, `198.51.100.${i + 1}`)).status, 200)
+  assert.equal(box.counts.sql.exec('SELECT COUNT(*) AS n FROM days WHERE day = ?', '2026-12-25').toArray()[0].n, 40)
+  assert.equal(box.counts.sql.exec('SELECT SUM(players) AS n FROM days WHERE day = ?', '2026-12-25').toArray()[0].n, 40)
+  await box.ring()
+  assert.deepEqual(box.shown, {
+    1: 'Playing now: 50',
+    2: 'Players today: 50',
+    3: '1.0.9: 2%',
+    4: 'Other versions: 98%',
+  })
+  // A message from an already-counted player does not raise the day total.
+  await box.play('9.9.9', '2026-12-25', '198.51.100.1')
+  assert.equal(box.counts.numbers(box.at).today, 50)
+})
+
+test('old day totals are pruned with the days', async () => {
+  const box = relay()
+  box.at = Date.UTC(2026, 11, 25, 11, 0, 0)
+  await box.play('2.2.0')
+  await box.ring()
+  assert.equal(box.counts.numbers(box.at).today, 1)
+  box.at += 401 * 86_400_000
+  await box.ring()
+  assert.deepEqual(box.counts.sql.exec('SELECT day FROM day_totals').toArray(), [])
+  assert.deepEqual(box.counts.sql.exec('SELECT day FROM days').toArray(), [])
 })
 
 test('the names are plain counts', () => {
@@ -186,6 +218,12 @@ test('the names are plain counts', () => {
     TODAY: 'Players today: 5,678',
     VERSION: '2.2.0: 100%',
     OTHERS: 'Other versions: 0%',
+  })
+  assert.deepEqual(names({ playing: 0, today: 50, versions: [{ version: '1.0.9', players: 1 }] }), {
+    PLAYING: 'Playing now: 0',
+    TODAY: 'Players today: 50',
+    VERSION: '1.0.9: 2%',
+    OTHERS: 'Other versions: 98%',
   })
 })
 
