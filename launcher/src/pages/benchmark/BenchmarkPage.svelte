@@ -1059,9 +1059,11 @@
     display: grid;
     place-items: center;
     background: rgb(0 0 0 / 0.35);
+    /* The card goes by the veil, which fills the frame: vw and vh are the window's, and the frame is zoomed. */
+    container-type: size;
   }
   .card {
-    width: min(960px, calc(100vw - 2 * var(--page-margin)), calc((100vh - 170px) * 16 / 9));
+    width: min(960px, calc(100cqw - 2 * var(--page-margin)), calc((100cqh - 170px) * 16 / 9));
     padding: var(--update-card-pad);
     border-radius: var(--r-update);
     background: var(--surface-update);
