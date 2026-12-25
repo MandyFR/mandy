@@ -650,7 +650,7 @@ fn refused_replacement() {
     flush_blobs();
     let mut kept = Vec::new();
     store(&book, &[0], 1, |n, c| kept.extend(c.map(|(_, there)| (n, there))));
-    assert_eq!(kept, [(0, true)], "the translation's blob is there: passed over");
+    assert_eq!(kept, [(0, 1)], "the translation's blob is there: passed over");
 
     let made = HostPipeline::new(&programs, None, false).expect("made as translated");
     let stage = &made.stages[0];

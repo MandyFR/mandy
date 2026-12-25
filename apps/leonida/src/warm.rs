@@ -906,7 +906,7 @@ pub fn run(
     // Leonida: then the blobs given to the driver once for this executable (`LEONIDA_WARM_DRIVER_BLOBS`). It does not
     // change how the precompile ends.
     driver_blobs(&dir, limit);
-    // Leonida (this base): pipelines left unmade or not kept: the first start notes `failed` ([`ended`]).
+    // Leonida (this base): pipelines left unmade or not kept: the first start notes a failure ([`ended`]).
     ended(unmade, unkept)
 }
 
@@ -966,7 +966,7 @@ pub(crate) fn some_by_content(dir: &Path) -> bool {
 
 /// Leonida (this base): how a precompile that was not interrupted ends: with an error when pipelines it planned are
 /// left unmade (`unmade`: not answered, as when its workers stopped after processes that did not start, or processes
-/// ended before them) or the store did not keep them (`unkept`, [`unkept`]); the first start then notes `failed`, and
+/// ended before them) or the store did not keep them (`unkept`, [`unkept`]); the first start then notes a failure, and
 /// the next start tries again, twice at most (Mandy's `due`). A pipeline that ended its process (`warm-bad.txt`) or
 /// has no host pipeline is answered: no other precompile would make it.
 pub(crate) fn ended(unmade: usize, unkept: usize) -> Result<()> {
@@ -1251,7 +1251,9 @@ fn blob_store_on() -> bool {
 /// thirty a second with frames of 2 to 10 s (the launcher waits 10 s a frame for a pipeline), and
 /// none of the driver's files was written in the four minutes of d287's compiling.
 ///
-/// (Leonida, this base: what it did not keep is returned, [`unkept`]; an error where the disk is full.)
+/// (Leonida, this base: what it did not keep is returned, [`unkept`], without those the host refuses as they are
+/// described: no other precompile could keep them, and each start would be noted as failed for them, then the list given
+/// up; an error where the disk is full.)
 fn store_as_blobs(
     dir: &Path,
     fingerprint: &str,
@@ -1272,6 +1274,7 @@ fn store_as_blobs(
     say!("{} pipelines through the pipeline blobs (kept there, or passed over: kept already)", todo.len());
     let began = Instant::now();
     let mut there = Vec::new();
+    let mut refused = 0;
     let mut count = 0;
     let listed = dir.join("library-todo.txt");
     let list: Vec<String> = todo.iter().map(usize::to_string).collect();
@@ -1279,9 +1282,15 @@ fn store_as_blobs(
         say!("the pipeline blobs were not kept (their list: {e}): the game makes those pipelines itself");
         return if leonida_gpu::disk::is_full(&e) { Err(e) } else { Ok(todo.len()) };
     }
-    let (_, ended, _) = child(todo, Some(&listed), |n, _, kept| {
-        if kept {
-            there.push(n);
+    let exe = std::env::current_exe();
+    let (_, ended, _) = child_with(exe, todo, Some(&listed), None, &Mutex::default(), |n, _, came| {
+        match came {
+            1 => there.push(n),
+            REFUSED => {
+                refused += 1;
+                say!("pipeline {n} {}: the host refuses it, no blob of it is kept", keys[n]);
+            }
+            _ => {}
         }
         count += 1;
         if count % 1000 == 0 {
@@ -1301,8 +1310,11 @@ fn store_as_blobs(
             todo.len(),
             began.elapsed().as_secs_f64()
         );
+        if refused > 0 {
+            say!("{refused} of them the host refuses: nothing to keep, not counted as missing");
+        }
     }
-    Ok(store_unkept(todo.len(), there.len(), well))
+    Ok(store_unkept(to_keep(todo.len(), refused, well), there.len(), well))
 }
 
 /// How the store's process ([`store_these`]) ends when the files of the blobs it says it kept were not written: the
@@ -1331,6 +1343,12 @@ fn unwritten_said(why: &str) -> Option<String> {
         UNWRITTEN => Some("their files could not be written".to_owned()),
         _ => None,
     }
+}
+
+/// Of the `of` pipelines the store was given, those it could keep: without the `refused` the host refuses, when it ended
+/// `well` (when it did not, all of them are the next precompile's again).
+fn to_keep(of: usize, refused: usize, well: bool) -> usize {
+    if well { of.saturating_sub(refused) } else { of }
 }
 
 /// Leonida (this base): what [`store_as_blobs`] counts as not kept after its process, of the `of` pipelines it gave
@@ -1460,7 +1478,7 @@ fn store_these(dir: &Path, these: &str, present: bool) -> Result<()> {
     let these: Vec<usize> = these.trim().split(',').map(|n| n.parse().context("--these")).collect::<Result<_>>()?;
     let threads = store_process_set_up(dir)?;
     let mut out = std::io::stdout();
-    let mut tell = |n: usize, came: Option<(f64, u8)>| {
+    let tell = |n: usize, came: Option<(f64, u8)>| {
         let told = match came {
             None => writeln!(out, "at {n}"),
             Some((ms, how)) => writeln!(out, "made {n} {ms:.2} {how}"),
@@ -1482,7 +1500,7 @@ fn store_these(dir: &Path, these: &str, present: bool) -> Result<()> {
         // A pipeline not made though its blob is kept, or the device gone: an error ([`PRESENT_FAILED`]).
         std::process::exit(if well { 0 } else { PRESENT_FAILED });
     } else {
-        known::store(dir, &these, threads, |n, came| tell(n, came.map(|(ms, kept)| (ms, u8::from(kept)))));
+        known::store(dir, &these, threads, tell);
     }
     // (A line before the write, which takes a while: whoever waits hears from us.)
     let _ = writeln!(out, "saving").and_then(|()| out.flush());
@@ -2100,6 +2118,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// Has a process make `these`; how many it made, how it ended if not well, and the pipeline it had
 /// begun and not made (none: it ended between them, or before it began any).
+#[cfg(test)]
 fn child(
     these: &[usize],
     store: Option<&Path>,
@@ -2110,6 +2129,7 @@ fn child(
 
 /// [`child`] with the process started from `exe` (Leonida, this base: in a function of its own, so that a test can
 /// give it one that does not start).
+#[cfg(test)]
 fn child_of(
     exe: io::Result<PathBuf>,
     these: &[usize],
@@ -2181,15 +2201,19 @@ fn child_command(exe: PathBuf, list: &str, store: bool) -> Command {
     command
 }
 
+/// [`came_of`]: the host refuses the pipeline as it is described.
+const REFUSED: u8 = 4;
+
 /// The third word of a process's `made <n> <ms> <word>` line: `1` made (and kept, or from its blob for the
 /// driver-blobs step), `2` made again after its blob was refused or damaged (the driver-blobs step) or made as
 /// translated where the driver refused a replacement ([`known::make`]), `3` not made though its blob is kept (the
-/// driver-blobs step), anything else 0.
+/// driver-blobs step), `4` refused by the host as it is described (the store, [`known::store`]), anything else 0.
 fn came_of(word: &str) -> u8 {
     match word {
         "1" => 1,
         "2" => 2,
         "3" => 3,
+        "4" => REFUSED,
         _ => 0,
     }
 }
@@ -3536,7 +3560,7 @@ d x
     }
 
     /// Leonida (this base): a precompile that left pipelines unmade, or that the store did not keep, ends with an
-    /// error (the first start notes `failed`); one that made and kept them all ends well. The store's count: none
+    /// error (the first start notes a failure); one that made and kept them all ends well. The store's count: none
     /// without a blobs folder to keep them in, all of them when it did not end well.
     #[test]
     fn a_precompile_that_left_pipelines_unmade_or_unkept_ends_with_an_error() {
@@ -3558,9 +3582,20 @@ d x
         );
     }
 
+    /// Issue 4010 (an RTX 5090, 100,265 of 100,273 kept, the 8 others refused by the host at every start): what the host
+    /// refuses fails no precompile; one more that was not kept still does, and so does a store that did not end well.
+    #[test]
+    fn what_the_host_refuses_fails_no_precompile() {
+        let left = |of, refused, kept, well| unkept(to_keep(of, refused, well), kept, well, true, false);
+        assert!(ended(0, left(100_273, 8, 100_265, true)).is_ok());
+        assert_eq!(left(100_273, 7, 100_265, true), 1);
+        assert_eq!(left(100_273, 0, 100_265, true), 8);
+        assert_eq!(left(100_273, 8, 100_265, false), 100_273);
+    }
+
     /// Leonida (this base, review A4 m1): with `LEONIDA_WARM_DONE_ALL=1` a pipeline with no host pipeline is marked
     /// made, as Mandy's switch does, and goes to the store, which keeps only a host pipeline's blob: what the store
-    /// did not keep then fails no precompile (every first start was noted `failed`, and gave up after two). A store
+    /// did not keep then fails no precompile (every first start was noted as failed, and gave up after two). A store
     /// that did not end well still counts all of them, and so do pipelines left unmade.
     #[test]
     fn with_done_all_what_the_store_did_not_keep_fails_no_precompile() {
@@ -4441,12 +4476,14 @@ d x
         assert_eq!(present_compact(&short), short, "short already");
     }
 
-    /// The third word of a process's `made` line: 1 made (from its blob), 2 made again after a refused blob, else 0.
+    /// The third word of a process's `made` line: 1 made (from its blob), 2 made again after a refused blob, 3 not made
+    /// though its blob is kept, 4 refused by the host, else 0.
     #[test]
     fn a_made_line_tells_how_the_pipeline_came() {
         assert_eq!(super::came_of("1"), 1);
         assert_eq!(super::came_of("2"), 2);
         assert_eq!(super::came_of("3"), 3);
+        assert_eq!(super::came_of("4"), super::REFUSED);
         assert_eq!(super::came_of("0"), 0);
         assert_eq!(super::came_of("x"), 0);
     }
