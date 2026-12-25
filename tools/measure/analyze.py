@@ -21,6 +21,7 @@ import argparse
 import csv
 import hashlib
 import io
+import ipaddress
 import json
 import math
 import os
@@ -116,6 +117,23 @@ def _hostname() -> str | None:
 # The rest of a path: everything up to the end of the line, a quote, or the next command-line option: a word
 # that starts with "-" or "--" and holds no "/" or "\", so a folder named "-b" inside a path does not end it.
 _PATH_END = r"""(?:[^"'\r\n](?!\s+--?[A-Za-z][^\s\\/=]*(?:[\s=]|$)))*[^"'\r\n]?"""
+# Candidate IPv6 literals (optionally bracketed and with a zone id); ipaddress
+# validates each candidate so version strings, hashes and words stay untouched.
+_IPV6_CANDIDATE_RE = re.compile(r"\[?[0-9A-Fa-f:.]{2,}(?:%[A-Za-z0-9._-]+)?\]?")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$", re.IGNORECASE)
+
+
+def _redact_ipv6(text: str) -> str:
+    def replace(match: re.Match[str]) -> str:
+        literal = match.group(0)
+        candidate = literal.strip("[]").split("%", 1)[0]
+        try:
+            ipaddress.IPv6Address(candidate)
+        except ValueError:
+            return literal
+        return "<IP>"
+
+    return _IPV6_CANDIDATE_RE.sub(replace, text)
 
 
 def redact(text: str, *, redact_ip: bool = True) -> str:
@@ -136,6 +154,7 @@ def redact(text: str, *, redact_ip: bool = True) -> str:
     out = re.sub(r"(?<![\w:/.~-])/(?:home|Users|root|var/home|mnt/[a-z]/Users)(?=/|[\s\"']|$)" + end, "<USER>", out)
     out = re.sub(r"(?<![\w:/.~-])/[\w.-]+/" + end, "<PATH>", out)
     out = re.sub(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", "<EMAIL>", out)
+    out = _redact_ipv6(out)
     if redact_ip:
         out = re.sub(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", "<IP>", out)
     hostname = _hostname()
@@ -149,10 +168,14 @@ def redact(text: str, *, redact_ip: bool = True) -> str:
 
 
 def _sanitize(value, key: str | None = None):
-    if key is not None and (key in _VERSION_KEYS or key.endswith("_sha256")):
-        # Version strings can look like IPs, and hashes must survive verbatim.
+    if key is not None and key.endswith("_sha256") and isinstance(value, str) and _SHA256_RE.fullmatch(value):
+        # Only actual sha256 digests survive verbatim; any other value under a
+        # *_sha256 key (e.g. from summary.env) goes through redaction.
         return value
     if isinstance(value, str):
+        # Version strings can look like IPv4 addresses: keep dotted versions
+        # intact by skipping only the IPv4 pass; paths, user names, hostnames
+        # and IPv6 are still redacted (including on *_sha256 non-digests).
         return redact(value, redact_ip=key not in _VERSION_KEYS)
     if isinstance(value, dict):
         return {str(k): _sanitize(v, str(k)) for k, v in value.items()}
