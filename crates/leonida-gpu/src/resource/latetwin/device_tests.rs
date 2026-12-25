@@ -10,19 +10,19 @@ use super::super::*;
 use crate::barriers::WHOLE;
 use crate::host::{HostList, host, transition};
 
-const DEPTH_WRITE: u32 = 0x10;
-const UNORDERED: u32 = 0x8;
-const READ: u32 = 0xC0;
+pub(crate) const DEPTH_WRITE: u32 = 0x10;
+pub(crate) const UNORDERED: u32 = 0x8;
+pub(crate) const READ: u32 = 0xC0;
 
 /// The queue the test's lists run on, one after another.
-struct Card {
+pub(crate) struct Card {
     queue: ID3D12CommandQueue,
     fence: ID3D12Fence,
     sent: std::cell::Cell<u64>,
 }
 
 impl Card {
-    fn new() -> Card {
+    pub(crate) fn new() -> Card {
         let device = &host().expect("a D3D12 device").device;
         // SAFETY: plain object creation.
         unsafe {
@@ -34,7 +34,7 @@ impl Card {
         }
     }
 
-    fn run(&self, list: ID3D12CommandList) {
+    pub(crate) fn run(&self, list: ID3D12CommandList) {
         self.sent.set(self.sent.get() + 1);
         // SAFETY: a closed list whose objects live until it has run, which is waited for here.
         unsafe {
@@ -47,7 +47,7 @@ impl Card {
 
     /// The first texel's 4 bytes of each subresource from `first` on of `texture`, which is in the
     /// common layout, or in legacy state `rest`.
-    fn texels(&self, texture: &ID3D12Resource, first: u32, count: usize, rest: Option<D3D12_RESOURCE_STATES>) -> Vec<[u8; 4]> {
+    pub(crate) fn texels(&self, texture: &ID3D12Resource, first: u32, count: usize, rest: Option<D3D12_RESOURCE_STATES>) -> Vec<[u8; 4]> {
         let device = &host().unwrap().device;
         let mut rows = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); count];
         let mut size = 0;
@@ -104,7 +104,7 @@ impl Card {
 }
 
 /// Clears mip `mip` of slice `slice` of a depth texture that is in the depth-write layout.
-fn clear(list: &HostList, copy: &HostTexture, format: i32, (mip, slice): (u32, u32), depth: f32, stencil: Option<u8>) {
+pub(crate) fn clear(list: &HostList, copy: &HostTexture, format: i32, (mip, slice): (u32, u32), depth: f32, stencil: Option<u8>) {
     let view = D3D12_DEPTH_STENCIL_VIEW_DESC {
         Format: DXGI_FORMAT(format),
         ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2DARRAY,
@@ -117,6 +117,12 @@ fn clear(list: &HostList, copy: &HostTexture, format: i32, (mip, slice): (u32, u
     let flags = if stencil.is_some() { D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL } else { D3D12_CLEAR_FLAG_DEPTH };
     // SAFETY: an open list and a view of a live texture.
     unsafe { list.list.ClearDepthStencilView(view, flags, depth, stencil.unwrap_or(0), None) };
+}
+
+/// [`title`] for another module's test: where its texture is, and what holds it.
+pub(crate) fn held_title(format: u32) -> (usize, Box<dyn std::any::Any>) {
+    let made = title(format, 1, 1);
+    (std::ptr::from_ref(&*made.0) as usize, Box::new(made))
 }
 
 fn title(format: u32, mips: u16, slices: u16) -> (Box<Resource>, Vec<u8>) {
@@ -142,7 +148,7 @@ fn title(format: u32, mips: u16, slices: u16) -> (Box<Resource>, Vec<u8>) {
 }
 
 /// The copies recorded since the last asking: into depth textures, into twins.
-fn copies() -> [u64; 2] {
+pub(crate) fn copies() -> [u64; 2] {
     [2, 3].map(|i| TWINS[i].swap(0, std::sync::atomic::Ordering::Relaxed))
 }
 
