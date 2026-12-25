@@ -910,7 +910,7 @@ pub(super) fn setting_about(def: &leonida_game::settings::Setting) -> String {
 
 /// The menu as it stands, shown from the next present (the review of the
 /// recommended settings too, while it is up).
-fn show(s: &State) {
+pub(super) fn show(s: &State) {
     if !super::cards::show(s) {
         super::cards::retire();
         overlay::hide();
