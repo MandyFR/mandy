@@ -147,6 +147,7 @@ impl Stage {
                 list.CopyBufferRegion(&self.buffer, *to, from, *at, *bytes);
             }
             list.Close()?;
+            // (pagein: not gated: the list names two kinds of buffers and no texture.)
             self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
             spare.1 += 1;
             let value = spare.1;
