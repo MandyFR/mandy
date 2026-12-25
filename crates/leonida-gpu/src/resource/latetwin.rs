@@ -143,7 +143,7 @@ impl LateTwin {
 }
 
 #[cfg(test)]
-mod device_tests;
+pub(crate) mod device_tests;
 
 #[cfg(test)]
 mod tests {

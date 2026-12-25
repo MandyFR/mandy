@@ -103,6 +103,7 @@ use windows::core::Interface;
 
 use crate::host::HostList;
 
+pub(crate) mod duetwins;
 pub(crate) mod exposure;
 mod recorder;
 pub(crate) mod twins;
@@ -1791,6 +1792,8 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         });
         #[cfg(feature = "diagnostics")]
         stated(list, read);
+        // The copies into twins the list owes that cannot wait behind this call go ahead of all it records.
+        let unreached = duetwins::ahead_of(list, read);
         for (slot, resource, at, layout) in read.let_go.drain(..) {
             crate::rr::gbuffer::copy_let_go(list, slot, resource, &read.copies[at], layout);
         }
@@ -1809,9 +1812,13 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             list.list.twins_let_go();
         }
         let counted = twins::read_hold();
-        for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
+        for (place, (_, at, twin, sub)) in read.twins.iter().enumerate().filter(|(_, t)| !t.0) {
             if counted {
                 twins::asked(twin_pair(&read.copies[*at], twin, *sub), &list.list.twins());
+            }
+            if unreached.contains(&place) {
+                duetwins::out_unreached(list, &read.copies[*at], twin);
+                continue;
             }
             list.twin_out(&read.copies[*at], twin, *sub);
         }
@@ -1840,6 +1847,9 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
             if counted {
                 twins::asked(twin_pair(&read.copies[*at], twin, *sub), &list.list.twins());
+            }
+            if duetwins::wait(list, &read.copies[*at], twin, *sub) {
+                continue;
             }
             list.twin_in(&read.copies[*at], twin, *sub);
         }

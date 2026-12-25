@@ -6182,6 +6182,8 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
         let card = crate::phasework::enter(crate::phasework::Kind::CardDraw);
+        // The copies into depth textures' twins the list owes: those this dispatch cannot reach wait on.
+        let aside = list.list.owes_twins() && self.twins_aside(list, p, [x, y, z]);
         let (equal, held) = (list.list.twins_equal(), list.list.twins_held());
         match group_base(p) {
             Some((param, dword)) if x > crate::indirect::PART => {
@@ -6202,6 +6204,7 @@ impl State {
             // SAFETY: an open list with everything set.
             _ => unsafe { list.list.Dispatch(x, y, z) },
         }
+        list.list.twins_back(aside);
         // A program that stores to no image writes no depth texture's twin
         // (`crate::barriers::twins`).
         if equal && p.stages.first().is_some_and(|s| !s.translated().replaced && !s.translated().stores_images) {
@@ -6220,6 +6223,38 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
         crate::counts::add(crate::counts::Of::Dispatched);
+    }
+
+    /// Ahead of a direct dispatch of `groups` thread groups of `p`, its tables bound, with copies into depth
+    /// textures' twins owed on `list`: those it may need are recorded, under the layer's name for the card's times.
+    /// Whether others wait on behind it (`crate::barriers::Recorder::twins_aside`).
+    #[cold]
+    fn twins_aside(&self, list: &HostList, p: &HostPipeline, groups: [u32; 3]) -> bool {
+        crate::cardzones::own(list, "layer: depth textures and their twins");
+        if !self.twins_wait_on(list, p, groups) {
+            list.list.give_twins();
+        }
+        crate::cardzones::mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
+        list.list.twins_aside()
+    }
+
+    /// Whether what `p` reaches of the twins is known, and the copies it may need are recorded
+    /// (`crate::barriers::duetwins::ahead_of_dispatch`).
+    fn twins_wait_on(&self, list: &HostList, p: &HostPipeline, groups: [u32; 3]) -> bool {
+        let [stage] = p.stages.as_slice() else { return false };
+        if stage.translated().replaced {
+            return false;
+        }
+        crate::barriers::duetwins::ahead_of_dispatch(list, &stage.shader.hash, groups, |slot, entry| {
+            let Some(&Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else { return None };
+            match crate::descriptor::view(table + u64::from(entry) * 32)? {
+                crate::descriptor::View::Unordered(resource, _, desc) => {
+                    let texture = crate::resource::buffer_bytes(resource as This).is_none();
+                    Some((texture.then(|| crate::resource::twin(resource as This)).flatten(), desc))
+                }
+                _ => None,
+            }
+        })
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
