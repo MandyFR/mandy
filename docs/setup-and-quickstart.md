@@ -120,8 +120,9 @@ moved at a later save. Nothing in the folder is ever deleted. To try one again, 
 `saves\0009000000000001\<the long folder>` without the number at the end of its name (`SARC0015~f3ad35e1a05a7da0.0` becomes
 `SARC0015~f3ad35e1a05a7da0`), and take out the folder of that name that is there first.
 
-**A `v<number>.old` folder in each save.** The save before the last one stays there until the next is made. The game goes back
-to it by itself where the last one is damaged, or where an antivirus took a file of it away.
+**A `v<number>.old-<mark>` folder in each save.** The save before the last one stays there until the next is made. The game goes
+back to it by itself where the last one is damaged, or where an antivirus took a file of it away. The mark says which save took
+its place, so that it is not mistaken for one that a synchronised folder brings from another PC.
 
 ---
 

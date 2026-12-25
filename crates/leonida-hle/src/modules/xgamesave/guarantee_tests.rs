@@ -11,10 +11,11 @@ fn hold(file: PathBuf, share: u32) -> std::fs::File {
     std::fs::File::options().read(true).share_mode(share).open(file).unwrap()
 }
 
-/// The names in the container's folder.
+/// The names in the container's folder, `.old` for whichever took the place of one.
 fn names_in(saves: &Saves, name: &str) -> Vec<String> {
     let dir = std::fs::read_dir(saves.dir(name)).into_iter().flatten().flatten();
-    let mut names: Vec<_> = dir.map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    let short = |name: String| name.split_once(OLD).map(|(version, _)| format!("{version}.old")).unwrap_or(name);
+    let mut names: Vec<_> = dir.map(|e| short(e.file_name().to_string_lossy().into_owned())).collect();
     names.sort();
     names
 }
@@ -23,13 +24,19 @@ fn put(saves: &Saves, name: &str, number: u64, data: &[u8]) {
     commit(&saves.dir(name), number, name, "", &[("a", Source::Data(data))]).unwrap();
 }
 
-/// The folder has been there for two minutes.
+/// The folder of the one before the newest.
+fn kept(saves: &Saves, name: &str, number: u64) -> PathBuf {
+    let all = find(&saves.dir(name)).unwrap().versions;
+    all.into_iter().find(|v| v.number == number && v.next.is_some()).unwrap().dir
+}
+
+/// The folder has been there for two minutes, and nothing came into it since.
 fn was_made_long_ago(dir: &Path) {
     use std::os::windows::fs::FileTimesExt as _;
     let made = std::time::SystemTime::now() - Duration::from_secs(120);
     // (To write its times, and as a folder.)
     let dir = std::fs::File::options().access_mode(0x100).custom_flags(0x0200_0000).open(dir).unwrap();
-    dir.set_times(std::fs::FileTimes::new().set_created(made)).unwrap();
+    dir.set_times(std::fs::FileTimes::new().set_created(made).set_modified(made)).unwrap();
 }
 
 /// What the player was told is kept, since the last time, by the names of the folders.
@@ -63,8 +70,9 @@ fn a_new_save_that_is_held_is_made_however_it_is_held() {
             std::fs::rename(from, to)
         });
         let made = made.unwrap();
+        let first = [(dir.join("v1"), files_in(&dir.join("v1")).unwrap())];
         assert_eq!((&made.dir, &made.blobs), (&dir.join("v2"), &vec![("a".into(), 6), ("b".into(), 4)]), "share {share}");
-        Told::now().wrote(&dir, Known { own: Some(made), replaced: [dir.join("v1")].into(), ..Known::default() });
+        Told::now().wrote(&dir, Known { own: Some(made), replaced: first.into(), ..Known::default() });
         // (What is deleted while it is open and shared for that is gone at once.)
         assert_eq!(dir.join("v2.new").exists(), share != 7, "{nth}");
         drop(held);
@@ -135,7 +143,7 @@ fn an_older_number_that_is_not_the_games_own_is_kept() {
     assert!(saves.shown(None).is_empty());
     assert_eq!([b"first", b"secnd", b"third"].map(|data| saves.save_with("slot", data, NOW)), [S_OK; 3]);
     // In the game: one arrives under the game's own.
-    std::fs::remove_dir_all(saves.dir("slot").join("v2.old")).unwrap();
+    std::fs::remove_dir_all(kept(&saves, "slot", 2)).unwrap();
     put(&saves, "slot", 2, b"a long game");
     assert_eq!(saves.shown(None), ["slot"]);
     assert_eq!(saves.read("slot"), Ok(b"third".to_vec()));
@@ -157,7 +165,8 @@ fn an_older_number_that_is_not_the_games_own_is_kept() {
 fn a_hidden_save_is_set_aside_while_it_is_held() {
     let saves = Saves::new("aside-held");
     assert_eq!([b"first", b"secnd"].map(|data| saves.save_with("slot", data, NOW)), [S_OK; 2]);
-    let held = [("v2", MANIFEST), ("v2", "0"), ("v1.old", "0")].map(|(v, file)| hold(saves.dir("slot").join(v).join(file), 0));
+    let newest = saves.dir("slot").join("v2");
+    let held = [newest.join(MANIFEST), newest.join("0"), kept(&saves, "slot", 1).join("0")].map(|file| hold(file, 0));
     assert!(saves.shown(None).is_empty());
     assert_eq!(saves.save_with("slot", b"new game", NOW), S_OK);
     let to = saves.title.join(ASIDE).join(format!("{}.0", saves.dir("slot").file_name().unwrap().to_string_lossy()));
@@ -166,6 +175,98 @@ fn a_hidden_save_is_set_aside_while_it_is_held() {
     assert_eq!(["v2", "v1"].map(|v| std::fs::read(to.join(v).join("0")).unwrap()), [b"secnd", b"first"]);
     assert_eq!(saves.save_with("slot", b"next", NOW), S_OK);
     assert_eq!((names_in(&saves, "slot"), saves.aside().len()), (vec!["v3.old".into(), "v4".into()], 1));
+    saves.end();
+}
+
+/// A slow drive or a big folder: a save comes file by file for more than a minute, and what is there of it is held as the game
+/// saves. It is set aside under second names, and its folder noted as one that may go; the rest arrives after that.
+#[test]
+fn a_save_that_ends_arriving_after_it_was_set_aside_is_not_deleted() {
+    let saves = Saves::new("arrives-late");
+    assert_eq!(saves.save_with("slot", b"mine", NOW), S_OK);
+    put(&saves, "slot", 37, b"a long game");
+    let there = saves.dir("slot").join("v37");
+    let manifest = std::fs::read(there.join(MANIFEST)).unwrap();
+    std::fs::remove_file(there.join(MANIFEST)).unwrap();
+    was_made_long_ago(&there);
+    let held = hold(there.join("0"), 0);
+    assert_eq!(saves.save_with("slot", b"next", NOW), S_OK);
+    drop(held);
+    // Its last file comes: it is whole, where who brings it has put it.
+    std::fs::write(there.join(MANIFEST), &manifest).unwrap();
+    assert_eq!(saves.save_with("slot", b"last", NOW), S_OK);
+    let aside = saves.title.join(ASIDE);
+    let mut left = vec![there, aside];
+    let mut is_whole = false;
+    while let Some(dir) = left.pop() {
+        let has = |file: &str, data: &[u8]| std::fs::read(dir.join(file)).is_ok_and(|there| there == data);
+        is_whole |= has(MANIFEST, &manifest) && has("0", b"a long game");
+        left.extend(std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|path| path.is_dir()));
+    }
+    assert!(is_whole, "it was whole on the disk, and is nowhere any more");
+    saves.end();
+}
+
+/// A synchronised folder brings another PC's game: its newest is not all there yet, the one before it is, under the name that
+/// this build gives.
+#[test]
+fn another_pcs_save_before_the_newest_is_not_taken_for_our_own() {
+    let saves = Saves::new("other-old");
+    assert_eq!([b"first", b"secnd"].map(|data| saves.save_with("slot", data, NOW)), [S_OK; 2]);
+    let dir = saves.dir("slot");
+    put(&saves, "slot", 7, b"a long game");
+    put(&saves, "slot", 8, b"a longer game");
+    let before = current(&dir).unwrap().map(|v8| format!("v7{OLD}{:016x}", v8.id())).unwrap();
+    std::fs::rename(dir.join("v7"), dir.join(&before)).unwrap();
+    std::fs::remove_file(dir.join("v8").join(MANIFEST)).unwrap();
+    assert_eq!(saves.save_with("slot", b"third", NOW), S_OK);
+    let is_there = dir.join(before).join("0").is_file();
+    let is_aside = saves.aside().iter().any(|(_, blob)| blob == b"a long game");
+    assert!(is_there || is_aside, "the only whole save of the other PC is gone: {:?}", names_in(&saves, "slot"));
+    saves.end();
+}
+
+/// The same, brought while the game was closed: only the one before the game's own goes, whatever the numbers.
+#[test]
+fn after_a_new_start_the_one_before_our_own_is_known_from_another_pcs() {
+    let saves = Saves::new("other-old-closed");
+    assert_eq!(saves.save_with("slot", b"first", NOW), S_OK);
+    put(&saves, "slot", 7, b"a long game");
+    assert_eq!(saves.save_with("slot", b"secnd", NOW), S_OK);
+    assert_eq!((names_in(&saves, "slot"), saves.aside().len()), (vec!["v1.old".into(), "v8".into()], 1));
+    let dir = saves.dir("slot");
+    put(&saves, "slot", 6, b"another long game");
+    std::fs::rename(dir.join("v6"), dir.join(format!("v6{OLD}{:016x}", 7))).unwrap();
+    Told::forget(&saves.root);
+    told_aside();
+    assert_eq!(saves.read("slot"), Ok(b"secnd".to_vec()));
+    assert_eq!(saves.save_with("slot", b"third", NOW), S_OK);
+    assert_eq!((names_in(&saves, "slot"), told_aside().len()), (vec!["v8.old".into(), "v9".into()], 1));
+    assert_eq!(saves.aside().into_iter().map(|(_, blob)| blob).collect::<Vec<_>>(), [&b"a long game"[..], b"another long game"]);
+    saves.end();
+}
+
+/// A title that saves without having asked goes on from what is there, with the one before it: nobody is told of anything.
+#[test]
+fn a_save_without_a_question_before_it_sets_nothing_aside() {
+    let saves = Saves::new("blind");
+    assert_eq!([b"first", b"secnd"].map(|data| saves.save_with("slot", data, NOW)), [S_OK; 2]);
+    Told::forget(&saves.root);
+    assert_eq!(saves.save_with("slot", b"third", NOW), S_OK);
+    assert_eq!((names_in(&saves, "slot"), saves.aside().len(), told_aside().len()), (vec!["v2.old".into(), "v3".into()], 0, 0));
+    saves.end();
+}
+
+/// Who synchronises the folder writes over a file of the title's own version: what is there is not the title's any more.
+#[test]
+fn our_own_version_that_another_pc_writes_over_is_kept() {
+    let saves = Saves::new("over");
+    assert_eq!([b"first", b"secnd"].map(|data| saves.save_with("slot", data, NOW)), [S_OK; 2]);
+    std::fs::write(saves.dir("slot").join("v2").join("0"), b"their").unwrap();
+    assert_eq!([b"third", b"forth", b"fifth"].map(|data| saves.save_with("slot", data, NOW)), [S_OK; 3]);
+    let there = saves.title.join(ASIDE).join(format!("{}.0", saves.dir("slot").file_name().unwrap().to_string_lossy()));
+    assert_eq!(std::fs::read(there.join("v2").join("0")).unwrap(), b"their");
+    assert_eq!((names_in(&saves, "slot"), saves.read("slot")), (vec!["v4.old".into(), "v5".into()], Ok(b"fifth".to_vec())));
     saves.end();
 }
 
@@ -442,6 +543,10 @@ struct Game<'a> {
     chance: &'a mut Chance,
     /// Those that must be on the disk: how many saves of the same game were made since.
     promised: BTreeMap<u64, u32>,
+    /// Those of them that were a whole version: its manifest must be beside each.
+    whole: BTreeSet<u64>,
+    /// The versions of which the manifest has not come yet, with what it will be.
+    halves: Vec<(PathBuf, Vec<u8>)>,
     /// What the title was shown last, or has saved; none where it was told that there is none.
     shown: Option<u64>,
     /// What its game goes on from: the one it saved or read last, or was shown first.
@@ -458,7 +563,7 @@ impl<'a> Game<'a> {
     fn new(chance: &'a mut Chance) -> Self {
         let saves = Saves::new("random");
         std::fs::create_dir_all(&saves.root).unwrap();
-        Game { saves, chance, held: vec![], promised: BTreeMap::new(), shown: None, own: None, has_asked: false, next: 1000, log: vec![] }
+        Game { saves, chance, held: vec![], promised: BTreeMap::new(), whole: BTreeSet::new(), halves: vec![], shown: None, own: None, has_asked: false, next: 1000, log: vec![] }
     }
 
     fn data(&mut self) -> Vec<u8> {
@@ -471,17 +576,19 @@ impl<'a> Game<'a> {
         find(&self.saves.dir(Self::NAME)).map(|found| found.versions.into_iter().map(|v| v.dir).collect()).unwrap_or_default()
     }
 
-    /// The lengths of all that is a save's data under `saves` and beside it.
-    fn there(&self) -> BTreeSet<u64> {
-        let (mut left, mut lengths) = (vec![self.saves.title.clone()], BTreeSet::new());
+    /// The lengths of all that is a save's data under `saves` and beside it, and whether a manifest is with it.
+    fn there(&self) -> BTreeMap<u64, bool> {
+        let (mut left, mut lengths) = (vec![self.saves.title.clone()], BTreeMap::new());
         while let Some(dir) = left.pop() {
+            let has_manifest = std::fs::metadata(dir.join(MANIFEST)).is_ok_and(|m| m.is_file());
             for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
                 if entry.path().is_dir() {
                     // (What is being written or taken away is nobody's save.)
                     let name = entry.file_name().to_string_lossy().into_owned();
                     left.extend((!name.ends_with(".new") && !name.ends_with(".gone")).then(|| entry.path()));
                 } else {
-                    lengths.insert(std::fs::metadata(entry.path()).map_or(0, |m| m.len()));
+                    let length = std::fs::metadata(entry.path()).map_or(0, |m| m.len());
+                    *lengths.entry(length).or_default() |= has_manifest;
                 }
             }
         }
@@ -490,7 +597,8 @@ impl<'a> Game<'a> {
 
     fn lost(&self) -> Vec<u64> {
         let there = self.there();
-        self.promised.keys().copied().filter(|length| !there.contains(length)).collect()
+        let is_kept = |length: &u64| there.get(length).is_some_and(|is_whole| *is_whole || !self.whole.contains(length));
+        self.promised.keys().copied().filter(|length| !is_kept(length)).collect()
     }
 
     fn note(&mut self, what: &'static str, how: String) -> &'static str {
@@ -504,7 +612,7 @@ impl<'a> Game<'a> {
         told.wait_no_more(&self.saves.dir(Self::NAME));
         told.wait_no_more(&self.saves.root);
         drop(told);
-        match self.chance.below(25) {
+        match self.chance.below(29) {
             0..=8 => self.save(),
             9 | 10 => {
                 let all = self.chance.below(2) == 0;
@@ -536,6 +644,8 @@ impl<'a> Game<'a> {
             }
             22 => self.first_layout(),
             23 => self.conflicts(),
+            24..=26 => self.ends_arriving(),
+            27 => self.one_before_arrives(),
             _ => {
                 put_another_builds(&self.saves, Self::NAME, 1 + self.chance.below(30) as u64 + self.next);
                 self.next += 40;
@@ -574,6 +684,7 @@ impl<'a> Game<'a> {
         }
         self.promised.retain(|_, since| *since < 2);
         self.promised.insert(made, 0);
+        self.whole.insert(made);
         self.has_asked = true;
         let newest = std::fs::metadata(self.versions()[0].join("0")).map(|m| m.len());
         assert_eq!(newest.ok(), Some(made), "told that it is made: it is what there is, {:?}", self.log);
@@ -617,11 +728,47 @@ impl<'a> Game<'a> {
         let data = self.data();
         put(&self.saves, Self::NAME, number, &data);
         self.promised.insert(data.len() as u64, 0);
-        if self.chance.below(3) == 0 {
+        if self.chance.below(2) == 0 {
+            let manifest = std::fs::read(version.join(MANIFEST)).unwrap();
             std::fs::remove_file(version.join(MANIFEST)).unwrap();
-            return self.note("half arrives", format!("{} as v{number}", data.len()));
+            // (Nothing came for two minutes, or it is on its way.)
+            let is_slow = self.chance.below(2) == 0;
+            if is_slow {
+                was_made_long_ago(&version);
+            }
+            self.halves.push((version, manifest));
+            return self.note("half arrives", format!("{} as v{number}, slow: {is_slow}", data.len()));
         }
+        self.whole.insert(data.len() as u64);
         self.note("arrives", format!("{} as v{number}", data.len()))
+    }
+
+    /// The last file of one that was not whole yet comes, if it has a place still.
+    fn ends_arriving(&mut self) -> &'static str {
+        let Some((version, manifest)) = self.halves.pop() else { return self.note("nothing was arriving", String::new()) };
+        let blob = std::fs::metadata(version.join("0")).map(|m| m.len());
+        let Ok(length) = blob.or_else(|_| std::fs::create_dir_all(&version).map(|()| 0)) else {
+            return self.note("nothing was arriving", String::new());
+        };
+        if std::fs::write(version.join(MANIFEST), manifest).is_ok() && self.promised.contains_key(&length) {
+            self.whole.insert(length);
+        }
+        self.note("ends arriving", format!("{length} in {}", version.display()))
+    }
+
+    /// Another PC's save before its newest, under the name this build gives it, the newest being on its way or not there.
+    fn one_before_arrives(&mut self) -> &'static str {
+        let number = 1 + self.chance.below(self.next as usize) as u64;
+        let (version, data) = (self.saves.dir(Self::NAME).join(format!("v{number}")), self.data());
+        if version.exists() {
+            return self.note("nothing arrives", String::new());
+        }
+        put(&self.saves, Self::NAME, number, &data);
+        let mark = self.chance.0;
+        std::fs::rename(&version, self.saves.dir(Self::NAME).join(format!("v{number}{OLD}{mark:016x}"))).unwrap();
+        self.promised.insert(data.len() as u64, 0);
+        self.whole.insert(data.len() as u64);
+        self.note("another PC's one before arrives", format!("{} as v{number}.old", data.len()))
     }
 
     /// An antivirus or a failing disk: a manifest is not what it was, or the data is gone and nobody can help it.
@@ -633,7 +780,9 @@ impl<'a> Game<'a> {
         };
         let blob = version.join("0");
         if self.chance.below(2) == 0 {
-            let _ = std::fs::write(version.join(MANIFEST), b"torn");
+            if let (Ok(()), Ok(m)) = (std::fs::write(version.join(MANIFEST), b"torn"), std::fs::metadata(&blob)) {
+                self.whole.remove(&m.len());
+            }
         } else if let Ok(m) = std::fs::metadata(&blob) {
             self.promised.remove(&m.len());
             std::fs::remove_file(&blob).unwrap();
