@@ -7,8 +7,32 @@
 //! new version of the container (`v<N>.new/`, unchanged blobs hard-linked
 //! from the previous version), flushed to disk, and one directory rename
 //! commits it (`v<N>`); the highest committed version is the container.
-//! A crash leaves the old version or the new one, never a mix; leftovers
-//! are removed on sight. Deleting a container renames it away first.
+//! A crash leaves the old version or the new one, never a mix; the next
+//! save removes the leftovers. Deleting a container renames it away first.
+//!
+//! # What is guaranteed to the player
+//!
+//! **A save that is whole leaves the disk in two ways only: the title takes it away, having been shown it, or two later
+//! ones of its own game are whole on the disk.** Every path of this file keeps to these:
+//!
+//! - *Whose a version is.* The title's own is the one its game goes on from: the one it wrote or read last in this run, or
+//!   was shown first ([`told::Known`]). Any other is not: it came late (a synchronised folder, a second game), could not be
+//!   read as the title asked for it, is damaged, or is another build's.
+//! - *Replacing.* A save is written whole above every number there is, and looked at, before anything beside it is touched.
+//!   One that is refused (too big, no room, a full disk, a folder that takes no file) has changed nothing. Its unchanged
+//!   blobs are those of the title's own version, or of the one there where the title knows that there is one.
+//! - *Putting away* ([`Update::put_away`]). Then the title's own becomes `v<N>.old`, which only the next save removes: it is
+//!   the save where the new one is damaged after all. Everything else goes to `saves-set-aside` as it is, and so does the
+//!   title's own where it was told, the last time it asked, that there is none; the player is told. What cannot be moved
+//!   stays where it is, under the new one, and the next save tries again. Nothing is ever deleted there.
+//! - *Taking away* ([`delete`]). What the title was shown is deleted; anything else is set aside the same.
+//! - *Refusing.* Only where a save could not be whole, or would hide another build's: the title is told so, and so is the
+//!   player.
+//! - *Asking* changes nothing on the disk, but for a save of the first layout, which is moved to this one ([`migrate`]).
+//! - *Who holds a file delays no save*: Windows then renames no folder, and the new version's files are linked in their
+//!   place instead ([`publish`]). A save the title asks for and that cannot be read is waited for, half a second at most;
+//!   one that a new save goes on from, [`TITLES_PATIENCE`] on the title's own thread.
+//! - *Two games* on the same saves take turns ([`Alone`]), and neither replaces what the other has saved.
 //!
 //! Names are exact: a version's `manifest` holds the container's name, its
 //! display name and the blob names (blob `i` is the file `i`), so case,
@@ -26,7 +50,7 @@
 //! ever needs a sync.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::ffi::{CString, c_char, c_void};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -39,6 +63,9 @@ use super::xgameruntime::{
 };
 use super::{storage, xuser};
 use crate::runtime;
+
+mod told;
+use told::{A_LITTLE, Known, READ_PATIENCE, Told};
 
 pub const PROVIDER: Guid = Guid::new(
     0x704c_3f58,
@@ -83,6 +110,9 @@ const BLOB_COUNT: &str = "blobs";
 const MANIFEST_HASH: &str = "hash";
 /// Readable part of a container's folder name, at most.
 const READABLE: usize = 100;
+/// After a version's name: the one before the newest, kept until the next save. No other build reads it or takes it for a
+/// version of its own.
+const OLD: &str = ".old";
 
 /// Every save operation, one at a time so none sees another's half-made
 /// version, and in the order they were asked for: a save handed to a thread of
@@ -166,12 +196,73 @@ fn saves_lock() -> Place<'static> {
     place
 }
 
+/// The turn of one operation on the saves `at` or above, among the title's threads and among the games open.
+struct Turn {
+    _alone: Alone,
+    _place: Place<'static>,
+}
+
+fn turn(at: &Path) -> Turn {
+    let place = saves_lock();
+    Turn { _alone: Alone::with(at), _place: place }
+}
+
+/// Held by one game at a time for each `saves` folder: two can be open, and the one would take what the other is just
+/// writing for a leftover.
+struct Alone(*mut c_void);
+
+/// How long another game's operation is waited for: one that stopped in the middle of its own does not stop this one,
+/// which replaces nothing of the other's either way.
+const OTHER_GAME: Duration = Duration::from_millis(250);
+
+impl Alone {
+    fn with(at: &Path) -> Alone {
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_ABANDONED, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
+        let saves = saves_above(at).unwrap_or(at).to_string_lossy().to_lowercase();
+        let name = format!("Local\\leonida saves {:016x}", fnv1a(saves.as_bytes()));
+        let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        // SAFETY: a name with its end, and no attributes.
+        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+        if handle.is_null() {
+            return Alone(handle);
+        }
+        // SAFETY: the handle just made.
+        match unsafe { WaitForSingleObject(handle, OTHER_GAME.as_millis() as u32) } {
+            WAIT_OBJECT_0 | WAIT_ABANDONED => Alone(handle),
+            _ => {
+                tracing::warn!("game save: another game has these saves open and is busy with them, not waited for");
+                // SAFETY: as above, and it is not used again.
+                unsafe { CloseHandle(handle) };
+                Alone(std::ptr::null_mut())
+            }
+        }
+    }
+}
+
+impl Drop for Alone {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: held since `with`, on this thread (the raw pointer keeps it there).
+            unsafe {
+                windows_sys::Win32::System::Threading::ReleaseMutex(self.0);
+                windows_sys::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// The `saves` folder that `dir` is in or is.
+fn saves_above(dir: &Path) -> Option<&Path> {
+    dir.ancestors().find(|at| at.file_name().is_some_and(|name| name.eq_ignore_ascii_case("saves")))
+}
+
 /// Copies every save of the title to the folder `to` (made if there is one) and gives how many
 /// files; no save is written meanwhile, so the copy is one the title could load. For the
 /// online session about to begin (`crate::online`).
 pub(crate) fn copy_saves(to: &Path) -> std::io::Result<usize> {
     let from = runtime::title().saves();
-    let _saves = saves_lock();
+    let _saves = turn(&from);
     if from.is_dir() { copy_dir(&from, to) } else { Ok(0) }
 }
 
@@ -270,14 +361,18 @@ fn valid_container(name: &str) -> bool {
 }
 
 /// A committed version of a container.
+#[derive(Clone, Debug, Default)]
 struct Version {
     dir: PathBuf,
-    /// Includes occupied newer numbers whose version could not be read.
-    highest: u64,
+    number: u64,
+    /// It is the one before the newest ([`OLD`]).
+    is_kept: bool,
+    /// When its manifest was written, as the disk has it: no two versions of one number have the same.
+    written: u64,
     name: String,
     display: String,
-    /// Blob names; blob `i` is the file `i`.
-    blobs: Vec<String>,
+    /// Blob names with their sizes; blob `i` is the file `i`.
+    blobs: Vec<(String, u64)>,
 }
 
 impl Version {
@@ -285,11 +380,27 @@ impl Version {
         self.dir.join(i.to_string())
     }
 
-    fn sizes(&self) -> Vec<(String, u64)> {
-        let size = |i| std::fs::metadata(self.blob(i)).map_or(0, |m| m.len());
-        let blobs = self.blobs.iter().enumerate();
-        blobs.map(|(i, n)| (n.clone(), size(i))).collect()
+    fn size(&self) -> u64 {
+        self.blobs.iter().map(|(_, size)| size).sum()
     }
+
+    /// Whether it is `other`, and not another one of the same number.
+    fn is(&self, other: &Version) -> bool {
+        (self.number, self.written) == (other.number, other.written)
+    }
+
+    /// Whether its blobs are on the disk with their sizes.
+    fn has_blobs(&self) -> bool {
+        let is_there = |(i, size)| std::fs::metadata(self.blob(i)).is_ok_and(|m| m.is_file() && m.len() == size);
+        self.blobs.iter().map(|(_, size)| *size).enumerate().all(is_there)
+    }
+}
+
+/// When the manifest in the version folder `dir` was written.
+fn written_at(dir: &Path) -> std::io::Result<u64> {
+    use std::os::windows::fs::MetadataExt as _;
+    let manifest = dir.join(MANIFEST);
+    std::fs::metadata(&manifest).map(|m| m.last_write_time()).map_err(at("inspect", &manifest))
 }
 
 /// The manifest: length-prefixed strings (u32 LE): container name, display
@@ -346,102 +457,167 @@ fn torn(version: &Path, why: &str) {
     }
 }
 
-/// VIctory's recovery rule: establish a readable version before pruning
-/// any older one. A broken newer directory keeps its number, not its priority.
-fn current(dir: &Path) -> std::io::Result<Option<Version>> {
-    let mut committed = Vec::new();
-    let mut highest = 0;
+/// What lies in a container's folder.
+#[derive(Default)]
+struct Found {
+    /// The versions, the newest first, and after them those kept as the one before ([`OLD`]).
+    versions: Vec<Entry>,
+    /// The highest number there is, a version's or anything else's.
+    highest: u64,
+    /// What a save that did not end was writing.
+    leftovers: Vec<PathBuf>,
+    /// Something is there that is none of this file's: a player's own copy, another PC's version under another name.
+    has_more: bool,
+}
+
+#[derive(Clone, Debug)]
+struct Entry {
+    dir: PathBuf,
+    number: u64,
+    is_kept: bool,
+}
+
+impl Entry {
+    /// Moves the version to the folder `to`, as a plain one. One that another program holds has its files named there again,
+    /// and `false`: its folder is there still, and not needed any more.
+    fn move_into(&self, to: &Path) -> std::io::Result<bool> {
+        let plain = to.join(format!("v{}", self.number));
+        let to = if taken(&plain) { to.join(self.dir.file_name().unwrap_or_default()) } else { plain };
+        match std::fs::rename(&self.dir, &to) {
+            Err(e) if is_held(&e) => {
+                let files = std::fs::read_dir(&self.dir).map_err(at("list", &self.dir))?;
+                let files = files.map(|file| Ok(file?.file_name())).collect::<std::io::Result<Vec<_>>>()?;
+                name_again(&self.dir, &to, files.iter().map(std::ffi::OsString::as_os_str)).map(|()| false)
+            }
+            done => done.map_err(at("set aside", &self.dir)).map(|()| true),
+        }
+    }
+}
+
+/// What a version's folder holds.
+enum Holds {
+    Whole(Version),
+    /// One that is damaged, or that is just being put there.
+    Torn,
+    /// A whole version of another container than the one whose folder it is in.
+    Stray,
+    /// One that is whole and written in a way this build does not know.
+    Unknown,
+}
+
+fn find(dir: &Path) -> std::io::Result<Found> {
+    let mut found = Found::default();
     for entry in std::fs::read_dir(dir).map_err(at("list", dir))? {
         let entry = entry.map_err(at("list", dir))?;
         let file = entry.file_name();
         let file = file.to_string_lossy();
-        if let Some(n) = version_number(&file) {
-            highest = highest.max(n);
-            let kind = entry.file_type().map_err(|e| at("inspect", &entry.path())(e))?;
-            if kind.is_dir() { committed.push(n); }
+        if let Some(number) = version_number(file.strip_suffix(OLD).unwrap_or(&file)) {
+            found.highest = found.highest.max(number);
+            found.versions.push(Entry { dir: entry.path(), number, is_kept: file.ends_with(OLD) });
         } else if file.strip_suffix(".new").and_then(version_number).is_some() {
-            let _ = std::fs::remove_dir_all(entry.path());
+            found.leftovers.push(entry.path());
+        } else {
+            found.has_more = true;
         }
     }
-    committed.sort_unstable_by(|a, b| b.cmp(a));
-    // One whose manifest is whole and says nothing this build knows: a later build's.
-    let mut unknown = false;
-    for (i, number) in committed.iter().enumerate() {
-        let path = dir.join(format!("v{number}"));
-        let manifest = match std::fs::read(path.join(MANIFEST)) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(at("read", &path.join(MANIFEST))(e)),
-        };
-        let is_whole = || std::fs::read(path.join(MANIFEST_HASH)).is_ok_and(|hash| hash == fnv1a(&manifest).to_le_bytes());
-        let Some(mut names) = parse_manifest(&manifest) else {
-            unknown |= is_whole();
-            continue;
-        };
-        let blobs = names.split_off(2);
-        let Ok([name, display]) = <[String; 2]>::try_from(names) else { continue };
-        // A manifest cut at a string boundary parses with fewer blob names
-        // whose files are here; the count, written before it, tells. None:
-        // a version written before the count.
-        match std::fs::read(path.join(BLOB_COUNT)) {
-            Ok(count) if count == (blobs.len() as u32).to_le_bytes() => {}
-            Ok(_) => {
-                torn(&path, "blob count does not match its manifest");
-                continue;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(at("read", &path.join(BLOB_COUNT))(e)),
-        }
-        // A manifest whose end was overwritten (zeros) keeps its length and
-        // often its count; the hash of its bytes, staged in the same `.new`
-        // directory and committed by the same rename, tells. None: a version
-        // written before the hash.
-        match std::fs::read(path.join(MANIFEST_HASH)) {
-            Ok(hash) if hash == fnv1a(&manifest).to_le_bytes() => {}
-            Ok(_) => {
-                torn(&path, "manifest hash does not match its bytes");
-                continue;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(at("read", &path.join(MANIFEST_HASH))(e)),
-        }
-        let expected = container_dir(Path::new(""), &name);
-        if !dir.file_name().zip(expected.file_name()).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b)) {
-            unknown |= is_whole();
-            continue;
-        }
-        let complete = (0..blobs.len()).try_fold(true, |ok, b| -> std::io::Result<bool> {
-            let blob = path.join(b.to_string());
-            match std::fs::metadata(&blob) {
-                Ok(m) => Ok(ok && m.is_file()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-                Err(e) => Err(at("inspect", &blob)(e)),
-            }
-        })?;
-        if !complete { continue; }
-        for old in &committed[i + 1..] {
-            let _ = std::fs::remove_dir_all(dir.join(format!("v{old}")));
-        }
-        return Ok(Some(Version { dir: path, highest, name, display, blobs }));
+    found.versions.sort_unstable_by_key(|v| (v.is_kept, std::cmp::Reverse(v.number)));
+    Ok(found)
+}
+
+/// What the version folder `of` in the container's folder `dir` holds; an error where the host does not say now.
+fn holds(dir: &Path, of: &Entry) -> std::io::Result<Holds> {
+    let path = &of.dir;
+    let read = |file: &str| match std::fs::read(path.join(file)) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(at("read", &path.join(file))(e)),
+    };
+    let Some(manifest) = read(MANIFEST)? else { return Ok(Holds::Torn) };
+    // A manifest whose end was overwritten (zeros) keeps its length and
+    // often its count; the hash of its bytes, staged in the same `.new`
+    // directory and committed by the same rename, tells. None: a version
+    // written before the hash.
+    let hash = read(MANIFEST_HASH)?;
+    let is_hashed = hash.as_deref() == Some(&fnv1a(&manifest).to_le_bytes()[..]);
+    let Some(mut names) = parse_manifest(&manifest) else {
+        return Ok(if is_hashed { Holds::Unknown } else { Holds::Torn });
+    };
+    let blobs = names.split_off(2);
+    let Ok([name, display]) = <[String; 2]>::try_from(names) else { return Ok(Holds::Torn) };
+    // A manifest cut at a string boundary parses with fewer blob names
+    // whose files are here; the count, written before it, tells. None:
+    // a version written before the count.
+    if read(BLOB_COUNT)?.is_some_and(|count| count != (blobs.len() as u32).to_le_bytes()) {
+        torn(path, "blob count does not match its manifest");
+        return Ok(Holds::Torn);
     }
-    if highest == 0 { Ok(None) } else {
-        Err(std::io::Error::new(std::io::ErrorKind::InvalidData, NoneIsWhole { highest, unknown }))
+    if hash.is_some() && !is_hashed {
+        torn(path, "manifest hash does not match its bytes");
+        return Ok(Holds::Torn);
     }
+    let expected = container_dir(Path::new(""), &name);
+    if !dir.file_name().zip(expected.file_name()).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b)) {
+        return Ok(Holds::Stray);
+    }
+    let Entry { number, is_kept, .. } = *of;
+    let mut version = Version { dir: path.clone(), number, is_kept, written: written_at(path)?, name, display, blobs: vec![] };
+    for (i, blob) in blobs.into_iter().enumerate() {
+        let file = version.blob(i);
+        match std::fs::metadata(&file) {
+            Ok(m) if m.is_file() => version.blobs.push((blob, m.len())),
+            Ok(_) => return Ok(Holds::Torn),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Holds::Torn),
+            Err(e) => return Err(at("inspect", &file)(e)),
+        }
+    }
+    Ok(Holds::Whole(version))
+}
+
+/// The version of the container `dir`: the newest that is whole, the one before it where it is damaged (VIctory's recovery
+/// rule: a broken newer directory keeps its number, not its priority). An error where a newer one cannot be read now or is
+/// another build's: what is older is not shown in its place.
+fn current(dir: &Path) -> std::io::Result<Option<Version>> {
+    newest(dir, &find(dir)?)
+}
+
+fn newest(dir: &Path, found: &Found) -> std::io::Result<Option<Version>> {
+    let mut is_damaged = false;
+    for entry in &found.versions {
+        match holds(dir, entry)? {
+            Holds::Whole(version) => {
+                if entry.is_kept {
+                    tracing::warn!(version = %entry.dir.display(), "game save: the newest is damaged, the one before it is used");
+                }
+                return Ok(Some(version));
+            }
+            Holds::Unknown => return Err(NoneIsWhole { is_unknown: true }.into()),
+            Holds::Torn => is_damaged = true,
+            // (Nothing is wrong with it: a player's copy of a folder, under another name, is no container.)
+            Holds::Stray => {}
+        }
+    }
+    if is_damaged { Err(NoneIsWhole { is_unknown: false }.into()) } else { Ok(None) }
+}
+
+/// Whether all that is in the version folder `dir` was written here: a program that synchronises folders puts the save of
+/// another PC beside ours, under a name of its own.
+fn is_ours_alone(dir: &Path) -> bool {
+    let is_ours = |file: &str| [MANIFEST, MANIFEST_HASH, BLOB_COUNT].contains(&file) || file.bytes().all(|b| b.is_ascii_digit());
+    let mut files = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    files.all(|file| file.file_name().to_str().is_some_and(is_ours))
 }
 
 /// What [`current`] says of a container that has versions, and none that it can read.
 #[derive(Clone, Copy, Debug)]
 struct NoneIsWhole {
-    /// The highest number there is.
-    highest: u64,
-    /// One of them is whole, and written in a way this build does not know.
-    unknown: bool,
+    /// The newest is whole, and written in a way this build does not know.
+    is_unknown: bool,
 }
 
 impl std::fmt::Display for NoneIsWhole {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(if self.unknown {
-            "no save version this build can read, and one that is whole: another build's, which it is left to"
+        f.write_str(if self.is_unknown {
+            "its newest save version is whole and not one this build can read: another build's, which it is left to"
         } else {
             "no complete committed save version"
         })
@@ -450,96 +626,64 @@ impl std::fmt::Display for NoneIsWhole {
 
 impl std::error::Error for NoneIsWhole {}
 
+impl From<NoneIsWhole> for std::io::Error {
+    fn from(none: NoneIsWhole) -> Self {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, none)
+    }
+}
+
 impl NoneIsWhole {
+    /// Whether `e` says so, and nothing there is another build's.
+    fn is_all_damaged(e: &std::io::Error) -> bool {
+        Self::of(e).is_some_and(|none| !none.is_unknown)
+    }
+
+    fn is_another_builds(e: &std::io::Error) -> bool {
+        Self::of(e).is_some_and(|none| none.is_unknown)
+    }
+
     fn of(e: &std::io::Error) -> Option<Self> {
         e.get_ref()?.downcast_ref::<Self>().copied()
     }
 }
 
-/// Beside the title's `saves`: the containers of which nothing could be read any more, and those the title had not been shown,
-/// as they were. Nothing is ever deleted there, and no build reads it.
+/// Beside the title's `saves`: what of them was in the way of a new save and not the title's own to replace, each container
+/// as it was. Nothing is ever deleted there, and no build reads it.
 const ASIDE: &str = "saves-set-aside";
 
-/// Takes the container `dir` out of the `saves`, as it is, so that the title's save has a place: `why`, for the log.
-fn set_aside(dir: &Path, why: &str, patience: Duration) -> std::io::Result<()> {
-    let saves = dir.ancestors().find(|at| at.file_name().is_some_and(|name| name.eq_ignore_ascii_case("saves")));
-    let (Some(saves), Some(name)) = (saves, dir.file_name()) else {
-        return Err(std::io::Error::other(format!("{why}, and there is no place to set it aside")));
+/// A free name in [`ASIDE`] for the container `dir`, or for some of its versions: put back without the number at its end,
+/// the folder is the container again.
+fn name_aside(dir: &Path) -> std::io::Result<PathBuf> {
+    let (Some(saves), Some(name)) = (saves_above(dir), dir.file_name()) else {
+        return Err(std::io::Error::other(format!("no place to set {} aside", dir.display())));
     };
     let folder = saves.with_file_name(ASIDE);
     std::fs::create_dir_all(&folder).map_err(at("create", &folder))?;
-    let names = (0..=COMMIT_TRIES).map(|n| folder.join(format!("{}.{n}", name.to_string_lossy())));
-    let to = names.into_iter().find(|to| !taken(to)).ok_or_else(|| exhausted(format_args!("set {} aside", dir.display()), None))?;
-    rename_in_time(dir, &to, patience, |from, to| std::fs::rename(from, to)).map_err(at("set aside", dir))?;
-    tracing::error!(
-        from = %dir.display(),
-        to = %to.display(),
-        why,
-        "game save: a save is kept there as it is, and the game saves anew"
-    );
-    #[cfg(not(test))]
-    leonida_gpu::disk::of_a_save("notice.save.aside", &folder);
+    let mut names = (0..=u16::MAX).map(|n| folder.join(format!("{}.{n}", name.to_string_lossy())));
+    names.find(|to| !taken(to)).ok_or_else(|| exhausted(format_args!("set {} aside", dir.display()), None))
+}
+
+/// Takes the folder `dir` out of the `saves` as it is; `why`, for the log.
+fn set_aside(dir: &Path, why: &str) -> std::io::Result<()> {
+    let to = name_aside(dir)?;
+    rename_in_time(dir, &to, TITLES_PATIENCE, |from, to| std::fs::rename(from, to)).map_err(at("set aside", dir))?;
+    tracing::error!(from = %dir.display(), to = %to.display(), why, "game save: a save is kept there as it is");
+    tell_aside(&to);
     Ok(())
 }
 
-/// `ask` again until then where the host's answer is an error that may pass: another program holds a file for a moment, or is
-/// just now filling the folder. That there is nothing is an answer.
-fn again_until<T>(until: Instant, mut ask: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
-    loop {
-        match ask() {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound && Instant::now() < until => {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            answer => return answer,
-        }
-    }
+/// The player is told of a save that is kept as it is, in the folder `at`, and that a new one is made.
+fn tell_aside(at: &Path) {
+    #[cfg(not(test))]
+    leonida_gpu::disk::of_a_save("notice.save.aside", at);
+    #[cfg(test)]
+    TOLD_ASIDE.with_borrow_mut(|told| told.push(at.to_owned()));
 }
 
-/// How long the title's own thread waits for a save that cannot be read just now. It asks for its saves as it starts and in
-/// its menus, and what it is not shown it takes for not there.
-const READ_PATIENCE: Duration = Duration::from_millis(500);
-
-/// What the title was told in this run of the saves it asked for. It has a new game where it is told that there is no save,
-/// and saves in the same place: a save that could not be read for one moment was replaced by that one.
-struct Told {
-    /// Those it asked for by name and was told that there is none, or that it cannot be read.
-    none: BTreeSet<PathBuf>,
-    /// Those it was shown when it asked for all of a folder, and those it has made or was shown since.
-    all: BTreeMap<PathBuf, BTreeSet<PathBuf>>,
-    /// Those that were waited for in vain: once a run is enough for the title's thread.
-    waited: BTreeSet<PathBuf>,
-}
-
-static TOLD: Mutex<Told> = Mutex::new(Told { none: BTreeSet::new(), all: BTreeMap::new(), waited: BTreeSet::new() });
-
-impl Told {
-    fn now() -> std::sync::MutexGuard<'static, Told> {
-        TOLD.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// [`again_until`], for the title's thread, of what is in `dir`.
-    fn look_again<T>(dir: &Path, until: Instant, ask: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
-        let until = if Told::now().waited.contains(dir) { Instant::now() } else { until };
-        let answer = again_until(until, ask);
-        if answer.as_ref().is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound) {
-            Told::now().waited.insert(dir.to_owned());
-        }
-        answer
-    }
-
-    /// The title knows of what is in `dir`: it was shown it, or has made it.
-    fn there(&mut self, dir: &Path) {
-        self.none.remove(dir);
-        if let Some(all) = dir.parent().and_then(|root| self.all.get_mut(root)) {
-            all.insert(dir.to_owned());
-        }
-    }
-
-    /// Whether the title takes `dir` for empty.
-    fn takes_for_empty(&self, dir: &Path) -> bool {
-        let shown = dir.parent().and_then(|root| self.all.get(root));
-        self.none.contains(dir) || shown.is_some_and(|all| !all.contains(dir))
-    }
+// What the player was told on this thread of saves that are kept.
+#[cfg(test)]
+thread_local! {
+    static TOLD_ASIDE: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// The version of container `name` in `dir`; none for a missing container
@@ -657,6 +801,7 @@ fn on_disk(path: &Path) -> String {
 /// is stepped over. Before, the rename onto a non-empty `v<N>` failed
 /// (ERROR_DIR_NOT_EMPTY) and a stuck `v<N>.new` failed the staging, for
 /// that save and every later one. A failed commit removes what it staged.
+#[cfg(test)]
 fn commit(
     dir: &Path,
     number: u64,
@@ -667,21 +812,25 @@ fn commit(
     commit_with(dir, number, name, display, blobs, |from, to| std::fs::rename(from, to))
 }
 
-/// How long the rename that commits a save is asked for again. Windows refuses to rename a folder for as long as any program
-/// has a file in it open, however it shares it, and what looks at new files (an antivirus, an index, a program that copies
-/// them) does so right after they are written, for some milliseconds: the save was lost for that.
-pub(crate) const RENAME_PATIENCE: Duration = Duration::from_millis(1_000);
+/// How long the title's own thread waits, as it saves or deletes, for what another program holds: it may be drawing the game.
+const TITLES_PATIENCE: Duration = Duration::from_millis(40);
 
-/// Renames `from`, asked for again for as long as `patience` while something holds it: never on a thread of the title's,
-/// which gives none ([`submit_from`]). Not where the new name is taken: that does not pass.
-pub(crate) fn rename_in_time(
+/// How long a thread of ours ([`submit_from`]) looks again at a save that cannot be read before a new one is made without it.
+const PATIENCE: Duration = Duration::from_millis(500);
+
+/// Whether the host refused because another program has a file open: access denied, a sharing violation, a lock violation.
+fn is_held(e: &std::io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(5 | 32 | 33))
+}
+
+/// Renames `from`, asked for again for as long as `patience` while something holds it. Not where the new name is taken: that
+/// does not pass.
+fn rename_in_time(
     from: &Path,
     to: &Path,
     patience: Duration,
     mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
-    // Access denied, a sharing violation, a lock violation.
-    let is_held = |e: &std::io::Error| matches!(e.raw_os_error(), Some(5 | 32 | 33));
     let began = Instant::now();
     let (mut tries, mut pause) = (1_u32, Duration::from_millis(5));
     loop {
@@ -702,22 +851,35 @@ pub(crate) fn rename_in_time(
     }
     if tries > 1 {
         let ms = began.elapsed().as_millis();
-        tracing::info!(to = %to.display(), tries, ms, "game save: another program held it for a moment, it is made now");
+        tracing::info!(to = %to.display(), tries, ms, "game save: another program held it for a moment");
     }
     Ok(())
 }
 
-/// [`commit`], with the rename that commits the staged version given, so a
-/// test can put something in the target's way between the scan and the
-/// rename.
+/// [`make`], for the tests that need no more of it.
+#[cfg(test)]
 fn commit_with(
     dir: &Path,
     number: u64,
     name: &str,
     display: &str,
     blobs: &[(&str, Source<'_>)],
-    mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+    rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
+    make(dir, number, name, display, blobs, rename).map(drop)
+}
+
+/// [`commit`], with the rename that commits the staged version given, so a
+/// test can put something in the target's way between the scan and the
+/// rename. Gives the version made.
+fn make(
+    dir: &Path,
+    number: u64,
+    name: &str,
+    display: &str,
+    blobs: &[(&str, Source<'_>)],
+    mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<Version> {
     let version = |n: u64| dir.join(format!("v{n}"));
     let staging = |n: u64| dir.join(format!("v{n}.new"));
     let first = number;
@@ -770,6 +932,10 @@ fn commit_with(
                 Ok(()) => {
                     let e = match rename(&staged, &target) {
                         Ok(()) => break is_as_staged(&target, &files),
+                        // Held by another program, an antivirus before all: not waited for.
+                        Err(e) if is_held(&e) && free_version(&target).is_ok() => {
+                            break publish(&staged, &target, &files).and_then(|()| is_as_staged(&target, &files));
+                        }
                         Err(e) => at("commit", &target)(e),
                     };
                     // An error that says the name is taken moves on, and so
@@ -798,12 +964,52 @@ fn commit_with(
             number += 1;
         },
     };
-    if result.is_err() {
-        let _ = std::fs::remove_dir_all(&staged);
-    } else {
-        tracing::debug!(container = name, version = number, "game save: committed");
+    // (There still unless it was renamed. What another program holds of it goes with a later save.)
+    let _ = std::fs::remove_dir_all(&staged);
+    result?;
+    tracing::debug!(container = name, version = number, "game save: committed");
+    // (Made as it is: where the host does not say, it is not known again and the next save reads it.)
+    let dir = version(number);
+    let size = |i: usize| std::fs::metadata(dir.join(i.to_string())).map_or(0, |m| m.len());
+    let blobs = blobs.iter().enumerate().map(|(i, (name, _))| ((*name).to_owned(), size(i))).collect();
+    let (written, name, display) = (written_at(&dir).unwrap_or(0), name.into(), display.into());
+    Ok(Version { dir, number, is_kept: false, written, name, display, blobs })
+}
+
+/// Gives the version its place without the rename of its folder, which Windows refuses while any program has a file in it
+/// open, however it shares it. What looks at new files (an antivirus, an index, a program that copies them) does so right
+/// after they are written, and the save was lost for that. The files are on the disk already: each gets a second name in the
+/// folder `target`, held or not, the manifest last. Until that one is there, no build takes the folder for a version.
+fn publish(staged: &Path, target: &Path, files: &[(String, u64)]) -> std::io::Result<()> {
+    let began = Instant::now();
+    name_again(staged, target, files.iter().map(|(file, _)| file.as_ref()))?;
+    let ms = format_args!("{:.1}", began.elapsed().as_secs_f64() * 1e3);
+    tracing::info!(to = %target.display(), ms, "game save: another program holds the new save's files, it is made all the same");
+    Ok(())
+}
+
+/// Makes the folder `target` with the `files` of `from` in it, in that order: each has a second name there, whoever holds
+/// it. A drive without second names (exFAT) gets a copy: what is held without sharing cannot be read for one.
+fn name_again<'a>(
+    from: &Path,
+    target: &Path,
+    mut files: impl Iterator<Item = &'a std::ffi::OsStr>,
+) -> std::io::Result<()> {
+    std::fs::create_dir(target).map_err(at("create", target))?;
+    let place = |file: &std::ffi::OsStr| {
+        let (from, to) = (from.join(file), target.join(file));
+        let copy = || {
+            let mut copy = std::fs::File::create_new(&to)?;
+            copy.write_all(&std::fs::read(&from)?)?;
+            copy.sync_all()
+        };
+        std::fs::hard_link(&from, &to).or_else(|_| copy()).map_err(at("place", &to))
+    };
+    let placed = files.try_for_each(place);
+    if placed.is_err() {
+        let _ = std::fs::remove_dir_all(target);
     }
-    result
+    placed
 }
 
 /// Whether a version just committed has every one of its files, as long as they were written. Whoever held one of them, and
@@ -866,131 +1072,170 @@ fn stage(staged: &Path, name: &str, display: &str, blobs: &[(&str, Source<'_>)])
 /// The containers under a provider's root, by exact name; containers in
 /// the old one-file-per-blob layout are converted first.
 fn containers(root: &Path) -> Vec<(String, PathBuf)> {
-    containers_told(root, Duration::ZERO, &mut |_, _| {})
+    let all = containers_told(root, Duration::ZERO, &mut |_, _| {});
+    all.into_iter().map(|(name, _)| (name.clone(), container_dir(root, &name))).collect()
 }
 
-/// [`containers`], each one that cannot be read looked at again for as long as `patience` in all, and then given to `unread`
-/// with what the host says: it is there, whatever the title takes from its not being in the list.
+/// [`containers`] with the version of each, those that cannot be read looked at again for as long as `patience` in all, and
+/// then given to `unread` with what the host says: it is there, whatever the title takes from its not being in the list.
 fn containers_told(
     root: &Path,
     patience: Duration,
     unread: &mut dyn FnMut(&Path, &std::io::Error),
-) -> Vec<(String, PathBuf)> {
+) -> Vec<(String, Version)> {
     let until = Instant::now() + patience;
-    let mut out = Vec::new();
     let entries = match Told::look_again(root, until, || std::fs::read_dir(root)?.collect::<std::io::Result<Vec<_>>>()) {
         Ok(entries) => entries,
         Err(e) => {
             if e.kind() != std::io::ErrorKind::NotFound {
                 unread(root, &e);
             }
-            return out;
+            return Vec::new();
         }
     };
-    for entry in entries {
-        let path = entry.path();
-        let file = entry.file_name().to_string_lossy().into_owned();
-        if !path.is_dir() {
-            continue;
-        }
-        if file.ends_with(".gone") {
-            let _ = std::fs::remove_dir_all(&path);
-        } else if file.contains('~') {
-            match Told::look_again(&path, until, || current(&path)) {
-                Ok(Some(v)) => out.push((v.name, path)),
-                Ok(None) => {}
-                Err(e) => unread(&path, &e),
-            }
-        } else if let Some(name) = decode(&file)
-            && let Some(dir) = migrate(root, &name, &path)
-        {
-            out.push((name, dir));
-        }
+    let mut left: Vec<PathBuf> = entries.iter().map(std::fs::DirEntry::path).filter(|path| path.is_dir()).collect();
+    for gone in left.extract_if(.., |path| path.extension().is_some_and(|e| e == "gone")) {
+        let _ = std::fs::remove_dir_all(gone);
     }
-    out.sort();
-    out.dedup();
+    let mut out: Vec<(String, Version)> = Vec::new();
+    loop {
+        let mut refused = Vec::new();
+        for path in left {
+            match in_folder(root, &path) {
+                Ok(found) => {
+                    out.extend(found.map(|v| (v.name.clone(), v)));
+                    Told::now().could_read(&path);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => refused.push((path, e)),
+            }
+        }
+        let is_waited_for = Instant::now() < until && refused.iter().any(|(path, _)| !Told::now().has_waited(path));
+        if !is_waited_for {
+            for (path, e) in refused {
+                if !patience.is_zero() {
+                    Told::now().wait_no_more(&path);
+                }
+                unread(&path, &e);
+            }
+            break;
+        }
+        std::thread::sleep(A_LITTLE);
+        left = refused.into_iter().map(|(path, _)| path).collect();
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out.dedup_by(|a, b| a.0 == b.0);
     out
 }
 
-/// Moves a container of the old layout (blob files named by encoded name,
-/// a `.display` file) into a committed version, then removes it.
-fn migrate(root: &Path, name: &str, old: &Path) -> Option<PathBuf> {
-    let dir = container_dir(root, name);
-    // A version already there: a crash after the commit.
-    let done = match current_named(&dir, name) {
-        Ok(v) => v.is_some(),
-        Err(e) => {
-            tracing::warn!(
-                container = name,
-                dir = %dir.display(),
-                %e,
-                "game save: not moved to the versioned layout yet, the versioned folder cannot be read"
-            );
-            return None;
-        }
-    };
-    if !done {
-        // Every blob is read or nothing is moved: a blob left out here would
-        // be deleted with the old folder below, now or at a later open. What
-        // cannot be read now (another program holds it) stays where it is.
-        let refused = |what: &Path, e: std::io::Error| -> Option<PathBuf> {
-            tracing::warn!(
-                container = name,
-                file = %what.display(),
-                %e,
-                "game save: not moved to the versioned layout yet"
-            );
-            None
-        };
-        let display = match std::fs::read_to_string(old.join(".display")) {
-            Ok(display) => display,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(e) => return refused(&old.join(".display"), e),
-        };
-        let mut blobs: Vec<(String, Vec<u8>)> = Vec::new();
-        let entries = match std::fs::read_dir(old) {
-            Ok(entries) => entries,
-            Err(e) => return refused(old, at("list", old)(e)),
-        };
-        for entry in entries {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(e) => return refused(old, e),
-            };
-            let Some(blob) = entry.file_name().to_str().and_then(decode) else { continue };
-            if entry.file_type().is_ok_and(|t| t.is_dir()) {
-                continue;
-            }
-            match std::fs::read(entry.path()) {
-                Ok(data) => blobs.push((blob, data)),
-                Err(e) => return refused(&entry.path(), e),
-            }
-        }
-        blobs.sort();
-        let sources: Vec<_> = blobs
-            .iter()
-            .map(|(n, d)| (n.as_str(), Source::Data(d)))
-            .collect();
-        if let Err(e) = commit(&dir, 1, name, &display, &sources) {
-            tracing::warn!(container = name, %e, "game save: not moved to the versioned layout yet");
-            return None;
-        }
+/// The version of the container in the folder `path` of `root`, in either layout; none in a folder that is no container's.
+fn in_folder(root: &Path, path: &Path) -> std::io::Result<Option<Version>> {
+    let file = path.file_name().unwrap_or_default().to_string_lossy();
+    if file.contains('~') {
+        return current(path);
     }
-    if let Err(e) = std::fs::remove_dir_all(old) {
-        let e = at("remove old layout", old)(e);
-        tracing::warn!(container = name, %e, "game save: moved, the old layout is left for a later open");
-        return None;
+    match decode(&file) {
+        Some(name) => migrate(root, &name, path),
+        None => Ok(None),
     }
-    tracing::debug!(container = name, "game save: moved to the versioned layout");
-    Some(dir)
 }
 
+/// The version of the one container `name`, in either layout; none where there is none.
+fn container_now(root: &Path, name: &str) -> std::io::Result<Option<Version>> {
+    let version = current_named(&container_dir(root, name), name);
+    let old = root.join(file_name(name));
+    let is_none = version.as_ref().map_or_else(NoneIsWhole::is_all_damaged, Option::is_none);
+    if is_none && old.is_dir() { migrate(root, name, &old) } else { version }
+}
+
+/// Moves a container of the old layout (blob files named by encoded name,
+/// a `.display` file) into a committed version, then removes it. Gives the
+/// version the container has then; none where `old` is no container (a
+/// folder of the player's, with copies of the saves in it).
+fn migrate(root: &Path, name: &str, old: &Path) -> std::io::Result<Option<Version>> {
+    let dir = container_dir(root, name);
+    let refused = |e: std::io::Error| {
+        tracing::warn!(container = name, %e, "game save: not moved to the versioned layout yet");
+        e
+    };
+    let there = match current_named(&dir, name) {
+        // (What is damaged there is no reason to leave this one unseen.)
+        Err(e) if NoneIsWhole::is_all_damaged(&e) => None,
+        there => there.map_err(refused)?,
+    };
+    // Every blob is read or nothing is moved: a blob left out here would
+    // be deleted with the old folder below, now or at a later open. What
+    // cannot be read now (another program holds it) stays where it is.
+    let Some(first) = FirstLayout::read(old).map_err(refused)? else { return Ok(None) };
+    let is_same = there.as_ref().is_none_or(|there| first.is_in(there));
+    let version = match there {
+        // There already: a crash after the commit, or another save, for which this one is not deleted.
+        Some(version) => version,
+        None => {
+            let sources: Vec<_> = first.blobs.iter().map(|(n, d)| (n.as_str(), Source::Data(d))).collect();
+            let number = find(&dir).map_or(0, |found| found.highest).saturating_add(1);
+            let rename = |from: &Path, to: &Path| std::fs::rename(from, to);
+            make(&dir, number, name, &first.display, &sources, rename).map_err(refused)?
+        }
+    };
+    let gone = if is_same && !first.has_more {
+        std::fs::remove_dir_all(old).map_err(at("remove old layout", old))
+    } else {
+        set_aside(old, "a save of the first layout with more than the container of its name has")
+    };
+    match gone {
+        Ok(()) => tracing::debug!(container = name, "game save: moved to the versioned layout"),
+        Err(e) => tracing::warn!(container = name, %e, "game save: the old layout is left for a later open"),
+    }
+    Ok(Some(version))
+}
+
+/// A container of the old layout.
+struct FirstLayout {
+    display: String,
+    /// By name.
+    blobs: Vec<(String, Vec<u8>)>,
+    /// Something is there that is not that layout's.
+    has_more: bool,
+}
+
+impl FirstLayout {
+    fn read(old: &Path) -> std::io::Result<Option<FirstLayout>> {
+        let display = old.join(".display");
+        let display = match std::fs::read_to_string(&display) {
+            Ok(display) => Some(display),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(at("read", &display)(e)),
+        };
+        let is_one = display.is_some();
+        let mut read = FirstLayout { display: display.unwrap_or_default(), blobs: Vec::new(), has_more: false };
+        for entry in std::fs::read_dir(old).map_err(at("list", old))? {
+            let entry = entry.map_err(at("list", old))?;
+            let (path, file) = (entry.path(), entry.file_name());
+            match file.to_str().and_then(decode) {
+                Some(blob) if path.is_file() => read.blobs.push((blob, std::fs::read(&path).map_err(at("read", &path))?)),
+                _ => read.has_more |= file != ".display",
+            }
+        }
+        read.blobs.sort();
+        Ok((is_one || !read.blobs.is_empty()).then_some(read))
+    }
+
+    /// Whether `version` holds the same, byte for byte.
+    fn is_in(&self, version: &Version) -> bool {
+        let data = |i| std::fs::read(version.blob(i)).ok();
+        let theirs = version.blobs.iter().enumerate().map(|(i, (name, _))| Some((name.clone(), data(i)?)));
+        let mut theirs: Vec<_> = theirs.flatten().collect();
+        theirs.sort();
+        theirs == self.blobs
+    }
+}
+
+/// What the containers under `root` hold, those of the old layout that could not be moved left out.
 fn used_bytes(root: &Path) -> u64 {
-    containers(root)
-        .iter()
-        .filter_map(|(name, dir)| current_named(dir, name).ok().flatten())
-        .map(|v| v.sizes().iter().map(|(_, size)| size).sum::<u64>())
-        .sum()
+    let containers = std::fs::read_dir(root).into_iter().flatten().flatten().map(|e| e.path());
+    let containers = containers.filter(|path| path.file_name().is_some_and(|name| name.to_string_lossy().contains('~')));
+    containers.filter_map(|path| current(&path).ok().flatten()).map(|version| version.size()).sum()
 }
 
 /// Why a call on the save path fails: the code the title gets and what the
@@ -1207,13 +1452,13 @@ impl Provider {
             let reason = Refusal::io(Some(saves), &e).reason;
             Refusal::new(NO_ACCESS, reason).said("initialize", "")
         })?;
-        let _saves = saves_lock();
+        let _saves = turn(&root);
         containers(&root); // converts old containers now
         Ok(Provider { root })
     }
 
     fn remaining(&self) -> u64 {
-        let _saves = saves_lock();
+        let _saves = turn(&self.root);
         let (used, free) = (used_bytes(&self.root), storage::disk_free(&self.root));
         if let Some(line) = low_room(used, free) {
             // The call succeeds, but a title may then not even try to save.
@@ -1289,9 +1534,11 @@ impl Update {
         self.submit_at(&saves_lock(), Duration::ZERO)
     }
 
-    /// Applies the update in its turn, which `place` waits for. `patience`: [`rename_in_time`]'s.
+    /// Applies the update in its turn, which `place` waits for. `patience`: how long a save that it goes on from and that
+    /// cannot be read just now is looked at again.
     fn submit_at(&self, place: &Place, patience: Duration) -> HRESULT {
         place.wait();
+        let _alone = Alone::with(&self.dir);
         match self.apply(patience) {
             Ok(()) => S_OK,
             Err(refusal) => {
@@ -1310,45 +1557,129 @@ impl Update {
         let _ = kind;
     }
 
-    /// What the container holds before this update, and the highest number there was. What the title was not shown, or nobody
-    /// can read, is set aside first; `patience`, none on a thread of the title's, is for looking again before that is so.
-    fn before(&self, until: Instant, patience: Duration) -> std::io::Result<(Option<Version>, u64)> {
-        let left = || until.saturating_duration_since(Instant::now());
-        // On the title's own thread nothing is moved: this save fails, and what is there stays.
-        let aside = |dir: &Path, why: &str| {
-            if patience.is_zero() { Err(std::io::Error::other(why.to_owned())) } else { set_aside(dir, why, left()) }
-        };
-        let looked = again_until(Instant::now() + patience, || current(&self.dir));
-        let not_shown = Told::now().takes_for_empty(&self.dir);
-        if not_shown && let Some(old) = self.dir.parent().map(|root| root.join(file_name(&self.name))).filter(|old| old.is_dir()) {
-            aside(&old, "a save of an old version could not be moved to the new layout, and the title was not shown it")?;
+    /// What there is in the container's folder, and the version this update goes on from: the title's own, else the one
+    /// there; none where the title was told that there is none, as what it saves is then all that it needs, or where nothing
+    /// there can be read any more. An error where one is needed that cannot be read now, or that is another build's.
+    fn base(&self, known: Option<&Known>, until: Instant) -> std::io::Result<(Found, Option<Version>)> {
+        loop {
+            let found = match find(&self.dir) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Found::default(), None)),
+                found => found,
+            };
+            match found.and_then(|found| Ok((self.base_in(known, &found)?, found))) {
+                Ok((base, found)) => return Ok((found, base)),
+                Err(_) if Instant::now() < until => std::thread::sleep(A_LITTLE),
+                Err(e) if NoneIsWhole::is_all_damaged(&e) => return Ok((find(&self.dir)?, None)),
+                Err(e) => return Err(e),
+            }
         }
-        match looked {
-            Ok(Some(v)) if not_shown => {
-                aside(&self.dir, "the title was told that there is no save here, or none that can be read")?;
-                Ok((None, v.highest))
+    }
+
+    fn base_in(&self, known: Option<&Known>, found: &Found) -> std::io::Result<Option<Version>> {
+        if let Some(own) = known.and_then(|known| known.own.as_ref()) {
+            if let Some(own) = found.versions.iter().find_map(|entry| self.is_own(own, entry)) {
+                return Ok(Some(own));
             }
-            Ok(v) => {
-                let highest = v.as_ref().map_or(0, |v| v.highest);
-                Ok((v, highest))
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((None, 0)),
-            Err(e) => match NoneIsWhole::of(&e).filter(|none| !none.unknown) {
-                Some(none) => {
-                    aside(&self.dir, &none.to_string())?;
-                    Ok((None, none.highest))
+        } else if known.is_some_and(|known| known.is_hidden) {
+            return match newest(&self.dir, found) {
+                Err(e) if NoneIsWhole::is_another_builds(&e) => Err(e),
+                // (Another container, whose name hashes alike.)
+                Ok(Some(other)) if other.name != self.name => Ok(Some(other)),
+                _ => Ok(None),
+            };
+        }
+        newest(&self.dir, found)
+    }
+
+    /// The title's version `own` where `entry` is it. What it holds is known: it is itself where its manifest cannot be read
+    /// just now, or is damaged, and its blobs are there.
+    fn is_own(&self, own: &Version, entry: &Entry) -> Option<Version> {
+        let there = Version { dir: entry.dir.clone(), is_kept: entry.is_kept, ..own.clone() };
+        let is_it = entry.number == own.number
+            && there.has_blobs()
+            && (written_at(&entry.dir).is_ok_and(|written| written == own.written)
+                || matches!(holds(&self.dir, entry), Err(_) | Ok(Holds::Torn)));
+        is_it.then_some(there)
+    }
+
+    /// Once the new save is whole on the disk: what there was in the container goes, each to its place (the module's head).
+    /// Gives what is to be known of those that could not be put away.
+    fn put_away(&self, found: &Found, base: Option<&Version>, known: Option<&Known>) -> Known {
+        for leftover in &found.leftovers {
+            let _ = std::fs::remove_dir_all(leftover);
+        }
+        // The title's own, which it had in mind: the save before this one, kept until the next. The one before it goes.
+        let before = base.filter(|base| known.is_none_or(|known| known.goes_on_from(base)));
+        let was_own = |entry: &Entry| known.is_some_and(|known| known.was_own(&entry.dir, entry.is_kept));
+        let (mut left, mut aside, mut is_kept) = (Known::default(), Vec::new(), false);
+        // (The newest first: the title's own comes before those it took the place of.)
+        for entry in &found.versions {
+            let is_damaged = || matches!(holds(&self.dir, entry), Ok(Holds::Torn));
+            let is_shared = !is_ours_alone(&entry.dir);
+            // (One that is as it was seen whole is not read again for it: this may be the title's thread.)
+            let is_whole = |of: &Version| written_at(&entry.dir).is_ok_and(|written| written == of.written) || !is_damaged();
+            if before.is_some_and(|before| before.dir == entry.dir && is_whole(before)) && !is_shared {
+                // (It is the one before already where the newest was damaged.)
+                if !entry.is_kept {
+                    is_kept = std::fs::rename(&entry.dir, name_of_the_one_before(&entry.dir)).is_ok();
+                    left.replaced.extend((!is_kept).then(|| entry.dir.clone()));
                 }
-                None => Err(e),
-            },
+            } else if before.is_some() && was_own(entry) && !is_shared {
+                let is_gone = is_kept && std::fs::remove_dir_all(&entry.dir).is_ok();
+                left.replaced.extend((!is_gone).then(|| entry.dir.clone()));
+            } else if !is_being_put_there(entry, &is_damaged, known) {
+                aside.push(entry);
+            }
+        }
+        if !aside.is_empty() {
+            self.set_versions_aside(&aside, base, known, &mut left);
+        }
+        let first_layout = self.dir.with_file_name(file_name(&self.name));
+        if first_layout.is_dir()
+            && let Err(e) = set_aside(&first_layout, "a save of the first layout that could not be moved to this one")
+        {
+            tracing::warn!(%e, "game save: it stays where it is, for a later save");
+        }
+        left
+    }
+
+    /// Those of the container's versions that are not the title's to replace. One that another program holds is set aside
+    /// under its second name, and goes itself with a later save; one that cannot be set aside at all stays, for that one.
+    fn set_versions_aside(&self, these: &[&Entry], base: Option<&Version>, known: Option<&Known>, left: &mut Known) {
+        let to = name_aside(&self.dir).and_then(|to| std::fs::create_dir(&to).map_err(at("create", &to)).map(|()| to));
+        let mut kept_in = None;
+        for entry in these {
+            let moved = match &to {
+                Ok(to) => entry.move_into(to).map(|is_whole| (to, is_whole)).map_err(|e| e.to_string()),
+                Err(e) => Err(e.to_string()),
+            };
+            let from = entry.dir.display();
+            match moved {
+                Ok((to, is_whole)) => {
+                    kept_in = Some(to.as_path());
+                    left.replaced.extend((!is_whole).then(|| entry.dir.clone()));
+                    tracing::error!(%from, to = %to.display(), "game save: a save that was not the game's to replace is kept there");
+                }
+                Err(why) => {
+                    left.others.insert(entry.dir.clone());
+                    tracing::warn!(at = %from, why, "game save: a save that was not the game's to replace stays there");
+                }
+            }
+        }
+        // (Only where it is empty: nothing could be moved.)
+        let _ = to.as_ref().map(std::fs::remove_dir);
+        // Nothing is lost to the player where the game goes on from it, having read it.
+        let goes_on = |entry: &&Entry| base.is_some_and(|base| base.dir == entry.dir) && !known.is_some_and(|known| known.is_hidden);
+        if !these.iter().all(goes_on) {
+            tell_aside(kept_in.unwrap_or(&self.dir));
         }
     }
 
     /// Applies the update as one new version of the container, in its turn.
     fn apply(&self, patience: Duration) -> Result<(), Refusal> {
-        // (Twice that in all, whatever is waited for: the end of the game waits three seconds for a save.)
-        let until = Instant::now() + patience * 2;
         let refused = |e: &std::io::Error| Refusal::io(self.dir.parent(), e);
-        let (current, highest) = self.before(until, patience).map_err(|e| refused(&e))?;
+        let known = Told::now().of(&self.dir);
+        let (found, current) = self.base(known.as_ref(), Instant::now() + patience).map_err(|e| refused(&e))?;
         // Another container's name hashes alike: never mix the two.
         if let Some(refusal) = current.as_ref().and_then(|v| name_collision(&v.name, &self.name)) {
             return Err(refusal);
@@ -1358,7 +1689,7 @@ impl Update {
             .iter()
             .flat_map(|v| {
                 let kept = v.blobs.iter().enumerate();
-                kept.map(|(i, n)| (n.as_str(), Source::Kept(v.blob(i))))
+                kept.map(|(i, (n, _))| (n.as_str(), Source::Kept(v.blob(i))))
             })
             .collect();
         for (name, data) in &self.changes {
@@ -1379,8 +1710,7 @@ impl Update {
             return Err(refusal);
         }
         let replaced: u64 = current.as_ref().map_or(0, |v| {
-            let sizes = v.sizes();
-            let changed = sizes.iter().filter(|(n, _)| self.changes.iter().any(|(c, _)| c == n));
+            let changed = v.blobs.iter().filter(|(n, _)| self.changes.iter().any(|(c, _)| c == n));
             changed.map(|(_, size)| size).sum()
         });
         let root = self.dir.parent().unwrap_or(&self.dir);
@@ -1391,22 +1721,33 @@ impl Update {
         let display = self.display.as_deref();
         let display = display.or(current.as_ref().map(|v| v.display.as_str()));
         // (Above one set aside as well: a file of it that a program puts back is not taken for the newest.)
-        let Some(number) = highest.checked_add(1) else {
+        let Some(number) = found.highest.checked_add(1) else {
             return Err(Refusal::new(NO_ACCESS, "no version number is left above the highest one"));
         };
-        let left = || until.saturating_duration_since(Instant::now()).min(patience);
-        let rename = |from: &Path, to: &Path| rename_in_time(from, to, left(), |from, to| std::fs::rename(from, to));
-        commit_with(&self.dir, number, &self.name, display.unwrap_or(""), &blobs, rename).map_err(|e| refused(&e))?;
-        Told::now().there(&self.dir);
-        // The old version is garbage now; a crash here leaves it for later.
-        if let Some(old) = &current
-            && let Err(e) = std::fs::remove_dir_all(&old.dir)
-        {
-            let e = at("remove old version", &old.dir)(e);
-            tracing::debug!(%e, "game save: old version left for a later save");
-        }
+        let rename = |from: &Path, to: &Path| std::fs::rename(from, to);
+        let made = make(&self.dir, number, &self.name, display.unwrap_or(""), &blobs, rename).map_err(|e| refused(&e))?;
+        // The save is made, and stays made whatever becomes of what was there before.
+        let left = self.put_away(&found, current.as_ref(), known.as_ref());
+        Told::now().wrote(&self.dir, Known { own: Some(made), ..left });
         Ok(())
     }
+}
+
+/// The name of the version folder `dir` once a newer one is there.
+fn name_of_the_one_before(dir: &Path) -> PathBuf {
+    let mut name = dir.as_os_str().to_owned();
+    name.push(OLD);
+    name.into()
+}
+
+/// Whether another program may be filling `entry` just now, file by file: it is not whole, it is none of the title's own,
+/// and it has been there for less than a minute (either way: the PC's clock may be set back). It is left to it for now.
+fn is_being_put_there(entry: &Entry, is_damaged: &dyn Fn() -> bool, known: Option<&Known>) -> bool {
+    let is_own = |known: &Known| known.own.as_ref().is_some_and(|own| own.dir == entry.dir) || known.was_own(&entry.dir, false);
+    let is_own = entry.is_kept || known.is_some_and(is_own);
+    let age = |made: std::time::SystemTime| made.elapsed().unwrap_or_else(|ahead| ahead.duration());
+    let made = std::fs::metadata(&entry.dir).and_then(|m| m.created());
+    !is_own && made.is_ok_and(|made| age(made) < Duration::from_secs(60)) && is_damaged()
 }
 
 #[cfg(test)]
@@ -1913,7 +2254,7 @@ fn the_blob_count_keeps_old_and_empty_saves_readable() {
     commit(&dir, 1, "empty", "", &[("a", Source::Data(b"first"))]).unwrap();
     commit(&dir, 2, "empty", "", &[]).unwrap();
     assert!(names(&dir, "empty").is_empty());
-    assert!(!dir.join("v1").exists());
+    assert!(dir.join("v1").exists(), "asking takes nothing away");
 
     // A count that does not match the manifest, or is cut short.
     for count in [&2_u32.to_le_bytes()[..], &[1, 0][..], &[][..]] {
@@ -1987,14 +2328,41 @@ fn crash_after_migration_commit_does_not_duplicate_container() {
     assert_eq!(used, 4);
 }
 
-/// Deletes a container: renamed away (one step), then removed.
+/// Deletes a container: renamed away (one step), then removed. One that the title was not shown, or that is damaged, is set
+/// aside instead: told that there is none, it may clear the place before it begins anew.
 fn delete(root: &Path, name: &str) -> HRESULT {
-    let _saves = saves_lock();
+    let _saves = turn(root);
     let dir = container_dir(root, name);
-    match current_named(&dir, name) {
-        Ok(Some(_)) => {}
-        Ok(None) => return S_OK,
-        Err(e) => return io_error("delete", name, &dir, &e),
+    let refused = |e: std::io::Error| io_error("delete", name, &dir, &e);
+    // (Whatever is there from here on came after it was told that there is nothing any more.)
+    let is_gone = || {
+        Told::now().deleted(&dir);
+        S_OK
+    };
+    let found = match find(&dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return is_gone(),
+        Err(e) => return refused(e),
+        Ok(found) => found,
+    };
+    let known = Told::now().of(&dir);
+    let is_the_titles = match newest(&dir, &found) {
+        Ok(Some(version)) if version.name == name => {
+            let is_other = |entry: &Entry| {
+                let was_own = known.as_ref().map_or(entry.is_kept, |known| known.was_own(&entry.dir, entry.is_kept));
+                !is_ours_alone(&entry.dir) || (entry.dir != version.dir && !was_own)
+            };
+            let goes_on = known.as_ref().is_none_or(|known| known.goes_on_from(&version));
+            goes_on && !found.has_more && !found.versions.iter().any(is_other)
+        }
+        Ok(_) => return is_gone(),
+        Err(e) if NoneIsWhole::is_all_damaged(&e) => false,
+        Err(e) => return refused(e),
+    };
+    if !is_the_titles {
+        if let Err(e) = set_aside(&dir, "the title deletes it, and was not shown all that is there") {
+            return refused(e);
+        }
+        return is_gone();
     }
     // A `.gone` an earlier delete could not remove (a file in it held open)
     // takes no part: the rename goes to the first free name instead.
@@ -2033,39 +2401,46 @@ fn delete(root: &Path, name: &str) -> HRESULT {
             "game save: delete name in the way, the next free one used"
         );
     }
-    if let Err(e) = std::fs::rename(&dir, &gone) {
+    if let Err(e) = rename_in_time(&dir, &gone, TITLES_PATIENCE, |from, to| std::fs::rename(from, to)) {
         let e = wrap(e, format_args!("delete {} as {}", dir.display(), gone.display()), &gone);
         return io_error("delete", name, &dir, &e);
     }
     let _ = std::fs::remove_dir_all(&gone);
-    S_OK
+    is_gone()
 }
 
 /// Reads the named blobs (all of them for `None`) of a container.
 fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8>)>, HRESULT> {
-    let _saves = saves_lock();
+    let _saves = turn(&c.dir);
     let until = Instant::now() + READ_PATIENCE;
-    let version = match Told::look_again(&c.dir, until, || current_named(&c.dir, &c.name)) {
-        Ok(Some(version)) => version,
-        other => {
-            Told::now().none.insert(c.dir.clone());
-            return Err(other.map_or_else(|e| unread(&c.name, &c.dir, "read", &e), |_| BLOB_NOT_FOUND));
+    let Some(version) = c.now(until, "read")? else { return Err(BLOB_NOT_FOUND) };
+    let names = names.unwrap_or_else(|| version.blobs.iter().map(|(name, _)| name.clone()).collect());
+    let mut blobs = Vec::new();
+    for name in names {
+        let i = version.blobs.iter().position(|(b, _)| *b == name).ok_or(BLOB_NOT_FOUND)?;
+        let blob = version.blob(i);
+        let data = Told::look_again(&c.dir, until, || std::fs::read(&blob)).map_err(|e| {
+            Told::now().nothing(&c.dir);
+            unread(&c.name, &c.dir, "read", &at("read", &blob)(e))
+        })?;
+        blobs.push((name, data));
+    }
+    Told::now().shown(&c.dir, &version, true);
+    Ok(blobs)
+}
+
+impl Container {
+    /// The container's version as the title is shown it, waited for until then; none where there is none, and an error, which
+    /// is said, where it cannot be read.
+    fn now(&self, until: Instant, call: &'static str) -> Result<Option<Version>, HRESULT> {
+        let root = self.dir.parent().unwrap_or(&self.dir);
+        let version = Told::look_again(&self.dir, until, || container_now(root, &self.name));
+        match &version {
+            Ok(Some(version)) => Told::now().shown(&self.dir, version, false),
+            _ => Told::now().nothing(&self.dir),
         }
-    };
-    Told::now().there(&c.dir);
-    let names = names.unwrap_or_else(|| version.blobs.clone());
-    names
-        .into_iter()
-        .map(|name| {
-            let i = version.blobs.iter().position(|b| *b == name).ok_or(BLOB_NOT_FOUND)?;
-            let blob = version.blob(i);
-            let data = Told::look_again(&c.dir, until, || std::fs::read(&blob)).map_err(|e| {
-                Told::now().none.insert(c.dir.clone());
-                unread(&c.name, &c.dir, "read", &at("read", &blob)(e))
-            })?;
-            Ok((name, data))
-        })
-        .collect()
+        version.map_err(|e| unread(&self.name, &self.dir, call, &e))
+    }
 }
 
 /// A save that is there and that the title cannot be shown: said in the log and to the player, who would take it for lost.
@@ -2130,31 +2505,31 @@ pub struct BlobInfo {
 /// `keep` until it returns false; never under our lock (it may call us).
 fn report(root: &Path, only: Option<&str>, context: *mut c_void, callback: ContainerCallback) {
     let infos: Vec<(CString, CString, u32, u64, i64)> = {
-        let _saves = saves_lock();
-        let mut listed = containers_told(root, READ_PATIENCE, &mut |dir, e| {
-            unread(&dir.file_name().unwrap_or_default().to_string_lossy(), dir, "enumerate containers", e);
-        });
-        listed.retain(|(name, _)| only.is_none_or(|only| only == name));
-        let mut told = Told::now();
-        match only {
-            Some(name) if listed.is_empty() => drop(told.none.insert(container_dir(root, name))),
-            Some(_) => {}
-            None => drop(told.all.insert(root.to_owned(), BTreeSet::new())),
-        }
-        listed.iter().for_each(|(_, dir)| told.there(dir));
-        drop(told);
+        let _saves = turn(root);
+        let listed: Vec<Version> = match only {
+            Some(name) => {
+                let one = Container { dir: container_dir(root, name), name: name.to_owned() };
+                one.now(Instant::now() + READ_PATIENCE, "container info").ok().flatten().into_iter().collect()
+            }
+            None => {
+                let listed = containers_told(root, READ_PATIENCE, &mut |dir, e| {
+                    unread(&dir.file_name().unwrap_or_default().to_string_lossy(), dir, "enumerate containers", e);
+                });
+                let listed: Vec<_> = listed.into_iter().map(|(name, v)| (container_dir(root, &name), v)).collect();
+                Told::now().all(root, &listed);
+                listed.into_iter().map(|(_, version)| version).collect()
+            }
+        };
         listed
             .into_iter()
-            .filter_map(|(name, dir)| current_named(&dir, &name).ok().flatten())
             .map(|v| {
                 let modified = std::fs::metadata(v.dir.join(MANIFEST))
                     .and_then(|m| m.modified())
                     .ok()
                     .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                     .map_or(0, |d| d.as_secs() as i64);
-                let size = v.sizes().iter().map(|(_, s)| s).sum();
                 let count = v.blobs.len() as u32;
-                (cstring(&v.name), cstring(&v.display), count, size, modified)
+                (cstring(&v.name), cstring(&v.display), count, v.size(), modified)
             })
             .collect()
     };
@@ -2303,12 +2678,9 @@ extern "system" fn enumerate_blobs(
     };
     let prefix = text(prefix).unwrap_or_default();
     let blobs = {
-        let _saves = saves_lock();
-        let version = Told::look_again(&c.dir, Instant::now() + READ_PATIENCE, || current_named(&c.dir, &c.name));
-        if version.is_err() {
-            Told::now().none.insert(c.dir.clone());
-        }
-        version.ok().flatten().map(|v| v.sizes()).unwrap_or_default()
+        let _saves = turn(&c.dir);
+        let version = c.now(Instant::now() + READ_PATIENCE, "enumerate blobs");
+        version.ok().flatten().map(|v| v.blobs).unwrap_or_default()
     };
     for (name, size) in blobs.into_iter().filter(|(n, _)| n.starts_with(&prefix)) {
         let name = cstring(&name);
@@ -2510,7 +2882,7 @@ fn submit_from(update: Option<&Update>, block: *mut AsyncBlock, beside: bool) ->
         place.wait();
         let began = Instant::now();
         // (No thread to be had, it is written on the title's all the same: that one is not kept waiting.)
-        let patience = if std::thread::current().id() == titles { Duration::ZERO } else { RENAME_PATIENCE };
+        let patience = if std::thread::current().id() == titles { TITLES_PATIENCE } else { PATIENCE };
         let hr = update.submit_at(&place, patience);
         took(&update.name, began.elapsed(), where_);
         hr
@@ -3002,18 +3374,17 @@ fn save_with_a_file_held(root: &Path, for_ms: u64, beside: bool) -> (HRESULT, In
     panic!("no save was ever caught as it was written");
 }
 
-/// Windows renames no folder with a file open in it: an antivirus that had a look at the new save lost it.
+/// Windows renames no folder with a file open in it: an antivirus that had a look at the new save lost it. It is made all the
+/// same, on the title's own thread as on ours, and does not wait for whoever holds it.
 #[cfg(all(test, windows))]
 #[test]
 fn a_file_another_program_holds_for_a_moment_does_not_lose_the_save() {
     let root = test_root("held");
-    let (status, ended, closed) = save_with_a_file_held(&root, 500, true);
-    assert_eq!(status, S_OK);
-    assert!(ended >= closed, "it was made once the file was closed");
-    // Written on the title's own thread, it is not waited for: that thread draws the game.
-    let (status, ended, closed) = save_with_a_file_held(&root.join("titles"), 600, false);
-    assert!(Duration::from_millis(600) < RENAME_PATIENCE);
-    assert!(status == NO_ACCESS && ended < closed, "{status:#x}");
+    for beside in [true, false] {
+        let (status, ended, closed) = save_with_a_file_held(&root.join(beside.to_string()), 1_500, beside);
+        assert_eq!(status, S_OK, "beside: {beside}");
+        assert!(ended < closed, "beside: {beside}");
+    }
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -3100,9 +3471,19 @@ impl Saves {
     }
 
     fn end(self) {
-        std::fs::remove_dir_all(self.title).unwrap();
+        std::fs::remove_dir_all(&self.title).unwrap();
     }
 }
+
+#[cfg(test)]
+impl Drop for Saves {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.title);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod guarantee_tests;
 
 /// A save of which nothing can be read any more is set aside as it is, and the game saves again in its place: it refused
 /// every save from there on. The other saves stay.
@@ -3126,14 +3507,10 @@ fn a_damaged_save_is_set_aside_and_does_not_refuse_the_next() {
     let kept = [(format!("{name}.0"), b"first".to_vec()), (format!("{name}.1"), b"second".to_vec())];
     assert_eq!(saves.aside(), kept, "all there was of them is kept");
     assert_eq!(saves.shown(None), ["other", "slot"]);
-    // On the title's own thread nothing is moved, and nothing is waited for.
+    // It is the same on the title's own thread.
     std::fs::write(saves.dir("other").join("v1").join(MANIFEST), b"torn").unwrap();
-    let place = saves_lock();
-    let began = Instant::now();
-    assert_eq!(update_of(&saves.root, "other", &[("a", 1)]).submit_at(&place, Duration::ZERO), NO_ACCESS);
-    assert!(began.elapsed() < Duration::from_millis(300) && saves.dir("other").join("v1").is_dir());
-    drop(place);
-    assert_eq!(saves.aside(), kept);
+    assert_eq!(saves.save_with("other", b"next", Duration::ZERO), S_OK);
+    assert_eq!((saves.aside().len(), &saves.aside()[0].1[..], saves.read("other")), (3, &b"other"[..], Ok(b"next".to_vec())));
     saves.end();
 }
 
@@ -3275,4 +3652,191 @@ fn the_antivirus_is_blamed_for_what_the_host_refused_alone() {
     assert_eq!(name_collision("other", "slot").unwrap().to_tell(), Some(Other));
     assert_eq!(no_room(10, 0, 0, Some(9)).unwrap().to_tell(), Some(StorageFull));
     assert_eq!(no_room(2, 0, QUOTA, Some(9)).unwrap().to_tell(), None);
+}
+
+#[cfg(all(test, windows))]
+fn review_hold(file: PathBuf) -> std::fs::File {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    std::fs::File::options().read(true).share_mode(0).open(file).unwrap()
+}
+
+/// (7) The provider is opened while the save is held, and lets go 150 ms after the title asks: it should be waited for.
+#[cfg(all(test, windows))]
+#[test]
+fn review_a_look_without_patience_does_not_use_up_the_patience() {
+    let saves = Saves::new("rev-waited");
+    commit(&saves.dir("slot"), 5, "slot", "", &[("a", Source::Data(b"good"))]).unwrap();
+    let held = review_hold(saves.dir("slot").join("v5").join(MANIFEST));
+    {
+        let _place = saves_lock();
+        containers(&saves.root); // what Provider::open does
+    }
+    let other = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(150));
+        drop(held);
+    });
+    let shown = saves.shown(None);
+    other.join().unwrap();
+    assert_eq!(shown, ["slot"]);
+}
+
+/// (6) The new save is refused (too big here, a full disk as well): the good one should still be in its place at the next start.
+#[cfg(all(test, windows))]
+#[test]
+fn review_a_refused_save_leaves_the_unseen_one_in_its_place() {
+    let saves = Saves::new("rev-refused");
+    commit(&saves.dir("slot"), 5, "slot", "", &[("a", Source::Data(b"good"))]).unwrap();
+    let held = review_hold(saves.dir("slot").join("v5").join(MANIFEST));
+    assert_eq!(saves.read("slot"), Err(NO_ACCESS));
+    drop(held);
+    let hr = update_of(&saves.root, "slot", &[("a", 9 << 20), ("b", 9 << 20)]).submit_at(&saves_lock(), Duration::from_millis(400));
+    assert_eq!(hr, UPDATE_TOO_BIG);
+    assert!(saves.dir("slot").join("v5").is_dir(), "set aside for a save that was never made: {:?}", saves.aside());
+}
+
+/// (3) Told that there is no save, the title deletes the place before it begins anew.
+#[cfg(all(test, windows))]
+#[test]
+fn review_a_save_the_title_was_not_shown_is_not_deleted() {
+    let saves = Saves::new("rev-delete");
+    commit(&saves.dir("slot"), 5, "slot", "", &[("a", Source::Data(b"good"))]).unwrap();
+    let held = review_hold(saves.dir("slot").join("v5").join(MANIFEST));
+    assert!(saves.shown(None).is_empty());
+    drop(held);
+    delete(&saves.root, "slot");
+    assert!(saves.dir("slot").join("v5").is_dir() || saves.aside().len() == 1, "the good save is gone for good");
+}
+
+/// (2) A synchronised folder brings the save after the title was told there is none, and after its first save.
+#[cfg(all(test, windows))]
+#[test]
+fn review_a_save_that_arrives_after_the_first_new_one_is_kept() {
+    let saves = Saves::new("rev-late");
+    std::fs::create_dir_all(&saves.root).unwrap();
+    assert!(saves.shown(None).is_empty());
+    assert_eq!(saves.save("slot", b"new game, first"), S_OK);
+    commit(&saves.dir("slot"), 37, "slot", "", &[("a", Source::Data(b"good"))]).unwrap();
+    assert_eq!(saves.save("slot", b"new game, second"), S_OK);
+    assert!(saves.dir("slot").join("v37").is_dir() || saves.aside().len() == 1, "the good save is gone for good");
+}
+
+/// (5) Known to the title, then held as it lists its saves again: an update of one blob should not leave a save without the other.
+#[cfg(all(test, windows))]
+#[test]
+fn review_an_update_of_a_known_save_keeps_its_other_blobs() {
+    let saves = Saves::new("rev-partial");
+    commit(&saves.dir("slot"), 5, "slot", "", &[("a", Source::Data(b"old")), ("b", Source::Data(b"needed"))]).unwrap();
+    assert_eq!(saves.shown(None), ["slot"]);
+    let held = review_hold(saves.dir("slot").join("v5").join(MANIFEST));
+    assert!(saves.shown(None).is_empty());
+    drop(held);
+    assert_eq!(saves.save("slot", b"next"), S_OK);
+    let c = Container { dir: saves.dir("slot"), name: "slot".into() };
+    assert_eq!(read(&c, None).unwrap().len(), 2, "told S_OK, and blob b is not in the save");
+}
+
+/// (1) Held for moments all the time: whenever the list the title gets lacks the save, that must be known.
+#[cfg(all(test, windows))]
+#[test]
+fn review_what_is_not_reported_is_known_as_not_shown() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let saves = Saves::new("rev-twice");
+    commit(&saves.dir("slot"), 5, "slot", "", &[("a", Source::Data(b"good"))]).unwrap();
+    let (file, done) = (saves.dir("slot").join("v5").join(MANIFEST), std::sync::Arc::new(AtomicBool::new(false)));
+    let stop = done.clone();
+    let other = std::thread::spawn(move || {
+        while !stop.load(Ordering::SeqCst) {
+            let held = std::fs::File::options().read(true).share_mode(0).open(&file);
+            std::thread::yield_now();
+            drop(held);
+            for _ in 0..200 { std::hint::spin_loop(); }
+        }
+    });
+    let (began, mut lists, mut missing, mut unknown) = (Instant::now(), 0, 0, 0);
+    while began.elapsed() < Duration::from_secs(10) {
+        lists += 1;
+        if saves.shown(None).is_empty() {
+            missing += 1;
+            unknown += u32::from(!Told::now().takes_for_empty(&saves.dir("slot")));
+        }
+    }
+    done.store(true, Ordering::SeqCst);
+    other.join().unwrap();
+    assert_eq!(unknown, 0, "of {lists} lists, {missing} without the save, {unknown} of them taken for shown");
+}
+
+/// Control: the same hold as in (7) with no earlier look is waited for.
+#[cfg(all(test, windows))]
+#[test]
+fn review2_control_the_same_hold_is_waited_for() {
+    let saves = Saves::new("rev2-control");
+    commit(&saves.dir("slot"), 5, "slot", "", &[("a", Source::Data(b"good"))]).unwrap();
+    let held = review_hold(saves.dir("slot").join("v5").join(MANIFEST));
+    let other = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(150));
+        drop(held);
+    });
+    let shown = saves.shown(None);
+    other.join().unwrap();
+    assert_eq!(shown, ["slot"]);
+}
+
+/// (1) As players have it (on the title's thread): the list lacks the save, the title saves anew.
+#[cfg(all(test, windows))]
+#[test]
+fn review2_default_a_save_missing_from_the_list_is_not_replaced() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let saves = Saves::new("rev2-twice");
+    commit(&saves.dir("slot"), 5, "slot", "", &[("a", Source::Data(b"good"))]).unwrap();
+    let (file, done) = (saves.dir("slot").join("v5").join(MANIFEST), std::sync::Arc::new(AtomicBool::new(false)));
+    let stop = done.clone();
+    let other = std::thread::spawn(move || {
+        while !stop.load(Ordering::SeqCst) {
+            let held = std::fs::File::options().read(true).share_mode(0).open(&file);
+            std::thread::yield_now();
+            drop(held);
+            for _ in 0..200 { std::hint::spin_loop(); }
+        }
+    });
+    let began = Instant::now();
+    let mut missing = false;
+    while !missing && began.elapsed() < Duration::from_secs(20) {
+        // (Its patience is used up: on a busy PC the save was always there in the end.)
+        Told::now().wait_no_more(&saves.dir("slot"));
+        missing = saves.shown(None).is_empty();
+    }
+    done.store(true, Ordering::SeqCst);
+    other.join().unwrap();
+    assert!(missing, "INCONCLUSIVE: the list never lacked it");
+    let hr = saves.save_with("slot", b"new game", Duration::ZERO);
+    assert!(saves.dir("slot").join("v5").is_dir() || saves.aside().len() == 1, "the good save is gone for good, told {hr:#x}");
+}
+
+/// (2) As players have it: a synchronised folder brings the save after the first new one.
+#[cfg(all(test, windows))]
+#[test]
+fn review2_default_a_save_that_arrives_late_is_kept() {
+    let saves = Saves::new("rev2-late");
+    std::fs::create_dir_all(&saves.root).unwrap();
+    assert!(saves.shown(None).is_empty());
+    assert_eq!(saves.save_with("slot", b"new game, first", Duration::ZERO), S_OK);
+    commit(&saves.dir("slot"), 37, "slot", "", &[("a", Source::Data(b"good"))]).unwrap();
+    let hr = saves.save_with("slot", b"new game, second", Duration::ZERO);
+    assert!(saves.dir("slot").join("v37").is_dir() || saves.aside().len() == 1, "the good save is gone for good, told {hr:#x}");
+}
+
+/// (4) As players have it: known and played, held once as the title lists its saves again; the next saves should be made.
+#[cfg(all(test, windows))]
+#[test]
+fn review2_default_a_known_save_is_still_saved_after_one_missed_list() {
+    let saves = Saves::new("rev2-known");
+    assert_eq!(saves.save_with("slot", b"mine", Duration::ZERO), S_OK);
+    assert_eq!(saves.shown(None), ["slot"]);
+    let held = review_hold(saves.dir("slot").join("v1").join(MANIFEST));
+    assert!(saves.shown(None).is_empty());
+    drop(held);
+    let told: Vec<HRESULT> = (0..3).map(|_| saves.save_with("slot", b"next", Duration::ZERO)).collect();
+    assert_eq!(told, [S_OK; 3]);
 }
