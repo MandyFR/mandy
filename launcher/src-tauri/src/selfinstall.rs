@@ -323,8 +323,9 @@ pub fn free_bytes(path: &Path) -> Option<u64> {
     drive_space(existing).map(|(free, _)| free)
 }
 
+/// The free bytes of a drive, and its size.
 #[cfg(windows)]
-fn drive_space(path: &Path) -> Option<(u64, u64)> {
+pub fn drive_space(path: &Path) -> Option<(u64, u64)> {
     use std::os::windows::ffi::OsStrExt;
     use windows::{Win32::Storage::FileSystem::GetDiskFreeSpaceExW, core::PCWSTR};
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
@@ -335,7 +336,7 @@ fn drive_space(path: &Path) -> Option<(u64, u64)> {
 }
 
 #[cfg(not(windows))]
-fn drive_space(_path: &Path) -> Option<(u64, u64)> {
+pub fn drive_space(_path: &Path) -> Option<(u64, u64)> {
     None
 }
 

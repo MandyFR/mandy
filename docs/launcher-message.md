@@ -7,6 +7,9 @@ every six hours while it stays open: the first of these addresses that gives it.
 2. `https://raw.githubusercontent.com/MandyFR/mandy/news/launcher-message.json`
 3. the other places of the address book, if there are any ([where-is-mandy.md](where-is-mandy.md))
 
+From 2.2.1 on it can have a name of its own at each place, and be scrambled
+([where-is-mandy.md](where-is-mandy.md#a-name-of-its-own-at-each-place)); where there is none, the launcher asks for this one.
+
 The file is on a branch of its own, `news`, so a message is not a commit of the code. **The branch lives on the forge**
 (`git.getmandy.ch`), whose mirror copies it to GitHub, where the launcher looks when the forge does not answer or has no
 file. The mirror deletes every branch of GitHub that the forge does not have, so a `news` made or changed on GitHub alone

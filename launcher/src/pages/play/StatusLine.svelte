@@ -52,8 +52,9 @@
   /** The launcher cannot tell whether PLAY compiles first: the reason is neutral (a grey dot, not the pink one). */
   const neutral = $derived(screen === 'may-compile')
   /**
-   * PC SETUP's problems, where PLAY is offered as is (ready, update ready, after a failure): how many and which. The
-   * first-start, new-driver and may-compile screens keep their reason, which says what PLAY may do first.
+   * PC SETUP's problems, where PLAY is offered as is (ready, update ready, after a failure): which one, or how many when
+   * the line has no room for their names (they are in the title). The first-start, new-driver and may-compile screens keep
+   * their reason, which says what PLAY may do first.
    */
   const issue = $derived(
     (screen === 'ready' || screen === 'update-ready' || screen === 'failed') && problems.length > 0
@@ -79,8 +80,8 @@
   </div>
 {:else if issue}
   <div class="pre" data-testid="status-line">
-    <!-- A long list is cut at the edge of the line; the whole of it stays in the title. -->
-    <span class="st issue"><span class="txt" title={issue}>{issue}</span></span>
+    <!-- A long name is cut at the edge of the line; the whole of it stays in the title. -->
+    <span class="st issue"><span class="txt" title={problems.join(', ')}>{issue}</span></span>
     <Lnk onclick={onsetup}>{t('nav.setup')}</Lnk>
   </div>
 {/if}

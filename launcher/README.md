@@ -25,7 +25,9 @@ generation during benchmarks. The history and notes are stored locally.
   that counts its games. `"draft": true` marks a text that still has to be read over: take it out once it was.
 - **A message to every player**, without a release: [docs/launcher-message.md](../docs/launcher-message.md).
 - **How many people play.** While a game runs the launcher tells the team's relay its version, every ten minutes, unless
-  the player turned _Count my games_ off (SETTINGS › Launcher). `src-tauri/src/live_count.rs` has what is sent,
+  the player turned _Count my games_ off (SETTINGS › Launcher). PLAY asks the same relay how many are in game now, every
+  five minutes at most while it is in view, and shows it under the headline; without that switch nothing is asked or
+  shown. `src-tauri/src/live_count.rs` has what is sent,
   [tools/live-count](../tools/live-count/README.md) the relay. A launcher that runs from where cargo built it, the
   preview (`pnpm dev:mock`) and the tests send nothing.
 
@@ -33,8 +35,9 @@ generation during benchmarks. The history and notes are stored locally.
 
 After a crash, _Send the report_ in its notice, or _Report a bug_ on PC SETUP: a window with two optional fields, the
 text that would leave, and _Send_. Nothing leaves without that press. `src-tauri/src/report.rs` makes it: the version,
-which bug it is (a module and an offset, or a panic without what changes from one PC to the next), the PC, and the end
-of the last game's log, within the relay's limits. `src-tauri/src/scrub.rs` first takes out what names the player and
+which bug it is (a module and an offset, or a panic without what changes from one PC to the next), the PC, and the last
+game's log within the relay's limits: its beginning (settings, card, memory) and its end, without the middle, a line said
+over and over being said once and counted (`report_log.rs`). `src-tauri/src/scrub.rs` first takes out what names the player and
 what belongs to the game; each rule has a test there, and **a new line of the game's log that names a player, a folder
 or an address needs one**. To read what a log becomes, from `src-tauri`:
 

@@ -1842,6 +1842,47 @@ describe('search', () => {
     expect(screen.getByText('Theme', { selector: 'b' })).toBeInTheDocument()
   })
 
+  describe('the controls, which are in the game', () => {
+    const WHERE = 'Controls, keys and button icons are in the game: press F1, then Controls or Keys'
+    const panel = () => within(screen.getByTestId('settings-panel'))
+
+    test('are said beside the tabs, whichever is open', async () => {
+      await open()
+      expect(screen.getByTestId('controls-hint')).toHaveTextContent(WHERE)
+      await goTab(/^Launcher/)
+      expect(screen.getByTestId('controls-hint')).toHaveTextContent(WHERE)
+      expect(panel().queryByText(WHERE)).not.toBeInTheDocument()
+    })
+
+    test.each(['controls', 'keyboard', 'mouse', 'PlayStation', 'icons', 'sensitivity', 'bindings'])(
+      'are the answer to a search for "%s"',
+      async (word) => {
+        await open()
+        await userEvent.setup().type(screen.getByRole('searchbox', { name: 'Search settings' }), word)
+        expect(panel().getByRole('heading', { name: 'Controls' })).toBeInTheDocument()
+        expect(panel().getByText(WHERE)).toBeInTheDocument()
+        expect(screen.queryByText(/No setting matches/)).not.toBeInTheDocument()
+      },
+    )
+
+    test('are found in the language of the window and in English, and not by any other search', async () => {
+      await open()
+      const user = userEvent.setup()
+      stores.settings.setLanguage('fr')
+      const box = await screen.findByRole('searchbox', { name: 'Rechercher un réglage' })
+      for (const [word, found] of [
+        ['manette', true],
+        ['icones', true],
+        ['keyboard', true],
+        ['netteté', false],
+      ] as const) {
+        await user.clear(box)
+        await user.type(box, word)
+        expect(panel().queryByText(/appuie sur F1, puis Commandes ou Touches/) !== null, word).toBe(found)
+      }
+    })
+  })
+
   test('finds DLSS 5, which is no row of the layout', async () => {
     await open({ gpu: 'NVIDIA GeForce RTX 5080' })
     await userEvent.setup().type(screen.getByRole('searchbox', { name: 'Search settings' }), 'neural')

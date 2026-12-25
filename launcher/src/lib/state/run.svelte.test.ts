@@ -8,7 +8,10 @@ import type { Notify, StoreNotice } from './notify'
 import CrashNotice from '../../pages/play/CrashNotice.svelte'
 import { RunStore } from './run.svelte'
 
-const CONFIG = { language: 'en', paths: { leonidaExe: 'C:\\Mandy\\bin\\leonida.exe' } } as unknown as Config
+const CONFIG = {
+  language: 'en',
+  paths: { gameDir: 'D:\\Copy', leonidaExe: 'C:\\Mandy\\bin\\leonida.exe' },
+} as unknown as Config
 
 function status(patch: Partial<ProcessStatus>): ProcessStatus {
   return {
@@ -35,6 +38,8 @@ function setup(
     startCheck?: () => Promise<StartCheck>
     usesPackage?: (id: string) => boolean
     withdraw?: (key: string) => void
+    openSetup?: () => void
+    chooseGame?: () => Promise<boolean>
   } = {},
 ) {
   const statusHandlers: ((s: ProcessStatus) => void)[] = []
@@ -69,6 +74,8 @@ function setup(
     startCheck: over.startCheck,
     usesPackage: over.usesPackage,
     withdraw: over.withdraw,
+    openSetup: over.openSetup,
+    chooseGame: over.chooseGame,
     onEnded,
   })
   return {
@@ -772,14 +779,93 @@ describe('a shader preparation that left the pipeline list unmade', () => {
 })
 
 describe('a question before a start', () => {
-  const LACKS: StartCheck = { missing: ['audio.rpf'], missingCount: 1, room: null, gone: [] }
+  const CLEAR: StartCheck = {
+    missing: [],
+    missingCount: 0,
+    archives: 79,
+    notTheGame: false,
+    room: null,
+    memory: null,
+    gone: [],
+  }
+  const LACKS: StartCheck = { ...CLEAR, missing: ['audio.rpf'], missingCount: 1 }
 
-  function asking(check: () => Promise<StartCheck>) {
+  function asking(check: () => Promise<StartCheck>, chooseGame?: () => Promise<boolean>) {
     const notices: StoreNotice[] = []
     const withdraw = vi.fn()
-    const s = inRoot(() => setup({ startCheck: check, notify: (notice) => notices.push(notice), withdraw }))
-    return { ...s, notices, withdraw }
+    const openSetup = vi.fn()
+    const notify = (notice: StoreNotice) => void notices.push(notice)
+    const s = inRoot(() => setup({ startCheck: check, notify, withdraw, openSetup, chooseGame }))
+    return { ...s, notices, withdraw, openSetup }
   }
+
+  test('a folder without the game starts nothing until another one is picked', async () => {
+    const none: StartCheck = { ...LACKS, missingCount: 79, notTheGame: true }
+    const answers = [none, none, CLEAR]
+    const picks = [false, true]
+    const chooseGame = vi.fn(() => Promise.resolve(picks.shift() ?? false))
+    const s = asking(() => Promise.resolve(answers.shift() ?? CLEAR), chooseGame)
+    await s.store.play()
+    const [notice] = s.notices
+    expect(notice).toMatchObject({ tone: 'error', title: 'This is not the whole game', key: 'run.start_question' })
+    expect(notice?.actions?.map((a) => a.label)).toEqual(['Choose folder'])
+    expect(s.store.state).toEqual({ kind: 'ready' })
+    // The picker closed without a folder: nothing changes.
+    notice?.actions?.[0]?.onclick()
+    await vi.waitFor(() => expect(chooseGame).toHaveBeenCalledTimes(1))
+    expect(answers).toHaveLength(2)
+    // PLAY again says it again, then the right folder is picked: the game starts from there.
+    await s.store.play()
+    expect(s.notices).toHaveLength(2)
+    expect(s.startProcess).not.toHaveBeenCalled()
+    s.notices[1]?.actions?.[0]?.onclick()
+    await vi.waitFor(() => expect(s.startProcess).toHaveBeenCalledWith(CONFIG, 'play', false))
+  })
+
+  describe('about the memory', () => {
+    const GB = 1024 ** 3
+    const short = (has: number): StartCheck => ({
+      ...CLEAR,
+      memory: { why: 'setting', has: has * GB, needed: 39 * GB, drive: 'C:' },
+    })
+    afterEach(() => localStorage.clear())
+
+    test('leads to PC Setup, which starts nothing', async () => {
+      const s = asking(() => Promise.resolve(short(36)))
+      await s.store.play()
+      expect(s.notices[0]?.actions?.map((a) => a.label)).toEqual(['Open PC Setup', 'Start anyway'])
+      s.notices[0]?.actions?.[0]?.onclick()
+      expect(s.openSetup).toHaveBeenCalledTimes(1)
+      expect(s.withdraw).toHaveBeenLastCalledWith('run.start_question')
+      expect(s.startProcess).not.toHaveBeenCalled()
+      // Nothing was put right: the next PLAY asks again.
+      await s.store.play()
+      expect(s.notices).toHaveLength(2)
+    })
+
+    test('once refused, is not asked again at the next openings, until there is less of it', async () => {
+      const first = asking(() => Promise.resolve(short(36)))
+      await first.store.play()
+      first.notices[0]?.actions?.[1]?.onclick()
+      await vi.waitFor(() => expect(first.startProcess).toHaveBeenCalledTimes(1))
+
+      const next = asking(() => Promise.resolve(short(36)))
+      await next.store.play()
+      expect(next.startProcess).toHaveBeenCalledTimes(1)
+      expect(next.notices).toEqual([])
+
+      const less = asking(() => Promise.resolve(short(20)))
+      await less.store.play()
+      expect(less.startProcess).not.toHaveBeenCalled()
+      expect(less.notices).toHaveLength(1)
+    })
+
+    test('does not hold a preparation of the shaders alone', async () => {
+      const s = asking(() => Promise.resolve(short(36)))
+      await s.store.prepare()
+      expect(s.startProcess).toHaveBeenCalledWith(CONFIG, 'shaders', false)
+    })
+  })
 
   test('holds the start until the player says to start anyway, then asks no more about the same thing', async () => {
     let lacks = LACKS
@@ -804,7 +890,7 @@ describe('a question before a start', () => {
     expect(s.startProcess).toHaveBeenCalledTimes(2)
     // One more is.
     s.emit({ active: false })
-    lacks = { missing: ['audio.rpf', 'levels.rpf'], missingCount: 2, room: null, gone: [] }
+    lacks = { ...CLEAR, missing: ['audio.rpf', 'levels.rpf'], missingCount: 2 }
     await s.store.play()
     expect(s.startProcess).toHaveBeenCalledTimes(2)
     expect(s.notices).toHaveLength(2)
@@ -825,7 +911,7 @@ describe('a question before a start', () => {
     ]
     const s = inRoot(() =>
       setup({
-        startCheck: () => Promise.resolve({ missing: [], missingCount: 0, room: null, gone }),
+        startCheck: () => Promise.resolve({ ...CLEAR, gone }),
         usesPackage: (id) => id === 'dlss',
         notify: (notice) => notices.push(notice),
       }),

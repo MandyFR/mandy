@@ -23,19 +23,19 @@
   <div class="txt">
     <b>{title}</b>
     {#if body}<p>{body}</p>{/if}
-    {#if actions.length > 0}
-      <div class="acts">
-        <!-- Keyed by position: two actions may share a label (a block keyed by label throws on duplicates). -->
-        {#each actions as action, i (i)}
-          <Button variant="ghost" small onclick={action.onclick}>{action.label}</Button>
-        {/each}
-      </div>
-    {/if}
   </div>
   {#if ondismiss}
     <button type="button" class="x" aria-label={t('ui.notice.dismiss')} onclick={ondismiss}>
       <svg viewBox="0 0 11 11" aria-hidden="true"><path d="M1 1l9 9M10 1l-9 9" /></svg>
     </button>
+  {/if}
+  {#if actions.length > 0}
+    <div class="acts">
+      <!-- Keyed by position: two actions may share a label (a block keyed by label throws on duplicates). -->
+      {#each actions as action, i (i)}
+        <Button variant="ghost" small onclick={action.onclick}>{action.label}</Button>
+      {/each}
+    </div>
   {/if}
 </div>
 
@@ -95,11 +95,13 @@
     font-size: var(--fs-control);
     color: var(--mute);
   }
+  /* On a row of their own, up to the edge under the cross: three of them fit. */
   .acts {
+    grid-column: 2 / -1;
     display: flex;
     flex-wrap: wrap;
     gap: 8px;
-    margin-top: 10px;
+    margin-top: 6px;
   }
   .x {
     width: 28px;
