@@ -14,7 +14,7 @@ const ENV = {
 }
 const START = Date.UTC(2026, 11, 22, 11, 0, 0)
 
-function relay(env = ENV) {
+function relay(env = ENV, seed) {
   const db = new DatabaseSync(':memory:')
   let alarm = null
   const storage = {
@@ -66,7 +66,9 @@ function relay(env = ENV) {
       )
       return { status: response.status, body: response.status === 200 ? await response.json() : null }
     },
+    rows: (query, ...values) => db.prepare(query).all(...values).map(row => ({ ...row })),
   }
+  if (seed) seed(db)
   box.sleep()
   return box
 }
@@ -103,6 +105,73 @@ test('a player counts once a day and plays while messages come', async () => {
   assert.equal(box.sent[0].method, 'PATCH')
   assert.equal(box.sent[0].headers.authorization, 'Bot secret-token')
   assert.deepEqual(JSON.parse(box.sent[0].body), { name: 'Playing now: 1' })
+})
+
+test('Playing now is a rolling ten-minute window, to the millisecond', async () => {
+  const box = relay()
+  const at = START + 10 * 60_000 + 20_123
+  box.at = at - 10 * 60_000
+  await box.play('2.2.0', null, '192.0.2.1')
+  box.at = at - 10 * 60_000 + 1
+  await box.play('2.2.0', null, '192.0.2.2')
+  box.at = at
+  assert.deepEqual(await box.ring(), [])
+  assert.equal(box.shown[1], 'Playing now: 1')
+})
+
+test('late heartbeats are counted at every ten-minute alarm', async () => {
+  const box = relay()
+  const a = '192.0.2.1'
+  const b = '192.0.2.2'
+  await box.play('2.2.0', null, a)
+  box.at = START + 20_000
+  await box.ring()
+  box.at = START + 30_000
+  await box.play('2.2.0', '2026-12-22', b)
+  box.at = START + 10 * 60_000
+  await box.play('2.2.0', '2026-12-22', a)
+  box.at = START + 10 * 60_000 + 20_000
+  await box.ring()
+  assert.equal(box.shown[1], 'Playing now: 2')
+  assert.equal(box.alarmAt(), box.at + 10 * 60_000)
+  box.at = START + 10 * 60_000 + 30_000
+  await box.play('2.2.0', '2026-12-22', b)
+  box.at = START + 20 * 60_000
+  await box.play('2.2.0', '2026-12-22', a)
+  box.at = START + 20 * 60_000 + 20_000
+  await box.ring()
+  assert.equal(box.shown[1], 'Playing now: 2')
+  assert.equal(box.alarmAt(), box.at + 10 * 60_000)
+})
+
+test('the alarm deletes only plays at or before the rolling cutoff', async () => {
+  const box = relay()
+  await box.play('2.2.0', null, '192.0.2.1')
+  box.at = START + 1000
+  await box.play('2.2.0', null, '192.0.2.2')
+  box.at = START + 10 * 60_000
+  await box.ring()
+  assert.equal(box.shown[1], 'Playing now: 1')
+  assert.deepEqual(box.rows('SELECT played_at, plays FROM plays'), [{ played_at: START + 1000, plays: 1 }])
+  box.at += 1000
+  await box.counts.alarm()
+  assert.equal(box.shown[1], 'Playing now: 0')
+  assert.deepEqual(box.rows('SELECT played_at, plays FROM plays'), [])
+})
+
+test('legacy minute aggregates are left alone and no longer counted', async () => {
+  const minute = Math.floor((START + 30_000) / 60_000)
+  const box = relay(ENV, db => {
+    db.exec('CREATE TABLE minutes (minute INTEGER PRIMARY KEY, plays INTEGER NOT NULL)')
+    db.prepare('INSERT INTO minutes VALUES (?, ?)').run(minute, 2)
+  })
+  box.at = START + 30_000
+  await box.play('2.2.0', null, '192.0.2.1')
+  box.at = START + 10 * 60_000 + 20_000
+  assert.deepEqual(await box.ring(), [])
+  assert.equal(box.shown[1], 'Playing now: 1')
+  assert.deepEqual(box.rows('SELECT minute, plays FROM minutes'), [{ minute, plays: 2 }])
+  assert.deepEqual(box.rows('SELECT played_at, plays FROM plays'), [{ played_at: START + 30_000, plays: 1 }])
 })
 
 test('the counts and the names outlive the object, which rests on 0', async () => {

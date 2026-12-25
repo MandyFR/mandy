@@ -24,8 +24,8 @@ When a game starts, and every ten minutes while it runs, `POST /v1/play` with
 - `last`: the last day this relay counted this launcher under, as it answered then. Left out the first time.
 
 The answer, `{ "day": "2026-12-22" }`, is the day it is counted under now, which the launcher keeps for next time. That
-is all: no name, no number for the player or the installation, no hardware. "Now" is the messages of the last ten
-minutes; a day's players are the messages whose `last` is another day.
+is all: no name, no number for the player or the installation, no hardware. "Now" is the messages strictly newer
+than ten minutes ago; a day's players are the messages whose `last` is another day.
 
 The sender's address reaches Cloudflare as with any web request. The relay holds it in memory for at most ten minutes to
 refuse floods, writes it nowhere and has request logs off. A launcher whose player turned the count off sends nothing.

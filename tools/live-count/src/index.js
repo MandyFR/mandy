@@ -82,7 +82,9 @@ export class Counts {
     this.now = () => Date.now()
     this.send = (url, init) => fetch(url, init)
     this.senders = { since: 0, all: 0, by: new Map() }
-    this.sql.exec('CREATE TABLE IF NOT EXISTS minutes (minute INTEGER PRIMARY KEY, plays INTEGER NOT NULL)')
+    // Keep each play at the millisecond it arrived. The old `minutes` table is left untouched on deployed objects:
+    // its per-minute totals cannot be split back into plays, and it is no longer read or written.
+    this.sql.exec('CREATE TABLE IF NOT EXISTS plays (played_at INTEGER PRIMARY KEY, plays INTEGER NOT NULL)')
     this.sql.exec(
       'CREATE TABLE IF NOT EXISTS days (day TEXT, version TEXT, players INTEGER NOT NULL, PRIMARY KEY (day, version)) WITHOUT ROWID',
     )
@@ -129,8 +131,8 @@ export class Counts {
     if (!this.allowed(from, at)) return answer(429)
     const day = dayOf(at, this.zone)
     this.sql.exec(
-      'INSERT INTO minutes VALUES (?, 1) ON CONFLICT (minute) DO UPDATE SET plays = plays + 1',
-      Math.floor(at / 60_000),
+      'INSERT INTO plays VALUES (?, 1) ON CONFLICT (played_at) DO UPDATE SET plays = plays + 1',
+      at,
     )
     if (last !== day) this.countPlayer(day, version)
     if ((await this.storage.getAlarm()) === null) await this.storage.setAlarm(at + FIRST_REFRESH_MS)
@@ -149,9 +151,9 @@ export class Counts {
   }
 
   numbers(at) {
-    const since = Math.floor(at / 60_000) - EVERY
+    const since = at - EVERY * 60_000
     return {
-      playing: this.sql.exec('SELECT SUM(plays) AS n FROM minutes WHERE minute > ?', since).toArray()[0].n ?? 0,
+      playing: this.sql.exec('SELECT SUM(plays) AS n FROM plays WHERE played_at > ?', since).toArray()[0].n ?? 0,
       versions: this.sql
         .exec('SELECT version, players FROM days WHERE day = ? ORDER BY players DESC, version DESC', dayOf(at, this.zone))
         .toArray(),
@@ -161,7 +163,7 @@ export class Counts {
   async alarm() {
     const at = this.now()
     const numbers = this.numbers(at)
-    this.sql.exec('DELETE FROM minutes WHERE minute <= ?', Math.floor(at / 60_000) - EVERY)
+    this.sql.exec('DELETE FROM plays WHERE played_at <= ?', at - EVERY * 60_000)
     this.sql.exec('DELETE FROM days WHERE day < ?', dayOf(at - KEPT_DAYS * 86_400_000, this.zone))
     let wait = REFRESH_MS
     let shown = false
