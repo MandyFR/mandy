@@ -223,6 +223,7 @@ pub fn run(
     crate::jobpool::install(&hash, image.base());
     crate::pool_take::install(&hash, image.base());
     crate::draw_records::install(&hash, image.base());
+    crate::constant_room::install(&hash, image.base());
     crate::child_guard::install(&hash, image.base());
     crate::record_sets::install(&hash, image.base());
     crate::water_order::install(&hash, image.base());
