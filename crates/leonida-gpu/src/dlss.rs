@@ -2528,6 +2528,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     }
     let Some(ngx) = NGX.get() else { return FFX_ERROR };
     let dispatch = ctx.dispatches.fetch_add(1, Relaxed).wrapping_add(1);
+    // What ray reconstruction is given is noted as the title's lists are recorded, by the number of the upscale they come
+    // ahead of. Lists another thread still records (`LEONIDA_LISTS_NOTED`) are recorded before that number goes on.
+    if crate::rr::wanted() {
+        crate::list::notes::before_an_end();
+    }
     let upscale_no = crate::rr::begin_upscale();
     if reset {
         crate::rr::hit::cut(upscale_no);
