@@ -32,6 +32,7 @@ mod instance_list;
 mod jobpool;
 mod join_wake;
 mod known_build;
+mod late_unsubscribe;
 #[cfg(test)]
 mod launcher_contract;
 mod mips;
