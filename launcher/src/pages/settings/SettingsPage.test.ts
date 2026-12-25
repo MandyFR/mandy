@@ -1186,6 +1186,7 @@ describe('the count of the games', () => {
     fireEvent.pointerDown(rowOf('Count me as a player'))
     flushSync()
     expect(screen.getByTestId('help-card')).toHaveTextContent('No name, nothing about your PC')
+    expect(screen.getByTestId('help-card')).toHaveTextContent('counted once, anonymously, then nothing more is sent')
     await userEvent.setup().click(toggle)
     expect(toggle).not.toBeChecked()
     await stores.settings.flush()

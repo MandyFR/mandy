@@ -1,5 +1,5 @@
 {
-  "count.said.body": "Mandy muestra cuánta gente está jugando, y tú también cuentas. Es anónimo: ni nombre, ni nada sobre tu PC",
+  "count.said.body": "Mandy muestra cuánta gente está jugando, y tú también cuentas. Es anónimo: ni nombre, ni nada sobre tu PC. Si dices que no, eso se cuenta una sola vez, de forma anónima, y después no se envía nada más",
   "count.said.no": "No contarme",
   "count.said.ok": "OK",
   "count.said.title": "¿Cuánta gente está jugando?",
@@ -1570,7 +1570,7 @@
   "settings.help.render_size": "Tamaño calculado",
   "settings.help.reset": "Volver al valor por defecto",
   "settings.image.mode": "Modo de upscaling",
-  "settings.launcher.countPlays.hint": "Envía solo la versión de Mandy y el día mientras juegas, y la página Jugar muestra cuánta gente está jugando. Ningún nombre, nada sobre tu PC",
+  "settings.launcher.countPlays.hint": "Envía solo la versión de Mandy y el día mientras juegas, y la página Jugar muestra cuánta gente está jugando. Ningún nombre, nada sobre tu PC. Si lo desactivas, eso se cuenta una sola vez, de forma anónima, y después no se envía nada más",
   "settings.launcher.countPlays.label": "Contarme entre los jugadores",
   "settings.launcher.givenZip.button": "Elegir un zip…",
   "settings.launcher.givenZip.hint": "Un zip de Mandy que te han dado. También puedes soltarlo en esta ventana.",

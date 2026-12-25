@@ -171,7 +171,11 @@ fn save_config(state: State<'_, Launcher>, mut config: Config) -> Reply<()> {
     if let Some(saved) = Config::saved_in(&state.base) {
         config.keep_folders(&saved);
     }
-    reply(config.save(&state.base))
+    let counted = live_count::wanted(&state.base);
+    reply(config.save(&state.base))?;
+    // Whichever way the window turned it off or on: its notice, or the switch in SETTINGS.
+    live_count::chosen(&state.base, counted, config.count_plays);
+    Ok(())
 }
 
 #[tauri::command]
@@ -1310,6 +1314,7 @@ fn main() {
             start_error::speak(&base);
             let core_exe = Config::saved_in(&base).map(|config| config.paths.leonida_exe).unwrap_or_default();
             updater::clean_up_after_update(&core_exe);
+            live_count::catch_up(&base);
             let webview_data = base.join("webview");
             fs::create_dir_all(&webview_data)?;
             app.manage(Launcher {
