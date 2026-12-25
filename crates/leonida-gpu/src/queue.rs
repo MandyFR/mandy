@@ -815,6 +815,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         // write-lock closes count as the submitters' (`crate::submitpath`).
         crate::submitpath::title_submits(presented());
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
+        crate::list::notes::done_all(lists);
         #[cfg(feature = "diagnostics")]
         crate::passes::submitted(
             this as usize,
