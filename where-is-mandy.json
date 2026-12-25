@@ -1,12 +1,12 @@
 {
-  "seq": 1,
-  "version": "2.2.0",
-  "size": 47440556,
-  "sha256": "a7b8a80d3343e8710ac26f71f8108cf5fa04c019a349bddb4bd1705a973f8148",
+  "seq": 2,
+  "version": "2.2.1",
+  "size": 51747325,
+  "sha256": "eee33be65a8a3b085af9933c18b0271c1648a992624edc19929419bbd94ffa3c",
   "hosts": [
-    "https://git.getmandy.ch/Mandy/Mandy/releases/download/v2.2.0/mandy-win64.zip",
-    "https://github.com/MandyFR/mandy/releases/download/v2.2.0/mandy-win64.zip",
-    "https://git.gtahub.st/Mandy/Mandy/releases/download/v2.2.0/mandy-win64.zip"
+    "https://git.getmandy.ch/Mandy/Mandy/releases/download/v2.2.1/mandy-win64.zip",
+    "https://github.com/MandyFR/mandy/releases/download/v2.2.1/mandy-win64.zip",
+    "https://git.gtahub.st/Mandy/Mandy/releases/download/v2.2.1/mandy-win64.zip"
   ],
   "books": [],
   "gone": []
