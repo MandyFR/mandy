@@ -380,10 +380,16 @@ impl Outcome {
 }
 
 /// Whether the Controls values to import wait for the next start: keyboard
-/// driving is read once at the title's start (`running`: what the title runs
-/// with), and the vehicle camera's auto-center only without its hook.
-fn controls_need_restart(c: &ControlsImport, running_keyboard_driving: bool, auto_center_now: AutoCenterMode, hook_active: bool) -> bool {
-    c.keyboard_driving.is_some_and(|v| v != running_keyboard_driving)
+/// driving where it is read once at the title's start (`running`: what the title
+/// runs with; none where a change is taken in play), and the vehicle camera's
+/// auto-center only without its hook.
+fn controls_need_restart(
+    c: &ControlsImport,
+    running_keyboard_driving: Option<bool>,
+    auto_center_now: AutoCenterMode,
+    hook_active: bool,
+) -> bool {
+    running_keyboard_driving.is_some_and(|running| c.keyboard_driving.is_some_and(|v| v != running))
         || (!hook_active && c.vehicle_auto_center.is_some_and(|m| m != auto_center_now))
 }
 
@@ -445,7 +451,7 @@ pub(super) fn apply(s: &mut State, mut plan: Plan) -> Outcome {
     // Read before the import changes them: what runs now against what is asked.
     let controls_restart = controls_need_restart(
         &controls,
-        crate::vehicle::keyboard_driving(),
+        (!crate::vehicle::keyboard_driving_follows()).then(crate::vehicle::keyboard_driving),
         mouse::vehicle_auto_center_mode(),
         crate::vehicle::auto_center_hook_active(),
     );
@@ -974,14 +980,18 @@ mod tests {
         let none = ControlsImport::default();
         let drive = |on| ControlsImport { keyboard_driving: Some(on), ..Default::default() };
         let center = |m| ControlsImport { vehicle_auto_center: Some(m), ..Default::default() };
-        assert!(!controls_need_restart(&none, false, AutoCenterMode::Auto, false));
-        assert!(controls_need_restart(&drive(true), false, AutoCenterMode::Auto, true));
-        assert!(controls_need_restart(&drive(false), true, AutoCenterMode::Auto, true));
-        assert!(!controls_need_restart(&drive(true), true, AutoCenterMode::Auto, true), "as it runs");
+        let (on, off) = (Some(true), Some(false));
+        assert!(!controls_need_restart(&none, off, AutoCenterMode::Auto, false));
+        assert!(controls_need_restart(&drive(true), off, AutoCenterMode::Auto, true));
+        assert!(controls_need_restart(&drive(false), on, AutoCenterMode::Auto, true));
+        assert!(!controls_need_restart(&drive(true), on, AutoCenterMode::Auto, true), "as it runs");
+        for to in [false, true] {
+            assert!(!controls_need_restart(&drive(to), None, AutoCenterMode::Auto, true), "taken in play");
+        }
         // The auto-center is live with its hook, a restart without it.
-        assert!(!controls_need_restart(&center(AutoCenterMode::Off), false, AutoCenterMode::Auto, true));
-        assert!(controls_need_restart(&center(AutoCenterMode::Off), false, AutoCenterMode::Auto, false));
-        assert!(!controls_need_restart(&center(AutoCenterMode::Auto), false, AutoCenterMode::Auto, false));
+        assert!(!controls_need_restart(&center(AutoCenterMode::Off), off, AutoCenterMode::Auto, true));
+        assert!(controls_need_restart(&center(AutoCenterMode::Off), off, AutoCenterMode::Auto, false));
+        assert!(!controls_need_restart(&center(AutoCenterMode::Auto), off, AutoCenterMode::Auto, false));
     }
 
     #[test]

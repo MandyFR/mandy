@@ -40,30 +40,49 @@ pub enum ControlsMode {
     Pad,
 }
 
+/// The variable of "What you play with" in F1.
+const CONTROLS_VAR: &str = "LEONIDA_CONTROLS";
+
+/// `LEONIDA_CONTROLS`, as F1 has it now (`leonida_core::live`).
 pub fn controls_mode() -> ControlsMode {
-    static MODE: OnceLock<ControlsMode> = OnceLock::new();
-    *MODE.get_or_init(|| {
-        let v = std::env::var("LEONIDA_CONTROLS")
-            .or_else(|_| std::env::var("DARNER_CONTROLS"))
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase();
-        match v.as_str() {
-            "mnk" | "kbm" | "kb" | "mouse" | "keyboard" => ControlsMode::Mnk,
-            "pad" | "controller" | "gamepad" => ControlsMode::Pad,
-            _ => ControlsMode::Auto,
-        }
-    })
+    static MODE: leonida_core::live::Live = leonida_core::live::Live::new(|| {
+        let said = std::env::var(CONTROLS_VAR).or_else(|_| std::env::var("DARNER_CONTROLS"));
+        controls_mode_of(said.ok().as_deref()) as u32
+    });
+    match MODE.get() {
+        m if m == ControlsMode::Mnk as u32 => ControlsMode::Mnk,
+        m if m == ControlsMode::Pad as u32 => ControlsMode::Pad,
+        _ => ControlsMode::Auto,
+    }
 }
 
-pub fn mnk_enabled() -> bool {
-    if controls_mode() == ControlsMode::Pad {
-        return false;
+/// [`controls_mode`] for the variable's text.
+fn controls_mode_of(said: Option<&str>) -> ControlsMode {
+    match said.unwrap_or_default().trim().to_ascii_lowercase().as_str() {
+        "mnk" | "kbm" | "kb" | "mouse" | "keyboard" => ControlsMode::Mnk,
+        "pad" | "controller" | "gamepad" => ControlsMode::Pad,
+        _ => ControlsMode::Auto,
     }
+}
+
+/// Whether the mouse and the keyboard play now.
+pub fn mnk_enabled() -> bool {
     if !STORE_INIT.load(Ordering::Acquire) {
         let _ = store();
     }
-    MNK_LIVE_ENABLED.load(Ordering::Relaxed)
+    plays_with_mouse(controls_mode(), MNK_LIVE_ENABLED.load(Ordering::Relaxed))
+}
+
+/// [`mnk_enabled`] under F1's `mode`, with `switch` the `enabled` of `controls.ini`: a gamepad alone keeps them out
+/// whatever it says. Asked at each use, for F1 changes the mode in play.
+fn plays_with_mouse(mode: ControlsMode, switch: bool) -> bool {
+    mode != ControlsMode::Pad && switch
+}
+
+/// Whether the mouse and the keyboard play in this run, or may be let in by F1 while the title runs: what they need of
+/// the title is put in its code before it runs, and stands by until then.
+pub fn mnk_may_play() -> bool {
+    mnk_enabled() || crate::settings::follows(CONTROLS_VAR)
 }
 
 static RAW_DX: AtomicI32 = AtomicI32::new(0);
@@ -1357,7 +1376,8 @@ fn store() -> &'static Mutex<LiveStore> {
             .ok()
             .and_then(|v| AutoCenterMode::parse(&v))
             .unwrap_or_default();
-        let mut enabled = controls_mode() != ControlsMode::Pad;
+        // (Under a gamepad alone too, which goes over it: [`plays_with_mouse`].)
+        let mut enabled = true;
 
         let mut custom: HashMap<String, String> = HashMap::new();
         let mut raw_text = String::new();
@@ -1422,7 +1442,7 @@ fn store() -> &'static Mutex<LiveStore> {
         {
             auto_center = mode;
         }
-        if controls_mode() == ControlsMode::Auto
+        if controls_mode() != ControlsMode::Mnk
             && let Some(v) = custom.get("enabled")
         {
             enabled = !(v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off"));
@@ -1643,7 +1663,7 @@ pub(crate) fn live_enabled() -> bool {
 /// Mouse & keyboard let in again after a `controls.ini` that turned them off.
 pub(crate) fn enable() -> Result<PathBuf, String> {
     mutate_and_save(|s| {
-        s.enabled = controls_mode() != ControlsMode::Pad;
+        s.enabled = true;
         s.entries.insert("enabled".to_owned(), "1".to_owned());
         s.raw_text = upsert_ini_key(&s.raw_text, "enabled", &[], "1");
     })
@@ -2330,7 +2350,7 @@ pub(crate) fn reset_defaults() -> Result<PathBuf, String> {
         s.invert_y = false;
         s.wheel_invert = false;
         s.vehicle_auto_center = AutoCenterMode::default();
-        s.enabled = controls_mode() != ControlsMode::Pad;
+        s.enabled = true;
         apply_profile_to(&mut s.raw_text, &mut s.entries, Profile::Classic);
         s.profile = Profile::Classic;
     })
@@ -5744,6 +5764,25 @@ pub(crate) mod tests {
         raw_dx: i32,
         raw_dy: i32,
         wheel_accum: i32,
+    }
+
+    /// F1's "What you play with" decides over the switch of `controls.ini` at each use: a gamepad alone keeps the mouse
+    /// and the keyboard out, and they are back as they were with another choice.
+    #[test]
+    fn what_you_play_with_is_asked_at_each_use() {
+        for (said, mode) in [
+            (None, ControlsMode::Auto),
+            (Some("auto"), ControlsMode::Auto),
+            (Some(" MNK "), ControlsMode::Mnk),
+            (Some("keyboard"), ControlsMode::Mnk),
+            (Some("pad"), ControlsMode::Pad),
+            (Some("Controller"), ControlsMode::Pad),
+        ] {
+            assert!(controls_mode_of(said) == mode, "{said:?}");
+            for switch in [false, true] {
+                assert_eq!(plays_with_mouse(mode, switch), switch && mode != ControlsMode::Pad, "{said:?} {switch}");
+            }
+        }
     }
 
     #[cfg(windows)]

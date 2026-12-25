@@ -128,6 +128,11 @@ fn choice_code(style: Option<Style>) -> u8 {
     }
 }
 
+/// Whether the hook is in: the pictures follow what [`Pick`] gives.
+pub fn placed() -> bool {
+    CHOICE.get().is_some()
+}
+
 /// Logs what the title loads the icon movie with, when it changed.
 fn log_choice(style: Option<Style>) {
     if LOGGED.swap(choice_code(style), Ordering::Relaxed) == choice_code(style) {

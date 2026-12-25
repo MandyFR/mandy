@@ -142,38 +142,34 @@ pub fn run(
     //   LEONIDA_PROMPTS=playstation|ps|dualsense: force PlayStation prompts
     //   LEONIDA_PROMPTS=keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
     //   LEONIDA_PROMPTS=xbox: keep stock Xbox prompts
+    // F1 changes both variables in play: the hook is placed with every look then, and each load of the pictures, and
+    // each one on the screen, asks which it is now.
     {
         use leonida_game::prompts::{self, Style};
-        use leonida_hle::modules::gameinput::{self, LastInput};
-        let plan = prompt_plan(
-            prompts_asked(std::env::var_os("LEONIDA_PROMPTS").as_deref()),
-            gameinput::mouse::controls_mode(),
-        );
-        if plan != PromptPlan::Xbox && gameinput::mouse::mnk_enabled() {
+        use leonida_hle::modules::gameinput;
+        let changes = [PROMPTS, "LEONIDA_CONTROLS"].iter().any(|var| leonida_hle::settings::follows(var));
+        let may_play = gameinput::mouse::mnk_may_play();
+        let plan = prompts_now(may_play);
+        if (changes || plan != PromptPlan::Xbox) && may_play {
             prompts::use_bound_keys(gameinput::mouse::bound_keys());
             prompts::use_printed_signs(gameinput::mouse::printed_signs());
         }
-        let chosen: Option<(&str, Vec<Style>, prompts::hook::Pick)> = match plan {
-            PromptPlan::Xbox => None,
-            PromptPlan::Fixed(style) => {
-                let label = match style {
-                    Style::PlayStation => "PlayStation symbols",
-                    Style::KeyCaps => "Keyboard key caps",
-                };
-                Some((label, vec![style], Box::new(move || Some(style))))
-            }
-            PromptPlan::Followed if build.is_none() => None,
-            PromptPlan::Followed => {
+        let label = match plan {
+            PromptPlan::Xbox => "Xbox buttons",
+            PromptPlan::Fixed(Style::PlayStation) => "PlayStation symbols",
+            PromptPlan::Fixed(Style::KeyCaps) => "Keyboard key caps",
+            PromptPlan::Followed | PromptPlan::Pads => "the device in use",
+        };
+        let chosen: Option<(Vec<Style>, prompts::hook::Pick)> = match plan {
+            _ if build.is_none() => None,
+            PromptPlan::Fixed(style) if !changes => Some((vec![style], Box::new(move || Some(style)))),
+            PromptPlan::Xbox if !changes => None,
+            _ => {
                 let input = gameinput::auto_prompt_input();
-                let pick = move || match input() {
-                    LastInput::KeyboardMouse => Some(Style::KeyCaps),
-                    LastInput::PlayStationPad => Some(Style::PlayStation),
-                    LastInput::Pad => None,
-                };
-                Some(("the device in use", vec![Style::KeyCaps, Style::PlayStation], Box::new(pick)))
+                Some((vec![Style::KeyCaps, Style::PlayStation], Box::new(move || shown(prompts_now(may_play), &input))))
             }
         };
-        if let (Some((label, styles, pick)), Some(b)) = (chosen, build) {
+        if let (Some((styles, pick)), Some(b)) = (chosen, build) {
             // SAFETY: the image is mapped and bound, and no title thread runs yet.
             match unsafe { prompts::hook::install(&image, b.key_prompts, styles, pick) } {
                 Ok(()) => println!("prompts        {label}: hook placed"),
@@ -975,30 +971,98 @@ enum PromptPlan {
     /// The device in use, as the player goes from one to the other
     /// (`gameinput::auto_prompt_input`).
     Followed,
+    /// The pad in use, whatever is pressed on the keyboard: a gamepad alone was chosen in F1.
+    Pads,
     /// One style, whatever is used.
     Fixed(leonida_game::prompts::Style),
     /// The title's own prompts: no hook.
     Xbox,
 }
 
+/// The variable of "Button icons" in F1.
+const PROMPTS: &str = "LEONIDA_PROMPTS";
+
+/// What the prompts show now: `LEONIDA_PROMPTS` and `LEONIDA_CONTROLS` as F1 has them (`leonida_core::live`).
+/// Asked for each picture; `may_play` as [`prompt_plan`] has it, the same for the whole run.
+fn prompts_now(may_play: bool) -> PromptPlan {
+    use leonida_game::prompts::Style;
+    use leonida_hle::modules::gameinput::mouse;
+    const XBOX: u32 = 1;
+    const PLAYSTATION: u32 = 2;
+    const KEYS: u32 = 3;
+    static ASKED: leonida_core::live::Live =
+        leonida_core::live::Live::new(|| match prompts_asked(std::env::var_os(PROMPTS).as_deref()) {
+            PromptsAsked::Auto => 0,
+            PromptsAsked::Xbox => XBOX,
+            PromptsAsked::Forced(Style::PlayStation) => PLAYSTATION,
+            PromptsAsked::Forced(Style::KeyCaps) => KEYS,
+        });
+    let asked = match ASKED.get() {
+        XBOX => PromptsAsked::Xbox,
+        PLAYSTATION => PromptsAsked::Forced(Style::PlayStation),
+        KEYS => PromptsAsked::Forced(Style::KeyCaps),
+        _ => PromptsAsked::Auto,
+    };
+    prompt_plan(asked, mouse::controls_mode(), may_play)
+}
+
 /// `LEONIDA_PROMPTS=auto` follows the device in use, but with the mouse and
-/// keyboard asked for (`LEONIDA_CONTROLS=mnk`), which shows key caps.
-fn prompt_plan(asked: PromptsAsked, mode: leonida_hle::modules::gameinput::mouse::ControlsMode) -> PromptPlan {
+/// keyboard asked for (`LEONIDA_CONTROLS=mnk`), which shows key caps, and with a
+/// gamepad alone where F1 may let the mouse and keyboard in (`may_play`): the key
+/// caps are those of the mouse and keyboard then, not of the keyboard that stands
+/// in for a pad, so they are not shown before.
+fn prompt_plan(
+    asked: PromptsAsked,
+    mode: leonida_hle::modules::gameinput::mouse::ControlsMode,
+    may_play: bool,
+) -> PromptPlan {
     use leonida_hle::modules::gameinput::mouse::ControlsMode;
     match asked {
         PromptsAsked::Auto if mode == ControlsMode::Mnk => PromptPlan::Fixed(leonida_game::prompts::Style::KeyCaps),
+        PromptsAsked::Auto if mode == ControlsMode::Pad && may_play => PromptPlan::Pads,
         PromptsAsked::Auto => PromptPlan::Followed,
         PromptsAsked::Xbox => PromptPlan::Xbox,
         PromptsAsked::Forced(style) => PromptPlan::Fixed(style),
     }
 }
 
+/// The look of `plan`: none for the title's own Xbox pictures. `input` says the device in use, of the pads alone if
+/// it is given true.
+fn shown(
+    plan: PromptPlan,
+    input: &dyn Fn(bool) -> leonida_hle::modules::gameinput::LastInput,
+) -> Option<leonida_game::prompts::Style> {
+    use leonida_game::prompts::Style;
+    use leonida_hle::modules::gameinput::LastInput;
+    match plan {
+        PromptPlan::Xbox => None,
+        PromptPlan::Fixed(style) => Some(style),
+        PromptPlan::Followed | PromptPlan::Pads => match input(plan == PromptPlan::Pads) {
+            LastInput::KeyboardMouse => Some(Style::KeyCaps),
+            LastInput::PlayStationPad => Some(Style::PlayStation),
+            LastInput::Pad => None,
+        },
+    }
+}
+
 #[cfg(test)]
 mod prompt_style_tests {
-    use super::{PromptPlan, PromptsAsked, prompt_plan, prompts_asked};
+    use super::{PromptPlan, PromptsAsked, prompt_plan, prompts_asked, shown};
     use leonida_game::prompts::Style;
-    use leonida_hle::modules::gameinput::mouse::ControlsMode;
+    use leonida_hle::modules::gameinput::{LastInput, mouse::ControlsMode};
     use std::ffi::OsStr;
+
+    /// What F1 has now picks each look: the device in use is asked only where it counts.
+    #[test]
+    fn the_look_goes_by_what_f1_has_now() {
+        let never = |_| -> LastInput { panic!("the device in use does not count") };
+        assert_eq!(shown(PromptPlan::Xbox, &never), None);
+        assert_eq!(shown(PromptPlan::Fixed(Style::PlayStation), &never), Some(Style::PlayStation));
+        let keys = |pads_alone| if pads_alone { LastInput::PlayStationPad } else { LastInput::KeyboardMouse };
+        assert_eq!(shown(PromptPlan::Followed, &keys), Some(Style::KeyCaps));
+        assert_eq!(shown(PromptPlan::Pads, &keys), Some(Style::PlayStation), "a key pressed changes nothing");
+        assert_eq!(shown(PromptPlan::Pads, &|_| LastInput::Pad), None);
+    }
 
     #[test]
     fn prompts_variable_maps_each_word_to_its_style() {
@@ -1024,100 +1088,33 @@ mod prompt_style_tests {
 
     #[test]
     fn mouse_and_keyboard_asked_for_shows_key_caps_even_with_pads() {
-        assert_eq!(prompt_plan(PromptsAsked::Auto, ControlsMode::Mnk), PromptPlan::Fixed(Style::KeyCaps));
+        for may_play in [false, true] {
+            let plan = prompt_plan(PromptsAsked::Auto, ControlsMode::Mnk, may_play);
+            assert_eq!(plan, PromptPlan::Fixed(Style::KeyCaps));
+        }
     }
 
     #[test]
     fn auto_follows_the_device_in_use_and_a_style_asked_for_stays() {
-        for mode in [ControlsMode::Auto, ControlsMode::Pad] {
-            assert_eq!(prompt_plan(PromptsAsked::Auto, mode), PromptPlan::Followed);
-        }
+        assert_eq!(prompt_plan(PromptsAsked::Auto, ControlsMode::Auto, true), PromptPlan::Followed);
+        // A gamepad alone: the keyboard that stands in for one has its own key caps where nothing lets the mouse in.
+        assert_eq!(prompt_plan(PromptsAsked::Auto, ControlsMode::Pad, false), PromptPlan::Followed);
+        assert_eq!(prompt_plan(PromptsAsked::Auto, ControlsMode::Pad, true), PromptPlan::Pads);
         for mode in [ControlsMode::Auto, ControlsMode::Pad, ControlsMode::Mnk] {
-            assert_eq!(prompt_plan(PromptsAsked::Xbox, mode), PromptPlan::Xbox);
-            assert_eq!(prompt_plan(PromptsAsked::Forced(Style::PlayStation), mode), PromptPlan::Fixed(Style::PlayStation));
+            assert_eq!(prompt_plan(PromptsAsked::Xbox, mode, true), PromptPlan::Xbox);
+            assert_eq!(
+                prompt_plan(PromptsAsked::Forced(Style::PlayStation), mode, true),
+                PromptPlan::Fixed(Style::PlayStation)
+            );
         }
-    }
-}
-
-/// `LEONIDA_DISPLAY_MODE` for the `display_mode` kept in the settings menu.
-/// Borderless is the default (unset); a kept `windowed` has to be passed on.
-/// Anything else is not passed on.
-fn display_mode_var(kept: &str) -> Option<&'static str> {
-    match kept {
-        "windowed" => Some("windowed"),
-        "borderless" => Some("borderless"),
-        _ => None,
-    }
-}
-
-#[cfg(test)]
-mod display_mode_var_tests {
-    use super::display_mode_var;
-
-    #[test]
-    fn a_kept_mode_is_passed_on_by_name() {
-        assert_eq!(display_mode_var("windowed"), Some("windowed"));
-        assert_eq!(display_mode_var("borderless"), Some("borderless"));
-    }
-
-    #[test]
-    fn any_other_value_is_not_passed_on() {
-        for kept in ["", "fullscreen", "Windowed", "window", "exclusive"] {
-            assert_eq!(display_mode_var(kept), None, "{kept:?}");
-        }
-    }
-}
-
-/// The model kept by the menu for DLSS Super Resolution, as `LEONIDA_DLSS_PRESET` takes it.
-fn dlss_preset_var(kept: &str) -> Option<&'static str> {
-    ["J", "L", "M", "auto"].into_iter().find(|v| *v == kept)
-}
-
-/// The model kept by the menu for Ray Reconstruction, as `LEONIDA_DLSS_RR_PRESET` takes it.
-fn rr_preset_var(kept: &str) -> Option<&'static str> {
-    ["D", "F"].into_iter().find(|v| *v == kept)
-}
-
-#[cfg(test)]
-#[test]
-fn each_dlss_feature_takes_its_own_model_and_no_shader_is_made_again_for_it() {
-    for kept in ["J", "L", "M", "auto"] {
-        assert_eq!(dlss_preset_var(kept), Some(kept));
-    }
-    for kept in ["D", "F"] {
-        assert_eq!(rr_preset_var(kept), Some(kept));
-        assert_eq!(dlss_preset_var(kept), None, "a model of the other's");
-    }
-    // The defaults, and what no feature has, are passed on to neither.
-    for kept in ["", "K", "E", "A", "13", "default"] {
-        assert_eq!((dlss_preset_var(kept), rr_preset_var(kept)), (None, None), "{kept:?}");
-    }
-    // What the prepared shaders are made for does not take them in.
-    for var in ["LEONIDA_DLSS_PRESET", "LEONIDA_DLSS_RR_PRESET"] {
-        assert!(!leonida_shader::SWITCHES.contains(&var), "{var}");
-    }
-}
-
-/// What `LEONIDA_FG_BACKEND` is given for the frame generation path kept by the
-/// menu: "own" is leonida's own (NGX), as "ngx" written there by hand;
-/// nothing for a menu never touched or on "auto", so that
-/// `leonida_hle::slfg::pick` chooses.
-fn fg_backend_var(kept: &str) -> Option<&'static str> {
-    match kept {
-        "streamline" => Some("streamline"),
-        "own" | "ngx" => Some("ngx"),
-        _ => None,
     }
 }
 
 #[cfg(test)]
 #[test]
-fn only_a_frame_generation_path_chosen_in_the_menu_is_named() {
-    assert_eq!(fg_backend_var("own"), Some("ngx"));
-    assert_eq!(fg_backend_var("ngx"), Some("ngx"));
-    assert_eq!(fg_backend_var("streamline"), Some("streamline"));
-    for untouched in ["", "auto", "Streamline "] {
-        assert_eq!(fg_backend_var(untouched), None, "{untouched:?}");
+fn no_shader_is_made_again_for_a_start_option_of_the_menu() {
+    for (_, var, _) in leonida_hle::settings::VARIABLES {
+        assert!(!leonida_shader::SWITCHES.contains(var), "{var}");
     }
 }
 
@@ -1132,63 +1129,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| leonida_hle::settings::menu_value(&settings, key);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 15] = [
-        ("controls", "LEONIDA_CONTROLS", |v| match v {
-            "mnk" => Some("mnk"),
-            "pad" => Some("pad"),
-            _ => None,
-        }),
-        ("prompts", "LEONIDA_PROMPTS", |v| match v {
-            "xbox" => Some("xbox"),
-            "playstation" => Some("playstation"),
-            "keys" => Some("keys"),
-            _ => None,
-        }),
-        ("ds_triggers", "LEONIDA_DS_TRIGGERS", |v| match v {
-            "0" => Some("0"),
-            "1" => Some("1"),
-            _ => None,
-        }),
-        ("ds_trigger_strength", "LEONIDA_DS_TRIGGER_STRENGTH", |v| match v {
-            "medium" => Some("medium"),
-            "weak" => Some("weak"),
-            "stronger" => Some("stronger"),
-            "max" => Some("max"),
-            "off" => Some("off"),
-            _ => None,
-        }),
-        ("ds_lightbar", "LEONIDA_DS_LIGHTBAR", |v| match v {
-            "off" => Some("off"),
-            "blue" => Some("blue"),
-            "red" => Some("red"),
-            "amber" => Some("amber"),
-            "magenta" => Some("magenta"),
-            "white" => Some("white"),
-            _ => None,
-        }),
-        ("ds_haptics", "LEONIDA_DS_HAPTICS", |v| match v {
-            "0" => Some("0"),
-            "1" => Some("1"),
-            _ => None,
-        }),
-        // Off is passed on too: it keeps an MFG Unlocker found in leonida's folders out (`fgtools`).
-        ("mfg_unlocker", "LEONIDA_MFG_UNLOCKER", |v| match v {
-            "1" => Some("1"),
-            "0" => Some("0"),
-            _ => None,
-        }),
-        // A path chosen in the menu stands against every Streamline pick; its "auto" is no choice.
-        ("fg_backend", "LEONIDA_FG_BACKEND", fg_backend_var),
-        ("advisor", "LEONIDA_NO_ADVISOR", |v| (v == "0").then_some("1")),
-        ("stretch", "LEONIDA_STRETCH", |v| (v == "1").then_some("1")),
-        ("skip_intro", "LEONIDA_SKIP_INTRO", |v| (v == "1").then_some("1")),
-        ("steadier_sound", "LEONIDA_STEADIER_SOUND", |v| (v == "1").then_some("1")),
-        ("display_mode", "LEONIDA_DISPLAY_MODE", display_mode_var),
-        // The models of DLSS Super Resolution and of Ray Reconstruction, apart; the defaults (K, E) are kept nowhere.
-        ("dlss_preset", "LEONIDA_DLSS_PRESET", dlss_preset_var),
-        ("rr_preset", "LEONIDA_DLSS_RR_PRESET", rr_preset_var),
-    ];
-    for (key, var, to) in vars {
+    for &(key, var, to) in leonida_hle::settings::VARIABLES {
         // An empty variable counts as unset, as for the menu (`settings::extra`'s `fixed`).
         if std::env::var_os(var).is_some_and(|v| !v.is_empty()) {
             continue;

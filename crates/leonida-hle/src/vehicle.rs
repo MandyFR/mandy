@@ -187,9 +187,14 @@ fn ptr_ok_u16(at: u64) -> bool {
     at >= 0x1_0000 && (at >> 47) == 0 && (at & 1) == 0
 }
 
-/// Keyboard driving is on (and the build known).
+/// Keyboard driving is on (and the build known): as F1 has it now, where it can be changed in play.
 pub fn keyboard_driving() -> bool {
-    KEYBOARD_DRIVING.load(Ordering::Relaxed)
+    if keyboard_driving_follows() { mouse::keyboard_driving_wanted() } else { KEYBOARD_DRIVING.load(Ordering::Relaxed) }
+}
+
+/// Whether a change of it is taken in play: only this module's own reads of the title go by it, and the build is known.
+pub fn keyboard_driving_follows() -> bool {
+    leonida_core::live::on() && BASE.load(Ordering::Relaxed) != 0
 }
 
 /// Turns on what `controls.ini` / the environment ask for, if the image is
@@ -203,7 +208,9 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     let hook_auto_center = ac_mode != AutoCenterMode::On || crate::mousehook::active();
     let weapon_read = mouse::weapon_read_wanted();
     let flight_keys = mouse::flight_keys_wanted();
-    if !driving && !hook_auto_center && !weapon_read && !flight_keys {
+    // (Keyboard driving off may be turned on in F1: the image is known for it then, and nothing else is done.)
+    let follows = leonida_core::live::on() && mouse::mnk_may_play();
+    if !driving && !hook_auto_center && !weapon_read && !flight_keys && !follows {
         return;
     }
     if !blake3_hex.to_ascii_lowercase().starts_with(BUILD_1_0_2_1) {

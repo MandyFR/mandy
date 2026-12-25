@@ -593,8 +593,10 @@ fn aspect_viewport_for(buf: [u32; 2], win: [u32; 2]) -> Option<D3D12_VIEWPORT> {
 }
 
 pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
-    static STRETCH: OnceLock<bool> = OnceLock::new();
-    if *STRETCH.get_or_init(|| std::env::var("LEONIDA_STRETCH").is_ok_and(|v| v.trim() == "1")) {
+    // (Asked at every present, as the window's size is: F1 changes it in play.)
+    static STRETCH: leonida_core::live::Live =
+        leonida_core::live::Live::new(|| u32::from(std::env::var("LEONIDA_STRETCH").is_ok_and(|v| v.trim() == "1")));
+    if STRETCH.is_on() {
         return None;
     }
     let win = crate::host::shown_client_size()?;
