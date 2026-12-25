@@ -399,12 +399,12 @@ export const SETTINGS_LAYOUT: Record<SettingsTabId, LayoutSection[]> = {
     ]),
     section('warp', 'settings.advanced.section.warp', [], ['frame_warp', 'frame_warp_reach']),
     section('detail', 'settings.advanced.section.detail', [], ['sharp_at_speed']),
-    section('light', 'settings.advanced.section.light', [], ['full_reflections']),
+    section('light', 'settings.advanced.section.light', [], ['full_reflections', 'reflection_sparkles']),
     section(
       'effects',
       'settings.advanced.section.effects',
       [],
-      ['depth_of_field', 'heat_haze', 'no_vignette', 'no_letterbox'],
+      ['depth_of_field', 'heat_haze', 'no_vignette', 'effect_vignettes', 'no_letterbox'],
     ),
     section('streets', 'settings.advanced.section.streets', [], ['crowd_density', 'traffic_density']),
     section(
