@@ -273,7 +273,17 @@ fn complete(
 
 /// Frames are generated: the flips are not this pacer's to hold.
 pub(super) fn generating() -> bool {
+    #[cfg(test)]
+    if let Some(said) = GENERATING.get() {
+        return said;
+    }
     crate::dlssfg::generator_effective() || crate::xefg::presents()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What [`generating`] says to a test on its own thread, in place of the generators.
+    pub(super) static GENERATING: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Waits for the event `kind`, `limit` at most.
