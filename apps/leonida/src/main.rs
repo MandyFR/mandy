@@ -34,6 +34,7 @@ mod job_look;
 mod jobpool;
 mod join_wake;
 mod known_build;
+mod late_unsubscribe;
 #[cfg(test)]
 mod launcher_contract;
 mod mips;
@@ -402,6 +403,8 @@ fn main() -> Result<()> {
     leonida_tracy::wait_for_profiler();
     let cli = cli.unwrap_or_else(|error| error.exit());
     leonida_core::i18n::initialize(cli.lang.as_deref());
+    // The preparation of the shaders and its processes have no window, and the game's may be behind another.
+    leonida_hle::runtime::keep_full_speed();
     // The age of this source, for the shader cache's clean-up of older translators' folders.
     if let Some(time) = header::commit_time() {
         leonida_gpu::shader_cache::set_source_time(time);

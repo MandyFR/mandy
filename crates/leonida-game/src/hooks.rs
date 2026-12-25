@@ -1653,6 +1653,63 @@ pub struct ChildGuard {
     pub ask_next: usize,
 }
 
+/// One of the title's two unsubscribes (`apps/leonida` `late_unsubscribe.rs`): `(registry, entry)`, no result. A
+/// registry of subscribers has two lists, each with a lock word and two arrays of records that name an entry by its
+/// key; each list has an unsubscribe of its own, which takes the entry out of the list and its key out of the arrays.
+#[derive(Debug, Clone, Copy)]
+pub struct Unsubscribe {
+    /// The function; the entry is what a replacement writes over.
+    pub function: Function,
+    /// The whole of it.
+    pub whole: Code,
+    /// Offsets in the registry: the list's lock word (1 while taken) and its first entry.
+    pub lock_at: usize,
+    pub first_at: usize,
+    /// The first array's count and its records (48 bytes each, the key at `KEY_AT`): one of the entry's is taken out,
+    /// the last put in its place.
+    pub records_count_at: usize,
+    pub records_at: usize,
+    /// The second array's: one of the entry's stays, its key made -1.
+    pub marked_count_at: usize,
+    pub marked_at: usize,
+    pub marked_size: usize,
+    pub marked_key_at: usize,
+}
+
+impl Unsubscribe {
+    pub const RECORD: usize = 0x30;
+    pub const KEY_AT: usize = 0x24;
+}
+
+/// The two of the build in [`hooks`] (a constant: a replacement has no other way to know which list it stands for).
+pub const UNSUBSCRIBES: [Unsubscribe; 2] = [
+    Unsubscribe {
+        // push rax; mov r8d, 1.
+        function: Function { rva: 0x507_F850, entry: Code::new(7, 0x11e2_044a_70a9_8827), rip_relative: &[] },
+        whole: Code::new(0x131, 0x83fc_01b3_d105_a9a5),
+        lock_at: 0x4C,
+        first_at: 0x40,
+        records_count_at: 0x24,
+        records_at: 0x28,
+        marked_count_at: 0x34,
+        marked_at: 0x38,
+        marked_size: 0x28,
+        marked_key_at: 0x24,
+    },
+    Unsubscribe {
+        function: Function { rva: 0x540_25C0, entry: Code::new(7, 0x11e2_044a_70a9_8827), rip_relative: &[] },
+        whole: Code::new(0x135, 0xc582_2182_1305_bc73),
+        lock_at: 0x7C,
+        first_at: 0x70,
+        records_count_at: 0x54,
+        records_at: 0x58,
+        marked_count_at: 0x64,
+        marked_at: 0x68,
+        marked_size: 0x50,
+        marked_key_at: 0x48,
+    },
+];
+
 /// The title's sets of state records, whose sizes are 16-bit
 /// (`apps/leonida` `record_sets.rs`).
 #[derive(Debug, Clone, Copy)]
@@ -1915,6 +1972,7 @@ pub struct Hooks {
     pub job_pool: Option<JobPool>,
     pub pool_take: Option<PoolTake>,
     pub child_guard: Option<ChildGuard>,
+    pub unsubscribes: Option<[Unsubscribe; 2]>,
     pub record_sets: Option<RecordSets>,
     pub water_order: Option<WaterOrder>,
     pub occlusion: Option<Occlusion>,
@@ -2449,6 +2507,7 @@ const HOOKS: &[Hooks] = &[Hooks {
         ask: Function { rva: 0xDA_B157, entry: Code::new(5, 0x2f95_67cb_c4a6_d4a9), rip_relative: &[] },
         ask_next: 0xDA_B196,
     }),
+    unsubscribes: Some(UNSUBSCRIBES),
     record_sets: Some(RecordSets {
         // push r14, rsi, rdi, rbx; sub rsp, 28h.
         push: Function { rva: 0x4E4_E010, entry: Code::new(9, 0x1c97_65a5_486c_d103), rip_relative: &[] },
@@ -3524,7 +3583,7 @@ mod tests {
         for &(rva, code) in &all {
             assert!(there(rva, code.length()).is_some_and(|found| code.is(found)), "title+{rva:#x}");
         }
-        assert_eq!(all.len(), 261);
+        assert_eq!(all.len(), 264);
         let p = h.audio_mix_unlock.unwrap();
         assert_eq!(there(p.rva, 6), p.stock().as_ref().map(|je| &je[..]), "the early return");
         for &rva in h.constant_alignments {

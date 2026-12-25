@@ -4,8 +4,8 @@
 //! service configuration, a container a folder in it.
 //!
 //! An update is all or nothing, as documented: each one writes a complete
-//! new version of the container (`v<N>.new/`, unchanged blobs hard-linked
-//! from the previous version), flushed to disk, and one directory rename
+//! new version of the container (`v<N>.new/`, unchanged blobs written
+//! again), flushed to disk, and one directory rename
 //! commits it (`v<N>`); the highest committed version is the container.
 //! A crash leaves the old version or the new one, never a mix; the next
 //! save removes the leftovers. Deleting a container renames it away first.
@@ -15,12 +15,16 @@
 //! **A save that is whole leaves the disk in two ways only: the title takes it away, having been shown it, or two later
 //! ones of its own game are whole on the disk.** Every path of this file keeps to these:
 //!
-//! - *Whose a version is.* The title's own is the one its game goes on from: the one it wrote or read last in this run, or
-//!   was shown first ([`told::Known`]). Any other is not: it came late (a synchronised folder, a second game), could not be
+//! - *Whose a version is.* The title's own is the one its game goes on from: the one it wrote or read last in this run, else
+//!   the one it was shown last ([`told::Known`]). Any other is not: it came late (a synchronised folder, a second game), could not be
 //!   read as the title asked for it, is damaged, or is another build's.
 //! - *Replacing.* A save is written whole above every number there is, and looked at, before anything beside it is touched.
-//!   One that is refused (too big, no room, a full disk, a folder that takes no file) has changed nothing. Its unchanged
-//!   blobs are those of the title's own version, or of the one there where the title knows that there is one.
+//!   One that is refused (too big, no room, a full disk, a folder that takes no file) has changed nothing.
+//! - *What is in it.* An update has some of the blobs; the others are those of the title's own version, byte for byte as the
+//!   title read or wrote them: they are kept in memory for that ([`Version::data`]), whatever has become of the files. Those
+//!   that it was only told of are read, as long as their file is as it was then. Never those of another version, be it the
+//!   one before; where neither can be had, the update is refused ([`Update::ground`]). A title that never asked goes on from
+//!   what is there. No two versions share a file: what another program writes into one stays in it.
 //! - *Putting away* ([`Update::put_away`]). Then the title's own becomes `v<N>.old-<which took its place>`, which only the
 //!   next save removes: it is the save where the new one is damaged after all. Everything else goes to `saves-set-aside` as it
 //!   is, and so does the title's own where it was told, the last time it asked, that there is none; the player is told. What
@@ -57,7 +61,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CString, OsString, c_char, c_void};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::xasync::{self, AsyncBlock, E_INVALIDARG, E_PENDING};
@@ -373,10 +377,15 @@ struct Version {
     next: Option<u64>,
     /// Its files as they were read, without what others put beside them.
     files: Files,
+    /// What tells it from any other, in the name of the one before it: its number, and when its manifest was written.
+    id: u64,
     name: String,
     display: String,
     /// Blob names with their sizes; blob `i` is the file `i`.
     blobs: Vec<(String, u64)>,
+    /// The blobs that were read from it or written to it, by name. (All that the title has of its saves is a few hundred
+    /// kilobytes, and never more than its quota.)
+    data: BTreeMap<String, Arc<Vec<u8>>>,
 }
 
 /// The files of a version's folder, each with its size and when it was written: no two versions of one number have the same.
@@ -388,7 +397,6 @@ const NO_FILE: u64 = u64::MAX;
 /// All that is in the folder `dir`. What was listed and is gone as it is asked for (a program that synchronises folders makes
 /// files for a moment) is not there, and what others put there never keeps a save from being read.
 fn files_in(dir: &Path) -> std::io::Result<Files> {
-    use std::os::windows::fs::MetadataExt as _;
     let file = |file: std::io::Result<std::fs::DirEntry>| {
         let file = match file {
             Ok(file) => file,
@@ -396,7 +404,7 @@ fn files_in(dir: &Path) -> std::io::Result<Files> {
         };
         // (Asked of the file: what the folder has of one with a second name may be out of date.)
         let seen = match std::fs::metadata(file.path()) {
-            Ok(m) => (if m.is_file() { m.len() } else { NO_FILE }, m.last_write_time()),
+            Ok(m) => seen(&m),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
             Err(_) if !is_our_name(&file.file_name()) => (NO_FILE, 0),
             Err(e) => return Some(Err(e)),
@@ -405,6 +413,34 @@ fn files_in(dir: &Path) -> std::io::Result<Files> {
     };
     let files = std::fs::read_dir(dir).and_then(|files| files.filter_map(file).collect());
     files.map_err(at("list", dir))
+}
+
+/// The size of a file and when it was written.
+fn seen(m: &std::fs::Metadata) -> (u64, u64) {
+    use std::os::windows::fs::MetadataExt as _;
+    (if m.is_file() { m.len() } else { NO_FILE }, m.last_write_time())
+}
+
+/// What a file holds, and its [`seen`] as it does. An error while any program has it open to write into it: neither its size
+/// nor its date says so before that one is done, and none may begin as it is read.
+fn read_still(file: &Path) -> std::io::Result<(Vec<u8>, (u64, u64))> {
+    use std::io::Read as _;
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
+    let mut open = std::fs::File::options().read(true).share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE).open(file)?;
+    let (mut data, seen) = (Vec::new(), seen(&open.metadata()?));
+    open.read_to_end(&mut data)?;
+    Ok((data, seen))
+}
+
+/// `e`, of something that was there and is read again: that it is gone now is no answer that there is nothing.
+fn went(e: std::io::Error) -> std::io::Error {
+    if e.kind() == std::io::ErrorKind::NotFound { std::io::Error::other(format!("it went as it was read: {e}")) } else { e }
+}
+
+/// `dir` was written into as it was read: what was read of it may be of two saves.
+fn changed(dir: &Path) -> std::io::Error {
+    std::io::Error::other(format!("{} was written into as it was read", dir.display()))
 }
 
 /// Whether a version has a file of this name.
@@ -440,16 +476,33 @@ impl Version {
         self.blobs.iter().map(|(_, size)| size).sum()
     }
 
-    /// Whether it is `other`, as it was: not another one of the same number, nor one that was written over since.
+    /// Whether it is `other`: its files are as they were, or its blobs are the same byte for byte where both have them (who
+    /// restores a folder gives other dates).
     fn is(&self, other: &Version) -> bool {
-        (self.number, &self.files) == (other.number, &other.files)
+        let is_same = |(name, _): &(String, u64)| self.data.get(name).is_some_and(|data| other.data.get(name) == Some(data));
+        let is_like = self.number == other.number && self.blobs == other.blobs;
+        is_like && (self.files == other.files || self.blobs.iter().all(is_same))
     }
 
-    /// What tells it from any other, in the name of the one before it: its number, and when its manifest was written.
-    fn id(&self) -> u64 {
-        let written = self.files.get(std::ffi::OsStr::new(MANIFEST)).map_or(0, |(_, written)| *written);
-        fnv1a(&[self.number, written].map(u64::to_le_bytes).concat())
+    /// Reads the blobs `names` that it has into [`Version::data`]: as they were when its files were listed, or an error.
+    fn read(&mut self, names: &[String]) -> std::io::Result<()> {
+        for name in names {
+            let Some(i) = self.blobs.iter().position(|(blob, _)| blob == name) else { continue };
+            let file = self.blob(i);
+            let (data, seen) = read_still(&file).map_err(|e| went(at("read", &file)(e)))?;
+            if self.files.get(&OsString::from(i.to_string())) != Some(&seen) {
+                return Err(changed(&self.dir));
+            }
+            self.data.insert(name.clone(), Arc::new(data));
+        }
+        if our_files_in(&self.dir).map_err(went)? == self.files { Ok(()) } else { Err(changed(&self.dir)) }
     }
+}
+
+/// [`Version::id`].
+fn id_of(number: u64, files: &Files) -> u64 {
+    let written = files.get(std::ffi::OsStr::new(MANIFEST)).map_or(0, |(_, written)| *written);
+    fnv1a(&[number, written].map(u64::to_le_bytes).concat())
 }
 
 /// The manifest: length-prefixed strings (u32 LE): container name, display
@@ -535,13 +588,6 @@ struct Entry {
 }
 
 impl Entry {
-    /// Whether the version, which holds `files`, is not needed any more once the one after `own` is there: it is the one
-    /// before `own`, or was done with and holds nothing else since.
-    fn may_go(&self, files: &Files, own: &Version, known: Option<&Known>) -> bool {
-        let then = known.and_then(|known| known.replaced.get(&self.dir));
-        self.next == Some(own.id()) || then.is_some_and(|then| holds_no_more(files, then))
-    }
-
     /// Removes the version, which was seen to hold `files`. It gets a name first that is nobody's: what came into it since is
     /// seen then, nothing more comes, and it stays if there is any (as it does where another program holds it). Gives where
     /// it is where it could not be removed.
@@ -555,15 +601,20 @@ impl Entry {
         removed.and_then(|()| std::fs::remove_dir(&going)).map_err(|_| going)
     }
 
-    /// Moves the version to the folder `to`, as a plain one. One that another program holds has its files named there again;
-    /// they are given, as its folder is there still, and may go as long as it holds nothing else.
+    /// Moves the version to the folder `to`, as a plain one. One that another program holds has its files there again; they
+    /// are given, as its folder is there still, and may go as long as it holds nothing else.
     fn move_into(&self, to: &Path) -> std::io::Result<Option<Files>> {
         let plain = to.join(format!("v{}", self.number));
         let to = if taken(&plain) { to.join(self.dir.file_name().unwrap_or_default()) } else { plain };
         match std::fs::rename(&self.dir, &to) {
             Err(e) if is_held(&e) => {
                 let files = files_in(&self.dir)?;
-                name_again(&self.dir, &to, files.keys().map(OsString::as_os_str)).map(|()| Some(files))
+                name_again(&self.dir, &to, files.keys().map(OsString::as_os_str), false)?;
+                if files_in(&self.dir).is_ok_and(|now| now == files) {
+                    return Ok(Some(files));
+                }
+                let _ = std::fs::remove_dir_all(&to);
+                Err(changed(&self.dir))
             }
             done => done.map_err(at("set aside", &self.dir)).map(|()| None),
         }
@@ -603,19 +654,20 @@ fn find(dir: &Path) -> std::io::Result<Found> {
 /// What the version folder `of` in the container's folder `dir` holds; an error where the host does not say now.
 fn holds(dir: &Path, of: &Entry) -> std::io::Result<Holds> {
     let path = &of.dir;
-    let read = |file: &str| match std::fs::read(path.join(file)) {
-        Ok(bytes) => Ok(Some(bytes)),
+    let read = |file: &str| match read_still(&path.join(file)) {
+        Ok(read) => Ok(Some(read)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(at("read", &path.join(file))(e)),
     };
-    // (A folder that goes as it is read is no damaged version, for which an older one is shown: it is looked at again.)
-    let gone = || std::io::Error::other(format!("{} went as it was read", path.display()));
-    let Some(manifest) = read(MANIFEST)? else { return if taken(path) { Ok(Holds::Torn) } else { Err(gone()) } };
+    let Some((manifest, of_manifest)) = read(MANIFEST)? else {
+        // (A folder that goes as it is read is no damaged version, for which an older one is shown: it is looked at again.)
+        return if taken(path) { Ok(Holds::Torn) } else { Err(changed(path)) };
+    };
     // A manifest whose end was overwritten (zeros) keeps its length and
     // often its count; the hash of its bytes, staged in the same `.new`
     // directory and committed by the same rename, tells. None: a version
     // written before the hash.
-    let hash = read(MANIFEST_HASH)?;
+    let hash = read(MANIFEST_HASH)?.map(|(hash, _)| hash);
     let is_hashed = hash.as_deref() == Some(&fnv1a(&manifest).to_le_bytes()[..]);
     let Some(mut names) = parse_manifest(&manifest) else {
         return Ok(if is_hashed { Holds::Unknown } else { Holds::Torn });
@@ -625,7 +677,7 @@ fn holds(dir: &Path, of: &Entry) -> std::io::Result<Holds> {
     // A manifest cut at a string boundary parses with fewer blob names
     // whose files are here; the count, written before it, tells. None:
     // a version written before the count.
-    if read(BLOB_COUNT)?.is_some_and(|count| count != (blobs.len() as u32).to_le_bytes()) {
+    if read(BLOB_COUNT)?.is_some_and(|(count, _)| count != (blobs.len() as u32).to_le_bytes()) {
         torn(path, "blob count does not match its manifest");
         return Ok(Holds::Torn);
     }
@@ -637,11 +689,16 @@ fn holds(dir: &Path, of: &Entry) -> std::io::Result<Holds> {
     if !dir.file_name().zip(expected.file_name()).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b)) {
         return Ok(Holds::Stray);
     }
-    let files = our_files_in(path).map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { gone() } else { e })?;
+    // (After the manifest, which who fills the folder may bring last; and that one is still the one that was read.)
+    let files = our_files_in(path).map_err(went)?;
+    if files.get(std::ffi::OsStr::new(MANIFEST)) != Some(&of_manifest) {
+        return Err(changed(path));
+    }
     let size = |i: usize| files.get(&OsString::from(i.to_string())).map(|(size, _)| *size);
     let blobs = blobs.into_iter().enumerate().map(|(i, blob)| Some((blob, size(i)?))).collect::<Option<Vec<_>>>();
     let Some(blobs) = blobs else { return Ok(Holds::Torn) };
-    Ok(Holds::Whole(Version { dir: path.clone(), number: of.number, next: of.next, files, name, display, blobs }))
+    let (number, id) = (of.number, id_of(of.number, &files));
+    Ok(Holds::Whole(Version { dir: path.clone(), number, next: of.next, files, id, name, display, blobs, data: BTreeMap::new() }))
 }
 
 /// The version of the container `dir`: the newest that is whole, the one before it where it is damaged (VIctory's recovery
@@ -759,10 +816,9 @@ fn current_named(dir: &Path, name: &str) -> std::io::Result<Option<Version>> {
     }
 }
 
-/// A blob of a new version: new data, or the previous version's file.
+/// A blob of a new version.
 enum Source<'a> {
     Data(&'a [u8]),
-    Kept(PathBuf),
 }
 
 /// Whether `path` names something, or something the host will not show
@@ -1031,12 +1087,13 @@ fn make(
     let _ = std::fs::remove_dir_all(&staged);
     result?;
     tracing::debug!(container = name, version = number, "game save: committed");
-    // (Made as it is: where the host does not say, it is not known again and the next save reads it.)
+    // (It is made, whether the host says what is there or not: it is known again by its blobs then.)
     let dir = version(number);
-    let files = our_files_in(&dir).unwrap_or_default();
-    let size = |i: usize| files.get(&OsString::from(i.to_string())).map_or(0, |(size, _)| *size);
-    let blobs = blobs.iter().enumerate().map(|(i, (name, _))| ((*name).to_owned(), size(i))).collect();
-    Ok(Version { dir, number, next: None, files, name: name.into(), display: display.into(), blobs })
+    let files = told::again_until(Instant::now() + TITLES_PATIENCE, || our_files_in(&dir)).unwrap_or_default();
+    let data = blobs.iter().map(|(name, Source::Data(data))| ((*name).to_owned(), Arc::new(data.to_vec()))).collect();
+    let blobs = blobs.iter().map(|(name, Source::Data(data))| ((*name).to_owned(), data.len() as u64)).collect();
+    let id = id_of(number, &files);
+    Ok(Version { dir, number, next: None, files, id, name: name.into(), display: display.into(), blobs, data })
 }
 
 /// Gives the version its place without the rename of its folder, which Windows refuses while any program has a file in it
@@ -1045,28 +1102,41 @@ fn make(
 /// folder `target`, held or not, the manifest last. Until that one is there, no build takes the folder for a version.
 fn publish(staged: &Path, target: &Path, files: &[(String, u64)]) -> std::io::Result<()> {
     let began = Instant::now();
-    name_again(staged, target, files.iter().map(|(file, _)| file.as_ref()))?;
+    name_again(staged, target, files.iter().map(|(file, _)| file.as_ref()), true)?;
     let ms = format_args!("{:.1}", began.elapsed().as_secs_f64() * 1e3);
     tracing::info!(to = %target.display(), ms, "game save: another program holds the new save's files, it is made all the same");
     Ok(())
 }
 
-/// Makes the folder `target` with the `files` of `from` in it, in that order: each has a second name there, whoever holds
-/// it. A drive without second names (exFAT) gets a copy: what is held without sharing cannot be read for one.
+/// Makes the folder `target` with the `files` of `from` in it, in that order, whoever holds them. Each has a second name
+/// there where `is_same_file`, or a copy if the drive has none (exFAT). Else it is a copy, which nobody changes by writing
+/// into `from`, and has a second name only if another program does not let it be read.
 fn name_again<'a>(
     from: &Path,
     target: &Path,
     mut files: impl Iterator<Item = &'a std::ffi::OsStr>,
+    is_same_file: bool,
 ) -> std::io::Result<()> {
     std::fs::create_dir(target).map_err(at("create", target))?;
     let place = |file: &std::ffi::OsStr| {
         let (from, to) = (from.join(file), target.join(file));
+        let name = || std::fs::hard_link(&from, &to);
         let copy = || {
-            let mut copy = std::fs::File::create_new(&to)?;
-            copy.write_all(&std::fs::read(&from)?)?;
-            copy.sync_all()
+            if from.is_dir() {
+                return copy_dir(&from, &to).map(drop);
+            }
+            std::fs::copy(&from, &to)?;
+            std::fs::File::options().write(true).open(&to)?.sync_all()
         };
-        std::fs::hard_link(&from, &to).or_else(|_| copy()).map_err(at("place", &to))
+        let placed = if is_same_file {
+            name().or_else(|_| copy())
+        } else {
+            copy().or_else(|_| {
+                let _ = std::fs::remove_file(&to);
+                name()
+            })
+        };
+        placed.map_err(at("place", &to))
     };
     let placed = files.try_for_each(place);
     if placed.is_err() {
@@ -1081,6 +1151,8 @@ fn name_again<'a>(
 fn is_as_staged(version: &Path, files: &[(String, u64)]) -> std::io::Result<()> {
     let length = |file: &str| std::fs::metadata(version.join(file)).ok().filter(std::fs::Metadata::is_file).map(|m| m.len());
     let Some((file, _)) = files.iter().find(|(file, len)| length(file) != Some(*len)) else { return Ok(()) };
+    // (Without that one it is no version, wherever the rest of it stays.)
+    let _ = std::fs::remove_file(version.join(MANIFEST));
     let leftover = version.with_extension("new");
     let going = if std::fs::rename(version, &leftover).is_ok() { &leftover } else { version };
     let _ = std::fs::remove_dir_all(going);
@@ -1103,24 +1175,9 @@ fn stage(staged: &Path, name: &str, display: &str, blobs: &[(&str, Source<'_>)])
         file.sync_all().map_err(at("flush", &path))
     };
     let mut files = Vec::new();
-    for (i, (_, source)) in blobs.iter().enumerate() {
-        let path = staged.join(i.to_string());
-        let len = match source {
-            Source::Data(data) => data.len() as u64,
-            Source::Kept(from) => std::fs::metadata(from).map_err(|e| wrap(e, format_args!("keep {} as {}", from.display(), path.display()), &path))?.len(),
-        };
-        files.push((i.to_string(), len));
-        match source {
-            Source::Data(data) => write(path, data)?,
-            // Files are never changed in place, so sharing one is safe.
-            // A failed link falls back to a copy; when both fail, the copy's
-            // error is returned and the link's is kept in the message.
-            Source::Kept(from) => std::fs::hard_link(from, &path).or_else(|link| {
-                std::fs::copy(from, &path).map(drop).map_err(|e| {
-                    wrap(e, format_args!("keep {} as {} (link: {link})", from.display(), path.display()), &path)
-                })
-            })?,
-        }
+    for (i, (_, Source::Data(data))) in blobs.iter().enumerate() {
+        write(staged.join(i.to_string()), data)?;
+        files.push((i.to_string(), data.len() as u64));
     }
     let names: Vec<&str> = blobs.iter().map(|(n, _)| *n).collect();
     let manifest = manifest(name, display, &names);
@@ -1241,7 +1298,7 @@ fn migrate(root: &Path, name: &str, old: &Path) -> std::io::Result<Option<Versio
             make(&dir, number, name, &first.display, &sources, rename).map_err(refused)?
         }
     };
-    let gone = if is_same && !first.has_more {
+    let gone = if is_same && !first.has_more && files_in(old).is_ok_and(|now| now == first.files) {
         std::fs::remove_dir_all(old).map_err(at("remove old layout", old))
     } else {
         set_aside(old, "a save of the first layout with more than the container of its name has")
@@ -1260,15 +1317,14 @@ struct FirstLayout {
     blobs: Vec<(String, Vec<u8>)>,
     /// Something is there that is not that layout's.
     has_more: bool,
+    /// All that was there as it was read.
+    files: Files,
 }
 
 impl FirstLayout {
     /// An error where a file cannot be read, or goes as it is: that is no answer that there is nothing.
     fn read(old: &Path) -> std::io::Result<Option<FirstLayout>> {
-        let data = |path: &Path| match std::fs::read(path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(std::io::Error::other(at("read", path)(e))),
-            data => data.map_err(at("read", path)),
-        };
+        let files = files_in(old).map_err(went)?;
         let display = old.join(".display");
         let display = match std::fs::read_to_string(&display) {
             Ok(display) => Some(display),
@@ -1276,16 +1332,22 @@ impl FirstLayout {
             Err(e) => return Err(at("read", &display)(e)),
         };
         let is_one = display.is_some();
-        let mut read = FirstLayout { display: display.unwrap_or_default(), blobs: Vec::new(), has_more: false };
-        for entry in std::fs::read_dir(old).map_err(at("list", old))? {
-            let entry = entry.map_err(at("list", old))?;
-            let (path, file) = (entry.path(), entry.file_name());
+        let (mut blobs, mut has_more) = (Vec::new(), false);
+        for (file, (size, _)) in &files {
             match file.to_str().and_then(decode) {
-                Some(blob) if path.is_file() => read.blobs.push((blob, data(&path)?)),
-                _ => read.has_more |= file != ".display",
+                Some(blob) if *size != NO_FILE => {
+                    let path = old.join(file);
+                    blobs.push((blob, read_still(&path).map_err(|e| went(at("read", &path)(e)))?.0));
+                }
+                _ => has_more |= file != ".display",
             }
         }
-        read.blobs.sort();
+        // (One that is written into meanwhile may be of two saves.)
+        if files_in(old).map_err(went)? != files {
+            return Err(changed(old));
+        }
+        blobs.sort();
+        let read = FirstLayout { display: display.unwrap_or_default(), blobs, has_more, files };
         Ok((is_one || !read.blobs.is_empty()).then_some(read))
     }
 
@@ -1596,6 +1658,58 @@ fn io_error(call: &'static str, name: &str, dir: &Path, e: &std::io::Error) -> H
     Refusal::io(dir.parent(), e).said(call, name)
 }
 
+/// What an update goes on from.
+struct Ground {
+    found: Found,
+    /// The blobs of it that the update does not have, as the title knows them.
+    kept: Vec<(String, Arc<Vec<u8>>)>,
+    /// The title's own version as it lies there now, or the one before it where it is lost; the one there for a title that
+    /// never asked.
+    own: Option<Version>,
+}
+
+/// The title's version `own` with those of its blobs that the title never read, from the disk: none where their files are
+/// not as they were when it was told of them.
+fn read_as_it_was(own: &Version, names: &[String], found: &Found) -> std::io::Result<Option<Version>> {
+    let file = |name: &String| own.blobs.iter().position(|(blob, _)| blob == name).map(|i| OsString::from(i.to_string()));
+    for entry in found.versions.iter().filter(|entry| entry.number == own.number) {
+        let files = match our_files_in(&entry.dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            files => files?,
+        };
+        let is_as_it_was = |name: &String| {
+            let file = file(name);
+            file.is_some_and(|file| files.get(&file).is_some_and(|now| own.files.get(&file) == Some(now)))
+        };
+        if names.iter().all(is_as_it_was) {
+            let mut there = Version { dir: entry.dir.clone(), files, ..own.clone() };
+            there.read(names)?;
+            return Ok(Some(there));
+        }
+    }
+    Ok(None)
+}
+
+/// The title's version `own` among those `found` in the container's folder `dir`, or where it is lost the one before it, by
+/// its mark. (Only what becomes of them goes by this: what is in the next save does not.)
+fn lies_there(dir: &Path, own: &Version, found: &Found) -> Option<Version> {
+    let whole = |entry: &Entry| match holds(dir, entry) {
+        Ok(Holds::Whole(version)) => Some(version),
+        _ => None,
+    };
+    let is_it = |entry: &Entry| {
+        let files = our_files_in(&entry.dir).ok()?;
+        if files != own.files {
+            let mut there = whole(entry)?;
+            let names: Vec<String> = there.blobs.iter().map(|(name, _)| name.clone()).collect();
+            there.read(&names).ok().filter(|()| own.is(&there) && files == there.files)?;
+        }
+        Some(Version { dir: entry.dir.clone(), next: entry.next, files, ..own.clone() })
+    };
+    let it = found.versions.iter().filter(|entry| entry.number == own.number).find_map(is_it);
+    it.or_else(|| found.versions.iter().filter(|entry| entry.next == Some(own.id)).find_map(whole))
+}
+
 impl Update {
     #[cfg(test)]
     fn submit(&self) -> HRESULT {
@@ -1625,99 +1739,98 @@ impl Update {
         let _ = kind;
     }
 
-    /// What there is in the container's folder, and the version this update goes on from: the title's own, else the one
-    /// there; none where the title was told that there is none, as what it saves is then all that it needs, or where nothing
-    /// there can be read any more. An error where one is needed that cannot be had now, or that is another build's.
-    fn base(&self, known: Option<&Known>, until: Instant) -> std::io::Result<(Found, Option<Version>)> {
-        let own = known.and_then(|known| known.own.as_ref());
-        let is_whole = own.is_some_and(|own| self.has_all_of(own));
-        let is_first = own.is_none() || known.is_some_and(|known| known.is_hidden);
+    /// What this update goes on from (the module's head: what is in a save), looked for until then. An error where it cannot
+    /// be had, or where there is another build's save that would be hidden.
+    fn ground(&self, known: Option<&Known>, until: Instant) -> std::io::Result<Ground> {
         loop {
             let found = match find(&self.dir) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound && (is_whole || is_first) => {
-                    return Ok((Found::default(), None));
-                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Found::default()),
                 found => found,
             };
-            match found.and_then(|found| Ok((self.base_in(known, &found)?, found))) {
-                Ok((base, found)) => return Ok((found, base)),
+            match found.and_then(|found| self.ground_in(known, found)) {
                 Err(_) if Instant::now() < until => std::thread::sleep(A_LITTLE),
-                Err(e) if is_whole || NoneIsWhole::is_all_damaged(&e) => return Ok((find(&self.dir)?, None)),
-                Err(e) => return Err(e),
-            }
-        }
-    }
-
-    /// Whether this update has every blob that `own` has: whatever becomes of that one, it is a whole save.
-    fn has_all_of(&self, own: &Version) -> bool {
-        own.blobs.iter().all(|(name, _)| self.changes.iter().any(|(change, _)| change == name))
-    }
-
-    fn base_in(&self, known: Option<&Known>, found: &Found) -> std::io::Result<Option<Version>> {
-        let Some(known) = known else { return newest(&self.dir, found) };
-        if let Some(own) = &known.own {
-            // Never another one, whole as it may be: its unchanged blobs with this update's would be two games in one save.
-            for entry in found.versions.iter().filter(|entry| entry.number == own.number) {
-                if let Some(own) = self.is_own(own, entry)? {
-                    return Ok(Some(own));
+                // Nothing can be read any more of what is there, and the title never asked for it.
+                Err(e) if NoneIsWhole::is_all_damaged(&e) => {
+                    return Ok(Ground { found: find(&self.dir)?, kept: Vec::new(), own: None });
                 }
+                ground => return ground,
             }
-            // It is gone, or was written over: the one before it is of the same game.
-            for entry in found.versions.iter().filter(|entry| entry.next == Some(own.id())) {
-                if let Holds::Whole(before) = holds(&self.dir, entry)? {
-                    return Ok(Some(before));
-                }
-            }
-            if self.has_all_of(own) {
-                return Ok(None);
-            }
-            if !known.is_hidden {
-                return Err(std::io::Error::other("the version that the game goes on from is gone, and this one has not all of it"));
-            }
-        }
-        match newest(&self.dir, found) {
-            Err(e) if NoneIsWhole::is_another_builds(&e) => Err(e),
-            // (Another container, whose name hashes alike.)
-            Ok(Some(other)) if other.name != self.name => Ok(Some(other)),
-            _ => Ok(None),
         }
     }
 
-    /// The title's version `own` where `entry` is it. What it holds is known: it is itself where its manifest cannot be read
-    /// just now, or is damaged, and its blobs are there. An error where the host does not say now what is there.
-    fn is_own(&self, own: &Version, entry: &Entry) -> std::io::Result<Option<Version>> {
-        let files = match our_files_in(&entry.dir) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            files => files?,
+    fn ground_in(&self, known: Option<&Known>, found: Found) -> std::io::Result<Ground> {
+        let not_in_it = |of: &Version| -> Vec<String> {
+            let names = of.blobs.iter().map(|(name, _)| name);
+            names.filter(|name| !self.changes.iter().any(|(change, _)| change == *name)).cloned().collect()
         };
-        let is_as_it_was = |file: OsString| files.get(&file).is_some_and(|now| own.files.get(&file) == Some(now));
-        let has_blobs = (0..own.blobs.len()).all(|i| is_as_it_was(i.to_string().into()));
-        let is_it = has_blobs && (is_as_it_was(MANIFEST.into()) || matches!(holds(&self.dir, entry), Err(_) | Ok(Holds::Torn)));
-        Ok(is_it.then(|| Version { dir: entry.dir.clone(), next: entry.next, files, ..own.clone() }))
+        let of = |version: &Version, names: Vec<String>| -> Vec<(String, Arc<Vec<u8>>)> {
+            names.into_iter().filter_map(|name| version.data.get(&name).cloned().map(|data| (name, data))).collect()
+        };
+        let Some(own) = known.and_then(|known| known.own.as_ref()) else {
+            let there = match (known, newest(&self.dir, &found)) {
+                (None, there) => there?,
+                // The title was told that there is nothing: what it saves is all that it needs.
+                (Some(_), Err(e)) if NoneIsWhole::is_another_builds(&e) => return Err(e),
+                // (Another container, whose name hashes alike: it is refused.)
+                (Some(_), Ok(Some(other))) if other.name != self.name => Some(other),
+                (Some(_), _) => None,
+            };
+            let Some(mut there) = there else { return Ok(Ground { found, kept: Vec::new(), own: None }) };
+            let names = not_in_it(&there);
+            there.read(&names)?;
+            return Ok(Ground { found, kept: of(&there, names), own: Some(there) });
+        };
+        let names = not_in_it(own);
+        let unread: Vec<String> = names.iter().filter(|name| !own.data.contains_key(*name)).cloned().collect();
+        let whole = if unread.is_empty() { Some(own.clone()) } else { read_as_it_was(own, &unread, &found)? };
+        let kept = match whole {
+            Some(whole) => of(&whole, names),
+            // (As above, where it was only told of its own before.)
+            None if own.data.is_empty() && known.is_some_and(|known| known.is_hidden) => Vec::new(),
+            None => {
+                let why = "the version that the game goes on from is gone or was written over, and this one has not all of it";
+                return Err(std::io::Error::other(why));
+            }
+        };
+        let own = lies_there(&self.dir, own, &found);
+        Ok(Ground { found, kept, own })
     }
 
     /// Once the new save `made` is whole on the disk: what there was in the container goes, each to its place (the module's
     /// head). Gives what is to be known of those that could not be put away.
-    fn put_away(&self, made: &Version, found: &Found, base: Option<&Version>, known: Option<&Known>) -> Known {
-        for leftover in &found.leftovers {
+    fn put_away(&self, made: &Version, ground: &Ground, known: Option<&Known>) -> Known {
+        for leftover in &ground.found.leftovers {
             let _ = std::fs::remove_dir_all(leftover);
         }
         // The title's own, which it had in mind: the save before this one, kept until the next. The one before it goes.
-        let before = base.filter(|base| known.is_none_or(|known| known.goes_on_from(base)));
+        let before = ground.own.as_ref().filter(|_| !known.is_some_and(Known::is_misled));
         let (mut left, mut aside, mut is_kept) = (Known::default(), Vec::new(), false);
         // (The newest first: the title's own comes before those it took the place of.)
-        for entry in &found.versions {
+        for entry in &ground.found.versions {
             // (Where the host does not say what is there, it is set aside or stays: nothing goes that was not seen.)
-            let files = files_in(&entry.dir).ok().filter(are_ours_alone);
-            let may_go = |files: &Files| before.is_some_and(|before| entry.may_go(files, before, known));
+            let files = files_in(&entry.dir).ok();
+            let is_ours = files.as_ref().is_some_and(are_ours_alone);
+            let is_aside = |files: &Files| known.is_some_and(|known| known.is_aside(&entry.dir, files));
+            let is_done_with = |files: &Files| {
+                let is_marked = before.is_some_and(|before| entry.next == Some(before.id));
+                let is_done_with = known.map_or(is_marked, |known| known.is_done_with(&entry.dir, files, is_marked));
+                before.is_some() && is_ours && is_done_with
+            };
             match files {
-                Some(files) if before.is_some_and(|before| before.dir == entry.dir && before.files == files) => {
+                Some(files) if is_ours && before.is_some_and(|before| before.dir == entry.dir && before.files == files) => {
                     // (It is the one before already where the newest was damaged: of this one now.)
-                    let name = format!("v{}{OLD}{:016x}", entry.number, made.id());
-                    is_kept = std::fs::rename(&entry.dir, self.dir.join(name)).is_ok();
-                    left.replaced.extend((!is_kept).then(|| (entry.dir.clone(), files)));
+                    let to = self.dir.join(format!("v{}{OLD}{:016x}", entry.number, made.id));
+                    is_kept = std::fs::rename(&entry.dir, &to).is_ok();
+                    if is_kept {
+                        left.kept = Some((to, files));
+                    } else {
+                        left.replaced.insert(entry.dir.clone(), files);
+                    }
                 }
-                Some(files) if may_go(&files) => {
+                Some(files) if is_aside(&files) => {
+                    left.aside.extend(entry.remove(&files).err().map(|there| (there, files)));
+                }
+                Some(files) if is_done_with(&files) => {
                     let removed = if is_kept { entry.remove(&files) } else { Err(entry.dir.clone()) };
                     left.replaced.extend(removed.err().map(|there| (there, files)));
                 }
@@ -1726,7 +1839,7 @@ impl Update {
             }
         }
         if !aside.is_empty() {
-            self.set_versions_aside(&aside, base, known, &mut left);
+            self.set_versions_aside(&aside, ground.own.as_ref(), known, &mut left);
         }
         let first_layout = self.dir.with_file_name(file_name(&self.name));
         if first_layout.is_dir()
@@ -1740,7 +1853,7 @@ impl Update {
     /// Whether another program may be filling `entry` just now, file by file: it is not whole, it is none of the title's own,
     /// and something came into it less than a minute ago (either way: the PC's clock may be set back). It is left to it.
     fn is_being_put_there(&self, entry: &Entry, known: Option<&Known>) -> bool {
-        let is_own = known.and_then(|known| known.own.as_ref()).is_some_and(|own| own.dir == entry.dir || entry.next == Some(own.id()));
+        let is_own = known.and_then(|known| known.own.as_ref()).is_some_and(|own| own.dir == entry.dir || entry.next == Some(own.id));
         let is_new = |at: std::io::Result<std::time::SystemTime>| {
             at.is_ok_and(|at| at.elapsed().unwrap_or_else(|ahead| ahead.duration()) < Duration::from_secs(60))
         };
@@ -1748,9 +1861,10 @@ impl Update {
         !is_own && is_filled && matches!(holds(&self.dir, entry), Ok(Holds::Torn))
     }
 
-    /// Those of the container's versions that are not the title's to replace. One that another program holds is set aside
-    /// under its second name, and goes itself with a later save; one that cannot be set aside at all stays, for that one.
-    fn set_versions_aside(&self, these: &[&Entry], base: Option<&Version>, known: Option<&Known>, left: &mut Known) {
+    /// Those of the container's versions that are not the title's to replace. Of one that another program holds a copy is set
+    /// aside, once, and it goes itself with a later save; one that cannot be set aside at all stays, for that one. `own`: the
+    /// title's own as it lies there.
+    fn set_versions_aside(&self, these: &[&Entry], own: Option<&Version>, known: Option<&Known>, left: &mut Known) {
         let to = name_aside(&self.dir).and_then(|to| std::fs::create_dir(&to).map_err(at("create", &to)).map(|()| to));
         let mut kept_in = None;
         for entry in these {
@@ -1762,7 +1876,7 @@ impl Update {
             match moved {
                 Ok((to, files)) => {
                     kept_in = Some(to.as_path());
-                    left.replaced.extend(files.map(|files| (entry.dir.clone(), files)));
+                    left.aside.extend(files.map(|files| (entry.dir.clone(), files)));
                     tracing::error!(%from, to = %to.display(), "game save: a save that was not the game's to replace is kept there");
                 }
                 Err(why) => {
@@ -1773,7 +1887,7 @@ impl Update {
         // (Only where it is empty: nothing could be moved.)
         let _ = to.as_ref().map(std::fs::remove_dir);
         // Nothing is lost to the player where the game goes on from it, having read it.
-        let goes_on = |entry: &&Entry| base.is_some_and(|base| base.dir == entry.dir) && !known.is_some_and(|known| known.is_hidden);
+        let goes_on = |entry: &&Entry| own.is_some_and(|own| own.dir == entry.dir) && !known.is_some_and(|known| known.is_hidden);
         if !these.iter().all(goes_on) {
             tell_aside(kept_in.unwrap_or(&self.dir));
         }
@@ -1783,56 +1897,45 @@ impl Update {
     fn apply(&self, patience: Duration) -> Result<(), Refusal> {
         let refused = |e: &std::io::Error| Refusal::io(self.dir.parent(), e);
         let known = Told::now().of(&self.dir);
-        let (found, current) = self.base(known.as_ref(), Instant::now() + patience).map_err(|e| refused(&e))?;
+        let ground = self.ground(known.as_ref(), Instant::now() + patience).map_err(|e| refused(&e))?;
         // Another container's name hashes alike: never mix the two.
-        if let Some(refusal) = current.as_ref().and_then(|v| name_collision(&v.name, &self.name)) {
+        if let Some(refusal) = ground.own.as_ref().and_then(|v| name_collision(&v.name, &self.name)) {
             return Err(refusal);
         }
-        // The blobs after the update: name → new data or the kept file.
-        let mut blobs: Vec<(&str, Source<'_>)> = current
-            .iter()
-            .flat_map(|v| {
-                let kept = v.blobs.iter().enumerate();
-                kept.map(|(i, (n, _))| (n.as_str(), Source::Kept(v.blob(i))))
-            })
-            .collect();
+        // The blobs after the update.
+        let mut blobs: BTreeMap<&str, &[u8]> = ground.kept.iter().map(|(name, data)| (&name[..], &data[..])).collect();
+        let kept: usize = blobs.values().map(|data| data.len()).sum();
         for (name, data) in &self.changes {
-            blobs.retain(|(n, _)| n != name);
-            if let Some(data) = data {
-                blobs.push((name, Source::Data(data)));
-            }
+            match data {
+                Some(data) => blobs.insert(name, data),
+                None => blobs.remove(&name[..]),
+            };
         }
-        blobs.sort_by(|a, b| a.0.cmp(b.0));
-        let written: usize = blobs
-            .iter()
-            .map(|(_, s)| match s {
-                Source::Data(d) => d.len(),
-                Source::Kept(_) => 0,
-            })
-            .sum();
+        let written = blobs.values().map(|data| data.len()).sum::<usize>() - kept;
         if let Some(refusal) = too_big(written) {
             return Err(refusal);
         }
-        let replaced: u64 = current.as_ref().map_or(0, |v| {
+        let replaced: u64 = ground.own.as_ref().map_or(0, |v| {
             let changed = v.blobs.iter().filter(|(n, _)| self.changes.iter().any(|(c, _)| c == n));
             changed.map(|(_, size)| size).sum()
         });
         let root = self.dir.parent().unwrap_or(&self.dir);
-        let free = storage::disk_free(root);
+        // (The unchanged blobs are written as well.)
+        let free = storage::disk_free(root).map(|free| free.saturating_sub(kept as u64));
         if let Some(refusal) = no_room(written as u64, replaced, used_bytes(root), free) {
             return Err(refusal);
         }
-        let display = self.display.as_deref();
-        let own = known.as_ref().filter(|known| !known.is_hidden).and_then(|known| known.own.as_ref());
-        let display = display.or(current.as_ref().or(own).map(|v| v.display.as_str()));
+        let own = known.as_ref().and_then(|known| known.own.as_ref()).or(ground.own.as_ref());
+        let display = self.display.as_deref().or(own.map(|v| v.display.as_str()));
         // (Above one set aside as well: a file of it that a program puts back is not taken for the newest.)
-        let Some(number) = found.highest.checked_add(1) else {
+        let Some(number) = ground.found.highest.checked_add(1) else {
             return Err(Refusal::new(NO_ACCESS, "no version number is left above the highest one"));
         };
         let rename = |from: &Path, to: &Path| std::fs::rename(from, to);
+        let blobs: Vec<_> = blobs.into_iter().map(|(name, data)| (name, Source::Data(data))).collect();
         let made = make(&self.dir, number, &self.name, display.unwrap_or(""), &blobs, rename).map_err(|e| refused(&e))?;
         // The save is made, and stays made whatever becomes of what was there before.
-        let left = self.put_away(&made, &found, current.as_ref(), known.as_ref());
+        let left = self.put_away(&made, &ground, known.as_ref());
         Told::now().wrote(&self.dir, Known { own: Some(made), ..left });
         Ok(())
     }
@@ -2041,25 +2144,23 @@ fn colliding_blob_names_in_one_update_do_not_meet_at_one_file() {
     assert_eq!(read.unwrap(), expected);
 }
 
-/// A kept blob whose file is gone fails the save with NotFound, naming the
-/// step, the file and where it was to go; nothing staged is left.
+/// An update that leaves a blob out which the title was only told of, and whose file is gone: it is refused, says why, and
+/// leaves nothing staged. (It was linked from the version before, and the error named the step and both paths.)
 #[cfg(test)]
 #[test]
-fn keeping_a_missing_file_names_the_step_and_both_paths() {
-    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
-    let root = std::env::temp_dir().join(format!("leonida-keep-{}-{unique}", std::process::id()));
-    let dir = container_dir(&root, "box-a");
-    let missing = root.join("missing-blob");
-    let result = commit(&dir, 1, "box-a", "", &[("a", Source::Kept(missing.clone()))]);
-    let left: Vec<_> = std::fs::read_dir(&dir).map(|d| d.flatten().map(|e| e.file_name()).collect()).unwrap_or_default();
-    let _ = std::fs::remove_dir_all(&root);
-    let e = result.expect_err("nothing to keep");
-    assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{e}");
-    let message = e.to_string();
-    assert!(message.starts_with("keep "), "{message}");
-    assert!(message.contains(&missing.display().to_string()), "{message}");
-    assert!(message.contains(&dir.join("v1.new").join("0").display().to_string()), "{message}");
-    assert!(left.is_empty(), "{left:?}");
+fn an_update_without_a_blob_that_is_gone_is_refused_and_says_why() {
+    let saves = Saves::new("keep");
+    let dir = saves.dir("box-a");
+    commit(&dir, 1, "box-a", "", &[("a", Source::Data(b"old")), ("b", Source::Data(b"kept"))]).unwrap();
+    assert_eq!(saves.shown(None), ["box-a"]);
+    std::fs::remove_file(dir.join("v1").join("1")).unwrap();
+    lines();
+    assert_eq!(saves.save_with("box-a", b"new", Duration::ZERO), NO_ACCESS);
+    let said = lines();
+    assert!(said[0].contains("the version that the game goes on from is gone"), "{said:?}");
+    let left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(left, ["v1"]);
+    saves.end();
 }
 
 /// A container folder whose name is taken by a file fails at the step that
@@ -2436,10 +2537,13 @@ fn delete(root: &Path, name: &str) -> HRESULT {
     let is_the_titles = match newest(&dir, &found) {
         Ok(Some(version)) if version.name == name => {
             let is_other = |entry: &Entry| {
-                let files = files_in(&entry.dir).ok().filter(are_ours_alone);
-                !files.is_some_and(|files| entry.dir == version.dir || entry.may_go(&files, &version, known.as_ref()))
+                let Ok(files) = files_in(&entry.dir) else { return true };
+                let is_marked = entry.next == Some(version.id);
+                let is_done_with = known.as_ref().map_or(is_marked, |known| known.is_done_with(&entry.dir, &files, is_marked));
+                let is_ours = are_ours_alone(&files) && (entry.dir == version.dir || is_done_with);
+                !is_ours && !known.as_ref().is_some_and(|known| known.is_aside(&entry.dir, &files))
             };
-            let goes_on = known.as_ref().is_none_or(|known| known.goes_on_from(&version));
+            let goes_on = known.as_ref().is_none_or(|known| known.has(&version) && !known.is_misled());
             goes_on && !found.has_more && !found.versions.iter().any(is_other)
         }
         Ok(_) => return is_gone(),
@@ -2497,24 +2601,36 @@ fn delete(root: &Path, name: &str) -> HRESULT {
     is_gone()
 }
 
-/// Reads the named blobs (all of them for `None`) of a container.
+/// Reads the named blobs (all of them for `None`) of a container: all of one version, which nobody wrote into meanwhile.
 fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8>)>, HRESULT> {
+    read_for(c, names, |_| true)
+}
+
+/// [`read`], `takes` whether the title is given what was read: it may only want to know how much there is.
+fn read_for(
+    c: &Container,
+    names: Option<Vec<String>>,
+    takes: impl FnOnce(&[(String, Vec<u8>)]) -> bool,
+) -> Result<Vec<(String, Vec<u8>)>, HRESULT> {
     let _saves = turn(&c.dir);
-    let until = Instant::now() + READ_PATIENCE;
-    let Some(version) = c.now(until, "read")? else { return Err(BLOB_NOT_FOUND) };
-    let names = names.unwrap_or_else(|| version.blobs.iter().map(|(name, _)| name.clone()).collect());
-    let mut blobs = Vec::new();
-    for name in names {
-        let i = version.blobs.iter().position(|(b, _)| *b == name).ok_or(BLOB_NOT_FOUND)?;
-        let blob = version.blob(i);
-        let data = Told::look_again(&c.dir, until, || std::fs::read(&blob)).map_err(|e| {
+    let root = c.dir.parent().unwrap_or(&c.dir);
+    let read = Told::look_again(&c.dir, Instant::now() + READ_PATIENCE, || {
+        let Some(mut version) = container_now(root, &c.name)? else { return Ok(None) };
+        let names = names.clone().unwrap_or_else(|| version.blobs.iter().map(|(name, _)| name.clone()).collect());
+        version.read(&names)?;
+        Ok(Some((version, names)))
+    });
+    let (version, names) = match read {
+        Ok(Some(read)) => read,
+        other => {
             Told::now().nothing(&c.dir);
-            unread(&c.name, &c.dir, "read", &at("read", &blob)(e))
-        })?;
-        blobs.push((name, data));
-    }
-    Told::now().shown(&c.dir, &version, true);
-    Ok(blobs)
+            return Err(other.map_or_else(|e| unread(&c.name, &c.dir, "read", &e), |_| BLOB_NOT_FOUND));
+        }
+    };
+    let blob = |name: String| version.data.get(&name).map(|data| data.to_vec()).map(|data| (name, data)).ok_or(BLOB_NOT_FOUND);
+    let blobs: Result<Vec<_>, HRESULT> = names.into_iter().map(blob).collect();
+    Told::now().shown(&c.dir, &version, blobs.as_ref().is_ok_and(|blobs| !blobs.is_empty() && takes(blobs)));
+    blobs
 }
 
 impl Container {
@@ -2796,11 +2912,15 @@ extern "system" fn read_blobs(
     };
     // SAFETY: the title passes its count.
     let wanted = unsafe { count.as_ref() }.copied().unwrap_or(0);
-    let blobs = match read(c, names(blob_names, wanted)) {
+    let mut bytes = Vec::new();
+    let is_enough = |blobs: &[(String, Vec<u8>)]| {
+        bytes = layout(blobs, out as usize);
+        !out.is_null() && size >= bytes.len()
+    };
+    let blobs = match read_for(c, names(blob_names, wanted), is_enough) {
         Ok(blobs) => blobs,
         Err(hr) => return hr,
     };
-    let bytes = layout(&blobs, out as usize);
     if out.is_null() || size < bytes.len() {
         return BUFFER_TOO_SMALL;
     }

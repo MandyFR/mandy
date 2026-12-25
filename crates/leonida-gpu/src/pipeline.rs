@@ -104,7 +104,8 @@ impl std::fmt::Debug for Shader {
 static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
 
 /// For the memory lines: containers kept and their bytes, translations
-/// kept and the bytes of their host code. None of them is ever let go.
+/// kept and the bytes of their host code. None but the last is ever let go
+/// ([`code`]).
 static KEPT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// What the shader table keeps in memory: containers and their bytes,
@@ -149,7 +150,10 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
 
 /// A translated shader and the console resources its code reads.
 pub(crate) struct Translated {
+    /// (Its `dxil` is empty: the code is in `code`.)
     pub(crate) host: leonida_shader::emit::HostShader,
+    /// The host code, asked for by [`Shader::code`].
+    code: code::Code,
     pub(crate) used: Vec<leonida_shader::UsedResource>,
     /// Whether the shader's code can store to buffer memory ([`stores`]);
     /// true when its code is not known.
@@ -397,7 +401,7 @@ impl Shader {
             stage,
             hash,
             container,
-            translated: OnceLock::from(Some(translated)),
+            translated: OnceLock::from(Some(translated.apart())),
             quad: OnceLock::new(),
             unpacked: OnceLock::new(),
             quad_unpacked: OnceLock::new(),
@@ -464,7 +468,7 @@ fn timed(cell: &OnceLock<Option<Translated>>, init: impl FnOnce() -> Option<Tran
     let mut made_here = false;
     let t = cell.get_or_init(|| {
         made_here = true;
-        init()
+        init().map(Translated::apart)
     });
     let ns = u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX);
     TRANSLATION_NS[usize::from(!made_here)].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
@@ -495,7 +499,7 @@ fn depth_first(container: &[u8]) -> bool {
 /// its first stage `first` (`leonida_shader::emit::quad_mask_ps`): it reads
 /// nothing of the title's and stores nothing.
 pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
-    let host = match leonida_shader::emit::quad_mask_ps(&first.translated()?.host.dxil) {
+    let host = match leonida_shader::emit::quad_mask_ps(&first.code(Form::Plain)?) {
         Ok(host) => host,
         Err(e) => {
             tracing::warn!(first = %first.hash, error = %e, "quad mask variant: no pixel stage made");
@@ -504,6 +508,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
     };
     let translated = Translated {
         host,
+        code: code::Code::default(),
         used: Vec::new(),
         stores: false,
         stores_by_address: false,
@@ -576,7 +581,16 @@ fn native_half(host: leonida_shader::emit::HostShader, programs: Vec<leonida_sha
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false }
+    Translated {
+        host,
+        code: code::Code::default(),
+        used,
+        stores,
+        stores_by_address,
+        stores_images,
+        threads,
+        replaced: false,
+    }
 }
 
 /// The console's ray-tracing structure builder (`XboxBvhBuilder.dll`; its programs are the
@@ -1207,6 +1221,7 @@ static FUNCTIONS: Table<24> = {
 /// How many workers prepare pipelines while the PC's memory changes, and the look at it they share.
 mod admission;
 mod blobs;
+mod code;
 mod compiler_guard;
 mod entry;
 pub(crate) use blobs::BlobScope;
@@ -1517,7 +1532,7 @@ mod form_tests {
                     Form::QuadMaskedUnpacked => (true, true),
                 };
                 assert_eq!(quad_mask(t), quad, "pixel, {form:?}: the quad mask");
-                assert_eq!(inputs_packed(&t.host.dxil), !unpacked, "pixel, {form:?}: the inputs packed");
+                assert_eq!(inputs_packed(&ps.code(form).unwrap()), !unpacked, "pixel, {form:?}: the inputs packed");
                 assert!(std::ptr::eq(ps.translation(form).unwrap(), t), "pixel, {form:?} again");
             }
         });

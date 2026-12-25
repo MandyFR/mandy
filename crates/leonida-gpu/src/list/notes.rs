@@ -1,5 +1,5 @@
 //! The title's calls on the lists of its longest phase, noted by the thread that makes them and carried out by another
-//! (`LEONIDA_LISTS_NOTED`, off by default).
+//! (`LEONIDA_LISTS_NOTED`, by default where the processor has room for it: [`rule`]).
 //!
 //! The frame waits for the lighting: one task, one thread, some 25 ms in driving, of which the title's own code is 5. The
 //! rest is this layer's, inside the calls: finding views, building tables' lists, binding, recording. With the switch on,
@@ -37,6 +37,7 @@
 mod calls;
 mod carriers;
 mod ends;
+pub mod rule;
 mod tape;
 
 use std::cell::Cell;
@@ -51,7 +52,7 @@ use tape::Tape;
 pub(super) use calls::{LIST_FUNCTIONS, NEWER_LIST_FUNCTIONS};
 pub(crate) use ends::{Place, make_room, puts_off};
 
-static NOTED: crate::turns::Switch = crate::turns::Switch::off_by_default("LEONIDA_LISTS_NOTED");
+static NOTED: crate::turns::Switch = crate::turns::Switch::on_where("LEONIDA_LISTS_NOTED", &rule::ROOM);
 
 /// The title's lighting.
 const LIGHTING: u32 = 1;

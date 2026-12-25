@@ -3008,6 +3008,7 @@ fn progress() {
         let mut said = false;
         let mut last_commit_sample = Instant::now();
         let mut commit_warning_active = false;
+        let mut code = super::code::Rest::default();
         let mut freed = Freed::default();
         loop {
             std::thread::sleep(Duration::from_millis(250));
@@ -3040,6 +3041,8 @@ fn progress() {
                 }
             }
             if said {
+                // Once the first batch is made, and in the world: what it was made of may go.
+                code.look(WAITING.load(Ordering::Relaxed) > 0 || !in_play());
                 continue;
             }
             if WAITING.load(Ordering::Relaxed) > 0 {
