@@ -390,8 +390,9 @@ impl Layer {
 
 /// Views of the title's: a root table, and the dwords into it.
 type Place = (usize, u64);
-/// The scene's: samples, how far their rays went, the surfaces, the exposure, and where the light goes
-/// (the title writes one or the other, by how it keeps it).
+/// The scene's: samples, how far their rays went, the surfaces, the exposure, and where the light goes:
+/// as it is, or packed in 32 bits (the title writes the one or the other, by a word of its frame's
+/// constants, which the passes ask too).
 const SAMPLES: Place = (1, 48);
 const WENT: Place = (1, 40);
 const MATERIAL: Place = (1, 96);
@@ -406,10 +407,21 @@ const LAYER_LIGHT: [Place; 2] = [(1, 80), (1, 88)];
 const PANES: Place = (0, 936);
 const DEPTH: Place = (0, 752);
 
-/// Constants of the title's that the passes read, and how many of their bytes: the frame's, and the two
-/// exposures its samples are made and gathered at.
-pub(crate) const FRAME: (Place, u32) = (hit::CONSTANTS, 0x194);
+/// Numbers of the title's that the passes read, and how many of their bytes: the frame's constants, and
+/// the two exposures its samples are made and gathered at. The second are no constants: they are the first
+/// element of a buffer of 16-byte elements that its programs write and read ([`shown`]).
+pub(crate) const FRAME: (Place, u32) = (hit::CONSTANTS, 0x2A4);
 pub(crate) const EXPOSURES: (Place, u32) = ((0, 176), 8);
+
+/// The title memory `view` has a program read, if it is of constants or of a buffer: address, bytes.
+pub(crate) fn shown(view: &View) -> Option<(u64, u64)> {
+    let (address, len) = match view {
+        View::Constant(address, len) => (*address, u64::from(*len)),
+        View::Shader(..) | View::Placed(false, ..) => crate::descriptor::host::buffer_range(view)?,
+        _ => return None,
+    };
+    (address != 0 && len != 0).then_some((address, len))
+}
 
 /// Where the card reads the title's constants of a dispatch, as its own program did: the buffer, and the
 /// byte there. The scene's program alone has exposures.
@@ -426,17 +438,23 @@ impl Numbers {
 
     /// Whether `layer`'s are all there.
     fn known(&self, layer: Layer) -> Result<(), &'static str> {
-        let there = self.frame.is_some() && (layer != Layer::Scene || self.exposures.is_some());
-        there.then_some(()).ok_or("the title's constants for them are not where the card reads them")
+        self.frame.as_ref().ok_or("the title's constants for them are not where the card reads them")?;
+        if layer == Layer::Scene {
+            self.exposures.as_ref().ok_or("the title's exposures for them are in no buffer that is known")?;
+        }
+        Ok(())
     }
 }
 
-/// The root constants of a pass over `size` pixels for `layer`, which writes so many `outputs` alike.
-fn words(size: [u32; 2], layer: Layer, outputs: usize) -> [u32; passes::WORDS] {
+/// The root constants of a pass over `size` pixels for `layer`, with the `outputs` that are there for its
+/// light (`PACKED`, `PLAIN`: raw/common.hlsl).
+fn words(size: [u32; 2], layer: Layer, outputs: u32) -> [u32; passes::WORDS] {
     let mut words = [0; passes::WORDS];
-    words[..4].copy_from_slice(&[size[0], size[1], layer.screen_at(), outputs as u32]);
+    words[..4].copy_from_slice(&[size[0], size[1], layer.screen_at(), outputs]);
     words
 }
+const PACKED: u32 = 1;
+const PLAIN: u32 = 2;
 
 /// What `crate::draw` tells of a dispatch of the title's: its views by place, followed to the texture
 /// made for them where the title placed one.
@@ -506,36 +524,65 @@ fn input(views: Views<'_>, place: Place, missing: &'static str) -> Result<Bound,
     Ok(Bound { copy, words })
 }
 
-/// Whether a texture in host layout `layout` may be what a program of the title's just wrote: not in one
-/// for reads alone, and not let go.
-fn may_be_written(layout: u32) -> bool {
-    use crate::barriers::{LAYOUT_COMMON, LAYOUT_UNDEFINED, shader_reads};
-    const DIRECT_QUEUE_COMMON: u32 = 18;
-    layout != LAYOUT_UNDEFINED && (!shader_reads(layout) || matches!(layout, LAYOUT_COMMON | DIRECT_QUEUE_COMMON))
+/// Where a layer's light goes. The title's program has just written one of the two, by a word of its
+/// constants, and the pass writes that one and no other: what the other place holds is not looked at.
+struct Lights {
+    packed: Option<Arc<HostTexture>>,
+    plain: Option<(Arc<HostTexture>, DXGI_FORMAT)>,
 }
 
-/// The textures a layer's light goes to, each once: those of the two places that hold packed light and
-/// are there to be written (the title may leave in the other place what it had there for another program).
-fn outputs(list: &HostList, views: Views<'_>, places: [Place; 2]) -> Result<Vec<Arc<HostTexture>>, &'static str> {
-    let mut found: Vec<Arc<HostTexture>> = Vec::new();
-    for place in places {
-        let Some(View::Unordered(resource, 0, words)) = views(place) else { continue };
+impl Lights {
+    fn outputs(&self) -> u32 {
+        u32::from(self.packed.is_some()) * PACKED | u32::from(self.plain.is_some()) * PLAIN
+    }
+
+    /// The passes' two first outputs.
+    fn writes(&self) -> [Option<(&ID3D12Resource, DXGI_FORMAT)>; 5] {
+        let packed = self.packed.as_ref().map(|light| (&light.texture, DXGI_FORMAT_R32_UINT));
+        let plain = self.plain.as_ref().map(|(light, format)| (&light.texture, *format));
+        [packed, plain, None, None, None]
+    }
+
+    fn held(self) -> impl Iterator<Item = Arc<HostTexture>> {
+        self.packed.into_iter().chain(self.plain.map(|(light, _)| light))
+    }
+}
+
+/// The two of `places`, as it is and packed; an error where neither is a texture that is known.
+fn lights(views: Views<'_>, places: [Place; 2]) -> Result<Lights, &'static str> {
+    let written = |place: Place| {
+        let Some(View::Unordered(resource, 0, words)) = views(place) else { return None };
         if resource == 0 || words.as_ref().is_some_and(|d| !plain_output(d)) {
-            continue;
+            return None;
         }
-        let Some(copy) = crate::resource::host_copy(resource as This) else { continue };
+        let copy = crate::resource::host_copy(resource as This)?;
         // SAFETY: a live texture's description.
         let desc = unsafe { copy.texture.GetDesc() };
-        let packed = matches!(desc.Format, DXGI_FORMAT_R32_UINT | DXGI_FORMAT_R32_TYPELESS)
-            && desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+        let whole = desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
             && desc.DepthOrArraySize == 1
             && desc.SampleDesc.Count == 1;
-        let written = list.layout_of_now(&copy, 0).is_none_or(may_be_written);
-        if packed && written && !found.iter().any(|f| f.texture == copy.texture) {
-            found.push(copy);
-        }
+        whole.then_some((copy, desc.Format))
+    };
+    let [plain, packed] = places.map(written);
+    let found = Lights {
+        packed: packed.filter(|(_, made)| kept_packed(*made)).map(|(copy, _)| copy),
+        plain: plain.and_then(|(copy, made)| Some((copy, kept_plain(made)?))),
+    };
+    if found.outputs() == 0 { Err("the texture their light goes to is not one that is known") } else { Ok(found) }
+}
+
+/// Whether a texture made as `made` holds the title's packed light.
+fn kept_packed(made: DXGI_FORMAT) -> bool {
+    matches!(made, DXGI_FORMAT_R32_UINT | DXGI_FORMAT_R32_TYPELESS)
+}
+
+/// How light is written as it is into a texture made as `made`, if it holds any.
+fn kept_plain(made: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
+    match made {
+        DXGI_FORMAT_R16G16B16A16_FLOAT | DXGI_FORMAT_R16G16B16A16_TYPELESS => Some(DXGI_FORMAT_R16G16B16A16_FLOAT),
+        DXGI_FORMAT_R11G11B10_FLOAT => Some(DXGI_FORMAT_R11G11B10_FLOAT),
+        _ => None,
     }
-    if found.is_empty() { Err("the texture their light goes to is not one that is known") } else { Ok(found) }
 }
 
 /// What was recorded of a frame, by the upscale it was recorded ahead of ([`super::next_upscale`]):
@@ -580,16 +627,78 @@ fn noted(part: Part, now: u64) -> bool {
 /// Why the scene's was last left as the title gathered it.
 static LEFT: Mutex<Option<&'static str>> = Mutex::new(None);
 
-fn left(layer: Layer, why: &'static str) {
+/// What was last said of each layer: nothing yet, its samples went over what the title gathered (`None`),
+/// or why not.
+static LAYERS: Mutex<[Option<Option<&'static str>>; 3]> = Mutex::new([None; 3]);
+
+/// `layer`'s samples went over what the title gathered, or did not (`why`): a line where that changed, with
+/// what the title has at the places looked at (`has`). It is tried at every frame all the same.
+fn told(layer: Layer, why: Option<&'static str>, has: impl FnOnce() -> String) {
     if layer == Layer::Scene {
-        *LEFT.lock().unwrap_or_else(|e| e.into_inner()) = Some(why);
+        *LEFT.lock().unwrap_or_else(|e| e.into_inner()) = why;
     }
-    static SAID: Mutex<Vec<(Layer, &'static str)>> = Mutex::new(Vec::new());
-    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-    if !said.contains(&(layer, why)) {
-        said.push((layer, why));
-        tracing::info!(?layer, "raw reflections: a layer stays as the title gathered it: {why} (said once)");
+    if std::mem::replace(&mut LAYERS.lock().unwrap_or_else(|e| e.into_inner())[layer as usize], Some(why)) == Some(why) {
+        return;
     }
+    static CHANGES: AtomicU64 = AtomicU64::new(0);
+    let changes = CHANGES.fetch_add(1, Relaxed) + 1;
+    if !has_a_line(changes) {
+        return;
+    }
+    match why {
+        None => tracing::info!(?layer, has = %has(), "raw reflections: a layer's samples go over what the title gathered"),
+        Some(why) => {
+            tracing::info!(?layer, has = %has(), "raw reflections: a layer stays as the title gathered it: {why}");
+        }
+    }
+}
+
+/// What the title has at each of the places a layer goes by, for the log: the kinds and formats alone.
+fn places_of(list: &HostList, layer: Layer, views: Views<'_>) -> String {
+    let own: &[(&str, Place)] = match layer {
+        Layer::Scene => &[
+            ("samples", SAMPLES),
+            ("went", WENT),
+            ("material", MATERIAL),
+            ("exposure", EXPOSURE),
+            ("plain", LIGHT[0]),
+            ("packed", LIGHT[1]),
+        ],
+        Layer::Water | Layer::Glass => &[
+            ("samples", LAYER_SAMPLES),
+            ("words", LAYER_WORDS),
+            ("went", LAYER_WENT),
+            ("plain", LAYER_LIGHT[0]),
+            ("packed", LAYER_LIGHT[1]),
+            ("panes", PANES),
+            ("depth", DEPTH),
+        ],
+    };
+    let numbers = [("frame", FRAME.0), ("exposures", EXPOSURES.0)];
+    let all = own.iter().chain(&numbers).map(|&(name, place)| format!("{name}: {}", described(list, views(place))));
+    all.collect::<Vec<_>>().join("; ")
+}
+
+fn described(list: &HostList, view: Option<View>) -> String {
+    let Some(view) = view else { return "none".to_owned() };
+    if let Some((_, bytes)) = shown(&view) {
+        let kind = if matches!(view, View::Constant(..)) { "constants" } else { "a buffer read" };
+        return format!("{kind}, {bytes} bytes");
+    }
+    let (kind, resource, words) = match &view {
+        View::Shader(resource, words) => ("read", *resource, words),
+        View::Unordered(resource, _, words) => ("written", *resource, words),
+        View::Placed(unordered, resource, _) => {
+            return format!("placed (written {unordered}), dimension {} format {}", resource[0], resource[8]);
+        }
+        _ => return "another kind".to_owned(),
+    };
+    let seen = words.map_or(0, |d| d[0]);
+    let Some(copy) = crate::resource::host_copy(resource as This) else { return format!("{kind}, no texture of the host's") };
+    // SAFETY: a live texture's description.
+    let d = unsafe { copy.texture.GetDesc() };
+    let layout = list.layout_of_now(&copy, 0);
+    format!("{kind}, {}x{} made {} seen {seen} layout {layout:?}", d.Width, d.Height, d.Format.0)
 }
 
 /// Behind the title's program that gathers `layer` over time, on `list`, with its views as they still
@@ -605,17 +714,10 @@ pub(crate) fn gathered(list: &HostList, layer: Layer, views: Views<'_>, numbers:
         // (The panes without their light, and their light without the panes, are worth having.)
         Layer::Glass => light(list, layer, views, numbers, render, count).and(panes(list, views, numbers, render, count)),
     });
-    if let Err(why) = done {
-        left(layer, why);
-    }
+    told(layer, done.err(), || places_of(list, layer, views));
     for (buffer, _) in [&numbers.frame, &numbers.exposures].into_iter().flatten() {
         list.keep(buffer);
     }
-}
-
-/// The passes' two first outputs: `lights`.
-fn two<'a>(lights: &'a [Arc<HostTexture>]) -> [Option<(&'a ID3D12Resource, DXGI_FORMAT)>; 5] {
-    std::array::from_fn(|i| lights.get(i).map(|light| (&light.texture, DXGI_FORMAT_R32_UINT)))
 }
 
 /// The scene's light, and how far its rays went.
@@ -631,21 +733,21 @@ fn scene(
     let went = input(views, WENT, "how far their rays went is not bound")?;
     let material = input(views, MATERIAL, "their surfaces are not bound")?;
     let exposure = input(views, EXPOSURE, "the title's exposure is not bound")?;
-    let lights = outputs(list, views, LIGHT)?;
+    let lights = lights(views, LIGHT)?;
     let run = Run {
         of: Of::Weighed,
         size: render,
-        words: words(render, layer, lights.len()),
+        words: words(render, layer, lights.outputs()),
         reads: [samples.read(), went.read(), material.read(), exposure.read()],
         bytes: numbers.read(),
-        writes: two(&lights),
+        writes: lights.writes(),
         ours: &[],
         resting: hit::REST,
     };
     passes::record(list, &run, count)?;
     note(Part::SceneLight);
     let done = distances(list, layer, &went, numbers, render, count);
-    for held in [samples.copy, went.copy, material.copy, exposure.copy].into_iter().chain(lights) {
+    for held in [samples.copy, went.copy, material.copy, exposure.copy].into_iter().chain(lights.held()) {
         list.hold(Box::new(held));
     }
     done
@@ -695,19 +797,19 @@ fn light(
 ) -> Result<(), &'static str> {
     let samples = input(views, LAYER_SAMPLES, "their samples are not bound")?;
     let rays = input(views, LAYER_WORDS, "the words of their rays are not bound")?;
-    let lights = outputs(list, views, LAYER_LIGHT)?;
+    let lights = lights(views, LAYER_LIGHT)?;
     let run = Run {
         of: if layer == Layer::Water { Of::WaterLight } else { Of::GlassLight },
         size: render,
-        words: words(render, layer, lights.len()),
+        words: words(render, layer, lights.outputs()),
         reads: [samples.read(), Some((&rays.copy.texture, decode::srv(DXGI_FORMAT_R32_UINT))), None, None],
         bytes: numbers.read(),
-        writes: two(&lights),
+        writes: lights.writes(),
         ours: &[],
         resting: hit::REST,
     };
     passes::record(list, &run, count)?;
-    for held in [samples.copy, rays.copy].into_iter().chain(lights) {
+    for held in [samples.copy, rays.copy].into_iter().chain(lights.held()) {
         list.hold(Box::new(held));
     }
     if layer == Layer::Water {
@@ -816,7 +918,7 @@ pub(crate) fn glass(list: &HostList, guides: &Decoded, vectors: Option<&ID3D12Re
         resting: decode::READ,
     };
     if let Err(why) = passes::record(list, &run, None) {
-        return left(Layer::Glass, why);
+        return told(Layer::Glass, Some(why), String::new);
     }
     list.hold(Box::new((panes.clone(), went.clone())));
 }

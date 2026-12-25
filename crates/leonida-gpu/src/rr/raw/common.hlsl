@@ -14,6 +14,16 @@ bool of_the_scene(uint2 size, uint screen_at)
     return all(abs(asfloat(t_frame.Load2(screen_at)) - float2(size)) <= 1.0);
 }
 
+// How the title keeps the light it gathers, which its own programs ask the same word for: packed in 32 bits in one
+// texture, or as it is in another.
+bool keeps_it_packed()
+{
+    return t_frame.Load(0x2a0) != 0u;
+}
+// Which of the two are bound here.
+#define PACKED 1u
+#define PLAIN 2u
+
 // The largest half: what is given for a ray that found nothing.
 static const float FAR = 65504.0;
 
