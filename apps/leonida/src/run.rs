@@ -281,6 +281,7 @@ pub fn run(
     crate::hooks::gi_probe_latch(&hash, image.base());
     crate::gi_levels::install(&hash, image.base());
     crate::world_light::install(&hash, image.base());
+    crate::glass_under_water::install(&hash, image.base());
     if let Some(line) = leonida_shader::emit::reflect::summary() {
         tracing::info!("{line}");
     }

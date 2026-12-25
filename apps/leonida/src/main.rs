@@ -20,6 +20,7 @@ mod first_person_fov;
 mod folders;
 mod game_actions;
 mod gi_levels;
+mod glass_under_water;
 mod header;
 mod heap_events;
 mod hooks;

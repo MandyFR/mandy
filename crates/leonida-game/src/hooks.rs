@@ -1870,6 +1870,11 @@ pub struct Hooks {
     pub reflection_lists: Option<ReflectionLists>,
     /// The grids of the world's indirect light, which a frame reset makes again and empty.
     pub world_light: Option<WorldLight>,
+    /// Where the set-up of the title's glass passes tells glass from the others by the kind of pass alone
+    /// (`apps/leonida` `glass_under_water.rs`): `mov eax, esi; or eax, 20h; cmp eax, 2Bh` and the `je` to where glass
+    /// gets the default picture behind it. The first three become ones that read the low byte of `edi` as well, which
+    /// is not 0 for the pass that was given a copy of the scene; the `je` stays.
+    pub glass_under_water: Option<Load>,
     /// Offsets in the image of `mov r8d, 10h` (with a 32-bit immediate), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -2919,6 +2924,14 @@ const HOOKS: &[Hooks] = &[Hooks {
         grids: 0x6B4_DD78,
         slots: [0x876_C7B0, 0x876_C6C0],
     }),
+    glass_under_water: Some(Load {
+        rva: 0x20_5046,
+        old: Code::new(14, 0xdba7_ada7_27c1_f448),
+        at: 0,
+        // lea eax, [rsi-0Bh]; and al, 0DFh; or al, dil: 0 for kinds 0Bh and 2Bh with dil 0.
+        to: &[0x8D, 0x46, 0xF5, 0x24, 0xDF, 0x40, 0x08, 0xF8],
+        new: Code::new(14, 0xa8d8_12dd_d2f0_c78f),
+    }),
     // cmp cl, dl; ja +3; mov eax, ecx; ret; cmp byte [rip+...], 1: `mip_counts.motion` + 1Dh. (Replaced only: its
     // short branch lands inside.)
     stream_speed: Some(Function { rva: 0x4FC_AB50, entry: Code::new(14, 0xa2d5_9ae5_cd6b_ea7d), rip_relative: &[] }),
@@ -3282,7 +3295,7 @@ mod tests {
         for &(rva, code) in &all {
             assert!(there(rva, code.length()).is_some_and(|found| code.is(found)), "title+{rva:#x}");
         }
-        assert_eq!(all.len(), 240);
+        assert_eq!(all.len(), 241);
         let p = h.audio_mix_unlock.unwrap();
         assert_eq!(there(p.rva, 6), p.stock().as_ref().map(|je| &je[..]), "the early return");
         for &rva in h.constant_alignments {
@@ -3312,6 +3325,21 @@ mod tests {
         assert_eq!((block[7], 7 + 2 + 6), (0x74, p.to.len()));
         block[..p.to.len()].copy_from_slice(p.to);
         assert!(p.new.is(&block));
+    }
+
+    /// The glass's test gives way to one of its length, and the jump after it stays; with the player's own copy (skipped
+    /// without), what it makes is what the table says.
+    #[test]
+    fn the_glass_s_test_alone_changes() {
+        let l = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.glass_under_water)
+            .expect("the build's entry");
+        assert_eq!((l.old.length(), l.new.length(), l.at, l.to.len()), (14, 14, 0, 8));
+        let Some(file) = leonida_core::title_code::player_copy() else { return };
+        let mut code = leonida_core::title_code::in_file(&file, l.rva, l.old.length()).expect("in the file").to_vec();
+        assert_eq!(code[8..10], [0x0F, 0x84], "the jump");
+        code[..l.to.len()].copy_from_slice(l.to);
+        assert!(l.new.is(&code));
     }
 
     /// Jenkins' one-at-a-time hash, as the title names its profiles.
