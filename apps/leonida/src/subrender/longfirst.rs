@@ -136,14 +136,18 @@ fn few(text: Option<&str>) -> usize {
     }
 }
 
-/// The largest card, in MiB of its own memory, the long phases go first on by default.
+/// The largest card, in MiB of its own memory, the long phases go first on by default whatever paces the frames. On a
+/// larger one they do while the steady pacer is on ([`leonida_gpu::frame::steady_now`]).
 ///
 /// Measured on 16 December 2026: an RTX 4060, an RTX 4070 Laptop (8 GB) and an RTX 5070 Ti (16 GB) gain 4 to 9 % in
 /// 1080p, where the recording is the limit, and lose no frame rate in 1440p. An RTX 5090 (32 GB) in 4K gains nothing
 /// and its frames come less evenly: the change from one to the next has a 95th percentile of 7 to 8 ms for 4 ms.
+///
+/// Measured again on 25 December 2026, RTX 5090 (32 GB) in 4K, with that pacer: 2 to 3 % more frames, and that change
+/// from 0.25 ms less to 0.5 ms more, 2.4 ms at most. Without the pacer it is 4.7 ms for 3.2.
 const LARGEST_CARD_MB: u64 = 17_000;
 
-/// Whether the default stands on a card with `mb` MiB of its own memory.
+/// Whether the default stands on a card with `mb` MiB of its own memory without the steady pacer.
 fn stands_on(mb: u64) -> bool {
     mb <= LARGEST_CARD_MB
 }
@@ -897,10 +901,13 @@ struct Live {
     /// [`Room::all`]: with the longest phase's own place (0: it has none).
     all: u32,
     /// [`Live::most`], or 0 until the card says the default stands on it
-    /// ([`Live::ask_card`]) and where it does not.
+    /// ([`Live::ask_card`]), and where it does not or not without the steady
+    /// pacer ([`Live::follow_the_pacer`]).
     now: AtomicU32,
     /// The card is still to be asked.
     asks_card: AtomicBool,
+    /// The default stands on this card only with the steady pacer ([`stands_on`]).
+    with_the_pacer: AtomicBool,
     /// Tasks ahead of their turn in a frame that has a phase in pieces, on every
     /// card: all threads but two (0: the order is the title's); and whether this
     /// frame is one.
@@ -1031,6 +1038,7 @@ pub(super) fn run_started() {
     let Some(live) = LIVE.get() else { return };
     let frame = live.order.frame.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
     live.ask_card(leonida_gpu::cardmem::card_mb);
+    live.follow_the_pacer(leonida_gpu::frame::steady_now);
     live.in_pieces.store(super::split::splits_now(), Ordering::Relaxed);
     if live.ahead() > 0 {
         leonida_gpu::phaseorder::run_started();
@@ -1057,6 +1065,7 @@ impl Live {
             all: 0,
             now: AtomicU32::new(most_ahead(few, threads) as u32),
             asks_card: AtomicBool::new(false),
+            with_the_pacer: AtomicBool::new(false),
             with_pieces: if most_ahead(few, threads) > 0 { threads.saturating_sub(2) as u32 } else { 0 },
             in_pieces: AtomicBool::new(false),
             priority,
@@ -1113,11 +1122,21 @@ impl Live {
         self.asks_card.store(false, Ordering::Relaxed);
         let on = stands_on(mb);
         self.now.store(if on { self.most } else { 0 }, Ordering::Relaxed);
+        self.with_the_pacer.store(!on, Ordering::Relaxed);
         tracing::info!(
             card_mb = mb,
-            "long phases first: {} by default on this card (on up to {LARGEST_CARD_MB} MB; LEONIDA_PHASES_LONG_FIRST=1 or 0 chooses)",
-            if on { "on" } else { "off" },
+            "long phases first: on by default on this card{} (LEONIDA_PHASES_LONG_FIRST=1 or 0 chooses)",
+            if on { "" } else { " while the steady frame pacer is on" },
         );
+    }
+
+    /// Between two runs of the render phases, after [`Live::ask_card`]: on a
+    /// card where the default stands only with the steady pacer, whether it is
+    /// on (`steady`) says it anew for each frame.
+    fn follow_the_pacer(&self, steady: impl FnOnce() -> bool) {
+        if self.with_the_pacer.load(Ordering::Relaxed) {
+            self.now.store(if steady() { self.most } else { 0 }, Ordering::Relaxed);
+        }
     }
 
     /// Whether too few transient pages are left for all to move a task.

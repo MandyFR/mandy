@@ -38,10 +38,16 @@ fn by_default_the_card_decides_once_it_is_known() {
         live.ask_card(|| Some(mb));
         assert_eq!(now(&live), most, "{mb}");
         live.ask_card(|| panic!("asked once it is known"));
+        // The steady pacer, turned on and off in F1: only a larger card follows it.
+        for (steady, with) in [(true, 4), (false, most), (true, 4)] {
+            live.follow_the_pacer(|| steady);
+            assert_eq!(now(&live), with, "{mb} {steady}");
+        }
     }
     // A switch that says so does not ask.
     let said = Live::new(&QUEUE, 0x1_4000_0000, FEW, 8, false);
     said.ask_card(|| panic!("asked"));
+    said.follow_the_pacer(|| panic!("asked"));
     assert_eq!(now(&said), 4);
 }
 
