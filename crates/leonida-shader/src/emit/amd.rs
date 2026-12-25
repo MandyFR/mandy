@@ -482,6 +482,77 @@ pub static TABLE_ATOMICS: AmdForm = AmdForm::on_intel("LEONIDA_TABLE_ATOMICS");
 /// The program that adds up the exposure's histograms ([`TABLE_ATOMICS`]): both its buffers of 256
 /// dwords are views of a table, and its atomics go to no other.
 pub(super) const HISTOGRAMS: u64 = 0x214c_ae4f_6e1e_f745;
+// option-only: begin
+
+// (Marked so that no host's key takes this part: the cards it does nothing on keep their translations. An Intel card's
+// key says it by itself, [`key_state`].)
+
+// `TABLE_ATOMICS` beyond the histograms: the atomics of every buffer the title declares with a format (`RWBuffer<uint>`)
+// and takes from a table are typed ones ([`declared_typed`]). Raw ones go astray through such a view wherever they are:
+// an Arc B580 (32.0.101.9261) kept the lamps of the clusters in the left quarter of the screen alone, whose number is a
+// column's place first, so that the rest of the picture was lit by none.
+thread_local! {
+    /// The unordered buffers the program in hand declares with a format, a bit a register ([`enter_declared`]).
+    static DECLARED: std::cell::Cell<u128> = const { std::cell::Cell::new(0) };
+}
+
+/// Puts back what [`enter_declared`] took the place of.
+pub(super) struct Declared(u128);
+
+impl Drop for Declared {
+    fn drop(&mut self) {
+        DECLARED.set(self.0);
+    }
+}
+
+/// Makes the buffers container `c` declares those [`declared_typed`] knows on this thread, until the result is dropped.
+pub(super) fn enter_declared(c: &crate::dxbc::Container) -> Declared {
+    enter_declared_registers(c.part(crate::dxbc::FourCC::PSV0).map_or(0, |part| typed_buffers(part.data)))
+}
+
+/// [`enter_declared`] of the registers whose bits are set.
+pub(super) fn enter_declared_registers(typed: u128) -> Declared {
+    Declared(DECLARED.replace(typed))
+}
+
+/// Whether the title declares the unordered buffer `used` of a table with a format: the host's view of it is a typed one,
+/// as the title's.
+pub(super) fn declared_typed(used: &crate::native::UsedResource) -> bool {
+    use crate::native::{ResourceType, RootType};
+    (used.kind, used.root, used.dwords) == (ResourceType::Uav, RootType::Table, 4)
+        && used.lower_bound < u128::BITS
+        && DECLARED.get() >> used.lower_bound & 1 == 1
+}
+
+/// The registers of the unordered buffers with a format in `psv` (a container's `PSV0`), a bit each, but for a register
+/// that a buffer without one has too in another space (none in the title's 25,904 programs, whose last such register is
+/// 65). None where the part does not say the kinds (before its version 1).
+fn typed_buffers(psv: &[u8]) -> u128 {
+    /// `PSVResourceType::UAVTyped`; those after it are the raw and the structured ones.
+    const TYPED: u32 = 6;
+    /// DXIL's resource kind of a typed buffer.
+    const BUFFER: u32 = 10;
+    let word = |at: usize| crate::dxbc::u32_at(psv, at).ok();
+    let read = || {
+        let list = 4 + word(0)? as usize;
+        let count = word(list)? as usize;
+        let size = if count == 0 { 0 } else { word(list + 4)? as usize };
+        let (mut typed, mut other) = (0u128, 0u128);
+        for i in 0..if size < 24 { 0 } else { count } {
+            let at = list + 8 + i * size;
+            let (resource, low, high, kind) = (word(at)?, word(at + 8)?, word(at + 12)?, word(at + 16)?);
+            let registers = (low..=high.min(u128::BITS - 1)).fold(0, |set, register| set | 1 << register);
+            match resource {
+                TYPED if kind == BUFFER => typed |= registers,
+                7..=9 => other |= registers,
+                _ => {}
+            }
+        }
+        Some(typed & !other)
+    };
+    read().unwrap_or(0)
+}
+// option-only: end
 
 /// Every form of this module ([`forms`]).
 static FORMS: [&AmdForm; 22] = [
@@ -592,6 +663,12 @@ fn key_state() -> String {
     for form in forms() {
         state.push_str(&format!("; {} {}", form.name(), u8::from(form.on())));
     }
+    // option-only: begin
+    // (what it does since it is for every program's atomics)
+    if TABLE_ATOMICS.on() {
+        state.push_str(" in every program");
+    }
+    // option-only: end
     state
 }
 
@@ -863,6 +940,69 @@ mod tests {
             let text = without_options(source);
             assert!(!text.contains("super::postfx") && !text.lines().any(|line| line.trim() == OPTION_BEGIN));
         }
+    }
+
+    /// The buffers with a format are found in `PSV0`, and nothing else is.
+    #[test]
+    fn the_buffers_declared_with_a_format_are_those_of_psv0() {
+        use crate::native::{ResourceType, RootType, UsedResource};
+        // (type, space, first register, last, kind) of each; kind 12 a structured buffer, 11 a raw one, 2 a texture.
+        let part = |size: u32, resources: &[[u32; 5]]| {
+            let mut words = vec![52];
+            words.extend([0; 13]);
+            words.push(resources.len() as u32);
+            if !resources.is_empty() {
+                words.push(size);
+            }
+            for r in resources {
+                words.extend_from_slice(r);
+                words.extend(std::iter::repeat_n(7, size as usize / 4 - 5));
+            }
+            words.iter().flat_map(|w: &u32| w.to_le_bytes()).collect::<Vec<u8>>()
+        };
+        let resources = [
+            [6, 1, 43, 43, 10],
+            [6, 1, 45, 46, 10],
+            [6, 1, 47, 47, 2],  // a texture
+            [8, 1, 15, 15, 12], // structured
+            [7, 0, 16, 16, 11], // raw
+            [3, 0, 17, 17, 10], // read only
+            [6, 0, 20, 20, 10], // with a format, and in another space without
+            [8, 1, 20, 20, 12],
+            [6, 0, 126, u32::MAX, 10],
+        ];
+        let typed: Vec<u32> = (0..128).filter(|r| typed_buffers(&part(24, &resources)) >> r & 1 == 1).collect();
+        assert_eq!(typed, [43, 45, 46, 126, 127]);
+        assert_eq!(typed_buffers(&part(32, &resources)), typed_buffers(&part(24, &resources)), "a later version");
+        // Nothing to read, no kinds, cut short.
+        assert_eq!((typed_buffers(&[]), typed_buffers(&part(24, &[])), typed_buffers(&part(24, &resources)[..100])), (0, 0, 0));
+
+        let used = |kind, root, lower_bound, dwords| UsedResource {
+            kind,
+            root,
+            table_offset_dwords: 0,
+            lower_bound,
+            stride: 4,
+            dwords,
+            user_data: 0,
+            slot: 0,
+        };
+        let buffer = used(ResourceType::Uav, RootType::Table, 43, 4);
+        assert!(!declared_typed(&buffer), "no program in hand");
+        {
+            let _program = enter_declared_registers(typed_buffers(&part(24, &resources)));
+            assert!(declared_typed(&buffer));
+            for other in [
+                used(ResourceType::Uav, RootType::Table, 44, 4),
+                used(ResourceType::Uav, RootType::Table, 43 + 128, 4),
+                used(ResourceType::Uav, RootType::Table, 43, 8),
+                used(ResourceType::Srv, RootType::Table, 43, 4),
+                used(ResourceType::Uav, RootType::Descriptor, 43, 4),
+            ] {
+                assert!(!declared_typed(&other), "{other:?}");
+            }
+        }
+        assert!(!declared_typed(&buffer), "the program is done with");
     }
 
     // option-only: end

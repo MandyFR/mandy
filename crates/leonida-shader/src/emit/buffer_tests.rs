@@ -2579,6 +2579,31 @@ mod gpu {
         }
     }
 
+    /// The same of every program: the atomics of a buffer the title declares with a format are typed ones, at the element,
+    /// on an Intel card, whatever they do and whether or not their result is read; those of a buffer without one stay raw,
+    /// and nothing changes on another card. (A B580 keeps the first quarter of the raw ones: the lamps of the left quarter of
+    /// the screen, whose clusters are numbered by columns.)
+    #[test]
+    fn atomics_of_a_buffer_with_a_format_are_typed_in_every_program_on_an_intel_card() {
+        use super::super::amd::enter_declared_registers;
+        // (the table's one view is register 0)
+        for (op, name) in [(0x32, "atomicBinOp.i32"), (0x3a, "atomicBinOp.i32"), (0x31, "atomicCompareExchange.i32")] {
+            let _program = super::super::by_hash::enter_hash(0x1234);
+            let ops = |intel, registers| {
+                let _declared = enter_declared_registers(registers);
+                on_intel(intel, || atomic_ops(op, false))
+            };
+            let plain = ops(false, 0);
+            assert!(plain.iter().any(|o| o == name) && !plain.iter().any(|o| o == "handle 0x100a 0x105"), "{plain:?}");
+            assert_eq!(ops(false, 1), plain, "an NVIDIA or AMD card");
+            assert_eq!(ops(true, 0b10), ops(true, 0), "another register is the typed one");
+            assert!(!ops(true, 0).iter().any(|o| o == "handle 0x100a 0x105"), "a raw or structured buffer");
+            let typed = ops(true, 1);
+            assert_eq!(after(&typed, "handle 0x100a 0x105").iter().find(|o| o.starts_with("atomic")), Some(&name), "{typed:?}");
+            assert_eq!(typed.iter().filter(|o| *o == name).count(), 1, "{typed:?}");
+        }
+    }
+
     fn after<'a>(ops: &'a [String], handle: &str) -> Vec<&'a str> {
         let at = ops.iter().position(|o| o == handle).unwrap_or_else(|| panic!("no {handle} in {ops:?}"));
         ops[at + 1..].iter().map(String::as_str).collect()

@@ -1244,6 +1244,10 @@ fn emit_program(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
+    // option-only: begin
+    // (the buffers the title declares with a format, whose atomics are typed on an Intel card)
+    let _declared = amd::enter_declared(c);
+    // option-only: end
     let sig = |fourcc| -> Result<Vec<container::SigElement>, ShaderError> {
         match c.part(fourcc) {
             Some(part) => signature(part.data),
