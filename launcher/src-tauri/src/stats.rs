@@ -657,6 +657,7 @@ mod tests {
             driver: driver.map(Into::into),
             cache_dir: None,
             card: None,
+            direct3d: None,
         }
     }
 

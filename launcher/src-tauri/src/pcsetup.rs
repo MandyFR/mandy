@@ -2375,7 +2375,7 @@ mod tests {
     #[test]
     fn an_answer_about_the_saves_is_a_code_and_its_values() {
         let json = |answer: SavesAnswer| serde_json::to_value(answer).unwrap();
-        let done = Imported { kept: Some(PathBuf::from("aside")), listed: true };
+        let done = Imported { kept: Some(PathBuf::from("aside")), listed: true, one: false };
         assert_eq!(
             json(Ok::<_, Refusal>(done).into()),
             serde_json::json!({ "code": "imported", "folder": "aside", "listed": true, "detail": null })
