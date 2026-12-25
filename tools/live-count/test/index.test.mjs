@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 
-import worker, { channels, Counts, dayOf, names, readPlay } from '../src/index.js'
+import worker, { channels, Counts, dayOf, names, readPlay, householdOf } from '../src/index.js'
 
 const ENV = {
   DISCORD_BOT_TOKEN: 'secret-token',
@@ -224,6 +224,24 @@ test('one address cannot flood, nor made-up versions fill the table', async () =
   // The next window starts from nothing.
   box.at = START + 11 * 60_000
   assert.equal((await box.play('2.2.0')).status, 200)
+})
+
+test('an IPv6 home is one sender', () => {
+  const same = ['2001:db8:1:2:3:4:5:6', '2001:0db8:0001:0002::9', '2001:DB8:1:2:ffff::']
+  for (const address of same) assert.equal(householdOf(address), '2001:db8:1:2::/64')
+  assert.equal(householdOf('2001:db8::1'), '2001:db8:0:0::/64')
+  assert.equal(householdOf('::1'), '0:0:0:0::/64')
+  assert.notEqual(householdOf('2001:db8:1:3::1'), householdOf('2001:db8:1:2::1'))
+  for (const other of ['192.0.2.1', '::ffff:192.0.2.1', '']) assert.equal(householdOf(other), other)
+})
+
+test('no address of a player stays longer than was said', async () => {
+  const box = relay()
+  await box.play('2.2.0')
+  assert.equal(box.counts.senders.by.size, 1)
+  box.at += 10 * 60_000
+  await box.counts.fetch(new Request('https://counts/watch'))
+  assert.equal(box.counts.senders.by.size, 0)
 })
 
 test('the names are plain counts', () => {

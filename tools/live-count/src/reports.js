@@ -11,6 +11,8 @@ const MAX_LOG = 150_000
 const PER_ADDRESS = 4
 /** And how often it may try, sent or not: Discord away is no reason to be flooded. */
 const TRIES = 12
+/** All addresses together in an hour, sent or not: one person can have as many addresses as they like. */
+const TRIES_ALL = 300
 const PER_DAY = 400
 const HOUR = 3_600_000
 /** What one reading gives: this many bugs, and the last reports of each. */
@@ -34,7 +36,8 @@ function plain(text, most, lines = false) {
     .replace(lines ? /[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g : /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, ' ')
     .replaceAll('`', "'")
     .trim()
-  return kept.length > most ? `${kept.slice(0, most - 1)}…` : kept
+  // (Cut between two characters, never through one: Discord may refuse half of an emoji.)
+  return (kept.length > most ? `${kept.slice(0, most - 1).replace(/[\ud800-\udbff]$/, '')}…` : kept).toWellFormed()
 }
 
 /** What the launcher sent, or null: `v`, `bug` (what tells one bug from another), `title`, `pc`, and what the player may add. */
@@ -49,6 +52,8 @@ export function readReport(text) {
   if (typeof report !== 'object' || report === null) return null
   const { v, bug } = report
   if (typeof v !== 'string' || !VERSION.test(v) || typeof bug !== 'string' || !KEY.test(bug)) return null
+  // The names given here to reports written by hand are nobody else's to send.
+  if (bug.startsWith(`${BY_HAND}-`)) return null
   const title = plain(report.title, 90)
   if (!title) return null
   // The end of a log says more than its beginning.
@@ -71,49 +76,62 @@ export class Reports {
     this.env = env
     this.now = clock
     this.send = send
-    this.senders = { since: 0, by: new Map() }
+    this.senders = { since: 0, tries: 0, by: new Map() }
     this.queue = Promise.resolve()
     sql.exec(
       'CREATE TABLE IF NOT EXISTS bugs (bug TEXT PRIMARY KEY, message TEXT NOT NULL, reports INTEGER NOT NULL, title TEXT NOT NULL, first TEXT NOT NULL, last TEXT NOT NULL, at INTEGER NOT NULL) WITHOUT ROWID',
     )
     sql.exec('CREATE TABLE IF NOT EXISTS sent (hour INTEGER PRIMARY KEY, reports INTEGER NOT NULL)')
+    // The number of the last report written by hand: kept by itself, so that it only goes up. It begins above those there are.
+    sql.exec('CREATE TABLE IF NOT EXISTS numbers (name TEXT PRIMARY KEY, last INTEGER NOT NULL) WITHOUT ROWID')
+    sql.exec(
+      `INSERT OR IGNORE INTO numbers SELECT '${BY_HAND}', MAX(COALESCE(MAX(CASE WHEN bug = '${BY_HAND}' THEN reports END), 0), COALESCE(MAX(CASE WHEN bug GLOB '${BY_HAND}-[0-9]*' THEN CAST(SUBSTR(bug, ${BY_HAND.length + 2}) AS INTEGER) END), 0)) FROM bugs`,
+    )
   }
 
   /** Whether `from` may send now: few enough of their reports went in this hour, and not too many tries. */
   allowed(from, at) {
-    if (at - this.senders.since >= HOUR) this.senders = { since: at, by: new Map() }
+    this.forget(at)
+    if (this.senders.since === 0) this.senders.since = at
+    if (++this.senders.tries > TRIES_ALL) return false
     const sender = this.senders.by.get(from) ?? { sent: 0, tries: 0 }
     this.senders.by.set(from, sender)
     sender.tries += 1
     return sender.sent < PER_ADDRESS && sender.tries <= TRIES
   }
 
+  /** The addresses go after an hour, whether or not somebody sends then (asked for every two minutes). */
+  forget(at) {
+    if (this.senders.since > 0 && at - this.senders.since >= HOUR) this.senders = { since: 0, tries: 0, by: new Map() }
+  }
+
   /** One at a time, so that two first reports of a bug make one message. The status for the launcher, and its number. */
   take(report, from) {
     if (!this.allowed(from, this.now())) return Promise.resolve({ status: 429 })
-    const done = this.queue.then(async () => {
+    const done = this.queue.then(() => {
       const hour = Math.floor(this.now() / HOUR)
       const today = this.sql.exec('SELECT SUM(reports) AS n FROM sent WHERE hour > ?', hour - 24).toArray()[0].n ?? 0
       const sender = this.senders.by.get(from)
       // (Asked again: others of theirs may have gone in while this one waited.)
       if (today >= PER_DAY || sender?.sent >= PER_ADDRESS) return { status: 429 }
-      const result = await this.write(report)
-      // Only a report Discord took counts: while it is away, nobody loses their turn, nor the day its room.
-      if (result.status === 200) {
+      // It counts once something of it is in the channel, whatever becomes of the rest. Discord away counts for nobody.
+      let counted = false
+      return this.write(report, () => {
+        if (counted) return
+        counted = true
         if (sender) sender.sent += 1
         this.sql.exec('INSERT INTO sent VALUES (?, 1) ON CONFLICT (hour) DO UPDATE SET reports = reports + 1', hour)
         this.sql.exec('DELETE FROM sent WHERE hour < ?', hour - 48)
-      }
-      return result
+      })
     })
     this.queue = done.catch(() => {})
     return done
   }
 
-  async write(report) {
+  async write(report, shown) {
     const channel = this.env.CHANNEL_REPORTS ?? ''
     if (!CHANNEL.test(channel) || !this.env.DISCORD_BOT_TOKEN) return { status: 503 }
-    if (report.bug === BY_HAND) return this.writeByHand(report, channel)
+    if (report.bug === BY_HAND) return this.writeByHand(report, channel, shown)
     const known = this.sql.exec('SELECT * FROM bugs WHERE bug = ?', report.bug).toArray()[0]
     const bug = {
       title: known?.title ?? report.title,
@@ -127,10 +145,12 @@ export class Reports {
       const edited = await this.discord(`${channel}/messages/${message}`, 'PATCH', headline(bug, at))
       if (edited.status === 404) message = undefined
       else if (edited.status === 429) return { status: 503 }
+      else if (edited.ok) shown()
     }
     if (!message) {
       const posted = await this.discord(`${channel}/messages`, 'POST', headline(bug, at))
       if (!posted.ok) return { status: 503 }
+      shown()
       message = (await posted.json()).id
       const thread = await this.discord(`${channel}/messages/${message}/threads`, 'POST', {
         name: bug.title,
@@ -157,26 +177,23 @@ export class Reports {
 
   /** A report with no crash: a message of its own, named by what the player wrote. They used to share one message, where
    *  nobody saw the next ones come. */
-  async writeByHand(report, channel) {
-    const { n, old } = this.sql
-      .exec(
-        `SELECT COUNT(CASE WHEN bug GLOB '${BY_HAND}-[0-9]*' THEN 1 END) AS n, MAX(CASE WHEN bug = '${BY_HAND}' THEN reports ELSE 0 END) AS old FROM bugs`,
-      )
-      .toArray()[0]
-    const number = n + (old ?? 0) + 1
+  async writeByHand(report, channel, shown) {
+    const number = this.sql.exec('SELECT last FROM numbers WHERE name = ?', BY_HAND).toArray()[0].last + 1
     const about = plain(report.said, 60)
     const title = about ? `Report ${number}: ${about}` : `Report ${number}, nothing written`
     const at = Math.floor(this.now() / 1000)
     const bug = { title, reports: 1, first: report.version, last: report.version }
     const posted = await this.discord(`${channel}/messages`, 'POST', headline(bug, at))
     if (!posted.ok) return { status: 503 }
+    // The number is on the screen: it is used, and the message known, whatever becomes of the rest.
+    shown()
+    this.sql.exec('UPDATE numbers SET last = ? WHERE name = ?', number, BY_HAND)
     const message = (await posted.json()).id
+    this.sql.exec('INSERT OR REPLACE INTO bugs VALUES (?, ?, 1, ?, ?, ?, ?)', `${BY_HAND}-${number}`, message, title, bug.first, bug.last, at)
     const thread = await this.discord(`${channel}/messages/${message}/threads`, 'POST', { name: title, auto_archive_duration: 10080 })
     if (!thread.ok) return { status: 503 }
     const told = await this.tell(message, report, number)
-    if (!told.ok) return { status: 503 }
-    this.sql.exec('INSERT INTO bugs VALUES (?, ?, 1, ?, ?, ?, ?)', `${BY_HAND}-${number}`, message, title, bug.first, bug.last, at)
-    return { status: 200, number }
+    return told.ok ? { status: 200, number } : { status: 503 }
   }
 
   /** One report, in the thread of `message`, with its log as a file. */

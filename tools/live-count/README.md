@@ -28,8 +28,9 @@ is all: no name, no number for the player or the installation, no hardware. "Now
 minutes, by slots of ten seconds; a day's players are the messages whose `last` is another day; all players, since the
 day that total began, are those who were never counted before or only before it.
 
-The sender's address reaches Cloudflare as with any web request. The relay holds it in memory for at most ten minutes to
-refuse floods, writes it nowhere and has request logs off. A launcher whose player turned the count off sends nothing.
+The sender's address reaches Cloudflare as with any web request. The relay holds it in memory (of an IPv6 one, its first
+64 bits) to refuse floods, for ten minutes, or an hour for a bug report, and two more at most; it writes it nowhere and
+has request logs off. A launcher whose player turned the count off sends nothing.
 
 Somebody who wants to can send made-up counts: these are figures to look at, not proof of anything.
 
@@ -53,7 +54,8 @@ Somebody who wants to can send made-up counts: these are figures to look at, not
 each of them goes in its thread with its log as a text file. All of it is text, bounded (200 000 characters), shown in
 code blocks and mentioning nobody. The launcher takes the user's name and folders out and shows what it sends first. An
 address may send four in an hour, everybody together 400 in a day. The answer is `{ "number": 3 }`, or 503 when Discord
-did not take it. Only a report Discord took counts, and an address may try twelve times in an hour.
+did not take it. A report counts once something of it is in the channel; an address may try twelve times in an hour, and
+all together three hundred.
 
 A report the player wrote without a crash (`"bug": "manual"`) has a message of its own, named by its first words.
 

@@ -37,7 +37,8 @@ function desk(env = ENV) {
     },
   }
   box.sql = sql
-  box.reports = new Reports(sql, env, () => box.at, box.send)
+  box.wake = () => void (box.reports = new Reports(sql, env, () => box.at, box.send))
+  box.wake()
   box.take = (report = REPORT, from = '192.0.2.1') => box.reports.take(readReport(JSON.stringify(report)), from)
   return box
 }
@@ -112,6 +113,8 @@ test('each report without a crash has a message of its own, numbered on', async 
   // Those of before shared one message: they count.
   const old = { bug: 'manual', message: '200000000000000099', reports: 3 }
   box.sql.exec('INSERT INTO bugs VALUES (?, ?, ?, ?, ?, ?, ?)', old.bug, old.message, old.reports, 'Sent by a player', '2.2.0', '2.2.0', 1)
+  box.sql.exec('DELETE FROM numbers')
+  box.wake()
   const byHand = { ...REPORT, bug: 'manual', title: 'Sent by a player' }
   assert.deepEqual(await box.take({ ...byHand, said: 'the light stops\nat `a quarter` of the screen' }), { status: 200, number: 4 })
   assert.deepEqual(box.sent.map(({ path, method }) => [method, path.replace(/2\d{17}/, 'ID')]), [
@@ -178,6 +181,63 @@ test('an address sends four in an hour, everybody four hundred in a day', async 
   assert.equal((await box.take(REPORT, '203.0.113.1')).status, 429)
   box.at += 26 * 3_600_000
   assert.equal((await box.take(REPORT, '203.0.113.1')).status, 200)
+})
+
+test('nobody sends a report under a name given here, and the numbers only go up', async () => {
+  const byHand = { ...REPORT, bug: 'manual', title: 'Sent by a player', said: 'hello' }
+  for (const bug of ['manual-3', 'manual-1', 'manual-x'])
+    assert.equal(readReport(JSON.stringify({ ...REPORT, bug })), null, bug)
+  const box = desk()
+  // One that came in under such a name before they were refused, above the next number.
+  box.sql.exec('INSERT INTO bugs VALUES (?, ?, 1, ?, ?, ?, ?)', 'manual-3', '200000000000000098', 'taken', '2.2.0', '2.2.0', 1)
+  box.sql.exec('DELETE FROM numbers')
+  box.wake()
+  assert.deepEqual(await box.take(byHand), { status: 200, number: 4 })
+  assert.deepEqual(await box.take(byHand), { status: 200, number: 5 })
+  // A row gone does not give its number again, nor does a new start.
+  box.sql.exec("DELETE FROM bugs WHERE bug = 'manual-5'")
+  box.wake()
+  assert.deepEqual(await box.take(byHand), { status: 200, number: 6 })
+})
+
+test('a report counts once something of it is in the channel', async () => {
+  for (const bug of [REPORT.bug, 'manual']) {
+    const box = desk()
+    // The message goes through, its thread does not.
+    box.fail = path => (path.endsWith('/threads') ? new Response('', { status: 400 }) : null)
+    const said = []
+    for (let i = 0; i < 30; i++) said.push((await box.take({ ...REPORT, bug }, `192.0.2.${i % 5}`)).status)
+    const messages = box.sent.filter(({ path, method }) => method === 'POST' && path === `${CHANNEL}/messages`).length
+    assert.ok(messages <= 20, `${messages} messages from five addresses`)
+    assert.equal(box.sql.exec('SELECT SUM(reports) AS n FROM sent').toArray()[0].n, 20)
+    assert.equal(said.filter(status => status === 429).length, 10)
+  }
+})
+
+test('many addresses together are stopped too', async () => {
+  const box = desk()
+  box.fail = () => new Response('', { status: 503 })
+  let refused = 0
+  for (let i = 0; i < 400; i++) refused += (await box.take(REPORT, `2001:db8:0:${i}::/64`)).status === 429
+  assert.equal(refused, 100)
+})
+
+test('an address is forgotten after an hour, though nobody sends any more', async () => {
+  const box = desk()
+  await box.take()
+  assert.equal(box.reports.senders.by.size, 1)
+  box.reports.forget(box.at + 3_599_999)
+  assert.equal(box.reports.senders.by.size, 1)
+  box.reports.forget(box.at + 3_600_000)
+  assert.equal(box.reports.senders.by.size, 0)
+})
+
+test('a text is never cut through a character', () => {
+  for (let before = 80; before < 95; before++) {
+    const { title } = readReport(JSON.stringify({ ...REPORT, title: `${'a'.repeat(before)}${'😀'.repeat(20)}` }))
+    assert.ok(title.isWellFormed() && title.length <= 90, title)
+  }
+  assert.ok(readReport(`{"v":"2.2.0","bug":"abc","title":"half \\ud83d"}`).title.isWellFormed())
 })
 
 test('a report Discord did not take counts for nobody', async () => {
