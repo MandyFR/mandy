@@ -505,6 +505,13 @@ export class SettingsStore {
     void this.#saveConfig()
   }
 
+  /** The notice that the player is counted was closed or used: it is not shown again. */
+  markCountSaid(): void {
+    if (this.#config.countSaid) return
+    this.#config.countSaid = true
+    void this.#saveConfig()
+  }
+
   /** The news of `version` were closed: they are shown again only on request. */
   markNewsSeen(version: string): void {
     if (this.#config.newsSeen === version) return

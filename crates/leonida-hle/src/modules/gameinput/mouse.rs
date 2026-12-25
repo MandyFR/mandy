@@ -37,6 +37,7 @@ use super::{
 
 #[cfg(windows)]
 mod listener;
+pub(crate) mod other_keys;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ControlsMode {

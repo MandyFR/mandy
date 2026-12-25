@@ -20,6 +20,7 @@ use crate::{
     config::Config,
     page_file::{self, Short, Why},
     process::command,
+    rebar,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -170,6 +171,7 @@ fn elevated_powershell(script: &str) -> Result<()> {
 pub(crate) struct Facts {
     pub(crate) gpu: String,
     vendor: u32,
+    device: u32,
     pub(crate) vram_gb: f64,
     /// NVIDIA's driver version (e.g. 572.16), from the user-mode driver version.
     nvidia_driver: Option<(u32, u32)>,
@@ -215,6 +217,7 @@ pub(crate) fn facts() -> Facts {
             if let Some((adapter, desc)) = hardware.first() {
                 facts.gpu = String::from_utf16_lossy(&desc.Description).trim_end_matches('\0').to_owned();
                 facts.vendor = desc.VendorId;
+                facts.device = desc.DeviceId;
                 facts.vram_gb = desc.DedicatedVideoMemory as f64 / (1u64 << 30) as f64;
                 if desc.VendorId == 0x10de
                     && let Ok(umd) = adapter.CheckInterfaceSupport(&IDXGIDevice::IID)
@@ -356,6 +359,7 @@ fn check_gpu(facts: &Facts) -> Check {
             Status::Info,
             format!("{vram}. AMD Radeon support is experimental: the game can start, but we tune and test on NVIDIA. Your logs help us."),
         ),
+        0x8086 => Check::new("gpu", title, Status::Info, format!("{vram}. Intel Arc support is experimental: the game can start. Your logs help us.")),
         _ => Check::new("gpu", title, Status::Warn, format!("{vram}. Mandy is tuned and tested on NVIDIA only.")),
     };
     if facts.vendor == 0x1002 {
@@ -364,6 +368,15 @@ fn check_gpu(facts: &Facts) -> Check {
         let mut check = check;
         check.measured = Some(fact(
             "{gpu} · {gb} GB · AMD support is experimental: the game can start, and your logs help us",
+            [("gpu", facts.gpu.clone()), ("gb", gb)],
+        ));
+        return check;
+    }
+    if facts.vendor == 0x8086 {
+        let gb = format!("{:.0}", facts.vram_gb);
+        let mut check = check;
+        check.measured = Some(fact(
+            "{gpu} · {gb} GB · Intel Arc support is experimental: the game can start, and your logs help us",
             [("gpu", facts.gpu.clone()), ("gb", gb)],
         ));
         return check;
@@ -494,6 +507,28 @@ fn hags_check(title: &'static str, mode: Option<u32>) -> Check {
         Some(2) => Check::new("hags", title, Status::Ok, "On.").facts(Some(fact("On", [])), expected),
         _ => Check::new("hags", title, Status::Ok, "Windows default.").facts(Some(fact("Windows default", [])), expected),
     }
+}
+
+/// Resizable BAR for this card (`rebar.rs`); no row for a card that never had it. Off is told, not counted as something to
+/// fix: only the PC's own firmware turns it on, and not every motherboard can.
+fn check_rebar(state: Option<rebar::State>) -> Option<Check> {
+    let title = "Resizable BAR";
+    Some(match state? {
+        rebar::State::On => Check::new("rebar", title, Status::Ok, "On."),
+        rebar::State::Unknown => Check::new("rebar", title, Status::Info, "Could not be read."),
+        rebar::State::Off => Check::new(
+            "rebar",
+            title,
+            Status::Info,
+            "Off. It is turned on in the PC's BIOS, often with “Above 4G Decoding”: the game then reaches all of the card's memory at once, which is faster.",
+        ),
+        rebar::State::OldWindows => Check::new(
+            "rebar",
+            title,
+            Status::Info,
+            "On, but this Windows is too old for the game to use it: it takes Windows 11 24H2 or later.",
+        ),
+    })
 }
 
 /// The game folder against the package's manifest (diagnostics.rs): every file there with its size, one stat each,
@@ -675,6 +710,7 @@ pub fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) ->
     }
     checks.extend(check_gpu_preference(&facts, exe));
     checks.extend(check_hags(&facts));
+    checks.extend(check_rebar(rebar::state(facts.vendor, facts.device, facts.vram_gb, crate::hardware::windows_build())));
     checks.push(check_game_files(&config.paths.game_dir, &config.launch.advanced));
     checks.push(check_controllers(&procs));
     checks.extend(check_overlays(&procs));
@@ -735,6 +771,9 @@ const BACKUP_PREFIX: &str = "saves-backup-";
 /// (`online\saves-2026-12-21_213005`, the PC's own time: crates/leonida-hle/src/online/copies.rs).
 const ONLINE: &str = "online";
 const ONLINE_PREFIX: &str = "saves-";
+/// Beside `saves`: single saves the game took out of the way of a new one and kept as they were, each as
+/// `<its container>.<a number>` (`set_aside` in crates/leonida-hle/src/modules/xgamesave.rs).
+const ASIDE: &str = "saves-set-aside";
 /// After the name of a copy that the game is making, or taking away.
 const UNDER_WAY: &str = ".new";
 /// The one user and the configuration the game saves for (`Provider::open` in crates/leonida-hle/src/modules/
@@ -761,6 +800,8 @@ pub enum SaveKind {
     MandyCopy,
     /// An `online\saves-<date>` the game made before an online session: `label` is that date, as its folder writes it.
     BeforeOnline,
+    /// One save of [`ASIDE`], which goes back by itself: the others stay as they are.
+    SetAside,
     /// `%APPDATA%\app.skuza.vodka\data`, or the game folder's `data`.
     Vodka,
     /// A `data` folder found on the disks: `label` is its folder's name.
@@ -784,6 +825,8 @@ pub struct SaveSource {
     pub newest: u64,
     /// When a `MandyCopy` or a `BeforeOnline` was made, seconds since 1970; 0 otherwise.
     pub copied: u64,
+    /// The size of a `SetAside`, in bytes; 0 otherwise.
+    pub bytes: u64,
     /// The title the game shows for the newest story save, without its "(Auto)" prefix ("Prologue"), when its header
     /// reads.
     pub title: Option<String>,
@@ -928,6 +971,91 @@ fn story_content(saves: &Path) -> Vec<(String, [u8; 32])> {
     }
     out.sort();
     out
+}
+
+/// A save the game set aside, in the folder `dir` of [`ASIDE`].
+#[derive(Debug, PartialEq)]
+struct Aside {
+    /// Its container's name, without the number the game put after it.
+    name: String,
+    /// The folder of its newest whole version, and that version's number.
+    version: PathBuf,
+    number: u64,
+    /// When it was saved, seconds since 1970.
+    time: u64,
+    bytes: u64,
+}
+
+/// The story save that `dir` keeps, when it is one the game set aside and a version of it is whole: a damaged one is set
+/// aside too, and is no save to go back to.
+fn set_aside_save(dir: &Path) -> Option<Aside> {
+    let among = dir.parent()?.file_name()?.eq_ignore_ascii_case(ASIDE);
+    let kept_as = dir.file_name()?.to_str()?;
+    let (name, copy) = kept_as.rsplit_once('.')?;
+    if !among || !name.starts_with("SARC") || copy.is_empty() || !copy.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let versions = fs::read_dir(dir).ok()?.flatten().filter_map(|entry| {
+        let folder = entry.file_name().to_string_lossy().into_owned();
+        let plain = folder.strip_suffix(".old").unwrap_or(&folder);
+        let number = is_version(plain).then(|| plain[1..].parse().ok())??;
+        let version = entry.path();
+        let bytes = whole_version(&version)?;
+        let time = fs::read_dir(&version).ok()?.flatten().map(|file| modified_secs(&file.path())).max()?;
+        Some(Aside { name: name.to_owned(), version, number, time, bytes })
+    });
+    versions.max_by_key(|save| (save.time, save.number))
+}
+
+/// The size of the save in the version folder `version` when it is whole, as the game sees it (`holds` in xgamesave.rs):
+/// the manifest as it was written, and every file it names.
+fn whole_version(version: &Path) -> Option<u64> {
+    let manifest = fs::read(version.join("manifest")).ok()?;
+    let hash = manifest.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
+    // (Neither is there in a save made before the game wrote them.)
+    let says = |file: &str, bytes: &[u8]| match fs::read(version.join(file)) {
+        Ok(there) => there == bytes,
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    };
+    // Its strings, each after its length: the container's name, the name shown, then one for each file `0`, `1`...
+    let (mut strings, mut rest) = (0u32, &manifest[..]);
+    while !rest.is_empty() {
+        let (length, tail) = rest.split_first_chunk::<4>()?;
+        rest = tail.get(u32::from_le_bytes(*length) as usize..)?;
+        strings += 1;
+    }
+    let files = strings.checked_sub(2).filter(|&files| files > 0)?;
+    if !says("hash", &hash.to_le_bytes()) || !says("blobs", &files.to_le_bytes()) {
+        return None;
+    }
+    (0..files).map(|file| fs::metadata(version.join(file.to_string())).ok().filter(fs::Metadata::is_file).map(|m| m.len())).sum()
+}
+
+/// The saves set aside in the game's folder `title` of a data folder.
+fn asides_in(title: &Path) -> Vec<PathBuf> {
+    fs::read_dir(title.join(ASIDE)).into_iter().flatten().flatten().map(|entry| entry.path()).collect()
+}
+
+/// The save set aside in `dir`, as the list shows it; `in_use` is Mandy's own story ([`story_content`]).
+fn aside_source(dir: PathBuf, in_use: &[(String, [u8; 32])]) -> Option<SaveSource> {
+    use sha2::{Digest, Sha256};
+    let save = set_aside_save(&dir)?;
+    let (title, auto) = without_auto(save_title(&save.version));
+    let content: [u8; 32] = Sha256::digest(fs::read(save.version.join("0")).ok()?).into();
+    let current = in_use.iter().any(|(name, now)| name.eq_ignore_ascii_case(&save.name) && *now == content);
+    Some(SaveSource {
+        saves_dir: dir,
+        kind: SaveKind::SetAside,
+        label: String::new(),
+        slots: 1,
+        newest: save.time,
+        copied: 0,
+        bytes: save.bytes,
+        title,
+        auto,
+        current,
+        data_dir: None,
+    })
 }
 
 /// The places [`find_saves`] looks in. [`SaveSearch::of_this_pc`] fills them from this PC; the tests point them at
@@ -1286,6 +1414,8 @@ pub struct Imported {
     pub kept: Option<PathBuf>,
     /// [`find_saves`] lists them there: they hold a save of the story.
     pub listed: bool,
+    /// One save went back ([`put_back`]), and `kept` is the one it replaced.
+    pub one: bool,
 }
 
 /// Why saves were not imported, or a data folder not taken. Mandy's own saves are as they were, but for [`Self::SetAside`].
@@ -1341,7 +1471,8 @@ pub struct SavesAnswer {
 impl From<std::result::Result<Imported, Refusal>> for SavesAnswer {
     fn from(done: std::result::Result<Imported, Refusal>) -> Self {
         match done {
-            Ok(Imported { kept, listed }) => Self { code: "imported", folder: kept, listed, detail: None },
+            Ok(Imported { kept, listed, one: true }) => Self { code: "putBack", folder: kept, listed, detail: None },
+            Ok(Imported { kept, listed, one: false }) => Self { code: "imported", folder: kept, listed, detail: None },
             Err(refusal) => refusal.into(),
         }
     }
@@ -1397,10 +1528,10 @@ pub fn usable_folder(saves_dir: &Path, data_dir: &Path) -> std::result::Result<P
 
 /// Every source of story saves on this PC that Mandy can import: the folders it used before, Mandy 1.5's, VODKA's
 /// (AppData and the game folder), Mandy 2's own config folder, the copies kept in `current` (set aside by an import, or
-/// made before an online session), the `data` folders on the disks and the folder the player picked (`extra`: a data
-/// folder, a saves folder itself, or the `online` one). Mandy's data folder (`current`) is left out, a folder found
-/// twice is listed once (its first name wins), a source without a `SARC*` slot the game shows is dropped; the newest
-/// save first.
+/// made before an online session), the single saves the game set aside there ([`ASIDE`]), the `data` folders on the disks
+/// and the folder the player picked (`extra`: a data folder, a saves folder itself, the `online` one or [`ASIDE`]). Mandy's
+/// data folder (`current`) is left out, a folder found twice is listed once (its first name wins), a source without a `SARC*`
+/// slot the game shows is dropped; the newest save first.
 pub fn find_saves(current: &Path, extra: Option<&Path>, search: &SaveSearch) -> Vec<SaveSource> {
     let mut candidates: Vec<(PathBuf, SaveKind, String, u64)> =
         search.candidates().into_iter().map(|(dir, kind, label)| (dir.join(TITLE).join("saves"), kind, label, 0)).collect();
@@ -1438,9 +1569,20 @@ pub fn find_saves(current: &Path, extra: Option<&Path>, search: &SaveSearch) -> 
             let data_dir = data.filter(|data| match kind {
                 SaveKind::Before | SaveKind::Mandy2 => true,
                 SaveKind::Folder | SaveKind::Chosen => is_mandys(data),
-                SaveKind::Mandy15 | SaveKind::Vodka | SaveKind::MandyCopy | SaveKind::BeforeOnline => false,
+                SaveKind::Mandy15 | SaveKind::Vodka | SaveKind::MandyCopy | SaveKind::BeforeOnline | SaveKind::SetAside => false,
             });
-            found.push(SaveSource { saves_dir, kind, label, slots, newest, copied, title, auto, current, data_dir });
+            found.push(SaveSource { saves_dir, kind, label, slots, newest, copied, bytes: 0, title, auto, current, data_dir });
+        }
+    }
+    let mut asides = asides_in(&current.join(TITLE));
+    if let Some(extra) = extra.filter(|dir| dir.file_name().is_some_and(|name| name.eq_ignore_ascii_case(ASIDE))) {
+        asides.extend(extra.parent().map(asides_in).unwrap_or_default());
+    }
+    for dir in asides {
+        let key = canonical(&dir);
+        if !seen.contains(&key) {
+            seen.push(key);
+            found.extend(aside_source(dir, &in_use));
         }
     }
     found.sort_by_key(|a| std::cmp::Reverse(a.newest));
@@ -1480,12 +1622,51 @@ fn saves_of(source: &Path) -> PathBuf {
     }
 }
 
+/// Puts the save the game set aside in `aside` back among Mandy's in `data_dir`: that one alone. The one it replaces is set
+/// aside in its turn, and the folder it came from stays: nothing is ever deleted.
+fn put_back(aside: &Path, data_dir: &Path) -> std::result::Result<Imported, Refusal> {
+    use crate::settings::rename_patiently;
+    let save = set_aside_save(aside).ok_or_else(|| Refusal::NoStory(aside.to_owned()))?;
+    let title = data_dir.join(TITLE);
+    let home = title.join("saves").join(USER).join(CONFIGURATION);
+    let to = home.join(&save.name);
+    let failed = |error: std::io::Error| Refusal::NotCopied(error.to_string());
+    fs::create_dir_all(&home).map_err(failed)?;
+    // Goes with what it still holds when anything below fails.
+    let staged = tempfile::Builder::new().prefix("saves-import-").tempdir_in(&title).map_err(failed)?;
+    let copy = staged.path().join(&save.name);
+    copy_tree(&save.version, &copy.join(format!("v{}", save.number))).map_err(|error| Refusal::copying(&error))?;
+    let mut kept = None;
+    if to.exists() {
+        let folder = title.join(ASIDE);
+        fs::create_dir_all(&folder).map_err(failed)?;
+        let free = (0..=u16::MAX).map(|n| folder.join(format!("{}.{n}", save.name))).find(|dir| !dir.exists());
+        let free = free.ok_or_else(|| Refusal::NotCopied(folder.display().to_string()))?;
+        rename_patiently(&to, &free).map_err(|error| Refusal::renaming(&error))?;
+        kept = Some(free);
+    }
+    if let Err(error) = rename_patiently(&copy, &to) {
+        if let Some(before) = kept
+            && rename_patiently(&before, &to).is_err()
+        {
+            return Err(Refusal::SetAside(before));
+        }
+        return Err(Refusal::renaming(&error));
+    }
+    let listed = kept.as_deref().is_some_and(|dir| set_aside_save(dir).is_some());
+    Ok(Imported { kept, listed, one: true })
+}
+
 /// Copies the saves of `source` (a saves folder or a data folder) into Mandy's `data_dir`, and keeps Mandy's own in a
 /// `saves-backup-<time>` beside them. The copy is made whole first: one that fails (a full disk, a file held open)
 /// leaves Mandy's saves as they are, and a folder that another program holds is waited for
-/// ([`crate::settings::rename_patiently`]). Nothing is ever deleted, at the source or in Mandy's folder.
+/// ([`crate::settings::rename_patiently`]). Nothing is ever deleted, at the source or in Mandy's folder. A single save the
+/// game set aside goes back alone ([`put_back`]).
 pub fn import_saves(source: &Path, data_dir: &Path) -> std::result::Result<Imported, Refusal> {
     use crate::settings::rename_patiently;
+    if source.parent().and_then(Path::file_name).is_some_and(|name| name.eq_ignore_ascii_case(ASIDE)) {
+        return put_back(source, data_dir);
+    }
     let from = saves_of(source);
     if !from.is_dir() {
         return Err(Refusal::NoSaves(source.to_owned()));
@@ -1526,7 +1707,7 @@ pub fn import_saves(source: &Path, data_dir: &Path) -> std::result::Result<Impor
         return Err(Refusal::renaming(&error));
     }
     let listed = kept.as_ref().is_some_and(|dir| story_slots(dir).0 > 0);
-    Ok(Imported { kept, listed })
+    Ok(Imported { kept, listed, one: false })
 }
 
 #[cfg(test)]
@@ -1670,6 +1851,31 @@ mod tests {
         // Serialized as the interface reads it: a template and its values.
         let json = serde_json::to_string(&fact("{gb} GB", [("gb", "8".into())])).unwrap();
         assert_eq!(json, r#"{"text":"{gb} GB","vars":{"gb":"8"}}"#);
+    }
+
+    /// A card of another maker is a note, never something to fix: its owner has no other.
+    #[test]
+    fn a_card_that_is_not_nvidias_is_no_problem_to_fix() {
+        let row = |vendor, gpu: &str| check_gpu(&Facts { vendor, gpu: gpu.into(), vram_gb: 12.0, ..Facts::default() });
+        assert_eq!(row(0x10de, "NVIDIA GeForce RTX 4070").status, Status::Ok);
+        for (vendor, gpu, says) in [(0x1002, "AMD Radeon RX 7800 XT", "AMD support"), (0x8086, "Intel(R) Arc(TM) B580 Graphics", "Intel Arc support")] {
+            let row = row(vendor, gpu);
+            assert!(row.status == Status::Info && row.expected.is_none(), "{row:?}");
+            assert!(row.measured.unwrap().text.contains(says), "{gpu}");
+        }
+    }
+
+    /// Off is said with where it is turned on, never as a fault of the PC; a card without it has no row.
+    #[test]
+    fn resizable_bar_is_told_and_accuses_nobody() {
+        use rebar::State;
+        assert!(check_rebar(None).is_none());
+        let row = |state| check_rebar(Some(state)).unwrap();
+        assert_eq!(row(State::On).status, Status::Ok);
+        for (state, says) in [(State::Off, "Off. It is turned on in the PC's BIOS"), (State::OldWindows, "On, but"), (State::Unknown, "Could not")] {
+            let row = row(state);
+            assert!(row.status == Status::Info && row.fix.is_none() && row.detail.starts_with(says), "{row:?}");
+        }
     }
 
     #[test]
@@ -1953,6 +2159,93 @@ mod tests {
         assert!(import_saves(&moved, &mandy).is_err());
         assert!(!saves_in(&mandy).exists(), "nothing was imported");
         import_saves(&whole, &mandy).unwrap();
+    }
+
+    /// Writes the save the game set aside as `kept_as` in `data`, one version `v`, as the game writes it; its folder.
+    fn aside(data: &Path, kept_as: &str, v: u32, secs: u64, title: &str, bytes: &[u8]) -> PathBuf {
+        let dir = data.join(TITLE).join(ASIDE).join(kept_as);
+        let version = dir.join(format!("v{v}"));
+        fs::create_dir_all(&version).unwrap();
+        let manifest: Vec<u8> = [kept_as.rsplit_once('.').unwrap().0, "shown", "data", "header"]
+            .iter()
+            .flat_map(|text| (text.len() as u32).to_le_bytes().into_iter().chain(text.bytes()))
+            .collect();
+        let hash = manifest.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
+        let time = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+        let files = [("0", bytes.to_vec()), ("1", header(title)), ("blobs", 2u32.to_le_bytes().to_vec()), ("hash", hash.to_le_bytes().to_vec()), ("manifest", manifest)];
+        for (file, bytes) in files {
+            fs::write(version.join(file), bytes).unwrap();
+            fs::File::options().write(true).open(version.join(file)).and_then(|f| f.set_modified(time)).unwrap();
+        }
+        dir
+    }
+
+    /// A save the game set aside is listed with its date and size, and goes back alone: the others stay, the one it takes
+    /// the place of is set aside in its turn, and nothing goes.
+    #[test]
+    fn a_save_the_game_set_aside_goes_back_alone() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("data");
+        version_with(&saves_in(&data), "0001", 9, 1_700_000_900, &header("Now"), b"now");
+        version_with(&saves_in(&data), "0002", 4, 1_700_000_800, &header("Other"), b"other");
+        let kept = aside(&data, "SARC0001~x.0", 7, 1_700_000_500, "(Auto) Before", b"before");
+
+        let found = find_saves(&data, None, &SaveSearch::default());
+        let [source] = &found[..] else { panic!("{found:?}") };
+        assert_eq!((source.kind, source.slots, source.newest), (SaveKind::SetAside, 1, 1_700_000_500));
+        assert_eq!((source.title.as_deref(), source.auto, source.current), (Some("Before"), true, false));
+        assert_eq!(source.bytes, 6 + 296, "the save's own files");
+        assert_eq!(source.saves_dir, kept);
+
+        let before = everything_in(&data);
+        let done = import_saves(&kept, &data).unwrap();
+        assert!(done.one && done.kept.as_ref().unwrap().ends_with("SARC0001~x.1"), "{done:?}");
+        let after = everything_in(&data);
+        let home = Path::new(TITLE).join("saves").join(USER).join(CONFIGURATION);
+        assert_eq!(after.get(&home.join("SARC0001~x").join("v7").join("0")).map(Vec::as_slice), Some(&b"before"[..]));
+        assert!(!after.contains_key(&home.join("SARC0001~x").join("v9").join("0")), "the later number would win");
+        assert_eq!(after.get(&home.join("SARC0002~x").join("v4").join("0")).map(Vec::as_slice), Some(&b"other"[..]));
+        for bytes in before.values() {
+            assert!(after.values().any(|there| there == bytes), "nothing goes");
+        }
+        assert_eq!(SavesAnswer::from(Ok::<_, Refusal>(done)).code, "putBack");
+        // It is the one in use now; and one whose place is free goes there.
+        assert!(find_saves(&data, None, &SaveSearch::default()).iter().any(|source| source.saves_dir == kept && source.current));
+        let new = aside(&data, "SARC0003~x.0", 1, 1_700_000_100, "Third", b"third");
+        assert_eq!(import_saves(&new, &data).unwrap().kept, None);
+        assert_eq!(current_save(&data).slots, 3);
+    }
+
+    /// The game sets damaged saves aside too: those are not offered, and are not put back when asked for all the same.
+    #[test]
+    fn a_damaged_save_set_aside_is_not_offered() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("data");
+        let spoil: [(&str, fn(&Path)); 5] = [
+            ("SARC0001~x.0", |v| fs::write(v.join("hash"), [0; 8]).unwrap()),
+            ("SARC0002~x.0", |v| fs::write(v.join("blobs"), 3u32.to_le_bytes()).unwrap()),
+            ("SARC0003~x.0", |v| fs::remove_file(v.join("1")).unwrap()),
+            ("SARC0004~x.0", |v| fs::remove_file(v.join("manifest")).unwrap()),
+            ("SARC0005~x.0", |v| fs::write(v.join("manifest"), [9, 0, 0, 0, 1]).unwrap()),
+        ];
+        for (name, spoil) in spoil {
+            spoil(&aside(&data, name, 1, 1_700_000_000, "Torn", b"torn").join("v1"));
+        }
+        // Not a story save, and not a name the game gives.
+        aside(&data, "PROFILE~x.0", 1, 1_700_000_000, "Settings", b"x");
+        aside(&data, "SARC0006~x.mine", 1, 1_700_000_000, "Mine", b"x");
+        assert!(find_saves(&data, None, &SaveSearch::default()).is_empty());
+        for dir in asides_in(&data.join(TITLE)) {
+            assert_eq!(import_saves(&dir, &data).err(), Some(Refusal::NoStory(dir.clone())), "{}", dir.display());
+        }
+        assert!(!saves_in(&data).exists(), "nothing was touched");
+        // One whole version beside a damaged one is the one that counts, a kept one (`.old`) too.
+        let both = aside(&data, "SARC0007~x.0", 3, 1_700_000_000, "Whole", b"whole");
+        fs::rename(both.join("v3"), both.join("v3.old")).unwrap();
+        fs::create_dir_all(both.join("v4")).unwrap();
+        assert_eq!(set_aside_save(&both).map(|save| save.number), Some(3));
+        import_saves(&both, &data).unwrap();
+        assert_eq!(current_save(&data).title.as_deref(), Some("Whole"));
     }
 
     /// The player may pick a copy itself, the `online` folder, or a saves folder moved elsewhere.

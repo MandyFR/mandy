@@ -77,7 +77,7 @@ pub(crate) fn on_windows() -> Option<Card> {
 }
 
 /// The host's device was made on the card of these ids: said where it is an Intel one on Windows, and the runtime's
-/// background work is switched off where [`background_off`] says so.
+/// background work is asked off where [`background_off`] says so.
 pub(crate) fn device_made(device: &ID3D12Device, vendor: u32, id: u32) {
     let card = of_ids(vendor, id).filter(|_| !crate::host::on_wine());
     // Before any program is translated, and before the translation cache's key is made.
@@ -90,7 +90,7 @@ pub(crate) fn device_made(device: &ID3D12Device, vendor: u32, id: u32) {
     if background_off(std::env::var("LEONIDA_D3D12_BACKGROUND").ok().as_deref(), card) {
         match set_background_off(device) {
             Ok(()) => tracing::info!("D3D12: the runtime's background shader work is off (LEONIDA_D3D12_BACKGROUND=1: on)"),
-            Err(e) => tracing::warn!(error = %e, "D3D12: the runtime keeps its background shader work (LEONIDA_D3D12_BACKGROUND)"),
+            Err(e) => tracing::warn!("{}", background_kept(&e)),
         }
     }
 }
@@ -99,8 +99,29 @@ pub(crate) fn device_made(device: &ID3D12Device, vendor: u32, id: u32) {
 /// the driver compile shaders again for minutes after their pipelines were made, on threads of its own. On an A750
 /// Intel's compiler grew the process by gigabytes a minute there and ended with an internal error, which removes the
 /// device.
+///
+/// Asked for, and refused on almost every player's PC: Direct3D 12 takes this mode with Windows' Developer Mode on alone
+/// (Microsoft's specification of background processing; the modes that need none only add work, and it has no other way,
+/// for a pipeline or a process). So it protects who has that mode on, and the log says when it does not
+/// ([`background_kept`]).
 fn background_off(asked: Option<&str>, card: Option<Card>) -> bool {
     !leonida_shader::emit::amd::switch_word(asked).unwrap_or(card.is_none())
+}
+
+/// `DXGI_ERROR_SDK_COMPONENT_MISSING`: what a mode for developers gives without Windows' Developer Mode.
+const DEVELOPER_MODE_ONLY: windows::core::HRESULT = windows::core::HRESULT(0x887A_002D_u32 as i32);
+
+/// What the log says where the runtime kept its background work, for the error `e` of the call.
+fn background_kept(e: &windows::core::Error) -> String {
+    let why = if e.code() == DEVELOPER_MODE_ONLY {
+        "Windows allows it with its Developer Mode on alone".to_owned()
+    } else {
+        e.to_string()
+    };
+    format!(
+        "D3D12: the runtime's background shader work could not be switched off and goes on, as without \
+         LEONIDA_D3D12_BACKGROUND: {why}"
+    )
 }
 
 fn set_background_off(device: &ID3D12Device) -> windows::core::Result<()> {
@@ -198,6 +219,14 @@ mod tests {
         }
         assert!(!background_off(None, None), "an NVIDIA or AMD card, or Wine");
         assert!(background_off(Some("0"), None));
+    }
+
+    #[test]
+    fn the_log_says_that_the_background_work_goes_on_and_why() {
+        let said = background_kept(&windows::core::Error::from_hresult(DEVELOPER_MODE_ONLY));
+        assert!(said.contains("goes on") && said.contains("Developer Mode"), "{said}");
+        let other = background_kept(&windows::core::Error::from_hresult(windows::core::HRESULT(0x8007_0057_u32 as i32)));
+        assert!(other.contains("goes on") && other.contains("80070057") && !other.contains("Developer"), "{other}");
     }
 
     #[test]

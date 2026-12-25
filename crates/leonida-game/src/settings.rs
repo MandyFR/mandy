@@ -128,6 +128,8 @@ pub enum Target {
     /// DLSS Ray Reconstruction in place of DLSS Super Resolution
     /// (`leonida_gpu::rr`): 0 off, 1 on.
     RayReconstruction,
+    /// The title's reflections given to it as their rays gave them (`leonida_gpu::rr::raw`): 0 off, 1 on.
+    RawReflections,
     /// Live exposure brightness offset in EV (`leonida_gpu::planes`): -2.0 to +2.0.
     Exposure,
     /// One of the colour filters on the finished picture
@@ -164,12 +166,18 @@ pub enum Target {
     /// (`apps/leonida` `hooks.rs` `no_vignette`): 0 kept, 1 left out.
     /// Asked at each frame.
     NoVignette,
+    /// The vignettes the title's effects ask for, with [`Target::NoVignette`] on (`apps/leonida` `dark_edges.rs`):
+    /// 0 left out with the others, 1 kept. Applied once, before the title runs.
+    EffectVignettes,
     /// The black bars of the title's cutscenes (`apps/leonida` `hooks.rs` `no_letterbox`): 0 kept,
     /// 1 left out. Asked at each frame.
     NoLetterbox,
     /// The ray-traced reflections on the full grid at every quality level, as the title's Ultra has them
     /// (`apps/leonida` `gi_levels.rs`): 0 the level's own, 1 the full grid. Applied at the title's frame reset.
     FullReflections,
+    /// The points that flash in reflections bounded by what the pixel had before, ahead of DLSS
+    /// (`leonida_gpu::ask_reflection_sparkles`): 0 as they come, 1 bounded.
+    ReflectionSparkles,
     /// The title's depth of field (`leonida_shader::emit::postfx`): 0 left out, 1 kept. Applied once, before
     /// the first translation.
     DepthOfField,
@@ -224,7 +232,7 @@ impl Target {
             Target::NeuralAutoMask => Some("off"),
             Target::FrameWarp => Some("off"),
             Target::FrameWarpReach => Some("1.9"),
-            Target::RayReconstruction => Some("off"),
+            Target::RayReconstruction | Target::RawReflections => Some("off"),
             Target::Exposure => Some("0.0 EV"),
             Target::Color(Color::Saturation | Color::Contrast) => Some("1.0"),
             Target::Color(Color::Warmth) => Some("0.0"),
@@ -253,8 +261,8 @@ impl Target {
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
             Target::FirstPersonFov => Some("the game's own"),
-            Target::NoVignette | Target::NoLetterbox => Some("off"),
-            Target::FullReflections => Some("off"),
+            Target::NoVignette | Target::EffectVignettes | Target::NoLetterbox => Some("off"),
+            Target::FullReflections | Target::ReflectionSparkles => Some("off"),
             Target::DepthOfField | Target::HeatHaze => Some("on"),
             Target::PerfAlerts | Target::SharpAtSpeed => Some("off"),
             Target::CrowdDensity | Target::TrafficDensity => Some("100%"),
@@ -284,6 +292,7 @@ impl Target {
             | Target::FrameWarp
             | Target::FrameWarpReach
             | Target::RayReconstruction
+            | Target::RawReflections
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
@@ -298,8 +307,10 @@ impl Target {
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::NoVignette
+            | Target::EffectVignettes
             | Target::NoLetterbox
             | Target::FullReflections
+            | Target::ReflectionSparkles
             | Target::DepthOfField
             | Target::HeatHaze
             | Target::CrowdDensity
@@ -892,6 +903,7 @@ pub const SETTINGS: &[Setting] = &[
         target: Target::Sharpening,
         choices: &[
             c("off", 0.0),
+            c("0.05", 0.05),
             c("0.1", 0.1),
             c("0.2", 0.2),
             c("0.3", 0.3),
@@ -915,6 +927,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("LEONIDA_DLSS_RR"),
+    },
+    Setting {
+        key: "raw_reflections",
+        page: Page::Picture,
+        label: "Raw reflections",
+        about: "While DLSS Ray Reconstruction runs, the game sends a ray for every pixel that shows a reflection, leaves its own filters out, and Ray Reconstruction alone cleans the reflections: sharper ones on water, glass, wet ground and paint. Experimental. Does nothing without Ray Reconstruction. Costs frames a second and some of the card's memory. The game makes its reflections again when it changes: the picture stops for about a second. Game build 1.0.2.1 only.",
+        target: Target::RawReflections,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LEONIDA_RR_RAW_REFLECTIONS"),
     },
     Setting {
         key: "frame_warp",
@@ -1069,7 +1091,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "hdr_peak_brightness",
         page: Page::Picture,
         label: "HDR: peak brightness",
-        about: "Brightest highlights in HDR, in nits: the display's peak brightness. The title's default is 1000.",
+        about: "Brightest highlights in HDR, in nits: the display's peak brightness. At default the title's 1000, or the peak Windows gives for the display where that is less.",
         // graphics.hdrPeakBrightness (the title's default,
         // hdrPeakBrightnessGameDefaultNits, is 1000): the brightest pixel
         // went to about 450, 1050 and 1950 nits at 400, 1000 and 2000,
@@ -1328,11 +1350,23 @@ pub const SETTINGS: &[Setting] = &[
         // it makes its settings from them (`dark_edges.rs`), asked each frame;
         // where that cannot be placed, the composite's vignette is left out of its
         // translation (`leonida-shader` `emit/vignette.rs`), at the next start then.
-        about: "Takes away the faint vignette always around the picture, and the dark edges the game adds while you aim and when you go fast (the brightness no longer shifts then either; that part needs game build 1.0.2.1).",
+        about: "Takes away the dark edges of the picture: the faint vignette always there, the darker top, bottom and sides of some hours, and what the game adds while you aim and when you go fast (the brightness no longer shifts then either; all but the first need game build 1.0.2.1).",
         target: Target::NoVignette,
         choices: SWITCH,
         when: When::Now,
         env: Some("LEONIDA_NO_VIGNETTE"),
+    },
+    Setting {
+        key: "effect_vignettes",
+        page: Page::Picture,
+        label: "Keep the vignettes of effects",
+        // `apps/leonida` `dark_edges.rs`: the entries of the title's two tables of vignettes asked for, which its
+        // screen effects fill, are left alone; asked each frame.
+        about: "With No vignette on, leaves the dark edges the game's own passing screen effects ask for. Off, the default: they go with the others. Game build 1.0.2.1 only.",
+        target: Target::EffectVignettes,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LEONIDA_EFFECT_VIGNETTES"),
     },
     Setting {
         key: "no_letterbox",
@@ -1353,6 +1387,17 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Reset,
         env: Some("LEONIDA_FULL_REFLECTIONS"),
+    },
+    Setting {
+        key: "reflection_sparkles",
+        page: Page::Picture,
+        label: "Calmer reflections",
+        // `leonida_gpu` `firefly/temporal.rs`.
+        about: "Takes away most of the white points that flash in reflections on shiny floors with DLSS, which keeps them where the game's own upscaler does not. Costs a little frame rate and 15 to 50 MB of the card's memory. Live.",
+        target: Target::ReflectionSparkles,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LEONIDA_UPSCALER_SPIKE_CLAMP"),
     },
     Setting {
         key: "depth_of_field",

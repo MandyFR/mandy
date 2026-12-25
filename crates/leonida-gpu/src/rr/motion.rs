@@ -150,7 +150,7 @@ fn constants(size: [u32; 2], have: u32, to_pixels: [f32; 2], now: &View, before:
 }
 
 /// The format a shader reads the title's motion vectors through, if they are ones the pass knows.
-fn vector_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
+pub(super) fn vector_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     match format {
         DXGI_FORMAT_R16G16_TYPELESS | DXGI_FORMAT_R16G16_FLOAT => Some(DXGI_FORMAT_R16G16_FLOAT),
         DXGI_FORMAT_R32G32_TYPELESS | DXGI_FORMAT_R32G32_FLOAT => Some(DXGI_FORMAT_R32G32_FLOAT),

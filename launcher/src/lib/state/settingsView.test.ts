@@ -472,6 +472,7 @@ describe('the choices and sliders of a setting row', () => {
     expect(sliderText(row('motion_blur_scale'), 1)).toBe('1.00×')
     expect(sliderText(row('upscaler_sharpening'), 0)).toBe('Off')
     expect(sliderText(row('upscaler_sharpening'), 0.2)).toBe('0.2')
+    expect(sliderText(row('upscaler_sharpening'), 0.05)).toBe('0.05')
     expect(sliderText(row('motion_blur_limit'), 16)).toBe('16')
     i18n.setLang('fr')
     expect(sliderText(row('upscaler_sharpening'), 0)).toBe('Non')

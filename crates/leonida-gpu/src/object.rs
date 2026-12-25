@@ -147,6 +147,8 @@ pub(crate) fn release_boxed_held<T, G>(this: This, hold: impl FnOnce() -> G) -> 
     let refs = &unsafe { &*this }.refs;
     match refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)) {
         Ok(1) => {
+            // (A call noted on a list may still name it: `crate::list`'s notes.)
+            crate::list::notes::before_an_end();
             let held = hold();
             let addr = this as usize;
             if PRIVATE_LEN.load(Ordering::Acquire) != 0 {

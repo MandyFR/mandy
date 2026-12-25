@@ -8,16 +8,20 @@
   let {
     run,
     reachedPlaying,
+    vendor,
     onconsole,
     onexport,
     onreport,
     sendsReports = true,
     onpaths,
+    oncompile,
     ondismiss,
   }: {
     run: Extract<RunState, { kind: 'failed' }>
     /** The run got as far as playing: only then "after N min of play" is true. */
     reachedPlaying: boolean
+    /** The card's maker, for what to try when it was lost. */
+    vendor?: number | null
     onconsole: () => void
     onexport: () => void
     /** Opens the report on this crash; not there when there is nothing to report, or it was sent. */
@@ -26,6 +30,8 @@
     sendsReports?: boolean
     /** Opens Settings › Game & Paths, offered when a path the start needs was never chosen, or is another version's. */
     onpaths: () => void
+    /** Prepares the shaders without the game, offered when Windows closed a game that waited for them. */
+    oncompile: () => void
     ondismiss: () => void
   } = $props()
 
@@ -38,6 +44,7 @@
       : null,
   )
   const actions = $derived([
+    ...(run.reason === 'not_responding' ? [{ label: t('play.pre.compile_only'), onclick: oncompile }] : []),
     ...(onreport ? [{ label: t(sendsReports ? 'play.notice.send_report' : 'report.save'), onclick: onreport }] : []),
     // Nothing ran, so there is no log to export: the way to the path instead.
     ...(missingPath(run) || wrongBuild(run.said) ? [{ label: t('play.notice.open_paths'), onclick: onpaths }] : []),
@@ -49,7 +56,7 @@
 <Notice
   tone="error"
   title={t(refusedTitle ?? 'play.notice.crashed')}
-  body={crashBody(run, reachedPlaying)}
+  body={crashBody(run, reachedPlaying, vendor)}
   {actions}
   {ondismiss}
 />

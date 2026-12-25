@@ -3092,7 +3092,14 @@ pub fn no_vignette(blake3_hex: &str, base: usize) {
     let option = leonida_hle::settings::no_vignette();
     let changes = leonida_hle::settings::changes(Target::NoVignette);
     // The permanent vignette and the dark edges, at their source: no program changes.
-    let at_its_source = crate::dark_edges::install(blake3_hex, base, option, changes);
+    // (The title's screen effects have vignettes of their own, which `effect_vignettes` keeps.)
+    let effects = leonida_hle::settings::effect_vignettes();
+    let at_its_source = crate::dark_edges::install(blake3_hex, base, option, effects, changes);
+    if at_its_source && leonida_core::live::on() {
+        leonida_hle::settings::taken_by(Target::EffectVignettes, |value| {
+            crate::dark_edges::effects_changed(value == Some(1.0));
+        });
+    }
     if !option && !(changes && at_its_source) {
         return;
     }

@@ -469,6 +469,7 @@ fn taken() -> u64 {
 /// taken it.
 pub fn render_frame_begins() {
     crate::roomfirst::frame_begins();
+    crate::rr::raw::frame_begins();
     if reset_later() {
         return;
     }
@@ -551,6 +552,7 @@ pub fn resetting() {
         // Only DLSS's dispatches let the guides of ray reconstruction go, and none comes now.
         crate::rr::idle();
     }
+    crate::rr::raw::resetting();
     if was != asked {
         tracing::info!(
             upscaler = name(upscaler_of(asked)),
@@ -2153,9 +2155,10 @@ fn make_feature(
 /// The last picture ray reconstruction made: the context's dispatch, the
 /// presents so far, and the texture it is in.
 ///
-/// Super Resolution's feature is not kept while ray reconstruction answers. A
-/// single frame without guides made it again, a stall and a picture with no
-/// history, and ray reconstruction's own history began again behind it. Where
+/// Super Resolution's feature is not kept while ray reconstruction answers, or
+/// has had no picture for a while ([`stays_beside`]). A single frame without
+/// guides made it again, a stall and a picture with no history, and ray
+/// reconstruction's own history began again behind it. Where
 /// the miss is that short, nothing is recorded and the output keeps the last
 /// picture ([`Self::stays`]). Adapted from a GPL-3.0-or-later port
 /// (docs/credits.md).
@@ -2166,6 +2169,19 @@ struct RrPicture {
     output: usize,
 }
 
+/// The room a card has to have under its target for Super Resolution's feature to stay beside ray
+/// reconstruction's: what it takes itself (85 MB at 1920x1080, 400 at 3840x2160), and some for the
+/// title to grow into.
+const BESIDE_ROOM: u64 = 512 << 20;
+
+/// Whether Super Resolution's feature is kept while ray reconstruction answers, on a card that uses
+/// `used` bytes of its `target`: made anew at each return, a map or a menu closed cost a frame of some
+/// 60 ms. A card without the room (one of 8 GB as a rule) lets it go as before, and so does one whose
+/// figures are not known.
+fn stays_beside(figures: Option<(u64, u64)>) -> bool {
+    figures.is_some_and(|(used, target)| used.saturating_add(BESIDE_ROOM) <= target)
+}
+
 /// Frames held so far.
 static RR_HELD: AtomicU64 = AtomicU64::new(0);
 
@@ -2173,7 +2189,8 @@ impl RrPicture {
     /// Whether the picture stays for `dispatch`: within `most` dispatches of
     /// it, and two presents whatever `most` is (a loading screen presents
     /// hundreds of frames between two dispatches), in the same texture, and
-    /// with no Super Resolution at hand to upscale the frame instead.
+    /// with no Super Resolution that goes on from the frame before (`sr_there`) to
+    /// upscale the frame instead.
     fn stays(self, most: u64, dispatch: u64, present: u64, output: usize, sr_there: bool) -> bool {
         !sr_there
             && output == self.output
@@ -2540,10 +2557,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             crate::firefly::record(list, state, colour, render)
         });
         let color = clamped.as_ref().map_or(color, ID3D12Resource::as_raw);
-        // With `LEONIDA_UPSCALER_SPIKE_CLAMP`, the colour's spikes over its
-        // own reprojected history bounded into a texture of ours, given in
-        // its place (after the spatial clamp, where that is on too).
-        let spiked = crate::firefly::temporal::settings().and_then(|_| {
+        // With `reflection_sparkles` (`LEONIDA_UPSCALER_SPIKE_CLAMP`), the
+        // colour's spikes over its own reprojected history bounded into a
+        // texture of ours, given in its place (after the spatial clamp, where
+        // that is on too). Off, it gives back what it had made.
+        let spiked = crate::firefly::temporal::now().and_then(|_| {
             // SAFETY: host textures alive while the title's resources are,
             // through this call (the colour, or the spatial clamp's, which
             // `clamped` holds).
@@ -2604,16 +2622,43 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             crate::rr::idle();
             None
         };
+        // The frame's depth, motion vectors and camera, for the frame
+        // generated at its present.
+        let generate_from = |reset: bool| {
+            crate::dlssfg::dispatched(
+                list,
+                title_list,
+                &crate::dlssfg::Dispatched {
+                    depth: title_depth,
+                    vectors: title_vectors,
+                    render,
+                    upscale,
+                    vectors_scale: scale,
+                    jitter,
+                    reset,
+                    planes: [read(desc, 0x19C), read(desc, 0x1A0)],
+                    fov: read(desc, 0x1A4),
+                    depth_inverted: ctx.flags & FFX_DEPTH_INVERTED != 0,
+                    vectors_jittered: ctx.flags & FFX_MV_JITTERED != 0,
+                    vectors_at_output: ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0,
+                },
+            );
+        };
         // A frame or two without guides: the last picture stays.
         if rr_inputs.is_none() && crate::rr::wanted() {
             let last = *ctx.last_rr.lock().unwrap_or_else(|e| e.into_inner());
-            let sr_there = ctx.feature.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+            let goes_on = |sr: &Arc<Feature>| !sr.history.needs_reset(dispatch, reset, now_ms());
+            let sr_there = ctx.feature.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(goes_on);
             let present = crate::queue::presented();
             if last.is_some_and(|last| last.stays(rr_hold_frames(), dispatch, present, out as usize, sr_there)) {
                 let held = RR_HELD.fetch_add(1, Relaxed) + 1;
                 if held <= 5 || held.is_multiple_of(100) {
                     tracing::info!(held, "DLSS Ray Reconstruction: a frame without its guides, the last picture stays");
                 }
+                // The frame's depth and motion vectors for the frames generated behind it, as every frame's:
+                // without them frame generation is switched off for this present and on again at the next, a
+                // hitch of its own. As the first of a history: the picture is the one before's.
+                generate_from(true);
                 code = FFX_OK;
                 return;
             }
@@ -2718,6 +2763,12 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                         // Read: back in the title's state.
                         drop(glass_held);
                     }
+                    // With `LEONIDA_RR_RAW_REFLECTIONS`, the panes of glass over all of that.
+                    if crate::rr::raw::live() {
+                        // SAFETY: as the depth.
+                        let vectors = unsafe { ID3D12Resource::from_raw_borrowed(&vectors) };
+                        crate::rr::raw::glass(list, &outputs, vectors, &camera, upscale_no);
+                    }
                     Some((feature, outputs, camera))
                 }
                 Err(why) => {
@@ -2728,9 +2779,16 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         });
         let (feature, old) = match &rr {
             Some((feature, ..)) => {
-                // Super Resolution's feature is not kept while ray
-                // reconstruction answers (made again for a frame without guides).
-                let old = ctx.feature.lock().unwrap_or_else(|e| e.into_inner()).take();
+                // Super Resolution's feature stays beside ray reconstruction's where the card
+                // has room and it is one for these sizes; else it is made again for the frames
+                // without guides.
+                let beside = stays_beside(crate::cardmem::figures().map(|f| (f.used, f.target())));
+                let fits = |sr: &Arc<Feature>| {
+                    sr.output == upscale && render[0] <= sr.render[0] && render[1] <= sr.render[1]
+                };
+                let mut sr = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
+                let old = if beside && sr.as_ref().is_some_and(fits) { None } else { sr.take() };
+                drop(sr);
                 (Some(feature.clone()), old)
             }
             None => take_feature(false),
@@ -2842,6 +2900,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 crate::rr::evaluated();
                 crate::rr::hit::evaluated(&decoded.given);
                 crate::rr::check::evaluated(upscale_no, decoded);
+                crate::rr::raw::evaluated(upscale_no);
                 crate::raw_shadows::took(true);
             } else {
                 crate::raw_shadows::stopped();
@@ -2888,26 +2947,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 },
             );
             crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0);
-            // The frame's depth, motion vectors and camera, for the frame
-            // generated at its present.
-            crate::dlssfg::dispatched(
-                list,
-                title_list,
-                &crate::dlssfg::Dispatched {
-                    depth: title_depth,
-                    vectors: title_vectors,
-                    render,
-                    upscale,
-                    vectors_scale: scale,
-                    jitter,
-                    reset,
-                    planes: [read(desc, 0x19C), read(desc, 0x1A0)],
-                    fov: read(desc, 0x1A4),
-                    depth_inverted: ctx.flags & FFX_DEPTH_INVERTED != 0,
-                    vectors_jittered: ctx.flags & FFX_MV_JITTERED != 0,
-                    vectors_at_output: ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0,
-                },
-            );
+            generate_from(reset);
         } else {
             once_failed("evaluating", result);
         }
@@ -3102,6 +3142,21 @@ mod tests {
         assert!(!last.stays(8, 101, 201, 2, false) && !last.stays(8, 101, 201, 1, true));
         assert!(!last.stays(0, 101, 201, 1, false) && !last.stays(8, 109, 201, 1, false));
         assert!(!last.stays(8, 100, 200, 1, false) && !last.stays(8, 101, 199, 1, false));
+    }
+
+    /// Super Resolution's feature beside ray reconstruction's: on a card with room to spare alone.
+    #[test]
+    fn super_resolution_stays_beside_ray_reconstruction_where_there_is_room() {
+        use super::stays_beside;
+        let gb = |n: u64| n << 30;
+        assert!(stays_beside(Some((gb(7), gb(11)))));
+        // A card of 8 GB that is full, or over: as before.
+        assert!(!stays_beside(Some((gb(7) - (256 << 20), gb(7)))) && !stays_beside(Some((gb(8), gb(7)))));
+        assert!(!stays_beside(None) && !stays_beside(Some((u64::MAX, gb(7)))));
+        // One kept that has had nothing for a while is no upscaler at hand: the last picture stays first.
+        let sr = History::default();
+        sr.evaluated(100, 1, 0);
+        assert!(!sr.needs_reset(101, false, 10) && sr.needs_reset(140, false, 10));
     }
 
     use super::{History, Preset, asked_preset, newer_model_of, parse_negate_jitter, parse_preset, perf_quality, preset_for, preset_name, rr_preset_for};

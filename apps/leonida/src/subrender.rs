@@ -465,9 +465,11 @@ extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 
     longfirst::run_started();
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize, usize, usize, usize) -> u64 = unsafe { std::mem::transmute(RUN_PHASES.load(Ordering::Acquire)) };
+    let turn = leonida_gpu::turns::run_started();
     let run = leonida_gpu::phasestats::run_start();
     let result = original(list, b, c, d);
     leonida_gpu::phasestats::run_end(run);
+    leonida_gpu::turns::run_ended(turn);
     wakes::run_ended();
     split::run_ended();
     result

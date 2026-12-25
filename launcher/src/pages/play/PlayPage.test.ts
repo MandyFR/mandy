@@ -197,7 +197,7 @@ describe('the screens', () => {
   test('new driver: its own reason', async () => {
     await start({ scenario: 'new-driver' })
     expect(headline()).toHaveTextContent('(Not) ready')
-    expect(screen.getByTestId('status-line')).toHaveTextContent('New driver: shaders to recompile')
+    expect(screen.getByTestId('status-line')).toHaveTextContent('Driver or Direct3D changed: shaders to recompile')
   })
 
   test('first run: "Welcome", the two steps instead of the PLAY button and the under line', async () => {
@@ -757,7 +757,13 @@ describe('the pipelines state during a first start', () => {
     // "The pipeline list is made": the backend writes the record and says so with launcher-stats.
     answer = () => Promise.resolve({ state: 'prepared' })
     t.emit.stats({
-      preparedFor: { exeSha256: 'a'.repeat(64), gpu: 'Sample GPU 12 GB', driver: '999.99', cacheDir: 'C:\\Example' },
+      preparedFor: {
+        exeSha256: 'a'.repeat(64),
+        gpu: 'Sample GPU 12 GB',
+        driver: '999.99',
+        cacheDir: 'C:\\Example',
+        direct3d: '',
+      },
     })
     await waitFor(() => expect(stores.prepare.state).toBe('prepared'))
     t.emit.log([{ source: 'stdout', text: '60 fps, 16.6 ms/frame' }])
@@ -797,6 +803,20 @@ describe('the crash notice', () => {
     expect(notice.textContent).toContain(
       'Le pilote graphique s’est réinitialisé (0x887A0005). Il s’est fermé après 14\u00a0minutes de jeu.',
     )
+  })
+
+  test('a game Windows closed for not responding says why, and prepares the shaders on a press', async () => {
+    const t = await crash({ reason: 'not_responding', message: 'Windows closed the game (sample).', playedSecs: 85 })
+    const notice = screen.getByRole('alert')
+    expect(notice).toHaveTextContent('Windows closed the game because it had stopped responding (0xCFFFFFFF)')
+    await fireEvent.click(within(notice).getByRole('button', { name: 'Compile only' }))
+    await waitFor(() => expect(t.calls.startProcess).toHaveLength(1))
+    expect(t.calls.startProcess?.[0]?.[1]).toBe('shaders')
+  })
+
+  test('no other crash offers the shaders', async () => {
+    await crash({})
+    expect(within(screen.getByRole('alert')).queryByRole('button', { name: 'Compile only' })).toBeNull()
   })
 
   test('under a minute of play, no minutes', async () => {

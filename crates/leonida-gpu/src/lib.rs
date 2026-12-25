@@ -21,6 +21,7 @@ mod ab;
 mod submitzones;
 mod submitpath;
 mod budget_notice;
+mod bringover;
 mod buswrite;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
@@ -79,12 +80,16 @@ mod shows;
 #[cfg(feature = "diagnostics")]
 pub mod tableslots;
 pub mod bvh;
+mod d3d12_runtime;
 pub mod dlss;
 pub mod dlssfg;
 /// DLSS Neural Rendering (DLSS 5) over the upscaled picture, where asked for.
 pub mod dlssnr;
 /// Lone over-bright pixels clamped out of the upscaler's colour, off by default.
 mod firefly;
+pub use firefly::temporal::{
+    ask as ask_reflection_sparkles, by_default as reflection_sparkles_by_default, variable as reflection_sparkles_variable,
+};
 /// NVIDIA Reflex 2 Frame Warp, experimental, off by default.
 pub mod framewarp;
 pub mod rr;
@@ -140,6 +145,7 @@ mod phasedelay;
 pub mod phasestats;
 pub mod phasework;
 mod fillclose;
+mod flicker;
 mod formatviews;
 mod hairtables;
 mod halves;
@@ -198,6 +204,7 @@ mod memory;
 mod shadow;
 mod viewguard;
 mod safecopy;
+mod nobuffer;
 mod staging;
 #[cfg(feature = "diagnostics")]
 mod nullviews;
@@ -308,4 +315,9 @@ pub use watch::{
 
 #[cfg(feature = "diagnostics")]
 mod texture_first_use;
+pub mod turns;
+/// The title's calls noted on a list and carried out by another thread (`crate::list`'s notes).
+pub mod notes {
+    pub use crate::list::notes::{COUNTS_AS_US, Phase, on, phase};
+}
 pub mod hud_layout;

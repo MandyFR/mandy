@@ -172,6 +172,11 @@ pub(crate) struct Translated {
 }
 
 impl Shader {
+    /// The container the title passed.
+    pub(crate) fn container(&self) -> &[u8] {
+        &self.container
+    }
+
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
@@ -805,6 +810,12 @@ pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready(p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host))))
 }
 
+/// Whether the quad mask variant of a title pipeline was asked for and its making ended without a
+/// pipeline: [`quad_pipeline`] gives none for good, not for as long as one is being made.
+pub(crate) fn quad_refused(this: This) -> bool {
+    !this.is_null() && pipeline(this).quad.get().is_some_and(|p| make::refused(p))
+}
+
 /// Host pipelines queued and not made yet.
 pub(crate) fn making() -> u64 {
     make::waiting()
@@ -889,6 +900,16 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
 /// lists it (`make::listed_out`): its draws and dispatches are dropped for that.
 pub(crate) fn is_listed_out(this: This) -> bool {
     !this.is_null() && make::listed_out(&pipeline(this).host)
+}
+
+/// Leonida (tests): [`listed_title_pipeline_for_test`], whose quad mask variant was refused as well.
+#[cfg(test)]
+pub(crate) fn refused_variant_for_test(key: &str) -> This {
+    let this = listed_title_pipeline_for_test(key);
+    assert!(!quad_refused(this), "not asked for yet");
+    assert!(pipeline(this).quad.set(make::refused_for_a_list(key)).is_ok());
+    assert!(quad_refused(this) && !quad_refused(std::ptr::null()));
+    this
 }
 
 /// Leonida (tests): a title pipeline, as the title holds one (never freed), whose host pipeline is refused because

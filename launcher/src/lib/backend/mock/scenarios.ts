@@ -37,6 +37,7 @@ export const SCENARIO_NAMES = [
   'card-hung',
   'card-compiler',
   'card-refused',
+  'none-generated',
   'files-missing',
   'no-game',
   'sites-silent',
@@ -196,6 +197,7 @@ const preparedFor = {
   gpu: 'Sample GPU 12 GB',
   driver: '999.99',
   cacheDir: 'C:\\Example\\Cache',
+  direct3d: '1.620.2.0',
 }
 
 const readyStats: LauncherStats = {
@@ -402,6 +404,17 @@ const endedWith = (end: Partial<ProcessStatus>): Partial<Scenario> => ({
   ],
 })
 
+// Turned off in the BIOS of a PC that has it: the backend's own sentence (pcsetup.rs `check_rebar`).
+const rebarOff: SetupCheck = {
+  id: 'rebar',
+  title: 'Resizable BAR',
+  status: 'info',
+  detail:
+    "Off. It is turned on in the PC's BIOS, often with “Above 4G Decoding”: the game then reaches all of the card's memory at once, which is faster.",
+  admin: false,
+  reboot: false,
+}
+
 const oneChannel: SetupCheck = {
   id: 'memory_channels',
   title: 'Memory channels',
@@ -460,6 +473,12 @@ const desktop12: Hardware = {
   gpu: 'NVIDIA GeForce RTX 4070',
   vendor: 0x10de,
   vramBytes: 12282 * 1024 ** 2,
+}
+const arc12: Hardware = {
+  ...hardware,
+  gpu: 'Intel(R) Arc(TM) B580 Graphics',
+  vendor: 0x8086,
+  vramBytes: 12 * 1024 ** 3,
 }
 const performance8: Values = { upscaler: 'dlss', upscaler_mode: 'balanced', texture_detail: '1 level down' }
 const balanced12: Values = { upscaler: 'dlss', upscaler_mode: 'quality' }
@@ -571,7 +590,9 @@ export const scenarios: Record<ScenarioName, Scenario> = {
   stopping: scenario({ startOnLoad: true, stopDelayMs: 5000 }),
   failed: scenario(crashed),
   // The card gave up: why, and the driver's own compiler at fault.
-  'card-hung': scenario(endedWith({ removed: 'DXGI_ERROR_DEVICE_HUNG (0x887A0006)' })),
+  // The game ended well, and frame generation made no picture in it.
+  'none-generated': scenario(endedWith({ failed: false, reason: null, message: 'Play finished', generatedNone: true })),
+  'card-hung': scenario({ ...endedWith({ removed: 'DXGI_ERROR_DEVICE_HUNG (0x887A0006)' }), hardware: arc12 }),
   'card-compiler': scenario(endedWith({ reason: 'access_violation', nvidiaCompiler: true })),
   'card-refused': scenario(refusedCard),
   'files-missing': scenario({
@@ -614,7 +635,7 @@ export const scenarios: Record<ScenarioName, Scenario> = {
   'setup-problems': scenario({ checks: problemChecks }),
   'setup-full': {
     ...onCard(desktop12, { console: 'series-x' }, balanced12, measured(desktop12, 'series-x', balanced12)),
-    checks: fullChecks,
+    checks: [...fullChecks, rebarOff],
   },
   'one-channel': scenario({ checks: [...okChecks, oneChannel] }),
   'settings-loaded': scenario({

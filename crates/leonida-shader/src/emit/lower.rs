@@ -33,9 +33,17 @@ mod halves;
 /// `v_perm_b32` and `v_movrels_b32` lowering, a child module likewise.
 #[path = "lower/perm.rs"]
 mod perm;
+// option-only: begin
+/// The reflections' second translation ([`super::raw_reflections`]), a child module likewise.
+#[path = "lower/raw_reflections.rs"]
+mod raw_reflections;
+// option-only: end
 /// Whole numbers read back from a 16-bit depth (`LEONIDA_DEPTH16_STEPS`), a child module likewise.
 #[path = "depth_steps.rs"]
 mod depth_steps;
+/// The waits for stores that stand alone (`LEONIDA_STORE_WAITS`), a child module likewise.
+#[path = "store_waits.rs"]
+mod store_waits;
 /// A mesh program's own counts (`LEONIDA_MESH_EXACT`, [`super::meshexact`]), a child module.
 #[path = "meshcounts.rs"]
 mod meshcounts;
@@ -382,6 +390,7 @@ struct Fixed<'a> {
     /// are taken by kind ([`Lower::barycentric`]).
     pairs_on: bool,
     writes_uavs: bool,
+    store_waits: HashMap<(usize, usize), u32>,
 }
 
 /// DXIL signature element for each hardware color export. The full-width
@@ -505,6 +514,7 @@ impl<'a> Fixed<'a> {
                 matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
                     && (i.name().contains("store") || i.name().contains("atomic"))
             }),
+            store_waits: store_waits::kept(x),
         }
     }
 
@@ -606,6 +616,13 @@ pub(super) fn computed_with_readers(p: &Program, readers: &Readers, v: Value, de
 }
 
 struct Lower<'a> {
+    // option-only: begin
+    /// What the reflections' second translation has left to change ([`raw_reflections`]).
+    reflections: raw_reflections::Changes,
+    /// While there, the dwords an instruction makes go here and to no register
+    /// ([`Self::constant_at`]).
+    taken: Option<Vec<V>>,
+    // option-only: end
     s: Shader,
     x: &'a Parts<'a>,
     bad: &'a HashMap<Value, Why>,
@@ -687,6 +704,11 @@ struct Lower<'a> {
     flat: Option<V>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: HashSet<usize>,
+    /// The waits for stores that stay, by the instruction each stands ahead of ([`store_waits`]).
+    store_waits: &'a HashMap<(usize, usize), u32>,
+    /// What the program's rules say of its halves (`by_hash::HALVES_MEET`, `by_hash::GROUP_FENCES`).
+    halves_meet: &'static [usize],
+    group_fence: bool,
     /// A group barrier before every LDS access (a console wave run as two host waves), but where
     /// `lds_left` leaves it out.
     split_lds: bool,
@@ -4927,6 +4949,10 @@ impl<'a> Lower<'a> {
         };
         super::float_counts::begin();
         Lower {
+            // option-only: begin
+            reflections: raw_reflections::Changes::of_this_program(),
+            taken: None,
+            // option-only: end
             s,
             x,
             bad,
@@ -4968,6 +4994,9 @@ impl<'a> Lower<'a> {
             rpo: vec![usize::MAX; p.blocks.len()],
             tail: vec![None; p.blocks.len()],
             writes_uavs: fixed.writes_uavs,
+            store_waits: &fixed.store_waits,
+            halves_meet: super::by_hash::current_lowering().halves_meet,
+            group_fence: super::by_hash::current_lowering().group_fence,
             src0: None,
             console_lanes,
             split_lds,
@@ -5882,11 +5911,13 @@ impl<'a> Lower<'a> {
             let mut i = 0;
             self.mode16 = self.round16[b];
             while i < p.blocks[b].insts.len() {
+                self.store_wait(b, i);
                 self.inst(b, i)?;
                 self.mode16 = round16_after(&p.blocks[b].insts[i], self.mode16);
                 if let Some(end) = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {
                     self.close_span();
                     for j in i + 1..end {
+                        self.store_wait(b, j);
                         self.section_inst(b, j, i);
                         self.mode16 = round16_after(&p.blocks[b].insts[j], self.mode16);
                     }
@@ -5896,6 +5927,7 @@ impl<'a> Lower<'a> {
                 i += 1;
             }
             self.close_span();
+            self.store_wait(b, i);
             if self.mesh_plan.is_some_and(|plan| plan.block == b) {
                 self.mesh_counts_at().map_err(|w| unsupported(0, w))?;
             }
@@ -5924,6 +5956,9 @@ impl<'a> Lower<'a> {
         {
             return Err(unsupported(0, "a join made after the joins were filled"));
         }
+        // option-only: begin
+        self.reflections.all_made()?;
+        // option-only: end
         if self.one_bank_asked {
             return Err(Stop::OneBank);
         }
@@ -8521,6 +8556,12 @@ impl<'a> Lower<'a> {
 
     /// [`Self::write`] of a dword already placed (SDWA applied).
     fn write_placed(&mut self, inst: &Inst, reg: Reg, x: V, guard: Option<V>) {
+        // option-only: begin
+        if let Some(taken) = &mut self.taken {
+            taken.push(x);
+            return;
+        }
+        // option-only: end
         let Some(new) = inst.write(reg) else { return };
         // (the register's old value is the register's, not what the scalars made)
         let free = std::mem::replace(&mut self.free_on, false);
@@ -10257,7 +10298,7 @@ impl<'a> Lower<'a> {
             && self.s.lds_dwords > 0
             && matches!(inst.fields, Fields::Ds { .. })
             && !(name.starts_with("ds_swizzle") || name.contains("permute"))
-            && super::amd::LDS_WAVE_FENCE.on()
+            && (super::amd::LDS_WAVE_FENCE.on() || self.group_fence)
         {
             self.close_span();
             let mode = self.s.m.i32(GROUP_FENCE_MODE);
@@ -13899,6 +13940,11 @@ impl<'a> Lower<'a> {
                 } else {
                     Cast::FpToSi
                 };
+                // option-only: begin
+                if let Some(r) = self.reflections_whole_place(name, a, guard) {
+                    return int(self, r);
+                }
+                // option-only: end
                 let r = self.s.m.cast(c, op, a, self.s.t.i32);
                 int(self, r)
             }
@@ -13961,6 +14007,9 @@ impl<'a> Lower<'a> {
                     Cast::UiToFp
                 };
                 let r = self.s.m.cast(c, op, a, self.s.t.f32);
+                // option-only: begin
+                let r = self.reflections_ray(inst, r)?;
+                // option-only: end
                 float(self, r)
             }
             "v_fma_mix_f32" | "v_fma_mixlo_f16" | "v_fma_mixhi_f16" => {
@@ -14361,6 +14410,9 @@ impl<'a> Lower<'a> {
             }
             _ => {
                 let r = self.integer(inst, name)?;
+                // option-only: begin
+                let r = self.reflections_place(inst, r)?;
+                // option-only: end
                 int(self, r)
             }
         }
@@ -15945,6 +15997,9 @@ impl<'a> Lower<'a> {
             }
             _ => return Err(inst.name()),
         };
+        // option-only: begin
+        let r = self.reflections_compare(inst, r)?;
+        // option-only: end
         self.lane_bits_for(inst, r);
         Ok(())
     }
@@ -17919,6 +17974,21 @@ impl<'a> Lower<'a> {
                 _ => None,
             };
             let at = self.begin_guarded(guard);
+            // option-only: begin
+            // On an Intel card, in every program: those of a buffer the title declares with a format, at the element. (What
+            // follows did it for one program alone, and stays for the key of the AMD cards.)
+            if super::amd::TABLE_ATOMICS.on() && used.is_some_and(super::amd::declared_typed) {
+                let two = self.s.m.i32(2);
+                let element = self.s.m.bin(self.cur, Bin::LShr, off, two);
+                let typed = self.handle(site, src, false, (10 | 0x1000, 0x105))?;
+                let r = self.buffer_atomic(op, typed, [element, iu, iu], &vals);
+                let r = self.end_guarded(at, &[(r, old)])[0];
+                if returns {
+                    self.write(inst, Reg::V(reg), r, None);
+                }
+                return Ok(());
+            }
+            // option-only: end
             // amd-only: begin
             // The title's typed atomics through a table's views, of 32-bit unsigned integers.
             if super::by_hash::current_hash() == super::amd::HISTOGRAMS

@@ -50,7 +50,7 @@ mod switches {
         mesh_workgroup_fold_enabled mesh_workgroup_fold_v2_enabled mesh_fold_dyn_enabled native_f16_asked
         native_f16_ext_enabled demand_sink_enabled uniform_viewid_enabled pressure_hoist_enabled
         pressure_v2_enabled f16_intrinsic joined_scans work_gates wave_scans depth16_steps
-        layer_gradients even_waits
+        layer_gradients even_waits store_waits halves_meet
     }
 }
 
@@ -143,14 +143,26 @@ switch!(
     depth16_steps, with_depth16_steps, "LEONIDA_DEPTH16_STEPS", true
 );
 switch!(
-    /// `LEONIDA_LAYER_GRADIENTS`: the relief of a layered material is read with gradients made
-    /// above the branches that pick its layers (`bitcode::layer_gradients`).
-    layer_gradients, with_layer_gradients, "LEONIDA_LAYER_GRADIENTS", true
+    /// `LEONIDA_LAYER_GRADIENTS`: a texture read behind a branch only some pixels of a quad take is
+    /// read by gradients made where the quad is whole (`bitcode::opt::quad_gradients`).
+    /// Unset: on NVIDIA's cards, which alone read the finest level there.
+    layer_gradients, with_layer_gradients, "LEONIDA_LAYER_GRADIENTS", super::host_nvidia()
 );
 switch!(
     /// `LEONIDA_EVEN_WAITS`: every wave of a thread group passes as many group waits, whichever way
     /// it takes (`bitcode::even_waits`).
     even_waits, with_even_waits, "LEONIDA_EVEN_WAITS", true
+);
+switch!(
+    /// `LEONIDA_STORE_WAITS`: a wait for stores the console's compiler left without its group's
+    /// barrier stays a barrier of the views (`lower::store_waits`).
+    store_waits, with_store_waits, "LEONIDA_STORE_WAITS", true
+);
+switch!(
+    /// `LEONIDA_HALVES_MEET`: what one half of a console wave writes and the other reads is kept in
+    /// the console's order in the programs that say nothing of it (`by_hash::HALVES_MEET`,
+    /// `by_hash::GROUP_FENCES`).
+    halves_meet, with_halves_meet, "LEONIDA_HALVES_MEET", true
 );
 
 /// What the translation supposes of the console's 32-bit floats: `LEONIDA_FAST_MATH`, and
@@ -247,7 +259,7 @@ pub(crate) fn full_fast_math() -> bool {
 
 /// The variables of this module, for [`crate::SWITCHES`].
 #[cfg(test)]
-pub(crate) const NAMES: [&str; 23] = [
+pub(crate) const NAMES: [&str; 25] = [
     "LEONIDA_BOUNDED_LOOPS",
     "LEONIDA_FAST_MATH",
     "LEONIDA_FLM3",
@@ -271,6 +283,8 @@ pub(crate) const NAMES: [&str; 23] = [
     "LEONIDA_DEPTH16_STEPS",
     "LEONIDA_LAYER_GRADIENTS",
     "LEONIDA_EVEN_WAITS",
+    "LEONIDA_STORE_WAITS",
+    "LEONIDA_HALVES_MEET",
 ];
 
 /// Runs `f` with legacy multiplies translated soundly when `on`: zero tests left out only over

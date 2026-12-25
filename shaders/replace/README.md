@@ -55,6 +55,16 @@ the switch's name at `0`: what is compared is the program with and without the c
 translation. Nothing the program is bound to stands within such an `#if`. With a folder that has no such build the program
 runs as if the switch were on, and the log says so.
 
+Twelve sources have such a switch the other way round, `LEONIDA_COUNT_IN_FLOATS`: with 1 they are the title's programs, and
+the build with 0 (`whole-places/`) is what an option of the player's needs (`LEONIDA_RR_RAW_REFLECTIONS`, for a picture of more
+pixels than a float counts three words each of). No variable takes it, and its folder makes nobody prepare anything again.
+
+One switch is for a card, not for a comparison: `LEONIDA_RAW_ATOMICS`. A source with atomics of a buffer the title declares
+with a format (`RWBuffer<uint>`, "UAVTyped" in its `PSV0`) takes them through `HEAP_ATOMICS` of `heap_atomics.hlsli`: raw
+ones in the folder, typed ones in `typed-atomics/`, which an Intel card under Windows takes (with `LEONIDA_TABLE_ATOMICS`, as
+the translations do). A raw atomic through a typed view is not defined, and an Arc keeps the first quarter of them. A new
+source with such atomics does the same (a test looks: `the_atomics_of_the_view_heap_have_a_typed_build`).
+
 ## The one rule: you replace the code, not the interface
 
 The translation of the program still runs, and the host builds its root signature, fills its user data and

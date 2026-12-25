@@ -21,8 +21,9 @@
 //
 // Leonida: AMD's D3D12 Memory Allocator 3.3.0 with local changes, each marked "Leonida" in
 // this file: the narrowed worst-case search of `BlockMetadata_TLSF::CreateAllocationRequest`
-// (`g_LeonidaNarrowSearch`), and its list indices starting at `m_ListsCount` instead of 0. An
-// update of the allocator must carry them over.
+// (`g_LeonidaNarrowSearch`), its list indices starting at `m_ListsCount` instead of 0, and the
+// pools' heaps kept in order of their free space (`g_LeonidaKeepSorted`). An update of the
+// allocator must carry them over.
 //
 
 #include "D3D12MemAlloc.h"
@@ -4859,6 +4860,11 @@ std::atomic<UINT64> g_LeonidaNarrowed{0};
 // Leonida: the free lists the worst-case walk of `CreateAllocationRequest` went through (the layer's
 // test of the list indices starting at `m_ListsCount`, `texheap.rs`).
 std::atomic<UINT64> g_LeonidaWorstCaseLists{0};
+// Leonida (`LEONIDA_TEXHEAP_SORTED`, set by `leonida_d3d12ma_create`): after a piece is given back,
+// `BlockVector::IncrementallySortBlocks` puts all of a vector's blocks in order of their free space
+// (few are out of place: an insertion sort of some tens of pointers), not one pair of them. False:
+// one swap, as released.
+std::atomic<bool> g_LeonidaKeepSorted{false};
 
 bool BlockMetadata_TLSF::CreateAllocationRequest(
     UINT64 allocSize,
@@ -8936,6 +8942,23 @@ void BlockVector::IncrementallySortBlocks()
 {
     if (!m_IncrementalSort)
         return;
+    // Leonida: textures of a page to twenty megabytes come and go by the hundred a second, and
+    // each moves its heap by several places, where a swap mends one. The search above takes the
+    // first heap with room in this order, meant to be the fullest: out of order, textures went to
+    // heaps nearly empty, which then never emptied.
+    if (g_LeonidaKeepSorted.load(std::memory_order_relaxed))
+    {
+        for (size_t i = 1; i < m_Blocks.size(); ++i)
+        {
+            NormalBlock* const block = m_Blocks[i];
+            const UINT64 freeSize = block->m_pMetadata->GetSumFreeSize();
+            size_t at = i;
+            for (; at > 0 && m_Blocks[at - 1]->m_pMetadata->GetSumFreeSize() > freeSize; --at)
+                m_Blocks[at] = m_Blocks[at - 1];
+            m_Blocks[at] = block;
+        }
+        return;
+    }
     // Bubble sort only until first swap.
     for (size_t i = 1; i < m_Blocks.size(); ++i)
     {

@@ -81,8 +81,20 @@
 // - the candidates come in another order than the console's walk visits them: the records the bodies keep
 //   and site 3's nearest front t depend on that order as the console's own do.
 
+// The build compiles this source twice: with 0 into whole-places/, which the layer takes where the reflections are
+// traced on every pixel (LEONIDA_RR_RAW_REFLECTIONS). A float holds every whole number up to 2^24 alone, and the
+// title counts the place of a pixel's words in one: past 5,592,405 pixels every other one is a word off.
+#ifndef LEONIDA_COUNT_IN_FLOATS
+#define LEONIDA_COUNT_IN_FLOATS 1
+#endif
+
 // Two-query facing walk: Adapted from another port (GPL-3.0-or-later; docs/credits.md).
 #include "view_heap_layout.hlsli"
+// The atomics of the title's typed buffers, typed ones on an Intel card.
+#ifndef LEONIDA_RAW_ATOMICS
+#define LEONIDA_RAW_ATOMICS 1
+#endif
+#include "heap_atomics.hlsli"
 
 #include "facing_walk.hlsli"
 
@@ -5810,8 +5822,12 @@ void comp_main()
                         }
                         uint _18156 = min((((_172 + 480u) >> 5u) << 2u), 2147483584u);
                         float _18160 = mad(asfloat(_18151), float(_430), float(_428));
+#if LEONIDA_COUNT_IN_FLOATS
                         float _18161 = 3.0f * _18160;
                         uint _18165 = uint((_18160 == 0.0f) ? 0.0f : _18161);
+#else
+                        uint _18165 = 3u * uint(_18160);
+#endif
                         bool _18166 = 0u == _18072;
                         uint _18293;
                         uint _18294;
@@ -6100,7 +6116,7 @@ void comp_main()
                     uint _18700 = asuint(asfloat(view_shifts.Load<uint>((min((min(_18692, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
                     uint _18701 = _18687 + _18700;
                     uint _18709;
-                    heap_RWByteAddressBuffer(min(_18692, NULL_SLOT)).InterlockedAdd((min(((_18701 < _18700) ? _18687 : _18701), 2147483584u) >> 2u) * 4 + 0, countbits(matching_lanes), _18709);
+                    HEAP_ATOMICS(heap_RWByteAddressBuffer, min(_18692, NULL_SLOT)).InterlockedAdd((min(((_18701 < _18700) ? _18687 : _18701), 2147483584u) >> 2u) * 4 + 0, countbits(matching_lanes), _18709);
                 }
             }
             pending_bin = !matches;
@@ -6126,7 +6142,7 @@ void comp_main()
                     uint _18761 = asuint(asfloat(view_shifts.Load<uint>((min((min(_18753, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
                     uint _18762 = _18748 + _18761;
                     uint _18770;
-                    heap_RWByteAddressBuffer(min(_18753, NULL_SLOT)).InterlockedAdd((min(((_18762 < _18761) ? _18748 : _18762), 2147483584u) >> 2u) * 4 + 0, countbits(matching_lanes), _18770);
+                    HEAP_ATOMICS(heap_RWByteAddressBuffer, min(_18753, NULL_SLOT)).InterlockedAdd((min(((_18762 < _18761) ? _18748 : _18762), 2147483584u) >> 2u) * 4 + 0, countbits(matching_lanes), _18770);
                 }
             }
             pending_second_bin = !matches;

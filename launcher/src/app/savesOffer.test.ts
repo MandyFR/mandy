@@ -27,6 +27,7 @@ const FOUND: SaveSource = {
   slots: 2,
   newest: 1_765_000_000,
   copied: 0,
+  bytes: 0,
   title: null,
   auto: false,
   current: false,

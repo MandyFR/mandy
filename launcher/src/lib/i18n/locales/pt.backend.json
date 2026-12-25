@@ -76,5 +76,8 @@
   "Choose a .dll file.": "Escolha um arquivo .dll.",
   "Write the whole path, with its drive.": "Escreva o caminho completo, com a unidade.",
   "This drive does not exist.": "Esta unidade não existe.",
-  "This is a file, not a folder.": "Isto é um arquivo, não uma pasta."
+  "This is a file, not a folder.": "Isto é um arquivo, não uma pasta.",
+  "Off. It is turned on in the PC's BIOS, often with “Above 4G Decoding”: the game then reaches all of the card's memory at once, which is faster.": "Desligado. Ele é ligado na BIOS do PC, muitas vezes com “Above 4G Decoding”: o jogo alcança então toda a memória da placa de uma vez, o que é mais rápido.",
+  "On, but this Windows is too old for the game to use it: it takes Windows 11 24H2 or later.": "Ligado, mas este Windows é antigo demais para o jogo usá-lo: é preciso o Windows 11 24H2 ou mais recente.",
+  "{gpu} · {gb} GB · Intel Arc support is experimental: the game can start, and your logs help us": "{gpu} · {gb} GB · o suporte a Intel Arc é experimental: o jogo pode iniciar, e seus registros nos ajudam"
 }

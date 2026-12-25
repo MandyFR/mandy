@@ -55,6 +55,13 @@
 //   one writes, among them v15; the lanes that hit at the first site skip this one
 //   and read the first site's v15 after it.
 
+// The build compiles this source twice: with 0 into whole-places/, which the layer takes where the reflections are
+// traced on every pixel (LEONIDA_RR_RAW_REFLECTIONS). A float holds every whole number up to 2^24 alone, and the
+// title counts the place of a pixel's words in one: past 5,592,405 pixels every other one is a word off.
+#ifndef LEONIDA_COUNT_IN_FLOATS
+#define LEONIDA_COUNT_IN_FLOATS 1
+#endif
+
 #include "view_heap_layout.hlsli"
 
 static uint _1420;
@@ -233,7 +240,9 @@ void comp_main()
             float _583 = 1.0f - abs(_548);
             uint _585 = 76u + _517;
             uint _594 = 80u + _517;
+#if LEONIDA_COUNT_IN_FLOATS
             float _602 = 3.0f * _552;
+#endif
             uint _606 = 16u + _517;
             uint _614 = 20u + _517;
             uint _623 = 24u + _517;
@@ -260,7 +269,11 @@ void comp_main()
             float4 _758 = asfloat(uint4(heap_ByteAddressBuffer(_677).Load<uint>(_745 * 4 + 0), heap_ByteAddressBuffer(_677).Load<uint>((_745 + 1u) * 4 + 0), heap_ByteAddressBuffer(_677).Load<uint>((_745 + 2u) * 4 + 0), heap_ByteAddressBuffer(_677).Load<uint>((_745 + 3u) * 4 + 0)));
             float _763 = (-0.0f) - _658;
             float _771 = clamp(((asuint(_763) & 2147483647u) == 0u) ? _763 : max(_763, _763), 0.0f, 1.0f);
+#if LEONIDA_COUNT_IN_FLOATS
             uint _772 = min(uint((_552 == 0.0f) ? 0.0f : _602), 134217727u);
+#else
+            uint _772 = min(3u * uint(_552), 134217727u);
+#endif
             float4 _773 = heap_RWBuffer_float4(min(asuint(asfloat(table_lists.Load<uint>((_464 >> 2u) * 4 + 0))), NULL_SLOT))[_772].xxxx;
             uint _775 = asuint(_773.x);
             float _778 = (-0.0f) - _771;

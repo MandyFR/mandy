@@ -467,7 +467,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             let named = s.choices.iter().find(|c| c.text == t).map(|c| c.value);
             named.or_else(|| t.parse::<f64>().ok().filter(|v| (0.25..=1.0).contains(v)))
         }
-        Target::FrameWarp | Target::RayReconstruction | Target::FramePacer => match text.trim().to_ascii_lowercase().as_str() {
+        Target::FrameWarp | Target::RayReconstruction | Target::RawReflections | Target::FramePacer => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
             // (On, by the other rules: `leonida_gpu::frame` reads which.)
@@ -521,6 +521,8 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         // One of the option's own values, by its text or its number.
         Target::PerfAlerts | Target::SharpAtSpeed => parse(s, text.trim()).flatten().map(|i| s.choices[i].value),
         Target::TextureSharpness => leonida_gpu::parse_texture_sharpness(&text).map(f64::from),
+        // (A ratio is on, `leonida_gpu` `firefly/temporal.rs`.)
+        Target::ReflectionSparkles => leonida_gpu::reflection_sparkles_variable(&text).map(|on| f64::from(u8::from(on))),
         Target::HdrPaperWhite => leonida_gpu::hdr::parse_paper_white(&text).map(f64::from),
         Target::FrameWarpReach => leonida_gpu::framewarp::parse_reach(&text).map(f64::from),
         Target::Hdr
@@ -528,6 +530,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         | Target::NvapiCvv
         | Target::Trainer
         | Target::NoVignette
+        | Target::EffectVignettes
         | Target::NoLetterbox
         | Target::FullReflections
         | Target::DepthOfField
@@ -644,6 +647,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::FrameWarp => leonida_gpu::framewarp::ask(value == Some(1.0)),
         Target::FrameWarpReach => leonida_gpu::framewarp::ask_reach(value.map(|v| v as f32)),
         Target::RayReconstruction => leonida_gpu::rr::ask(value == Some(1.0)),
+        Target::RawReflections => leonida_gpu::rr::raw::ask(value == Some(1.0)),
         Target::Exposure => leonida_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
         Target::Color(part) => leonida_gpu::color::ask(color_part(part), value),
         Target::HudPlacement => leonida_gpu::hud_layout::ask_placement(value.unwrap_or(0.0)),
@@ -656,11 +660,16 @@ fn ours(target: Target, value: Option<f64>) {
         Target::HdrPaperWhite => leonida_gpu::hdr::ask_paper_white(value.map(|v| v as f32)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::FirstPersonFov => crate::firstperson::set_fov(value),
-        // Asked for before the title runs ([`no_vignette`], [`no_letterbox`], [`full_reflections`],
+        // Asked for before the title runs ([`no_vignette`], [`effect_vignettes`], [`no_letterbox`], [`full_reflections`],
         // [`sharp_at_speed`]), and taken by their hooks as they change ([`taken_by`]).
-        Target::NoVignette | Target::NoLetterbox | Target::FullReflections | Target::SharpAtSpeed => live::tell(target, value),
+        Target::NoVignette
+        | Target::EffectVignettes
+        | Target::NoLetterbox
+        | Target::FullReflections
+        | Target::SharpAtSpeed => live::tell(target, value),
         // Taken before the title runs ([`effects_kept`]).
         Target::DepthOfField | Target::HeatHaze => {}
+        Target::ReflectionSparkles => leonida_gpu::ask_reflection_sparkles(value.map(|v| v != 0.0)),
         Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
         Target::PerfAlerts => {
@@ -754,6 +763,7 @@ fn ours_status(target: Target) -> String {
         Target::NeuralLevel => leonida_gpu::dlssnr::level_status(),
         Target::FrameWarp => leonida_gpu::framewarp::status(),
         Target::RayReconstruction => leonida_gpu::rr::status(),
+        Target::RawReflections => leonida_gpu::rr::raw::status(),
         Target::Exposure => leonida_gpu::planes::exposure_status(),
         Target::Color(_) => leonida_gpu::color::status(),
         Target::HudPlacement | Target::HudScale => String::new(),
@@ -771,10 +781,12 @@ fn ours_status(target: Target) -> String {
         | Target::FirstPerson
         | Target::FirstPersonFov
         | Target::NoVignette
+        | Target::EffectVignettes
         | Target::NoLetterbox
         | Target::FullReflections
         | Target::DepthOfField
         | Target::HeatHaze
+        | Target::ReflectionSparkles
         | Target::SharpAtSpeed
         | Target::TextureSharpness
         | Target::Anisotropic16
@@ -954,6 +966,13 @@ pub fn no_vignette() -> bool {
     guard.as_ref().is_some_and(|s| on_in(&s.opts, Target::NoVignette))
 }
 
+/// Whether this run leaves the vignettes the title's effects ask for alone while it takes the others away (the
+/// `effect_vignettes` option, `LEONIDA_EFFECT_VIGNETTES`), as [`no_vignette`].
+pub fn effect_vignettes() -> bool {
+    let guard = state();
+    guard.as_ref().is_some_and(|s| on_in(&s.opts, Target::EffectVignettes))
+}
+
 /// Whether this run leaves out the black bars of the title's cutscenes (the
 /// `no_letterbox` option, `LEONIDA_NO_LETTERBOX`), as [`no_vignette`].
 pub fn no_letterbox() -> bool {
@@ -966,6 +985,14 @@ pub fn no_letterbox() -> bool {
 pub fn full_reflections() -> bool {
     let guard = state();
     guard.as_ref().is_some_and(|s| on_in(&s.opts, Target::FullReflections))
+}
+
+/// Whether this run is to give its reflections to Ray Reconstruction as their rays gave them (the `raw_reflections`
+/// option, `LEONIDA_RR_RAW_REFLECTIONS`, with `dlss_rr` on), as asked at the start: what the shaders are made ready for.
+/// Later changes go to `leonida_gpu::rr::raw::ask`.
+pub fn raw_reflections() -> bool {
+    let guard = state();
+    guard.as_ref().is_some_and(|s| on_in(&s.opts, Target::RawReflections) && on_in(&s.opts, Target::RayReconstruction))
 }
 
 /// Whether this PC's card has more than 8 GB of its own (they report a little less or more than their name): where
@@ -1616,6 +1643,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FrameWarp
             | Target::FrameWarpReach
             | Target::RayReconstruction
+            | Target::RawReflections
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
@@ -1630,8 +1658,10 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::NoVignette
+            | Target::EffectVignettes
             | Target::NoLetterbox
             | Target::FullReflections
+            | Target::ReflectionSparkles
             | Target::DepthOfField
             | Target::HeatHaze
             | Target::CrowdDensity
@@ -1690,6 +1720,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FrameWarp
             | Target::FrameWarpReach
             | Target::RayReconstruction
+            | Target::RawReflections
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
@@ -1704,8 +1735,10 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::NoVignette
+            | Target::EffectVignettes
             | Target::NoLetterbox
             | Target::FullReflections
+            | Target::ReflectionSparkles
             | Target::DepthOfField
             | Target::HeatHaze
             | Target::CrowdDensity
@@ -2552,6 +2585,7 @@ mod tests {
     fn the_picture_s_edges_are_kept_unless_asked() {
         let switches = [
             ("no_vignette", Target::NoVignette, "LEONIDA_NO_VIGNETTE"),
+            ("effect_vignettes", Target::EffectVignettes, "LEONIDA_EFFECT_VIGNETTES"),
             ("no_letterbox", Target::NoLetterbox, "LEONIDA_NO_LETTERBOX"),
             ("full_reflections", Target::FullReflections, "LEONIDA_FULL_REFLECTIONS"),
         ];
@@ -2586,7 +2620,7 @@ mod tests {
             let opts = options();
             opts[at(&opts, key)].when(true)
         };
-        for key in ["no_letterbox", "sharp_at_speed", "full_reflections"] {
+        for key in ["effect_vignettes", "no_letterbox", "sharp_at_speed", "full_reflections"] {
             assert!(matches!(when(key), When::Start(_)), "{key}: nothing of the title is there");
         }
         super::taken_by(Target::NoVignette, |value| {

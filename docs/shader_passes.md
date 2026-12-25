@@ -39,6 +39,8 @@ Others have a switch of their own (on unless said):
 | `LEONIDA_WAVE_SCANS` (on on NVIDIA, off elsewhere) | The sums `LEONIDA_JOINED_SCANS` sends through group memory, 64 reads a lane each, are the wave's own operations behind a wait of the whole group |
 | `LEONIDA_WORK_GATES` (off) | In a compute program, work that only one side of a select reads runs behind a branch: on the condition where it is alike in the wave, else where some lane of the wave takes that side (`emit/bitcode/opt/gates.rs`) |
 | `LEONIDA_EVEN_WAITS` | On a host of 32-lane waves, in groups of several console waves: a wave that jumps over a block passes as many group waits as one that runs it (`emit/bitcode/even_waits.rs`) |
+| `LEONIDA_STORE_WAITS` | A wait for stores that stands without its group's barrier stays a barrier of the views (`emit/store_waits.rs`) |
+| `LEONIDA_HALVES_MEET` | In twenty-three programs by hash, what some lanes of a console wave write and others read keeps the console's order (`emit/by_hash.rs`, `HALVES_MEET`, `GROUP_FENCES`) |
 
 `emit/tune.rs` lists the programs where one of these choices made a program slower on a card that measured it.
 
@@ -53,7 +55,7 @@ Each can change a picture, and says what it supposes.
 | `LEONIDA_FAST_MATH=full` (the default on NVIDIA cards) | What `flm3` supposes, and that an infinity or a NaN comes only from a quotient, a logarithm, a power of two or the reciprocal of a square root, seen within a few steps; that a last bit of a sum or a product does not matter outside the position, the depth and what is tested for an infinity or a NaN; and what the card makes of a rounding to 16 bits | `0 x infinity` as above, a last bit where a value is compared with another for equality, a last bit of a 16-bit value |
 | `LEONIDA_NATIVE_F16`, `_EXT` | The card's 16-bit operations keep denormals and round to nearest even, as D3D asks of them; a reciprocal or a root has the card's last bit; the payload of a NaN does not matter | The last bit of a 16-bit value |
 | `LEONIDA_DEPTH16_STEPS` | A texel's one component times 65535, cut to a whole number, is a step of a 16-bit depth (`emit/depth_steps.rs`) | A number less than a 64th below the next one is taken for it, in the three programs with this shape |
-| `LEONIDA_LAYER_GRADIENTS` | A layer's relief read behind a branch means the level its own coordinates ask for, not one made of what the pixel beside it last held in the same registers (`emit/bitcode/layer_gradients.rs`) | Another level of a normal map than the console's at the edge of a layer |
+| `LEONIDA_LAYER_GRADIENTS` (NVIDIA) | A texture read behind a branch means the level its own coordinates ask for, not one made of what the pixel beside it last held in the same registers; a texel that moves or scales a coordinate changes little within a quad (`emit/bitcode/opt/quad_gradients.rs`) | Another level than the console's along the edge of a branch, where the console makes the coordinate behind it |
 
 `by_hash::SOUND_LEGACY_MULS` lists the programs `flm3` does not suppose anything for: they read zero factors from
 memory beside HDR values that can be infinite. There a zero test goes only where bounds prove it needless, and a zero

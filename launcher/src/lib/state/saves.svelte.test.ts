@@ -12,6 +12,7 @@ const SOURCE: SaveSource = {
   slots: 3,
   newest: 1000,
   copied: 0,
+  bytes: 0,
   title: null,
   auto: false,
   current: false,

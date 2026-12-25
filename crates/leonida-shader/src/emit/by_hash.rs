@@ -607,6 +607,20 @@ fn cube_arrays_on() -> bool {
 /// entries). `LEONIDA_ROOT_TABLES_PIXEL=0` leaves them all out.
 const ROOT_LISTS: &[u64] = include!("by_hash/root_lists.rs");
 
+/// Where the two halves of a console wave must meet, in programs whose group is that one wave and
+/// whose code relies on its lanes moving together (`lower`, `Lower::view_barrier`): the byte offset
+/// of each instruction the group waits ahead of. What one half reads and the other replaces: with
+/// the entries. Only where the host's waves are of 32 lanes; one of 64 is the console's.
+/// Adapted from a GPL-3.0-or-later port (docs/credits.md).
+const HALVES_MEET: &[(u64, &[usize])] = include!("by_hash/halves_meet.rs");
+
+/// Programs that write a value to group memory under a branch and read it where the lanes have
+/// come together again, with nothing between the two: on the console the wave does one after the
+/// other, but a driver may read first. A fence of the group's memory goes ahead of each access, as
+/// it does for every program of an Intel card (`amd::LDS_WAVE_FENCE`); no thread waits.
+/// Adapted from a GPL-3.0-or-later port (docs/credits.md).
+const GROUP_FENCES: &[u64] = include!("by_hash/group_fences.rs");
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -646,6 +660,10 @@ pub(super) struct Lowering {
     pub ray_checked: Option<RayChecked>,
     /// [`ROOT_LISTS`].
     pub root_lists: bool,
+    /// [`HALVES_MEET`].
+    pub halves_meet: &'static [usize],
+    /// [`GROUP_FENCES`].
+    pub group_fence: bool,
     /// The program's hash and the ray-tracing diagnostics switched on for it
     /// (`sites::rt_diagnostics`): only where one is on and its sites give the corners
     /// (`sites::gives_corners`).
@@ -692,6 +710,11 @@ fn lowering_of(h: u64) -> Lowering {
         decal_guarded_reciprocals: DECAL_GUARDED_RECIPROCALS.iter().find(|e| e.0 == h).map_or(&[], |e| e.1),
         ray_checked: RAY_CHECKED_TAPS.iter().find(|e| e.0 == h).map(|e| e.1),
         root_lists: ROOT_LISTS.contains(&h) && super::shader::root_tables_pixel(),
+        halves_meet: HALVES_MEET
+            .iter()
+            .find(|e| e.0 == h && super::host_uses_wave32() && super::passes::halves_meet())
+            .map_or(&[], |e| e.1),
+        group_fence: GROUP_FENCES.contains(&h) && super::passes::halves_meet(),
         rt_diagnostics: rt_diagnostics_of(h, super::sites::rt_diagnostics()),
     }
 }
@@ -723,6 +746,8 @@ thread_local! {
             decal_guarded_reciprocals: &[],
             ray_checked: None,
             root_lists: false,
+            halves_meet: &[],
+            group_fence: false,
             rt_diagnostics: None,
         }) };
 }
@@ -1053,7 +1078,7 @@ fn rules_digest_with_scoped(
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
             rounded_points, bounded_scalar_reads, cube_arrays, uint_buffer, shadow_atlas, submerged_volume_columns,
-            decal_finite_math, decal_guarded_reciprocals, ray_checked, root_lists,
+            decal_finite_math, decal_guarded_reciprocals, ray_checked, root_lists, halves_meet, group_fence,
             // keyed by `rt_diagnostics_keyed`, only where on
             rt_diagnostics: _,
         } = l;
@@ -1114,6 +1139,13 @@ fn rules_digest_with_scoped(
         }
         if root_lists {
             f.u64(25);
+        }
+        if !halves_meet.is_empty() {
+            f.u64(27);
+            f.list(halves_meet, |f, &at| f.usize(at));
+        }
+        if group_fence {
+            f.u64(28);
         }
         any = true;
     }
@@ -1370,8 +1402,9 @@ mod tests {
         assert!(!core.is_empty());
         // option-only: begin
         // (and the options' own file, `emit::postfx`, in the key of what it changes alone)
-        assert_eq!(scoped.len(), 9);
-        assert!(!core.contains(&scoped[8]) && !aux.contains(&scoped[8]));
+        // (and the reflections' second translation, `emit::raw_reflections`, likewise)
+        assert_eq!(scoped.len(), 12);
+        assert!(scoped[8..].iter().all(|s| !core.contains(s) && !aux.contains(s)));
         let scoped = &scoped[..8];
         // option-only: end
         assert_eq!(scoped.len(), 8);
