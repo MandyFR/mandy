@@ -69,5 +69,12 @@
   "The data folder (saves and settings) is not set. Choose it in Settings → Game & Paths.": "Der Datenordner (Spielstände und Einstellungen) ist nicht festgelegt. Wählen Sie ihn unter Einstellungen → Spiel & Ordner aus.",
   "The shader cache folder is not set. Choose it in Settings → Game & Paths.": "Der Shader-Cache-Ordner ist nicht festgelegt. Wählen Sie ihn unter Einstellungen → Spiel & Ordner aus.",
   "Limited by drive {drive}: {gb} GB at most with the RAM": "Durch Laufwerk {drive} begrenzt: höchstens {gb} GB mit dem RAM",
-  "Changed: Windows uses it once it is restarted.": "Geändert: Windows nutzt sie nach einem Neustart."
+  "Changed: Windows uses it once it is restarted.": "Geändert: Windows nutzt sie nach einem Neustart.",
+  "The game is not in this folder: it has no game_scarlett_master.exe.": "Das Spiel ist nicht in diesem Ordner: Es fehlt game_scarlett_master.exe.",
+  "This is not Mandy's core: choose leonida.exe.": "Das ist nicht der Kern von Mandy: Wählen Sie leonida.exe.",
+  "This folder does not exist.": "Diesen Ordner gibt es nicht.",
+  "Choose a .dll file.": "Wählen Sie eine .dll-Datei.",
+  "Write the whole path, with its drive.": "Geben Sie den ganzen Pfad an, mit seinem Laufwerk.",
+  "This drive does not exist.": "Dieses Laufwerk gibt es nicht.",
+  "This is a file, not a folder.": "Das ist eine Datei, kein Ordner."
 }

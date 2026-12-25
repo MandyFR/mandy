@@ -425,7 +425,7 @@ impl Config {
 }
 
 pub fn absolute(path: &Path) -> Result<PathBuf> {
-    ensure!(path.is_absolute(), "Choose an absolute path");
+    ensure!(path.is_absolute(), refused("relative"));
     // Keep the user-facing Windows path syntax for arguments and environment variables.
     Ok(path.to_owned())
 }
@@ -439,9 +439,9 @@ pub fn writable_dir(path: &Path) -> Result<PathBuf> {
     let parent = path
         .ancestors()
         .find(|dir| dir.exists())
-        .context("This drive does not exist")?;
+        .with_context(|| refused("drive"))?;
     let resolved = parent.canonicalize()?;
-    ensure!(resolved.is_dir(), "{} is a file", parent.display());
+    ensure!(resolved.is_dir(), refused("file"));
     ensure!(
         !is_in_source_tree(&resolved),
         "Choose a folder outside the LEONIDA source tree"
@@ -501,6 +501,22 @@ const NOT_SET: &[(&str, &str)] = &[
     ("cacheDir", "The shader cache folder is not set. Choose it in Settings → Game & Paths."),
 ];
 
+/// Why a path was not taken, by its name or by what is wrong with it. Translated like [`NOT_SET`].
+const REFUSED: &[(&str, &str)] = &[
+    ("gameDir", "The game is not in this folder: it has no {exe}."),
+    ("leonidaExe", "This is not Mandy's core: choose leonida.exe."),
+    ("shaderReplace", "This folder does not exist."),
+    ("mfgUnlocker", "Choose a .dll file."),
+    ("relative", "Write the whole path, with its drive."),
+    ("drive", "This drive does not exist."),
+    ("file", "This is a file, not a folder."),
+];
+
+fn refused(why: &str) -> String {
+    let text = REFUSED.iter().find(|(name, _)| *name == why).map_or(why, |(_, text)| text);
+    text.replace("{exe}", GAME_EXE)
+}
+
 /// Refuses an empty path the launcher needs, by name (`NOT_SET`).
 pub fn ensure_set(key: &str, path: &Path) -> Result<()> {
     if path.as_os_str().is_empty()
@@ -515,10 +531,7 @@ pub fn validate_path(key: &str, path: &Path) -> Result<()> {
     ensure_set(key, path)?;
     match key {
         "gameDir" => {
-            ensure!(
-                absolute(path)?.join(GAME_EXE).is_file(),
-                "Select the folder containing {GAME_EXE}"
-            );
+            ensure!(absolute(path)?.join(GAME_EXE).is_file(), refused(key));
         }
         "leonidaExe" => {
             ensure!(
@@ -526,7 +539,7 @@ pub fn validate_path(key: &str, path: &Path) -> Result<()> {
                     && path
                         .extension()
                         .is_some_and(|ext| ext.eq_ignore_ascii_case("exe")),
-                "Select the game's runtime (leonida.exe)"
+                refused(key)
             );
         }
         "dataDir" => {
@@ -538,7 +551,7 @@ pub fn validate_path(key: &str, path: &Path) -> Result<()> {
         "shaderReplace" => {
             ensure!(
                 path.as_os_str().is_empty() || absolute(path)?.is_dir(),
-                "Select a shader replacement folder"
+                refused(key)
             );
         }
         "mfgUnlocker" => {
@@ -549,7 +562,7 @@ pub fn validate_path(key: &str, path: &Path) -> Result<()> {
                         && path
                             .extension()
                             .is_some_and(|given| given.eq_ignore_ascii_case(ext))),
-                "Select an existing .{ext} file"
+                refused(key)
             );
         }
         _ => anyhow::bail!("Unknown path field"),
@@ -1084,7 +1097,7 @@ mod tests {
         }
         // A relative one keeps its own words, and an optional one may stay empty.
         for key in ["gameDir", "leonidaExe", "dataDir", "cacheDir"] {
-            assert_eq!(said(key, "game"), "Choose an absolute path", "{key}");
+            assert_eq!(said(key, "game"), "Write the whole path, with its drive.", "{key}");
         }
         validate_path("shaderReplace", Path::new("")).unwrap();
         validate_path("mfgUnlocker", Path::new("")).unwrap();

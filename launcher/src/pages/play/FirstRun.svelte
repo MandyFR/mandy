@@ -1,7 +1,7 @@
 <script lang="ts">
   import { untrack } from 'svelte'
   import type { Paths } from '../../lib/backend/types'
-  import { t, type MessageId } from '../../lib/i18n/index.svelte'
+  import { t, tBackend, type MessageId } from '../../lib/i18n/index.svelte'
   import { useNavigate, useStores } from '../../lib/state/context'
   import { setupProblems, WRITTEN_FOLDERS } from '../../lib/state/setupRules'
   import Button from '../../lib/ui/Button.svelte'
@@ -42,7 +42,10 @@
   const refused = $derived(
     WRITTEN_FOLDERS.filter((key) => locked[key]).map((key) => {
       const label = FOLDER_LABEL[key]
-      return { key, text: t('firstrun.paths.refused', { folder: label ? t(label) : key, reason: locked[key] ?? '' }) }
+      return {
+        key,
+        text: t('firstrun.paths.refused', { folder: label ? t(label) : key, reason: tBackend(locked[key] ?? '') }),
+      }
     }),
   )
 
@@ -71,7 +74,7 @@
     <div>
       <div class="tt">{t('firstrun.folder.title')}</div>
       <div class="dd" class:bad={!!folderError}>
-        {folderError ||
+        {(folderError && tBackend(folderError)) ||
           (folderOk ? paths.gameDir : t(settings.findingGame ? 'firstrun.folder.searching' : 'firstrun.folder.empty'))}
       </div>
     </div>
@@ -91,7 +94,7 @@
         {:else if filesOk}
           {t('firstrun.files.found')}
         {:else}
-          {locked.leonidaExe || t('firstrun.files.missing')}
+          {locked.leonidaExe ? tBackend(locked.leonidaExe) : t('firstrun.files.missing')}
         {/if}
       </div>
     </div>

@@ -346,9 +346,10 @@ describe('PC SETUP problems on the status line', () => {
   const twoChecks = [...checks, problem('sample_c', 'Video memory')]
   const line = () => screen.getByTestId('status-line')
 
-  test('ready: how many and which (the badge’s count), and PC Setup opens that page', async () => {
+  test('ready: how many (the badge’s count), which in the title, and PC Setup opens that page', async () => {
     await start({ scenario: 'setup-problems' })
-    await waitFor(() => expect(line()).toHaveTextContent('2 to fix: Video memory, Page file'))
+    await waitFor(() => expect(line()).toHaveTextContent('2 things to fix'))
+    expect(within(line()).getByTitle('Video memory, Page file')).toBeInTheDocument()
     expect(screen.getByTestId('setup-badge')).toHaveTextContent('2')
     expect(headline()).toHaveTextContent('Ready')
     await userEvent.setup().click(within(line()).getByRole('button', { name: 'PC Setup' }))
@@ -365,20 +366,21 @@ describe('PC SETUP problems on the status line', () => {
 
   test('a missing runtime package the launcher could not install counts and is named, as in the badge', async () => {
     await start({ commands: { ...dlssMissing, ...gpu('NVIDIA GeForce RTX 4070') } })
-    await waitFor(() => expect(line()).toHaveTextContent("2 to fix: Page file, Mandy's components"))
+    await waitFor(() => expect(line()).toHaveTextContent('2 things to fix'))
+    expect(within(line()).getByTitle("Page file, Mandy's components")).toBeInTheDocument()
     expect(screen.getByTestId('setup-badge')).toHaveTextContent('2')
   })
 
   test('a package this card does not use does not count: a missing DLSS on an AMD card', async () => {
     await start({ commands: { ...dlssMissing, ...gpu('AMD Radeon RX 7900 XTX') } })
-    await waitFor(() => expect(line()).toHaveTextContent('1 to fix: Page file'))
+    await waitFor(() => expect(line()).toHaveTextContent('To fix: Page file'))
     expect(screen.getByTestId('setup-badge')).toHaveTextContent('1')
   })
 
   test('update ready shows it too', async () => {
     await start({ scenario: 'update-ready', commands: { pcChecks: () => Promise.resolve(twoChecks) } })
     await waitFor(() => expect(stores.screen).toBe('update-ready'))
-    await waitFor(() => expect(line()).toHaveTextContent('2 to fix: Page file, Video memory'))
+    await waitFor(() => expect(line()).toHaveTextContent('2 things to fix'))
   })
 
   test('after a failed run it shows too', async () => {
@@ -386,7 +388,7 @@ describe('PC SETUP problems on the status line', () => {
     t.emit.status(processStatus({ message: 'Starting Play' }))
     t.emit.status(failed())
     await waitFor(() => expect(stores.screen).toBe('failed'))
-    await waitFor(() => expect(line()).toHaveTextContent('2 to fix: Page file, Video memory'))
+    await waitFor(() => expect(line()).toHaveTextContent('2 things to fix'))
   })
 
   test.each(['first-start', 'new-driver'] as const)(
@@ -404,7 +406,7 @@ describe('PC SETUP problems on the status line', () => {
       bootstrap: (b) => ({ ...b, config: { ...b.config, language: 'fr' } }),
       commands: { pcChecks: () => Promise.resolve(checks) },
     })
-    await waitFor(() => expect(line().textContent).toContain('1 point à corriger\u00a0: Page file'))
+    await waitFor(() => expect(line().textContent).toContain('À corriger\u00a0: Page file'))
     expect(within(line()).getByRole('button', { name: 'Configuration PC' })).toBeInTheDocument()
   })
 
@@ -412,12 +414,6 @@ describe('PC SETUP problems on the status line', () => {
     await start({ commands: { pcChecks: () => Promise.resolve([problem('sample_b', 'Display driver', 'info')]) } })
     await waitFor(() => expect(stores.setup.checks).toHaveLength(1))
     expect(screen.queryByTestId('status-line')).not.toBeInTheDocument()
-  })
-
-  test('the full list stays readable when the line has to shorten it', async () => {
-    await start({ scenario: 'setup-problems' })
-    await waitFor(() => expect(line()).toHaveTextContent('2 to fix'))
-    expect(within(line()).getByTitle('2 to fix: Video memory, Page file')).toBeInTheDocument()
   })
 })
 
@@ -1458,7 +1454,7 @@ describe('the first run', () => {
     await start({ scenario: 'first-run' })
     const panel = screen.getByTestId('first-run')
     expect(panel).toHaveTextContent('Game folder')
-    expect(panel).toHaveTextContent('Not chosen yet')
+    expect(panel).toHaveTextContent('The folder you copied from your Xbox')
     expect(panel).toHaveTextContent('Checked after the game folder')
     expect(within(panel).getByRole('button', { name: 'Continue' })).toBeDisabled()
   })
