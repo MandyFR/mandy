@@ -62,6 +62,21 @@ export function readPlay(text) {
   return { version: play.v, last }
 }
 
+/** What `/v1/now` last said, for this long. */
+const NOW_KEPT_MS = 20_000
+let now = { at: 0, body: null }
+
+/** What stands for the sender of an address: an IPv4 address itself, and of an IPv6 one its first 64 bits, which one home
+ *  has whole: by the whole address, one person had as many turns as they liked. */
+export function householdOf(address) {
+  if (!address.includes(':') || address.includes('.')) return address
+  const [head, tail] = address.toLowerCase().split('::')
+  const first = head ? head.split(':') : []
+  const last = tail ? tail.split(':') : []
+  const zeros = tail === undefined ? [] : Array(Math.max(0, 8 - first.length - last.length)).fill('0')
+  return `${[...first, ...zeros, ...last].slice(0, 4).map(part => part.replace(/^0+(?=.)/, '')).join(':')}::/64`
+}
+
 export default {
   /** Every two minutes (wrangler.toml, `crons`). */
   async scheduled(event, env) {
@@ -85,21 +100,49 @@ export default {
     }
     if (url.pathname === NOW) {
       if (request.method !== 'GET') return answer(405)
-      return env.COUNTS.get(env.COUNTS.idFromName('all')).fetch('https://counts/now')
+      // Open to all, so not asked of the object at each call.
+      if (Date.now() - now.at >= NOW_KEPT_MS) {
+        const said = await env.COUNTS.get(env.COUNTS.idFromName('all')).fetch('https://counts/now')
+        if (!said.ok) return answer(503)
+        now = { at: Date.now(), body: await said.json() }
+      }
+      return answer(200, now.body)
     }
     const report = url.pathname === REPORT
     if (!report && url.pathname !== PLAY) return answer(404)
     if (request.method !== 'POST') return answer(405)
-    if (Number(request.headers.get('content-length') ?? 0) > (report ? 2 * MAX_REPORT : MAX_BODY)) return answer(413)
-    const text = await request.text()
+    const text = await textOf(request, report ? 2 * MAX_REPORT : MAX_BODY)
+    if (text === null) return answer(413)
     const read = report ? readReport(text) : readPlay(text)
     if (!read) return answer(400)
     const counts = env.COUNTS.get(env.COUNTS.idFromName('all'))
     return counts.fetch(report ? 'https://counts/report' : 'https://counts/', {
       method: 'POST',
-      body: JSON.stringify({ ...read, from: request.headers.get('cf-connecting-ip') ?? '' }),
+      body: JSON.stringify({ ...read, from: householdOf(request.headers.get('cf-connecting-ip') ?? '') }),
     })
   },
+}
+
+/** The body, or null past `most` bytes: read no further than that, whatever length it says it has, or does not say. */
+async function textOf(request, most) {
+  if (Number(request.headers.get('content-length') ?? 0) > most) return null
+  if (!request.body) return ''
+  const reader = request.body.getReader()
+  const parts = []
+  let size = 0
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    size += value.byteLength
+    if (size > most) {
+      await reader.cancel().catch(() => {})
+      return null
+    }
+    parts.push(value)
+  }
+  const all = new Uint8Array(size)
+  parts.reduce((at, part) => (all.set(part, at), at + part.byteLength), 0)
+  return new TextDecoder().decode(all)
 }
 
 /** Whether the request carries `key`, compared through hashes so that the time taken says nothing of it. */
@@ -170,6 +213,9 @@ export class Counts {
   async fetch(request) {
     const url = new URL(request.url)
     if (url.pathname === '/watch') {
+      // No address stays longer than was said, though nobody sends any more.
+      if (this.now() - this.senders.since >= EVERY * 60_000) this.senders = { since: 0, all: 0, by: new Map() }
+      this.reports.forget(this.now())
       await this.watch.look()
       return answer(200)
     }
