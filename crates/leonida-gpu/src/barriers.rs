@@ -1627,16 +1627,40 @@ pub(crate) fn is_far_windows(stage: &str, hash: &str) -> bool {
     stage == "pixel" && hash.eq_ignore_ascii_case("a09dcf112c9345a7")
 }
 
-/// `LEONIDA_FAR_WINDOWS_WAIT` (on; `0`: the title's barriers alone), read
-/// once, at the first such draw.
-#[cold]
+/// `LEONIDA_FAR_WINDOWS_WAIT` (on; `0`: the title's barriers alone).
 pub(crate) fn far_windows_wait() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = leonida_core::switch::on_by_default("LEONIDA_FAR_WINDOWS_WAIT");
-        tracing::info!(on, "distant windows: a wait for their culling before their indirect draws (LEONIDA_FAR_WINDOWS_WAIT)");
-        on
+    far_windows().0
+}
+
+/// Whether the distant windows wait, and at every draw (`each`, as in 2.2.0; else [`far_windows_wait_due`]). Read once,
+/// at the first such draw.
+fn far_windows() -> (bool, bool) {
+    static HOW: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    *HOW.get_or_init(|| {
+        const NAME: &str = "LEONIDA_FAR_WINDOWS_WAIT";
+        let each = std::env::var(NAME).is_ok_and(|v| v.trim().eq_ignore_ascii_case("each"));
+        let on = each || leonida_core::switch::on_by_default(NAME);
+        tracing::info!(on, each, "distant windows: a wait for their culling before their indirect draws (LEONIDA_FAR_WINDOWS_WAIT)");
+        (on, each)
     })
+}
+
+/// Whether a draw of distant windows into the host list `list` waits for their culling ([`Wait::FarWindows`]), where
+/// `waited` is the list whose draws are behind such a wait, with no dispatch since (0: none), and is kept so. The title
+/// draws the windows in some tens of draws one after another, and each wait lets the card run dry of the draws before
+/// it. `LEONIDA_FAR_WINDOWS_WAIT=each`: at every draw, as in 2.2.0. The draws and the waits are said at 1,024 draws and
+/// each time they double. Adapted from a GPL-3.0-or-later port (docs/credits.md).
+pub(crate) fn far_windows_wait_due(waited: &mut u64, list: u64) -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static SEEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    let due = far_windows().1 || *waited != list;
+    *waited = list;
+    let draws = SEEN[0].fetch_add(1, Relaxed) + 1;
+    let waits = SEEN[1].fetch_add(u64::from(due), Relaxed) + u64::from(due);
+    if draws >= 1 << 10 && draws.is_power_of_two() {
+        tracing::info!(draws, waits, "distant windows: their draws so far, and the waits for their culling ahead of them");
+    }
+    due
 }
 
 /// [`Wait::CopyBefore`] on `list`, ahead of one buffer copy that
@@ -2776,6 +2800,21 @@ mod tests {
         assert_eq!(g.sync, [D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32, after as u32]);
         let reads = D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0 | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0;
         assert_eq!(g.access, [D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32, reads as u32]);
+    }
+
+    /// The draws of distant windows that follow one another in a host list share one wait; a dispatch between them
+    /// (which empties the note), another host list and a list opened again each ask for one of their own.
+    #[test]
+    fn distant_windows_wait_once_a_list_until_a_dispatch() {
+        let mut waited = 0;
+        assert!(far_windows_wait_due(&mut waited, 7));
+        assert!(!far_windows_wait_due(&mut waited, 7));
+        assert!(!far_windows_wait_due(&mut waited, 7));
+        waited = 0;
+        assert!(far_windows_wait_due(&mut waited, 7), "a dispatch came between");
+        assert!(far_windows_wait_due(&mut waited, 8), "another list");
+        assert!(far_windows_wait_due(&mut waited, 7), "and back");
+        assert!(!far_windows_wait_due(&mut waited, 7));
     }
 
     #[test]

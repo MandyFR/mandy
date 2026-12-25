@@ -617,6 +617,9 @@ pub(crate) struct State {
     /// True only right after [`State::clear_for_recycle`], so [`State::reset`]
     /// on an untouched spare state can skip a redundant [`State::clear`].
     recycled_clean: bool,
+    /// The host list ([`HostList::id`]) whose distant windows wait for their culling already
+    /// (`crate::barriers::Wait::FarWindows`), with no dispatch recorded into it since; 0: none.
+    far_windows_wait: u64,
     /// Holds nothing but what a closed list's submission rests on
     /// ([`State::leaves_to`]): no list is recorded into it.
     bare: bool,
@@ -3570,6 +3573,7 @@ impl State {
             input_index,
             input_copies,
             recycled_clean,
+            far_windows_wait,
             bare,
         } = self;
         // (Before the slots it names are given back.)
@@ -3661,6 +3665,7 @@ impl State {
         *input_index = None;
         input_copies.reuse();
         *recycled_clean = false;
+        *far_windows_wait = 0;
         *bare = false;
     }
 
@@ -4336,6 +4341,7 @@ impl State {
     /// Work of the layer's recorded on the host list set its own compute root signature and
     /// pipeline (`crate::rt`): the next dispatch sets the title's again.
     pub(crate) fn host_compute_lost(&mut self) {
+        self.far_windows_wait = 0;
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
     }
@@ -4368,6 +4374,7 @@ impl State {
     }
 
     fn set_again(&mut self, list: &HostList) {
+        self.far_windows_wait = 0;
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
@@ -6252,6 +6259,7 @@ impl State {
     /// (`DispatchX` with the hardware's `USE_THREAD_DIMENSIONS`), else
     /// thread groups.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
+        self.far_windows_wait = 0;
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -9545,8 +9553,14 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let exempt = based.and(program).filter(|_| parts.is_none()).map(crate::indirect::bound_of);
         // (Ahead of the refresh and of the fetch.)
-        if p.far_windows && crate::barriers::far_windows_wait() {
-            crate::barriers::wait(list, crate::barriers::Wait::FarWindows);
+        if kind == DISPATCH {
+            self.far_windows_wait = 0;
+        } else if p.far_windows && crate::barriers::far_windows_wait() {
+            // One wait orders every draw behind it: the next ones of this host list need none until a dispatch
+            // could have written what they read.
+            if crate::barriers::far_windows_wait_due(&mut self.far_windows_wait, list.id()) {
+                crate::barriers::wait(list, crate::barriers::Wait::FarWindows);
+            }
         }
         // (`_own`: a scratch buffer the list may put another in place of meanwhile.)
         let (bounded, at, counter, _own) = {
