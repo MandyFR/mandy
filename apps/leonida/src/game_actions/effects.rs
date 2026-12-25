@@ -395,7 +395,9 @@ static ACTIONS: [Action; 36] = [
     },
     Action {
         id: "player.cash",
-        natives: &[],
+        // Whose pocket ([`played_pocket`]); the other character's model is only asked when the played one is
+        // neither's.
+        natives: &[PLAYER_PED_ID, super::peds::GET_ENTITY_MODEL],
         run: cash,
     },
     Action {
