@@ -474,6 +474,7 @@ struct Running {
     enabled: bool,
     /// The frame id last given to `xellSleep`.
     slept: Option<u32>,
+    waits: Waits,
     meter: Meter,
     /// The input copies of the last frames tagged ([`keeps_inputs`]).
     kept: std::collections::VecDeque<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
@@ -696,6 +697,7 @@ pub(crate) fn swap_chain(
         interpolated,
         enabled: false,
         slept: None,
+        waits: Waits::asked(leonida_core::switch::word("LEONIDA_XELL_SLEEP", &["0", "1", "auto"])),
         meter: Meter::new(),
         kept: std::collections::VecDeque::new(),
     });
@@ -972,7 +974,7 @@ pub(crate) fn tag(list: &ID3D12GraphicsCommandList, hudless: Option<Hudless>, si
 /// XeLL's wait before the frame of `r.id`, once per id: the first XeLL call with a new id while latency reduction
 /// is on.
 fn sleep(api: &Api, r: &mut Running) {
-    if r.slept != Some(r.id) {
+    if r.slept != Some(r.id) && r.waits != Waits::Never {
         let started = std::time::Instant::now();
         // SAFETY: a live XeLL context.
         unsafe { (api.xell_sleep)(r.xell, r.id) };
@@ -980,6 +982,50 @@ fn sleep(api: &Api, r: &mut Running) {
         r.meter.sleep_ms += f64::from(ms);
         r.meter.sleep_longest_ms = r.meter.sleep_longest_ms.max(ms);
         r.slept = Some(r.id);
+        if r.waits.took(ms) {
+            tracing::warn!(
+                ms,
+                "XeSS frame generation: XeLL's wait holds back every frame; the frames are not given to it any more \
+                 (LEONIDA_XELL_SLEEP=1 keeps it)"
+            );
+        }
+    }
+}
+
+/// Whether the frames wait in `xellSleep` (`LEONIDA_XELL_SLEEP`).
+///
+/// It is 0.1 ms a frame on the cards seen here. Another port measured waits of 120 to 132 ms, one a frame and for good,
+/// on a Radeon 8060S behind a hitch: XeLL paces the frame by the last ones, which its own wait made long. Generation
+/// needs XeLL on and its markers, not the wait.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Waits {
+    /// Until [`Waits::MOST`] in a row were this long; how many the last ones are.
+    UntilLong(u32),
+    Always,
+    Never,
+}
+
+impl Waits {
+    const LONG_MS: f32 = 90.0;
+    const MOST: u32 = 4;
+
+    fn asked(word: Option<&str>) -> Self {
+        match word {
+            Some("0") => Waits::Never,
+            Some("1") => Waits::Always,
+            _ => Waits::UntilLong(0),
+        }
+    }
+
+    /// A wait of `ms` is over. Whether it was the last one.
+    fn took(&mut self, ms: f32) -> bool {
+        let Waits::UntilLong(long) = self else { return false };
+        *long = if ms >= Self::LONG_MS { *long + 1 } else { 0 };
+        let last = *long >= Self::MOST;
+        if last {
+            *self = Waits::Never;
+        }
+        last
     }
 }
 
@@ -1069,6 +1115,21 @@ fn noted(shown: &AtomicU32, generated: &AtomicU64, enabled: bool, status: &Prese
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// XeLL's waits end for good behind four long ones in a row, and not before; a hitch now and then does not count.
+    #[test]
+    fn waits_that_hold_back_every_frame_end() {
+        let mut waits = Waits::asked(None);
+        for ms in [0.1, 300.0, 300.0, 300.0, 0.2, 95.0, 30.0, 120.0, 121.0, 132.0] {
+            assert!(!waits.took(ms), "{ms}");
+        }
+        assert!(waits.took(125.0));
+        assert_eq!(waits, Waits::Never);
+        assert!(!waits.took(125.0), "said once");
+        let mut always = Waits::asked(Some("1"));
+        assert!((0..100).all(|_| !always.took(500.0)) && always == Waits::Always);
+        assert_eq!((Waits::asked(Some("0")), Waits::asked(Some("auto"))), (Waits::Never, Waits::UntilLong(0)));
+    }
 
     /// The multiplier said is the last present's: gone with a plain or failed
     /// one, back with the next that generates, the first said once.
