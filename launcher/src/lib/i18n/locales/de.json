@@ -1,5 +1,5 @@
 {
-  "count.said.body": "Mandy zeigt, wie viele gerade im Spiel sind, und Sie werden mitgezählt. Das ist anonym: kein Name, nichts über Ihren PC",
+  "count.said.body": "Mandy zeigt, wie viele gerade im Spiel sind, und Sie werden mitgezählt. Das ist anonym: kein Name, nichts über Ihren PC. Wenn Sie ablehnen, wird das ein einziges Mal anonym gezählt, danach wird nichts mehr gesendet",
   "count.said.no": "Mich nicht mitzählen",
   "count.said.ok": "OK",
   "count.said.title": "Wie viele spielen gerade?",
@@ -1570,7 +1570,7 @@
   "settings.help.render_size": "Berechnete Größe",
   "settings.help.reset": "Auf Standard setzen",
   "settings.image.mode": "Upscaling-Modus",
-  "settings.launcher.countPlays.hint": "Sendet beim Spielen nur Mandys Version und den Tag; „Spielen“ zeigt, wie viele gerade im Spiel sind. Kein Name, nichts über Ihren PC",
+  "settings.launcher.countPlays.hint": "Sendet beim Spielen nur Mandys Version und den Tag; „Spielen“ zeigt, wie viele gerade im Spiel sind. Kein Name, nichts über Ihren PC. Wenn Sie es ausschalten, wird das ein einziges Mal anonym gezählt, danach wird nichts mehr gesendet",
   "settings.launcher.countPlays.label": "Mich als Spieler mitzählen",
   "settings.launcher.givenZip.button": "Zip auswählen…",
   "settings.launcher.givenZip.hint": "Ein Mandy-Zip, das Sie bekommen haben. Sie können es auch in dieses Fenster ziehen.",

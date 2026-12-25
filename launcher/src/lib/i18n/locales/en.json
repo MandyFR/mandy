@@ -1,5 +1,5 @@
 {
-  "count.said.body": "Mandy shows how many people are in game, and you’re counted too. It’s anonymous: no name, nothing about your PC",
+  "count.said.body": "Mandy shows how many people are in game, and you’re counted too. It’s anonymous: no name, nothing about your PC. Say no and that’s counted once, anonymously, then nothing more is sent",
   "count.said.no": "Don’t count me",
   "count.said.ok": "OK",
   "count.said.title": "How many people are playing?",
@@ -1570,7 +1570,7 @@
   "settings.help.render_size": "Rendered at",
   "settings.help.reset": "Back to default",
   "settings.image.mode": "Upscaling mode",
-  "settings.launcher.countPlays.hint": "Sends only Mandy’s version and the day while you play, and PLAY shows how many people are in game. No name, nothing about your PC",
+  "settings.launcher.countPlays.hint": "Sends only Mandy’s version and the day while you play, and PLAY shows how many people are in game. No name, nothing about your PC. Turn it off and that’s counted once, anonymously, then nothing more is sent",
   "settings.launcher.countPlays.label": "Count me as a player",
   "settings.launcher.givenZip.button": "Choose a zip…",
   "settings.launcher.givenZip.hint": "A Mandy zip somebody gave you. You can also drop it on this window.",
