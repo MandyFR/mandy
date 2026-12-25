@@ -9507,7 +9507,7 @@ impl Module {
     /// Declarations no remaining call names leave the module (the validator
     /// refuses an external function nothing uses); the others keep their
     /// order, so `main` stays function 0.
-    fn drop_unused_functions(&mut self) {
+    pub(super) fn drop_unused_functions(&mut self) {
         let placed = self.placed();
         for (i, inst) in self.insts.iter_mut().enumerate() {
             if !placed[i]

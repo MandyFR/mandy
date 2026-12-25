@@ -50,6 +50,7 @@ mod switches {
         mesh_workgroup_fold_enabled mesh_workgroup_fold_v2_enabled mesh_fold_dyn_enabled native_f16_asked
         native_f16_ext_enabled demand_sink_enabled uniform_viewid_enabled pressure_hoist_enabled
         pressure_v2_enabled f16_intrinsic joined_scans work_gates wave_scans depth16_steps
+        layer_gradients
     }
 }
 
@@ -140,6 +141,11 @@ switch!(
     /// `LEONIDA_DEPTH16_STEPS`: a whole number the title reads back from a 16-bit depth comes back
     /// from the 24 bits that stand in for it (`lower::depth_steps`).
     depth16_steps, with_depth16_steps, "LEONIDA_DEPTH16_STEPS", true
+);
+switch!(
+    /// `LEONIDA_LAYER_GRADIENTS`: the relief of a layered material is read with gradients made
+    /// above the branches that pick its layers (`bitcode::layer_gradients`).
+    layer_gradients, with_layer_gradients, "LEONIDA_LAYER_GRADIENTS", true
 );
 
 /// What the translation supposes of the console's 32-bit floats: `LEONIDA_FAST_MATH`, and
@@ -236,7 +242,7 @@ pub(crate) fn full_fast_math() -> bool {
 
 /// The variables of this module, for [`crate::SWITCHES`].
 #[cfg(test)]
-pub(crate) const NAMES: [&str; 21] = [
+pub(crate) const NAMES: [&str; 22] = [
     "LEONIDA_BOUNDED_LOOPS",
     "LEONIDA_FAST_MATH",
     "LEONIDA_FLM3",
@@ -258,6 +264,7 @@ pub(crate) const NAMES: [&str; 21] = [
     "LEONIDA_WORK_GATES",
     "LEONIDA_WAVE_SCANS",
     "LEONIDA_DEPTH16_STEPS",
+    "LEONIDA_LAYER_GRADIENTS",
 ];
 
 /// Runs `f` with legacy multiplies translated soundly when `on`: zero tests left out only over

@@ -1599,6 +1599,9 @@ impl Shader {
         if self.threads.is_some() && self.mesh.is_none() && super::passes::work_gates() && self.m.gate_work() > 0 {
             self.m.verify_after("gate_work");
         }
+        if self.pixel && super::passes::layer_gradients() && self.m.layer_gradients() > 0 {
+            self.m.verify_after("layer_gradients");
+        }
         if super::passes::full_fast_math() {
             self.m.mark_fast_ops();
         }

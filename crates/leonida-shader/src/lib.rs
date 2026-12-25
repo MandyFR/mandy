@@ -89,6 +89,7 @@ pub fn all_sources() -> &'static [&'static str] {
         include_str!("emit/bitcode/groups.rs"),
         include_str!("emit/bitcode/opt.rs"),
         include_str!("emit/bitcode/d2.rs"),
+        include_str!("emit/bitcode/layer_gradients.rs"),
         include_str!("emit/bitcode/mesh_fold.rs"),
         include_str!("emit/bitcode/opt/bitcode_passes.rs"),
         include_str!("emit/bitcode/opt/bounded_loops.rs"),
@@ -220,6 +221,7 @@ pub const SWITCHES: &[&str] = &[
     "LEONIDA_WORK_GATES",
     "LEONIDA_WAVE_SCANS",
     "LEONIDA_DEPTH16_STEPS",
+    "LEONIDA_LAYER_GRADIENTS",
     "LEONIDA_LICM_CBUF",
     // `emit::sites::host_ray_queries`: listed walks stay software walks.
     "LEONIDA_SOFTWARE_RT",
