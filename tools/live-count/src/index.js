@@ -17,6 +17,9 @@ export const EVERY = 10
 /** Messages one address may send in that time (a household, a school), and all of them together. */
 const PER_ADDRESS = 30
 const PER_WINDOW = 20_000
+const WINDOW = EVERY * 60_000
+/** How often addresses with no plays left in the window are dropped from memory. */
+const PRUNE_EVERY = 60_000
 /** How often the names are written again while somebody plays: Discord takes two new names in ten minutes a channel. */
 const REFRESH_MS = 10 * 60_000
 const FIRST_REFRESH_MS = 20_000
@@ -81,7 +84,7 @@ export class Counts {
     this.zone = env.TIME_ZONE || 'Europe/Paris'
     this.now = () => Date.now()
     this.send = (url, init) => fetch(url, init)
-    this.senders = { since: 0, all: 0, by: new Map() }
+    this.senders = { all: [], head: 0, by: new Map(), pruned: 0, last: 0 }
     this.sql.exec('CREATE TABLE IF NOT EXISTS minutes (minute INTEGER PRIMARY KEY, plays INTEGER NOT NULL)')
     this.sql.exec(
       'CREATE TABLE IF NOT EXISTS days (day TEXT, version TEXT, players INTEGER NOT NULL, PRIMARY KEY (day, version)) WITHOUT ROWID',
@@ -103,13 +106,35 @@ export class Counts {
     this.sql.exec('INSERT INTO kept VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value', key, String(value))
   }
 
-  /** Whether `from` may still send in this window. */
+  /** Whether `from` may still send in the last ten minutes. */
   allowed(from, at) {
-    if (at - this.senders.since >= EVERY * 60_000) this.senders = { since: at, all: 0, by: new Map() }
-    const sent = (this.senders.by.get(from) ?? 0) + 1
-    if (sent > PER_ADDRESS || this.senders.all >= PER_WINDOW) return false
-    this.senders.by.set(from, sent)
-    this.senders.all += 1
+    const cutoff = at - WINDOW
+    const senders = this.senders
+    // Every accepted play expires at its own timestamp; there is no wholesale reset.
+    if (at < senders.last) {
+      // An earlier clock leaves the queue out of order, so rebuild it from the cutoff.
+      senders.all = senders.all.slice(senders.head).filter(t => t > cutoff)
+      senders.head = 0
+    } else {
+      while (senders.head < senders.all.length && senders.all[senders.head] <= cutoff) senders.head++
+      if (senders.head === senders.all.length) {
+        senders.all.length = 0
+        senders.head = 0
+      } else if (senders.head > 1024 && senders.head * 2 > senders.all.length) {
+        senders.all.splice(0, senders.head)
+        senders.head = 0
+      }
+    }
+    if (at - senders.pruned >= PRUNE_EVERY) {
+      for (const [address, stamps] of senders.by) if (!stamps.some(t => t > cutoff)) senders.by.delete(address)
+      senders.pruned = at
+    }
+    const stamps = (senders.by.get(from) ?? []).filter(t => t > cutoff)
+    if (stamps.length >= PER_ADDRESS || senders.all.length - senders.head >= PER_WINDOW) return false
+    stamps.push(at)
+    senders.by.set(from, stamps)
+    senders.all.push(at)
+    senders.last = at
     return true
   }
 

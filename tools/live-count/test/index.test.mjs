@@ -179,6 +179,68 @@ test('one address cannot flood, nor made-up versions fill the table', async () =
   assert.equal((await box.play('2.2.0')).status, 200)
 })
 
+test('one address slides its own ten-minute window', async () => {
+  const box = relay()
+  const ip = '192.0.2.1'
+  for (let i = 0; i < 30; i++) assert.equal((await box.play('2.2.0', null, ip)).status, 200, `t0 play ${i}`)
+  assert.equal((await box.play('2.2.0', null, ip)).status, 429)
+  box.at = START + 599_999
+  assert.equal((await box.play('2.2.0', null, ip)).status, 429)
+  box.at = START + 600_000
+  for (let i = 0; i < 30; i++) assert.equal((await box.play('2.2.0', null, ip)).status, 200, `t0+10m play ${i}`)
+  assert.equal((await box.play('2.2.0', null, ip)).status, 429)
+  box.at = START + 1_200_000
+  assert.equal((await box.play('2.2.0', null, ip)).status, 200)
+})
+
+test('an address cannot double its allowance across a ten-minute boundary', async () => {
+  const box = relay()
+  const ip = '192.0.2.1'
+  // Thirty plays in the first thirty milliseconds of the window.
+  for (let i = 1; i <= 30; i++) {
+    box.at = START + i
+    assert.equal((await box.play('2.2.0', null, ip)).status, 200, `first play ${i}`)
+  }
+  assert.equal((await box.play('2.2.0', null, ip)).status, 429)
+  // Ten minutes after the first play, only that one timestamp has expired: a thirty-play burst gets one slot.
+  box.at = START + 600_001
+  let burst = 0
+  for (let i = 0; i < 30; i++) if ((await box.play('2.2.0', null, ip)).status === 200) burst++
+  assert.equal(burst, 1)
+  // The other twenty-nine expire one by one, not all at once.
+  box.at = START + 600_031
+  for (let i = 0; i < 29; i++) assert.equal((await box.play('2.2.0', null, ip)).status, 200, `late play ${i}`)
+  assert.equal((await box.play('2.2.0', null, ip)).status, 429)
+})
+
+test('plays spread over ten minutes never double the allowance', async () => {
+  const box = relay()
+  const ip = '192.0.2.7'
+  for (let i = 0; i < 15; i++) assert.equal((await box.play('2.2.0', null, ip)).status, 200)
+  box.at = START + 5 * 60_000
+  for (let i = 0; i < 15; i++) assert.equal((await box.play('2.2.0', null, ip)).status, 200)
+  assert.equal((await box.play('2.2.0', null, ip)).status, 429)
+  box.at = START + 10 * 60_000
+  for (let i = 0; i < 15; i++) assert.equal((await box.play('2.2.0', null, ip)).status, 200)
+  assert.equal((await box.play('2.2.0', null, ip)).status, 429)
+})
+
+test('the global twenty thousand roll also slides across addresses', () => {
+  const box = relay()
+  const t0 = START
+  let accepted = 0
+  for (let i = 0; i < 10_000; i++) if (box.counts.allowed(`sender-${i}`, t0)) accepted++
+  for (let i = 10_000; i < 20_000; i++) if (box.counts.allowed(`sender-${i}`, t0 + 300_000)) accepted++
+  assert.equal(accepted, 20_000)
+  assert.equal(box.counts.allowed('sender-late', t0 + 599_999), false)
+  // The first ten thousand expire at t0+600_000; the second ten thousand still hold their slots.
+  let next = 0
+  for (let i = 20_000; i < 30_000; i++) if (box.counts.allowed(`sender-${i}`, t0 + 600_000)) next++
+  assert.equal(next, 10_000)
+  assert.equal(box.counts.allowed('sender-late', t0 + 600_000), false)
+  assert.equal(box.counts.allowed('sender-late', t0 + 900_001), true)
+})
+
 test('the names are plain counts', () => {
   assert.deepEqual(names({ playing: 0, versions: [] }), { PLAYING: 'Playing now: 0', TODAY: 'Players today: 0' })
   assert.deepEqual(names({ playing: 1234, versions: [{ version: '2.2.0', players: 5678 }] }), {
