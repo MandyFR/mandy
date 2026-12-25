@@ -9338,8 +9338,8 @@ impl State {
         };
         // One dispatch, which may ask for more groups than Direct3D 12 allows in
         // one dimension: in parts if its program takes the number of its first
-        // group and its record can pass that (`crate::indirect::parts_of`), else as
-        // the title made it.
+        // group, its record can pass that and the card would cut it
+        // (`crate::indirect::parts_of`), else as the title made it.
         let program = p.stages.first().map(|stage| stage.shader.hash.as_str());
         let program = program.filter(|_| kind == DISPATCH && max == 1 && count.is_none());
         let based = program.and_then(|_| group_base(p));
@@ -9584,8 +9584,8 @@ fn split_report(frames: f64) {
     let asked = &crate::indirect::EXEMPT_ASKED;
     let [over, largest, tag] = [0, 1, 2].map(|i| asked[i].swap(0, Ordering::Relaxed));
     tracing::debug!(
-        "  indirect records executed as made that asked more than 65,535 groups in a dimension (must be 0; a \
-         program that does belongs in indirect.rs LONG): {:.1} per frame; the most groups in x one asked: \
+        "  indirect records executed as made that asked more than 65,535 groups in a dimension (0 on a card that \
+         cuts them; a program that does belongs in indirect.rs LONG): {:.1} per frame; the most groups in x one asked: \
          {largest}; a program one of them was of: {}",
         over as f64 / frames,
         if over == 0 { "none".to_owned() } else { format!("{tag:08x}") },

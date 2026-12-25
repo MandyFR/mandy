@@ -490,7 +490,20 @@ console's settings bound 41 of them.)
 | The same at the level above the console's (seen: 520,092 at 3840x2160) | 16 | **130,680** | **232,320** | **522,480** |
 | The trail map's last pass | none: the map's own tiles | **65,536** | **65,536** | **65,536** |
 
-The 121 run in parts, each part told the number of its first
-group (`USER_GROUP_BASE`), and only as many parts as the size the title renders at can fill. A dispatch in parts
+What a card does with a longer record is its driver's to say: the runtime checks a direct `Dispatch`, not the record of an
+indirect one. Measured (`cargo test -p leonida-gpu --lib -- --ignored --nocapture long_dispatch`), 600,000 groups asked
+in x on a direct and on a compute queue:
+
+| Card | Driver | Groups run |
+|---|---|---|
+| NVIDIA GeForce RTX 4070 Laptop | 32.0.16.2140 (621.40) | 600,000 |
+| Intel Arc Graphics (integrated) | 31.0.101.5007 | 600,000 |
+| Microsoft Basic Render Driver (software) | Windows 11 26300 | 65,535 |
+| AMD | not measured | |
+
+In y the RTX takes the low 16 bits (65,536 groups run none); the title's long lists are all in x. So a dispatch past the
+limit loses nothing on the first two, and its last tiles, the bottom of the picture, on a card that does as the third.
+Each start asks the card (`indirect/whole.rs`), and the 121 run in parts only where it cuts, each part told the number of
+its first group (`USER_GROUP_BASE`) and only as many parts as the size the title renders at can fill. A dispatch in parts
 charges nothing to the list's budget of the argument clamp: a list with the reflections, the gather and the resolves of a
 3840x2160 picture would spend it before its last programs.

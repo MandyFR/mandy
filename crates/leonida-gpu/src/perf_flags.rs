@@ -1194,13 +1194,21 @@ pub(crate) fn dispatch_scopes() -> bool {
 }
 
 /// Whether the indirect dispatches that can pass the most groups of one
-/// dimension run in as many parts as the picture's size can fill, in place of four
-/// parts always
+/// dimension run whole where the card runs them so, and in as many parts as the
+/// picture's size can fill where it does not, in place of four parts always
 /// (`LEONIDA_SMART_SPLIT`; on by default, `0` turns it off;
 /// `crate::indirect` `parts_of`). From another port (docs/credits.md).
 pub(crate) fn smart_split() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_default_on(&ON, "LEONIDA_SMART_SPLIT", "large indirect dispatches in as many parts as the picture needs")
+}
+
+/// Whether an indirect dispatch of more groups than Direct3D 12 allows runs
+/// whole on a card that has shown it runs one so (`LEONIDA_WHOLE_DISPATCHES`; on
+/// by default, `0` has it run in parts there too; `crate::indirect` `whole`).
+pub(crate) fn whole_dispatches() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_WHOLE_DISPATCHES", "long indirect dispatches run whole where the card can")
 }
 
 /// Whether the transitions of one barrier call of the title's go to the host
@@ -1731,7 +1739,7 @@ mod tests {
     /// process left them unset or set to `0`).
     #[test]
     fn the_measured_switches_follow_their_variable() {
-        let flags: [(&str, fn() -> bool); 69] = [
+        let flags: [(&str, fn() -> bool); 70] = [
             ("LEONIDA_STREAM_KEEP_COMMIT", super::stream_keep_commit),
             ("LEONIDA_FED_SAME_CARDS", super::fed_same_cards),
             ("LEONIDA_TEXHEAP_NARROW_SEARCH", super::texheap_narrow_search),
@@ -1779,6 +1787,7 @@ mod tests {
             ("LEONIDA_PIECES_PAGE_RELEASE", super::pieces_page_release),
             ("LEONIDA_RT_PARALLEL_BLAS", super::rt_parallel_blas),
             ("LEONIDA_SMART_SPLIT", super::smart_split),
+            ("LEONIDA_WHOLE_DISPATCHES", super::whole_dispatches),
             ("LEONIDA_MIPS_SEQ_APART", super::mips_seq_apart),
             ("LEONIDA_MIPS_SEND_WAVES", super::mips_send_waves),
             ("LEONIDA_MIPS_SHOWS_TOGETHER", super::mips_shows_together),

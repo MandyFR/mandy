@@ -34,8 +34,9 @@
 //! one-dimensional mesh dispatches, the budget) cut legitimate work beyond them; raise them if
 //! the title needs more.
 //!
-//! A dispatch of the title's may ask for more groups in x than Direct3D 12 allows (65,535). The
-//! programs whose record can pass the limit ([`LONG`]) run in parts ([`bound_split`]).
+//! A dispatch of the title's may ask for more groups in x than Direct3D 12 allows (65,535). A card
+//! may run them all the same, and is asked at the start ([`whole`]); where it does not, the programs
+//! whose record can pass the limit ([`LONG`]) run in parts ([`bound_split`]).
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -44,6 +45,8 @@ use windows::core::s;
 
 use crate::barriers::ComputePass;
 use crate::host::{HostList, host};
+
+mod whole;
 
 // Written for both compilers `D3DCompile` may be: Microsoft's and, under
 // Wine, vkd3d-shader's, which lacks `ByteAddressBuffer`/`RWByteAddressBuffer`
@@ -349,6 +352,9 @@ pub(crate) fn warm() {
     let made = std::time::Instant::now();
     if clamp().is_some() {
         tracing::info!(ms = made.elapsed().as_millis() as u64, "indirect execution: argument clamp made ahead");
+    }
+    if let Some(host) = host() {
+        whole::ask(&host.device);
     }
 }
 
@@ -681,12 +687,18 @@ fn picture_of(renders: u64, output: u64, rendered: [u32; 2]) -> [u32; 2] {
 
 /// The parts an indirect dispatch of program `hash`, which takes the number of its first group, runs in. 1: the record
 /// is executed as the title made it, with no clamp ahead of it and no wait for one. So it is for every program whose
-/// record does not pass [`PART`] groups (not one of [`LONG`]), and for the others where the picture is too small to fill a
-/// second part (`LEONIDA_SMART_SPLIT`; without it, [`parts_in`]).
+/// record does not pass [`PART`] groups (not one of [`LONG`]), and for the others where the card runs a longer
+/// dispatch whole ([`whole`]; `LEONIDA_WHOLE_DISPATCHES`) or the picture is too small to fill a second part
+/// (`LEONIDA_SMART_SPLIT`; without it, [`parts_in`] on every card).
 pub(crate) fn parts_of(hash: &str) -> u32 {
     let Some(groups) = long(hash) else { return 1 };
-    let picture = picture();
-    if crate::perf_flags::smart_split() { groups.parts(picture, lit()) } else { parts_in(picture) }
+    if !crate::perf_flags::smart_split() {
+        return parts_in(picture());
+    }
+    if whole::runs() && crate::perf_flags::whole_dispatches() {
+        return 1;
+    }
+    groups.parts(picture(), lit())
 }
 
 fn long(hash: &str) -> Option<Groups> {
@@ -694,7 +706,7 @@ fn long(hash: &str) -> Option<Groups> {
 }
 
 /// The programs whose indirect dispatches are executed in parts
-/// ([`bound_split`]): by the program's own
+/// ([`bound_split`]) on a card that cuts a long one: by the program's own
 /// arithmetic the record can pass [`PART`] groups in x at a render size the
 /// layer gives. By hash, in order, with that arithmetic; read from every
 /// compute program of the title's that takes its first group's number (893
@@ -1068,8 +1080,8 @@ pub(crate) fn bounded(hash: &str) -> Option<Bound> {
     Some(BOUNDED.binary_search_by(|(h, _)| (*h).cmp(hash)).map_or(Bound::Unread, |i| BOUNDED[i].1))
 }
 
-/// Diagnostics: the bound of a program whose record is executed as made; [`Bound::Unread`] for one of [`LONG`] that
-/// the picture keeps to one part.
+/// Diagnostics: the bound of a program whose record is executed as made; [`Bound::Unread`] for one of [`LONG`], which
+/// the card runs whole or the picture keeps to one part.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn bound_of(hash: &str) -> Bound {
     bounded(hash).unwrap_or(Bound::Unread)
