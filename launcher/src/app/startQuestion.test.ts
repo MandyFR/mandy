@@ -55,3 +55,20 @@ test('PLAY with too little memory for the game offers PC Setup, and goes there',
   expect(screen.queryByText('Windows may run out of memory')).not.toBeInTheDocument()
   expect(handle.calls.startProcess ?? []).toEqual([])
 })
+
+test('PLAY on a folder without the game picks another folder, then starts from there', async () => {
+  const user = userEvent.setup()
+  const handle = testBackend({ scenario: 'no-game' })
+  render(App, { backend: handle.backend, motionEnv: env })
+  await screen.findByRole('tablist')
+  await user.click(play())
+  await screen.findByText('This is not the whole game')
+  expect(screen.getByText(/^79 of the game’s 79 data files are not in /)).toBeInTheDocument()
+  expect(screen.queryByRole('button', { name: 'Start anyway' })).not.toBeInTheDocument()
+  vi.spyOn(handle.backend.dialogs, 'pickFolder').mockResolvedValue('D:\\Whole game')
+  await user.click(screen.getByRole('button', { name: 'Choose folder' }))
+  // The mock says the same of every folder: what matters is that the new one was taken and looked at.
+  await waitFor(() => expect(handle.calls.startCheck).toHaveLength(2))
+  expect(await screen.findByText(/ are not in D:\\Whole game\. /)).toBeInTheDocument()
+  expect(handle.calls.startProcess ?? []).toEqual([])
+})

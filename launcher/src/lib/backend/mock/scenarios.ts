@@ -38,6 +38,7 @@ export const SCENARIO_NAMES = [
   'card-compiler',
   'card-refused',
   'files-missing',
+  'no-game',
   'sites-silent',
   'zip-unknown',
   'zip-another',
@@ -353,7 +354,15 @@ const failedStatus = status({
   reportable: true,
 })
 
-const clearStart: StartCheck = { missing: [], missingCount: 0, room: null, memory: null, gone: [] }
+const clearStart: StartCheck = {
+  missing: [],
+  missingCount: 0,
+  archives: 79,
+  notTheGame: false,
+  room: null,
+  memory: null,
+  gone: [],
+}
 
 const refusedCard: Partial<Scenario> = {
   startOnLoad: true,
@@ -567,6 +576,14 @@ export const scenarios: Record<ScenarioName, Scenario> = {
   'card-refused': scenario(refusedCard),
   'files-missing': scenario({
     startCheck: { ...clearStart, missing: ['audio.rpf', 'data/ttdb/ui/ttdb_ui.ttpf', 'levels.rpf'], missingCount: 4 },
+  }),
+  'no-game': scenario({
+    startCheck: {
+      ...clearStart,
+      missing: ['anim.rpf', 'appdata0.rpf', 'audio.rpf'],
+      missingCount: 79,
+      notTheGame: true,
+    },
   }),
   'disk-low': scenario({
     prepareState: 'not_prepared',

@@ -513,6 +513,8 @@ fn check_game_files(game_dir: &Path, advanced: &str) -> Check {
     let expected = fact("{all} files with their sizes", [("all", all)]);
     let check = if problems.is_empty() {
         Check::new("gamefiles", title, Status::Ok, "Every file of the package is there with its size.")
+    } else if crate::diagnostics::not_the_game(&problems) {
+        Check::new("gamefiles", title, Status::Bad, format!("The game is not in this folder: {} files are missing.", problems.len()))
     } else {
         let names: Vec<&str> = problems.iter().take(5).map(|p| p.name.as_str()).collect();
         let more = if problems.len() > names.len() { format!(" (+{})", problems.len() - names.len()) } else { String::new() };
@@ -1662,7 +1664,7 @@ mod tests {
         assert_eq!(memory.measured, Some(fact("{ram} GB RAM", [("ram", "32".into())])));
         let files = check_game_files(Path::new("Z:/no/such/folder"), "");
         assert_eq!(files.measured, Some(fact("{found} of {all} files", [("found", "0".into()), ("all", "109".into())])));
-        assert!(matches!(files.status, Status::Warn));
+        assert!(matches!(files.status, Status::Bad), "PLAY starts nothing from there");
         assert!(check_game_files(Path::new(""), "").measured.is_none());
         assert!(matches!(check_game_files(Path::new("Z:/x"), "LEONIDA_SKIP_FILE_CHECK=1").status, Status::Info));
         // Serialized as the interface reads it: a template and its values.

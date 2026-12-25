@@ -1,7 +1,7 @@
 import type { Backend, Commands, Dialogs } from '../backend'
 import type { Bootstrap, GameDisplay, Hardware, LauncherStats } from '../backend/types'
 import type { WindowControls } from '../backend/window'
-import { t } from '../i18n/index.svelte'
+import { t, tBackend } from '../i18n/index.svelte'
 import { runtimeNeeded } from '../settings/rules'
 import { ConsoleStore } from './console.svelte'
 import type { Navigate } from './context'
@@ -29,6 +29,7 @@ import { SettingsStore } from './settings.svelte'
 import { SetupStore } from './setup.svelte'
 import { UiScale } from './uiscale.svelte'
 import { UpdateStore } from './update.svelte'
+import { messageOf } from '../util'
 
 export interface Stores {
   run: RunStore
@@ -131,6 +132,20 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
     settings,
     runActive: () => run.active || profileActive.current,
   })
+  /** The player picks the game's folder. A folder without the game's exe is refused, and the one there was stays. */
+  async function chooseGame(): Promise<boolean> {
+    const title = t('firstrun.folder.title')
+    try {
+      const picked = await dialogs.pickFolder(config().paths.gameDir || undefined, title)
+      if (!picked) return false
+      const refused = await settings.setPath('gameDir', picked)
+      if (refused !== null) notify({ tone: 'error', title, body: tBackend(refused), key: 'run.game_folder' })
+      return refused === null
+    } catch (error) {
+      notify({ tone: 'error', title, body: messageOf(error), key: 'run.game_folder' })
+      return false
+    }
+  }
   const playWindow = new PlayWindow(backend.window)
   const run: RunStore = new RunStore({
     commands,
@@ -146,6 +161,7 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
     startCheck: () => commands.startCheck(config(), prepare.state),
     withdraw: (key) => notices.withdraw(key),
     openSetup: () => navigate('setup'),
+    chooseGame,
     usesPackage: (id) => runtimeNeeded(id, hardware.current),
     onPlaying: () => playWindow.playing(),
     onEnded: () => {

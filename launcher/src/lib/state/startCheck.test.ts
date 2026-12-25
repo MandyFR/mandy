@@ -3,7 +3,15 @@ import type { StartCheck } from '../backend/types'
 import { i18n } from '../i18n/index.svelte'
 import { goneNotice, startQuestions } from './startCheck'
 
-const CLEAR: StartCheck = { missing: [], missingCount: 0, room: null, memory: null, gone: [] }
+const CLEAR: StartCheck = {
+  missing: [],
+  missingCount: 0,
+  archives: 79,
+  notTheGame: false,
+  room: null,
+  memory: null,
+  gone: [],
+}
 
 afterEach(() => i18n.setLang('en'))
 
@@ -25,6 +33,17 @@ test('missing files are named, the first ones and how many', () => {
   expect(startQuestions(four)[0]?.body).toMatch(/^4\sfichiers ne sont pas dans le dossier du jeu \(a\.rpf, /)
   // Other files are another question.
   expect(one[0]?.about).not.toBe(startQuestions(four)[0]?.about)
+})
+
+test('a folder without the game in it is a refusal, and nothing else is asked', () => {
+  const none = { ...CLEAR, missing: ['anim.rpf', 'appdata0.rpf', 'audio.rpf'], missingCount: 78, notTheGame: true }
+  const room = { drive: 'D:', free: 0, needed: 5 }
+  const [stop, ...more] = startQuestions({ ...none, room }, 'play', 'D:\\Copy')
+  expect(more).toEqual([])
+  expect(stop).toMatchObject({ stop: true, title: 'This is not the whole game' })
+  expect(stop?.body).toMatch(/^78 of the game’s 79 data files are not in D:\\Copy\. Choose the folder /)
+  const one = { ...CLEAR, missing: ['appdata0.rpf'], missingCount: 1, notTheGame: true }
+  expect(startQuestions(one, 'shaders', 'D:\\Copy')[0]?.body).toMatch(/^appdata0\.rpf is not in D:\\Copy, /)
 })
 
 test('a drive without the room is told with what is free and what it takes', () => {

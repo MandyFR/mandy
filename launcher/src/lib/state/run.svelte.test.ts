@@ -8,7 +8,10 @@ import type { Notify, StoreNotice } from './notify'
 import CrashNotice from '../../pages/play/CrashNotice.svelte'
 import { RunStore } from './run.svelte'
 
-const CONFIG = { language: 'en', paths: { leonidaExe: 'C:\\Mandy\\bin\\leonida.exe' } } as unknown as Config
+const CONFIG = {
+  language: 'en',
+  paths: { gameDir: 'D:\\Copy', leonidaExe: 'C:\\Mandy\\bin\\leonida.exe' },
+} as unknown as Config
 
 function status(patch: Partial<ProcessStatus>): ProcessStatus {
   return {
@@ -36,6 +39,7 @@ function setup(
     usesPackage?: (id: string) => boolean
     withdraw?: (key: string) => void
     openSetup?: () => void
+    chooseGame?: () => Promise<boolean>
   } = {},
 ) {
   const statusHandlers: ((s: ProcessStatus) => void)[] = []
@@ -71,6 +75,7 @@ function setup(
     usesPackage: over.usesPackage,
     withdraw: over.withdraw,
     openSetup: over.openSetup,
+    chooseGame: over.chooseGame,
     onEnded,
   })
   return {
@@ -774,17 +779,48 @@ describe('a shader preparation that left the pipeline list unmade', () => {
 })
 
 describe('a question before a start', () => {
-  const CLEAR: StartCheck = { missing: [], missingCount: 0, room: null, memory: null, gone: [] }
+  const CLEAR: StartCheck = {
+    missing: [],
+    missingCount: 0,
+    archives: 79,
+    notTheGame: false,
+    room: null,
+    memory: null,
+    gone: [],
+  }
   const LACKS: StartCheck = { ...CLEAR, missing: ['audio.rpf'], missingCount: 1 }
 
-  function asking(check: () => Promise<StartCheck>) {
+  function asking(check: () => Promise<StartCheck>, chooseGame?: () => Promise<boolean>) {
     const notices: StoreNotice[] = []
     const withdraw = vi.fn()
     const openSetup = vi.fn()
     const notify = (notice: StoreNotice) => void notices.push(notice)
-    const s = inRoot(() => setup({ startCheck: check, notify, withdraw, openSetup }))
+    const s = inRoot(() => setup({ startCheck: check, notify, withdraw, openSetup, chooseGame }))
     return { ...s, notices, withdraw, openSetup }
   }
+
+  test('a folder without the game starts nothing until another one is picked', async () => {
+    const none: StartCheck = { ...LACKS, missingCount: 79, notTheGame: true }
+    const answers = [none, none, CLEAR]
+    const picks = [false, true]
+    const chooseGame = vi.fn(() => Promise.resolve(picks.shift() ?? false))
+    const s = asking(() => Promise.resolve(answers.shift() ?? CLEAR), chooseGame)
+    await s.store.play()
+    const [notice] = s.notices
+    expect(notice).toMatchObject({ tone: 'error', title: 'This is not the whole game', key: 'run.start_question' })
+    expect(notice?.actions?.map((a) => a.label)).toEqual(['Choose folder'])
+    expect(s.store.state).toEqual({ kind: 'ready' })
+    // The picker closed without a folder: nothing changes.
+    notice?.actions?.[0]?.onclick()
+    await vi.waitFor(() => expect(chooseGame).toHaveBeenCalledTimes(1))
+    expect(answers).toHaveLength(2)
+    // PLAY again says it again, then the right folder is picked: the game starts from there.
+    await s.store.play()
+    expect(s.notices).toHaveLength(2)
+    expect(s.startProcess).not.toHaveBeenCalled()
+    s.notices[1]?.actions?.[0]?.onclick()
+    await vi.waitFor(() => expect(s.startProcess).toHaveBeenCalledWith(CONFIG, 'play', false))
+  })
 
   describe('about the memory', () => {
     const GB = 1024 ** 3

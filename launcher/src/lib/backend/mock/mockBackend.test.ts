@@ -150,6 +150,7 @@ describe('mock backend', () => {
         'card-compiler',
         'card-refused',
         'files-missing',
+        'no-game',
         'sites-silent',
         'zip-unknown',
         'zip-another',

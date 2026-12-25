@@ -96,6 +96,27 @@ pub fn manifest() -> &'static [ManifestFile] {
     FILES.get_or_init(|| parse_manifest(MANIFEST).expect("the embedded manifest is valid"))
 }
 
+/// A file that is the game's own content; the others of the package are the console's.
+pub fn is_archive(name: &str) -> bool {
+    name.ends_with(".rpf") || name.ends_with(".ttpf")
+}
+
+/// How many of them the package has.
+pub fn archives() -> usize {
+    manifest().iter().filter(|file| is_archive(&file.name)).count()
+}
+
+/// The archives that are not in the folder.
+pub fn missing_archives(problems: &[FileProblem]) -> impl Iterator<Item = &str> {
+    problems.iter().filter(|file| file.kind == "missing" && is_archive(&file.name)).map(|file| file.name.as_str())
+}
+
+/// Whether a folder with these problems holds no game to start: `appdata0.rpf`, the first archive the game opens, is not
+/// there, or most of the archives are not (the exe copied alone, a copy that has just begun).
+pub fn not_the_game(problems: &[FileProblem]) -> bool {
+    missing_archives(problems).any(|name| name == "appdata0.rpf") || missing_archives(problems).count() * 2 > archives()
+}
+
 fn path_of(game_dir: &Path, name: &str) -> PathBuf {
     name.split('/').fold(game_dir.to_owned(), |path, part| path.join(part))
 }
@@ -170,12 +191,21 @@ pub fn size_summary(game_dir: &Path, advanced: &str) -> (String, Vec<FileProblem
 }
 
 /// PLAY's note on the game files: the summary line, and when a file is missing or has another size, the files
-/// named. It never stops the start: the same game works under other packagings whose files differ, so a size that
-/// differs is told, in the launcher's log and Copy my info, not refused.
+/// named. The same game works under other packagings whose files differ, so a size that differs, or a few files that are
+/// not there, are told, in the launcher's log and Copy my info, and the start goes on. A folder without the game in it is
+/// refused ([`not_the_game`]): the shaders would be prepared for a minute, and the game then stop on its first archive.
 pub fn play_gate(game_dir: &Path, advanced: &str) -> Result<String> {
     let (note, problems) = size_summary(game_dir, advanced);
     if problems.is_empty() {
         return Ok(note);
+    }
+    if not_the_game(&problems) {
+        bail!(
+            "{} of the game's {} data files are not in {}: choose the folder with the whole game in Settings → Game & Paths",
+            missing_archives(&problems).count(),
+            archives(),
+            game_dir.display()
+        );
     }
     let mut lines = vec![format!(
         "{note}; starting anyway. If the game stops while loading, copy the whole game again from your own Xbox:"
@@ -813,8 +843,13 @@ mod tests {
 
     #[test]
     fn play_starts_with_the_files_named() {
+        // Every file is there, each of another size: another packaging of the same game.
         let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join(GAME_EXE), b"x").unwrap();
+        for file in manifest() {
+            let path = path_of(dir.path(), &file.name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"xyz").unwrap();
+        }
         let note = play_gate(dir.path(), "").unwrap();
         assert!(note.contains("109 of 109 missing or of another size; starting anyway"), "{note}");
         assert!(note.contains("  and 99 more"), "{note}");

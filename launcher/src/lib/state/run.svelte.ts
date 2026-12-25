@@ -27,6 +27,8 @@ export interface RunDeps {
   beforeStart: () => Promise<void>
   /** What to ask the player before a start; a check that fails holds no start back. */
   startCheck?: () => Promise<StartCheck>
+  /** The player picks the game's folder: true once another one is taken. */
+  chooseGame?: () => Promise<boolean>
   /** Goes to PC SETUP, for a question whose remedy is there. */
   openSetup?: () => void
   /** Whether this card uses the runtime package with this id. */
@@ -205,7 +207,7 @@ export class RunStore {
     this.#deps.notify(goneNotice(files, folder))
   }
 
-  /** Asks it in a notice: its last button starts all the same. */
+  /** Asks it in a notice: its last button starts all the same, or from the folder picked where there was no game. */
   #ask(question: StartQuestion, kind: 'play' | 'shaders'): void {
     const go = (): void => {
       this.#accepted.push(question.about)
@@ -215,6 +217,19 @@ export class RunStore {
     const toSetup = (): void => {
       this.#deps.withdraw?.(QUESTION)
       this.#deps.openSetup?.()
+    }
+    if (question.stop) {
+      const choose = async (): Promise<void> => {
+        if (await this.#deps.chooseGame?.()) await (kind === 'play' ? this.play() : this.prepare())
+      }
+      this.#deps.notify({
+        tone: 'error',
+        title: question.title,
+        body: question.body,
+        key: QUESTION,
+        actions: [{ label: t('firstrun.folder.choose'), onclick: () => void choose() }],
+      })
+      return
     }
     const remedy = question.setup ? [{ label: t('start.open_setup', { page: t('nav.setup') }), onclick: toSetup }] : []
     this.#deps.notify({
@@ -265,7 +280,7 @@ export class RunStore {
       }
       if (check) {
         // The first question the player did not answer yet.
-        const question = startQuestions(check, kind).find(
+        const question = startQuestions(check, kind, this.#deps.config().paths.gameDir).find(
           ({ about, forGood }) => !this.#accepted.includes(about) && !(forGood && acceptedForGood(about)),
         )
         if (question) {

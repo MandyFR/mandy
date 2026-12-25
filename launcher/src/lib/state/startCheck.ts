@@ -6,12 +6,14 @@ import type { StoreNotice } from './notify'
 
 const GB = 1024 ** 3
 
-/** What the player is asked before a start, and says yes or nothing to. */
+/** What the player is asked before a start, and says yes or nothing to; or why there is none (`stop`). */
 export interface StartQuestion {
   /** What it is about: a yes holds for the same thing while the launcher is open. */
   about: string
   title: string
   body: string
+  /** There is nothing to start here: another folder is the only way on. */
+  stop?: true
   /** PC SETUP has the remedy: a button goes there. */
   setup?: true
   /** A yes holds for good, for as long as it is about the same thing (`acceptedForGood`). */
@@ -61,10 +63,19 @@ function memoryQuestion({ why, has, needed, drive }: Memory): StartQuestion {
  * The questions a check raises before a start of `kind`, in the order they are asked; none when the start is clear. The
  * memory is the game's: preparing the shaders alone takes a quarter of it.
  */
-export function startQuestions(check: StartCheck, kind: 'play' | 'shaders' = 'play'): StartQuestion[] {
+export function startQuestions(
+  check: StartCheck,
+  kind: 'play' | 'shaders' = 'play',
+  folder: string = '',
+): StartQuestion[] {
   const questions: StartQuestion[] = []
+  const names = check.missing.join(', ') + (check.missingCount > check.missing.length ? '…' : '')
+  if (check.notTheGame) {
+    const all = formatCount(check.archives)
+    const body = tn('start.no_game.body', check.missingCount, { names, all, folder })
+    return [{ about: 'game', title: t('start.no_game.title'), body, stop: true }]
+  }
   if (check.missingCount > 0) {
-    const names = check.missing.join(', ') + (check.missingCount > check.missing.length ? '…' : '')
     questions.push({
       about: `files ${check.missingCount} ${names}`,
       title: t('start.files.title'),

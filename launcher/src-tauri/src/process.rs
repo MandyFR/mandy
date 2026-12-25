@@ -1513,14 +1513,13 @@ impl Runner {
         let root = runtime_dir(&config.paths.leonida_exe)?;
         let mut first = prepare_command(&config, &root, kind)?;
         let diagnostic = diagnostic && kind == Kind::Play;
-        // PLAY checks the game folder against the manifest's sizes first (Mandy's LAUNCHER-FILE-CHECK) and only notes
-        // what differs: a folder that lacks a file may stop at the title's own breakpoint while loading, and the log
-        // then says why; a folder from another packaging, whose sizes differ, still starts.
-        let files_note = if kind == Kind::Play {
-            Some(crate::diagnostics::play_gate(&config.paths.game_dir, &config.launch.advanced)?)
-        } else {
-            None
-        };
+        // The game folder is checked against the manifest's sizes first (Mandy's LAUNCHER-FILE-CHECK): one without the
+        // game in it starts nothing, and PLAY notes what else differs. A folder that lacks a file may stop at the title's
+        // own breakpoint while loading, and the log then says why; one from another packaging, whose sizes differ, starts.
+        let files_note = (kind != Kind::Profile)
+            .then(|| crate::diagnostics::play_gate(&config.paths.game_dir, &config.launch.advanced))
+            .transpose()?
+            .filter(|_| kind == Kind::Play);
         if diagnostic {
             // Mandy's "Run in diagnostic mode": the whole crash tracing (device-removed data: on a device removal
             // the log names the command each list stopped at and the faulting address), over the advanced options.

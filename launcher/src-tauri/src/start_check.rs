@@ -25,6 +25,10 @@ pub struct StartCheck {
     /// The game's archives that are not in its folder: the first names, and how many there are.
     missing: Vec<String>,
     missing_count: usize,
+    /// How many archives the whole game has.
+    archives: usize,
+    /// So many are missing that there is no game to start (`diagnostics::not_the_game`): this is no question.
+    not_the_game: bool,
     /// The drive that has not the room for the preparation this start begins with.
     room: Option<Room>,
     /// What Windows lacks to give the game its memory.
@@ -44,10 +48,14 @@ pub struct Room {
 
 /// `state` says whether the start prepares the shaders first.
 pub fn check(config: &Config, state: PrepareState) -> StartCheck {
-    let missing = missing_archives(&config.paths.game_dir, &config.launch.advanced);
+    // Its other files are the console's own, and one of another size is another packaging's: those are only noted in the
+    // log (`diagnostics::play_gate`).
+    let (_, problems) = diagnostics::size_summary(&config.paths.game_dir, &config.launch.advanced);
     StartCheck {
-        missing_count: missing.len(),
-        missing: missing.into_iter().take(NAMED).collect(),
+        missing_count: diagnostics::missing_archives(&problems).count(),
+        missing: diagnostics::missing_archives(&problems).take(NAMED).map(str::to_owned).collect(),
+        archives: diagnostics::archives(),
+        not_the_game: diagnostics::not_the_game(&problems),
         room: short_of_room(&needs(config, state), selfinstall::free_bytes, size),
         memory: page_file::short(),
         gone: process::runtime_dir(&config.paths.leonida_exe)
@@ -122,14 +130,6 @@ fn size(dir: &Path) -> u64 {
         .sum()
 }
 
-/// The archives of the package that are not in the game's folder. Its other files are the console's own, and one of
-/// another size is another packaging's: those are only noted in the log (`diagnostics::play_gate`).
-fn missing_archives(game_dir: &Path, advanced: &str) -> Vec<String> {
-    let archive = |name: &str| name.ends_with(".rpf") || name.ends_with(".ttpf");
-    let (_, problems) = diagnostics::size_summary(game_dir, advanced);
-    problems.into_iter().filter(|file| file.kind == "missing" && archive(&file.name)).map(|file| file.name).collect()
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -153,6 +153,11 @@ mod tests {
         config.launch.advanced = advanced.to_owned();
         // (The memory of the PC the tests run on is not theirs to say.)
         StartCheck { memory: None, ..check(&config, PrepareState::Prepared) }
+    }
+
+    /// A check that finds nothing to say.
+    fn clear() -> StartCheck {
+        StartCheck { archives: diagnostics::archives(), ..StartCheck::default() }
     }
 
     const GB: u64 = 1 << 30;
@@ -221,19 +226,52 @@ mod tests {
     #[test]
     fn only_archives_that_are_not_there_are_asked_about() {
         let game = whole_game();
-        assert_eq!(of(game.path(), ""), StartCheck::default(), "every file has another size, none is missing");
+        assert_eq!(of(game.path(), ""), clear(), "every file has another size, none is missing");
         for name in ["gameos.xvd", "xbs_logo_44.png", "Update.alignmentchunk"] {
             fs::remove_file(game.path().join(name)).unwrap();
         }
-        assert_eq!(of(game.path(), ""), StartCheck::default());
+        assert_eq!(of(game.path(), ""), clear());
         for name in ["audio.rpf", "data/ttdb/ui/ttdb_ui.ttpf", "levels.rpf", "script.rpf"] {
             fs::remove_file(game.path().join(name)).unwrap();
         }
         let asked = of(game.path(), "");
         assert_eq!(asked.missing_count, 4);
         assert_eq!(asked.missing, ["audio.rpf", "data/ttdb/ui/ttdb_ui.ttpf", "levels.rpf"]);
-        assert_eq!(of(game.path(), "LEONIDA_SKIP_FILE_CHECK=1"), StartCheck::default());
+        assert!(!asked.not_the_game, "it is the player's to say");
+        assert_eq!(of(game.path(), "LEONIDA_SKIP_FILE_CHECK=1"), clear());
         // No game folder: the start itself says so.
-        assert_eq!(of(Path::new(""), ""), StartCheck::default());
+        assert_eq!(of(Path::new(""), ""), clear());
+    }
+
+    /// The exe alone, as a player had it (108 files of 109 missing: 78 s of shaders, then a crash), a copy that stopped
+    /// halfway, and the archive the game opens first.
+    #[test]
+    fn a_folder_without_the_game_in_it_starts_nothing() {
+        let alone = tempfile::tempdir().unwrap();
+        fs::write(alone.path().join(crate::config::GAME_EXE), b"1").unwrap();
+        let check = of(alone.path(), "");
+        assert!(check.not_the_game);
+        assert_eq!((check.missing_count, check.archives), (diagnostics::archives(), diagnostics::archives()));
+        let refused = diagnostics::play_gate(alone.path(), "").unwrap_err().to_string();
+        let all = diagnostics::archives();
+        assert!(refused.starts_with(&format!("{all} of the game's {all} data files are not in ")), "{refused}");
+        assert!(!of(alone.path(), "LEONIDA_SKIP_FILE_CHECK=1").not_the_game, "the player's own word");
+        assert!(diagnostics::play_gate(alone.path(), "LEONIDA_SKIP_FILE_CHECK=1").is_ok());
+
+        let game = whole_game();
+        fs::remove_file(game.path().join("appdata0.rpf")).unwrap();
+        let check = of(game.path(), "");
+        assert_eq!((check.missing_count, check.not_the_game), (1, true));
+
+        let game = whole_game();
+        let names: Vec<&str> = diagnostics::manifest()
+            .iter()
+            .map(|file| file.name.as_str())
+            .filter(|name| diagnostics::is_archive(name) && *name != "appdata0.rpf")
+            .collect();
+        for (gone, name) in names.iter().enumerate() {
+            fs::remove_file(game.path().join(name)).unwrap();
+            assert_eq!(of(game.path(), "").not_the_game, (gone + 1) * 2 > all, "{} of {all}", gone + 1);
+        }
     }
 }

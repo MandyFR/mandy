@@ -637,6 +637,10 @@ export interface StartCheck {
   /** The game's archives that are not in its folder: the first names, and how many there are. */
   missing: string[]
   missingCount: number
+  /** How many archives the whole game has. */
+  archives: number
+  /** So many are missing that there is no game to start: a refusal, not a question. */
+  notTheGame: boolean
   /** The drive without the room for the preparation this start begins with (bytes). */
   room: { drive: string; free: number; needed: number } | null
   /**
