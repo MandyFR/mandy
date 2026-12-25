@@ -1970,6 +1970,9 @@ impl Shader {
             self.m.skip_empty_edges();
         }
         // amd-only: end
+        if let Some(rounds) = super::by_hash::current_lowering().rounds {
+            self.m.tighten_loop_limits(super::lower::COMPUTE_LOOP_LIMIT, rounds);
+        }
         // Last of all that changes the code: a wait a later pass took for one too many would be
         // missing from one way again.
         if self.waves_wait_apart() && super::passes::even_waits() && self.m.even_waits() > 0 {

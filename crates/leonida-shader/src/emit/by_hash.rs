@@ -646,6 +646,47 @@ fn cube_arrays_on() -> bool {
 /// entries). `LEONIDA_ROOT_TABLES_PIXEL=0` leaves them all out.
 const ROOT_LISTS: &[u64] = include!("by_hash/root_lists.rs");
 
+/// Compute programs whose loops are left after fewer turns than the general limit (4,096, `lower::LOOP_LIMIT`), and after
+/// how many: only the loops not proved to end by themselves (`bitcode::opt`'s `bounded_loops`).
+///
+/// Fire on a burning car, thing or person: for every pixel of a tile the programs walk a list of fire volumes. The walk
+/// ends at record 0xFFFF, or once the pixel is as bright as it gets, and nothing else bounds it. A list without an end
+/// (its records not written yet, or noughts: record 0 names itself) is walked by every pixel up to the limit, each turn
+/// giving what the first gave.
+///
+/// Particles that begin on a model's surface: the programs take work from counters in group memory until every lane says
+/// that none is left, with a dozen group waits a turn.
+///
+/// Off unless `LEONIDA_FIRE_ROUNDS=1`: that these walks reach the limit was said of another port, and is not seen here yet
+/// (a diagnostics build with `LEONIDA_LOOP_REPORT=1` names the program and the loop that does). A tile with more fires
+/// than this would lose the last ones.
+// Adapted: see docs/credits.md.
+const ROUNDS: &[(u64, u32)] = &[
+    (0x2e92_491c_2ae5_472b, 64),
+    (0xda90_3250_b26c_2b55, 64),
+    (0xe5ac_0f57_2b96_838e, 64),
+    (0xe906_7a02_d77c_7de4, 64),
+    (0xe99d_19aa_c5b0_bcb4, 64),
+    (0xf8b9_b39e_20d5_9780, 64),
+    (0xff8f_e948_b132_510f, 64),
+    (0x18d9_57e6_2926_ed3e, 256),
+    (0x407e_ca66_9212_d400, 256),
+    (0x57f1_b81d_e55c_2842, 256),
+    (0x5e3d_d99e_0f06_7aee, 256),
+    (0x9fe7_1156_6bec_0d0a, 256),
+    (0xae0d_eeaf_e219_c15c, 256),
+];
+
+/// `LEONIDA_FIRE_ROUNDS`: off unless `1`. Only the keys of the programs of [`ROUNDS`] depend on it.
+fn fire_rounds() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LEONIDA_FIRE_ROUNDS").is_ok_and(|v| v.trim() == "1"))
+}
+
+fn rounds_of(h: u64, on: bool) -> Option<u32> {
+    ROUNDS.iter().find(|r| on && r.0 == h).map(|r| r.1)
+}
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -685,6 +726,8 @@ pub(super) struct Lowering {
     pub ray_checked: Option<RayChecked>,
     /// [`ROOT_LISTS`].
     pub root_lists: bool,
+    /// [`ROUNDS`].
+    pub rounds: Option<u32>,
     /// The program's hash and the ray-tracing diagnostics switched on for it
     /// (`sites::rt_diagnostics`): only where one is on and its sites give the corners
     /// (`sites::gives_corners`).
@@ -731,6 +774,7 @@ fn lowering_of(h: u64) -> Lowering {
         decal_guarded_reciprocals: DECAL_GUARDED_RECIPROCALS.iter().find(|e| e.0 == h).map_or(&[], |e| e.1),
         ray_checked: RAY_CHECKED_TAPS.iter().find(|e| e.0 == h).map(|e| e.1),
         root_lists: ROOT_LISTS.contains(&h) && super::shader::root_tables_pixel(),
+        rounds: rounds_of(h, fire_rounds()),
         rt_diagnostics: rt_diagnostics_of(h, super::sites::rt_diagnostics()),
     }
 }
@@ -762,6 +806,7 @@ thread_local! {
             decal_guarded_reciprocals: &[],
             ray_checked: None,
             root_lists: false,
+            rounds: None,
             rt_diagnostics: None,
         }) };
 }
@@ -1092,7 +1137,7 @@ fn rules_digest_with_scoped(
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
             rounded_points, bounded_scalar_reads, cube_arrays, uint_buffer, shadow_atlas, submerged_volume_columns,
-            decal_finite_math, decal_guarded_reciprocals, ray_checked, root_lists,
+            decal_finite_math, decal_guarded_reciprocals, ray_checked, root_lists, rounds,
             // keyed by `rt_diagnostics_keyed`, only where on
             rt_diagnostics: _,
         } = l;
@@ -1153,6 +1198,10 @@ fn rules_digest_with_scoped(
         }
         if root_lists {
             f.u64(25);
+        }
+        if let Some(rounds) = rounds {
+            f.u64(27);
+            f.u32(rounds);
         }
         any = true;
     }
@@ -1868,6 +1917,26 @@ mod tests {
             assert!(!forms[..k].contains(form), "form {k} has another's key");
         }
         assert!(CUBE_ARRAYS.iter().all(|h| !ROOT_LISTS.contains(h)), "no program is in both today");
+    }
+
+    /// The fire's and the particles' programs, no other, have loops of fewer turns, only where asked for, and a key that
+    /// says so.
+    #[test]
+    fn the_rounds_are_the_fires_and_the_particles_where_asked_for() {
+        assert_eq!(ROUNDS.iter().filter(|r| r.1 == 64).count(), 7);
+        assert_eq!(ROUNDS.len(), 13);
+        for &(h, rounds) in ROUNDS {
+            assert_eq!((rounds_of(h, true), rounds_of(h, false)), (Some(rounds), None), "{h:016x}");
+        }
+        assert_eq!(rounds_of(0x2e92_491c_2ae5_472a, true), None);
+        let of = |rounds| {
+            LOWERING_TEST.set(Some(Lowering { rounds, ..Lowering::default() }));
+            let digest = rules_digest(1, None, Rules::default(), false, None);
+            LOWERING_TEST.set(None);
+            digest
+        };
+        let keys = [of(None), of(Some(64)), of(Some(256))];
+        assert!(keys[0] != keys[1] && keys[1] != keys[2] && keys[0] != keys[2]);
     }
 
     /// The far lamps' six programs, and no other, sample a cube array.

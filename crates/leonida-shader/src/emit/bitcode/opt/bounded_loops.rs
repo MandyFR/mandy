@@ -1430,6 +1430,24 @@ impl Module {
         best
     }
 
+    /// The iteration limit `to` in place of `from`, in the loops that still have one: those not proved to end sooner
+    /// ([`Self::strip_bounded_loop_guards`], which goes first). How many. A loop that ends before `to` by itself computes
+    /// what it did: nothing but the number its count is compared with changes.
+    pub(crate) fn tighten_loop_limits(&mut self, from: u32, to: u32) -> usize {
+        let limit = self.i32(to);
+        let from = Some((32, u64::from(from)));
+        let mut done = 0;
+        for id in self.loop_limit_guards.clone() {
+            let Op::Cmp(p, a, b) = self.insts[id as usize].op else { continue };
+            let [a2, b2] = [a, b].map(|v| if self.int_k(v) == from { limit } else { v });
+            if (a2, b2) != (a, b) {
+                self.insts[id as usize].op = Op::Cmp(p, a2, b2);
+                done += 1;
+            }
+        }
+        done
+    }
+
     /// Removes synthetic per-loop `Tag::Counter` guards (`LOOP_LIMIT`) from single-latch natural
     /// loops whose real exit condition provably takes strictly fewer back edges than `limit`.
     /// Subsequent `run_opt_fixpoint` + `drop_dead` removes the dead counter phi/add/cmp/abort.

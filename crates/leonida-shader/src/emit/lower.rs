@@ -1386,6 +1386,9 @@ struct Span {
 // shortcut: a genuine loop of more iterations than this is cut short too.
 pub(super) const LOOP_LIMIT: u32 = 1 << 20;
 
+/// What stands for it in a compute program (`Lower::iteration_limit`).
+pub(super) const COMPUTE_LOOP_LIMIT: u32 = 1 << 12;
+
 /// Lane masks read as numbers (`s_bcnt1`, `s_ff1`, `v_mbcnt`, scalar
 /// compares, bit tests) are ballots of the lanes' booleans, taken where the
 /// mask is written: structurisation's `active` masks hold only lanes that
@@ -18840,7 +18843,10 @@ impl<'a> Lower<'a> {
         let limit = match super::loop_limit() {
             LOOP_LIMIT if self.s.pixel => 1 << 7,
             LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
-            LOOP_LIMIT => 1 << 12,
+            // (The report says at which limit a loop is left, before any is taken for proved: the fewer turns of
+            // `by_hash::ROUNDS` go in here then, and into what is left at the end otherwise.)
+            LOOP_LIMIT if super::loop_report() => super::by_hash::current_lowering().rounds.unwrap_or(COMPUTE_LOOP_LIMIT),
+            LOOP_LIMIT => COMPUTE_LOOP_LIMIT,
             named => named,
         };
         self.s.m.i32(limit)
