@@ -110,6 +110,11 @@
 
 // Two-query facing walk: Adapted from another port (GPL-3.0-or-later; docs/credits.md).
 #include "view_heap_layout.hlsli"
+// The atomics of the title's typed buffers, typed ones on an Intel card.
+#ifndef LEONIDA_RAW_ATOMICS
+#define LEONIDA_RAW_ATOMICS 1
+#endif
+#include "heap_atomics.hlsli"
 
 #include "facing_walk.hlsli"
 
@@ -3752,7 +3757,7 @@ void comp_main()
                         uint _4371 = _4323 * 4u;
                         uint _4372 = _4371 + _4370;
                         uint _4378;
-                        heap_RWByteAddressBuffer(min(_4359, NULL_SLOT)).InterlockedAdd((min(((_4372 < _4370) ? _4371 : _4372), 2147483584u) >> 2u) * 4 + 0, 1u, _4378);
+                        HEAP_ATOMICS(heap_RWByteAddressBuffer, min(_4359, NULL_SLOT)).InterlockedAdd((min(((_4372 < _4370) ? _4371 : _4372), 2147483584u) >> 2u) * 4 + 0, 1u, _4378);
                     }
                     _66[(countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u) >> 2u] = 4294967295u;
                     bool _4418 = (((((!(isnan(_476) || isnan(_476))) && (!(isnan(_478) || isnan(_478)))) && (!(isnan(_481) || isnan(_481)))) && (!(isnan(_759) || isnan(_759)))) && (!(isnan(_769) || isnan(_769)))) && (!(isnan(_726) || isnan(_726)));
@@ -3995,7 +4000,7 @@ void comp_main()
                             uint _4969 = _338 * 4u;
                             uint _4970 = _4969 + _4968;
                             uint _4976;
-                            heap_RWByteAddressBuffer(min(_4958, NULL_SLOT)).InterlockedAdd((min(((_4970 < _4968) ? _4969 : _4970), 2147483584u) >> 2u) * 4 + 0, 1u, _4976);
+                            HEAP_ATOMICS(heap_RWByteAddressBuffer, min(_4958, NULL_SLOT)).InterlockedAdd((min(((_4970 < _4968) ? _4969 : _4970), 2147483584u) >> 2u) * 4 + 0, 1u, _4976);
                             _4977 = _4948;
                         }
                         else
@@ -4028,7 +4033,7 @@ void comp_main()
                         uint _5076 = _338 * 4u;
                         uint _5077 = _5076 + _5075;
                         uint _5083;
-                        heap_RWByteAddressBuffer(min(_5065, NULL_SLOT)).InterlockedAdd((min(((_5077 < _5075) ? _5076 : _5077), 2147483584u) >> 2u) * 4 + 0, _5041, _5083);
+                        HEAP_ATOMICS(heap_RWByteAddressBuffer, min(_5065, NULL_SLOT)).InterlockedAdd((min(((_5077 < _5075) ? _5076 : _5077), 2147483584u) >> 2u) * 4 + 0, _5041, _5083);
                     }
                     uint _5088 = asuint(asfloat(table_lists.Load<uint>((_113 >> 2u) * 4 + 0)));
                     uint _5089 = min(_5088, NULL_SLOT);

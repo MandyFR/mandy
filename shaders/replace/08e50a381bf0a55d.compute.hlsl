@@ -85,6 +85,11 @@
 
 // Two-query facing walk: Adapted from another port (GPL-3.0-or-later; docs/credits.md).
 #include "view_heap_layout.hlsli"
+// The atomics of the title's typed buffers, typed ones on an Intel card.
+#ifndef LEONIDA_RAW_ATOMICS
+#define LEONIDA_RAW_ATOMICS 1
+#endif
+#include "heap_atomics.hlsli"
 
 #include "facing_walk.hlsli"
 
@@ -6084,7 +6089,7 @@ void comp_main()
                     uint _18532 = asuint(asfloat(view_shifts.Load<uint>((min((min(_18524, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
                     uint _18533 = _18519 + _18532;
                     uint _18541;
-                    heap_RWByteAddressBuffer(min(_18524, NULL_SLOT)).InterlockedAdd((min(((_18533 < _18532) ? _18519 : _18533), 2147483584u) >> 2u) * 4 + 0, countbits(matching_lanes), _18541);
+                    HEAP_ATOMICS(heap_RWByteAddressBuffer, min(_18524, NULL_SLOT)).InterlockedAdd((min(((_18533 < _18532) ? _18519 : _18533), 2147483584u) >> 2u) * 4 + 0, countbits(matching_lanes), _18541);
                 }
             }
             pending_bin = !matches;
@@ -6110,7 +6115,7 @@ void comp_main()
                     uint _18593 = asuint(asfloat(view_shifts.Load<uint>((min((min(_18585, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
                     uint _18594 = _18580 + _18593;
                     uint _18602;
-                    heap_RWByteAddressBuffer(min(_18585, NULL_SLOT)).InterlockedAdd((min(((_18594 < _18593) ? _18580 : _18594), 2147483584u) >> 2u) * 4 + 0, countbits(matching_lanes), _18602);
+                    HEAP_ATOMICS(heap_RWByteAddressBuffer, min(_18585, NULL_SLOT)).InterlockedAdd((min(((_18594 < _18593) ? _18580 : _18594), 2147483584u) >> 2u) * 4 + 0, countbits(matching_lanes), _18602);
                 }
             }
             pending_second_bin = !matches;

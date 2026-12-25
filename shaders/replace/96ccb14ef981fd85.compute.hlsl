@@ -28,6 +28,11 @@
 // console's layout breaks into blocks. The other replacements of the same atlas and its two translated writers
 // (e6ac855a4cddb16d and eb9a057a81d18c42, crates/leonida-shader/src/emit/by_hash/code.rs) take the same layout.
 #include "view_heap_layout.hlsli"
+// The atomics of the title's typed buffers, typed ones on an Intel card.
+#ifndef LEONIDA_RAW_ATOMICS
+#define LEONIDA_RAW_ATOMICS 1
+#endif
+#include "heap_atomics.hlsli"
 
 static uint _4259;
 static bool _24107;
@@ -7198,7 +7203,7 @@ void comp_main()
                     else
                     {
                         uint _22468;
-                        heap_uav_raw(min(asuint(asfloat(_54.Load<uint>((_22397 >> 2u) * 4 + 0))), NULL_SLOT)).InterlockedAdd(shifted(min(asuint(asfloat(_54.Load<uint>((_22397 >> 2u) * 4 + 0))), NULL_SLOT), (min(0u, 2147483584u) >> 2u) * 4 + 0), countbits(_22450), _22468);
+                        HEAP_ATOMICS(heap_uav_raw, min(asuint(asfloat(_54.Load<uint>((_22397 >> 2u) * 4 + 0))), NULL_SLOT)).InterlockedAdd(shifted(min(asuint(asfloat(_54.Load<uint>((_22397 >> 2u) * 4 + 0))), NULL_SLOT), (min(0u, 2147483584u) >> 2u) * 4 + 0), countbits(_22450), _22468);
                         _24222 = _22468;
                     }
                     _22469 = _24222;
@@ -7220,7 +7225,7 @@ void comp_main()
                     if (!_22487)
                     {
                         uint _22498;
-                        heap_uav_raw(min(asuint(asfloat(_54.Load<uint>((_22397 >> 2u) * 4 + 0))), NULL_SLOT)).InterlockedMax(shifted(min(asuint(asfloat(_54.Load<uint>((_22397 >> 2u) * 4 + 0))), NULL_SLOT), (min(4u, 2147483584u) >> 2u) * 4 + 0), _22482, _22498);
+                        HEAP_ATOMICS(heap_uav_raw, min(asuint(asfloat(_54.Load<uint>((_22397 >> 2u) * 4 + 0))), NULL_SLOT)).InterlockedMax(shifted(min(asuint(asfloat(_54.Load<uint>((_22397 >> 2u) * 4 + 0))), NULL_SLOT), (min(4u, 2147483584u) >> 2u) * 4 + 0), _22482, _22498);
                     }
                     bool _22500 = _22333 ? (!_22423) : true;
                     if (!(_15594 ? (_22317 ? (_22319 || _22500) : _22500) : true))
@@ -7245,7 +7250,7 @@ void comp_main()
                             else
                             {
                                 uint _22534;
-                                heap_uav_raw(min(asuint(asfloat(_54.Load<uint>((_22397 >> 2u) * 4 + 0))), NULL_SLOT)).InterlockedAdd(shifted(min(asuint(asfloat(_54.Load<uint>((_22397 >> 2u) * 4 + 0))), NULL_SLOT), (_453 >> 2u) * 4 + 0), countbits(_22518), _22534);
+                                HEAP_ATOMICS(heap_uav_raw, min(asuint(asfloat(_54.Load<uint>((_22397 >> 2u) * 4 + 0))), NULL_SLOT)).InterlockedAdd(shifted(min(asuint(asfloat(_54.Load<uint>((_22397 >> 2u) * 4 + 0))), NULL_SLOT), (_453 >> 2u) * 4 + 0), countbits(_22518), _22534);
                                 _24221 = _22534;
                             }
                             _22535 = _24221;
