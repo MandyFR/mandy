@@ -3374,6 +3374,11 @@ mod gpu {
     /// the group's id in s5, `lds_granules` of 512 bytes of group memory, a raw view from the
     /// table at user data 4) lowered once, and validated where `dxil.dll` is.
     fn pp_shader(w: &[u32], lds_granules: u32) -> HostShader {
+        shader_of_groups(w, lds_granules, PP_THREADS)
+    }
+
+    /// [`pp_shader`] in groups of `threads`.
+    fn shader_of_groups(w: &[u32], lds_granules: u32, threads: u32) -> HostShader {
         let native = NativeProgram {
             stage: HwStage::Cs,
             wave64: true,
@@ -3409,7 +3414,7 @@ mod gpu {
             io: StageIo::Cs(ComputeIo {
                 // 5 user SGPRs (s0..s4), the group's id in s5, LDS granules
                 rsrc2: 5 << 1 | 1 << 7 | lds_granules << 15,
-                threads: [PP_THREADS, 1, 1],
+                threads: [threads, 1, 1],
             }),
             code: w.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
@@ -3809,6 +3814,149 @@ mod gpu {
             eprintln!("two banks {pingpong}: wrong of {} dwords a run without the waits: {:?}", want.len(), wrong(&apart));
             assert_eq!(wrong(&even), [0; RUNS as usize], "two banks {pingpong}: with them");
         }
+    }
+
+    /// `s_waitcnt_vscnt null, 0`: the wave's stores have landed.
+    const STORES_DONE: u32 = 0xBBFD_0000;
+    const S_NOP: u32 = 0xBF80_0000;
+
+    const fn vop2_of(op: u32, d: u32, a: u32, b: u32) -> u32 {
+        op << 25 | d << 17 | b << 9 | a
+    }
+
+    /// `buffer_load_dword` (`store` false) or `buffer_store_dword` of `data` at the byte `at` holds,
+    /// through the raw view in s[8:11].
+    const fn buffer_dword(store: bool, data: u32, at: u32) -> [u32; 2] {
+        let op = if store { 0x1C } else { 0x0C };
+        [0x38 << 26 | op << 18 | 1 << 12, 0x80 << 24 | (8 >> 2) << 16 | data << 8 | at]
+    }
+
+    /// The start of a program in groups of one console wave with 128 dwords each: thread `t` of group
+    /// `g` has `x = 1000 g + t` in v4, `4 t` in v1 and the byte its group's dwords begin at in s13.
+    fn one_wave_start() -> Vec<u32> {
+        const S_MOV: u32 = 0xBE80_0300;
+        let mut w = vec![S_MOV | 7 << 16 | 5, S_MOV | 5 << 16 | 128]; // s7 = the group, s5 = 0
+        w.extend_from_slice(&s_load_dwordx4(8, 4));
+        w.extend([0x8000_0000 | 0x026 << 23 | 12 << 16 | 255 << 8 | 7, 1000]); // s_mul_i32 s12, s7, 1000
+        w.push(vop2_of(0x025, 4, 12, 0)); // v_add_nc_u32 v4, s12, v0
+        w.push(0x8000_0000 | 0x01e << 23 | 13 << 16 | (128 + 9) << 8 | 7); // s_lshl_b32 s13, s7, 9
+        w.push(vop2_of(0x01a, 1, 130, 0)); // v_lshlrev_b32 v1, 2, v0
+        w
+    }
+
+    /// Each thread stores `x`, has what stands `between`, and reads the `x` of the thread 32 on: of
+    /// the other half of the wave. It stores the two added up 64 dwords on.
+    fn half_reads_half_cs(between: u32) -> HostShader {
+        let mut w = one_wave_start();
+        w.push(vop2_of(0x025, 7, 13, 1)); // v_add_nc_u32 v7, s13, v1
+        w.extend(buffer_dword(true, 4, 7));
+        w.push(between);
+        w.extend([vop2_of(0x01d, 2, 255, 7), 128]); // v_xor_b32 v2, 128, v7
+        w.extend(buffer_dword(false, 5, 2));
+        w.push(vop2_of(0x025, 6, 256 + 5, 4)); // v_add_nc_u32 v6, v5, v4
+        w.extend([vop2_of(0x025, 7, 255, 7), 256]); // v_add_nc_u32 v7, 256, v7
+        w.extend(buffer_dword(true, 6, 7));
+        w.push(S_ENDPGM);
+        shader_of_groups(&w, 0, 64)
+    }
+
+    /// Thread `t` reads dword `t / 16` of its group, which nothing has written; then threads 0 to 3
+    /// put 7 in those four, as the console's wave does once all its lanes have read (`between` stands
+    /// there); and each stores what it read, 64 dwords on. Gives the byte offset of what follows
+    /// `between` too.
+    fn half_replaces_what_half_reads_cs(between: u32) -> (HostShader, usize) {
+        let mut w = one_wave_start();
+        w.push(vop2_of(0x016, 2, 128 + 4, 0)); // v_lshrrev_b32 v2, 4, v0
+        w.push(vop2_of(0x01a, 2, 130, 2)); // v_lshlrev_b32 v2, 2, v2
+        w.push(vop2_of(0x025, 2, 13, 2)); // v_add_nc_u32 v2, s13, v2
+        w.extend(buffer_dword(false, 5, 2));
+        w.push(between);
+        let behind = 4 * w.len();
+        w.push(vop2_of(0x025, 7, 13, 1)); // v_add_nc_u32 v7, s13, v1
+        w.push(0x7E00_0000 | 6 << 17 | 0x01 << 9 | (128 + 7)); // v_mov_b32 v6, 7
+        w.push(0x7C00_0000 | 0x0d4 << 17 | (128 + 4)); // v_cmpx_gt_u32 exec, 4, v0
+        w.extend(buffer_dword(true, 6, 7));
+        w.push(0xBE80_0400 | 126 << 16 | 193); // s_mov_b64 exec, -1
+        w.extend([vop2_of(0x025, 7, 255, 7), 256]); // v_add_nc_u32 v7, 256, v7
+        w.extend(buffer_dword(true, 5, 7));
+        w.push(S_ENDPGM);
+        (shader_of_groups(&w, 0, 64), behind)
+    }
+
+    /// Runs `without` and `with` on the hardware adapter, 512 groups 8 times over: every dword
+    /// `wanted(group, dword)` names is as it says with `with`; how many are not without is the card's
+    /// affair, and only printed.
+    fn halves_agree(what: &str, without: &HostShader, with: &HostShader, wanted: impl Fn(u32, u32) -> Option<u32>) {
+        const GROUPS: u32 = 512;
+        const RUNS: u32 = 8;
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let host = match device(false) {
+            Ok(host) => host,
+            Err(e) => {
+                eprintln!("no SM 6.6 hardware device ({e}); the runs skipped, the translations checked");
+                return;
+            }
+        };
+        let wrong = |shader: &HostShader| {
+            let runs = run_groups(&host, shader, GROUPS, RUNS).expect("the dispatches");
+            let count = |run: &Vec<u32>| {
+                let dwords = run.iter().enumerate().map(|(n, &got)| (n as u32 / PP_THREADS, n as u32 % PP_THREADS, got));
+                dwords.filter(|&(g, n, got)| wanted(g, n).is_some_and(|want| want != got)).count()
+            };
+            runs.iter().map(count).collect::<Vec<_>>()
+        };
+        eprintln!("{what}: wrong dwords a run, of {}, without: {:?}", GROUPS * PP_THREADS, wrong(without));
+        assert_eq!(wrong(with), [0; RUNS as usize], "{what}: with it");
+    }
+
+    /// `LEONIDA_STORE_WAITS`: where a group is one console wave, the wait for its stores stands without
+    /// the group's barrier the console's compiler took out. It is translated as that barrier, and one
+    /// half of the wave then reads what the other stored.
+    #[test]
+    fn a_wait_for_stores_alone_is_the_groups_barrier_it_stood_beside() {
+        let made = |on, between| {
+            let build = || crate::emit::passes::with_store_waits(on, || half_reads_half_cs(between));
+            lowered_with(false, None, build).0
+        };
+        let (nothing, barrier) = (made(true, S_NOP), made(true, S_BARRIER));
+        assert_eq!(made(false, STORES_DONE).dxil, nothing.dxil, "off: the wait is dropped");
+        assert_eq!(made(true, STORES_DONE).dxil, barrier.dxil);
+        assert_ne!(barrier.dxil, nothing.dxil);
+        halves_agree("a wait for stores", &nothing, &made(true, STORES_DONE), |g, n| {
+            let x = |t: u32| 1000 * g + t;
+            Some(if n < 64 { x(n) } else { x(n - 64) + x((n - 64) ^ 32) })
+        });
+    }
+
+    /// `LEONIDA_HALVES_MEET` (`by_hash::HALVES_MEET`): in a listed program the halves of the wave meet
+    /// ahead of the instruction at the listed offset, as a barrier there makes them: neither replaces
+    /// what the other has yet to read.
+    #[test]
+    fn the_halves_of_a_wave_meet_where_a_program_is_listed_to() {
+        use super::super::by_hash::{Lowering, enter_lowering};
+        let made = |halves_meet, between| {
+            let build = || {
+                let _listed = enter_lowering(Lowering { halves_meet, ..Lowering::default() });
+                half_replaces_what_half_reads_cs(between)
+            };
+            let mut behind = 0;
+            let shader = lowered_with(false, None, || {
+                let (shader, at) = build();
+                behind = at;
+                shader
+            });
+            (shader.0, behind)
+        };
+        let (nothing, behind) = made(&[], S_NOP);
+        let there: &'static [usize] = Vec::leak(vec![behind]);
+        let meet = made(there, S_NOP).0;
+        assert_eq!(meet.dxil, made(&[], S_BARRIER).0.dxil);
+        assert_ne!(meet.dxil, nothing.dxil);
+        halves_agree("a value replaced", &nothing, &meet, |_, n| match n {
+            0..4 => Some(7),
+            64.. => Some(0xA5A5_A5A5),
+            _ => None,
+        });
     }
 
     // `LEONIDA_CONSTANTS_CBV` bit 8 (`CBV_RAW_GROUPS`): adjacent one-dword raw loads read as one.
@@ -4434,6 +4582,23 @@ mod image_rule_tests {
         assert_eq!((barriers(true, 8), barriers(false, 8)), (3, 0), "a part of one");
         assert_eq!(barriers(true, 64), barriers(false, 64), "two host waves, which meet");
         assert!(barriers(true, 64) > 0);
+    }
+
+    /// `LEONIDA_HALVES_MEET` (`by_hash::GROUP_FENCES`): a listed program fences each access to its
+    /// group's memory where a console wave is one host wave, on any card.
+    #[test]
+    fn a_listed_program_fences_its_groups_memory_on_every_card() {
+        // ds_write_b32 v1, v2; ds_read_b32 v4, v1
+        let mut w = vec![vop1(0x01, 1, int(0)), vop1(0x01, 2, v(0))];
+        w.extend(ds(13, 1, 2, 0, 0, 0));
+        w.extend(ds(54, 1, 0, 4, 0, 0));
+        w.extend(mubuf_store_raw(4, 3, 0));
+        let barriers = |group_fence, threads| {
+            let (_, ops) = lower_cs_wave64_threads(&w, 64, [threads, 1, 1], Lowering { group_fence, ..Lowering::default() });
+            ops.iter().filter(|o| *o == "barrier").count()
+        };
+        assert_eq!((barriers(true, 32), barriers(false, 32)), (2, 0), "one host wave");
+        assert_eq!(barriers(true, 64), barriers(false, 64), "two host waves, which meet");
     }
 
     /// With its tables in the root, a program reads the word of an entry at a fixed place through
