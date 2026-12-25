@@ -14,6 +14,7 @@ static STAGED_MEMO_MISSES: AtomicU64 = AtomicU64::new(0);
 /// Answers the memo gave and did not, a frame, with the logged report
 /// (counted in diagnostics builds only).
 pub(crate) fn line(frames: f64) {
+    crate::list::rooms::line(frames);
     let hits = STAGED_MEMO_HITS.swap(0, Ordering::Relaxed);
     let misses = STAGED_MEMO_MISSES.swap(0, Ordering::Relaxed);
     if frames > 0.0 && hits + misses != 0 {

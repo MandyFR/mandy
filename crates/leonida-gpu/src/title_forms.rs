@@ -6,4 +6,9 @@
 const TITLE_FORMS: &[(&str, &str)] = &[
     // The resolves of the indirect light over time: a pixel's neighbours where its history is short.
     ("LEONIDA_STEADY_AMBIENT", "title-ambient"),
+    // The atomics of the title's typed buffers as raw ones, which an Intel card loses: its build has typed ones
+    // (`heap_atomics.hlsli`). The card says which is taken, with `LEONIDA_TABLE_ATOMICS`, not a variable of this name.
+    (RAW_ATOMICS, "typed-atomics"),
 ];
+/// The switch of [`TITLE_FORMS`] an Intel card turns off.
+const RAW_ATOMICS: &str = "LEONIDA_RAW_ATOMICS";

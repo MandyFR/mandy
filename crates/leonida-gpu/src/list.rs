@@ -18,6 +18,8 @@ use crate::object::{
 use crate::queue::Written;
 use crate::resource::PAGEABLE_IIDS;
 
+pub(crate) mod rooms;
+
 const ALLOCATOR_IIDS: [Iid; 4] = [
     guid(
         0x6102dee4,
@@ -116,7 +118,7 @@ struct List {
     /// calls record into (decision 0007), and the draw state the title set.
     uploads: std::sync::Mutex<Vec<Vec<u8>>>,
     host: Option<crate::host::HostList>,
-    state: std::sync::Mutex<crate::draw::State>,
+    state: std::sync::Mutex<Box<crate::draw::State>>,
     /// The parts of the recording before `host`, in order, each closed: the
     /// list is cut at its waits for memory values ([`cut`]).
     earlier: Vec<Part>,
@@ -334,7 +336,7 @@ pub(crate) struct Detached {
     _uploads: Vec<Vec<u8>>,
     /// The recording's draw state; none with an earlier part of a list cut
     /// at waits (the state goes with the list's last part).
-    _state: Option<crate::draw::State>,
+    _state: Option<Box<crate::draw::State>>,
 }
 
 impl Detached {
@@ -483,11 +485,12 @@ fn cut_long_with(this: This, units: u32, most: u32, make_fresh: impl FnOnce() ->
 /// title's lists whose state goes with their submission ([`detach`]): a
 /// state taken new there grew its vectors and maps again in every
 /// recording. At most [`IDLE_MOST`]'s count of them.
-static SPARE_STATES: std::sync::Mutex<Vec<crate::draw::State>> = std::sync::Mutex::new(Vec::new());
+static SPARE_STATES: std::sync::Mutex<Vec<Box<crate::draw::State>>> = std::sync::Mutex::new(Vec::new());
 
 /// A cleared draw state ([`SPARE_STATES`]), or a new one.
-fn spare_state() -> crate::draw::State {
-    SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or_default()
+fn spare_state() -> Box<crate::draw::State> {
+    let spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner()).pop();
+    spare.unwrap_or_else(rooms::spare)
 }
 
 /// A host list that has run and was given back ([`IDLE`]), if one is kept.
@@ -568,7 +571,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         let mut projected = idle_len;
         for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
             if let Some(mut state) = _state {
-                state.clear_for_recycle();
+                state.has_run();
                 states.push(state);
             }
             drop(_uploads);
@@ -615,7 +618,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // The descriptor slots and the upload memory its commands named
         // (the state cleared as dropping it did, and kept for another).
         if let Some(mut state) = _state {
-            state.clear_for_recycle();
+            state.has_run();
             let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
             if spare.len() < IDLE_MOST.0 {
                 spare.push(state);
@@ -1127,7 +1130,7 @@ fn new_list(
             }
         }),
         state: {
-            let mut state = crate::draw::State::default();
+            let mut state = Box::<crate::draw::State>::default();
             state.set_pipeline(pipeline);
             std::sync::Mutex::new(state)
         },
@@ -1171,6 +1174,8 @@ extern "system" fn close(this: This) -> HRESULT {
     if let Some(host) = host_list(this) {
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.close();
+        // SAFETY: the title passes one of our lists.
+        rooms::closed(unsafe { &(*this.cast::<List>()).state });
     }
     if crate::phasestats::on() && !this.is_null() {
         // SAFETY: the title passes one of our lists.
@@ -1215,6 +1220,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
             .get_mut()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        rooms::opened(&list.state);
     }
     with_state_raw(this, false, |host, state| {
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);

@@ -3667,6 +3667,8 @@ fn compaction_places(mode: Compact) -> bool {
 struct Window {
     since: std::time::Instant,
     counts: [u64; 8],
+    /// `crate::texheap::refused`.
+    refused: [u64; 3],
     pools: Option<[u64; 3]>,
     spent: std::time::Duration,
 }
@@ -3676,6 +3678,7 @@ impl Window {
         Window {
             since: std::time::Instant::now(),
             counts: std::array::from_fn(|i| COMPACTED[i].load(Relaxed)),
+            refused: crate::texheap::refused(),
             pools: crate::texheap::pools_held(),
             spent: std::time::Duration::ZERO,
         }
@@ -3699,21 +3702,23 @@ fn window_tick(mode: Compact, spent: std::time::Duration) {
     let next = Window::now();
     let delta: [u64; 8] = std::array::from_fn(|i| next.counts[i].saturating_sub(w.counts[i]));
     if delta[1] != 0 || delta[3] != 0 || delta[7] != 0 {
-        tracing::info!("{}", window_text(mode, guarded(), w.since.elapsed(), &delta, w.pools, next.pools, w.spent));
+        let why = std::array::from_fn(|i| next.refused[i].saturating_sub(w.refused[i]));
+        tracing::info!("{}", window_text(mode, guarded(), w.since.elapsed(), &delta, why, [w.pools, next.pools], w.spent));
     }
     *w = next;
 }
 
 /// The text of the compaction's 5 s line: the window's passes and what
-/// they moved (`delta`, as [`COMPACTED`]), the pools' heaps and their free
-/// space at its start and end (`[count, bytes, taken]`), and the time spent.
+/// they moved (`delta`, as [`COMPACTED`]), why moves were refused (`why`,
+/// `crate::texheap::refused`), the pools' heaps and their free space at its start
+/// and end (`[count, bytes, taken]`), and the time spent.
 fn window_text(
     mode: Compact,
     guarded: bool,
     over: std::time::Duration,
     delta: &[u64; 8],
-    before: Option<[u64; 3]>,
-    after: Option<[u64; 3]>,
+    [no_hole, no_fuller, _]: [u64; 3],
+    [before, after]: [Option<[u64; 3]>; 2],
     spent: std::time::Duration,
 ) -> String {
     let mb = |b: u64| b >> 20;
@@ -3722,8 +3727,8 @@ fn window_text(
     let given = heaps(before).saturating_sub(heaps(after));
     format!(
         "streamed textures: the compaction ({mode:?}{}) over {:.1} s: {} passes, {} textures moved ({} MB), {} kept \
-         textures dropped, {} moves refused, {} placements let go, {} passes held by the guard; the pools' heaps {} \
-         to {} ({given} given back), {} MB free in them to {} MB; {:.2} ms spent per 5 s",
+         textures dropped, {} moves refused ({no_hole} with no hole for it in any heap, {no_fuller} with the first in a heap \
+         no fuller), {} placements let go, {} passes held by the guard; the pools' heaps {} to {} ({given} given back), {} MB free in them to {} MB; {:.2} ms spent per 5 s",
         if guarded { ", guarded" } else { "" },
         over.as_secs_f64(),
         delta[0],
@@ -4882,19 +4887,19 @@ mod compact_tests {
             true,
             std::time::Duration::from_secs(10),
             &delta,
-            Some([21, mb(1344), mb(476)]),
-            Some([17, mb(1088), mb(476)]),
+            [1, 2, 0],
+            [Some([21, mb(1344), mb(476)]), Some([17, mb(1088), mb(476)])],
             std::time::Duration::from_millis(8),
         );
         assert!(text.contains("(Near, guarded) over 10.0 s"), "{text}");
-        let moved = "40 passes, 412 textures moved (118 MB), 96 kept textures dropped, 3 moves refused, 5 placements \
-                     let go";
+        let moved = "40 passes, 412 textures moved (118 MB), 96 kept textures dropped, 3 moves refused (1 with no hole \
+                     for it in any heap, 2 with the first in a heap no fuller), 5 placements let go";
         assert!(text.contains(moved), "{text}");
         assert!(text.contains("210 passes held by the guard"), "{text}");
         assert!(text.contains("the pools' heaps 21 to 17 (4 given back), 868 MB free in them to 612 MB"), "{text}");
         assert!(text.contains("4.00 ms spent per 5 s"), "{text}");
         let five = std::time::Duration::from_secs(5);
-        let none = window_text(Compact::Near, false, five, &delta, None, None, Default::default());
+        let none = window_text(Compact::Near, false, five, &delta, [0; 3], [None, None], Default::default());
         assert!(none.contains("(Near) over 5.0 s") && none.contains("0 given back"), "{none}");
     }
 }

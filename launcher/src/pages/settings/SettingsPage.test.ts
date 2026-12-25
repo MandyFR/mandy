@@ -1182,9 +1182,9 @@ describe('the count of the games', () => {
 
   test('is shown by a launcher that has a relay, on, and saved when turned off', async () => {
     await open({ tab: /^Launcher/, bootstrap: (boot) => ({ ...boot, definitions, liveCount: true }) })
-    const toggle = within(rowOf('Count my games')).getByRole('switch')
+    const toggle = within(rowOf('Count me as a player')).getByRole('switch')
     expect(toggle).toBeChecked()
-    fireEvent.pointerDown(rowOf('Count my games'))
+    fireEvent.pointerDown(rowOf('Count me as a player'))
     flushSync()
     expect(screen.getByTestId('help-card')).toHaveTextContent('No name, nothing about your PC')
     await userEvent.setup().click(toggle)
@@ -1195,9 +1195,9 @@ describe('the count of the games', () => {
 
   test('is not there without one, nor found by a search', async () => {
     await open({ tab: /^Launcher/ })
-    expect(screen.queryByText('Count my games')).not.toBeInTheDocument()
+    expect(screen.queryByText('Count me as a player')).not.toBeInTheDocument()
     await userEvent.setup().type(screen.getByRole('searchbox', { name: 'Search settings' }), 'count my')
-    expect(screen.queryByText('Count my games')).not.toBeInTheDocument()
+    expect(screen.queryByText('Count me as a player')).not.toBeInTheDocument()
   })
 })
 

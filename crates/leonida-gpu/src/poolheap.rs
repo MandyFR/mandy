@@ -1129,6 +1129,15 @@ fn tiled_asked() -> (bool, bool) {
     })
 }
 
+/// What [`tiled_host`] will say, for a choice made before the pool is laid out
+/// (`crate::cardmem::share_pool`): every NVIDIA card with Direct3D 12 on Windows
+/// that this runs on has the two tiers it asks for besides.
+pub(crate) fn tiles_expected() -> bool {
+    tiled_asked().0
+        && crate::host::host_if_initialized()
+            .is_some_and(|host| host.is_discrete_nvidia() && !crate::host::on_wine() && host.device10().is_some())
+}
+
 /// Whether this host lays the pool out in tiles: asked for, one heap for
 /// every kind of resource, tiled resources of the second tier at least
 /// (reads of a tile not mapped give zero, writes to one are dropped; the

@@ -1,6 +1,13 @@
 export type ProcessKind = 'play' | 'shaders' | 'profile'
 export type CrashReason =
-  'access_violation' | 'device_lost' | 'cpp_exception' | 'fail_fast' | 'internal_error' | 'unsupported_gpu' | 'other'
+  | 'access_violation'
+  | 'device_lost'
+  | 'cpp_exception'
+  | 'fail_fast'
+  | 'internal_error'
+  | 'unsupported_gpu'
+  | 'not_responding'
+  | 'other'
 export type PrepareState = 'prepared' | 'not_prepared' | 'new_driver' | 'unknown'
 
 export type Values = Record<string, string>
@@ -128,6 +135,8 @@ export interface Config {
   messagesSeen?: string[]
   /** Count this player's games by version (live_count.rs); absent reads as on. */
   countPlays?: boolean
+  /** The notice that says so was closed or used. */
+  countSaid?: boolean
 }
 
 /**

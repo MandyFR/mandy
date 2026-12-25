@@ -49,6 +49,7 @@ mod gates;
 mod gfx_flow;
 mod mesh_fold_v2;
 mod pressure;
+mod quad_gradients;
 mod trial;
 mod guarded_facts;
 mod bitcode_passes;

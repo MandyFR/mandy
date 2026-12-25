@@ -153,6 +153,10 @@ pub struct Config {
     /// Count this player's games by version (live_count.rs). On unless turned off, also in a config saved before.
     #[serde(rename = "countPlays")]
     pub count_plays: bool,
+    /// The notice that says so, with a button to say no, was closed or used: it is not shown again. A config saved before
+    /// the notice existed reads false, so that it is said once.
+    #[serde(rename = "countSaid")]
+    pub count_said: bool,
 }
 
 impl Default for Config {
@@ -172,6 +176,7 @@ impl Default for Config {
             news_seen: String::new(),
             messages_seen: Vec::new(),
             count_plays: true,
+            count_said: false,
         }
     }
 }
@@ -821,14 +826,16 @@ mod tests {
         let older = Config::load(dir.path()).unwrap();
         assert_eq!(older.news_seen, "");
         assert!(older.count_plays && older.messages_seen.is_empty() && older.own_settings.is_none());
+        assert!(!older.count_said, "told once that they are counted");
         let files: Vec<crate::diagnostics::ManifestFile> = Vec::new();
         let search = GameSearch { files: &files, env_dir: None, skip_check: false, nearby: Vec::new(), roots: Vec::new(), until: None };
         let first = Config::initial_with(dir.path(), &search, None);
         assert_eq!(first.news_seen, crate::updater::CURRENT_VERSION);
-        assert!(first.count_plays);
+        assert!(first.count_plays && !first.count_said);
         // Kept as they are.
         let mut changed = older;
         changed.count_plays = false;
+        changed.count_said = true;
         changed.news_seen = "2.2.0".into();
         changed.messages_seen = vec!["a".into(), "b".into()];
         changed.own_settings = Some(settings::Values::from([("upscaler".to_owned(), "fsr".to_owned())]));

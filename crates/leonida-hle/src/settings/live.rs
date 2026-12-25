@@ -237,7 +237,10 @@ pub(super) fn tell(target: Target, value: Option<f64>) {
 /// not.
 pub(super) fn waits(target: Target) -> Option<&'static str> {
     let there = match target {
-        Target::NoVignette | Target::NoLetterbox | Target::SharpAtSpeed => taker(target).is_some(),
+        Target::NoVignette
+        | Target::EffectVignettes
+        | Target::NoLetterbox
+        | Target::SharpAtSpeed => taker(target).is_some(),
         Target::FullReflections => taker(target).is_some() && leonida_gpu::dlss::resets_in_play(),
         Target::TextureSharpness | Target::Anisotropic16 => leonida_core::live::on(),
         _ => true,
@@ -302,7 +305,7 @@ mod tests {
         for key in ROWS.iter().map(|r| r.key).chain(BUDGETS.iter().map(|b| b.0)) {
             assert!(!said(&format!("look.start.{key}.about")).contains("next start"), "{key}");
         }
-        for why in ["size", "hdr", "shaders", "memory", "nvidia", "film"] {
+        for why in ["console", "size", "hdr", "shaders", "memory", "nvidia", "film"] {
             assert!(said(&format!("look.why.{why}")).ends_with('.'), "{why}");
         }
     }

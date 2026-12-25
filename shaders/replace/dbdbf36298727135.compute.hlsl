@@ -52,6 +52,11 @@
 // (e6ac855a4cddb16d and eb9a057a81d18c42, crates/leonida-shader/src/emit/by_hash/code.rs) take the same layout.
 
 #include "view_heap_layout.hlsli"
+// The atomics of the title's typed buffers, typed ones on an Intel card.
+#ifndef LEONIDA_RAW_ATOMICS
+#define LEONIDA_RAW_ATOMICS 1
+#endif
+#include "heap_atomics.hlsli"
 
 static uint _141;
 static bool _35296;
@@ -8329,7 +8334,7 @@ void comp_main()
                             {
                                 uint _33444 = asuint(asfloat(table_lists.Load<uint>((_33379 >> 2u) * 4 + 0)));
                                 uint _33458;
-                                heap_RWByteAddressBuffer(min(_33444, NULL_SLOT)).InterlockedAdd((min(asuint(asfloat(view_shifts.Load<uint>((min((min(_33444, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 2147483584u) >> 2u) * 4 + 0, countbits(_33432), _33458);
+                                HEAP_ATOMICS(heap_RWByteAddressBuffer, min(_33444, NULL_SLOT)).InterlockedAdd((min(asuint(asfloat(view_shifts.Load<uint>((min((min(_33444, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 2147483584u) >> 2u) * 4 + 0, countbits(_33432), _33458);
                                 _35442 = _33458;
                             }
                             _33459 = _35442;
@@ -8354,7 +8359,7 @@ void comp_main()
                                 uint _33490 = asuint(asfloat(view_shifts.Load<uint>((min((min(_33482, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
                                 uint _33491 = 4u + _33490;
                                 uint _33499;
-                                heap_RWByteAddressBuffer(min(_33482, NULL_SLOT)).InterlockedMax((min(((_33491 < _33490) ? 4u : _33491), 2147483584u) >> 2u) * 4 + 0, _33472, _33499);
+                                HEAP_ATOMICS(heap_RWByteAddressBuffer, min(_33482, NULL_SLOT)).InterlockedMax((min(((_33491 < _33490) ? 4u : _33491), 2147483584u) >> 2u) * 4 + 0, _33472, _33499);
                             }
                             bool _33501 = _33384 ? (!_33317) : true;
                             if (!(((1u & (_366 >> 4u)) == 1u) ? (_17688 ? (_33330 ? false : _33501) : _33501) : _33501))
@@ -8382,7 +8387,7 @@ void comp_main()
                                         uint _33535 = asuint(asfloat(view_shifts.Load<uint>((min((min(_33527, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
                                         uint _33536 = 16u + _33535;
                                         uint _33544;
-                                        heap_RWByteAddressBuffer(min(_33527, NULL_SLOT)).InterlockedAdd((min(((_33536 < _33535) ? 16u : _33536), 2147483584u) >> 2u) * 4 + 0, countbits(_33516), _33544);
+                                        HEAP_ATOMICS(heap_RWByteAddressBuffer, min(_33527, NULL_SLOT)).InterlockedAdd((min(((_33536 < _33535) ? 16u : _33536), 2147483584u) >> 2u) * 4 + 0, countbits(_33516), _33544);
                                         _35441 = _33544;
                                     }
                                     _33545 = _35441;

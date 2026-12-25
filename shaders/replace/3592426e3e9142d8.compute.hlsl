@@ -198,6 +198,11 @@
 
 // Two-query facing walk: Adapted from another port (GPL-3.0-or-later; docs/credits.md).
 #include "view_heap_layout.hlsli"
+// The atomics of the title's typed buffers, typed ones on an Intel card.
+#ifndef LEONIDA_RAW_ATOMICS
+#define LEONIDA_RAW_ATOMICS 1
+#endif
+#include "heap_atomics.hlsli"
 
 #include "facing_walk.hlsli"
 
@@ -8152,7 +8157,7 @@ void comp_main()
                         uint _6484 = _6483 + shift_5_384;
                         uint _6490;
                         uint hslot_5_384 = min(slot_5_384, NULL_SLOT);
-                        RWByteAddressBuffer rwraw_5_384 = heap_RWByteAddressBuffer(hslot_5_384);
+                        HEAP_ATOMICS_VIEW rwraw_5_384 = HEAP_ATOMICS(heap_RWByteAddressBuffer, hslot_5_384);
                         rwraw_5_384.InterlockedAdd((_6484 >> 2u) * 4 + 0, 1u, _6490);
                     }
                     uint _7090;
@@ -8390,7 +8395,7 @@ void comp_main()
                                 uint _7083 = _7082 + shift_5_352;
                                 uint _7089;
                                 uint hslot_5_352 = min(slot_5_352, NULL_SLOT);
-                                RWByteAddressBuffer rwraw_5_352 = heap_RWByteAddressBuffer(hslot_5_352);
+                                HEAP_ATOMICS_VIEW rwraw_5_352 = HEAP_ATOMICS(heap_RWByteAddressBuffer, hslot_5_352);
                                 rwraw_5_352.InterlockedAdd((min(((_7083 < shift_5_352) ? _7082 : _7083), 2147483584u) >> 2u) * 4 + 0, 1u, _7089);
                                 _8856 = _7061;
                             }
@@ -8449,7 +8454,7 @@ void comp_main()
                         uint _7190 = _7189 + shift_5_288;
                         uint _7196;
                         uint hslot_5_288 = min(slot_5_288, NULL_SLOT);
-                        RWByteAddressBuffer rwraw_5_288 = heap_RWByteAddressBuffer(hslot_5_288);
+                        HEAP_ATOMICS_VIEW rwraw_5_288 = HEAP_ATOMICS(heap_RWByteAddressBuffer, hslot_5_288);
                         rwraw_5_288.InterlockedAdd((min(((_7190 < shift_5_288) ? _7189 : _7190), 2147483584u) >> 2u) * 4 + 0, _7154, _7196);
                     }
                     uint _7212 = 1416u + shift_4_640;
