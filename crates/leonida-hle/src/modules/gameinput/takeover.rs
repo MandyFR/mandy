@@ -171,6 +171,7 @@ mod connection_tests {
             drop_pause: Default::default(),
             takeover: Default::default(),
             taps: Default::default(),
+            pad_taps: Default::default(),
             slots: Default::default(),
             callbacks: vec![Registration {
                 token: 1,

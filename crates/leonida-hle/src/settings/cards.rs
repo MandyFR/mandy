@@ -7,7 +7,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use leonida_gpu::overlay::Limit;
+use leonida_gpu::overlay::{Limit, Sheet};
 use leonida_menu::i18n::Lang;
 use leonida_menu::settings::{ButtonKind, Control, Device, Entry, Hit, Layout, Live, MenuView, ResetKeys, Setting, Spot};
 use leonida_menu::settings::ink as colour;
@@ -212,42 +212,44 @@ fn tint(see: u8) -> Rgba {
 const TINT_MOST: u8 = 160;
 const _: () = assert!(TINT_MOST < 255);
 
-/// The whole picture, `w` by `h`, in straight RGBA (what the overlay
+/// The picture for an output `w` by `h`, in straight RGBA (what the overlay
 /// blends): the `tint` everywhere and the premultiplied `cards` over it,
-/// placed at `at`.
-fn compose(cards: &Canvas, at: (i32, i32), w: u32, h: u32, tint: Rgba) -> Vec<[u8; 4]> {
+/// placed at `at`. Only the cards' own rectangle has pixels.
+fn compose(cards: &Canvas, at: (i32, i32), w: u32, h: u32, tint: Rgba) -> Sheet {
     let ta = u32::from(tint[3]);
-    let ground = [0, 1, 2].map(|c| u32::from(tint[c]) * ta / 255);
+    let tinted = [0, 1, 2].map(|c| u32::from(tint[c]) * ta / 255);
     // Premultiplied "over", then back to straight colour.
     let over = |src: [u32; 4]| {
         let a = src[3] + ta * (255 - src[3]) / 255;
         let mut px = [0u8; 4];
         for c in 0..3 {
-            let pre = src[c] + ground[c] * (255 - src[3]) / 255;
+            let pre = src[c] + tinted[c] * (255 - src[3]) / 255;
             // (Nothing at all where both are clear.)
             px[c] = (pre * 255).checked_div(a).unwrap_or(0).min(255) as u8;
         }
         px[3] = a.min(255) as u8;
         px
     };
-    // The tint alone everywhere, then the cards' own pixels over it.
-    let (w, h) = (w as i32, h as i32);
-    let mut out = vec![over([0; 4]); (w * h) as usize];
-    for cy in 0..cards.h {
-        let y = cy + at.1;
-        if !(0..h).contains(&y) {
-            continue;
-        }
-        for cx in 0..cards.w {
-            let x = cx + at.0;
-            if !(0..w).contains(&x) {
-                continue;
-            }
-            let i = ((cy * cards.w + cx) * 4) as usize;
-            out[(y * w + x) as usize] = over([0, 1, 2, 3].map(|c| u32::from(cards.px[i + c])));
+    let ground = over([0; 4]);
+    // What of the cards is on the output.
+    let span = |at: i32, size: i32, long: u32| (at.clamp(0, long as i32), at.saturating_add(size).clamp(0, long as i32));
+    let ((x0, x1), (y0, y1)) = (span(at.0, cards.w, w), span(at.1, cards.h, h));
+    if x0 >= x1 || y0 >= y1 {
+        return Sheet { at: (0, 0), size: (1, 1), pixels: vec![ground], ground };
+    }
+    let mut pixels = Vec::with_capacity(((x1 - x0) * (y1 - y0)) as usize);
+    for y in y0..y1 {
+        let row = ((y - at.1) * cards.w + x0 - at.0) as usize * 4;
+        for px in cards.px[row..row + (x1 - x0) as usize * 4].chunks_exact(4) {
+            pixels.push(match px {
+                // Most are a card's own, solid, or the tint's alone: nothing to work out.
+                [r, g, b, 255] => [*r, *g, *b, 255],
+                [0, 0, 0, 0] => ground,
+                px => over([0, 1, 2, 3].map(|c| u32::from(px[c]))),
+            });
         }
     }
-    out
+    Sheet { at: (x0 as u32, y0 as u32), size: ((x1 - x0) as u32, (y1 - y0) as u32), pixels, ground }
 }
 
 /// Where the last accepted present put the cards: their layout, its top left corner
@@ -438,7 +440,7 @@ fn mouse_on(s: &mut State, act: MouseAct, hit: Option<Hit>, spot: Option<Spot>) 
             let item = look::rows(&look::tabs(s)[tab]).get(row).copied();
             // The button of a row that asks for a second press: a click on it is one once the row is picked (so that a
             // double click is not both).
-            if matches!(item, Some(Item::Restart | Item::KeyReset | Item::LookReset))
+            if matches!(item, Some(Item::Restart | Item::KeyReset | Item::LookReset | Item::OtherKeys))
                 && matches!(hit, Some(Hit::Choice { .. }))
                 && was_on == Some(row)
             {
@@ -652,7 +654,7 @@ pub(crate) fn font_source() -> Box<dyn leonida_menu::font::FontSource + Send> {
 /// for it, in the middle, over the tint.
 fn paint(
     v: &MenuView, see: u8, epoch: u64, w: u32, h: u32,
-) -> Option<(u32, u32, Vec<[u8; 4]>, leonida_gpu::overlay::PresentAck)> {
+) -> Option<(Sheet, leonida_gpu::overlay::PresentAck)> {
     let squeeze = leonida_gpu::overlay::painted_squeeze(w.max(1), h.max(1));
     let stamp = maps().paint(epoch, (w, h), squeeze)?;
     if w < 64 || h < 36 {
@@ -671,7 +673,7 @@ fn paint(
     let at = leonida_menu::settings::origin(w, h, (cards.w as u32, cards.h as u32));
     let laid = Arc::new(Laid { layout, at, out: (w, h), squeeze, shown: (v.page, v.selected) });
     let accepted: leonida_gpu::overlay::PresentAck = Arc::new(move || maps().accept(stamp, &laid));
-    Some((w, h, compose(&cards, at, w, h, tint(see)), accepted))
+    Some((compose(&cards, at, w, h, tint(see)), accepted))
 }
 
 /// How much of the game shows around the cards, in percent: the player's, and
@@ -1003,7 +1005,9 @@ pub(super) mod tests {
             .px
             .copy_from_slice(&[255, 255, 255, 255, 128, 0, 0, 128]);
         let t = [0, 0, 255, 100];
-        let out = compose(&cards, (1, 0), 4, 1, t);
+        let sheet = compose(&cards, (1, 0), 4, 1, t);
+        assert_eq!((sheet.at, sheet.size, sheet.ground), ((1, 0), (2, 1), t), "nothing to send but the cards");
+        let out = sheet.whole(4, 1);
         assert_eq!(out[0], t, "the tint alone, as it is");
         assert_eq!(
             out[1],
@@ -1018,6 +1022,53 @@ pub(super) mod tests {
             "red over a little blue: {:?}",
             out[2]
         );
+    }
+
+    /// The picture is, to the last bit, the one that was made of every pixel of the output.
+    #[test]
+    fn the_cards_rectangle_and_one_colour_are_the_whole_picture() {
+        fn every_pixel(cards: &Canvas, at: (i32, i32), w: i32, h: i32, tint: Rgba) -> Vec<[u8; 4]> {
+            let ta = u32::from(tint[3]);
+            let over = |src: [u32; 4]| {
+                let a = src[3] + ta * (255 - src[3]) / 255;
+                let colour = |c: usize| {
+                    let pre = src[c] + u32::from(tint[c]) * ta / 255 * (255 - src[3]) / 255;
+                    (pre * 255).checked_div(a).unwrap_or(0).min(255) as u8
+                };
+                [colour(0), colour(1), colour(2), a.min(255) as u8]
+            };
+            (0..w * h)
+                .map(|i| {
+                    let (x, y) = (i % w - at.0, i / w - at.1);
+                    if !(0..cards.w).contains(&x) || !(0..cards.h).contains(&y) {
+                        return over([0; 4]);
+                    }
+                    let i = ((y * cards.w + x) * 4) as usize;
+                    over([0, 1, 2, 3].map(|c| u32::from(cards.px[i + c])))
+                })
+                .collect()
+        }
+        let mut cards = Canvas::new(37, 23);
+        let mut seed = 7u32;
+        for px in cards.px.chunks_exact_mut(4) {
+            let mut any = || {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                (seed >> 16) as u8
+            };
+            let a = match any() % 4 {
+                0 => 0,
+                1 => 255,
+                _ => any(),
+            };
+            let mut colour = || (u32::from(any()) * u32::from(a) / 255) as u8;
+            px.copy_from_slice(&[colour(), colour(), colour(), a]);
+        }
+        for see in [0, 40, 100] {
+            for at in [(9, 4), (-5, -3), (50, 30), (400, 0)] {
+                let t = tint(see);
+                assert_eq!(compose(&cards, at, 64, 36, t).whole(64, 36), every_pixel(&cards, at, 64, 36, t), "{see} {at:?}");
+            }
+        }
     }
 
     /// The entry of the view that is the card of row `row` of the tab shown.
@@ -1994,7 +2045,7 @@ pub(super) mod tests {
         }
         let (cards, _, _) = leonida_menu::settings::paint_scaled(&v, scale_at(w, h, size), &mut fonts);
         let at = leonida_menu::settings::origin(w, h, (cards.w as u32, cards.h as u32));
-        let over = compose(&cards, at, w, h, tint(seen_through(s)));
+        let over = compose(&cards, at, w, h, tint(seen_through(s))).whole(w, h);
         let back = backdrop(w, h);
         let mut rgb = Vec::with_capacity((w * h * 3) as usize);
         for (o, b) in over.iter().zip(&back) {
@@ -2228,6 +2279,9 @@ pub(super) mod tests {
         out.push(format("look.key.taken", &[&"F10"]));
         out.push(format("look.key_reset.again", &[&look::confirm_key(s)]));
         out.push(format("look.layout.again", &[&look::confirm_key(s)]));
+        out.push(format("look.other_keys.again", &[&37, &look::confirm_key(s)]));
+        out.push(format("look.other_keys.done", &[&37, &"controls.before-import.ini"]));
+        out.push(format("look.other_keys.none", &[&"bindings.ini"]));
         out.push(format("look.waiting.many", &[&12]));
         out.push(format("menu.note.fixed_by_env", &[&"LEONIDA_FRAME_GENERATION"]));
         out.push(format("recommend.applied", &[&12]));
@@ -2261,6 +2315,32 @@ pub(super) mod tests {
         crate::modules::gameinput::mouse::set_capturing_rebind(false);
     }
 
+    /// The keys of another port's file are told before they are taken: where they are, how many, what this side has none of.
+    #[test]
+    fn keys_found_are_told_before_they_are_taken() {
+        let mut s = state(None);
+        let tab = look::tabs(&s).iter().position(|t| look::rows(t).contains(&Item::OtherKeys)).unwrap();
+        let row = look::rows(&look::tabs(&s)[tab]).iter().position(|i| *i == Item::OtherKeys).unwrap();
+        look::select(&mut s, tab, row);
+        let said = |s: &State| look::view(s).detail.unwrap().status.into_iter().map(|(text, _)| text).collect::<Vec<_>>();
+        assert_eq!(said(&s), Vec::<String>::new());
+        s.menu.look.other_keys = Some(look::found_keys());
+        let format = leonida_core::i18n::format;
+        assert_eq!(
+            said(&s),
+            [
+                format("look.other_keys.found", &[&r"C:\Games\Another port of the game\bindings.ini"]),
+                // The four that move, and the ten an action has by itself in such a file.
+                format("look.other_keys.keys", &[&14]),
+                format(
+                    "look.other_keys.left",
+                    &[&"Sprint, QuickThrow, SwitchShoulder, Dive, VehicleAim, LookUp, LookDown, LookLeft (+2)"],
+                ),
+                format("look.other_keys.unread", &[&1]),
+            ]
+        );
+    }
+
     /// Every heading, name, quiet word and sentence of the menu is whole in every language, none cut to its room, with every
     /// row open and the values that make rows idle: `cargo test -p leonida-hle --lib every_text_is_whole -- --ignored`,
     /// alone (it changes the language).
@@ -2276,6 +2356,7 @@ pub(super) mod tests {
             let mut s = sampled();
             s.live = true;
             look::open_all(&mut s);
+            s.menu.look.other_keys = Some(look::found_keys());
             let scale = scale_at(1920, 1080, 1.0);
             let px = |v: f32| (v * scale).round() as u32;
             let mut fonts = Type::new(font_source());

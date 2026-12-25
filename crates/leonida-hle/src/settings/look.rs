@@ -46,6 +46,15 @@ pub(super) struct Place {
     pub(super) folded: Option<std::time::Instant>,
     /// When a size of the shader heap was last lit ([`light_heap`]).
     pub(super) lit: Option<std::time::Instant>,
+    /// The keys of another port as they were last found, and whether they were taken.
+    pub(super) other_keys: Option<OtherKeys>,
+}
+
+/// A file of another port's keys that was found.
+pub(super) struct OtherKeys {
+    pub(super) file: std::path::PathBuf,
+    pub(super) plan: mouse::other_keys::Plan,
+    pub(super) taken: bool,
 }
 
 /// A slider held by the mouse: its row, and the value the mouse is at.
@@ -98,6 +107,8 @@ pub(super) enum Item {
     Layout,
     /// Every key and mouse setting back to its default (two presses).
     KeyReset,
+    /// The keys of another port's file ([`mouse::other_keys`]).
+    OtherKeys,
     /// The key of a control, an index of `mouse::CONTROLS`.
     Bind(usize),
     /// Shows the rows it keeps, or puts them away: one of [`FOLDS`].
@@ -147,13 +158,13 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                 "look.section.light",
                 &[
                     "directional_shadow_quality", "local_shadow_quality", "lighting_quality", "global_illumination_quality",
-                    "reflection_quality", "full_reflections",
+                    "reflection_quality", "full_reflections", "reflection_sparkles",
                 ],
             ),
             ("look.section.water", &["water_quality", "volumetrics_quality"]),
             (
                 "look.section.effects",
-                &["motion_blur", "motion_blur_scale", "motion_blur_limit", "depth_of_field", "heat_haze", "no_vignette", "no_letterbox"],
+                &["motion_blur", "motion_blur_scale", "motion_blur_limit", "depth_of_field", "heat_haze", "no_vignette", "effect_vignettes", "no_letterbox"],
             ),
             ("look.section.streets", &["crowd_density", "traffic_density"]),
         ],
@@ -213,7 +224,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.keys",
         &[
-            ("look.section.layout", &["*layout", "*key_reset"]),
+            ("look.section.layout", &["*layout", "*other_keys", "*key_reset"]),
             (
                 "look.section.pad_buttons",
                 &[
@@ -396,6 +407,7 @@ fn item_of(s: &State, key: &str) -> Option<Item> {
         "*menu_opacity" => Item::MenuOpacity,
         "*layout" => Item::Layout,
         "*key_reset" => Item::KeyReset,
+        "*other_keys" => Item::OtherKeys,
         "*heap" => Item::Heap,
         "*restart" => Item::Restart,
         "*export" => Item::Export,
@@ -618,6 +630,7 @@ fn set_raw(s: &mut State, item: Item, raw: usize) {
         | Item::Import
         | Item::Recommend
         | Item::KeyReset
+        | Item::OtherKeys
         | Item::Compare
         | Item::LookReset
         | Item::Bind(_)
@@ -850,6 +863,61 @@ fn reset_keys(s: &mut State) {
     });
 }
 
+/// Keys as they are found, for the tests: more actions unknown here than are named, and a line that says nothing.
+#[cfg(test)]
+pub(super) fn found_keys() -> OtherKeys {
+    let text = "MoveUp = W\nMoveDown = S\nMoveLeft = A\nMoveRight = D\nSprint = Z\nQuickThrow = G\nSwitchShoulder = B\nDive = Ctrl\n\
+                VehicleAim = Mouse2\nLookUp = 1\nLookDown = 2\nLookLeft = 3\nLookRight = 4\nLB = WheelUp\nnothing\n";
+    let plan = mouse::other_keys::read(text, None, [0; 4]).expect("keys");
+    OtherKeys { file: r"C:\Games\Another port of the game\bindings.ini".into(), plan, taken: false }
+}
+
+/// What the foot of the menu says of keys that were found: another press takes them.
+fn take_again(s: &State) -> Option<String> {
+    let found = s.menu.look.other_keys.as_ref().filter(|found| !found.taken)?;
+    Some(leonida_core::i18n::format("look.other_keys.again", &[&found.plan.keys, &confirm_key(s)]))
+}
+
+/// Looks for another port's keys and says what there is; `take`: takes those that were just found.
+fn other_keys(s: &mut State, take: bool) {
+    if take && let Some(found) = &mut s.menu.look.other_keys {
+        s.menu.note = Some(match mouse::other_keys::take(&found.plan) {
+            Ok(_) => {
+                found.taken = true;
+                leonida_core::i18n::format("look.other_keys.done", &[&found.plan.keys, &mouse::other_keys::COPY])
+            }
+            Err(e) => leonida_core::i18n::format("share.import_failed", &[&e]),
+        });
+        return;
+    }
+    s.menu.look.other_keys = mouse::other_keys::find().map(|(file, plan)| OtherKeys { file, plan, taken: false });
+    s.menu.note = take_again(s).or_else(|| Some(leonida_core::i18n::format("look.other_keys.none", &[&mouse::other_keys::FILE])));
+}
+
+/// The most names of actions listed at once.
+const NAMES: usize = 8;
+
+/// What was found of another port's keys: the file, what is taken and what this side has none of.
+fn other_keys_status(found: &OtherKeys) -> Vec<(String, Tone)> {
+    let plan = &found.plan;
+    let file = super::share::absolute_clean(&found.file);
+    let mut out = vec![
+        (leonida_core::i18n::format("look.other_keys.found", &[&file.display()]), Tone::Info),
+        (leonida_core::i18n::format("look.other_keys.keys", &[&plan.keys]), Tone::Info),
+    ];
+    if !plan.left.is_empty() {
+        let mut names = plan.left[..plan.left.len().min(NAMES)].join(", ");
+        if plan.left.len() > NAMES {
+            names += &format!(" (+{})", plan.left.len() - NAMES);
+        }
+        out.push((leonida_core::i18n::format("look.other_keys.left", &[&names]), Tone::Warn));
+    }
+    if plan.unread > 0 {
+        out.push((leonida_core::i18n::format("look.other_keys.unread", &[&plan.unread]), Tone::Warn));
+    }
+    out
+}
+
 /// The row back to its default, where it has one and is not at it.
 fn reset_row(s: &mut State, item: Item) {
     if fixed(s, item) {
@@ -968,6 +1036,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     let key_reset_again = leonida_core::i18n::format("look.key_reset.again", &[&confirm_key(s)]);
     let key_reset_armed = s.menu.note.as_deref() == Some(key_reset_again.as_str());
     let look_reset_armed = s.menu.note.as_deref() == Some(t("look.style_reset.again"));
+    let take_armed = s.menu.note.is_some() && s.menu.note == take_again(s);
     s.menu.note = None;
     // Reset the tab? Yes or no, nothing else.
     if s.menu.look.ask_reset {
@@ -1077,6 +1146,11 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     }
                 }
             }
+            Some(Item::OtherKeys) => {
+                if act & CONFIRM != 0 {
+                    other_keys(s, take_armed);
+                }
+            }
             // (Held: [`held_to_compare`].)
             Some(Item::Compare) => {}
             Some(Item::Fold(fold)) => {
@@ -1177,6 +1251,7 @@ pub(super) fn label(s: &State, item: Item) -> String {
         Item::KeyboardDriving => "controls.keyboard_driving.label",
         Item::Layout => "look.layout.label",
         Item::KeyReset => "look.key_reset.label",
+        Item::OtherKeys => "look.other_keys.label",
     };
     t(key).to_owned()
 }
@@ -1188,6 +1263,7 @@ pub(super) fn action(s: &State, item: Item) -> Option<String> {
         Item::Import => t("look.share.import.value").to_owned(),
         Item::Recommend => t("recommend.row.value").to_owned(),
         Item::Restart => t("look.restart.value").to_owned(),
+        Item::OtherKeys => t("look.other_keys.value").to_owned(),
         Item::KeyReset | Item::LookReset => t("look.key_reset.value").to_owned(),
         Item::Compare if leonida_gpu::color::before_shown() => t("look.compare.now").to_owned(),
         Item::Compare => {
@@ -1232,6 +1308,7 @@ fn about(s: &State, item: Item) -> String {
         Item::KeyboardDriving => "controls.about.keyboard_driving",
         Item::Layout => "look.layout.about",
         Item::KeyReset => "look.key_reset.about",
+        Item::OtherKeys => return leonida_core::i18n::format("look.other_keys.about", &[&mouse::other_keys::FILE]),
         Item::Bind(c) if mouse::always_has_a_key(mouse::CONTROLS[c].key) => "look.key.menu_key_about",
         Item::Bind(c) if mouse::is_function_key(mouse::CONTROLS[c].key) => "look.key.function_about",
         Item::Bind(_) => return leonida_core::i18n::format("look.key.about", &[&confirm_key(s)]),
@@ -1248,6 +1325,7 @@ fn at_next_start(s: &State, item: Item) -> Option<bool> {
         Item::Console | Item::Heap | Item::KeyboardDriving => true,
         Item::Look | Item::See | Item::MenuSize | Item::MenuOpacity | Item::Layout | Item::Bind(_) => false,
         Item::Export | Item::Import | Item::Recommend | Item::Restart | Item::KeyReset | Item::Online(_) => return None,
+        Item::OtherKeys => return None,
         Item::Compare | Item::LookReset | Item::Fold(_) => return None,
     })
 }
@@ -1357,6 +1435,7 @@ const NEEDS: &[(&str, &str)] = &[
     ("frame_warp_reach", "frame_warp"),
     ("motion_blur_scale", "motion_blur"),
     ("motion_blur_limit", "motion_blur"),
+    ("effect_vignettes", "no_vignette"),
     ("color_tint", "color_tint_strength"),
     ("color_shadow_tint", "color_split"),
     ("color_light_tint", "color_split"),
@@ -1393,7 +1472,7 @@ const NEEDS: &[(&str, &str)] = &[
 ];
 
 /// The rows that count with DLSS alone.
-const OF_DLSS: [&str; 3] = ["+dlss_preset", "dlss_rr", "neural_rendering"];
+const OF_DLSS: [&str; 4] = ["+dlss_preset", "dlss_rr", "neural_rendering", "reflection_sparkles"];
 
 /// Whether a row is off; false where what it has is not known.
 fn is_off(s: &State, item: Item) -> bool {
@@ -1553,6 +1632,13 @@ fn status(s: &State, item: Item) -> Vec<(String, Tone)> {
         let card = super::extra::stream_budget_by_itself();
         for text in budget_words(super::extra::asked_mb(s, i), card, leonida_gpu::pager::starving_budget().is_some()) {
             say(text, Tone::Warn);
+        }
+    }
+    if item == Item::OtherKeys
+        && let Some(found) = &s.menu.look.other_keys
+    {
+        for (text, tone) in other_keys_status(found) {
+            say(text, tone);
         }
     }
     match item {
@@ -1885,7 +1971,7 @@ mod tests {
         "+ds_touchpad", "+ds_touch_speed", "+ds_touch_invert", "+ds_swipe_up", "+ds_swipe_down",
         "+ds_swipe_left", "+ds_swipe_right", "+ds_swipe_up_hold", "+ds_swipe_down_hold", "+ds_swipe_left_hold",
         "+ds_swipe_right_hold",
-        "*key_reset", "+advisor", "*menu_size", "*menu_opacity", "*see", "trainer", "+stream_budget", "+card_budget",
+        "*other_keys", "*key_reset", "+advisor", "*menu_size", "*menu_opacity", "*see", "trainer", "+stream_budget", "+card_budget",
         "*heap", "nvapi_cvv", "upscaler", "scaling_mode", "upscaler_mode", "upscaler_sharpening", "dlss_rr",
         "neural_rendering", "neural_intensity", "neural_tone", "neural_structure", "neural_skin", "neural_style",
         "neural_level", "taa", "texture_detail", "+graphics_preset", "frame_generation", "frame_generator",
@@ -1893,7 +1979,7 @@ mod tests {
         "motion_blur_scale", "hud_placement", "hud_scale", "depth_of_field", "heat_haze", "crowd_density", "traffic_density", "perf_alerts", "+steadier_sound", "+skip_intro", "+dlss_preset", "+rr_preset",
         "hdr", "hdr_brightness", "hdr_peak_brightness", "hdr_black_level", "hdr_paper_white",
         "neural_scale", "neural_local_tone", "neural_auto_mask", "frame_warp_reach",
-        "full_reflections",
+        "full_reflections", "reflection_sparkles", "effect_vignettes",
     ];
 
     /// The key a row had in the layout's notation.
@@ -1917,6 +2003,7 @@ mod tests {
             Item::KeyboardDriving => "*keyboard_driving".to_owned(),
             Item::Layout => "*layout".to_owned(),
             Item::KeyReset => "*key_reset".to_owned(),
+            Item::OtherKeys => "*other_keys".to_owned(),
             Item::Fold(fold) => format!(">{}", FOLDS[fold].0),
             Item::Online(row) => format!("*online_{row:?}"),
         }

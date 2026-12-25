@@ -19,7 +19,7 @@ The card's **family** comes from its name and PCI vendor: `rtx20`, `rtx30`, `rtx
 | Key (file) | Under 6 GB | 6 GB | 8 GB | 10-12 GB | 16 GB and more |
 | --- | --- | --- | --- | --- | --- |
 | `console` (menu / launcher `--console`) | `series-s` | `series-s` | `series-s` | `series-s` under 11 GB (11264 MiB), `series-x` from it | `series-x` |
-| `resolution` (settings.ini) | `1920x1080` only while `3840x2160` is set | same | same | `2560x1440` on a 16:9 1440p display | `2560x1440` on a 16:9 1440p display |
+| `resolution` (settings.ini) | `1920x1080` only while `3840x2160` is set | same | same | `2560x1440` on a 16:9 display of 1440p or more | same, but an RTX 5090 (30 GB and more) keeps a 4K display's own size |
 | `upscaler_mode` | (left alone) | (left alone) | `balanced` | `quality` | `quality` |
 | `texture_detail` | `2 levels down` | `2 levels down` | `1 level down` | (left alone) | (left alone) |
 | `frame_generation` | - | - | - | `2x` on RTX 40/50 and RX 6000/7000/9000, only while at `default`, and never while OptiScaler next to `leonida.exe` generates frames by itself | same |

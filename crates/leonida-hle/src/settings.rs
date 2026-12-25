@@ -519,6 +519,8 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         // One of the option's own values, by its text or its number.
         Target::PerfAlerts | Target::SharpAtSpeed => parse(s, text.trim()).flatten().map(|i| s.choices[i].value),
         Target::TextureSharpness => leonida_gpu::parse_texture_sharpness(&text).map(f64::from),
+        // (A ratio is on, `leonida_gpu` `firefly/temporal.rs`.)
+        Target::ReflectionSparkles => leonida_gpu::reflection_sparkles_variable(&text).map(|on| f64::from(u8::from(on))),
         Target::HdrPaperWhite => leonida_gpu::hdr::parse_paper_white(&text).map(f64::from),
         Target::FrameWarpReach => leonida_gpu::framewarp::parse_reach(&text).map(f64::from),
         Target::Hdr
@@ -526,6 +528,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         | Target::NvapiCvv
         | Target::Trainer
         | Target::NoVignette
+        | Target::EffectVignettes
         | Target::NoLetterbox
         | Target::FullReflections
         | Target::DepthOfField
@@ -654,14 +657,16 @@ fn ours(target: Target, value: Option<f64>) {
         Target::HdrPaperWhite => leonida_gpu::hdr::ask_paper_white(value.map(|v| v as f32)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::FirstPersonFov => crate::firstperson::set_fov(value),
-        // Taken before the title runs ([`no_vignette`], [`no_letterbox`], [`full_reflections`], [`effects_kept`],
-        // [`sharp_at_speed`]).
+        // Taken before the title runs ([`no_vignette`], [`effect_vignettes`], [`no_letterbox`], [`full_reflections`],
+        // [`effects_kept`], [`sharp_at_speed`]).
         Target::NoVignette
+        | Target::EffectVignettes
         | Target::NoLetterbox
         | Target::FullReflections
         | Target::DepthOfField
         | Target::HeatHaze
         | Target::SharpAtSpeed => {}
+        Target::ReflectionSparkles => leonida_gpu::ask_reflection_sparkles(value.map(|v| v != 0.0)),
         Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
         Target::PerfAlerts => {
@@ -772,10 +777,12 @@ fn ours_status(target: Target) -> String {
         | Target::FirstPerson
         | Target::FirstPersonFov
         | Target::NoVignette
+        | Target::EffectVignettes
         | Target::NoLetterbox
         | Target::FullReflections
         | Target::DepthOfField
         | Target::HeatHaze
+        | Target::ReflectionSparkles
         | Target::SharpAtSpeed
         | Target::TextureSharpness
         | Target::Anisotropic16
@@ -940,6 +947,13 @@ mod layer_tests {
 pub fn no_vignette() -> bool {
     let guard = state();
     guard.as_ref().is_some_and(|s| on_in(&s.opts, Target::NoVignette))
+}
+
+/// Whether this run leaves the vignettes the title's effects ask for alone while it takes the others away (the
+/// `effect_vignettes` option, `LEONIDA_EFFECT_VIGNETTES`), as [`no_vignette`].
+pub fn effect_vignettes() -> bool {
+    let guard = state();
+    guard.as_ref().is_some_and(|s| on_in(&s.opts, Target::EffectVignettes))
 }
 
 /// Whether this run leaves out the black bars of the title's cutscenes (the
@@ -1613,8 +1627,10 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::NoVignette
+            | Target::EffectVignettes
             | Target::NoLetterbox
             | Target::FullReflections
+            | Target::ReflectionSparkles
             | Target::DepthOfField
             | Target::HeatHaze
             | Target::CrowdDensity
@@ -1687,8 +1703,10 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::NoVignette
+            | Target::EffectVignettes
             | Target::NoLetterbox
             | Target::FullReflections
+            | Target::ReflectionSparkles
             | Target::DepthOfField
             | Target::HeatHaze
             | Target::CrowdDensity
@@ -2535,6 +2553,7 @@ mod tests {
     fn the_picture_s_edges_are_kept_unless_asked() {
         let switches = [
             ("no_vignette", Target::NoVignette, "LEONIDA_NO_VIGNETTE"),
+            ("effect_vignettes", Target::EffectVignettes, "LEONIDA_EFFECT_VIGNETTES"),
             ("no_letterbox", Target::NoLetterbox, "LEONIDA_NO_LETTERBOX"),
             ("full_reflections", Target::FullReflections, "LEONIDA_FULL_REFLECTIONS"),
         ];

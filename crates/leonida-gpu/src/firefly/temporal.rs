@@ -1,5 +1,6 @@
 //! Rare over-bright samples ("spikes") of the colour the title hands DLSS,
-//! bounded by the pixel's own past: `LEONIDA_UPSCALER_SPIKE_CLAMP`, off by
+//! bounded by the pixel's own past: the `reflection_sparkles` option of F1,
+//! live, and `LEONIDA_UPSCALER_SPIKE_CLAMP`, which goes ahead of it. Off by
 //! default.
 //!
 //! Measured on an RTX 5090 (raw captures of the colour DLSS is given): the
@@ -80,7 +81,7 @@
 //! run.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -191,11 +192,61 @@ pub(crate) fn parse_low(value: Option<&str>) -> (Option<f32>, Option<String>) {
     }
 }
 
-/// The two switches, read once; their lines said then. None where both are
-/// off.
+/// What the player asks of the high bound in the menu: [`UNASKED`], off or on.
+static ASKED: AtomicU8 = AtomicU8::new(UNASKED);
+const UNASKED: u8 = 2;
+
+/// The `reflection_sparkles` option, live: `None` at its default. The variable
+/// goes ahead of it.
+pub fn ask(on: Option<bool>) {
+    ASKED.store(on.map_or(UNASKED, u8::from), Relaxed);
+}
+
+/// Whether the option's default is on, on this PC and as the others stand.
+pub fn by_default() -> bool {
+    false
+}
+
+/// Whether a value of `LEONIDA_UPSCALER_SPIKE_CLAMP` turns the bound on; none
+/// where it says nothing.
+pub fn variable(value: &str) -> Option<bool> {
+    (!value.trim().is_empty()).then(|| parse(Some(value)).0.is_some())
+}
+
+/// The bounds now: the variables', and where the high one's says nothing the
+/// option's, or its default. None where both are off.
 pub(crate) fn settings() -> Option<Clamps> {
-    static READ: OnceLock<Option<Clamps>> = OnceLock::new();
-    *READ.get_or_init(|| {
+    let (said, given) = *read();
+    if said {
+        return given;
+    }
+    let on = match ASKED.load(Relaxed) {
+        UNASKED => by_default(),
+        on => on != 0,
+    };
+    with_option(given, on)
+}
+
+/// [`settings`], for each dispatch: a pass whose bounds were turned off gives
+/// back what it holds.
+pub(crate) fn now() -> Option<Clamps> {
+    let clamps = settings();
+    hand_over(clamps);
+    clamps
+}
+
+/// `given`, the low bound alone or nothing, with the high one the option turns on.
+fn with_option(given: Option<Clamps>, on: bool) -> Option<Clamps> {
+    let high = on.then_some(Settings { k: DEFAULT_K, alpha: DEFAULT_ALPHA });
+    clamps(high, given.and_then(|c| c.low))
+}
+
+/// The two variables, read once, their lines said then: whether the high
+/// bound's says anything, and what they give.
+fn read() -> &'static (bool, Option<Clamps>) {
+    static READ: OnceLock<(bool, Option<Clamps>)> = OnceLock::new();
+    READ.get_or_init(|| {
+        let said = std::env::var(SWITCH).is_ok_and(|v| !v.trim().is_empty());
         let (high, warning) = parse(std::env::var(SWITCH).ok().as_deref());
         if let Some(w) = warning {
             tracing::warn!("{SWITCH}: {w}");
@@ -222,7 +273,7 @@ pub(crate) fn settings() -> Option<Clamps> {
             ),
             None => tracing::debug!("upscaler spike clamp (low): off ({SWITCH_LOW})"),
         }
-        clamps(high, low)
+        (said, clamps(high, low))
     })
 }
 
@@ -620,6 +671,20 @@ struct Kept {
     passes: u64,
 }
 
+impl Kept {
+    /// Lets go of the textures and of what the tables show; when each table was
+    /// last used stays, for a list that still reads its views.
+    fn let_go(&mut self) {
+        self.texture = None;
+        self.history = None;
+        self.made = [0, 0];
+        self.valid = false;
+        for table in &mut self.tables {
+            table.shows = None;
+        }
+    }
+}
+
 struct Pass {
     views: ID3D12DescriptorHeap,
     cpu: usize,
@@ -639,9 +704,38 @@ unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
 
+/// The passes made: one for each of the two bounds on or off, as their shader
+/// is compiled with those that are on alone.
+static MADE: [OnceLock<Option<Pass>>; 4] = [const { OnceLock::new() }; 4];
+
+/// The place in [`MADE`] of the pass with these bounds.
+fn place(clamps: Clamps) -> usize {
+    usize::from(clamps.high.is_some()) | usize::from(clamps.low.is_some()) << 1
+}
+
 fn pass(device: &ID3D12Device, clamps: Clamps) -> Option<&'static Pass> {
-    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
-    PASS.get_or_init(|| Pass::new(device, clamps).map_err(|e| give_up(format!("its objects ({e})"))).ok()).as_ref()
+    let made = || Pass::new(device, clamps).map_err(|e| give_up(format!("its objects ({e})"))).ok();
+    MADE[place(clamps)].get_or_init(made).as_ref()
+}
+
+/// The place of the pass that holds textures; [`NONE_HOLDS`]: none does.
+static HOLDS: AtomicU8 = AtomicU8::new(NONE_HOLDS);
+const NONE_HOLDS: u8 = u8::MAX;
+
+/// The bounds now are `clamps`: a pass with others gives its textures back (the
+/// player turned the option off, or on). What a list still reads that list
+/// holds. Nothing to do costs a load.
+fn hand_over(clamps: Option<Clamps>) {
+    let now = clamps.map_or(NONE_HOLDS, |c| place(c) as u8);
+    if HOLDS.load(Relaxed) == now {
+        return;
+    }
+    let before = HOLDS.swap(now, Relaxed);
+    let Some(Some(pass)) = MADE.get(usize::from(before)).and_then(OnceLock::get) else { return };
+    let mut kept = pass.kept.lock().unwrap_or_else(|e| e.into_inner());
+    kept.let_go();
+    drop(kept);
+    tracing::info!("upscaler spike clamp: its textures given back, the bounds asked for changed");
 }
 
 impl Pass {
@@ -1124,6 +1218,25 @@ mod tests {
 
     const fn down(frames: u32) -> Streak {
         Streak { frames, low: true }
+    }
+
+    #[test]
+    fn the_option_turns_the_high_bound_on_beside_the_low_one() {
+        assert_eq!(super::with_option(None, false), None);
+        assert_eq!(super::with_option(None, true), Some(D));
+        assert_eq!(super::with_option(Some(L), false), Some(L), "the low one is the variable's alone");
+        assert_eq!(super::with_option(Some(L), true), Some(B));
+        // Each has a shader of its own.
+        let places = [D, L, B].map(super::place);
+        assert!(places.iter().all(|&at| (1..4).contains(&at)) && places[0] != places[1] && places[1] != places[2] && places[0] != places[2]);
+    }
+
+    #[test]
+    fn the_variable_says_on_off_or_nothing() {
+        use super::variable;
+        assert_eq!([variable("1"), variable("1.1"), variable("1.3, 0.8")], [Some(true); 3]);
+        assert_eq!([variable("0"), variable("off")], [Some(false); 2]);
+        assert_eq!([variable(""), variable("  ")], [None; 2]);
     }
 
     #[test]

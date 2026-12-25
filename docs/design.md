@@ -457,10 +457,13 @@ program the rule changes takes the option only when it is on and the program cha
 The permanent vignette's rule is what is left where the `no_vignette` option cannot act at the source: on game build
 1.0.2.1 the values the title makes its post-processing settings from are given what does nothing while it does
 (`apps/leonida/src/dark_edges.rs`, `leonida_game::hooks::PictureValues`: the intensity 0, the screen gradient's 30 colours
-and factors 1; the vignettes the title is asked for, by its missions and scripts, not on), all of it as it was once
-that is done, and no program changes. The place is checked before the hook is set: the call, the index and the default of
-the 31 variables, and the names of five by their hashes. Tests: the values changed, put back, and left alone where the title
-wrote meanwhile; the refusal for each place that differs. Not yet seen in the game.
+and factors 1, as they were once that is done; the vignettes the title is asked for by its screen effects emptied, unless
+`effect_vignettes` keeps them), and no program changes. (The function takes each vignette asked for and empties it itself,
+and the effects ask anew each frame: read in the title's code, and nothing is put back there.) The place is checked
+before the hook is set: the call, the index and the default of the 31 variables, and the names of five by their hashes.
+Tests: the values changed, put back, and left alone where the title wrote meanwhile; the vignettes asked for emptied or
+left alone; the refusal for each place that differs. The dark top and bottom were seen gone in the game (an RTX 4070
+Laptop, 24 December 2026); the vignettes of effects were not looked at.
 
 ## Layer passes before the upscaler
 

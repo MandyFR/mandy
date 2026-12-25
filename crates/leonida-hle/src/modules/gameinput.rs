@@ -1493,6 +1493,7 @@ struct State {
     drop_pause: drop_pause::DropPause,
     takeover: takeover::Takeover,
     taps: [taps::Taps; FALLBACK + 1],
+    pad_taps: [taps::PadTaps; FALLBACK + 1],
     slots: [Slot; DEVICES],
     callbacks: Vec<Registration>,
     /// Asynchronous enumerations, delivered by the next poll.
@@ -1619,6 +1620,7 @@ impl Hub {
                 drop_pause: Default::default(),
                 takeover: Default::default(),
                 taps: Default::default(),
+                pad_taps: Default::default(),
                 slots: Default::default(),
                 callbacks: Vec::new(),
                 pending: Vec::new(),
@@ -1863,6 +1865,14 @@ impl State {
             // stand-in is gone, so a title waiting on "its" pad (at its
             // start screen) never heard the keyboard.
             let mut keys = self.taps[slot].poll(typed, capture && pad.is_some(), now);
+            // The pad's own presses too: none falls between two of the title's
+            // reads unseen. Not while a menu of ours has the pads.
+            let own = &mut self.pad_taps[slot];
+            let kept = !blocked && taps::of_pads();
+            let pad = pad.map(|p| own.poll(p, kept, now));
+            if pad.is_none() {
+                *own = Default::default();
+            }
             if ramped {
                 // A tap kept for the next reading is kept as a full press: not of a gas that eases.
                 keys.right_trigger = typed.right_trigger;
@@ -2105,7 +2115,10 @@ extern "system" fn current_reading(
         _ => None,
     });
     let result = hand(out, found);
-    if result == S_OK && let Some((slot, pad)) = seen { state.taps[slot].read(pad); }
+    if result == S_OK && let Some((slot, pad)) = seen {
+        state.taps[slot].read(pad);
+        state.pad_taps[slot].read(pad);
+    }
     result
 }
 

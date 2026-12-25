@@ -210,7 +210,7 @@ mod tests {
         assert!(
             option
                 .about
-                .ends_with(&format!("The title's default is {TITLES}.")),
+                .contains(&format!("At default the title's {TITLES},")),
             "{}",
             option.about
         );

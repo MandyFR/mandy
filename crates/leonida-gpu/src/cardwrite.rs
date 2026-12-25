@@ -422,7 +422,7 @@ pub(crate) fn mapped_uav_heap(
     let mut heap: Option<ID3D12Heap> = None;
     // SAFETY: plain creation.
     if let Err(error) = unsafe { device.CreateHeap(&heap_desc, &mut heap) } {
-        tracing::warn!(%error, size, "host buffers: no heap in card memory the CPU maps");
+        crate::nobuffer::said("no heap in card memory the CPU maps", &error, size);
         return None;
     }
     let heap = heap?;
@@ -452,7 +452,7 @@ pub(crate) fn mapped_uav_heap(
             &mut buffer,
         )
     } {
-        tracing::warn!(%error, size, lead, "host buffers: no unordered-access buffer placed in card memory the CPU maps");
+        crate::nobuffer::said("no unordered-access buffer placed in card memory the CPU maps", &error, size);
         return None;
     }
     let buffer = buffer?;
