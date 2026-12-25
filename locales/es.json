@@ -483,6 +483,8 @@
         "menu.value.default": "Por defecto",
         "notice.card.stopped": "La tarjeta gráfica ha dejado de responder: la imagen está congelada.",
         "notice.card.what_to_do": "Si no vuelve, el juego se cerrará solo: reinícialo y envíanos el informe.",
+        "notice.shaders.being_made": "El juego no está bloqueado: aún está preparando shaders.",
+        "notice.shaders.what_to_do": "Seguirá solo. «Solo compilar», en el launcher, los prepara antes de jugar.",
         "notice.disk.free_some": "Libera espacio en {0} y reinicia el juego: hasta entonces dará tirones en cada inicio.",
         "notice.budget.low": "Faltan objetos y texturas: el presupuesto de streaming es demasiado bajo ({0} MB).",
         "notice.budget.menu": "Pon {0} > {1} > {2} en {3} y reinicia el juego.",

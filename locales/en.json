@@ -482,6 +482,8 @@
         "menu.value.default": "default",
         "notice.card.stopped": "The graphics card has stopped answering: the picture is frozen.",
         "notice.card.what_to_do": "If it does not come back, the game closes by itself: restart it and send us its report.",
+        "notice.shaders.being_made": "The game is not frozen: it is still preparing shaders.",
+        "notice.shaders.what_to_do": "It goes on by itself. “Compile only” in the launcher prepares them before you play.",
         "notice.disk.free_some": "Free some room on {0} and restart the game: until then it stutters at every start.",
         "notice.budget.low": "Objects and textures are missing: the stream budget is too low ({0} MB).",
         "notice.budget.menu": "Set {0} > {1} > {2} to {3}, then restart the game.",

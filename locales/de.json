@@ -485,6 +485,8 @@
         "menu.value.default": "Standard",
         "notice.card.stopped": "Die Grafikkarte antwortet nicht mehr: Das Bild steht still.",
         "notice.card.what_to_do": "Kommt es nicht zurück, schließt sich das Spiel von selbst: neu starten, Bericht senden.",
+        "notice.shaders.being_made": "Das Spiel hängt nicht: Es bereitet noch Shader vor.",
+        "notice.shaders.what_to_do": "Es geht von selbst weiter. „Nur kompilieren“ im Launcher bereitet sie vor dem Spielen vor.",
         "notice.disk.free_some": "Platz auf {0} schaffen und das Spiel neu starten: Bis dahin ruckelt es bei jedem Start.",
         "notice.budget.low": "Objekte und Texturen fehlen: Das Streaming-Budget ist zu niedrig ({0} MB).",
         "notice.budget.menu": "Stelle {0} > {1} > {2} auf {3} und starte das Spiel neu.",

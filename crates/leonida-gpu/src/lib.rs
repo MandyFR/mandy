@@ -159,6 +159,7 @@ pub(crate) mod fg_notice;
 pub mod refusal;
 mod rt_notice;
 pub use rt_notice::in_the_world;
+pub use stall::no_ghost;
 /// A cap on the frames shown with DLSS frame generation, off unless asked for.
 mod fgcap;
 /// The waits of the thread that shows leonida's own generated pictures.

@@ -481,6 +481,8 @@
         "menu.value.default": "domyślne",
         "notice.card.stopped": "Karta graficzna przestała odpowiadać: obraz się zatrzymał.",
         "notice.card.what_to_do": "Jeśli nie wróci, gra zamknie się sama: uruchom ją ponownie i wyślij nam raport.",
+        "notice.shaders.being_made": "Gra się nie zawiesiła: wciąż przygotowuje shadery.",
+        "notice.shaders.what_to_do": "Ruszy sama. „Compile only” w launcherze przygotowuje je przed grą.",
         "notice.disk.free_some": "Zwolnij miejsce na {0} i uruchom grę ponownie: do tego czasu będzie się przycinać.",
         "notice.budget.low": "Brakuje obiektów i tekstur: budżet strumieniowania jest za niski ({0} MB).",
         "notice.budget.menu": "Ustaw {0} > {1} > {2} na {3} i zrestartuj grę.",
