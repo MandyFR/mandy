@@ -338,7 +338,11 @@ fn sits_down(base: u64, rvas: &RvaTable, ped: u64, one: &RiderWanted) -> Result<
     let sits = warp_any_ped_into_vehicle(base, rvas, ped, one.veh, i32::from(one.seat))
         && read_ped_vehicle_ptr(base, rvas, ped) == Some(one.veh);
     if !sits {
-        return Err(why.unwrap_or(Refused::TheTitle));
+        return Err(why.unwrap_or_else(|| {
+            let why = why_the_title_did_not(base, rvas, ped, one.veh);
+            say_who_was_refused(base, rvas, ped, one, seat, why);
+            why
+        }));
     }
     apply_entity_visible_native(base, rvas, ped, true);
     set_ped_config_flag(base, rvas, ped, PCF_DISABLE_VEHICLE_TRANSITIONS, true);
@@ -355,6 +359,28 @@ fn sits_down(base: u64, rvas: &RvaTable, ped: u64, one: &RiderWanted) -> Result<
         passengers().push((one.net_id, one.veh, one.seat, ped));
     }
     Ok(())
+}
+
+/// For the log, the first, the second, the fourth...: whom the title would not have in which seat, and of what car.
+fn say_who_was_refused(base: u64, rvas: &RvaTable, ped: u64, one: &RiderWanted, seat: i32, why: Refused) {
+    static N: AtomicU32 = AtomicU32::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed) + 1;
+    if !n.is_power_of_two() {
+        return;
+    }
+    let what = REFUSALS.iter().find(|r| r.0 == why).map_or("", |r| r.1);
+    let goes = read_entity_velocity_direct(base, rvas, one.veh).map_or(-1.0, |v| dist3m(v, [0.0; 3]));
+    tracing::info!(
+        target: "leonida_coop::meter",
+        "online: refused {what}: person {:#x}, seat {} (the title's {seat} of {}), car {:#x} of kind {:?}, going {goes:.1} m/s, {} the physics; \
+         {n} so far",
+        read_entity_model_hash64(ped),
+        one.seat,
+        read_veh_max_seats(base, rvas, one.veh),
+        read_entity_model_hash64(one.veh),
+        read_vehicle_type(one.veh, rvas),
+        if trainer::safe_read::<u64>((one.veh + rvas.entity_ph_inst) as usize).is_some_and(|at| at > 0x10000) { "in" } else { "out of" },
+    );
 }
 
 /// Those who sat, and do not any more though nothing happened to them, go back to their seat: the host's still sits. One who
@@ -532,7 +558,12 @@ fn refused(one: &RiderWanted, ped: u64, why: Refused, tick: u64) -> Option<u64> 
             }
             with_ws_seating(|q| q.cancel(one.key())).flatten().or(Some(ped))
         }
-        Refused::LeavesAnother | Refused::TakenByOneWhoGoes | Refused::TheTitle => {
+        Refused::LeavesAnother
+        | Refused::TakenByOneWhoGoes
+        | Refused::NoPartToSit
+        | Refused::NoPartForAnybody
+        | Refused::InAnother
+        | Refused::TheTitle => {
             let (_, gone) = with_ws_seating(|q| q.failed(one.key(), tick))?;
             // Somebody else is asked soon, even if the host said who it is.
             gone.inspect(|_| somebody_else_for(one.who(), tick))
@@ -950,8 +981,31 @@ mod leonida_drivers_tests {
         assert_eq!(s.sits(car, 0), None);
         s.updates(110);
         assert!(s.sits(car, 0).is_some(), "after five seconds");
-        assert_eq!(refusals_since(), "6 for a reason the title keeps to itself");
+        assert_eq!(refusals_since(), "6 by the seat itself");
         assert_eq!(refusals_since(), "");
+    }
+
+    /// The title says nothing when it does not seat somebody: by what is missing after it was asked it is known why.
+    #[test]
+    fn what_the_title_lacked_to_seat_somebody_is_said() {
+        extern "system" fn none_left(_: u32) -> u64 {
+            0
+        }
+        extern "system" fn has_one(_: u32) -> u64 {
+            0x20_0000
+        }
+        let mut s = Street::new();
+        let car = s.car(40.0);
+        let one = s.t.make(Kind::Ped, HERE);
+        let mut why = |person: extern "system" fn(u32) -> u64, vehicle: extern "system" fn(u32) -> u64| {
+            s.t.table.fn_get_ped_flags_comp = person as *const () as u64 - BASE;
+            s.t.table.leonida_set_rva("part_of_a_car_somebody_sits_in", vehicle as *const () as u64 - BASE);
+            why_the_title_did_not(BASE, &s.t.table, one, car)
+        };
+        assert_eq!(
+            [why(none_left, has_one), why(has_one, none_left), why(has_one, has_one)],
+            [Refused::NoPartToSit, Refused::NoPartForAnybody, Refused::TheTitle]
+        );
     }
 
     #[test]
