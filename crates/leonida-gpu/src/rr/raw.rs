@@ -10,8 +10,9 @@
 //!
 //! What goes into it:
 //! - **the title's own choices**, which the runtime makes for it ([`Title`]): the reflections on the
-//!   full grid from a frame reset on, no blur, no upscale of them, and a history cut at every frame
-//!   (and with `LEONIDA_RR_RAW_ON_SCREEN=0` none looked for on the screen: [`on_screen`]);
+//!   full grid from a frame reset on, no blur, no upscale of them, a history cut at every frame, and
+//!   what the screen shows of what a ray hit lit as the picture is all the same (not so, and none
+//!   looked for there, with `LEONIDA_RR_RAW_ON_SCREEN=0`: [`on_screen`]);
 //! - **six of its programs in a second translation** (`leonida_shader::emit::raw_reflections`):
 //!   random numbers that do not come back every eight frames, and no budget. Made on threads of
 //!   their own, beside the title's, when those are first bound with this on ([`program`]), so nobody's
@@ -115,10 +116,11 @@ pub fn asked() -> bool {
     ASKED.load(Relaxed)
 }
 
-/// Rays of the opaque scene look for what they hit on the screen first, where the title has them do so:
-/// what is there is lit as the picture is, by every lamp, and brought along by its own motion from the
-/// frame before. What a ray finds in the title's tree of triangles is lit by the lamps that tree's light
-/// is made of alone, and a hoarding or a front far from them is black in a puddle.
+/// Rays of the opaque scene look for what they hit on the screen first, where the title has them do so, and
+/// a hit in the title's tree of triangles that the screen shows takes its light from there, as on the
+/// console: it is lit as the picture is, by every lamp, and brought along by its own motion from the frame
+/// before. What is not on the screen is lit by the lamps that tree's light is made of alone, and a hoarding
+/// far from them is black in a puddle.
 static ON_SCREEN: OnceLock<AtomicBool> = OnceLock::new();
 
 fn screen() -> &'static AtomicBool {

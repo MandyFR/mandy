@@ -8,9 +8,10 @@
 //!   where it needs two: the set-up of its reflections goes through
 //!   `crate::gi_levels::keep_lists_apart` from the first time on.
 //! - **As a frame begins** ([`frame`]): no upscale, no spatial filter, a history that is cut, each a
-//!   global the frame reads. Hits looked for on the screen are left as the title decides; with
-//!   `LEONIDA_RR_RAW_ON_SCREEN=0` there are none for the opaque scene, the one choice that is in the
-//!   title's code (three bytes, exchanged in one stroke).
+//!   global the frame reads. A cut has the title trust the screen for no hit of a ray, and then for more
+//!   of them over eight frames; cut at every frame it never would, so it is told to at once, by a global
+//!   too. With `LEONIDA_RR_RAW_ON_SCREEN=0` it never does, nor do rays of the opaque scene look there
+//!   first, the one choice that is in the title's code (three bytes, exchanged in one stroke).
 //!
 //! Nothing is read or written before the first of the two is called, which only happens with the
 //! option on and Ray Reconstruction running. Every instruction of the title's this goes by is compared
@@ -147,14 +148,27 @@ struct Globals<'a> {
     upscale: &'a AtomicU8,
     blur: &'a AtomicU32,
     cut: &'a AtomicU8,
+    trust: &'a AtomicU32,
 }
 
-/// What the upscale and the filter had before they were held at 0; 0: nothing to give back.
-static UPSCALE_WAS: AtomicU8 = AtomicU8::new(0);
-static BLUR_WAS: AtomicU32 = AtomicU32::new(0);
+/// What the upscale, the filter and the trust in the screen had before they were held; 0: nothing to give
+/// back.
+struct Were {
+    upscale: AtomicU8,
+    blur: AtomicU32,
+    trust: AtomicU32,
+}
+
+impl Were {
+    const fn nothing() -> Self {
+        Self { upscale: AtomicU8::new(0), blur: AtomicU32::new(0), trust: AtomicU32::new(0) }
+    }
+}
+
+static WERE: Were = Were::nothing();
 
 /// As the title's render thread begins a frame: raw, or the title's own; with `screen`, its choice of
-/// hits on the screen stands in either.
+/// hits on the screen stands in either, and a raw frame lights what the screen shows as the picture is.
 fn frame(raw: bool, screen: bool) {
     let Some(known) = KNOWN.get() else { return };
     let at = |rva: usize| known.base + rva;
@@ -164,31 +178,44 @@ fn frame(raw: bool, screen: bool) {
             upscale: &*(at(known.build.upscale) as *const AtomicU8),
             blur: &*(at(known.build.blur) as *const AtomicU32),
             cut: &*(at(known.build.cut) as *const AtomicU8),
+            trust: &*(at(known.build.trust) as *const AtomicU32),
         }
     };
-    set_globals(&globals, (&UPSCALE_WAS, &BLUR_WAS), raw);
+    set_globals(&globals, &WERE, raw, screen);
     on_screen(known, !raw || screen);
 }
 
 /// [`frame`] on `globals`, with what they `were`.
-fn set_globals(globals: &Globals<'_>, were: (&AtomicU8, &AtomicU32), raw: bool) {
+fn set_globals(globals: &Globals<'_>, were: &Were, raw: bool, screen: bool) {
     if raw {
         // (The title may have set either anew since: a frame reset, its settings.)
         let now = globals.upscale.swap(0, Relaxed);
         if now != 0 {
-            were.0.store(now, Relaxed);
+            were.upscale.store(now, Relaxed);
         }
         let now = globals.blur.swap(0, Relaxed);
         if now != 0 {
-            were.1.store(now, Relaxed);
+            were.blur.store(now, Relaxed);
         }
     } else {
-        let (upscale, blur) = (were.0.swap(0, Relaxed), were.1.swap(0, Relaxed));
+        let (upscale, blur) = (were.upscale.swap(0, Relaxed), were.blur.swap(0, Relaxed));
         if upscale != 0 {
             let _ = globals.upscale.compare_exchange(0, upscale, Relaxed, Relaxed);
         }
         if blur != 0 {
             let _ = globals.blur.compare_exchange(0, blur, Relaxed, Relaxed);
+        }
+    }
+    let at_once = RawReflections::TRUST_AT_ONCE.to_bits();
+    if raw && screen {
+        let now = globals.trust.swap(at_once, Relaxed);
+        if now != at_once {
+            were.trust.store(now, Relaxed);
+        }
+    } else {
+        let trust = were.trust.swap(0, Relaxed);
+        if trust != 0 {
+            let _ = globals.trust.compare_exchange(at_once, trust, Relaxed, Relaxed);
         }
     }
     // (Behind the last raw frame too: what it left in the history is no average.)
@@ -282,9 +309,10 @@ mod tests {
     #[test]
     fn a_frame_s_globals_are_held_at_nothing_and_given_back() {
         let (upscale, blur, cut) = (AtomicU8::new(1), AtomicU32::new(4), AtomicU8::new(0));
-        let globals = Globals { upscale: &upscale, blur: &blur, cut: &cut };
-        let were = (AtomicU8::new(0), AtomicU32::new(0));
-        let were = (&were.0, &were.1);
+        let trust = AtomicU32::new(8f32.to_bits());
+        let globals = Globals { upscale: &upscale, blur: &blur, cut: &cut, trust: &trust };
+        let were = &Were::nothing();
+        let set_globals = |globals: &Globals<'_>, were: &Were, raw: bool| set_globals(globals, were, raw, true);
         let now = || (upscale.load(Relaxed), blur.load(Relaxed), cut.swap(0, Relaxed));
         for _ in 0..3 {
             set_globals(&globals, were, true);
@@ -305,6 +333,48 @@ mod tests {
         blur.store(7, Relaxed);
         set_globals(&globals, were, false);
         assert_eq!(now(), (0, 7, 1));
+    }
+
+    /// The title gives up the screen at a cut and takes it back over eight frames. Cut at every frame it had it for none:
+    /// a hoarding lit by its lamps was black in a puddle, though the picture showed it lit.
+    #[test]
+    fn a_history_cut_at_every_frame_leaves_the_screen_trusted() {
+        // What the title makes of it, frame after frame (`RawReflections::trust`).
+        fn share(since: &mut f32, cut: bool, trust: &AtomicU32) -> f32 {
+            let length = f32::from_bits(trust.load(Relaxed));
+            let frames = if cut { 0.0 } else { *since };
+            let frames = if frames < length { frames } else { length };
+            *since = frames + 1.0;
+            (frames / length).clamp(0.0, 1.0)
+        }
+        let (upscale, blur, cut) = (AtomicU8::new(1), AtomicU32::new(4), AtomicU8::new(0));
+        let trust = AtomicU32::new(8f32.to_bits());
+        let globals = Globals { upscale: &upscale, blur: &blur, cut: &cut, trust: &trust };
+        let were = Were::nothing();
+        let mut since = 20.0;
+        let mut frame = |raw: bool, screen: bool| {
+            set_globals(&globals, &were, raw, screen);
+            // (The title clears the cut as it goes by it.)
+            share(&mut since, cut.swap(0, Relaxed) != 0, &trust)
+        };
+        for _ in 0..3 {
+            assert_eq!(frame(true, true), 1.0, "at the first raw frame as at every other");
+        }
+        // Rays alone, on request: the title's own number, and so none behind the cut.
+        for _ in 0..3 {
+            assert_eq!(frame(true, false), 0.0);
+            assert_eq!(trust.load(Relaxed), 8f32.to_bits());
+        }
+        // A number the title takes from its settings meanwhile is the one that comes back.
+        assert_eq!(frame(true, true), 1.0);
+        trust.store(4f32.to_bits(), Relaxed);
+        assert_eq!(frame(true, true), 1.0);
+        frame(false, true);
+        assert_eq!(trust.load(Relaxed), 4f32.to_bits());
+        // Nothing is held: nothing is written.
+        trust.store(6f32.to_bits(), Relaxed);
+        frame(false, false);
+        assert_eq!(trust.load(Relaxed), 6f32.to_bits());
     }
 
     #[test]
