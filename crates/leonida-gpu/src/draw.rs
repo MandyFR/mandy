@@ -30,6 +30,7 @@ pub(crate) mod constonce;
 pub(crate) mod omdedup;
 pub(crate) mod rawviews;
 mod shiftcheck;
+mod books;
 mod pickedby;
 pub(crate) mod stagedmemo;
 pub(crate) mod targetviews;
@@ -2556,106 +2557,14 @@ fn forget_heap_at(host_ptr: usize) {
 }
 
 impl<T> Picks<T> {
-    fn take(&mut self, slot: u32) -> Option<Picked<T>> {
-        let was = self.slots.remove(&slot)?;
-        if let Some(entry) = was.entry {
-            pickedby::remove(&mut self.by_entry, entry, slot);
-        }
-        if let Some((shadow, from, to)) = &was.copy {
-            let key = std::sync::Arc::as_ptr(shadow) as usize;
-            let mut outer = false;
-            if let Some(span) = self.spans.get_mut(&key) {
-                let mut from_removed = false;
-                if let Some(n) = span.from.get_mut(from) {
-                    *n -= 1;
-                    if *n == 0 {
-                        span.from.remove(from);
-                        from_removed = true;
-                    }
-                }
-                let mut to_removed = false;
-                if let Some(n) = span.to.get_mut(to) {
-                    *n -= 1;
-                    if *n == 0 {
-                        span.to.remove(to);
-                        to_removed = true;
-                    }
-                }
-                if span.from.is_empty() {
-                    self.spans.remove(&key);
-                    outer = true;
-                } else {
-                    if from_removed && *from == span.min_from {
-                        span.min_from = *span.from.keys().next().unwrap();
-                        outer = true;
-                    }
-                    if to_removed && *to == span.max_to {
-                        span.max_to = *span.to.keys().next_back().unwrap();
-                        outer = true;
-                    }
-                }
-                self.views -= 1;
-            }
-            if outer {
-                self.span_moved(key);
-            }
-        }
-        if pickedby::remove(&mut self.by_watch, was.watch, slot)
-            && let Some(watched) = &mut self.early.watched
-        {
-            watched.remove(was.watch);
-        }
-        Some(was)
+    #[cfg(test)]
+    fn take(&mut self, slot: u32) {
+        self.update_with(slot, None, true);
     }
 
+    #[cfg(test)]
     fn put(&mut self, slot: u32, picked: Picked<T>) {
-        if let Some(entry) = picked.entry {
-            pickedby::add(&mut self.by_entry, entry, slot);
-        }
-        if let Some((shadow, from, to)) = &picked.copy {
-            let key = std::sync::Arc::as_ptr(shadow) as usize;
-            let mut outer = false;
-            if let Some(span) = self.spans.get_mut(&key) {
-                *span.from.entry(*from).or_default() += 1;
-                *span.to.entry(*to).or_default() += 1;
-                if *from < span.min_from {
-                    span.min_from = *from;
-                    outer = true;
-                }
-                if *to > span.max_to {
-                    span.max_to = *to;
-                    outer = true;
-                }
-            } else {
-                let mut from_map = std::collections::BTreeMap::new();
-                from_map.insert(*from, 1);
-                let mut to_map = std::collections::BTreeMap::new();
-                to_map.insert(*to, 1);
-                self.spans.insert(
-                    key,
-                    Span { shadow: shadow.clone(), from: from_map, to: to_map, min_from: *from, max_to: *to },
-                );
-                outer = true;
-            }
-            if outer {
-                self.span_moved(key);
-            }
-            self.views += 1;
-        }
-        if pickedby::add(&mut self.by_watch, picked.watch, slot)
-            && let Some(watched) = &mut self.early.watched
-        {
-            watched.insert(picked.watch);
-        }
-        self.slots.insert(slot, picked);
-    }
-
-    /// The span of the copy at `key` came, went or moved at an outer end.
-    fn span_moved(&mut self, key: usize) {
-        self.published = None;
-        if self.early.stand {
-            self.early.moved.insert(key);
-        }
+        self.update_with(slot, Some(picked), true);
     }
 
     /// The slots a pass looks at besides those written (already in
@@ -2749,16 +2658,8 @@ impl<T> Picks<T> {
     /// [`Self::update`] with the `LEONIDA_OPT_HEAP_SPANS` switch given: off,
     /// the slot is taken and put back even when nothing changed.
     fn update_with(&mut self, slot: u32, now: Option<Picked<T>>, skip_same: bool) {
-        if skip_same {
-            match (self.slots.get(&slot), now.as_ref()) {
-                (None, None) => return,
-                (Some(was), Some(next)) if was.same(next) => return,
-                _ => {}
-            }
-        }
-        self.take(slot);
-        if let Some(now) = now {
-            self.put(slot, now);
+        if let Some(change) = self.note(slot, now, skip_same) {
+            self.tell_one(change);
         }
     }
 
@@ -5773,6 +5674,8 @@ impl State {
         };
         crate::phasestats::pass_taken();
         let started = std::time::Instant::now();
+        // (Every recording thread that comes to the pass waits for this one.)
+        let _raised = crate::viewpass::raised_here();
         // Diagnostics: the pass is a phase of its own (`crate::vmcalls`).
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::HeapPass);
         // Per host heap: what each slot's buffer view reads, kept from pass
@@ -5915,7 +5818,31 @@ impl State {
         // Looked at ahead, a look is short: the threads' making costs more
         // than it saves below some thousand slots each.
         let share = if ahead { share.saturating_mul(4) } else { share };
-        crate::viewpass::look_in_order(&records, threads, share, probe, |n, &(index, handle), looked| {
+        // Beside the looks of a pass that is shared out, its asks of its list, of the spans as they are now: the looks
+        // move few of them, and those are asked anew below as where the asks were made ahead (`crate::viewahead`).
+        // Some 6,500 copies are asked for a frame, one after the other 1.3 to 1.9 ms. (Each is noted as read here: the
+        // note `Shadow::refresh` begins with. The copies' watch is told of each ask by itself.)
+        let beside = !ahead && cached_spans && crate::viewpass::asks_beside() && !crate::poolheap::watch::on();
+        let asks = std::sync::Mutex::new(None);
+        let looks = {
+            let spans = &picks.spans;
+            crate::viewpass::look(&records, threads, share, probe, || {
+                if beside {
+                    let of = spans.values().map(|span| {
+                        span.shadow.place.asked(Who::HeapViews);
+                        (&span.shadow, span.min_from, span.max_to)
+                    });
+                    *asks.lock().unwrap_or_else(|e| e.into_inner()) = crate::host::HeapAsks::of(of, || false);
+                }
+            })
+        };
+        if let Some(asks) = asks.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            picks.early.asks = Some(asks);
+            picks.asks_stand();
+        }
+        // What changed is told to the pass's indexes behind the looks, all at once ([`books`]).
+        let mut changes = Vec::new();
+        looks.in_order(&records, |n, &(index, handle), looked| {
             // A slot the title freed and the lists in flight may read keeps what was found of it,
             // until it goes back to the pool and is named again (`crate::slotfree`).
             if holds && handle.is_some_and(crate::slotfree::waits) {
@@ -6027,8 +5954,11 @@ impl State {
                     }
                 }
             }
-            picks.update_with(index, now, cached_spans);
+            changes.extend(picks.note(index, now, cached_spans));
         });
+        crate::viewpass::booked(changes.len(), || picks.tell(&changes));
+        // (The copies nothing reads any more are let go here.)
+        drop(changes);
         crate::viewpass::wrote(wrote);
         parts.looked();
         let expected = (ahead && crate::viewahead::checks()).then(|| {
@@ -6038,8 +5968,9 @@ impl State {
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;
         let copies = picks.spans.len();
-        // Made ahead, the asks go to the list as they are, but for the
-        // copies whose span moved since: those are asked as they are now.
+        // Made ahead or beside the looks, the asks go to the list as they
+        // are, but for the copies whose span moved since: those are asked as
+        // they are now.
         let (made, spans) = match picks.early.asks.take() {
             Some(asks) => {
                 let (left, now) = picks.asks_taken();
@@ -11737,8 +11668,7 @@ mod picks_tests {
                 let from = slot_in_copy * 256;
                 let to = from + 1024;
                 let watch_base = (copy_idx as u64) * 0x1_0000;
-                let took = picks.take(slot);
-                std::hint::black_box(&took);
+                picks.take(slot);
                 picks.put(
                     slot,
                     Picked {
