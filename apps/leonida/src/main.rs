@@ -29,6 +29,7 @@ mod host_name;
 mod hud_virtual;
 mod inspect;
 mod instance_list;
+mod job_look;
 mod jobpool;
 mod join_wake;
 mod known_build;
