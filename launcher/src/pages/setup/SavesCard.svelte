@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte'
   import type { SaveSource } from '../../lib/backend/types'
+  import { formatBytes } from '../../lib/i18n/format'
   import { i18n, LOCALES, t, tn } from '../../lib/i18n/index.svelte'
   import { useStores } from '../../lib/state/context'
   import Button from '../../lib/ui/Button.svelte'
@@ -25,8 +26,9 @@
   let every = $state(false)
   /** The older copies, which only show when asked for (the one chosen always does). */
   const older = $derived.by(() => {
-    const made = (source: SaveSource): number => (source.kind === 'beforeOnline' ? madeAt(source) : source.copied)
-    const past = (['beforeOnline', 'mandyCopy'] as const).flatMap((kind) =>
+    const made = (source: SaveSource): number =>
+      source.kind === 'beforeOnline' ? madeAt(source) : source.copied || source.newest
+    const past = (['beforeOnline', 'mandyCopy', 'setAside'] as const).flatMap((kind) =>
       saves.sources
         .filter((source) => source.kind === kind)
         .sort((a, b) => made(b) - made(a))
@@ -95,6 +97,8 @@
         return t('setup.saves.copy', { when: format(source.copied, false) })
       case 'beforeOnline':
         return t('setup.saves.before_online', { when: format(madeAt(source), true) })
+      case 'setAside':
+        return t('setup.saves.set_aside')
       case 'vodka':
         return t('setup.saves.other_port')
       default:
@@ -230,6 +234,7 @@
                 </span>
               {/if}
             </span>
+            {#if source.bytes > 0}<span class="auto">{formatBytes(source.bytes)}</span>{/if}
             {#if source.auto}
               <!-- An autosave: the game's "(Auto)" is off the title and said here, quietly, on the row's right. -->
               <span class="auto" title={t('setup.saves.auto_hint')}>{t('setup.saves.auto_tag')}</span>
@@ -287,6 +292,7 @@
       </div>
     {/if}
     {#if nothing && selected === null}<p class="res failed" role="status">{nothing}</p>{/if}
+    {#if chosen?.kind === 'setAside'}<p class="intro">{t('setup.saves.one_only')}</p>{/if}
     {#if saves.locked && chosen}<p class="intro">{t('setup.saves.locked')}</p>{/if}
     {#if result}<span class="res" class:failed={result.failed}>{result.text}</span>{/if}
   </div>

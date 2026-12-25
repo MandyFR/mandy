@@ -353,6 +353,7 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
           slots: 3,
           newest: 1_765_000_000,
           copied: 0,
+          bytes: 0,
           title: 'Sample chapter',
           auto: true,
           current: true,
@@ -365,7 +366,22 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
           slots: 2,
           newest: 1_764_000_000,
           copied: 0,
+          bytes: 0,
           title: 'Sample prologue',
+          auto: false,
+          current: false,
+          dataDir: null,
+        },
+        // One save the game took out of the way of a new one: it goes back alone.
+        {
+          savesDir: 'C:\\Example\\Mandy2\\data\\7952987A\\saves-set-aside\\SARC0001~sample.0',
+          kind: 'setAside',
+          label: '',
+          slots: 1,
+          newest: 1_764_950_000,
+          copied: 0,
+          bytes: 412_000,
+          title: 'Sample chapter',
           auto: false,
           current: false,
           dataDir: null,
@@ -384,6 +400,7 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
             slots: 3,
             newest: 1_764_900_000 - at * 40_000,
             copied: 1_764_966_605 - at * 40_000,
+            bytes: 0,
             title: at < 12 ? 'Sample chapter' : 'Sample prologue',
             auto: at % 3 === 0,
             current: false,
@@ -397,6 +414,7 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
           slots: 12,
           newest: 1_762_900_000,
           copied: 1_763_000_000,
+          bytes: 0,
           title: null,
           auto: false,
           current: false,
@@ -405,10 +423,11 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
       ]),
     // Mandy holds a save already: the start's import notice stays away (a test answers 0 slots to see it).
     currentSave: () => Promise.resolve({ slots: 3, newest: 1_765_000_000, title: 'Sample chapter', auto: true }),
-    importSaves: (_source, dataDir) =>
+    importSaves: (source, dataDir) =>
       Promise.resolve({
-        code: 'imported',
-        folder: `${dataDir}\\7952987A\\saves-backup-1766000000`,
+        ...(source.includes('saves-set-aside')
+          ? { code: 'putBack' as const, folder: `${dataDir}\\7952987A\\saves-set-aside\\SARC0001~sample.1` }
+          : { code: 'imported' as const, folder: `${dataDir}\\7952987A\\saves-backup-1766000000` }),
         listed: true,
         detail: null,
       }),

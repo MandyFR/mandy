@@ -467,6 +467,7 @@ export interface SetupCheck {
 export interface SavesAnswer {
   code:
     | 'imported'
+    | 'putBack'
     | 'usable'
     | 'gameRuns'
     | 'noSaves'
@@ -478,7 +479,7 @@ export interface SavesAnswer {
     | 'inUse'
     | 'readOnly'
     | 'noDataFolder'
-  /** `imported`: where Mandy's saves of before are now, null when there was none; else the folder it is about. */
+  /** `imported`, `putBack`: where what was there before is now, null when there was none; else the folder it is about. */
   folder: string | null
   /** `imported`: that folder is in the list of the saves found, for it holds a save of the story. */
   listed: boolean
@@ -487,10 +488,12 @@ export interface SavesAnswer {
 }
 
 /** Where a source of saves was found (pcsetup.rs, SaveKind): the card names it from this. */
-export type SaveKind = 'mandy15' | 'mandy2' | 'before' | 'mandyCopy' | 'beforeOnline' | 'vodka' | 'folder' | 'chosen'
+export type SaveKind =
+  'mandy15' | 'mandy2' | 'before' | 'mandyCopy' | 'beforeOnline' | 'setAside' | 'vodka' | 'folder' | 'chosen'
 
 export interface SaveSource {
-  /** The saves folder Import copies (a `7952987A\saves`, a `saves-backup-*` or an `online\saves-*`). */
+  /** The saves folder Import copies (a `7952987A\saves`, a `saves-backup-*`, an `online\saves-*`, or one save of
+   * `saves-set-aside`, which goes back alone). */
   savesDir: string
   kind: SaveKind
   /** The folder's name, for a `folder`, a `chosen` or a `before` (used by Mandy before) source; the date a `beforeOnline`
@@ -501,6 +504,8 @@ export interface SaveSource {
   newest: number
   /** When a `mandyCopy` or a `beforeOnline` was made, seconds since 1970; 0 otherwise. */
   copied: number
+  /** The size of a `setAside` save, in bytes; 0 otherwise. */
+  bytes: number
   /** The title the game shows for the newest story save (read from its header), without its "(Auto)", or null when it
    * does not read. */
   title: string | null

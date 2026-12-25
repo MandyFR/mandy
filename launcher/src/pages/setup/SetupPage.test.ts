@@ -933,6 +933,7 @@ describe('Saves', () => {
     slots: 1,
     newest: 1_765_000_000,
     copied: 0,
+    bytes: 0,
     title: null,
     auto: false,
     current: false,
@@ -954,6 +955,7 @@ describe('Saves', () => {
       kind: 'mandyCopy',
       label: '',
       copied: 1_765_000_000,
+      bytes: 0,
     }),
   ]
   const card = () => screen.getByRole('heading', { name: 'Import saves?' }).closest('section') as HTMLElement
@@ -990,6 +992,24 @@ describe('Saves', () => {
     expect(within(card()).getByRole('button', { name: 'Import' })).toBeDisabled()
   })
 
+  test('a save the game set aside says when, how big, and that it goes back alone', async () => {
+    const aside = source({
+      savesDir: 'C:\\Mandy\\data\\7952987A\\saves-set-aside\\SARC0001~x.0',
+      kind: 'setAside',
+      label: '',
+      title: 'Sample chapter two',
+      bytes: 412_000,
+    })
+    const { user } = await openSetup({ commands: { findSaves: () => Promise.resolve([aside, ...SOURCES]) } })
+    const row = await waitFor(() => within(card()).getByRole('radio', { name: /^Sample chapter two/ }))
+    expect(row.closest('label')).toHaveTextContent(/Kept apart · .+ 402 KiB/)
+    expect(card()).not.toHaveTextContent('Only this save goes back')
+    await user.click(row)
+    expect(card()).toHaveTextContent(
+      'The game had moved it out of the way. Only this save goes back in its place; the others do not change.',
+    )
+  })
+
   test('an autosave shows its title without "(Auto)" and a quiet "auto" on the row’s right', async () => {
     const auto = source({
       savesDir: 'C:\\Auto\\data\\7952987A\\saves',
@@ -1016,6 +1036,7 @@ describe('Saves', () => {
     label: '2026-12-21_213005',
     title: 'Sample chapter two',
     copied: 1_700_000_000,
+    bytes: 0,
   })
 
   test('a copy made before an online game is named by the date of its folder, and is imported as the others', async () => {
