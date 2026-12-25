@@ -3611,7 +3611,9 @@ pub fn handle_window_message(
             if !owns_capture(target) {
                 return false;
             }
+            crate::mousehook::steps::window_emptied();
             if let Some((dx, dy, hand)) = os_raw_mouse_delta(lparam) {
+                crate::mousehook::steps::reported();
                 // Relative motion
                 RAW_DX.fetch_add(dx, Ordering::Relaxed);
                 RAW_DY.fetch_add(dy, Ordering::Relaxed);

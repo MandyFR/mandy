@@ -28,6 +28,8 @@ use leonida_loader::callhook::{self, Regs};
 
 use crate::modules::gameinput::mouse;
 
+pub(crate) mod steps;
+
 const PREFERRED: usize = 0x1_4000_0000;
 const LOOK_PULL: usize = 0x00e4_e3d0;
 const LOOK_PULL_PROLOGUE: Code = Code::new(8, 0x98a9_81f6_60ac_e64d);
@@ -85,6 +87,8 @@ static CAM_DY: AtomicI32 = AtomicI32::new(0);
 static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
 /// `(block, when, dx, dy)` of the last hand-out, for the second camera.
 static BLEND_LATCH: Mutex<(usize, u64, i32, i32)> = Mutex::new((0, 0, 0, 0));
+/// How evenly the camera gets the motion, for the log.
+static STEPS: Mutex<steps::Steps> = Mutex::new(steps::Steps::new());
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 
 fn parse_direct_camera(value: Option<&str>) -> bool {
@@ -206,6 +210,11 @@ fn take_motion(block: usize) -> (i32, i32) {
     let dy = CAM_DY.swap(0, Ordering::AcqRel);
     let (dx, dy) = if last == 0 || now.saturating_sub(last) >= LIVE_US { (0, 0) } else { (dx, dy) };
     *latch = (block, now, dx, dy);
+    let counts = u64::from(dx.unsigned_abs()) + u64::from(dy.unsigned_abs());
+    let line = STEPS.lock().unwrap_or_else(|e| e.into_inner()).ask(now, counts, steps::reports());
+    if let Some(line) = line {
+        line.say();
+    }
     (dx, dy)
 }
 
