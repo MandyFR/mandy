@@ -494,6 +494,8 @@
         "notice.folder.free": "該磁碟已滿：請騰出一些空間。",
         "notice.folder.saves": "無法寫入存檔：您現在的遊戲進度將會遺失。",
         "notice.folder.shaders": "著色器無法儲存：遊戲每次啟動都會卡頓。",
+        "notice.save.aside": "有一個存檔無法使用：它原樣保存在此資料夾，遊戲會新建一個。",
+        "notice.save.unread": "有一個存檔暫時無法讀取。它沒有遺失：請重新啟動遊戲。",
         "notice.prepare.gave_up": "兩次嘗試後，著色器仍未能在此電腦上準備好：遊戲會卡頓。",
         "notice.prepare.try_again": "請更新顯示卡驅動程式，或在啟動器中清除著色器快取，然後重新啟動。",
         "notice.rt.not_started": "光線追蹤沒有啟動：光照和反射會顯示錯誤。",

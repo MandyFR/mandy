@@ -112,6 +112,12 @@ Saves are **100% compatible** between Leonida and the other ports of the game th
 > [!IMPORTANT]
 > If you only copy `saves` without `storage`, or accidentally create an extra nested folder (`Leonida\data\7952987A\7952987A\saves`), the game will treat the profile as empty, start from scratch, and overwrite it! Always keep a backup copy first.
 
+**A `saves-set-aside` folder beside `saves`.** A save that could not be read, because it is damaged or because another program
+held it as the game asked for it, is not replaced by the next one: its folder is moved there as it was, and the game says so
+on the screen. Nothing in it is ever deleted. To try one again, close the game, put its folder back under
+`saves\0009000000000001\<the long folder>` without the number at the end of its name (`SARC0015~f3ad35e1a05a7da0.0` becomes
+`SARC0015~f3ad35e1a05a7da0`), and take out the folder of that name that is there first.
+
 ---
 
 ## 5. Using `leonida` Inside AmericasLauncher (Optional)

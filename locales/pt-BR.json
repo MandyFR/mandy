@@ -491,6 +491,8 @@
         "notice.folder.free": "Essa unidade está cheia: libere espaço nela.",
         "notice.folder.saves": "Os seus jogos salvos não podem ser gravados: o que jogar agora será perdido.",
         "notice.folder.shaders": "Os shaders não podem ser guardados: o jogo vai engasgar a cada início.",
+        "notice.save.aside": "Um jogo salvo não pôde ser usado: fica aqui como estava, e um novo é criado.",
+        "notice.save.unread": "Um jogo salvo não pode ser lido agora. Ele não se perdeu: reinicie o jogo.",
         "notice.prepare.gave_up": "Não foi possível preparar os shaders neste PC após duas tentativas: o jogo vai engasgar.",
         "notice.prepare.try_again": "Atualize o driver gráfico ou limpe o cache de shaders no launcher e reinicie.",
         "notice.rt.not_started": "O ray tracing não iniciou: a luz e os reflexos vão ficar errados.",
