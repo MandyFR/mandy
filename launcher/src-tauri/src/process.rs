@@ -84,8 +84,13 @@ pub(crate) enum CrashReason {
     FailFast,
     UnsupportedGpu,
     InternalError,
+    /// 0xCFFFFFFF: Windows had it closed as a window that did not respond (its cross, or the Task Manager).
+    NotResponding,
     Other,
 }
+
+/// The exit code Windows gives a program it closed for not responding.
+const NOT_RESPONDING: u32 = 0xCFFF_FFFF;
 
 /// Sorts an exit code into a [`CrashReason`], the same way `diagnose_exit_code` words it; a Rust panic wins.
 pub(crate) fn crash_reason(code: Option<i32>, panicked: bool) -> CrashReason {
@@ -98,6 +103,7 @@ pub(crate) fn crash_reason(code: Option<i32>, panicked: bool) -> CrashReason {
         Some(0xE06D_7363) => CrashReason::CppException,
         Some(0xC000_0409) => CrashReason::FailFast,
         Some(78) => CrashReason::UnsupportedGpu,
+        Some(NOT_RESPONDING) => CrashReason::NotResponding,
         _ => CrashReason::Other,
     }
 }
@@ -1513,14 +1519,13 @@ impl Runner {
         let root = runtime_dir(&config.paths.leonida_exe)?;
         let mut first = prepare_command(&config, &root, kind)?;
         let diagnostic = diagnostic && kind == Kind::Play;
-        // PLAY checks the game folder against the manifest's sizes first (Mandy's LAUNCHER-FILE-CHECK) and only notes
-        // what differs: a folder that lacks a file may stop at the title's own breakpoint while loading, and the log
-        // then says why; a folder from another packaging, whose sizes differ, still starts.
-        let files_note = if kind == Kind::Play {
-            Some(crate::diagnostics::play_gate(&config.paths.game_dir, &config.launch.advanced)?)
-        } else {
-            None
-        };
+        // The game folder is checked against the manifest's sizes first (Mandy's LAUNCHER-FILE-CHECK): one without the
+        // game in it starts nothing, and PLAY notes what else differs. A folder that lacks a file may stop at the title's
+        // own breakpoint while loading, and the log then says why; one from another packaging, whose sizes differ, starts.
+        let files_note = (kind != Kind::Profile)
+            .then(|| crate::diagnostics::play_gate(&config.paths.game_dir, &config.launch.advanced))
+            .transpose()?
+            .filter(|_| kind == Kind::Play);
         if diagnostic {
             // Mandy's "Run in diagnostic mode": the whole crash tracing (device-removed data: on a device removal
             // the log names the command each list stopped at and the faulting address), over the advanced options.
@@ -1964,6 +1969,9 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str) -> String
             }
         }
         0xE06D_7363 => diagnose_cpp_exception(kind, crash_tail),
+        NOT_RESPONDING => {
+            "Windows closed the game because it had stopped responding (0xCFFFFFFF). Most often shaders were not ready yet: Compile only prepares them before you play.".into()
+        }
         78 => {
             "Unsupported GPU (exit 78): Your GPU does not support DirectX 12 Hardware Ray Tracing (DXR), which GTA VI requires (RTX 20-series / RX 6000-series or newer).".into()
         }
@@ -2123,6 +2131,10 @@ mod tests {
         assert_eq!(r(78, false), CrashReason::UnsupportedGpu);
         assert_eq!(r(0xC000_0409, true), CrashReason::InternalError);
         assert_eq!(r(0x8000_0003, false), CrashReason::Other);
+        assert_eq!(r(0xCFFF_FFFF, false), CrashReason::NotResponding);
+        assert_eq!(serde_json::to_value(CrashReason::NotResponding).unwrap(), "not_responding");
+        let message = diagnose_exit_code(Kind::Play, Some(0xCFFF_FFFF_u32 as i32), "");
+        assert!(message.contains("0xCFFFFFFF") && message.contains("Compile only"), "{message}");
         assert_eq!(crash_reason(None, false), CrashReason::Other);
     }
 

@@ -16,8 +16,10 @@
 //! - the drops are asked for at the amount of the two types, as far as one has become the other,
 //!   or more where the type's own modifier names more ([`Types::rain_of`]).
 //!
-//! Thunder keeps its data and its sky: it has its lightning, only the drops are added. Everything
-//! is given back as it was when the weather turns dry, when a mission or a cutscene takes it, and
+//! Thunder keeps its data and its sky: it has its lightning, only the drops are added. And a type
+//! that is a kind itself (the title's plain RAIN) is lent the precipitation modifier the season's
+//! types of its kind name, so that its clouds rain and wet the ground ([`super::ground`]).
+//! Everything is given back as it was when the weather turns dry, when a mission or a cutscene takes it, and
 //! nothing is taken that something else has written: an amount asked for by a script (or by a
 //! host's weather in a game played together) stays.
 //!
@@ -83,6 +85,22 @@ const WET: [(u32, u32, bool); 11] = [
     (hash("thunderlightning"), THUNDERSTORM, true),
 ];
 
+/// Where a type names its precipitation modifier: the second of the eight.
+const FALLS_AT: usize = SKY_AT + 4;
+
+/// The precipitation modifier the season's types of a wet kind name. The types that are kinds themselves name none,
+/// and the time cycle then lets no cloud rain under them: no curtain of rain far off, and a ground that stays dry.
+fn falls_with(kind: u32) -> Option<u32> {
+    const THUNDER: u32 = hash("thunder");
+    Some(match kind {
+        DRIZZLE => hash("w_mod_precip_60_drizzle"),
+        RAIN | SHOWER => hash("w_mod_precip_100_rain"),
+        THUNDERSTORM | THUNDER => hash("w_mod_precip_60_rain"),
+        HURRICANE => hash("w_mod_precip_100_heavyrain"),
+        _ => return None,
+    })
+}
+
 /// A family of the title's precipitation modifiers (`w_mod_precip_<percent>_<family>`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Family {
@@ -142,6 +160,8 @@ struct Types {
 
 /// What a type rains with: its data's address and its sky's hash.
 type Look = (usize, u32);
+/// A type that named no precipitation modifier, and the one it is lent.
+type Named = (usize, u32);
 
 /// A type lent the data and the sky of another while it rains.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -205,19 +225,40 @@ impl Types {
         (0..self.count).find(|&i| self.word(i, 0).is_some_and(|w| w.load(Ordering::Relaxed) == name))
     }
 
-    /// What the type's precipitation modifier says falls. (The sky's place is left out: it may be lent.)
-    fn falls(&self, index: usize) -> Option<(Family, f32)> {
+    /// What the type's own precipitation modifier says falls. (The sky's place is left out: it may be lent.)
+    fn falls(&self, index: usize, named: &[Named]) -> Option<(Family, f32)> {
         (1..MODIFIERS).find_map(|i| {
             let modifier = self.word(index, SKY_AT + 4 * i)?.load(Ordering::Relaxed);
-            PRECIPITATION.iter().find(|p| p.0 == modifier).map(|p| (p.1, p.2))
+            PRECIPITATION.iter().find(|p| p.0 == modifier && !named.contains(&(index, modifier))).map(|p| (p.1, p.2))
+        })
+    }
+
+    /// The modifier a type that is a kind itself is to name for its clouds to rain.
+    fn clouds_of(&self, index: i32) -> Option<Named> {
+        let index = usize::try_from(index).ok().filter(|&i| i < KINDS)?;
+        Some((index, falls_with(self.kind(index)?)?))
+    }
+
+    /// Names a modifier where the type names none. Whether it did.
+    fn name(&self, (index, modifier): Named) -> bool {
+        let at = self.word(index, FALLS_AT);
+        at.is_some_and(|at| at.compare_exchange(0, modifier, Ordering::Relaxed, Ordering::Relaxed).is_ok())
+    }
+
+    /// Takes a modifier back, unless the title wrote another there. False while the type is not in the table.
+    fn unname(&self, (index, modifier): Named) -> bool {
+        let at = self.word(index, FALLS_AT);
+        at.is_some_and(|at| {
+            let _ = at.compare_exchange(modifier, 0, Ordering::Relaxed, Ordering::Relaxed);
+            true
         })
     }
 
     /// How hard it is to rain under type `index`, and what the type is to be lent for it. `lent` is what it was
     /// before. `None` where something does not read: nothing is changed then.
-    fn rain_of(&self, index: usize, lent: &[Lent]) -> Option<(f32, Option<Lent>)> {
+    fn rain_of(&self, index: usize, lent: &[Lent], named: &[Named]) -> Option<(f32, Option<Lent>)> {
         let (kind, now) = (self.kind(index)?, self.look(index)?);
-        let falls = self.falls(index);
+        let falls = self.falls(index, named);
         let Some((base, keeps)) = wet(kind, falls) else {
             return Some((rain_in(now.0)?, None));
         };
@@ -288,7 +329,7 @@ fn rain_in(data: usize) -> Option<f32> {
     rain.is_finite().then(|| rain.max(0.0))
 }
 
-fn read_word(at: usize) -> Option<u32> {
+pub(super) fn read_word(at: usize) -> Option<u32> {
     let mut word = [0; 4];
     (at >= 0x10000 && at.is_multiple_of(4) && mem::read(at, &mut word)).then(|| u32::from_le_bytes(word))
 }
@@ -380,12 +421,16 @@ struct Rain {
     seen: Option<Types>,
     lent: Vec<Lent>,
     asked: Asked,
+    /// Whether clouds are to rain ([`super::ground`]), and the types whose clouds do by us.
+    clouds: bool,
+    named: Vec<Named>,
 }
 
 impl Rain {
     const fn new() -> Self {
         // (-1, the title's own "none".)
-        Self { types: None, seen: None, lent: Vec::new(), asked: Asked { none: 0xBF80_0000, ours: None } }
+        let asked = Asked { none: 0xBF80_0000, ours: None };
+        Self { types: None, seen: None, lent: Vec::new(), asked, clouds: false, named: Vec::new() }
     }
 
     /// One frame: the types there are, the weather (`None` where it is not free roam's), and whether drops may fall
@@ -398,9 +443,10 @@ impl Rain {
         };
         if self.types.is_some_and(|was| was.at != types.at) {
             self.lent.clear();
+            self.named.clear();
         }
         self.types = Some(types);
-        let plan = blend.and_then(|b| plan(&types, b, &self.lent));
+        let plan = blend.and_then(|b| plan(&types, b, &self.lent, &self.named));
         let (amount, wanted) = plan.unwrap_or((0.0, [None; 2]));
         let wanted = || wanted.iter().flatten();
         self.lent.retain(|l| wanted().any(|w| w == l) || !types.give_back(l));
@@ -408,6 +454,7 @@ impl Rain {
             if !types.lend(l) {
                 // The title writes there itself: nothing of ours stays.
                 self.lent.retain(|l| !types.give_back(l));
+                self.name(&types, [None; 2]);
                 self.asked.stop(asked);
                 return None;
             }
@@ -415,6 +462,8 @@ impl Rain {
                 self.lent.push(*l);
             }
         }
+        let rains = blend.filter(|_| self.clouds && amount > 0.0);
+        self.name(&types, rains.map_or([None; 2], |b| [types.clouds_of(b.before), types.clouds_of(b.coming)]));
         if amount > 0.0 && drops && self.asked.ask(asked, amount) {
             return Some(amount);
         }
@@ -423,16 +472,26 @@ impl Rain {
         }
         None
     }
+
+    /// Has these types name their modifiers, and no other.
+    fn name(&mut self, types: &Types, wanted: [Option<Named>; 2]) {
+        self.named.retain(|n| wanted.contains(&Some(*n)) || !types.unname(*n));
+        for n in wanted.into_iter().flatten() {
+            if types.name(n) && !self.named.contains(&n) {
+                self.named.push(n);
+            }
+        }
+    }
 }
 
 /// How hard it is to rain, and what each of the two types is to be lent. `None` where nothing is to fall, or
 /// something does not read.
-fn plan(types: &Types, blend: Blend, lent: &[Lent]) -> Option<(f32, [Option<Lent>; 2])> {
-    let (before, a) = types.rain_of(usize::try_from(blend.before).ok()?, lent)?;
+fn plan(types: &Types, blend: Blend, lent: &[Lent], named: &[Named]) -> Option<(f32, [Option<Lent>; 2])> {
+    let (before, a) = types.rain_of(usize::try_from(blend.before).ok()?, lent, named)?;
     let (amount, b) = if blend.coming < 0 || blend.coming == blend.before {
         (before, None)
     } else {
-        let (coming, b) = types.rain_of(blend.coming as usize, lent)?;
+        let (coming, b) = types.rain_of(blend.coming as usize, lent, named)?;
         let part = if blend.part.is_finite() { blend.part.clamp(0.0, 1.0) } else { 0.0 };
         (before + (coming - before) * part, b)
     };
@@ -449,8 +508,10 @@ struct Title {
 static TITLE: OnceLock<Title> = OnceLock::new();
 static RAIN_NOW: Mutex<(Rain, Said)> = Mutex::new((Rain::new(), Said { what: What::Dry, at: None }));
 
-/// Where the image at `base` keeps its weather. Before the hook that calls [`after_update`].
-pub fn prepare(table: &Weather, base: usize) {
+/// Where the image at `base` keeps its weather, and whether the clouds are to rain too. Before the hook that calls
+/// [`after_update`].
+pub fn prepare(table: &Weather, base: usize, clouds: bool) {
+    RAIN_NOW.lock().unwrap_or_else(|e| e.into_inner()).0.clouds = clouds;
     let _ = TITLE.set(Title { base, state: table.state, rain: table.rain });
 }
 
@@ -474,23 +535,6 @@ impl Title {
     unsafe fn pointer(&self, at: usize) -> usize {
         // SAFETY: by the caller.
         unsafe { ((self.base + at) as *const usize).read_volatile() }
-    }
-
-    /// Who has the weather, where it is not free roam's: a mission, or an atmosphere a mission or a cutscene asks for.
-    ///
-    /// # Safety
-    /// The table's places are this image's.
-    unsafe fn taken(&self) -> Option<&'static str> {
-        let s = &self.state;
-        // SAFETY: the places of this image, by the caller.
-        unsafe {
-            if ((self.base + s.on_mission) as *const u8).read_volatile() != 0 {
-                return Some("a mission has the weather");
-            }
-            let atmospheres = self.pointer(s.atmospheres);
-            let asked = atmospheres != 0 && read_word(atmospheres.wrapping_add(4)) != Some(0);
-            asked.then_some("an atmosphere of a mission or a cutscene is asked for")
-        }
     }
 
     /// The weather there is.
@@ -546,6 +590,22 @@ impl Title {
     }
 }
 
+/// Who has the weather, where it is not free roam's: a mission, or an atmosphere a mission or a cutscene asks for.
+///
+/// # Safety
+/// `s` is of the image mapped at `base`.
+pub(super) unsafe fn taken(base: usize, s: &WeatherState) -> Option<&'static str> {
+    // SAFETY: the places of this image, by the caller.
+    unsafe {
+        if ((base + s.on_mission) as *const u8).read_volatile() != 0 {
+            return Some("a mission has the weather");
+        }
+        let atmospheres = ((base + s.atmospheres) as *const usize).read_volatile();
+        let asked = atmospheres != 0 && read_word(atmospheres.wrapping_add(4)) != Some(0);
+        asked.then_some("an atmosphere of a mission or a cutscene is asked for")
+    }
+}
+
 /// What the log says: at each change, and once more when the rain has settled.
 struct Said {
     what: What,
@@ -580,12 +640,12 @@ impl What {
 /// How long after a change what the title shows is said again.
 const SETTLED: Duration = Duration::from_secs(10);
 
-/// One frame of the title's weather, right after its own update.
+/// One frame of the title's weather, right after its own update. How hard it was asked to rain, if it was.
 ///
 /// # Safety
-/// On the title's weather thread, after [`prepare`] with the table of the mapped image.
-pub unsafe fn after_update() {
-    let Some(title) = TITLE.get() else { return };
+/// On the title's weather thread.
+pub unsafe fn after_update() -> Option<f32> {
+    let title = TITLE.get()?;
     let mut now = RAIN_NOW.lock().unwrap_or_else(|e| e.into_inner());
     let (rain, said) = &mut *now;
     // SAFETY: the places of this exact image, mapped and its thread's (the caller).
@@ -596,15 +656,15 @@ pub unsafe fn after_update() {
         let drops = camera == 0 || read_word(camera) != Some(title.rain.camera_dry);
         let place = |at: usize| AtomicU32::from_ptr((title.base + at) as *mut u32);
         let asked = Place { asked: place(title.rain.asked), kept: place(title.rain.asked_kept) };
-        (title.taken(), title.blend(), types, drops, asked)
+        (taken(title.base, &title.state), title.blend(), types, drops, asked)
     };
     let amount = rain.step(types, Some(blend).filter(|_| taken.is_none()), drops, asked);
-    let (Some(types), true) = (types, drops) else { return };
+    let (Some(types), true) = (types, drops) else { return amount };
     let theirs = f32::from_bits(asked.asked.load(Ordering::Relaxed)) >= 0.0;
     let what = What::now(amount.is_some(), blend, &types, rain.lent.len(), taken, theirs);
     let settled = said.at.is_some_and(|at| at.elapsed() >= SETTLED);
     if what == said.what && !settled {
-        return;
+        return amount;
     }
     let changed = what != said.what;
     said.what = what;
@@ -622,16 +682,18 @@ pub unsafe fn after_update() {
             // SAFETY: as above.
             let found = unsafe { title.found() };
             tracing::info!(
-                "rain: falls at {:.2} under {weather}{}, {} lent the look of rain; by itself the title found: {found} \
-                 (LEONIDA_RAIN_FIX)",
+                "rain: falls at {:.2} under {weather}{}, {} lent the look of rain, {} the clouds that rain; by itself \
+                 the title found: {found} (LEONIDA_RAIN_FIX)",
                 amount.unwrap_or(0.0),
                 if changed { "" } else { ", settled" },
                 rain.lent.len(),
+                rain.named.len(),
             );
         }
         What::Not(why) => tracing::info!("rain: none asked for under {weather}: {why} (LEONIDA_RAIN_FIX)"),
         What::Dry => tracing::info!("rain: given back, a dry weather ({weather})"),
     }
+    amount
 }
 
 #[cfg(test)]
@@ -892,6 +954,52 @@ mod tests {
         let why = |theirs| What::now(false, Blend { before: FAIR, coming: FIRST, part: 0.5 }, &types, 0, None, theirs);
         assert!(matches!((why(true), why(false)), (What::Not(a), What::Not(b)) if a != b));
         assert!(!types.is_wet(-1) && !types.is_wet(TYPES as i32));
+    }
+
+    /// The title's plain RAIN names no modifier: it is lent the season's while it rains, and no other type is.
+    #[test]
+    fn the_clouds_of_a_plain_type_rain_as_the_season_s_do() {
+        let named = |w: &World, i: i32| w.types().word(i as usize, FALLS_AT).unwrap().load(Ordering::Relaxed);
+        for (kind, name) in [(7, "60_drizzle"), (8, "100_rain"), (9, "60_rain"), (10, "60_rain"), (11, "100_heavyrain"), (12, "100_rain")] {
+            let mut w = World::new();
+            assert!(near(w.step(Some(Blend::only(kind))), 0.6));
+            assert_eq!(named(&w, kind), 0, "not unless the ground is to get wet");
+            w.rain.clouds = true;
+            for _ in 0..2 {
+                assert!(near(w.step(Some(Blend::only(kind))), 0.6), "the drops do not follow what is lent");
+                assert_eq!(named(&w, kind), hash(&format!("w_mod_precip_{name}")));
+            }
+            assert_eq!(w.rain.named.len(), 1);
+            // Under water the clouds go on raining; a mission, or a dry weather, has the type as it was.
+            w.step_with(Some(w.types()), Some(Blend::only(kind)), false);
+            assert_ne!(named(&w, kind), 0);
+            w.step(if kind == 8 { None } else { Some(Blend::only(0)) });
+            assert_eq!((named(&w, kind), w.rain.named.len()), (0, 0));
+        }
+    }
+
+    #[test]
+    fn a_modifier_the_title_names_is_never_ours_to_change() {
+        let mut w = World::new();
+        w.rain.clouds = true;
+        let at = |w: &World, i: i32| w.types().word(i as usize, FALLS_AT).unwrap().load(Ordering::Relaxed);
+        let set = |w: &World, i: i32, m: u32| w.types().word(i as usize, FALLS_AT).unwrap().store(m, Ordering::Relaxed);
+        // The season's own names what it names, or nothing.
+        w.step(Some(Blend { before: FIRST, coming: 8, part: 0.5 }));
+        assert_eq!((at(&w, FIRST), at(&w, 8)), (0, hash("w_mod_precip_100_rain")));
+        // Another is written over ours: it stays, also when the rain is over.
+        set(&w, 8, 0x1234_5678);
+        w.step(Some(Blend::only(8)));
+        w.step(None);
+        assert_eq!((at(&w, 8), w.rain.named.len()), (0x1234_5678, 0));
+        // The table made again in the same place: lent again.
+        set(&w, 8, 0);
+        w.step(Some(Blend::only(8)));
+        set(&w, 8, 0);
+        w.step(Some(Blend::only(8)));
+        assert_ne!(at(&w, 8), 0);
+        w.step(None);
+        assert_eq!(at(&w, 8), 0);
     }
 
     /// The title keeps what was asked for while it shows a still scene, and would put ours back for good.

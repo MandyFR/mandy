@@ -29,6 +29,7 @@
     onreport={failed.reportable && !report.sentFor(failed) ? () => void report.show(failed) : undefined}
     {sendsReports}
     onpaths={() => navigate('settings', 'paths')}
+    oncompile={() => void run.prepare()}
     ondismiss={() => {
       run.dismiss()
       ondismissed?.()

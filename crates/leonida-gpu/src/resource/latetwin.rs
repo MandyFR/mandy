@@ -22,10 +22,12 @@
 //! the submission that brings the barrier runs: a shader that picks the view by
 //! index finds it.
 //!
-//! A twin the card has no room for is asked for again by the title's next barrier
-//! into unordered access, not sooner than a quarter of a second after, then twice as
-//! late each time. By no other use: the copy of the depth texture into its twin stands
-//! at that barrier, and a twin made after one that found none would bring zeros back.
+//! A twin the card has no room for, or for the buffer or the second texture one with a
+//! stencil plane needs, is asked for again by the title's next barrier into unordered
+//! access, by its layout or its access, not sooner than a quarter of a second after,
+//! then twice as late each time. By no other use: the copy of the depth texture into its
+//! twin stands at that barrier, and a twin made after one that found none would bring
+//! zeros back.
 //! It is not kept across a change of the render size: the texture it belongs to goes,
 //! and the next one's is made at its first use. That is half a millisecond for a shadow
 //! map and up to three for a frame's depth and stencil, on an RTX 4070 Laptop.
@@ -244,18 +246,24 @@ mod tests {
             assert_eq!(twin_waits(this), late, "made in unordered access: at once");
             assert_eq!(crate::barriers::test_twin_copies(this as usize, UNORDERED, READ), [false]);
         }
-        // The card is full at the first use: the texture is there all the same, and a use a little later has the twin.
-        let title = new_resource(desc, on_card, 0, Backing::Address(memory.as_ptr().cast_mut()), 4, std::ptr::null(), &[]);
-        let this: This = std::ptr::from_ref::<Resource>(&title).cast();
-        textures().insert(this as usize);
-        askagain::NO_TWINS.set(true);
-        let into = || crate::barriers::test_twin_copies(this as usize, DEPTH_WRITE, UNORDERED).len();
-        assert!(host_resource(this).is_some() && into() == 0 && twin_waits(this));
-        askagain::NO_TWINS.set(false);
-        assert_eq!(into(), 0, "not asked at every use");
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        assert_eq!(crate::barriers::test_twin_copies(this as usize, UNORDERED, READ), Vec::<bool>::new(), "nothing was given to it: nothing comes back");
-        assert_eq!((into(), twin_waits(this)), (1, false));
+        // The card is full at the first use, for the twin, the buffer a stencil plane goes through or the depth plane's
+        // twin: the texture is there all the same, and a use a little later has the twin whole.
+        for (format, refused) in [(55, askagain::TWIN), (20, askagain::THROUGH), (20, askagain::PLANE)] {
+            let desc = ResourceDesc { format, ..desc };
+            let title = new_resource(desc, on_card, 0, Backing::Address(memory.as_ptr().cast_mut()), 4, std::ptr::null(), &[]);
+            let this: This = std::ptr::from_ref::<Resource>(&title).cast();
+            textures().insert(this as usize);
+            askagain::NO_ROOM_FOR.set(refused);
+            let into = || crate::barriers::test_twin_copies(this as usize, DEPTH_WRITE, UNORDERED).len();
+            assert!(host_resource(this).is_some() && into() == 0 && twin_waits(this));
+            askagain::NO_ROOM_FOR.set(0);
+            assert_eq!(into(), 0, "not asked at every use");
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert_eq!(crate::barriers::test_twin_copies(this as usize, UNORDERED, READ), Vec::<bool>::new(), "nothing was given to it: nothing comes back");
+            assert_eq!((into(), twin_waits(this)), (1, false), "f{format}, refused {refused}");
+            let twin = twin_there(this).expect("its twin");
+            assert_eq!((twin.through.is_some(), twin.plane.is_some()), (format == 20, format == 20));
+        }
     }
 
     #[test]

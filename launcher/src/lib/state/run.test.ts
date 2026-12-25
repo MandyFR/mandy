@@ -463,6 +463,7 @@ describe('toCrashReason', () => {
     'fail_fast',
     'internal_error',
     'unsupported_gpu',
+    'not_responding',
     'other',
   ])('keeps %s', (reason) => {
     expect(toCrashReason(reason)).toBe(reason)

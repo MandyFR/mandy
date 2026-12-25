@@ -1796,7 +1796,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         last_rr: Mutex::new(None),
         fsr,
     };
-    crate::indirect::renders([ctx.max_render, ctx.max_upscale]);
+    crate::indirect::upscaler_made(ctx.max_render, ctx.max_upscale);
     crate::rr::gbuffer::try_again();
     tracing::info!(
         upscaler = name(upscaler),
@@ -1824,7 +1824,9 @@ pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const
         return FFX_PARAMETER;
     }
     // SAFETY: made by `create_context`; the title destroys it once.
-    drop(unsafe { Box::from_raw(ctx.cast::<Context>()) });
+    let ctx = unsafe { Box::from_raw(ctx.cast::<Context>()) };
+    crate::indirect::upscaler_gone(ctx.max_render);
+    drop(ctx);
     // SAFETY: the title's slot.
     unsafe { context.write(std::ptr::null_mut()) };
     tracing::debug!("upscaler: the title destroyed its FidelityFX context");
@@ -2533,10 +2535,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             crate::firefly::record(list, state, colour, render)
         });
         let color = clamped.as_ref().map_or(color, ID3D12Resource::as_raw);
-        // With `LEONIDA_UPSCALER_SPIKE_CLAMP`, the colour's spikes over its
-        // own reprojected history bounded into a texture of ours, given in
-        // its place (after the spatial clamp, where that is on too).
-        let spiked = crate::firefly::temporal::settings().and_then(|_| {
+        // With `reflection_sparkles` (`LEONIDA_UPSCALER_SPIKE_CLAMP`), the
+        // colour's spikes over its own reprojected history bounded into a
+        // texture of ours, given in its place (after the spatial clamp, where
+        // that is on too). Off, it gives back what it had made.
+        let spiked = crate::firefly::temporal::now().and_then(|_| {
             // SAFETY: host textures alive while the title's resources are,
             // through this call (the colour, or the spatial clamp's, which
             // `clamped` holds).

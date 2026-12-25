@@ -156,6 +156,11 @@
 
 // Two-query facing walk: Adapted from another port (GPL-3.0-or-later; docs/credits.md).
 #include "view_heap_layout.hlsli"
+// The atomics of the title's typed buffers, typed ones on an Intel card.
+#ifndef LEONIDA_RAW_ATOMICS
+#define LEONIDA_RAW_ATOMICS 1
+#endif
+#include "heap_atomics.hlsli"
 
 #include "facing_walk.hlsli"
 
@@ -8576,7 +8581,7 @@ void comp_main()
                     uint _15807 = first_bin * 4u;
                     uint tl_169_352 = table_lists.Load<uint>(((((_169 + 352u) >> 5u) << 2u) >> 2u) * 4 + 0);
                     uint s_169_352 = min(tl_169_352, NULL_SLOT);
-                    RWByteAddressBuffer h_RWByteAddressBuffer_169_352 = heap_RWByteAddressBuffer(s_169_352);
+                    HEAP_ATOMICS_VIEW h_RWByteAddressBuffer_169_352 = HEAP_ATOMICS(heap_RWByteAddressBuffer, s_169_352);
                     uint sh_169_352 = view_shifts.Load<uint>((min((min(tl_169_352, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0);
                     uint _15821 = _15807 + sh_169_352;
                     uint _15829;
@@ -8603,7 +8608,7 @@ void comp_main()
                     uint _15868 = first_bin * 4u;
                     uint tl_169_480 = table_lists.Load<uint>(((((_169 + 480u) >> 5u) << 2u) >> 2u) * 4 + 0);
                     uint s_169_480 = min(tl_169_480, NULL_SLOT);
-                    RWByteAddressBuffer h_RWByteAddressBuffer_169_480 = heap_RWByteAddressBuffer(s_169_480);
+                    HEAP_ATOMICS_VIEW h_RWByteAddressBuffer_169_480 = HEAP_ATOMICS(heap_RWByteAddressBuffer, s_169_480);
                     uint sh_169_480 = view_shifts.Load<uint>((min((min(tl_169_480, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0);
                     uint _15882 = _15868 + sh_169_480;
                     uint _15890;

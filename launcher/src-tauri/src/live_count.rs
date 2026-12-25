@@ -6,6 +6,9 @@
 //! Launcher (config.rs `count_plays`), and it never runs in a development build or without a relay, whose address comes
 //! with the places the launcher is built with (`address_book::relay`).
 //!
+//! The other way, the PLAY page asks the relay how many are in game now ([`now`]): a request that says nothing, every five
+//! minutes at most while the page is in view, and never for a player who does not count their own games.
+//!
 //! It is of no use to the game or the player, so it stays out of their way: a thread of its own, five seconds at most,
 //! no second try, and a failure is not even logged.
 
@@ -15,17 +18,19 @@ use std::{
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Result, ensure};
-use reqwest::blocking::Client;
+use reqwest::blocking::{Client, RequestBuilder};
 use serde::{Deserialize, Serialize};
 
 use crate::{address_book, message, settings, stats, updater};
 
 /// At the relay.
 const PATH: &str = "v1/play";
+/// How many are in game, which it says to anybody.
+const PLAYING_NOW: &str = "v1/now";
 
 /// What is kept between two sends, beside the launcher's config.
 const FILE: &str = "live-count.json";
@@ -34,6 +39,12 @@ const EVERY: u64 = 10 * 60;
 const TIMEOUT: Duration = Duration::from_secs(5);
 /// `{"day":"2026-12-22"}` and some room.
 const MAX_ANSWER: u64 = 256;
+/// `{"playing":31, …}`: the players of each day of the last months come with it.
+const MAX_NOW: u64 = 16 * 1024;
+/// Never two questions closer than this.
+const ASK_EVERY: Duration = Duration::from_secs(5 * 60);
+/// More than ever play a game at once: a number that is not a count.
+const TOO_MANY: u64 = 10_000_000;
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -109,6 +120,40 @@ fn tell(base: &Path, relay: String, version: &'static str, now: u64) -> Option<t
     }))
 }
 
+/// How many people are in game now; `None` when nobody says, or for a player who does not count their games.
+pub fn now(base: &Path) -> Option<u64> {
+    static LAST: Asked = Mutex::new(None);
+    asked(&LAST, base, &address_book::relay(PLAYING_NOW).filter(|_| released())?, Instant::now())
+}
+
+/// When the relay was last asked, and what it said.
+type Asked = Mutex<Option<(Instant, Option<u64>)>>;
+
+/// [`now`] at `at`: what the relay said less than [`ASK_EVERY`] ago, nothing included, else what it says.
+fn asked(last: &Asked, base: &Path, relay: &str, at: Instant) -> Option<u64> {
+    if !wanted(base) {
+        return None;
+    }
+    let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, said)) = last.filter(|(before, _)| at.saturating_duration_since(*before) < ASK_EVERY) {
+        return said;
+    }
+    let said = ask(relay).ok();
+    *last = Some((at, said));
+    said
+}
+
+fn ask(relay: &str) -> Result<u64> {
+    #[derive(Deserialize)]
+    struct Now {
+        playing: u64,
+    }
+    let bytes = answer(client(relay)?.get(relay), MAX_NOW)?;
+    let Now { playing } = serde_json::from_slice(&bytes)?;
+    ensure!(playing < TOO_MANY, "{playing} is no count");
+    Ok(playing)
+}
+
 /// The player's choice as it is saved now, on unless it says no: turned off during a game, the next message is not sent.
 fn wanted(base: &Path) -> bool {
     match fs::read(base.join("launcher-config.json")) {
@@ -133,25 +178,31 @@ fn save(base: &Path, kept: &Kept) -> Result<()> {
     settings::atomic_write(&path(base), &serde_json::to_vec(kept)?)
 }
 
-/// One message to `relay`, and the day it answers. No redirect is followed.
-fn send(relay: &str, version: &str, last: Option<&str>) -> Result<String> {
+/// What asks `relay`. No redirect is followed.
+fn client(relay: &str) -> Result<Client> {
     // The tests have a relay of their own: a mistake in one of them must not count a player.
-    #[cfg(test)]
-    ensure!(relay.starts_with("http://127.0.0.1:"), "a test reached for {relay}");
-    let answer = Client::builder()
-        .connect_timeout(TIMEOUT)
-        .timeout(TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent(updater::user_agent())
-        .build()?
-        .post(relay)
-        .header("Content-Type", "application/json")
-        .body(serde_json::to_vec(&Play { v: version, last })?)
-        .send()?;
+    ensure!(!cfg!(test) || relay.starts_with("http://127.0.0.1:"), "a test reached for {relay}");
+    let client = Client::builder().connect_timeout(TIMEOUT).timeout(TIMEOUT).redirect(reqwest::redirect::Policy::none());
+    Ok(client.user_agent(updater::user_agent()).build()?)
+}
+
+/// The answer to `asked`, of `most` bytes at most.
+fn answer(asked: RequestBuilder, most: u64) -> Result<Vec<u8>> {
+    let answer = asked.send()?;
     ensure!(answer.status().as_u16() == 200, "HTTP {}", answer.status());
     let mut bytes = Vec::new();
-    answer.take(MAX_ANSWER + 1).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() as u64 <= MAX_ANSWER, "too long an answer");
+    answer.take(most + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64 <= most, "too long an answer");
+    Ok(bytes)
+}
+
+/// One message to `relay`, and the day it answers.
+fn send(relay: &str, version: &str, last: Option<&str>) -> Result<String> {
+    let message = client(relay)?
+        .post(relay)
+        .header("Content-Type", "application/json")
+        .body(serde_json::to_vec(&Play { v: version, last })?);
+    let bytes = answer(message, MAX_ANSWER)?;
     let Answer { day } = serde_json::from_slice(&bytes)?;
     ensure!(message::parse_day(&day).is_some(), "not a day");
     Ok(day)
@@ -183,8 +234,9 @@ pub(crate) mod fake {
                         asked.extend_from_slice(&buffer[..n]);
                         let text = String::from_utf8_lossy(&asked).to_ascii_lowercase();
                         let whole = text.split_once("\r\n\r\n").is_some_and(|(head, body)| {
-                            let length = head.lines().find_map(|l| l.strip_prefix("content-length: ")).unwrap();
-                            body.len() >= length.parse::<usize>().unwrap()
+                            // (A question has no body, and does not say so.)
+                            let length = head.lines().find_map(|l| l.strip_prefix("content-length: "));
+                            body.len() >= length.map_or(0, |length| length.parse::<usize>().unwrap())
                         });
                         if whole || n == 0 {
                             break;
@@ -312,6 +364,49 @@ mod tests {
     }
 
     #[test]
+    fn how_many_play_is_asked_every_five_minutes_and_says_nothing_of_the_player() {
+        let base = tempfile::tempdir().unwrap();
+        let more = format!(r#"{{"playing":1284,"today":5120,"everyone":9000,"since":"2026-12-25","days":[{}["2026-12-25",5120]]}}"#, r#"["2026-12-24",4096],"#.repeat(60));
+        let (address, server) = fake::relay("/v1/now", &[&ok(&more), &ok(r#"{"playing":0}"#)]);
+        let (last, start) = (Asked::default(), Instant::now());
+        let at = |seconds: u64| asked(&last, base.path(), address, start + Duration::from_secs(seconds));
+        assert_eq!([at(0), at(1), at(299)], [Some(1284); 3]);
+        assert_eq!([at(300), at(599)], [Some(0); 2]);
+        let questions = server.join().unwrap();
+        assert_eq!(questions.len(), 2);
+        let head: Vec<String> = questions[0].trim_end().lines().map(str::to_ascii_lowercase).collect();
+        assert_eq!(head[0], "get /v1/now http/1.1");
+        assert!(head[1..].iter().all(|line| ["accept: */*", "host: 127.0.0.1", "user-agent: "].iter().any(|say| line.starts_with(say))), "{head:?}");
+        assert!(!path(base.path()).exists(), "nothing is kept");
+    }
+
+    #[test]
+    fn without_a_good_answer_nobody_is_said_to_play_and_it_is_not_asked_again_at_once() {
+        let base = tempfile::tempdir().unwrap();
+        let answers = [
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
+            ok("<html>"),
+            ok(r#"{"playing":-1}"#),
+            ok(r#"{"playing":"31"}"#),
+            ok(r#"{"playing":99999999}"#),
+            ok(r#"{"today":31}"#),
+            ok(&format!(r#"{{"playing":31,"more":"{}"}}"#, "x".repeat(20_000))),
+            ok(r#"{"playing":31}"#),
+        ];
+        let (address, server) = fake::relay("/v1/now", &answers.iter().map(String::as_str).collect::<Vec<_>>());
+        let (last, start) = (Asked::default(), Instant::now());
+        for (n, said) in [None, None, None, None, None, None, None, Some(31)].into_iter().enumerate() {
+            let at = start + ASK_EVERY * n as u32;
+            assert_eq!(asked(&last, base.path(), address, at), said, "answer {n}");
+            assert_eq!(asked(&last, base.path(), address, at + Duration::from_secs(1)), said, "not asked again");
+        }
+        assert_eq!(server.join().unwrap().len(), answers.len());
+        // Turned off: not asked, and what was said before is not shown.
+        fs::write(base.path().join("launcher-config.json"), r#"{"countPlays":false}"#).unwrap();
+        assert_eq!(asked(&last, base.path(), "http://127.0.0.1:9/v1/now", start), None);
+    }
+
+    #[test]
     fn without_a_relay_or_in_a_development_build_it_is_off() {
         assert!(!available(), "a test is a development build");
         #[cfg(not(feature = "real-places"))]
@@ -324,6 +419,9 @@ mod tests {
         // Called as the game's lines call it: nothing is written.
         playing(dir.path());
         assert!(!path(dir.path()).exists());
+        assert_eq!(now(dir.path()), None);
+        #[cfg(not(feature = "real-places"))]
+        assert_eq!(address_book::relay(PLAYING_NOW).as_deref(), Some("https://relay.example/v1/now"));
     }
 
     #[test]
@@ -331,6 +429,7 @@ mod tests {
         const RELAY: &str = "https://relay.example/v1/play";
         let error = send(RELAY, "2.2.0", None).unwrap_err();
         assert!(error.to_string().starts_with("a test reached for"), "{error}");
+        assert!(ask("https://relay.example/v1/now").unwrap_err().to_string().starts_with("a test reached for"));
         // Nor through the thread a game starts.
         let base = tempfile::tempdir().unwrap();
         assert!(told(base.path(), RELAY, NOW));

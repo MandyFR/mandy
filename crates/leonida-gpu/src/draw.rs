@@ -97,10 +97,11 @@ thread_local! {
     };
 }
 
-/// The pixel shaders of the title's decoration bake (the title:
-/// `PS_BakeDecorations_*`), by the first 16 hex digits of their hash as the
-/// frame listings print it. They draw into a 256x256 corner of 2048x2048
-/// targets and name no texture in a table.
+/// Pixel shaders whose one draw the title keeps, by the first 16 hex digits
+/// of their hash as the frame listings print it: six forms of a character's
+/// decorations (every form is known by its name too, `pipeline::make`'s
+/// `decorates`; they draw into a 256x256 corner of 2048x2048 targets and name
+/// no texture in a table) and six tables of the lighting.
 pub(crate) const BAKE_PIXEL_SHADERS: [&str; 12] = [
     // PS_BakeDecorations_*
     "c0a7fe77b1862e10",
@@ -134,8 +135,21 @@ fn faint(pixels: u32, stores: bool) -> bool {
     pixels <= 1 && !stores
 }
 
+/// Whether the title pipeline `this` has no quad mask variant that `fits` a draw and may still get
+/// one: a variant whose making ended without a pipeline is not waited for.
+/// Adapted from a GPL-3.0-or-later port (docs/credits.md).
+fn variant_awaited(this: This, fits: impl FnOnce(&HostPipeline) -> bool) -> bool {
+    match crate::pipeline::quad_pipeline(this) {
+        Some(variant) => !fits(variant),
+        None => !crate::pipeline::quad_refused(this),
+    }
+}
+
 /// `LEONIDA_FAINT_FADE` (on; takes effect on restart).
 fn faint_fade() -> bool {
+    if let Some(on) = crate::flicker::turn("LEONIDA_FAINT_FADE") {
+        return on;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::perf_flags::default_on("LEONIDA_FAINT_FADE").0)
 }
@@ -548,7 +562,7 @@ pub(crate) struct State {
     /// The card's address of each such chunk, and of the constants at each single slot made a raw
     /// view of them, with the bytes from there to their buffer's end.
     chunk_gpus: crate::host::FastMap<usize, u64>,
-    constant_places: crate::host::FastMap<u32, (u64, u64)>,
+    constant_places: crate::host::FastMap<u32, (u64, u64, u64)>,
     /// What [`leonida_shader::emit::USER_CONSTANT_ROWS`] reads in the stage being bound.
     constant_rows: u32,
     /// With `LEONIDA_PACKED_SHIFTS_CHECK`, the slots the lists written name ([`shiftcheck`]).
@@ -603,6 +617,9 @@ pub(crate) struct State {
     /// True only right after [`State::clear_for_recycle`], so [`State::reset`]
     /// on an untouched spare state can skip a redundant [`State::clear`].
     recycled_clean: bool,
+    /// Holds nothing but what a closed list's submission rests on
+    /// ([`State::leaves_to`]): no list is recorded into it.
+    bare: bool,
 }
 
 /// What a recording of the vertex buffers or the index buffer on a host list
@@ -967,6 +984,12 @@ impl Drop for State {
             crate::descriptor::release_dynamic(heap, first, n);
         }
     }
+}
+
+/// Whether a list's state is read when the list goes to the card: then it stays
+/// with the list (`crate::list::rooms`).
+pub(crate) fn state_read_when_sent() -> bool {
+    shiftcheck::on()
 }
 
 impl State {
@@ -3544,6 +3567,7 @@ impl State {
             input_index,
             input_copies,
             recycled_clean,
+            bare,
         } = self;
         // (Before the slots it names are given back.)
         if shiftcheck::on() {
@@ -3634,6 +3658,59 @@ impl State {
         *input_index = None;
         input_copies.reuse();
         *recycled_clean = false;
+        *bare = false;
+    }
+
+    /// A state that holds nothing, for a closed list ([`State::leaves_to`]).
+    pub(crate) fn bare() -> Box<Self> {
+        let mut state = Box::<Self>::default();
+        state.clear_for_recycle();
+        state.bare = true;
+        state
+    }
+
+    pub(crate) fn is_bare(&self) -> bool {
+        self.bare
+    }
+
+    /// The list recorded in this state is closed: what has to stand until the
+    /// card has run it goes to `bare`, which holds nothing and goes with the
+    /// list. That is the view slots it took, the host objects it holds for the
+    /// views in them, its place in the order of lists (the staged views its
+    /// tables name stay what they show), and whether the slots were given back
+    /// already. Every other field serves the recording alone:
+    /// - what the title set, what the host list was given, the bits, the memos
+    ///   and the tables' lists are read by binds only;
+    /// - the host copies some of them count (`memo`, `input_copies`,
+    ///   `root_uav_slots`) are held by the host list from their first use on it
+    ///   (`crate::shadow::Shadow::refresh`), as `Memo::find` says of its own;
+    /// - the list's scratch and upload memory is the host list's, or in the
+    ///   title list's `uploads`, which go with the submission.
+    pub(crate) fn leaves_to(&mut self, bare: &mut State) {
+        debug_assert!(bare.bare && bare.dynamic.is_empty() && bare.held.is_empty() && bare.live.serial() == 0);
+        std::mem::swap(&mut self.dynamic, &mut bare.dynamic);
+        std::mem::swap(&mut self.held, &mut bare.held);
+        std::mem::swap(&mut self.live, &mut bare.live);
+        std::mem::swap(&mut self.tables_gone, &mut bare.tables_gone);
+    }
+
+    /// The list this state went to the card with has run, or never will: the
+    /// state holds nothing again. A bare one stays bare.
+    pub(crate) fn has_run(&mut self) {
+        if !self.bare || !self.recycled_clean {
+            let bare = self.bare;
+            self.clear_for_recycle();
+            self.bare = bare;
+            return;
+        }
+        // As [`State::clear`] does, in its order: the slots before what they
+        // showed.
+        for (heap, first, n) in self.dynamic.drain(..) {
+            crate::descriptor::release_dynamic(heap, first, n);
+        }
+        self.held.clear();
+        self.live.end();
+        self.tables_gone = false;
     }
 
     /// The list handed `[at, at + len)` out to the title (`list.rs`,
@@ -3777,7 +3854,8 @@ impl State {
     /// character appearing, still in the pose before its animation; a level
     /// of detail going). Drawn whole, as the other masks are meanwhile, it
     /// flashes opaque for some frames, which an upscaler or frame generation
-    /// then smears into a ghost. `LEONIDA_FAINT_FADE=0`: drawn whole.
+    /// then smears into a ghost. `LEONIDA_FAINT_FADE=0`: drawn whole, and so is one whose variant
+    /// was refused: none comes, and what stays so faint would never be seen ([`variant_awaited`]).
     fn faint_unmade(&mut self, p: &HostPipeline) -> bool {
         if !faint_fade() {
             return false;
@@ -3787,7 +3865,7 @@ impl State {
         };
         let stores = p.stages.first().is_some_and(|s| s.translated().stores || s.translated().stores_images);
         faint(pixels.count_ones(), stores)
-            && crate::pipeline::quad_pipeline(self.pipeline as This).is_none_or(|v| v.rects != p.rects || v.mesh != p.mesh)
+            && variant_awaited(self.pipeline as This, |v| v.rects == p.rects && v.mesh == p.mesh)
     }
 
     /// The host pipeline a draw with `p`, the bound pipeline's, runs with:
@@ -8216,11 +8294,21 @@ impl State {
                 None => None,
                 Some(w) if w & leonida_shader::emit::CONSTANTS_IN_HEAP != 0 => crate::heapfeed::card_place().map(|(gpu, len)| {
                     let offset = u64::from(w & !leonida_shader::emit::CONSTANTS_IN_HEAP) * 16;
-                    (gpu + offset, len.saturating_sub(offset))
+                    // (Those of the title's pool that end before the reads do are elsewhere already:
+                    // [`constend`].)
+                    (gpu + offset, len.saturating_sub(offset), u64::MAX)
                 }),
                 Some(w) => self.constant_places.get(&w).copied(),
             };
-            let (mut gpu, mut row) = place.and_then(|(gpu, room)| root_constants_at(gpu, room, of.end)).unwrap_or((zeros, 0));
+            // A view of them would end; a root view does not.
+            let place = match place {
+                Some((_, _, shown)) if shown < u64::from(of.end) => self
+                    .past_the_view(list, compute, (of.table, of.entry), (shown, of.end), &stage.shader.hash)
+                    .map(|gpu| (gpu, u64::from(of.end), u64::MAX))
+                    .or(place),
+                place => place,
+            };
+            let (mut gpu, mut row) = place.and_then(|(gpu, room, _)| root_constants_at(gpu, room, of.end)).unwrap_or((zeros, 0));
             // Rows named in the code: a copy on 256 bytes, as a replacement's constants get.
             if of.named && row != 0 {
                 gpu = self.view_constants(list, compute, of.table, u32::from(of.entry), Some(of.end)).unwrap_or(zeros);
@@ -8588,7 +8676,7 @@ impl State {
             if leonida_shader::emit::root_tables() {
                 // SAFETY: a live buffer.
                 let (gpu, width) = unsafe { (buffer.GetGPUVirtualAddress(), buffer.GetDesc().Width) };
-                state.constant_places.insert(index, (gpu + offset, width.saturating_sub(offset)));
+                state.constant_places.insert(index, (gpu + offset, width.saturating_sub(offset), len));
             }
             if leonida_shader::emit::constants_cbv_views() {
                 host.constants_at(index + 1, buffer, offset, size);
@@ -9376,26 +9464,19 @@ impl State {
             why("no host signature");
             return false;
         };
-        // A dispatch by a program that takes the number of its first group,
-        // which may have more groups than the host runs in one dimension:
-        // in parts if its program's record can pass that
-        // (`crate::indirect::bounded` says no), else as the title made it.
-        let based = if kind == DISPATCH && max == 1 && count.is_none() {
-            group_base(p)
-        } else {
-            None
-        };
-        let exempt = based
-            .and(p.stages.first())
-            .and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()));
-        // (as many as the picture's size can fill: 1 runs the record as the title made it)
-        let split = match p.stages.first() {
-            Some(stage) if based.is_some() && exempt.is_none() => crate::indirect::parts_of(&stage.shader.hash),
-            _ => crate::indirect::SPLIT,
-        };
+        // One dispatch, which may ask for more groups than Direct3D 12 allows in
+        // one dimension: in parts if its program takes the number of its first
+        // group, its record can pass that and the card would cut it
+        // (`crate::indirect::parts_of`), else as the title made it.
+        let program = p.stages.first().map(|stage| stage.shader.hash.as_str());
+        let program = program.filter(|_| kind == DISPATCH && max == 1 && count.is_none());
+        let based = program.and_then(|_| group_base(p));
+        let split = program.filter(|_| based.is_some()).map_or(1, crate::indirect::parts_of);
         let parts = based
-            .filter(|_| exempt.is_none() && split > 1)
+            .filter(|_| split > 1)
             .zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
+        #[cfg(feature = "diagnostics")]
+        let exempt = based.and(program).filter(|_| parts.is_none()).map(crate::indirect::bound_of);
         // (Ahead of the refresh and of the fetch.)
         if p.far_windows && crate::barriers::far_windows_wait() {
             crate::barriers::wait(list, crate::barriers::Wait::FarWindows);
@@ -9434,6 +9515,16 @@ impl State {
             // binds a compute pipeline of its own and copies clamped active
             // records into a place of a scratch buffer.
             let unclamped = parts.is_none();
+            // (One in some two hundred: how many groups it asks for, for the log.)
+            let looked = program.is_some_and(|program| {
+                let parts = if parts.is_some() { split } else { 1 };
+                crate::indirect::watch::look(list, (&buffer, offset), program, parts)
+            });
+            // (It bound its own compute pipeline and root.)
+            if looked {
+                self.host_pipeline = 0;
+                self.host_roots[1] = 0;
+            }
             let bounded = if parts.is_some() {
                 crate::indirect::bound_split(list, (&buffer, offset)).map(|(own, at)| (HeldByList::new(&own), at, Some(own)))
             } else {
@@ -9634,8 +9725,8 @@ fn split_report(frames: f64) {
     let asked = &crate::indirect::EXEMPT_ASKED;
     let [over, largest, tag] = [0, 1, 2].map(|i| asked[i].swap(0, Ordering::Relaxed));
     tracing::debug!(
-        "  indirect records executed as made that asked more than 65,535 groups in a dimension (must be 0; a \
-         program that does belongs in indirect.rs OVER): {:.1} per frame; the most groups in x one asked: \
+        "  indirect records executed as made that asked more than 65,535 groups in a dimension (0 on a card that \
+         cuts them; a program that does belongs in indirect.rs LONG): {:.1} per frame; the most groups in x one asked: \
          {largest}; a program one of them was of: {}",
         over as f64 / frames,
         if over == 0 { "none".to_owned() } else { format!("{tag:08x}") },
@@ -10602,6 +10693,14 @@ mod tests {
         assert!(!faint(0, true) && !faint(1, true), "what the first stage stores is needed");
     }
 
+    /// A nearly invisible fade does not wait for a variant that was refused: it would never be drawn.
+    #[test]
+    fn a_fade_does_not_wait_for_a_variant_that_was_refused() {
+        let this = crate::pipeline::refused_variant_for_test("0123456789abcdef0123456789abcd03");
+        assert!(crate::pipeline::quad_pipeline(this).is_none());
+        assert!(!variant_awaited(this, |_| true));
+    }
+
     #[test]
     fn a_settled_placed_texture_stands_for_its_list_and_no_longer() {
         let (list, _log) = crate::host::pix_test_support::mock_host_list();
@@ -11020,6 +11119,92 @@ mod tests {
         assert!(!state.recycled_clean);
         assert!(state.upload_blocks.is_empty());
         assert_eq!(state.pipeline, 0x5678);
+    }
+
+    /// What a closed list keeps for the card stands until it has run, whatever
+    /// the state it was recorded in is used for meanwhile.
+    #[test]
+    fn a_closed_list_keeps_what_the_card_needs_and_nothing_else() {
+        use super::State;
+
+        let mut state = Box::<State>::default();
+        state.set_pipeline(0x1234 as crate::object::This);
+        state.upload_block(0x1000, 64);
+        // (Slots of no heap there is: given back to nobody.)
+        state.dynamic.push((7, 16, 4));
+        let serial = state.live.begin();
+        state.tables_gone = true;
+        let mut bare = State::bare();
+        state.leaves_to(&mut bare);
+        state.clear_for_recycle();
+        assert!(state.dynamic.is_empty() && state.live.serial() == 0 && !state.tables_gone && !state.is_bare());
+        assert!(state.upload_blocks.is_empty() && state.pipeline == 0);
+        assert!(bare.is_bare() && bare.dynamic == [(7, 16, 4)] && bare.live.serial() == serial && bare.tables_gone);
+
+        // The next list in the same state has a place of its own in the order of lists.
+        let next = state.live.begin();
+        assert!(next > serial && bare.live.serial() == serial);
+        bare.has_run();
+        assert!(bare.is_bare() && bare.dynamic.is_empty() && bare.live.serial() == 0 && !bare.tables_gone);
+        assert_eq!(state.live.serial(), next);
+
+        // One that something was set on after all is emptied whole, and stays bare.
+        bare.set_pipeline(0x5678 as crate::object::This);
+        bare.mark_used();
+        bare.has_run();
+        assert!(bare.is_bare() && bare.pipeline == 0 && bare.recycled_clean);
+        state.live.end();
+    }
+
+    /// What the bits of a list's views cost on memory that came back from the
+    /// card two frames later, and on that of the thread's list before: eight
+    /// threads, each list's views named, asked for and emptied again.
+    #[test]
+    #[ignore = "micro-bench"]
+    fn what_a_list_costs_in_a_state_long_gone_and_in_a_warm_one() {
+        use super::State;
+        use std::collections::VecDeque;
+
+        const LISTS: usize = 6_000;
+        // Two and a half frames of 230 lists, among eight threads.
+        const AWAY: usize = 72;
+        let run = |away: usize| -> f64 {
+            let threads: Vec<_> = (0..8u64)
+                .map(|t| {
+                    std::thread::spawn(move || {
+                        let mut states: VecDeque<Box<State>> = (0..away).map(|_| Box::default()).collect();
+                        let mut seed = 0x9E37_79B9_7F4A_7C15u64 ^ t;
+                        let began = std::time::Instant::now();
+                        for _ in 0..LISTS {
+                            let mut state = states.pop_front().unwrap();
+                            state.reset(std::ptr::null());
+                            for _ in 0..60 {
+                                // A table's views lie together, somewhere in the title's heap.
+                                seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                                let table = (seed >> 33) as usize % 900_000;
+                                for n in table..table + 19 {
+                                    if !state.seen.named.test(n) {
+                                        state.seen.named.set(n);
+                                        state.seen.read.set(n);
+                                    } else {
+                                        std::hint::black_box(state.seen.texture.test(n));
+                                    }
+                                    state.seen.kept_texture.set(n);
+                                }
+                                state.scratch.words.extend(0..19);
+                            }
+                            state.clear_for_recycle();
+                            states.push_back(state);
+                        }
+                        began.elapsed().as_secs_f64() / LISTS as f64
+                    })
+                })
+                .collect();
+            threads.into_iter().map(|t| t.join().unwrap()).sum::<f64>() / 8.0 * 1e6
+        };
+        let [long, warm] = [run(AWAY), run(1)];
+        println!("a list of 60 tables of 19 views: {long:.1} us in a state long gone, {warm:.1} in the one before");
+        assert!(warm < long);
     }
 
     #[test]

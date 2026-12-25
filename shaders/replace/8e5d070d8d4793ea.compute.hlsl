@@ -136,6 +136,11 @@
 #endif
 
 #include "view_heap_layout.hlsli"
+// The atomics of the title's typed buffers, typed ones on an Intel card.
+#ifndef LEONIDA_RAW_ATOMICS
+#define LEONIDA_RAW_ATOMICS 1
+#endif
+#include "heap_atomics.hlsli"
 
 static uint _593;
 static bool _40157;
@@ -10625,7 +10630,7 @@ void comp_main()
                     uint _37564 = rt_view_shift(_37556);
                     uint _37565 = _37551 + _37564;
                     uint _37573;
-                    heap_RWByteAddressBuffer(min(_37556, NULL_SLOT)).InterlockedAdd((min(((_37565 < _37564) ? _37551 : _37565), 2147483584u) >> 2u) * 4 + 0, countbits(matching_lanes), _37573);
+                    HEAP_ATOMICS(heap_RWByteAddressBuffer, min(_37556, NULL_SLOT)).InterlockedAdd((min(((_37565 < _37564) ? _37551 : _37565), 2147483584u) >> 2u) * 4 + 0, countbits(matching_lanes), _37573);
                 }
             }
             pending_bin = !matches;
@@ -10651,7 +10656,7 @@ void comp_main()
                     uint _37625 = rt_view_shift(_37617);
                     uint _37626 = _37612 + _37625;
                     uint _37634;
-                    heap_RWByteAddressBuffer(min(_37617, NULL_SLOT)).InterlockedAdd((min(((_37626 < _37625) ? _37612 : _37626), 2147483584u) >> 2u) * 4 + 0, countbits(matching_lanes), _37634);
+                    HEAP_ATOMICS(heap_RWByteAddressBuffer, min(_37617, NULL_SLOT)).InterlockedAdd((min(((_37626 < _37625) ? _37612 : _37626), 2147483584u) >> 2u) * 4 + 0, countbits(matching_lanes), _37634);
                 }
             }
             pending_second_bin = !matches;

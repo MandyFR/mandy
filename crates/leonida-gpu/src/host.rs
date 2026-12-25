@@ -22025,7 +22025,8 @@ impl Host {
             MipLevels: 1,
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+                | placement.map_or(D3D12_RESOURCE_FLAG_NONE, |(_, at)| crate::ownedslab::placed_flags(at, size)),
             ..Default::default()
         };
         let mut buffer: Option<ID3D12Resource> = None;
@@ -22231,7 +22232,7 @@ impl Host {
     }
 
     /// A buffer as [`Host::uav_buffer`]'s of `size` bytes placed at byte
-    /// `from` (a multiple of 64 KiB) of `heap`, a heap of
+    /// `from` (a multiple of 64 KiB, or see `crate::ownedslab::placed_flags`) of `heap`, a heap of
     /// [`Host::uav_buffer_in_heap`]'s: it takes no memory of its own and
     /// shows the heap's bytes from `from` on.
     pub(crate) fn uav_buffer_from(&self, heap: &ID3D12Heap, from: u64, size: u64) -> Option<ID3D12Resource> {
@@ -22246,7 +22247,7 @@ impl Host {
                 Quality: 0,
             },
             Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | crate::ownedslab::placed_flags(from, size),
             ..Default::default()
         };
         let mut buffer: Option<ID3D12Resource> = None;
@@ -23889,25 +23890,13 @@ impl Host {
     }
 
     /// Leonida: the card and driver the pipeline blobs are filed under (`pipeline::blobs`): the adapter's
-    /// description and its vendor, device, subsystem and revision ids, and the driver's version as the system
-    /// counts it ([`Host::driver`]). Not the LUID: it changes at every boot. `None` when the adapter or the
-    /// driver's version is not known.
+    /// description and its vendor, device, subsystem and revision ids, the driver's version as the system counts it
+    /// ([`Host::driver`]), and the Direct3D 12 runtime where it is not the one Mandy ships. Not the LUID: it changes at
+    /// every boot. `None` when the adapter or the driver's version is not known.
     pub(crate) fn pipeline_identity(&self) -> Option<crate::pipeline::BlobScope> {
         // SAFETY: a plain query on the adapter kept with this device.
         let desc = unsafe { self.adapter.as_ref()?.GetDesc1() }.ok()?;
-        let driver = self.driver();
-        if driver == 0 {
-            return None;
-        }
-        let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
-        Some(crate::pipeline::BlobScope {
-            description: String::from_utf16_lossy(&desc.Description[..len]),
-            vendor: desc.VendorId,
-            device: desc.DeviceId,
-            subsystem: desc.SubSysId,
-            revision: desc.Revision,
-            driver: driver as u64,
-        })
+        crate::pipeline::BlobScope::of(&desc, self.driver())
     }
 }
 

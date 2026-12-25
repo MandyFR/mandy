@@ -3911,6 +3911,48 @@ fn structures_are_made_for_a_fast_build_or_trace_only_where_asked() {
     }
 }
 
+/// `LEONIDA_RT_FAST_UPDATES`: whether the bottom levels the title updates as they move are made for a fast build, not for
+/// the fast trace it asks. By default on an Intel card on Windows that is not of the A series: an Arc B580 is reported to
+/// have stopped updating one made for a fast trace. Not seen here, and not shown to be what stops any player's.
+// Adapted: see docs/credits.md.
+fn fast_updates() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::arc::switch("LEONIDA_RT_FAST_UPDATES", crate::arc::Card::careful);
+        if on {
+            tracing::info!("host ray tracing: the shapes the title updates are made for a fast build (LEONIDA_RT_FAST_UPDATES=0: as it asks)");
+        }
+        on
+    })
+}
+
+/// The build flags `flags` ([`made_for`]) with the rule of [`fast_updates`] `on`: a bottom level that takes updates, at its
+/// first build and at each update alike, as D3D12 wants the two of one kind.
+fn updated_fast(top: bool, flags: u32, on: bool) -> u32 {
+    const FAST_TRACE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
+    const FAST_BUILD: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
+    const UPDATES: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32
+        | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0 as u32;
+    if on && !top && flags & UPDATES != 0 && flags & FAST_TRACE != 0 { (flags & !FAST_TRACE) | FAST_BUILD } else { flags }
+}
+
+#[cfg(test)]
+#[test]
+fn the_shapes_the_title_updates_are_made_for_a_fast_build_where_asked() {
+    // (ALLOW_UPDATE 1, PERFORM_UPDATE 0x20, PREFER_FAST_TRACE 4, PREFER_FAST_BUILD 8)
+    let title = 1 | 4 | ALLOW_COMPACTION;
+    let first = updated_fast(false, title, true);
+    assert_eq!(first, 1 | 8 | ALLOW_COMPACTION);
+    assert_eq!(updated_fast(false, title | 0x20, true), first | 0x20, "its updates as its first build");
+    for flags in 0..0x40 {
+        assert_eq!(updated_fast(false, flags, false), flags, "off: the title's");
+        assert_eq!(updated_fast(true, flags, true), flags, "a top level");
+        if flags & 0x21 == 0 || flags & 4 == 0 {
+            assert_eq!(updated_fast(false, flags, true), flags, "no update, or no fast trace asked");
+        }
+    }
+}
+
 /// D3D12 inputs of a structure: `count` instances at `instances` for a top level, `geometries`
 /// for a bottom level. The prebuild and the build make theirs here.
 fn host_inputs(
@@ -3926,11 +3968,15 @@ fn host_inputs(
         } else {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL
         },
-        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(made_for(
+        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(updated_fast(
             top,
-            flags,
-            crate::perf_flags::rt_fast_build_tlas(),
-            crate::perf_flags::rt_prefer_static_trace(),
+            made_for(
+                top,
+                flags,
+                crate::perf_flags::rt_fast_build_tlas(),
+                crate::perf_flags::rt_prefer_static_trace(),
+            ),
+            fast_updates(),
         ) as i32),
         NumDescs: if top { count } else { geometries.len() as u32 },
         DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,

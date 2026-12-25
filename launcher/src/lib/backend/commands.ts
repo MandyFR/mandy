@@ -84,6 +84,7 @@ export const COMMAND_NAMES: readonly string[] = [
   'open_mod_page',
   'check_mod_release',
   'game_displays',
+  'players_now',
   'playtime_seconds',
   'reset_playtime',
   'switch_mods',
@@ -160,6 +161,8 @@ export interface Commands {
   checkModRelease(leonidaExe: string, id: string): Promise<ModRelease>
   gameDisplays(): Promise<GameDisplay[]>
   /** Seconds played in the games started from here; null when they cannot be read. */
+  /** How many people are in game now; null when the relay did not say, or the player does not count their games. */
+  playersNow(): Promise<number | null>
   playtimeSeconds(): Promise<number | null>
   resetPlaytime(): Promise<void>
   /** Turns mods of the folder on or off, all of them or none. */
@@ -252,6 +255,7 @@ export function createCommands(invoke: InvokeFn): Commands {
     openModPage: (id) => call('open_mod_page', { id }),
     checkModRelease: (leonidaExe, id) => call('check_mod_release', { leonidaExe, id }),
     gameDisplays: () => call('game_displays'),
+    playersNow: () => call('players_now'),
     playtimeSeconds: () => call('playtime_seconds'),
     resetPlaytime: () => call('reset_playtime'),
     switchMods: (leonidaExe, files, on) => call('switch_mods', { leonidaExe, files, on }),

@@ -67,5 +67,14 @@
   "leonida.exe (Mandy core) is not set. Choose it in Settings → Game & Paths.": "Файл leonida.exe (ядро Mandy) не указан. Выберите его: Настройки → Игра и папки.",
   "The file DLSS Ray Reconstruction needs on NVIDIA RTX cards (nvngx_dlssd.dll, 48 MB download). The option itself is off by default.": "Файл, который нужен DLSS Ray Reconstruction на картах NVIDIA RTX (nvngx_dlssd.dll, скачать нужно 48 МБ). Сама настройка по умолчанию выключена.",
   "The data folder (saves and settings) is not set. Choose it in Settings → Game & Paths.": "Папка данных (сохранения и настройки) не указана. Выберите её: Настройки → Игра и папки.",
-  "The shader cache folder is not set. Choose it in Settings → Game & Paths.": "Папка кэша шейдеров не указана. Выберите её: Настройки → Игра и папки."
+  "The shader cache folder is not set. Choose it in Settings → Game & Paths.": "Папка кэша шейдеров не указана. Выберите её: Настройки → Игра и папки.",
+  "Limited by drive {drive}: {gb} GB at most with the RAM": "Ограничен диском {drive}: не больше {gb} ГБ вместе с ОЗУ",
+  "Changed: Windows uses it once it is restarted.": "Изменён: Windows начнёт его использовать после перезагрузки.",
+  "The game is not in this folder: it has no game_scarlett_master.exe.": "В этой папке нет игры: не найден game_scarlett_master.exe.",
+  "This is not Mandy's core: choose leonida.exe.": "Это не ядро Mandy: выберите leonida.exe.",
+  "This folder does not exist.": "Такой папки нет.",
+  "Choose a .dll file.": "Выберите файл .dll.",
+  "Write the whole path, with its drive.": "Укажите полный путь вместе с диском.",
+  "This drive does not exist.": "Такого диска нет.",
+  "This is a file, not a folder.": "Это файл, а не папка."
 }

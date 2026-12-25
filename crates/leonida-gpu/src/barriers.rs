@@ -1113,8 +1113,7 @@ impl Read {
             // not there (`crate::resource::latetwin`).
             let used = twin_written(r);
             let [from, to] = r.layout;
-            let enters = unordered_layout(to) && !unordered_layout(from);
-            if let Some(twin) = if used { crate::resource::twin_at(resource, enters) } else { late.there() } {
+            if let Some(twin) = if used { crate::resource::twin_at(resource, twin_entered(r)) } else { late.there() } {
                 if used {
                     twin.taken_into_use();
                 }
@@ -1424,7 +1423,20 @@ pub(crate) fn unordered_layout(layout: u32) -> bool {
 /// Whether an entry `r` of a depth texture has shaders write it, before or after:
 /// in unordered access by its layout or its access.
 fn twin_written(r: &TextureRecord) -> bool {
-    (0..2).any(|i| unordered_layout(r.layout[i]) || r.access[i] != ACCESS_NO_ACCESS && r.access[i] & ACCESS_UNORDERED_ACCESS != 0)
+    (0..2).any(|i| unordered_layout(r.layout[i]) || unordered_access(r.access[i]))
+}
+
+fn unordered_access(access: u32) -> bool {
+    access != ACCESS_NO_ACCESS && access & ACCESS_UNORDERED_ACCESS != 0
+}
+
+/// Whether an entry `r` of a depth texture takes it into unordered access, where a twin the
+/// card had no room for is asked for again: into the layout (the copy into the twin stands
+/// there, whatever the access before), or by its access alone in one any use may have (no
+/// copy stands there, and none is owed from the layout before).
+fn twin_entered(r: &TextureRecord) -> bool {
+    let [from, to] = r.layout.map(unordered_layout);
+    !from && (to || unordered_access(r.access[1]) && !unordered_access(r.access[0]))
 }
 
 /// Whether an entry `r` leaves its texture where no command may write it:
@@ -2919,6 +2931,24 @@ mod tests {
         }
         let access = [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_UNORDERED_ACCESS];
         assert!(!twin_written(&drawn) && twin_written(&entry([write, LAYOUT_COMMON], access, drawn.sync)));
+        // One refused for want of room is asked for again on the way in, by the layout or the access.
+        let entered = |layout, access| twin_entered(&entry(layout, access, drawn.sync));
+        let (shaders, common) = (ACCESS_UNORDERED_ACCESS, LAYOUT_COMMON);
+        for (layout, access, expected) in [
+            ([write, LAYOUT_UNORDERED_ACCESS], drawn.access, true),
+            ([write, LAYOUT_UNORDERED_ACCESS], [shaders; 2], true),
+            ([write, common], access, true),
+            ([common, common], [ACCESS_NO_ACCESS, shaders], true),
+            ([common, common], [shaders; 2], false),
+            ([common, read], [shaders, ACCESS_SHADER_RESOURCE], false),
+            ([common, common], [shaders, ACCESS_NO_ACCESS], false),
+            // Already in the layout: what the twin should hold went by.
+            ([LAYOUT_UNORDERED_ACCESS, common], [ACCESS_COMMON, shaders], false),
+            ([LAYOUT_UNORDERED_ACCESS, read], drawn.access, false),
+            ([write, read], drawn.access, false),
+        ] {
+            assert_eq!(entered(layout, access), expected, "{layout:?} {access:x?}");
+        }
         assert!(twin_used(&entry([LAYOUT_COMMON, read], [ACCESS_COMMON, ACCESS_SHADER_RESOURCE], [SYNC_ALL, SYNC_PIXEL_SHADING])));
         assert!(!twin_used(&entry(
             [LAYOUT_COMMON, write],

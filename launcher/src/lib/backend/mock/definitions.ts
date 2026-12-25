@@ -47,7 +47,7 @@ export const definitions: Definition[] = [
   def('upscaler_mode', ['native', 'ultra quality', 'quality', 'balanced', 'performance', 'ultra performance'], {
     by: 'performance',
   }),
-  def('upscaler_sharpening', ['off', '0.1', '0.2', '0.3', '0.4', '0.5', '0.6', '0.7', '0.8', '0.9', '1'], {
+  def('upscaler_sharpening', ['off', '0.05', '0.1', '0.2', '0.3', '0.4', '0.5', '0.6', '0.7', '0.8', '0.9', '1'], {
     by: 'off',
   }),
   def('dlss_rr', SWITCH, { by: 'off' }),

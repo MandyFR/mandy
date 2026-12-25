@@ -272,6 +272,13 @@ pub struct Proposal {
     pub advice: Vec<Advice>,
 }
 
+/// Whether the card runs the game at 4K as it is, so that no smaller size is proposed for a 4K display: 61 frames a
+/// second on an RTX 5090 (32 GB), DLSS Quality, Series X, at the wheel (25 December 2026). No other card was measured
+/// there above 60.
+const fn carries_4k(family: Family, vram_mb: u64) -> bool {
+    matches!(family, Family::Rtx50) && vram_mb >= 30 * 1024
+}
+
 /// The shader heap `leonida nv-profile` sets for a card with `vram_mb`
 /// (`leonida_gpu::nvprofile::size_for`): 1 GiB up to 8 GB cards, 2 GiB above.
 const fn heap_for(vram_mb: u64) -> u32 {
@@ -357,10 +364,12 @@ pub fn propose(hw: &Hardware, heap: Option<Option<u32>>, optiscaler_generates: b
                 source,
             ));
         }
-        // The output size: 4K down on small cards; 1440p where the card and a 16:9 1440p display carry it.
+        // The output size: 4K down on small cards; 1440p where the card and a 16:9 display of 1440p or more carry it. A
+        // card that runs a larger display at its own size keeps it.
+        let carries = carries_4k(family, hw.vram_mb);
         let wide = hw
             .display
-            .is_some_and(|d| d.height >= 1440 && d.width * 9 == d.height * 16);
+            .is_some_and(|d| d.width * 9 == d.height * 16 && (d.height == 1440 || d.height > 1440 && !carries));
         if tier <= Tier::Gb8 {
             lines.push(line(
                 Settings,
@@ -1384,6 +1393,22 @@ mod tests {
                 None,
                 "{display:?}"
             );
+        }
+    }
+
+    #[test]
+    fn only_a_card_measured_at_4k_keeps_a_4k_display_s_size() {
+        let at = |name: &str, vram: u64, width: u32, height: u32| {
+            let mut hw = pc(name, Vendor::Nvidia, vram);
+            hw.display = Some(Display { width, height, refresh_hz: 120, hdr: false });
+            value(&propose(&hw, None, false), "resolution").map(str::to_owned)
+        };
+        let small = Some("2560x1440".to_owned());
+        let (large, others) = (("NVIDIA GeForce RTX 5090", 32_607), [("NVIDIA GeForce RTX 5080", 16_303), ("NVIDIA GeForce RTX 4090", 24_564)]);
+        assert_eq!(at(large.0, large.1, 3840, 2160), None, "left as the player has it");
+        assert_eq!(at(large.0, large.1, 2560, 1440), small);
+        for (name, vram) in others {
+            assert_eq!([at(name, vram, 3840, 2160), at(name, vram, 2560, 1440)], [small.clone(), small.clone()], "{name}");
         }
     }
 

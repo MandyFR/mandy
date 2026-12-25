@@ -41,7 +41,9 @@ pub fn install(blake3_hex: &str, base: usize) {
         let _ = KNOWN.set(known);
         leonida_gpu::rr::raw::Title { grid, frame }
     }));
-    if !leonida_hle::settings::raw_reflections() {
+    // (Ray Reconstruction is for NVIDIA's cards: the shaders of any other stay as they are.)
+    let nvidia = leonida_hle::settings::recommend::hardware().vendor == leonida_gpu::hwinfo::Vendor::Nvidia;
+    if !leonida_hle::settings::raw_reflections() || !nvidia {
         return;
     }
     use leonida_shader::emit::raw_reflections;

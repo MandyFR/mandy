@@ -46,7 +46,7 @@ test('a first start is on screen while the game is looked for, and shows the fol
 test('a search that finds nothing leaves the folder to choose', async () => {
   const { backend } = testBackend({ scenario: 'first-run' })
   render(App, { backend, motionEnv: env })
-  await screen.findByText('Not chosen yet')
+  await screen.findByText('The folder you copied from your Xbox')
   expect(screen.queryByText('The whole game was found')).not.toBeInTheDocument()
 })
 

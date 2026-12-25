@@ -45,6 +45,8 @@ pub fn install(blake3_hex: &str, base: usize) {
     if !full && !ultra {
         return;
     }
+    // Four times the groups for the passes that go by the screen's tiles, where a card may not run as many at once.
+    leonida_gpu::indirect::lighting(full, ultra);
     let hooks = leonida_game::hooks::hooks(blake3_hex);
     let Some(levels) = hooks.and_then(|h| h.gi_levels) else {
         tracing::warn!("global illumination: no table of levels known for this build, its levels are left as they are");

@@ -130,6 +130,12 @@ impl Late {
         }
     }
 
+    /// The title let `texture` go: it waits no more. Whether none does.
+    fn given_back(&mut self, texture: usize) -> bool {
+        self.textures.retain(|&t| t != texture);
+        self.textures.is_empty() && !self.turning
+    }
+
     fn patient(&self) -> bool {
         self.streak < PATIENCE
     }
@@ -166,6 +172,14 @@ impl Waits {
                  (what they show is missing meanwhile)",
                 self.what
             );
+        }
+    }
+
+    /// The title let `texture` go. (One a turn has out just then is found gone by it.)
+    fn given_back(&self, texture: usize) {
+        let mut late = self.late();
+        if late.given_back(texture) {
+            self.any.store(false, Relaxed);
         }
     }
 
@@ -236,6 +250,14 @@ pub(super) fn refused(texture: usize, refusal: &Refusal, why: NotMade) {
     TARGETS.refused(texture);
 }
 
+/// The title lets `texture` go, its `refusal` as it stands: the list is read for one that
+/// waits in it alone.
+pub(super) fn given_back(texture: usize, refusal: &Refusal) {
+    if refusal.stands() && !refusal.for_good() {
+        TARGETS.given_back(texture);
+    }
+}
+
 /// Whether a depth texture whose colour twin found no room waits for it.
 pub(super) fn patient() -> bool {
     on() && TARGETS.late().patient()
@@ -253,9 +275,17 @@ pub(crate) static FULL: AtomicBool = AtomicBool::new(false);
 
 #[cfg(test)]
 std::thread_local! {
-    /// The host refuses the colour twins of depth textures alone.
-    pub(super) static NO_TWINS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// What of a depth texture's colour twin the host refuses, that alone: 0 for none,
+    /// [`TWIN`], [`THROUGH`] or [`PLANE`].
+    pub(super) static NO_ROOM_FOR: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
+/// The twin itself; the buffer a stencil plane is copied through; the depth plane's twin.
+#[cfg(test)]
+pub(super) const TWIN: u8 = 1;
+#[cfg(test)]
+pub(super) const THROUGH: u8 = 2;
+#[cfg(test)]
+pub(super) const PLANE: u8 = 3;
 
 #[cfg(test)]
 pub(super) fn refuses() -> bool {
@@ -339,6 +369,33 @@ mod tests {
             late.turned(0, Vec::new(), true, now);
         }
         panic!("it waits still");
+    }
+
+    /// The title lets textures go while they wait, as a second change of quality does: the others
+    /// keep their order and their time, and with none left there is nothing to ask for.
+    #[test]
+    fn a_texture_given_back_waits_no_more() {
+        let waits = Waits::new("of a test");
+        let of = |waits: &Waits| waits.late().textures.clone();
+        (1..=5).for_each(|t| waits.refused(t));
+        let at = waits.late().at;
+        for (gone, left) in [(3, vec![1, 2, 4, 5]), (1, vec![2, 4, 5]), (9, vec![2, 4, 5])] {
+            waits.given_back(gone);
+            assert_eq!((of(&waits), waits.any.load(Relaxed), waits.late().at), (left, true, at));
+        }
+        // Out for a turn: those left are not all that waits.
+        assert_eq!(waits.late().turn(at), [2, 4, 5]);
+        waits.refused(2);
+        waits.given_back(2);
+        assert!(of(&waits).is_empty() && waits.any.load(Relaxed), "the turn's others may come back");
+        waits.late().turned(0, vec![4, 5], true, at);
+        waits.given_back(4);
+        waits.given_back(5);
+        assert!(of(&waits).is_empty() && !waits.any.load(Relaxed) && !waits.is_due());
+        // The next one refused is the first of a new shortage.
+        waits.refused(6);
+        let late = waits.late();
+        assert_eq!((late.textures.as_slice(), late.streak, late.at - late.since), (&[6][..], 0, FIRST_MS));
     }
 
     #[test]

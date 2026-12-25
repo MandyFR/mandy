@@ -6,11 +6,17 @@
 const TITLE_FORMS: &[(&str, &str)] = &[
     // The resolves of the indirect light over time: a pixel's neighbours where its history is short.
     ("LEONIDA_STEADY_AMBIENT", "title-ambient"),
+    // The atomics of the title's typed buffers as raw ones, which an Intel card loses: its build has typed ones
+    // (`heap_atomics.hlsli`). The card says which is taken, with `LEONIDA_TABLE_ATOMICS`, not a variable of this name.
+    (RAW_ATOMICS, "typed-atomics"),
 ];
 
+/// The switch of [`TITLE_FORMS`] an Intel card turns off.
+const RAW_ATOMICS: &str = "LEONIDA_RAW_ATOMICS";
+
 /// As [`TITLE_FORMS`], but the build with the switch 0 is what an option of the player's needs, asked for at the start
-/// and by no variable: it is no part of what names the first start's list, which nobody goes over again for it. No
-/// source has one of these and one of those.
+/// and by no variable: it is no part of what names the first start's list, which nobody goes over again for it. A
+/// source may have one of these and [`RAW_ATOMICS`]: the option is for NVIDIA's cards, the other build for Intel's.
 const ASKED_FORMS: &[(&str, &str)] = &[
     // The reflections' rays: the place of a pixel's words counted in whole numbers, for a grid of every pixel
     // (`leonida_shader::emit::raw_reflections`, `count_places_whole`).

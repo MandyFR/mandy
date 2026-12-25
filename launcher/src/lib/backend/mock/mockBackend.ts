@@ -437,6 +437,7 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
     selfInstall: () => Promise.resolve(),
     finishSelfInstall: () => Promise.resolve(null),
     dittoFound: () => Promise.resolve(false),
+    playersNow: () => Promise.resolve(1_284),
     playtimeSeconds: () => Promise.resolve(played),
     resetPlaytime: () => {
       played = 0

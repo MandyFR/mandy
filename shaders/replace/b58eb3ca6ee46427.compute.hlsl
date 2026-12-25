@@ -186,6 +186,11 @@
 
 // Two-query facing walk: Adapted from another port (GPL-3.0-or-later; docs/credits.md).
 #include "view_heap_layout.hlsli"
+// The atomics of the title's typed buffers, typed ones on an Intel card.
+#ifndef LEONIDA_RAW_ATOMICS
+#define LEONIDA_RAW_ATOMICS 1
+#endif
+#include "heap_atomics.hlsli"
 
 #include "facing_walk.hlsli"
 
@@ -7288,7 +7293,7 @@ void comp_main()
                         uint _5683 = _5682 + shift_5_384;
                         uint _5689;
                         uint hslot_5_384 = min(slot_5_384, NULL_SLOT);
-                        RWByteAddressBuffer rwraw_5_384 = heap_RWByteAddressBuffer(hslot_5_384);
+                        HEAP_ATOMICS_VIEW rwraw_5_384 = HEAP_ATOMICS(heap_RWByteAddressBuffer, hslot_5_384);
                         rwraw_5_384.InterlockedAdd((_5683 >> 2u) * 4 + 0, 1u, _5689);
                     }
                     uint _6298;
@@ -7532,7 +7537,7 @@ void comp_main()
                                 uint _6291 = _6290 + shift_5_352;
                                 uint _6297;
                                 uint hslot_5_352 = min(slot_5_352, NULL_SLOT);
-                                RWByteAddressBuffer rwraw_5_352 = heap_RWByteAddressBuffer(hslot_5_352);
+                                HEAP_ATOMICS_VIEW rwraw_5_352 = HEAP_ATOMICS(heap_RWByteAddressBuffer, hslot_5_352);
                                 rwraw_5_352.InterlockedAdd((min(((_6291 < shift_5_352) ? _6290 : _6291), 2147483584u) >> 2u) * 4 + 0, 1u, _6297);
                                 _7967 = _6268;
                             }
@@ -8025,7 +8030,7 @@ void comp_main()
                         uint _6927 = _6926 + shift_5_288;
                         uint _6933;
                         uint hslot_5_288 = min(slot_5_288, NULL_SLOT);
-                        RWByteAddressBuffer rwraw_5_288 = heap_RWByteAddressBuffer(hslot_5_288);
+                        HEAP_ATOMICS_VIEW rwraw_5_288 = HEAP_ATOMICS(heap_RWByteAddressBuffer, hslot_5_288);
                         rwraw_5_288.InterlockedAdd((min(((_6927 < shift_5_288) ? _6926 : _6927), 2147483584u) >> 2u) * 4 + 0, _6891, _6933);
                     }
                     float _6936 = asfloat(_4101);

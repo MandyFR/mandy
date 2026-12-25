@@ -2,6 +2,7 @@
   import { untrack } from 'svelte'
   import type { SettingsTabId } from '../lib/settings/layout'
   import { provideNavigate, provideStores } from '../lib/state/context'
+  import { sayCounted } from '../lib/state/countSaid'
   import { sayHdrLeftOff } from '../lib/state/hdrLeftOff'
   import { offerSaves } from '../lib/state/savesOffer'
   import { takeFirstSetupVisit } from '../lib/state/setupSeen'
@@ -68,6 +69,8 @@
 
   // Pages go to another page through the same function as the tabs.
   provideNavigate(navigate)
+  // svelte-ignore state_referenced_locally
+  stores.goThrough(navigate)
 
   // The very first opening on this PC shows PC SETUP once, as the previous launcher did (`takeFirstSetupVisit`). With
   // the welcome on screen, its Continue does it (PlayPage): nothing opens behind it. Without the welcome (both paths
@@ -111,6 +114,15 @@
         open: () => navigate('settings', 'display'),
       }),
     )
+  })
+
+  // That the player is counted is said once, with the same patience as the saves' offer.
+  let countSaid = false
+  $effect(() => {
+    if (countSaid || introing || stores.selfInstall.shown || !stores.settings.config.shortcutsAsked) return
+    if (stores.screen === 'first-run') return
+    countSaid = true
+    untrack(() => sayCounted(stores))
   })
 
   // The start after an install removes the old copy (or says what to delete by hand).
