@@ -4613,28 +4613,45 @@ impl State {
     fn raw_reflections(&mut self, list: &HostList, p: &HostPipeline, count: crate::rr::raw::Count<'_>) {
         use crate::rr::raw;
         let Some(layer) = p.stages.first().and_then(|s| raw::Layer::of(&s.shader.hash)) else { return };
-        let frame = self.constants_on_card(list, raw::FRAME);
-        let exposures = (layer == raw::Layer::Scene).then(|| self.constants_on_card(list, raw::EXPOSURES)).flatten();
+        let frame = self.numbers_on_card(list, raw::FRAME);
+        let exposures = (layer == raw::Layer::Scene).then(|| self.numbers_on_card(list, raw::EXPOSURES)).flatten();
         // (Memory the title placed is followed where a texture the host writes lies there.)
         let view = |place| self.rr_view(place).map(|view| crate::descriptor::host::placed_texture(&view).unwrap_or(view));
         raw::gathered(list, layer, &view, &raw::Numbers { frame, exposures }, count);
         self.after_foreign(list);
     }
 
-    /// Where the card reads the first `len` bytes of the constants the title's compute tables have at
-    /// `place`, as a program that is bound with them does ([`table_constants`]): the buffer, and the byte
-    /// there. None for no such view.
-    fn constants_on_card(&mut self, list: &HostList, (place, len): ((usize, u64), u32)) -> Option<(ID3D12Resource, u64)> {
-        let Some(View::Constant(address, size)) = self.rr_view(place) else { return None };
-        if address == 0 || size < len || self.heaps[0] == 0 {
+    /// Where the card reads the first `len` bytes of the numbers the title's compute tables have at
+    /// `place`, as the program just run with them did: constants ([`table_constants`]), or the start of a
+    /// buffer it reads, in the copy that view's slot shows. The buffer, and the byte there (on 16). None
+    /// for no such view.
+    fn numbers_on_card(&mut self, list: &HostList, (place, len): ((usize, u64), u32)) -> Option<(ID3D12Resource, u64)> {
+        let view = self.rr_view(place)?;
+        let (address, size) = crate::rr::raw::shown(&view)?;
+        if size < u64::from(len) || self.heaps[0] == 0 {
             return None;
+        }
+        if !matches!(view, View::Constant(..)) {
+            // (Brought up to date for that program at its bind.)
+            let (copy, ..) = crate::descriptor::host::buffer_copy(&view)?;
+            let at = copy.offset_in(address).filter(|at| at.is_multiple_of(16))?;
+            if copy.left(address) < u64::from(len) {
+                return None;
+            }
+            let copy = copy.shared();
+            let buffer = copy.buffer.clone();
+            list.hold(Box::new(copy));
+            return Some((buffer, at));
         }
         let host = crate::descriptor::heap(self.heaps[0] as This).host()?;
         // (Outside a bind: `HostList::card_constants_at`.)
         list.owe_card_copy_wait();
         match table_constants(list, host, &mut self.memo, &mut self.constants_once, address, len)? {
             Constants::At(buffer, offset) => Some((buffer, offset)),
-            Constants::InHeap(units) => crate::heapfeed::card_buffer().map(|(buffer, ..)| (buffer, u64::from(units) * 16)),
+            Constants::InHeap(_) => {
+                let fed = crate::heapfeed::copy_holding(address, u64::from(len))?;
+                Some((fed.buffer.clone(), fed.offset_in(address)?))
+            }
         }
     }
 

@@ -15,8 +15,8 @@ Texture2D<float4> t_samples : register(t0);
 Texture2D<float4> t_went : register(t1);
 Texture2D<float4> t_material : register(t2);  // the normal in rgb, the roughness in alpha
 Texture2D<float4> t_exposure : register(t3);
-RWTexture2D<uint> o_light : register(u0);
-RWTexture2D<uint> o_second : register(u1);
+RWTexture2D<uint> o_packed : register(u0);
+RWTexture2D<float4> o_plain : register(u1);
 
 #define SIDE 16       // of a group, in pixels
 #define EDGE 8        // around it, for the two steps of four pixels each
@@ -73,10 +73,15 @@ bool same_surface(uint there, float roughness, int3 normal)
 
 void store(uint2 p, float3 light)
 {
-    uint word = packed_light(light);
-    o_light[p] = word;
-    if (outputs == 2u)
-        o_second[p] = word;
+    if (keeps_it_packed())
+    {
+        if (outputs & PACKED)
+            o_packed[p] = packed_light(light);
+    }
+    else if (outputs & PLAIN)
+        // (What is no number goes to 0, as in the packed one.)
+        o_plain[p] = float4(light.r > 0.0 ? min(light.r, FAR) : 0.0, light.g > 0.0 ? min(light.g, FAR) : 0.0,
+                            light.b > 0.0 ? min(light.b, FAR) : 0.0, 0.0);
 }
 
 [RootSignature(ROOT)]

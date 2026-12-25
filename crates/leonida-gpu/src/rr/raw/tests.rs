@@ -144,11 +144,13 @@ struct Title {
     exposures: [f32; 2],
     falls: [f32; 2],
     taps: f32,
+    /// It keeps the light it gathers in 32 bits.
+    packed: bool,
 }
 
 impl Title {
     fn of(size: [u32; 2]) -> Self {
-        Title { screen: size.map(|side| side as f32), exposures: [1.0; 2], falls: [0.0, 1.0], taps: 4.0 }
+        Title { screen: size.map(|side| side as f32), exposures: [1.0; 2], falls: [0.0, 1.0], taps: 4.0, packed: true }
     }
 
     fn numbers(&self, gpu: &mut Gpu, layer: Layer) -> Numbers {
@@ -157,6 +159,7 @@ impl Title {
         frame[screen..screen + 2].copy_from_slice(&self.screen);
         [frame[0x190 / 4], frame[0x90 / 4]] = self.falls;
         frame[0x74 / 4] = self.taps;
+        frame[0x2A0 / 4] = f32::from_bits(u32::from(self.packed));
         Numbers { frame: Some(floats(gpu, &frame)), exposures: Some(floats(gpu, &self.exposures)) }
     }
 }
@@ -208,20 +211,38 @@ fn the_water_s_and_the_glass_s_light_is_their_samples_where_a_ray_went() {
     let samples = [one, one, [32768.0, 32768.0, 32768.0, 0.0], [f32::INFINITY, 1.0, 1.0, 0.0], [f32::NAN; 4], [4.0, 4.0, 4.0, 0.0]];
     let samples = gpu.input(size, DXGI_FORMAT_R32G32B32A32_FLOAT, 16, &colours(samples));
     let rays = gpu.input(size, DXGI_FORMAT_R32_UINT, 4, &u32s([0x8000_0000, u32::MAX, 0x8000_0000, 0x8000_0000, 0x8000_0000, 0x4000_0000]));
-    let outs = [0, 1, 2].map(|_| output(&mut gpu, size, DXGI_FORMAT_R32_UINT, 4, &u32s([BEFORE; 6])));
+    let mut kept = || output(&mut gpu, size, DXGI_FORMAT_R32_UINT, 4, &u32s([BEFORE; 6]));
+    let outs = [kept(), kept(), kept()];
+    let half = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    let mut kept = || output(&mut gpu, size, half, 8, &halves([7.0; 24]));
+    let plain = [kept(), kept()];
     let reads = [(&samples, DXGI_FORMAT_R32G32B32A32_FLOAT), (&rays, DXGI_FORMAT_R32_UINT)];
     let write = |i: usize| (&outs[i], DXGI_FORMAT_R32_UINT);
-    let numbers = Title::of(size).numbers(&mut gpu, Layer::Water);
-    passes.run(&mut gpu, Of::WaterLight, size, words(size, Layer::Water, 2), &reads, Some(&numbers), &[write(0), write(1)]);
+    let both = PACKED | PLAIN;
+    // The one the title keeps the light in, both being there: packed, then as it is.
+    // (Their constants live until the list has run.)
+    let kept = [true, false].map(|packed| Title { packed, ..Title::of(size) }.numbers(&mut gpu, Layer::Water));
+    for (i, numbers) in kept.iter().enumerate() {
+        let writes = [write(i), (&plain[i], half)];
+        passes.run(&mut gpu, Of::WaterLight, size, words(size, Layer::Water, both), &reads, Some(numbers), &writes);
+    }
     let numbers = Title::of([64, 64]).numbers(&mut gpu, Layer::Glass);
-    passes.run(&mut gpu, Of::GlassLight, size, words(size, Layer::Glass, 1), &reads, Some(&numbers), &[write(2)]);
-    let [first, second, other] = gpu.bytes([(&outs[0], UNORDERED), (&outs[1], UNORDERED), (&outs[2], UNORDERED)], size, 4);
+    passes.run(&mut gpu, Of::GlassLight, size, words(size, Layer::Glass, PACKED), &reads, Some(&numbers), &[write(2)]);
+    // (Four bytes a texel and eight, in the one run a list has: the wider read has both.)
+    let read = [&outs[0], &outs[1], &outs[2], &plain[0], &plain[1]].map(|texture| (texture, UNORDERED));
+    let [first, second, other, unwritten, light] = gpu.bytes(read, size, 8);
+    let [first, second, other] = [first, second, other].map(|bytes| bytes[..24].to_vec());
+    let [unwritten, light] = [unwritten, light].map(|bytes| halves_of(&bytes));
     let first = words_of(&first);
     // A bright sky stays, what is no number goes, and a pixel without a ray has what the title gathered.
     assert_eq!([first[0], first[1], first[5]], [ONE, BEFORE, FOUR]);
     assert_eq!(unpacked(first[2]), [32768.0; 3]);
     assert_eq!([first[3], first[4]].map(unpacked), [[0.0; 3]; 2]);
-    assert_eq!(words_of(&second), first);
+    assert_eq!(words_of(&second), [BEFORE; 6], "the title keeps it in the other");
+    assert_eq!(unwritten, [7.0; 24], "the title keeps it packed");
+    let pixel = |i: usize| <[f32; 4]>::try_from(&light[i * 4..i * 4 + 4]).unwrap();
+    assert_eq!([pixel(0), pixel(1), pixel(2), pixel(5)], [one, [7.0; 4], [32768.0, 32768.0, 32768.0, 0.0], [4.0, 4.0, 4.0, 0.0]]);
+    assert_eq!([pixel(3), pixel(4)], [[0.0; 4]; 2]);
     assert_eq!(words_of(&other), [BEFORE; 6], "a view of another size");
 }
 
@@ -253,6 +274,8 @@ impl Scene {
         let material = gpu.input(size, DXGI_FORMAT_R8G8B8A8_UNORM, 4, &self.material.concat());
         let exposure = gpu.input([1, 1], DXGI_FORMAT_R32_FLOAT, 4, &f32s([exposure]));
         let out = output(&mut gpu, size, DXGI_FORMAT_R32_UINT, 4, &u32s(vec![BEFORE; self.light.len()]));
+        let half = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        let plain = output(&mut gpu, size, half, 8, &halves(vec![7.0; 4 * self.light.len()]));
         let reads = [
             (&samples, DXGI_FORMAT_R32G32B32A32_FLOAT),
             (&went, DXGI_FORMAT_R32_FLOAT),
@@ -260,8 +283,12 @@ impl Scene {
             (&exposure, DXGI_FORMAT_R32_FLOAT),
         ];
         let numbers = title.numbers(&mut gpu, Layer::Scene);
-        let writes = [(&out, DXGI_FORMAT_R32_UINT)];
-        passes.run(&mut gpu, Of::Weighed, size, words(size, Layer::Scene, 1), &reads, Some(&numbers), &writes);
+        let writes = [(&out, DXGI_FORMAT_R32_UINT), (&plain, half)];
+        passes.run(&mut gpu, Of::Weighed, size, words(size, Layer::Scene, PACKED | PLAIN), &reads, Some(&numbers), &writes);
+        if !title.packed {
+            let [bytes] = gpu.bytes([(&plain, UNORDERED)], size, 8);
+            return Some(halves_of(&bytes).into_iter().step_by(4).collect());
+        }
         let [bytes] = gpu.bytes([(&out, UNORDERED)], size, 4);
         Some(words_of(&bytes).into_iter().map(|word| unpacked(word)[0]).collect())
     }
@@ -270,9 +297,11 @@ impl Scene {
 #[test]
 fn even_light_keeps_its_strength_over_the_title_s_two_exposures() {
     let size = [40, 24];
-    let title = Title { exposures: [2.0, 3.0], falls: [0.5, 0.25], taps: 8.0, ..Title::of(size) };
-    let Some(out) = Scene::flat(size, 1.0).weighed(title, 1.0) else { return };
-    assert!(out.iter().all(|&v| (v - 6.0).abs() < 0.05), "{:?}", &out[..8]);
+    for packed in [true, false] {
+        let title = Title { exposures: [2.0, 3.0], falls: [0.5, 0.25], taps: 8.0, packed, ..Title::of(size) };
+        let Some(out) = Scene::flat(size, 1.0).weighed(title, 1.0) else { return };
+        assert!(out.iter().all(|&v| (v - 6.0).abs() < 0.05), "packed {packed}: {:?}", &out[..8]);
+    }
 }
 
 /// A lone ray to a lamp: weighed down by the dark ones around, which keep what they had.
@@ -481,12 +510,80 @@ fn a_view_of_a_part_of_a_texture_is_none_of_theirs() {
     }
 }
 
+/// The numbers the passes read are where the title has them: constants for the frame's, and for the exposures the
+/// first element of a buffer, which no constant view shows.
 #[test]
-fn a_texture_for_reads_alone_is_not_written() {
-    use crate::barriers::{LAYOUT_COMMON, LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS};
-    assert!([LAYOUT_COMMON, LAYOUT_UNORDERED_ACCESS, 18, 20].into_iter().all(may_be_written));
-    // (GENERIC_READ, SHADER_RESOURCE and the direct queue's own of both.)
-    assert!([1, 6, 19, 21, LAYOUT_UNDEFINED].into_iter().all(|layout| !may_be_written(layout)));
+fn the_title_s_numbers_are_constants_or_the_start_of_a_buffer() {
+    let enough = |view: &View, (_, len): (Place, u32)| shown(view).is_some_and(|(at, bytes)| at != 0 && bytes >= u64::from(len));
+    let constants = View::Constant(0x1234_5600, 0x400);
+    assert!(enough(&constants, FRAME) && enough(&constants, EXPOSURES));
+    assert!(!enough(&View::Constant(0x1234_5600, 0x100), FRAME) && !enough(&View::Constant(0, 0x400), FRAME));
+    // A buffer of 4096 bytes in memory of the title's, seen as elements of 16 bytes: one, the third.
+    let mut resource = [0u32; 14];
+    (resource[0], resource[4]) = (1, 4096);
+    let mut desc = [0u32; 16];
+    (desc[1], desc[4], desc[6], desc[7]) = (D3D12_SRV_DIMENSION_BUFFER.0 as u32, 2, 1, 16);
+    (desc[10], desc[11]) = (0x0001_0000, 3);
+    let exposures = View::Placed(false, resource, desc);
+    assert_eq!(shown(&exposures), Some((0x3_0001_0020, 16)));
+    assert!(enough(&exposures, EXPOSURES) && !enough(&exposures, FRAME));
+    // A texture is no numbers, nor is what is written.
+    resource[0] = 3;
+    assert_eq!(shown(&View::Placed(false, resource, desc)), None);
+    resource[0] = 1;
+    assert_eq!(shown(&View::Placed(true, resource, desc)), None);
+}
+
+#[test]
+fn light_is_written_where_the_title_keeps_it_and_as_it_does() {
+    let made = [DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32_FLOAT];
+    assert_eq!(made.map(kept_packed), [true, true, false, false, false]);
+    assert_eq!(made.map(|f| kept_plain(f).is_some()), [false, false, true, true, false]);
+    let none = Lights { packed: None, plain: None };
+    assert_eq!((none.outputs(), none.writes().iter().flatten().count()), (0, 0));
+}
+
+/// Every place the passes look at is one the title's programs have, of that kind: over the player's own copies of
+/// the three that gather (`LEONIDA_CORPUS_DIR`), which are only read.
+#[test]
+#[ignore = "reads the user's carved shaders (LEONIDA_CORPUS_DIR)"]
+fn the_places_are_of_the_kinds_the_title_s_programs_have_there() {
+    use leonida_shader::dxbc::{Container, FourCC};
+    use leonida_shader::native::{ResourceType, RootType, native_programs};
+    let Some(dir) = std::env::var_os("LEONIDA_CORPUS_DIR") else {
+        eprintln!("SKIP: LEONIDA_CORPUS_DIR is not set");
+        return;
+    };
+    let mut kinds: Vec<(Layer, Vec<(Place, ResourceType, u8)>)> = Vec::new();
+    for path in std::fs::read_dir(dir).expect("the corpus folder").flatten().map(|e| e.path()) {
+        if !path.to_string_lossy().ends_with(".dxbc") || !path.to_string_lossy().contains("TemporalResolve") {
+            continue;
+        }
+        let bytes = std::fs::read(&path).expect("a carved shader");
+        let hash = blake3::hash(&bytes).to_hex();
+        let Some(layer) = Layer::of(&hash[..16]) else { continue };
+        let container = Container::parse(&bytes).expect("a container");
+        let programs = native_programs(container.part(FourCC::DXIL).expect("its part").data).expect("its programs");
+        let used = programs[0].used.iter().filter(|u| u.root == RootType::Table);
+        kinds.push((layer, used.map(|u| ((usize::from(u.slot), u64::from(u.table_offset_dwords)), u.kind, u.dwords)).collect()));
+    }
+    assert_eq!(kinds.len(), 3, "the three programs");
+    let any = |place, kind, dwords| kinds.iter().any(|(_, used)| used.contains(&(place, kind, dwords)));
+    for (layer, used) in &kinds {
+        let has = |place, kind, dwords| assert!(used.contains(&(place, kind, dwords)), "{layer:?}: {place:?} is no {kind:?}");
+        has(FRAME.0, ResourceType::Cbv, 4);
+        // No constants: what a constant view alone was looked for as.
+        has(EXPOSURES.0, ResourceType::Srv, 4);
+        let (read, written): (&[Place], _) = match layer {
+            Layer::Scene => (&[SAMPLES, WENT, MATERIAL, EXPOSURE], LIGHT),
+            Layer::Water => (&[LAYER_SAMPLES, LAYER_WORDS, LAYER_WENT], LAYER_LIGHT),
+            Layer::Glass => (&[LAYER_SAMPLES, LAYER_WORDS, LAYER_WENT, PANES], LAYER_LIGHT),
+        };
+        read.iter().for_each(|&place| has(place, ResourceType::Srv, 8));
+        written.iter().for_each(|&place| has(place, ResourceType::Uav, 8));
+    }
+    // (The table of the frame's own textures, which every program has.)
+    assert!(any(DEPTH, ResourceType::Srv, 8));
 }
 
 #[test]
