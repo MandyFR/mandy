@@ -924,9 +924,15 @@ pub(crate) fn held() -> [usize; 2] {
     })
 }
 
-/// What waits for the submission about to start, in order.
+/// What waits for the submission about to start, in order. The uploads' bytes
+/// may be on their way into the card's memory from here ([`crate::bringover`]).
 pub(crate) fn take() -> Vec<Op> {
-    std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()))
+    let mut ops = std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()));
+    crate::bringover::over(ops.iter_mut().filter_map(|op| match op {
+        Op::Upload { buffer, copies, .. } => Some((buffer, copies.as_mut_slice())),
+        _ => None,
+    }));
+    ops
 }
 
 /// `LEONIDA_MIPS_SEND_HASH=0`: `Host::mips_send` looks through the textures of
