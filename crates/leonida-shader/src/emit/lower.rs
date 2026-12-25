@@ -33,6 +33,11 @@ mod halves;
 /// `v_perm_b32` and `v_movrels_b32` lowering, a child module likewise.
 #[path = "lower/perm.rs"]
 mod perm;
+// option-only: begin
+/// The reflections' second translation ([`super::raw_reflections`]), a child module likewise.
+#[path = "lower/raw_reflections.rs"]
+mod raw_reflections;
+// option-only: end
 /// A mesh program's own counts (`LEONIDA_MESH_EXACT`, [`super::meshexact`]), a child module.
 #[path = "meshcounts.rs"]
 mod meshcounts;
@@ -603,6 +608,13 @@ pub(super) fn computed_with_readers(p: &Program, readers: &Readers, v: Value, de
 }
 
 struct Lower<'a> {
+    // option-only: begin
+    /// What the reflections' second translation has left to change ([`raw_reflections`]).
+    reflections: raw_reflections::Changes,
+    /// While there, the dwords an instruction makes go here and to no register
+    /// ([`Self::constant_at`]).
+    taken: Option<Vec<V>>,
+    // option-only: end
     s: Shader,
     x: &'a Parts<'a>,
     bad: &'a HashMap<Value, Why>,
@@ -4924,6 +4936,10 @@ impl<'a> Lower<'a> {
         };
         super::float_counts::begin();
         Lower {
+            // option-only: begin
+            reflections: raw_reflections::Changes::of_this_program(),
+            taken: None,
+            // option-only: end
             s,
             x,
             bad,
@@ -5921,6 +5937,9 @@ impl<'a> Lower<'a> {
         {
             return Err(unsupported(0, "a join made after the joins were filled"));
         }
+        // option-only: begin
+        self.reflections.all_made()?;
+        // option-only: end
         if self.one_bank_asked {
             return Err(Stop::OneBank);
         }
@@ -8518,6 +8537,12 @@ impl<'a> Lower<'a> {
 
     /// [`Self::write`] of a dword already placed (SDWA applied).
     fn write_placed(&mut self, inst: &Inst, reg: Reg, x: V, guard: Option<V>) {
+        // option-only: begin
+        if let Some(taken) = &mut self.taken {
+            taken.push(x);
+            return;
+        }
+        // option-only: end
         let Some(new) = inst.write(reg) else { return };
         // (the register's old value is the register's, not what the scalars made)
         let free = std::mem::replace(&mut self.free_on, false);
@@ -13892,6 +13917,11 @@ impl<'a> Lower<'a> {
                 } else {
                     Cast::FpToSi
                 };
+                // option-only: begin
+                if let Some(r) = self.reflections_whole_place(name, a, guard) {
+                    return int(self, r);
+                }
+                // option-only: end
                 let r = self.s.m.cast(c, op, a, self.s.t.i32);
                 int(self, r)
             }
@@ -13954,6 +13984,9 @@ impl<'a> Lower<'a> {
                     Cast::UiToFp
                 };
                 let r = self.s.m.cast(c, op, a, self.s.t.f32);
+                // option-only: begin
+                let r = self.reflections_ray(inst, r)?;
+                // option-only: end
                 float(self, r)
             }
             "v_fma_mix_f32" | "v_fma_mixlo_f16" | "v_fma_mixhi_f16" => {
@@ -14354,6 +14387,9 @@ impl<'a> Lower<'a> {
             }
             _ => {
                 let r = self.integer(inst, name)?;
+                // option-only: begin
+                let r = self.reflections_place(inst, r)?;
+                // option-only: end
                 int(self, r)
             }
         }
@@ -15938,6 +15974,9 @@ impl<'a> Lower<'a> {
             }
             _ => return Err(inst.name()),
         };
+        // option-only: begin
+        let r = self.reflections_compare(inst, r)?;
+        // option-only: end
         self.lane_bits_for(inst, r);
         Ok(())
     }

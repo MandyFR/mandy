@@ -160,9 +160,22 @@ pub fn scoped_sources() -> &'static [&'static str] {
         SCOPED_COUNTED,
         // option-only: begin
         include_str!("emit/postfx.rs"),
+        RAW_REFLECTIONS[0],
+        RAW_REFLECTIONS[1],
+        RAW_REFLECTIONS[2],
         // option-only: end
     ]
 }
+// option-only: begin
+
+/// The reflections' second translation (`emit::raw_reflections`), in the key of the programs it is
+/// asked for alone.
+pub(crate) const RAW_REFLECTIONS: [&str; 3] = [
+    include_str!("emit/raw_reflections.rs"),
+    include_str!("emit/lower/raw_reflections.rs"),
+    include_str!("emit/bitcode/opt/pixel_places.rs"),
+];
+// option-only: end
 
 /// Crate source files outside shader translation (`emit::translate` /
 /// `emit::translate_quad_masked`): offline tests, host D3D12 test runner,

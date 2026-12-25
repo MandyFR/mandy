@@ -147,6 +147,13 @@
 // - the vertex order: that the copy's vertex s is the console's slot s (order byte 9), as in
 //   6d7fe7745ab9c6d8, so the normal's sign and the facing test match the console's.
 
+// The build compiles this source twice: with 0 into whole-places/, which the layer takes where the reflections are
+// traced on every pixel (LEONIDA_RR_RAW_REFLECTIONS). A float holds every whole number up to 2^24 alone, and the
+// title counts the place of a pixel's words in one: past 5,592,405 pixels every other one is a word off.
+#ifndef LEONIDA_COUNT_IN_FLOATS
+#define LEONIDA_COUNT_IN_FLOATS 1
+#endif
+
 // Two-query facing walk: Adapted from another port (GPL-3.0-or-later; docs/credits.md).
 #include "view_heap_layout.hlsli"
 
@@ -8274,8 +8281,12 @@ void comp_main()
                                 _15271 = _16762;
                             }
                             float _15279 = mad(asfloat(_15271), float(_241), float(_240));
+#if LEONIDA_COUNT_IN_FLOATS
                             float _15280 = 3.0f * _15279;
                             uint _15284 = uint((_15279 == 0.0f) ? 0.0f : _15280);
+#else
+                            uint _15284 = 3u * uint(_15279);
+#endif
                             bool _15285 = 0u == _15193;
                             uint _15414;
                             uint _15415;

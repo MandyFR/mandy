@@ -128,6 +128,13 @@
 //   the finite test before site 3 or 5, where the console's register holds what the walk left in it; that
 //   this changes nothing those lanes write is not read.
 
+// The build compiles this source twice: with 0 into whole-places/, which the layer takes where the reflections are
+// traced on every pixel (LEONIDA_RR_RAW_REFLECTIONS). A float holds every whole number up to 2^24 alone, and the
+// title counts the place of a pixel's words in one: past 5,592,405 pixels every other one is a word off.
+#ifndef LEONIDA_COUNT_IN_FLOATS
+#define LEONIDA_COUNT_IN_FLOATS 1
+#endif
+
 #include "view_heap_layout.hlsli"
 
 static uint _593;
@@ -10320,8 +10327,12 @@ void comp_main()
                             }
                             uint _37016 = rt_table_offset(_169 + 512u);
                             float _37020 = mad(asfloat(_37012), float(_243), float(_242));
+#if LEONIDA_COUNT_IN_FLOATS
                             float _37021 = 3.0f * _37020;
                             uint _37025 = uint((_37020 == 0.0f) ? 0.0f : _37021);
+#else
+                            uint _37025 = 3u * uint(_37020);
+#endif
                             bool _37026 = 0u == _36934;
                             uint _37158;
                             uint _37159;

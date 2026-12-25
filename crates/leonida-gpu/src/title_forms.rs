@@ -7,3 +7,12 @@ const TITLE_FORMS: &[(&str, &str)] = &[
     // The resolves of the indirect light over time: a pixel's neighbours where its history is short.
     ("LEONIDA_STEADY_AMBIENT", "title-ambient"),
 ];
+
+/// As [`TITLE_FORMS`], but the build with the switch 0 is what an option of the player's needs, asked for at the start
+/// and by no variable: it is no part of what names the first start's list, which nobody goes over again for it. No
+/// source has one of these and one of those.
+const ASKED_FORMS: &[(&str, &str)] = &[
+    // The reflections' rays: the place of a pixel's words counted in whole numbers, for a grid of every pixel
+    // (`leonida_shader::emit::raw_reflections`, `count_places_whole`).
+    ("LEONIDA_COUNT_IN_FLOATS", "whole-places"),
+];

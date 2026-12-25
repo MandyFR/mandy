@@ -557,7 +557,26 @@ fn entry(hash: &str, stage: &str) -> Option<&'static File> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
     let hash = ReplacementHash::parse(hash)?;
     let file = files().get(&(hash, stage))?;
-    (host_allows(hash.0, stage, &Host::now()) && !left_to_translation(hash.0, Left::now())).then_some(file)
+    (host_allows(hash.0, stage, &Host::now()) && !left_to_translation(hash.0, Left::now()) && !has_second_way(hash.0))
+        .then_some(file)
+}
+
+/// Whether program `hash` runs as its translation because the player asked, at the start, for the reflections as their
+/// rays gave them: its second translation (`leonida_shader::emit::raw_reflections::PROGRAMS`) stands beside that, and
+/// the hand-written one has none.
+fn has_second_way(hash: u64) -> bool {
+    use leonida_shader::emit::raw_reflections;
+    raw_reflections::from_the_start() && raw_reflections::PROGRAMS.contains(&hash)
+}
+
+/// What the raw reflections asked for at the start change of the replacements ([`has_second_way`], [`ASKED_FORMS`]):
+/// the programs set aside, by hash, and how many run in the build that counts in whole numbers. For the line said then.
+pub fn raw_reflections_change() -> (Vec<String>, usize) {
+    let Some(Ok(files)) = FOLDER.get() else { return Default::default() };
+    let aside = leonida_shader::emit::raw_reflections::PROGRAMS.into_iter().filter(|&hash| has_second_way(hash));
+    let aside = aside.filter(|&hash| files.contains_key(&(ReplacementHash(hash), "compute")));
+    let whole = files.values().filter(|f| f.title.as_ref().is_some_and(|(switch, _)| ASKED_FORMS.iter().any(|(asked, _)| asked == switch) && !takes_its_own(switch)));
+    (aside.map(|hash| format!("{hash:016x}")).collect(), whole.count())
 }
 
 /// The replaced programs that hold a screen effect the player can leave out (`leonida_shader::emit::postfx`): depth of
@@ -796,6 +815,14 @@ fn steady(switch: &str) -> bool {
     steady_from(std::env::var(switch).ok().as_deref())
 }
 
+/// [`steady`], and for one of [`ASKED_FORMS`] whether the player's option leaves the folder's own build.
+fn takes_its_own(switch: &str) -> bool {
+    if ASKED_FORMS.iter().any(|(asked, _)| *asked == switch) {
+        return !leonida_shader::emit::raw_reflections::places_whole();
+    }
+    steady(switch)
+}
+
 fn steady_from(value: Option<&str>) -> bool {
     !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
@@ -819,9 +846,10 @@ fn pick_title_form(file: &File, on: impl Fn(&str) -> bool) -> &File {
     }
 }
 
-/// The build of `file` the switches of its source take (no source has the guard and one of [`TITLE_FORMS`]).
+/// The build of `file` the switches of its source take (no source has the guard and one of [`TITLE_FORMS`] or
+/// [`ASKED_FORMS`]).
 fn pick_switched_variant(file: &File) -> &File {
-    pick_title_form(pick_guard_variant(file), steady)
+    pick_title_form(pick_guard_variant(file), takes_its_own)
 }
 
 /// Tells the translator which programs have a replacement (`programs`, their hashes): it keeps those
@@ -1369,7 +1397,7 @@ fn attach_variants(made: &Made, files: &mut HashMap<(String, &'static str), File
                     .map(Box::new);
             file.unguarded = Some(Box::new(unguarded));
         }
-        for &(switch, folder) in TITLE_FORMS {
+        for &(switch, folder) in TITLE_FORMS.iter().chain(ASKED_FORMS) {
             let dir = dir.join(folder);
             let Some(mut title) = load_variant(made, &dir.join(&fname), file, folder, refused) else { continue };
             let wide = dir.join("heap-2097152").join(&fname);
@@ -2885,6 +2913,38 @@ mod tests {
         let named = |switch: &str| found.iter().filter(|(s, _)| s == switch).map(|(_, n)| &n[..16]).collect::<Vec<_>>();
         assert_eq!(named("LEONIDA_STEADY_AMBIENT"), ["2fc5d11ece80c884", "34fb51b8a0312e82"]);
         assert!(super::TITLE_FORMS.iter().all(|(switch, _)| !named(switch).is_empty()));
+    }
+
+    /// The reflections' programs that count the places of their words in floats have a build that counts in whole
+    /// numbers, all of them (one that did not would write where no other reads), taken with the option alone.
+    #[test]
+    fn every_program_that_counts_places_has_its_build_in_whole_numbers() {
+        use leonida_shader::emit::raw_reflections::{COUNTING, PROGRAMS, places_whole};
+        let [(switch, folder)] = super::ASKED_FORMS else { panic!("one option") };
+        assert_eq!((*switch, *folder), ("LEONIDA_COUNT_IN_FLOATS", "whole-places"));
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        let source = |hash: u64| std::fs::read_to_string(dir.join(format!("{hash:016x}.compute.hlsl"))).ok();
+        let mut found = 0;
+        for text in COUNTING.into_iter().filter(|hash| !PROGRAMS.contains(hash)).filter_map(source) {
+            let lines: Vec<&str> = text.lines().map(str::trim_end).collect();
+            let at = lines.iter().position(|l| *l == format!("#ifndef {switch}")).expect("a source with the switch");
+            assert_eq!(lines[at + 1..at + 3], [&format!("#define {switch} 1")[..], "#endif"]);
+            let ifs = lines.iter().filter(|l| **l == format!("#if {switch}")).count();
+            assert!((1..=2).contains(&ifs), "{ifs}");
+            assert_eq!(text.matches("= 3u * uint(").count() + text.matches("= min(3u * uint(").count(), 1);
+            assert!(!text.contains("LEONIDA_STEADY_") && !text.contains("LEONIDA_HLSL_COMMITTED_GUARD"), "one switch a source");
+            found += 1;
+        }
+        assert_eq!(found, 12);
+        // The materials' masks have a hand-written program, and the option's own translation beside the title's.
+        assert!(source(0xf0c9_1b4d_2578_f5bf).is_some());
+        assert!(!places_whole() && super::takes_its_own(switch) && !super::has_second_way(0xf0c9_1b4d_2578_f5bf));
+        // (No other start goes over its list again for a folder it does not take.)
+        let empty = tempfile::tempdir().unwrap();
+        let before = (super::folder_identity(empty.path()), super::title_identity(empty.path(), |_| false));
+        std::fs::create_dir_all(empty.path().join(folder)).unwrap();
+        std::fs::write(empty.path().join(folder).join("0000000000000001.compute.dxil"), b"another").unwrap();
+        assert_eq!((super::folder_identity(empty.path()), super::title_identity(empty.path(), |_| false)), before);
     }
 
     #[test]
