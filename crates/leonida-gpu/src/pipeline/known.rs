@@ -631,7 +631,8 @@ pub fn interrupted(why: &str) -> bool {
 }
 
 /// What a driver's cached pipelines depend on besides the title's: the
-/// translator with its settings, and the driver.
+/// translator with its settings, the driver, and the Direct3D 12 runtime
+/// where it is not the one Mandy ships ([`crate::d3d12_runtime::other`]).
 pub fn fingerprint() -> String {
     // The host first: whether it is an AMD card is part of the translation's key
     // (`leonida_shader::emit::amd::key_sources`), known once the host is made.
@@ -640,12 +641,20 @@ pub fn fingerprint() -> String {
     h.update(&crate::shader_cache::translation());
     if let Some(host) = host {
         h.update(&host.driver().to_le_bytes());
+        runtime_into(&mut h);
     }
     h.finalize().to_hex()[..16].to_owned()
 }
 
+/// The Direct3D 12 runtime into `h`, where it is not the one Mandy ships: nothing with that one.
+fn runtime_into(h: &mut blake3::Hasher) {
+    if let Some(runtime) = crate::d3d12_runtime::other() {
+        h.update(&crate::d3d12_runtime::bytes(runtime));
+    }
+}
+
 /// Leonida: what a driver's cached pipelines depend on besides what is in each of them (its name, [`names`]):
-/// the driver, and the list of static samplers in `dir` (`static-samplers.txt`), made in its order at the start
+/// the driver, the Direct3D 12 runtime as in [`fingerprint`], and the list of static samplers in `dir` (`static-samplers.txt`), made in its order at the start
 /// so that the driver finds a pipeline with static samplers again (NVIDIA keeps their places). Not the
 /// translator: a pipeline whose translated code, root signature and state a change of the translator or of its
 /// settings left as they were keeps its name, and the driver keeps it by what is in it.
@@ -655,6 +664,7 @@ pub fn made_for(dir: &Path) -> String {
 ");
     if let Some(host) = crate::host::host() {
         h.update(&host.driver().to_le_bytes());
+        runtime_into(&mut h);
     }
     h.update(&std::fs::read(dir.join("static-samplers.txt")).unwrap_or_default());
     h.finalize().to_hex()[..16].to_owned()
