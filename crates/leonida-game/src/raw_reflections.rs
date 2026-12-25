@@ -29,6 +29,11 @@ pub struct RawReflections {
     /// A byte: their history is not theirs any more. The title sets it at its frame reset, and clears
     /// it once a frame has gone by it.
     pub cut: usize,
+    /// A float, how many frames the title takes to trust the screen again behind a cut: of the points that
+    /// rays of the opaque scene hit and the screen shows, it lights as the picture is the share
+    /// `min(frames since, this) / this`, held to 0..1, and the frames since are 0 at a cut. Read at every
+    /// frame, written with the title's settings.
+    pub trust: usize,
     /// The three bytes that say whether rays look for what they hit on the screen first, by a value of
     /// the frame's: `al` made 0 or 1.
     pub on_screen: Place,
@@ -40,6 +45,10 @@ pub struct RawReflections {
 impl RawReflections {
     /// In place of [`RawReflections::on_screen`]: `mov al, 0` and a byte of nothing.
     pub const NOT_ON_SCREEN: [u8; 3] = [0xB0, 0x00, 0x90];
+
+    /// In [`RawReflections::trust`]: every such point at every frame, one that is cut too
+    /// (`min(0, -1) / -1` is 1).
+    pub const TRUST_AT_ONCE: f32 = -1.0;
 
     /// The first of its places where `read` (offset, length) has other code.
     pub fn mismatch(&self, read: impl Fn(usize, usize) -> Vec<u8>) -> Option<usize> {
@@ -54,6 +63,7 @@ static BUILDS: [RawReflections; 1] = [RawReflections {
     upscale: 0x6B4_DF58,
     blur: 0x6B4_E030,
     cut: 0x6B4_E038,
+    trust: 0x6B4_E004,
     on_screen: place(0x359_2879, 3, 0x0615_f318_85d8_1495),
     told_by: &[
         // The set-up reads the level's count and its three switches...
@@ -72,6 +82,8 @@ static BUILDS: [RawReflections; 1] = [RawReflections {
         place(0x22_AF02, 13, 0x7b62_327d_c889_0455),
         place(0x22_AF36, 6, 0xa400_c705_09c9_d14a),
         place(0x5C8_3131, 7, 0x24a8_6344_12a4_a3e4),
+        // What the frame makes of the frames since a cut and of how many it takes.
+        place(0x22_AFB6, 85, 0x5064_7fad_1391_c8a2),
         // The value of the frame's and what it is compared with, ahead of the choice.
         place(0x359_2869, 19, 0x6e67_557f_1dbc_9856),
     ],
@@ -95,7 +107,7 @@ mod tests {
         assert!(!build.on_screen.code.is(&RawReflections::NOT_ON_SCREEN));
         // The three bytes change in one stroke: they lie in one line of sixteen.
         assert_eq!(build.on_screen.rva / 16, (build.on_screen.rva + 2) / 16);
-        assert!([build.blur].iter().all(|at| at % 4 == 0), "a dword is written whole");
+        assert!([build.blur, build.trust].iter().all(|at| at % 4 == 0), "a dword is written whole");
     }
 
     /// With the player's own copy at `LEONIDA_GAME_DIR` (its folder or its executable); skipped
@@ -119,7 +131,7 @@ mod tests {
                     })
                 })
             };
-            for at in [build.upscale, build.blur, build.cut] {
+            for at in [build.upscale, build.blur, build.cut, build.trust] {
                 assert!(names(at), "title+{at:#x}");
             }
         }
