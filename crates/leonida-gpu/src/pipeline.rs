@@ -1192,7 +1192,7 @@ extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT
     object::answer(PIPELINE, iid, found, out)
 }
 extern "system" fn release(this: This) -> u32 {
-    object::release_boxed::<Pipeline>(this)
+    object::release_boxed_later::<Pipeline>(this, PIPELINE, |_| Some(Default::default()))
 }
 
 /// IUnknown 3, object 4, device child 1, pipeline 3.
