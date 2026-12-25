@@ -1187,6 +1187,7 @@ static FUNCTIONS: Table<24> = {
 mod admission;
 mod blobs;
 mod compiler_guard;
+mod entry;
 pub(crate) use blobs::BlobScope;
 pub(crate) mod first_bind;
 mod guard;

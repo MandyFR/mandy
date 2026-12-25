@@ -32,7 +32,7 @@
 //! made makes it itself, and a dispatch dropped meanwhile loses what later
 //! passes and frames read ([`Pending::lasting`]).
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -55,6 +55,8 @@ pub(crate) struct Pending {
     made: OnceLock<Option<HostPipeline>>,
     /// What identifies it across runs (shader containers and state).
     key: String,
+    /// A compute one's place among those earlier runs asked for ([`super::entry`]).
+    entry: Option<u32>,
     /// The frame a draw or dispatch first asked for it in ([`first_ask`]).
     asked: AtomicU64,
     /// It was made with nothing asking for it and released
@@ -142,7 +144,9 @@ impl Pending {
         described: &str,
     ) -> Pending {
         let key = key_of_described(shaders.iter().map(|s| (s.stage, s.hash.as_str())), described);
+        let compute = matches!(shaders.as_slice(), [only] if only.stage == "compute");
         Pending {
+            entry: if compute { super::entry::place(&key) } else { None },
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
@@ -170,6 +174,7 @@ impl Pending {
     /// of its own.
     pub(crate) fn quad_of(base: &Arc<Pending>) -> Pending {
         Pending {
+            entry: None,
             shaders: base.shaders.clone(),
             graphics: None,
             queue_state: AtomicU8::new(NOT_QUEUED),
@@ -1127,6 +1132,9 @@ pub(crate) fn ready_for(p: &Arc<Pending>, may_skip: impl FnOnce() -> bool) -> Op
         // made ([`drawn_before`]). Leonida: Mandy's early list (`super::library::note_used`), which notes
         // dispatches too. A quad mask variant made here is learned for the next precompile ([`Pending::make`]).
         let _ = super::library::note_used(&p.key);
+        if p.computes() {
+            super::entry::asked(&p.key);
+        }
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
@@ -1261,6 +1269,7 @@ pub(crate) fn note_draw_extent(extent: u64) {
     if extent == 0 || !in_play() {
         return;
     }
+    WORLD_DRAWN_MS.store(crate::host::now_ms().max(1), Ordering::Relaxed);
     let mut votes = EXTENT_VOTES.lock().unwrap_or_else(|e| e.into_inner());
     let Some(most) = votes.vote(extent, Instant::now()) else { return };
     if !plausible_render_size(most, crate::host::output_size()) {
@@ -1335,6 +1344,37 @@ static LAST_TICK_MS: AtomicU64 = AtomicU64::new(0);
 /// so that waits one after the other on a held frame keep it ([`in_play`]).
 static IN_PLAY_WAITS: AtomicU64 = AtomicU64::new(0);
 static IN_PLAY_WAIT_ENDED_MS: AtomicU64 = AtomicU64::new(0);
+
+/// When the last draw that counts for the render size was recorded ([`note_draw_extent`], host ms); 0: none
+/// yet. The title's main menu and its loading screens tick too, and draw none.
+static WORLD_DRAWN_MS: AtomicU64 = AtomicU64::new(0);
+const WORLD_WITHIN_MS: u64 = 2_000;
+
+/// Since when title threads stand in full waits without a break ([`wait_for`], host ms); 0: none does.
+static STANDS_SINCE_MS: AtomicU64 = AtomicU64::new(0);
+/// The frame is held once they have for so long: a pipeline from its blob takes a few ms.
+const STANDS_PAST_MS: u64 = 150;
+
+/// Whether the workers hold back for the title now ([`works_now`]): it is in play, draws its world, and no
+/// frame of it stands for a pipeline. In the menu and in a loading screen the processor is idle and nothing on
+/// the screen would miss it, and a frame that stands for one pipeline will ask for others that are queued: on
+/// 12 logical processors two workers made one pipeline a second there, with 4,142 queued, and the first frame of
+/// the world then stood 22 s for four of them, one after the other, beside four workers that did nothing.
+fn holds_back() -> bool {
+    let of = |at: &AtomicU64| at.load(Ordering::Relaxed);
+    in_play() && holds_back_at(of(&WORLD_DRAWN_MS), of(&STANDS_SINCE_MS), crate::host::now_ms())
+}
+
+/// [`holds_back`] in play, with the world last drawn at `drawn` and title threads standing since `stands`
+/// (host ms, 0: never, none), at `now`.
+fn holds_back_at(drawn: u64, stands: u64, now: u64) -> bool {
+    let drawing = drawn != 0 && now.saturating_sub(drawn) < WORLD_WITHIN_MS;
+    drawing && !stands_at(stands, now)
+}
+
+fn stands_at(since: u64, now: u64) -> bool {
+    since != 0 && now.saturating_sub(since) >= STANDS_PAST_MS
+}
 
 /// How long after its last tick in play, or the end of a full wait counted for play, the title still counts
 /// as in play: a loading screen, which does not tick, ends it. A loading that begins right after a tick is
@@ -2042,6 +2082,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
     feeder();
     if IN_WAIT.fetch_add(1, Ordering::Relaxed) == 0 {
         let mut episode = EPISODE.lock().unwrap_or_else(|e| e.into_inner());
+        STANDS_SINCE_MS.store(crate::host::now_ms().max(1), Ordering::Relaxed);
         match episode.as_mut() {
             Some(e) => e.ended = None,
             None => {
@@ -2129,9 +2170,10 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         e.longest = e.longest.max(waited);
         if IN_WAIT.fetch_sub(1, Ordering::Relaxed) == 1 {
             e.ended = Some(Instant::now());
+            STANDS_SINCE_MS.store(0, Ordering::Relaxed);
         }
-    } else {
-        IN_WAIT.fetch_sub(1, Ordering::Relaxed);
+    } else if IN_WAIT.fetch_sub(1, Ordering::Relaxed) == 1 {
+        STANDS_SINCE_MS.store(0, Ordering::Relaxed);
     }
 }
 
@@ -2937,8 +2979,14 @@ fn progress() {
         let mut said = false;
         let mut last_commit_sample = Instant::now();
         let mut commit_warning_active = false;
+        let mut freed = Freed::default();
         loop {
             std::thread::sleep(Duration::from_millis(250));
+            super::entry::save(crate::host::now_ms());
+            if freed.look(in_play() && !holds_back(), WAITING.load(Ordering::Relaxed)) {
+                // Those set aside sleep for a second at a time: up now, whatever is queued may be next.
+                ASKED_ONLY.notify_all();
+            }
             let paused = DRAWN_COMMIT_LOW.load(Ordering::Relaxed);
             if commit_sample_wanted(keep_graphics_pipelines(), keep_drawn_pipelines_enabled(), paused)
                 && last_commit_sample.elapsed() >= COMMIT_SAMPLE_INTERVAL
@@ -3008,6 +3056,39 @@ fn progress() {
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "pipelines: no thread to say when the first batch is made");
         note_batch_made();
+    }
+}
+
+/// The stretches in play in which the workers did not hold back ([`holds_back`]), for the log.
+#[derive(Default)]
+struct Freed {
+    /// Pipelines queued as the stretch began, and the looks since.
+    began: Option<(u64, u32)>,
+    said: u32,
+}
+
+impl Freed {
+    /// A look, four a second: whether the title is in play and they are `free` now, with so many `queued`. Whether to
+    /// wake them. The first 16 stretches of a second and more with something queued are said as they end.
+    fn look(&mut self, free: bool, queued: u64) -> bool {
+        match (&mut self.began, free) {
+            (Some((_, looks)), true) => *looks += 1,
+            (None, true) if queued != 0 => self.began = Some((queued, 0)),
+            (Some((before, looks)), false) => {
+                if *looks >= 4 && self.said < 16 {
+                    self.said += 1;
+                    tracing::info!(
+                        s = f64::from(*looks) / 4.0,
+                        queued_before = *before,
+                        queued_now = queued,
+                        "pipelines: the title drew no world, or stood for a pipeline: every worker made them meanwhile"
+                    );
+                }
+                self.began = None;
+            }
+            _ => {}
+        }
+        free && queued != 0
     }
 }
 
@@ -3114,7 +3195,10 @@ const MAKING: u8 = 3;
 const GRAPHICS_SCAN: usize = 256;
 
 struct Queue {
-    /// Compute pipelines, made ahead of the graphics variants: the slowest
+    /// The compute pipelines earlier runs asked for, by their place among those ([`super::entry`]): what the
+    /// first frames of the world will wait for in full, made before all else nobody asks for yet.
+    compute_first: BTreeMap<u32, Arc<Pending>>,
+    /// The other compute pipelines, made ahead of the graphics variants: the slowest
     /// to make start with every worker free, not as the last few. (Each
     /// lane in the order queued: largest shaders first took a quarter
     /// longer, 2,164 s against 1,731 s for the whole set made anew.)
@@ -3136,6 +3220,7 @@ struct Queue {
 impl Queue {
     const fn new() -> Self {
         Self {
+            compute_first: BTreeMap::new(),
             compute_queued: VecDeque::new(),
             queued: VecDeque::new(),
             requested: VecDeque::new(),
@@ -3149,6 +3234,7 @@ impl Queue {
     fn has_jobs(&self) -> bool {
         !(self.starved.is_empty()
             && self.requested.is_empty()
+            && self.compute_first.is_empty()
             && self.compute_queued.is_empty()
             && self.queued.is_empty())
     }
@@ -3169,7 +3255,11 @@ impl Queue {
         if priority == REQUESTED {
             self.requested.push_back(p.clone());
         } else if p.computes() {
-            self.compute_queued.push_back(p.clone());
+            // (Two pipelines with one place, of a list written by hand: the second waits with the others.)
+            match p.entry {
+                Some(place) if !self.compute_first.contains_key(&place) => drop(self.compute_first.insert(place, p.clone())),
+                _ => self.compute_queued.push_back(p.clone()),
+            }
         } else {
             self.queued.push_back(p.clone());
         }
@@ -3200,7 +3290,8 @@ impl Queue {
         let p = match requested {
             Some(p) => p,
             None if !all => return None,
-            None => std::iter::from_fn(|| self.compute_queued.pop_front())
+            None => std::iter::from_fn(|| self.compute_first.pop_first().map(|(_, p)| p))
+                .chain(std::iter::from_fn(|| self.compute_queued.pop_front()))
                 .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
                 .or_else(|| self.pop_graphics())?,
         };
@@ -3364,11 +3455,11 @@ enum Takes {
 
 fn next(worker: usize) -> Arc<Pending> {
     next_in(&QUEUE, &AVAILABLE, &ASKED_ONLY, ASKED_ONLY_LOOK, worker, |waiting| {
-        let playing = in_play();
-        match works_now(worker, playing, in_game_worker_cap()) {
-            Takes::All if waiting && !playing && memory_holds(worker) => Takes::Nothing,
+        let back = holds_back();
+        match works_now(worker, back, in_game_worker_cap()) {
+            Takes::All if waiting && !back && memory_holds(worker) => Takes::Nothing,
             takes => {
-                if playing {
+                if back {
                     memory_rests();
                 }
                 takes
@@ -3454,13 +3545,13 @@ fn next_in(
 }
 
 /// Whether worker `worker` takes every pipeline now, not only those a draw asks for: all of them while the
-/// title loads (the first start's precompile, in its own processes, never comes here), the first `cap` in play
-/// ([`in_game_worker_cap`]).
+/// title loads (the first start's precompile, in its own processes, never comes here), shows its menu or stands
+/// for a pipeline, the first `cap` ([`in_game_worker_cap`]) while they hold back for it (`back`, [`holds_back`]).
 ///
 /// Adapted from skuza-oss/vodka `a89d025` (GPL-3.0-or-later): `Work::for_worker`; here a worker past the cap still takes
 /// the pipelines asked for, whichever it is.
-fn works_now(worker: usize, in_play: bool, cap: usize) -> Takes {
-    if !in_play || worker < cap { Takes::All } else { Takes::Asked }
+fn works_now(worker: usize, back: bool, cap: usize) -> Takes {
+    if !back || worker < cap { Takes::All } else { Takes::Asked }
 }
 
 /// How many workers make the pipelines no draw asks for in play ([`works_now`]), by the PC: a sixth of the
@@ -3735,7 +3826,11 @@ fn workers() -> bool {
                         });
                         // In play on a hybrid processor's efficiency cores, off the title's: only a pipeline no
                         // draw asks for (one asked for may be waited for, [`pins_to_slow_cores`]).
-                        sync_worker_cores(pins_to_slow_cores(playing, p.asked.load(Ordering::Relaxed) != u64::MAX), &mut on_slow_cores);
+                        // (Nor in the menu, or while a frame stands, [`holds_back`]: the title's leave room then.)
+                        sync_worker_cores(
+                            pins_to_slow_cores(playing && holds_back(), p.asked.load(Ordering::Relaxed) != u64::MAX),
+                            &mut on_slow_cores,
+                        );
                         // A waiter raised it (and put it back on every processor) just before it placed itself
                         // on the efficiency cores: back on every processor, as the raise wanted.
                         if on_slow_cores == Some(true) && mark.load(Ordering::SeqCst) == BOOST_RAISED {
@@ -6187,6 +6282,68 @@ mod tests {
         assert!(pins_to_slow_cores(true, false));
         assert!(!pins_to_slow_cores(true, true), "asked for: may be waited for");
         assert!(!pins_to_slow_cores(false, false), "loading");
+    }
+
+    /// In play the workers hold back while the title draws its world and no frame of it stands for a pipeline: not
+    /// in the menu, which ticks and draws no world, nor in a loading screen behind it, nor once a frame has stood.
+    #[test]
+    fn the_workers_hold_back_only_for_a_world_that_is_drawn() {
+        let now = 100_000;
+        assert!(!holds_back_at(0, 0, now), "the menu: no world yet");
+        assert!(holds_back_at(now - 30, 0, now), "the world");
+        assert!(holds_back_at(now - WORLD_WITHIN_MS + 1, 0, now));
+        assert!(!holds_back_at(now - WORLD_WITHIN_MS, 0, now), "a loading screen that ticks");
+        // A pipeline from its blob holds a frame for a few ms, a compile for seconds.
+        assert!(holds_back_at(now - 30, now - 20, now));
+        assert!(!holds_back_at(now - 30, now - STANDS_PAST_MS, now));
+        // The clock of another thread may be a little ahead.
+        assert!(holds_back_at(now + 5, now + 5, now));
+        // 12 logical processors, six workers, two of them under the cap (an RTX 3060 Ti's log): all six in the menu
+        // and while a frame stands.
+        let all = |back| (0..6).filter(|&w| works_now(w, back, 2) == Takes::All).count();
+        assert_eq!([all(holds_back_at(0, 0, now)), all(holds_back_at(now, now - 6_000, now)), all(holds_back_at(now, 0, now))], [6, 6, 2]);
+    }
+
+    #[test]
+    fn the_workers_set_aside_are_woken_while_the_title_leaves_room() {
+        let mut freed = Freed::default();
+        assert!(!freed.look(false, 40), "the world is drawn");
+        assert!(freed.look(true, 40), "a frame stands");
+        assert!(freed.look(true, 30));
+        assert!(!freed.look(true, 0), "nothing to make");
+        assert!(!freed.look(false, 5));
+        assert!(freed.began.is_none());
+        assert_eq!(freed.said, 0, "under a second");
+        assert!((0..6).all(|_| freed.look(true, 9)));
+        freed.look(false, 1);
+        assert_eq!(freed.said, 1);
+    }
+
+    /// What the world's first frames wait for, by an earlier run's order, goes ahead of the compute pipelines the title
+    /// created before it, and of every graphics one; what a draw asks for goes ahead of both.
+    #[test]
+    fn the_compute_pipelines_an_earlier_run_asked_for_first_are_made_first() {
+        let compute = |hash: &str, entry: Option<u32>| {
+            let mut p = Pending::new(vec![shader("compute", hash)], None);
+            p.entry = entry;
+            Arc::new(p)
+        };
+        let mut queue = Queue::new();
+        queue.push(&pending("pixel", "drawn"), QUEUED);
+        for (hash, place) in [("menu", None), ("third", Some(7)), ("first", Some(0)), ("second", Some(3)), ("twice", Some(3))] {
+            assert_eq!(queue.push(&compute(hash, place), QUEUED), Some(true));
+        }
+        assert!(queue.has_jobs());
+        assert!(queue.pop_asked(5).is_none(), "nobody asks for them");
+        queue.push(&pending("pixel", "asked"), REQUESTED);
+        assert_eq!(drained(&mut queue), ["asked", "first", "second", "third", "menu", "twice", "drawn"]);
+        assert!(!queue.has_jobs());
+        // One a title thread took meanwhile is passed over.
+        let taken = compute("taken", Some(1));
+        queue.push(&taken, QUEUED);
+        taken.queue_state.store(MAKING, Ordering::Relaxed);
+        queue.push(&compute("next", Some(2)), QUEUED);
+        assert_eq!(drained(&mut queue), ["next"]);
     }
 
     /// A worker past the cap takes what a draw asks for and nothing else.
