@@ -1016,6 +1016,7 @@ extern "system" fn exec(task: usize, context: usize, compute: usize) -> u64 {
     let blocked = part.as_ref().map_or(0, super::split::Part::blocked_us);
     let us = began.elapsed().as_micros().min(u128::from(MOST_US)) as u32;
     let us = us.saturating_sub(blocked);
+    leonida_gpu::turns::recorded(u64::from(us));
     drop(part);
     drop(raised);
     if let Some(key) = key {
