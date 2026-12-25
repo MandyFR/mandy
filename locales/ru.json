@@ -880,6 +880,8 @@
     "setting.no_letterbox.label": "Ролики без чёрных полос",
     "setting.no_vignette.about": "Убирает тёмные края картинки, заметнее при прицеливании и на скорости.",
     "setting.no_vignette.label": "Без виньетки",
+    "setting.effect_vignettes.about": "Оставляет тёмные края кратких эффектов игры, пока «Без виньетки» убирает остальные.",
+    "setting.effect_vignettes.label": "Оставить края эффектов",
     "setting.depth_of_field.label": "Глубина резкости",
     "setting.depth_of_field.about": "Размывает то, что не в фокусе, при прицеливании и в роликах. Выкл.: всё остаётся чётким.",
     "setting.heat_haze.label": "Дрожание горячего воздуха",

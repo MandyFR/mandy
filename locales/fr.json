@@ -881,6 +881,8 @@
         "setting.no_letterbox.label": "Cinématiques sans bandes noires",
         "setting.no_vignette.about": "Enlève les bords sombres de l’image, plus marqués quand tu vises ou roules vite.",
         "setting.no_vignette.label": "Sans vignette",
+        "setting.effect_vignettes.about": "Laisse les bords sombres qu’apportent les effets passagers du jeu, pendant que « Sans vignette » enlève les autres.",
+        "setting.effect_vignettes.label": "Garder les bords des effets",
         "setting.depth_of_field.label": "Profondeur de champ",
         "setting.depth_of_field.about": "Rend flou ce qui n’est pas au point, en visée et dans les cinématiques. Non : tout reste net.",
         "setting.heat_haze.label": "Air chaud qui ondule",

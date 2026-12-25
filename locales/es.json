@@ -879,6 +879,8 @@
         "setting.no_letterbox.label": "Cinemáticas sin bandas negras",
         "setting.no_vignette.about": "Quita los bordes oscuros de la imagen, más marcados al apuntar o ir rápido.",
         "setting.no_vignette.label": "Sin viñeta",
+        "setting.effect_vignettes.about": "Deja los bordes oscuros que traen los efectos pasajeros del juego, mientras «Sin viñeta» quita los demás.",
+        "setting.effect_vignettes.label": "Conservar los bordes de los efectos",
         "setting.depth_of_field.label": "Profundidad de campo",
         "setting.depth_of_field.about": "Desenfoca lo que no está enfocado, al apuntar y en las cinemáticas. Desactivado: todo queda nítido.",
         "setting.heat_haze.label": "Aire que ondula por el calor",

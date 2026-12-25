@@ -877,6 +877,8 @@
         "setting.no_letterbox.label": "Przerywniki bez czarnych pasów",
         "setting.no_vignette.about": "Usuwa ciemne brzegi obrazu, mocniejsze przy celowaniu i szybkiej jeździe.",
         "setting.no_vignette.label": "Bez winiety",
+        "setting.effect_vignettes.about": "Zostawia ciemne brzegi chwilowych efektów gry, gdy „Bez winiety” usuwa pozostałe.",
+        "setting.effect_vignettes.label": "Zostaw brzegi efektów",
         "setting.depth_of_field.label": "Głębia ostrości",
         "setting.depth_of_field.about": "Rozmywa to, co nie jest ostre, przy celowaniu i w scenkach. Wyłączone: wszystko zostaje ostre.",
         "setting.heat_haze.label": "Drganie gorącego powietrza",

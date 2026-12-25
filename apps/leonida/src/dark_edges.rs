@@ -10,9 +10,12 @@
 //! program of the title that reads a shade reads the same one, the final composites and the grid their
 //! local exposure comes from alike, whether translated or hand-written, and no pipeline is made again.
 //!
-//! With the option the vignettes the title is asked for (by its missions and scripts) are dropped for that
-//! call too, and as they were after it: the title is not known to ask for them anew each frame. (Those of
-//! aiming and of speed are `hooks.rs` `no_vignette`'s.)
+//! With the option the vignettes the title is asked for are emptied before that call too. (Those of aiming
+//! and of speed are `hooks.rs` `no_vignette`'s.) They are asked for by its screen effects alone, the ones it
+//! and its scripts play over the picture: with `effect_vignettes` they are left as they are. The function
+//! empties each one itself as it takes it, and the effects ask anew each frame, so nothing is put back: put
+//! back, one asked for once stood in the table for good. The log says which are asked for and how strong, as
+//! they change ([`asked_line`]).
 //!
 //! Left as they are: the exposure, and the layer's own filters on the finished picture, its vignette
 //! among them (`color_vignette`).
@@ -47,6 +50,15 @@ struct Placed {
     table: PictureValues,
     /// Whether the vignette goes too, or the gradient alone.
     vignette: bool,
+    /// Whether the vignettes asked for go too.
+    asked: bool,
+}
+
+/// What the option and the switches take away beside the gradient ([`wanted`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Taken {
+    vignette: bool,
+    asked: bool,
 }
 
 static PLACED: OnceLock<Placed> = OnceLock::new();
@@ -58,11 +70,18 @@ static UNDER_WAY: AtomicBool = AtomicBool::new(false);
 static BACK: AtomicU64 = AtomicU64::new(0);
 static FOUND: [AtomicU32; COUNT] = [const { AtomicU32::new(0) }; COUNT];
 
-/// The vignettes asked for, as that call found them: whether each is on, and its strength.
-static WERE: [(AtomicU64, AtomicU32); ASKED] = [const { (AtomicU64::new(0), AtomicU32::new(0)) }; ASKED];
+/// How strong each vignette asked for was as that call found it; 0: not asked for.
+static WERE: [AtomicU32; ASKED] = [const { AtomicU32::new(0) }; ASKED];
 
 static CALLS: AtomicU32 = AtomicU32::new(0);
 static LINES: AtomicU32 = AtomicU32::new(0);
+/// The calls between two lines at least on the vignettes asked for, and the most of these lines in a run.
+const ASKED_EVERY: u32 = 60;
+const MOST_ASKED_LINES: u32 = 60;
+/// Which of the vignettes asked for were on in the last line on them (a bit each), that line's call, and how many there were.
+static ASKED_SAID: AtomicU32 = AtomicU32::new(0);
+static ASKED_AT: AtomicU32 = AtomicU32::new(0);
+static ASKED_LINES: AtomicU32 = AtomicU32::new(0);
 /// The values last said, as [`FOUND`].
 static SAID: [AtomicU32; COUNT] = [const { AtomicU32::new(u32::MAX) }; COUNT];
 
@@ -105,29 +124,22 @@ unsafe fn put_back(values: usize, neutral: impl Iterator<Item = (usize, f32)>, f
     }
 }
 
-/// Leaves each vignette asked for as an empty one, not on and of no strength, and keeps in `were` what it was.
+/// Keeps in `were` how strong each vignette asked for is, and with `gone` leaves it as an empty one, of no picture
+/// and no strength, as the title does once it has taken it.
 ///
 /// # Safety
 /// `base` is the image `table` is of, or as much of ours laid out as it is.
-unsafe fn drop_asked(base: usize, table: &PictureValues, were: &[(AtomicU64, AtomicU32); ASKED]) {
-    for ((on, strength), was) in table.asked_for().zip(were) {
+unsafe fn look_at_asked(base: usize, table: &PictureValues, gone: bool, were: &[AtomicU32; ASKED]) {
+    for ((picture, strength), was) in table.asked_for().zip(were) {
         // SAFETY: the caller's tables, whose fields are aligned.
-        let (on, strength) = unsafe { (AtomicU64::from_ptr((base + on) as *mut u64), AtomicU32::from_ptr((base + strength) as *mut u32)) };
-        was.0.store(on.swap(0, Ordering::Relaxed), Ordering::Relaxed);
-        was.1.store(strength.swap(0, Ordering::Relaxed), Ordering::Relaxed);
-    }
-}
-
-/// Each vignette asked for as [`drop_asked`] found it, except where the title has written since.
-///
-/// # Safety
-/// As [`drop_asked`].
-unsafe fn put_asked_back(base: usize, table: &PictureValues, were: &[(AtomicU64, AtomicU32); ASKED]) {
-    for ((on, strength), was) in table.asked_for().zip(were) {
-        // SAFETY: as above.
-        let (on, strength) = unsafe { (AtomicU64::from_ptr((base + on) as *mut u64), AtomicU32::from_ptr((base + strength) as *mut u32)) };
-        let _ = on.compare_exchange(0, was.0.load(Ordering::Relaxed), Ordering::Relaxed, Ordering::Relaxed);
-        let _ = strength.compare_exchange(0, was.1.load(Ordering::Relaxed), Ordering::Relaxed, Ordering::Relaxed);
+        let (picture, strength) =
+            unsafe { (AtomicU64::from_ptr((base + picture) as *mut u64), AtomicU32::from_ptr((base + strength) as *mut u32)) };
+        if gone {
+            picture.store(0, Ordering::Relaxed);
+            was.store(strength.swap(0, Ordering::Relaxed), Ordering::Relaxed);
+        } else {
+            was.store(strength.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
     }
 }
 
@@ -143,7 +155,7 @@ unsafe extern "C" fn building(regs: *mut Regs) {
     unsafe {
         take_out(placed.values, neutral(&placed.table, placed.vignette), &FOUND);
         if placed.vignette {
-            drop_asked(placed.base, &placed.table, &WERE);
+            look_at_asked(placed.base, &placed.table, placed.asked, &WERE);
         }
         BACK.store((*regs).ret, Ordering::Relaxed);
         (*regs).ret = stub as u64;
@@ -156,20 +168,41 @@ unsafe extern "C" fn built(_rax: u64, back_to: *mut u64) {
         // SAFETY: as `building`, whose call this is the end of.
         unsafe {
             put_back(placed.values, neutral(&placed.table, placed.vignette), &FOUND);
-            if placed.vignette {
-                put_asked_back(placed.base, &placed.table, &WERE);
-            }
         }
-        let asked = WERE.iter().filter(|was| was.0.load(Ordering::Relaxed) != 0).count();
-        if let Some(line) = due(CALLS.fetch_add(1, Ordering::Relaxed), &FOUND, &SAID, placed.vignette)
-            && LINES.fetch_add(1, Ordering::Relaxed) < MOST_LINES
+        let call = CALLS.fetch_add(1, Ordering::Relaxed);
+        if let Some(line) = due(call, &FOUND, &SAID, placed.vignette) && LINES.fetch_add(1, Ordering::Relaxed) < MOST_LINES {
+            tracing::info!("{line}");
+        }
+        let strong = WERE.each_ref().map(|was| f32::from_bits(was.load(Ordering::Relaxed)));
+        let which = strong.iter().enumerate().fold(0, |all, (i, &s)| all | u32::from(s > 0.0) << i);
+        if placed.vignette
+            && which != ASKED_SAID.load(Ordering::Relaxed)
+            && call.wrapping_sub(ASKED_AT.load(Ordering::Relaxed)) >= ASKED_EVERY
+            && ASKED_LINES.fetch_add(1, Ordering::Relaxed) < MOST_ASKED_LINES
         {
-            tracing::info!("{line}; vignettes asked for: {asked}");
+            ASKED_SAID.store(which, Ordering::Relaxed);
+            ASKED_AT.store(call, Ordering::Relaxed);
+            tracing::info!("{}", asked_line(&strong, placed.asked));
         }
     }
     // SAFETY: the stub's slot for the return address.
     unsafe { *back_to = BACK.load(Ordering::Relaxed) };
     UNDER_WAY.store(false, Ordering::Release);
+}
+
+/// What the title's effects ask for, by their strengths (0: not on): the place of each in its table, `a` or `b`.
+fn asked_line(strong: &[f32; ASKED], gone: bool) -> String {
+    let list: Vec<String> = strong
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| **s > 0.0)
+        .map(|(i, s)| format!("{}{} at {s:.2}", if i < PictureValues::ASKED { "a" } else { "b" }, i % PictureValues::ASKED))
+        .collect();
+    if list.is_empty() {
+        return "no_vignette: the title's effects ask for no vignette any more".to_owned();
+    }
+    let what = if gone { "left out" } else { "kept, effect_vignettes" };
+    format!("no_vignette: the title's effects ask for vignettes ({what}): {}", list.join(", "))
 }
 
 /// The line for call `call` (0 the first): the values found, at the first call, then where one is another than the
@@ -210,22 +243,23 @@ fn line_of(found: &[f32; COUNT], vignette: bool) -> String {
     )
 }
 
-/// What is to be placed, by the option (`no_vignette`) and `LEONIDA_DARK_EDGES` (`asked`): nothing (`None`), or the
-/// hook, for the gradient alone or the vignette too. The variable's `1` keeps the title's shades, its `0` takes the
-/// gradient out without the option.
-fn wanted(option: bool, asked: Option<&str>) -> Option<bool> {
-    match asked.map(str::trim) {
+/// What is to be placed, by the options (`no_vignette`; `effects`: `effect_vignettes`, which keeps those asked for) and
+/// `LEONIDA_DARK_EDGES` (`edges`): nothing (`None`), or the hook, for the gradient alone or the vignettes too. The
+/// variable's `1` keeps the title's shades, its `0` takes the gradient out without the option.
+fn wanted(option: bool, effects: bool, edges: Option<&str>) -> Option<Taken> {
+    let taken = Taken { vignette: option, asked: option && !effects };
+    match edges.map(str::trim) {
         Some("1" | "on" | "true" | "yes") => None,
-        Some("0" | "off" | "false" | "no") => Some(option),
-        _ => option.then_some(true),
+        Some("0" | "off" | "false" | "no") => Some(taken),
+        _ => option.then_some(taken),
     }
 }
 
-/// Places the hook in the image at `base`, if it is wanted ([`wanted`], `option` being `no_vignette`'s) and there is
-/// a table for its build whose every place is as it says. Whether the permanent vignette goes by it. Call before the
-/// title runs.
-pub fn install(blake3_hex: &str, base: usize, option: bool) -> bool {
-    let Some(vignette) = wanted(option, std::env::var("LEONIDA_DARK_EDGES").ok().as_deref()) else {
+/// Places the hook in the image at `base`, if it is wanted ([`wanted`], `option` being `no_vignette`'s and `effects`
+/// `effect_vignettes`') and there is a table for its build whose every place is as it says. Whether the permanent
+/// vignette goes by it. Call before the title runs.
+pub fn install(blake3_hex: &str, base: usize, option: bool, effects: bool) -> bool {
+    let Some(taken) = wanted(option, effects, std::env::var("LEONIDA_DARK_EDGES").ok().as_deref()) else {
         return false;
     };
     let Some(table) = leonida_game::hooks::hooks(blake3_hex).and_then(|h| h.picture_values) else {
@@ -239,15 +273,16 @@ pub fn install(blake3_hex: &str, base: usize, option: bool) -> bool {
         tracing::warn!("hook: the picture's dark edges kept: {why}");
         return false;
     }
-    match place(base, table, vignette) {
+    match place(base, table, taken) {
         Ok(()) => {
             tracing::info!(
-                vignette,
+                vignette = taken.vignette,
+                of_effects = taken.asked,
                 "hook: the picture's dark top, bottom and sides made to do nothing (no_vignette, LEONIDA_DARK_EDGES), \
                  and the permanent vignette with the option: title+{:#x}",
                 table.build_call
             );
-            vignette
+            taken.vignette
         }
         Err(e) => {
             tracing::warn!("hook: the picture's dark edges kept: {e:#}");
@@ -256,9 +291,10 @@ pub fn install(blake3_hex: &str, base: usize, option: bool) -> bool {
     }
 }
 
-fn place(base: usize, table: PictureValues, vignette: bool) -> anyhow::Result<()> {
+fn place(base: usize, table: PictureValues, taken: Taken) -> anyhow::Result<()> {
     let stub = callhook::after_stub(built)?;
-    let _ = PLACED.set(Placed { base, values: base + table.values, table, vignette });
+    let Taken { vignette, asked } = taken;
+    let _ = PLACED.set(Placed { base, values: base + table.values, table, vignette, asked });
     // SAFETY: the table is for this exact image, mapped at `base`, and no title code runs yet; the bytes are checked to
     // be that call first.
     unsafe { callhook::redirect_call(base + table.build_call, base + table.builder, building) }?;
@@ -333,45 +369,61 @@ mod tests {
     }
 
     #[test]
-    fn the_vignettes_asked_for_are_dropped_and_come_back_as_they_were() {
+    fn the_vignettes_asked_for_are_emptied_or_left_alone() {
         let (memory, base, table) = asked_tables();
         let before = memory.clone();
-        let were = [const { (AtomicU64::new(0), AtomicU32::new(0)) }; ASKED];
+        let were = [const { AtomicU32::new(0) }; ASKED];
+        let strengths: Vec<u32> = table.asked_for().map(|(_, strength)| before[strength / 8] as u32).collect();
+        let found = |were: &[AtomicU32; ASKED]| were.iter().map(|w| w.load(Ordering::Relaxed)).collect::<Vec<_>>();
+        // Kept (`effect_vignettes`): looked at, and nothing of the title's is written.
         // SAFETY: memory of ours laid out as the title's.
-        unsafe { drop_asked(base, &table, &were) };
+        unsafe { look_at_asked(base, &table, false, &were) };
+        assert_eq!(memory, before);
+        assert_eq!(found(&were), strengths);
+        // SAFETY: as above.
+        unsafe { look_at_asked(base, &table, true, &were) };
+        assert_eq!(found(&were), strengths);
         let changed: Vec<usize> = (0..memory.len()).filter(|&i| memory[i] != before[i]).map(|i| i * 8).collect();
-        let places: Vec<usize> = table.asked_for().flat_map(|(on, strength)| [on, strength]).collect();
+        let places: Vec<usize> = table.asked_for().flat_map(|(picture, strength)| [picture, strength]).collect();
         assert_eq!(places.len(), 2 * ASKED);
-        assert_eq!(changed, places, "each one's switch and strength alone");
-        for (on, strength) in table.asked_for() {
-            assert_eq!(memory[on / 8], 0);
+        assert_eq!(changed, places, "each one's picture and strength alone");
+        for (picture, strength) in table.asked_for() {
+            assert_eq!(memory[picture / 8], 0);
             // (what lies beside the strength, in the same eight bytes, stays)
             assert_eq!(memory[strength / 8], before[strength / 8] >> 32 << 32);
         }
-        // One the title asks for meanwhile is not undone.
-        let (on, _) = table.asked_for().nth(5).unwrap();
+        // Not asked for again: nothing is found any more.
         // SAFETY: as above.
-        unsafe {
-            AtomicU64::from_ptr((base + on) as *mut u64).store(42, Ordering::Relaxed);
-            put_asked_back(base, &table, &were);
-        }
-        let differ: Vec<usize> = (0..memory.len()).filter(|&i| memory[i] != before[i]).collect();
-        assert_eq!(differ, [on / 8]);
-        assert_eq!(memory[on / 8], 42);
+        unsafe { look_at_asked(base, &table, true, &were) };
+        assert_eq!(found(&were), [0; ASKED]);
     }
 
     #[test]
     fn nothing_is_placed_without_the_option_or_the_switch() {
-        assert_eq!(wanted(false, None), None);
-        assert_eq!(wanted(false, Some("1")), None);
-        assert_eq!(wanted(true, None), Some(true));
-        assert_eq!(wanted(true, Some("")), Some(true));
+        let all = Some(Taken { vignette: true, asked: true });
+        for effects in [false, true] {
+            assert_eq!([wanted(false, effects, None), wanted(false, effects, Some("1"))], [None; 2]);
+        }
+        assert_eq!([wanted(true, false, None), wanted(true, false, Some(""))], [all; 2]);
         // The switch: the title's shades kept in spite of the option, or its gradient gone without it.
-        assert_eq!(wanted(true, Some("1")), None);
-        assert_eq!(wanted(true, Some("0")), Some(true));
-        assert_eq!(wanted(false, Some("0")), Some(false));
+        assert_eq!(wanted(true, false, Some("1")), None);
+        assert_eq!(wanted(true, false, Some("0")), all);
+        assert_eq!(wanted(false, false, Some("0")), Some(Taken { vignette: false, asked: false }));
+        // The effects' own stay with the camera's gone.
+        for edges in [None, Some("0")] {
+            assert_eq!(wanted(true, true, edges), Some(Taken { vignette: true, asked: false }));
+        }
         // Another build of the title: not placed, whatever is asked.
-        assert!(!install("00", 0, false));
+        assert!(!install("00", 0, false, false));
+    }
+
+    #[test]
+    fn the_vignettes_asked_for_are_told_by_their_place_and_strength() {
+        let mut strong = [0.0; ASKED];
+        assert!(asked_line(&strong, true).contains("no vignette any more"));
+        (strong[2], strong[5]) = (0.4, 0.75);
+        assert!(asked_line(&strong, true).ends_with("(left out): a2 at 0.40, b1 at 0.75"), "{}", asked_line(&strong, true));
+        assert!(asked_line(&strong, false).contains("(kept, effect_vignettes): a2"));
     }
 
     #[test]
@@ -409,8 +461,7 @@ mod tests {
         AT.store(now.as_mut_ptr() as usize, Ordering::Relaxed);
         RETURN_STUB.store(callhook::after_stub(built).unwrap(), Ordering::Release);
         let (memory, base, tables) = asked_tables();
-        let asked = memory.clone();
-        assert!(PLACED.set(Placed { base, values: now.as_mut_ptr() as usize, table: tables, vignette: true }).is_ok());
+        assert!(PLACED.set(Placed { base, values: now.as_mut_ptr() as usize, table: tables, vignette: true, asked: true }).is_ok());
         // (what the thunk does around the function, by hand: the routine before, the function, the routine after)
         let mut regs = Regs { r11: 0, r10: 0, r9: 0, r8: 0, rdx: 0, rcx: 0, rax: 0, flags: 0, ret: 0x1234 };
         // SAFETY: registers and a slot of ours.
@@ -429,7 +480,7 @@ mod tests {
         assert_eq!((answer, back), (8, 0x1234));
         assert_eq!(f32::from_bits(SEEN.load(Ordering::Relaxed)), 0.0);
         assert_eq!(now, before);
-        assert_eq!(memory, asked);
+        assert!(tables.asked_for().all(|(picture, _)| memory[picture / 8] == 0), "emptied, and not put back");
         assert!(!UNDER_WAY.load(Ordering::Relaxed));
     }
 }

@@ -881,6 +881,8 @@
         "setting.no_letterbox.label": "Zwischensequenzen ohne schwarze Balken",
         "setting.no_vignette.about": "Entfernt die dunklen Bildränder, die beim Zielen und bei hohem Tempo stärker sind.",
         "setting.no_vignette.label": "Keine Vignette",
+        "setting.effect_vignettes.about": "Lässt die dunklen Ränder der vorübergehenden Effekte des Spiels stehen, während „Keine Vignette“ die anderen entfernt.",
+        "setting.effect_vignettes.label": "Ränder der Effekte behalten",
         "setting.depth_of_field.label": "Tiefenschärfe",
         "setting.depth_of_field.about": "Macht unscharf, was nicht im Fokus ist, beim Zielen und in Zwischensequenzen. Aus: Alles bleibt scharf.",
         "setting.heat_haze.label": "Hitzeflimmern",

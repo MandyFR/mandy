@@ -526,6 +526,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         | Target::NvapiCvv
         | Target::Trainer
         | Target::NoVignette
+        | Target::EffectVignettes
         | Target::NoLetterbox
         | Target::FullReflections
         | Target::DepthOfField
@@ -654,9 +655,10 @@ fn ours(target: Target, value: Option<f64>) {
         Target::HdrPaperWhite => leonida_gpu::hdr::ask_paper_white(value.map(|v| v as f32)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::FirstPersonFov => crate::firstperson::set_fov(value),
-        // Taken before the title runs ([`no_vignette`], [`no_letterbox`], [`full_reflections`], [`effects_kept`],
-        // [`sharp_at_speed`]).
+        // Taken before the title runs ([`no_vignette`], [`effect_vignettes`], [`no_letterbox`], [`full_reflections`],
+        // [`effects_kept`], [`sharp_at_speed`]).
         Target::NoVignette
+        | Target::EffectVignettes
         | Target::NoLetterbox
         | Target::FullReflections
         | Target::DepthOfField
@@ -772,6 +774,7 @@ fn ours_status(target: Target) -> String {
         | Target::FirstPerson
         | Target::FirstPersonFov
         | Target::NoVignette
+        | Target::EffectVignettes
         | Target::NoLetterbox
         | Target::FullReflections
         | Target::DepthOfField
@@ -940,6 +943,13 @@ mod layer_tests {
 pub fn no_vignette() -> bool {
     let guard = state();
     guard.as_ref().is_some_and(|s| on_in(&s.opts, Target::NoVignette))
+}
+
+/// Whether this run leaves the vignettes the title's effects ask for alone while it takes the others away (the
+/// `effect_vignettes` option, `LEONIDA_EFFECT_VIGNETTES`), as [`no_vignette`].
+pub fn effect_vignettes() -> bool {
+    let guard = state();
+    guard.as_ref().is_some_and(|s| on_in(&s.opts, Target::EffectVignettes))
 }
 
 /// Whether this run leaves out the black bars of the title's cutscenes (the
@@ -1613,6 +1623,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::NoVignette
+            | Target::EffectVignettes
             | Target::NoLetterbox
             | Target::FullReflections
             | Target::DepthOfField
@@ -1687,6 +1698,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::NoVignette
+            | Target::EffectVignettes
             | Target::NoLetterbox
             | Target::FullReflections
             | Target::DepthOfField
@@ -2535,6 +2547,7 @@ mod tests {
     fn the_picture_s_edges_are_kept_unless_asked() {
         let switches = [
             ("no_vignette", Target::NoVignette, "LEONIDA_NO_VIGNETTE"),
+            ("effect_vignettes", Target::EffectVignettes, "LEONIDA_EFFECT_VIGNETTES"),
             ("no_letterbox", Target::NoLetterbox, "LEONIDA_NO_LETTERBOX"),
             ("full_reflections", Target::FullReflections, "LEONIDA_FULL_REFLECTIONS"),
         ];

@@ -877,6 +877,8 @@
         "setting.no_letterbox.label": "Cenas sem barras pretas",
         "setting.no_vignette.about": "Remove as bordas escuras da imagem, mais fortes ao mirar ou correr.",
         "setting.no_vignette.label": "Sem vinheta",
+        "setting.effect_vignettes.about": "Mantém as bordas escuras dos efeitos passageiros do jogo, enquanto “Sem vinheta” remove as outras.",
+        "setting.effect_vignettes.label": "Manter as bordas dos efeitos",
         "setting.depth_of_field.label": "Profundidade de campo",
         "setting.depth_of_field.about": "Desfoca o que está fora de foco, ao mirar e nas cenas. Não: tudo fica nítido.",
         "setting.heat_haze.label": "Ar tremulando de calor",

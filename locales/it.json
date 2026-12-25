@@ -878,6 +878,8 @@
         "setting.no_letterbox.label": "Filmati senza bande nere",
         "setting.no_vignette.about": "Toglie i bordi scuri dell’immagine, più marcati quando miri o vai veloce.",
         "setting.no_vignette.label": "Senza vignettatura",
+        "setting.effect_vignettes.about": "Lascia i bordi scuri degli effetti passeggeri del gioco, mentre «Senza vignettatura» toglie gli altri.",
+        "setting.effect_vignettes.label": "Mantieni i bordi degli effetti",
         "setting.depth_of_field.label": "Profondità di campo",
         "setting.depth_of_field.about": "Sfoca ciò che non è a fuoco, quando miri e nei filmati. No: tutto resta nitido.",
         "setting.heat_haze.label": "Aria tremolante per il caldo",

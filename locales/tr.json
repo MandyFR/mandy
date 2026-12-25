@@ -878,6 +878,8 @@
         "setting.no_letterbox.label": "Siyah şeritsiz ara sahneler",
         "setting.no_vignette.about": "Görüntünün koyu kenarlarını kaldırır; nişan alırken ve hızlıyken daha belirgindir.",
         "setting.no_vignette.label": "Vinyet yok",
+        "setting.effect_vignettes.about": "Oyunun geçici efektlerinin getirdiği koyu kenarları bırakır; “Vinyet yok” diğerlerini kaldırır.",
+        "setting.effect_vignettes.label": "Efektlerin kenarları kalsın",
         "setting.depth_of_field.label": "Alan derinliği",
         "setting.depth_of_field.about": "Nişan alırken ve ara sahnelerde odak dışını bulanıklaştırır. Kapalı: her şey net kalır.",
         "setting.heat_haze.label": "Sıcaktan titreyen hava",

@@ -881,6 +881,8 @@
         "setting.no_letterbox.label": "过场动画去除黑边",
         "setting.no_vignette.about": "去除画面的暗角（瞄准或高速时更明显）。",
         "setting.no_vignette.label": "关闭暗角",
+        "setting.effect_vignettes.about": "保留游戏临时特效带来的暗角，“关闭暗角”只去除其余的。",
+        "setting.effect_vignettes.label": "保留特效暗角",
         "setting.depth_of_field.label": "景深",
         "setting.depth_of_field.about": "瞄准时和过场动画中，焦点以外会变模糊。关闭：全部保持清晰。",
         "setting.heat_haze.label": "热浪扭曲",

@@ -164,6 +164,9 @@ pub enum Target {
     /// (`apps/leonida` `hooks.rs` `no_vignette`): 0 kept, 1 left out.
     /// Applied once, before the title runs.
     NoVignette,
+    /// The vignettes the title's effects ask for, with [`Target::NoVignette`] on (`apps/leonida` `dark_edges.rs`):
+    /// 0 left out with the others, 1 kept. Applied once, before the title runs.
+    EffectVignettes,
     /// The black bars of the title's cutscenes (`apps/leonida` `hooks.rs` `no_letterbox`): 0 kept,
     /// 1 left out. Applied once, before the title runs.
     NoLetterbox,
@@ -253,7 +256,7 @@ impl Target {
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
             Target::FirstPersonFov => Some("the game's own"),
-            Target::NoVignette | Target::NoLetterbox => Some("off"),
+            Target::NoVignette | Target::EffectVignettes | Target::NoLetterbox => Some("off"),
             Target::FullReflections => Some("off"),
             Target::DepthOfField | Target::HeatHaze => Some("on"),
             Target::PerfAlerts | Target::SharpAtSpeed => Some("off"),
@@ -298,6 +301,7 @@ impl Target {
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::NoVignette
+            | Target::EffectVignettes
             | Target::NoLetterbox
             | Target::FullReflections
             | Target::DepthOfField
@@ -1327,11 +1331,23 @@ pub const SETTINGS: &[Setting] = &[
         // exposure profile blend made unconditional, before the title runs, and
         // the composite's vignette out of its translation (`leonida-shader`
         // `emit/vignette.rs`).
-        about: "Takes away the faint vignette always around the picture, and the dark edges the game adds while you aim and when you go fast (the brightness no longer shifts then either; that part needs game build 1.0.2.1). Takes effect at the next start.",
+        about: "Takes away the dark edges of the picture: the faint vignette always there, the darker top, bottom and sides of some hours, and what the game adds while you aim and when you go fast (the brightness no longer shifts then either; all but the first need game build 1.0.2.1). Takes effect at the next start.",
         target: Target::NoVignette,
         choices: SWITCH,
         when: When::Start("the game's code is changed once, before it runs"),
         env: Some("LEONIDA_NO_VIGNETTE"),
+    },
+    Setting {
+        key: "effect_vignettes",
+        page: Page::Picture,
+        label: "Keep the vignettes of effects",
+        // `apps/leonida` `dark_edges.rs`: the entries of the title's two tables of vignettes asked for, which its
+        // screen effects fill, are left alone.
+        about: "With No vignette on, leaves the dark edges the game's own passing screen effects ask for. Off, the default: they go with the others. Takes effect at the next start. Game build 1.0.2.1 only.",
+        target: Target::EffectVignettes,
+        choices: SWITCH,
+        when: When::Start("the game's code is changed once, before it runs"),
+        env: Some("LEONIDA_EFFECT_VIGNETTES"),
     },
     Setting {
         key: "no_letterbox",

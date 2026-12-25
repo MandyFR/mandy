@@ -153,7 +153,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.water", &["water_quality", "volumetrics_quality"]),
             (
                 "look.section.effects",
-                &["motion_blur", "motion_blur_scale", "motion_blur_limit", "depth_of_field", "heat_haze", "no_vignette", "no_letterbox"],
+                &["motion_blur", "motion_blur_scale", "motion_blur_limit", "depth_of_field", "heat_haze", "no_vignette", "effect_vignettes", "no_letterbox"],
             ),
             ("look.section.streets", &["crowd_density", "traffic_density"]),
         ],
@@ -1357,6 +1357,7 @@ const NEEDS: &[(&str, &str)] = &[
     ("frame_warp_reach", "frame_warp"),
     ("motion_blur_scale", "motion_blur"),
     ("motion_blur_limit", "motion_blur"),
+    ("effect_vignettes", "no_vignette"),
     ("color_tint", "color_tint_strength"),
     ("color_shadow_tint", "color_split"),
     ("color_light_tint", "color_split"),
@@ -1893,7 +1894,7 @@ mod tests {
         "motion_blur_scale", "hud_placement", "hud_scale", "depth_of_field", "heat_haze", "crowd_density", "traffic_density", "perf_alerts", "+steadier_sound", "+skip_intro", "+dlss_preset", "+rr_preset",
         "hdr", "hdr_brightness", "hdr_peak_brightness", "hdr_black_level", "hdr_paper_white",
         "neural_scale", "neural_local_tone", "neural_auto_mask", "frame_warp_reach",
-        "full_reflections",
+        "full_reflections", "effect_vignettes",
     ];
 
     /// The key a row had in the layout's notation.

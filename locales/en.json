@@ -878,6 +878,8 @@
         "setting.no_letterbox.label": "Cutscenes without black bars",
         "setting.no_vignette.about": "Takes away the dark edges of the picture, stronger when you aim or drive fast.",
         "setting.no_vignette.label": "No vignette",
+        "setting.effect_vignettes.about": "Leaves the dark edges that the game’s passing effects bring, while “No vignette” takes the others away.",
+        "setting.effect_vignettes.label": "Keep the edges of effects",
         "setting.depth_of_field.label": "Depth of field",
         "setting.depth_of_field.about": "Blurs what is out of focus, when you aim and in cutscenes. Off: everything stays sharp.",
         "setting.heat_haze.label": "Heat haze",
