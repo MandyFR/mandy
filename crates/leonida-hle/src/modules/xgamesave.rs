@@ -23,7 +23,8 @@
 //! - *What is in it.* An update has some of the blobs; the others are those of the title's own version, byte for byte as the
 //!   title read or wrote them: they are kept in memory for that ([`Version::data`]), whatever has become of the files. Those
 //!   that it was only told of are read, as long as their file is as it was then. Never those of another version, be it the
-//!   one before; where neither can be had, the update is refused ([`Update::ground`]). A title that never asked goes on from
+//!   one before; where neither can be had, or the title knows a part of two versions, the update is refused
+//!   ([`Update::ground`]). A title that never asked goes on from
 //!   what is there. No two versions share a file: what another program writes into one stays in it.
 //! - *Putting away* ([`Update::put_away`]). Then the title's own becomes `v<N>.old-<which took its place>`, which only the
 //!   next save removes: it is the save where the new one is damaged after all. Everything else goes to `saves-set-aside` as it
@@ -1781,6 +1782,17 @@ impl Update {
             return Ok(Ground { found, kept: of(&there, names), own: Some(there) });
         };
         let names = not_in_it(own);
+        // The title read a part of its own version, and knows the rest from another: this may be of either game, and what it
+        // leaves out would be of the one. It is no question where the rest is the same in both.
+        let apart = known.map(|known| &known.apart).into_iter().flatten();
+        let apart: BTreeMap<_, _> = apart.filter(|(name, _)| own.blobs.iter().any(|(blob, _)| blob == *name)).collect();
+        if !names.is_empty() && !apart.is_empty() {
+            let there = read_as_it_was(own, &apart.keys().copied().cloned().collect::<Vec<_>>(), &found)?;
+            if !there.is_some_and(|there| apart.iter().all(|(name, data)| there.data.get(*name) == Some(*data))) {
+                let why = "the game knows a part of this version and the rest of another, and this one has not all of it";
+                return Err(std::io::Error::other(why));
+            }
+        }
         let unread: Vec<String> = names.iter().filter(|name| !own.data.contains_key(*name)).cloned().collect();
         let whole = if unread.is_empty() { Some(own.clone()) } else { read_as_it_was(own, &unread, &found)? };
         let kept = match whole {
@@ -1934,6 +1946,10 @@ impl Update {
         let rename = |from: &Path, to: &Path| std::fs::rename(from, to);
         let blobs: Vec<_> = blobs.into_iter().map(|(name, data)| (name, Source::Data(data))).collect();
         let made = make(&self.dir, number, &self.name, display.unwrap_or(""), &blobs, rename).map_err(|e| refused(&e))?;
+        if !ground.kept.is_empty() {
+            let (saved, left_out) = (self.changes.len(), ground.kept.len());
+            tracing::info!(container = %self.name, saved, left_out, "game save: the game saved a part, the rest is as it had it");
+        }
         // The save is made, and stays made whatever becomes of what was there before.
         let left = self.put_away(&made, &ground, known.as_ref());
         Told::now().wrote(&self.dir, Known { own: Some(made), ..left });
@@ -2629,6 +2645,10 @@ fn read_for(
     };
     let blob = |name: String| version.data.get(&name).map(|data| data.to_vec()).map(|data| (name, data)).ok_or(BLOB_NOT_FOUND);
     let blobs: Result<Vec<_>, HRESULT> = names.into_iter().map(blob).collect();
+    if version.data.len() < version.blobs.len() {
+        let (asked, of) = (version.data.len(), version.blobs.len());
+        tracing::info!(container = %c.name, asked, of, "game save: the game read a part");
+    }
     Told::now().shown(&c.dir, &version, blobs.as_ref().is_ok_and(|blobs| !blobs.is_empty() && takes(blobs)));
     blobs
 }
