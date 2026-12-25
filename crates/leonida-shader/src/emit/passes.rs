@@ -143,9 +143,10 @@ switch!(
     depth16_steps, with_depth16_steps, "LEONIDA_DEPTH16_STEPS", true
 );
 switch!(
-    /// `LEONIDA_LAYER_GRADIENTS`: the relief of a layered material is read with gradients made
-    /// above the branches that pick its layers (`bitcode::layer_gradients`).
-    layer_gradients, with_layer_gradients, "LEONIDA_LAYER_GRADIENTS", true
+    /// `LEONIDA_LAYER_GRADIENTS`: a texture read behind a branch only some pixels of a quad take is
+    /// read by gradients made where the quad is whole (`bitcode::opt::quad_gradients`).
+    /// Unset: on NVIDIA's cards, which alone read the finest level there.
+    layer_gradients, with_layer_gradients, "LEONIDA_LAYER_GRADIENTS", super::host_nvidia()
 );
 switch!(
     /// `LEONIDA_EVEN_WAITS`: every wave of a thread group passes as many group waits, whichever way

@@ -90,7 +90,6 @@ pub fn all_sources() -> &'static [&'static str] {
         include_str!("emit/bitcode/opt.rs"),
         include_str!("emit/bitcode/d2.rs"),
         include_str!("emit/bitcode/even_waits.rs"),
-        include_str!("emit/bitcode/layer_gradients.rs"),
         include_str!("emit/bitcode/mesh_fold.rs"),
         include_str!("emit/bitcode/opt/bitcode_passes.rs"),
         include_str!("emit/bitcode/opt/bounded_loops.rs"),
@@ -102,6 +101,7 @@ pub fn all_sources() -> &'static [&'static str] {
         include_str!("emit/bitcode/opt/guarded_facts.rs"),
         include_str!("emit/bitcode/opt/mesh_fold_v2.rs"),
         include_str!("emit/bitcode/opt/pressure.rs"),
+        include_str!("emit/bitcode/opt/quad_gradients.rs"),
         // amd-only: begin
         include_str!("emit/bitcode/opt/shared_values.rs"),
         include_str!("emit/bitcode/opt/shared_values/check.rs"),
