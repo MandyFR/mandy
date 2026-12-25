@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use super::{Files, Version};
+use super::{Files, Version, holds_no_more};
 
 /// How long the title's own thread waits for a save that cannot be read just now, in one call and once a run for each save
 /// (again once it could be read since). It asks for its saves as it starts and in its menus, and what it is not shown it
@@ -19,27 +19,46 @@ pub(super) const READ_PATIENCE: Duration = Duration::from_millis(500);
 /// What the title knows of one container.
 #[derive(Clone, Default)]
 pub(super) struct Known {
-    /// Its own version, the one its game goes on from: the one it wrote or read last, else the first it was shown.
+    /// Its own version, the one its game goes on from: the one it wrote or read last, else the one it was shown last.
     pub own: Option<Version>,
     /// Its own came after it was told something else of the container (that there is nothing, another version): it may not
     /// be aware of what it saves over.
     pub is_late: bool,
     /// When it asked last, it was told that there is nothing, or nothing that can be read.
     pub is_hidden: bool,
-    /// The folders that may go as long as they hold nothing but these files: of its own versions that a later one took the
-    /// place of, and of what is set aside already; another program held them.
+    /// The folder of the one before its own, with what it was seen to hold.
+    pub kept: Option<(PathBuf, Files)>,
+    /// Those of its own versions from before that, which another program held.
     pub replaced: BTreeMap<PathBuf, Files>,
+    /// Those of which a copy is set aside already, and which another program holds.
+    pub aside: BTreeMap<PathBuf, Files>,
 }
 
 impl Known {
-    /// Whether `version` is the title's own (or the one before it, where its own is damaged), and it has it in mind: what it
-    /// saves takes its place.
-    pub fn goes_on_from(&self, version: &Version) -> bool {
-        self.has(version) && !self.is_hidden && !self.is_late
+    /// Whether the title may not have its own version in mind as it saves over it.
+    pub fn is_misled(&self) -> bool {
+        self.is_hidden || self.is_late
     }
 
-    fn has(&self, version: &Version) -> bool {
-        self.own.as_ref().is_some_and(|own| own.is(version) || version.next == Some(own.id()))
+    /// Whether the version folder `dir`, which holds `files`, is set aside already, and nothing came into it since.
+    pub fn is_aside(&self, dir: &Path, files: &Files) -> bool {
+        self.aside.get(dir).is_some_and(|then| holds_no_more(files, then))
+    }
+
+    /// Whether the version folder `dir`, which holds `files`, is one of its own from before the one before its own, and
+    /// nothing came into it since. `is_marked`: its name says that it is the one before.
+    pub fn is_done_with(&self, dir: &Path, files: &Files, is_marked: bool) -> bool {
+        let kept = self.kept.as_ref().filter(|(kept, _)| kept == dir).map(|(_, then)| then);
+        match self.replaced.get(dir).or(kept) {
+            Some(then) => holds_no_more(files, then),
+            // (From before the game started: its name is all that there is.)
+            None => is_marked,
+        }
+    }
+
+    /// Whether `version` is the title's own, or the one before it where its own is damaged.
+    pub fn has(&self, version: &Version) -> bool {
+        self.own.as_ref().is_some_and(|own| own.is(version) || version.next == Some(own.id))
     }
 }
 
@@ -89,9 +108,20 @@ impl Told {
         let is_expected = self.of(dir).is_none_or(|known| known.has(version));
         let known = self.containers.entry(dir.to_owned()).or_default();
         known.is_hidden = false;
-        // One that is shown beside its own is not what its game goes on from; one that it reads is.
-        if known.own.as_ref().is_none_or(|own| has_read && !own.is(version)) {
-            (known.own, known.is_late) = (Some(version.clone()), !is_expected);
+        match &mut known.own {
+            // As the disk has it now, with what it has read of it since.
+            Some(own) if own.is(version) => {
+                if has_read {
+                    own.data.extend(version.data.clone());
+                }
+                (own.dir, own.next, own.files) = (version.dir.clone(), version.next, version.files.clone());
+            }
+            // One that is shown beside what it read or wrote is not what its game goes on from; one that it reads is.
+            Some(own) if !has_read && !own.data.is_empty() => {}
+            _ => {
+                let data = if has_read { version.data.clone() } else { BTreeMap::new() };
+                (known.own, known.is_late) = (Some(Version { data, ..version.clone() }), !is_expected);
+            }
         }
     }
 
@@ -169,7 +199,12 @@ pub(super) fn again_until<T>(until: Instant, mut ask: impl FnMut() -> std::io::R
 #[cfg(test)]
 #[test]
 fn what_its_game_goes_on_from_is_the_titles_own_and_what_came_since_is_late() {
-    let version = |number| Version { number, ..Version::default() };
+    let version = |number| Version { number, id: number, ..Version::default() };
+    // (With a blob, as it was read or written.)
+    let read = |number: u64| {
+        let data = [("a".to_owned(), std::sync::Arc::new(number.to_le_bytes().to_vec()))].into();
+        Version { blobs: vec![("a".into(), 8)], data, ..version(number) }
+    };
     let mut told = Told { containers: BTreeMap::new(), listed: BTreeSet::new(), waited: BTreeSet::new() };
     let root = PathBuf::from("root");
     let [a, b, c] = ["a", "b", "c"].map(|name| root.join(name));
@@ -177,12 +212,21 @@ fn what_its_game_goes_on_from_is_the_titles_own_and_what_came_since_is_late() {
     assert_eq!(own(&told, &a), None, "it never asked");
     told.all(&root, &[(a.clone(), version(5))]);
     assert_eq!((own(&told, &a), own(&told, &b)), (Some((Some(5), false, false)), Some((None, false, true))));
-    // Another version beside its own, which it is shown and does not read, is not what it goes on from.
+    // Another version beside its own, which it is shown and does not read, is not what it goes on from, if it read its own.
+    told.shown(&a, &version(7), false);
+    assert_eq!(own(&told, &a), Some((Some(7), true, false)), "it knows no more of the one than of the other");
+    told.containers.clear();
+    told.listed.clear();
+    told.shown(&a, &read(5), true);
     told.shown(&a, &version(9), false);
     assert_eq!(own(&told, &a), Some((Some(5), false, false)));
-    told.shown(&a, &version(9), true);
+    // The same with other dates is the same.
+    let restored = Version { files: [("0".into(), (8, 1))].into(), ..read(5) };
+    told.shown(&a, &restored, true);
+    assert_eq!((own(&told, &a), &told.of(&a).unwrap().own.unwrap().files), (Some((Some(5), false, false)), &restored.files));
+    told.shown(&a, &read(9), true);
     assert_eq!(own(&told, &a), Some((Some(9), true, false)), "read: it is, and came late");
-    told.shown(&a, &version(9), true);
+    told.shown(&a, &read(9), true);
     assert_eq!(own(&told, &a), Some((Some(9), true, false)));
     // Not shown, and shown again; one that was not there at first; one it makes, and one it takes away.
     told.all(&root, &[]);
@@ -195,7 +239,7 @@ fn what_its_game_goes_on_from_is_the_titles_own_and_what_came_since_is_late() {
     told.deleted(&b);
     told.shown(&b, &version(4), true);
     assert_eq!(own(&told, &b), Some((Some(4), true, false)), "somebody put it back");
-    let before = |number, of| Version { next: Some(version(of).id()), ..version(number) };
+    let before = |number, of| Version { next: Some(of), ..version(number) };
     told.wrote(&b, Known { own: Some(version(4)), ..Known::default() });
     told.shown(&b, &before(3, 4), true);
     assert_eq!(own(&told, &b), Some((Some(3), false, false)), "the newest was damaged: the one before it is its own too");
