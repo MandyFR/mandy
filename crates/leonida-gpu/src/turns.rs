@@ -25,22 +25,51 @@ const STALL: u64 = 250_000_000;
 /// The pairs of windows between two lines.
 const SAID_EVERY: usize = 8;
 
+/// What a switch is unless its variable says otherwise.
+enum Usual {
+    Off,
+    On,
+    Where(&'static AtomicBool),
+}
+
+/// How a switch came to be what it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Said {
+    ByTurns,
+    /// Its variable says so.
+    Asked(bool),
+    /// Its variable is not set.
+    Usual(bool),
+}
+
 /// A switch that can go by turns, by its variable's name.
 pub struct Switch {
     name: &'static str,
-    /// What it is unless its variable says otherwise.
-    usual: bool,
+    usual: Usual,
     /// None: it goes by turns.
     set: OnceLock<Option<bool>>,
 }
 
 impl Switch {
     pub const fn off_by_default(name: &'static str) -> Self {
-        Self { name, usual: false, set: OnceLock::new() }
+        Self { name, usual: Usual::Off, set: OnceLock::new() }
     }
 
     pub const fn on_by_default(name: &'static str) -> Self {
-        Self { name, usual: true, set: OnceLock::new() }
+        Self { name, usual: Usual::On, set: OnceLock::new() }
+    }
+
+    /// On where `there` says so when the switch is first asked.
+    pub const fn on_where(name: &'static str, there: &'static AtomicBool) -> Self {
+        Self { name, usual: Usual::Where(there), set: OnceLock::new() }
+    }
+
+    pub fn said(&self) -> Said {
+        match self.set.get_or_init(|| self.read()) {
+            None => Said::ByTurns,
+            Some(on) if std::env::var_os(self.name).is_some_and(|value| !value.to_string_lossy().trim().is_empty()) => Said::Asked(*on),
+            Some(on) => Said::Usual(*on),
+        }
     }
 
     /// Whether it is on now.
@@ -60,7 +89,12 @@ impl Switch {
             tracing::info!("{}: on and off by turns of {WINDOW} frames (LEONIDA_TURNS)", self.name);
             return None;
         }
-        Some(if self.usual { leonida_core::switch::on_by_default(self.name) } else { leonida_core::switch::on(self.name) })
+        let on = match self.usual {
+            Usual::Off => false,
+            Usual::On => true,
+            Usual::Where(there) => there.load(Relaxed),
+        };
+        Some(if on { leonida_core::switch::on_by_default(self.name) } else { leonida_core::switch::on(self.name) })
     }
 }
 
@@ -238,5 +272,16 @@ mod tests {
     fn a_switch_nobody_names_is_what_its_variable_says() {
         static UNSET: Switch = Switch::off_by_default("LEONIDA_A_SWITCH_OF_THE_TESTS");
         assert!(!UNSET.on() && !UNSET.ever_on());
+    }
+
+    #[test]
+    fn a_switch_nobody_sets_is_on_where_it_is_said_to_be() {
+        static HERE: AtomicBool = AtomicBool::new(false);
+        let said = || Switch::on_where("LEONIDA_NO_SUCH_SWITCH_EITHER", &HERE).said();
+        assert_eq!(said(), Said::Usual(false));
+        HERE.store(true, Relaxed);
+        assert_eq!(said(), Said::Usual(true));
+        // (A variable every process on Windows has, and no switch word: read as on, and asked for.)
+        assert_eq!(Switch::off_by_default("SystemRoot").said(), Said::Asked(true));
     }
 }

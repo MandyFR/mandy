@@ -789,6 +789,18 @@ mod by_cores_tests {
 /// title runs. Whether a batch's threads are woken once it is queued
 /// ([`wakes`]).
 pub fn recording_threads(blake3_hex: &str, base: usize) -> bool {
+    use leonida_gpu::notes::rule;
+    use leonida_hle::modules::placement;
+    rule::goes_by(rule::Processors { logical: placement::effective_frame_threads(), fast_cores: placement::fast_cores() });
+    let mut told = false;
+    let woken = added_threads(blake3_hex, base, &mut told);
+    rule::say(told);
+    woken
+}
+
+/// [`recording_threads`]; `told`: the title's call that records a phase goes
+/// through [`longfirst`].
+fn added_threads(blake3_hex: &str, base: usize, told: &mut bool) -> bool {
     let Some(s) = leonida_game::hooks::hooks(blake3_hex).and_then(|h| h.subrender) else {
         tracing::warn!("hook: none for this build (recording threads); the title keeps its {BUILT}");
         return false;
@@ -833,6 +845,7 @@ pub fn recording_threads(blake3_hex: &str, base: usize) -> bool {
                 "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
             );
             let exec = longfirst::install(s, base, threads, split::wanted());
+            *told = exec;
             split::install(s, base, exec);
             wakes::install(s, base)
         }
