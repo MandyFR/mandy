@@ -820,7 +820,7 @@
         "setting.hdr_brightness.label": "HDR : luminosité de l’image",
         "setting.hdr_paper_white.about": "La luminosité du radar, des textes et des menus, à part de l’image.",
         "setting.hdr_paper_white.label": "HDR : luminosité de l’interface",
-        "setting.hdr_peak_brightness.about": "Le plus lumineux que ton écran sait faire. Prends le chiffre donné par son fabricant, en nits.",
+        "setting.hdr_peak_brightness.about": "Le plus lumineux que ton écran sait faire, en nits. Son fabricant donne le chiffre. Par défaut, le jeu suit ce que Windows dit de ton écran.",
         "setting.hdr_peak_brightness.label": "HDR : luminosité maximale",
         "setting.hud_placement.label": "Placement de l’interface",
         "setting.hud_scale.about": "Sur un écran ultralarge : la taille de l’interface, 80 % au moins. Avec l’interface au milieu, celle de la mini-carte.",

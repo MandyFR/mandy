@@ -820,7 +820,7 @@
         "setting.hdr_brightness.label": "HDR：画面亮度",
         "setting.hdr_paper_white.about": "雷达、文字和菜单的亮度，与画面分开调节。",
         "setting.hdr_paper_white.label": "HDR：界面亮度",
-        "setting.hdr_peak_brightness.about": "屏幕能达到的最高亮度。按厂商给出的数值（尼特）选择。",
+        "setting.hdr_peak_brightness.about": "屏幕能达到的最高亮度（尼特），以厂商给出的数值为准。保持默认时，游戏按 Windows 提供的屏幕信息处理。",
         "setting.hdr_peak_brightness.label": "HDR：峰值亮度",
         "setting.hud_placement.label": "HUD 位置",
         "setting.hud_scale.about": "超宽屏上：界面的大小，最小 80%。界面居中时，为小地图的大小。",

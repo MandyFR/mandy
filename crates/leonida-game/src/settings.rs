@@ -1077,7 +1077,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "hdr_peak_brightness",
         page: Page::Picture,
         label: "HDR: peak brightness",
-        about: "Brightest highlights in HDR, in nits: the display's peak brightness. The title's default is 1000.",
+        about: "Brightest highlights in HDR, in nits: the display's peak brightness. At default the title's 1000, or the peak Windows gives for the display where that is less.",
         // graphics.hdrPeakBrightness (the title's default,
         // hdrPeakBrightnessGameDefaultNits, is 1000): the brightest pixel
         // went to about 450, 1050 and 1950 nits at 400, 1000 and 2000,

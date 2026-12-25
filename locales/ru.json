@@ -819,7 +819,7 @@
     "setting.hdr_brightness.label": "HDR: яркость картинки",
     "setting.hdr_paper_white.about": "Яркость радара, текста и меню отдельно от картинки.",
     "setting.hdr_paper_white.label": "HDR: яркость интерфейса",
-    "setting.hdr_peak_brightness.about": "Предел твоего экрана. Возьми число от производителя, в нитах.",
+    "setting.hdr_peak_brightness.about": "Предел твоего экрана, в нитах. Число указывает производитель. По умолчанию игра следует тому, что Windows сообщает о твоём экране.",
     "setting.hdr_peak_brightness.label": "HDR: пиковая яркость",
     "setting.hud_placement.label": "Расположение HUD",
     "setting.hud_scale.about": "На сверхшироком экране: размер интерфейса, не меньше 80 %. Когда интерфейс посередине – размер мини-карты.",

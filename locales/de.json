@@ -820,7 +820,7 @@
         "setting.hdr_brightness.label": "HDR: Bildhelligkeit",
         "setting.hdr_paper_white.about": "Wie hell Radar, Texte und Menüs sind, unabhängig vom Bild.",
         "setting.hdr_paper_white.label": "HDR: Helligkeit der Anzeigen",
-        "setting.hdr_peak_brightness.about": "Das Hellste, was dein Bildschirm kann. Nimm den Wert des Herstellers, in Nits.",
+        "setting.hdr_peak_brightness.about": "Das Hellste, was dein Bildschirm kann, in Nits. Der Hersteller nennt den Wert. Im Standard richtet sich das Spiel nach dem, was Windows über deinen Bildschirm sagt.",
         "setting.hdr_peak_brightness.label": "HDR: Spitzenhelligkeit",
         "setting.hud_placement.label": "HUD-Position",
         "setting.hud_scale.about": "Auf einem Ultrawide-Bildschirm: die Größe der Oberfläche, mindestens 80 %. Mit der Oberfläche in der Mitte die Größe der Minikarte.",

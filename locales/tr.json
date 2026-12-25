@@ -817,7 +817,7 @@
         "setting.hdr_brightness.label": "HDR: görüntü parlaklığı",
         "setting.hdr_paper_white.about": "Radarın, yazıların ve menülerin parlaklığı, görüntüden ayrı.",
         "setting.hdr_paper_white.label": "HDR: arayüz parlaklığı",
-        "setting.hdr_peak_brightness.about": "Ekranının çıkabildiği en yüksek değer. Üreticinin verdiği nit değerini seç.",
+        "setting.hdr_peak_brightness.about": "Ekranının çıkabildiği en yüksek değer, nit olarak. Değeri üretici verir. Varsayılanda oyun, Windows’un ekranın için söylediğine uyar.",
         "setting.hdr_peak_brightness.label": "HDR: en yüksek parlaklık",
         "setting.hud_placement.label": "HUD konumu",
         "setting.hud_scale.about": "Ultra geniş ekranda: arayüzün boyutu, en az %80. Arayüz ortadayken mini haritanın boyutu.",

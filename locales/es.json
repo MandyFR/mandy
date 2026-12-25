@@ -818,7 +818,7 @@
         "setting.hdr_brightness.label": "HDR: brillo de la imagen",
         "setting.hdr_paper_white.about": "El brillo del radar, los textos y los menús, aparte de la imagen.",
         "setting.hdr_paper_white.label": "HDR: brillo de la interfaz",
-        "setting.hdr_peak_brightness.about": "Lo máximo que alcanza tu pantalla. Usa la cifra que da su fabricante, en nits.",
+        "setting.hdr_peak_brightness.about": "Lo máximo que alcanza tu pantalla, en nits. El fabricante da la cifra. Por defecto, el juego sigue lo que Windows dice de tu pantalla.",
         "setting.hdr_peak_brightness.label": "HDR: brillo máximo",
         "setting.hud_placement.label": "Posición del HUD",
         "setting.hud_scale.about": "En una pantalla ultrapanorámica: el tamaño de la interfaz, 80 % como mínimo. Con la interfaz en el centro, el del minimapa.",

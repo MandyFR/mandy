@@ -816,7 +816,7 @@
         "setting.hdr_brightness.label": "HDR: jasność obrazu",
         "setting.hdr_paper_white.about": "Jasność radaru, tekstów i menu, niezależnie od obrazu.",
         "setting.hdr_paper_white.label": "HDR: jasność interfejsu",
-        "setting.hdr_peak_brightness.about": "Najwięcej, ile potrafi twój ekran. Weź wartość podaną przez producenta, w nitach.",
+        "setting.hdr_peak_brightness.about": "Najwięcej, ile potrafi twój ekran, w nitach. Wartość podaje producent. Domyślnie gra trzyma się tego, co Windows mówi o twoim ekranie.",
         "setting.hdr_peak_brightness.label": "HDR: jasność szczytowa",
         "setting.hud_placement.label": "Położenie HUD",
         "setting.hud_scale.about": "Na ekranie ultrapanoramicznym: rozmiar interfejsu, co najmniej 80%. Z interfejsem pośrodku – rozmiar minimapy.",

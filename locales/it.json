@@ -817,7 +817,7 @@
         "setting.hdr_brightness.label": "HDR: luminosità dell’immagine",
         "setting.hdr_paper_white.about": "La luminosità di radar, testi e menu, separata dall’immagine.",
         "setting.hdr_paper_white.label": "HDR: luminosità dell’interfaccia",
-        "setting.hdr_peak_brightness.about": "Il massimo che il tuo schermo raggiunge. Usa il valore del produttore, in nit.",
+        "setting.hdr_peak_brightness.about": "Il massimo che il tuo schermo raggiunge, in nit. Il valore lo dà il produttore. Da predefinito, il gioco segue ciò che Windows dice del tuo schermo.",
         "setting.hdr_peak_brightness.label": "HDR: luminosità massima",
         "setting.hud_placement.label": "Posizione dell'HUD",
         "setting.hud_scale.about": "Su uno schermo ultrawide: la dimensione dell’interfaccia, almeno l’80%. Con l’interfaccia al centro, quella della minimappa.",

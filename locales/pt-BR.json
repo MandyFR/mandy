@@ -816,7 +816,7 @@
         "setting.hdr_brightness.label": "HDR: brilho da imagem",
         "setting.hdr_paper_white.about": "O brilho do radar, dos textos e dos menus, separado da imagem.",
         "setting.hdr_paper_white.label": "HDR: brilho da interface",
-        "setting.hdr_peak_brightness.about": "O máximo que a sua tela alcança. Use o valor do fabricante, em nits.",
+        "setting.hdr_peak_brightness.about": "O máximo que a sua tela alcança, em nits. O fabricante informa o valor. No padrão, o jogo segue o que o Windows diz da sua tela.",
         "setting.hdr_peak_brightness.label": "HDR: brilho máximo",
         "setting.hud_placement.label": "Posição do HUD",
         "setting.hud_scale.about": "Em uma tela ultrawide: o tamanho da interface, no mínimo 80%. Com a interface no meio, o do minimapa.",

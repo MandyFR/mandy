@@ -817,7 +817,7 @@
         "setting.hdr_brightness.label": "HDR: picture brightness",
         "setting.hdr_paper_white.about": "How bright the radar, the texts and the menus are, apart from the picture.",
         "setting.hdr_paper_white.label": "HDR: interface brightness",
-        "setting.hdr_peak_brightness.about": "The brightest your screen can go. Take the figure its maker gives, in nits.",
+        "setting.hdr_peak_brightness.about": "The brightest your screen can go, in nits. Its maker gives the figure. At its default, the game keeps to what Windows says of your screen.",
         "setting.hdr_peak_brightness.label": "HDR: peak brightness",
         "setting.hud_placement.label": "HUD placement",
         "setting.hud_scale.about": "On an ultrawide screen: the size of the interface, 80% at least. With the interface in the middle, the size of the minimap.",

@@ -819,7 +819,7 @@
         "setting.hdr_brightness.label": "HDR：畫面亮度",
         "setting.hdr_paper_white.about": "雷達、文字和選單的亮度，與畫面分開調節。",
         "setting.hdr_paper_white.label": "HDR：介面亮度",
-        "setting.hdr_peak_brightness.about": "螢幕能達到的最高亮度。按廠商給出的數值（尼特）選擇。",
+        "setting.hdr_peak_brightness.about": "螢幕能達到的最高亮度（尼特），以廠商給出的數值為準。保持預設時，遊戲依 Windows 提供的螢幕資訊處理。",
         "setting.hdr_peak_brightness.label": "HDR：峰值亮度",
         "setting.hud_placement.label": "HUD 位置",
         "setting.hud_scale.about": "超寬螢幕上：介面的大小，最小 80%。介面置中時，為小地圖的大小。",
