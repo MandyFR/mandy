@@ -8,6 +8,7 @@
   let {
     run,
     reachedPlaying,
+    vendor,
     onconsole,
     onexport,
     onreport,
@@ -19,6 +20,8 @@
     run: Extract<RunState, { kind: 'failed' }>
     /** The run got as far as playing: only then "after N min of play" is true. */
     reachedPlaying: boolean
+    /** The card's maker, for what to try when it was lost. */
+    vendor?: number | null
     onconsole: () => void
     onexport: () => void
     /** Opens the report on this crash; not there when there is nothing to report, or it was sent. */
@@ -53,7 +56,7 @@
 <Notice
   tone="error"
   title={t(refusedTitle ?? 'play.notice.crashed')}
-  body={crashBody(run, reachedPlaying)}
+  body={crashBody(run, reachedPlaying, vendor)}
   {actions}
   {ondismiss}
 />

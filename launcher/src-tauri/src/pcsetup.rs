@@ -359,6 +359,7 @@ fn check_gpu(facts: &Facts) -> Check {
             Status::Info,
             format!("{vram}. AMD Radeon support is experimental: the game can start, but we tune and test on NVIDIA. Your logs help us."),
         ),
+        0x8086 => Check::new("gpu", title, Status::Info, format!("{vram}. Intel Arc support is experimental: the game can start. Your logs help us.")),
         _ => Check::new("gpu", title, Status::Warn, format!("{vram}. Mandy is tuned and tested on NVIDIA only.")),
     };
     if facts.vendor == 0x1002 {
@@ -367,6 +368,15 @@ fn check_gpu(facts: &Facts) -> Check {
         let mut check = check;
         check.measured = Some(fact(
             "{gpu} · {gb} GB · AMD support is experimental: the game can start, and your logs help us",
+            [("gpu", facts.gpu.clone()), ("gb", gb)],
+        ));
+        return check;
+    }
+    if facts.vendor == 0x8086 {
+        let gb = format!("{:.0}", facts.vram_gb);
+        let mut check = check;
+        check.measured = Some(fact(
+            "{gpu} · {gb} GB · Intel Arc support is experimental: the game can start, and your logs help us",
             [("gpu", facts.gpu.clone()), ("gb", gb)],
         ));
         return check;
@@ -1696,6 +1706,18 @@ mod tests {
         // Serialized as the interface reads it: a template and its values.
         let json = serde_json::to_string(&fact("{gb} GB", [("gb", "8".into())])).unwrap();
         assert_eq!(json, r#"{"text":"{gb} GB","vars":{"gb":"8"}}"#);
+    }
+
+    /// A card of another maker is a note, never something to fix: its owner has no other.
+    #[test]
+    fn a_card_that_is_not_nvidias_is_no_problem_to_fix() {
+        let row = |vendor, gpu: &str| check_gpu(&Facts { vendor, gpu: gpu.into(), vram_gb: 12.0, ..Facts::default() });
+        assert_eq!(row(0x10de, "NVIDIA GeForce RTX 4070").status, Status::Ok);
+        for (vendor, gpu, says) in [(0x1002, "AMD Radeon RX 7800 XT", "AMD support"), (0x8086, "Intel(R) Arc(TM) B580 Graphics", "Intel Arc support")] {
+            let row = row(vendor, gpu);
+            assert!(row.status == Status::Info && row.expected.is_none(), "{row:?}");
+            assert!(row.measured.unwrap().text.contains(says), "{gpu}");
+        }
     }
 
     /// Off is said with where it is turned on, never as a fault of the PC; a card without it has no row.

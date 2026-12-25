@@ -1257,6 +1257,8 @@ struct RunReport {
     causes: Vec<String>,
     /// The mods the game said it loaded (`Mod <name> loaded (<path>).`).
     mods: Vec<String>,
+    /// The maker of the card, for what to try when it was lost.
+    vendor: Option<u32>,
 }
 
 impl RunReport {
@@ -1826,6 +1828,7 @@ impl Runner {
             error,
             causes: causes.unwrap_or_default(),
             mods,
+            vendor: output.taken.identity.as_ref().and_then(|now| now.card).map(|card| card.vendor),
         })
     }
 }
@@ -1897,7 +1900,17 @@ fn diagnose_exit(kind: Kind, report: &RunReport, root: &Path, data_dir: &Path) -
         tail.push('\n');
         tail.push_str(line);
     }
-    diagnose_exit_code(kind, report.exit.code(), &tail)
+    diagnose_exit_code(kind, report.exit.code(), &tail, report.vendor)
+}
+
+/// What to try after the card was lost, for its maker: what is said of one card is wrong for another.
+fn lost_card_advice(vendor: Option<u32>) -> &'static str {
+    match vendor {
+        Some(0x10de) => "Raise the NVIDIA shader memory in PC Setup (PLAY asks for it once). On an 8 GB card, use Series S and close browsers and overlays.",
+        Some(0x1002) => "Update the Radeon driver first. AMD cards are still being worked on: send a report if it keeps happening.",
+        Some(0x8086) => "Update the Intel Arc driver first. Arc cards are still being worked on: send a report if it keeps happening.",
+        _ => "Update the graphics driver first, and close browsers and overlays.",
+    }
 }
 
 /// The name in the game's line `Mod <name> loaded (<path>).`.
@@ -1933,7 +1946,7 @@ fn diagnose_panic(kind: Kind, code: Option<i32>, panic: &str) -> String {
     )
 }
 
-fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str) -> String {
+fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str, vendor: Option<u32>) -> String {
     let Some(raw) = code else {
         return format!("{} ended unexpectedly", kind.label());
     };
@@ -1955,7 +1968,7 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str) -> String
             }
         }
         0x887A_0005 | 0x887A_0006 => {
-            "GPU Driver Reset / Device Removed (0x887A0005): On NVIDIA, raise the NVIDIA shader heap in Prepare the PC (PLAY asks for it once). On 8 GB GPUs, use Series S and close browsers/overlays. On AMD Radeon, support is still experimental: update your driver, and send us your logs if it keeps happening.".into()
+            format!("GPU Driver Reset / Device Removed (0x887A0005): {}", lost_card_advice(vendor))
         }
         0xC000_0409 => {
             "Fail-fast stop (0xC0000409): the game ended itself on a fatal error. Common causes: out of VRAM or of virtual memory (pagefile), or the integrated GPU selected. Set leonida.exe to High Performance GPU in Windows Graphics Settings, use Series S, and ensure Windows Virtual Memory (pagefile) is System Managed.".into()
@@ -1975,7 +1988,7 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str) -> String
                 "Game Assertion / Breakpoint (0x80000003): Check data\\7952987A\\crashes.log for the +0x offset, or verify your game files.".into()
             }
         }
-        0xE06D_7363 => diagnose_cpp_exception(kind, crash_tail),
+        0xE06D_7363 => diagnose_cpp_exception(kind, crash_tail, vendor),
         NOT_RESPONDING => {
             "Windows closed the game because it had stopped responding (0xCFFFFFFF). Most often shaders were not ready yet: Compile only prepares them before you play.".into()
         }
@@ -1989,7 +2002,7 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str) -> String
 /// An unhandled C++ exception (0xE06D7363): thrown by the game or by a graphics
 /// component (driver, Streamline, frame generation). Mandy's crash line names
 /// what was thrown; it is shown, with a hint for the causes it points to.
-fn diagnose_cpp_exception(kind: Kind, crash_tail: &str) -> String {
+fn diagnose_cpp_exception(kind: Kind, crash_tail: &str, vendor: Option<u32>) -> String {
     let lower = crash_tail.to_ascii_lowercase();
     let thrown = crash_tail
         .lines()
@@ -2012,8 +2025,9 @@ fn diagnose_cpp_exception(kind: Kind, crash_tail: &str) -> String {
         message.push_str(&format!(" ({thrown})"));
     }
     message.push_str(". ");
+    let lost = format!("The GPU driver reset. {}", lost_card_advice(vendor));
     let hint = if lower.contains("887a0005") || lower.contains("887a0006") || lower.contains("887a0007") {
-        "The GPU driver reset: on NVIDIA, raise the NVIDIA shader heap in Prepare the PC; use Series S on 8 GB cards, and close browsers and overlays. On AMD Radeon, support is still experimental: update your driver, and send us your logs if it keeps happening."
+        lost.as_str()
     } else if lower.contains("8007000e") || lower.contains("bad_alloc") || lower.contains("out of memory") {
         "Windows ran out of memory: set your pagefile to System Managed and close other heavy apps."
     } else if lower.contains("sl.") || lower.contains("mfgunlocker") || lower.contains("nvngx") {
@@ -2140,9 +2154,25 @@ mod tests {
         assert_eq!(r(0x8000_0003, false), CrashReason::Other);
         assert_eq!(r(0xCFFF_FFFF, false), CrashReason::NotResponding);
         assert_eq!(serde_json::to_value(CrashReason::NotResponding).unwrap(), "not_responding");
-        let message = diagnose_exit_code(Kind::Play, Some(0xCFFF_FFFF_u32 as i32), "");
+        let message = diagnose_exit_code(Kind::Play, Some(0xCFFF_FFFF_u32 as i32), "", None);
         assert!(message.contains("0xCFFFFFFF") && message.contains("Compile only"), "{message}");
         assert_eq!(crash_reason(None, false), CrashReason::Other);
+    }
+
+    #[test]
+    fn a_lost_card_is_given_its_makers_advice() {
+        let lost = Some(0x887A_0005_u32 as i32);
+        let tail = "unhandled exception 0xe06d7363 at a.dll+0x1 (C++ 0x887a0005 thrown)";
+        for (vendor, wants) in [(0x10de, "NVIDIA shader memory"), (0x1002, "Radeon driver"), (0x8086, "Intel Arc driver"), (0x1414, "graphics driver")] {
+            for said in [
+                diagnose_exit_code(Kind::Play, lost, "", Some(vendor)),
+                diagnose_exit_code(Kind::Play, Some(0xE06D_7363_u32 as i32), tail, Some(vendor)),
+            ] {
+                assert!(said.contains(wants), "{said}");
+                assert_eq!(said.contains("NVIDIA"), vendor == 0x10de, "{said}");
+                assert_eq!(said.contains("AMD") || said.contains("Radeon"), vendor == 0x1002, "{said}");
+            }
+        }
     }
 
     #[test]
@@ -2164,7 +2194,7 @@ mod tests {
     fn a_fail_fast_is_told_as_one_with_its_common_causes_as_hints() {
         let code = Some(0xC000_0409_u32 as i32);
         assert_eq!(serde_json::to_value(crash_reason(code, false)).unwrap(), "fail_fast");
-        let message = diagnose_exit_code(Kind::Play, code, "");
+        let message = diagnose_exit_code(Kind::Play, code, "", None);
         assert!(message.contains("0xC0000409"), "{message}");
         assert!(!message.starts_with("Out of"), "{message}");
         assert!(message.contains("Common causes"), "{message}");
@@ -2342,17 +2372,17 @@ mod tests {
     #[test]
     fn cpp_exceptions_show_what_was_thrown() {
         let tail = "unhandled exception 0xe06d7363 at KERNELBASE.dll+0xc569a (C++ .J = 0x887e0003 thrown)\ntitle said: D3D12 XDXR Error:";
-        let message = diagnose_exit_code(Kind::Play, Some(0xE06D_7363_u32 as i32), tail);
+        let message = diagnose_exit_code(Kind::Play, Some(0xE06D_7363_u32 as i32), tail, None);
         assert!(message.contains("0xE06D7363"), "{message}");
         assert!(message.contains("D3D12 XDXR Error:"), "{message}");
-        let message = diagnose_exit_code(Kind::Play, Some(0xE06D_7363_u32 as i32), "");
+        let message = diagnose_exit_code(Kind::Play, Some(0xE06D_7363_u32 as i32), "", None);
         assert!(message.contains("Update your GPU driver"), "{message}");
         assert!(!message.contains("exit code"), "{message}");
     }
 
     #[test]
     fn shader_prepare_crashes_get_their_own_advice() {
-        let message = diagnose_exit_code(Kind::Shaders, Some(0xC000_0005_u32 as i32), "");
+        let message = diagnose_exit_code(Kind::Shaders, Some(0xC000_0005_u32 as i32), "", None);
         assert!(message.contains("Prepare Shaders again"), "{message}");
         assert!(!message.contains("MFG"), "{message}");
     }
@@ -2896,7 +2926,7 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         let exit = std::os::windows::process::ExitStatusExt::from_raw(code);
         #[cfg(unix)]
         let exit = std::os::unix::process::ExitStatusExt::from_raw((code as i32) << 8);
-        RunReport { exit, unknown_prepare: false, compatibility_mode: false, panic: None, panic_said: None, fault: Vec::new(), removed: None, frames: Vec::new(), error: None, causes: Vec::new(), mods: Vec::new() }
+        RunReport { exit, unknown_prepare: false, compatibility_mode: false, panic: None, panic_said: None, fault: Vec::new(), removed: None, frames: Vec::new(), error: None, causes: Vec::new(), mods: Vec::new(), vendor: None }
     }
 
     /// What the game gave up with is what the player is told, on the exit codes it gives up with, whole and with its
@@ -4286,6 +4316,7 @@ mod run_end_and_precompile_lines {
             error: None,
             causes: Vec::new(),
             mods: Vec::new(),
+            vendor: None,
         })
     }
 

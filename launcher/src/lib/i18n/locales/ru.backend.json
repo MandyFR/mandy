@@ -78,5 +78,6 @@
   "This drive does not exist.": "Такого диска нет.",
   "This is a file, not a folder.": "Это файл, а не папка.",
   "Off. It is turned on in the PC's BIOS, often with “Above 4G Decoding”: the game then reaches all of the card's memory at once, which is faster.": "Выключено. Включается в BIOS компьютера, часто вместе с «Above 4G Decoding»: тогда игра обращается сразу ко всей памяти видеокарты, а это быстрее.",
-  "On, but this Windows is too old for the game to use it: it takes Windows 11 24H2 or later.": "Включено, но эта Windows слишком старая, чтобы игра этим пользовалась: нужна Windows 11 24H2 или новее."
+  "On, but this Windows is too old for the game to use it: it takes Windows 11 24H2 or later.": "Включено, но эта Windows слишком старая, чтобы игра этим пользовалась: нужна Windows 11 24H2 или новее.",
+  "{gpu} · {gb} GB · Intel Arc support is experimental: the game can start, and your logs help us": "{gpu} · {gb} ГБ · поддержка Intel Arc экспериментальная: игра может запуститься, а ваши журналы нам помогут"
 }

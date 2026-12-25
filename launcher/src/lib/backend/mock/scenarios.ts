@@ -473,6 +473,12 @@ const desktop12: Hardware = {
   vendor: 0x10de,
   vramBytes: 12282 * 1024 ** 2,
 }
+const arc12: Hardware = {
+  ...hardware,
+  gpu: 'Intel(R) Arc(TM) B580 Graphics',
+  vendor: 0x8086,
+  vramBytes: 12 * 1024 ** 3,
+}
 const performance8: Values = { upscaler: 'dlss', upscaler_mode: 'balanced', texture_detail: '1 level down' }
 const balanced12: Values = { upscaler: 'dlss', upscaler_mode: 'quality' }
 
@@ -583,7 +589,7 @@ export const scenarios: Record<ScenarioName, Scenario> = {
   stopping: scenario({ startOnLoad: true, stopDelayMs: 5000 }),
   failed: scenario(crashed),
   // The card gave up: why, and the driver's own compiler at fault.
-  'card-hung': scenario(endedWith({ removed: 'DXGI_ERROR_DEVICE_HUNG (0x887A0006)' })),
+  'card-hung': scenario({ ...endedWith({ removed: 'DXGI_ERROR_DEVICE_HUNG (0x887A0006)' }), hardware: arc12 }),
   'card-compiler': scenario(endedWith({ reason: 'access_violation', nvidiaCompiler: true })),
   'card-refused': scenario(refusedCard),
   'files-missing': scenario({
