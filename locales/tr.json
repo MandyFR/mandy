@@ -886,6 +886,8 @@
         "setting.heat_haze.about": "Uzakta ve sıcak zeminin üstünde ısıyla titreyen hava.",
         "setting.full_reflections.label": "Tam ayrıntılı yansımalar",
         "setting.full_reflections.about": "Su, cam ve ıslak zeminde her kalitede daha ince yansımalar. Kare hızını düşürür.",
+        "setting.reflection_sparkles.about": "DLSS ile parlak zeminlerdeki yansımalarda yanıp sönen beyaz noktaların çoğunu kaldırır. Biraz kare hızı ve ekran kartı belleği harcar.",
+        "setting.reflection_sparkles.label": "Daha sakin yansımalar",
         "setting.sharp_at_speed.label": "Yüksek hızda net dokular",
         "setting.sharp_at_speed.about": "Hızlı sürerken oyun daha kaba dokular yükler. Otomatik: kartta yer varsa daha ince. Her zaman: sürekli. Kart belleği kullanır.",
         "setting.nvapi_cvv.about": "Windows’un sunmadığı yerlerde (RTX 20 veya 24H2 öncesi Windows) işlemcinin doğrudan kart belleğine yazmasını sağlar. Diğerlerinde bir şey değiştirmez. Resizable BAR gerekir.",

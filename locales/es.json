@@ -887,6 +887,8 @@
         "setting.heat_haze.about": "El aire que tiembla con el calor, a lo lejos y sobre el suelo caliente.",
         "setting.full_reflections.label": "Reflejos con todo el detalle",
         "setting.full_reflections.about": "Reflejos más finos en el agua, los cristales y el suelo mojado, con cualquier calidad. Cuesta fotogramas.",
+        "setting.reflection_sparkles.about": "Con DLSS, quita la mayoría de los puntos blancos que parpadean en los reflejos de los suelos brillantes. Cuesta algo de fotogramas y de memoria de vídeo.",
+        "setting.reflection_sparkles.label": "Reflejos más estables",
         "setting.sharp_at_speed.label": "Texturas nítidas a gran velocidad",
         "setting.sharp_at_speed.about": "Al conducir rápido, el juego carga texturas menos finas. Auto: más finas si la tarjeta tiene sitio. Siempre: todo el tiempo. Ocupa memoria de la tarjeta.",
         "setting.nvapi_cvv.about": "Permite al procesador escribir directamente en la memoria de la tarjeta donde Windows no lo ofrece (RTX 20 o Windows anterior a 24H2). En el resto no cambia nada. Necesita Resizable BAR.",

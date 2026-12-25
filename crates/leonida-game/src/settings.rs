@@ -173,6 +173,9 @@ pub enum Target {
     /// The ray-traced reflections on the full grid at every quality level, as the title's Ultra has them
     /// (`apps/leonida` `gi_levels.rs`): 0 the level's own, 1 the full grid. Applied once, before the title runs.
     FullReflections,
+    /// The points that flash in reflections bounded by what the pixel had before, ahead of DLSS
+    /// (`leonida_gpu::ask_reflection_sparkles`): 0 as they come, 1 bounded.
+    ReflectionSparkles,
     /// The title's depth of field (`leonida_shader::emit::postfx`): 0 left out, 1 kept. Applied once, before
     /// the first translation.
     DepthOfField,
@@ -257,7 +260,7 @@ impl Target {
             Target::FirstPerson => Some("off"),
             Target::FirstPersonFov => Some("the game's own"),
             Target::NoVignette | Target::EffectVignettes | Target::NoLetterbox => Some("off"),
-            Target::FullReflections => Some("off"),
+            Target::FullReflections | Target::ReflectionSparkles => Some("off"),
             Target::DepthOfField | Target::HeatHaze => Some("on"),
             Target::PerfAlerts | Target::SharpAtSpeed => Some("off"),
             Target::CrowdDensity | Target::TrafficDensity => Some("100%"),
@@ -304,6 +307,7 @@ impl Target {
             | Target::EffectVignettes
             | Target::NoLetterbox
             | Target::FullReflections
+            | Target::ReflectionSparkles
             | Target::DepthOfField
             | Target::HeatHaze
             | Target::CrowdDensity
@@ -1368,6 +1372,17 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Start("the game's table of quality levels is changed once, before it runs"),
         env: Some("LEONIDA_FULL_REFLECTIONS"),
+    },
+    Setting {
+        key: "reflection_sparkles",
+        page: Page::Picture,
+        label: "Calmer reflections",
+        // `leonida_gpu` `firefly/temporal.rs`.
+        about: "Takes away most of the white points that flash in reflections on shiny floors with DLSS, which keeps them where the game's own upscaler does not. Costs a little frame rate and 15 to 50 MB of the card's memory. Live.",
+        target: Target::ReflectionSparkles,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LEONIDA_UPSCALER_SPIKE_CLAMP"),
     },
     Setting {
         key: "depth_of_field",

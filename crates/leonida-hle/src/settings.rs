@@ -519,6 +519,8 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         // One of the option's own values, by its text or its number.
         Target::PerfAlerts | Target::SharpAtSpeed => parse(s, text.trim()).flatten().map(|i| s.choices[i].value),
         Target::TextureSharpness => leonida_gpu::parse_texture_sharpness(&text).map(f64::from),
+        // (A ratio is on, `leonida_gpu` `firefly/temporal.rs`.)
+        Target::ReflectionSparkles => leonida_gpu::reflection_sparkles_variable(&text).map(|on| f64::from(u8::from(on))),
         Target::HdrPaperWhite => leonida_gpu::hdr::parse_paper_white(&text).map(f64::from),
         Target::FrameWarpReach => leonida_gpu::framewarp::parse_reach(&text).map(f64::from),
         Target::Hdr
@@ -664,6 +666,7 @@ fn ours(target: Target, value: Option<f64>) {
         | Target::DepthOfField
         | Target::HeatHaze
         | Target::SharpAtSpeed => {}
+        Target::ReflectionSparkles => leonida_gpu::ask_reflection_sparkles(value.map(|v| v != 0.0)),
         Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
         Target::PerfAlerts => {
@@ -779,6 +782,7 @@ fn ours_status(target: Target) -> String {
         | Target::FullReflections
         | Target::DepthOfField
         | Target::HeatHaze
+        | Target::ReflectionSparkles
         | Target::SharpAtSpeed
         | Target::TextureSharpness
         | Target::Anisotropic16
@@ -1626,6 +1630,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::EffectVignettes
             | Target::NoLetterbox
             | Target::FullReflections
+            | Target::ReflectionSparkles
             | Target::DepthOfField
             | Target::HeatHaze
             | Target::CrowdDensity
@@ -1701,6 +1706,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::EffectVignettes
             | Target::NoLetterbox
             | Target::FullReflections
+            | Target::ReflectionSparkles
             | Target::DepthOfField
             | Target::HeatHaze
             | Target::CrowdDensity

@@ -85,6 +85,9 @@ pub mod dlssfg;
 pub mod dlssnr;
 /// Lone over-bright pixels clamped out of the upscaler's colour, off by default.
 mod firefly;
+pub use firefly::temporal::{
+    ask as ask_reflection_sparkles, by_default as reflection_sparkles_by_default, variable as reflection_sparkles_variable,
+};
 /// NVIDIA Reflex 2 Frame Warp, experimental, off by default.
 pub mod framewarp;
 pub mod rr;

@@ -147,7 +147,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                 "look.section.light",
                 &[
                     "directional_shadow_quality", "local_shadow_quality", "lighting_quality", "global_illumination_quality",
-                    "reflection_quality", "full_reflections",
+                    "reflection_quality", "full_reflections", "reflection_sparkles",
                 ],
             ),
             ("look.section.water", &["water_quality", "volumetrics_quality"]),
@@ -1394,7 +1394,7 @@ const NEEDS: &[(&str, &str)] = &[
 ];
 
 /// The rows that count with DLSS alone.
-const OF_DLSS: [&str; 3] = ["+dlss_preset", "dlss_rr", "neural_rendering"];
+const OF_DLSS: [&str; 4] = ["+dlss_preset", "dlss_rr", "neural_rendering", "reflection_sparkles"];
 
 /// Whether a row is off; false where what it has is not known.
 fn is_off(s: &State, item: Item) -> bool {
@@ -1894,7 +1894,7 @@ mod tests {
         "motion_blur_scale", "hud_placement", "hud_scale", "depth_of_field", "heat_haze", "crowd_density", "traffic_density", "perf_alerts", "+steadier_sound", "+skip_intro", "+dlss_preset", "+rr_preset",
         "hdr", "hdr_brightness", "hdr_peak_brightness", "hdr_black_level", "hdr_paper_white",
         "neural_scale", "neural_local_tone", "neural_auto_mask", "frame_warp_reach",
-        "full_reflections", "effect_vignettes",
+        "full_reflections", "reflection_sparkles", "effect_vignettes",
     ];
 
     /// The key a row had in the layout's notation.

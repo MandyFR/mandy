@@ -2518,10 +2518,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             crate::firefly::record(list, state, colour, render)
         });
         let color = clamped.as_ref().map_or(color, ID3D12Resource::as_raw);
-        // With `LEONIDA_UPSCALER_SPIKE_CLAMP`, the colour's spikes over its
-        // own reprojected history bounded into a texture of ours, given in
-        // its place (after the spatial clamp, where that is on too).
-        let spiked = crate::firefly::temporal::settings().and_then(|_| {
+        // With `reflection_sparkles` (`LEONIDA_UPSCALER_SPIKE_CLAMP`), the
+        // colour's spikes over its own reprojected history bounded into a
+        // texture of ours, given in its place (after the spatial clamp, where
+        // that is on too). Off, it gives back what it had made.
+        let spiked = crate::firefly::temporal::now().and_then(|_| {
             // SAFETY: host textures alive while the title's resources are,
             // through this call (the colour, or the spatial clamp's, which
             // `clamped` holds).
