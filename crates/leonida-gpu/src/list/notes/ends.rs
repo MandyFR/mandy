@@ -48,7 +48,6 @@ struct End {
     object: usize,
     end: unsafe fn(This),
     place: Place,
-    kind: usize,
     since: Instant,
     /// A thread ends it now.
     ending: bool,
@@ -94,9 +93,46 @@ pub(crate) unsafe fn puts_off(object: This, kind: usize, end: unsafe fn(This), p
     keeps(object, kind, end, place)
 }
 
+/// Who lets go of objects while lists are noted, of what kind, and whether one that could be kept: how often since the last
+/// line.
+static BY: Mutex<Vec<((String, usize, bool), u64)>> = Mutex::new(Vec::new());
+
+/// This thread lets go of an object of `kind`, which can be `kept` or has to be waited for.
+fn let_go_here(kind: usize, kept: bool) {
+    let by = match () {
+        () if super::HERE.get().list != 0 => "the thread that notes the lists".to_owned(),
+        () if crate::phaseorder::here().is_some() => "a thread in another phase".to_owned(),
+        () => {
+            // SAFETY: a plain query.
+            let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+            let name = crate::stall::name_of(thread);
+            if name.is_empty() { format!("thread {thread}") } else { format!("\"{name}\"") }
+        }
+    };
+    let mut all = BY.lock().unwrap_or_else(|e| e.into_inner());
+    let it = (by, kind, kept);
+    match all.iter_mut().find(|(this, _)| *this == it) {
+        Some((_, n)) => *n += 1,
+        None => all.push((it, 1)),
+    }
+}
+
+/// [`BY`] for the log's line, a frame of `frames`, the most first.
+pub(super) fn by(frames: f64) -> String {
+    let mut all = std::mem::take(&mut *BY.lock().unwrap_or_else(|e| e.into_inner()));
+    all.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
+    let of = all.iter().take(8).map(|((who, kind, kept), n)| {
+        let kind = crate::object::KINDS.get(*kind).unwrap_or(&"?");
+        format!("{:.2} {kind}{} by {who}", *n as f64 / frames, if *kept { "" } else { " (cannot be kept)" })
+    });
+    let said = of.collect::<Vec<_>>().join(", ");
+    if said.is_empty() { "none".to_owned() } else { said }
+}
+
 #[cold]
 fn keeps(object: This, kind: usize, end: unsafe fn(This), place: impl FnOnce() -> Option<Place>) -> bool {
     let place = (LATER.on() && KEPT.load(Ordering::Relaxed) < MOST).then(place).flatten();
+    let_go_here(kind, place.is_some());
     let Some(place) = place else {
         super::end_waits();
         return false;
@@ -110,7 +146,7 @@ fn keeps(object: This, kind: usize, end: unsafe fn(This), place: impl FnOnce() -
         let mut ends = ends();
         ends.last += 1;
         let number = ends.last;
-        ends.kept.push(End { number, after, object: object as usize, end, place, kind, since: Instant::now(), ending: false });
+        ends.kept.push(End { number, after, object: object as usize, end, place, since: Instant::now(), ending: false });
         KEPT.store(ends.kept.len(), Ordering::SeqCst);
         number
     };
@@ -130,11 +166,11 @@ pub(super) fn look() {
 
 fn end_those(which: impl Fn(&End) -> bool) {
     loop {
-        let (number, object, end, kind, since) = {
+        let (number, object, end, since) = {
             let mut ends = ends();
             let Some(next) = ends.kept.iter_mut().find(|end| which(end) && end.ready()) else { return };
             next.ending = true;
-            (next.number, next.object, next.end, next.kind, next.since)
+            (next.number, next.object, next.end, next.since)
         };
         // SAFETY: as `puts_off` was told: once, as only this thread found it not ending; and no lock is held.
         unsafe { end(object as This) };
@@ -146,7 +182,6 @@ fn end_those(which: impl Fn(&End) -> bool) {
         OVER.notify_all();
         add(N::Later, 1);
         add(N::LaterNs, since.elapsed().as_nanos() as u64);
-        super::later_of(kind);
     }
 }
 

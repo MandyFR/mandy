@@ -712,13 +712,6 @@ enum N {
 const COUNTS: usize = N::LaterNs as usize + 1;
 static COUNTED: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
-/// [`N::Later`] by the object's kind.
-static LATER_OF: [AtomicU64; crate::object::KINDS.len()] = [const { AtomicU64::new(0) }; crate::object::KINDS.len()];
-
-fn later_of(kind: usize) {
-    LATER_OF[kind].fetch_add(1, Ordering::Relaxed);
-}
-
 #[inline]
 fn add(n: N, by: u64) {
     COUNTED[n as usize].fetch_add(by, Ordering::Relaxed);
@@ -748,17 +741,11 @@ pub(crate) fn line(frames: f64) {
         let at = n as usize;
         format!("{:.2} times, {:.3} ms (longest {:.2})", c[at] as f64 / frames, c[at + 1] as f64 / 1e6 / frames, c[at + 2] as f64 / 1e6)
     };
-    let kinds: Vec<String> = std::iter::zip(crate::object::KINDS, &LATER_OF)
-        .map(|(name, n)| (name, n.swap(0, Ordering::Relaxed)))
-        .filter(|&(_, n)| n != 0)
-        .map(|(name, n)| format!("{name} {n}"))
-        .collect();
-    let kinds = if kinds.is_empty() { "none".to_owned() } else { kinds.join(", ") };
     tracing::info!(
         "lists noted (LEONIDA_LISTS_NOTED), per frame over {frames:.0} frames: {:.1} lists with {:.0} draws and dispatches; the \
          title's thread {:.2} ms in their phases, the carriers {:.2} ms at their calls; waited for them: submissions {} \
          ({:.2} with the lists ahead of them sent first), objects let go {}, their place used again {}, other calls on the lists {}; {:.2} objects ended behind the calls, kept \
-         {:.2} ms each ({kinds})",
+         {:.2} ms each; let go: {}",
         each(N::Lists),
         each(N::Works),
         ms(N::PhaseNs) / frames,
@@ -770,6 +757,7 @@ pub(crate) fn line(frames: f64) {
         wait(N::Settled),
         each(N::Later),
         ms(N::LaterNs) / (c[N::Later as usize] as f64).max(1.0),
+        ends::by(frames),
     );
 }
 
