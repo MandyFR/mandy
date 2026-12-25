@@ -170,7 +170,7 @@ fn take_away(place: Place) {
         copy::let_go(place);
     }
     if place == Place::Middle {
-        painting::told::close(apart());
+        painting::told::close();
     }
 }
 
@@ -467,7 +467,7 @@ fn picture(
             let start = std::time::Instant::now();
             let (sheet, ack) = paint(output.0, output.1)?;
             let pixels = sheet.fits(output).then(|| sheet.whole(output.0, output.1))?;
-            painting::told::painted(start.elapsed(), pixels.len() as u64 * 4, output);
+            painting::told::painted(false, start.elapsed(), pixels.len() as u64 * 4, output);
             (output.0, output.1, Arc::new(pixels), Some(ack))
         }
     };
@@ -929,6 +929,10 @@ mod copy {
         place: Place,
     ) -> Option<(Keep, Option<super::PresentAck>)> {
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
+        // (Hidden since the caller looked, and its buffers let go: nothing would let go of new ones.)
+        if !SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
         let sq = squeeze_of(width, height);
         if place == Place::Mods {
             leonida_menu::overlay::set_squeeze(sq);
@@ -940,8 +944,7 @@ mod copy {
         let d = drawn.get_or_insert_with(|| Drawn {
             output, number: 0, filled: None, card: OnCard::default(), spare: None, presents: 0, ack: None,
         });
-        let apart = super::apart();
-        let new = if apart && place == Place::Middle {
+        let new = if place == Place::Middle && painting::here() {
             painting::newest(d.number, output).map(|made| (made.number, made.filled, Some(made.ack)))
         } else {
             let by = (sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
@@ -975,7 +978,7 @@ mod copy {
             return Some((keep, d.ack.clone()));
         }
         let bytes = filled.bytes();
-        if apart && bytes >= LEAST {
+        if super::apart() && bytes >= LEAST {
             d.card.settle();
             if d.card.there().is_some() {
                 filled.upload = None;

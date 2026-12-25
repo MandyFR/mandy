@@ -45,13 +45,16 @@ pub(super) enum OnCard {
 }
 
 /// Says that the list it was made for has run, as it goes: what keeps it lets it go
-/// then.
-struct Landing(Option<Arc<AtomicBool>>);
+/// then. One whose list was never run (`never`) goes without a word.
+struct Landing {
+    landed: Arc<AtomicBool>,
+    never: bool,
+}
 
 impl Drop for Landing {
     fn drop(&mut self) {
-        if let Some(landed) = self.0.take() {
-            landed.store(true, Ordering::Release);
+        if !self.never {
+            self.landed.store(true, Ordering::Release);
         }
     }
 }
@@ -78,7 +81,7 @@ impl Keep {
     /// The list was never run: nothing it was to copy is there.
     pub(crate) fn never_ran(&mut self) {
         for landing in &mut self.landing {
-            landing.0 = None;
+            landing.never = true;
         }
     }
 }
@@ -134,7 +137,7 @@ impl OnCard {
         let landed = Arc::new(AtomicBool::new(false));
         keep.buffers.push(upload.clone());
         keep.card.push(Arc::clone(&buffer));
-        keep.landing.push(Landing(Some(Arc::clone(&landed))));
+        keep.landing.push(Landing { landed: Arc::clone(&landed), never: false });
         *self = OnCard::Sent(buffer, landed);
     }
 }

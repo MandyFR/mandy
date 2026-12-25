@@ -1096,6 +1096,8 @@ pub(super) fn enough_of(mb: u64) -> u64 {
 pub(super) fn least_mb(key: &str) -> u64 {
     match key {
         "stream_budget" => enough_of(stream_budget_by_itself()),
+        // (A card of 8 GB for the tests, whatever PC they run on.)
+        "card_budget" if cfg!(test) => 8192 / 2,
         "card_budget" => super::recommend::hardware().vram_mb / 2,
         _ => 0,
     }

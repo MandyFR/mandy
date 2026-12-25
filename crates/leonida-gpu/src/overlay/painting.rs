@@ -14,7 +14,7 @@
 //!   refused by who takes the word (its stamp).
 //! - None is shown that was asked for before the menu was hidden.
 
-use std::sync::{Condvar, Mutex, MutexGuard, Once};
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
 use super::copy::Filled;
@@ -94,16 +94,23 @@ pub(super) fn newest(drawn: u64, output: Output) -> Option<Made> {
     let mut desk = desk();
     let made = desk.newest(drawn, wanted, output);
     if desk.next.is_some() {
-        static START: Once = Once::new();
-        START.call_once(|| {
-            let started = std::thread::Builder::new().name("leonida-menu-painter".into()).spawn(work);
-            if let Err(e) = started {
-                tracing::warn!("overlay: no thread to paint the menu ({e})");
-            }
-        });
         WORK.notify_one();
     }
     made
+}
+
+/// Whether the menu is painted here: asked for ([`apart`]), and the thread is there, started by the first who asks.
+/// Without one the thread that presents paints it, as before: a menu that takes the mouse is always seen.
+pub(super) fn here() -> bool {
+    static STARTED: OnceLock<bool> = OnceLock::new();
+    apart()
+        && *STARTED.get_or_init(|| {
+            std::thread::Builder::new()
+                .name("leonida-menu-painter".into())
+                .spawn(work)
+                .inspect_err(|e| tracing::warn!("overlay: no thread to paint the menu, the one that presents does ({e})"))
+                .is_ok()
+        })
 }
 
 /// The menu is hidden: what was painted, or is being, is not shown, up to the one numbered `last`.
@@ -135,7 +142,7 @@ fn paint(ask: Ask) -> Option<Made> {
     let (sheet, ack) = (ask.paint)(width, height)?;
     let drawing = Drawing::of(sheet, (width, height), (squeeze.0 as f32 / 4096.0, squeeze.1 as f32 / 4096.0))?;
     let filled = copy::fill(host, windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(format), &drawing)?;
-    told::painted(start.elapsed(), filled.bytes(), (width, height));
+    told::painted(true, start.elapsed(), filled.bytes(), (width, height));
     Some(Made { number: ask.number, output: ask.output, filled, ack })
 }
 
@@ -146,6 +153,8 @@ pub(super) mod told {
 
     #[derive(Clone, Copy, Debug, Default, PartialEq)]
     struct Told {
+        /// By the thread for it.
+        apart: bool,
         paintings: u32,
         time: Duration,
         most: Duration,
@@ -162,8 +171,9 @@ pub(super) mod told {
         f(TOLD.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default());
     }
 
-    pub(in crate::overlay) fn painted(took: Duration, bytes: u64, output: (u32, u32)) {
+    pub(in crate::overlay) fn painted(apart: bool, took: Duration, bytes: u64, output: (u32, u32)) {
         note(|t| {
+            t.apart = apart;
             t.paintings += 1;
             t.time += took;
             t.most = t.most.max(took);
@@ -181,22 +191,22 @@ pub(super) mod told {
         });
     }
 
-    fn line(t: &Told, apart: bool) -> String {
+    fn line(t: &Told) -> String {
         let mb = |bytes: u64| bytes as f64 / (1u64 << 20) as f64;
         let ms = |time: Duration| time.as_secs_f64() * 1e3;
         format!(
             "the menu over {}x{}: painted {} times by {}, {:.1} ms each ({:.1} at most), {:.1} MB each; \
              read {} times from the PC's memory ({:.0} MB over the bus) and {} times from the card's",
-            t.output.0, t.output.1, t.paintings, if apart { "a thread of its own" } else { "the thread that presents" },
+            t.output.0, t.output.1, t.paintings, if t.apart { "a thread of its own" } else { "the thread that presents" },
             ms(t.time) / f64::from(t.paintings.max(1)), ms(t.most), mb(t.bytes) / f64::from(t.paintings.max(1)),
             t.pc.0, mb(t.pc.1), t.card.0,
         )
     }
 
     /// Says it in the log, and starts anew.
-    pub(in crate::overlay) fn close(apart: bool) {
+    pub(in crate::overlay) fn close() {
         if let Some(t) = TOLD.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            tracing::info!("{}", line(&t, apart));
+            tracing::info!("{}", line(&t));
         }
     }
 
@@ -208,14 +218,14 @@ pub(super) mod told {
         fn the_line_says_what_crossed_the_bus() {
             let ms = Duration::from_millis;
             let t = Told {
-                paintings: 4, time: ms(48), most: ms(20), bytes: 48 << 20, pc: (8, 96 << 20), card: (120, 1440 << 20), output: (3840, 2160),
+                apart: true, paintings: 4, time: ms(48), most: ms(20), bytes: 48 << 20, pc: (8, 96 << 20), card: (120, 1440 << 20), output: (3840, 2160),
             };
             assert_eq!(
-                line(&t, true),
+                line(&t),
                 "the menu over 3840x2160: painted 4 times by a thread of its own, 12.0 ms each (20.0 at most), 12.0 MB each; \
                  read 8 times from the PC's memory (96 MB over the bus) and 120 times from the card's"
             );
-            assert!(line(&Told::default(), false).contains("painted 0 times by the thread that presents, 0.0 ms each"));
+            assert!(line(&Told::default()).contains("painted 0 times by the thread that presents, 0.0 ms each"));
         }
     }
 }
