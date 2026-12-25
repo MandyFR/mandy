@@ -12,7 +12,6 @@ use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 static STAGE_ADDRESS: AtomicUsize = AtomicUsize::new(0);
 static RECREATE_UI: AtomicU8 = AtomicU8::new(0);
 static TITLE_BASE: AtomicUsize = AtomicUsize::new(0);
-static RESET_REQUEST: AtomicUsize = AtomicUsize::new(0);
 static OUTPUT: AtomicU64 = AtomicU64::new(0);
 
 pub fn stage_address() -> Option<usize> {
@@ -29,10 +28,9 @@ pub fn pool_address() -> Option<usize> {
 }
 
 /// Called only after both frame hooks are installed.
-pub fn configure_live(base: usize, request: usize, output: (u32, u32)) {
+pub fn configure_live(base: usize, output: (u32, u32)) {
     OUTPUT.store(u64::from(output.0) | u64::from(output.1) << 32, Ordering::Relaxed);
-    TITLE_BASE.store(base, Ordering::Relaxed);
-    RESET_REQUEST.store(request, Ordering::Release);
+    TITLE_BASE.store(base, Ordering::Release);
     if let Some((stage, _)) = requested_stage() {
         leonida_hle::modules::d3d12x::enable_live(stage);
     }
@@ -48,17 +46,16 @@ fn requested_stage() -> Option<((u32, u32), (u32, u32))> {
 /// Request the reset only from the render thread, before its first test at
 /// frame end, just like a change of upscaler.
 pub fn frame_begins() {
-    let request = RESET_REQUEST.load(Ordering::Acquire);
+    if TITLE_BASE.load(Ordering::Acquire) == 0 { return; }
     let Some(address) = stage_address() else { return };
     let Some((stage, _)) = requested_stage() else { return };
-    if request == 0 { return; }
     let desired = u64::from(stage.0) | u64::from(stage.1) << 32;
-    // SAFETY: the aligned atomic storage and the game's reset byte remain
-    // allocated for the process lifetime.
-    unsafe {
-        if (*(address as *const AtomicU64)).load(Ordering::Acquire) != desired {
-            (request as *mut u8).write_volatile(1);
-        }
+    // SAFETY: the aligned atomic storage remains allocated for the process
+    // lifetime.
+    let current = unsafe { (*(address as *const AtomicU64)).load(Ordering::Acquire) };
+    if current != desired {
+        // (Not while the title starts or loads: then at a later frame.)
+        leonida_hle::dlss::raise_reset();
     }
 }
 

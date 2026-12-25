@@ -263,7 +263,7 @@ pub fn run(
         && let Some(&output) = leonida_core::NATIVE_OUTPUT.get()
         && crate::hooks::frame_reset_for_hud(image.base(), &mode)
     {
-        crate::hud_virtual::configure_live(image.base(), image.base() + mode.reset_request, output);
+        crate::hud_virtual::configure_live(image.base(), output);
     }
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());

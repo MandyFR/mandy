@@ -191,6 +191,15 @@ impl PhoneExposure {
     }
 }
 
+/// The object the title's state machine calls [`Hooks::ingame_tick`] with: the state it is in and the one it goes to,
+/// an `i16` each. The machine compares the two after every call, and a call that ends the session has written the second.
+pub struct GameState;
+
+impl GameState {
+    pub const NOW: usize = 0x10;
+    pub const NEXT: usize = 0x12;
+}
+
 /// The far corners of the view from which the title finds the area it keeps objects in full detail in
 /// (`apps/leonida` `near_detail.rs`).
 #[derive(Debug, Clone, Copy)]

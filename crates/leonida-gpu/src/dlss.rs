@@ -39,6 +39,8 @@
 //! builds the next frame, which is then recorded with pointers the reset
 //! freed (the cascade shadows' shader instance, for one). Raised on the
 //! render thread at its frame's begin, the request is there at the first test.
+//! And only while the title's game ticks ([`raise_reset`], `crate::playing`):
+//! a change made before, as it starts or loads, waits for that.
 //!
 //! NGX is called by function pointer from the driver's core library
 //! (`_nvngx.dll`), not linked: nothing of NVIDIA's is part of this program.
@@ -481,6 +483,11 @@ pub fn render_frame_begins() {
     let asked = asked_for();
     // (What was asked of the textures for another choice, or for one taken back.)
     crate::roomfirst::ask::frame((asked != taken).then_some(asked));
+    // (Nor is the card's room looked at before: the world is not on it yet.)
+    if asked != taken && !crate::playing::may_reset() {
+        crate::playing::hold();
+        return;
+    }
     let room = |asks: bool| {
         if never_later() {
             return Room::There;
@@ -491,25 +498,37 @@ pub fn render_frame_begins() {
         crate::roomfirst::room(crate::roomfirst::Choice { id: asked, from, to, besides }, asks)
     };
     if due(asked, taken, Instant::now(), room) {
-        // SAFETY: the title's global in its mapped image, a byte its own
-        // code sets to 1 (`frame_reset_request`) and reads on its update
-        // and render threads.
-        unsafe { (request as *mut u8).write_volatile(1) };
+        raise_reset();
     }
+}
+
+/// Raises the title's request for its frame reset, on its render thread as it begins a frame, if the title can have
+/// one now (`crate::playing`). `false`: it cannot, or the reset is not hooked; whoever wants it asks again at the
+/// next frame. The one place that writes the request.
+pub fn raise_reset() -> bool {
+    let request = RESET_REQUEST.load(Relaxed);
+    if request == 0 {
+        return false;
+    }
+    if !crate::playing::may_reset() {
+        crate::playing::hold();
+        return false;
+    }
+    crate::playing::asked();
+    // SAFETY: the title's global in its mapped image, a byte its own
+    // code sets to 1 (`frame_reset_request`) and reads on its update
+    // and render threads.
+    unsafe { (request as *mut u8).write_volatile(1) };
+    true
 }
 
 /// Asks the title for its frame reset with nothing changed: it makes its
 /// render targets again (`crate::roomfirst`). On the render thread as it begins
 /// a frame, as the request for a change ([`render_frame_begins`]). `false`: not
-/// where the reset is not hooked, nor where a change waits for the next start.
+/// where the reset is not hooked, nor where a change waits for the next start,
+/// nor yet while the title starts or loads ([`raise_reset`]).
 pub fn reset_again() -> bool {
-    let request = RESET_REQUEST.load(Relaxed);
-    if reset_later() || request == 0 || TAKEN.load(Relaxed) == NOT_TAKEN {
-        return false;
-    }
-    // SAFETY: as in `render_frame_begins`.
-    unsafe { (request as *mut u8).write_volatile(1) };
-    true
+    !reset_later() && TAKEN.load(Relaxed) != NOT_TAKEN && raise_reset()
 }
 
 /// The upscaler that answers as the title was last told, or as asked
