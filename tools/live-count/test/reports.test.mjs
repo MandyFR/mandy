@@ -222,6 +222,42 @@ test('many addresses together are stopped too', async () => {
   assert.equal(refused, 100)
 })
 
+test('one address alone does not shut the door on the others', async () => {
+  const box = desk()
+  box.fail = () => new Response('', { status: 503 })
+  for (let i = 0; i < 400; i++) await box.take(REPORT, '192.0.2.66')
+  box.fail = () => null
+  assert.equal((await box.take(REPORT, '192.0.2.1')).status, 200)
+})
+
+test('Discord never answering holds nobody for long, and few wait with it', async () => {
+  const box = desk()
+  const real = AbortSignal.timeout
+  AbortSignal.timeout = ms => (assert.ok(ms <= 10_000), real.call(AbortSignal, 5))
+  try {
+    const answers = box.reports.send
+    box.reports.send = (url, init) =>
+      new Promise((_, reject) => init.signal.addEventListener('abort', () => reject(init.signal.reason)))
+    const said = await Promise.all(Array.from({ length: 30 }, (_, i) => box.take(REPORT, `192.0.2.${i}`)))
+    assert.ok(said.every(({ status }) => status === 503))
+    box.reports.send = answers
+    assert.equal(box.reports.waiting, 0)
+    assert.equal((await box.take(REPORT, '192.0.2.200')).status, 200, 'the next one goes on')
+  } finally {
+    AbortSignal.timeout = real
+  }
+})
+
+test('a report that got into its thread counts, though its headline was not changed', async () => {
+  const box = desk()
+  assert.equal((await box.take()).status, 200)
+  box.fail = (path, method) => (method === 'PATCH' ? new Response('', { status: 500 }) : null)
+  const said = []
+  for (let i = 0; i < 6; i++) said.push((await box.take()).status)
+  assert.deepEqual(said, [200, 200, 200, 429, 429, 429])
+  assert.equal(box.sql.exec('SELECT SUM(reports) AS n FROM sent').toArray()[0].n, 4)
+})
+
 test('an address is forgotten after an hour, though nobody sends any more', async () => {
   const box = desk()
   await box.take()
@@ -289,7 +325,7 @@ test('the door reads a report at its own path and size', async () => {
   const ask = (path, body) => worker.fetch(new Request(`https://relay${path}`, { method: 'POST', body }), env).then(r => r.status)
   assert.equal(await ask('/v1/report', JSON.stringify(REPORT)), 200)
   assert.equal(await ask('/v1/report', '{"v":"2.2.0"}'), 400)
-  assert.equal(await ask('/v1/play', JSON.stringify({ ...REPORT, log: 'x'.repeat(200) })), 400, 'too long for a count')
+  assert.equal(await ask('/v1/play', JSON.stringify({ ...REPORT, log: 'x'.repeat(200) })), 413, 'too long for a count')
   assert.deepEqual(passed, [['https://counts/report', REPORT.bug]])
 })
 

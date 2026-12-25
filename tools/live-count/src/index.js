@@ -111,8 +111,8 @@ export default {
     const report = url.pathname === REPORT
     if (!report && url.pathname !== PLAY) return answer(404)
     if (request.method !== 'POST') return answer(405)
-    if (Number(request.headers.get('content-length') ?? 0) > (report ? 2 * MAX_REPORT : MAX_BODY)) return answer(413)
-    const text = await request.text()
+    const text = await textOf(request, report ? 2 * MAX_REPORT : MAX_BODY)
+    if (text === null) return answer(413)
     const read = report ? readReport(text) : readPlay(text)
     if (!read) return answer(400)
     const counts = env.COUNTS.get(env.COUNTS.idFromName('all'))
@@ -121,6 +121,28 @@ export default {
       body: JSON.stringify({ ...read, from: householdOf(request.headers.get('cf-connecting-ip') ?? '') }),
     })
   },
+}
+
+/** The body, or null past `most` bytes: read no further than that, whatever length it says it has, or does not say. */
+async function textOf(request, most) {
+  if (Number(request.headers.get('content-length') ?? 0) > most) return null
+  if (!request.body) return ''
+  const reader = request.body.getReader()
+  const parts = []
+  let size = 0
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    size += value.byteLength
+    if (size > most) {
+      await reader.cancel().catch(() => {})
+      return null
+    }
+    parts.push(value)
+  }
+  const all = new Uint8Array(size)
+  parts.reduce((at, part) => (all.set(part, at), at + part.byteLength), 0)
+  return new TextDecoder().decode(all)
 }
 
 /** Whether the request carries `key`, compared through hashes so that the time taken says nothing of it. */

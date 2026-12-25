@@ -13,6 +13,10 @@ const PER_ADDRESS = 4
 const TRIES = 12
 /** All addresses together in an hour, sent or not: one person can have as many addresses as they like. */
 const TRIES_ALL = 300
+/** Reports that wait for their turn, at most. */
+const WAITING = 20
+/** How long Discord has to answer one request: without an end, one that never came held all the others. */
+const PATIENCE_MS = 10_000
 const PER_DAY = 400
 const HOUR = 3_600_000
 /** What one reading gives: this many bugs, and the last reports of each. */
@@ -78,6 +82,7 @@ export class Reports {
     this.send = send
     this.senders = { since: 0, tries: 0, by: new Map() }
     this.queue = Promise.resolve()
+    this.waiting = 0
     sql.exec(
       'CREATE TABLE IF NOT EXISTS bugs (bug TEXT PRIMARY KEY, message TEXT NOT NULL, reports INTEGER NOT NULL, title TEXT NOT NULL, first TEXT NOT NULL, last TEXT NOT NULL, at INTEGER NOT NULL) WITHOUT ROWID',
     )
@@ -93,11 +98,13 @@ export class Reports {
   allowed(from, at) {
     this.forget(at)
     if (this.senders.since === 0) this.senders.since = at
-    if (++this.senders.tries > TRIES_ALL) return false
     const sender = this.senders.by.get(from) ?? { sent: 0, tries: 0 }
+    // Refused by its own limits, an address takes nothing of what all have together: it could shut the door on them.
+    if (sender.sent >= PER_ADDRESS || sender.tries >= TRIES || this.senders.tries >= TRIES_ALL) return false
     this.senders.by.set(from, sender)
     sender.tries += 1
-    return sender.sent < PER_ADDRESS && sender.tries <= TRIES
+    this.senders.tries += 1
+    return true
   }
 
   /** The addresses go after an hour, whether or not somebody sends then (asked for every two minutes). */
@@ -108,6 +115,9 @@ export class Reports {
   /** One at a time, so that two first reports of a bug make one message. The status for the launcher, and its number. */
   take(report, from) {
     if (!this.allowed(from, this.now())) return Promise.resolve({ status: 429 })
+    // Each waits with its log in memory: while Discord is slow, few enough do.
+    if (this.waiting >= WAITING) return Promise.resolve({ status: 503 })
+    this.waiting += 1
     const done = this.queue.then(() => {
       const hour = Math.floor(this.now() / HOUR)
       const today = this.sql.exec('SELECT SUM(reports) AS n FROM sent WHERE hour > ?', hour - 24).toArray()[0].n ?? 0
@@ -123,9 +133,13 @@ export class Reports {
         this.sql.exec('INSERT INTO sent VALUES (?, 1) ON CONFLICT (hour) DO UPDATE SET reports = reports + 1', hour)
         this.sql.exec('DELETE FROM sent WHERE hour < ?', hour - 48)
       })
-    })
+    }).finally(() => (this.waiting -= 1))
     this.queue = done.catch(() => {})
-    return done
+    // (No answer in time is Discord away, like a refusal.)
+    return done.catch(error => {
+      if (error?.name === 'TimeoutError') return { status: 503 }
+      throw error
+    })
   }
 
   async write(report, shown) {
@@ -169,6 +183,7 @@ export class Reports {
       at,
     )
     const told = await this.tell(message, report, bug.reports)
+    if (told.ok) shown()
     if (!told.ok) return { status: 503 }
     // Reported again: it is to be looked into again. (The report is in: a mark that stays is no failure.)
     if (known?.message === message) await this.discord(`${channel}/messages/${message}/${DONE}`, 'DELETE').catch(() => {})
@@ -247,6 +262,7 @@ export class Reports {
       method,
       headers,
       body: body === undefined || body instanceof FormData ? body : JSON.stringify(body),
+      signal: AbortSignal.timeout(PATIENCE_MS),
     })
     if (!response.ok) console.error(`discord: ${response.status} for a report`)
     return response

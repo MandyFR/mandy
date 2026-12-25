@@ -226,6 +226,20 @@ test('one address cannot flood, nor made-up versions fill the table', async () =
   assert.equal((await box.play('2.2.0')).status, 200)
 })
 
+test('a body of no said length is read no further than it may be', async () => {
+  let read = 0
+  const endless = new ReadableStream({
+    pull(controller) {
+      read += 64
+      controller.enqueue(new Uint8Array(64).fill(97))
+    },
+  })
+  const env = { COUNTS: { idFromName: () => 0, get: () => ({ fetch: () => assert.fail('asked of the object') }) } }
+  const request = new Request('https://relay/v1/play', { method: 'POST', body: endless, duplex: 'half' })
+  assert.equal((await worker.fetch(request, env)).status, 413)
+  assert.ok(read <= 1024, `${read} bytes read`)
+})
+
 test('an IPv6 home is one sender', () => {
   const same = ['2001:db8:1:2:3:4:5:6', '2001:0db8:0001:0002::9', '2001:DB8:1:2:ffff::']
   for (const address of same) assert.equal(householdOf(address), '2001:db8:1:2::/64')
@@ -264,7 +278,7 @@ test('the door takes one path, one method and small bodies', async () => {
   assert.equal(await ask('/', {}), 404)
   assert.equal(await ask('/v1/play', {}), 405)
   assert.equal(await ask('/v1/play', { method: 'POST', body: 'x' }), 400)
-  assert.equal(await ask('/v1/play', { method: 'POST', body: 'x'.repeat(5000) }), 400)
+  assert.equal(await ask('/v1/play', { method: 'POST', body: 'x'.repeat(5000) }), 413)
   assert.equal(await ask('/v1/play', { method: 'POST', body: '{"v":"2.2.0"}', headers }), 200)
   assert.deepEqual(passed, [{ version: '2.2.0', last: null, from: '192.0.2.1' }])
 })
