@@ -997,7 +997,8 @@ fn set_aside_save(dir: &Path) -> Option<Aside> {
     }
     let versions = fs::read_dir(dir).ok()?.flatten().filter_map(|entry| {
         let folder = entry.file_name().to_string_lossy().into_owned();
-        let plain = folder.strip_suffix(".old").unwrap_or(&folder);
+        // (`v7`, or `v7.old-<a mark>`: the one before the last, that the game keeps until the next.)
+        let plain = folder.split_once(".old").map_or(&folder[..], |(version, _)| version);
         let number = is_version(plain).then(|| plain[1..].parse().ok())??;
         let version = entry.path();
         let bytes = whole_version(&version)?;
@@ -2239,9 +2240,9 @@ mod tests {
             assert_eq!(import_saves(&dir, &data).err(), Some(Refusal::NoStory(dir.clone())), "{}", dir.display());
         }
         assert!(!saves_in(&data).exists(), "nothing was touched");
-        // One whole version beside a damaged one is the one that counts, a kept one (`.old`) too.
+        // One whole version beside a damaged one is the one that counts, a kept one (`.old-<mark>`) too.
         let both = aside(&data, "SARC0007~x.0", 3, 1_700_000_000, "Whole", b"whole");
-        fs::rename(both.join("v3"), both.join("v3.old")).unwrap();
+        fs::rename(both.join("v3"), both.join("v3.old-0123456789abcdef")).unwrap();
         fs::create_dir_all(both.join("v4")).unwrap();
         assert_eq!(set_aside_save(&both).map(|save| save.number), Some(3));
         import_saves(&both, &data).unwrap();
