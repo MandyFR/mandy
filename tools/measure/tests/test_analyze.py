@@ -426,6 +426,83 @@ class AnalyzeTests(unittest.TestCase):
         self.assertIn("<HOST>", report["extra_args"])
         self.assertIn("<USER>", report["extra_args"])
 
+    def test_presentmon_version_redacts_paths_and_ipv6(self):
+        # --presentmon-version and summary.presentmon_version are version fields,
+        # but can carry a Windows path or an IPv6 address; neither may reach the report.
+        dirty = r"C:\Users\Alice\secret.ini 2001:db8::1"
+        for source in ("flag", "summary"):
+            with self.subTest(source=source):
+                summary = support.make_summary(presentmon_version=dirty if source == "summary" else None)
+                args = ["--presentmon-version", dirty] if source == "flag" else []
+                code, report, md, paths = self.run_case(summary=summary, args=args)
+                self.assertEqual(code, 0)
+                self.assertEqual(report["status"], "pass")
+                self.assertEqual(report["identity"]["presentmon_version"], "<USER>")
+                text = paths["report"].read_text(encoding="utf-8") + "\n" + md
+                for leak in ("Alice", "secret.ini", "2001:db8::1", "C:\\\\"):
+                    self.assertNotIn(leak, text)
+
+    def test_version_keys_keep_dotted_versions_but_redact_paths_and_ipv6(self):
+        # Every _VERSION_KEYS value gets path/user/UNC/IPv6 redaction; ordinary
+        # dotted version strings, including four-part ones, remain verbatim.
+        dirty = {
+            "driver": r"D:\private\driver 2001:db8::2",
+            "windows_build": "10.0.19041",
+            "presentmon_version": "2.6.1 2001:db8::1",
+            "game_version": "1.2.3.4",
+            "leonida_version": "TARGET_IP_1",
+        }
+        clean = analyze._sanitize(dirty)
+        self.assertEqual(clean["driver"], "<PATH>")
+        self.assertEqual(clean["presentmon_version"], "2.6.1 <IP>")
+        self.assertEqual(clean["windows_build"], "10.0.19041")
+        self.assertEqual(clean["game_version"], "1.2.3.4")
+        self.assertEqual(clean["leonida_version"], "TARGET_IP_1")
+        self.assertEqual(
+            analyze._sanitize({"presentmon_version": r"\\fileserver\share\secret"})["presentmon_version"],
+            "<UNC>",
+        )
+
+    def test_host_version_fields_are_redacted_in_report(self):
+        from unittest import mock
+        dirty_host = {
+            "driver": r"D:\drivers\private 2001:db8::2",
+            "windows_build": "10.0.19041 2001:db8::3",
+        }
+        paths = support.write_run(self.dir)
+        with mock.patch.dict(support.FAKE_HOST, dirty_host):
+            code, report, md = support.run_analyze(
+                paths, args=["--presentmon-version", "2.6.1 2001:db8::1"]
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(report["status"], "pass")
+        self.assertEqual(report["identity"]["presentmon_version"], "2.6.1 <IP>")
+        self.assertEqual(report["host"]["driver"], "<PATH>")
+        self.assertEqual(report["host"]["windows_build"], "10.0.19041 <IP>")
+        text = paths["report"].read_text(encoding="utf-8") + "\n" + md
+        for leak in ("Alice", "secret.ini", "private", "2001:db8", "C:\\\\", "D:\\\\"):
+            self.assertNotIn(leak, text)
+
+    def test_sha256_keys_only_exempt_64_hex_digests(self):
+        # Any env key ending _sha256 must not become a bypass for paths or IPv6;
+        # only an actual 64-hex-character digest survives verbatim.
+        digest = "abcdef0123456789" * 4
+        summary = support.make_summary(env={
+            "custom_sha256": digest,
+            "custom_upper_sha256": digest.upper(),
+            "custom_bad_sha256": r"C:\Users\Alice\secret.ini 2001:db8::1",
+            "custom_ipv6_sha256": "2.6.1 2001:db8::2",
+        })
+        code, report, md, paths = self.run_case(summary=summary)
+        self.assertEqual(code, 0)
+        self.assertEqual(report["env"]["custom_sha256"], digest)
+        self.assertEqual(report["env"]["custom_upper_sha256"], digest.upper())
+        self.assertEqual(report["env"]["custom_bad_sha256"], "<USER>")
+        self.assertEqual(report["env"]["custom_ipv6_sha256"], "2.6.1 <IP>")
+        text = paths["report"].read_text(encoding="utf-8") + "\n" + md
+        for leak in ("Alice", "secret.ini", "2001:db8", "C:\\\\"):
+            self.assertNotIn(leak, text)
+
     def test_hostname_redaction_keeps_hashes_intact(self):
         # A hex-looking hostname must not eat parts of sha256 digests.
         from unittest import mock
