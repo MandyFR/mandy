@@ -38,6 +38,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::host::{GraphicsState, HostPipeline};
+use super::worked::{Began, Worked};
 use super::{Shader, admission};
 
 /// What a host pipeline is made from, and the host pipeline once made.
@@ -49,6 +50,8 @@ pub(crate) struct Pending {
     /// is ([`Queue::pop`] sets it, the worker clears it when done): whose
     /// priority a thread that waits for it raises ([`boost_maker`]).
     maker: AtomicU32,
+    /// How long its last making took, and how much of that its thread was at work.
+    worked: Worked,
     made: OnceLock<Option<HostPipeline>>,
     /// What identifies it across runs (shader containers and state).
     key: String,
@@ -144,6 +147,7 @@ impl Pending {
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
             maker: AtomicU32::new(0),
+            worked: Worked::new(),
             made: OnceLock::new(),
             key,
             asked: AtomicU64::new(u64::MAX),
@@ -170,6 +174,7 @@ impl Pending {
             graphics: None,
             queue_state: AtomicU8::new(NOT_QUEUED),
             maker: AtomicU32::new(0),
+            worked: Worked::new(),
             made: OnceLock::new(),
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
@@ -237,7 +242,7 @@ impl Pending {
         let host = || {
             // Leonida (Mandy's `Pending::make`): the misses met are this title pipeline's
             // (`super::library::making_title`), and a long making is noted (`slow-pipelines.txt`).
-            let began = Instant::now();
+            let (began, work) = (Instant::now(), Began::now());
             let _running = super::compiler_guard::making();
             let made = super::library::making_title(&self.key, || match &self.base {
                 None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
@@ -259,6 +264,7 @@ impl Pending {
             if !super::library::naming() {
                 super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
             }
+            self.worked.ended(&work);
             made
         };
         // A graphics pipeline nothing has asked for is made only for its
@@ -2088,8 +2094,11 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         let nth = SAID.fetch_add(1, Ordering::Relaxed) + 1;
         if nth <= 16 || nth.is_power_of_two() {
             let (from_blob, compiled) = in_play_counts();
+            let (making_ms, making_at_work_ms) = p.worked.ms();
             tracing::info!(
                 ms = waited.as_millis() as u64,
+                making_ms,
+                making_at_work_ms,
                 made_by_this_thread = here,
                 compute = p.computes(),
                 lasting = p.lasting(),
@@ -2110,6 +2119,9 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
                 "pipeline: a draw or dispatch waited for its pipeline in play"
             );
         }
+        if waited >= VERY_LONG_WAIT {
+            crate::drivercache::after_a_long_wait(waited);
+        }
     }
     let mut episode = EPISODE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(e) = episode.as_mut() {
@@ -2125,6 +2137,8 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
 
 /// A wait for a pipeline long enough to be seen as a hitch.
 const LONG_WAIT: Duration = Duration::from_millis(250);
+/// One as long as the driver's read of its own cache takes: whether it was that is said too.
+const VERY_LONG_WAIT: Duration = Duration::from_secs(1);
 
 /// Whether a wait of `waited` is said in the log ([`wait_for`]): a long one.
 fn long_in_play(waited: Duration) -> bool {

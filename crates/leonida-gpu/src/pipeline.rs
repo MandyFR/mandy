@@ -1216,6 +1216,7 @@ pub(crate) mod samplers;
 pub mod tags;
 mod vignette;
 mod vkd3d;
+mod worked;
 
 /// The pipeline makings' part of the report when the host device is
 /// removed (`library::removal_note`).
