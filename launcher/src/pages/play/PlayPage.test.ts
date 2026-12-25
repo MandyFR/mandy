@@ -237,6 +237,18 @@ describe('the screens', () => {
     expect(under()).toHaveTextContent('about 30 s')
   })
 
+  test('the time left not known yet (0 s): the count alone, no "about 1 s"', async () => {
+    const t = await start({ scenario: 'first-start' })
+    t.emit.status(compiling('pipelines', 12, 94112, 0))
+    flushSync()
+    expect(under()).toHaveTextContent('12 / 94,112 pipelines compiled')
+    expect(under()).not.toHaveTextContent('about')
+    // Known: it comes back.
+    t.emit.status(compiling('pipelines', 200, 94112, 1500))
+    flushSync()
+    expect(under()).toHaveTextContent('about 25 min')
+  })
+
   test('the step under way is the current one for a screen reader (aria-current), the others are not', async () => {
     const t = await start({ scenario: 'first-start' })
     t.emit.status(compiling('shaders', 12191, 26503, 120))
