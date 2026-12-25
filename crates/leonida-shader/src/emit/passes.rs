@@ -50,7 +50,7 @@ mod switches {
         mesh_workgroup_fold_enabled mesh_workgroup_fold_v2_enabled mesh_fold_dyn_enabled native_f16_asked
         native_f16_ext_enabled demand_sink_enabled uniform_viewid_enabled pressure_hoist_enabled
         pressure_v2_enabled f16_intrinsic joined_scans work_gates wave_scans depth16_steps
-        layer_gradients
+        layer_gradients even_waits
     }
 }
 
@@ -147,6 +147,11 @@ switch!(
     /// above the branches that pick its layers (`bitcode::layer_gradients`).
     layer_gradients, with_layer_gradients, "LEONIDA_LAYER_GRADIENTS", true
 );
+switch!(
+    /// `LEONIDA_EVEN_WAITS`: every wave of a thread group passes as many group waits, whichever way
+    /// it takes (`bitcode::even_waits`).
+    even_waits, with_even_waits, "LEONIDA_EVEN_WAITS", true
+);
 
 /// What the translation supposes of the console's 32-bit floats: `LEONIDA_FAST_MATH`, and
 /// `LEONIDA_FLM3` as it was before that one. Not exact but for [`FastMath::Exact`]:
@@ -242,7 +247,7 @@ pub(crate) fn full_fast_math() -> bool {
 
 /// The variables of this module, for [`crate::SWITCHES`].
 #[cfg(test)]
-pub(crate) const NAMES: [&str; 22] = [
+pub(crate) const NAMES: [&str; 23] = [
     "LEONIDA_BOUNDED_LOOPS",
     "LEONIDA_FAST_MATH",
     "LEONIDA_FLM3",
@@ -265,6 +270,7 @@ pub(crate) const NAMES: [&str; 22] = [
     "LEONIDA_WAVE_SCANS",
     "LEONIDA_DEPTH16_STEPS",
     "LEONIDA_LAYER_GRADIENTS",
+    "LEONIDA_EVEN_WAITS",
 ];
 
 /// Runs `f` with legacy multiplies translated soundly when `on`: zero tests left out only over

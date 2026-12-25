@@ -1578,6 +1578,14 @@ impl Shader {
         passes
     }
 
+    /// Whether a thread group of this program is several console waves, each cut in host waves that
+    /// wait for the whole group to trade what they hold.
+    fn waves_wait_apart(&self) -> bool {
+        const CONSOLE_WAVE: u32 = 64;
+        let threads = self.threads.filter(|_| self.mesh.is_none()).map_or(0, |t| t.iter().product());
+        threads > CONSOLE_WAVE && self.wave_size.is_some_and(|wave| wave < CONSOLE_WAVE)
+    }
+
     /// The finished container.
     pub fn finish(mut self) -> Vec<u8> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
@@ -1962,6 +1970,11 @@ impl Shader {
             self.m.skip_empty_edges();
         }
         // amd-only: end
+        // Last of all that changes the code: a wait a later pass took for one too many would be
+        // missing from one way again.
+        if self.waves_wait_apart() && super::passes::even_waits() && self.m.even_waits() > 0 {
+            self.m.verify_after("even_waits");
+        }
         // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
         // the module as the lowering made it, once every loop has one latch.
         self.m.single_latches();
