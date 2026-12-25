@@ -18,6 +18,7 @@
 //! boundary before it makes the renderer's resources again
 //! (`leonida_game::settings::When::Reset`).
 
+mod by_words;
 mod cards;
 mod choices;
 mod extra;
@@ -808,6 +809,7 @@ fn hdr_note(key: &str) -> String {
     }
 }
 
+pub use by_words::set_by_words;
 pub use extra::{set_by_menu, shader_heap_is};
 pub use live::{VARIABLES, advice_by, follows, taken_by};
 
