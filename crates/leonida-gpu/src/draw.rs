@@ -4496,6 +4496,38 @@ impl State {
         crate::rr::water::keep(list, bound.map(|(surface, depth)| [surface, depth]));
     }
 
+    /// In a frame whose reflections go raw (`crate::rr::raw::live`), behind a dispatch of compute
+    /// pipeline `p` (by `count`, if the title's goes by one): where it is one of the programs that gather
+    /// the title's reflections over time, their samples are written over what it gathered.
+    #[cold]
+    fn raw_reflections(&mut self, list: &HostList, p: &HostPipeline, count: crate::rr::raw::Count<'_>) {
+        use crate::rr::raw;
+        let Some(layer) = p.stages.first().and_then(|s| raw::Layer::of(&s.shader.hash)) else { return };
+        let frame = self.constants_on_card(list, raw::FRAME);
+        let exposures = (layer == raw::Layer::Scene).then(|| self.constants_on_card(list, raw::EXPOSURES)).flatten();
+        // (Memory the title placed is followed where a texture the host writes lies there.)
+        let view = |place| self.rr_view(place).map(|view| crate::descriptor::host::placed_texture(&view).unwrap_or(view));
+        raw::gathered(list, layer, &view, &raw::Numbers { frame, exposures }, count);
+        self.after_foreign(list);
+    }
+
+    /// Where the card reads the first `len` bytes of the constants the title's compute tables have at
+    /// `place`, as a program that is bound with them does ([`table_constants`]): the buffer, and the byte
+    /// there. None for no such view.
+    fn constants_on_card(&mut self, list: &HostList, (place, len): ((usize, u64), u32)) -> Option<(ID3D12Resource, u64)> {
+        let Some(View::Constant(address, size)) = self.rr_view(place) else { return None };
+        if address == 0 || size < len || self.heaps[0] == 0 {
+            return None;
+        }
+        let host = crate::descriptor::heap(self.heaps[0] as This).host()?;
+        // (Outside a bind: `HostList::card_constants_at`.)
+        list.owe_card_copy_wait();
+        match table_constants(list, host, &mut self.memo, &mut self.constants_once, address, len)? {
+            Constants::At(buffer, offset) => Some((buffer, offset)),
+            Constants::InHeap(units) => crate::heapfeed::card_buffer().map(|(buffer, ..)| (buffer, u64::from(units) * 16)),
+        }
+    }
+
     /// The view `dwords` dwords into the title's compute root table `slot`, for ray
     /// reconstruction's guides: only of a record that lies in a bound heap.
     fn rr_view(&self, (slot, dwords): (usize, u64)) -> Option<View> {
@@ -4844,11 +4876,15 @@ impl State {
         });
         // A program of the shadows whose chain goes raw runs its raw pipeline, made under the same
         // root signature (`crate::raw_shadows`).
-        let raw = if compute && crate::raw_shadows::armed() {
+        let mut raw = if compute && crate::raw_shadows::armed() {
             self.raw_chains.bind_pipeline(p)
         } else {
             crate::raw_shadows::Bound::default()
         };
+        // So does one of the reflections' that go raw (`crate::rr::raw`).
+        if compute && crate::rr::raw::armed() && raw.pso.is_none() {
+            raw.pso = crate::rr::raw::program(p);
+        }
         let pso = raw.pso.as_ref().map_or(&p.pso, |made| &made.0);
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
@@ -6158,8 +6194,9 @@ impl State {
             list.first_use_end(false);
             return;
         }
-        // One relaxed load without `LEONIDA_RR_HIT_DISTANCE` and ray reconstruction.
-        if crate::rr::hit::armed() {
+        // One relaxed load without `LEONIDA_RR_HIT_DISTANCE` and ray reconstruction. (Raw reflections
+        // leave the distances themselves, behind the dispatch.)
+        if crate::rr::hit::armed() && !crate::rr::raw::live() {
             self.observe_rr_hit(list, p);
         }
         if crate::rr::water::armed() {
@@ -6220,6 +6257,9 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
         crate::counts::add(crate::counts::Of::Dispatched);
+        if crate::rr::raw::live() {
+            self.raw_reflections(list, p, None);
+        }
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -9439,7 +9479,7 @@ impl State {
             why("prepare failed");
             return false;
         }
-        if kind == DISPATCH && crate::rr::hit::armed() {
+        if kind == DISPATCH && crate::rr::hit::armed() && !crate::rr::raw::live() {
             self.observe_rr_hit(list, p);
         }
         if kind == DISPATCH && crate::rr::water::armed() {
@@ -9517,6 +9557,9 @@ impl State {
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
             crate::counts::add(crate::counts::Of::Dispatched);
+            if crate::rr::raw::live() {
+                self.raw_reflections(list, p, counter.as_ref().map(|(buffer, at)| (&**buffer, *at)));
+            }
         } else {
             crate::counts::add(crate::counts::Of::Drawn);
         }
@@ -9676,6 +9719,11 @@ impl<T> Signatures<T> {
             }
         }
     }
+}
+
+/// The signature of a dispatch by a buffer that holds one.
+pub(crate) fn dispatch_signature() -> Option<&'static ID3D12CommandSignature> {
+    host_signature(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH.0 as u32, size_of::<[u32; 3]>() as u32)
 }
 
 fn host_signature_made(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {

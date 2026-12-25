@@ -65,7 +65,7 @@ const WORDS: usize = 24;
 /// Upscales a size read from the card stays good for: it changes with the title's settings alone.
 const READ_FRAMES: u64 = 8;
 /// The copies' state between lists: a shader's read outside the pixel stage.
-const REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+pub(super) const REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 /// The state of the texture NGX reads between passes and when it is handed over.
 const READ: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATES(
     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0,
@@ -405,7 +405,7 @@ fn recent<T>(entries: &Recent<T>, now: u64) -> Option<&Entry<T>> {
         .max_by_key(|e| e.at)
 }
 
-type Copied = Arc<Slot<ID3D12Resource>>;
+pub(super) type Copied = Arc<Slot<ID3D12Resource>>;
 
 struct Copies {
     /// Copies for an upscale before this one are of another scene ([`cut`]).
@@ -672,6 +672,11 @@ pub(crate) struct Given {
 }
 
 impl Given {
+    /// Of the raw reflections ([`super::raw`]), which leave the distances themselves.
+    pub(super) fn of(scene: Option<(u64, Copied)>, water: Option<(u64, Copied)>) -> Self {
+        Given { scene, water }
+    }
+
     pub(super) fn any(&self) -> bool {
         self.scene.is_some() || self.water.is_some()
     }
@@ -695,6 +700,12 @@ impl Given {
 pub(crate) fn for_upscale(now: u64, render: [u32; 2]) -> Given {
     if !armed() {
         return Given::default();
+    }
+    if let Some(given) = super::raw::given(now, render) {
+        if given.scene.is_none() {
+            lacks("the raw reflections left none of it");
+        }
+        return given;
     }
     let copies = copies();
     let [scene, water] = copies.recent.each_ref().map(|entries| {
@@ -813,14 +824,19 @@ pub(super) fn rebuilt() {
     idle();
 }
 
-/// Lets go of the copies, the distance texture and what was said. A list that names one holds its
-/// own share, so a texture goes once the lists that name it have run.
-pub(super) fn release() {
+/// Lets go of the copies: the raw reflections leave the distances themselves ([`super::raw`]).
+pub(super) fn release_copies() {
     let old = {
         let copies = &mut *copies();
         (std::mem::take(&mut copies.recent), copies.pools.each_mut().map(Pool::clear))
     };
     drop(old);
+}
+
+/// Lets go of the copies, the distance texture and what was said. A list that names one holds its
+/// own share, so a texture goes once the lists that name it have run.
+pub(super) fn release() {
+    release_copies();
     drop(OUTPUT.lock().unwrap_or_else(|e| e.into_inner()).take());
     HOLDING.store(false, Relaxed);
     *SAID.lock().unwrap_or_else(|e| e.into_inner()) = Said::Nothing;

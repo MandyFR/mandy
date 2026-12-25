@@ -461,6 +461,7 @@ fn taken() -> u64 {
 /// taken it.
 pub fn render_frame_begins() {
     crate::roomfirst::frame_begins();
+    crate::rr::raw::frame_begins();
     if reset_later() {
         return;
     }
@@ -543,6 +544,7 @@ pub fn resetting() {
         // Only DLSS's dispatches let the guides of ray reconstruction go, and none comes now.
         crate::rr::idle();
     }
+    crate::rr::raw::resetting();
     if was != asked {
         tracing::info!(
             upscaler = name(upscaler_of(asked)),
@@ -2724,6 +2726,12 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                         // Read: back in the title's state.
                         drop(glass_held);
                     }
+                    // With `LEONIDA_RR_RAW_REFLECTIONS`, the panes of glass over all of that.
+                    if crate::rr::raw::live() {
+                        // SAFETY: as the depth.
+                        let vectors = unsafe { ID3D12Resource::from_raw_borrowed(&vectors) };
+                        crate::rr::raw::glass(list, &outputs, vectors, &camera, upscale_no);
+                    }
                     Some((feature, outputs, camera))
                 }
                 Err(why) => {
@@ -2852,6 +2860,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 crate::rr::evaluated();
                 crate::rr::hit::evaluated(&decoded.given);
                 crate::rr::check::evaluated(upscale_no, decoded);
+                crate::rr::raw::evaluated(upscale_no);
                 crate::raw_shadows::took(true);
             } else {
                 crate::raw_shadows::stopped();
