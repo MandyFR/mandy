@@ -1338,6 +1338,7 @@
   "setting.upscaler_mode.hint": "O jogo é calculado menor e depois ampliado. Para a direita, mais nítido; para a esquerda, mais rápido",
   "setting.upscaler_mode.label": "Modo",
   "setting.upscaler_mode.off": "Só com um upscaler ativado",
+  "setting.upscaler_sharpening.choice.0_05": "0,05",
   "setting.upscaler_sharpening.choice.0_1": "0,1",
   "setting.upscaler_sharpening.choice.0_2": "0,2",
   "setting.upscaler_sharpening.choice.0_3": "0,3",

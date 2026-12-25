@@ -892,6 +892,7 @@ pub const SETTINGS: &[Setting] = &[
         target: Target::Sharpening,
         choices: &[
             c("off", 0.0),
+            c("0.05", 0.05),
             c("0.1", 0.1),
             c("0.2", 0.2),
             c("0.3", 0.3),

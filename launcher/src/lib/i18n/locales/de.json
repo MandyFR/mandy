@@ -1338,6 +1338,7 @@
   "setting.upscaler_mode.hint": "Das Spiel wird kleiner berechnet und dann vergrößert. Nach rechts schärfer, nach links schneller",
   "setting.upscaler_mode.label": "Modus",
   "setting.upscaler_mode.off": "Nur bei aktivem Upscaler",
+  "setting.upscaler_sharpening.choice.0_05": "0,05",
   "setting.upscaler_sharpening.choice.0_1": "0,1",
   "setting.upscaler_sharpening.choice.0_2": "0,2",
   "setting.upscaler_sharpening.choice.0_3": "0,3",

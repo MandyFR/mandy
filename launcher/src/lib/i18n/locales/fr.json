@@ -1338,6 +1338,7 @@
   "setting.upscaler_mode.hint": "Le jeu est calculé plus petit, puis agrandi. Vers la droite, plus net ; vers la gauche, plus rapide",
   "setting.upscaler_mode.label": "Mode",
   "setting.upscaler_mode.off": "Seulement avec un upscaler",
+  "setting.upscaler_sharpening.choice.0_05": "0,05",
   "setting.upscaler_sharpening.choice.0_1": "0,1",
   "setting.upscaler_sharpening.choice.0_2": "0,2",
   "setting.upscaler_sharpening.choice.0_3": "0,3",
