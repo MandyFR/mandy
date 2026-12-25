@@ -5,7 +5,7 @@
 //!   than everything around it in both the picture before and the one after, or darker, with two
 //!   others beside it: what moves or fades is not counted, what shows for one picture alone is. A
 //!   line of the log every 600 pictures says how many of a thousand squares did.
-//! - `LEONIDA_TURNS=<switch>:<pictures>`: that switch is on for so many pictures, then off for as
+//! - `LEONIDA_FLICKER_TURNS=<switch>:<pictures>`: that switch is on for so many pictures, then off for as
 //!   many, on the same way through the same scene; the line gives the two apart. Only a switch
 //!   asked again at each use can take turns ([`turn`]).
 //!
@@ -115,10 +115,10 @@ impl Small {
     }
 }
 
-/// `LEONIDA_TURNS`: the switch and the pictures of a turn.
+/// `LEONIDA_FLICKER_TURNS`: the switch and the pictures of a turn.
 fn turns() -> Option<&'static (String, u64)> {
     static TURNS: OnceLock<Option<(String, u64)>> = OnceLock::new();
-    TURNS.get_or_init(|| parse(&std::env::var("LEONIDA_TURNS").ok()?)).as_ref()
+    TURNS.get_or_init(|| parse(&std::env::var("LEONIDA_FLICKER_TURNS").ok()?)).as_ref()
 }
 
 fn parse(text: &str) -> Option<(String, u64)> {
