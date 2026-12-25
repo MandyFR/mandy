@@ -11,6 +11,11 @@ fn hold(file: PathBuf, share: u32) -> std::fs::File {
     std::fs::File::options().read(true).share_mode(share).open(file).unwrap()
 }
 
+/// The folder, which another program has to itself: what is in it cannot be listed.
+fn hold_folder(dir: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::File::options().access_mode(1).share_mode(0).custom_flags(0x0200_0000).open(dir)
+}
+
 /// The names in the container's folder, `.old` for whichever took the place of one.
 fn names_in(saves: &Saves, name: &str) -> Vec<String> {
     let dir = std::fs::read_dir(saves.dir(name)).into_iter().flatten().flatten();
@@ -267,6 +272,127 @@ fn our_own_version_that_another_pc_writes_over_is_kept() {
     let there = saves.title.join(ASIDE).join(format!("{}.0", saves.dir("slot").file_name().unwrap().to_string_lossy()));
     assert_eq!(std::fs::read(there.join("v2").join("0")).unwrap(), b"their");
     assert_eq!((names_in(&saves, "slot"), saves.read("slot")), (vec!["v4.old".into(), "v5".into()], Ok(b"fifth".to_vec())));
+    saves.end();
+}
+
+/// A program that synchronises the folder makes a file of its own beside the save's, and takes it away: the save is there all
+/// along, and the title is never told that there is none.
+#[test]
+fn a_file_that_comes_and_goes_beside_a_save_does_not_hide_it() {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    let saves = Saves::new("comes-and-goes");
+    assert_eq!(saves.save_with("slot", b"mine", NOW), S_OK);
+    let (dir, is_over) = (saves.dir("slot"), AtomicBool::new(false));
+    let passing = dir.join("v1").join("~0.tmp");
+    let hidden = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !is_over.load(Relaxed) {
+                let _ = std::fs::write(&passing, b"theirs");
+                let _ = std::fs::remove_file(&passing);
+            }
+        });
+        let hidden = (0..2000).filter(|_| matches!(current_named(&dir, "slot"), Ok(None))).count();
+        is_over.store(true, Relaxed);
+        hidden
+    });
+    assert_eq!(hidden, 0, "times out of 2000 that the save was said not to be there");
+    saves.end();
+}
+
+/// Another PC's save lies above the game's own, and the host does not say for a moment what the game's own holds. The blobs
+/// that an update does not have were taken from the other one: two games in one save.
+#[test]
+fn an_update_never_has_a_blob_of_another_game() {
+    let saves = Saves::new("two-in-one");
+    let dir = saves.dir("slot");
+    let save = |blobs: &[(&str, &str)], patience: Duration| {
+        let changes = blobs.iter().map(|(name, data)| ((*name).to_owned(), Some(data.as_bytes().to_vec()))).collect();
+        Update { changes, ..update_of(&saves.root, "slot", &[]) }.submit_at(&saves_lock(), patience)
+    };
+    let theirs = |number: u64| {
+        let blobs = ["a", "b", "c"].map(|name| (name, Source::Data(b"theirs")));
+        commit(&dir, number, "slot", "", &blobs).unwrap();
+    };
+    let there = || {
+        let blobs = read(&Container { dir: dir.clone(), name: "slot".into() }, None).unwrap();
+        blobs.into_iter().map(|(name, data)| format!("{name}: {}", String::from_utf8(data).unwrap())).collect::<Vec<_>>()
+    };
+    assert_eq!(save(&[("a", "one"), ("b", "one")], NOW), S_OK);
+    // For a moment: it is waited for.
+    theirs(9);
+    let held = hold_folder(&dir.join("v1")).unwrap();
+    let other = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        drop(held);
+    });
+    assert_eq!(save(&[("a", "two")], Duration::from_secs(20)), S_OK);
+    other.join().unwrap();
+    assert_eq!((there(), names_in(&saves, "slot")), (vec!["a: two".into(), "b: one".into()], vec!["v1.old".into(), "v10".into()]));
+    // For longer: refused, and nothing has changed. A save that has all of it needs nothing of the one before.
+    theirs(19);
+    let held = hold_folder(&dir.join("v10")).unwrap();
+    assert_eq!(save(&[("a", "three")], NOW), NO_ACCESS);
+    assert_eq!(names_in(&saves, "slot"), ["v1.old", "v10", "v19"]);
+    assert_eq!(save(&[("a", "three"), ("b", "three")], NOW), S_OK);
+    assert_eq!(names_in(&saves, "slot"), ["v10", "v20"], "what cannot be looked at stays");
+    drop(held);
+    assert_eq!(there(), ["a: three", "b: three"]);
+    // The game's own is gone, and the other one is there.
+    assert_eq!(save(&[("b", "four")], NOW), S_OK);
+    std::fs::remove_dir_all(kept(&saves, "slot", 20)).unwrap();
+    std::fs::remove_dir_all(dir.join("v21")).unwrap();
+    theirs(29);
+    assert_eq!(save(&[("a", "five")], NOW), NO_ACCESS);
+    assert_eq!(names_in(&saves, "slot"), ["v29"]);
+    assert_eq!((save(&[("a", "five"), ("b", "five")], NOW), there()), (S_OK, vec!["a: five".into(), "b: five".into()]));
+    let aside: Vec<_> = std::fs::read_dir(saves.title.join(ASIDE)).unwrap().map(|e| e.unwrap().path()).collect();
+    for theirs in ["v9", "v19", "v29"] {
+        assert!(aside.iter().any(|to| to.join(theirs).join("2").is_file()), "{theirs}");
+    }
+    saves.end();
+}
+
+/// Something that is not ours lies beside the game's own version and can never be read, here a folder that leads to itself.
+/// The save is shown and saved over all the same, and the one before is set aside with it, not deleted.
+#[test]
+fn what_others_put_there_and_cannot_be_read_stops_no_save() {
+    let saves = Saves::new("unreadable-beside");
+    let save = |blobs: &[(&str, &str)]| {
+        let changes = blobs.iter().map(|(name, data)| ((*name).to_owned(), Some(data.as_bytes().to_vec()))).collect();
+        Update { changes, ..update_of(&saves.root, "slot", &[]) }.submit_at(&saves_lock(), NOW)
+    };
+    assert_eq!(save(&[("a", "one"), ("b", "one")]), S_OK);
+    let theirs = saves.dir("slot").join("v1").join("theirs");
+    let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).args([&theirs, &theirs]).output().unwrap();
+    let why = std::fs::metadata(&theirs).unwrap_err();
+    assert!(made.status.success() && why.kind() != std::io::ErrorKind::NotFound, "INCONCLUSIVE: {made:?}, {why}");
+    assert_eq!((saves.shown(None), saves.read("slot")), (vec!["slot".to_owned()], Ok(b"one".to_vec())));
+    assert_eq!(save(&[("a", "two")]), S_OK);
+    let c = Container { dir: saves.dir("slot"), name: "slot".into() };
+    assert_eq!(read(&c, None).unwrap(), [("a".to_owned(), b"two".to_vec()), ("b".to_owned(), b"one".to_vec())]);
+    assert_eq!((names_in(&saves, "slot"), saves.aside().len()), (vec!["v2".to_owned()], 1));
+    let aside = saves.title.join(ASIDE).join(format!("{}.0", c.dir.file_name().unwrap().to_string_lossy())).join("v1");
+    assert_eq!(std::fs::read(aside.join("0")).unwrap(), b"one");
+    assert!(aside.join("theirs").symlink_metadata().is_ok());
+    assert_eq!(save(&[("b", "three")]), S_OK);
+    saves.end();
+}
+
+/// What comes into a folder as it is removed stays, under a name that is nobody's, and is set aside.
+#[test]
+fn what_comes_as_a_version_is_removed_stays() {
+    let saves = Saves::new("removed");
+    let dir = saves.dir("slot");
+    put(&saves, "slot", 5, b"mine");
+    let entry = |found: &Found| found.versions[0].clone();
+    let seen = files_in(&dir.join("v5")).unwrap();
+    std::fs::write(dir.join("v5").join("0"), b"their").unwrap();
+    let there = entry(&find(&dir).unwrap()).remove(&seen).unwrap_err();
+    assert_eq!((names_in(&saves, "slot"), std::fs::read(there.join("0")).unwrap()), (vec!["v5.old".into()], b"their".to_vec()));
+    assert_eq!(entry(&find(&dir).unwrap()).remove(&seen), Err(there.clone()), "nor the next time");
+    assert_eq!((saves.save_with("slot", b"next", NOW), names_in(&saves, "slot")), (S_OK, vec!["v5.old".into(), "v6".into()]));
+    // (Without a question before it, that was the one there: it is the one before.)
+    assert_eq!(entry(&find(&dir).unwrap()).remove(&files_in(&dir.join("v6")).unwrap()), Ok(()));
     saves.end();
 }
 
@@ -543,6 +669,9 @@ struct Game<'a> {
     chance: &'a mut Chance,
     /// Those that must be on the disk: how many saves of the same game were made since.
     promised: BTreeMap<u64, u32>,
+    /// The lengths of the second blob of the title's own saves, and of those it read or was shown first: no other may be in
+    /// a save of its.
+    seconds: BTreeSet<u64>,
     /// Those of them that were a whole version: its manifest must be beside each.
     whole: BTreeSet<u64>,
     /// The versions of which the manifest has not come yet, with what it will be.
@@ -563,12 +692,28 @@ impl<'a> Game<'a> {
     fn new(chance: &'a mut Chance) -> Self {
         let saves = Saves::new("random");
         std::fs::create_dir_all(&saves.root).unwrap();
-        Game { saves, chance, held: vec![], promised: BTreeMap::new(), whole: BTreeSet::new(), halves: vec![], shown: None, own: None, has_asked: false, next: 1000, log: vec![] }
+        Game { saves, chance, held: vec![], promised: BTreeMap::new(), seconds: BTreeSet::new(), whole: BTreeSet::new(), halves: vec![], shown: None, own: None, has_asked: false, next: 1000, log: vec![] }
     }
 
     fn data(&mut self) -> Vec<u8> {
         self.next += 1;
         vec![b'x'; self.next as usize]
+    }
+
+    /// The second blob beside `data`, with a length of its own as well.
+    fn second(data: &[u8]) -> Vec<u8> {
+        vec![b'y'; data.len() + 20_000]
+    }
+
+    fn put(&self, number: u64, data: &[u8]) {
+        let blobs = [("a", Source::Data(data)), ("b", Source::Data(&Self::second(data)))];
+        commit(&self.saves.dir(Self::NAME), number, Self::NAME, "", &blobs).unwrap();
+    }
+
+    /// The title has the version there for its own.
+    fn is_its_own(&mut self) {
+        let now = current(&self.saves.dir(Self::NAME)).ok().flatten();
+        self.seconds.extend(now.and_then(|now| now.blobs.get(1).map(|(_, length)| *length)));
     }
 
     /// The version folders of the container.
@@ -612,19 +757,26 @@ impl<'a> Game<'a> {
         told.wait_no_more(&self.saves.dir(Self::NAME));
         told.wait_no_more(&self.saves.root);
         drop(told);
-        match self.chance.below(29) {
-            0..=8 => self.save(),
+        match self.chance.below(31) {
+            0..=8 => self.save(false),
+            29 | 30 => self.save(true),
             9 | 10 => {
                 let all = self.chance.below(2) == 0;
                 let shown = !self.saves.shown((!all).then_some(Self::NAME)).is_empty();
                 self.shown = if shown { self.newest_whole() } else { None };
-                self.own = self.own.or(self.shown);
+                if self.own.is_none() && shown {
+                    self.own = self.shown;
+                    self.is_its_own();
+                }
                 self.has_asked = true;
                 self.note("lists", format!("all: {all}, shown: {:?}", self.shown))
             }
             11 | 12 => {
                 self.shown = self.saves.read(Self::NAME).ok().map(|data| data.len() as u64);
                 self.own = self.shown.or(self.own);
+                if self.shown.is_some() {
+                    self.is_its_own();
+                }
                 self.has_asked = true;
                 self.note("reads", format!("{:?}", self.shown))
             }
@@ -659,20 +811,30 @@ impl<'a> Game<'a> {
         current(&self.saves.dir(Self::NAME)).ok().flatten().map(|v| v.blobs[0].1)
     }
 
-    fn save(&mut self) -> &'static str {
+    /// All of the game, or its first blob alone; `unseen`: a folder there cannot be listed for as long.
+    fn save(&mut self, unseen: bool) -> &'static str {
         let (data, before) = (self.data(), self.there());
         if !self.has_asked {
             self.shown = self.newest_whole();
             self.own = self.shown;
+            self.is_its_own();
         }
-        let told = saves_lock();
-        let hr = Update { changes: vec![("a".into(), Some(data.clone()))], ..update_of(&self.saves.root, Self::NAME, &[]) }
-            .submit_at(&told, NOW);
-        drop(told);
+        let mut changes = vec![("a".to_owned(), Some(data.clone()))];
+        let is_all = self.chance.below(3) > 0;
+        if is_all {
+            let second = Self::second(&data);
+            self.seconds.insert(second.len() as u64);
+            changes.push(("b".to_owned(), Some(second)));
+        }
+        let versions = self.versions();
+        let held = (unseen && !versions.is_empty()).then(|| hold_folder(&versions[self.chance.below(versions.len())]).ok());
+        let place = saves_lock();
+        let hr = Update { changes, ..update_of(&self.saves.root, Self::NAME, &[]) }.submit_at(&place, NOW);
+        drop((place, held));
         if hr != S_OK {
             // Nothing has changed.
             assert_eq!(self.there(), before, "refused, {:?}", self.log);
-            return self.note("save refused", format!("{hr:#x}"));
+            return self.note("save refused", format!("{hr:#x}, all: {is_all}, unseen: {unseen}"));
         }
         let made = data.len() as u64;
         let (shown, own) = (self.shown.replace(made), self.own.replace(made));
@@ -686,9 +848,10 @@ impl<'a> Game<'a> {
         self.promised.insert(made, 0);
         self.whole.insert(made);
         self.has_asked = true;
-        let newest = std::fs::metadata(self.versions()[0].join("0")).map(|m| m.len());
-        assert_eq!(newest.ok(), Some(made), "told that it is made: it is what there is, {:?}", self.log);
-        self.note("saves", format!("{made} over {own:?}, shown {shown:?}"))
+        let length = |blob: &str| std::fs::metadata(self.versions()[0].join(blob)).map(|m| m.len()).ok();
+        assert_eq!(length("0"), Some(made), "told that it is made: it is what there is, {:?}", self.log);
+        assert!(length("1").is_none_or(|b| self.seconds.contains(&b)), "{:?} is another game's, {:?}", length("1"), self.log);
+        self.note("saves", format!("{made} over {own:?}, shown {shown:?}, all: {is_all}, unseen: {unseen}"))
     }
 
     fn delete(&mut self) -> &'static str {
@@ -726,7 +889,7 @@ impl<'a> Game<'a> {
             return self.note("nothing arrives", String::new());
         }
         let data = self.data();
-        put(&self.saves, Self::NAME, number, &data);
+        self.put(number, &data);
         self.promised.insert(data.len() as u64, 0);
         if self.chance.below(2) == 0 {
             let manifest = std::fs::read(version.join(MANIFEST)).unwrap();
@@ -763,7 +926,7 @@ impl<'a> Game<'a> {
         if version.exists() {
             return self.note("nothing arrives", String::new());
         }
-        put(&self.saves, Self::NAME, number, &data);
+        self.put(number, &data);
         let mark = self.chance.0;
         std::fs::rename(&version, self.saves.dir(Self::NAME).join(format!("v{number}{OLD}{mark:016x}"))).unwrap();
         self.promised.insert(data.len() as u64, 0);
