@@ -556,12 +556,18 @@ pub fn redact_user_paths(text: &str) -> String {
             } else {
                 None
             };
-            // An absolute path: a drive (`C:`), the start of the text, or a space, quote, `=` or bracket before it. A
-            // path written as code has each bar twice (`C:\\Users\\Name`).
+            // An absolute path: a drive (`C:`), a leading bar (`\Users\`, `\\server\share\Users\`), the start of the
+            // text, or a space, quote, `=` or bracket before it. A path written as code has each bar twice
+            // (`C:\\Users\\Name`).
             let bar = |at: usize| matches!(bytes.get(at), Some(b'\\' | b'/'));
             let before = if i > 0 && bar(i - 1) { i - 1 } else { i };
+            let start = text[..before]
+                .rfind(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '=' | '(' | '[' | ';'))
+                .map_or(0, |at| at + 1);
             let absolute = before == 0
                 || bytes[before - 1] == b':'
+                || bar(before - 1)
+                || bar(start)
                 || matches!(bytes[before - 1], b' ' | b'"' | b'\'' | b'=' | b'(' | b'[' | b'\t' | b'\n');
             if let Some(len) = root.filter(|_| absolute) {
                 let after = i + 1 + len;
@@ -865,6 +871,7 @@ mod tests {
         assert_eq!(redact_user_paths(r"data\users\x and C:\Users\Public\y"), r"data\users\x and C:\Users\Public\y");
         assert_eq!(redact_user_paths(r#"path="C:\\Users\\Jane\\x""#), r#"path="C:\\Users\\<user>\\x""#);
         assert_eq!(redact_user_paths(r"C:\Users\"), r"C:\Users\");
+        assert_eq!(redact_user_paths(r"\Device\HarddiskVolume3\Users\Alice\secret.ini"), r"\Device\HarddiskVolume3\Users\<user>\secret.ini");
         assert_eq!(redact_user_paths("no path here"), "no path here");
     }
 
