@@ -18,9 +18,15 @@
     0xe6ac_855a_4cdd_b16d, // CS_TraceShadowRays_ScreenSpaceOnlyCheckerboard
     // The lanes of the first slice read a depth each, the other slices' take it.
     0xa3d1_a26a_d0c8_c2cd, // CS_GeneratePrecisionVolume, the fog's
+    // One lane reads the tile's bounds, every lane then tests against them.
+    0xd3c3_3084_7c59_7f3c, // CS_ClassifyTilesOptimised_v2, of the mask under water
+    0xdc25_b96c_7c93_b19e, // CS_ClassifyTilesOptimised
+    0xecbd_c68c_0c21_db6f, // CS_ClassifyTilesOptimised_BoundsCheck_v2
+    0xf3b2_feef_e387_1e15, // CS_ClassifyTilesOptimised_BoundsCheck
     // One lane, or the first few, set the sums and masks to nothing, then every lane adds its own: one
     // that adds ahead of that is not counted.
     0x01d0_c7a8_cab9_15bd, // CS_WaterTextureCodecGPU_OutputPatches32
+    0x39f0_e9ae_b156_a61c, // CS_ScreenProbes_ActivateRays, the indirect light's
     0x4946_0c1d_1b5f_afa0, // CS_SSSTileClassification, the skin's tiles
     0x66d8_f8f6_a74f_eddb, // CS_ScreenProbes_GenerateRayBins, the indirect light's
     0x7f61_193d_2c0e_5f22, // CS_BeginUpdate, the weather's particles
