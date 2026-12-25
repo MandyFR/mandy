@@ -7,7 +7,7 @@
       "items": [
         {
           "name": "Smoothness",
-          "text": "More frames a second in town and when driving, if your processor has room for it (6 cores and 12 threads or more)"
+          "text": "More frames a second in town and when driving, with an NVIDIA card and a processor of 6 cores or more"
         },
         {
           "name": "F1 settings",
@@ -41,7 +41,7 @@
       "items": [
         {
           "name": "Fluidité",
-          "text": "Plus d’images par seconde en ville et en voiture, si ton processeur a de la place (6 cœurs et 12 fils ou plus)"
+          "text": "Plus d’images par seconde en ville et en voiture, avec une carte NVIDIA et un processeur à 6 cœurs ou plus"
         },
         {
           "name": "Réglages de F1",
@@ -75,7 +75,7 @@
       "items": [
         {
           "name": "Flüssiges Bild",
-          "text": "Mehr Bilder pro Sekunde in der Stadt und im Auto, wenn der Prozessor Luft hat (6 Kerne und 12 Threads oder mehr)"
+          "text": "Mehr Bilder pro Sekunde in der Stadt und im Auto, mit NVIDIA-Karte und Prozessor ab 6 Kernen"
         },
         {
           "name": "Einstellungen in F1",
@@ -109,7 +109,7 @@
       "items": [
         {
           "name": "Fluidez",
-          "text": "Más imágenes por segundo en la ciudad y en coche, si tu procesador tiene margen (6 núcleos y 12 hilos o más)"
+          "text": "Más imágenes por segundo en la ciudad y en coche, con tarjeta NVIDIA y procesador de 6 núcleos o más"
         },
         {
           "name": "Ajustes de F1",
@@ -143,7 +143,7 @@
       "items": [
         {
           "name": "Fluidez",
-          "text": "Mais quadros por segundo na cidade e ao dirigir, se o processador tiver folga (6 núcleos e 12 threads ou mais)"
+          "text": "Mais quadros por segundo na cidade e ao dirigir, com placa NVIDIA e processador de 6 núcleos ou mais"
         },
         {
           "name": "Ajustes do F1",
@@ -177,7 +177,7 @@
       "items": [
         {
           "name": "Плавность",
-          "text": "Больше кадров в секунду в городе и за рулём, если у процессора есть запас (6 ядер и 12 потоков или больше)"
+          "text": "Больше кадров в секунду в городе и за рулём: карта NVIDIA и процессор от 6 ядер"
         },
         {
           "name": "Настройки F1",
