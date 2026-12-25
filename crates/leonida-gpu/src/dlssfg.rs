@@ -2275,7 +2275,10 @@ impl Presenting {
             (Some(made), Some(turn)) => self.run_shown(host, turn, made, record),
             _ => self.run(host, CARD_SHOWN, record),
         };
-        let overlay_ack = panel.and_then(|recorded| {
+        let overlay_ack = panel.and_then(|mut recorded| {
+            if !ran {
+                recorded.keep.never_ran();
+            }
             // Until that list has run (or at once, if it did not).
             match self.show.as_mut().filter(|_| made.is_some()) {
                 Some(side) => side.retiring.push((side.sent, Box::new(recorded.keep))),
