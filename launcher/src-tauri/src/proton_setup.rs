@@ -44,10 +44,11 @@ const UMU: Download = Download {
     sha256: "eb590691841f7fad3fc3ad8fd5db4ccb87849fe7948e62b28ece7a4ee48cc851",
     size: 430_080,
 };
-/// Microsoft's files, from the copies Mozilla publishes (the ones winetricks installs, with its SHA-256).
+/// Microsoft's file, from the copy in Mozilla's fxc2 repository at one commit (the one winetricks installs, with its
+/// SHA-256): Microsoft offers it only inside its SDK's installer.
 const D3DCOMPILER_64: Download = Download {
     name: "d3dcompiler_47.dll",
-    url: "https://raw.githubusercontent.com/mozilla/fxc2/master/dll/d3dcompiler_47.dll",
+    url: "https://raw.githubusercontent.com/mozilla/fxc2/807d26f4e4e9e9d0d0d6c1e05493b28eafb20e91/dll/d3dcompiler_47.dll",
     sha256: "4432bbd1a390874f3f0a503d45cc48d346abc3a8c0213c289f4b615bf0ee84f3",
     size: 16 << 20,
 };

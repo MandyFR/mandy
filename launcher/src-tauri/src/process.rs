@@ -639,6 +639,17 @@ fn wrap_prepared(
     )
 }
 
+/// Stops a question asked of leonida.exe. On Linux the child is a wrapper (`umu-run`, `gamemoderun`) with Wine and
+/// leonida.exe behind it, in one process group (`wrap_windows_command`): all of it is stopped, so that nothing is
+/// written after the answer was given up.
+fn stop_question(child: &mut Child) {
+    #[cfg(target_os = "linux")]
+    crate::linux::kill_process_group(child);
+    #[cfg(not(target_os = "linux"))]
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 /// The child's output, or None when it has not ended within `limit` (it is then stopped): a question that hangs
 /// leaves its card unshown instead of holding a thread. The pipes are read only until the same limit too: a child
 /// that ended while a process it started still holds them gives what was read by then.
@@ -654,14 +665,12 @@ fn output_within(child: &mut Command, limit: Duration) -> std::io::Result<Option
             Ok(None) => {}
             Err(error) => {
                 // Not left running behind the error.
-                let _ = running.kill();
-                let _ = running.wait();
+                stop_question(&mut running);
                 return Err(error);
             }
         }
         if Instant::now() >= deadline {
-            let _ = running.kill();
-            let _ = running.wait();
+            stop_question(&mut running);
             return Ok(None);
         }
         thread::sleep(Duration::from_millis(50));
@@ -1276,7 +1285,7 @@ fn run_end(
         Ok(report) => {
             status.failed = true;
             if kind != Kind::Profile {
-                status.reason = Some(crash_reason(report.exit.code(), report.panic.is_some()));
+                status.reason = Some(crash_reason(report.code(), report.panic.is_some()));
             }
             status.mods = blamed_mods(kind, &report);
             status.said = (kind != Kind::Profile).then(|| last_words(&report)).flatten();
@@ -1313,6 +1322,8 @@ struct RunReport {
     frames: Vec<String>,
     /// Why the graphics card was lost, when the game said it (`device_removed.rs`).
     removed: Option<String>,
+    /// The game said that the graphics card was lost, with a reason or without one.
+    card_lost: bool,
     /// The last `Error: …` leonida.exe gave up with.
     error: Option<String>,
     /// The lines under it, after `Caused by:`.
@@ -1321,7 +1332,35 @@ struct RunReport {
     mods: Vec<String>,
 }
 
+/// The code Windows ended the run with. Wine and Proton keep the last eight bits of it (0xC0000005 and 0x887A0005 are
+/// both a 5): the rest comes from what the game said before it ended, `fault` (its line on an unhandled exception) and
+/// `card_lost` (its line on the card), when the bits agree. A fail-fast says nothing; leonida.exe has no 9 of its own.
+#[cfg(any(not(windows), test))]
+fn whole_code(code: i32, fault: Option<&str>, card_lost: bool) -> i32 {
+    let faulted = fault.and_then(|line| {
+        let line = line.to_ascii_lowercase();
+        let (_, rest) = line.split_once("unhandled exception 0x")?;
+        let end = rest.find(|c: char| !c.is_ascii_hexdigit()).unwrap_or(rest.len());
+        u32::from_str_radix(&rest[..end], 16).ok()
+    });
+    let lost: &[u32] = if card_lost { &[0x887A_0005, 0x887A_0006] } else { &[] };
+    lost.iter()
+        .copied()
+        .chain(faulted)
+        .chain([0xC000_0409])
+        .find(|whole| (whole & 0xFF) as i32 == code)
+        .map_or(code, |whole| whole as i32)
+}
+
 impl RunReport {
+    /// The run's exit code, as Windows gives it.
+    fn code(&self) -> Option<i32> {
+        let code = self.exit.code();
+        #[cfg(not(windows))]
+        let code = code.map(|code| whole_code(code, self.fault.first().map(String::as_str), self.card_lost));
+        code
+    }
+
     /// What a report to the team calls the way this run of `kind` ended; `None` when it ended well.
     fn crash(&self, kind: Kind) -> Option<Crash> {
         if self.exit.success() {
@@ -1330,7 +1369,7 @@ impl RunReport {
         Crash::of(
             kind,
             Ending {
-                code: self.exit.code(),
+                code: self.code(),
                 panic: self.panic.clone(),
                 panic_said: self.panic_said.clone(),
                 fault: self.fault.first().cloned(),
@@ -1932,6 +1971,7 @@ impl Runner {
             panic_said,
             fault,
             frames,
+            card_lost: card.is_some(),
             removed: card.and_then(|(line, next)| device_removed::reason(&line, next.as_deref())),
             error,
             causes: causes.unwrap_or_default(),
@@ -2000,7 +2040,7 @@ fn read_recent_crash_tail(root: &Path, data_dir: &Path) -> String {
 
 fn diagnose_exit(kind: Kind, report: &RunReport, root: &Path, data_dir: &Path) -> String {
     if let Some(panic) = &report.panic {
-        return diagnose_panic(kind, report.exit.code(), panic);
+        return diagnose_panic(kind, report.code(), panic);
     }
     if let Some(said) = last_words(report) {
         return format!("{} ended: {said}", kind.label());
@@ -2010,7 +2050,7 @@ fn diagnose_exit(kind: Kind, report: &RunReport, root: &Path, data_dir: &Path) -
         tail.push('\n');
         tail.push_str(line);
     }
-    diagnose_exit_code(kind, report.exit.code(), &tail)
+    diagnose_exit_code(kind, report.code(), &tail)
 }
 
 /// The name in the game's line `Mod <name> loaded (<path>).`.
@@ -2069,13 +2109,34 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str) -> String
             } else if lower.contains("nvwgf2umx.dll") || lower.contains("sl.interposer") || lower.contains("mfgunlocker") {
                 "Crash (0xC0000005 in NVIDIA / Frame Gen driver): Try turning off Built-in MFG-Unlocker or Frame Generation, and update your NVIDIA driver.".into()
             } else if lower.contains("leonida-image-") {
-                "Crash (0xC0000005 inside game code): Check that your Windows pagefile is System Managed (at least 2x RAM) and verify your game .rpf files are not corrupted.".into()
+                #[cfg(target_os = "linux")]
+                {
+                    "Crash (0xC0000005 inside game code): Check Swap and vm.max_map_count in PC Setup, and verify your game .rpf files are not corrupted.".into()
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    "Crash (0xC0000005 inside game code): Check that your Windows pagefile is System Managed (at least 2x RAM) and verify your game .rpf files are not corrupted.".into()
+                }
             } else {
-                "Crash (0xC0000005 access violation): Try disabling Built-in MFG-Unlocker in Settings -> Upscaling, ensure Windows pagefile is System Managed, and check crashes.log in Open Logs Folder.".into()
+                #[cfg(target_os = "linux")]
+                {
+                    "Crash (0xC0000005 access violation): Try disabling Built-in MFG-Unlocker in Settings -> Upscaling, check Swap and vm.max_map_count in PC Setup, and look at crashes.log in Open Logs Folder.".into()
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    "Crash (0xC0000005 access violation): Try disabling Built-in MFG-Unlocker in Settings -> Upscaling, ensure Windows pagefile is System Managed, and check crashes.log in Open Logs Folder.".into()
+                }
             }
         }
         0x887A_0005 | 0x887A_0006 => {
-            "GPU Driver Reset / Device Removed (0x887A0005): On NVIDIA, raise the NVIDIA shader heap in Prepare the PC (PLAY asks for it once). On 8 GB GPUs, use Series S and close browsers/overlays. On AMD Radeon, support is still experimental: update your driver, and send us your logs if it keeps happening.".into()
+            #[cfg(target_os = "linux")]
+            {
+                "GPU Driver Reset / Device Removed (0x887A0005): update your NVIDIA driver or Mesa, and Proton. On 8 GB GPUs, use Series S and close browsers/overlays. Send us your logs if it keeps happening.".into()
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                "GPU Driver Reset / Device Removed (0x887A0005): On NVIDIA, raise the NVIDIA shader heap in Prepare the PC (PLAY asks for it once). On 8 GB GPUs, use Series S and close browsers/overlays. On AMD Radeon, support is still experimental: update your driver, and send us your logs if it keeps happening.".into()
+            }
         }
         0xC000_0409 => {
             #[cfg(target_os = "linux")]
@@ -3024,7 +3085,47 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         let exit = std::os::windows::process::ExitStatusExt::from_raw(code);
         #[cfg(unix)]
         let exit = std::os::unix::process::ExitStatusExt::from_raw((code as i32) << 8);
-        RunReport { exit, unknown_prepare: false, compatibility_mode: false, panic: None, panic_said: None, fault: Vec::new(), removed: None, frames: Vec::new(), error: None, causes: Vec::new(), mods: Vec::new() }
+        RunReport { exit, unknown_prepare: false, compatibility_mode: false, panic: None, panic_said: None, fault: Vec::new(), removed: None, card_lost: false, frames: Vec::new(), error: None, causes: Vec::new(), mods: Vec::new() }
+    }
+
+    /// Wine keeps eight bits of a crash's code: what the game said before it ended tells which crash it was, and a
+    /// code that agrees with nothing it said stays as it is.
+    #[test]
+    fn a_crash_keeps_its_whole_code_under_wine() {
+        let fault = |code: &str| format!("unhandled exception {code} at leonida-image-1.dll+0x10");
+        let whole = |code: i32, fault: Option<&str>, card_lost| whole_code(code, fault, card_lost) as u32;
+        assert_eq!(whole(5, Some(&fault("0xc0000005")), false), 0xC000_0005);
+        assert_eq!(whole(5, None, true), 0x887A_0005);
+        assert_eq!(whole(3, Some(&fault("0x80000003")), false), 0x8000_0003);
+        assert_eq!(whole(0x63, Some(&fault("0xe06d7363")), false), 0xE06D_7363);
+        assert_eq!(whole(9, None, false), 0xC000_0409);
+        for code in [0, 1, 5, 41, 78, 101] {
+            assert_eq!(whole(code, None, false), code as u32);
+        }
+        assert_eq!(whole(1, Some(&fault("0xc0000005")), true), 1);
+    }
+
+    /// The same for a real run's end: its exit status has eight bits on Linux and all of them on Windows.
+    #[test]
+    fn a_runs_crash_is_named_from_its_end_on_every_system() {
+        let temp = tempfile::tempdir().unwrap();
+        let end = |report: RunReport| {
+            let mut status = active(Kind::Play);
+            let message = run_end(Kind::Play, false, Ok(report), None, &mut status, temp.path(), temp.path());
+            (message, status.reason.unwrap())
+        };
+        let fault = vec!["unhandled exception 0xc0000005 at a.dll+0x1".to_owned()];
+        let (message, reason) = end(RunReport { fault, ..exited(0xC000_0005) });
+        assert_eq!(reason, CrashReason::AccessViolation);
+        assert!(message.contains("0xC0000005"), "{message}");
+        let (message, reason) = end(RunReport { card_lost: true, ..exited(0x887A_0005) });
+        assert_eq!(reason, CrashReason::DeviceLost);
+        assert!(message.contains("0x887A0005"), "{message}");
+        let (message, reason) = end(exited(0xC000_0409));
+        assert_eq!(reason, CrashReason::FailFast);
+        assert!(message.contains("0xC0000409"), "{message}");
+        #[cfg(target_os = "linux")]
+        assert!(message.contains("vm.max_map_count") && !message.contains("Windows"), "{message}");
     }
 
     /// What the game gave up with is what the player is told, on the exit codes it gives up with, whole and with its
@@ -4440,6 +4541,7 @@ mod run_end_and_precompile_lines {
             fault: Vec::new(),
             frames: Vec::new(),
             removed: None,
+            card_lost: false,
             error: None,
             causes: Vec::new(),
             mods: Vec::new(),

@@ -1387,30 +1387,33 @@ fn main() {
                 file_check_cancel: Arc::default(),
                 report: Arc::default(),
             });
-            let window_cfg = &app.config().app.windows[0];
-            let initial_monitor = app
+            let window = &app.config().app.windows[0];
+            let window = tauri::WebviewWindowBuilder::from_config(app, window)?
+                .data_directory(webview_data)
+                .visible(false);
+            // A Wayland window has no screen until it is shown: it is made in the size of the main one.
+            #[cfg(target_os = "linux")]
+            let window = match app
                 .primary_monitor()
                 .ok()
                 .flatten()
-                .or_else(|| app.available_monitors().ok().and_then(|mut m| m.drain(..).next()));
-            let mut builder = tauri::WebviewWindowBuilder::from_config(app, window_cfg)?
-                .data_directory(webview_data)
-                .visible(false);
-            if let Some(monitor) = initial_monitor {
-                let scale = monitor.scale_factor().max(0.5);
-                let area = monitor.work_area().size;
-                let (width, height) = window_size(f64::from(area.width) / scale, f64::from(area.height) / scale);
-                builder = builder.inner_size(width, height);
-            }
-            let window = builder.build()?;
+                .or_else(|| app.available_monitors().ok().and_then(|mut m| m.drain(..).next()))
+            {
+                Some(monitor) => {
+                    let scale = monitor.scale_factor().max(0.5);
+                    let area = monitor.work_area().size;
+                    let (width, height) = window_size(f64::from(area.width) / scale, f64::from(area.height) / scale);
+                    window.inner_size(width, height)
+                }
+                None => window,
+            };
+            let window = window.build()?;
             // Sized to the screen it opens on (a share of its work area, between the configured size and a cap),
             // then centred, before it is shown: no jump on a small laptop or a 4K screen.
-            if let Some(monitor) = window
-                .current_monitor()
-                .ok()
-                .flatten()
-                .or_else(|| window.primary_monitor().ok().flatten())
-            {
+            let monitor = window.current_monitor().ok().flatten();
+            #[cfg(target_os = "linux")]
+            let monitor = monitor.or_else(|| window.primary_monitor().ok().flatten());
+            if let Some(monitor) = monitor {
                 let scale = monitor.scale_factor().max(0.5);
                 let area = monitor.work_area().size;
                 let (width, height) = window_size(f64::from(area.width) / scale, f64::from(area.height) / scale);

@@ -677,7 +677,7 @@ fn run_zip_logs(config: &Config, base: &Path) -> Result<PathBuf> {
         )?
     };
     #[cfg(not(target_os = "linux"))]
-    child.args(["--lang", "en", "zip-logs"]);
+    child.arg("zip-logs");
     let out = child.stdin(std::process::Stdio::null()).output().context("Starting leonida.exe zip-logs")?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     let parsed = parse_zip_path(&stdout);

@@ -3,7 +3,7 @@
 //! - Command wrapping (prefix isolation, `d3dcompiler_47=n,b`, `LEONIDA_AGILITY=0`, GameMode, PRIME offload, VKD3D)
 //! - Hardware detection via sysfs (`/sys/class/drm`), `vulkaninfo`, `nvidia-smi`, and `lspci`
 //! - Virtual memory / swap + zram + `vm.max_map_count` inspection and `pkexec` fixes (Btrfs-aware swapfile)
-//! - Native `d3dcompiler_47.dll` detection and `winetricks -q d3dcompiler_47` installation
+//! - Native `d3dcompiler_47.dll` detection (`proton_setup.rs` installs it)
 //! - `statvfs` disk space, `/proc/mounts` drives, and XDG desktop integration (`xdg-open` / FileManager1)
 
 use std::{
@@ -172,6 +172,29 @@ pub fn find_proton_dirs() -> Vec<PathBuf> {
             }
         }
     }
+    newest_proton_first(&mut found);
+    found
+}
+
+/// The version a Proton build is of (11 for `GE-Proton11-19` and `cachyos-11.0-…`): the first number in the name its
+/// `version` file gives after the build's time, else in its folder's name.
+fn proton_major(dir: &Path) -> u64 {
+    let number = |name: &str| {
+        let from = name.find(|c: char| c.is_ascii_digit())?;
+        let digits = &name[from..];
+        digits[..digits.find(|c: char| !c.is_ascii_digit()).unwrap_or(digits.len())].parse().ok()
+    };
+    let version = fs::read_to_string(dir.join("version")).unwrap_or_default();
+    version
+        .split_whitespace()
+        .nth(1)
+        .and_then(number)
+        .or_else(|| number(&dir.file_name()?.to_string_lossy()))
+        .unwrap_or(0)
+}
+
+/// The newest version first, GE-Proton before the others of the same one.
+fn newest_proton_first(found: &mut [PathBuf]) {
     found.sort_by(|a, b| {
         let name = |p: &Path| {
             p.file_name()
@@ -190,11 +213,11 @@ pub fn find_proton_dirs() -> Vec<PathBuf> {
                 3
             }
         };
-        rank(a)
-            .cmp(&rank(b))
+        proton_major(b)
+            .cmp(&proton_major(a))
+            .then_with(|| rank(a).cmp(&rank(b)))
             .then_with(|| natural_cmp(&name(b), &name(a)))
     });
-    found
 }
 
 /// Natural version comparison splitting numeric runs (`u64`) from text chunks so `11-19` > `11-9`.
@@ -526,6 +549,41 @@ fn nvidia_vkd3d_config(diagnostic: bool) -> String {
     merge_env_tokens(Some(NVIDIA_VKD3D_CONFIG), if diagnostic { &["fault"] } else { &[] }, ',')
 }
 
+/// What the drivers are told for the card the game runs on, the first of `gpus`: which one it is when there are more
+/// (by its ids for Mesa, whose `DRI_PRIME=1` is any card but the default one: the processor's graphics on a desktop
+/// PC), and NVIDIA's own shader cache. A value the player sets, in the environment or in the advanced options, stays.
+fn card_variables(gpus: &[LinuxGpu]) -> Vec<(&'static str, String)> {
+    let mut variables = Vec::new();
+    let Some(card) = gpus.first() else { return variables };
+    match card.vendor {
+        0x10de => {
+            if gpus.len() >= 2 {
+                variables.extend([
+                    ("__NV_PRIME_RENDER_OFFLOAD", "1".to_owned()),
+                    ("__GLX_VENDOR_LIBRARY_NAME", "nvidia".to_owned()),
+                    ("__VK_LAYER_NV_optimus", "NVIDIA_only".to_owned()),
+                ]);
+            }
+            variables.extend([
+                ("VKD3D_DISABLE_EXTENSIONS", NVIDIA_VKD3D_DISABLE_EXTENSIONS.to_owned()),
+                ("__GL_SHADER_DISK_CACHE", "1".to_owned()),
+                ("__GL_SHADER_DISK_CACHE_SKIP_CLEANUP", "1".to_owned()),
+            ]);
+        }
+        0x1002 | 0x8086 if gpus.len() >= 2 && card.device != 0 => {
+            variables.push(("DRI_PRIME", format!("{:04x}:{:04x}", card.vendor, card.device)));
+        }
+        _ => {}
+    }
+    variables
+}
+
+/// The card the game runs on first: one of its own before the processor's graphics, then the one with the most memory,
+/// then NVIDIA's.
+fn best_card_first(gpus: &mut [LinuxGpu]) {
+    gpus.sort_by_key(|gpu| (gpu.integrated, std::cmp::Reverse(gpu.vram_bytes.unwrap_or(0)), gpu.vendor != 0x10de));
+}
+
 /// The folders to share with the Steam runtime's container, which sees the home folder but not other drives: those of
 /// `dirs` that exist outside `home`, after what the player already shares.
 fn container_shares(existing: Option<&str>, home: Option<&Path>, dirs: &[&Path]) -> Option<String> {
@@ -692,33 +750,14 @@ pub fn wrap_windows_command(
         }
     }
 
-    // GPU offload / NVIDIA shader cache defaults
     let gpus = detect_gpus();
-    if let Some(primary) = gpus.first() {
-        if gpus.len() >= 2 {
-            match primary.vendor {
-                0x10de => {
-                    cmd.env("__NV_PRIME_RENDER_OFFLOAD", "1");
-                    cmd.env("__GLX_VENDOR_LIBRARY_NAME", "nvidia");
-                    cmd.env("__VK_LAYER_NV_optimus", "NVIDIA_only");
-                }
-                0x1002 | 0x8086 => {
-                    cmd.env("DRI_PRIME", "1");
-                }
-                _ => {}
-            }
-        }
-        if primary.vendor == 0x10de {
-            if !vkd3d_chosen {
-                cmd.env("VKD3D_CONFIG", nvidia_vkd3d_config(diagnostic));
-            }
-            if std::env::var_os("VKD3D_DISABLE_EXTENSIONS").is_none()
-                && !envs.iter().any(|(key, _)| key == "VKD3D_DISABLE_EXTENSIONS")
-            {
-                cmd.env("VKD3D_DISABLE_EXTENSIONS", NVIDIA_VKD3D_DISABLE_EXTENSIONS);
-            }
-            cmd.env("__GL_SHADER_DISK_CACHE", "1");
-            cmd.env("__GL_SHADER_DISK_CACHE_SKIP_CLEANUP", "1");
+    if !vkd3d_chosen && gpus.first().is_some_and(|gpu| gpu.vendor == 0x10de) {
+        cmd.env("VKD3D_CONFIG", nvidia_vkd3d_config(diagnostic));
+    }
+    let chosen = |name: &str| std::env::var_os(name).is_some() || envs.iter().any(|(key, _)| key == name);
+    for (name, value) in card_variables(&gpus) {
+        if !chosen(name) {
+            cmd.env(name, value);
         }
     }
 
@@ -746,7 +785,10 @@ pub fn kill_process_group(child: &mut Child) {
             libc::kill(-pid, libc::SIGTERM);
         }
         for _ in 0..10 {
-            if matches!(child.try_wait(), Ok(Some(_))) {
+            // The wrapper may end before what it started: the group is gone only when nobody is left in it.
+            let ended = !matches!(child.try_wait(), Ok(None));
+            // SAFETY: signal 0 only asks whether the group still has a process.
+            if ended && unsafe { libc::kill(-pid, 0) } != 0 {
                 return;
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -772,6 +814,8 @@ pub struct LinuxGpu {
     pub driver: Option<String>,
     pub driver_id: u64,
     pub has_rt: Option<bool>,
+    /// Part of the processor: never picked before a card of its own.
+    pub integrated: bool,
 }
 
 /// Parses `PRETTY_NAME` from `/etc/os-release` content.
@@ -1017,7 +1061,7 @@ pub fn detect_gpus() -> Vec<LinuxGpu> {
         .filter(|s| !s.is_empty());
 
     let mut gpus: Vec<LinuxGpu> = Vec::new();
-    for (_, vendor, device, mut vram_bytes) in sysfs_cards {
+    for (slot, vendor, device, mut vram_bytes) in sysfs_cards {
         let vk = vk_summary
             .iter()
             .find(|v| v.vendor == vendor && (v.device == device || device == 0))
@@ -1058,6 +1102,12 @@ pub fn detect_gpus() -> Vec<LinuxGpu> {
 
         let has_rt = vk_rt.iter().find(|(n, _)| n == &name).map(|(_, rt)| *rt);
 
+        // Without vulkaninfo: Intel's processor graphics are always at this place.
+        let integrated = match vk_summary.iter().find(|v| v.vendor == vendor && v.device == device) {
+            Some(vk) => !vk.is_discrete,
+            None => vendor == 0x8086 && slot.ends_with("00:02.0"),
+        };
+
         let driver_id = encode_driver_id(vendor, driver.as_deref().unwrap_or(&driver_ver_raw));
         gpus.push(LinuxGpu {
             name,
@@ -1067,6 +1117,7 @@ pub fn detect_gpus() -> Vec<LinuxGpu> {
             driver: driver.filter(|s| !s.is_empty()),
             driver_id,
             has_rt,
+            integrated,
         });
     }
 
@@ -1086,17 +1137,12 @@ pub fn detect_gpus() -> Vec<LinuxGpu> {
                 driver_id: encode_driver_id(vk.vendor, &vk.driver_version),
                 driver: (!drv.is_empty()).then_some(drv),
                 has_rt,
+                integrated: !vk.is_discrete,
             });
         }
     }
 
-    // Prefer discrete / high-VRAM GPUs first (so dual-GPU laptops put dGPU before iGPU).
-    gpus.sort_by(|a, b| {
-        b.vram_bytes
-            .unwrap_or(0)
-            .cmp(&a.vram_bytes.unwrap_or(0))
-            .then_with(|| (b.vendor == 0x10de).cmp(&(a.vendor == 0x10de)))
-    });
+    best_card_first(&mut gpus);
     gpus
 }
 
@@ -1235,19 +1281,35 @@ fn run_pkexec(script: &str, action: &str) -> Result<()> {
     Ok(())
 }
 
-/// Creates and enables a persistent `/var/swap/mandy.swap` file of `size_gb` GiB via `pkexec`.
-/// Detects Btrfs and uses `btrfs filesystem mkswapfile` so Fedora Btrfs roots work without NOCOW errors.
-pub fn apply_swap_fix(size_gb: u64) -> Result<String> {
-    let size_gb = size_gb.clamp(4, 64);
-    let script = format!(
+const SWAP_DIR: &str = "/var/swap";
+/// What a swapfile must leave free on its disk: a full system disk stops more than the game.
+const SWAP_LEAVES_GB: u64 = 5;
+
+/// Refuses a swapfile of `size_gb` GiB that its disk has no room for: `free` bytes, and the `old` file's, which the new
+/// one replaces.
+fn ensure_room_for_swap(free: u64, old: u64, size_gb: u64) -> Result<()> {
+    let gb = |bytes: u64| bytes >> 30;
+    ensure!(
+        gb(free.saturating_add(old)) >= size_gb + SWAP_LEAVES_GB,
+        "Not enough room for a {size_gb} GB swapfile: {} GB are free where /var is, and {} GB are needed. Nothing was changed.",
+        gb(free.saturating_add(old)),
+        size_gb + SWAP_LEAVES_GB
+    );
+    Ok(())
+}
+
+/// The script that makes the swapfile in `dir` and lists it in `fstab`. A file it could not finish is removed.
+fn swap_script(dir: &str, fstab: &str, size_gb: u64) -> String {
+    format!(
         r#"set -e
-mkdir -p /var/swap
-SWAPFILE=/var/swap/mandy.swap
+mkdir -p {dir}
+SWAPFILE={dir}/mandy.swap
 if swapon --show=NAME --noheadings | grep -Fxq "$SWAPFILE"; then
   swapoff "$SWAPFILE"
 fi
 rm -f "$SWAPFILE"
-FS_TYPE=$(stat -f -c %T /var/swap)
+trap 'rm -f "$SWAPFILE"' EXIT
+FS_TYPE=$(stat -f -c %T {dir})
 if [ "$FS_TYPE" = "btrfs" ]; then
   btrfs filesystem mkswapfile --size {size_gb}g "$SWAPFILE"
 else
@@ -1256,11 +1318,23 @@ else
   mkswap "$SWAPFILE"
 fi
 swapon "$SWAPFILE"
-if ! grep -Fq "$SWAPFILE" /etc/fstab; then
-  printf '\n%s none swap defaults,nofail 0 0\n' "$SWAPFILE" >> /etc/fstab
+trap - EXIT
+if ! grep -Fq "$SWAPFILE" {fstab}; then
+  printf '\n%s none swap defaults,nofail 0 0\n' "$SWAPFILE" >> {fstab}
 fi"#
-    );
-    run_pkexec(&script, "Linux swapfile creation")?;
+    )
+}
+
+/// Creates and enables a persistent `/var/swap/mandy.swap` file of `size_gb` GiB via `pkexec`.
+/// Detects Btrfs and uses `btrfs filesystem mkswapfile` so Fedora Btrfs roots work without NOCOW errors.
+pub fn apply_swap_fix(size_gb: u64) -> Result<String> {
+    let size_gb = size_gb.clamp(4, 64);
+    let dir = Path::new(SWAP_DIR);
+    let (free, _) = statvfs_space(if dir.is_dir() { dir } else { Path::new("/var") })
+        .context("The free space where /var is could not be read. Nothing was changed.")?;
+    let old = fs::metadata(dir.join("mandy.swap")).map_or(0, |file| file.len());
+    ensure_room_for_swap(free, old, size_gb)?;
+    run_pkexec(&swap_script(SWAP_DIR, "/etc/fstab", size_gb), "Linux swapfile creation")?;
     Ok(format!(
         "Created and activated a {size_gb} GB swapfile at /var/swap/mandy.swap."
     ))
@@ -1281,7 +1355,7 @@ pub fn apply_max_map_count_fix() -> Result<String> {
 }
 
 // ---------------------------------------------------------------------------
-// Native d3dcompiler_47.dll check & winetricks install
+// Native d3dcompiler_47.dll check
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1687,6 +1761,133 @@ GPU1:
             assert!(options.contains(&"single_queue"), "{config}");
             assert_eq!(options.contains(&"fault"), diagnostic, "{config}");
         }
+    }
+
+    fn card(vendor: u32, device: u32, vram_gb: Option<usize>, integrated: bool) -> LinuxGpu {
+        LinuxGpu { vendor, device, vram_bytes: vram_gb.map(|gb| gb << 30), integrated, ..LinuxGpu::default() }
+    }
+
+    /// A Ryzen desktop: the screen hangs off the Radeon, so `DRI_PRIME=1` ("not the default one") would be the
+    /// processor's graphics. And a card without a known size (Intel's, on Linux) still goes before the processor's.
+    #[test]
+    fn mesa_is_told_the_card_itself_and_not_the_other_one() {
+        let of = |mut gpus: Vec<LinuxGpu>| {
+            best_card_first(&mut gpus);
+            card_variables(&gpus).into_iter().find(|(name, _)| *name == "DRI_PRIME").map(|(_, value)| value)
+        };
+        let radeon = || card(0x1002, 0x73bf, Some(16), false);
+        assert_eq!(of(vec![card(0x1002, 0x164e, Some(2), true), radeon()]).as_deref(), Some("1002:73bf"));
+        assert_eq!(of(vec![card(0x1002, 0x150e, Some(16), true), card(0x8086, 0x56a0, None, false)]).as_deref(), Some("8086:56a0"));
+        assert_eq!(of(vec![card(0x8086, 0xa780, None, true), card(0x8086, 0x56a0, None, false)]).as_deref(), Some("8086:56a0"));
+        assert_eq!(of(vec![radeon()]), None, "one card: nothing to choose");
+        assert_eq!(of(vec![radeon(), card(0x10de, 0x2504, Some(24), false)]), None, "NVIDIA's has variables of its own");
+    }
+
+    #[test]
+    fn nvidia_offload_is_asked_for_only_beside_another_card() {
+        let nvidia = || card(0x10de, 0x2504, Some(12), false);
+        let names = |gpus: &[LinuxGpu]| card_variables(gpus).into_iter().map(|(name, _)| name).collect::<Vec<_>>();
+        assert!(!names(&[nvidia()]).contains(&"__NV_PRIME_RENDER_OFFLOAD"));
+        assert!(names(&[nvidia()]).contains(&"VKD3D_DISABLE_EXTENSIONS"));
+        assert!(names(&[nvidia(), card(0x8086, 0xa780, None, true)]).contains(&"__NV_PRIME_RENDER_OFFLOAD"));
+        assert!(names(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_swapfile_is_refused_when_it_would_fill_the_disk() {
+        let gb = |n: u64| n << 30;
+        assert!(ensure_room_for_swap(gb(21), 0, 16).is_ok());
+        assert!(ensure_room_for_swap(gb(20), 0, 16).is_err());
+        assert!(ensure_room_for_swap(gb(6), gb(16), 16).is_ok(), "the file it replaces makes room");
+        let said = ensure_room_for_swap(gb(3), 0, 16).unwrap_err().to_string();
+        assert!(said.contains("3 GB are free") && said.contains("21 GB are needed"), "{said}");
+    }
+
+    /// The script run in a folder of the test's own, with stand-ins for the commands that need an administrator: a disk
+    /// that fills up leaves no partial file and no line in fstab, a good run leaves both.
+    #[test]
+    fn a_swapfile_that_could_not_be_finished_is_removed() {
+        for (full, left) in [(true, false), (false, true)] {
+            let temp = tempfile::tempdir().unwrap();
+            let at = |name: &str| temp.path().join(name);
+            fs::create_dir(at("bin")).unwrap();
+            let end = if full { "exit 1" } else { "exit 0" };
+            for (name, body) in [
+                ("swapon", "exit 0".to_owned()),
+                ("swapoff", "exit 0".to_owned()),
+                ("mkswap", "exit 0".to_owned()),
+                ("stat", "echo ext4".to_owned()),
+                ("fallocate", format!("echo part > \"$3\"; {end}")),
+                ("dd", format!("echo part > \"${{2#of=}}\"; {end}")),
+            ] {
+                fs::write(at("bin").join(name), format!("#!/bin/sh\n{body}\n")).unwrap();
+                fs::set_permissions(at("bin").join(name), fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            fs::write(at("fstab"), "# none\n").unwrap();
+            let script = swap_script(&at("swap").to_string_lossy(), &at("fstab").to_string_lossy(), 16);
+            let path = format!("{}:/usr/bin:/bin", at("bin").display());
+            let out = Command::new("sh").args(["-c", &script]).env("PATH", path).output().unwrap();
+            assert_eq!(out.status.success(), left, "{}", String::from_utf8_lossy(&out.stderr));
+            assert_eq!(at("swap/mandy.swap").exists(), left);
+            assert_eq!(fs::read_to_string(at("fstab")).unwrap().contains("mandy.swap none swap"), left);
+        }
+    }
+
+    /// The wrapper ends at once and leaves a process that ignores the polite signal, as Wine may be left by `umu-run`.
+    #[test]
+    fn stopping_a_wrapper_stops_what_it_started() {
+        use std::os::unix::process::CommandExt;
+        let temp = tempfile::tempdir().unwrap();
+        let pid_file = temp.path().join("pid");
+        let mut child = Command::new("sh")
+            .args(["-c", "sh -c 'trap \"\" TERM; echo $$ > \"$0.new\"; mv \"$0.new\" \"$0\"; exec sleep 60' \"$0\" & wait"])
+            .arg(&pid_file)
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let started = std::time::Instant::now();
+        while !pid_file.exists() && started.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let pid = fs::read_to_string(&pid_file).unwrap().trim().to_owned();
+        kill_process_group(&mut child);
+        let _ = child.wait();
+        // Gone, or dead and not collected yet.
+        let running = || {
+            fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| !stat.rsplit(')').next().unwrap_or("").trim_start().starts_with('Z'))
+        };
+        let stopped = std::time::Instant::now();
+        while running() && stopped.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!running(), "process {pid} is still there");
+    }
+
+    #[test]
+    fn the_newest_proton_goes_before_an_old_ge_build() {
+        let temp = tempfile::tempdir().unwrap();
+        let made = |name: &str, version: &str| {
+            let dir = temp.path().join(name);
+            fs::create_dir(&dir).unwrap();
+            if !version.is_empty() {
+                fs::write(dir.join("version"), version).unwrap();
+            }
+            dir
+        };
+        let mut found = vec![
+            made("GE-Proton8-25", "1700000000 GE-Proton8-25\n"),
+            made("Proton 9.0 (Beta)", ""),
+            made("Proton-CachyOS Latest", "1792530497 cachyos-11.0-20261015-slr\n"),
+            made("GE-Proton11-9", "1790000000 GE-Proton11-9\n"),
+            made("Proton - Experimental", "1791000000 experimental-11.0-20261001\n"),
+            made("GE-Proton11-16-x86_64", "1796087067 GE-Proton11-16\n"),
+        ];
+        newest_proton_first(&mut found);
+        let names: Vec<_> = found.iter().map(|dir| dir.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(
+            names,
+            ["GE-Proton11-16-x86_64", "GE-Proton11-9", "Proton - Experimental", "Proton-CachyOS Latest", "Proton 9.0 (Beta)", "GE-Proton8-25"]
+        );
     }
 
     #[test]
