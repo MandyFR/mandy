@@ -21,10 +21,13 @@
 //! - *Replacing.* A save is written whole above every number there is, and looked at, before anything beside it is touched.
 //!   One that is refused (too big, no room, a full disk, a folder that takes no file) has changed nothing. Its unchanged
 //!   blobs are those of the title's own version, or of the one there where the title knows that there is one.
-//! - *Putting away* ([`Update::put_away`]). Then the title's own becomes `v<N>.old`, which only the next save removes: it is
-//!   the save where the new one is damaged after all. Everything else goes to `saves-set-aside` as it is, and so does the
-//!   title's own where it was told, the last time it asked, that there is none; the player is told. What cannot be moved
-//!   stays where it is, under the new one, and the next save tries again. Nothing is ever deleted there.
+//! - *Putting away* ([`Update::put_away`]). Then the title's own becomes `v<N>.old-<which took its place>`, which only the
+//!   next save removes: it is the save where the new one is damaged after all. Everything else goes to `saves-set-aside` as it
+//!   is, and so does the title's own where it was told, the last time it asked, that there is none; the player is told. What
+//!   cannot be moved stays where it is, under the new one, and the next save tries again. Nothing is ever deleted there.
+//! - *Deleting* a version takes more than its name: that it is the one before the title's own, by the mark in its name, or
+//!   that it holds nothing but the files it was seen to hold as it was done with ([`Files`]). A folder that is synchronised
+//!   may fill up at any time, and has another PC's saves with the same numbers.
 //! - *Taking away* ([`delete`]). What the title was shown is deleted; anything else is set aside the same.
 //! - *Refusing.* Only where a save could not be whole, or would hide another build's: the title is told so, and so is the
 //!   player.
@@ -50,8 +53,8 @@
 //! ever needs a sync.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::collections::BTreeSet;
-use std::ffi::{CString, c_char, c_void};
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{CString, OsString, c_char, c_void};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, OnceLock};
@@ -110,9 +113,10 @@ const BLOB_COUNT: &str = "blobs";
 const MANIFEST_HASH: &str = "hash";
 /// Readable part of a container's folder name, at most.
 const READABLE: usize = 100;
-/// After a version's name: the one before the newest, kept until the next save. No other build reads it or takes it for a
+/// After a version's name: the one before the newest, kept until the next save, and then which one took its place
+/// ([`Version::id`]): the one before another PC's save is not the one before ours. No other build reads it or takes it for a
 /// version of its own.
-const OLD: &str = ".old";
+const OLD: &str = ".old-";
 
 /// Every save operation, one at a time so none sees another's half-made
 /// version, and in the order they were asked for: a save handed to a thread of
@@ -365,14 +369,45 @@ fn valid_container(name: &str) -> bool {
 struct Version {
     dir: PathBuf,
     number: u64,
-    /// It is the one before the newest ([`OLD`]).
-    is_kept: bool,
-    /// When its manifest was written, as the disk has it: no two versions of one number have the same.
-    written: u64,
+    /// Which one took its place, where it is the one before the newest ([`OLD`]).
+    next: Option<u64>,
+    /// All that was in its folder as it was read.
+    files: Files,
     name: String,
     display: String,
     /// Blob names with their sizes; blob `i` is the file `i`.
     blobs: Vec<(String, u64)>,
+}
+
+/// The files of a version's folder, each with its size and when it was written: no two versions of one number have the same.
+type Files = BTreeMap<OsString, (u64, u64)>;
+
+/// The size of what is no file.
+const NO_FILE: u64 = u64::MAX;
+
+fn files_in(dir: &Path) -> std::io::Result<Files> {
+    use std::os::windows::fs::MetadataExt as _;
+    let file = |file: std::io::Result<std::fs::DirEntry>| {
+        let file = file?;
+        // (Asked of the file: what the folder has of one with a second name may be out of date.)
+        let m = std::fs::metadata(file.path())?;
+        Ok((file.file_name(), (if m.is_file() { m.len() } else { NO_FILE }, m.last_write_time())))
+    };
+    let files = std::fs::read_dir(dir).and_then(|files| files.map(file).collect());
+    files.map_err(at("list", dir))
+}
+
+/// Removes a version's folder with these files: one that came since stays, and the folder with it.
+fn remove(dir: &Path, files: &Files) -> std::io::Result<()> {
+    files.keys().try_for_each(|file| std::fs::remove_file(dir.join(file)))?;
+    std::fs::remove_dir(dir)
+}
+
+/// Whether all of a version's `files` were written here: a program that synchronises folders puts the save of another PC
+/// beside ours, under a name of its own.
+fn are_ours_alone(files: &Files) -> bool {
+    let is_ours = |file: &str| [MANIFEST, MANIFEST_HASH, BLOB_COUNT].contains(&file) || file.bytes().all(|b| b.is_ascii_digit());
+    files.iter().all(|(file, (size, _))| *size != NO_FILE && file.to_str().is_some_and(is_ours))
 }
 
 impl Version {
@@ -384,23 +419,16 @@ impl Version {
         self.blobs.iter().map(|(_, size)| size).sum()
     }
 
-    /// Whether it is `other`, and not another one of the same number.
+    /// Whether it is `other`, as it was: not another one of the same number, nor changed or added to since.
     fn is(&self, other: &Version) -> bool {
-        (self.number, self.written) == (other.number, other.written)
+        (self.number, &self.files) == (other.number, &other.files)
     }
 
-    /// Whether its blobs are on the disk with their sizes.
-    fn has_blobs(&self) -> bool {
-        let is_there = |(i, size)| std::fs::metadata(self.blob(i)).is_ok_and(|m| m.is_file() && m.len() == size);
-        self.blobs.iter().map(|(_, size)| *size).enumerate().all(is_there)
+    /// What tells it from any other, in the name of the one before it: its number, and when its manifest was written.
+    fn id(&self) -> u64 {
+        let written = self.files.get(std::ffi::OsStr::new(MANIFEST)).map_or(0, |(_, written)| *written);
+        fnv1a(&[self.number, written].map(u64::to_le_bytes).concat())
     }
-}
-
-/// When the manifest in the version folder `dir` was written.
-fn written_at(dir: &Path) -> std::io::Result<u64> {
-    use std::os::windows::fs::MetadataExt as _;
-    let manifest = dir.join(MANIFEST);
-    std::fs::metadata(&manifest).map(|m| m.last_write_time()).map_err(at("inspect", &manifest))
 }
 
 /// The manifest: length-prefixed strings (u32 LE): container name, display
@@ -432,6 +460,13 @@ fn version_number(name: &str) -> Option<u64> {
         return None;
     }
     digits.parse().ok()
+}
+
+/// The number in the name of a version's folder; and which one took its place, in that of the one before the newest ([`OLD`]).
+fn version_name(file: &str) -> Option<(u64, Option<u64>)> {
+    let Some((version, next)) = file.split_once(OLD) else { return Some((version_number(file)?, None)) };
+    let is_mark = next.len() == 16 && next.bytes().all(|b| b.is_ascii_hexdigit());
+    Some((version_number(version)?, Some(u64::from_str_radix(next, 16).ok().filter(|_| is_mark)?)))
 }
 
 /// Torn versions already reported at warn level: `current` runs several
@@ -474,22 +509,29 @@ struct Found {
 struct Entry {
     dir: PathBuf,
     number: u64,
-    is_kept: bool,
+    /// As [`Version::next`].
+    next: Option<u64>,
 }
 
 impl Entry {
-    /// Moves the version to the folder `to`, as a plain one. One that another program holds has its files named there again,
-    /// and `false`: its folder is there still, and not needed any more.
-    fn move_into(&self, to: &Path) -> std::io::Result<bool> {
+    /// Whether the version, which holds `files`, is not needed any more once the one after `own` is there: it is the one
+    /// before `own`, or was done with and holds nothing else since.
+    fn may_go(&self, files: &Files, own: &Version, known: Option<&Known>) -> bool {
+        let is_known = |then: &Files| files.iter().all(|(file, now)| then.get(file) == Some(now));
+        self.next == Some(own.id()) || known.and_then(|known| known.replaced.get(&self.dir)).is_some_and(is_known)
+    }
+
+    /// Moves the version to the folder `to`, as a plain one. One that another program holds has its files named there again;
+    /// they are given, as its folder is there still, and may go as long as it holds nothing else.
+    fn move_into(&self, to: &Path) -> std::io::Result<Option<Files>> {
         let plain = to.join(format!("v{}", self.number));
         let to = if taken(&plain) { to.join(self.dir.file_name().unwrap_or_default()) } else { plain };
         match std::fs::rename(&self.dir, &to) {
             Err(e) if is_held(&e) => {
-                let files = std::fs::read_dir(&self.dir).map_err(at("list", &self.dir))?;
-                let files = files.map(|file| Ok(file?.file_name())).collect::<std::io::Result<Vec<_>>>()?;
-                name_again(&self.dir, &to, files.iter().map(std::ffi::OsString::as_os_str)).map(|()| false)
+                let files = files_in(&self.dir)?;
+                name_again(&self.dir, &to, files.keys().map(OsString::as_os_str)).map(|()| Some(files))
             }
-            done => done.map_err(at("set aside", &self.dir)).map(|()| true),
+            done => done.map_err(at("set aside", &self.dir)).map(|()| None),
         }
     }
 }
@@ -511,16 +553,16 @@ fn find(dir: &Path) -> std::io::Result<Found> {
         let entry = entry.map_err(at("list", dir))?;
         let file = entry.file_name();
         let file = file.to_string_lossy();
-        if let Some(number) = version_number(file.strip_suffix(OLD).unwrap_or(&file)) {
+        if let Some((number, next)) = version_name(&file) {
             found.highest = found.highest.max(number);
-            found.versions.push(Entry { dir: entry.path(), number, is_kept: file.ends_with(OLD) });
+            found.versions.push(Entry { dir: entry.path(), number, next });
         } else if file.strip_suffix(".new").and_then(version_number).is_some() {
             found.leftovers.push(entry.path());
         } else {
             found.has_more = true;
         }
     }
-    found.versions.sort_unstable_by_key(|v| (v.is_kept, std::cmp::Reverse(v.number)));
+    found.versions.sort_unstable_by_key(|v| (v.next.is_some(), std::cmp::Reverse(v.number)));
     Ok(found)
 }
 
@@ -559,18 +601,11 @@ fn holds(dir: &Path, of: &Entry) -> std::io::Result<Holds> {
     if !dir.file_name().zip(expected.file_name()).is_some_and(|(a, b)| a.eq_ignore_ascii_case(b)) {
         return Ok(Holds::Stray);
     }
-    let Entry { number, is_kept, .. } = *of;
-    let mut version = Version { dir: path.clone(), number, is_kept, written: written_at(path)?, name, display, blobs: vec![] };
-    for (i, blob) in blobs.into_iter().enumerate() {
-        let file = version.blob(i);
-        match std::fs::metadata(&file) {
-            Ok(m) if m.is_file() => version.blobs.push((blob, m.len())),
-            Ok(_) => return Ok(Holds::Torn),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Holds::Torn),
-            Err(e) => return Err(at("inspect", &file)(e)),
-        }
-    }
-    Ok(Holds::Whole(version))
+    let files = files_in(path)?;
+    let size = |i: usize| files.get(&OsString::from(i.to_string())).map(|(size, _)| *size).filter(|size| *size != NO_FILE);
+    let blobs = blobs.into_iter().enumerate().map(|(i, blob)| Some((blob, size(i)?))).collect::<Option<Vec<_>>>();
+    let Some(blobs) = blobs else { return Ok(Holds::Torn) };
+    Ok(Holds::Whole(Version { dir: path.clone(), number: of.number, next: of.next, files, name, display, blobs }))
 }
 
 /// The version of the container `dir`: the newest that is whole, the one before it where it is damaged (VIctory's recovery
@@ -585,7 +620,7 @@ fn newest(dir: &Path, found: &Found) -> std::io::Result<Option<Version>> {
     for entry in &found.versions {
         match holds(dir, entry)? {
             Holds::Whole(version) => {
-                if entry.is_kept {
+                if entry.next.is_some() {
                     tracing::warn!(version = %entry.dir.display(), "game save: the newest is damaged, the one before it is used");
                 }
                 return Ok(Some(version));
@@ -597,14 +632,6 @@ fn newest(dir: &Path, found: &Found) -> std::io::Result<Option<Version>> {
         }
     }
     if is_damaged { Err(NoneIsWhole { is_unknown: false }.into()) } else { Ok(None) }
-}
-
-/// Whether all that is in the version folder `dir` was written here: a program that synchronises folders puts the save of
-/// another PC beside ours, under a name of its own.
-fn is_ours_alone(dir: &Path) -> bool {
-    let is_ours = |file: &str| [MANIFEST, MANIFEST_HASH, BLOB_COUNT].contains(&file) || file.bytes().all(|b| b.is_ascii_digit());
-    let mut files = std::fs::read_dir(dir).into_iter().flatten().flatten();
-    files.all(|file| file.file_name().to_str().is_some_and(is_ours))
 }
 
 /// What [`current`] says of a container that has versions, and none that it can read.
@@ -970,10 +997,10 @@ fn make(
     tracing::debug!(container = name, version = number, "game save: committed");
     // (Made as it is: where the host does not say, it is not known again and the next save reads it.)
     let dir = version(number);
-    let size = |i: usize| std::fs::metadata(dir.join(i.to_string())).map_or(0, |m| m.len());
+    let files = files_in(&dir).unwrap_or_default();
+    let size = |i: usize| files.get(&OsString::from(i.to_string())).map_or(0, |(size, _)| *size);
     let blobs = blobs.iter().enumerate().map(|(i, (name, _))| ((*name).to_owned(), size(i))).collect();
-    let (written, name, display) = (written_at(&dir).unwrap_or(0), name.into(), display.into());
-    Ok(Version { dir, number, is_kept: false, written, name, display, blobs })
+    Ok(Version { dir, number, next: None, files, name: name.into(), display: display.into(), blobs })
 }
 
 /// Gives the version its place without the rename of its folder, which Windows refuses while any program has a file in it
@@ -1594,41 +1621,39 @@ impl Update {
     /// The title's version `own` where `entry` is it. What it holds is known: it is itself where its manifest cannot be read
     /// just now, or is damaged, and its blobs are there.
     fn is_own(&self, own: &Version, entry: &Entry) -> Option<Version> {
-        let there = Version { dir: entry.dir.clone(), is_kept: entry.is_kept, ..own.clone() };
-        let is_it = entry.number == own.number
-            && there.has_blobs()
-            && (written_at(&entry.dir).is_ok_and(|written| written == own.written)
-                || matches!(holds(&self.dir, entry), Err(_) | Ok(Holds::Torn)));
-        is_it.then_some(there)
+        let files = files_in(&entry.dir).ok().filter(|_| entry.number == own.number)?;
+        let is_as_it_was = |file: OsString| files.get(&file).is_some_and(|now| own.files.get(&file) == Some(now));
+        let has_blobs = (0..own.blobs.len()).all(|i| is_as_it_was(i.to_string().into()));
+        let is_it = has_blobs && (is_as_it_was(MANIFEST.into()) || matches!(holds(&self.dir, entry), Err(_) | Ok(Holds::Torn)));
+        is_it.then(|| Version { dir: entry.dir.clone(), next: entry.next, files, ..own.clone() })
     }
 
-    /// Once the new save is whole on the disk: what there was in the container goes, each to its place (the module's head).
-    /// Gives what is to be known of those that could not be put away.
-    fn put_away(&self, found: &Found, base: Option<&Version>, known: Option<&Known>) -> Known {
+    /// Once the new save `made` is whole on the disk: what there was in the container goes, each to its place (the module's
+    /// head). Gives what is to be known of those that could not be put away.
+    fn put_away(&self, made: &Version, found: &Found, base: Option<&Version>, known: Option<&Known>) -> Known {
         for leftover in &found.leftovers {
             let _ = std::fs::remove_dir_all(leftover);
         }
         // The title's own, which it had in mind: the save before this one, kept until the next. The one before it goes.
         let before = base.filter(|base| known.is_none_or(|known| known.goes_on_from(base)));
-        let was_own = |entry: &Entry| known.is_some_and(|known| known.was_own(&entry.dir, entry.is_kept));
         let (mut left, mut aside, mut is_kept) = (Known::default(), Vec::new(), false);
         // (The newest first: the title's own comes before those it took the place of.)
         for entry in &found.versions {
-            let is_damaged = || matches!(holds(&self.dir, entry), Ok(Holds::Torn));
-            let is_shared = !is_ours_alone(&entry.dir);
-            // (One that is as it was seen whole is not read again for it: this may be the title's thread.)
-            let is_whole = |of: &Version| written_at(&entry.dir).is_ok_and(|written| written == of.written) || !is_damaged();
-            if before.is_some_and(|before| before.dir == entry.dir && is_whole(before)) && !is_shared {
-                // (It is the one before already where the newest was damaged.)
-                if !entry.is_kept {
-                    is_kept = std::fs::rename(&entry.dir, name_of_the_one_before(&entry.dir)).is_ok();
-                    left.replaced.extend((!is_kept).then(|| entry.dir.clone()));
+            let files = files_in(&entry.dir).ok().filter(are_ours_alone);
+            let may_go = |files: &Files| before.is_some_and(|before| entry.may_go(files, before, known));
+            match files {
+                Some(files) if before.is_some_and(|before| before.dir == entry.dir && before.files == files) => {
+                    // (It is the one before already where the newest was damaged: of this one now.)
+                    let name = format!("v{}{OLD}{:016x}", entry.number, made.id());
+                    is_kept = std::fs::rename(&entry.dir, self.dir.join(name)).is_ok();
+                    left.replaced.extend((!is_kept).then(|| (entry.dir.clone(), files)));
                 }
-            } else if before.is_some() && was_own(entry) && !is_shared {
-                let is_gone = is_kept && std::fs::remove_dir_all(&entry.dir).is_ok();
-                left.replaced.extend((!is_gone).then(|| entry.dir.clone()));
-            } else if !is_being_put_there(entry, &is_damaged, known) {
-                aside.push(entry);
+                Some(files) if may_go(&files) => {
+                    let is_gone = is_kept && remove(&entry.dir, &files).is_ok();
+                    left.replaced.extend((!is_gone).then(|| (entry.dir.clone(), files)));
+                }
+                _ if self.is_being_put_there(entry, known) => {}
+                _ => aside.push(entry),
             }
         }
         if !aside.is_empty() {
@@ -1643,6 +1668,17 @@ impl Update {
         left
     }
 
+    /// Whether another program may be filling `entry` just now, file by file: it is not whole, it is none of the title's own,
+    /// and something came into it less than a minute ago (either way: the PC's clock may be set back). It is left to it.
+    fn is_being_put_there(&self, entry: &Entry, known: Option<&Known>) -> bool {
+        let is_own = known.and_then(|known| known.own.as_ref()).is_some_and(|own| own.dir == entry.dir || entry.next == Some(own.id()));
+        let is_new = |at: std::io::Result<std::time::SystemTime>| {
+            at.is_ok_and(|at| at.elapsed().unwrap_or_else(|ahead| ahead.duration()) < Duration::from_secs(60))
+        };
+        let is_filled = std::fs::metadata(&entry.dir).is_ok_and(|m| is_new(m.created()) || is_new(m.modified()));
+        !is_own && is_filled && matches!(holds(&self.dir, entry), Ok(Holds::Torn))
+    }
+
     /// Those of the container's versions that are not the title's to replace. One that another program holds is set aside
     /// under its second name, and goes itself with a later save; one that cannot be set aside at all stays, for that one.
     fn set_versions_aside(&self, these: &[&Entry], base: Option<&Version>, known: Option<&Known>, left: &mut Known) {
@@ -1650,18 +1686,17 @@ impl Update {
         let mut kept_in = None;
         for entry in these {
             let moved = match &to {
-                Ok(to) => entry.move_into(to).map(|is_whole| (to, is_whole)).map_err(|e| e.to_string()),
+                Ok(to) => entry.move_into(to).map(|files| (to, files)).map_err(|e| e.to_string()),
                 Err(e) => Err(e.to_string()),
             };
             let from = entry.dir.display();
             match moved {
-                Ok((to, is_whole)) => {
+                Ok((to, files)) => {
                     kept_in = Some(to.as_path());
-                    left.replaced.extend((!is_whole).then(|| entry.dir.clone()));
+                    left.replaced.extend(files.map(|files| (entry.dir.clone(), files)));
                     tracing::error!(%from, to = %to.display(), "game save: a save that was not the game's to replace is kept there");
                 }
                 Err(why) => {
-                    left.others.insert(entry.dir.clone());
                     tracing::warn!(at = %from, why, "game save: a save that was not the game's to replace stays there");
                 }
             }
@@ -1727,27 +1762,10 @@ impl Update {
         let rename = |from: &Path, to: &Path| std::fs::rename(from, to);
         let made = make(&self.dir, number, &self.name, display.unwrap_or(""), &blobs, rename).map_err(|e| refused(&e))?;
         // The save is made, and stays made whatever becomes of what was there before.
-        let left = self.put_away(&found, current.as_ref(), known.as_ref());
+        let left = self.put_away(&made, &found, current.as_ref(), known.as_ref());
         Told::now().wrote(&self.dir, Known { own: Some(made), ..left });
         Ok(())
     }
-}
-
-/// The name of the version folder `dir` once a newer one is there.
-fn name_of_the_one_before(dir: &Path) -> PathBuf {
-    let mut name = dir.as_os_str().to_owned();
-    name.push(OLD);
-    name.into()
-}
-
-/// Whether another program may be filling `entry` just now, file by file: it is not whole, it is none of the title's own,
-/// and it has been there for less than a minute (either way: the PC's clock may be set back). It is left to it for now.
-fn is_being_put_there(entry: &Entry, is_damaged: &dyn Fn() -> bool, known: Option<&Known>) -> bool {
-    let is_own = |known: &Known| known.own.as_ref().is_some_and(|own| own.dir == entry.dir) || known.was_own(&entry.dir, false);
-    let is_own = entry.is_kept || known.is_some_and(is_own);
-    let age = |made: std::time::SystemTime| made.elapsed().unwrap_or_else(|ahead| ahead.duration());
-    let made = std::fs::metadata(&entry.dir).and_then(|m| m.created());
-    !is_own && made.is_ok_and(|made| age(made) < Duration::from_secs(60)) && is_damaged()
 }
 
 #[cfg(test)]
@@ -2348,8 +2366,8 @@ fn delete(root: &Path, name: &str) -> HRESULT {
     let is_the_titles = match newest(&dir, &found) {
         Ok(Some(version)) if version.name == name => {
             let is_other = |entry: &Entry| {
-                let was_own = known.as_ref().map_or(entry.is_kept, |known| known.was_own(&entry.dir, entry.is_kept));
-                !is_ours_alone(&entry.dir) || (entry.dir != version.dir && !was_own)
+                let files = files_in(&entry.dir).ok().filter(are_ours_alone);
+                !files.is_some_and(|files| entry.dir == version.dir || entry.may_go(&files, &version, known.as_ref()))
             };
             let goes_on = known.as_ref().is_none_or(|known| known.goes_on_from(&version));
             goes_on && !found.has_more && !found.versions.iter().any(is_other)
