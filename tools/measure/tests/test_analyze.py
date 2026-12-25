@@ -77,7 +77,8 @@ class AnalyzeTests(unittest.TestCase):
         self.assertEqual(len(times), 11)
 
     def test_metrics_computed_from_csv_when_summary_lacks_them(self):
-        summary = support.make_summary()
+        # 100 intervals (99 * 16.7 ms + one 600 ms hitch) = 2.2533 s, 101 presents.
+        summary = support.make_summary(measure_sec=2, seconds=2.2533, presents=101)
         for key in ("fps", "median_ms", "p95_ms", "p99_ms", "max_ms",
                     "frames_over_250ms", "frames_over_500ms", "frames_over_1000ms"):
             del summary[key]
@@ -186,7 +187,7 @@ class AnalyzeTests(unittest.TestCase):
         self.assertIsNone(error)
         self.assertEqual(times, [])
         self.assertEqual(len(intervals), 100)
-        summary = support.make_summary(measure_sec=2)
+        summary = support.make_summary(measure_sec=2, presents=101)
         for key in ("seconds", "fps", "median_ms", "p95_ms", "p99_ms", "max_ms",
                     "frames_over_250ms", "frames_over_500ms", "frames_over_1000ms"):
             del summary[key]
@@ -371,6 +372,92 @@ class AnalyzeTests(unittest.TestCase):
         code, report, _ = support.run_analyze(paths)
         self.assertEqual(code, 2)
         self.assertIn("stale_log", report["flags"])
+
+    # -- inconclusive: CSV evidence vs summary -----------------------------------
+
+    def test_summary_300s_with_single_500ms_csv_row_is_inconclusive(self):
+        # Scout-confirmed repro: a valid-looking summary over a truncated CSV
+        # must not be published as a full 300 s run.
+        summary = support.make_summary(seconds=300.0, presents=601, fps=2.0)
+        code, report, md, _ = self.run_case(summary=summary, csv_text=support.make_csv([500.0]))
+        self.assertEqual(code, 2)
+        self.assertEqual(report["status"], "inconclusive")
+        self.assertIn("summary_duration_mismatch", report["flags"])
+        self.assertIn("summary_presents_mismatch", report["flags"])
+        self.assertIn("too_few_frames", report["flags"])
+        self.assertAlmostEqual(report["capture"]["seconds"], 0.5, places=6)
+        self.assertEqual(report["capture"]["presents"], 2)
+        self.assertIn("**inconclusive**", md)
+
+    def test_short_csv_does_not_report_unverified_summary_fps(self):
+        summary = support.make_summary(seconds=300.0, presents=601, fps=60.0)
+        code, report, _, _ = self.run_case(summary=summary, csv_text=support.make_csv([500.0]))
+        self.assertEqual(code, 2)
+        self.assertAlmostEqual(report["capture"]["seconds"], 0.5, places=6)
+        # One interval of 500 ms is 2 fps, not the summary's claimed 60.
+        self.assertEqual(report["metrics"]["fps"], 2.0)
+
+    def test_missing_summary_seconds_with_huge_gap_is_inconclusive(self):
+        summary = support.make_summary()
+        del summary["seconds"]
+        code, report, _, _ = self.run_case(summary=summary, csv_text=support.make_csv([300000.0]))
+        self.assertEqual(code, 2)
+        self.assertEqual(report["status"], "inconclusive")
+        self.assertIn("summary_presents_mismatch", report["flags"])
+        self.assertIn("too_few_frames", report["flags"])
+
+    def test_two_row_csv_without_seconds_or_presents_claim_is_inconclusive(self):
+        summary = support.make_summary()
+        del summary["seconds"]
+        del summary["presents"]
+        code, report, _, _ = self.run_case(summary=summary, csv_text=support.make_csv([300000.0]))
+        self.assertEqual(code, 2)
+        self.assertEqual(report["status"], "inconclusive")
+        self.assertIn("too_few_frames", report["flags"])
+
+    def test_complete_capture_with_matching_summary_passes(self):
+        code, report, _, _ = self.run_case(args=["--measure-sec", "300"])
+        self.assertEqual(code, 0)
+        self.assertEqual(report["status"], "pass")
+        self.assertEqual(report["flags"], [])
+        self.assertEqual(report["capture"]["seconds"], 300.0)
+        self.assertEqual(report["capture"]["presents"], 601)
+        self.assertEqual(report["metrics"]["fps"], 2.0)
+
+    def test_boundary_tolerance_between_summary_and_csv_still_passes(self):
+        cases = [
+            ("csv 0.6 s shorter", dict(seconds=300.0, presents=601), support.make_csv([499.0] * 600)),
+            ("csv 1.0 s longer", dict(seconds=299.0, presents=601), support.make_csv([500.0] * 600)),
+            ("summary one present short", dict(seconds=300.0, presents=600), support.make_csv([500.0] * 600)),
+            ("summary one present extra", dict(seconds=300.0, presents=602), support.make_csv([500.0] * 600)),
+        ]
+        for index, (name, overrides, csv_text) in enumerate(cases):
+            with self.subTest(name):
+                code, report, _, _ = self.run_case(
+                    tag=f"boundary-{index}",
+                    summary=support.make_summary(**overrides),
+                    csv_text=csv_text,
+                )
+                self.assertEqual(code, 0)
+                self.assertEqual(report["status"], "pass")
+                self.assertEqual(report["flags"], [])
+
+    def test_csv_present_count_includes_na_row_and_skips_short_rows(self):
+        body = support.make_csv([16.7, 16.7]).split("\n", 1)[1]
+        csv_text = support.CSV_HEADER + "\nleonida.exe,1234\n" + body
+        error, intervals, times, presents = analyze._parse_csv(csv_text)
+        self.assertIsNone(error)
+        self.assertEqual(len(intervals), 2)
+        self.assertEqual(len(times), 3)
+        self.assertEqual(presents, 3)
+
+    def test_truncated_csv_row_is_skipped_without_crashing(self):
+        body = support.make_csv([500.0]).split("\n", 1)[1]
+        csv_text = support.CSV_HEADER + "\nleonida.exe,1234\n" + body
+        code, report, _, _ = self.run_case(csv_text=csv_text)
+        self.assertEqual(code, 2)
+        self.assertEqual(report["status"], "inconclusive")
+        self.assertIn("too_few_frames", report["flags"])
 
     # -- inconclusive: timing / PresentMon ---------------------------------------
 

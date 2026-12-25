@@ -60,6 +60,12 @@ DEVICE_REMOVED_MARKERS = (
 CRASH_EXIT_CODES = frozenset((-1073740791, -1073741819, -2147483645, -1073740940))
 DEVICE_REMOVED_EXIT_CODES = frozenset((-2005270523, -2005270524))
 STALE_SECONDS = 24 * 60 * 60
+# A summary may differ from the CSV by the first/last frame boundary, timestamp
+# rounding and sampling slack.  The measure window already allows two seconds.
+DURATION_TOLERANCE_SECONDS = 2.0
+MIN_PRESENT_TOLERANCE = 2
+PRESENT_TOLERANCE_FRACTION = 0.001
+MIN_FRAME_INTERVALS = 2
 
 _LEVEL_RE = re.compile(r"(?:^|\s)(INFO|WARN|WARNING|ERROR|DEBUG|TRACE)(?=\s|$)", re.IGNORECASE | re.MULTILINE)
 _KNOWN_LINES = (
@@ -269,8 +275,8 @@ def load_summary(path: Path) -> tuple[dict | None, str | None]:
     return data, None
 
 
-def parse_csv_text(text: str):
-    """Return (error, intervals_ms, times_s) for a PresentMon CSV.
+def _parse_csv(text: str) -> tuple[str | None, list[float], list[float], int]:
+    """Return (error, intervals_ms, times_s, presents) for a PresentMon CSV.
 
     PresentMon writes ``NA`` for the first ``MsBetweenPresents`` (there is no
     previous present); those cells are skipped, not treated as errors.
@@ -278,17 +284,25 @@ def parse_csv_text(text: str):
     axis may be ``TimeInSeconds`` (v1 metrics), ``CPUStartTime`` (ms, v2
     default) or ``TimeInMs`` (older); when none is usable the caller falls
     back to the sum of the frame gaps.
+
+    ``presents`` counts the data rows that carry a present: the first ``NA``
+    row and rows with a numeric (positive, zero or negative) gap.  Rows too
+    short to hold the gap cell are malformed and count neither as presents nor
+    as time stamps.
     """
-    rows = list(csv.reader(io.StringIO(text)))
+    try:
+        rows = list(csv.reader(io.StringIO(text)))
+    except csv.Error:
+        return "malformed_csv", [], [], 0
     rows = [row for row in rows if any(cell.strip() for cell in row)]
     if not rows:
-        return "empty", [], []
+        return "empty", [], [], 0
     header = [head.strip().lower() for head in rows[0]]
     interval_cols = [index for index, name in enumerate(header) if name == "msbetweenpresents"]
     if not interval_cols:
-        return "missing_msbetweenpresents", [], []
+        return "missing_msbetweenpresents", [], [], 0
     if len(interval_cols) > 1:
-        return "ambiguous_msbetweenpresents", [], []
+        return "ambiguous_msbetweenpresents", [], [], 0
     interval_col = interval_cols[0]
     time_col = None
     time_scale = 1.0
@@ -306,24 +320,28 @@ def parse_csv_text(text: str):
     intervals: list[float] = []
     times: list[float] = []
     times_ok = True
+    presents = 0
     for row in rows[1:]:
+        if interval_col >= len(row):
+            # Truncated or malformed row: it carries no frame evidence.
+            continue
         stamp = None
         if time_col is not None and times_ok and time_col < len(row):
             stamp = _finite_float(row[time_col])
             if stamp is None:
                 times_ok = False
                 times = []
-        if interval_col >= len(row):
-            continue
         cell = row[interval_col].strip()
         if cell == "" or cell.upper() == "NA":
             # The NA row is still a present: its timestamp bounds the capture.
+            presents += 1
             if stamp is not None and times_ok:
                 times.append(stamp * time_scale)
             continue
         value = _finite_float(cell)
         if value is None:
-            return "non_numeric", [], []
+            return "non_numeric", [], [], 0
+        presents += 1
         if value <= 0:
             if stamp is not None and times_ok:
                 times.append(stamp * time_scale)
@@ -334,8 +352,14 @@ def parse_csv_text(text: str):
     if not times_ok:
         times = []
     if not intervals:
-        return "no_positive_frames", [], []
-    return None, intervals, times
+        return "no_positive_frames", [], [], 0
+    return None, intervals, times, presents
+
+
+def parse_csv_text(text: str):
+    """Return (error, intervals_ms, times_s) for a PresentMon CSV."""
+    error, intervals, times, _ = _parse_csv(text)
+    return error, intervals, times
 
 
 def parse_log_text(text: str) -> dict:
@@ -367,19 +391,70 @@ def _percentile(ordered: list[float], p: float) -> float:
     return ordered[index]
 
 
+def _present_tolerance(summary_presents: int) -> int:
+    """Allow a couple of presents for the first/last frame boundary and a tiny relative drift."""
+    return max(MIN_PRESENT_TOLERANCE, int(round(abs(summary_presents) * PRESENT_TOLERANCE_FRACTION)))
+
+
 def _effective_seconds(summary: dict, csv_seconds: float | None) -> tuple[float | None, bool]:
-    """Use the summary's duration when it is usable, else the CSV span.
+    """Return the duration the evidence supports, and whether the CSV replaced it.
 
     Measurement scripts before the PresentMon v2 column fix can write
     ``seconds: 0`` even when the capture is complete.  The CSV is the
     authoritative evidence, so fall back to it and flag the replacement.
+    When the CSV spans much less than a positive summary duration claims (a
+    truncated capture), the CSV span is the bound: the report must not repeat
+    a duration the capture does not support.
     """
     seconds = _finite_float(summary.get("seconds"))
+    csv_ok = csv_seconds is not None and csv_seconds > 0
     if seconds is not None and seconds > 0:
+        if csv_ok and seconds - csv_seconds > DURATION_TOLERANCE_SECONDS:
+            return csv_seconds, False
         return seconds, False
-    if csv_seconds is not None and csv_seconds > 0:
+    if csv_ok:
         return csv_seconds, True
     return seconds, False
+
+
+def _csv_mismatches(
+    summary: dict,
+    csv_seconds: float | None,
+    csv_presents: int | None,
+) -> tuple[list[str], list[str]]:
+    """Flag summary duration or present-count claims the PresentMon CSV cannot support."""
+    flags: list[str] = []
+    evidence: list[str] = []
+    claimed_seconds = _finite_float(summary.get("seconds"))
+    if claimed_seconds is not None and claimed_seconds > 0 and csv_seconds is not None and csv_seconds > 0:
+        difference = abs(claimed_seconds - csv_seconds)
+        if difference > DURATION_TOLERANCE_SECONDS:
+            flags.append("summary_duration_mismatch")
+            evidence.append(
+                f"the summary reports {claimed_seconds:g} s but the PresentMon CSV spans "
+                f"{csv_seconds:.3f} s; the {difference:.3f} s difference exceeds the "
+                f"{DURATION_TOLERANCE_SECONDS:.1f} s tolerance"
+            )
+    claimed_presents = _finite_int(summary.get("presents"))
+    if claimed_presents is not None and csv_presents is not None and csv_presents > 0:
+        tolerance = _present_tolerance(claimed_presents)
+        difference = abs(claimed_presents - csv_presents)
+        if difference > tolerance:
+            flags.append("summary_presents_mismatch")
+            evidence.append(
+                f"the summary reports {claimed_presents} presents but the PresentMon CSV has "
+                f"{csv_presents}; the difference of {difference} exceeds the {tolerance} present tolerance"
+            )
+    return flags, evidence
+
+
+def _reported_presents(summary: dict, csv_presents: int | None) -> int | None:
+    """Use the CSV present count when the summary has none or overstates it."""
+    claimed = _finite_int(summary.get("presents"))
+    if csv_presents is not None and csv_presents > 0:
+        if claimed is None or abs(claimed - csv_presents) > _present_tolerance(claimed):
+            return csv_presents
+    return claimed
 
 
 def _vram_value(value):
@@ -443,6 +518,8 @@ def decide(
     measure_sec: int | None,
     presentmon_exit: int | None,
     csv_seconds: float | None = None,
+    csv_presents: int | None = None,
+    csv_frames: int | None = None,
 ) -> tuple[str, list[str], list[str]]:
     flags: list[str] = []
     evidence: list[str] = []
@@ -526,6 +603,12 @@ def decide(
     if duration_replaced:
         flags.append("summary_duration_replaced")
         evidence.append("the summary reported no duration; used the PresentMon CSV span")
+
+    mismatch_flags, mismatch_evidence = _csv_mismatches(summary, csv_seconds, csv_presents)
+    flags.extend(mismatch_flags)
+    evidence.extend(mismatch_evidence)
+
+    timing_ok = True
     if measure_sec is not None and measure_sec > 0:
         minimum = max(1.0, float(measure_sec) - 2.0)
         if seconds is None or seconds < minimum:
@@ -534,10 +617,22 @@ def decide(
                 f"capture covered {seconds if seconds is not None else 0} s, below the required "
                 f"{minimum:.1f} s of the requested {measure_sec} s window"
             )
-            return "inconclusive", flags, evidence
+            timing_ok = False
     if seconds is None or seconds <= 0:
-        flags.append("incomplete_timing")
-        evidence.append("the capture has no measured duration")
+        if "incomplete_timing" not in flags:
+            flags.append("incomplete_timing")
+            evidence.append("the capture has no measured duration")
+        timing_ok = False
+
+    too_few_frames = csv_frames is not None and csv_frames < MIN_FRAME_INTERVALS
+    if too_few_frames:
+        flags.append("too_few_frames")
+        evidence.append(
+            f"the PresentMon CSV has only {csv_frames} positive frame interval(s); "
+            f"at least {MIN_FRAME_INTERVALS} are required for a measurement"
+        )
+
+    if mismatch_flags or too_few_frames or not timing_ok:
         return "inconclusive", flags, evidence
 
     evidence.append("valid capture: no crash, device removal, stale log or incomplete timing")
@@ -569,6 +664,7 @@ def build_report(
     settings_path: Path | None,
     options_path: Path | None,
     csv_seconds: float | None = None,
+    csv_presents: int | None = None,
 ) -> dict:
     tag = summary.get("tag") if isinstance(summary.get("tag"), str) else summary_path.name.replace(".summary.json", "")
     leonida_value = summary.get("leonida")
@@ -605,6 +701,13 @@ def build_report(
         title_exit_code = summary_exit
 
     metrics = compute_metrics(summary, intervals)
+    mismatch_flags, _ = _csv_mismatches(summary, csv_seconds, csv_presents)
+    if intervals and (mismatch_flags or len(intervals) < MIN_FRAME_INTERVALS):
+        # The summary describes a different capture than the CSV; report the
+        # frame rate computed from the verified CSV evidence, not the claim.
+        total_ms = sum(intervals)
+        if math.isfinite(total_ms) and total_ms > 0:
+            metrics["fps"] = round(1000.0 * len(intervals) / total_ms, 2)
     report = {
         "schema": SCHEMA_ID,
         "tag": tag,
@@ -620,7 +723,7 @@ def build_report(
             "reason": _text_or_none(summary.get("reason")),
             "load_s": _finite_float(summary.get("load_s")),
             "seconds": seconds,
-            "presents": _finite_int(summary.get("presents")),
+            "presents": _reported_presents(summary, csv_presents),
             "samples": _finite_int(summary.get("samples")),
             "samples_with_picture": _finite_int(summary.get("samples_with_picture")),
             "integrity": _text_or_none(summary.get("integrity")),
@@ -805,21 +908,30 @@ def _run(argv: list[str]) -> int:
     summary = summary or {}
 
     intervals: list[float] = []
+    times: list[float] = []
     csv_seconds: float | None = None
+    csv_presents: int | None = None
+    csv_frames: int | None = None
     csv_error = None
     if csv_path.is_file():
+        presents = 0
         try:
-            csv_error, intervals, times = parse_csv_text(read_text(csv_path))
+            csv_error, intervals, times, presents = _parse_csv(read_text(csv_path))
         except OSError:
             csv_error = "csv_unreadable"
+        if csv_error is None:
+            csv_presents = presents
+            csv_frames = len(intervals)
         if len(times) >= 2:
             span = times[-1] - times[0]
-            if span > 0:
+            if math.isfinite(span) and span > 0:
                 csv_seconds = span
         if csv_seconds is None and intervals:
             # No usable time axis (or a non-increasing one): the sum of the
             # frame gaps is the measured duration.
-            csv_seconds = sum(intervals) / 1000.0
+            total = sum(intervals) / 1000.0
+            if math.isfinite(total) and total > 0:
+                csv_seconds = total
     else:
         csv_error = "csv_missing"
 
@@ -861,6 +973,8 @@ def _run(argv: list[str]) -> int:
         measure_sec=measure_sec,
         presentmon_exit=presentmon_exit,
         csv_seconds=csv_seconds,
+        csv_presents=csv_presents,
+        csv_frames=csv_frames,
     )
 
     report = build_report(
@@ -883,6 +997,7 @@ def _run(argv: list[str]) -> int:
         settings_path=Path(args.settings) if args.settings else None,
         options_path=Path(args.options) if args.options else None,
         csv_seconds=csv_seconds,
+        csv_presents=csv_presents,
     )
 
     try:
