@@ -74,6 +74,17 @@ impl CardBytes {
         self.len
     }
 
+    /// The mapping from its byte `lead` on, for a copy that begins there in its buffer
+    /// (`crate::ownedslab`): nothing of what lies before can be written through it. None
+    /// where there is nothing behind.
+    pub(crate) fn behind(mut self, lead: u64) -> Option<CardBytes> {
+        let lead = usize::try_from(lead).ok().filter(|&lead| lead < self.len)?;
+        // SAFETY: inside the mapping, checked above.
+        self.data = unsafe { self.data.add(lead) };
+        self.len -= lead;
+        Some(self)
+    }
+
     /// Where offsets `[at, at + len)` lie, if in the mapping.
     fn at(&self, at: usize, len: usize) -> Option<NonNull<u8>> {
         if at.checked_add(len)? > self.len {
@@ -1210,7 +1221,32 @@ pub(crate) mod tests {
     /// takes a software adapter where there is a card.)
     pub(crate) fn one_device_test() -> std::sync::MutexGuard<'static, ()> {
         static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        ONE.lock().unwrap_or_else(|e| e.into_inner())
+        let one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        static NAMED: std::sync::Once = std::sync::Once::new();
+        NAMED.call_once(the_runtime_named);
+        one
+    }
+
+    /// The Direct3D 12 runtime `LEONIDA_TEST_D3D12` names for the devices made from here on, as
+    /// `620 ..\\D3D12\\`: its SDK version, a space, its folder from the test program's. The one the
+    /// layer ships knows features Windows' own does not (tight alignment).
+    fn the_runtime_named() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let Ok(named) = std::env::var("LEONIDA_TEST_D3D12") else { return };
+        let (version, folder) = named.split_once(' ').expect("the SDK's version, a space, its folder");
+        let folder = std::ffi::CString::new(folder).expect("its folder");
+        // SAFETY: plain calls; the folder's text outlives them.
+        unsafe {
+            let mut sdk: Option<ID3D12SDKConfiguration1> = None;
+            D3D12GetInterface(&CLSID_D3D12SDKConfiguration, &mut sdk).expect("the choice of a runtime");
+            let version = version.parse().expect("the SDK's version");
+            let factory: ID3D12DeviceFactory = sdk
+                .expect("the choice of a runtime")
+                .CreateDeviceFactory(version, windows::core::PCSTR(folder.as_ptr().cast()))
+                .expect("that runtime");
+            factory.ApplyToGlobalState().expect("that runtime for all devices");
+        }
+        println!("Direct3D 12 runtime: {named}");
     }
 
     /// Who names the software adapter has the lock first, or is known to need none: a test that forgets ends the

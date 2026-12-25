@@ -500,7 +500,7 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
         crate::barriers::card_copy_before_on(list);
         for c in copies {
             for &(from, to) in &c.ranges {
-                list.CopyBufferRegion(&c.buffer, from as u64, &c.shadow.buffer, from as u64, (to - from) as u64);
+                list.CopyBufferRegion(&c.buffer, from as u64, &c.shadow.buffer, c.shadow.lead() + from as u64, (to - from) as u64);
             }
         }
     }
