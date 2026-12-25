@@ -125,28 +125,56 @@ impl Parser<'_> {
             Some(b't') => self.word("true", Json::Bool(true)),
             Some(b'f') => self.word("false", Json::Bool(false)),
             Some(b'n') => self.word("null", Json::Null),
-            Some(b'-' | b'0'..=b'9') => {
-                let start = self.at;
-                while self.bytes.get(self.at).is_some_and(|b| {
-                    matches!(b, b'+' | b'-' | b'.' | b'e' | b'E') || b.is_ascii_digit()
-                }) {
-                    self.at += 1;
-                }
-                let text = std::str::from_utf8(&self.bytes[start..self.at]).unwrap_or("");
-                // JSON has no leading zeros or bare signs; f64's parser takes the rest.
-                let digits = text.trim_start_matches('-');
-                if digits.len() > 1
-                    && digits.starts_with('0')
-                    && digits.as_bytes()[1].is_ascii_digit()
-                {
-                    return Err(format!("a bad number at byte {start}"));
-                }
-                text.parse::<f64>()
-                    .map(|_| Json::Number)
-                    .map_err(|_| format!("a bad number at byte {start}"))
-            }
+            Some(b'-' | b'0'..=b'9') => self.number(),
             Some(_) => Err(format!("unexpected text at byte {}", self.at)),
         }
+    }
+
+    fn number(&mut self) -> Result<Json, String> {
+        let start = self.at;
+        let bad = || format!("a bad number at byte {start}");
+        if self.bytes.get(self.at) == Some(&b'-') {
+            self.at += 1;
+        }
+        match self.bytes.get(self.at) {
+            Some(b'0') => self.at += 1,
+            Some(b'1'..=b'9') => {
+                self.at += 1;
+                while self.bytes.get(self.at).is_some_and(u8::is_ascii_digit) {
+                    self.at += 1;
+                }
+            }
+            _ => return Err(bad()),
+        }
+        if self.bytes.get(self.at) == Some(&b'.') {
+            self.at += 1;
+            let digits = self.at;
+            while self.bytes.get(self.at).is_some_and(u8::is_ascii_digit) {
+                self.at += 1;
+            }
+            if self.at == digits {
+                return Err(bad());
+            }
+        }
+        if matches!(self.bytes.get(self.at), Some(b'e' | b'E')) {
+            self.at += 1;
+            if matches!(self.bytes.get(self.at), Some(b'+' | b'-')) {
+                self.at += 1;
+            }
+            let digits = self.at;
+            while self.bytes.get(self.at).is_some_and(u8::is_ascii_digit) {
+                self.at += 1;
+            }
+            if self.at == digits {
+                return Err(bad());
+            }
+        }
+        let text = std::str::from_utf8(&self.bytes[start..self.at]).map_err(|_| bad())?;
+        text.parse::<f64>()
+            .ok()
+            .filter(|n| n.is_finite())
+            .map(|_| Json::Number)
+            .ok_or_else(bad)
     }
 
     fn hex4(&mut self) -> Result<u32, String> {
@@ -270,5 +298,82 @@ mod tests {
         assert!(parse(&deep).is_err());
         let ok = format!("{}1{}", "[".repeat(20), "]".repeat(20));
         assert!(parse(&ok).is_ok());
+    }
+
+    #[test]
+    fn numbers_follow_the_json_grammar() {
+        for good in [
+            "0",
+            "-0",
+            "1",
+            "-1",
+            "1.5",
+            "1e3",
+            "1E-3",
+            "-2.5e+2",
+            "0.0",
+            "-0.0",
+            "10",
+            "-10",
+            "0e0",
+            "1e+0",
+            "1e-0",
+            "1e01",
+            "123456789012345678901234567890",
+        ] {
+            assert_eq!(parse(good), Ok(Json::Number), "{good:?}");
+        }
+        let accepted: Vec<_> = [
+            "1.",
+            "1.e2",
+            "-0.",
+            ".5",
+            "+1",
+            "01",
+            "-01",
+            "00",
+            "-00",
+            "1e",
+            "1e+",
+            "1e-",
+            "1E",
+            "1e999",
+            "-1e999",
+            "NaN",
+            "Infinity",
+            "-Infinity",
+            "1.2.3",
+            "1ee2",
+            "1e2e3",
+            "1e+-2",
+            "--1",
+            "0x10",
+            "- 1",
+        ]
+        .into_iter()
+        .filter(|bad| parse(bad).is_ok())
+        .collect();
+        assert!(
+            accepted.is_empty(),
+            "accepted invalid numbers: {accepted:?}"
+        );
+        assert!(parse("{\"a\": [0, -0, 1.5, 1e3, -2.5e+2]}").is_ok());
+    }
+
+    #[test]
+    fn a_number_does_not_hide_trailing_text() {
+        for bad in [
+            "1 2",
+            "1x",
+            "1.5.5",
+            "1e3e2",
+            "0 1",
+            "1,2",
+            "{\"a\": 1} 2",
+            "[1] 2",
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(parse(" \n\t 1.5e+2 \r\n"), Ok(Json::Number));
     }
 }
