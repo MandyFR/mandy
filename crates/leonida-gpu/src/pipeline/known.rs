@@ -631,30 +631,50 @@ pub fn interrupted(why: &str) -> bool {
 }
 
 /// What a driver's cached pipelines depend on besides the title's: the
-/// translator with its settings, and the driver.
+/// translator with its settings, the driver, and the Direct3D 12 runtime
+/// where it is not the one Mandy ships ([`crate::d3d12_runtime::other`]).
 pub fn fingerprint() -> String {
     // The host first: whether it is an AMD card is part of the translation's key
     // (`leonida_shader::emit::amd::key_sources`), known once the host is made.
-    let host = crate::host::host();
+    let driver = crate::host::host().map(|host| host.driver());
+    fingerprint_on(driver)
+}
+
+/// [`fingerprint`] with the driver `driver`, `None` with no host.
+fn fingerprint_on(driver: Option<i64>) -> String {
     let mut h = blake3::Hasher::new();
     h.update(&crate::shader_cache::translation());
-    if let Some(host) = host {
-        h.update(&host.driver().to_le_bytes());
+    if let Some(driver) = driver {
+        h.update(&driver.to_le_bytes());
+        runtime_into(&mut h);
     }
     h.finalize().to_hex()[..16].to_owned()
 }
 
+/// The Direct3D 12 runtime into `h`, where it is not the one Mandy ships: nothing with that one.
+fn runtime_into(h: &mut blake3::Hasher) {
+    if let Some(runtime) = crate::d3d12_runtime::other() {
+        h.update(&crate::d3d12_runtime::bytes(runtime));
+    }
+}
+
 /// Leonida: what a driver's cached pipelines depend on besides what is in each of them (its name, [`names`]):
-/// the driver, and the list of static samplers in `dir` (`static-samplers.txt`), made in its order at the start
+/// the driver, the Direct3D 12 runtime as in [`fingerprint`], and the list of static samplers in `dir` (`static-samplers.txt`), made in its order at the start
 /// so that the driver finds a pipeline with static samplers again (NVIDIA keeps their places). Not the
 /// translator: a pipeline whose translated code, root signature and state a change of the translator or of its
 /// settings left as they were keeps its name, and the driver keeps it by what is in it.
 pub fn made_for(dir: &Path) -> String {
+    made_on(dir, crate::host::host().map(|host| host.driver()))
+}
+
+/// [`made_for`] with the driver `driver`, `None` with no host.
+fn made_on(dir: &Path, driver: Option<i64>) -> String {
     let mut h = blake3::Hasher::new();
     h.update(b"by content
 ");
-    if let Some(host) = crate::host::host() {
-        h.update(&host.driver().to_le_bytes());
+    if let Some(driver) = driver {
+        h.update(&driver.to_le_bytes());
+        runtime_into(&mut h);
     }
     h.update(&std::fs::read(dir.join("static-samplers.txt")).unwrap_or_default());
     h.finalize().to_hex()[..16].to_owned()
@@ -1206,6 +1226,24 @@ impl GraphicsState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the precompile notes it made is for one Direct3D 12 runtime, in both notes: another runtime than Mandy's
+    /// refuses the pipelines, so they are to be made again for it. Without a host nothing is kept for a driver.
+    #[test]
+    fn both_notes_of_the_precompile_are_of_one_runtime() {
+        use crate::d3d12_runtime::with_other;
+        // A folder that is not there: the notes are of the driver and the runtime alone.
+        let made = |driver| made_on(Path::new("no-such-folder"), driver);
+        let next = Some([1, 621, 0, 0]);
+        let windows = Some([10, 0, 26100, 10068]);
+        for note in [&fingerprint_on as &dyn Fn(Option<i64>) -> String, &made] {
+            let mandy = with_other(None, || note(Some(7)));
+            assert_eq!(mandy, with_other(None, || note(Some(7))));
+            assert_ne!(mandy, with_other(next, || note(Some(7))));
+            assert_ne!(with_other(windows, || note(Some(7))), with_other(next, || note(Some(7))));
+            assert_eq!(with_other(None, || note(None)), with_other(next, || note(None)));
+        }
+    }
 
     /// Leonida (this base): beta's `GraphicsState` is not `Clone` (Mandy's was, through `with_formats`, which this
     /// base lacks); the tests' copy, its input elements naming its own copies of the names.

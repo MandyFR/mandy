@@ -21,6 +21,7 @@
 
 pub mod advisor;
 mod facts;
+pub(crate) use facts::dll_version;
 pub(crate) mod frametime;
 mod oncard;
 mod painting;

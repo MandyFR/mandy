@@ -23890,25 +23890,13 @@ impl Host {
     }
 
     /// Leonida: the card and driver the pipeline blobs are filed under (`pipeline::blobs`): the adapter's
-    /// description and its vendor, device, subsystem and revision ids, and the driver's version as the system
-    /// counts it ([`Host::driver`]). Not the LUID: it changes at every boot. `None` when the adapter or the
-    /// driver's version is not known.
+    /// description and its vendor, device, subsystem and revision ids, the driver's version as the system counts it
+    /// ([`Host::driver`]), and the Direct3D 12 runtime where it is not the one Mandy ships. Not the LUID: it changes at
+    /// every boot. `None` when the adapter or the driver's version is not known.
     pub(crate) fn pipeline_identity(&self) -> Option<crate::pipeline::BlobScope> {
         // SAFETY: a plain query on the adapter kept with this device.
         let desc = unsafe { self.adapter.as_ref()?.GetDesc1() }.ok()?;
-        let driver = self.driver();
-        if driver == 0 {
-            return None;
-        }
-        let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
-        Some(crate::pipeline::BlobScope {
-            description: String::from_utf16_lossy(&desc.Description[..len]),
-            vendor: desc.VendorId,
-            device: desc.DeviceId,
-            subsystem: desc.SubSysId,
-            revision: desc.Revision,
-            driver: driver as u64,
-        })
+        crate::pipeline::BlobScope::of(&desc, self.driver())
     }
 }
 
