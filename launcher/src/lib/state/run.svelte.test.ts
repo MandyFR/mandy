@@ -212,6 +212,7 @@ describe('RunStore', () => {
       onconsole: noop,
       onexport: noop,
       onpaths: noop,
+      oncompile: noop,
       ondismiss: noop,
     })
     expect(screen.getByRole('alert')).toHaveTextContent('Could not start the compile')

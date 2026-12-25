@@ -128,6 +128,7 @@
   "crash.fail_fast": "The game stopped on a fatal error (0xC0000409). Common causes: video or virtual memory running out, or the integrated GPU in use. PC Setup checks the pagefile and the GPU leonida.exe uses; Series S needs less video memory.",
   "crash.internal_error": "Mandy hit an internal error.",
   "play.notice.nvidia_compiler": "The game crashed in the shader compiler of NVIDIA’s driver, a fault known in version 621.47. Install another version of the driver. Turning frame generation off can make it rarer.",
+  "crash.not_responding": "Windows closed the game because it had stopped responding (0xCFFFFFFF). Most often shaders were not ready yet: “Compile only” prepares them before you play.",
   "crash.other": "The game closed with an error.",
   "crash.prepare.access_violation": "Shader preparation crashed (0xC0000005). Press PLAY again: the finished shaders are kept.",
   "crash.unsupported_gpu": "This graphics card does not support hardware ray tracing.",

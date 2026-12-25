@@ -128,6 +128,7 @@
   "crash.fail_fast": "El juego se detuvo por un error grave (0xC0000409). Causas frecuentes: memoria de vídeo o virtual agotada, o la tarjeta integrada en uso. Configuración del PC revisa el archivo de paginación y la tarjeta gráfica que usa leonida.exe; Series S necesita menos memoria de vídeo.",
   "crash.internal_error": "Mandy tuvo un error interno.",
   "play.notice.nvidia_compiler": "El juego falló en el compilador de shaders del controlador de NVIDIA, un fallo conocido de la versión 621.47. Instala otra versión del controlador. Sin generación de fotogramas puede ocurrir menos.",
+  "crash.not_responding": "Windows cerró el juego porque dejó de responder (0xCFFFFFFF). Lo más frecuente es que faltaran shaders: «Solo compilar» los prepara antes de jugar.",
   "crash.other": "El juego se cerró con un error.",
   "crash.prepare.access_violation": "La preparación de shaders falló (0xC0000005). Pulsa JUGAR de nuevo: los shaders terminados se conservan.",
   "crash.unsupported_gpu": "Esta tarjeta gráfica no admite ray tracing por hardware.",
