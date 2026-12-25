@@ -14,9 +14,10 @@
 # the session folder (-Out, default bench-out\abba-<stamp>); `-Reread <session folder>` writes it again from runs
 # already made; -DryRun prints the runs' order and starts none.
 #
-# Each measured run is checked from its report: it has measures (the laps driven to the end), its arm's -A/-B
-# settings show in its settings line (a value the line hides, a path, counts as shown), and its build is the one the
-# arm's first run had. A run that fails a check is left out with its pair, and abba.txt says which and why.
+# Each measured run is checked from its report: it has all of its measures (the laps driven to the end, and the
+# renderer's fps, preparing, present and errors lines), its arm's -A/-B settings show in its settings line (a value
+# the line hides, a path, counts as shown), and its build is the one the arm's first run had. A run that fails a
+# check is left out with its pair, and abba.txt says which and why.
 # Exit code 0 with a comparison ("not told from noise" is one), 1 without a whole pair.
 #
 # As Mandy's: the A B B A order after warm-ups, the paired difference with its Student interval, runs that fail a
@@ -46,23 +47,79 @@ function Settings($text) {
     $map
 }
 
-# A run's measures from its report.txt; $null when it has none (the laps not driven to the end).
+# Parse one report number without depending on the current culture. Invariant N1 (comma thousands, dot decimal) is
+# tried first; legacy comma-decimal forms are accepted only when their separator layout is valid, so a comma is
+# never simply deleted.
+function ReportNumber($text) {
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $plain = [Globalization.NumberStyles]::AllowLeadingSign -bor [Globalization.NumberStyles]::AllowDecimalPoint
+    $value = 0.0
+    if ([double]::TryParse($text, $plain, $inv, [ref]$value)) { return $value }
+    if ($text -match '^[+-]?\d{1,3}(,\d{3})+(\.\d+)?$' -and
+        [double]::TryParse($text, ($plain -bor [Globalization.NumberStyles]::AllowThousands), $inv, [ref]$value)) { return $value }
+    if ($text -match '^[+-]?\d+,\d+$' -and
+        [double]::TryParse(($text -replace ',', '.'), $plain, $inv, [ref]$value)) { return $value }
+    if ($text -match '^[+-]?\d{1,3}(\.\d{3})+,\d+$' -and
+        [double]::TryParse((($text -replace '\.', '') -replace ',', '.'), $plain, $inv, [ref]$value)) { return $value }
+    if ($text -match '^[+-]?\d{1,3}([\u00A0\u202F]\d{3})+,\d+$' -and
+        [double]::TryParse((($text -replace '[\u00A0\u202F]', '') -replace ',', '.'), $plain, $inv, [ref]$value)) { return $value }
+    throw "not a report number: '$text'"
+}
+
+# A run's measures from its report.txt. Every renderer line is required: a report missing a metric would otherwise
+# feed nulls into the medians and paired differences. Values is $null and Problem names the file and metric when
+# the report is missing, incomplete or has an invalid number.
 function Measures($report) {
-    $text = Get-Content $report -ErrorAction SilentlyContinue
-    $m = [ordered]@{}
-    foreach ($l in $text) {
-        if ($l -match '^windows \d+, fps avg ([\d.,]+), fps 10th percentile ([\d.,]+), preparing median ([\d.,]+) ms') {
-            $m['fps avg'] = [double]($Matches[1] -replace ',', '')
-            $m['fps 10th percentile'] = [double]($Matches[2] -replace ',', '')
-            $m['preparing ms'] = [double]($Matches[3] -replace ',', '')
-        }
-        if ($l -match '^present times: 95th percentile median ([\d.,]+) ms, 99th median ([\d.,]+) ms') {
-            $m['present 95th ms'] = [double]($Matches[1] -replace ',', '')
-            $m['present 99th ms'] = [double]($Matches[2] -replace ',', '')
-        }
-        if ($l -match '^errors (\d+), device lost (\d+)') { $m['errors'] = [int]$Matches[1] + [int]$Matches[2] }
+    $result = [pscustomobject]@{ Values = $null; Problem = '' }
+    $text = @(Get-Content -LiteralPath $report -ErrorAction SilentlyContinue)
+    if (-not $text.Count) {
+        $result.Problem = "report '$report' is missing or empty"
+        return $result
     }
-    if ($m.Contains('fps avg')) { $m } else { $null }
+    $m = [ordered]@{}
+    $seenWindows = $false; $seenPresent = $false; $seenErrors = $false
+    $problems = @()
+    foreach ($l in $text) {
+        if ($l -match '^windows (\d+), fps avg ([0-9][0-9.,\u00A0\u202F]*), fps 10th percentile ([0-9][0-9.,\u00A0\u202F]*), preparing median ([0-9][0-9.,\u00A0\u202F]*) ms\s*$') {
+            if ($seenWindows) { $problems += 'more than one windows line'; continue }
+            $seenWindows = $true
+            $tokens = @($Matches[2], $Matches[3], $Matches[4])
+            $names = @('fps avg', 'fps 10th percentile', 'preparing ms')
+            for ($i = 0; $i -lt $names.Count; $i++) {
+                try { $m[$names[$i]] = ReportNumber $tokens[$i] }
+                catch { $problems += "$($names[$i]): $($_.Exception.Message)" }
+            }
+        }
+        if ($l -match '^present times: 95th percentile median ([0-9][0-9.,\u00A0\u202F]*) ms, 99th median ([0-9][0-9.,\u00A0\u202F]*) ms, longest ([0-9][0-9.,\u00A0\u202F]*) ms\s*$') {
+            if ($seenPresent) { $problems += 'more than one present times line'; continue }
+            $seenPresent = $true
+            $tokens = @($Matches[1], $Matches[2])
+            $longest = $Matches[3]
+            $names = @('present 95th ms', 'present 99th ms')
+            for ($i = 0; $i -lt $names.Count; $i++) {
+                try { $m[$names[$i]] = ReportNumber $tokens[$i] }
+                catch { $problems += "$($names[$i]): $($_.Exception.Message)" }
+            }
+            try { [void](ReportNumber $longest) } catch { $problems += "present longest ms: $($_.Exception.Message)" }
+        }
+        if ($l -match '^errors (\d+), device lost (\d+)\s*$') {
+            if ($seenErrors) { $problems += 'more than one errors line'; continue }
+            $seenErrors = $true
+            try {
+                $m['errors'] = [int]::Parse($Matches[1], [Globalization.CultureInfo]::InvariantCulture) +
+                    [int]::Parse($Matches[2], [Globalization.CultureInfo]::InvariantCulture)
+            } catch { $problems += "errors: $($_.Exception.Message)" }
+        }
+    }
+    if (-not $seenWindows) { $problems += 'missing windows line (fps avg, fps 10th percentile, preparing median)' }
+    if (-not $seenPresent) { $problems += 'missing present times line (present 95th/99th ms)' }
+    if (-not $seenErrors) { $problems += 'missing errors line' }
+    if ($problems.Count) {
+        $result.Problem = "report '$report' is incomplete or invalid: $($problems -join '; ')"
+        return $result
+    }
+    $result.Values = $m
+    $result
 }
 
 # Two-sided 95 % Student t by degrees of freedom 1..30, then 1.96.
@@ -73,15 +130,16 @@ function Median($a) { $s = @($a | Sort-Object); if ($s.Count % 2) { $s[($s.Count
 function Table($session) {
     $runs = Get-Content (Join-Path $session 'runs.txt') | Where-Object { $_ -match '^\d+ [AB] (measured|warmup) ' } | ForEach-Object {
         $f = $_ -split ' ', 4
-        [pscustomobject]@{ N = [int]$f[0]; Arm = $f[1]; Kind = $f[2]; Report = $f[3]; M = (Measures $f[3]); Why = ''; Build = '' }
+        $m = Measures $f[3]
+        [pscustomobject]@{ N = [int]$f[0]; Arm = $f[1]; Kind = $f[2]; Report = $f[3]; M = $m.Values; Why = $m.Problem; Build = '' }
     }
     $armText = Get-Content (Join-Path $session 'arms.txt')
     $lines = @("# ABBA on the autopilot benchmark, $session", "# A: $($armText[0])", "# B: $($armText[1])", '')
     $measured = @($runs | Where-Object { $_.Kind -eq 'measured' })
-    # The checks: measures, the arm's settings in the settings line, the arm's build.
+    # The checks: all measures, the arm's settings in the settings line, the arm's build.
     foreach ($r in $measured) {
-        if (-not $r.M) { $r.Why = 'no measures (the laps not driven to the end)'; continue }
-        $head = @(Get-Content $r.Report -TotalCount 2)
+        if (-not $r.M) { continue }
+        $head = @(Get-Content -LiteralPath $r.Report -TotalCount 2)
         $r.Build = if ($head[0] -match ', leonida (.*)$') { $Matches[1] } else { '' }
         $shown = if ($head.Count -gt 1) { " $($head[1] -replace '^# settings: ', '') " } else { ' ' }
         $want = Settings ((Get-Content (Join-Path $session 'arms.txt'))[[int]($r.Arm -eq 'B') + 2])
@@ -136,6 +194,9 @@ function Table($session) {
     $lines
 }
 
+# Dot-sourced by the test: only the functions above are wanted.
+if ($MyInvocation.InvocationName -eq '.') { return }
+
 $script:compared = $false
 if ($Reread) {
     $table = Table $Reread
@@ -180,8 +241,11 @@ try {
         $report = $said | Where-Object { $_ -match '^report: (.*)$' } | Select-Object -Last 1 | ForEach-Object { $_ -replace '^report: ', '' }
         if (-not $report) { $report = '(none)' }
         "$n $arm $kind $report" | Add-Content $runs -Encoding utf8
-        # A warm-up run with no report fails the same way the measured ones would: stop at once.
-        if ($kind -eq 'warmup' -and -not (Measures $report)) { throw "the warm-up run $n wrote no measures: $report" }
+        # A warm-up run with no usable report fails the same way the measured ones would: stop at once.
+        if ($kind -eq 'warmup') {
+            $warm = Measures $report
+            if (-not $warm.Values) { throw "the warm-up run $n wrote no usable measures: $($warm.Problem)" }
+        }
     }
 } finally {
     foreach ($name in $before.Keys) { [Environment]::SetEnvironmentVariable($name, $before[$name]) }

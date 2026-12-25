@@ -3,7 +3,28 @@
 # the renderer's over the same time (fps, its 10th percentile, the presents' times, the preparation, errors).
 param([string]$Ini = (Join-Path $PSScriptRoot 'bench.ini'))
 $ErrorActionPreference = 'Stop'
+
+function Median($a) { if ($a.Count) { $s = $a | Sort-Object; $s[[int][math]::Floor(($s.Count - 1) / 2)] } else { [double]::NaN } }
+function Tenth($a) { if ($a.Count) { $s = $a | Sort-Object; $s[[int][math]::Floor(($s.Count - 1) * 0.1)] } else { [double]::NaN } }
+
+# The renderer lines of report.txt. Numeric fields use the invariant culture (dot decimal, comma thousands) so
+# report.txt reads the same on every machine; Run-AutopilotAbba.ps1 parses these lines with that culture first.
+function ReportSummary($fps, $prep, $p95, $p99, $longest, $errors, $lost) {
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    if ($fps.Count) {
+        [string]::Format($inv, 'windows {0}, fps avg {1:N1}, fps 10th percentile {2:N1}, preparing median {3:N1} ms',
+            $fps.Count, ($fps | Measure-Object -Average).Average, (Tenth $fps), (Median $prep))
+        [string]::Format($inv, 'present times: 95th percentile median {0:N1} ms, 99th median {1:N1} ms, longest {2:N1} ms',
+            (Median $p95), (Median $p99), $longest)
+    } else { 'no window between the benchmark start and its last lap' }
+    [string]::Format($inv, 'errors {0}, device lost {1}', $errors, $lost)
+}
+
+# Dot-sourced by the test: only the helpers above are wanted.
+if ($MyInvocation.InvocationName -eq '.') { return }
+
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
+$inv = [Globalization.CultureInfo]::InvariantCulture
 
 # bench.ini, then LEONIDA_BENCH_<NAME> over it.
 $cfg = @{}
@@ -80,13 +101,14 @@ $fps = @(); $prep = @(); $p95 = @(); $p99 = @(); $longest = 0.0
 foreach ($l in $clean) {
     $t = At $l
     if (-not $t -or -not $from -or -not $to -or $t -lt $from -or $t -gt $to) { continue }
-    if ($l -match ' ([\d.]+) fps, [\d.]+ ms/frame \(([\d.]+) ms preparing') { $fps += [double]$Matches[1]; $prep += [double]$Matches[2] }
+    if ($l -match ' ([\d.]+) fps, [\d.]+ ms/frame \(([\d.]+) ms preparing') {
+        $fps += [double]::Parse($Matches[1], $inv); $prep += [double]::Parse($Matches[2], $inv)
+    }
     if ($l -match 'times between presents over \d+ frames: .*95th percentile ([\d.]+), 99th ([\d.]+), longest ([\d.]+)') {
-        $p95 += [double]$Matches[1]; $p99 += [double]$Matches[2]; $longest = [math]::Max($longest, [double]$Matches[3])
+        $p95 += [double]::Parse($Matches[1], $inv); $p99 += [double]::Parse($Matches[2], $inv)
+        $longest = [math]::Max($longest, [double]::Parse($Matches[3], $inv))
     }
 }
-function Median($a) { if ($a.Count) { $s = $a | Sort-Object; $s[[int][math]::Floor(($s.Count - 1) / 2)] } else { [double]::NaN } }
-function Tenth($a) { if ($a.Count) { $s = $a | Sort-Object; $s[[int][math]::Floor(($s.Count - 1) * 0.1)] } else { [double]::NaN } }
 # The build as the run's own log gives it (`leonida build ..., commit ...`), not the repository's.
 $build = $clean | Where-Object { $_ -match '^leonida\s+build (.*)$' } | Select-Object -First 1 | ForEach-Object { $Matches[1].Trim() }
 if (-not $build) { $build = '(build line not found in the log)' }
@@ -105,11 +127,7 @@ $summary = @(
     $(if (Test-Path $report) { Get-Content $report } else { '# the mod wrote no report (the laps were not driven to the end)' })
     ''
     '# the renderer over the laps (5 s windows):'
-    $(if ($fps.Count) {
-        'windows {0}, fps avg {1:N1}, fps 10th percentile {2:N1}, preparing median {3:N1} ms' -f $fps.Count, ($fps | Measure-Object -Average).Average, (Tenth $fps), (Median $prep)
-        'present times: 95th percentile median {0:N1} ms, 99th median {1:N1} ms, longest {2:N1} ms' -f (Median $p95), (Median $p99), $longest
-    } else { 'no window between the benchmark start and its last lap' })
-    "errors $errors, device lost $lost"
+    $(ReportSummary $fps $prep $p95 $p99 $longest $errors $lost)
 )
 $summary | Set-Content (Join-Path $run 'report.txt') -Encoding utf8
 $summary
