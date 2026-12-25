@@ -132,6 +132,84 @@ impl ReflectionLists {
     pub const KINDS: usize = 3;
 }
 
+/// The light that bounces in the world, which the title keeps in grids of probes around the camera, one
+/// around the other (`apps/leonida` `world_light.rs`).
+#[derive(Debug, Clone, Copy)]
+pub struct WorldLight {
+    /// Makes the grids' textures and buffers for a quality level of the global illumination
+    /// `(level)`: once at the renderer's start and again at every frame reset, each from the object
+    /// its slot holds, and empty. No size of the picture is among what it reads.
+    pub make: Function,
+    /// In it, the three reads of the level's row ([`GiLevels::table`], [`WorldLight::ROW_READS`]):
+    /// `mov edx, [rax+..]; mov cl, [rax+..]; mov eax, [rax+..]`. Compared, not changed.
+    pub reads: Function,
+    /// How many entries are in a list the title makes once, at its start: one buffer is as long.
+    pub listed: usize,
+    /// How many grids there are. Read while they are made, and only then set to the level's: a
+    /// change of their number sizes them by the one before.
+    pub grids: usize,
+    /// The first and the last of the slots it fills (a pointer each, 0 where nothing is).
+    pub slots: [usize; 2],
+}
+
+impl WorldLight {
+    /// What it reads of a level's row: the texels of a probe, whether there is a volume (a byte)
+    /// and the number of grids.
+    pub const ROW_READS: [usize; 3] = [0xF0, 0xF4, 0xF8];
+}
+
+/// The modifier of the picture a script sets, and the request to the automatic exposure that comes with it
+/// (`apps/leonida` `phone_exposure.rs`).
+#[derive(Debug, Clone, Copy)]
+pub struct PhoneExposure {
+    /// Sets the modifier with this name's hash `(hash)`, and clears it `()`: the entry a detour moves of
+    /// each, then the whole of it, whose last instruction is a jump to the request.
+    pub set: Function,
+    pub set_code: Function,
+    pub clear: Function,
+    pub clear_code: Function,
+    /// Stores its argument in the counter.
+    pub request: Function,
+    /// Where the exposure reads the counter, and where it takes one from it. Compared, not changed.
+    pub reads: Function,
+    pub counts_down: Function,
+    /// For how many frames yet the exposure takes its target at once (a dword).
+    pub counter: usize,
+    /// The modifier a script has set, by its place among the title's (an `i32`, -1 for none).
+    pub modifier: usize,
+}
+
+impl PhoneExposure {
+    /// The hash of the phone's modifier, `spotmeter_phone`.
+    pub const PHONE: u32 = 0x89FC_4A95;
+    /// What both functions ask for.
+    pub const REQUEST: u32 = 3;
+
+    /// All the code relied on, the two entries within.
+    pub fn code(&self) -> [Function; 5] {
+        [self.set_code, self.clear_code, self.request, self.reads, self.counts_down]
+    }
+}
+
+/// The far corners of the view from which the title finds the area it keeps objects in full detail in
+/// (`apps/leonida` `near_detail.rs`).
+#[derive(Debug, Clone, Copy)]
+pub struct ViewCorners {
+    /// `(view, x, y, near, far)`: where a point of the screen, in pixels, lies in the world on the view's near
+    /// and far planes, a point of four `f32` each. The whole function, a leaf; compared, not changed.
+    pub corner: Function,
+    /// The calls for that area: four of a view with a lens, then four of one without.
+    pub calls: [CallSite; 8],
+}
+
+impl ViewCorners {
+    /// In a view, three matrices of 16 `f32`, for points written as rows: the world as the camera sees it, the lens,
+    /// and the picture's place in pixels.
+    pub const CAMERA: usize = 0x40;
+    pub const LENS: usize = 0x80;
+    pub const SCREEN: usize = 0x200;
+}
+
 /// Title functions the pieces' replacements call, by offset in the image.
 #[derive(Debug, Clone, Copy)]
 pub struct PiecesCalls {
@@ -1842,6 +1920,20 @@ pub struct Hooks {
     pub gi_levels: Option<GiLevels>,
     /// The reflections' tile lists, which stay one after a level that traces on the full grid.
     pub reflection_lists: Option<ReflectionLists>,
+    /// The grids of the world's indirect light, which a frame reset makes again and empty.
+    pub world_light: Option<WorldLight>,
+    /// Where the set-up of the title's glass passes tells glass from the others by the kind of pass alone
+    /// (`apps/leonida` `glass_under_water.rs`): `mov eax, esi; or eax, 20h; cmp eax, 2Bh` and the `je` to where glass
+    /// gets the default picture behind it. The first three become ones that read the low byte of `edi` as well, which
+    /// is not 0 for the pass that was given a copy of the scene; the `je` stays.
+    pub glass_under_water: Option<Load>,
+    /// The exposure's jump as the player's phone comes out.
+    pub phone_exposure: Option<PhoneExposure>,
+    /// The far corners of the view, which swing in single precision.
+    pub view_corners: Option<ViewCorners>,
+    /// Takes the HDR settings: a listener of the settings manager `(the block before, the block now)`, no result
+    /// (`apps/leonida` `hdr_peak.rs`).
+    pub hdr_settings: Option<Function>,
     /// Offsets in the image of `mov r8d, 10h` (with a 32-bit immediate), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -2883,6 +2975,50 @@ const HOOKS: &[Hooks] = &[Hooks {
         setup: Function { rva: 0x1EE_A9E0, entry: Code::new(7, 0x7649_8d36_de9c_bcc9), rip_relative: &[] },
         slots: [(0x876_E680, 0x876_E640), (0x876_E6A0, 0x876_E660)],
     }),
+    world_light: Some(WorldLight {
+        // push rbp, r15, r14, r13.
+        make: Function { rva: 0xCD_3B40, entry: Code::new(7, 0x7649_8d36_de9c_bcc9), rip_relative: &[] },
+        reads: Function { rva: 0xCD_3B72, entry: Code::new(18, 0xa258_3f30_ae32_3493), rip_relative: &[] },
+        listed: 0x842_0A54,
+        grids: 0x6B4_DD78,
+        slots: [0x876_C7B0, 0x876_C6C0],
+    }),
+    glass_under_water: Some(Load {
+        rva: 0x20_5046,
+        old: Code::new(14, 0xdba7_ada7_27c1_f448),
+        at: 0,
+        // lea eax, [rsi-0Bh]; and al, 0DFh; or al, dil: 0 for kinds 0Bh and 2Bh with dil 0.
+        to: &[0x8D, 0x46, 0xF5, 0x24, 0xDF, 0x40, 0x08, 0xF8],
+        new: Code::new(14, 0xa8d8_12dd_d2f0_c78f),
+    }),
+    phone_exposure: Some(PhoneExposure {
+        // sub rsp, 28h; mov edx, ecx.
+        set: Function { rva: 0x3C2_3680, entry: Code::new(6, 0xefdb_b573_1c04_c2bb), rip_relative: &[] },
+        set_code: Function { rva: 0x3C2_3680, entry: Code::new(48, 0x2ed4_31b6_379c_cea2), rip_relative: &[] },
+        // movabs rax, [no modifier, at full strength].
+        clear: Function { rva: 0x3C3_5F40, entry: Code::new(10, 0x8c71_a71c_420f_3054), rip_relative: &[] },
+        clear_code: Function { rva: 0x3C3_5F40, entry: Code::new(44, 0xac2b_57c5_5cde_c7c1), rip_relative: &[] },
+        request: Function { rva: 0x5B7_D8F0, entry: Code::new(7, 0x6479_7bed_5051_5227), rip_relative: &[] },
+        reads: Function { rva: 0x555_30D8, entry: Code::new(7, 0x5df9_e1dd_e59b_798d), rip_relative: &[] },
+        counts_down: Function { rva: 0x555_322F, entry: Code::new(10, 0xa51e_16b5_647b_2f19), rip_relative: &[] },
+        counter: 0x765_9800,
+        modifier: 0xAB4_BB04,
+    }),
+    view_corners: Some(ViewCorners {
+        corner: Function { rva: 0x55C_A220, entry: Code::new(964, 0x50f0_f85c_1e64_7a6c), rip_relative: &[] },
+        calls: [
+            CallSite { rva: 0xA1_C6C9, target: 0x55C_A220 },
+            CallSite { rva: 0xA1_C6E6, target: 0x55C_A220 },
+            CallSite { rva: 0xA1_C703, target: 0x55C_A220 },
+            CallSite { rva: 0xA1_C720, target: 0x55C_A220 },
+            CallSite { rva: 0xA1_C8AB, target: 0x55C_A220 },
+            CallSite { rva: 0xA1_C8CD, target: 0x55C_A220 },
+            CallSite { rva: 0xA1_C8EF, target: 0x55C_A220 },
+            CallSite { rva: 0xA1_C914, target: 0x55C_A220 },
+        ],
+    }),
+    // push rsi; sub rsp, 20h; mov eax, [rdx+490h].
+    hdr_settings: Some(Function { rva: 0x25F_3140, entry: Code::new(11, 0xc6b5_dbb1_ad86_1ca9), rip_relative: &[] }),
     // cmp cl, dl; ja +3; mov eax, ecx; ret; cmp byte [rip+...], 1: `mip_counts.motion` + 1Dh. (Replaced only: its
     // short branch lands inside.)
     stream_speed: Some(Function { rva: 0x4FC_AB50, entry: Code::new(14, 0xa2d5_9ae5_cd6b_ea7d), rip_relative: &[] }),
@@ -3246,7 +3382,7 @@ mod tests {
         for &(rva, code) in &all {
             assert!(there(rva, code.length()).is_some_and(|found| code.is(found)), "title+{rva:#x}");
         }
-        assert_eq!(all.len(), 228);
+        assert_eq!(all.len(), 258);
         let p = h.audio_mix_unlock.unwrap();
         assert_eq!(there(p.rva, 6), p.stock().as_ref().map(|je| &je[..]), "the early return");
         for &rva in h.constant_alignments {
@@ -3276,6 +3412,21 @@ mod tests {
         assert_eq!((block[7], 7 + 2 + 6), (0x74, p.to.len()));
         block[..p.to.len()].copy_from_slice(p.to);
         assert!(p.new.is(&block));
+    }
+
+    /// The glass's test gives way to one of its length, and the jump after it stays; with the player's own copy (skipped
+    /// without), what it makes is what the table says.
+    #[test]
+    fn the_glass_s_test_alone_changes() {
+        let l = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.glass_under_water)
+            .expect("the build's entry");
+        assert_eq!((l.old.length(), l.new.length(), l.at, l.to.len()), (14, 14, 0, 8));
+        let Some(file) = leonida_core::title_code::player_copy() else { return };
+        let mut code = leonida_core::title_code::in_file(&file, l.rva, l.old.length()).expect("in the file").to_vec();
+        assert_eq!(code[8..10], [0x0F, 0x84], "the jump");
+        code[..l.to.len()].copy_from_slice(l.to);
+        assert!(l.new.is(&code));
     }
 
     /// Jenkins' one-at-a-time hash, as the title names its profiles.

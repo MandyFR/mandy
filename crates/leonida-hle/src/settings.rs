@@ -23,6 +23,7 @@ mod choices;
 mod extra;
 mod file;
 mod fps_panel;
+pub mod highlights;
 mod look;
 mod looks;
 mod menu;
@@ -1904,6 +1905,8 @@ pub unsafe fn asking(manager: usize) {
         // SAFETY: the caller's.
         unsafe { hdr_step(manager) };
     }
+    // SAFETY: the caller's.
+    unsafe { highlights::keep_up(manager) };
     if !QUEUED.load(Ordering::Acquire) {
         return;
     }
@@ -2512,7 +2515,7 @@ mod tests {
     }
 
     /// The options as a start reads them from a file that gives `values`.
-    fn options_with(values: &[(&str, &str)]) -> Vec<Opt> {
+    pub(super) fn options_with(values: &[(&str, &str)]) -> Vec<Opt> {
         let mut opts = options();
         for (key, text) in values {
             let i = at(&opts, key);

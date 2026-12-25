@@ -268,6 +268,7 @@ pub fn run(
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
+    crate::hdr_peak::install(&hash, image.base());
     crate::hooks::lod_scale(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
     crate::first_person_fov::install(&hash, image.base());
@@ -280,6 +281,10 @@ pub fn run(
     crate::hooks::hair_sun_shadows(&hash, image.base());
     crate::hooks::gi_probe_latch(&hash, image.base());
     crate::gi_levels::install(&hash, image.base());
+    crate::world_light::install(&hash, image.base());
+    crate::glass_under_water::install(&hash, image.base());
+    crate::phone_exposure::install(&hash, image.base());
+    crate::near_detail::install(&hash, image.base());
     if let Some(line) = leonida_shader::emit::reflect::summary() {
         tracing::info!("{line}");
     }
