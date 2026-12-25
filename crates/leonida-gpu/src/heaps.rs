@@ -627,6 +627,19 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     Some((heap, number, 0))
 }
 
+/// Upload heaps are not cleared at their making (`LEONIDA_UPLOAD_HEAPS_CLEARED=1`: they are,
+/// as before): a piece taken again holds what the buffer before it held, so every taker
+/// writes what it sends (the module's notes). On an RTX 4070 Laptop 128 MiB take 10 ms to
+/// make cleared (20 at the most of 12) and 3 to 4 not (11).
+fn uncleared(kind: Kind) -> D3D12_HEAP_FLAGS {
+    static CLEARED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if kind == Kind::Upload && !*CLEARED.get_or_init(|| leonida_core::switch::on("LEONIDA_UPLOAD_HEAPS_CLEARED")) {
+        D3D12_HEAP_FLAG_CREATE_NOT_ZEROED
+    } else {
+        D3D12_HEAP_FLAG_NONE
+    }
+}
+
 /// A heap of `kind`, made, counted, its residency and name set; `None`
 /// when the driver refuses it (the pool's [`Growth`] says what follows).
 /// `ahead`: made ahead ([`ahead`]), with no take waiting for it: a refusal
@@ -652,7 +665,7 @@ fn make(device: &ID3D12Device, kind: Kind, ahead: bool) -> Option<ID3D12Heap> {
             },
         },
         Alignment: 0,
-        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | uncleared(kind),
     };
     let mut heap: Option<ID3D12Heap> = None;
     let _noted = crate::stall::in_driver();
