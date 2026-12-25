@@ -911,13 +911,22 @@ impl Recorder {
         }
     }
 
+    /// Ahead of a mesh pipeline's own work: all that is still to be recorded for it, then the pipeline. The copies into
+    /// depth textures' twins (`super::duetwins`) are commands, which take the pipeline off the list: behind it, they left
+    /// the dispatch with the plain one.
+    #[inline]
+    fn before_mesh(&self) {
+        self.textures_written();
+        self.settle();
+        self.back_to_mesh();
+    }
+
     /// Ahead of an indirect execution of mesh dispatches, which looks to
     /// [`Recorder::ExecuteIndirect`] as any other: what is owed is recorded, and
     /// the mesh pipeline is on the list.
     #[inline]
     pub(crate) fn before_mesh_indirect(&self) {
-        self.settle();
-        self.back_to_mesh();
+        self.before_mesh();
     }
 
     /// With a mesh pipeline on the list ([`Recorder::before_mesh_indirect`]) it
@@ -1410,9 +1419,7 @@ impl Recorder {
 
     #[inline]
     pub(crate) unsafe fn DispatchMesh(&self, x: u32, y: u32, z: u32) {
-        self.settle();
-        self.back_to_mesh();
-        self.textures_written();
+        self.before_mesh();
         if !self.note(|_| Command::Mesh(x, y, z)) {
             // SAFETY: the caller's.
             unsafe { self.list7.DispatchMesh(x, y, z) }
