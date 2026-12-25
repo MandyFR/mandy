@@ -6232,17 +6232,22 @@ mod tests {
     /// (`crate::sampler`); a sampler cannot be read back from a heap.
     #[test]
     fn the_titles_samplers_are_made_again_in_place() {
-        if host().is_none() {
+        let Some(host) = host() else {
             eprintln!("no host GPU; skipped");
             return;
-        }
+        };
         let heap = HostHeap::new(true, 16).expect("a host sampler heap");
         assert_eq!(heap.samplers_again(), 0, "none written yet");
+        // (Whole descriptions: the host takes its device away for one with no address mode, from every test after.)
         let mut words = [0u32; 27];
         (words[1], words[2], words[3], words[10], words[13]) = (3, 3, 2, 12f32.to_bits(), 8);
+        words[6..9].fill(1);
         words[12] = (-1.585f32).to_bits();
+        let mut plain = [0u32; 13];
+        (plain[0], plain[5], plain[6], plain[12]) = (0x15, 1, 1, 12f32.to_bits());
+        plain[1..4].fill(1);
         let mut records = [[0u32; 4]; 3];
-        let views = [View::ConsoleSampler(words), View::ConsoleSampler(words), View::Sampler([0; 13])];
+        let views = [View::ConsoleSampler(words), View::ConsoleSampler(words), View::Sampler(plain)];
         for ((record, view), index) in records.iter_mut().zip(views).zip([0, 3, 15]) {
             let handle = record.as_mut_ptr() as u64;
             assert!(super::super::write_record(handle, view));
@@ -6251,6 +6256,9 @@ mod tests {
         for _ in 0..2 {
             assert_eq!(heap.samplers_again(), 3);
         }
+        assert_eq!(HostHeap::new(false, 16).expect("a host view heap").samplers_again(), 0);
+        // SAFETY: a plain question to the device.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok(), "the device is still there");
     }
 
     #[test]
