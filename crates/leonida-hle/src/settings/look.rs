@@ -359,7 +359,7 @@ const UNTESTED: [&str; 4] =
 /// Whether the title does not look at option `o` as the others stand, so that it has no row: the screen refreshes a frame
 /// lasts count only while the frame-rate cap is 0, which the menu itself does not offer. Nor has the one that is not for
 /// this PC's card: finer textures at speed, on one of 8 GB or less.
-fn without_row(s: &State, o: usize) -> bool {
+pub(super) fn without_row(s: &State, o: usize) -> bool {
     match s.opts[o].def.key {
         "sync_interval" => opt_of(s, "frame_rate").and_then(value_of) != Some(0.0),
         "sharp_at_speed" => !super::large_card(),
@@ -1319,7 +1319,7 @@ fn about(s: &State, item: Item) -> String {
 
 /// Whether a change of the row's value waits for the next start; none for a
 /// row that has no value.
-fn at_next_start(s: &State, item: Item) -> Option<bool> {
+pub(super) fn at_next_start(s: &State, item: Item) -> Option<bool> {
     Some(match item {
         Item::Opt(o) => matches!(s.opts[o].when(s.live), When::Start(_)) || given_and_waits(&s.opts[o]),
         Item::Start(i) => !start_is_live(s, super::extra::STARTS[i].key),
@@ -1345,7 +1345,7 @@ fn waits_for_room(target: Target) -> bool {
 /// next start all the same: the card has no room for it, Intel's frame generation or another in its place (its swap chain
 /// is made at the start), more frames than Streamline makes on this card, or traced lamp shadows on the other side of
 /// what the title made their scene for (`super::LocalPool`).
-fn given_and_waits(opt: &super::Opt) -> bool {
+pub(super) fn given_and_waits(opt: &super::Opt) -> bool {
     match opt.def.target {
         Target::Upscaler | Target::UpscalerScale => waits_for_room(opt.def.target),
         Target::FrameGenerator => leonida_gpu::xefg::waits_for_start(),
