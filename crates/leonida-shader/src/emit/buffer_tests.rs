@@ -818,6 +818,117 @@ mod gpu {
         }
     }
 
+    /// A tile classifier as the title writes them, a tile a console wave: a lane is marked or not and holds a record's
+    /// number; behind a skip where none is marked, every marked lane's record is compared with the first marked lane's;
+    /// after it, the lanes that agree are counted against the marked ones. Every thread stores 100 if the tile holds one
+    /// record alone, plus the lanes that agree. The tile is `s0`'s bits: whether the upper half's lanes hold another
+    /// record than the lower's, whether the lower half is marked, whether lane 45 holds one of its own, and whether the
+    /// upper half is marked.
+    fn one_record_cs(rule: Option<super::super::by_hash::Rule>) -> HostShader {
+        const fn sop1(op: u32, d: u32, a: u32) -> u32 {
+            0xBE80_0000 | d << 16 | op << 8 | a
+        }
+        /// `b`: a VGPR's number.
+        const fn vop2(op: u32, d: u32, a: u32, b: u32) -> u32 {
+            op << 25 | d << 17 | b << 9 | a
+        }
+        /// `v_cmp_<op>_u32 vcc, a, v<b>`
+        const fn cmp(op: u32, a: u32, b: u32) -> u32 {
+            0x7C00_0000 | op << 17 | b << 9 | a
+        }
+        const fn k(n: u32) -> u32 {
+            128 + n
+        }
+        const fn v(n: u32) -> u32 {
+            256 + n
+        }
+        const MUL: u32 = 0x0b;
+        const LSHR: u32 = 0x16;
+        const AND: u32 = 0x1b;
+        const ADD: u32 = 0x25;
+        const EQ: u32 = 0xc2;
+        const NE: u32 = 0xc5;
+        const VCC: u32 = 106;
+        const EXEC: u32 = 126;
+        let body = [
+            // (v0 the lane, v1 the tile)
+            vop2(LSHR, 2, k(5), 0), // v2 = the half of the wave
+            vop2(AND, 3, v(1), 2),
+            vop2(ADD, 3, k(7), 3), // v3 = the record, 7, or 8 in an upper half that holds another
+            cmp(EQ, k(45), 0),
+            0xD501_0004, // v_cndmask_b32 v4, 0, 1, vcc
+            k(0) | k(1) << 9 | VCC << 18,
+            vop2(LSHR, 5, k(2), 1),
+            vop2(AND, 4, v(5), 4),
+            vop2(ADD, 3, v(4), 3),
+            vop2(ADD, 3, v(4), 3), // two more in lane 45 where it holds its own
+            vop2(ADD, 5, v(2), 2),
+            vop2(ADD, 5, k(1), 5),
+            vop2(LSHR, 5, v(5), 1),
+            vop2(AND, 5, k(1), 5),
+            vop2(MUL, 3, v(5), 3), // 0 where the half is not marked
+            vop1(0x001, 6, 128),   // v6 = 0
+            cmp(NE, k(0), 3),
+            sop1(0x010, 20, VCC),     // s20 = the marked lanes
+            sop1(0x024, 14, VCC),     // s[14:15] = exec, exec &= the marked lanes
+            0xBF88_0004,              // s_cbranch_execz over
+            vop1(0x002, 21, vgpr(3)), // v_readfirstlane_b32 s21, v3
+            cmp(EQ, 21, 3),
+            0xD501_0006, // v_cndmask_b32 v6, 0, -1, vcc
+            k(0) | 193 << 9 | VCC << 18,
+            // over:
+            sop1(0x004, EXEC, 14),
+            cmp(EQ, 193, 6),
+            sop1(0x010, 22, VCC),       // s22 = the lanes that agree
+            0xBF06_0000 | 22 << 8 | 20, // s_cmp_eq_u32 s20, s22
+            0x8000_0000 | 0x00a << 23 | 23 << 16 | k(0) << 8 | 255, // s_cselect_b32 s23, 100, 0
+            100,
+            0x8000_0000 | 23 << 16 | 22 << 8 | 23, // s_add_u32 s23, s23, s22
+            vop1(0x001, 0, 23),
+        ];
+        let before = super::super::by_hash::TEST_RULE.replace(rule);
+        let wave32 = lower::TEST_HOST_WAVE32.replace(Some(true));
+        let shader = build_cs_full(&body, false, [64, 1, 1], true, true, None, |_| {});
+        lower::TEST_HOST_WAVE32.set(wave32);
+        super::super::by_hash::TEST_RULE.set(before);
+        shader
+    }
+
+    /// A tile of two records, one to each half of the console wave, is not one of one record: in lane pairs
+    /// (`by_hash::Rule::LanePairsFirst`), taken though the program's first form is a 32-lane one, every tile is
+    /// stored as a model of the console has it, on a host of 32-lane waves. The first form takes such a tile for one of
+    /// one record: that keeps this test from passing without the rule.
+    #[test]
+    fn a_tile_of_two_records_is_not_one_of_one() {
+        let want = |tile: u32| {
+            let record = |lane: u32| {
+                let upper = lane / 32;
+                let marked = tile >> (1 + 2 * upper) & 1;
+                marked * (7 + (tile & upper) + 2 * (u32::from(lane == 45) & tile >> 2))
+            };
+            let records: Vec<u32> = (0..64).map(record).filter(|&r| r != 0).collect();
+            let agree = records.iter().filter(|&r| *r == records[0]).count();
+            (if agree == records.len() { 100 } else { 0 }) + agree as u32
+        };
+        let (halves, pairs) = (one_record_cs(None), one_record_cs(Some(super::super::by_hash::Rule::LanePairsFirst)));
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let host = match device(false) {
+            Ok(host) => host,
+            Err(e) => {
+                eprintln!("no SM 6.6 hardware device ({e}); the runs skipped, the translations made");
+                return;
+            }
+        };
+        let tiles: Vec<[u32; 4]> = (0..16).map(|tile| [tile, 0, 0, 0]).collect();
+        let wrong = |shader: &HostShader| -> Vec<u32> {
+            let got = run(&host, shader, &tiles, None).expect("the dispatches");
+            (0..16).filter(|&tile| got[tile as usize] != want(tile)).collect()
+        };
+        assert_eq!(wrong(&pairs), [0u32; 0], "the tiles stored wrong in lane pairs");
+        // (11: both halves marked, each with one record, not the same)
+        assert!(wrong(&halves).contains(&11), "each half on its own: {:?}", wrong(&halves));
+    }
+
     /// The plain legacy product ([`super::super::lmul`]) runs as the form with the zero test,
     /// bit for bit, on the hardware adapter and WARP, whatever they do with denormals:
     /// `v_mul_legacy_f32` of 2.0 and |x|, of 2^100 and x² (`v_mul_f32 x, x`: a denormal, or a

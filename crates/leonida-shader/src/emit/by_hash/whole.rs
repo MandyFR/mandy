@@ -281,6 +281,17 @@
     // this program's group grid, one host wave's tiles of one list, differing from frame to
     // frame. Under vkd3d-proton the same form lost none.
     (0x1aa2_47ed_3653_b616, Rule::LocalWaves),
+    // Two classifiers of the screen's 8 x 8 tiles, one console wave each: a tile whose marked pixels all name the
+    // same record goes to a list whose program reads that one record for the whole tile, any other to the list whose
+    // program reads one a pixel. "The same" is each pixel's record compared with the first marked lane's (the reads at
+    // 0x188 of the first, 0x900 and 0x918 of the second), behind a skip where no pixel is marked, and the lanes that
+    // agree counted against the marked ones after it. On a host of 32-lane waves the first form counts over the
+    // console's wave but compares each half with its own first lane: a tile whose upper 8 x 4 pixels all name one
+    // record and whose lower all name another counts as one record, and half of it is drawn with the other's (where
+    // two objects meet: a bullet's mark, the flames of a burning car). That form is a 32-lane program, so
+    // `LanePairs` would not be tried.
+    (0x0e90505eff274aa4, Rule::LanePairsFirst), // CS_ProjDecalClassify
+    (0x41aa4d3d51094531, Rule::LanePairsFirst), // CS_EntityFireClassify
     // Programs the two host waves ran with a group barrier for each wave-wide value; as the
     // console runs them, each thread carrying two console lanes, the host wave gives those
     // values itself.
