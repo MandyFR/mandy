@@ -27,5 +27,6 @@ column the duration is the sum of the frame gaps. Exit code and `status`:
 - **inconclusive (2)** — the evidence does not support a verdict: unreadable/invalid summary, black/menu
   run, missing or unusable CSV/log, unknown or stale log, incomplete timing, non-zero PresentMon exit.
 
-Usernames, absolute paths, hostnames, e-mails and IPs are stripped from the report; version fields and
-hashes are kept. Metrics are observations, not gates. Tests: `python -m unittest discover -s tools/measure/tests -v`.
+Usernames, absolute paths (drive, UNC, device-namespace and POSIX spellings), hostnames, e-mails and IPv4/IPv6
+endpoints are stripped from the report; version fields and hashes are kept. Metrics are observations, not gates.
+Tests: `python -m unittest discover -s tools/measure/tests -v`.

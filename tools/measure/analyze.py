@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import csv
 import hashlib
+import ipaddress
 import io
 import json
 import math
@@ -117,9 +118,63 @@ def _hostname() -> str | None:
 # that starts with "-" or "--" and holds no "/" or "\", so a folder named "-b" inside a path does not end it.
 _PATH_END = r"""(?:[^"'\r\n](?!\s+--?[A-Za-z][^\s\\/=]*(?:[\s=]|$)))*[^"'\r\n]?"""
 
+# The prefixes Windows accepts in front of a device or extended-length path: \\?\, \\.\ and \??\.
+_DEVICE_PREFIX = r"(?:\\\\[?.]|\\\?\?)"
+_DEVICE_COMPONENT = r"""[^\\/\s"'<>|*?]+"""
+# A UNC host is a DNS/NetBIOS name or a bracketed IPv6 literal (\\[2001:db8::1]\share, //[2001:db8::1]/share).
+_UNC_HOST = r"""(?:[a-z0-9._-]+|\[[0-9a-f:.]+\])"""
+
+# A bracketed IPv6 endpoint may carry a zone and a port: [fe80::1%eth0]:7799. The optional port is part of the
+# endpoint and is redacted with the address.
+_BRACKETED_IPV6_RE = re.compile(r"\[([0-9A-Fa-f:.]+(?:%[0-9A-Za-z_.:-]+)?)\](?::[0-9]+)?")
+# A bare candidate: hextets, colons, dots for IPv4-embedded forms and an optional %zone. The boundaries keep it
+# out of longer words and hostnames; punctuation such as a trailing sentence ":" or "." is included and put back.
+_IPV6_CANDIDATE_RE = re.compile(
+    r"(?<![0-9A-Za-z_.%-])(?:::|[0-9A-Fa-f])[0-9A-Fa-f:.]*(?:%[0-9A-Za-z_.:-]+)?(?![0-9A-Za-z_.:%-])"
+)
+
+
+def _is_ipv6(token: str) -> bool:
+    """Whether token is an IPv6 literal (with an optional ASCII zone), not an IPv4 address or a version."""
+    address, zone_mark, zone = token.partition("%")
+    if zone_mark and (not zone or any(not ch.isascii() or not (ch.isalnum() or ch in "._-") for ch in zone)):
+        return False
+    try:
+        return isinstance(ipaddress.ip_address(address), ipaddress.IPv6Address)
+    except ValueError:
+        return False
+
+
+def _redact_ipv6_token(token: str) -> str | None:
+    """Return the redacted bare endpoint, or None when token is not an IPv6 address (with an optional port)."""
+    if _is_ipv6(token):
+        return "<IP>"
+    # Colons and dots are also sentence punctuation. Try progressively shorter prefixes only while removing those.
+    core = token
+    while core and core[-1] in ".:":
+        core = core[:-1]
+        if _is_ipv6(core):
+            return "<IP>" + token[len(core):]
+    suffix = token[len(core):]
+    # A full eight-hextet address followed by ":port" is no longer an IPv6 literal on its own. The port is
+    # ambiguous with a final hextet; when the whole token already parsed above, it was redacted as an address.
+    address, sep, port = core.rpartition(":")
+    if sep and port and port.isascii() and port.isdigit() and _is_ipv6(address):
+        return "<IP>" + suffix
+    return None
+
+
+def _redact_bracketed_ipv6(match: re.Match) -> str:
+    return "<IP>" if _is_ipv6(match.group(1)) else match.group(0)
+
+
+def _redact_bare_ipv6(match: re.Match) -> str:
+    replacement = _redact_ipv6_token(match.group(0))
+    return match.group(0) if replacement is None else replacement
+
 
 def redact(text: str, *, redact_ip: bool = True) -> str:
-    """Strip usernames, absolute Windows/UNC/POSIX paths, hostnames, e-mails, IPs."""
+    """Strip usernames, absolute Windows/UNC/POSIX paths, hostnames, e-mails, IPv4/IPv6 addresses."""
     if not isinstance(text, str):
         return text
     out = text
@@ -127,9 +182,37 @@ def redact(text: str, *, redact_ip: bool = True) -> str:
     # runs to the end of the line, a quote, or the next command-line option (" -x" / " --x"). That can take
     # some text after a path with it, which is the safe side for a report meant to be attached publicly.
     end = _PATH_END
+    # The NT device namespace is another way to spell the same absolute paths. \\?\C:\..., \\.\C:\... and
+    # \??\C:\... are ordinary drive paths behind the prefix: drop the prefix and let the drive rules below
+    # decide between <USER> and <PATH>.
+    out = re.sub(r"(?i)(?<![a-z0-9_])" + _DEVICE_PREFIX + r"\\([a-z]:)(?=[\\/])", r"\1", out)
+    # \\?\UNC\server\share\... (any case, and the \??\UNC\ spelling) is a UNC path in device form. Match the
+    # complete spelling before the generic device rule or the ordinary UNC rule can leave the prefix behind.
+    out = re.sub(r"(?i)(?<![a-z0-9_])" + _DEVICE_PREFIX + r"\\unc\\" + _UNC_HOST + end, "<UNC>", out)
+    # Other device-namespace paths name a device object, not a drive or share: \\?\Volume{...}\..., \\.\Pipe\...,
+    # \??\..., \\?\GLOBALROOT\Device\.... The prefix is distinctive enough that ordinary text does not match it.
+    out = re.sub(r"(?i)(?<![a-z0-9_])" + _DEVICE_PREFIX + r"\\" + _DEVICE_COMPONENT + r"\\" + end, "<PATH>", out)
+    # Native device and system roots without a prefix: \Device\HarddiskVolume3\..., \GLOBALROOT\...,
+    # \DosDevices\C:\... (before the drive rules, so the prefix cannot be left behind). They always name a
+    # device or system location, never relative text; the lookbehind keeps tails such as data\Device\... out.
+    out = re.sub(r"(?i)(?<![\w\\/])\\device\\" + _DEVICE_COMPONENT + r"\\" + end, "<PATH>", out)
+    out = re.sub(
+        r"(?i)(?<![\w\\/])\\(?:globalroot|dosdevices)\\(?:device\\" + _DEVICE_COMPONENT + r"\\|[a-z]:[\\/])" + end,
+        "<PATH>", out,
+    )
     out = re.sub(r"(?i)\b[a-z]:[\\/](?:users|documents and settings)[\\/]" + end, "<USER>", out)
     out = re.sub(r"(?i)\b[a-z]:[\\/]" + end, "<PATH>", out)
-    out = re.sub(r"(?i)\\\\[a-z0-9._-]+\\" + end, "<UNC>", out)
+    out = re.sub(r"(?i)\\\\" + _UNC_HOST + r"\\" + end, "<UNC>", out)
+    # A path rooted on the current drive has one leading backslash: \Users\Alice\..., \Documents and Settings\....
+    # Only profile and system roots are redacted. An arbitrary "\foo\bar" can be escaped text or a regex, and
+    # a\b is a relative path; the lookbehind also keeps the tail of data\Users\... out.
+    out = re.sub(r"(?i)(?<![\w\\/])\\(?:users|documents and settings)\\" + end, "<USER>", out)
+    out = re.sub(
+        r"(?i)(?<![\w\\/])\\(?:windows|program files(?: \(x86\))?|programdata)\\" + end, "<PATH>", out,
+    )
+    # A forward-slash UNC path (//server/share/...) is not a URL when nothing precedes it as a scheme. The
+    # lookbehind is the POSIX one below: ":" blocks it after http:, https: and file:, so URLs are left alone.
+    out = re.sub(r"(?i)(?<![\w:/.~-])//" + _UNC_HOST + "/" + end, "<UNC>", out)
     # POSIX: a path starts with "/" that does not follow a word character, ":" or "/", so relative paths
     # (tools/measure), fractions (1/2) and URLs (https://host/path) stay; file:// URLs are paths.
     out = re.sub(r"(?i)\bfile://" + end, "<PATH>", out)
@@ -137,6 +220,11 @@ def redact(text: str, *, redact_ip: bool = True) -> str:
     out = re.sub(r"(?<![\w:/.~-])/[\w.-]+/" + end, "<PATH>", out)
     out = re.sub(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", "<EMAIL>", out)
     if redact_ip:
+        # ipaddress decides what is an IPv6 address, so hashes, versions, times and MAC-like six-hextet strings
+        # are not touched. Bracketed endpoints (with a port and/or zone) go first; the pass over bare candidates
+        # then handles unbracketed, IPv4-embedded and zone forms, and skips text already replaced.
+        out = _BRACKETED_IPV6_RE.sub(_redact_bracketed_ipv6, out)
+        out = _IPV6_CANDIDATE_RE.sub(_redact_bare_ipv6, out)
         out = re.sub(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", "<IP>", out)
     hostname = _hostname()
     if hostname:

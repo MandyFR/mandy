@@ -528,6 +528,206 @@ class AnalyzeTests(unittest.TestCase):
         self.assertEqual(report["env"]["LEONIDA_DATA_DIR"], "<USER>")
         self.assertEqual(report["env"]["LEONIDA_GAME_DIR"], "<PATH>")
 
+    # -- other Windows path spellings and IPv6 -------------------------------------
+
+    def test_extended_and_device_namespace_paths_are_redacted_whole(self):
+        cases = {
+            r"\\?\UNC\fileserver\share\Alice\secret.ini": "<UNC>",
+            r"\\?\unc\fileserver\share\Alice\secret.ini": "<UNC>",
+            r"\??\UNC\fileserver\share\Alice\secret.ini": "<UNC>",
+            r"\??\unc\fileserver\share\Alice\secret.ini": "<UNC>",
+            r"--out \\?\UNC\fileserver\share\Alice\secret.ini --next": "--out <UNC> --next",
+            r"\\?\UNC\fileserver\share\Smith, Jane\secret.ini": "<UNC>",
+            r"\\?\C:\Users\Alice\secret.ini": "<USER>",
+            r"\\?\c:\private\secret.ini": "<PATH>",
+            r"\\?\C:/Users/Alice/secret.ini": "<USER>",
+            r"\\.\C:\private\secret.ini": "<PATH>",
+            r"\\.\Pipe\name\Alice": "<PATH>",
+            r"\??\C:\Users\Alice\secret.ini": "<USER>",
+            r"\\?\Volume{0123}\Users\Alice\secret.ini": "<PATH>",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume3\Users\Alice\secret.ini": "<PATH>",
+            r"\Device\HarddiskVolume3\Users\Alice\secret.ini": "<PATH>",
+            r"--out \Device\HarddiskVolume3\Users\Alice\secret.ini --next": "--out <PATH> --next",
+            r"\GLOBALROOT\Device\HarddiskVolume3\Users\Alice\secret.ini": "<PATH>",
+            r"\DosDevices\C:\Users\Alice\secret.ini": "<PATH>",
+            r"\??\DosDevices\C:\Users\Alice\secret.ini": "<PATH>",
+            r"\\[2001:db8::1]\share\Alice\secret.ini": "<UNC>",
+            r"\\?\UNC\[2001:db8::1]\share\Alice\secret.ini": "<UNC>",
+        }
+        for text, want in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(analyze.redact(text), want)
+
+    def test_current_drive_rooted_paths_are_redacted_only_for_profile_and_device_roots(self):
+        cases = {
+            r"\Users\Alice\Work\secret.ini": "<USER>",
+            r"--out \Users\Alice\Work\secret.ini --next": "--out <USER> --next",
+            r"\Documents and Settings\Alice\secret.ini": "<USER>",
+            r"\Users\Smith, Jane\My Files\secret.ini": "<USER>",
+            r"\Windows\System32\config\secret.ini": "<PATH>",
+            r"\Program Files\Private App\secret.ini": "<PATH>",
+            r"\ProgramData\Private App\secret.ini": "<PATH>",
+            r"\Device\HarddiskVolume3\Users\Alice\secret.ini": "<PATH>",
+            r"\Device\HarddiskVolume3\Users\SMITH, Jane\secret.ini": "<PATH>",
+            r"\Users\Alice\Work\secret.ini --log \Device\HarddiskVolume3\private.ini": "<USER> --log <PATH>",
+        }
+        for text, want in cases.items():
+            with self.subTest(text=text):
+                out = analyze.redact(text)
+                self.assertEqual(out, want)
+                for part in ("Alice", "SMITH", "Documents", "HarddiskVolume3", "secret.ini", "private.ini"):
+                    self.assertNotIn(part, out)
+
+    def test_forward_slash_unc_is_redacted_but_urls_are_kept(self):
+        cases = {
+            "//fileserver/share/Alice/secret.ini": "<UNC>",
+            "//fileserver/share": "<UNC>",
+            "--out //fileserver/share/Alice/secret.ini --next": "--out <UNC> --next",
+            "//fileserver/share/Smith, Jane/secret.ini": "<UNC>",
+            "//[2001:db8::1]/share/Alice/secret.ini": "<UNC>",
+            "https://git.leonida.now/leonida/mandy/issues/663": "https://git.leonida.now/leonida/mandy/issues/663",
+            "https://fileserver.example/share/Alice/secret.ini": "https://fileserver.example/share/Alice/secret.ini",
+            "http://fileserver/share/Alice": "http://fileserver/share/Alice",
+            "file://fileserver/share/Alice/secret.ini": "<PATH>",
+            "file:///home/alice/run.log": "<PATH>",
+        }
+        for text, want in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(analyze.redact(text), want)
+
+    def test_relative_paths_and_device_like_text_are_kept(self):
+        for text in (
+            r"tools\measure\out", r"a\b", r"foo\Users\Alice\secret.ini",
+            r"data\Device\HarddiskVolume3\Users\Alice\x", "tools/measure/out", "./measure-out/main-1",
+            "a\\Device\\HarddiskVolume3", r"\foo\bar", r"a\Users\Alice\secret.ini",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(analyze.redact(text), text)
+
+    def test_ipv6_endpoints_are_redacted(self):
+        cases = {
+            "2001:db8::1": "<IP>",
+            "2001:db8::1:7799": "<IP>",
+            "fe80::1": "<IP>",
+            "::1": "<IP>",
+            "2001:DB8::1": "<IP>",
+            "[2001:db8::1]": "<IP>",
+            "[2001:db8::1]:7799": "<IP>",
+            "http://[2001:db8::1]:7799/status": "http://<IP>/status",
+            "host 2001:db8::1, port 7799": "host <IP>, port 7799",
+            "end 2001:db8::1.": "end <IP>.",
+            "end ::1:": "end <IP>:",
+            "fe80::1%eth0": "<IP>",
+            "fe80::1%25eth0": "<IP>",
+            "[fe80::1%eth0]:7799": "<IP>",
+            "[fe80::1%25eth0]:7799": "<IP>",
+            "::ffff:192.0.2.1": "<IP>",
+            "2001:db8::192.0.2.1": "<IP>",
+            "2001:db8:0:0:0:0:0:1:7799": "<IP>",
+            "peer=2001:db8::1;": "peer=<IP>;",
+            "peer 2001:db8::1/64": "peer <IP>/64",
+            "addrs 2001:db8::1 and 2001:db8::2": "addrs <IP> and <IP>",
+        }
+        for text, want in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(analyze.redact(text), want)
+
+    def test_ipv6_redaction_keeps_hashes_versions_times_ratios_and_macs(self):
+        digest = "abcdef0123456789" * 4
+        for text in (
+            digest, "", "2.2.0", "10.0.19041", "1:2", "1/2 rate", "2026-12-06T12:00:00.123456Z",
+            "12:34:56", "00:11:22:33:44:55", "aa:bb:cc:dd:ee:ff", "[not-an-ip]:80", "2001:db8::g",
+            "dead:beef", "https://git.leonida.now/leonida/mandy/issues/663",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(analyze.redact(text), text)
+
+    def test_ipv6_redaction_can_be_disabled(self):
+        text = "IPv4 192.168.1.50 IPv6 2001:db8::1 [fe80::1%eth0]:7799 //fileserver/share/Alice/secret.ini"
+        self.assertEqual(
+            analyze.redact(text, redact_ip=False),
+            "IPv4 192.168.1.50 IPv6 2001:db8::1 [fe80::1%eth0]:7799 <UNC>",
+        )
+        self.assertEqual(analyze.redact("192.168.1.50:7799"), "<IP>:7799")
+        self.assertEqual(analyze.redact("192.168.1.50:7799", redact_ip=False), "192.168.1.50:7799")
+
+    def test_redaction_is_stable_when_applied_twice(self):
+        text = (
+            r"--data \\?\UNC\fileserver\share\Alice\secret.ini --user \Users\Alice\x "
+            r"--share //fileserver/share/Alice/x --peer [2001:db8::1]:7799 --peer2 2001:db8::2"
+        )
+        once = analyze.redact(text)
+        self.assertEqual(
+            once, "--data <UNC> --user <USER> --share <UNC> --peer <IP> --peer2 <IP>",
+        )
+        self.assertEqual(analyze.redact(once), once)
+
+    def test_windows_path_spellings_and_ipv6_in_env_and_args_are_redacted_in_json_and_markdown(self):
+        summary = support.make_summary(
+            leonida=r"\\?\C:\Users\Alice\Work\builds\leonida.exe",
+            env={
+                "LEONIDA_DATA_DIR": r"\\?\UNC\fileserver\share\Alice\secret.ini",
+                "LEONIDA_CACHE_DIR": r"\\?\unc\fileserver\share\Alice\cache.ini",
+                "LEONIDA_GAME_DIR": r"\Device\HarddiskVolume3\Users\Alice\secret.ini",
+                "LEONIDA_DLSS_PATH": r"\Users\Alice\Work\dlss",
+                "LEONIDA_SAVE_DIR": r"//fileserver/share/Alice/saves",
+                "LEONIDA_SHADER_REPLACE": r"\\?\c:\private\shader-replace",
+                "LEONIDA_UPSCALER": "dlss",
+            },
+            extra_args=(
+                r"--out \\?\UNC\fileserver\share\Alice\secret.ini --next "
+                r"--root \Users\Alice\Work\secret.ini --share //fileserver/share/Alice/log.txt "
+                r"--extended \\?\C:\private\secret.ini --device \Device\HarddiskVolume3\Alice\secret.ini "
+                r"--peer [2001:db8::1]:7799 --peer2 2001:db8::2 --ip 192.168.1.50"
+            ),
+        )
+        code, report, md, paths = self.run_case(summary=summary)
+        self.assertEqual(code, 0)
+        self.assertEqual(report["status"], "pass")
+        text = paths["report"].read_text(encoding="utf-8")
+        self.assertEqual(json.loads(text), report)
+        combined = text + "\n" + md
+        for leak in (
+            "Alice", "fileserver", "secret.ini", "cache.ini", "shader-replace", "dlss-path",
+            "HarddiskVolume3", "2001:db8", "192.168.1.50", "\\\\?\\UNC", "\\Users\\",
+        ):
+            self.assertNotIn(leak, combined)
+        self.assertEqual(report["env"]["LEONIDA_DATA_DIR"], "<UNC>")
+        self.assertEqual(report["env"]["LEONIDA_CACHE_DIR"], "<UNC>")
+        self.assertEqual(report["env"]["LEONIDA_GAME_DIR"], "<PATH>")
+        self.assertEqual(report["env"]["LEONIDA_DLSS_PATH"], "<USER>")
+        self.assertEqual(report["env"]["LEONIDA_SAVE_DIR"], "<UNC>")
+        self.assertEqual(report["env"]["LEONIDA_SHADER_REPLACE"], "<PATH>")
+        self.assertEqual(report["env"]["LEONIDA_UPSCALER"], "dlss")
+        self.assertEqual(
+            report["extra_args"],
+            "--out <UNC> --next --root <USER> --share <UNC> --extended <PATH> --device <PATH> "
+            "--peer <IP> --peer2 <IP> --ip <IP>",
+        )
+
+    def test_redacted_reason_and_tag_reach_markdown_and_json(self):
+        summary = support.make_summary(
+            tag=r"\\?\UNC\fileserver\share\Alice\SyntheticRunTag",
+            valid=False,
+            reason=(
+                r"capture aborted: --out \\?\UNC\fileserver\share\Alice\secret.ini "
+                r"--log //fileserver/share/Alice/log.txt --peer [2001:db8::1]:7799"
+            ),
+        )
+        code, report, md, paths = self.run_case(summary=summary)
+        self.assertEqual(code, 2)
+        self.assertEqual(report["status"], "inconclusive")
+        text = paths["report"].read_text(encoding="utf-8")
+        for leak in ("Alice", "fileserver", "secret.ini", "log.txt", "2001:db8", "SyntheticRunTag", "\\\\?\\UNC"):
+            self.assertNotIn(leak, text)
+            self.assertNotIn(leak, md)
+        self.assertEqual(report["tag"], "<UNC>")
+        self.assertEqual(
+            report["capture"]["reason"],
+            "capture aborted: --out <UNC> --log <UNC> --peer <IP>",
+        )
+        self.assertIn("capture aborted: --out <UNC> --log <UNC> --peer <IP>", md)
+
     def test_identity_hashes(self):
         files = {}
         for name, data in (("leonida.exe", b"leonida binary"), ("game.exe", b"game binary"),
