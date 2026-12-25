@@ -132,6 +132,32 @@ impl ReflectionLists {
     pub const KINDS: usize = 3;
 }
 
+/// The light that bounces in the world, which the title keeps in grids of probes around the camera, one
+/// around the other (`apps/leonida` `world_light.rs`).
+#[derive(Debug, Clone, Copy)]
+pub struct WorldLight {
+    /// Makes the grids' textures and buffers for a quality level of the global illumination
+    /// `(level)`: once at the renderer's start and again at every frame reset, each from the object
+    /// its slot holds, and empty. No size of the picture is among what it reads.
+    pub make: Function,
+    /// In it, the three reads of the level's row ([`GiLevels::table`], [`WorldLight::ROW_READS`]):
+    /// `mov edx, [rax+..]; mov cl, [rax+..]; mov eax, [rax+..]`. Compared, not changed.
+    pub reads: Function,
+    /// How many entries are in a list the title makes once, at its start: one buffer is as long.
+    pub listed: usize,
+    /// How many grids there are. Read while they are made, and only then set to the level's: a
+    /// change of their number sizes them by the one before.
+    pub grids: usize,
+    /// The first and the last of the slots it fills (a pointer each, 0 where nothing is).
+    pub slots: [usize; 2],
+}
+
+impl WorldLight {
+    /// What it reads of a level's row: the texels of a probe, whether there is a volume (a byte)
+    /// and the number of grids.
+    pub const ROW_READS: [usize; 3] = [0xF0, 0xF4, 0xF8];
+}
+
 /// Title functions the pieces' replacements call, by offset in the image.
 #[derive(Debug, Clone, Copy)]
 pub struct PiecesCalls {
@@ -1842,6 +1868,8 @@ pub struct Hooks {
     pub gi_levels: Option<GiLevels>,
     /// The reflections' tile lists, which stay one after a level that traces on the full grid.
     pub reflection_lists: Option<ReflectionLists>,
+    /// The grids of the world's indirect light, which a frame reset makes again and empty.
+    pub world_light: Option<WorldLight>,
     /// Offsets in the image of `mov r8d, 10h` (with a 32-bit immediate), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -2883,6 +2911,14 @@ const HOOKS: &[Hooks] = &[Hooks {
         setup: Function { rva: 0x1EE_A9E0, entry: Code::new(7, 0x7649_8d36_de9c_bcc9), rip_relative: &[] },
         slots: [(0x876_E680, 0x876_E640), (0x876_E6A0, 0x876_E660)],
     }),
+    world_light: Some(WorldLight {
+        // push rbp, r15, r14, r13.
+        make: Function { rva: 0xCD_3B40, entry: Code::new(7, 0x7649_8d36_de9c_bcc9), rip_relative: &[] },
+        reads: Function { rva: 0xCD_3B72, entry: Code::new(18, 0xa258_3f30_ae32_3493), rip_relative: &[] },
+        listed: 0x842_0A54,
+        grids: 0x6B4_DD78,
+        slots: [0x876_C7B0, 0x876_C6C0],
+    }),
     // cmp cl, dl; ja +3; mov eax, ecx; ret; cmp byte [rip+...], 1: `mip_counts.motion` + 1Dh. (Replaced only: its
     // short branch lands inside.)
     stream_speed: Some(Function { rva: 0x4FC_AB50, entry: Code::new(14, 0xa2d5_9ae5_cd6b_ea7d), rip_relative: &[] }),
@@ -3246,7 +3282,7 @@ mod tests {
         for &(rva, code) in &all {
             assert!(there(rva, code.length()).is_some_and(|found| code.is(found)), "title+{rva:#x}");
         }
-        assert_eq!(all.len(), 228);
+        assert_eq!(all.len(), 240);
         let p = h.audio_mix_unlock.unwrap();
         assert_eq!(there(p.rva, 6), p.stock().as_ref().map(|je| &je[..]), "the early return");
         for &rva in h.constant_alignments {

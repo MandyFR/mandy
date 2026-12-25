@@ -58,6 +58,7 @@ mod warm;
 mod water_order;
 mod weather;
 mod wide;
+mod world_light;
 mod ziplogs;
 
 use std::path::PathBuf;
