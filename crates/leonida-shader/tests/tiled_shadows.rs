@@ -12,6 +12,7 @@
 enum Rule {
     WaveWide,
     LanePairs,
+    LanePairsFirst,
     ConsoleBranches,
     WaveWideMade,
     LocalWaves,
@@ -56,5 +57,15 @@ fn tiled_shadows_are_lane_pairs() {
             STRIPPED_GONE.contains(&hash),
             "{name} ({hash:016x}): its stripped form would lose its marks"
         );
+    }
+}
+
+/// The two tile classifiers that compare every pixel's record with the first marked lane's: in lane pairs, where the
+/// first lane is the console wave's (`emit::buffer_tests` has a program of that shape run both ways).
+#[test]
+fn tiles_of_one_record_are_told_by_the_whole_wave() {
+    for (hash, name) in [(0x0e90505eff274aa4u64, "CS_ProjDecalClassify"), (0x41aa4d3d51094531, "CS_EntityFireClassify")] {
+        let rule = WHOLE.iter().find(|e| e.0 == hash).map(|e| e.1);
+        assert_eq!(rule, Some(Rule::LanePairsFirst), "{name} ({hash:016x})");
     }
 }

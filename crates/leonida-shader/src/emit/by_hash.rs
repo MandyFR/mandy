@@ -406,6 +406,12 @@ pub(super) enum Rule {
     /// dword the host waves count themselves with. The entry's comment names the wave-wide
     /// values and why each half-wave's own would be wrong.
     LanePairs,
+    /// [`Rule::LanePairs`], also where the program's first form is a 32-lane one (`LanePairs` is
+    /// tried only where that form still needs 64 lanes or is refused). For a program that reads the
+    /// first lane of a value where not every lane runs: the first form gives each half its own
+    /// first lane there (`v_readfirstlane_b32` in `lower`), which is the console's only where both
+    /// halves hold the same.
+    LanePairsFirst,
     /// A console wave64 compute program whose thread group is one console wave, on a host of
     /// 32-lane waves: before any approximate form, the program as the console runs it. The
     /// per-lane branches around its wave-wide values are taken by the whole console wave
@@ -885,7 +891,17 @@ pub(super) fn hash(c: &Container) -> u64 {
 
 /// The rule for the program in `c`, if it has one.
 pub(super) fn rule(c: &Container) -> Option<Rule> {
+    #[cfg(test)]
+    if let Some(rule) = TEST_RULE.get() {
+        return Some(rule);
+    }
     rule_of(hash(c))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: the rule of every program, whatever its hash.
+    pub(super) static TEST_RULE: std::cell::Cell<Option<Rule>> = const { std::cell::Cell::new(None) };
 }
 
 fn rule_of(h: u64) -> Option<Rule> {
@@ -1153,6 +1169,7 @@ fn rules_digest_with_scoped(
             Rule::ConsoleBranches => 2,
             Rule::WaveWideMade => 3,
             Rule::LocalWaves => 4,
+            Rule::LanePairsFirst => 5,
         });
         any = true;
     }
@@ -1275,7 +1292,7 @@ fn rules_digest_with_scoped(
         any = true;
     }
     if host_wave32
-        && rule_of(h) == Some(Rule::LanePairs)
+        && matches!(rule_of(h), Some(Rule::LanePairs | Rule::LanePairsFirst))
         && program.is_none_or(|p| p.stage == crate::native::HwStage::Cs && p.wave64)
     {
         push_tag!(14);

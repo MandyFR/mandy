@@ -225,6 +225,7 @@ pub fn run(
     crate::draw_records::install(&hash, image.base());
     crate::constant_room::install(&hash, image.base());
     crate::child_guard::install(&hash, image.base());
+    crate::late_unsubscribe::install(&hash, image.base());
     crate::record_sets::install(&hash, image.base());
     crate::water_order::install(&hash, image.base());
     crate::occlusion_stats::install(&hash, image.base());

@@ -311,7 +311,7 @@ mod gpu {
             stage: HwStage::Cs,
             dxil: l.dxil,
             user_data: l.user_data,
-            static_samplers: Vec::new(),
+            static_samplers: l.samplers.iter().map(|&w| super::super::StaticSampler::from_words(w)).collect(),
             samplers: l.samplers,
             root_cbvs: l.root_cbvs,
             table_lists: l.table_lists,
@@ -520,13 +520,79 @@ mod gpu {
     /// `stride` there. An unordered view of the buffer from byte 64 (for
     /// stores; the translation reads a view the program picks from the heap
     /// and does not write as a shader resource), or with `read` a shader
-    /// resource view of other memory whose first two dwords are those.
+    /// resource view of other memory whose first two dwords are those. With
+    /// `texture` (its side, its levels) a view of a square texture of floats
+    /// instead ([`texel`]).
     #[derive(Clone, Copy)]
     struct Typed {
         slot: u32,
         format: DXGI_FORMAT,
         stride: u32,
         read: Option<[u32; 2]>,
+        texture: Option<(u32, u16)>,
+    }
+
+    /// What texel (`x`, `y`) of level `mip` of [`Typed::texture`] holds: never 0, and which one it is.
+    fn texel(mip: u32, x: u32, y: u32) -> f32 {
+        (1 + x + 100 * y + 10_000 * mip) as f32
+    }
+
+    /// The texture of [`Typed::texture`], filled by `list`, which leaves it to be read; and the memory it is filled from.
+    ///
+    /// # Safety
+    /// `list` is open, on `device`, and what is returned outlives its run.
+    unsafe fn numbered_texture(device: &ID3D12Device, list: &ID3D12GraphicsCommandList, side: u32, levels: u16) -> Result<Vec<ID3D12Resource>, String> {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(side),
+            Height: side,
+            DepthOrArraySize: 1,
+            MipLevels: levels,
+            Format: DXGI_FORMAT_R32_FLOAT,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        // SAFETY: plain D3D12 calls on live objects, by the contract; the locations borrow pointers the copy never releases.
+        unsafe {
+            let mut made: Option<ID3D12Resource> = None;
+            device
+                .CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut made)
+                .map_err(|e| e.to_string())?;
+            let texture = made.ok_or("a texture")?;
+            let mut all = Vec::new();
+            for mip in 0..u32::from(levels) {
+                let side = (side >> mip).max(1);
+                let pitch = (4 * side).next_multiple_of(256);
+                let up = buffer(device, u64::from(pitch * side), D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+                let mut q = std::ptr::null_mut();
+                up.Map(0, None, Some(&mut q)).map_err(|e| e.to_string())?;
+                for (x, y) in (0..side).flat_map(|y| (0..side).map(move |x| (x, y))) {
+                    q.cast::<f32>().add((y * pitch / 4 + x) as usize).write(texel(mip, x, y));
+                }
+                up.Unmap(0, None);
+                let from = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&up),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: desc.Format, Width: side, Height: side, Depth: 1, RowPitch: pitch },
+                        },
+                    },
+                };
+                let to = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&texture),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: mip },
+                };
+                list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                all.push(up);
+            }
+            list.ResourceBarrier(&[transition(&texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
+            all.push(texture);
+            Ok(all)
+        }
     }
 
     /// Runs `shader` once per case (the case in its root constants) on
@@ -535,7 +601,7 @@ mod gpu {
     /// read zeros (the table's descriptor is the raw view at heap slot 0),
     /// but the table of strides, which holds `typed`'s.
     fn run(host: &Host, shader: &HostShader, cases: &[[u32; 4]], typed: Option<Typed>) -> Result<Vec<u32>, String> {
-        let (root, pso) = host.compute_pipeline(shader)?;
+        let (root, pso) = host.compute_pipeline(shader).map_err(|e| format!("the pipeline: {e}"))?;
         let device = &host.device;
         let n = cases.len() as u64;
         // SAFETY: D3D12 calls on live objects with valid descriptions; the
@@ -586,12 +652,16 @@ mod gpu {
             let mut p = std::ptr::null_mut();
             strides.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
             std::ptr::write_bytes(p.cast::<u8>(), 0, 1 << 16);
-            let mut _source = None;
+            let mut _source = Vec::new();
             if let Some(t) = typed {
                 p.cast::<u32>().add(t.slot as usize).write(t.stride);
                 let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + t.slot as usize * step };
-                match t.read {
-                    None => {
+                match (t.read, t.texture) {
+                    (_, Some((side, levels))) => {
+                        _source = numbered_texture(device, &list, side, levels)?;
+                        device.CreateShaderResourceView(_source.last().expect("the texture"), None, at);
+                    }
+                    (None, None) => {
                         let view = D3D12_UNORDERED_ACCESS_VIEW_DESC {
                             Format: t.format,
                             ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
@@ -601,7 +671,7 @@ mod gpu {
                         };
                         device.CreateUnorderedAccessView(&target, None, Some(&view), at);
                     }
-                    Some(words) => {
+                    (Some(words), None) => {
                         let b = buffer(device, 256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
                         let mut q = std::ptr::null_mut();
                         b.Map(0, None, Some(&mut q)).map_err(|e| e.to_string())?;
@@ -617,7 +687,7 @@ mod gpu {
                             },
                         };
                         device.CreateShaderResourceView(&b, Some(&view), at);
-                        _source = Some(b);
+                        _source.push(b);
                     }
                 }
             }
@@ -678,7 +748,7 @@ mod gpu {
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 )]);
             }
-            list.Close().map_err(|e| e.to_string())?;
+            list.Close().map_err(|e| format!("the list: {e}"))?;
             queue.ExecuteCommandLists(&[Some(list.cast().map_err(|e| e.to_string())?)]);
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(|e| e.to_string())?;
             queue.Signal(&fence, 1).map_err(|e| e.to_string())?;
@@ -816,6 +886,191 @@ mod gpu {
                 assert_eq!(got, a, "{backend}: {bits}-bit code {a} comes back as {got}");
             });
         }
+    }
+
+    /// `image_gather4_l` and `image_gather4_l_o` through an immediate sampler, over the middle of a level, across each of
+    /// its edges and past them, and at a level past the last: the four texels the console takes, in its order. Past an
+    /// edge an axis with a border takes the border's colour and one that clamps the edge's texel; the title's depth
+    /// pyramid is read with a border of 0, the farthest depth, so that what reaches off the screen is not culled.
+    #[test]
+    fn a_gather_at_a_level_takes_the_border_past_its_edges() {
+        const SIDE: u32 = 8;
+        const LEVELS: u16 = 3;
+        const CLAMP: u32 = 2;
+        const BORDER: u32 = 6;
+        // (the address of x, that of y, the border's type: transparent black 0, opaque white 2)
+        let samplers = [(BORDER, BORDER, 0u32), (BORDER, CLAMP, 2), (CLAMP, BORDER, 0), (CLAMP, CLAMP, 2)];
+        // (the corner the gather stands on in texels of the level, the level, the offset in texels)
+        let places = [-3i32, 0, 1, 7, 8, 11].map(|x| [-2i32, 0, 5, 8].map(|y| (x, y))).concat();
+        let texel_at = |(ax, ay, border): (u32, u32, u32), mip: u32, x: i32, y: i32| -> f32 {
+            let side = (SIDE >> mip) as i32;
+            let past = |a: u32, k: i32| a == BORDER && !(0..side).contains(&k);
+            if past(ax, x) || past(ay, y) {
+                return if border == 2 { 1.0 } else { 0.0 };
+            }
+            texel(mip, x.clamp(0, side - 1) as u32, y.clamp(0, side - 1) as u32)
+        };
+        for (sampler, offset) in samplers.into_iter().flat_map(|s| [None, Some((2i32, -1i32))].map(|o| (s, o))) {
+            // The console's order: (u0, v1), (u1, v1), (u1, v0), (u0, v0).
+            for (k, (dx, dy)) in [(-1, 0), (0, 0), (0, -1), (-1, -1)].into_iter().enumerate() {
+                let mut body = vec![s_mov_b32(7, 0x80)];
+                // s_load_dwordx8 s[12:19], s[6:7], s3 (the heap's slot 1)
+                body.extend([0x3D << 26 | 0x03 << 18 | 12 << 6 | 6 >> 1, 3 << 25]);
+                let words = [sampler.0 | sampler.1 << 3 | CLAMP << 6, 12 << 20, 1 << 26 | 1 << 22 | 1 << 20, sampler.2 << 30];
+                for (n, word) in words.into_iter().enumerate() {
+                    body.extend([s_mov_b32(20 + n as u8, 0xFF), word]);
+                }
+                let (op, first) = match offset {
+                    None => (0x44u32, 1u32),
+                    Some((x, y)) => {
+                        // v4 the offset, v5..v7 the coordinates and the level
+                        body.extend([vop1(0x01, 4, 0xFF), x as u32 & 0x3F | (y as u32 & 0x3F) << 8]);
+                        body.extend((1..=3u8).map(|n| vop1(0x01, 4 + n, vgpr(n))));
+                        (0x54, 4)
+                    }
+                };
+                body.extend([
+                    0x3C << 26 | op << 18 | 1 << 8 | 1 << 3,
+                    first | 4 << 8 | 3 << 16 | 5 << 21,
+                    0xBF8C_0000, // s_waitcnt 0
+                    vop1(0x01, 0, vgpr(4 + k as u8)),
+                ]);
+                let shader = build_cs(&body, true);
+                let view = Typed { slot: 1, format: DXGI_FORMAT_R32_FLOAT, stride: 0, read: None, texture: Some((SIDE, LEVELS)) };
+                let cases: Vec<[u32; 4]> = [(0.0f32, 0u32), (1.0, 1), (9.0, 2), (30.0, 2)]
+                    .iter()
+                    .flat_map(|&(lod, mip)| {
+                        let side = (SIDE >> mip) as f32;
+                        places.iter().map(move |&(x, y)| [(x as f32 / side).to_bits(), (y as f32 / side).to_bits(), lod.to_bits(), 32])
+                    })
+                    .collect();
+                let (ox, oy) = offset.unwrap_or((0, 0));
+                run_cases_with(&shader, &cases, Some(view), |backend, [u, v, lod, _], got| {
+                    let lod = f32::from_bits(lod);
+                    let mip = (lod as u32).min(u32::from(LEVELS) - 1);
+                    let place = |c: u32| (f32::from_bits(c) * (SIDE >> mip) as f32).round() as i32;
+                    let want = texel_at(sampler, mip, place(u) + dx + ox, place(v) + dy + oy);
+                    assert_eq!(
+                        f32::from_bits(got),
+                        want,
+                        "{backend}: sampler {sampler:?}, offset {offset:?}, texel {k} at ({}, {}) of level {lod}",
+                        place(u),
+                        place(v)
+                    );
+                });
+            }
+        }
+    }
+
+    /// A tile classifier as the title writes them, a tile a console wave: a lane is marked or not and holds a record's
+    /// number; behind a skip where none is marked, every marked lane's record is compared with the first marked lane's;
+    /// after it, the lanes that agree are counted against the marked ones. Every thread stores 100 if the tile holds one
+    /// record alone, plus the lanes that agree. The tile is `s0`'s bits: whether the upper half's lanes hold another
+    /// record than the lower's, whether the lower half is marked, whether lane 45 holds one of its own, and whether the
+    /// upper half is marked.
+    fn one_record_cs(rule: Option<super::super::by_hash::Rule>) -> HostShader {
+        const fn sop1(op: u32, d: u32, a: u32) -> u32 {
+            0xBE80_0000 | d << 16 | op << 8 | a
+        }
+        /// `b`: a VGPR's number.
+        const fn vop2(op: u32, d: u32, a: u32, b: u32) -> u32 {
+            op << 25 | d << 17 | b << 9 | a
+        }
+        /// `v_cmp_<op>_u32 vcc, a, v<b>`
+        const fn cmp(op: u32, a: u32, b: u32) -> u32 {
+            0x7C00_0000 | op << 17 | b << 9 | a
+        }
+        const fn k(n: u32) -> u32 {
+            128 + n
+        }
+        const fn v(n: u32) -> u32 {
+            256 + n
+        }
+        const MUL: u32 = 0x0b;
+        const LSHR: u32 = 0x16;
+        const AND: u32 = 0x1b;
+        const ADD: u32 = 0x25;
+        const EQ: u32 = 0xc2;
+        const NE: u32 = 0xc5;
+        const VCC: u32 = 106;
+        const EXEC: u32 = 126;
+        let body = [
+            // (v0 the lane, v1 the tile)
+            vop2(LSHR, 2, k(5), 0), // v2 = the half of the wave
+            vop2(AND, 3, v(1), 2),
+            vop2(ADD, 3, k(7), 3), // v3 = the record, 7, or 8 in an upper half that holds another
+            cmp(EQ, k(45), 0),
+            0xD501_0004, // v_cndmask_b32 v4, 0, 1, vcc
+            k(0) | k(1) << 9 | VCC << 18,
+            vop2(LSHR, 5, k(2), 1),
+            vop2(AND, 4, v(5), 4),
+            vop2(ADD, 3, v(4), 3),
+            vop2(ADD, 3, v(4), 3), // two more in lane 45 where it holds its own
+            vop2(ADD, 5, v(2), 2),
+            vop2(ADD, 5, k(1), 5),
+            vop2(LSHR, 5, v(5), 1),
+            vop2(AND, 5, k(1), 5),
+            vop2(MUL, 3, v(5), 3), // 0 where the half is not marked
+            vop1(0x001, 6, 128),   // v6 = 0
+            cmp(NE, k(0), 3),
+            sop1(0x010, 20, VCC),     // s20 = the marked lanes
+            sop1(0x024, 14, VCC),     // s[14:15] = exec, exec &= the marked lanes
+            0xBF88_0004,              // s_cbranch_execz over
+            vop1(0x002, 21, vgpr(3)), // v_readfirstlane_b32 s21, v3
+            cmp(EQ, 21, 3),
+            0xD501_0006, // v_cndmask_b32 v6, 0, -1, vcc
+            k(0) | 193 << 9 | VCC << 18,
+            // over:
+            sop1(0x004, EXEC, 14),
+            cmp(EQ, 193, 6),
+            sop1(0x010, 22, VCC),       // s22 = the lanes that agree
+            0xBF06_0000 | 22 << 8 | 20, // s_cmp_eq_u32 s20, s22
+            0x8000_0000 | 0x00a << 23 | 23 << 16 | k(0) << 8 | 255, // s_cselect_b32 s23, 100, 0
+            100,
+            0x8000_0000 | 23 << 16 | 22 << 8 | 23, // s_add_u32 s23, s23, s22
+            vop1(0x001, 0, 23),
+        ];
+        let before = super::super::by_hash::TEST_RULE.replace(rule);
+        let wave32 = lower::TEST_HOST_WAVE32.replace(Some(true));
+        let shader = build_cs_full(&body, false, [64, 1, 1], true, true, None, |_| {});
+        lower::TEST_HOST_WAVE32.set(wave32);
+        super::super::by_hash::TEST_RULE.set(before);
+        shader
+    }
+
+    /// A tile of two records, one to each half of the console wave, is not one of one record: in lane pairs
+    /// (`by_hash::Rule::LanePairsFirst`), taken though the program's first form is a 32-lane one, every tile is
+    /// stored as a model of the console has it, on a host of 32-lane waves. The first form takes such a tile for one of
+    /// one record: that keeps this test from passing without the rule.
+    #[test]
+    fn a_tile_of_two_records_is_not_one_of_one() {
+        let want = |tile: u32| {
+            let record = |lane: u32| {
+                let upper = lane / 32;
+                let marked = tile >> (1 + 2 * upper) & 1;
+                marked * (7 + (tile & upper) + 2 * (u32::from(lane == 45) & tile >> 2))
+            };
+            let records: Vec<u32> = (0..64).map(record).filter(|&r| r != 0).collect();
+            let agree = records.iter().filter(|&r| *r == records[0]).count();
+            (if agree == records.len() { 100 } else { 0 }) + agree as u32
+        };
+        let (halves, pairs) = (one_record_cs(None), one_record_cs(Some(super::super::by_hash::Rule::LanePairsFirst)));
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let host = match device(false) {
+            Ok(host) => host,
+            Err(e) => {
+                eprintln!("no SM 6.6 hardware device ({e}); the runs skipped, the translations made");
+                return;
+            }
+        };
+        let tiles: Vec<[u32; 4]> = (0..16).map(|tile| [tile, 0, 0, 0]).collect();
+        let wrong = |shader: &HostShader| -> Vec<u32> {
+            let got = run(&host, shader, &tiles, None).expect("the dispatches");
+            (0..16).filter(|&tile| got[tile as usize] != want(tile)).collect()
+        };
+        assert_eq!(wrong(&pairs), [0u32; 0], "the tiles stored wrong in lane pairs");
+        // (11: both halves marked, each with one record, not the same)
+        assert!(wrong(&halves).contains(&11), "each half on its own: {:?}", wrong(&halves));
     }
 
     /// The plain legacy product ([`super::super::lmul`]) runs as the form with the zero test,
@@ -1092,7 +1347,7 @@ mod gpu {
                     ("stored", 1u32, store, stores[k], None),
                     ("loaded", 2, load, loads[k], Some(data)),
                 ] {
-                    let typed = Typed { slot, format, stride, read };
+                    let typed = Typed { slot, format, stride, read, texture: None };
                     let case = [data[0], data[1], 0, 32 * slot];
                     run_cases_with(&program(access, out), &[case], Some(typed), |backend, _, got| {
                         let want = data[k];
