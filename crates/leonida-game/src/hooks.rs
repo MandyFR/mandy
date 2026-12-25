@@ -1931,6 +1931,9 @@ pub struct Hooks {
     pub phone_exposure: Option<PhoneExposure>,
     /// The far corners of the view, which swing in single precision.
     pub view_corners: Option<ViewCorners>,
+    /// Takes the HDR settings: a listener of the settings manager `(the block before, the block now)`, no result
+    /// (`apps/leonida` `hdr_peak.rs`).
+    pub hdr_settings: Option<Function>,
     /// Offsets in the image of `mov r8d, 10h` (with a 32-bit immediate), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -3014,6 +3017,8 @@ const HOOKS: &[Hooks] = &[Hooks {
             CallSite { rva: 0xA1_C914, target: 0x55C_A220 },
         ],
     }),
+    // push rsi; sub rsp, 20h; mov eax, [rdx+490h].
+    hdr_settings: Some(Function { rva: 0x25F_3140, entry: Code::new(11, 0xc6b5_dbb1_ad86_1ca9), rip_relative: &[] }),
     // cmp cl, dl; ja +3; mov eax, ecx; ret; cmp byte [rip+...], 1: `mip_counts.motion` + 1Dh. (Replaced only: its
     // short branch lands inside.)
     stream_speed: Some(Function { rva: 0x4FC_AB50, entry: Code::new(14, 0xa2d5_9ae5_cd6b_ea7d), rip_relative: &[] }),
@@ -3377,7 +3382,7 @@ mod tests {
         for &(rva, code) in &all {
             assert!(there(rva, code.length()).is_some_and(|found| code.is(found)), "title+{rva:#x}");
         }
-        assert_eq!(all.len(), 257);
+        assert_eq!(all.len(), 258);
         let p = h.audio_mix_unlock.unwrap();
         assert_eq!(there(p.rva, 6), p.stock().as_ref().map(|je| &je[..]), "the early return");
         for &rva in h.constant_alignments {

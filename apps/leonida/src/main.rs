@@ -21,6 +21,7 @@ mod folders;
 mod game_actions;
 mod gi_levels;
 mod glass_under_water;
+mod hdr_peak;
 mod header;
 mod heap_events;
 mod hooks;
