@@ -1,0 +1,312 @@
+//! The title's side of the raw reflections (`leonida_gpu::rr::raw`, `LEONIDA_RR_RAW_REFLECTIONS`):
+//! what it is to do with its ray-traced reflections while they go to Ray Reconstruction as their rays
+//! gave them.
+//!
+//! - **At a frame reset** ([`grid`]): the three switches of the half grid in the title's table of
+//!   lighting levels go off at every level, as Ultra has them, before the title reads them, or have
+//!   what they had again. Back on the half grid the title finds one list of tiles where it needs two:
+//!   the set-up of its reflections goes through `crate::gi_levels::keep_lists_apart` from the first
+//!   time on.
+//! - **As a frame begins** ([`frame`]): no upscale, no spatial filter, a history that is cut, each a
+//!   global the frame reads; and no hits looked for on the screen, the one choice that is in the
+//!   title's code (three bytes, exchanged in one stroke).
+//!
+//! Nothing is read or written before the first of the two is called, which only happens with the
+//! option on and Ray Reconstruction running. Every instruction of the title's this goes by is compared
+//! first ([`install`]); where one is another, nothing is ever written and the reason is in the log.
+//!
+//! Adapted from GPL-3.0-or-later ports (docs/credits.md).
+
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock};
+
+use leonida_game::hooks::GiLevels;
+use leonida_game::raw_reflections::RawReflections;
+
+/// The image and what is known of it.
+struct Known {
+    hash: String,
+    base: usize,
+    build: &'static RawReflections,
+    levels: GiLevels,
+}
+
+static KNOWN: OnceLock<Known> = OnceLock::new();
+
+/// Tells the layer what is known of the image at `base`, and, where the option is on at the start,
+/// has the shaders ready for it. Call before the title runs and before the first translation, after
+/// the settings are loaded.
+pub fn install(blake3_hex: &str, base: usize) {
+    leonida_gpu::rr::raw::provide(known(blake3_hex, base).map(|known| {
+        let _ = KNOWN.set(known);
+        leonida_gpu::rr::raw::Title { grid, frame }
+    }));
+    if !leonida_hle::settings::raw_reflections() {
+        return;
+    }
+    use leonida_shader::emit::raw_reflections;
+    raw_reflections::ask_from_the_start();
+    let [width, height] = leonida_core::NATIVE_OUTPUT.get().map_or([0; 2], |&(w, h)| [w, h]);
+    if raw_reflections::uncounted([width, height]) {
+        raw_reflections::count_places_whole();
+    }
+    let (aside, whole) = leonida_hle::modules::d3d12x::shader_replace::raw_reflections_change();
+    tracing::info!(
+        set_aside = %aside.join(" "),
+        whole_places = raw_reflections::places_whole().then_some(whole),
+        "raw reflections: asked for at the start"
+    );
+}
+
+/// The image's own, or why it is not one that is known.
+fn known(blake3_hex: &str, base: usize) -> Result<Known, &'static str> {
+    let build = leonida_game::raw_reflections::raw_reflections(blake3_hex);
+    let levels = leonida_game::hooks::hooks(blake3_hex).and_then(|h| h.gi_levels);
+    let (build, levels) = build.zip(levels).ok_or("not known for this build of the game")?;
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`; reads of its code at the
+    // table's offsets, which lie inside it.
+    let read = |at: usize, len: usize| unsafe { std::slice::from_raw_parts((base + at) as *const u8, len) }.to_vec();
+    if let Some(at) = build.mismatch(read) {
+        tracing::warn!("raw reflections: other code than known at title+{at:#x}: nothing of the title's is written");
+        return Err("the game's code is not as known");
+    }
+    Ok(Known { hash: blake3_hex.to_owned(), base, build, levels })
+}
+
+/// The switches of the half grid of the levels of the table at `table`.
+///
+/// # Safety
+/// `table` is the title's in its mapped image, whole; whoever else reads or writes it does so a dword
+/// or a byte at a time.
+unsafe fn switches<'a>(table: usize) -> [&'a AtomicU32; SWITCHES] {
+    std::array::from_fn(|i| {
+        let at = table + i / 3 * GiLevels::ROW + GiLevels::HALF_GRID + i % 3 * 4;
+        // SAFETY: the caller's table, aligned as its dwords are.
+        unsafe { &*(at as *const AtomicU32) }
+    })
+}
+
+const SWITCHES: usize = (GiLevels::ULTRA + 1) * 3;
+/// What they held before [`grid`] set them.
+static HELD: Mutex<Option<[u32; SWITCHES]>> = Mutex::new(None);
+
+/// At the title's frame reset, before it reads the table: its reflections on every pixel from here on
+/// (`full`), or as they were.
+fn grid(full: bool) -> Result<(), &'static str> {
+    let known = KNOWN.get().ok_or("the title's side is not known")?;
+    if full {
+        // (The set-up that follows is the first with one list where there were two.)
+        crate::gi_levels::keep_lists_apart(&known.hash, known.base)?;
+    }
+    // SAFETY: the table is for this exact image (its hash), whose set-up on this thread is about to
+    // read it.
+    let switches = unsafe { switches(known.base + known.levels.table) };
+    set_switches(&switches, &mut HELD.lock().unwrap_or_else(|e| e.into_inner()), full)
+}
+
+/// [`grid`] on `switches`, with what they `held`.
+fn set_switches(switches: &[&AtomicU32; SWITCHES], held: &mut Option<[u32; SWITCHES]>, full: bool) -> Result<(), &'static str> {
+    if full {
+        let now = switches.map(|s| s.load(Relaxed));
+        if now.iter().any(|&on| on > 1) {
+            return Err("the title's table of lighting levels is not as known");
+        }
+        if held.is_none() {
+            *held = Some(now);
+        }
+        switches.iter().for_each(|s| s.store(0, Relaxed));
+    } else if let Some(were) = held.take() {
+        switches.iter().zip(were).for_each(|(s, were)| s.store(were, Relaxed));
+    }
+    Ok(())
+}
+
+/// The title's globals a frame goes by.
+struct Globals<'a> {
+    upscale: &'a AtomicU8,
+    blur: &'a AtomicU32,
+    cut: &'a AtomicU8,
+}
+
+/// What the upscale and the filter had before they were held at 0; 0: nothing to give back.
+static UPSCALE_WAS: AtomicU8 = AtomicU8::new(0);
+static BLUR_WAS: AtomicU32 = AtomicU32::new(0);
+
+/// As the title's render thread begins a frame: raw, or the title's own.
+fn frame(raw: bool) {
+    let Some(known) = KNOWN.get() else { return };
+    let at = |rva: usize| known.base + rva;
+    // SAFETY: globals of this exact image (its hash), aligned, which the title reads and writes whole.
+    let globals = unsafe {
+        Globals {
+            upscale: &*(at(known.build.upscale) as *const AtomicU8),
+            blur: &*(at(known.build.blur) as *const AtomicU32),
+            cut: &*(at(known.build.cut) as *const AtomicU8),
+        }
+    };
+    set_globals(&globals, (&UPSCALE_WAS, &BLUR_WAS), raw);
+    on_screen(known, !raw);
+}
+
+/// [`frame`] on `globals`, with what they `were`.
+fn set_globals(globals: &Globals<'_>, were: (&AtomicU8, &AtomicU32), raw: bool) {
+    if raw {
+        // (The title may have set either anew since: a frame reset, its settings.)
+        let now = globals.upscale.swap(0, Relaxed);
+        if now != 0 {
+            were.0.store(now, Relaxed);
+        }
+        let now = globals.blur.swap(0, Relaxed);
+        if now != 0 {
+            were.1.store(now, Relaxed);
+        }
+    } else {
+        let (upscale, blur) = (were.0.swap(0, Relaxed), were.1.swap(0, Relaxed));
+        if upscale != 0 {
+            let _ = globals.upscale.compare_exchange(0, upscale, Relaxed, Relaxed);
+        }
+        if blur != 0 {
+            let _ = globals.blur.compare_exchange(0, blur, Relaxed, Relaxed);
+        }
+    }
+    // (Behind the last raw frame too: what it left in the history is no average.)
+    globals.cut.store(1, Relaxed);
+}
+
+/// Whether rays look for their hits on the screen first, as the title decides (`titles`), or never.
+fn on_screen(known: &Known, titles: bool) {
+    /// The title's three bytes while ours stand there; none while they do. A failure is said once, and
+    /// leaves the title's: their hits come from the picture then, and are a frame old.
+    static OURS: Mutex<Option<[u8; 3]>> = Mutex::new(None);
+    let mut ours = OURS.lock().unwrap_or_else(|e| e.into_inner());
+    if ours.is_none() == titles {
+        return;
+    }
+    let target = known.base + known.build.on_screen.rva;
+    let new = RawReflections::NOT_ON_SCREEN;
+    // SAFETY: the title's mapped code: one whole instruction of three bytes that no branch enters but
+    // at the first (compared at the start), made another that sets the same register, and back.
+    let written = unsafe {
+        match *ours {
+            Some(was) => leonida_loader::patch_live(target, &new, &was).map(|()| None),
+            None => {
+                let was: [u8; 3] = std::ptr::read_volatile(target as *const [u8; 3]);
+                if !known.build.on_screen.code.is(&was) {
+                    return;
+                }
+                leonida_loader::patch_live(target, &was, &new).map(|()| Some(was))
+            }
+        }
+    };
+    match written {
+        Ok(now) => *ours = now,
+        Err(e) => {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| tracing::warn!("raw reflections: hits on the screen stay as they are: {e} (said once)"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_grid_goes_full_and_comes_back_as_it_was() {
+        // (Ultra has the full grid, and `LEONIDA_FULL_REFLECTIONS` gives it to a level.)
+        let shipped: [u32; SWITCHES] = std::array::from_fn(|i| u32::from(i < 9 && i != 4));
+        let table: [AtomicU32; SWITCHES] = shipped.map(AtomicU32::new);
+        let switches: [&AtomicU32; SWITCHES] = std::array::from_fn(|i| &table[i]);
+        let now = || switches.map(|s| s.load(Relaxed));
+        let mut held = None;
+        assert!(set_switches(&switches, &mut held, false).is_ok() && now() == shipped, "nothing to give back");
+        for _ in 0..2 {
+            // (Asked twice in a row, what is kept is the title's still.)
+            set_switches(&switches, &mut held, true).unwrap();
+            set_switches(&switches, &mut held, true).unwrap();
+            assert_eq!(now(), [0; SWITCHES]);
+            set_switches(&switches, &mut held, false).unwrap();
+            assert_eq!(now(), shipped);
+        }
+        // A table that is no table of switches is left alone.
+        table[2].store(0x3F80_0000, Relaxed);
+        assert!(set_switches(&switches, &mut held, true).is_err() && held.is_none());
+        assert_eq!(table[0].load(Relaxed), 1);
+    }
+
+    #[test]
+    fn the_switches_are_those_of_the_table_s_levels() {
+        let mut table = vec![0u32; GiLevels::SIZE / 4];
+        for row in 0..=GiLevels::ULTRA {
+            for i in 0..3 {
+                table[(row * GiLevels::ROW + GiLevels::HALF_GRID) / 4 + i] = (row * 3 + i) as u32 + 1;
+            }
+        }
+        // SAFETY: a table of ours, as long as the title's.
+        let switches = unsafe { switches(table.as_ptr() as usize) };
+        assert_eq!(switches.map(|s| s.load(Relaxed)), std::array::from_fn(|i| i as u32 + 1));
+    }
+
+    #[test]
+    fn a_frame_s_globals_are_held_at_nothing_and_given_back() {
+        let (upscale, blur, cut) = (AtomicU8::new(1), AtomicU32::new(4), AtomicU8::new(0));
+        let globals = Globals { upscale: &upscale, blur: &blur, cut: &cut };
+        let were = (AtomicU8::new(0), AtomicU32::new(0));
+        let were = (&were.0, &were.1);
+        let now = || (upscale.load(Relaxed), blur.load(Relaxed), cut.swap(0, Relaxed));
+        for _ in 0..3 {
+            set_globals(&globals, were, true);
+            assert_eq!(now(), (0, 0, 1), "at every frame");
+        }
+        // The title's reset sets the filter anew, for another level.
+        blur.store(2, Relaxed);
+        set_globals(&globals, were, true);
+        assert_eq!(now(), (0, 0, 1));
+        set_globals(&globals, were, false);
+        assert_eq!(now(), (1, 2, 1));
+        // Nothing was held: what the title has stands.
+        upscale.store(0, Relaxed);
+        set_globals(&globals, were, false);
+        assert_eq!(now(), (0, 2, 1));
+        // What the title set itself meanwhile is not written over.
+        set_globals(&globals, were, true);
+        blur.store(7, Relaxed);
+        set_globals(&globals, were, false);
+        assert_eq!(now(), (0, 7, 1));
+    }
+
+    #[test]
+    fn another_build_has_no_side() {
+        assert_eq!(known(&"0".repeat(64), 0).err(), Some("not known for this build of the game"));
+    }
+
+    /// The choice in the title's code, on memory of ours with the player's own three bytes in it; skipped
+    /// without `LEONIDA_GAME_DIR`. No byte of it is said.
+    #[test]
+    fn the_choice_in_the_code_goes_and_comes_back() {
+        let Some(file) = leonida_core::title_code::player_copy() else { return };
+        let build = leonida_game::raw_reflections::raw_reflections("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .expect("the build");
+        let was = leonida_core::title_code::in_file(&file, build.on_screen.rva, 3).expect("the code").to_vec();
+        #[repr(align(4096))]
+        struct Page([u8; 4096]);
+        let mut page = Box::new(Page([0x90; 4096]));
+        let within = build.on_screen.rva % 4096;
+        page.0[within..within + 3].copy_from_slice(&was);
+        let page = Box::leak(page);
+        let base = (page.0.as_ptr() as usize + within).wrapping_sub(build.on_screen.rva);
+        let levels = leonida_game::hooks::hooks(build.blake3).and_then(|h| h.gi_levels).expect("the levels");
+        let known = Known { hash: String::new(), base, build, levels };
+        // SAFETY: the page above.
+        let now = || unsafe { std::ptr::read_volatile((page.0.as_ptr() as usize + within) as *const [u8; 3]) };
+        on_screen(&known, true);
+        assert!(now()[..] == was[..], "nothing was asked for");
+        for _ in 0..2 {
+            on_screen(&known, false);
+            on_screen(&known, false);
+            assert_eq!(now(), RawReflections::NOT_ON_SCREEN);
+            on_screen(&known, true);
+            assert!(now()[..] == was[..], "as the title has them");
+        }
+    }
+}

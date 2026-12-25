@@ -38,6 +38,7 @@ mod occlusion_stats;
 mod out;
 mod phasesample;
 mod pool_take;
+mod raw_reflections;
 mod player;
 mod pieces;
 #[cfg(windows)]
