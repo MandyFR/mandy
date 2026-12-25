@@ -87,6 +87,7 @@
   "check.pagefile.title": "Archivo de paginación de Windows",
   "check.preset.fix": "Aplicar lo recomendado",
   "check.preset.title": "Ajustes para tu memoria de vídeo",
+  "check.rebar.title": "Resizable BAR",
   "check.remappers.title": "Programas de reasignación de mandos",
   "chip.compiling": "Compilando shaders · {pct} %",
   "chip.compiling_pipelines": "Compilando pipelines · {pct} %",

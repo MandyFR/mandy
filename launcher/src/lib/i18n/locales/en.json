@@ -87,6 +87,7 @@
   "check.pagefile.title": "Windows pagefile",
   "check.preset.fix": "Apply recommended",
   "check.preset.title": "Settings for your video memory",
+  "check.rebar.title": "Resizable BAR",
   "check.remappers.title": "Controller remappers",
   "chip.compiling": "Compiling shaders · {pct}%",
   "chip.compiling_pipelines": "Compiling pipelines · {pct}%",

@@ -87,6 +87,7 @@
   "check.pagefile.title": "Файл подкачки Windows",
   "check.preset.fix": "Применить рекомендуемые",
   "check.preset.title": "Настройки под вашу видеопамять",
+  "check.rebar.title": "Resizable BAR",
   "check.remappers.title": "Программы переназначения кнопок",
   "chip.compiling": "Шейдеры · {pct}%",
   "chip.compiling_pipelines": "Пайплайны · {pct}%",

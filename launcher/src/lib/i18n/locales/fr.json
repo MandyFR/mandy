@@ -87,6 +87,7 @@
   "check.pagefile.title": "Fichier d’échange de Windows",
   "check.preset.fix": "Appliquer la recommandation",
   "check.preset.title": "Réglages adaptés à ta mémoire vidéo",
+  "check.rebar.title": "Resizable BAR",
   "check.remappers.title": "Remappage de manette",
   "chip.compiling": "Compilation des shaders · {pct} %",
   "chip.compiling_pipelines": "Compilation des pipelines · {pct} %",

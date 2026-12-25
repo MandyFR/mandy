@@ -20,6 +20,7 @@ use crate::{
     config::Config,
     page_file::{self, Short, Why},
     process::command,
+    rebar,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -170,6 +171,7 @@ fn elevated_powershell(script: &str) -> Result<()> {
 pub(crate) struct Facts {
     pub(crate) gpu: String,
     vendor: u32,
+    device: u32,
     pub(crate) vram_gb: f64,
     /// NVIDIA's driver version (e.g. 572.16), from the user-mode driver version.
     nvidia_driver: Option<(u32, u32)>,
@@ -215,6 +217,7 @@ pub(crate) fn facts() -> Facts {
             if let Some((adapter, desc)) = hardware.first() {
                 facts.gpu = String::from_utf16_lossy(&desc.Description).trim_end_matches('\0').to_owned();
                 facts.vendor = desc.VendorId;
+                facts.device = desc.DeviceId;
                 facts.vram_gb = desc.DedicatedVideoMemory as f64 / (1u64 << 30) as f64;
                 if desc.VendorId == 0x10de
                     && let Ok(umd) = adapter.CheckInterfaceSupport(&IDXGIDevice::IID)
@@ -496,6 +499,28 @@ fn hags_check(title: &'static str, mode: Option<u32>) -> Check {
     }
 }
 
+/// Resizable BAR for this card (`rebar.rs`); no row for a card that never had it. Off is told, not counted as something to
+/// fix: only the PC's own firmware turns it on, and not every motherboard can.
+fn check_rebar(state: Option<rebar::State>) -> Option<Check> {
+    let title = "Resizable BAR";
+    Some(match state? {
+        rebar::State::On => Check::new("rebar", title, Status::Ok, "On."),
+        rebar::State::Unknown => Check::new("rebar", title, Status::Info, "Could not be read."),
+        rebar::State::Off => Check::new(
+            "rebar",
+            title,
+            Status::Info,
+            "Off. It is turned on in the PC's BIOS, often with “Above 4G Decoding”: the game then reaches all of the card's memory at once, which is faster.",
+        ),
+        rebar::State::OldWindows => Check::new(
+            "rebar",
+            title,
+            Status::Info,
+            "On, but this Windows is too old for the game to use it: it takes Windows 11 24H2 or later.",
+        ),
+    })
+}
+
 /// The game folder against the package's manifest (diagnostics.rs): every file there with its size, one stat each,
 /// the check PLAY makes before it starts. The full SHA-256 check is the button under the table.
 fn check_game_files(game_dir: &Path, advanced: &str) -> Check {
@@ -675,6 +700,7 @@ pub fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) ->
     }
     checks.extend(check_gpu_preference(&facts, exe));
     checks.extend(check_hags(&facts));
+    checks.extend(check_rebar(rebar::state(facts.vendor, facts.device, facts.vram_gb, crate::hardware::windows_build())));
     checks.push(check_game_files(&config.paths.game_dir, &config.launch.advanced));
     checks.push(check_controllers(&procs));
     checks.extend(check_overlays(&procs));
@@ -1670,6 +1696,19 @@ mod tests {
         // Serialized as the interface reads it: a template and its values.
         let json = serde_json::to_string(&fact("{gb} GB", [("gb", "8".into())])).unwrap();
         assert_eq!(json, r#"{"text":"{gb} GB","vars":{"gb":"8"}}"#);
+    }
+
+    /// Off is said with where it is turned on, never as a fault of the PC; a card without it has no row.
+    #[test]
+    fn resizable_bar_is_told_and_accuses_nobody() {
+        use rebar::State;
+        assert!(check_rebar(None).is_none());
+        let row = |state| check_rebar(Some(state)).unwrap();
+        assert_eq!(row(State::On).status, Status::Ok);
+        for (state, says) in [(State::Off, "Off. It is turned on in the PC's BIOS"), (State::OldWindows, "On, but"), (State::Unknown, "Could not")] {
+            let row = row(state);
+            assert!(row.status == Status::Info && row.fix.is_none() && row.detail.starts_with(says), "{row:?}");
+        }
     }
 
     #[test]

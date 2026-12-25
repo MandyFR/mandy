@@ -87,6 +87,7 @@
   "check.pagefile.title": "Windows-Auslagerungsdatei",
   "check.preset.fix": "Empfehlung übernehmen",
   "check.preset.title": "Einstellungen für Ihren Videospeicher",
+  "check.rebar.title": "Resizable BAR",
   "check.remappers.title": "Controller-Remapper",
   "chip.compiling": "Shader werden kompiliert · {pct} %",
   "chip.compiling_pipelines": "Pipelines werden kompiliert · {pct} %",

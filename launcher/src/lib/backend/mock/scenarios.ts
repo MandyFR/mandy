@@ -403,6 +403,17 @@ const endedWith = (end: Partial<ProcessStatus>): Partial<Scenario> => ({
   ],
 })
 
+// Turned off in the BIOS of a PC that has it: the backend's own sentence (pcsetup.rs `check_rebar`).
+const rebarOff: SetupCheck = {
+  id: 'rebar',
+  title: 'Resizable BAR',
+  status: 'info',
+  detail:
+    "Off. It is turned on in the PC's BIOS, often with “Above 4G Decoding”: the game then reaches all of the card's memory at once, which is faster.",
+  admin: false,
+  reboot: false,
+}
+
 const oneChannel: SetupCheck = {
   id: 'memory_channels',
   title: 'Memory channels',
@@ -615,7 +626,7 @@ export const scenarios: Record<ScenarioName, Scenario> = {
   'setup-problems': scenario({ checks: problemChecks }),
   'setup-full': {
     ...onCard(desktop12, { console: 'series-x' }, balanced12, measured(desktop12, 'series-x', balanced12)),
-    checks: fullChecks,
+    checks: [...fullChecks, rebarOff],
   },
   'one-channel': scenario({ checks: [...okChecks, oneChannel] }),
   'settings-loaded': scenario({
