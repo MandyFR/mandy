@@ -12,7 +12,7 @@ pub fn set_by_words(key: &str, value: &str) -> Result<String, String> {
     let mut guard = super::state();
     let s = guard.as_mut().ok_or("the settings are not there")?;
     let done = change(s, key, value);
-    if s.menu.open {
+    if menu::is_open() {
         menu::show(s);
     }
     done
