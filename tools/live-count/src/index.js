@@ -8,12 +8,24 @@
 // A sender's address is held in memory for at most ten minutes, to refuse floods, and is never written or logged.
 
 import { MAX_REPORT, Reports, readReport } from './reports.js'
+import { Watch } from './watch.js'
 
 const PLAY = '/v1/play'
 const REPORT = '/v1/report'
+/** The team reads the reports back here, with the key `READ_KEY` holds; without that secret the page does not exist. */
+const READ = '/v1/reports'
+/** And, with the same key, what is behind the counts: numbers alone, never an address. */
+const COUNTED = '/v1/counts'
+/** For the status page: the numbers the channels say, and those of the days before, for anybody. */
+const NOW = '/v1/now'
 const MAX_BODY = 128
 /** The launcher's own interval, in minutes: what "now" covers. */
 export const EVERY = 10
+/** Messages are counted by slots of this long. "Now" is the slots of the last ten minutes and one more: a game sends again
+ *  a few seconds late at most, and is neither missed before it does nor counted twice for long after. By whole minutes, a
+ *  part of the players was gone for up to a minute in ten, and the count went up and down by itself. */
+const SLOT_MS = 10_000
+const SLOTS = (EVERY * 60_000) / SLOT_MS + 1
 /** Messages one address may send in that time (a household, a school), and all of them together. */
 const PER_ADDRESS = 30
 const PER_WINDOW = 20_000
@@ -21,6 +33,7 @@ const PER_WINDOW = 20_000
 const REFRESH_MS = 10 * 60_000
 const FIRST_REFRESH_MS = 20_000
 const MAX_VERSIONS = 40
+const REST = 'other'
 const KEPT_DAYS = 400
 
 const VERSION = /^\d{1,2}\.\d{1,2}\.\d{1,3}$/
@@ -50,8 +63,30 @@ export function readPlay(text) {
 }
 
 export default {
+  /** Every two minutes (wrangler.toml, `crons`). */
+  async scheduled(event, env) {
+    await env.COUNTS.get(env.COUNTS.idFromName('all')).fetch('https://counts/watch')
+  },
+
   async fetch(request, env) {
     const url = new URL(request.url)
+    if (url.pathname === READ || url.pathname === COUNTED) {
+      if (!(await holdsKey(request, env.READ_KEY))) return answer(404)
+      if (url.pathname === READ && request.method === 'POST') {
+        const { done } = await request.json().catch(() => ({}))
+        if (typeof done !== 'string' || done.length > 80) return answer(400)
+        return env.COUNTS.get(env.COUNTS.idFromName('all')).fetch(`https://counts/done?bug=${encodeURIComponent(done)}`)
+      }
+      if (request.method !== 'GET') return answer(405)
+      if (url.pathname === COUNTED) return env.COUNTS.get(env.COUNTS.idFromName('all')).fetch('https://counts/counted')
+      const since = Number(url.searchParams.get('since') ?? 0)
+      if (!Number.isSafeInteger(since) || since < 0) return answer(400)
+      return env.COUNTS.get(env.COUNTS.idFromName('all')).fetch(`https://counts/read?since=${since}`)
+    }
+    if (url.pathname === NOW) {
+      if (request.method !== 'GET') return answer(405)
+      return env.COUNTS.get(env.COUNTS.idFromName('all')).fetch('https://counts/now')
+    }
     const report = url.pathname === REPORT
     if (!report && url.pathname !== PLAY) return answer(404)
     if (request.method !== 'POST') return answer(405)
@@ -65,6 +100,14 @@ export default {
       body: JSON.stringify({ ...read, from: request.headers.get('cf-connecting-ip') ?? '' }),
     })
   },
+}
+
+/** Whether the request carries `key`, compared through hashes so that the time taken says nothing of it. */
+async function holdsKey(request, key) {
+  if (typeof key !== 'string' || key.length < 32) return false
+  const hash = async text => new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)))
+  const [given, wanted] = await Promise.all([hash(request.headers.get('authorization') ?? ''), hash(`Bearer ${key}`)])
+  return given.reduce((other, byte, i) => other | (byte ^ wanted[i]), 0) === 0
 }
 
 /** The day `at` falls on in `zone`, as 2026-12-22. */
@@ -82,13 +125,24 @@ export class Counts {
     this.now = () => Date.now()
     this.send = (url, init) => fetch(url, init)
     this.senders = { since: 0, all: 0, by: new Map() }
+    this.sql.exec('CREATE TABLE IF NOT EXISTS slots (slot INTEGER PRIMARY KEY, plays INTEGER NOT NULL)')
+    // Counted by minutes before: those of the last ones go on in the middle of theirs.
     this.sql.exec('CREATE TABLE IF NOT EXISTS minutes (minute INTEGER PRIMARY KEY, plays INTEGER NOT NULL)')
+    this.sql.exec('INSERT OR IGNORE INTO slots SELECT minute * 6 + 3, plays FROM minutes')
+    this.sql.exec('DELETE FROM minutes')
     this.sql.exec(
       'CREATE TABLE IF NOT EXISTS days (day TEXT, version TEXT, players INTEGER NOT NULL, PRIMARY KEY (day, version)) WITHOUT ROWID',
     )
     this.sql.exec('CREATE TABLE IF NOT EXISTS kept (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID')
     this.reports = new Reports(
       this.sql,
+      env,
+      () => this.now(),
+      (url, init) => this.send(url, init),
+    )
+    this.watch = new Watch(
+      key => this.kept(key),
+      (key, value) => this.keep(key, value),
       env,
       () => this.now(),
       (url, init) => this.send(url, init),
@@ -114,7 +168,49 @@ export class Counts {
   }
 
   async fetch(request) {
-    if (new URL(request.url).pathname === '/report') {
+    const url = new URL(request.url)
+    if (url.pathname === '/watch') {
+      await this.watch.look()
+      return answer(200)
+    }
+    if (url.pathname === '/now') {
+      const { playing, versions } = this.numbers(this.now())
+      const since = this.everyoneSince(dayOf(this.now(), this.zone))
+      const today = versions.reduce((sum, v) => sum + v.players, 0)
+      const days = this.sql.exec('SELECT day, SUM(players) AS n FROM days GROUP BY day ORDER BY day DESC LIMIT 60').toArray()
+      return answer(200, { playing, today, everyone: Number(this.kept('everyone')), since, days: days.map(d => [d.day, d.n]).reverse() })
+    }
+    if (url.pathname === '/counted') {
+      const at = this.now()
+      const sent = [...this.senders.by.values()]
+      return answer(200, {
+        ...this.numbers(at),
+        // Since this window began (ten minutes at most, or less after a start): who sent, as numbers.
+        window: { seconds: Math.round((at - this.senders.since) / 1000), plays: this.senders.all, senders: sent.length, most: Math.max(0, ...sent) },
+        minutes: this.sql.exec('SELECT slot / 6 AS minute, SUM(plays) AS n FROM slots GROUP BY slot / 6 ORDER BY minute').toArray().map(m => m.n),
+        looked: JSON.parse(this.kept('looked') ?? 'null'),
+        // The last name each channel took: one that stays behind is a channel the bot may no longer rename.
+        shown: Object.fromEntries(this.sql.exec("SELECT key, value FROM kept WHERE key LIKE 'name %'").toArray().map(k => [k.key.slice(5), k.value])),
+      })
+    }
+    if (url.pathname === '/done') {
+      try {
+        return answer((await this.reports.done(url.searchParams.get('bug'))).status)
+      } catch (error) {
+        console.error(`done: ${error?.name ?? 'error'}`)
+        return answer(503)
+      }
+    }
+    if (url.pathname === '/read') {
+      try {
+        const { status, body } = await this.reports.read(Number(url.searchParams.get('since')))
+        return answer(status, body)
+      } catch (error) {
+        console.error(`read: ${error?.name ?? 'error'}`)
+        return answer(503)
+      }
+    }
+    if (url.pathname === '/report') {
       const { from, ...report } = await request.json()
       try {
         const { status, number } = await this.reports.take(report, from)
@@ -129,18 +225,31 @@ export class Counts {
     if (!this.allowed(from, at)) return answer(429)
     const day = dayOf(at, this.zone)
     this.sql.exec(
-      'INSERT INTO minutes VALUES (?, 1) ON CONFLICT (minute) DO UPDATE SET plays = plays + 1',
-      Math.floor(at / 60_000),
+      'INSERT INTO slots VALUES (?, 1) ON CONFLICT (slot) DO UPDATE SET plays = plays + 1',
+      Math.floor(at / SLOT_MS),
     )
+    const since = this.everyoneSince(day)
+    // Never counted before, or only on a day before this total began: each launcher once, and nothing says which.
+    if (last === null || last < since) this.keep('everyone', Number(this.kept('everyone')) + 1)
     if (last !== day) this.countPlayer(day, version)
     if ((await this.storage.getAlarm()) === null) await this.storage.setAlarm(at + FIRST_REFRESH_MS)
     return answer(200, { day })
   }
 
+  /** The first day of the total of all players. It begins with that day's players, each of them counted once already. */
+  everyoneSince(day) {
+    const since = this.kept('everyone since')
+    if (since) return since
+    const { n } = this.sql.exec('SELECT SUM(players) AS n FROM days WHERE day = ?', day).toArray()[0]
+    this.keep('everyone', n ?? 0)
+    this.keep('everyone since', day)
+    return day
+  }
+
   countPlayer(day, version) {
     const known = this.sql.exec('SELECT version FROM days WHERE day = ?', day).toArray()
-    // Made-up versions do not fill the table.
-    if (known.length >= MAX_VERSIONS && !known.some(k => k.version === version)) return
+    // Made-up versions do not fill the table: past the most, players are counted under one name for all the rest.
+    if (known.length >= MAX_VERSIONS && !known.some(k => k.version === version)) version = REST
     this.sql.exec(
       'INSERT INTO days VALUES (?, ?, 1) ON CONFLICT (day, version) DO UPDATE SET players = players + 1',
       day,
@@ -149,9 +258,9 @@ export class Counts {
   }
 
   numbers(at) {
-    const since = Math.floor(at / 60_000) - EVERY
+    const since = Math.floor(at / SLOT_MS) - SLOTS
     return {
-      playing: this.sql.exec('SELECT SUM(plays) AS n FROM minutes WHERE minute > ?', since).toArray()[0].n ?? 0,
+      playing: this.sql.exec('SELECT SUM(plays) AS n FROM slots WHERE slot > ?', since).toArray()[0].n ?? 0,
       versions: this.sql
         .exec('SELECT version, players FROM days WHERE day = ? ORDER BY players DESC, version DESC', dayOf(at, this.zone))
         .toArray(),
@@ -160,8 +269,9 @@ export class Counts {
 
   async alarm() {
     const at = this.now()
-    const numbers = this.numbers(at)
-    this.sql.exec('DELETE FROM minutes WHERE minute <= ?', Math.floor(at / 60_000) - EVERY)
+    this.everyoneSince(dayOf(at, this.zone))
+    const numbers = { ...this.numbers(at), everyone: Number(this.kept('everyone')) }
+    this.sql.exec('DELETE FROM slots WHERE slot <= ?', Math.floor(at / SLOT_MS) - SLOTS)
     this.sql.exec('DELETE FROM days WHERE day < ?', dayOf(at - KEPT_DAYS * 86_400_000, this.zone))
     let wait = REFRESH_MS
     let shown = false
@@ -182,9 +292,9 @@ export class Counts {
     const token = this.env.DISCORD_BOT_TOKEN
     if (!token) throw new TypeError('no DISCORD_BOT_TOKEN')
     let shown = true
-    for (const [what, name] of Object.entries(wanted)) {
-      const channel = this.env[`CHANNEL_${what}`] ?? ''
-      if (!CHANNEL.test(channel) || this.kept(`name ${channel}`) === name) continue
+    const each = Object.entries(wanted).flatMap(([what, name]) => channels(this.env[`CHANNEL_${what}`]).map(channel => [what, name, channel]))
+    for (const [what, name, channel] of each) {
+      if (this.kept(`name ${channel}`) === name) continue
       const response = await this.send(DISCORD + channel, {
         method: 'PATCH',
         headers: { authorization: `Bot ${token}`, 'content-type': 'application/json' },
@@ -202,6 +312,9 @@ export class Counts {
   }
 }
 
+/** The channels a setting names: one, or several with commas between them, for the same counts on more than one server. */
+export const channels = setting => (setting ?? '').split(',').map(id => id.trim()).filter(id => CHANNEL.test(id))
+
 /** What a 429 asks for, in milliseconds. */
 async function waitOf(response) {
   const { retry_after: seconds } = await response.json().catch(() => ({}))
@@ -211,9 +324,10 @@ async function waitOf(response) {
 const number = n => new Intl.NumberFormat('en-US').format(n)
 
 /** The name of each channel: `CHANNEL_PLAYING` and so on hold which one it is. */
-export function names({ playing, versions }) {
+export function names({ playing, versions, everyone }) {
   const today = versions.reduce((sum, v) => sum + v.players, 0)
   const said = { PLAYING: `Playing now: ${number(playing)}`, TODAY: `Players today: ${number(today)}` }
+  if (everyone !== undefined) said.EVERYONE = `All players: ${number(everyone)}`
   // (Nobody yet today: yesterday's versions stay.)
   if (today > 0) {
     const [first] = versions
