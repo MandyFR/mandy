@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 
-import worker, { Counts, dayOf, names, readPlay } from '../src/index.js'
+import worker, { channels, Counts, dayOf, names, readPlay } from '../src/index.js'
 
 const ENV = {
   DISCORD_BOT_TOKEN: 'secret-token',
@@ -119,6 +119,37 @@ test('the counts and the names outlive the object, which rests on 0', async () =
   assert.notEqual(box.alarmAt(), null)
 })
 
+test('players who keep playing are counted all the time, once each, but for one or two in forty', async () => {
+  const box = relay()
+  // Forty games, begun one after the other, each saying so every ten minutes and up to five seconds late.
+  const games = Array.from({ length: 40 }, (_, i) => ({ next: START + i * 14_300, late: (i * 1_300) % 5_000, from: `192.0.2.${i}` }))
+  const seen = []
+  for (let at = START; at < START + 60 * 60_000; at += 1_000) {
+    box.at = at
+    for (const game of games) {
+      if (at < game.next) continue
+      await box.play('2.2.0', '2026-12-22', game.from)
+      game.next = at + 10 * 60_000 + game.late
+    }
+    if (at >= START + 15 * 60_000) seen.push(box.counts.numbers(at).playing)
+  }
+  assert.ok(Math.min(...seen) >= 39, `${Math.min(...seen)} at the least`)
+  assert.ok(Math.max(...seen) <= 42, `${Math.max(...seen)} at the most`)
+  // They stop: none is left eleven minutes later.
+  assert.equal(box.counts.numbers(box.at + 11 * 60_000).playing, 0)
+})
+
+test('what was counted by minutes goes on after the change', () => {
+  const box = relay()
+  const { sql } = box.counts
+  sql.exec('INSERT INTO minutes VALUES (?, ?)', START / 60_000 - 3, 7)
+  sql.exec('INSERT INTO minutes VALUES (?, ?)', START / 60_000 - 8, 4)
+  box.sleep()
+  assert.equal(box.counts.numbers(START).playing, 11)
+  box.sleep()
+  assert.equal(box.counts.numbers(START).playing, 11, 'and once only')
+})
+
 test('a channel is renamed at most once in ten minutes', async () => {
   const box = relay()
   const at = []
@@ -158,6 +189,18 @@ test('Discord away, refusing or asking to wait does not stop the count', async (
   assert.equal(box.alarmAt(), null)
 })
 
+test('several channels, of several servers, all say a count', async () => {
+  assert.deepEqual(channels(' 100000000000000001, 200000000000000001,,../users/@me '), ['100000000000000001', '200000000000000001'])
+  assert.deepEqual(channels(undefined), [])
+  const box = relay({ ...ENV, CHANNEL_PLAYING: '100000000000000001,200000000000000001' })
+  // One server that refuses the bot does not keep the other from saying it.
+  box.discord = async url => (url.endsWith('/100000000000000001') ? new Response(null, { status: 403 }) : Response.json({}))
+  await box.play('2.2.0')
+  assert.deepEqual(await box.ring(), ['discord: 403 for PLAYING'])
+  const told = box.sent.filter(({ url }) => /\/[12]00000000000000001$/.test(url)).map(({ body }) => JSON.parse(body).name)
+  assert.deepEqual(told, ['Playing now: 1', 'Playing now: 1'])
+})
+
 test('without a token, or with something else than a channel, nothing is sent', async () => {
   for (const env of [{ ...ENV, DISCORD_BOT_TOKEN: undefined }, { DISCORD_BOT_TOKEN: 'x', CHANNEL_PLAYING: '../users/@me' }]) {
     const box = relay(env)
@@ -173,7 +216,11 @@ test('one address cannot flood, nor made-up versions fill the table', async () =
   assert.equal((await box.play('2.2.0')).status, 429)
   for (let i = 30; i < 60; i++) await box.play(`1.0.${i}`, null, '192.0.2.9')
   await box.ring()
-  assert.equal(box.shown[2], 'Players today: 40')
+  // Every player counts, and the versions past the most share one row.
+  assert.equal(box.shown[2], 'Players today: 60')
+  const rows = box.counts.sql.exec('SELECT version, players FROM days').toArray()
+  assert.equal(rows.length, 41)
+  assert.equal(rows.find(row => row.version === 'other').players, 20)
   // The next window starts from nothing.
   box.at = START + 11 * 60_000
   assert.equal((await box.play('2.2.0')).status, 200)
@@ -202,4 +249,69 @@ test('the door takes one path, one method and small bodies', async () => {
   assert.equal(await ask('/v1/play', { method: 'POST', body: 'x'.repeat(5000) }), 400)
   assert.equal(await ask('/v1/play', { method: 'POST', body: '{"v":"2.2.0"}', headers }), 200)
   assert.deepEqual(passed, [{ version: '2.2.0', last: null, from: '192.0.2.1' }])
+})
+
+test('what is behind the count is said in numbers, never with an address', async () => {
+  const box = relay()
+  box.sleep()
+  const play = from =>
+    box.counts.fetch(new Request('https://counts/', { method: 'POST', body: JSON.stringify({ version: '2.2.0', last: null, from }) }))
+  for (const from of ['192.0.2.1', '192.0.2.1', '192.0.2.2']) assert.equal((await play(from)).status, 200)
+  box.at += 30_000
+  const answered = await box.counts.fetch(new Request('https://counts/counted'))
+  const text = await answered.text()
+  assert.ok(!text.includes('192.0.2'))
+  const said = JSON.parse(text)
+  assert.equal(said.playing, 3)
+  assert.deepEqual(said.window, { seconds: 30, plays: 3, senders: 2, most: 2 })
+  assert.deepEqual(said.minutes, [3])
+})
+
+test('the status page is given the two numbers and nothing else', async () => {
+  const box = relay()
+  box.sleep()
+  await box.counts.fetch(new Request('https://counts/', { method: 'POST', body: JSON.stringify({ version: '2.2.0', last: null, from: '192.0.2.1' }) }))
+  const env = { COUNTS: { idFromName: () => 'all', get: () => ({ fetch: async url => box.counts.fetch(new Request(url)) }) } }
+  const now = await worker.fetch(new Request('https://relay/v1/now'), env)
+  assert.deepEqual([now.status, await now.json()], [200, { playing: 1, today: 1, everyone: 1, since: '2026-12-22', days: [['2026-12-22', 1]] }])
+  assert.equal((await worker.fetch(new Request('https://relay/v1/now', { method: 'POST' }), env)).status, 405)
+})
+
+test('everybody who ever played is counted once, from a day on, without knowing who', async () => {
+  const box = relay()
+  box.sleep()
+  const play = async (last, day = undefined) => {
+    const answered = await box.counts.fetch(new Request('https://counts/', { method: 'POST', body: JSON.stringify({ version: '2.2.0', last, from: `192.0.2.${++n}` }) }))
+    return (await answered.json()).day
+  }
+  const everyone = async () => (await (await box.counts.fetch(new Request('https://counts/now'))).json()).everyone
+  let n = 0
+  // Three players of the day, as the relay knew them before it had a total.
+  box.counts.countPlayer('2026-12-22', '2.2.0')
+  box.counts.countPlayer('2026-12-22', '2.2.0')
+  assert.equal(await everyone(), 2)
+  const day = await play(null)
+  assert.equal(await everyone(), 3)
+  await play(day)
+  assert.equal(await everyone(), 3, 'the same player, ten minutes later')
+  await play('2026-12-20')
+  assert.equal(await everyone(), 4, 'one who had played before the total began')
+  box.at += 86_400_000
+  assert.equal(await play(day), '2026-12-23')
+  assert.equal(await everyone(), 4, 'one who comes back the next day')
+  await play(null)
+  assert.equal(await everyone(), 5)
+  box.sleep()
+  assert.equal(await everyone(), 5, 'kept while the object rests')
+})
+
+test('the total of all players has a channel of its own, where one is given', async () => {
+  const box = relay({ ...ENV, CHANNEL_EVERYONE: '100000000000000005' })
+  box.sleep()
+  await box.counts.fetch(new Request('https://counts/', { method: 'POST', body: JSON.stringify({ version: '2.2.0', last: null, from: '192.0.2.1' }) }))
+  await box.ring()
+  assert.equal(box.shown[5], 'All players: 1')
+  const { shown } = await (await box.counts.fetch(new Request('https://counts/counted'))).json()
+  assert.equal(shown['100000000000000005'], 'All players: 1')
+  assert.equal(names({ playing: 0, versions: [] }).EVERYONE, undefined)
 })

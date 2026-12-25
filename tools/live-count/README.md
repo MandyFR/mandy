@@ -25,7 +25,8 @@ When a game starts, and every ten minutes while it runs, `POST /v1/play` with
 
 The answer, `{ "day": "2026-12-22" }`, is the day it is counted under now, which the launcher keeps for next time. That
 is all: no name, no number for the player or the installation, no hardware. "Now" is the messages of the last ten
-minutes; a day's players are the messages whose `last` is another day.
+minutes, by slots of ten seconds; a day's players are the messages whose `last` is another day; all players, since the
+day that total began, are those who were never counted before or only before it.
 
 The sender's address reaches Cloudflare as with any web request. The relay holds it in memory for at most ten minutes to
 refuse floods, writes it nowhere and has request logs off. A launcher whose player turned the count off sends nothing.
@@ -52,9 +53,24 @@ Somebody who wants to can send made-up counts: these are figures to look at, not
 each of them goes in its thread with its log as a text file. All of it is text, bounded (200 000 characters), shown in
 code blocks and mentioning nobody. The launcher takes the user's name and folders out and shows what it sends first. An
 address may send four in an hour, everybody together 400 in a day. The answer is `{ "number": 3 }`, or 503 when Discord
-did not take it.
+did not take it. Only a report Discord took counts, and an address may try twelve times in an hour.
+
+A report the player wrote without a crash (`"bug": "manual"`) has a message of its own, named by its first words.
 
 The relay keeps, for a bug, its title, versions and number, and nothing of the reports.
+
+## Reading it
+
+- `GET /v1/now`, open to all: `{ "playing": 31, "today": 185, "everyone": 185, "since": "2026-12-25", "days": [...] }`.
+- `GET /v1/counts` and `GET /v1/reports?since=<seconds>`, with `Authorization: Bearer <READ_KEY>`: what is behind the
+  counts, and the last reports read back from Discord. `POST /v1/reports` with `{ "done": "<bug>" }` puts a mark on a bug
+  that was looked into; it goes when the bug is reported again. Without the secret `READ_KEY` (32 characters or more)
+  nobody reads them.
+
+## Watching pages
+
+Every two minutes the pages of `WATCH` (`name|address`, with `;` between them) are asked for. One that does not answer
+twice in a row is said once in `CHANNEL_ALERTS` (else in the reports' channel), and so is its return.
 
 ## Setting it up
 
