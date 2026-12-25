@@ -141,12 +141,21 @@ pub enum Keeps {
     Shaders,
 }
 
-/// The lines for the first folder of each that takes no file.
-static UNWRITABLE: [Mutex<Option<Vec<String>>>; 2] = [const { Mutex::new(None) }; 2];
+/// The lines for the first folder of the shaders that takes no file.
+static SHADERS: Mutex<Option<Vec<String>>> = Mutex::new(None);
+
+/// What there is to say of the saves, the gravest first, with the lines of the first time of each. None hides another: each
+/// has its own turn on the screen, once a run.
+const OF_THE_SAVES: [&str; 3] = ["notice.folder.saves", "notice.save.aside", "notice.save.unread"];
+static SAVES: [Mutex<Option<Vec<String>>>; OF_THE_SAVES.len()] = [const { Mutex::new(None) }; OF_THE_SAVES.len()];
 
 /// `dir`, which keeps `what`, takes no file: said in the log, and on the screen once a run.
 pub fn unwritable(what: Keeps, dir: &Path, error: &io::Error) {
-    let mut lines = UNWRITABLE[what as usize].lock().unwrap_or_else(|e| e.into_inner());
+    let of = match what {
+        Keeps::Saves => &SAVES[0],
+        Keeps::Shaders => &SHADERS,
+    };
+    let mut lines = of.lock().unwrap_or_else(|e| e.into_inner());
     if lines.is_none() {
         *lines = Some(unwritable_lines(what, dir, error));
         drop(lines);
@@ -158,10 +167,10 @@ pub fn unwritable(what: Keeps, dir: &Path, error: &io::Error) {
     }
 }
 
-/// Something is to be said of a save (`key`), and where it is; on the screen once a run, the first of all that is said of the
-/// saves. The log has more.
+/// Something is to be said of a save (`key`, of [`OF_THE_SAVES`]), and where it is. The log has more.
 pub fn of_a_save(key: &'static str, dir: &Path) {
-    let mut lines = UNWRITABLE[Keeps::Saves as usize].lock().unwrap_or_else(|e| e.into_inner());
+    let Some(of) = OF_THE_SAVES.iter().position(|said| *said == key) else { return };
+    let mut lines = SAVES[of].lock().unwrap_or_else(|e| e.into_inner());
     lines.get_or_insert_with(|| vec![text(key).to_owned(), short(&dir.display().to_string())]);
 }
 
@@ -209,13 +218,17 @@ fn lines(unprepared: Option<Unprepared>, refused: Option<Refused>) -> Option<Vec
 /// Once a second, by the notices' turn (`crate::fg_notice::second`), `taken` when another has the place: said once a
 /// run, in the world. Whether it is on the screen.
 pub(crate) fn second(taken: bool) -> bool {
-    // (A turn of their own for the saves: another word said before is not theirs.)
-    static WATCHES: [Mutex<Watch>; 2] = [const { Mutex::new(Watch::new()) }; 2];
-    let [saves, shaders] = UNWRITABLE.each_ref().map(|lines| lines.lock().unwrap_or_else(|e| e.into_inner()).clone());
-    let shown = rt_notice::turn(&WATCHES[0], saves, taken, |lines| lines);
+    // (Each has a turn of its own: another word said before is not its.)
+    static WATCHES: [Mutex<Watch>; OF_THE_SAVES.len()] = [const { Mutex::new(Watch::new()) }; OF_THE_SAVES.len()];
+    static WATCH: Mutex<Watch> = Mutex::new(Watch::new());
+    let said = |lines: &Mutex<Option<Vec<String>>>| lines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let of_the_saves = WATCHES.iter().zip(&SAVES);
+    let shown = of_the_saves.fold(false, |shown, (watch, lines)| {
+        rt_notice::turn(watch, said(lines), taken || shown, |lines| lines) || shown
+    });
     let unprepared = UNPREPARED.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let other = lines(unprepared, refused()).or(shaders);
-    shown | rt_notice::turn(&WATCHES[1], other, taken || shown, |lines| lines)
+    let other = lines(unprepared, refused()).or_else(|| said(&SHADERS));
+    shown | rt_notice::turn(&WATCH, other, taken || shown, |lines| lines)
 }
 
 #[cfg(test)]
@@ -275,6 +288,22 @@ mod tests {
         let long = format!(r"C:\{}\saves", "a folder\\".repeat(20));
         let kept = short(&long);
         assert!(kept.chars().count() == 80 && kept.starts_with(r"C:\a folder") && kept.ends_with(r"\saves"), "{kept}");
+    }
+
+    /// The first word on the saves was the only one of a run: "it is not lost, start the game again" hid that they could not
+    /// be written at all from there on.
+    #[test]
+    fn a_lesser_word_on_the_saves_does_not_hide_a_graver_one() {
+        rt_notice::tests::fit(&OF_THE_SAVES);
+        let dir = |name: &str| std::path::PathBuf::from(r"C:\data\7952987A").join(name);
+        of_a_save("notice.save.unread", &dir("saves"));
+        of_a_save("notice.save.aside", &dir("saves-set-aside"));
+        of_a_save("notice.save.aside", &dir("another"));
+        unwritable(Keeps::Saves, &dir("saves"), &io::Error::from_raw_os_error(112));
+        let said = SAVES.each_ref().map(|lines| lines.lock().unwrap().clone().unwrap());
+        assert_eq!(said.each_ref().map(|lines| &*lines[0]), OF_THE_SAVES.map(text));
+        assert!(said[1][1].ends_with("saves-set-aside"), "the first of its kind: {:?}", said[1]);
+        assert_eq!(said[0][2], text("notice.folder.free"));
     }
 
     /// The fault of a full disk during the preparation: the translation was made, could not be written, and was an
