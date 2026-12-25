@@ -19,7 +19,7 @@
 //! prologue is that build's.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
 
@@ -28,6 +28,7 @@ use leonida_loader::callhook::{self, Regs};
 
 use crate::modules::gameinput::mouse;
 
+mod shares;
 pub(crate) mod steps;
 
 const PREFERRED: usize = 0x1_4000_0000;
@@ -63,10 +64,6 @@ const HUD_CELLPHONE: u32 = 0xc44a_10d7; // joaat("cellphone"): the player's phon
 
 /// Radians per mouse count at `sensitivity = 1.0` (Darner's default).
 const DEFAULT_CAMERA_SENS: f32 = 0.0015;
-/// The camera counts as live while the title asked for it this recently.
-const LIVE_US: u64 = 100_000;
-/// A second look camera that asks within this time gets the same motion.
-const BLEND_US: u64 = 1_500;
 /// Maximum age of the cached radial-wheel hint before falling back to a live HUD check.
 const RADIAL_HINT_MAX_AGE_US: u64 = 50_000;
 
@@ -80,13 +77,13 @@ static AFTER: AtomicUsize = AtomicUsize::new(0);
 /// walking the HUD table on the camera thread.
 static RADIAL_WHEEL_CACHED: AtomicBool = AtomicBool::new(false);
 static RADIAL_WHEEL_CACHED_US: AtomicU64 = AtomicU64::new(0);
-/// Mouse counts not yet given to the camera.
-static CAM_DX: AtomicI32 = AtomicI32::new(0);
-static CAM_DY: AtomicI32 = AtomicI32::new(0);
-/// When the title last asked for the camera (µs since [`START`]; 0: never).
+/// The mouse's counts, right and down: running sums, never set back ([`shares`]).
+static SUMS: [AtomicI64; 2] = [const { AtomicI64::new(0) }; 2];
+/// What each look camera has had of them.
+static SHARES: Mutex<shares::Shares> = Mutex::new(shares::Shares::new());
+/// When the title last asked for the camera (µs since [`START`]; 0: never), and how many frames it had shown by then.
 static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
-/// `(block, when, dx, dy)` of the last hand-out, for the second camera.
-static BLEND_LATCH: Mutex<(usize, u64, i32, i32)> = Mutex::new((0, 0, 0, 0));
+static LAST_LOOK_FRAME: AtomicU64 = AtomicU64::new(0);
 /// How evenly the camera gets the motion, for the log.
 static STEPS: Mutex<steps::Steps> = Mutex::new(steps::Steps::new());
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
@@ -171,8 +168,8 @@ fn cached_radial_wheel_active() -> bool {
 /// Raw mouse motion (counts), from `WM_INPUT` while the mouse is captured.
 pub fn add_motion(dx: i32, dy: i32) {
     if BASE.load(Ordering::Relaxed) != 0 {
-        CAM_DX.fetch_add(dx, Ordering::Relaxed);
-        CAM_DY.fetch_add(dy, Ordering::Relaxed);
+        SUMS[0].fetch_add(dx.into(), Ordering::Relaxed);
+        SUMS[1].fetch_add(dy.into(), Ordering::Relaxed);
         // Frame Warp's predictor reads the same counts, timed.
         leonida_gpu::framewarp::record_mouse_counts(dx, dy);
     }
@@ -180,8 +177,25 @@ pub fn add_motion(dx: i32, dy: i32) {
 
 /// Drops motion not yet given to the camera (the mouse was let go).
 pub fn clear_motion() {
-    CAM_DX.store(0, Ordering::Relaxed);
-    CAM_DY.store(0, Ordering::Relaxed);
+    SHARES.lock().unwrap_or_else(|e| e.into_inner()).forget(sums());
+}
+
+fn sums() -> [i64; 2] {
+    [0, 1].map(|n| SUMS[n].load(Ordering::Relaxed))
+}
+
+/// The title asks for the camera at `now`: whether it did lately ([`shares::lately`]).
+fn asked(now: u64) -> bool {
+    let live = asked_lately(now);
+    LAST_LOOK_FRAME.store(leonida_gpu::queue::presented(), Ordering::Relaxed);
+    LAST_LOOK_US.store(now, Ordering::Relaxed);
+    live
+}
+
+fn asked_lately(now: u64) -> bool {
+    let last = LAST_LOOK_US.load(Ordering::Relaxed);
+    let frames = leonida_gpu::queue::presented().saturating_sub(LAST_LOOK_FRAME.load(Ordering::Relaxed));
+    last != 0 && shares::lately(now.saturating_sub(last), frames)
 }
 
 /// Whether the mouse turns the camera directly now: the hook is in, the
@@ -191,31 +205,23 @@ pub fn camera_live() -> bool {
     if BASE.load(Ordering::Relaxed) == 0 || mouse::right_stick_mouse_active() {
         return false;
     }
-    let last = LAST_LOOK_US.load(Ordering::Relaxed);
-    last != 0 && now_us().saturating_sub(last) < LIVE_US && !cached_radial_wheel_active() && !is_title_menu_open()
+    asked_lately(now_us()) && !cached_radial_wheel_active() && !is_title_menu_open()
 }
 
-/// The motion since the last hand-out; repeated for the second camera that
-/// asks within [`BLEND_US`]. Motion gathered while the camera was not asked
-/// for (menus, the map) is dropped, so the view does not jump afterwards.
-fn take_motion(block: usize) -> (i32, i32) {
+/// The camera of `block`'s share of the motion, in the title's update `update` ([`shares::Shares::take`]). Motion gathered
+/// while no camera was asked for (menus, the map) is dropped, so the view does not jump afterwards.
+fn take_motion(block: usize, update: u32) -> [i32; 2] {
     let now = now_us();
-    let last = LAST_LOOK_US.swap(now, Ordering::Relaxed);
-    let mut latch = BLEND_LATCH.lock().unwrap_or_else(|e| e.into_inner());
-    let (last_block, last_us, last_dx, last_dy) = *latch;
-    if block != last_block && last_block != 0 && now.saturating_sub(last_us) < BLEND_US {
-        return (last_dx, last_dy);
+    let live = asked(now);
+    let (motion, first) = SHARES.lock().unwrap_or_else(|e| e.into_inner()).take(block, update, sums(), live);
+    if first {
+        let counts = motion.iter().map(|m| u64::from(m.unsigned_abs())).sum();
+        let line = STEPS.lock().unwrap_or_else(|e| e.into_inner()).ask(now, counts, steps::reports());
+        if let Some(line) = line {
+            line.say();
+        }
     }
-    let dx = CAM_DX.swap(0, Ordering::AcqRel);
-    let dy = CAM_DY.swap(0, Ordering::AcqRel);
-    let (dx, dy) = if last == 0 || now.saturating_sub(last) >= LIVE_US { (0, 0) } else { (dx, dy) };
-    *latch = (block, now, dx, dy);
-    let counts = u64::from(dx.unsigned_abs()) + u64::from(dy.unsigned_abs());
-    let line = STEPS.lock().unwrap_or_else(|e| e.into_inner()).ask(now, counts, steps::reports());
-    if let Some(line) = line {
-        line.say();
-    }
-    (dx, dy)
+    motion
 }
 
 unsafe extern "C" fn look_entered(regs: *mut Regs) {
@@ -250,7 +256,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     if !mouse::mouse_captured() {
         clear_motion();
         leonida_gpu::framewarp::discard_mouse();
-        LAST_LOOK_US.store(now_us(), Ordering::Relaxed);
+        asked(now_us());
         return;
     }
     if cached_radial_wheel_active() || mouse::right_stick_mouse_active() {
@@ -258,18 +264,20 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         leonida_gpu::framewarp::discard_mouse();
         return;
     }
-    let (dx, dy) = take_motion(block as usize);
+    let base = BASE.load(Ordering::Relaxed);
+    // SAFETY: `base` is the known build's image, and the word lies in its mapped `.data`.
+    let now_ms = unsafe { ((base + ENGINE_TIME_MS) as *const u32).read_unaligned() };
+    let [dx, dy] = take_motion(block as usize, now_ms);
     if dx == 0 && dy == 0 {
         // Nothing new: Frame Warp's predictor takes the camera's input as read.
         leonida_gpu::framewarp::mark_input_consumed(consumed_scale(block));
         return;
     }
     let _ = std::panic::catch_unwind(|| {
-        let base = BASE.load(Ordering::Relaxed);
         let sens = *CAMERA_SENS * mouse::camera_look_sensitivity();
         let invert_y = mouse::look_invert_y();
         // SAFETY: `block` is the live `LookInputBlock` whose callee just
-        // filled `+0x00..+0x38`; `base + ENGINE_TIME_MS` lies inside mapped `.data`.
+        // filled `+0x00..+0x38`.
         unsafe {
             let zoom_x = (block as *const u8).add(0x30).cast::<f32>().read_unaligned();
             let zoom_y = (block as *const u8).add(0x34).cast::<f32>().read_unaligned();
@@ -288,7 +296,6 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             heading_ptr.write_unaligned(if cur_h.is_finite() { cur_h + dh } else { dh });
             pitch_ptr.write_unaligned(if cur_p.is_finite() { cur_p + dp } else { dp });
             // The block's "looked lately" fields, as a stick that moved.
-            let now_ms = ((base + ENGINE_TIME_MS) as *const u32).read_unaligned();
             (block as *mut u8).add(0x8c).cast::<f32>().write_unaligned(1.0);
             (block as *mut u8).add(0x90).cast::<u32>().write_unaligned(now_ms);
             (block as *mut u8).add(0x94).write(1);
@@ -310,11 +317,10 @@ fn consumed_scale(block: u64) -> [f32; 2] {
     [sens * sx, if mouse::look_invert_y() { sens * sy } else { -sens * sy }]
 }
 
-/// Whether the title asked for the camera within the last [`LIVE_US`]
-/// (false before the hook is in): Frame Warp treats look as locked otherwise.
+/// Whether the title asked for the camera lately (false before the hook is
+/// in): Frame Warp treats look as locked otherwise.
 pub fn camera_asked_lately() -> bool {
-    let last = LAST_LOOK_US.load(Ordering::Relaxed);
-    BASE.load(Ordering::Relaxed) != 0 && last != 0 && now_us().saturating_sub(last) < LIVE_US
+    BASE.load(Ordering::Relaxed) != 0 && asked_lately(now_us())
 }
 
 /// The HUD component `hash`, from the HUD manager's sorted table (`count` entries at `entries`), when it keeps its state
@@ -687,7 +693,7 @@ pub(crate) mod a_menu_without_a_stop {
         for menu in [false, true] {
             with(menu, |_| {
                 // The world goes on: its camera asked for the mouse just now.
-                LAST_LOOK_US.store(now_us(), Ordering::Relaxed);
+                asked(now_us());
                 assert_eq!((is_title_menu_open(), is_world_covered(), camera_live()), (menu, menu, !menu));
             });
         }
