@@ -158,6 +158,7 @@
   data-page={page}
   style:zoom
   style:width="{size.width / zoom}px"
+  style:--hundredth="{size.width / zoom / 100}px"
   style:height="{size.height / zoom}px"
   onpointerdown={() => introing && endIntro()}
 >

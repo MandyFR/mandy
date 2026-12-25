@@ -27,16 +27,47 @@
           ? t('chip.compiling_pipelines_unknown')
           : chip.text,
   )
+
+  let words = $state<HTMLSpanElement>()
+  let text = $state<HTMLSpanElement>()
+  let brief = $state<HTMLSpanElement>()
+  /** The words' number alone, its time or its percentage: what is said when the bar has no room for all of them. */
+  const number = $derived(/\d+(?::\d+)+|\d+\s?%/.exec(chip.text)?.[0] ?? '')
+  /** What the bar has room for. A letter or two of the words say nothing: then the number, or the dot alone. */
+  let shows = $state<'words' | 'number' | 'dot'>('words')
+  function measure(): void {
+    if (!words || !text || !brief) return
+    const room = words.clientWidth
+    shows = text.scrollWidth <= room ? 'words' : number !== '' && brief.scrollWidth <= room ? 'number' : 'dot'
+  }
+  $effect(() => {
+    void chip.text
+    measure()
+  })
+  $effect(() => {
+    if (!words || typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(measure)
+    observer.observe(words)
+    return () => observer.disconnect()
+  })
 </script>
 
 <!--
   The children let presses through, so a drag that starts on the text moves the window. A screen reader gets the chip's
   words once, from the live region (no ticking clock or percentage): the visible text is hidden from it.
 -->
-<span class="chip" title={chip.text} data-testid="status-chip" data-tone={chip.tone} data-tauri-drag-region>
+<span
+  class="chip"
+  data-shows={shows}
+  title={chip.text}
+  data-testid="status-chip"
+  data-tone={chip.tone}
+  data-tauri-drag-region
+>
   <span class="dot" class:loop={chip.tone === 'busy'}></span>
-  <span class="words" aria-hidden="true">
-    <span data-testid="chip-text">{chip.text}</span>
+  <span class="words" aria-hidden="true" bind:this={words}>
+    <span data-testid="chip-text" bind:this={text}>{chip.text}</span>
+    <span class="brief" bind:this={brief}>{number}</span>
     {#if holder}<span class="holder" data-testid="chip-holder">{holder}</span>{/if}
   </span>
   <span class="sr" role="status">{spoken}</span>
@@ -61,7 +92,8 @@
   }
   /*
    * The words and their hidden width holder share one grid cell: the cell is as wide as the wider of the two, and a
-   * state too long for its place is cut there (its title has it whole).
+   * state too long for its place is not shown cut (its title has it): it keeps its place, unseen, for its number, or for
+   * the dot, which goes to the end of it, beside the version.
    */
   .words {
     display: grid;
@@ -69,10 +101,17 @@
   .words > * {
     grid-area: 1 / 1;
     overflow: hidden;
-    text-overflow: ellipsis;
   }
-  .holder {
+  .brief {
+    justify-self: start;
+  }
+  .holder,
+  .chip:not([data-shows='number']) .brief,
+  .chip:not([data-shows='words']) [data-testid='chip-text'] {
     visibility: hidden;
+  }
+  .chip[data-shows='dot'] {
+    flex-direction: row-reverse;
   }
   /* Heard, not seen: the live region that announces a change of state. */
   .sr {
