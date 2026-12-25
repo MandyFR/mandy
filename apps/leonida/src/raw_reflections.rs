@@ -258,6 +258,7 @@ mod tests {
         set_switches(&switches, &mut held, false).unwrap();
         assert_eq!(now(), std::array::from_fn(|i| if i < GiLevels::ULTRA * 3 { 0 } else { shipped[i] }));
         // A table that is no table of switches is left alone.
+        table[0].store(1, Relaxed);
         table[2].store(0x3F80_0000, Relaxed);
         assert!(set_switches(&switches, &mut held, true).is_err() && held.is_none());
         assert_eq!(table[0].load(Relaxed), 1);
