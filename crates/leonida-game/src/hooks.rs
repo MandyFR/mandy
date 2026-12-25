@@ -674,11 +674,35 @@ pub struct ConstantRoom {
     pub made: usize,
     /// How many blocks each of the lists of those to give back later holds (u32).
     pub waiting: [usize; 3],
+    pub growth: ConstantGrowth,
 }
 
 impl ConstantRoom {
     /// The bytes of a unit.
     pub const UNIT: usize = 16;
+}
+
+/// Where that heap is made, and where its allocator finds no room.
+///
+/// The heap is laid out with the title's frame heaps ([`DrawRecordRoom`]), the last thing but the draw records in a region
+/// the title reserves and commits whole and does not fill: what it asks for is kept in a global before the heap is made,
+/// and the records are laid behind it by that same global, read again after.
+#[derive(Debug, Clone, Copy)]
+pub struct ConstantGrowth {
+    /// The call `(heap, bytes)` that makes the heap, and the code around it: what it asks for stored, the call, the global
+    /// read again.
+    pub make: CallSite,
+    pub around: (usize, Code),
+    /// What makes it, compared whole: the function called and the one it calls, which sets the globals.
+    pub maker: [(usize, Code); 2],
+    /// The heap's bytes as the layout keeps them (u64).
+    pub laid_bytes: usize,
+    /// In the allocator, where it finds no run after its second time around: two moves, entered at the first alone.
+    /// `rcx` is where the block goes and `rdx` the units asked for. (Where it finds every word of the bitmap empty it
+    /// goes on elsewhere, but with units past those it counts always free it finds none empty.)
+    pub no_run: (usize, Code),
+    /// Its end, which hands out the block in `rax`.
+    pub given: usize,
 }
 
 /// The rain collision volume's height range, read by the height map's
@@ -2925,6 +2949,17 @@ const HOOKS: &[Hooks] = &[Hooks {
         units: 0x760_E17C,
         made: 0x760_E1E0,
         waiting: [0x760_E1A4, 0x760_E1B4, 0x760_E1C4],
+        growth: ConstantGrowth {
+            make: CallSite { rva: 0xCC_8863, target: 0x5AC_F0E0 },
+            around: (0xCC_883F, Code::new(0x30, 0x73e3_d4cf_2a50_bf65)),
+            maker: [
+                (0x5AC_F0E0, Code::new(0x15, 0xef9b_c41f_1a07_68a9)),
+                (0x5AC_F100, Code::new(0x58, 0x4360_25b7_b9bb_f67f)),
+            ],
+            laid_bytes: 0x77A_E388,
+            no_run: (0xF_A018, Code::new(9, 0x0e2e_d979_c092_aa1c)),
+            given: 0xF_A09A,
+        },
     }),
     rain_height_range: Some(RainHeightRange {
         // push rsi, rdi; sub rsp, 38h.
