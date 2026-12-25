@@ -9,6 +9,10 @@ use super::{State, When, choices, extra, menu};
 /// Gives the row of `key` the `value`, as it is written in `settings.ini` or in the menu's own file (`default` too). What
 /// it had, what it has and when that counts, in one line; or why nothing was changed.
 pub fn set_by_words(key: &str, value: &str) -> Result<String, String> {
+    // (A switch of a variable's, with no row: to see the one beside the other in one run.)
+    if key == RAW_ON_SCREEN {
+        return raw_on_screen(value);
+    }
     let mut guard = super::state();
     let s = guard.as_mut().ok_or("the settings are not there")?;
     let done = change(s, key, value);
@@ -16,6 +20,21 @@ pub fn set_by_words(key: &str, value: &str) -> Result<String, String> {
         menu::show(s);
     }
     done
+}
+
+/// `LEONIDA_RR_RAW_ON_SCREEN` while the title runs.
+const RAW_ON_SCREEN: &str = "raw_reflections_on_screen";
+
+fn raw_on_screen(value: &str) -> Result<String, String> {
+    use leonida_gpu::rr::raw;
+    let on = match value.to_ascii_lowercase().as_str() {
+        "1" | "on" | "default" => true,
+        "0" | "off" => false,
+        _ => return Err(format!("{value} is none of its values: default, 0, 1")),
+    };
+    let was = raw::on_screen();
+    raw::ask_on_screen(on);
+    Ok(format!("{} -> {}, taken now", u8::from(was), u8::from(on)))
 }
 
 fn change(s: &mut State, key: &str, value: &str) -> Result<String, String> {
@@ -127,6 +146,17 @@ mod tests {
     fn wanted(s: &State, key: &str) -> Option<&'static str> {
         let opt = s.opts.iter().find(|o| o.def.key == key).expect("an option");
         opt.wanted.map(|i| opt.def.choices[i].text)
+    }
+
+    /// The switch of the raw reflections' hits on the screen, which has no row.
+    #[test]
+    fn a_switch_without_a_row_goes_both_ways_and_refuses_the_rest() {
+        assert!(raw_on_screen("1").is_ok(), "as it starts, whatever the variable says here");
+        assert_eq!(raw_on_screen("0"), Ok("1 -> 0, taken now".to_owned()));
+        assert!(!leonida_gpu::rr::raw::on_screen());
+        assert!(raw_on_screen("2").is_err() && !leonida_gpu::rr::raw::on_screen());
+        assert_eq!(raw_on_screen("default"), Ok("0 -> 1, taken now".to_owned()));
+        assert!(leonida_gpu::rr::raw::on_screen());
     }
 
     /// A key taken in play: its value by its word or its number, said as taken now; the file has it, and the default is
