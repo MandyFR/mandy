@@ -17935,6 +17935,21 @@ impl<'a> Lower<'a> {
                 _ => None,
             };
             let at = self.begin_guarded(guard);
+            // option-only: begin
+            // On an Intel card, in every program: those of a buffer the title declares with a format, at the element. (What
+            // follows did it for one program alone, and stays for the key of the AMD cards.)
+            if super::amd::TABLE_ATOMICS.on() && used.is_some_and(super::amd::declared_typed) {
+                let two = self.s.m.i32(2);
+                let element = self.s.m.bin(self.cur, Bin::LShr, off, two);
+                let typed = self.handle(site, src, false, (10 | 0x1000, 0x105))?;
+                let r = self.buffer_atomic(op, typed, [element, iu, iu], &vals);
+                let r = self.end_guarded(at, &[(r, old)])[0];
+                if returns {
+                    self.write(inst, Reg::V(reg), r, None);
+                }
+                return Ok(());
+            }
+            // option-only: end
             // amd-only: begin
             // The title's typed atomics through a table's views, of 32-bit unsigned integers.
             if super::by_hash::current_hash() == super::amd::HISTOGRAMS
