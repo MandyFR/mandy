@@ -221,6 +221,32 @@ static READ_IDENTITY: OnceLock<[u8; 32]> = OnceLock::new();
 /// The same of its builds without a switch that is off ([`title_identity`]), taken with it.
 static TITLE_IDENTITY: OnceLock<[u8; 32]> = OnceLock::new();
 
+/// The replacements of the folder that `LEONIDA_SHADER_REPLACE_SKIP` leaves out, sorted ([`leave_out`]).
+static LEFT_OUT: OnceLock<Vec<(ReplacementHash, &'static str)>> = OnceLock::new();
+
+/// Takes out of `files` the replacements of the programs `asked` names (`LEONIDA_SHADER_REPLACE_SKIP`): their hashes, with
+/// anything but letters and digits between two. Those programs run as translated, in the form of any other. What was taken
+/// out, sorted, and the words that name no program of the folder.
+fn leave_out(
+    files: &mut HashMap<(ReplacementHash, &'static str), File>,
+    asked: &str,
+) -> (Vec<(ReplacementHash, &'static str)>, Vec<String>) {
+    let (mut out, mut unknown) = (Vec::new(), Vec::new());
+    for word in asked.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()) {
+        let hash = ReplacementHash::parse(&word.to_ascii_lowercase());
+        let named: Vec<_> = files.keys().filter(|k| Some(k.0.0) == hash.map(|h| h.0)).copied().collect();
+        if named.is_empty() {
+            unknown.push(word.to_owned());
+        }
+        for key in named {
+            files.remove(&key);
+            out.push(key);
+        }
+    }
+    out.sort_unstable_by_key(|k| (k.0.0, k.1));
+    (out, unknown)
+}
+
 /// What identifies the replacements this run uses, for the first start's id
 /// (`pipeline::precompile::replacements`, which the first start's naming
 /// takes): whether there are none (`LEONIDA_SHADER_REPLACE` unset or `0`, the
@@ -245,6 +271,11 @@ pub(crate) fn identity() -> [u8; 32] {
             // The builds without a switch only where it is off: a change of one makes no other card go over its list.
             if TITLE_FORMS.iter().any(|(switch, _)| !steady(switch)) {
                 hash.update(TITLE_IDENTITY.get().map_or(&[0u8; 32][..], |id| &id[..]));
+            }
+            // Those left to their translation, likewise only where there are any.
+            for (hash_of, stage) in LEFT_OUT.get().into_iter().flatten() {
+                hash.update(&hash_of.0.to_le_bytes());
+                hash.update(stage.as_bytes());
             }
         }
     }
@@ -869,7 +900,17 @@ pub fn open() -> Result<(), String> {
             if crate::raw_shadows::mode() != crate::raw_shadows::Mode::Off {
                 let _ = RAW.set(read_raw(&Made::of(&dir), &dir.join("raw")));
             }
-            let files = read(&dir).map(compact)?;
+            let mut files = read(&dir).map(compact)?;
+            if let Ok(asked) = std::env::var("LEONIDA_SHADER_REPLACE_SKIP") {
+                let (out, unknown) = leave_out(&mut files, &asked);
+                let names: Vec<String> = out.iter().map(|(hash, stage)| format!("{:016x}.{stage}", hash.0)).collect();
+                tracing::info!(
+                    left_out = %names.join(" "),
+                    unknown = %unknown.join(" "),
+                    "shader replacements: these programs run as translated (LEONIDA_SHADER_REPLACE_SKIP)"
+                );
+                let _ = LEFT_OUT.set(out);
+            }
             for why in without_title_forms(files.values().filter_map(|f| f.title.as_ref()).map(|t| t.0), steady) {
                 tracing::warn!(folder = %dir.display(), "shader replacements: {why}");
             }
@@ -2769,6 +2810,28 @@ mod tests {
         for guard in [true, false] {
             assert_eq!(super::pick_guard_variant_for(without, guard).path, dir.path().join(plain));
         }
+    }
+
+    /// `LEONIDA_SHADER_REPLACE_SKIP`: the programs it names, however parted, go; the rest of the folder stays; a word that
+    /// names none is told.
+    #[test]
+    fn a_program_named_to_be_left_out_loses_its_replacement_alone() {
+        let container = empty_compute();
+        let dir = tempfile::tempdir().unwrap();
+        for hash in ["0000000000000001", "00000000000000ab", "0000000000000003"] {
+            std::fs::write(dir.path().join(format!("{hash}.compute.dxil")), &container).unwrap();
+        }
+        let files = || super::compact(super::read(dir.path()).unwrap());
+        let key = |hash: u64| (super::ReplacementHash(hash), "compute");
+        let mut some = files();
+        let asked = " 00000000000000AB, 0000000000000001;nonsense 0000000000000009 ";
+        let (out, unknown) = super::leave_out(&mut some, asked);
+        assert_eq!(out, [key(1), key(0xab)]);
+        assert_eq!(unknown, ["nonsense", "0000000000000009"]);
+        assert!(some.len() == 1 && some.contains_key(&key(3)));
+        let mut all = files();
+        assert_eq!(super::leave_out(&mut all, ""), (Vec::new(), Vec::new()));
+        assert_eq!(all.len(), 3);
     }
 
     /// The switches of `TITLE_FORMS`: on unset and on any value but the off ones.
