@@ -33,6 +33,9 @@ mod halves;
 /// `v_perm_b32` and `v_movrels_b32` lowering, a child module likewise.
 #[path = "lower/perm.rs"]
 mod perm;
+/// Whole numbers read back from a 16-bit depth (`LEONIDA_DEPTH16_STEPS`), a child module likewise.
+#[path = "depth_steps.rs"]
+mod depth_steps;
 /// A mesh program's own counts (`LEONIDA_MESH_EXACT`, [`super::meshexact`]), a child module.
 #[path = "meshcounts.rs"]
 mod meshcounts;
@@ -13884,6 +13887,10 @@ impl<'a> Lower<'a> {
                 }
                 if name != "v_cvt_i32_f32" && name != "v_cvt_u32_f32" {
                     a = self.unary(27, a);
+                }
+                if let Some(margin) = self.depth_step_margin(inst) {
+                    let margin = self.s.m.f32(margin.to_bits());
+                    a = self.s.m.bin(c, Bin::Add, a, margin);
                 }
                 // D3D's conversions saturate and give 0 for NaN, as the
                 // hardware does (checked on the RX 6700 XT and WARP).

@@ -10,6 +10,8 @@
 mod line;
 mod groups;
 mod d2;
+mod even_waits;
+mod layer_gradients;
 mod mesh_fold;
 pub mod opt;
 mod pairs;
