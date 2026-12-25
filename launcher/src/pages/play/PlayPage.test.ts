@@ -799,6 +799,20 @@ describe('the crash notice', () => {
     )
   })
 
+  test('a game Windows closed for not responding says why, and prepares the shaders on a press', async () => {
+    const t = await crash({ reason: 'not_responding', message: 'Windows closed the game (sample).', playedSecs: 85 })
+    const notice = screen.getByRole('alert')
+    expect(notice).toHaveTextContent('Windows closed the game because it had stopped responding (0xCFFFFFFF)')
+    await fireEvent.click(within(notice).getByRole('button', { name: 'Compile only' }))
+    await waitFor(() => expect(t.calls.startProcess).toHaveLength(1))
+    expect(t.calls.startProcess?.[0]?.[1]).toBe('shaders')
+  })
+
+  test('no other crash offers the shaders', async () => {
+    await crash({})
+    expect(within(screen.getByRole('alert')).queryByRole('button', { name: 'Compile only' })).toBeNull()
+  })
+
   test('under a minute of play, no minutes', async () => {
     await crash({ playedSecs: 59 })
     expect(screen.getByRole('alert')).not.toHaveTextContent('of play')

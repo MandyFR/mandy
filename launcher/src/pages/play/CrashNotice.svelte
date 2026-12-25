@@ -13,6 +13,7 @@
     onreport,
     sendsReports = true,
     onpaths,
+    oncompile,
     ondismiss,
   }: {
     run: Extract<RunState, { kind: 'failed' }>
@@ -26,6 +27,8 @@
     sendsReports?: boolean
     /** Opens Settings › Game & Paths, offered when a path the start needs was never chosen, or is another version's. */
     onpaths: () => void
+    /** Prepares the shaders without the game, offered when Windows closed a game that waited for them. */
+    oncompile: () => void
     ondismiss: () => void
   } = $props()
 
@@ -38,6 +41,7 @@
       : null,
   )
   const actions = $derived([
+    ...(run.reason === 'not_responding' ? [{ label: t('play.pre.compile_only'), onclick: oncompile }] : []),
     ...(onreport ? [{ label: t(sendsReports ? 'play.notice.send_report' : 'report.save'), onclick: onreport }] : []),
     // Nothing ran, so there is no log to export: the way to the path instead.
     ...(missingPath(run) || wrongBuild(run.said) ? [{ label: t('play.notice.open_paths'), onclick: onpaths }] : []),
