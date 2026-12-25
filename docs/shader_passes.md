@@ -39,6 +39,8 @@ Others have a switch of their own (on unless said):
 | `LEONIDA_WAVE_SCANS` (on on NVIDIA, off elsewhere) | The sums `LEONIDA_JOINED_SCANS` sends through group memory, 64 reads a lane each, are the wave's own operations behind a wait of the whole group |
 | `LEONIDA_WORK_GATES` (off) | In a compute program, work that only one side of a select reads runs behind a branch: on the condition where it is alike in the wave, else where some lane of the wave takes that side (`emit/bitcode/opt/gates.rs`) |
 | `LEONIDA_EVEN_WAITS` | On a host of 32-lane waves, in groups of several console waves: a wave that jumps over a block passes as many group waits as one that runs it (`emit/bitcode/even_waits.rs`) |
+| `LEONIDA_STORE_WAITS` | A wait for stores that stands without its group's barrier stays a barrier of the views (`emit/store_waits.rs`) |
+| `LEONIDA_HALVES_MEET` | In nine programs by hash, what one half of a console wave writes and the other reads keeps the console's order (`emit/by_hash.rs`, `HALVES_MEET`, `GROUP_FENCES`) |
 
 `emit/tune.rs` lists the programs where one of these choices made a program slower on a card that measured it.
 

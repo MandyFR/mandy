@@ -2261,6 +2261,11 @@ const DROPPED: &[&str] = &[
     "v_clrexcp",
 ];
 
+/// Whether the IR has no instruction `name`: a hint, or a wait.
+pub(crate) fn dropped(name: &str) -> bool {
+    DROPPED.contains(&name)
+}
+
 /// Registers read, registers written.
 type Effects = (Vec<Reg>, Vec<Reg>);
 
@@ -2286,7 +2291,7 @@ fn effects(
     lanes: u8,
     vgprs: u16,
 ) -> Result<Option<Effects>, ShaderError> {
-    if DROPPED.contains(&name) {
+    if dropped(name) {
         return Ok(None);
     }
     let unsupported = || ShaderError::Unsupported {

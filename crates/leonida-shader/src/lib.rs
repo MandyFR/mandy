@@ -131,6 +131,7 @@ pub fn all_sources() -> &'static [&'static str] {
         include_str!("emit/shader.rs"),
         include_str!("emit/sites.rs"),
         include_str!("emit/sites/local.rs"),
+        include_str!("emit/store_waits.rs"),
         include_str!("emit/threading.rs"),
         include_str!("emit/tune.rs"),
         include_str!("emit/vignette.rs"),
@@ -224,6 +225,8 @@ pub const SWITCHES: &[&str] = &[
     "LEONIDA_DEPTH16_STEPS",
     "LEONIDA_LAYER_GRADIENTS",
     "LEONIDA_EVEN_WAITS",
+    "LEONIDA_STORE_WAITS",
+    "LEONIDA_HALVES_MEET",
     "LEONIDA_LICM_CBUF",
     // `emit::sites::host_ray_queries`: listed walks stay software walks.
     "LEONIDA_SOFTWARE_RT",
