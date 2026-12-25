@@ -500,6 +500,8 @@
         "menu.value.default": "varsayılan",
         "notice.card.stopped": "Ekran kartı yanıt vermiyor: görüntü dondu.",
         "notice.card.what_to_do": "Geri gelmezse oyun kendiliğinden kapanır: yeniden başlatın ve raporu bize gönderin.",
+        "notice.shaders.being_made": "Oyun donmadı: gölgelendiricileri hâlâ hazırlıyor.",
+        "notice.shaders.what_to_do": "Kendiliğinden devam eder. Başlatıcıdaki “Compile only” onları oyundan önce hazırlar.",
         "notice.disk.free_some": "{0} üzerinde yer açıp oyunu yeniden başlatın: o zamana kadar her açılışta takılır.",
         "notice.budget.low": "Nesneler ve dokular eksik: akış bütçesi çok düşük ({0} MB).",
         "notice.budget.menu": "{0} > {1} > {2} ayarını {3} yap, sonra oyunu yeniden başlat.",

@@ -1789,6 +1789,43 @@ mod gpu {
         }
     }
 
+    /// `LEONIDA_FIRE_ROUNDS`: fewer turns allowed change nothing in a loop that ends within them by itself, on the
+    /// card and on the CPU's device, and stop one that would go on, which then goes on behind the loop.
+    #[test]
+    fn fewer_rounds_stop_only_a_loop_that_goes_past_them() {
+        use super::super::by_hash::{Lowering, enter_lowering};
+        let v_add_v0 = |v: u8| 0x25 << 25 | u32::from(v) << 9 | 0x100;
+        let sopp = |op: u32, rel: i16| 0xBF80_0000 | op << 16 | u32::from(rel as u16);
+        // v0 = 0, s20 = 0; loop: v0 += v2; s20 += 1; leave if s20 >= s0; v0 += v3; back
+        let body = [
+            vop1(0x01, 0, 128),
+            s_mov_b32(20, 0x80),
+            v_add_v0(2),
+            0x8000_0000 | 20 << 16 | 129 << 8 | 20,
+            0xBF00_0000 | 0x09 << 16 | 20,
+            sopp(5, 2),
+            v_add_v0(3),
+            sopp(2, -6),
+        ];
+        let with = |rounds| {
+            let _listed = enter_lowering(Lowering { rounds, ..Lowering::default() });
+            build_valu_cs(&body)
+        };
+        let (all, fewer) = (with(None), with(Some(64)));
+        assert_ne!(all.dxil, fewer.dxil);
+        assert_eq!(all.dxil, build_valu_cs(&body).dxil, "not listed: as it was");
+        let within: Vec<[u32; 4]> = [0u32, 1, 2, 7, 63, 64].iter().map(|&n| [n, 3, 10_000, 0]).collect();
+        for shader in [&all, &fewer] {
+            run_cases(shader, &within, |label, [n, a, b, _], got| {
+                let n = n.max(1);
+                assert_eq!(got, n * a + (n - 1) * b, "{label}, {n} turns");
+            });
+        }
+        let past = [[65, 1, 0, 0], [1_000_000, 1, 0, 0]];
+        run_cases(&all, &past, |label, [n, ..], got| assert_eq!(got, n.min(4096), "{label}"));
+        run_cases(&fewer, &past, |label, _, got| assert_eq!(got, 64, "{label}"));
+    }
+
     /// `LEONIDA_OWN_FLOATS`: on an AMD host the maximum and minimum of two floats, and the
     /// conversion to 16 bits toward zero, give what they give elsewhere, but for the sign of a
     /// zero of two (this card's own order, where it is not an AMD one).

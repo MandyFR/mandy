@@ -87,6 +87,7 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 - **What it means:** no picture has begun for ten seconds and the graphics card has not finished its work, or its driver holds the game: the last picture stays on the screen, often with the sound going on. It can come back, and the box goes then. If not, the game closes by itself after 30 seconds without a picture (`+0x23cf683` in section 3), or up to two and a half minutes while the driver makes room on a full card.
 - **Fix:** restart the game, update the graphics driver, and take off any overclock of the card. If it happens again, send the report: `play.log` says where the card stands (`card wait:`).
 - **Switch:** `LEONIDA_CARD_NOTICE=0` never shows it.
+- **"The game is not frozen: it is still preparing shaders":** the same window, after five seconds. The game needs shaders that are not ready on this PC (a new version or graphics driver, or they were never prepared) and goes on by itself. Windows no longer offers to close it meanwhile. **Compile only** in the launcher prepares them before the game.
 
 ### I. On-screen warning: "Your saves cannot be written" or "The shaders cannot be kept"
 - **What it means:** the folder named on the second line takes no file. Without the saves' folder, what you play is lost when the game closes; without the shaders', the game stutters at every start.

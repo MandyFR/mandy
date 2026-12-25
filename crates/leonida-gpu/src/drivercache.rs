@@ -48,6 +48,15 @@
 //! ([`ram_for`]): read with less, it would push the title's own pages out. The
 //! views it maps are then taken out of the working set.
 //!
+//! The driver reads one file, the program's own, and not all of its folder. In
+//! 223 of 223 starts of ours that took the read with none of the large ones mapped
+//! (RTX 4070 Laptop, 22 GB of files), one view of 4 GB was there right behind the
+//! new shader, which took 1.6 s in the middle and 6.6 at the most; what the title
+//! made meanwhile was made as that ended. In the 5 that had the 4 GB mapped before,
+//! it took 8 to 21 ms. While RAM for the whole folder was asked for, 37 of 270 starts
+//! went without the read with 18 to 23 GB free, and in one of them a draw stood for
+//! 2.3 s seven minutes into play.
+//!
 //! Adapted from GPL-3.0-or-later ports (docs/credits.md).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -308,7 +317,7 @@ enum When {
 fn look(mode: Mode, done: &mut Vec<View>, when: When) {
     let began = Instant::now();
     let views = find();
-    MAPPED_MB.store(views.iter().map(|v| v.len as u64).sum::<u64>() >> 20, Relaxed);
+    MAPPED_MB.store(mapped(&views), Relaxed);
     if when == When::ShortOfRam {
         done.clear();
     }
@@ -542,14 +551,8 @@ fn take_out(view: &View) -> (u64, u64) {
 /// A file of the driver's worth reading before the world: its read takes
 /// seconds. (Smaller ones are read in passing.)
 const LARGE: u64 = 1 << 30;
-/// Free RAM besides what the driver may read, and besides one file alone.
-const MARGIN: u64 = 512 << 20;
-const ONE_MARGIN: u64 = 256 << 20;
-/// With this much free, and a large file mapped already, the largest of the
-/// others is what the driver reads next, not all of them: seen, not documented
-/// (a PC with two files of 16 GB had 60 s of it at the first new shader, one
-/// being mapped).
-const ONE_FREE: u64 = 16 << 30;
+/// Free RAM besides the file the driver may read.
+const MARGIN: u64 = 256 << 20;
 
 /// What `LEONIDA_DRIVER_CACHE_WARM` asks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -568,11 +571,10 @@ fn parse_warm(word: Option<&str>) -> Warm {
     }
 }
 
-/// The driver's files of [`LARGE`] or more.
+/// The driver's files of [`LARGE`] or more that are not mapped: their bytes, and
+/// the largest's.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Files {
-    /// Whether one is mapped, and of the others the bytes, and the largest's.
-    mapped: bool,
     others: u64,
     largest: u64,
 }
@@ -582,27 +584,35 @@ impl Files {
     /// alone: the folder may be a link.)
     fn of(files: &[(String, u64)], views: &[View]) -> Files {
         let mut out = Files::default();
-        for (name, size) in files.iter().filter(|(_, size)| *size >= LARGE) {
-            if views.iter().any(|v| v.path.rsplit('\\').next().is_some_and(|leaf| leaf.eq_ignore_ascii_case(name))) {
-                out.mapped = true;
-            } else {
-                out.others = out.others.saturating_add(*size);
-                out.largest = out.largest.max(*size);
-            }
+        let mapped = |name: &str| views.iter().any(|v| v.path.rsplit('\\').next().is_some_and(|leaf| leaf.eq_ignore_ascii_case(name)));
+        for (_, size) in files.iter().filter(|(name, size)| *size >= LARGE && !mapped(name)) {
+            out.others = out.others.saturating_add(*size);
+            out.largest = out.largest.max(*size);
         }
         out
     }
 }
 
-/// The free RAM the driver's read of its `files` needs, `free` being there now;
-/// none where it has nothing large left to read.
-fn ram_for(files: Files, free: u64) -> Option<u64> {
-    if files.others == 0 {
-        return None;
+/// The free RAM the driver's read of one of its `files` needs: the largest is the
+/// most it can be (which one is the program's own, their names do not say). None
+/// where nothing large is left to read.
+///
+/// Not the RAM for all of them ("Read before the world"): the folder has every
+/// program's files, 87 GB on one PC, where the read was given up nearly always.
+fn ram_for(files: Files) -> Option<u64> {
+    (files.largest != 0).then(|| files.largest.saturating_add(MARGIN))
+}
+
+/// What the driver did for a new shader, by the views of its cache before and
+/// after: for the log.
+fn read_said(before: &[View], after: &[View]) -> String {
+    let was = mapped(before);
+    let fresh: Vec<View> = after.iter().filter(|v| !before.contains(v)).cloned().collect();
+    match fresh.len() {
+        0 if before.is_empty() => "the driver mapped none of its files for it".to_owned(),
+        0 => format!("the driver mapped nothing more for it, {was} MB of its files being mapped before"),
+        n => format!("the driver mapped {n} of its files for it, {} MB ({was} MB were mapped before)", mapped(&fresh)),
     }
-    let all = files.others.saturating_add(MARGIN);
-    let one = files.largest.saturating_add(ONE_MARGIN);
-    Some(if files.mapped && free >= ONE_FREE { all.min(one) } else { all })
 }
 
 /// The files of the driver's folder and their sizes; none if it cannot be read.
@@ -635,6 +645,41 @@ pub(crate) fn warm() {
     });
 }
 
+/// A draw stood `waited` for its pipeline: says, from a thread of its own, how much of
+/// the driver's cache is mapped now and was at the look before. More now: the driver
+/// read a file of it meanwhile, and that is what the draw stood for. Eight times a run
+/// at the most (each look goes through the process's allocations).
+pub(crate) fn after_a_long_wait(waited: Duration) {
+    const MOST: u64 = 8;
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    if crate::host::on_wine() || SAID.fetch_add(1, Relaxed) >= MOST {
+        return;
+    }
+    let ms = waited.as_millis() as u64;
+    let spawned = std::thread::Builder::new().name("leonida-cache-look".into()).spawn(move || {
+        let now = mapped(&find());
+        let before = MAPPED_MB.swap(now, Relaxed);
+        tracing::info!("driver shader cache: after a wait of {ms} ms for a pipeline, {}", waited_said(before, now));
+    });
+    if let Err(error) = spawned {
+        tracing::debug!(%error, "driver shader cache: no thread to look at it after a long wait");
+    }
+}
+
+/// The MB of `views`.
+fn mapped(views: &[View]) -> u64 {
+    views.iter().map(|v| v.len as u64).sum::<u64>() >> 20
+}
+
+/// [`after_a_long_wait`]'s words for `before` ([`NEVER`]: nobody looked) and `now` MB.
+fn waited_said(before: u64, now: u64) -> String {
+    match before {
+        NEVER => format!("{now} MB of it are mapped (no look before)"),
+        before if now > before => format!("{now} MB of it are mapped, {before} at the look before: the driver read it meanwhile"),
+        before => format!("{now} MB of it are mapped, {before} at the look before: it was not the driver's read of it"),
+    }
+}
+
 fn read_ahead(warm: Warm) {
     if !crate::host::host().is_some_and(crate::host::Host::is_discrete_nvidia) {
         return;
@@ -644,15 +689,18 @@ fn read_ahead(warm: Warm) {
         tracing::info!("driver shader cache: its folder cannot be read; it is not read before the world (LEONIDA_DRIVER_CACHE_WARM)");
         return;
     };
-    let files = Files::of(&files, &find());
+    let before = find();
+    MAPPED_MB.store(mapped(&before), Relaxed);
+    let files = Files::of(&files, &before);
     let free = crate::host::available_physical_ram().unwrap_or(0);
     if warm == Warm::Auto {
-        let Some(needed) = ram_for(files, free) else { return };
+        let Some(needed) = ram_for(files) else { return };
         if free < needed {
             tracing::info!(
                 free_mb = mb(free),
                 needed_mb = mb(needed),
                 files_mb = mb(files.others),
+                largest_mb = mb(files.largest),
                 "driver shader cache: large, and too little RAM free to have it read before the world: the first new \
                  shader in play can stand for it (LEONIDA_DRIVER_CACHE_WARM)"
             );
@@ -661,13 +709,18 @@ fn read_ahead(warm: Warm) {
     }
     let began = Instant::now();
     let made = crate::indirect::new_every_start();
+    let ms = began.elapsed().as_millis() as u64;
+    let after = find();
+    MAPPED_MB.store(mapped(&after), Relaxed);
     tracing::info!(
         ok = made.is_ok(),
-        ms = began.elapsed().as_millis() as u64,
+        ms,
         files_mb = mb(files.others),
         largest_mb = mb(files.largest),
-        "driver shader cache: a new shader made before the world, for what the driver reads at the first one \
-         (LEONIDA_DRIVER_CACHE_WARM)"
+        free_mb = mb(free),
+        "driver shader cache: a new shader made before the world, for what the driver reads at the first one: {} \
+         (LEONIDA_DRIVER_CACHE_WARM)",
+        read_said(&before, &after)
     );
     if matches!(mode(), Mode::Pressure | Mode::Trim) {
         look(mode(), &mut Vec::new(), When::Read);
@@ -740,27 +793,65 @@ mod tests {
     }
 
     #[test]
-    fn only_large_files_not_mapped_yet_are_worth_a_read_with_ram_for_them() {
+    fn only_large_files_not_mapped_yet_are_worth_a_read_with_ram_for_the_largest() {
         const GB: u64 = 1 << 30;
         let file = |name: &str, gb: u64| (name.to_owned(), gb * GB);
         // Small files, or none: nothing to do.
         let small = Files::of(&[("a.nvph".into(), LARGE - 1), ("b.toc".into(), 4096)], &[]);
-        assert_eq!((small, ram_for(small, 64 * GB)), (Files::default(), None));
-        // None mapped: any of them may be read.
-        let files = [file("a.nvph", 16), file("b.nvph", 16), file("c.nvph", 1)];
+        assert_eq!((small, ram_for(small)), (Files::default(), None));
+        // None mapped: any of them may be the one that is read, and only one is.
+        let files = [file("a.nvph", 16), file("b.nvph", 8), file("c.nvph", 1)];
         let first = Files::of(&files, &[]);
-        assert_eq!(first, Files { mapped: false, others: 33 * GB, largest: 16 * GB });
-        assert_eq!(ram_for(first, 64 * GB), Some(33 * GB + MARGIN));
-        // One mapped (a view may be of a part of it): the largest of the others,
-        // where there is much free; else all of them.
+        assert_eq!(first, Files { others: 25 * GB, largest: 16 * GB });
+        assert_eq!(ram_for(first), Some(16 * GB + MARGIN));
+        // One mapped (a view may be of a part of it): the largest of the others.
         let views = [cache_view(r"\Device\HarddiskVolume3\x\NVIDIA\DXCache\A.nvph", 64 << 20)];
         let second = Files::of(&files, &views);
-        assert_eq!(second, Files { mapped: true, others: 17 * GB, largest: 16 * GB });
-        assert_eq!(ram_for(second, 16_808 << 20), Some(16 * GB + ONE_MARGIN));
-        assert!(ram_for(second, ONE_FREE - 1).is_some_and(|needed| needed > ONE_FREE));
+        assert_eq!(second, Files { others: 9 * GB, largest: 8 * GB });
+        assert_eq!(ram_for(second), Some(8 * GB + MARGIN));
         // All mapped.
         let views = ["a", "b", "c"].map(|n| cache_view(&format!("\\Device\\v\\NVIDIA\\DXCache\\{n}.nvph"), 1 << 30));
-        assert_eq!(ram_for(Files::of(&files, &views), 64 * GB), None);
+        assert_eq!(ram_for(Files::of(&files, &views)), None);
+    }
+
+    /// The starts the read was given up at though the RAM was there: ten files, 22 GB with 4
+    /// the largest, and 18 to 23 GB free; and nine of 8 GB with 36 free.
+    #[test]
+    fn a_folder_larger_than_the_free_ram_is_no_reason_against_the_read() {
+        const GB: u64 = 1 << 30;
+        let mut files = vec![("0.nvph".to_owned(), 4 * GB)];
+        files.extend((1..10).map(|n| (format!("{n}.nvph"), 2 * GB)));
+        let ours = Files::of(&files, &[]);
+        assert_eq!(ours.others, 22 * GB);
+        let needed = ram_for(ours).expect("a read");
+        assert!(needed > 4 * GB && needed <= 18_481 << 20, "{needed}");
+        let many: Vec<_> = (0..9).map(|n| (format!("{n}.nvph"), 8 * GB)).collect();
+        let needed = ram_for(Files::of(&many, &[])).expect("a read");
+        assert!(needed > 8 * GB && needed <= 36 * GB, "{needed}");
+    }
+
+    #[test]
+    fn the_line_says_whether_the_driver_read_its_cache() {
+        let a = View { base: 0x1_0000, len: 64 << 20, path: "a".into() };
+        let b = View { base: 0x9000_0000, len: 4 << 30, path: "b".into() };
+        let said = |before: &[&View], after: &[&View]| {
+            let [before, after] = [before, after].map(|v| v.iter().map(|v| (*v).clone()).collect::<Vec<_>>());
+            read_said(&before, &after)
+        };
+        assert_eq!(said(&[], &[]), "the driver mapped none of its files for it");
+        assert_eq!(said(&[], &[&b]), "the driver mapped 1 of its files for it, 4096 MB (0 MB were mapped before)");
+        assert_eq!(said(&[&a], &[&a, &b]), "the driver mapped 1 of its files for it, 4096 MB (64 MB were mapped before)");
+        assert_eq!(said(&[&a], &[&a]), "the driver mapped nothing more for it, 64 MB of its files being mapped before");
+    }
+
+    #[test]
+    fn a_long_wait_is_put_down_to_the_drivers_read_only_where_more_is_mapped() {
+        assert_eq!(waited_said(0, 4096), "4096 MB of it are mapped, 0 at the look before: the driver read it meanwhile");
+        assert_eq!(
+            waited_said(4096, 4096),
+            "4096 MB of it are mapped, 4096 at the look before: it was not the driver's read of it"
+        );
+        assert_eq!(waited_said(NEVER, 64), "64 MB of it are mapped (no look before)");
     }
 
     #[test]

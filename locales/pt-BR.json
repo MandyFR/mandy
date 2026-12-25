@@ -499,6 +499,8 @@
         "menu.value.default": "padrão",
         "notice.card.stopped": "A placa de vídeo parou de responder: a imagem está congelada.",
         "notice.card.what_to_do": "Se ela não voltar, o jogo fecha sozinho: reinicie-o e envie-nos o relatório.",
+        "notice.shaders.being_made": "O jogo não travou: ainda está preparando os shaders.",
+        "notice.shaders.what_to_do": "Ele continua sozinho. “Só compilar”, no launcher, os prepara antes de jogar.",
         "notice.disk.free_some": "Libere espaço em {0} e reinicie o jogo: até lá ele engasga a cada início.",
         "notice.budget.low": "Faltam objetos e texturas: o limite de streaming está baixo demais ({0} MB).",
         "notice.budget.menu": "Ponha {0} > {1} > {2} em {3} e reinicie o jogo.",

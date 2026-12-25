@@ -1208,6 +1208,7 @@ static FUNCTIONS: Table<24> = {
 mod admission;
 mod blobs;
 mod compiler_guard;
+mod entry;
 pub(crate) use blobs::BlobScope;
 pub(crate) mod first_bind;
 mod guard;
@@ -1237,6 +1238,7 @@ pub(crate) mod samplers;
 pub mod tags;
 mod vignette;
 mod vkd3d;
+mod worked;
 
 /// The pipeline makings' part of the report when the host device is
 /// removed (`library::removal_note`).

@@ -195,6 +195,8 @@ pub fn run(
     let _pad_release = PadReleaseGuard;
     // Which processors title threads run on, before anything starts one.
     leonida_hle::modules::placement::start();
+    // Before the title makes its window.
+    leonida_gpu::no_ghost();
     // Where the window was last, before the settings: the output size left to us is that of the display it opens on.
     leonida_gpu::windowplace::remember_in(leonida_hle::runtime::title().window_file());
     // The settings file before the hooks that read it.
@@ -243,6 +245,7 @@ pub fn run(
     crate::hooks::render_phases_create(&hash, image.base());
     crate::hooks::reflex(&hash, image.base());
     crate::join_wake::install(&hash, image.base());
+    crate::job_look::install(&hash, image.base());
     crate::hooks::global_tables(&hash, image.base());
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());

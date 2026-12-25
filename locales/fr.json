@@ -503,6 +503,8 @@
         "menu.value.default": "défaut",
         "notice.card.stopped": "La carte graphique ne répond plus : l’image est figée.",
         "notice.card.what_to_do": "Si elle ne revient pas, le jeu se ferme tout seul : relance-le et envoie-nous le rapport.",
+        "notice.shaders.being_made": "Le jeu n’est pas bloqué : il prépare encore des shaders.",
+        "notice.shaders.what_to_do": "Il va reprendre tout seul. « Compiler sans jouer », dans le launcher, les prépare avant.",
         "notice.disk.free_some": "Libère de la place sur {0} et relance le jeu : sinon il saccade à chaque démarrage.",
         "notice.budget.low": "Il manque des objets et des textures : le budget de streaming est trop bas ({0} Mo).",
         "notice.budget.menu": "Mets {0} > {1} > {2} sur {3}, puis relance le jeu.",
