@@ -1,7 +1,8 @@
 //! Presented frames written to PNG files, to see what reaches the screen:
 //! with `LEONIDA_CAPTURE=<folder>`, every frame whose number is a power of
 //! two (the frames the log reports) is saved as `frame-<n>.png`, at half
-//! size. The target dumps, the operations, cells and bytes are in builds
+//! size: every other pixel of every other row, so thin lines and grain look
+//! rougher than on the screen. `LEONIDA_CAPTURE_FULL=1` saves every pixel. The target dumps, the operations, cells and bytes are in builds
 //! with diagnostics only: for the frames `LEONIDA_CAPTURE_FRAMES` lists with
 //! `LEONIDA_DUMP_TARGETS` on, and for a frame asked for on demand
 //! ([`key`], F7; or a file named `now` in the folder).
@@ -53,6 +54,23 @@ fn parse_capture_frames(value: Option<&str>) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::parse_capture_frames;
+
+    #[test]
+    fn a_capture_keeps_every_other_pixel_or_all_of_them() {
+        use super::png_rows;
+        // Five by three, BGRA, rows 24 bytes apart: red says the column, green the row.
+        let mut rows = vec![0u8; 24 * 3];
+        for (y, row) in rows.chunks_exact_mut(24).enumerate() {
+            for (x, p) in row.chunks_exact_mut(4).take(5).enumerate() {
+                p.copy_from_slice(&[9, y as u8, x as u8, 255]);
+            }
+        }
+        assert_eq!(png_rows(5, 3, 24, true, &rows, 2), (2, 1, vec![0, 0, 0, 9, 2, 0, 9]));
+        let (w, h, all) = png_rows(5, 3, 24, true, &rows, 1);
+        assert_eq!((w, h, all.len()), (5, 3, 16 * 3));
+        assert_eq!(all[32..], [0, 0, 2, 9, 1, 2, 9, 2, 2, 9, 3, 2, 9, 4, 2, 9]);
+        assert_eq!(png_rows(5, 3, 24, false, &rows, 1).2[1..4], [9, 0, 0], "RGBA as it stands");
+    }
 
     #[test]
     fn parse_capture_frames_reads_a_padded_number_and_defaults_to_1() {
@@ -292,20 +310,22 @@ pub(crate) fn save(n: u64, width: u32, height: u32, pitch: usize, bgra: bool, ro
     save_as(&format!("frame-{n}"), width, height, pitch, bgra, rows);
 }
 
-/// Saves 8-bit RGBA or BGRA rows as `<name>.png`, at half size. The rows
-/// are taken here; the picture is compressed and written by a thread of
-/// its own (on the submitting thread that was 18% of its time with every
-/// 8th frame saved: a run's profile).
-fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
-    let Some(folder) = folder() else { return };
-    let (w, h) = ((width / 2).max(1), (height / 2).max(1));
-    // Filter byte 0 per row, then RGB of every other pixel of every other row.
+/// Whether captures keep every pixel (`LEONIDA_CAPTURE_FULL`).
+fn whole() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| leonida_core::switch::on("LEONIDA_CAPTURE_FULL"))
+}
+
+/// Every `step`th pixel of every `step`th row of 8-bit RGBA or BGRA rows, `pitch` bytes apart, as a PNG's rows: a
+/// filter byte 0, then RGB. Its width and height come first.
+fn png_rows(width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8], step: u32) -> (u32, u32, Vec<u8>) {
+    let (w, h, step) = ((width / step).max(1), (height / step).max(1), step as usize);
     let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
     for y in 0..h as usize {
         raw.push(0);
-        let row = &rows[(2 * y).min(height as usize - 1) * pitch..];
+        let row = &rows[(step * y).min(height as usize - 1) * pitch..];
         for x in 0..w as usize {
-            let p = &row[(2 * x).min(width as usize - 1) * 4..][..3];
+            let p = &row[(step * x).min(width as usize - 1) * 4..][..3];
             if bgra {
                 raw.extend([p[2], p[1], p[0]]);
             } else {
@@ -313,6 +333,16 @@ fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: 
             }
         }
     }
+    (w, h, raw)
+}
+
+/// Saves 8-bit RGBA or BGRA rows as `<name>.png`, at half size unless [`whole`]. The rows
+/// are taken here; the picture is compressed and written by a thread of
+/// its own (on the submitting thread that was 18% of its time with every
+/// 8th frame saved: a run's profile).
+fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
+    let Some(folder) = folder() else { return };
+    let (w, h, raw) = png_rows(width, height, pitch, bgra, rows, if whole() { 1 } else { 2 });
     let path = folder.join(format!("{name}.png"));
     let write = move || {
         let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
