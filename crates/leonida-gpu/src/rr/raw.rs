@@ -61,8 +61,8 @@ use turns::{Answers, Now, Turns};
 
 /// The title's side of it (`apps/leonida` `raw_reflections.rs`), for a build it is known of.
 pub struct Title {
-    /// At the title's frame reset, before it sets anything up: its reflections on the full grid from
-    /// here on, or as the title has them. Why not, where it cannot.
+    /// Before the title sets anything up, at its start or at a frame reset: its reflections on the full
+    /// grid from here on, or as the title has them. Why not, where it cannot.
     pub grid: fn(bool) -> Result<(), &'static str>,
     /// As its render thread begins a frame: the frame's reflections go raw, or as the title has them.
     /// Called at every frame that is raw and at the first that is not.
@@ -89,11 +89,13 @@ static BARRED: Mutex<Option<&'static str>> = Mutex::new(None);
 struct State {
     turns: Turns,
     answers: Answers,
+    /// Frames begun since the title's first upscale, up to [`turns::SETTLED`].
+    shown: u32,
     /// When the title was last asked for a reset it has not made.
     asked_at: Option<std::time::Instant>,
 }
 
-static STATE: Mutex<State> = Mutex::new(State { turns: Turns::TITLES, answers: Answers::NONE, asked_at: None });
+static STATE: Mutex<State> = Mutex::new(State { turns: Turns::TITLES, answers: Answers::NONE, shown: 0, asked_at: None });
 
 fn state() -> std::sync::MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
@@ -135,7 +137,7 @@ fn bar(why: &'static str) {
     }
 }
 
-fn now(answers: &Answers) -> Now {
+fn now(state: &State) -> Now {
     let barred = *BARRED.lock().unwrap_or_else(|e| e.into_inner());
     let title = match TITLE.get() {
         Some(Ok(_)) => None,
@@ -152,7 +154,8 @@ fn now(answers: &Answers) -> Now {
         barred: barred.or(title).or(passes.and_then(Result::err)).or(many),
         cleaned: super::wanted() && crate::dlss::upscaler() == crate::dlss::DLSS,
         made: BUDGET_MADE.load(Relaxed) && passes.is_some_and(|made| made.is_ok()),
-        settled: answers.settled,
+        settled: state.answers.settled,
+        running: state.shown == turns::SETTLED,
     }
 }
 
@@ -162,7 +165,10 @@ pub(crate) fn frame_begins() {
         return;
     }
     let mut state = state();
-    let now = now(&state.answers);
+    if crate::dlss::last_render_size().is_some() {
+        state.shown = (state.shown + 1).min(turns::SETTLED);
+    }
+    let now = now(&state);
     if Turns::wants(&now) {
         passes::prepare();
     }
@@ -206,13 +212,27 @@ pub(crate) fn frame_begins() {
     }
 }
 
+/// Before the title runs, its settings loaded and its side told ([`provide`]): asked for from the start,
+/// they are what its first set-up is for, and no reset is needed on the way.
+pub fn from_the_start() {
+    if armed() {
+        set_up(&mut state());
+    }
+}
+
 /// The title's frame reset begins: what it sets up from here on.
 pub(crate) fn resetting() {
     if !armed() {
         return;
     }
-    let mut state = state();
-    let wanted = Turns::wants(&now(&state.answers));
+    set_up(&mut state());
+    // The render's size may be another from here.
+    textures::release();
+}
+
+/// The title is about to set its reflections up: for every pixel where that is wanted, or as it has them.
+fn set_up(state: &mut State) {
+    let wanted = Turns::wants(&now(state));
     if wanted != state.turns.grid
         && let Some(Ok(title)) = TITLE.get()
     {
@@ -228,9 +248,6 @@ pub(crate) fn resetting() {
             Err(why) => bar(why),
         }
     }
-    drop(state);
-    // The render's size may be another from here.
-    textures::release();
 }
 
 /// Ray reconstruction upscaled a frame (`yes`), or something in its place did.
@@ -872,7 +889,7 @@ pub fn status() -> String {
         return String::new();
     }
     let state = state();
-    match state.turns.why_not(&now(&state.answers)) {
+    match state.turns.why_not(&now(&state)) {
         // (The one program of theirs that a hand-written one stands for: [`program`].)
         None if !leonida_shader::emit::raw_reflections::from_the_start() => {
             "Ray Reconstruction gets the reflections as their rays gave them; surfaces of mixed materials from the next \

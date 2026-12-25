@@ -2,11 +2,11 @@
 //! what it is to do with its ray-traced reflections while they go to Ray Reconstruction as their rays
 //! gave them.
 //!
-//! - **At a frame reset** ([`grid`]): the three switches of the half grid in the title's table of
-//!   lighting levels go off at every level, as Ultra has them, before the title reads them, or have
-//!   what they had again. Back on the half grid the title finds one list of tiles where it needs two:
-//!   the set-up of its reflections goes through `crate::gi_levels::keep_lists_apart` from the first
-//!   time on.
+//! - **Before the title runs, or at a frame reset** ([`grid`]): the three switches of the half grid in
+//!   the title's table of lighting levels go off at every level, as Ultra has them, before the title
+//!   reads them, or have what they had again. Back on the half grid the title finds one list of tiles
+//!   where it needs two: the set-up of its reflections goes through
+//!   `crate::gi_levels::keep_lists_apart` from the first time on.
 //! - **As a frame begins** ([`frame`]): no upscale, no spatial filter, a history that is cut, each a
 //!   global the frame reads; and no hits looked for on the screen, the one choice that is in the
 //!   title's code (three bytes, exchanged in one stroke).
@@ -58,6 +58,8 @@ pub fn install(blake3_hex: &str, base: usize) {
         whole_places = raw_reflections::places_whole().then_some(whole),
         "raw reflections: asked for at the start"
     );
+    // (No reset can be asked of a title that is still starting: its first set-up has the full grid.)
+    leonida_gpu::rr::raw::from_the_start();
 }
 
 /// The image's own, or why it is not one that is known.
@@ -92,8 +94,8 @@ const SWITCHES: usize = (GiLevels::ULTRA + 1) * 3;
 /// What they held before [`grid`] set them.
 static HELD: Mutex<Option<[u32; SWITCHES]>> = Mutex::new(None);
 
-/// At the title's frame reset, before it reads the table: its reflections on every pixel from here on
-/// (`full`), or as they were.
+/// Before the title runs or at its frame reset, before it reads the table: its reflections on every
+/// pixel from here on (`full`), or as they were.
 fn grid(full: bool) -> Result<(), &'static str> {
     let known = KNOWN.get().ok_or("the title's side is not known")?;
     if full {
@@ -101,7 +103,7 @@ fn grid(full: bool) -> Result<(), &'static str> {
         crate::gi_levels::keep_lists_apart(&known.hash, known.base)?;
     }
     // SAFETY: the table is for this exact image (its hash), whose set-up on this thread is about to
-    // read it.
+    // read it, or which does not run yet.
     let switches = unsafe { switches(known.base + known.levels.table) };
     set_switches(&switches, &mut HELD.lock().unwrap_or_else(|e| e.into_inner()), full)?;
     // (Four times the groups for the passes that go by the screen's tiles, as with the full grid of F1.)
