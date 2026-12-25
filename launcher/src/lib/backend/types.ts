@@ -639,6 +639,11 @@ export interface StartCheck {
   missingCount: number
   /** The drive without the room for the preparation this start begins with (bytes). */
   room: { drive: string; free: number; needed: number } | null
+  /**
+   * What Windows lacks to give the game its memory (page_file.rs): RAM and page file together, in bytes. `setting` is a
+   * page file PC SETUP puts right, `restart` one put right that Windows does not use yet, `drive` a drive with no room.
+   */
+  memory: { why: 'setting' | 'restart' | 'drive'; has: number; needed: number; drive: string } | null
   /** The runtime packages' DLLs that are not there: one for each package, under leonida.exe's folder. */
   gone: { package: string; file: string }[]
 }

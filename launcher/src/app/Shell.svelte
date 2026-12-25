@@ -68,6 +68,8 @@
 
   // Pages go to another page through the same function as the tabs.
   provideNavigate(navigate)
+  // svelte-ignore state_referenced_locally
+  stores.goThrough(navigate)
 
   // The very first opening on this PC shows PC SETUP once, as the previous launcher did (`takeFirstSetupVisit`). With
   // the welcome on screen, its Continue does it (PlayPage): nothing opens behind it. Without the welcome (both paths

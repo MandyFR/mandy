@@ -42,6 +42,9 @@ export const SCENARIO_NAMES = [
   'zip-unknown',
   'zip-another',
   'disk-low',
+  'memory-short',
+  'memory-restart',
+  'memory-drive',
   'dll-gone',
   'one-channel',
   'setup-problems',
@@ -350,7 +353,7 @@ const failedStatus = status({
   reportable: true,
 })
 
-const clearStart: StartCheck = { missing: [], missingCount: 0, room: null, gone: [] }
+const clearStart: StartCheck = { missing: [], missingCount: 0, room: null, memory: null, gone: [] }
 
 const refusedCard: Partial<Scenario> = {
   startOnLoad: true,
@@ -570,6 +573,22 @@ export const scenarios: Record<ScenarioName, Scenario> = {
     stats: freshStats,
     statusScript: firstStartScript,
     startCheck: { ...clearStart, room: { drive: 'C:', free: 3.2 * 1024 ** 3, needed: 4.99 * 1024 ** 3 } },
+  }),
+  'memory-short': scenario({
+    startCheck: {
+      ...clearStart,
+      memory: { why: 'setting', has: 35.8 * 1024 ** 3, needed: 39 * 1024 ** 3, drive: 'C:' },
+    },
+    checks: fullChecks,
+  }),
+  'memory-restart': scenario({
+    startCheck: {
+      ...clearStart,
+      memory: { why: 'restart', has: 21.2 * 1024 ** 3, needed: 39 * 1024 ** 3, drive: 'C:' },
+    },
+  }),
+  'memory-drive': scenario({
+    startCheck: { ...clearStart, memory: { why: 'drive', has: 23.4 * 1024 ** 3, needed: 39 * 1024 ** 3, drive: 'D:' } },
   }),
   'dll-gone': scenario({
     hardware: { ...hardware, gpu: 'NVIDIA GeForce RTX 4070' },

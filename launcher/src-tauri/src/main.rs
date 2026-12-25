@@ -14,6 +14,7 @@ mod live_count;
 mod memory;
 mod message;
 mod mods;
+mod page_file;
 mod partial;
 mod pcsetup;
 mod place;

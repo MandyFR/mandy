@@ -67,5 +67,7 @@
   "leonida.exe (Mandy core) is not set. Choose it in Settings → Game & Paths.": "leonida.exe (Mandy-Kern) ist nicht festgelegt. Wählen Sie die Datei unter Einstellungen → Spiel & Ordner aus.",
   "The file DLSS Ray Reconstruction needs on NVIDIA RTX cards (nvngx_dlssd.dll, 48 MB download). The option itself is off by default.": "Die Datei, die DLSS Ray Reconstruction auf NVIDIA-RTX-Karten braucht (nvngx_dlssd.dll, 48 MB Download). Die Option selbst ist standardmäßig aus.",
   "The data folder (saves and settings) is not set. Choose it in Settings → Game & Paths.": "Der Datenordner (Spielstände und Einstellungen) ist nicht festgelegt. Wählen Sie ihn unter Einstellungen → Spiel & Ordner aus.",
-  "The shader cache folder is not set. Choose it in Settings → Game & Paths.": "Der Shader-Cache-Ordner ist nicht festgelegt. Wählen Sie ihn unter Einstellungen → Spiel & Ordner aus."
+  "The shader cache folder is not set. Choose it in Settings → Game & Paths.": "Der Shader-Cache-Ordner ist nicht festgelegt. Wählen Sie ihn unter Einstellungen → Spiel & Ordner aus.",
+  "Limited by drive {drive}: {gb} GB at most with the RAM": "Durch Laufwerk {drive} begrenzt: höchstens {gb} GB mit dem RAM",
+  "Changed: Windows uses it once it is restarted.": "Geändert: Windows nutzt sie nach einem Neustart."
 }

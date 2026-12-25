@@ -16,7 +16,11 @@ use std::{
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
-use crate::{config::Config, process::command};
+use crate::{
+    config::Config,
+    page_file::{self, Short, Why},
+    process::command,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -248,13 +252,13 @@ const MIN_NVIDIA_DRIVER: (u32, u32) = (572, 16);
 // Checks
 // ---------------------------------------------------------------------------
 
-const MEMORY_KEY: &str = r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management";
+pub(crate) const MEMORY_KEY: &str = r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management";
 const GRAPHICS_KEY: &str = r"HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers";
 const GPU_PREFS_KEY: &str = r"HKCU\Software\Microsoft\DirectX\UserGpuPreferences";
 
 /// How the pagefile is set, from the `PagingFiles` value.
 #[derive(Debug, PartialEq)]
-enum Pagefile {
+pub(crate) enum Pagefile {
     None,
     /// System managed (on some drive, or on all of them).
     Managed,
@@ -262,7 +266,7 @@ enum Pagefile {
     Custom(u64),
 }
 
-fn parse_pagefile(data: &str) -> Pagefile {
+pub(crate) fn parse_pagefile(data: &str) -> Pagefile {
     let entries: Vec<&str> = data.split("\\0").map(str::trim).filter(|e| !e.is_empty()).collect();
     if entries.is_empty() {
         return Pagefile::None;
@@ -293,9 +297,9 @@ fn pagefile_wanted_mb(ram_gb: f64) -> u64 {
     (COMMIT_NEEDED_GB * 1024).saturating_sub(ram_mb).max(PAGEFILE_FLOOR_MB)
 }
 
-fn check_pagefile(facts: &Facts) -> Check {
+/// `short` is what PLAY warns of (`page_file.rs`): a setting that is right may not be enough, or not in use yet.
+fn check_pagefile(facts: &Facts, state: Option<Pagefile>, short: Option<&Short>) -> Check {
     let title = "Windows pagefile";
-    let state = reg_value(MEMORY_KEY, "PagingFiles").map(|d| parse_pagefile(&d));
     let wanted_mb = pagefile_wanted_mb(facts.ram_gb);
     let expected = fact("System managed or {gb} GB", [("gb", wanted_mb.div_ceil(1024).to_string())]);
     let measured = match &state {
@@ -304,6 +308,19 @@ fn check_pagefile(facts: &Facts) -> Check {
         Some(Pagefile::None) => Some(fact("Off", [])),
         None => None,
     };
+    match short {
+        Some(Short { why: Why::Restart, .. }) => {
+            return Check::new("pagefile", title, Status::Warn, "Changed: Windows uses it once it is restarted.");
+        }
+        Some(Short { why: Why::Drive, has, needed, drive }) => {
+            let gb = |bytes: &u64| (bytes >> 30).to_string();
+            return Check::new("pagefile", title, Status::Warn, format!("Drive {drive} has too little room for it.")).facts(
+                Some(fact("Limited by drive {drive}: {gb} GB at most with the RAM", [("drive", drive.clone()), ("gb", gb(has))])),
+                fact("{gb} GB", [("gb", gb(needed))]),
+            );
+        }
+        _ => {}
+    }
     let check = match state {
         Some(Pagefile::Managed) => Check::new("pagefile", title, Status::Ok, "System managed: Windows grows it when the game needs more memory."),
         Some(Pagefile::Custom(mb)) if mb >= wanted_mb => {
@@ -646,7 +663,8 @@ pub fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) ->
     let mut checks = vec![check_gpu(&facts)];
     checks.extend(check_driver(&facts));
     checks.extend(check_preset(&facts, console, texture));
-    checks.push(check_pagefile(&facts));
+    let setting = reg_value(MEMORY_KEY, "PagingFiles").map(|data| parse_pagefile(&data));
+    checks.push(check_pagefile(&facts, setting, page_file::short().as_ref()));
     checks.extend(check_nvprofile(&facts, exe, root));
     // As Mandy did: on a PC with more than one GPU the High performance one is set for leonida.exe at once (the
     // per-user preference, no administrator), not left as a point to fix by hand.
@@ -1600,6 +1618,24 @@ mod tests {
         assert_eq!(pagefile_wanted_mb(32.0), 20 * 1024);
         assert_eq!(pagefile_wanted_mb(39.0), 13 * 1024);
         assert_eq!(pagefile_wanted_mb(64.0), 4096);
+    }
+
+    /// The row says what PLAY warns of: a page file put right but not in use yet, and one its drive has no room for.
+    #[test]
+    fn the_page_file_row_agrees_with_play() {
+        let facts = Facts { ram_gb: 16.0, ..Facts::default() };
+        let row = |setting, why: Option<Why>| {
+            let short = why.map(|why| Short::sample(why, "D:"));
+            let check = check_pagefile(&facts, Some(setting), short.as_ref());
+            (check.status, check.measured.map(|fact| fact.text), check.fix.is_some())
+        };
+        assert_eq!(row(Pagefile::Managed, None), (Status::Ok, Some("System managed"), false));
+        assert_eq!(row(Pagefile::Managed, Some(Why::Restart)), (Status::Warn, None, false));
+        let limited = "Limited by drive {drive}: {gb} GB at most with the RAM";
+        assert_eq!(row(Pagefile::Managed, Some(Why::Drive)), (Status::Warn, Some(limited), false));
+        assert_eq!(row(Pagefile::Custom(4096), Some(Why::Setting)), (Status::Bad, Some("Up to {gb} GB"), true));
+        // Enough to play, and less than what keeps a long game at ease.
+        assert_eq!(row(Pagefile::Custom(30 << 10), None), (Status::Bad, Some("Up to {gb} GB"), true));
     }
 
     /// The free space is read on the cache folder the run uses: a LEONIDA_CACHE_DIR typed in Advanced wins.

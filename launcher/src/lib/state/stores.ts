@@ -4,6 +4,7 @@ import type { WindowControls } from '../backend/window'
 import { t } from '../i18n/index.svelte'
 import { runtimeNeeded } from '../settings/rules'
 import { ConsoleStore } from './console.svelte'
+import type { Navigate } from './context'
 import { FgToolsStore } from './fgtools.svelte'
 import { MessageStore } from './message.svelte'
 import { GameFilesStore } from './gamefiles.svelte'
@@ -85,6 +86,8 @@ export interface Stores {
   window: WindowControls
   /** The launcher's version, as the backend gave it at start. */
   version: string
+  /** The shell hands over its navigation, for the notices the stores raise. */
+  goThrough: (navigate: Navigate) => void
   /** The PLAY screen: what the run, the setup, the pipelines and the update say together. */
   readonly screen: PlayScreen
   /** Stops the clocks, the notices' time outs and the motion budget's listeners. */
@@ -107,6 +110,7 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
   const hardware = new Loaded(() => commands.hardwareInfo())
   const stats = new Loaded(() => commands.launcherStats())
   const profileActive = new Flag()
+  let navigate: Navigate = () => {}
 
   const settings: SettingsStore = new SettingsStore({ commands }, boot)
   const config = () => settings.config
@@ -141,6 +145,7 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
     beforeStart: () => settings.flush(),
     startCheck: () => commands.startCheck(config(), prepare.state),
     withdraw: (key) => notices.withdraw(key),
+    openSetup: () => navigate('setup'),
     usesPackage: (id) => runtimeNeeded(id, hardware.current),
     onPlaying: () => playWindow.playing(),
     onEnded: () => {
@@ -252,6 +257,7 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
     profileActive,
     window: backend.window,
     version: boot.appVersion,
+    goThrough: (shell) => (navigate = shell),
     get screen() {
       return playScreen({
         setupDone: !setup.needsSetup,

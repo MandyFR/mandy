@@ -42,3 +42,16 @@ test('PLAY on a game folder with files missing asks first, and starts on "Start 
   await waitFor(() => expect(handle.calls.startProcess).toHaveLength(1))
   expect(screen.queryByText('Game files are missing')).not.toBeInTheDocument()
 })
+
+test('PLAY with too little memory for the game offers PC Setup, and goes there', async () => {
+  const user = userEvent.setup()
+  const handle = testBackend({ scenario: 'memory-short' })
+  render(App, { backend: handle.backend, motionEnv: env })
+  await screen.findByRole('tablist')
+  await user.click(play())
+  await screen.findByText('Windows may run out of memory')
+  await user.click(screen.getByRole('button', { name: 'Open PC Setup' }))
+  expect(screen.getByRole('tab', { name: /^PC Setup/ })).toHaveAttribute('aria-selected', 'true')
+  expect(screen.queryByText('Windows may run out of memory')).not.toBeInTheDocument()
+  expect(handle.calls.startProcess ?? []).toEqual([])
+})

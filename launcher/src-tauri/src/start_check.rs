@@ -8,7 +8,7 @@ use std::{
 
 use serde::Serialize;
 
-use crate::{config::Config, diagnostics, process, runtimes, selfinstall, settings, stats::PrepareState};
+use crate::{config::Config, diagnostics, page_file, process, runtimes, selfinstall, settings, stats::PrepareState};
 
 /// How many missing files are named; the rest is counted.
 const NAMED: usize = 3;
@@ -27,6 +27,8 @@ pub struct StartCheck {
     missing_count: usize,
     /// The drive that has not the room for the preparation this start begins with.
     room: Option<Room>,
+    /// What Windows lacks to give the game its memory.
+    memory: Option<page_file::Short>,
     /// The runtime packages' DLLs that went, often to an antivirus' quarantine: what needs them stays off in the game.
     gone: Vec<runtimes::Gone>,
 }
@@ -47,6 +49,7 @@ pub fn check(config: &Config, state: PrepareState) -> StartCheck {
         missing_count: missing.len(),
         missing: missing.into_iter().take(NAMED).collect(),
         room: short_of_room(&needs(config, state), selfinstall::free_bytes, size),
+        memory: page_file::short(),
         gone: process::runtime_dir(&config.paths.leonida_exe)
             .map(|root| runtimes::gone(&root, &config.paths.game_dir))
             .unwrap_or_default(),
@@ -148,7 +151,8 @@ mod tests {
         let mut config = Config::default();
         config.paths.game_dir = game_dir.to_owned();
         config.launch.advanced = advanced.to_owned();
-        check(&config, PrepareState::Prepared)
+        // (The memory of the PC the tests run on is not theirs to say.)
+        StartCheck { memory: None, ..check(&config, PrepareState::Prepared) }
     }
 
     const GB: u64 = 1 << 30;

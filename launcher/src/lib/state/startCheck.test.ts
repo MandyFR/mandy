@@ -3,7 +3,7 @@ import type { StartCheck } from '../backend/types'
 import { i18n } from '../i18n/index.svelte'
 import { goneNotice, startQuestions } from './startCheck'
 
-const CLEAR: StartCheck = { missing: [], missingCount: 0, room: null, gone: [] }
+const CLEAR: StartCheck = { missing: [], missingCount: 0, room: null, memory: null, gone: [] }
 
 afterEach(() => i18n.setLang('en'))
 
@@ -35,8 +35,32 @@ test('a drive without the room is told with what is free and what it takes', () 
   i18n.setLang('fr')
   expect(startQuestions({ ...CLEAR, room })[0]?.body).toMatch(/^Il reste 3,2 GiB sur le disque D:, /)
   // The files first: without them the room does not matter.
-  const both = startQuestions({ missing: ['audio.rpf'], missingCount: 1, room, gone: [] })
+  const both = startQuestions({ ...CLEAR, missing: ['audio.rpf'], missingCount: 1, room })
   expect(both.map((q) => q.title)).toEqual(['Il manque des fichiers du jeu', 'Pas assez de place pour les shaders'])
+})
+
+test('a memory too small is told with what the game needs, and with its own remedy', () => {
+  const GB = 1024 ** 3
+  const memory = { why: 'setting', has: 35.8 * GB, needed: 39 * GB, drive: 'D:' } as const
+  const [question] = startQuestions({ ...CLEAR, memory })
+  expect(question?.title).toBe('Windows may run out of memory')
+  expect(question?.body).toMatch(
+    / about 39 GB of memory and pagefile together, and this PC has 35: .* PC Setup enlarges/,
+  )
+  expect(question?.setup).toBe(true)
+  // The shaders alone take little of it.
+  expect(startQuestions({ ...CLEAR, memory }, 'shaders')).toEqual([])
+
+  const [restart] = startQuestions({ ...CLEAR, memory: { ...memory, why: 'restart' } })
+  expect(restart?.body).toMatch(/^Restart Windows first: .* 35 GB with the memory/)
+  const [drive] = startQuestions({ ...CLEAR, memory: { ...memory, why: 'drive' } })
+  expect(drive?.body).toContain('drive D: leaves Windows 35.')
+  expect([restart?.setup, drive?.setup]).toEqual([undefined, undefined])
+  // Another remedy, or another size, is another question.
+  const smaller = startQuestions({ ...CLEAR, memory: { ...memory, has: 21 * GB } })[0]
+  expect(new Set([question, restart, drive, smaller].map((q) => q?.about)).size).toBe(4)
+  i18n.setLang('fr')
+  expect(startQuestions({ ...CLEAR, memory })[0]?.body).toContain('Configuration PC agrandit le fichier d’échange')
 })
 
 test('the files that went are named with their folder, three at most', () => {

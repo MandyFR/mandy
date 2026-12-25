@@ -5,7 +5,7 @@ import { t } from '../i18n/index.svelte'
 import type { Notify, StoreNotice } from './notify'
 import { parseShadersEnd, type ShadersEnd } from './progress'
 import { reduceRun, type RunEvent, type RunState } from './run'
-import { goneNotice, startQuestions, unmadeWhy, type StartQuestion } from './startCheck'
+import { acceptedForGood, acceptForGood, goneNotice, startQuestions, unmadeWhy, type StartQuestion } from './startCheck'
 import { messageOf } from '../util'
 
 export interface RunDeps {
@@ -27,6 +27,8 @@ export interface RunDeps {
   beforeStart: () => Promise<void>
   /** What to ask the player before a start; a check that fails holds no start back. */
   startCheck?: () => Promise<StartCheck>
+  /** Goes to PC SETUP, for a question whose remedy is there. */
+  openSetup?: () => void
   /** Whether this card uses the runtime package with this id. */
   usesPackage?: (id: string) => boolean
   /** Takes the notice with this key away. */
@@ -203,18 +205,24 @@ export class RunStore {
     this.#deps.notify(goneNotice(files, folder))
   }
 
-  /** Asks it in a notice: its button starts all the same. */
+  /** Asks it in a notice: its last button starts all the same. */
   #ask(question: StartQuestion, kind: 'play' | 'shaders'): void {
     const go = (): void => {
       this.#accepted.push(question.about)
+      if (question.forGood) acceptForGood(question.about)
       void (kind === 'play' ? this.play() : this.prepare())
     }
+    const toSetup = (): void => {
+      this.#deps.withdraw?.(QUESTION)
+      this.#deps.openSetup?.()
+    }
+    const remedy = question.setup ? [{ label: t('start.open_setup', { page: t('nav.setup') }), onclick: toSetup }] : []
     this.#deps.notify({
       tone: 'warn',
       title: question.title,
       body: question.body,
       key: QUESTION,
-      actions: [{ label: t('start.anyway'), onclick: go }],
+      actions: [...remedy, { label: t('start.anyway'), onclick: go }],
     })
   }
 
@@ -257,7 +265,9 @@ export class RunStore {
       }
       if (check) {
         // The first question the player did not answer yet.
-        const question = startQuestions(check).find(({ about }) => !this.#accepted.includes(about))
+        const question = startQuestions(check, kind).find(
+          ({ about, forGood }) => !this.#accepted.includes(about) && !(forGood && acceptedForGood(about)),
+        )
         if (question) {
           this.#dispatch({ type: 'start-held' })
           this.#ask(question, kind)
