@@ -3426,6 +3426,9 @@ fn vertices_fit(first: u32, count: u32, stride: u64, size: u64) -> bool {
     }
 }
 
+/// The render targets a list sets at once at most (D3D12's own limit).
+pub(crate) const TARGETS_MOST: usize = 8;
+
 fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
     let slot = slot as usize;
     if roots.len() <= slot {
@@ -3996,7 +3999,35 @@ impl State {
         if crate::host::host().is_none() {
             return;
         }
-        let unchanged = self.targets_unchanged(list, handles, depth);
+        let mut few = [None; TARGETS_MOST];
+        let more: Vec<Option<crate::descriptor::RtvRecord>>;
+        let views = match few.get_mut(..handles.len()) {
+            Some(few) => {
+                few.iter_mut().zip(handles).for_each(|(view, &h)| *view = crate::descriptor::rtv_record(h));
+                &*few
+            }
+            None => {
+                more = handles.iter().map(|&h| crate::descriptor::rtv_record(h)).collect();
+                &more
+            }
+        };
+        self.set_viewed_targets(list, handles, views, depth, crate::descriptor::dsv_record(depth));
+    }
+
+    /// [`State::set_targets`] of handles whose views were read before: `views`
+    /// has the view at each handle, `depth_view` the one at `depth`.
+    pub(crate) fn set_viewed_targets(
+        &mut self,
+        list: &HostList,
+        handles: &[u64],
+        views: &[Option<crate::descriptor::RtvRecord>],
+        depth: u64,
+        depth_view: Option<crate::descriptor::RtvRecord>,
+    ) {
+        if crate::host::host().is_none() {
+            return;
+        }
+        let unchanged = self.targets_unchanged(list, views, depth_view.as_ref());
         self.target_handles.clear();
         self.target_handles.extend_from_slice(handles);
         self.depth_handle = depth;
@@ -4019,16 +4050,16 @@ impl State {
         }
         self.targets_set = true;
         self.target_views.clear();
-        for &h in handles {
-            match crate::descriptor::rtv_record(h) {
-                Some(record) => self.target_views.push(record),
+        for (h, view) in handles.iter().zip(views) {
+            match view {
+                Some(record) => self.target_views.push(*record),
                 None => once!(
                     handle = format_args!("{h:#x}"),
                     "render target: no recorded view"
                 ),
             }
         }
-        self.depth_view = crate::descriptor::dsv_record(depth);
+        self.depth_view = depth_view;
         if self.depth_view.is_some_and(|record| crate::resource::depth_and_unordered(record.resource)) {
             crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
         }
@@ -4041,21 +4072,22 @@ impl State {
     /// state keeps of the targets stands (the handles too: the views they
     /// name are the same). Not with DLSS Ray Reconstruction's watch of the
     /// G-buffer, which sees every set.
-    fn targets_unchanged(&mut self, list: &HostList, handles: &[u64], depth: u64) -> bool {
-        const MOST: usize = 8;
-        if !omdedup::on() || !self.targets_set || handles.len() > MOST || crate::rr::gbuffer::watching() {
+    fn targets_unchanged(
+        &mut self,
+        list: &HostList,
+        named: &[Option<crate::descriptor::RtvRecord>],
+        depth_view: Option<&crate::descriptor::RtvRecord>,
+    ) -> bool {
+        if !omdedup::on() || !self.targets_set || named.len() > TARGETS_MOST || crate::rr::gbuffer::watching() {
             return false;
         }
-        let mut views = [None; MOST];
+        let mut views = [None; TARGETS_MOST];
         let mut n = 0;
-        for &h in handles {
-            if let Some(record) = crate::descriptor::rtv_record(h) {
-                views[n] = Some(record);
-                n += 1;
-            }
+        for view in named.iter().filter(|view| view.is_some()) {
+            views[n] = *view;
+            n += 1;
         }
         let views = &views[..n];
-        let depth_view = crate::descriptor::dsv_record(depth);
         let host_of = |record: &crate::descriptor::RtvRecord| {
             crate::resource::host_resource(record.resource).map_or(0, |t| t.as_raw() as usize)
         };
@@ -4066,9 +4098,9 @@ impl State {
             &self.target_views,
             self.depth_view.as_ref(),
             views,
-            depth_view.as_ref(),
+            depth_view,
             views.iter().map(|v| v.as_ref().map_or(0, host_of)),
-            depth_view.as_ref().map_or(0, host_of),
+            depth_view.map_or(0, host_of),
         )
     }
 
