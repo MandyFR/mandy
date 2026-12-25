@@ -22,6 +22,7 @@ mod playtime;
 mod process;
 mod replace;
 mod report;
+mod report_log;
 mod runtimes;
 mod scrub;
 mod selfinstall;
