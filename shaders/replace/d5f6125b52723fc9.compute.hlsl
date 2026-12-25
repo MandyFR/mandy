@@ -73,6 +73,11 @@
 
 // Two-query facing walk: Adapted from another port (GPL-3.0-or-later; docs/credits.md).
 #include "view_heap_layout.hlsli"
+// The atomics of the title's typed buffers, typed ones on an Intel card.
+#ifndef LEONIDA_RAW_ATOMICS
+#define LEONIDA_RAW_ATOMICS 1
+#endif
+#include "heap_atomics.hlsli"
 
 #include "facing_walk.hlsli"
 
@@ -5264,7 +5269,7 @@ void comp_main()
             uint _17365 = asuint(asfloat(view_shifts.Load<uint>((min((min(_17357, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
             uint _17366 = _17352 + _17365;
             uint _17374;
-            heap_RWByteAddressBuffer(min(_17357, NULL_SLOT)).InterlockedAdd((min(((_17366 < _17365) ? _17352 : _17366), 2147483584u) >> 2u) * 4 + 0, _17317, _17374);
+            HEAP_ATOMICS(heap_RWByteAddressBuffer, min(_17357, NULL_SLOT)).InterlockedAdd((min(((_17366 < _17365) ? _17352 : _17366), 2147483584u) >> 2u) * 4 + 0, _17317, _17374);
             _17375 = _17317;
         }
         _17284 = _17285 ? (1u ^ (_17285 ? uint(_17285 && _17310) : _17375)) : _17375;

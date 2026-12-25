@@ -221,6 +221,9 @@ static READ_IDENTITY: OnceLock<[u8; 32]> = OnceLock::new();
 /// The same of its builds without a switch that is off ([`title_identity`]), taken with it.
 static TITLE_IDENTITY: OnceLock<[u8; 32]> = OnceLock::new();
 
+/// The same of the builds an Intel card takes ([`RAW_ATOMICS`]), whatever the card: the folder is read before there is one.
+static TYPED_IDENTITY: OnceLock<[u8; 32]> = OnceLock::new();
+
 /// What identifies the replacements this run uses, for the first start's id
 /// (`pipeline::precompile::replacements`, which the first start's naming
 /// takes): whether there are none (`LEONIDA_SHADER_REPLACE` unset or `0`, the
@@ -243,8 +246,11 @@ pub(crate) fn identity() -> [u8; 32] {
             // Which build of the guarded sources is taken: the pipelines made from the other are not these.
             hash.update(&[u8::from(committed_guard())]);
             // The builds without a switch only where it is off: a change of one makes no other card go over its list.
-            if TITLE_FORMS.iter().any(|(switch, _)| !steady(switch)) {
+            if TITLE_FORMS.iter().any(|(switch, _)| *switch != RAW_ATOMICS && !steady(switch)) {
                 hash.update(TITLE_IDENTITY.get().map_or(&[0u8; 32][..], |id| &id[..]));
+            }
+            if !steady(RAW_ATOMICS) {
+                hash.update(TYPED_IDENTITY.get().map_or(&[0u8; 32][..], |id| &id[..]));
             }
         }
     }
@@ -301,12 +307,21 @@ fn identity_of(dir: &Path, subs: &[&str]) -> [u8; 32] {
         for name in names {
             part(name.as_encoded_bytes());
             match std::fs::read(at.join(&name)) {
+                Ok(bytes) if name == MADE_LIST => part(&without_typed(&bytes)),
                 Ok(bytes) => part(&bytes),
                 Err(e) => part(format!("unreadable: {:?}", e.kind()).as_bytes()),
             }
         }
     }
     *hash.finalize().as_bytes()
+}
+
+/// The list of what the build made ([`MADE_LIST`]) as every card's identity takes it: without the builds that are an
+/// Intel card's alone ([`RAW_ATOMICS`]), for which no other card is to go over its pipelines again.
+fn without_typed(list: &[u8]) -> Vec<u8> {
+    let folder = TITLE_FORMS.iter().find(|(switch, _)| *switch == RAW_ATOMICS).map_or("", |(_, folder)| folder);
+    let theirs = |line: &&[u8]| line.strip_prefix(folder.as_bytes()).is_some_and(|rest| rest.starts_with(b"/"));
+    list.split_inclusive(|&b| b == b'\n').filter(|line| !theirs(line)).collect::<Vec<_>>().concat()
 }
 
 /// The programs whose replacement in use picks structures from the view heap, by hash.
@@ -791,8 +806,12 @@ fn pick_guard_variant_for(file: &File, guard: bool) -> &File {
 }
 
 /// Whether what `switch` names (one of [`TITLE_FORMS`]) is in the replacements that have it: on unless its variable is
-/// `0`, `off`, `false` or `no`.
+/// `0`, `off`, `false` or `no`; [`RAW_ATOMICS`], on every host but one whose translations have typed atomics too
+/// (`LEONIDA_TABLE_ATOMICS`: an Intel card under Windows).
 fn steady(switch: &str) -> bool {
+    if switch == RAW_ATOMICS {
+        return !leonida_shader::emit::amd::TABLE_ATOMICS.on();
+    }
     steady_from(std::env::var(switch).ok().as_deref())
 }
 
@@ -864,7 +883,8 @@ pub fn open() -> Result<(), String> {
             tracing::info!(folder = %dir.display(), "shader replacements: the folder taken");
             // Before the files load: an edit while reading changes this, so it fails closed.
             let _ = READ_IDENTITY.set(folder_identity(&dir));
-            let _ = TITLE_IDENTITY.set(title_identity(&dir, steady));
+            let _ = TITLE_IDENTITY.set(title_identity(&dir, |switch| switch == RAW_ATOMICS || steady(switch)));
+            let _ = TYPED_IDENTITY.set(title_identity(&dir, |switch| switch != RAW_ATOMICS));
             // The raw versions of the shadows' programs, only where they may be used.
             if crate::raw_shadows::mode() != crate::raw_shadows::Mode::Off {
                 let _ = RAW.set(read_raw(&Made::of(&dir), &dir.join("raw")));
@@ -2851,8 +2871,8 @@ mod tests {
             let name = path.file_name().unwrap().to_str().unwrap().to_owned();
             let text = std::fs::read_to_string(&path).unwrap();
             let lines: Vec<&str> = text.lines().map(str::trim_end).collect();
-            let switches: Vec<&str> =
-                lines.iter().filter_map(|l| l.strip_prefix("#ifndef ")).filter(|s| s.starts_with("LEONIDA_STEADY_")).collect();
+            let known = |s: &&str| s.starts_with("LEONIDA_STEADY_") || *s == super::RAW_ATOMICS;
+            let switches: Vec<&str> = lines.iter().filter_map(|l| l.strip_prefix("#ifndef ")).filter(known).collect();
             let [switch] = switches[..] else {
                 assert!(switches.is_empty(), "{name}: {switches:?}");
                 continue;
@@ -2884,7 +2904,42 @@ mod tests {
         found.sort();
         let named = |switch: &str| found.iter().filter(|(s, _)| s == switch).map(|(_, n)| &n[..16]).collect::<Vec<_>>();
         assert_eq!(named("LEONIDA_STEADY_AMBIENT"), ["2fc5d11ece80c884", "34fb51b8a0312e82"]);
+        assert_eq!(named(super::RAW_ATOMICS).len(), 28);
         assert!(super::TITLE_FORMS.iter().all(|(switch, _)| !named(switch).is_empty()));
+    }
+
+    /// No replacement takes an atomic of the view heap's from a raw view alone, which an Intel card loses where the title's
+    /// view is typed: it goes through `HEAP_ATOMICS`. Three programs' buffers are raw ones in the title (`PSV0`), and
+    /// the counts of `rt_counts` are our own root view's.
+    #[test]
+    fn the_atomics_of_the_view_heap_have_a_typed_build() {
+        const RAW_IN_THE_TITLE: [&str; 3] = ["1aa247ed3653b616", "d3c330847c597f3c", "ecbdc68c0c21db6f"];
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        let mut sites = 0;
+        for path in std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()) {
+            let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+            if !name.ends_with(".hlsl") || RAW_IN_THE_TITLE.contains(&&name[..16]) {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            for line in text.lines().filter(|l| l.contains(".Interlocked")) {
+                let on = line.split(".Interlocked").next().unwrap().trim_start();
+                let kept = || text.contains(&format!("HEAP_ATOMICS_VIEW {on} = HEAP_ATOMICS("));
+                assert!(on == "rt_counts" || on.starts_with("HEAP_ATOMICS(") || kept(), "{name}: {line}");
+                sites += usize::from(on != "rt_counts");
+            }
+        }
+        assert_eq!(sites, 58);
+    }
+
+    /// The list of the files made counts for every card without those of an Intel card's own builds.
+    #[test]
+    fn the_typed_builds_are_no_other_cards_concern() {
+        let list = "0.compute.dxil\ntitle-ambient/0.compute.dxil\n";
+        let with = "0.compute.dxil\ntitle-ambient/0.compute.dxil\ntyped-atomics/0.compute.dxil\ntyped-atomics/heap-2097152/0.compute.dxil\n";
+        assert_eq!(super::without_typed(with.as_bytes()), list.as_bytes());
+        assert_eq!(super::without_typed(list.as_bytes()), list.as_bytes());
+        assert_eq!(super::without_typed(b"typed-atomics-of-another\n"), b"typed-atomics-of-another\n");
     }
 
     #[test]

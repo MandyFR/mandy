@@ -119,6 +119,11 @@
 //   the same in every lane once that descriptor is.
 
 #include "view_heap_layout.hlsli"
+// The atomics of the title's typed buffers, typed ones on an Intel card.
+#ifndef LEONIDA_RAW_ATOMICS
+#define LEONIDA_RAW_ATOMICS 1
+#endif
+#include "heap_atomics.hlsli"
 
 static uint _31330;
 
@@ -11956,7 +11961,7 @@ void comp_main()
                     uint _29492;
                     uint tl_171_352 = _50.Load<uint>(((_171 + 352u) >> 5u) << 2u);
                     uint s_171_352 = min(tl_171_352, NULL_SLOT);
-                    RWByteAddressBuffer h_uav_raw_171_352 = heap_uav_raw(s_171_352);
+                    HEAP_ATOMICS_VIEW h_uav_raw_171_352 = HEAP_ATOMICS(heap_uav_raw, s_171_352);
                     uint sh_171_352 = view_shifts.Load<uint>(s_171_352 << 2u);
                     h_uav_raw_171_352.InterlockedAdd(shifted_by(sh_171_352, (min((first_bin * 4u), 2147483584u) >> 2u) * 4 + 0), countbits(matching_lanes), _29492);
                 }
@@ -11981,7 +11986,7 @@ void comp_main()
                     uint _29542;
                     uint tl_171_480 = _50.Load<uint>(((_171 + 480u) >> 5u) << 2u);
                     uint s_171_480 = min(tl_171_480, NULL_SLOT);
-                    RWByteAddressBuffer h_uav_raw_171_480 = heap_uav_raw(s_171_480);
+                    HEAP_ATOMICS_VIEW h_uav_raw_171_480 = HEAP_ATOMICS(heap_uav_raw, s_171_480);
                     uint sh_171_480 = view_shifts.Load<uint>(s_171_480 << 2u);
                     h_uav_raw_171_480.InterlockedAdd(shifted_by(sh_171_480, (min((first_bin * 4u), 2147483584u) >> 2u) * 4 + 0), countbits(matching_lanes), _29542);
                 }
