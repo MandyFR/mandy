@@ -387,7 +387,7 @@ fn the_card_s_memory_is_taken_while_they_are_raw_alone() {
     // Every state there is but the one that is raw.
     for bits in 0..32u32 {
         let on = |bit: u32| bits >> bit & 1 != 0;
-        let now = Now { asked: on(0), barred: None, cleaned: on(1), made: on(2), settled: on(3) };
+        let now = Now { asked: on(0), barred: None, cleaned: on(1), made: on(2), settled: on(3), running: true };
         let mut turns = Turns { grid: on(4), live: true };
         turns.frame(&now);
         assert_eq!(turns.live, bits == 31, "{now:?}");
@@ -405,6 +405,7 @@ fn the_card_s_memory_is_taken_while_they_are_raw_alone() {
     }
     // The run's own: nobody asked for them here.
     assert!(!armed() && !live() && kinds.iter().all(|&which| textures::take(which, sizes[2]).is_none()));
+    from_the_start();
     frame_begins();
     resetting();
     assert_eq!((textures::bytes(), armed(), live()), (0, false, false));
