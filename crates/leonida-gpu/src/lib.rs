@@ -198,6 +198,7 @@ mod memory;
 mod shadow;
 mod viewguard;
 mod safecopy;
+mod nobuffer;
 mod staging;
 #[cfg(feature = "diagnostics")]
 mod nullviews;
