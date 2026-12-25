@@ -3,7 +3,7 @@
 //! fields. (Immediate samplers in shader code come decoded with the
 //! translation.)
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -105,26 +105,123 @@ static ASKED_BIAS: AtomicU32 = AtomicU32::new(SOFT);
 const SOFT: u32 = 1;
 
 /// The `texture_sharpness` option: 0 the title's bias for its upscaler left out, 1 softened, 2 whole. Given as
-/// the settings are loaded, ahead of the title's first sampler, which reads it once; the variable goes ahead of it.
+/// the settings are loaded, ahead of the title's first sampler, and as F1 changes it; the variable goes ahead of it.
 pub fn ask_texture_sharpness(mode: u32) {
-    ASKED_BIAS.store(mode, Relaxed);
+    if ASKED_BIAS.swap(mode, Relaxed) != mode {
+        changed();
+    }
+}
+
+/// An option as the samplers are made with it: what was read, kept until it is asked for another.
+struct Kept(AtomicU32);
+
+impl Kept {
+    const NOT_READ: u32 = u32::MAX;
+
+    const fn new() -> Self {
+        Self(AtomicU32::new(Self::NOT_READ))
+    }
+
+    /// What is kept, or what `read` gives now.
+    fn or_read(&self, read: impl FnOnce() -> u32) -> u32 {
+        match self.0.load(Relaxed) {
+            Self::NOT_READ => {
+                let now = read();
+                self.0.store(now, Relaxed);
+                now
+            }
+            kept => kept,
+        }
+    }
+}
+
+/// What the title's samplers are made with now: the option of its bias for its upscaler, and that of 16 to 1.
+static BIAS: Kept = Kept::new();
+static ANISO: Kept = Kept::new();
+
+// The options changed in play.
+//
+// The title makes its samplers as it starts, and again with another render size: a hundred or so, each with a place in
+// the one heap its shaders read. Their descriptions stay beside those places (`crate::descriptor`), so they can all be
+// made again as the options are now, in place, and no shader, no pipeline and no root signature knows. A place is not
+// written while a list on the card may read it: the thread that hands the title's lists over waits for those before it
+// ([`before_lists`]), a frame or two, once. The samplers written in the shaders are no part of it, then or at a start.
+// Made again in place after two GPL-3.0-or-later ports (docs/credits.md), which do it at a change of the render size.
+
+/// When an option was last changed since the samplers were made ([`now_ms`] and one); 0: not since.
+static CHANGED: AtomicU64 = AtomicU64::new(0);
+/// A change is taken once it has stood this long: the arrows of the menu go through the values between two.
+const STANDS_MS: u64 = 300;
+
+fn now_ms() -> u64 {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
+
+fn changed() {
+    // (Before the title's first sampler, which reads what is asked, there is nothing to make again.)
+    if BIAS.0.load(Relaxed) != Kept::NOT_READ || ANISO.0.load(Relaxed) != Kept::NOT_READ {
+        CHANGED.store(now_ms() + 1, Relaxed);
+    }
+}
+
+/// Whether a change made at `changed` ([`CHANGED`]) is to be taken at `now`.
+fn stands(changed: u64, now: u64) -> bool {
+    changed != 0 && now + 1 >= changed + STANDS_MS
+}
+
+/// The title is about to hand lists over (`crate::queue`): a change of the options that stands is taken now.
+pub(crate) fn before_lists() {
+    let changed = CHANGED.load(Relaxed);
+    if changed != 0 {
+        take(changed);
+    }
+}
+
+#[cold]
+fn take(changed: u64) {
+    if !stands(changed, now_ms()) || CHANGED.compare_exchange(changed, 0, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    let began = std::time::Instant::now();
+    crate::host::settle_for_suspend();
+    let waited = began.elapsed();
+    for option in [&BIAS, &ANISO] {
+        option.0.store(Kept::NOT_READ, Relaxed);
+    }
+    let samplers = crate::descriptor::samplers_again();
+    tracing::info!(
+        samplers,
+        waited_ms = waited.as_millis() as u64,
+        took_us = (began.elapsed() - waited).as_micros() as u64,
+        "samplers: the title's made again as F1 has them now (texture_sharpness, anisotropic_16)"
+    );
 }
 
 /// The number of [`ask_texture_sharpness`] for a word of `LEONIDA_SECONDARY_MIP_BIAS`.
 pub fn parse_texture_sharpness(word: &str) -> Option<u32> {
-    match UpscalerBias::parse(word)? {
-        UpscalerBias::Off => Some(0),
-        UpscalerBias::Soft => Some(SOFT),
-        UpscalerBias::Title => Some(2),
-    }
+    UpscalerBias::parse(word).map(UpscalerBias::number)
 }
 
 impl UpscalerBias {
     fn asked() -> Self {
-        match ASKED_BIAS.load(Relaxed) {
+        Self::numbered(ASKED_BIAS.load(Relaxed))
+    }
+
+    /// The one [`ask_texture_sharpness`] names by that number.
+    fn numbered(number: u32) -> Self {
+        match number {
             0 => Self::Off,
             2 => Self::Title,
             _ => Self::Soft,
+        }
+    }
+
+    fn number(self) -> u32 {
+        match self {
+            Self::Off => 0,
+            Self::Soft => SOFT,
+            Self::Title => 2,
         }
     }
 
@@ -169,10 +266,9 @@ pub(crate) fn console_without_upscaler_bias(words: &[u32; 27]) -> D3D12_SAMPLER_
     console_with(words, UpscalerBias::Off)
 }
 
-/// `LEONIDA_SECONDARY_MIP_BIAS`, else the option, read and said once.
+/// `LEONIDA_SECONDARY_MIP_BIAS`, else the option, read and said once for each change.
 pub(crate) fn upscaler_bias() -> UpscalerBias {
-    static MODE: OnceLock<UpscalerBias> = OnceLock::new();
-    *MODE.get_or_init(|| {
+    let mode = BIAS.or_read(|| {
         let value = std::env::var("LEONIDA_SECONDARY_MIP_BIAS").unwrap_or_default();
         let mode = UpscalerBias::parse(&value).unwrap_or_else(|| {
             if !value.trim().is_empty() {
@@ -184,8 +280,9 @@ pub(crate) fn upscaler_bias() -> UpscalerBias {
             ?mode,
             "samplers: the level bias the title sets for its upscaler (texture_sharpness, LEONIDA_SECONDARY_MIP_BIAS)"
         );
-        mode
-    })
+        mode.number()
+    });
+    UpscalerBias::numbered(mode)
 }
 
 /// Whether [`console`] gives the sampler of `words` the title's bias for its upscaler already, so
@@ -230,20 +327,22 @@ static ASKED_ANISO: AtomicBool = AtomicBool::new(true);
 
 /// The `anisotropic_16` option, given as [`ask_texture_sharpness`]; the variable goes ahead of it.
 pub fn ask_aniso_16(on: bool) {
-    ASKED_ANISO.store(on, Relaxed);
+    if ASKED_ANISO.swap(on, Relaxed) != on {
+        changed();
+    }
 }
 
 /// `LEONIDA_ANISO_16`, else the option: the samplers the title makes that filter anisotropically do it at 16 to 1,
 /// not at its own ratio (2 to 8). On unless turned off. Not the ones in the shaders (static samplers):
 /// they are part of the pipelines, which would be made again.
 fn aniso_16() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
+    let on = ANISO.or_read(|| {
         let said = std::env::var("LEONIDA_ANISO_16").is_ok_and(|v| !v.trim().is_empty());
         let on = if said { leonida_core::switch::on("LEONIDA_ANISO_16") } else { ASKED_ANISO.load(Relaxed) };
         tracing::info!(on, "samplers: the title's anisotropic ones filter at 16 to 1 (anisotropic_16, LEONIDA_ANISO_16)");
-        on
-    })
+        u32::from(on)
+    });
+    on != 0
 }
 
 /// The ratio of a sampler of `filter` for which the title has `own`: 16 where it filters
@@ -305,6 +404,32 @@ mod tests {
     use super::*;
 
     const MODES: [UpscalerBias; 3] = [UpscalerBias::Title, UpscalerBias::Soft, UpscalerBias::Off];
+
+    /// An option is read once, and once more after a change of it in play: what the samplers are then made with.
+    #[test]
+    fn an_option_is_read_again_after_a_change_and_not_before() {
+        let kept = Kept::new();
+        let mut asked = 1;
+        for expected in [1, 1, 1] {
+            assert_eq!(kept.or_read(|| asked), expected);
+        }
+        asked = 2;
+        assert_eq!(kept.or_read(|| asked), 1, "kept until the samplers are made again");
+        kept.0.store(Kept::NOT_READ, Relaxed);
+        assert_eq!(kept.or_read(|| asked), 2);
+        for mode in MODES {
+            assert_eq!(UpscalerBias::numbered(mode.number()), mode);
+        }
+    }
+
+    /// The arrows go through the values between two: only the last is taken, once it has stood.
+    #[test]
+    fn a_change_is_taken_once_it_has_stood() {
+        assert!(!stands(0, 1_000_000), "none was made");
+        // (Kept as its time and one.)
+        assert!(!stands(5_001, 5_000) && !stands(5_001, 5_000 + STANDS_MS - 1));
+        assert!(stands(5_001, 5_000 + STANDS_MS));
+    }
 
     #[test]
     fn combine_bias_words_before_host_policy() {

@@ -1743,6 +1743,25 @@ impl HostHeap {
         }
     }
 
+    /// Makes each sampler of this sampler heap, and its twin, again from the title's description of it
+    /// (`crate::sampler`): how many. No list on the card may read them meanwhile.
+    pub(crate) fn samplers_again(&self) -> usize {
+        if !self.sampler {
+            return 0;
+        }
+        let again = |&index: &u32| {
+            // (A sampler the title writes at the same time waits here, or was written as the options are now.)
+            let _stripe = self.made_locks[self.stripes.at(index)].0.lock().unwrap_or_else(|e| e.into_inner());
+            let key = self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed);
+            let Some(view) = (key != 0).then(|| view_at(key as u32, (key >> 32) as u32)).flatten() else { return false };
+            if let Some(twin) = twin_of(index, self.count) {
+                make_twin(&view, self.cpu(twin));
+            }
+            make(&view, self.cpu(index)).is_some()
+        };
+        (0..self.count).filter(again).count()
+    }
+
     /// Whether slot `index` keeps nothing itself: a slot past the title's.
     /// What a list's single slot shows is held by the list, and what
     /// another user kept in the slot went when the slot was given back
@@ -6206,6 +6225,32 @@ mod tests {
         // SAFETY: a valid slot of a live heap.
         unsafe { host.device.CreateShaderResourceView(None::<&ID3D12Resource>, None, heap.cpu(0)) };
         assert!(host.log_messages().is_some(), "the debug layer is not on: the test told nothing");
+    }
+
+    /// The title's samplers are made again from its own descriptions of them, each with its twin, and nothing else is:
+    /// not a slot it never wrote. What each is made with is what the options say then
+    /// (`crate::sampler`); a sampler cannot be read back from a heap.
+    #[test]
+    fn the_titles_samplers_are_made_again_in_place() {
+        if host().is_none() {
+            eprintln!("no host GPU; skipped");
+            return;
+        }
+        let heap = HostHeap::new(true, 16).expect("a host sampler heap");
+        assert_eq!(heap.samplers_again(), 0, "none written yet");
+        let mut words = [0u32; 27];
+        (words[1], words[2], words[3], words[10], words[13]) = (3, 3, 2, 12f32.to_bits(), 8);
+        words[12] = (-1.585f32).to_bits();
+        let mut records = [[0u32; 4]; 3];
+        let views = [View::ConsoleSampler(words), View::ConsoleSampler(words), View::Sampler([0; 13])];
+        for ((record, view), index) in records.iter_mut().zip(views).zip([0, 3, 15]) {
+            let handle = record.as_mut_ptr() as u64;
+            assert!(super::super::write_record(handle, view));
+            assert!(heap.make_from(index, handle, By::Write, false, None).is_some());
+        }
+        for _ in 0..2 {
+            assert_eq!(heap.samplers_again(), 3);
+        }
     }
 
     #[test]
