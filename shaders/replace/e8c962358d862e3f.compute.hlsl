@@ -238,9 +238,9 @@ void comp_main()
     float _232 = asfloat(screen_213.z);
     uint _233 = min(80u, 2147483584u);
     float _238 = asfloat(screen_213.w);
-    uint _239 = (packedTile & 255u) << 4u;
-    uint _240 = ((packedTile >> 8u) & 255u) << 4u;
-    uint _241 = packedTile >> 16u;
+    uint _239 = (packedTile & 511u) << 4u;
+    uint _240 = ((packedTile >> 9u) & 255u) << 4u;
+    uint _241 = (packedTile >> 16u) | 1u;
     uint _242 = _239 + ((_84 % 8u) << 1u);
     uint _243 = _240 + ((((_84 / 8u) % 4u) << 1u) + ((_75 << 3u) & 8u));
     bool _246 = asfloat(screen_213.x) > float(_242);

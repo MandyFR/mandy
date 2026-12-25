@@ -12,6 +12,8 @@ Stock `leonida` only supported keyboard-as-gamepad buttons with no mouse input. 
 - **Capture mouse:** Wait for startup shader compilation to finish, then **left-click inside the game window** (when no controller is active, or anytime when `LEONIDA_CONTROLS=mnk`).
 - **Release mouse:** Press **`F1`** (opens the settings overlay) or **`Alt+Tab`** out of the window.
 
+- **The mouse's motion** is read as the mouse sends it, whatever its rate, and not once a frame (`LEONIDA_MOUSE_THREAD`): the view turns by what the hand did up to the moment the game asks, at any frame rate, a slow frame included.
+
 ### Default PC Keyboard & Mouse Bindings
 
 | Action | Default Key / Mouse Button | Xbox Equivalent |

@@ -355,14 +355,15 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_Gr
         }
         // 000cc v_readfirstlane_b32 s7, v4  [uniform]
         s7 = v4;
+        // The list's word as the layer has it: column 9 bits, row 8, flags whose bit 0 is always set (`by_hash::CODE`).
         // 000d0 s_bfe_u32 s8, s7, lit(0x00080000)
-        s8 = ubfe(s7, 0x00080000u & 31u, (0x00080000u >> 16u) & 0x7fu);
+        s8 = ubfe(s7, 0x00090000u & 31u, (0x00090000u >> 16u) & 0x7fu);
         scc = s8 != 0u;
         // 000d8 s_bfe_u32 s10, s7, lit(0x00080008)
-        s10 = ubfe(s7, 0x00080008u & 31u, (0x00080008u >> 16u) & 0x7fu);
+        s10 = ubfe(s7, 0x00080009u & 31u, (0x00080009u >> 16u) & 0x7fu);
         scc = s10 != 0u;
         // 000e0 s_bfe_u32 s9, s7, lit(0x00100010)
-        s9 = ubfe(s7, 0x00100010u & 31u, (0x00100010u >> 16u) & 0x7fu);
+        s9 = (s7 >> 16u) | 1u;
         scc = s9 != 0u;
         s7 = (s10 << (4u & 31u));   // 000e8
         scc = s7 != 0u;
