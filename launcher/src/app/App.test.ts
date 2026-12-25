@@ -310,6 +310,8 @@ describe('zoom', () => {
     const frame = screen.getByTestId('app-frame')
     expect(frame.style.zoom).toBe('1.5')
     expect(frame.style.width).toBe('1040px')
+    // What the bar's spaces go by: the frame, not the window (vw).
+    expect(frame.style.getPropertyValue('--hundredth')).toBe('10.4px')
     expect(frame.style.height).toBe('700px')
   })
 
@@ -541,6 +543,35 @@ describe('status chip', () => {
     flushSync()
     expect(screen.getByTestId('status-chip')).toHaveTextContent('Launching')
     expect(screen.getByTestId('status-chip')).toHaveAttribute('data-tone', 'busy')
+  })
+
+  test('a bar too short for its words shows their number, or its dot alone: never a letter or two of them', async () => {
+    let room = 200
+    const wide = vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockImplementation(() => room)
+    const text = vi.spyOn(HTMLElement.prototype, 'scrollWidth', 'get').mockImplementation(function (this: HTMLElement) {
+      return (this.textContent?.length ?? 0) * 6
+    })
+    try {
+      const t = await startPlain({ scenario: 'first-start' })
+      const chip = screen.getByTestId('status-chip')
+      const step = (done: number): void => {
+        t.emit.status(processStatus({ kind: 'shaders', message: '@shaders 30', done, total: 10 }))
+        flushSync()
+      }
+      step(5)
+      expect(chip).toHaveAttribute('data-shows', 'words')
+      room = 30
+      step(6)
+      expect(chip).toHaveAttribute('data-shows', 'number')
+      expect(chip.querySelector('.brief')).toHaveTextContent(/^60%$/)
+      room = 10
+      step(7)
+      expect(chip).toHaveAttribute('data-shows', 'dot')
+      expect(chip).toHaveAttribute('title', 'Compiling shaders · 70%')
+    } finally {
+      wide.mockRestore()
+      text.mockRestore()
+    }
   })
 
   test('a screen reader hears a prepared PLAY: Launching, then Playing', async () => {

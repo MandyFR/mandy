@@ -36,6 +36,9 @@
   }
   const { setup, run } = stores
 
+  /** The languages whose words fill the bar of a 1040 px frame: its spaces are smaller there. */
+  const LONG = ['fr', 'de', 'es', 'pt']
+
   /** The PC SETUP badge counts what the page counts as to fix: the backend checks and the runtime packages (PLAY's status line names the same rows). */
   const toFix = $derived(setupIssues(stores).length)
 
@@ -96,6 +99,7 @@
 <header
   class="top"
   class:onplay={page === 'play'}
+  class:long={LONG.includes(i18n.lang)}
   class:wait={introing && !uiin}
   class:enter={introing && uiin}
   data-tauri-drag-region
@@ -163,6 +167,7 @@
 </header>
 
 <style>
+  /* The sizes below go by the frame's width (`--hundredth`, Shell): vw is the window's, which a zoomed frame is smaller than. */
   .top {
     position: absolute;
     left: 0;
@@ -225,7 +230,7 @@
     flex: 1 1 auto;
     min-width: 0;
     height: 100%;
-    margin-left: clamp(42px, calc(7vw - 15px), 78px);
+    margin-left: clamp(42px, calc(7 * var(--hundredth) - 15px), 78px);
   }
   .tabs {
     width: max-content;
@@ -245,11 +250,11 @@
     flex: none;
     position: relative;
     height: 100%;
-    padding: 0 clamp(3px, calc(2.2vw - 15px), 14px);
-    font-size: clamp(10px, calc(1vw + 2px), var(--fs-tab));
+    padding: 0 clamp(3px, calc(2.2 * var(--hundredth) - 15px), 14px);
+    font-size: clamp(10px, calc(var(--hundredth) + 2px), var(--fs-tab));
     font-weight: var(--fw-label);
     font-stretch: var(--stretch-mid);
-    letter-spacing: clamp(0px, calc(0.25vw - 2px), var(--tracking-tab));
+    letter-spacing: clamp(0px, calc(0.25 * var(--hundredth) - 2px), var(--tracking-tab));
     text-transform: uppercase;
     color: var(--sub);
     transition: color var(--dur-tab-colour) ease;
@@ -303,13 +308,13 @@
     margin-left: auto;
     display: flex;
     align-items: center;
-    gap: clamp(4px, calc(2vw - 13px), 14px);
+    gap: clamp(4px, calc(2 * var(--hundredth) - 13px), 14px);
     height: 100%;
   }
   .right > :global(*) {
     flex: none;
   }
-  /* The state's words are cut (their title has them whole), down to their dot and a word. */
+  /* The state's words go first, whole (StatusChip `shows`, their title has them): their dot stays. */
   .right > :global(.chip) {
     flex: 0 1 auto;
     min-width: 0;
@@ -323,6 +328,15 @@
     padding: 4px 6px;
     border-radius: var(--r-diag);
     transition: color var(--dur-button) ease;
+  }
+  .long .tabs button {
+    padding: 0 clamp(3px, calc(3.2 * var(--hundredth) - 28.5px), 14px);
+  }
+  .long .right {
+    gap: clamp(4px, calc(2.8 * var(--hundredth) - 24px), 14px);
+  }
+  .long .link {
+    padding: 4px;
   }
   .link:hover,
   .link:focus-visible {
