@@ -1,6 +1,6 @@
 use std::{
     env, fs,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::mpsc,
     thread,
     time::{Duration, Instant},
@@ -434,6 +434,115 @@ fn is_in_source_tree(path: &Path) -> bool {
     path.ancestors().any(|dir| dir.join(".leonida-root").is_file())
 }
 
+/// Maximum symlink expansions while resolving a not-yet-existing tail (as in leonida-core's `policy.rs`).
+const MAX_SYMLINK_HOPS: u32 = 40;
+
+/// Collapses `.` and `..` lexically so a path that only leaves the tree on paper via `..` is judged
+/// by where it actually lands.
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            Component::CurDir => {}
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+/// Canonicalizes the longest existing prefix of `path` and resolves any symlinks or junctions in the
+/// remaining components, including a dangling one whose target does not exist yet. Without this, a
+/// link in the non-existing tail is left literal and later writes follow it into the source tree.
+fn resolve_writable(path: &Path) -> Result<PathBuf> {
+    let mut hops = MAX_SYMLINK_HOPS;
+    resolve_writable_inner(path, &mut hops).with_context(|| format!("Resolving {}", path.display()))
+}
+
+fn resolve_writable_inner(path: &Path, hops: &mut u32) -> Result<PathBuf> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        env::current_dir()?.join(path)
+    };
+    let mut existing = absolute.as_path();
+    let mut rest = Vec::new();
+    loop {
+        match existing.canonicalize() {
+            Ok(canon) => {
+                rest.reverse();
+                return expand_writable_tail(canon, &rest, path, hops);
+            }
+            Err(source) => {
+                let mut components = existing.components();
+                match components.next_back() {
+                    Some(c @ (Component::Normal(_) | Component::ParentDir | Component::CurDir)) => {
+                        rest.push(c.as_os_str().to_os_string());
+                        existing = components.as_path();
+                    }
+                    _ => {
+                        return Err(source)
+                            .with_context(|| format!("Resolving {}", path.display()));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Appends `tail` (in path order) onto `base`, expanding symlinks/junctions and failing closed on
+/// loops or components that cannot be inspected.
+fn expand_writable_tail(
+    base: PathBuf,
+    tail: &[std::ffi::OsString],
+    path: &Path,
+    hops: &mut u32,
+) -> Result<PathBuf> {
+    let mut current = base;
+    for component in tail {
+        match component.to_str() {
+            Some(".") => continue,
+            Some("..") => {
+                current.pop();
+                continue;
+            }
+            _ => {}
+        }
+        let candidate = current.join(component);
+        let is_link = match fs::symlink_metadata(&candidate) {
+            Ok(metadata) => metadata.file_type().is_symlink(),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                false
+            }
+            Err(source) => {
+                return Err(source)
+                    .with_context(|| format!("Inspecting {}", candidate.display()));
+            }
+        };
+        if !is_link {
+            current = candidate;
+            continue;
+        }
+        ensure!(*hops > 0, "Too many levels of symbolic links in {}", path.display());
+        *hops -= 1;
+        let target = fs::read_link(&candidate)?;
+        let target = if target.is_absolute() {
+            target
+        } else {
+            current.join(target)
+        };
+        current = resolve_writable_inner(&target, hops)?;
+    }
+    Ok(current)
+}
+
 pub fn writable_dir(path: &Path) -> Result<PathBuf> {
     let path = absolute(path)?;
     let parent = path
@@ -442,10 +551,15 @@ pub fn writable_dir(path: &Path) -> Result<PathBuf> {
         .context("This drive does not exist")?;
     let resolved = parent.canonicalize()?;
     ensure!(resolved.is_dir(), "{} is a file", parent.display());
-    ensure!(
-        !is_in_source_tree(&resolved),
-        "Choose a folder outside the LEONIDA source tree"
-    );
+    // Check the canonical existing prefix, the literal normalized path, and the fully resolved path
+    // (which follows links in the tail, even dangling ones) before accepting a writable folder.
+    let candidates = [resolved, resolve_writable(&path)?, normalize_lexical(&path)];
+    for candidate in &candidates {
+        ensure!(
+            !is_in_source_tree(candidate),
+            "Choose a folder outside the LEONIDA source tree"
+        );
+    }
     Ok(path)
 }
 
@@ -1088,6 +1202,80 @@ mod tests {
         }
         validate_path("shaderReplace", Path::new("")).unwrap();
         validate_path("mfgUnlocker", Path::new("")).unwrap();
+    }
+
+    /// Creates a directory symlink (or, on Windows without Developer Mode, a junction) at `link` pointing to
+    /// `target`, which need not exist yet. Returns which kind was made.
+    fn create_dir_link(target: &Path, link: &Path) -> std::io::Result<&'static str> {
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(target, link).is_ok() {
+                return Ok("symlink");
+            }
+            // Junctions need neither Developer Mode nor SeCreateSymbolicLinkPrivilege, and work
+            // when their target does not exist yet.
+            let output = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .output()?;
+            if output.status.success() {
+                return Ok("junction");
+            }
+            Err(std::io::Error::other(format!(
+                "mklink /J: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )))
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link)?;
+            Ok("symlink")
+        }
+    }
+
+    /// A dangling symlink or junction whose target is a not-yet-existing folder inside the source tree
+    /// must not pass `writable_dir`: later writes through that path would land in the checkout (rule #1).
+    #[test]
+    fn writable_dir_rejects_a_dangling_link_into_the_source_tree() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("new-cache");
+        assert!(!target.exists(), "the link target must not exist yet: {}", target.display());
+        let link = temp.path().join("link");
+        let kind = match create_dir_link(&target, &link) {
+            Ok(kind) => kind,
+            Err(err) => {
+                eprintln!("SKIPPED writable_dir_rejects_a_dangling_link_into_the_source_tree: {err}");
+                return;
+            }
+        };
+        eprintln!("RAN writable_dir_rejects_a_dangling_link_into_the_source_tree using {kind}");
+
+        let through_link = link.join("new-cache");
+        for candidate in [link.as_path(), through_link.as_path(), through_link.join("7952987A").as_path()] {
+            assert_eq!(
+                writable_dir(candidate).unwrap_err().to_string(),
+                "Choose a folder outside the LEONIDA source tree",
+                "{kind} into {} accepted at {}",
+                target.display(),
+                candidate.display()
+            );
+        }
+        assert_eq!(
+            data_dir(&through_link).unwrap_err().to_string(),
+            "Choose a folder outside the LEONIDA source tree"
+        );
+        // Controls: ordinary non-existent paths outside the tree remain valid.
+        let outside = temp.path().join("missing").join("nested").join("cache");
+        assert_eq!(writable_dir(&outside).unwrap(), outside);
+        assert_eq!(data_dir(&outside).unwrap(), outside);
+        let outside_link = temp.path().join("outside-link");
+        let outside_target = temp.path().join("elsewhere").join("new-cache");
+        create_dir_link(&outside_target, &outside_link).unwrap();
+        assert_eq!(writable_dir(&outside_link.join("new-cache")).unwrap(), outside_link.join("new-cache"));
+        assert!(!outside.exists(), "validation must not create directories");
     }
 
     #[test]
