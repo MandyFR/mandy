@@ -53,6 +53,8 @@ pub(super) use calls::{LIST_FUNCTIONS, NEWER_LIST_FUNCTIONS};
 pub(crate) use ends::{Place, make_room, puts_off};
 
 static NOTED: crate::turns::Switch = crate::turns::Switch::on_where("LEONIDA_LISTS_NOTED", &rule::ROOM);
+/// The lists of a submission that owe nothing go to the card while the others are waited for.
+static READY_FIRST: crate::turns::Switch = crate::turns::Switch::off_by_default("LEONIDA_LISTS_NOTED_READY_FIRST");
 
 /// The title's lighting.
 const LIGHTING: u32 = 1;
@@ -312,6 +314,21 @@ pub(super) fn settle(this: This) {
         notes.finish();
         waited(N::Settled, began);
     }
+}
+
+/// How many of `lists`, given to a submission, may go to the card before the others are waited for: those ahead of the first
+/// that owes calls. 0: none, or all of them.
+///
+/// The title makes that cut itself where it records the lists: it submits what is recorded as it goes, and the lists behind
+/// the lighting's stand until the lighting is there. Noted, the lighting looks recorded to it 20 ms sooner, and what is ahead
+/// of it comes in one submission with it.
+pub(crate) fn ready_first(lists: &[This]) -> usize {
+    if live::none() || !READY_FIRST.on() {
+        return 0;
+    }
+    let ready = lists.iter().position(|&this| of(this).is_some_and(|notes| notes.tape.owes())).unwrap_or(0);
+    add(N::First, u64::from(ready != 0));
+    ready
 }
 
 /// A submission is given `lists`: the calls noted on them are carried out first.
@@ -623,6 +640,8 @@ enum N {
     Reused,
     ReusedNs,
     ReusedMost,
+    /// Submissions whose first lists went to the card while the others were waited for.
+    First,
     /// Objects that ended behind the calls, and how long they were kept.
     Later,
     LaterNs,
@@ -674,14 +693,15 @@ pub(crate) fn line(frames: f64) {
     let kinds = if kinds.is_empty() { "none".to_owned() } else { kinds.join(", ") };
     tracing::info!(
         "lists noted (LEONIDA_LISTS_NOTED), per frame over {frames:.0} frames: {:.1} lists with {:.0} draws and dispatches; the \
-         title's thread {:.2} ms in their phases, the carriers {:.2} ms at their calls; waited for them: submissions {}, \
-         objects let go {}, their place used again {}, other calls on the lists {}; {:.2} objects ended behind the calls, kept \
+         title's thread {:.2} ms in their phases, the carriers {:.2} ms at their calls; waited for them: submissions {} \
+         ({:.2} with the lists ahead of them sent first), objects let go {}, their place used again {}, other calls on the lists {}; {:.2} objects ended behind the calls, kept \
          {:.2} ms each ({kinds})",
         each(N::Lists),
         each(N::Works),
         ms(N::PhaseNs) / frames,
         ms(N::CarriedNs) / frames,
         wait(N::Submitted),
+        each(N::First),
         wait(N::Ended),
         wait(N::Reused),
         wait(N::Settled),
