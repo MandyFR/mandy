@@ -1584,10 +1584,27 @@ extern "system" fn ingame_ticking(state: usize) -> usize {
     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(INGAME_TICK.load(Ordering::Acquire)) };
     // The pipelines know the title is in play (`leonida_gpu::pipeline::ingame_tick`): no loading screen ticks.
     leonida_hle::modules::d3d12x::ingame_tick();
+    // (And that its frame reset may be asked for.)
+    leonida_gpu::playing::ticks();
     leonida_hle::reflex::tick_begin();
     let result = original(state);
     leonida_hle::reflex::tick_end();
+    // SAFETY: the state machine's object, which its caller reads there next.
+    if unsafe { leaves_the_game(state) } {
+        leonida_gpu::playing::over();
+    }
     result
+}
+
+/// Whether the state machine's object at `state` goes on to another state than the one it is in.
+///
+/// # Safety
+/// `state` is that object (`leonida_game::hooks::GameState`).
+unsafe fn leaves_the_game(state: usize) -> bool {
+    use leonida_game::hooks::GameState;
+    // SAFETY: this function's contract; aligned as the title's own reads.
+    let [now, next] = [GameState::NOW, GameState::NEXT].map(|at| unsafe { ((state + at) as *const i16).read_volatile() });
+    now != next
 }
 
 /// `frame_post_frame_token` as it was.
@@ -1635,6 +1652,8 @@ pub fn reflex(blake3_hex: &str, base: usize) {
                 tracing::debug!("hook: {name} at title+{:#x} (Reflex)", f.rva);
                 if std::ptr::eq(original, &POST_FRAME_TOKEN) {
                     leonida_hle::dlss::render_thread_hooked();
+                } else {
+                    leonida_gpu::playing::hooked();
                 }
             }
             Err(e) => tracing::warn!("hook: {name} at title+{:#x} not placed: {e}; {without}", f.rva),
@@ -3915,6 +3934,38 @@ mod tests {
         FENCE_WAIT_TIMEOUT_MS, GLOBAL_TABLE_LOOP, GLOBAL_TABLE_WRITTEN, HELD_GLOBAL_SHARDS, Ordering, fence_reached,
         global_table_bound_with_mode, lock_shard_from, map_upscaler_mode, nested_bind_loops, should_report_audio_change,
     };
+
+    /// The tick that leaves the game is told by the state it leaves for.
+    #[test]
+    fn a_tick_that_leaves_the_game_is_told_by_the_next_state() {
+        use leonida_game::hooks::GameState;
+        let mut object = [0i16; 16];
+        for (now, next, leaves) in [(3, 3, false), (3, 4, true), (3, 5, true)] {
+            (object[GameState::NOW / 2], object[GameState::NEXT / 2]) = (now, next);
+            // SAFETY: an object of ours with both states in it.
+            assert_eq!(unsafe { super::leaves_the_game(object.as_ptr() as usize) }, leaves, "{now} to {next}");
+        }
+    }
+
+    /// With the player's own copy at `LEONIDA_GAME_DIR`; skipped without. It is only read, and no byte of it is said:
+    /// the state machine compares the two states where `GameState` says they are, and calls the tick.
+    #[test]
+    fn the_title_s_state_machine_keeps_its_states_there() {
+        use iced_x86::{Decoder, DecoderOptions, Mnemonic};
+        use leonida_game::hooks::GameState;
+        let Some(file) = leonida_core::title_code::player_copy() else {
+            return;
+        };
+        let code = |rva: usize, len: usize| {
+            let bytes = leonida_core::title_code::in_file(&file, rva, len).expect("in the file");
+            Decoder::with_ip(64, bytes, rva as u64, DecoderOptions::NONE).into_iter().collect::<Vec<_>>()
+        };
+        let machine = code(0x53E_BED8, 11);
+        assert_eq!(machine.iter().map(|i| i.mnemonic()).collect::<Vec<_>>(), [Mnemonic::Movzx, Mnemonic::Movsx, Mnemonic::Cmp]);
+        assert_eq!([1, 0].map(|i| machine[i].memory_displacement64() as usize), [GameState::NOW, GameState::NEXT]);
+        let tick = leonida_game::hooks::hooks(super::RETAIL_BUILD).and_then(|h| h.ingame_tick).expect("the tick");
+        assert_eq!(code(0x53E_C03B, 5)[0].near_branch64() as usize, tick.rva);
+    }
 
     /// The code put at the bars' height, run as the title runs it: its own instructions' answer while the byte says
     /// so, 0 while the option leaves the bars out, from one call to the next; and rax is the title's again.

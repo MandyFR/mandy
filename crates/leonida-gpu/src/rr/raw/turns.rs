@@ -7,17 +7,13 @@
 //! the raw way ([`Turns::live`]). Back the same way: frames that Ray Reconstruction does not clean
 //! have the title's filters again at once, and the title its own grid at the next reset.
 //!
-//! **No reset is asked for before the title shows its world.** Its render thread begins frames while
-//! its start still goes on: what a reset calls is all there from early on, but not what those
-//! functions read. One of them makes the buffers of the rays' instances as many as a pool holds that
-//! a later step of the start makes, and reads the count of no pool: the game ends there
-//! (title+0xBFB84C). So the title is asked once its world has been upscaled frame after frame
-//! ([`Now::running`], and [`Now::settled`] for the full grid, which is of no use before). Asked for
+//! The full grid is of no use before Ray Reconstruction answers, so the reset for it waits for that
+//! ([`Now::settled`]); and none is asked of a title that still starts (`crate::playing`). Asked for
 //! from the start, the first set-up has the full grid already (`super::from_the_start`), and there is
 //! no reset at all.
 
 /// Frames Ray Reconstruction upscales one after another before the reflections go raw.
-pub(super) const SETTLED: u32 = 16;
+const SETTLED: u32 = 16;
 /// Frames without it one after another before they go back: one or two alone (a cut, a menu that
 /// opens) are not worth two changes of what the network averages.
 const GONE: u32 = 4;
@@ -59,9 +55,6 @@ pub(super) struct Now {
     pub(super) made: bool,
     /// Ray Reconstruction upscales one frame after another.
     pub(super) settled: bool,
-    /// The title has shown its world for some frames ([`SETTLED`]), whatever upscaled them: its start
-    /// is behind it.
-    pub(super) running: bool,
 }
 
 /// Where the reflections are.
@@ -84,7 +77,7 @@ impl Turns {
     pub(super) fn frame(&mut self, now: &Now) -> bool {
         let wanted = Self::wants(now);
         self.live = wanted && self.grid && now.made && now.settled;
-        wanted != self.grid && now.running && (now.settled || !wanted)
+        wanted != self.grid && (now.settled || !wanted)
     }
 
     /// Why the frame that begins is not raw; none where it is.
@@ -111,25 +104,19 @@ impl Turns {
 mod tests {
     use super::*;
 
-    const ALL: Now = Now { asked: true, barred: None, cleaned: true, made: true, settled: true, running: true };
+    const ALL: Now = Now { asked: true, barred: None, cleaned: true, made: true, settled: true };
 
-    /// The title's start: its render thread begins frames for seconds before what a reset goes by is
-    /// there. Asked for a reset then, the game ended a second later.
     #[test]
-    fn a_title_that_shows_no_world_yet_is_asked_for_nothing() {
-        let start = Now { settled: false, running: false, ..ALL };
+    fn a_title_that_shows_no_world_yet_is_asked_for_no_full_grid() {
+        let start = Now { settled: false, ..ALL };
         let mut turns = Turns::TITLES;
         for made in [false, true] {
             assert!(!turns.frame(&Now { made, ..start }) && !turns.live);
         }
-        // Its world is there, and Ray Reconstruction is not at it yet: a full grid would be for nothing.
-        assert!(!turns.frame(&Now { running: true, ..start }) && !turns.live);
-        assert!(turns.frame(&ALL), "both are");
-        // Set up in full before it ran, and not wanted after all: back once it can be.
+        assert!(turns.frame(&ALL), "Ray Reconstruction is at its frames");
+        // Set up in full before it ran, and not wanted after all: back as soon as it can be.
         for unwanted in [Now { asked: false, ..start }, Now { cleaned: false, ..start }, Now { barred: Some("a reason"), ..start }] {
-            let mut turns = Turns { grid: true, live: false };
-            assert!(!turns.frame(&unwanted), "{unwanted:?}");
-            assert!(turns.frame(&Now { running: true, ..unwanted }), "{unwanted:?}");
+            assert!(Turns { grid: true, live: false }.frame(&unwanted), "{unwanted:?}");
         }
         // Set up in full before it ran: raw without a reset.
         let mut turns = Turns { grid: true, live: false };

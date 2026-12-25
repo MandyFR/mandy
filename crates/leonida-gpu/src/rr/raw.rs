@@ -90,13 +90,11 @@ static BARRED: Mutex<Option<&'static str>> = Mutex::new(None);
 struct State {
     turns: Turns,
     answers: Answers,
-    /// Frames begun since the title's first upscale, up to [`turns::SETTLED`].
-    shown: u32,
     /// When the title was last asked for a reset it has not made.
     asked_at: Option<std::time::Instant>,
 }
 
-static STATE: Mutex<State> = Mutex::new(State { turns: Turns::TITLES, answers: Answers::NONE, shown: 0, asked_at: None });
+static STATE: Mutex<State> = Mutex::new(State { turns: Turns::TITLES, answers: Answers::NONE, asked_at: None });
 
 fn state() -> std::sync::MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
@@ -179,7 +177,6 @@ fn now(state: &State) -> Now {
         cleaned: super::wanted() && crate::dlss::upscaler() == crate::dlss::DLSS,
         made: BUDGET_MADE.load(Relaxed) && passes.is_some_and(|made| made.is_ok()),
         settled: state.answers.settled,
-        running: state.shown == turns::SETTLED,
     }
 }
 
@@ -189,9 +186,6 @@ pub(crate) fn frame_begins() {
         return;
     }
     let mut state = state();
-    if crate::dlss::last_render_size().is_some() {
-        state.shown = (state.shown + 1).min(turns::SETTLED);
-    }
     let now = now(&state);
     if Turns::wants(&now) {
         passes::prepare();
