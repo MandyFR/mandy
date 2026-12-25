@@ -1,7 +1,7 @@
 //! Linux-native runtime integration for Mandy Launcher:
 //! - Wine/Proton path translation (`Z:\...`) and runner detection (`umu-run`, Proton, Wine)
 //! - Command wrapping (prefix isolation, `d3dcompiler_47=n,b`, `LEONIDA_AGILITY=0`, GameMode, PRIME offload, VKD3D)
-//! - Hardware detection via sysfs (`/sys/class/drm`), `vulkaninfo`, `nvidia-smi`, and `lspci`
+//! - Hardware detection via sysfs (`/sys/class/drm`), `vulkaninfo` and `nvidia-smi`
 //! - Virtual memory / swap + zram + `vm.max_map_count` inspection and `pkexec` fixes (Btrfs-aware swapfile)
 //! - Native `d3dcompiler_47.dll` detection (`proton_setup.rs` installs it)
 //! - `statvfs` disk space, `/proc/mounts` drives, and XDG desktop integration (`xdg-open` / FileManager1)
@@ -793,7 +793,8 @@ pub fn kill_process_group(child: &mut Child) {
         unsafe {
             libc::kill(-pid, libc::SIGTERM);
         }
-        for _ in 0..10 {
+        // Up to two seconds, as `umu-run` must live to pass the signal on, on a PC that may be busy.
+        for _ in 0..40 {
             // Proton's or Wine's own process may end before what it started: the group is gone when nobody is left in it.
             let ended = !matches!(child.try_wait(), Ok(None));
             // SAFETY: signal 0 only asks whether the group still has a process.
@@ -996,7 +997,7 @@ fn read_nvidia_smi() -> Option<(String, String, usize)> {
     Some((name, driver, mib * 1024 * 1024))
 }
 
-/// Detects real PCI GPUs on Linux (`/sys/class/drm`, enriched via `vulkaninfo` / `nvidia-smi` / `lspci`).
+/// Detects real PCI GPUs on Linux (`/sys/class/drm`, enriched via `vulkaninfo` / `nvidia-smi`).
 pub fn detect_gpus() -> Vec<LinuxGpu> {
     let mut sysfs_cards: Vec<(u32, u32, Option<usize>, bool)> = Vec::new();
     let mut seen_slots = HashSet::new();

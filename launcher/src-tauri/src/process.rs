@@ -4508,8 +4508,6 @@ mod launcher_contract {
     }
 }
 
-/// How a run's end is told (`run_end`) and where its precompile ends (`precompile_end`, `first_start_note`): rules
-/// a test in the module above does not reach.
 /// The launcher's own run of leonida.exe under Proton, without its window: the config of the launcher folder
 /// MANDY_TEST_BASE, for MANDY_TEST_KIND (`play` or `shaders`). Its output goes to this test's.
 #[cfg(all(test, target_os = "linux"))]
@@ -4539,6 +4537,8 @@ mod real_run {
     }
 }
 
+/// How a run's end is told (`run_end`) and where its precompile ends (`precompile_end`, `first_start_note`): rules
+/// a test in the module above does not reach.
 #[cfg(all(test, windows))]
 mod run_end_and_precompile_lines {
     use std::os::windows::process::ExitStatusExt;

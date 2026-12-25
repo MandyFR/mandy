@@ -1,6 +1,6 @@
 # Mandy Launcher — Linux Guide
 
-This branch adds a native Linux build of the **Mandy Launcher** (Tauri 2 + Svelte) that runs `leonida.exe` and Grand Theft Auto VI via **`umu-run`**, **Proton**, or **Wine** with `vkd3d-proton`.
+The native Linux build of the **Mandy Launcher** (Tauri 2 + Svelte) runs `leonida.exe` and Grand Theft Auto VI via **`umu-run`**, **Proton**, or **Wine** with `vkd3d-proton`.
 
 ## How Windows settings were adapted for Linux
 
