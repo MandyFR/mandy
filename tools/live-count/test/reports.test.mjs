@@ -411,3 +411,116 @@ test('a bug looked into has its mark, which goes when it is reported again', asy
   }
   assert.deepEqual(await box.take(), { status: 200, number: 3 }, 'a mark that stays does not lose the report')
 })
+
+test('the log attachment takes out Windows paths and IPv6 before it goes public', async () => {
+  const box = desk()
+  const log = 'C:\\Users\\Alice\\secret.ini 2001:db8::1'
+  assert.equal(readReport(JSON.stringify({ ...REPORT, log })).log, '<folder>\\secret.ini <address>')
+  assert.deepEqual(await box.take({ ...REPORT, log }), { status: 200, number: 1 })
+  assert.deepEqual(box.sent[2].file, { name: 'report-1.txt', text: '<folder>\\secret.ini <address>' })
+  assert.ok(!box.sent[2].file.text.includes('Alice'))
+  assert.ok(!box.sent[2].file.text.includes('2001:db8::1'))
+})
+
+test('a long log keeps its end, its ordinary text and its version strings, but no identities', async () => {
+  const box = desk()
+  const log = [
+    '2026-12-22T05:38:17.836804Z  INFO leonida_gpu::host: 23.8 fps',
+    'driver 32.0.16.2140, Windows 10.0.26300.8000, plugin v2.9.0.0, RTX 4060, 591.10',
+    'config C:\\Users\\Alice\\AppData\\Local\\leonida\\secret.ini',
+    'peer [2001:db8::1]:7788 joined from 192.168.1.50, card 00:1A:2b:3c:4D:5e',
+    'contact alice@example.com, token=abcd1234efgh',
+    'ordinary text: line 1, mods::fade, std::fs, a :: b',
+  ].join('\n')
+  assert.deepEqual(await box.take({ ...REPORT, log }), { status: 200, number: 1 })
+  const text = box.sent[2].file.text
+  for (const leak of ['Alice', 'alice', '2001:db8::1', '192.168.1.50', '00:1A:2b:3c:4D:5e', 'abcd1234efgh']) {
+    assert.ok(!text.includes(leak), `${leak} in ${text}`)
+  }
+  assert.match(text, /<folder>\\secret\.ini/)
+  assert.match(text, /<address>/)
+  assert.match(text, /<e-mail>/)
+  assert.match(text, /<removed>/)
+  assert.ok(text.includes('2026-12-22T05:38:17.836804Z  INFO leonida_gpu::host: 23.8 fps'))
+  assert.ok(text.includes('driver 32.0.16.2140, Windows 10.0.26300.8000, plugin v2.9.0.0, RTX 4060, 591.10'))
+  assert.ok(text.includes('ordinary text: line 1, mods::fade, std::fs, a :: b'))
+})
+
+test('scrubbing the log does not break the 150 000 character tail', async () => {
+  const box = desk()
+  const tail = 'C:\\Users\\Alice\\tail.ini 2001:db8::1'
+  const log = 'A'.repeat(150_000) + '\n' + tail
+  assert.deepEqual(await box.take({ ...REPORT, log }), { status: 200, number: 1 })
+  const text = box.sent[2].file.text
+  assert.ok(text.length <= 150_000, `attachment length ${text.length}`)
+  assert.ok(text.endsWith('<folder>\\tail.ini <address>'), text.slice(-60))
+  assert.ok(!text.includes('Alice'))
+  assert.ok(!text.includes('2001:db8::1'))
+})
+
+test('device and current-drive path spellings are unwrapped before scrubbing', async () => {
+  const cases = [
+    ['\\Device\\HarddiskVolume3\\Users\\Carol\\secret.ini', '<folder>\\secret.ini'],
+    ['\\GLOBALROOT\\Device\\HarddiskVolume3\\Users\\Carol\\secret.ini', '<folder>\\secret.ini'],
+    ['\\\\?\\UNC\\nas\\share\\Eve\\secret.ini', '<folder>\\secret.ini'],
+    ['\\Users\\Frank\\secret.ini', '<folder>\\secret.ini'],
+    ['\\\\?\\C:\\Users\\Bob\\secret.ini', '<folder>\\secret.ini'],
+    ['\\DosDevices\\C:\\Users\\Dave\\secret.ini', '<folder>\\secret.ini'],
+    ['\\??\\C:\\Users\\Grace\\secret.ini', '<folder>\\secret.ini'],
+    ['\\GLOBALROOT\\??\\C:\\Users\\Mallory\\secret.ini', '<folder>\\secret.ini'],
+  ]
+  const box = desk()
+  const log = cases.map(([input]) => input).join('\n')
+  assert.deepEqual(await box.take({ ...REPORT, log }), { status: 200, number: 1 })
+  assert.equal(box.sent[2].file.text, cases.map(([, want]) => want).join('\n'))
+  for (const name of ['Carol', 'Eve', 'Frank', 'Bob', 'Dave', 'Grace', 'Mallory']) {
+    assert.ok(!box.sent[2].file.text.includes(name), name)
+  }
+})
+
+test('payload fields and the thread name carry no identities either', async () => {
+  const box = desk()
+  const report = {
+    ...REPORT,
+    title: 'Crash in C:\\Users\\Alice\\secret.ini',
+    pc: 'RTX 4060, \\Device\\HarddiskVolume3\\Users\\Carol\\secret.ini, driver 591.10',
+    said: 'peer [2001:db8::1]:7788, 2026-12-22T05:38:17.836804Z, #0 KERNEL32.DLL+0x2dda7',
+    reply: 'alice@example.com',
+  }
+  assert.deepEqual(await box.take(report), { status: 200, number: 1 })
+  const thread = box.sent.find(s => s.path.endsWith('/threads'))
+  assert.equal(thread.said.name, 'Crash in <folder>\\secret.ini')
+  for (const sent of box.sent) {
+    const text = JSON.stringify(sent.said)
+    for (const leak of ['Alice', 'Carol', '2001:db8::1', 'alice@example.com', '\\Device\\HarddiskVolume3']) {
+      assert.ok(!text.includes(leak), `${leak} in ${text}`)
+    }
+  }
+  const payload = box.sent[2].said.content
+  assert.match(payload, /answer to `<e-mail>`/)
+  assert.ok(payload.includes('<folder>\\secret.ini'))
+  assert.ok(payload.includes('<address>'))
+  assert.ok(payload.includes('2026-12-22T05:38:17.836804Z'))
+  assert.ok(payload.includes('#0 KERNEL32.DLL+0x2dda7'))
+  assert.ok(payload.includes('driver 591.10'))
+})
+
+test('a report written by hand takes identities out of its message and thread name', async () => {
+  const box = desk()
+  const report = {
+    ...REPORT,
+    bug: 'manual',
+    said: 'C:\\Users\\Alice\\secret.ini 2001:db8::1',
+    pc: '\\Device\\HarddiskVolume3\\Users\\Carol\\secret.ini',
+  }
+  assert.deepEqual(await box.take(report), { status: 200, number: 1 })
+  for (const sent of box.sent) {
+    const text = JSON.stringify(sent.said)
+    assert.ok(!text.includes('Alice'), text)
+    assert.ok(!text.includes('Carol'), text)
+    assert.ok(!text.includes('2001:db8::1'), text)
+  }
+  assert.match(box.sent[0].said.content, /^`Report 1: <folder>\\secret\.ini <address>`/)
+  assert.equal(box.sent[1].said.name, "Report 1: <folder>\\secret.ini <address>")
+  assert.match(box.sent[2].said.content, /<folder>\\secret\.ini <address>/)
+})

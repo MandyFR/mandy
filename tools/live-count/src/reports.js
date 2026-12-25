@@ -44,6 +44,192 @@ function plain(text, most, lines = false) {
   return (kept.length > most ? `${kept.slice(0, most - 1).replace(/[\ud800-\udbff]$/, '')}…` : kept).toWellFormed()
 }
 
+const FOLDER = '<folder>'
+const ADDRESS = '<address>'
+
+/** Replaces each match of `pattern` for which `instead` has a replacement; `overlap` retries a skipped match from its second character. */
+function mask(text, pattern, instead, overlap = false) {
+  const re = new RegExp(pattern.source, pattern.flags.includes('g') ? pattern.flags : `${pattern.flags}g`)
+  let out = ''
+  let copied = 0
+  for (let found; (found = re.exec(text)); ) {
+    const at = found.index
+    const end = at + found[0].length
+    const replaced = instead(text, at, end, found)
+    if (replaced != null) {
+      const stop = typeof replaced === 'string' ? end : replaced.end
+      out += text.slice(copied, at) + (typeof replaced === 'string' ? replaced : replaced.text)
+      copied = stop
+      re.lastIndex = stop
+    } else {
+      re.lastIndex = overlap ? at + 1 : Math.max(at + 1, end)
+    }
+  }
+  return out + text.slice(copied)
+}
+
+const wholeWord = (text, at, end) =>
+  !/[A-Za-z0-9]/.test(text[at - 1] ?? '') && !/[A-Za-z0-9]/.test(text[end] ?? '')
+
+/** The end of a Windows path after its drive and first separator: a quote, a forbidden character, or the next option. */
+function drivePathEnd(text, start) {
+  let end = start
+  while (end < text.length) {
+    const ch = text[end]
+    if (`"'<>|*?:\t\r\n`.includes(ch)) break
+    if (ch === ' ' && / --?[A-Za-z]/.test(text.slice(end, end + 4))) break
+    end++
+  }
+  // A colon after a drive letter belongs to the path after this one (`C:\a D:\b`).
+  if (
+    text[end] === ':' &&
+    /[A-Za-z]/.test(text[end - 1] ?? '') &&
+    !/[A-Za-z0-9]/.test(text[end - 2] ?? '') &&
+    /[\\/]/.test(text[end + 1] ?? '')
+  ) {
+    end--
+  }
+  return end
+}
+
+/** The path's folder goes; a file name at its end stays, so the log still says what failed. */
+function pathTail(path, separator) {
+  const at = Math.max(path.lastIndexOf('\\'), path.lastIndexOf('/'))
+  const name = at < 0 ? '' : path.slice(at + 1)
+  const after = /[,;)\]]| \(|\s\w+=/.exec(name)
+  const kept = /\.[A-Za-z0-9]{1,8}(?:\W|$)/.test(name) ? name : after ? name.slice(after.index) : ''
+  return kept ? `${FOLDER}${at < 0 ? separator : path[at]}${kept}` : FOLDER
+}
+
+/** The end of a POSIX path, up to a quote, newline or command-line option. */
+function posixPathEnd(text, start) {
+  let end = start
+  while (end < text.length) {
+    const ch = text[end]
+    if (`"'\r\n<>|*?\t`.includes(ch)) break
+    if (ch === ' ') {
+      const rest = text.slice(end)
+      if (/ --?[A-Za-z]/.test(rest.slice(0, 4)) || / \/(?:home|Users|root|var\/home|mnt\/)/.test(rest) || / [A-Za-z]:[\\/]/.test(rest)) break
+    }
+    end++
+  }
+  return end
+}
+
+/** Whether `value` is an IPv6 address, without the units of the log that happen to look like one (`05:38:17`, `::`). */
+function isIPv6(value) {
+  if (!value || value === '::') return false
+  let body = value.startsWith('[') ? value.slice(1, value.endsWith(']') ? -1 : undefined) : value
+  body = body.split('%')[0]
+  body = body.replace(/(?<=:)(\d{1,3}(?:\.\d{1,3}){3})$/, (whole, v4) => {
+    const parts = v4.split('.').map(Number)
+    if (parts.some(n => n > 255)) return whole
+    return `${((parts[0] << 8) | parts[1]).toString(16)}:${((parts[2] << 8) | parts[3]).toString(16)}`
+  })
+  const halves = body.split('::')
+  if (halves.length > 2) return false
+  const groups = halves.flatMap(half => (half === '' ? [] : half.split(':')))
+  if (groups.length === 0 || groups.length > 8) return false
+  if (halves.length === 1 && groups.length !== 8) return false
+  if (halves.length === 2 && groups.length >= 8) return false
+  return groups.every(group => /^[0-9A-Fa-f]{1,4}$/.test(group))
+}
+
+/** Windows and NT spell the same file under prefixes that hide the drive or the share. Bring them to plain paths first. */
+function unwrapDevicePaths(text) {
+  let out = text
+  // `\\?\UNC\nas\share\...` and the other NT prefixes before UNC are network shares.
+  out = out.replace(
+    /(^|[\s"'=(\[])(?:\\\\\?\\|\\\\\.\\|\\\?\?\\|\\GLOBAL\?\?\\|\\GLOBALROOT\\)UNC[\\/]/gi,
+    '$1\\\\',
+  )
+  // Chained NT prefixes before a drive letter: `\\?\C:\...`, `\GLOBALROOT\??\C:\...`, `\DosDevices\C:\...`.
+  const prefix = /(^|[\s"'=(\[])(?:\\\\\?\\|\\\\\.\\|\\\?\?\\|\\GLOBAL\?\?\\|\\GLOBALROOT\\|\\DosDevices\\|\?\?\\|GLOBAL\?\?\\|DosDevices\\)(?=[A-Za-z]:|\\\?\?\\|\?\?\\|\\GLOBAL\?\?\\|GLOBAL\?\?\\|\\DosDevices\\|DosDevices\\)/gi
+  for (;;) {
+    const next = out.replace(prefix, '$1')
+    if (next === out) break
+    out = next
+  }
+  return out
+}
+
+/** `text` as bounded plain text for Discord, with identities and addresses taken out too. */
+function safe(text, most, lines = false) {
+  return plain(scrubLog(plain(text, most, lines)), most, lines)
+}
+
+/** The same privacy scrubbing as the launcher's `scrub.rs` and `tools/measure/analyze.py`, for a report sent to Discord. */
+export function scrubLog(log) {
+  let out = unwrapDevicePaths(log)
+  // Full Windows paths on any drive, and NT device volumes: the user's folders and name go, Windows' own stay.
+  out = mask(out, /(?:\\(?:GLOBALROOT\\)?Device\\HarddiskVolume\d+|\b[A-Za-z]:)[\\/]/gi, (text, at, end) => {
+    const stop = drivePathEnd(text, end)
+    const path = text.slice(at, stop)
+    if (/^[a-z]:[\\/]+(?:windows|program files(?: \(x86\))?)[\\/]/i.test(path)) return null
+    return { text: pathTail(path, '\\'), end: stop }
+  })
+  // Paths rooted at the current drive (`\Users\Frank\...`).
+  out = mask(out, /(^|[\s"'=(\[])\\Users[\\/]/gi, (text, _at, end, found) => {
+    const prefix = found[1]
+    const stop = drivePathEnd(text, end)
+    return { text: prefix + pathTail(text.slice(end, stop), '\\'), end: stop }
+  })
+  // Network shares.
+  out = mask(out, /(^|[\s"'=(\[])[\\]{2}[\w$-][^\\/"<>|*?:\t]*[\\/][^"<>|*?:\t]*/g, (text, _at, _end, found) => {
+    const prefix = found[1]
+    const path = found[0].slice(prefix.length)
+    return prefix + pathTail(path, '\\')
+  })
+  // POSIX home folders, including WSL's under /mnt.
+  out = mask(
+    out,
+    /(?<![\w:/.~-])\/(?:home|Users|root|var\/home|mnt\/[a-z]\/Users)(?=\/|[\s"']|$)/g,
+    (text, at) => {
+      const end = posixPathEnd(text, at)
+      const path = text.slice(at, end)
+      const name = path.slice(path.lastIndexOf('/') + 1)
+      return {
+        text: /\.[A-Za-z0-9]{1,8}(?:\W|$)/.test(name) ? `${FOLDER}/${name}` : FOLDER,
+        end,
+      }
+    },
+  )
+  if (out.includes('@')) {
+    out = out.replace(/[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,255}\.[A-Za-z]{2,}/g, '<e-mail>')
+  }
+  // Named and shaped credentials, and long mixed tokens.
+  out = out.replace(
+    /\b([\w-]*(?:token|secret|password|passwd|passphrase|api[_-]?key|authorization|cookie)s?"?\s*[=:]\s*)(?:(?:bearer|basic)\s+)?(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi,
+    '$1<removed>',
+  )
+  out = out.replace(
+    /\bbearer\s+\S+|:\/\/[^/\s@]+@|\bgh[opsur]_\w{16,}|\bgithub_pat_\w+|\beyJ[\w-]{8,}(?:\.[\w-]+){1,2}|\b[\w-]{20,}\.[\w-]{5,}\.[\w-]{20,}|\bS-1-\d+(?:-\d+)+|\b[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}\b/gi,
+    '<removed>',
+  )
+  out = out.replace(/[\w-]{32,}/g, found =>
+    found.split(['_', '-']).some(part => part.length >= 12 && /\d/.test(part) && /[A-Za-z]/.test(part))
+      ? '<removed>'
+      : found,
+  )
+  // IPv6, with brackets, ports and zone ids, then IPv4 and MAC addresses.
+  const alone = (text, at, end) =>
+    wholeWord(text, at, end) && !text[at - 1]?.match(/[.:_]/) && !text[end]?.match(/[:_]/)
+  out = mask(out, /\[?[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7}(?:(?:\.\d{1,3}){3})?(?:%\w+)?(?:\](?::\d{1,5})?)?/g, (text, at, end) => {
+    const found = text.slice(at, end)
+    const address = found.replace(/^\[/, '').split(/[\]%]/)[0]
+    return alone(text, at, end) && isIPv6(address) ? ADDRESS : null
+  }, true)
+  out = mask(out, /\d{1,3}(?:\.\d{1,3}){3}(?::\d{1,5})?/g, (text, at, end) => {
+    // A version (`v2.9.0.0`) or part of a longer number is not an address.
+    const longer = /[\d.vV]$/.test(text.slice(0, at)) || /^\d/.test(text.slice(end))
+    const numbers = text.slice(at, end).split(':')[0]
+    return !longer && numbers.split('.').every(n => Number(n) <= 255) ? ADDRESS : null
+  }, true)
+  out = mask(out, /[0-9A-Fa-f]{2}(?:[:-][0-9A-Fa-f]{2}){5}/g, (text, at, end) =>
+    alone(text, at, end) ? ADDRESS : null, true)
+  return out
+}
+
 /** What the launcher sent, or null: `v`, `bug` (what tells one bug from another), `title`, `pc`, and what the player may add. */
 export function readReport(text) {
   if (text.length > MAX_REPORT) return null
@@ -58,7 +244,7 @@ export function readReport(text) {
   if (typeof v !== 'string' || !VERSION.test(v) || typeof bug !== 'string' || !KEY.test(bug)) return null
   // The names given here to reports written by hand are nobody else's to send.
   if (bug.startsWith(`${BY_HAND}-`)) return null
-  const title = plain(report.title, 90)
+  const title = safe(report.title, 90)
   if (!title) return null
   // The end of a log says more than its beginning.
   const log = typeof report.log === 'string' ? report.log.slice(-MAX_LOG) : ''
@@ -66,10 +252,10 @@ export function readReport(text) {
     version: v,
     bug,
     title,
-    pc: plain(report.pc, 800, true),
-    said: plain(report.said, 900, true),
-    reply: plain(report.reply, 40),
-    log: log.replace(/\u0000/g, ''),
+    pc: safe(report.pc, 800, true),
+    said: safe(report.said, 900, true),
+    reply: safe(report.reply, 40),
+    log: scrubLog(log.replace(/\u0000/g, '')).slice(-MAX_LOG),
   }
 }
 
@@ -148,7 +334,7 @@ export class Reports {
     if (report.bug === BY_HAND) return this.writeByHand(report, channel, shown)
     const known = this.sql.exec('SELECT * FROM bugs WHERE bug = ?', report.bug).toArray()[0]
     const bug = {
-      title: known?.title ?? report.title,
+      title: known?.title ?? safe(report.title, 90),
       reports: (known?.reports ?? 0) + 1,
       first: known?.first ?? report.version,
       last: report.version,
@@ -167,7 +353,7 @@ export class Reports {
       shown()
       message = (await posted.json()).id
       const thread = await this.discord(`${channel}/messages/${message}/threads`, 'POST', {
-        name: bug.title,
+        name: safe(bug.title, 90),
         auto_archive_duration: 10080,
       })
       if (!thread.ok) return { status: 503 }
@@ -194,7 +380,7 @@ export class Reports {
    *  nobody saw the next ones come. */
   async writeByHand(report, channel, shown) {
     const number = this.sql.exec('SELECT last FROM numbers WHERE name = ?', BY_HAND).toArray()[0].last + 1
-    const about = plain(report.said, 60)
+    const about = safe(report.said, 60)
     const title = about ? `Report ${number}: ${about}` : `Report ${number}, nothing written`
     const at = Math.floor(this.now() / 1000)
     const bug = { title, reports: 1, first: report.version, last: report.version }
@@ -205,7 +391,7 @@ export class Reports {
     this.sql.exec('UPDATE numbers SET last = ? WHERE name = ?', number, BY_HAND)
     const message = (await posted.json()).id
     this.sql.exec('INSERT OR REPLACE INTO bugs VALUES (?, ?, 1, ?, ?, ?, ?)', `${BY_HAND}-${number}`, message, title, bug.first, bug.last, at)
-    const thread = await this.discord(`${channel}/messages/${message}/threads`, 'POST', { name: title, auto_archive_duration: 10080 })
+    const thread = await this.discord(`${channel}/messages/${message}/threads`, 'POST', { name: safe(title, 100), auto_archive_duration: 10080 })
     if (!thread.ok) return { status: 503 }
     const told = await this.tell(message, report, number)
     return told.ok ? { status: 200, number } : { status: 503 }
@@ -215,7 +401,10 @@ export class Reports {
   tell(message, report, number) {
     const body = new FormData()
     body.set('payload_json', JSON.stringify(entry(report, number)))
-    if (report.log) body.set('files[0]', new Blob([report.log], { type: 'text/plain' }), `report-${number}.txt`)
+    if (report.log) {
+      const log = scrubLog(report.log).slice(-MAX_LOG)
+      body.set('files[0]', new Blob([log], { type: 'text/plain' }), `report-${number}.txt`)
+    }
     return this.discord(`${message}/messages`, 'POST', body)
   }
 
@@ -277,13 +466,16 @@ const DONE = `reactions/${encodeURIComponent('✅')}/@me`
 export function headline(bug, at) {
   const versions = bug.first === bug.last ? bug.first : `${bug.first} to ${bug.last}`
   const reports = bug.reports === 1 ? '1 report' : `${bug.reports} reports`
-  return { content: `\`${bug.title}\`\n**${reports}** · ${versions} · last <t:${at}:R>`, allowed_mentions: nobody }
+  return { content: `\`${safe(bug.title, 90)}\`\n**${reports}** · ${versions} · last <t:${at}:R>`, allowed_mentions: nobody }
 }
 
 /** One report, in its bug's thread. */
 export function entry(report, number) {
-  const parts = [`**#${number}** · ${report.version}${report.reply ? ` · answer to \`${report.reply}\`` : ''}`]
-  if (report.said) parts.push(`\`\`\`\n${report.said}\n\`\`\``)
-  if (report.pc) parts.push(`\`\`\`\n${report.pc}\n\`\`\``)
+  const reply = safe(report.reply, 40)
+  const said = safe(report.said, 900, true)
+  const pc = safe(report.pc, 800, true)
+  const parts = [`**#${number}** · ${report.version}${reply ? ` · answer to \`${reply}\`` : ''}`]
+  if (said) parts.push(`\`\`\`\n${said}\n\`\`\``)
+  if (pc) parts.push(`\`\`\`\n${pc}\n\`\`\``)
   return { content: parts.join('\n'), allowed_mentions: nobody }
 }
