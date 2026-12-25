@@ -158,6 +158,39 @@ impl WorldLight {
     pub const ROW_READS: [usize; 3] = [0xF0, 0xF4, 0xF8];
 }
 
+/// The modifier of the picture a script sets, and the request to the automatic exposure that comes with it
+/// (`apps/leonida` `phone_exposure.rs`).
+#[derive(Debug, Clone, Copy)]
+pub struct PhoneExposure {
+    /// Sets the modifier with this name's hash `(hash)`, and clears it `()`: the entry a detour moves of
+    /// each, then the whole of it, whose last instruction is a jump to the request.
+    pub set: Function,
+    pub set_code: Function,
+    pub clear: Function,
+    pub clear_code: Function,
+    /// Stores its argument in the counter.
+    pub request: Function,
+    /// Where the exposure reads the counter, and where it takes one from it. Compared, not changed.
+    pub reads: Function,
+    pub counts_down: Function,
+    /// For how many frames yet the exposure takes its target at once (a dword).
+    pub counter: usize,
+    /// The modifier a script has set, by its place among the title's (an `i32`, -1 for none).
+    pub modifier: usize,
+}
+
+impl PhoneExposure {
+    /// The hash of the phone's modifier, `spotmeter_phone`.
+    pub const PHONE: u32 = 0x89FC_4A95;
+    /// What both functions ask for.
+    pub const REQUEST: u32 = 3;
+
+    /// All the code relied on, the two entries within.
+    pub fn code(&self) -> [Function; 5] {
+        [self.set_code, self.clear_code, self.request, self.reads, self.counts_down]
+    }
+}
+
 /// Title functions the pieces' replacements call, by offset in the image.
 #[derive(Debug, Clone, Copy)]
 pub struct PiecesCalls {
@@ -1875,6 +1908,8 @@ pub struct Hooks {
     /// gets the default picture behind it. The first three become ones that read the low byte of `edi` as well, which
     /// is not 0 for the pass that was given a copy of the scene; the `je` stays.
     pub glass_under_water: Option<Load>,
+    /// The exposure's jump as the player's phone comes out.
+    pub phone_exposure: Option<PhoneExposure>,
     /// Offsets in the image of `mov r8d, 10h` (with a 32-bit immediate), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -2932,6 +2967,19 @@ const HOOKS: &[Hooks] = &[Hooks {
         to: &[0x8D, 0x46, 0xF5, 0x24, 0xDF, 0x40, 0x08, 0xF8],
         new: Code::new(14, 0xa8d8_12dd_d2f0_c78f),
     }),
+    phone_exposure: Some(PhoneExposure {
+        // sub rsp, 28h; mov edx, ecx.
+        set: Function { rva: 0x3C2_3680, entry: Code::new(6, 0xefdb_b573_1c04_c2bb), rip_relative: &[] },
+        set_code: Function { rva: 0x3C2_3680, entry: Code::new(48, 0x2ed4_31b6_379c_cea2), rip_relative: &[] },
+        // movabs rax, [no modifier, at full strength].
+        clear: Function { rva: 0x3C3_5F40, entry: Code::new(10, 0x8c71_a71c_420f_3054), rip_relative: &[] },
+        clear_code: Function { rva: 0x3C3_5F40, entry: Code::new(44, 0xac2b_57c5_5cde_c7c1), rip_relative: &[] },
+        request: Function { rva: 0x5B7_D8F0, entry: Code::new(7, 0x6479_7bed_5051_5227), rip_relative: &[] },
+        reads: Function { rva: 0x555_30D8, entry: Code::new(7, 0x5df9_e1dd_e59b_798d), rip_relative: &[] },
+        counts_down: Function { rva: 0x555_322F, entry: Code::new(10, 0xa51e_16b5_647b_2f19), rip_relative: &[] },
+        counter: 0x765_9800,
+        modifier: 0xAB4_BB04,
+    }),
     // cmp cl, dl; ja +3; mov eax, ecx; ret; cmp byte [rip+...], 1: `mip_counts.motion` + 1Dh. (Replaced only: its
     // short branch lands inside.)
     stream_speed: Some(Function { rva: 0x4FC_AB50, entry: Code::new(14, 0xa2d5_9ae5_cd6b_ea7d), rip_relative: &[] }),
@@ -3295,7 +3343,7 @@ mod tests {
         for &(rva, code) in &all {
             assert!(there(rva, code.length()).is_some_and(|found| code.is(found)), "title+{rva:#x}");
         }
-        assert_eq!(all.len(), 241);
+        assert_eq!(all.len(), 248);
         let p = h.audio_mix_unlock.unwrap();
         assert_eq!(there(p.rva, 6), p.stock().as_ref().map(|je| &je[..]), "the early return");
         for &rva in h.constant_alignments {

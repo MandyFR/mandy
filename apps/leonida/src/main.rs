@@ -38,6 +38,7 @@ mod mods;
 mod occlusion_stats;
 mod out;
 mod phasesample;
+mod phone_exposure;
 mod pool_take;
 mod player;
 mod pieces;
