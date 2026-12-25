@@ -514,7 +514,7 @@ pub(crate) use copy::record;
 
 /// A painted picture blended over the back buffer by each pixel's alpha:
 /// one triangle whose pixel shader reads the picture from a buffer, the
-/// PC's or the card's (after Darner's see-through pass, host/overlay.rs).
+/// PC's or the card's (adapted from a GPL-3.0-or-later port, docs/credits.md).
 mod blend {
     use std::sync::{Mutex, OnceLock};
 
