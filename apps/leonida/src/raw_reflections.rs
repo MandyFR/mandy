@@ -8,7 +8,8 @@
 //!   where it needs two: the set-up of its reflections goes through
 //!   `crate::gi_levels::keep_lists_apart` from the first time on.
 //! - **As a frame begins** ([`frame`]): no upscale, no spatial filter, a history that is cut, each a
-//!   global the frame reads; and no hits looked for on the screen, the one choice that is in the
+//!   global the frame reads. Hits looked for on the screen are left as the title decides; with
+//!   `LEONIDA_RR_RAW_ON_SCREEN=0` there are none for the opaque scene, the one choice that is in the
 //!   title's code (three bytes, exchanged in one stroke).
 //!
 //! Nothing is read or written before the first of the two is called, which only happens with the
@@ -152,8 +153,9 @@ struct Globals<'a> {
 static UPSCALE_WAS: AtomicU8 = AtomicU8::new(0);
 static BLUR_WAS: AtomicU32 = AtomicU32::new(0);
 
-/// As the title's render thread begins a frame: raw, or the title's own.
-fn frame(raw: bool) {
+/// As the title's render thread begins a frame: raw, or the title's own; with `screen`, its choice of
+/// hits on the screen stands in either.
+fn frame(raw: bool, screen: bool) {
     let Some(known) = KNOWN.get() else { return };
     let at = |rva: usize| known.base + rva;
     // SAFETY: globals of this exact image (its hash), aligned, which the title reads and writes whole.
@@ -165,7 +167,7 @@ fn frame(raw: bool) {
         }
     };
     set_globals(&globals, (&UPSCALE_WAS, &BLUR_WAS), raw);
-    on_screen(known, !raw);
+    on_screen(known, !raw || screen);
 }
 
 /// [`frame`] on `globals`, with what they `were`.

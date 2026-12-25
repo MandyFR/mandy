@@ -25,7 +25,7 @@ impl Changes {
 
     fn wanted(&self) -> u8 {
         match self.hash {
-            OPAQUE => 0b111,
+            OPAQUE | OPAQUE_SSR => 0b111,
             WATER | WATER_SSR => 0b011,
             CULL => 0b001,
             MATERIAL => 0xff,
@@ -76,10 +76,12 @@ impl Lower<'_> {
     /// Behind a whole-number operation of three operands: the opaque rays' place in their table (a
     /// 128 x 128 tile), moved by the frame.
     pub(super) fn reflections_place(&mut self, inst: &Inst, place: V) -> Result<V, Why> {
-        if self.reflections.hash != OPAQUE || inst.machine.offset != OPAQUE_PLACE || inst.name() != "v_and_or_b32" {
+        let hash = self.reflections.hash;
+        let here = opaque(hash).is_some_and(|of| of.place == inst.machine.offset);
+        let Some(of) = rays(hash).filter(|_| here && inst.name() == "v_and_or_b32") else {
             return Ok(place);
-        }
-        let (at, reg) = rays(OPAQUE).expect("one of the ray passes").frame;
+        };
+        let (at, reg) = of.frame;
         let frame = self.read_at(at, reg)?;
         self.reflections.made |= 0b100;
         let c = self.cur;
@@ -139,9 +141,9 @@ impl Lower<'_> {
         if inst.name() != ["v_cvt_f32_ubyte0", "v_cvt_f32_ubyte1"][which] {
             return Err("a program of the reflections of another shape");
         }
-        let (x, y) = if hash == OPAQUE {
-            let [x, y] = [10, 11].map(|v| self.read_at(OPAQUE_PIXEL, Reg::V(v)));
-            let attempt = self.read_at(OPAQUE_ATTEMPT, Reg::S(15))?;
+        let (x, y) = if let Some(opaque) = opaque(hash) {
+            let [x, y] = [10, 11].map(|v| self.read_at(opaque.pixel, Reg::V(v)));
+            let attempt = self.read_at(opaque.attempt.0, opaque.attempt.1)?;
             let c = self.cur;
             let sixteen = self.s.m.i32(16);
             let attempt = self.s.m.bin(c, Bin::Shl, attempt, sixteen);

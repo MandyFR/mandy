@@ -4,11 +4,12 @@
 //! The title spends its rays with its own filters in mind: it leaves out most of them by a budget
 //! and fills the pixels left over from their neighbours, and turns its pattern of rays round in
 //! eight frames, which its history then averages. A network that averages over frames itself wants
-//! the opposite: a ray for every pixel, and a pattern that never comes back. Five programs have a
+//! the opposite: a ray for every pixel, and a pattern that never comes back. Six programs have a
 //! second translation for that ([`PROGRAMS`], [`raw`]), each with a few instructions of its own
 //! (`super::lower::raw_reflections`), named by where they are in the program's code:
 //!
-//! - the ray passes of the opaque scene ([`OPAQUE`]) and of the water ([`WATER`], [`WATER_SSR`]):
+//! - the ray passes of the opaque scene ([`OPAQUE`], [`OPAQUE_SSR`]) and of the water ([`WATER`],
+//!   [`WATER_SSR`]), each with a form that looks for what its rays hit on the screen first:
 //!   the two random numbers of a ray are hashed from the pixel, the frame and the attempt, in place
 //!   of a byte each of a small table; the table's place moves with the frame for the opaque scene;
 //! - the budget ([`CULL`]): every ray asked for is sent;
@@ -35,8 +36,9 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use crate::dxbc::Container;
 use crate::ir::Reg;
 
-/// CS_RayPrePass_Opaque.
+/// CS_RayPrePass_Opaque, and the form of it that looks for hits on the screen first.
 pub(super) const OPAQUE: u64 = 0xfd83_93c7_f4e0_e3da;
+pub(super) const OPAQUE_SSR: u64 = 0x7168_dd78_1ca7_efb9;
 /// CS_RayPrePass_Water, and the form of it that looks for hits on the screen first.
 pub(super) const WATER: u64 = 0x0494_59e0_c78e_0d50;
 pub(super) const WATER_SSR: u64 = 0x1127_6d0c_8bbe_180a;
@@ -47,7 +49,7 @@ pub const BUDGET: u64 = CULL;
 /// CS_GenerateMaterialMasks.
 pub(super) const MATERIAL: u64 = 0xf0c9_1b4d_2578_f5bf;
 /// The programs with a second translation ([`raw`]).
-pub const PROGRAMS: [u64; 5] = [OPAQUE, WATER, WATER_SSR, CULL, MATERIAL];
+pub const PROGRAMS: [u64; 6] = [OPAQUE, OPAQUE_SSR, WATER, WATER_SSR, CULL, MATERIAL];
 
 thread_local! {
     /// Whether the translations made now on this thread are the second ones.
@@ -87,17 +89,28 @@ pub(super) struct Rays {
 pub(super) fn rays(hash: u64) -> Option<Rays> {
     Some(match hash {
         OPAQUE => Rays { frame: (0x19dc, Reg::S(56)), constants: 0x1960, table: 0x1aac, bytes: [0x1abc, 0x1ab8] },
+        OPAQUE_SSR => Rays { frame: (0x1a3c, Reg::S(64)), constants: 0x19bc, table: 0x1ae8, bytes: [0x1af8, 0x1af4] },
         WATER => Rays { frame: (0x654, Reg::S(4)), constants: 0x5c8, table: 0x6dc, bytes: [0x6e8, 0x6ec] },
         WATER_SSR => Rays { frame: (0x7b0, Reg::S(26)), constants: 0x74c, table: 0x80c, bytes: [0x818, 0x81c] },
         _ => return None,
     })
 }
 
-/// Where [`OPAQUE`] makes its place in the table, and where the pixel (v10, v11) and the attempt
-/// (s15) are read.
-pub(super) const OPAQUE_PLACE: usize = 0x1930;
-pub(super) const OPAQUE_PIXEL: usize = 0x328;
-pub(super) const OPAQUE_ATTEMPT: usize = 0x1a90;
+/// Where a ray pass of the opaque scene makes its place in the table, and where the pixel (v10, v11)
+/// and the attempt are read.
+pub(super) struct Opaque {
+    pub place: usize,
+    pub pixel: usize,
+    pub attempt: (usize, Reg),
+}
+
+pub(super) fn opaque(hash: u64) -> Option<Opaque> {
+    Some(match hash {
+        OPAQUE => Opaque { place: 0x1930, pixel: 0x328, attempt: (0x1a90, Reg::S(15)) },
+        OPAQUE_SSR => Opaque { place: 0x1980, pixel: 0x338, attempt: (0x1ac8, Reg::S(29)) },
+        _ => return None,
+    })
+}
 /// The compare of [`CULL`] that keeps a ray, and where the kind of surface (s6) is read: the opaque
 /// scene, glass and water are 0 to 2.
 pub(super) const CULL_KEEPS: usize = 0xa4c;
@@ -123,7 +136,7 @@ pub const COUNTING: [u64; 25] = [
     0x6254_3c14_e97e_7ed7,
     0x645f_9200_02a6_a43f,
     0x6d7f_e774_5ab9_c6d8,
-    0x7168_dd78_1ca7_efb9,
+    OPAQUE_SSR,
     0x8e5d_070d_8d47_93ea,
     0xa647_8bc7_f371_1c07,
     0xbb85_ae39_b748_72a7,
@@ -243,6 +256,7 @@ mod tests {
         all.dedup();
         assert_eq!(all.len(), COUNTING.len());
         assert!(all.is_sorted(), "in order, so that one named twice is seen");
-        assert_eq!(PROGRAMS.map(|hash| rays(hash).is_some()), [true, true, true, false, false]);
+        assert_eq!(PROGRAMS.map(|hash| rays(hash).is_some()), [true, true, true, true, false, false]);
+        assert_eq!(PROGRAMS.map(|hash| opaque(hash).is_some()), [true, true, false, false, false, false]);
     }
 }

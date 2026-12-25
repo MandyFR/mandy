@@ -10,9 +10,9 @@
 //!
 //! What goes into it:
 //! - **the title's own choices**, which the runtime makes for it ([`Title`]): the reflections on the
-//!   full grid from a frame reset on, no blur, no upscale of them, none looked for on the screen, and
-//!   a history cut at every frame;
-//! - **five of its programs in a second translation** (`leonida_shader::emit::raw_reflections`):
+//!   full grid from a frame reset on, no blur, no upscale of them, and a history cut at every frame
+//!   (and with `LEONIDA_RR_RAW_ON_SCREEN=0` none looked for on the screen: [`on_screen`]);
+//! - **six of its programs in a second translation** (`leonida_shader::emit::raw_reflections`):
 //!   random numbers that do not come back every eight frames, and no budget. Made on threads of
 //!   their own, beside the title's, when those are first bound with this on ([`program`]), so nobody's
 //!   shaders are made again for it;
@@ -64,9 +64,10 @@ pub struct Title {
     /// Before the title sets anything up, at its start or at a frame reset: its reflections on the full
     /// grid from here on, or as the title has them. Why not, where it cannot.
     pub grid: fn(bool) -> Result<(), &'static str>,
-    /// As its render thread begins a frame: the frame's reflections go raw, or as the title has them.
-    /// Called at every frame that is raw and at the first that is not.
-    pub frame: fn(bool),
+    /// As its render thread begins a frame: the frame's reflections go raw, or as the title has them; and
+    /// whether rays may find what they hit on the screen, as the title decides ([`on_screen`]). Called at
+    /// every frame that is raw and at the first that is not.
+    pub frame: fn(bool, bool),
 }
 
 static TITLE: OnceLock<Result<Title, &'static str>> = OnceLock::new();
@@ -114,6 +115,29 @@ pub fn ask(on: bool) {
 
 pub fn asked() -> bool {
     ASKED.load(Relaxed)
+}
+
+/// Rays of the opaque scene look for what they hit on the screen first, where the title has them do so:
+/// what is there is lit as the picture is, by every lamp, and brought along by its own motion from the
+/// frame before. What a ray finds in the title's tree of triangles is lit by the lamps that tree's light
+/// is made of alone, and a hoarding or a front far from them is black in a puddle.
+static ON_SCREEN: OnceLock<AtomicBool> = OnceLock::new();
+
+fn screen() -> &'static AtomicBool {
+    ON_SCREEN.get_or_init(|| AtomicBool::new(leonida_core::switch::on_by_default("LEONIDA_RR_RAW_ON_SCREEN")))
+}
+
+/// Whether they do (`LEONIDA_RR_RAW_ON_SCREEN`; on).
+pub fn on_screen() -> bool {
+    screen().load(Relaxed)
+}
+
+/// From the next frame on.
+pub fn ask_on_screen(on: bool) {
+    if screen().swap(on, Relaxed) != on {
+        let what = if on { "are looked for there first, as the title has it" } else { "are the rays' alone" };
+        tracing::info!(on, "raw reflections: hits on the screen {what} (LEONIDA_RR_RAW_ON_SCREEN)");
+    }
 }
 
 /// Whether [`crate::draw`] has programs to look up: one relaxed load, false for all of a run without.
@@ -188,7 +212,7 @@ pub(crate) fn frame_begins() {
     if let Some(Ok(title)) = TITLE.get()
         && (turns.live || was.live)
     {
-        (title.frame)(turns.live);
+        (title.frame)(turns.live, on_screen());
     }
     LIVE.store(turns.live, Relaxed);
     if turns.live {
@@ -955,6 +979,7 @@ fn said(is: Said) {
             let [w, h] = crate::dlss::last_render_size().unwrap_or_default();
             tracing::info!(
                 size = format_args!("{w}x{h}"),
+                on_screen = on_screen(),
                 own_mb = textures::bytes() >> 20,
                 changes,
                 "raw reflections: given to Ray Reconstruction as their rays gave them"
