@@ -480,6 +480,11 @@ impl WorkLeft {
     /// The fewest of a kind made before its time is known, and how many of the last ones it follows.
     const KNOWN: usize = 20;
     const FOLLOWS: usize = 500;
+    /// The others take less and less time as a precompile goes on, more of their programs being compiled already: over
+    /// a whole one they took 0.83 of what the first of them did on an RTX 4070 Laptop, 0.80 on an RTX 5090 and 0.47 on
+    /// an RTX 4060. So all of them are taken for this much less than the last ones made, and those left for less as
+    /// they are fewer.
+    const QUICKENS: f64 = 0.25;
 
     fn new(all: usize, drawn: usize) -> Self {
         let kind = |all| Alike { all, ..Alike::default() };
@@ -498,12 +503,12 @@ impl WorkLeft {
 
     /// The milliseconds left; none while a kind with some left has too few made to tell.
     fn left(&self) -> Option<f64> {
-        let of = |kind: &Alike| match kind.all.saturating_sub(kind.made) {
+        let of = |kind: &Alike, quickens: f64| match kind.all.saturating_sub(kind.made) {
             0 => Some(0.0),
             _ if kind.made < Self::KNOWN => None,
-            left => Some(left as f64 * kind.ms),
+            left => Some(left as f64 * kind.ms * (1.0 - quickens * left as f64 / kind.all as f64)),
         };
-        Some(of(&self.drawn)? + of(&self.others)?)
+        Some(of(&self.drawn, 0.0)? + of(&self.others, Self::QUICKENS)?)
     }
 }
 
@@ -2702,8 +2707,9 @@ pub(crate) mod tests {
     }
 
     /// A precompile played by `processes` that take chunks in turn: `drawn` pipelines of `slow` ms first, then the
-    /// others of `quick` ms. (Seconds, seconds left said) at each line, and how long it took.
-    fn played(processes: usize, drawn: usize, all: usize, slow: f64, quick: f64) -> (Vec<(f64, u64)>, f64) {
+    /// others of `quick` ms at first and `ends` times that for the last. (Seconds, seconds left said) at each line, and
+    /// how long it took.
+    fn played(processes: usize, drawn: usize, all: usize, (slow, quick, ends): (f64, f64, f64)) -> (Vec<(f64, u64)>, f64) {
         let order = sampled(&(0..all).collect::<Vec<_>>(), |n| n < drawn);
         let mut chunks = order.chunks(AT_ONCE);
         // Each process: when it is done with its pipeline, and what is left of its chunk.
@@ -2719,7 +2725,9 @@ pub(crate) mod tests {
                 continue;
             };
             // (Uneven, as they are: a half to one and a half times.)
-            let ms = if n < drawn { slow } else { quick } * (0.5 + (n * 7919 % 1000) as f64 / 1000.0);
+            let gone = count as f64 / all as f64;
+            let ms = if n < drawn { slow } else { quick * (1.0 + (ends - 1.0) * gone) };
+            let ms = ms * (0.5 + (n * 7919 % 1000) as f64 / 1000.0);
             at[k] = (now + ms / 1000.0, rest);
             work.made(n < drawn, ms);
             count += 1;
@@ -2732,25 +2740,28 @@ pub(crate) mod tests {
     }
 
     /// The time left said is near the true one on every PC: as measured on an RTX 4070 Laptop (4,300 pipelines earlier
-    /// runs drew with, 7.5 times longer), with fewer that take 14 times longer, with 3 times, on a slow PC, and with
-    /// none drawn before.
+    /// runs drew with, 7.5 times longer), with fewer that take 14 times longer, with 3 times, on a slow PC, with none
+    /// drawn before, with others that take as long to the end, and with others that end four times quicker, as on an
+    /// RTX 4060.
     #[test]
     fn the_time_left_follows_what_each_kind_of_pipeline_takes_on_this_pc() {
-        for (processes, drawn, all, slow, quick) in [
-            (14, 4_300, 82_900, 1_600.0, 215.0),
-            (24, 750, 74_000, 3_000.0, 210.0),
-            (24, 4_300, 74_000, 650.0, 210.0),
-            (4, 5_000, 90_000, 2_400.0, 400.0),
-            (14, 0, 95_000, 1_600.0, 215.0),
+        for (processes, drawn, all, times, off) in [
+            (14, 4_300, 82_900, (1_600.0, 240.0, 0.7), 0.25),
+            (24, 750, 74_000, (3_000.0, 240.0, 0.6), 0.25),
+            (24, 4_300, 74_000, (750.0, 240.0, 0.6), 0.25),
+            (4, 5_000, 90_000, (2_400.0, 440.0, 0.7), 0.25),
+            (14, 0, 95_000, (1_600.0, 240.0, 0.7), 0.25),
+            (14, 4_300, 82_900, (1_600.0, 215.0, 1.0), 0.3),
+            (10, 4_300, 80_000, (1_700.0, 450.0, 0.25), 0.3),
         ] {
-            let (said, end) = played(processes, drawn, all, slow, quick);
+            let (said, end) = played(processes, drawn, all, times);
             let first = said.iter().find(|&&(_, left)| left > 0).expect("a time left is said");
             assert!(first.0 < 60.0, "{processes} processes, {drawn} drawn: first said at {:.0} s", first.0);
             for &(secs, left) in said.iter().filter(|&&(secs, left)| left > 0 && end - secs > 60.0) {
                 let truly = end - secs;
                 assert!(
-                    (left as f64 - truly).abs() < truly / 4.0,
-                    "{processes} processes, {drawn} drawn, {secs:.0} s: {left} said, {truly:.0} left"
+                    (left as f64 - truly).abs() < truly * off,
+                    "{processes} processes, {drawn} drawn, {times:?}, {secs:.0} s: {left} said, {truly:.0} left"
                 );
             }
         }
