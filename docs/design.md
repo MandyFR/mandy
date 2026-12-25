@@ -468,3 +468,28 @@ key; off, nothing is made or recorded.
 |---|---|---|---|---|
 | Spikes bounded by the pixel's reprojected history | `LEONIDA_UPSCALER_SPIKE_CLAMP` (off) | `crates/leonida-gpu/src/firefly/temporal.rs` (`record`, `SHADER`), called from `crates/leonida-gpu/src/dlss.rs` (`dispatch`) | DLSS gets a texture of ours in place of the colour: inside the render size, a pixel whose history is there (motion vectors as DLSS gets them, render pixels after the title's scale, the frame before at `p + v` as `mvfg.hlsl` takes them; the reprojected depth within 10 %) and whose luminance is above `k` (1.25; 1.1 offline, as many stars taken away in game on an RTX 4070 Laptop) times the brightest history of the 3x3 texels around the reprojected place is scaled to that bound, hue and alpha kept, unless all 8 neighbours are above the bound too or it was bounded the 4 frames before; the history (luminance over the pre-exposure, blended with weight `alpha`, 0.9) takes the bounded value. Not the title's picture, on purpose: its own upscaler clips such spikes and DLSS keeps them as stars | Offline on 21 raw captures of the colour on an RTX 5090 (a reflecting wooden floor; samples above 1.3/1.5/2 times the pixel's median, in thousandths): none 71.4/37.4/13.5, the spatial clamp 70.4/36.1/12.0, this bound without the two release guards 32.8/8.4/1.9 (8.9 % of the reflection's pixels touched, 0.05 % of a plain wood patch, 94.6 % of the light kept). CPU tests of the rule and of the history's packing (`firefly::temporal::tests`); the shader compiles (FXC, `cs_5_1`). No GPU test and no in-game A/B yet |
 | Dark points raised to the pixel's reprojected history | `LEONIDA_UPSCALER_SPIKE_CLAMP_LOW` (off; on or off apart from the high bound) | `crates/leonida-gpu/src/firefly/temporal.rs` (`record`, `SHADER`, `shader`), the same pass as the row above | The same history and guards the other way: a pixel whose luminance is under the darkest history of the 3x3 texels around the reprojected place over `k_low` (1.25) is brought up to that, the light it lacks added in the hue of its 8 neighbours, alpha kept, unless all 8 neighbours are under it too, it was raised the 4 frames before (the frames in a row counted one way, a bit of the history word; the depth keeps 13 of its 14 bits for it, 2^-10 against a tolerance of 10 %), or its luminance is under a thousandth of the bound (left as it is: no hue to keep). The shader is compiled with only the bounds that are on (`CLAMP_HIGH`, `CLAMP_LOW`); pixels brought down and raised are counted apart | CPU tests of the rule both ways, of the two switches apart and of the packing with the way (`firefly::temporal::tests`); the three permutations compile (FXC, `cs_5_1`). Asked after an in-game look on the high bound (dark points left under a parquet's reflection); no GPU test and no in-game A/B yet |
+
+## Indirect dispatches of more than 65,535 groups
+
+Direct3D 12 allows 65,535 thread groups in each dimension of a dispatch. The console has no such limit, and 893 of the
+title's 2,682 compute programs read their group's number in x alone: they go through a list, of screen tiles, rays or
+probes among others. What a group does with its number says how many a picture can ask for; 120 programs can pass the
+limit at a render size the layer gives (`LONG` in `crates/leonida-gpu/src/indirect.rs`). Read from the title's code, the
+worst case at each size (every tile of the picture in the list), past the limit in bold. (Five sessions of play at the
+console's settings bound 41 of them.)
+
+| Programs | Groups for each 16x16 tile | 1920x1080 | 2560x1440 | 3840x2160 |
+|---|---|---|---|---|
+| Final gather, light probes, the sun's shadows at one ray a pixel | 8 | 65,280 | **115,200** | **259,200** |
+| Temporal resolves, upscales, water, decals, fire | 4 | 32,640 | 57,600 | **129,600** |
+| Reflections: prepass, ray budget, ray bins, fallbacks; half the grid (the title's own below its highest level) | 1 | 8,160 | 14,400 | 32,400 |
+| The same on the full grid (`full_reflections`) | 4 | 32,640 | 57,600 | **129,600** |
+| Reflections: shader bins, rays, what they hit; half the grid | 2 | 16,320 | 28,800 | 64,800 |
+| The same on the full grid | 8 | 65,280 | **115,200** | **259,200** |
+| The screen probes' sorted rays (seen: 25,920 at 1712x960, as reckoned) | 4 | 32,736 | 57,720 | **130,880** |
+| The same at the level above the console's (seen: 520,092 at 3840x2160) | 16 | **130,680** | **232,320** | **522,480** |
+
+The 120 run in parts, each part told the number of its first
+group (`USER_GROUP_BASE`), and only as many parts as the size the title renders at can fill. A dispatch in parts
+charges nothing to the list's budget of the argument clamp: a list with the reflections, the gather and the resolves of a
+3840x2160 picture would spend it before its last programs.

@@ -1194,8 +1194,9 @@ pub(crate) fn dispatch_scopes() -> bool {
 }
 
 /// Whether the indirect dispatches that can pass the most groups of one
-/// dimension run in as many parts as the picture's size can fill, in place
-/// of four always (`LEONIDA_SMART_SPLIT`; on by default, `0` turns it off;
+/// dimension run in as many parts as the picture's size can fill, in place of four
+/// parts always
+/// (`LEONIDA_SMART_SPLIT`; on by default, `0` turns it off;
 /// `crate::indirect` `parts_of`). From another port (docs/credits.md).
 pub(crate) fn smart_split() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

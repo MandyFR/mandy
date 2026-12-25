@@ -9336,26 +9336,19 @@ impl State {
             why("no host signature");
             return false;
         };
-        // A dispatch by a program that takes the number of its first group,
-        // which may have more groups than the host runs in one dimension:
-        // in parts if its program's record can pass that
-        // (`crate::indirect::bounded` says no), else as the title made it.
-        let based = if kind == DISPATCH && max == 1 && count.is_none() {
-            group_base(p)
-        } else {
-            None
-        };
-        let exempt = based
-            .and(p.stages.first())
-            .and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()));
-        // (as many as the picture's size can fill: 1 runs the record as the title made it)
-        let split = match p.stages.first() {
-            Some(stage) if based.is_some() && exempt.is_none() => crate::indirect::parts_of(&stage.shader.hash),
-            _ => crate::indirect::SPLIT,
-        };
+        // One dispatch, which may ask for more groups than Direct3D 12 allows in
+        // one dimension: in parts if its program takes the number of its first
+        // group and its record can pass that (`crate::indirect::parts_of`), else as
+        // the title made it.
+        let program = p.stages.first().map(|stage| stage.shader.hash.as_str());
+        let program = program.filter(|_| kind == DISPATCH && max == 1 && count.is_none());
+        let based = program.and_then(|_| group_base(p));
+        let split = program.filter(|_| based.is_some()).map_or(1, crate::indirect::parts_of);
         let parts = based
-            .filter(|_| exempt.is_none() && split > 1)
+            .filter(|_| split > 1)
             .zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
+        #[cfg(feature = "diagnostics")]
+        let exempt = based.and(program).filter(|_| parts.is_none()).map(crate::indirect::bound_of);
         // (Ahead of the refresh and of the fetch.)
         if p.far_windows && crate::barriers::far_windows_wait() {
             crate::barriers::wait(list, crate::barriers::Wait::FarWindows);
@@ -9592,7 +9585,7 @@ fn split_report(frames: f64) {
     let [over, largest, tag] = [0, 1, 2].map(|i| asked[i].swap(0, Ordering::Relaxed));
     tracing::debug!(
         "  indirect records executed as made that asked more than 65,535 groups in a dimension (must be 0; a \
-         program that does belongs in indirect.rs OVER): {:.1} per frame; the most groups in x one asked: \
+         program that does belongs in indirect.rs LONG): {:.1} per frame; the most groups in x one asked: \
          {largest}; a program one of them was of: {}",
         over as f64 / frames,
         if over == 0 { "none".to_owned() } else { format!("{tag:08x}") },
