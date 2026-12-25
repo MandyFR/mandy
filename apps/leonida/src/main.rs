@@ -7,6 +7,7 @@ mod advisor;
 mod agility;
 mod census;
 mod child_guard;
+mod constant_room;
 mod copyback;
 mod dark_edges;
 mod draw_records;

@@ -651,6 +651,36 @@ pub struct DrawRecordRoom {
     pub none: usize,
 }
 
+/// The title's heap of its materials' constants (`apps/leonida` `constant_room.rs`): the blocks each material of what is
+/// loaded keeps its numbers and its list of textures in, for the card to read, cut by the 16 bytes from one stretch of the
+/// graphics regions. A block changed while the card may read it is cut anew, the old one put on a list and given back
+/// some frames later.
+///
+/// The allocator (`allocator`) looks through a bitmap, a set bit for each free unit, twice around. It has no way to say
+/// that it found nothing: the block then handed out is the 16 bytes before the heap, or it reads on far past the bitmap.
+#[derive(Debug, Clone, Copy)]
+pub struct ConstantRoom {
+    /// `(out, bytes)`: cuts a block. Compared whole: the places below are in it.
+    pub allocator: (usize, Code),
+    /// `(block, bytes, 16)`: gives one back, its bits set again with nothing checked.
+    pub free: (usize, Code),
+    /// Offsets in the image: the heap's address and its bytes (u64 each), its bitmap (a pointer), the bitmap's words of 32
+    /// units and the units (u32 each), and the byte set once the heap is made.
+    pub heap: usize,
+    pub bytes: usize,
+    pub bitmap: usize,
+    pub words: usize,
+    pub units: usize,
+    pub made: usize,
+    /// How many blocks each of the lists of those to give back later holds (u32).
+    pub waiting: [usize; 3],
+}
+
+impl ConstantRoom {
+    /// The bytes of a unit.
+    pub const UNIT: usize = 16;
+}
+
 /// The rain collision volume's height range, read by the height map's
 /// build after the next tick may have rewritten it
 /// (`leonida_hle::rainrange`): where the layer copies it and the two reads
@@ -1905,6 +1935,8 @@ pub struct Hooks {
     pub rain_height_range: Option<RainHeightRange>,
     pub instance_list: Option<InstanceList>,
     pub draw_record_room: Option<DrawRecordRoom>,
+    /// The heap of the materials' constants (`apps/leonida` `constant_room.rs`).
+    pub constant_room: Option<ConstantRoom>,
     pub speech: Option<Speech>,
     pub audio_mix_unlock: Option<AudioMixUnlock>,
     pub spatial_audio_init: Option<SpatialAudioInit>,
@@ -2882,6 +2914,17 @@ const HOOKS: &[Hooks] = &[Hooks {
         // mov [rsi],eax; mov rax,rdi.
         taken: Function { rva: 0x4F3_FC06, entry: Code::new(5, 0xc2e1_1931_ed5c_46f3), rip_relative: &[] },
         none: 0x6BA_7C30,
+    }),
+    constant_room: Some(ConstantRoom {
+        allocator: (0xF_9F00, Code::new(0x1B0, 0xbac6_e52e_40ef_44cb)),
+        free: (0x4FB_0330, Code::new(0x50, 0x1819_86e7_8645_f48e)),
+        heap: 0x760_E158,
+        bytes: 0x760_E160,
+        bitmap: 0x760_E170,
+        words: 0x760_E178,
+        units: 0x760_E17C,
+        made: 0x760_E1E0,
+        waiting: [0x760_E1A4, 0x760_E1B4, 0x760_E1C4],
     }),
     rain_height_range: Some(RainHeightRange {
         // push rsi, rdi; sub rsp, 38h.
