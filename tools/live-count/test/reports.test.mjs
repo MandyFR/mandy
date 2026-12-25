@@ -154,6 +154,140 @@ test('without a channel or a token none is taken', async () => {
   }
 })
 
+test('a report Discord refuses or cannot reach does not use up its sender hour', async () => {
+  const box = desk()
+  const log = console.error
+  const said = []
+  console.error = text => said.push(text)
+  try {
+    box.fail = () => new Response(null, { status: 500 })
+    for (let i = 0; i < 6; i++) assert.deepEqual(await box.take(), { status: 503 })
+    box.fail = () => {
+      throw new TypeError('no route')
+    }
+    for (let i = 0; i < 6; i++) await assert.rejects(box.take(), TypeError)
+  } finally {
+    console.error = log
+  }
+  assert.equal(said.length, 6)
+  box.fail = () => null
+  for (let number = 1; number <= 4; number++) assert.deepEqual(await box.take(), { status: 200, number })
+  assert.deepEqual(await box.take(), { status: 429 })
+})
+
+test('an address with no channel to send to keeps its four places until it has one', async () => {
+  const env = { ...ENV, CHANNEL_REPORTS: '' }
+  const box = desk(env)
+  for (let i = 0; i < 6; i++) assert.deepEqual(await box.take(), { status: 503 })
+  env.CHANNEL_REPORTS = CHANNEL
+  for (let number = 1; number <= 4; number++) assert.deepEqual(await box.take(), { status: 200, number })
+  assert.deepEqual(await box.take(), { status: 429 })
+})
+
+test('refused reports do not count toward the four hundred a day', async () => {
+  const box = desk()
+  const log = console.error
+  let refused = 0
+  console.error = () => refused++
+  try {
+    box.fail = () => new Response(null, { status: 500 })
+    for (let i = 0; i < 400; i++) assert.deepEqual(await box.take(REPORT, `198.51.100.${i}`), { status: 503 })
+  } finally {
+    console.error = log
+  }
+  assert.equal(refused, 400)
+  box.fail = () => null
+  // The same addresses may try again, and only the four hundred delivered fill the day.
+  for (let i = 0; i < 400; i++) assert.deepEqual(await box.take(REPORT, `198.51.100.${i}`), { status: 200, number: i + 1 })
+  assert.deepEqual(await box.take(REPORT, '203.0.113.1'), { status: 429 })
+})
+
+test('an address cannot send four more because a shared window happened to reset', async () => {
+  const box = desk()
+  const start = box.at
+  assert.deepEqual(await box.take(REPORT, '192.0.2.2'), { status: 200, number: 1 })
+  box.at = start + 3_600_000 - 1
+  for (let number = 2; number <= 5; number++) assert.deepEqual(await box.take(), { status: 200, number })
+  // Two milliseconds later an hour has passed since the first sender, but not since these four.
+  box.at += 2
+  assert.deepEqual(await box.take(), { status: 429 })
+  assert.deepEqual(await box.take(REPORT, '192.0.2.3'), { status: 200, number: 6 })
+  box.at = start + 2 * 3_600_000 - 1
+  for (let number = 7; number <= 10; number++) assert.deepEqual(await box.take(), { status: 200, number })
+  assert.deepEqual(await box.take(), { status: 429 })
+})
+
+test('each report of an address frees its place an hour after it was sent', async () => {
+  const box = desk()
+  const start = box.at
+  for (let number = 1; number <= 4; number++) {
+    box.at = start + (number - 1) * 600_000
+    assert.deepEqual(await box.take(), { status: 200, number })
+  }
+  box.at = start + 3_600_000 - 1
+  assert.deepEqual(await box.take(), { status: 429 })
+  box.at = start + 3_600_000
+  assert.deepEqual(await box.take(), { status: 200, number: 5 })
+  assert.deepEqual(await box.take(), { status: 429 }, 'only the first place is free')
+  box.at = start + 3_600_000 + 600_000 - 1
+  assert.deepEqual(await box.take(), { status: 429 })
+  box.at = start + 3_600_000 + 600_000
+  assert.deepEqual(await box.take(), { status: 200, number: 6 })
+  assert.deepEqual(await box.take(), { status: 429 })
+})
+
+test('five at once from one address: four held, the fifth refused, and a failed one can be sent again', async () => {
+  const box = desk()
+  const log = console.error
+  const said = []
+  console.error = text => said.push(text)
+  try {
+    let edits = 0
+    box.fail = (_path, method) => (method === 'PATCH' && ++edits === 1 ? new Response(null, { status: 429 }) : null)
+    const atOnce = await Promise.all(Array.from({ length: 5 }, (_, i) => box.take({ ...REPORT, said: `try ${i + 1}` })))
+    assert.deepEqual(atOnce, [{ status: 200, number: 1 }, { status: 503 }, { status: 200, number: 2 }, { status: 200, number: 3 }, { status: 429 }])
+  } finally {
+    console.error = log
+  }
+  assert.deepEqual(said, ['discord: 429 for a report'])
+  box.fail = () => null
+  assert.deepEqual(await box.take({ ...REPORT, said: 'try again' }), { status: 200, number: 4 })
+  assert.deepEqual(await box.take({ ...REPORT, said: 'once more' }), { status: 429 })
+})
+
+test('queued reports fill the day across an hour boundary, and the one that fails gives its place back', async () => {
+  const box = desk()
+  box.at = Date.UTC(2026, 11, 22, 12, 59, 58)
+  const gate = Promise.withResolvers()
+  const send = box.reports.send
+  box.reports.send = async (...args) => {
+    await gate.promise
+    return send(...args)
+  }
+  let failFirst = true
+  box.fail = (path, method) => {
+    if (method === 'POST' && path === `${CHANNEL}/messages` && failFirst) {
+      failFirst = false
+      return new Response(null, { status: 500 })
+    }
+    return null
+  }
+  const queued = Array.from({ length: 400 }, (_, i) => box.take(REPORT, `198.51.100.${i}`))
+  assert.deepEqual(await box.take(REPORT, '203.0.113.1'), { status: 429 }, 'the four hundredth and first in the same hour')
+  box.at += 5_000
+  assert.equal(Math.floor(box.at / 3_600_000), Math.floor((box.at - 5_000) / 3_600_000) + 1, 'the clock crossed an hour')
+  assert.deepEqual(await box.take(REPORT, '203.0.113.1'), { status: 429 }, 'still full while all four hundred are queued')
+  gate.resolve()
+  const results = await Promise.all(queued)
+  assert.deepEqual(results.slice(1), Array.from({ length: 399 }, (_, i) => ({ status: 200, number: i + 1 })))
+  assert.deepEqual(results[0], { status: 503 })
+  // The failed report was admitted before the boundary: its place in the day and its sender's hour both come back.
+  box.at -= 5_000
+  assert.deepEqual(await box.take(REPORT, '198.51.100.0'), { status: 200, number: 400 })
+  box.at += 5_000
+  assert.deepEqual(await box.take(REPORT, '203.0.113.1'), { status: 429 })
+})
+
 test('the door reads a report at its own path and size', async () => {
   const passed = []
   const env = {

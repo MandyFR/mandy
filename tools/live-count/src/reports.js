@@ -62,7 +62,10 @@ export class Reports {
     this.env = env
     this.now = clock
     this.send = send
-    this.senders = { since: 0, by: new Map() }
+    // Each address's places in its rolling hour: held while queued, kept when delivered, dropped when refused.
+    this.senders = new Map()
+    // Queued places by the hour they were taken in. Only delivered reports are written to `sent`.
+    this.pending = new Map()
     this.queue = Promise.resolve()
     sql.exec(
       'CREATE TABLE IF NOT EXISTS bugs (bug TEXT PRIMARY KEY, message TEXT NOT NULL, reports INTEGER NOT NULL, title TEXT NOT NULL, first TEXT NOT NULL, last TEXT NOT NULL, at INTEGER NOT NULL) WITHOUT ROWID',
@@ -70,22 +73,75 @@ export class Reports {
     sql.exec('CREATE TABLE IF NOT EXISTS sent (hour INTEGER PRIMARY KEY, reports INTEGER NOT NULL)')
   }
 
+  /** Whether `from` may send at `at`, counted at once. take() reserves a place so that it can give it back. */
   allowed(from, at) {
-    if (at - this.senders.since >= HOUR) this.senders = { since: at, by: new Map() }
-    const sent = (this.senders.by.get(from) ?? 0) + 1
-    const hour = Math.floor(at / HOUR)
-    const today = this.sql.exec('SELECT SUM(reports) AS n FROM sent WHERE hour > ?', hour - 24).toArray()[0].n ?? 0
-    if (sent > PER_ADDRESS || today >= PER_DAY) return false
-    this.senders.by.set(from, sent)
-    this.sql.exec('INSERT INTO sent VALUES (?, 1) ON CONFLICT (hour) DO UPDATE SET reports = reports + 1', hour)
-    this.sql.exec('DELETE FROM sent WHERE hour < ?', hour - 48)
+    const place = this.reserve(from, at)
+    if (!place) return false
+    this.commit(place)
     return true
+  }
+
+  /** Takes a place for `from` at `at`, or returns null. The place lasts an hour from `at`, unless delivered earlier. */
+  reserve(from, at) {
+    for (const [address, places] of this.senders) {
+      const current = places.filter(place => at - place.at < HOUR)
+      if (current.length > 0) this.senders.set(address, current)
+      else this.senders.delete(address)
+    }
+    const hour = Math.floor(at / HOUR)
+    const delivered = this.sql.exec('SELECT SUM(reports) AS n FROM sent WHERE hour > ?', hour - 24).toArray()[0].n ?? 0
+    let queued = 0
+    for (const [held, count] of this.pending) {
+      if (held <= hour - 24) this.pending.delete(held)
+      else queued += count
+    }
+    const places = this.senders.get(from) ?? []
+    if (places.length >= PER_ADDRESS || delivered + queued >= PER_DAY) return null
+    const place = { at, hour }
+    places.push(place)
+    this.senders.set(from, places)
+    this.pending.set(hour, (this.pending.get(hour) ?? 0) + 1)
+    return place
+  }
+
+  unqueue(hour) {
+    const held = this.pending.get(hour)
+    if (held > 1) this.pending.set(hour, held - 1)
+    else this.pending.delete(hour)
+  }
+
+  /** Discord took the report: it now counts, in the hour bucket it was admitted in. */
+  commit(place) {
+    this.sql.exec('DELETE FROM sent WHERE hour < ?', place.hour - 48)
+    this.sql.exec('INSERT INTO sent VALUES (?, 1) ON CONFLICT (hour) DO UPDATE SET reports = reports + 1', place.hour)
+    this.unqueue(place.hour)
+  }
+
+  /** Discord did not take the report: give back its place in the address hour and in the queued daily total. */
+  refund(from, place) {
+    this.unqueue(place.hour)
+    const places = this.senders.get(from)
+    if (!places) return
+    const left = places.filter(kept => kept !== place)
+    if (left.length > 0) this.senders.set(from, left)
+    else this.senders.delete(from)
   }
 
   /** One at a time, so that two first reports of a bug make one message. The status for the launcher, and its number. */
   take(report, from) {
-    if (!this.allowed(from, this.now())) return Promise.resolve({ status: 429 })
-    const done = this.queue.then(() => this.write(report))
+    const place = this.reserve(from, this.now())
+    if (!place) return Promise.resolve({ status: 429 })
+    const done = this.queue.then(() => this.write(report)).then(
+      result => {
+        if (result?.status === 200) this.commit(place)
+        else this.refund(from, place)
+        return result
+      },
+      error => {
+        this.refund(from, place)
+        throw error
+      },
+    )
     this.queue = done.catch(() => {})
     return done
   }

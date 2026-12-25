@@ -52,7 +52,8 @@ Somebody who wants to can send made-up counts: these are figures to look at, not
 each of them goes in its thread with its log as a text file. All of it is text, bounded (200 000 characters), shown in
 code blocks and mentioning nobody. The launcher takes the user's name and folders out and shows what it sends first. An
 address may send four in an hour, everybody together 400 in a day. The answer is `{ "number": 3 }`, or 503 when Discord
-did not take it.
+did not take it. Only reports Discord took use up the allowance: a 503 or a network error leaves the sender's place and
+the day's free to try again.
 
 The relay keeps, for a bug, its title, versions and number, and nothing of the reports.
 
