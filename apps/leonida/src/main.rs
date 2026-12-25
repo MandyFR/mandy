@@ -35,6 +35,7 @@ mod known_build;
 mod launcher_contract;
 mod mips;
 mod mods;
+mod near_detail;
 mod occlusion_stats;
 mod out;
 mod phasesample;

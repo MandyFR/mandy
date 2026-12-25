@@ -191,6 +191,25 @@ impl PhoneExposure {
     }
 }
 
+/// The far corners of the view from which the title finds the area it keeps objects in full detail in
+/// (`apps/leonida` `near_detail.rs`).
+#[derive(Debug, Clone, Copy)]
+pub struct ViewCorners {
+    /// `(view, x, y, near, far)`: where a point of the screen, in pixels, lies in the world on the view's near
+    /// and far planes, a point of four `f32` each. The whole function, a leaf; compared, not changed.
+    pub corner: Function,
+    /// The calls for that area: four of a view with a lens, then four of one without.
+    pub calls: [CallSite; 8],
+}
+
+impl ViewCorners {
+    /// In a view, three matrices of 16 `f32`, for points written as rows: the world as the camera sees it, the lens,
+    /// and the picture's place in pixels.
+    pub const CAMERA: usize = 0x40;
+    pub const LENS: usize = 0x80;
+    pub const SCREEN: usize = 0x200;
+}
+
 /// Title functions the pieces' replacements call, by offset in the image.
 #[derive(Debug, Clone, Copy)]
 pub struct PiecesCalls {
@@ -1910,6 +1929,8 @@ pub struct Hooks {
     pub glass_under_water: Option<Load>,
     /// The exposure's jump as the player's phone comes out.
     pub phone_exposure: Option<PhoneExposure>,
+    /// The far corners of the view, which swing in single precision.
+    pub view_corners: Option<ViewCorners>,
     /// Offsets in the image of `mov r8d, 10h` (with a 32-bit immediate), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -2980,6 +3001,19 @@ const HOOKS: &[Hooks] = &[Hooks {
         counter: 0x765_9800,
         modifier: 0xAB4_BB04,
     }),
+    view_corners: Some(ViewCorners {
+        corner: Function { rva: 0x55C_A220, entry: Code::new(964, 0x50f0_f85c_1e64_7a6c), rip_relative: &[] },
+        calls: [
+            CallSite { rva: 0xA1_C6C9, target: 0x55C_A220 },
+            CallSite { rva: 0xA1_C6E6, target: 0x55C_A220 },
+            CallSite { rva: 0xA1_C703, target: 0x55C_A220 },
+            CallSite { rva: 0xA1_C720, target: 0x55C_A220 },
+            CallSite { rva: 0xA1_C8AB, target: 0x55C_A220 },
+            CallSite { rva: 0xA1_C8CD, target: 0x55C_A220 },
+            CallSite { rva: 0xA1_C8EF, target: 0x55C_A220 },
+            CallSite { rva: 0xA1_C914, target: 0x55C_A220 },
+        ],
+    }),
     // cmp cl, dl; ja +3; mov eax, ecx; ret; cmp byte [rip+...], 1: `mip_counts.motion` + 1Dh. (Replaced only: its
     // short branch lands inside.)
     stream_speed: Some(Function { rva: 0x4FC_AB50, entry: Code::new(14, 0xa2d5_9ae5_cd6b_ea7d), rip_relative: &[] }),
@@ -3343,7 +3377,7 @@ mod tests {
         for &(rva, code) in &all {
             assert!(there(rva, code.length()).is_some_and(|found| code.is(found)), "title+{rva:#x}");
         }
-        assert_eq!(all.len(), 248);
+        assert_eq!(all.len(), 257);
         let p = h.audio_mix_unlock.unwrap();
         assert_eq!(there(p.rva, 6), p.stock().as_ref().map(|je| &je[..]), "the early return");
         for &rva in h.constant_alignments {
