@@ -96,9 +96,11 @@ fn parse_direct_camera(value: Option<&str>) -> bool {
 }
 
 /// Direct 1:1 mouse camera is on by default when mouse and keyboard are active,
-/// unless opted out via `LEONIDA_MOUSE_CAMERA=stick|0|off|false|emulated`.
+/// unless opted out via `LEONIDA_MOUSE_CAMERA=stick|0|off|false|emulated`. Its hook is
+/// put in where F1 may let them in while the title runs, too: with the mouse not
+/// captured it changes nothing ([`look_returned`]).
 static WANTED: LazyLock<bool> = LazyLock::new(|| {
-    mouse::mnk_enabled() && parse_direct_camera(std::env::var("LEONIDA_MOUSE_CAMERA").ok().as_deref())
+    mouse::mnk_may_play() && parse_direct_camera(std::env::var("LEONIDA_MOUSE_CAMERA").ok().as_deref())
 });
 /// Radians per count at `sensitivity = 1.0` (`LEONIDA_MOUSE_CAMERA_SENS`).
 static CAMERA_SENS: LazyLock<f32> = LazyLock::new(|| {

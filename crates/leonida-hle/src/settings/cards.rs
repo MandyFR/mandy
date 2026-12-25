@@ -1705,7 +1705,7 @@ pub(super) mod tests {
         assert_eq!(pick(&mut s, "object_detail_distance", 1), said("look.moment.distance"));
         assert_eq!(pick(&mut s, "motion_blur", 1), said("look.moment.remade"), "by the title's frame reset");
         assert_eq!(pick(&mut s, "color_contrast", 1), None, "seen at once");
-        assert_eq!(pick(&mut s, "texture_sharpness", 0), None, "nothing happens before the next start");
+        assert_eq!(pick(&mut s, "depth_of_field", 0), None, "nothing happens before the next start");
         let o = go_to(&mut s, "texture_detail");
         assert_eq!(s.menu.note, None, "gone with the next step");
         look::act_on(&mut s, menu::RESET);
@@ -2428,7 +2428,7 @@ pub(super) mod tests {
             s.menu.heap.tell(extra::HeapTold::default());
             for (key, to, name) in [
                 ("upscaler_mode", 4, "changed-mode"), ("texture_detail", 0, "changed-textures"),
-                ("object_detail_distance", 5, "changed-distance"), ("texture_sharpness", 2, "changed-waits"),
+                ("object_detail_distance", 5, "changed-distance"), ("depth_of_field", 0, "changed-waits"),
                 ("resolution", 2, "changed-size"),
             ] {
                 let o = go_to(&mut s, key);

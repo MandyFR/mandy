@@ -17,7 +17,8 @@
 //! Left as they are: the exposure, and the layer's own filters on the finished picture, its vignette
 //! among them (`color_vignette`).
 //!
-//! With the option off nothing is placed. Where this cannot be (another build of the title, code that is
+//! With the option off the call goes on as it is, to be found there when F1 turns the option on in play
+//! ([`changed`]); where F1 cannot, nothing is placed then. Where this cannot be (another build of the title, code that is
 //! not the one expected, `LEONIDA_DARK_EDGES=1`), the permanent vignette is left out of the translation
 //! instead ([`install`] says so to `hooks.rs`), and the gradient stays.
 //!
@@ -45,11 +46,15 @@ struct Placed {
     base: usize,
     values: usize,
     table: PictureValues,
-    /// Whether the vignette goes too, or the gradient alone.
-    vignette: bool,
+    /// Whether the gradient goes without the option too (`LEONIDA_DARK_EDGES=0`).
+    gradient_alone: bool,
 }
 
 static PLACED: OnceLock<Placed> = OnceLock::new();
+/// The option (`no_vignette`) as it is now.
+static OPTION: AtomicBool = AtomicBool::new(false);
+/// Whether the call under way has the vignette out too, or the gradient alone: the option may change before its end.
+static WITH_VIGNETTE: AtomicBool = AtomicBool::new(false);
 static RETURN_STUB: AtomicUsize = AtomicUsize::new(0);
 
 /// A call under way: a second one meanwhile goes on untouched.
@@ -131,18 +136,30 @@ unsafe fn put_asked_back(base: usize, table: &PictureValues, were: &[(AtomicU64,
     }
 }
 
+/// The option is on or off now: the next frame goes by it.
+pub fn changed(option: bool) {
+    OPTION.store(option, Ordering::Relaxed);
+}
+
+/// What goes out with the `option` on or off: nothing (`None`), or the gradient, with the vignette or alone.
+fn goes_out(option: bool, gradient_alone: bool) -> Option<bool> {
+    (option || gradient_alone).then_some(option)
+}
+
 /// Before the title makes its settings: the shades' values made to do nothing.
 unsafe extern "C" fn building(regs: *mut Regs) {
     let stub = RETURN_STUB.load(Ordering::Acquire);
     let Some(placed) = PLACED.get() else { return };
+    let Some(vignette) = goes_out(OPTION.load(Ordering::Relaxed), placed.gradient_alone) else { return };
     if stub == 0 || UNDER_WAY.swap(true, Ordering::Acquire) {
         return;
     }
+    WITH_VIGNETTE.store(vignette, Ordering::Relaxed);
     // SAFETY: the title's array, of the build `install` checked; `regs` is the thunk's saved registers, whose return
     // may be replaced with a stub of ours.
     unsafe {
-        take_out(placed.values, neutral(&placed.table, placed.vignette), &FOUND);
-        if placed.vignette {
+        take_out(placed.values, neutral(&placed.table, vignette), &FOUND);
+        if vignette {
             drop_asked(placed.base, &placed.table, &WERE);
         }
         BACK.store((*regs).ret, Ordering::Relaxed);
@@ -153,15 +170,16 @@ unsafe extern "C" fn building(regs: *mut Regs) {
 /// It has: the title's values back, and on to its caller.
 unsafe extern "C" fn built(_rax: u64, back_to: *mut u64) {
     if let Some(placed) = PLACED.get() {
+        let vignette = WITH_VIGNETTE.load(Ordering::Relaxed);
         // SAFETY: as `building`, whose call this is the end of.
         unsafe {
-            put_back(placed.values, neutral(&placed.table, placed.vignette), &FOUND);
-            if placed.vignette {
+            put_back(placed.values, neutral(&placed.table, vignette), &FOUND);
+            if vignette {
                 put_asked_back(placed.base, &placed.table, &WERE);
             }
         }
         let asked = WERE.iter().filter(|was| was.0.load(Ordering::Relaxed) != 0).count();
-        if let Some(line) = due(CALLS.fetch_add(1, Ordering::Relaxed), &FOUND, &SAID, placed.vignette)
+        if let Some(line) = due(CALLS.fetch_add(1, Ordering::Relaxed), &FOUND, &SAID, vignette)
             && LINES.fetch_add(1, Ordering::Relaxed) < MOST_LINES
         {
             tracing::info!("{line}; vignettes asked for: {asked}");
@@ -210,22 +228,22 @@ fn line_of(found: &[f32; COUNT], vignette: bool) -> String {
     )
 }
 
-/// What is to be placed, by the option (`no_vignette`) and `LEONIDA_DARK_EDGES` (`asked`): nothing (`None`), or the
-/// hook, for the gradient alone or the vignette too. The variable's `1` keeps the title's shades, its `0` takes the
-/// gradient out without the option.
-fn wanted(option: bool, asked: Option<&str>) -> Option<bool> {
+/// Whether the hook is to be placed, and whether the gradient goes without the option (`no_vignette`), by
+/// `LEONIDA_DARK_EDGES` (`asked`): the variable's `1` keeps the title's shades, its `0` takes the gradient out in any
+/// case; else it is placed for the option, or where F1 may turn that on in play (`changes`).
+fn wanted(option: bool, changes: bool, asked: Option<&str>) -> Option<bool> {
     match asked.map(str::trim) {
         Some("1" | "on" | "true" | "yes") => None,
-        Some("0" | "off" | "false" | "no") => Some(option),
-        _ => option.then_some(true),
+        Some("0" | "off" | "false" | "no") => Some(true),
+        _ => (option || changes).then_some(false),
     }
 }
 
 /// Places the hook in the image at `base`, if it is wanted ([`wanted`], `option` being `no_vignette`'s) and there is
-/// a table for its build whose every place is as it says. Whether the permanent vignette goes by it. Call before the
-/// title runs.
-pub fn install(blake3_hex: &str, base: usize, option: bool) -> bool {
-    let Some(vignette) = wanted(option, std::env::var("LEONIDA_DARK_EDGES").ok().as_deref()) else {
+/// a table for its build whose every place is as it says. Whether the permanent vignette goes by it, with the option.
+/// Call before the title runs.
+pub fn install(blake3_hex: &str, base: usize, option: bool, changes: bool) -> bool {
+    let Some(gradient_alone) = wanted(option, changes, std::env::var("LEONIDA_DARK_EDGES").ok().as_deref()) else {
         return false;
     };
     let Some(table) = leonida_game::hooks::hooks(blake3_hex).and_then(|h| h.picture_values) else {
@@ -239,15 +257,18 @@ pub fn install(blake3_hex: &str, base: usize, option: bool) -> bool {
         tracing::warn!("hook: the picture's dark edges kept: {why}");
         return false;
     }
-    match place(base, table, vignette) {
+    changed(option);
+    match place(base, table, gradient_alone) {
         Ok(()) => {
             tracing::info!(
-                vignette,
+                option,
+                gradient_alone,
+                follows_f1 = changes,
                 "hook: the picture's dark top, bottom and sides made to do nothing (no_vignette, LEONIDA_DARK_EDGES), \
                  and the permanent vignette with the option: title+{:#x}",
                 table.build_call
             );
-            vignette
+            true
         }
         Err(e) => {
             tracing::warn!("hook: the picture's dark edges kept: {e:#}");
@@ -256,9 +277,9 @@ pub fn install(blake3_hex: &str, base: usize, option: bool) -> bool {
     }
 }
 
-fn place(base: usize, table: PictureValues, vignette: bool) -> anyhow::Result<()> {
+fn place(base: usize, table: PictureValues, gradient_alone: bool) -> anyhow::Result<()> {
     let stub = callhook::after_stub(built)?;
-    let _ = PLACED.set(Placed { base, values: base + table.values, table, vignette });
+    let _ = PLACED.set(Placed { base, values: base + table.values, table, gradient_alone });
     // SAFETY: the table is for this exact image, mapped at `base`, and no title code runs yet; the bytes are checked to
     // be that call first.
     unsafe { callhook::redirect_call(base + table.build_call, base + table.builder, building) }?;
@@ -362,16 +383,27 @@ mod tests {
 
     #[test]
     fn nothing_is_placed_without_the_option_or_the_switch() {
-        assert_eq!(wanted(false, None), None);
-        assert_eq!(wanted(false, Some("1")), None);
-        assert_eq!(wanted(true, None), Some(true));
-        assert_eq!(wanted(true, Some("")), Some(true));
-        // The switch: the title's shades kept in spite of the option, or its gradient gone without it.
-        assert_eq!(wanted(true, Some("1")), None);
-        assert_eq!(wanted(true, Some("0")), Some(true));
-        assert_eq!(wanted(false, Some("0")), Some(false));
+        assert_eq!(wanted(false, false, None), None);
+        assert_eq!(wanted(true, false, None), Some(false));
+        assert_eq!(wanted(true, false, Some("")), Some(false));
+        // Off, for F1 to turn on in play.
+        assert_eq!(wanted(false, true, None), Some(false));
+        for changes in [false, true] {
+            // The switch: the title's shades kept in spite of the option, or its gradient gone without it.
+            assert_eq!(wanted(false, changes, Some("1")), None);
+            assert_eq!(wanted(true, changes, Some("1")), None);
+            assert_eq!(wanted(true, changes, Some("0")), Some(true));
+            assert_eq!(wanted(false, changes, Some("0")), Some(true));
+        }
+        // What goes out by the option, and by the switch without it.
+        assert_eq!([(false, false), (true, false), (false, true), (true, true)].map(|(o, g)| goes_out(o, g)), [
+            None,
+            Some(true),
+            Some(false),
+            Some(true)
+        ]);
         // Another build of the title: not placed, whatever is asked.
-        assert!(!install("00", 0, false));
+        assert!(!install("00", 0, false, true));
     }
 
     #[test]
@@ -410,9 +442,20 @@ mod tests {
         RETURN_STUB.store(callhook::after_stub(built).unwrap(), Ordering::Release);
         let (memory, base, tables) = asked_tables();
         let asked = memory.clone();
-        assert!(PLACED.set(Placed { base, values: now.as_mut_ptr() as usize, table: tables, vignette: true }).is_ok());
+        let at = now.as_mut_ptr() as usize;
+        assert!(PLACED.set(Placed { base, values: at, table: tables, gradient_alone: false }).is_ok());
         // (what the thunk does around the function, by hand: the routine before, the function, the routine after)
-        let mut regs = Regs { r11: 0, r10: 0, r9: 0, r8: 0, rdx: 0, rcx: 0, rax: 0, flags: 0, ret: 0x1234 };
+        let regs = Regs { r11: 0, r10: 0, r9: 0, r8: 0, rdx: 0, rcx: 0, rax: 0, flags: 0, ret: 0x1234 };
+        // The option off: the call goes on as it is, and sees the title's own.
+        changed(false);
+        let mut own = regs;
+        // SAFETY: registers of ours.
+        unsafe { building(&mut own) };
+        assert_eq!((own.ret, builder(7), UNDER_WAY.load(Ordering::Relaxed)), (0x1234, 8, false));
+        assert_eq!(f32::from_bits(SEEN.load(Ordering::Relaxed)), before[table().vignette]);
+        // Turned on by F1, then off while a call is under way: that one ends as it began, the next is the title's.
+        changed(true);
+        let mut regs = regs;
         // SAFETY: registers and a slot of ours.
         let (answer, back) = unsafe {
             building(&mut regs);
@@ -422,6 +465,7 @@ mod tests {
             building(&mut other);
             assert_eq!(other.ret, 0x5678);
             let answer = builder(7);
+            changed(false);
             let mut back = 0;
             built(answer, &mut back);
             (answer, back)

@@ -1147,6 +1147,7 @@ pub(super) fn start_is_live(s: &State, key: &str) -> bool {
         "display_mode" | "ds_trigger_strength" | "ds_lightbar" | "sensitivity" | "invert_y" | "wheel_invert" | "gas_rise_ms"
     )
         || super::extra::pad_option(key).is_some()
+        || super::live::now(key)
         || (key == "ds_haptics" && crate::modules::gameinput::dualsense_haptics_live())
         || (key == "vehicle_auto_center" && crate::vehicle::auto_center_hook_active())
 }
@@ -1245,7 +1246,8 @@ fn at_next_start(s: &State, item: Item) -> Option<bool> {
     Some(match item {
         Item::Opt(o) => matches!(s.opts[o].when(s.live), When::Start(_)) || given_and_waits(&s.opts[o]),
         Item::Start(i) => !start_is_live(s, super::extra::STARTS[i].key),
-        Item::Console | Item::Heap | Item::KeyboardDriving => true,
+        Item::KeyboardDriving => !crate::vehicle::keyboard_driving_follows(),
+        Item::Console | Item::Heap => true,
         Item::Look | Item::See | Item::MenuSize | Item::MenuOpacity | Item::Layout | Item::Bind(_) => false,
         Item::Export | Item::Import | Item::Recommend | Item::Restart | Item::KeyReset | Item::Online(_) => return None,
         Item::Compare | Item::LookReset | Item::Fold(_) => return None,
@@ -1533,6 +1535,28 @@ fn facts(s: &State, item: Item, c: Option<&Choices>) -> Vec<(String, String)> {
     out
 }
 
+/// Why a change of the row has to wait for the next start, in a sentence; none for one that is taken in play, and for one
+/// that is not to be changed here.
+fn why_later(s: &State, item: Item) -> Option<&'static str> {
+    at_next_start(s, item).filter(|&later| later && !fixed(s, item))?;
+    let key = match item {
+        Item::Opt(o) => s.opts[o].def.key,
+        Item::Start(i) => super::extra::STARTS[i].key,
+        _ => return None,
+    };
+    WHY_LATER.iter().find(|(keys, _)| keys.contains(&key)).map(|(_, why)| *why)
+}
+
+/// The rows that cannot be changed in play, by what stands in the way.
+const WHY_LATER: &[(&[&str], &str)] = &[
+    (&["resolution"], "look.why.size"),
+    (&["hdr"], "look.why.hdr"),
+    (&["depth_of_field", "heat_haze"], "look.why.shaders"),
+    (&["nvapi_cvv", "card_budget"], "look.why.memory"),
+    (&["mfg_unlocker", "fg_backend"], "look.why.nvidia"),
+    (&["skip_intro"], "look.why.film"),
+];
+
 /// How a row stands: what waits, what does not work here, what it needs.
 fn status(s: &State, item: Item) -> Vec<(String, Tone)> {
     let mut out: Vec<(String, Tone)> = Vec::new();
@@ -1546,6 +1570,9 @@ fn status(s: &State, item: Item) -> Vec<(String, Tone)> {
     }
     if let Some(why) = idle(s, item) {
         say(why, Tone::Warn);
+    }
+    if let Some(why) = why_later(s, item) {
+        say(t(why).to_owned(), Tone::Info);
     }
     if let Item::Start(i) = item
         && super::extra::STARTS[i].key == "stream_budget"

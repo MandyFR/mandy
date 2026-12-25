@@ -17,15 +17,20 @@
 //!   (reflections in squares until the next start). The second list gets its own objects back
 //!   before the title's set-up runs ([`with_own_lists`]).
 //!
-//! Without the switches nothing is read, written or detoured.
+//! Without the switches nothing is written. Where F1 may turn the full-detail reflections on in play, the table is kept in
+//! mind and the lists' set-up is detoured at the start, and the change is a change of level like any other to the title:
+//! its frame reset is asked for where a frame begins ([`frame_begins`]), and the switches are written as it begins
+//! ([`resetting`]), before anything of it is made again and while nothing draws.
 //!
 //! Adapted from a GPL-3.0 port (see docs/credits.md).
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
+use std::time::Instant;
 
 use leonida_game::hooks::{GiLevels, ReflectionLists};
+use leonida_game::settings::Target;
 
 /// The set-up of the reflections as it was.
 static SETUP: AtomicUsize = AtomicUsize::new(0);
@@ -36,14 +41,73 @@ static KEPT: [Slots; 2] = [const { [const { AtomicUsize::new(0) }; ReflectionLis
 
 type Slots = [AtomicUsize; ReflectionLists::KINDS];
 
-/// Places what the switches ask for in the image at `base`. Call before the title runs.
-pub fn install(blake3_hex: &str, base: usize) {
-    let full = leonida_hle::settings::full_reflections();
-    // (Read as the settings read it, which hold the level at High without it.)
-    let ultra = std::env::var("LEONIDA_RT_GI_ULTRA").is_ok_and(|v| v.trim() == "1");
-    if !full && !ultra {
+/// Where the table is, once F1 may change its switches in play.
+static TABLE: AtomicUsize = AtomicUsize::new(0);
+/// The option as F1 has it now, as the table has it, and when F1 last changed it ([`now_ms`]).
+static WANTED: AtomicBool = AtomicBool::new(false);
+static WRITTEN: AtomicBool = AtomicBool::new(false);
+static CHANGED_MS: AtomicU64 = AtomicU64::new(0);
+/// Whether `LEONIDA_RT_GI_ULTRA` lets Ultra run.
+static ULTRA: AtomicBool = AtomicBool::new(false);
+/// The reset is asked for once a change has stood this long, for it takes about a second.
+const STANDS_MS: u64 = 600;
+
+fn now_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+/// F1 has the option at `value` now.
+fn changed(value: Option<f64>) {
+    WANTED.store(value == Some(1.0), Relaxed);
+    CHANGED_MS.store(now_ms(), Relaxed);
+}
+
+/// The title's render thread begins a frame: its frame reset is asked for while a change stands and is not taken.
+pub fn frame_begins() {
+    if WANTED.load(Relaxed) != WRITTEN.load(Relaxed)
+        && TABLE.load(Relaxed) != 0
+        && now_ms().saturating_sub(CHANGED_MS.load(Relaxed)) >= STANDS_MS
+    {
+        leonida_hle::dlss::reset_again();
+    }
+}
+
+/// The title's frame reset begins, before it makes anything again: the switches as F1 has them.
+pub fn resetting() {
+    let (table, full) = (TABLE.load(Relaxed), WANTED.load(Relaxed));
+    if table == 0 || WRITTEN.swap(full, Relaxed) == full {
         return;
     }
+    // SAFETY: the title's table, checked at the start, in its writable data; nothing draws while the reset runs, on
+    // this thread, and the reset reads it further on.
+    unsafe { switch_grids(table, full) };
+    leonida_gpu::indirect::lighting(full, ULTRA.load(Relaxed));
+    tracing::info!(full, "global illumination: the reflections' grid changed by F1, at the title's frame reset (full_reflections)");
+}
+
+/// Writes the three switches of the half grid at every level below Ultra: off for the `full` grid, on as shipped.
+///
+/// # Safety
+/// `table` is a table of [`GiLevels::SIZE`] bytes that may be written, on 4 bytes.
+unsafe fn switch_grids(table: usize, full: bool) {
+    for at in (0..GiLevels::ULTRA).flat_map(|row| (0..3).map(move |i| row * GiLevels::ROW + GiLevels::HALF_GRID + 4 * i)) {
+        // SAFETY: inside the table (the caller).
+        unsafe { AtomicU32::from_ptr((table + at) as *mut u32) }.store(u32::from(!full), Relaxed);
+    }
+}
+
+/// Places what the switches ask for in the image at `base`, and what F1 needs to turn the full grid on and off in play.
+/// Call before the title runs, once its frame reset is hooked.
+pub fn install(blake3_hex: &str, base: usize) {
+    let full = leonida_hle::settings::full_reflections();
+    let changes = leonida_hle::settings::changes(Target::FullReflections);
+    // (Read as the settings read it, which hold the level at High without it.)
+    let ultra = std::env::var("LEONIDA_RT_GI_ULTRA").is_ok_and(|v| v.trim() == "1");
+    if !full && !ultra && !changes {
+        return;
+    }
+    ULTRA.store(ultra, Relaxed);
     // Four times the groups for the passes that go by the screen's tiles, where a card may not run as many at once.
     leonida_gpu::indirect::lighting(full, ultra);
     let hooks = leonida_game::hooks::hooks(blake3_hex);
@@ -55,15 +119,27 @@ pub fn install(blake3_hex: &str, base: usize) {
     // SAFETY: the table is for this exact image (its hash), mapped at `base` with its `SIZE` bytes
     // of data in it; no title code runs yet.
     let table = unsafe { std::slice::from_raw_parts(start as *const u8, GiLevels::SIZE) }.to_vec();
+    let shipped = full_grids(&table).is_some();
     if full {
         write(start, &table, full_grids(&table), "reflections on the full grid at every level (LEONIDA_FULL_REFLECTIONS)");
     }
     if ultra {
         write(start, &table, ranges(&table), "Ultra given Medium's ranges for its three of no length (LEONIDA_RT_GI_ULTRA)");
-        match hooks.and_then(|h| h.reflection_lists) {
+    }
+    // (From the full grid back to the half one the lists are to be two again, as from Ultra to a level below.)
+    let kept_apart = (ultra || changes)
+        && match hooks.and_then(|h| h.reflection_lists) {
             Some(lists) => tile_lists(&lists, base),
-            None => tracing::warn!("reflections: no tile lists known for this build, they can break into squares after Ultra"),
-        }
+            None => {
+                tracing::warn!("reflections: no tile lists known for this build, they can break into squares after Ultra");
+                false
+            }
+        };
+    if changes && shipped && kept_apart {
+        WANTED.store(full, Relaxed);
+        WRITTEN.store(full, Relaxed);
+        TABLE.store(start, Relaxed);
+        leonida_hle::settings::taken_by(Target::FullReflections, changed);
     }
 }
 
@@ -123,18 +199,24 @@ fn ranges(table: &[u8]) -> Option<Vec<Change>> {
     })
 }
 
-/// Detours the title's set-up of its reflections.
-fn tile_lists(lists: &ReflectionLists, base: usize) {
+/// Detours the title's set-up of its reflections. Whether it is.
+fn tile_lists(lists: &ReflectionLists, base: usize) -> bool {
     let _ = SLOTS.set(lists.slots.map(|(first, second)| (base + first, base + second)));
     let f = &lists.setup;
     // SAFETY: the table is for this exact image (its hash), mapped at `base`, its entry compared by
     // the call; the replacement has the function's signature and no title code runs yet.
     match unsafe { leonida_loader::detour(base + f.rva, &f.entry, f.rip_relative, set_up as *const () as usize, &SETUP) } {
-        Ok(()) => tracing::info!("hook: the reflections' set-up at title+{:#x} (their two tile lists kept apart after Ultra)", f.rva),
-        Err(e) => tracing::warn!(
-            "hook: the reflections' set-up at title+{:#x} not placed: {e}; reflections can break into squares after Ultra",
-            f.rva
-        ),
+        Ok(()) => {
+            tracing::info!("hook: the reflections' set-up at title+{:#x} (their two tile lists kept apart after the full grid)", f.rva);
+            true
+        }
+        Err(e) => {
+            tracing::warn!(
+                "hook: the reflections' set-up at title+{:#x} not placed: {e}; reflections can break into squares after Ultra",
+                f.rva
+            );
+            false
+        }
     }
 }
 
@@ -235,6 +317,23 @@ mod tests {
             assert_eq!(full_grids(&other), None, "level {row}");
         }
         assert_eq!(full_grids(&shipped[..GiLevels::SIZE - GiLevels::ROW]), None);
+    }
+
+    /// Changed in play, the table is as a start with the option leaves it, and back as it was shipped.
+    #[test]
+    fn the_grid_changed_in_play_is_the_start_s_and_goes_back() {
+        let shipped = table();
+        let full = changed(shipped.clone(), &full_grids(&shipped).expect("as shipped"));
+        let mut words: Vec<u32> = shipped.chunks(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+        let bytes = |words: &[u32]| words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+        for _ in 0..2 {
+            // SAFETY: a table of ours of that size, on 4 bytes.
+            unsafe { switch_grids(words.as_mut_ptr() as usize, true) };
+            assert_eq!(bytes(&words), full);
+            // SAFETY: as above.
+            unsafe { switch_grids(words.as_mut_ptr() as usize, false) };
+            assert_eq!(bytes(&words), shipped);
+        }
     }
 
     #[test]
