@@ -120,14 +120,16 @@ fn drive(kinds: &[&Kind], heaps: &mut [Heaps], heap_of: impl Fn(usize) -> usize)
     [heaps.iter().map(Heaps::holes).sum::<u64>() / MB, most / MB, made.into()]
 }
 
-/// Heaps of two chunks beside heaps of four: less stands empty at the most and at the
-/// end, the spares counted.
+/// Heaps of two chunks beside heaps of four: less stands empty at the most, the spares
+/// counted; at the end no more than the spares, which are more of them here (32 MB, where
+/// one of four chunks was kept).
 #[test]
 fn heaps_of_two_chunks_of_geometry_stand_less_empty_than_of_four() {
     let four = drive(&[&GEOMETRY], &mut [Heaps::new(4 * GEOMETRY_CHUNK, 1)], |_| 0);
     let two = drive(&[&GEOMETRY], &mut [Heaps::new(FIXED_HEAP, SNUG_SPARES)], |_| 0);
     println!("MB empty at the end, at the most, heaps made a minute: of four chunks {four:?}, of two {two:?}");
-    assert!(two[1] < four[1] && two[0] <= four[0], "{four:?} {two:?}");
+    let spares = SNUG_SPARES as u64 * FIXED_HEAP / MB;
+    assert!(two[1] < four[1] && two[0] <= spares, "{four:?} {two:?}, spares {spares}");
 }
 
 /// The positions and the title's structures in heaps of 1 MB leave less than half as much
