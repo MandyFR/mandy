@@ -1031,8 +1031,14 @@ pub(crate) fn note_prepared(
     made: bool,
     text: &str,
 ) -> bool {
-    let Some(stats::Identity { exe_sha256: Some(exe_sha256), gpu: Some(gpu), driver: Some(driver), cache_dir, .. }) =
-        identity
+    let Some(stats::Identity {
+        exe_sha256: Some(exe_sha256),
+        gpu: Some(gpu),
+        driver: Some(driver),
+        cache_dir,
+        direct3d,
+        card: _,
+    }) = identity
     else {
         return false;
     };
@@ -1044,6 +1050,7 @@ pub(crate) fn note_prepared(
         gpu: gpu.clone(),
         driver: driver.clone(),
         cache_dir: cache_dir.as_deref().map(|dir| dir.to_string_lossy().into_owned()).unwrap_or_default(),
+        direct3d: direct3d.clone().unwrap_or_default(),
     });
     true
 }
@@ -2389,12 +2396,14 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
             driver: Some("572.16".into()),
             cache_dir: Some(PathBuf::from(r"C:\Games\cache")),
             card: None,
+            direct3d: Some("1.620.2.0".into()),
         };
         let expected = Some(stats::PreparedFor {
             exe_sha256: "aa".into(),
             gpu: "RTX".into(),
             driver: "572.16".into(),
             cache_dir: r"C:\Games\cache".into(),
+            direct3d: "1.620.2.0".into(),
         });
         for line in [
             "12400 made in 678 s (3 have no host pipeline, 0 ended their process); ms each: 4",
@@ -2486,6 +2495,7 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
             driver: Some("572.16".into()),
             cache_dir: None,
             card: None,
+            direct3d: None,
         }
     }
 
@@ -2634,6 +2644,7 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
                 gpu: "RTX".into(),
                 driver: "572.16".into(),
                 cache_dir: r"D:\typed".into(),
+                direct3d: String::new(),
             }),
             ..Default::default()
         };

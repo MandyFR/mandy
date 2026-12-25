@@ -404,7 +404,13 @@ describe('the rows', () => {
     expect(row('Shaders')).toHaveTextContent('Not compiled yet')
     state = 'prepared'
     t.emit.stats({
-      preparedFor: { exeSha256: 'a'.repeat(64), gpu: 'Sample GPU 12 GB', driver: '999.99', cacheDir: 'C:\\Example' },
+      preparedFor: {
+        exeSha256: 'a'.repeat(64),
+        gpu: 'Sample GPU 12 GB',
+        driver: '999.99',
+        cacheDir: 'C:\\Example',
+        direct3d: '',
+      },
       ready: 400,
     })
     await waitFor(() => expect(row('Shaders')).toHaveTextContent('All ready (400)'))
@@ -1311,7 +1317,13 @@ describe('Saves', () => {
 
 describe('the Shaders row after a Compile only', () => {
   test('shows the count that compile made and how long it took, not an older record’s', async () => {
-    const preparedFor = { exeSha256: 'b'.repeat(64), gpu: 'Sample GPU', driver: '999.99', cacheDir: 'C:\\Example' }
+    const preparedFor = {
+      exeSha256: 'b'.repeat(64),
+      gpu: 'Sample GPU',
+      driver: '999.99',
+      cacheDir: 'C:\\Example',
+      direct3d: '',
+    }
     // An older record (a smaller list, an earlier first preparation), then what the backend records at the compile's end.
     let record: LauncherStats = { known: 2345, ready: 2345, lastFullPrecompileSecs: 1000, preparedFor: null }
     let state: PrepareState = 'not_prepared'

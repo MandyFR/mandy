@@ -572,13 +572,15 @@ export interface SavedLogs {
   warning: string | null
 }
 
-/** The pipelines on record were made for this exe, card and driver, in this cache folder (stats.rs `PreparedFor`). */
+/** The pipelines on record were made for this exe, card, driver and Direct3D, in this cache folder (stats.rs `PreparedFor`). */
 export interface PreparedFor {
   exeSha256: string
   gpu: string
   driver: string
   /** The cache folder as configured; "" in records from before it was kept (and when none was configured). */
   cacheDir: string
+  /** The Direct3D 12 the game ran on; "" in records from before it was kept. */
+  direct3d: string
 }
 
 /** How much of the card's memory the last game took at its tightest moment (video_memory.rs). */

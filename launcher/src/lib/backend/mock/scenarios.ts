@@ -196,6 +196,7 @@ const preparedFor = {
   gpu: 'Sample GPU 12 GB',
   driver: '999.99',
   cacheDir: 'C:\\Example\\Cache',
+  direct3d: '1.620.2.0',
 }
 
 const readyStats: LauncherStats = {

@@ -254,8 +254,13 @@ fn is_synced(path: &Path, sync_dirs: &[PathBuf]) -> bool {
 }
 
 /// The version Windows shows for an exe (`2.1.4`); none for a file without one.
-#[cfg(windows)]
 pub(crate) fn file_version(file: &Path) -> Option<String> {
+    file_numbers(file).map(|[major, minor, patch, _]| format!("{major}.{minor}.{patch}"))
+}
+
+/// The four numbers of the version of an exe or a DLL.
+#[cfg(windows)]
+pub(crate) fn file_numbers(file: &Path) -> Option<[u32; 4]> {
     use windows::{
         Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FIXEDFILEINFO, VerQueryValueW},
         core::{HSTRING, w},
@@ -272,11 +277,11 @@ pub(crate) fn file_version(file: &Path) -> Option<String> {
             .then(|| at.cast::<VS_FIXEDFILEINFO>().read_unaligned())?
     };
     let (high, low) = (info.dwFileVersionMS, info.dwFileVersionLS);
-    Some(format!("{}.{}.{}", high >> 16, high & 0xffff, low >> 16))
+    Some([high >> 16, high & 0xffff, low >> 16, low & 0xffff])
 }
 
 #[cfg(not(windows))]
-pub(crate) fn file_version(_file: &Path) -> Option<String> {
+pub(crate) fn file_numbers(_file: &Path) -> Option<[u32; 4]> {
     None
 }
 

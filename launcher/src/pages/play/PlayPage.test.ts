@@ -197,7 +197,7 @@ describe('the screens', () => {
   test('new driver: its own reason', async () => {
     await start({ scenario: 'new-driver' })
     expect(headline()).toHaveTextContent('(Not) ready')
-    expect(screen.getByTestId('status-line')).toHaveTextContent('New driver: shaders to recompile')
+    expect(screen.getByTestId('status-line')).toHaveTextContent('Driver or Direct3D changed: shaders to recompile')
   })
 
   test('first run: "Welcome", the two steps instead of the PLAY button and the under line', async () => {
@@ -757,7 +757,13 @@ describe('the pipelines state during a first start', () => {
     // "The pipeline list is made": the backend writes the record and says so with launcher-stats.
     answer = () => Promise.resolve({ state: 'prepared' })
     t.emit.stats({
-      preparedFor: { exeSha256: 'a'.repeat(64), gpu: 'Sample GPU 12 GB', driver: '999.99', cacheDir: 'C:\\Example' },
+      preparedFor: {
+        exeSha256: 'a'.repeat(64),
+        gpu: 'Sample GPU 12 GB',
+        driver: '999.99',
+        cacheDir: 'C:\\Example',
+        direct3d: '',
+      },
     })
     await waitFor(() => expect(stores.prepare.state).toBe('prepared'))
     t.emit.log([{ source: 'stdout', text: '60 fps, 16.6 ms/frame' }])
