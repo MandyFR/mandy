@@ -92,12 +92,18 @@ pub fn all_sources() -> &'static [&'static str] {
         include_str!("emit/bitcode/mesh_fold.rs"),
         include_str!("emit/bitcode/opt/bitcode_passes.rs"),
         include_str!("emit/bitcode/opt/bounded_loops.rs"),
+        include_str!("emit/bitcode/opt/fast_math.rs"),
         include_str!("emit/bitcode/opt/flm3.rs"),
         include_str!("emit/bitcode/opt/flm_bounds.rs"),
+        include_str!("emit/bitcode/opt/gates.rs"),
         include_str!("emit/bitcode/opt/gfx_flow.rs"),
         include_str!("emit/bitcode/opt/guarded_facts.rs"),
         include_str!("emit/bitcode/opt/mesh_fold_v2.rs"),
         include_str!("emit/bitcode/opt/pressure.rs"),
+        // amd-only: begin
+        include_str!("emit/bitcode/opt/shared_values.rs"),
+        include_str!("emit/bitcode/opt/shared_values/check.rs"),
+        // amd-only: end
         include_str!("emit/bitcode/opt/trial.rs"),
         include_str!("emit/bitcode/pass.rs"),
         include_str!("emit/bitcode/reuse.rs"),
@@ -106,6 +112,7 @@ pub fn all_sources() -> &'static [&'static str] {
         include_str!("emit/bitcode/verify.rs"),
         include_str!("emit/by_hash.rs"),
         include_str!("emit/container.rs"),
+        include_str!("emit/float_counts.rs"),
         include_str!("emit/halves.rs"),
         include_str!("emit/hpairs.rs"),
         include_str!("emit/lmul.rs"),
@@ -151,6 +158,9 @@ pub fn scoped_sources() -> &'static [&'static str] {
         SCOPED_INTERSECT,
         SCOPED_PERM,
         SCOPED_COUNTED,
+        // option-only: begin
+        include_str!("emit/postfx.rs"),
+        // option-only: end
     ]
 }
 
@@ -162,6 +172,9 @@ pub fn aux_sources() -> &'static [&'static str] {
     &[
         include_str!("emit/bitcode/line.rs"),
         include_str!("emit/bitcode/opt/own_tests.rs"),
+        // amd-only: begin
+        include_str!("emit/bitcode/opt/shared_values/tests.rs"),
+        // amd-only: end
         include_str!("emit/buffer_tests.rs"),
         include_str!("emit/host.rs"),
         include_str!("emit/hpairs_tests.rs"),
@@ -180,10 +193,13 @@ pub const SWITCHES: &[&str] = &[
     "LEONIDA_SHADER_LOOP_LIMIT",
     "LEONIDA_SHADER_OPT",
     "LEONIDA_CONSTANTS_CBV",
+    "LEONIDA_ROOT_TABLES_DRAWS",
+    "LEONIDA_NAMED_CONSTANTS",
     "LEONIDA_LEGACY_MUL",
     "LEONIDA_PINGPONG_EXCHANGE",
     "LEONIDA_HALF_PAIRS",
     "LEONIDA_BOUNDED_LOOPS",
+    "LEONIDA_FAST_MATH",
     "LEONIDA_FLM3",
     "LEONIDA_FLM_FMAD",
     "LEONIDA_LEGACY_MUL_ZERO_SIGN",
@@ -200,6 +216,8 @@ pub const SWITCHES: &[&str] = &[
     "LEONIDA_PRESSURE_V2",
     "LEONIDA_F16_INTRINSIC",
     "LEONIDA_JOINED_SCANS",
+    "LEONIDA_WORK_GATES",
+    "LEONIDA_WAVE_SCANS",
     "LEONIDA_LICM_CBUF",
     // `emit::sites::host_ray_queries`: listed walks stay software walks.
     "LEONIDA_SOFTWARE_RT",
@@ -208,12 +226,16 @@ pub const SWITCHES: &[&str] = &[
 /// What a kept translation's key takes of switch `name` (one of [`SWITCHES`]) set to `value`, on a
 /// host where the 16-bit pairs are on by default or not (`half_pairs_on`: `emit::hpairs::default_on`):
 /// the value as it is set, but for `LEONIDA_HALF_PAIRS` the level it gives there (`emit::hpairs`),
-/// so the values that give one level share their translations.
+/// so the values that give one level share their translations; and nothing for `LEONIDA_FAST_MATH`
+/// and `LEONIDA_FLM3`, whose mode on the host ([`emit::fast_math`]) the key takes by itself.
 pub fn switch_key(name: &str, value: Option<&std::ffi::OsStr>, half_pairs_on: bool) -> Option<Vec<u8>> {
     if name == "LEONIDA_HALF_PAIRS" {
         // (a value that is no UTF-8 reads as unset, as `std::env::var` gives a run none)
         let level = emit::hpairs::level_of(value.and_then(|v| v.to_str()), half_pairs_on);
         return Some(format!("{level:?}").into_bytes());
+    }
+    if matches!(name, "LEONIDA_FAST_MATH" | "LEONIDA_FLM3") {
+        return None;
     }
     value.map(|v| v.as_encoded_bytes().to_vec())
 }

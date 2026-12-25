@@ -56,12 +56,14 @@ const SCOPED: &[&str] = &[
     "emit/intersect.rs",
     "emit/lower/perm.rs",
     "emit/own_bits.rs",
+    "emit/postfx.rs",
     "emit/rayquery.rs",
     "emit/sites/derive.rs",
 ];
 const AUX: &[&str] = &[
     "emit/bitcode/line.rs",
     "emit/bitcode/opt/own_tests.rs",
+    "emit/bitcode/opt/shared_values/tests.rs",
     "emit/buffer_tests.rs",
     "emit/host.rs",
     "emit/hpairs_tests.rs",

@@ -289,19 +289,21 @@ fn make_allocator(host: &crate::host::Host) -> Option<Allocator> {
 /// A host texture of `desc` (the host's layout) in `state`, placed in a
 /// piece of a heap of the allocator's (module comment: whether one may be
 /// made for it), and the bytes of its piece (what the device answered for
-/// the description it was placed with). `None`, said once, if the
-/// allocator or the host refuses it.
+/// the description it was placed with). Else why the allocator or the host
+/// refuses it, said once; `None`: there is no allocator yet.
 #[track_caller]
 pub(crate) fn texture(
     host: &crate::host::Host,
     desc: *const D3D12_RESOURCE_DESC,
     state: D3D12_RESOURCE_STATES,
-) -> Option<(ID3D12Resource, u64)> {
-    let allocator = allocator(host)?;
+) -> Result<(ID3D12Resource, u64), Option<windows::core::Error>> {
+    let allocator = allocator(host).ok_or(None)?;
     let start = std::time::Instant::now();
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
     let grow = crate::cardmem::may_grow(block());
+    // (It may make a heap.)
+    let noted = crate::stall::in_driver();
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
     let made = unsafe {
@@ -317,17 +319,19 @@ pub(crate) fn texture(
             &mut saved,
         )
     };
+    drop(noted);
     crate::stallcost::add(crate::stallcost::Kind::Place, start.elapsed());
     if made.is_err() || texture.is_null() {
+        let error = windows::core::Error::from(if made.is_err() { made } else { windows::Win32::Foundation::E_FAIL });
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
             tracing::error!(
-                error = %windows::core::Error::from(made),
+                %error,
                 bytes,
                 "placed textures: a host texture could not be placed in a heap: none is made (said once)"
             );
         });
-        return None;
+        return Err(Some(error));
     }
     match how & 3 {
         1 => crate::cardmem::add(crate::cardmem::PAST_TARGET, 1),
@@ -341,7 +345,7 @@ pub(crate) fn texture(
     }
     crate::made::at("texture placed in a heap", bytes);
     // SAFETY: a reference the call gave us.
-    Some((unsafe { ID3D12Resource::from_raw(texture) }, bytes))
+    Ok((unsafe { ID3D12Resource::from_raw(texture) }, bytes))
 }
 
 /// The allocation info answers the cache gave and those it asked the

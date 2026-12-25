@@ -1,13 +1,18 @@
 import type { Commands } from '../backend/commands'
 import type { CurrentSave, SaveSource } from '../backend/types'
 import { messageOf } from '../util'
+import { savesSentence } from './savesAnswer'
 
 export interface SavesDeps {
   /** `currentSave` reads Mandy's own save with each search (left out: none is shown). */
-  commands: Pick<Commands, 'findSaves' | 'importSaves'> & Partial<Pick<Commands, 'currentSave'>>
+  commands: Pick<Commands, 'findSaves' | 'importSaves'> & Partial<Pick<Commands, 'currentSave' | 'usableSaveFolder'>>
   dataDir: () => string
   /** The configured game folder: VODKA keeps its saves in its `data` (empty: not set). */
   gameDir?: () => string
+  /** Changes the data folder setting; why not when it is refused, null once it is saved (`SettingsStore.setPath`). */
+  setDataDir?: (folder: string) => Promise<string | null>
+  /** A game or another run is on: the saves stay as they are. */
+  processActive?: () => boolean
 }
 
 /** The saves found on this PC (Mandy 1.5, VODKA, older folders, Mandy's own set-aside copies) that Mandy can import. */
@@ -43,12 +48,17 @@ export class SavesStore {
     return this.#error
   }
 
-  /** The source being imported, or null. */
+  /** A game or another run is on: nothing is imported, and the data folder is not changed. */
+  get locked(): boolean {
+    return this.#deps.processActive?.() ?? false
+  }
+
+  /** The source being imported or taken as the data folder, or null. */
   get busy(): string | null {
     return this.#busy
   }
 
-  /** What each import answered (Rust's text, or its message when it failed), by source. */
+  /** What each import answered, in the player's language, by source. */
   get results(): Readonly<Record<string, { text: string; failed: boolean }>> {
     return this.#results
   }
@@ -90,19 +100,40 @@ export class SavesStore {
     }
   }
 
-  /** Copies a source's saves folder (`savesDir`) into the data folder; never rejects: a refusal comes back as its message. */
+  /** Copies a source's saves folder (`savesDir`) into the data folder; never rejects: a refusal is an answer too. */
   async import(source: string): Promise<string> {
     this.#busy = source
+    let result: { text: string; failed: boolean }
     try {
-      const text = await this.#deps.commands.importSaves(source, this.#deps.dataDir())
-      this.#results = { ...this.#results, [source]: { text, failed: false } }
-      return text
+      const answer = await this.#deps.commands.importSaves(source, this.#deps.dataDir())
+      result = { text: savesSentence(answer), failed: answer.code !== 'imported' }
     } catch (error) {
-      const text = messageOf(error)
-      this.#results = { ...this.#results, [source]: { text, failed: true } }
-      return text
-    } finally {
-      this.#busy = null
+      result = { text: messageOf(error), failed: true }
     }
+    this.#results = { ...this.#results, [source]: result }
+    this.#busy = null
+    return result.text
+  }
+
+  /**
+   * "Use this folder": the data folder that holds these saves becomes Mandy's, once the backend said that it can be. Only
+   * the setting changes; the folder left is remembered with it and stays in the list. Never rejects: what came of it is
+   * in `results`.
+   */
+  async use(source: string): Promise<void> {
+    const { commands, setDataDir, dataDir } = this.#deps
+    if (!commands.usableSaveFolder || !setDataDir) return
+    this.#busy = source
+    let result: { text: string; failed: boolean }
+    try {
+      const answer = await commands.usableSaveFolder(source, dataDir())
+      const usable = answer.code === 'usable' && answer.folder !== null
+      const refused = usable ? await setDataDir(answer.folder as string) : null
+      result = { text: refused ?? savesSentence(answer), failed: !usable || refused !== null }
+    } catch (error) {
+      result = { text: messageOf(error), failed: true }
+    }
+    this.#results = { ...this.#results, [source]: result }
+    this.#busy = null
   }
 }

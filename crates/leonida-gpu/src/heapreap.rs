@@ -91,8 +91,10 @@ fn reserve(pending: &AtomicU64, bytes: u64, pressed: bool) -> Option<Reserved<'_
 }
 
 /// Whether the card's use is at or past its target (`figures`) or the RAM
-/// is short (`ram_short`, asked only when the card is not): an emptied heap
-/// goes at once then.
+/// is short (`ram_short`, asked only when the card is not; never where
+/// `crate::ram` runs, which has its own thread for the PC's heaps: want of RAM
+/// is no reason to hold up the thread that let a heap go): an emptied heap goes
+/// at once then.
 fn pressed(figures: Option<crate::cardmem::Figures>, ram_short: impl FnOnce() -> bool) -> bool {
     figures.is_some_and(|f| f.budget != 0 && f.used >= f.target()) || ram_short()
 }
@@ -160,7 +162,8 @@ pub(crate) fn release(heap: ID3D12Heap, bytes: u64) {
         drop(heap);
         return;
     }
-    let is_pressed = pressed(crate::cardmem::figures(), crate::heaps::ram_short_now);
+    let is_pressed =
+        pressed(crate::cardmem::figures(), || !crate::ram::running() && crate::heaps::ram_short_now());
     let Some(reserved) = reserve(&PENDING, bytes, is_pressed) else {
         drop(heap);
         count(if is_pressed { PRESSED } else { NO_ROOM });

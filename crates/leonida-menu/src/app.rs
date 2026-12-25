@@ -2,7 +2,7 @@
 //! moves the menu and paints it when it changes; a present asks what there
 //! is to do ([`knobs::work`], one atomic load, all a present pays while the
 //! menu is closed) and takes the newest picture when it is open
-//! ([`frame`]). Closed, the thread looks at F4 and the pads sixty times a
+//! ([`frame`]). Closed, the thread looks at its key and the pads sixty times a
 //! second. `LEONIDA_MENU_OPEN=1` starts it open, for a test with no
 //! keyboard.
 
@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use crate::actions::Player;
 use crate::font::FontSource;
-use crate::input::{Held, Keys, Withheld};
+use crate::input::{Held, Keys, VK_F4, VK_MENU, WindowKeys, Withheld};
 use crate::knobs;
 use crate::model::{Input, Menu, View};
 use crate::paint::{Fonts, Layers, paint};
@@ -182,9 +182,6 @@ pub struct Frame {
     /// Changes whenever the picture does.
     pub version: u64,
     pub layers: Arc<Layers>,
-    /// Where its top-left corner goes on the picture, for an overlay that
-    /// has its own place (the Lua mods'); `None`: the menu's corner.
-    pub origin: Option<(i32, i32)>,
 }
 
 /// The height of the picture presented: the menu is painted for it. Told
@@ -208,7 +205,6 @@ pub fn frame(height: u32) -> Option<Frame> {
     Some(Frame {
         version: painted.0,
         layers,
-        origin: None,
     })
 }
 
@@ -247,16 +243,17 @@ pub struct App {
     pub backend: Leonida,
     fonts: Option<Fonts>,
     source: Box<dyn FontSource + Send>,
-    last: Option<(View, f32)>,
+    last: Option<(View, f32, u8)>,
     painted_at: Option<Instant>,
     /// The generation of the Lua mods' pages the menu was made from.
-    mods_seen: u64,
+    /// The mods' and the Together page's.
+    mods_seen: (u64, u64),
 }
 
 impl App {
     pub fn new(source: Box<dyn FontSource + Send>) -> App {
         App {
-            mods_seen: crate::mods::generation(),
+            mods_seen: (crate::mods::generation(), crate::together::generation()),
             menu: {
                 let mut menu = Menu::new(pages_with_mods(), VISIBLE);
                 for (page, find) in crate::tree::SEARCHES {
@@ -275,9 +272,9 @@ impl App {
         }
     }
 
-    /// Takes in the Lua mods' pages if they changed; whether they did.
+    /// Takes in the Lua mods' pages, and the Together page's line, if they changed; whether they did.
     pub fn refresh_mods(&mut self) -> bool {
-        let now = crate::mods::generation();
+        let now = (crate::mods::generation(), crate::together::generation());
         if now == self.mods_seen {
             return false;
         }
@@ -297,10 +294,12 @@ impl App {
             self.menu.tell(line, warns);
         }
         let view = crate::i18n_trainer::view(self.menu.view(&self.backend));
+        // (Painted beside the page: `crate::paint`.)
+        let key = crate::input::toggle_key();
         if self
             .last
             .as_ref()
-            .is_some_and(|(v, s)| *v == view && *s == scale)
+            .is_some_and(|(v, s, k)| *v == view && *s == scale && *k == key)
         {
             return None;
         }
@@ -311,6 +310,7 @@ impl App {
         let hints = crate::paint::HINTS.map(crate::i18n_trainer::tr);
         let mut texts = vec![view.caption.as_str(), view.footer.as_str()];
         texts.extend(view.query.as_deref());
+        texts.extend(view.path.iter().map(String::as_str));
         texts.extend(hints.iter().map(String::as_str));
         for row in &view.rows {
             texts.push(&row.label);
@@ -320,18 +320,19 @@ impl App {
         }
         fonts.learn(&*self.source, texts);
         let layers = paint(&view, fonts);
-        self.last = Some((view, scale));
+        self.last = Some((view, scale, key));
         self.painted_at = Some(Instant::now());
         Some(layers)
     }
 }
 
-/// The trainer's fonts: the system's, smoothed as the F1 menu's are; else the dot font.
+/// The trainer's fonts: the F1 menu's, the built-in face with the system's for what it lacks (elsewhere the dot font's).
 fn menu_fonts() -> Box<dyn FontSource + Send> {
     #[cfg(windows)]
-    return Box::new(crate::gdi::GdiSmooth);
+    let system = crate::gdi::GdiSmooth;
     #[cfg(not(windows))]
-    Box::new(crate::font::Dots)
+    let system = crate::font::Dots;
+    Box::new(crate::embedded::Embedded::new(system))
 }
 
 /// The system's fonts where there are, else the dot font.
@@ -371,6 +372,7 @@ fn run() {
     let mut keys = Keys::default();
     let mut typed = crate::input::Typed::default();
     let mut withheld = Withheld::default();
+    let mut window_keys = WindowKeys::default();
     let mut pads = crate::poll::Pads::default();
     let mut version = 0u64;
     let mut pad_kept = 0u16;
@@ -390,7 +392,8 @@ fn run() {
         // Every pad the runtime reads; XInput's alone until it has read them.
         let pad = host_pad_buttons().unwrap_or_else(|| pads.buttons());
         let held = if crate::poll::focused() {
-            Held::of_keys(crate::poll::held_keys())
+            let f4 = window_keys.leaves_f4(crate::poll::down(VK_F4), crate::poll::down(VK_MENU));
+            Held::of_keys(crate::poll::held_keys().filter(|&vk| vk != VK_F4 || f4))
         } else {
             Held::default()
         };
@@ -435,7 +438,7 @@ fn run() {
                 || app
                     .last
                     .as_ref()
-                    .is_some_and(|(_, s)| *s != scale_for(HEIGHT.load(Ordering::Relaxed)))
+                    .is_some_and(|(_, s, _)| *s != scale_for(HEIGHT.load(Ordering::Relaxed)))
             {
                 if let Some(layers) = app.repaint(scale_for(HEIGHT.load(Ordering::Relaxed))) {
                     version += 1;

@@ -608,9 +608,8 @@ fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) -> bool {
     tmp.push(format!(".tmp-{}", std::process::id()));
     let tmp = PathBuf::from(tmp);
     let bytes = file_bytes(blob);
-    let written = path
-        .parent()
-        .map_or(Ok(()), std::fs::create_dir_all)
+    let written = crate::disk::room(dir)
+        .and_then(|()| path.parent().map_or(Ok(()), std::fs::create_dir_all))
         .and_then(|()| std::fs::write(&tmp, &bytes))
         .and_then(|()| place(&tmp, &path, replace, std::thread::sleep));
     STATS.write.add(began.elapsed());
@@ -626,6 +625,7 @@ fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) -> bool {
         }
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
+            crate::disk::not_kept(&path, &e);
             if STATS.write_failed.fetch_add(1, Ordering::Relaxed) == 0 {
                 tracing::warn!(error = %e, file = %path.display(), "pipeline blobs: a blob was not written (the next run makes that pipeline again)");
             }

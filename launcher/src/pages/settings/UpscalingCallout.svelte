@@ -1,7 +1,12 @@
 <script lang="ts">
   import { onMount } from 'svelte'
   import { t } from '../../lib/i18n/index.svelte'
-  import { settingValue, streamlineWanting } from '../../lib/settings/rules'
+  import {
+    RAY_RECONSTRUCTION_PACKAGE,
+    rayReconstructionWanting,
+    settingValue,
+    streamlineWanting,
+  } from '../../lib/settings/rules'
   import { messageOf } from '../../lib/util'
   import { useStores } from '../../lib/state/context'
   import Button from '../../lib/ui/Button.svelte'
@@ -15,6 +20,11 @@
   // DLSS frame generation on an RTX 40 or 50: the game takes NVIDIA Streamline for it by itself, if it is there.
   const streamlineMissing = $derived(
     runtimes.checked && streamlineWanting(settings.values, hardware.current, runtimes.packages),
+  )
+
+  // DLSS Ray Reconstruction on, and its DLL not there (its install at the start failed).
+  const rayReconstructionMissing = $derived(
+    runtimes.checked && rayReconstructionWanting(settings.values, hardware.current, runtimes.packages),
   )
 
   // XeFG (Intel XeSS frame generation) needs Intel's DLLs, which nothing installs by itself: picked with frame
@@ -53,6 +63,23 @@
   </div>
 {/if}
 
+{#if rayReconstructionMissing}
+  {@const name = 'NVIDIA DLSS Ray Reconstruction'}
+  <div class="callout" role="note" data-testid="dlss-rr-callout">
+    <span>{t('settings.upscaling.runtime.body', { name })}</span>
+    <span class="acts">
+      <Button
+        variant="primary"
+        small
+        disabled={runtimes.busy || !settings.config.paths.leonidaExe}
+        onclick={() => void runtimes.install(RAY_RECONSTRUCTION_PACKAGE)}
+      >
+        {t('settings.upscaling.runtime.install', { name })}
+      </Button>
+    </span>
+  </div>
+{/if}
+
 {#if xessNeeded}
   {@const name = t('settings.upscaling.runtime.xess')}
   <div class="callout" role="note" data-testid="xess-callout">
@@ -78,16 +105,16 @@
 
 <style>
   .callout {
-    display: grid;
-    grid-template-columns: 1fr auto;
-    align-items: center;
-    gap: 14px;
-    margin: 12px 0 6px;
-    padding: 14px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin: 8px 14px 10px;
+    padding: 12px 14px;
     border-radius: var(--r-callout);
     background: var(--callout-bg);
     box-shadow: inset 0 0 0 1px var(--line);
-    font-size: var(--fs-control);
+    font-size: var(--fs-hint);
+    line-height: 1.4;
     color: var(--mute);
   }
   .acts {

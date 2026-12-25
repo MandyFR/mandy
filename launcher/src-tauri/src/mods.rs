@@ -3,7 +3,7 @@
 //! `<exe-dir>\mods` and of the folder above's `mods`, the `.asi` files beside `ViceHook.dll` left to ViceHook).
 //!
 //! - Each mod is one or more release files of its official repository, pinned by size and SHA-256. A file whose hash
-//!   the catalogue does not have yet ("pending") is never downloaded: the mod shows as coming soon.
+//!   the catalogue does not have yet ("pending") is never downloaded: the page says why the mod cannot be installed yet.
 //! - A download goes to a temporary file outside the mods folder and is checked (size, then SHA-256) before anything is
 //!   written there. Only then are the mod's files staged beside their place and moved in, all paths checked to stay
 //!   inside the mods folder (no `..`, no absolute path, no link leading out).
@@ -12,6 +12,13 @@
 //! - What the launcher wrote is listed, with each file's SHA-256 and the folders it made, in the manifest
 //!   ([`MANIFEST`]) in the mods folder. Remove deletes only those files, and only while they still have the bytes the
 //!   launcher wrote (a file the player or the mod changed stays), then the folders it made once they are empty.
+//! - A mod can come with settings the launcher writes beside it ([`Setting`]), such as the line that turns a mod's own
+//!   updater off: a mod that replaced its file by itself would no longer be the file checked here. They are written only
+//!   where there is none yet, and are the player's to change afterwards.
+
+pub mod profiles;
+pub mod releases;
+pub mod switch;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -40,10 +47,106 @@ const MAX_MEMBER: u64 = 192 * 1024 * 1024;
 pub enum Kind {
     Menu,
     Camera,
+    Driving,
     Picture,
-    Scripts,
-    Multiplayer,
+    Sound,
     World,
+    Comfort,
+    Multiplayer,
+}
+
+/// Why a mod is not offered for download yet: the page says it in the player's words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Waits {
+    /// Its file is built in public from its code: the maintainers still have to read it through and try it in the game.
+    Trial,
+    /// Its author builds the file on their own PC: nothing shows yet that it is made of the public code.
+    Source,
+}
+
+/// What a key of Mandy's own does while the game is played: the page says it on the card of a mod that reads the same.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Use {
+    /// The F1 menu.
+    Menu,
+    /// The performance panel.
+    Panel,
+    /// The trainer menu, when it is on.
+    Trainer,
+    /// Walking or driving keys, by hand.
+    OnFoot,
+    /// The mouse held by the game or let go, and how fast it turns.
+    Mouse,
+    FirstPerson,
+    /// The camera that turns back behind the car.
+    VehicleCamera,
+    /// Writing to the others, and taking what one holds out: in an online session only.
+    Online,
+    /// A control of the game.
+    Game,
+}
+
+/// The keys Mandy reads while the game is played, as it comes (F1 changes most of them): the F keys, then the default
+/// layout of `docs/controls.example.ini`. The pilot's keys are left out: they are read in the pilot's seat only.
+const OURS: [(&str, Use); 45] = [
+    ("F1", Use::Menu),
+    ("F3", Use::Panel),
+    ("F4", Use::Trainer),
+    ("F5", Use::OnFoot),
+    ("F6", Use::Mouse),
+    ("F7", Use::FirstPerson),
+    ("F8", Use::VehicleCamera),
+    ("[", Use::Mouse),
+    ("]", Use::Mouse),
+    ("Y", Use::Online),
+    ("U", Use::Online),
+    ("W", Use::Game),
+    ("A", Use::Game),
+    ("S", Use::Game),
+    ("D", Use::Game),
+    ("B", Use::Game),
+    ("C", Use::Game),
+    ("E", Use::Game),
+    ("F", Use::Game),
+    ("G", Use::Game),
+    ("H", Use::Game),
+    ("M", Use::Game),
+    ("P", Use::Game),
+    ("Q", Use::Game),
+    ("R", Use::Game),
+    ("T", Use::Game),
+    ("V", Use::Game),
+    ("X", Use::Game),
+    ("Z", Use::Game),
+    ("Tab", Use::Game),
+    ("Space", Use::Game),
+    ("Shift", Use::Game),
+    ("Ctrl", Use::Game),
+    ("Alt", Use::Game),
+    ("CapsLock", Use::Game),
+    ("Enter", Use::Game),
+    ("Backspace", Use::Game),
+    ("Esc", Use::Game),
+    ("Up", Use::Game),
+    ("Down", Use::Game),
+    ("Left", Use::Game),
+    ("Right", Use::Game),
+    ("Mouse3", Use::Game),
+    ("Mouse4", Use::Game),
+    ("Mouse5", Use::Game),
+];
+
+/// A key of a mod that something else reads too.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Clash {
+    pub key: String,
+    /// What it does in Mandy; none when it is another mod's.
+    pub ours: Option<Use>,
+    /// The mod of the folder that reads it too (its id).
+    pub with: Option<String>,
 }
 
 /// A text in the launcher's six languages.
@@ -95,6 +198,15 @@ impl Asset {
     }
 }
 
+/// A small settings file the launcher writes with a mod, where there is none yet.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Setting {
+    /// Its place in the mods folder.
+    pub to: String,
+    pub text: String,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Mod {
@@ -106,13 +218,36 @@ pub struct Mod {
     pub version: String,
     /// The mod's official repository.
     pub repo: String,
+    /// The licence its repository gives (an SPDX name such as `MIT`); empty when it gives none.
+    pub licence: String,
+    /// What it brings, in a few words: all its row says.
+    pub pitch: Texts,
     pub description: Texts,
+    /// The key it opens or works with, as the launcher installs it, written as on the keyboard; none for a mod without
+    /// one.
+    #[serde(default)]
+    pub key: Option<String>,
+    /// Every key it reads by itself while the game is played, as the launcher installs it: what [`OURS`] is compared with.
+    #[serde(default)]
+    pub keys: Vec<String>,
+    /// The release its author has out, when it is newer than the one checked here.
+    #[serde(default)]
+    pub latest: Option<String>,
+    /// The version of Mandy the maintainers used this very release of the mod in; none while they did not.
+    #[serde(default)]
+    pub tried: Option<String>,
+    /// Why its files are still pending; none for a mod that can be installed.
+    #[serde(default)]
+    pub waits: Option<Waits>,
     /// No longer offered: shown only where its files are in the mods folder, to be removed, and never installed.
     #[serde(default)]
     pub withdrawn: bool,
     /// Files the mod needs in the mods folder that another mod brings (ViceHook.dll).
     #[serde(default)]
     pub needs: Vec<String>,
+    /// Settings files written with the mod.
+    #[serde(default)]
+    pub settings: Vec<Setting>,
     pub assets: Vec<Asset>,
 }
 
@@ -196,6 +331,9 @@ struct Installed {
 struct Written {
     path: String,
     sha256: String,
+    /// A settings file ([`Setting`]): one that is missing or was changed is not a broken install.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    setting: bool,
 }
 
 fn load_manifest(dir: &Path) -> Result<Manifest> {
@@ -322,13 +460,25 @@ pub struct Status {
     pub kind: Kind,
     pub version: String,
     pub repo: String,
+    pub licence: String,
+    pub pitch: Texts,
     pub description: Texts,
+    pub key: Option<String>,
+    /// Its keys that Mandy, or another mod of the folder, reads too.
+    pub clashes: Vec<Clash>,
+    pub latest: Option<String>,
+    pub tried: Option<String>,
+    pub waits: Option<Waits>,
     pub needs: Vec<String>,
-    /// What `needs` names that is not in the mods folder.
+    /// The catalogue's mods that bring what `needs` names (ids).
+    pub needs_mods: Vec<String>,
+    /// What `needs` names that is not in the mods folder, or is off.
     pub missing_needs: Vec<String>,
+    /// The catalogue's mods that bring what is missing (ids).
+    pub missing_mods: Vec<String>,
     /// The download, in bytes.
     pub size: u64,
-    /// No checked SHA-256 yet: coming soon, nothing is downloaded.
+    /// No checked SHA-256 yet: nothing is downloaded.
     pub pending: bool,
     /// No longer offered (`Mod::withdrawn`): it can only be removed.
     pub withdrawn: bool,
@@ -336,6 +486,10 @@ pub struct Status {
     pub installed_version: Option<String>,
     /// The files of a `Changed` install that are missing or no longer as written.
     pub changed: Vec<String>,
+    /// Its files the game loads by itself: they can be turned off (`mods/switch.rs`).
+    pub files: Vec<String>,
+    /// They are off.
+    pub off: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -343,6 +497,10 @@ pub struct Status {
 pub struct Report {
     pub folder: PathBuf,
     pub mods: Vec<Status>,
+    /// The mods of the folder that are not the catalogue's.
+    pub others: Vec<switch::Item>,
+    /// `None` when their file cannot be read: it is left as it is.
+    pub profiles: Option<profiles::Summary>,
 }
 
 /// What an install or a removal did besides: the files of the launcher it left because they were changed since.
@@ -355,6 +513,12 @@ pub struct Outcome {
 
 fn file_hash(path: &Path) -> Option<String> {
     File::open(path).ok().and_then(|file| hash(file).ok())
+}
+
+/// Where file `rel` of a mod is in `dir`: at its place, or beside it when the mod is off.
+fn place(dir: &Path, rel: &Path) -> PathBuf {
+    let own = dir.join(rel);
+    if own.exists() { own } else { switch::parked(dir, &slashed(rel)).unwrap_or(own) }
 }
 
 /// The places in the mods folder the catalogue names for a mod's files (plain files and archive files; not folders).
@@ -380,10 +544,11 @@ fn status_of(entry: &Mod, dir: &Path, manifest: &Manifest) -> Status {
             let changed: Vec<String> = installed
                 .files
                 .iter()
+                .filter(|file| !file.setting)
                 .filter(|file| {
                     safe_relative(&file.path)
                         .ok()
-                        .and_then(|rel| file_hash(&dir.join(rel)))
+                        .and_then(|rel| file_hash(&place(dir, &rel)))
                         .is_none_or(|actual| !actual.eq_ignore_ascii_case(&file.sha256))
                 })
                 .map(|file| file.path.clone())
@@ -397,9 +562,15 @@ fn status_of(entry: &Mod, dir: &Path, manifest: &Manifest) -> Status {
             };
             (state, Some(installed.version.clone()), changed)
         }
-        None if known_targets(entry).iter().any(|rel| dir.join(rel).exists()) => (State::ByHand, None, Vec::new()),
+        None if known_targets(entry).iter().any(|rel| place(dir, rel).exists()) => (State::ByHand, None, Vec::new()),
         None => (State::NotInstalled, None, Vec::new()),
     };
+    let named: Vec<String> = match manifest.mods.get(&entry.id) {
+        Some(installed) => installed.files.iter().map(|file| file.path.clone()).collect(),
+        None => known_targets(entry).iter().map(|rel| slashed(rel)).collect(),
+    };
+    let files: Vec<String> =
+        named.into_iter().filter(|name| switch::native(name) && place(dir, Path::new(name)).is_file()).collect();
     Status {
         id: entry.id.clone(),
         name: entry.name.clone(),
@@ -407,38 +578,99 @@ fn status_of(entry: &Mod, dir: &Path, manifest: &Manifest) -> Status {
         kind: entry.kind,
         version: entry.version.clone(),
         repo: entry.repo.clone(),
+        licence: entry.licence.clone(),
+        pitch: entry.pitch.clone(),
         description: entry.description.clone(),
+        key: entry.key.clone(),
+        clashes: Vec::new(),
+        latest: entry.latest.clone(),
+        tried: entry.tried.clone(),
+        waits: entry.waits,
         needs: entry.needs.clone(),
+        needs_mods: Vec::new(),
         missing_needs: entry
             .needs
             .iter()
-            .filter(|need| safe_relative(need).map_or(true, |rel| !dir.join(rel).is_file()))
+            .filter(|need| safe_relative(need).map_or(true, |rel| !is_there(dir, &rel)))
             .cloned()
             .collect(),
+        missing_mods: Vec::new(),
         size: entry.assets.iter().map(|asset| asset.size).sum(),
         pending: entry.pending(),
         withdrawn: entry.withdrawn,
         state,
         installed_version,
         changed,
+        off: files.iter().any(|name| !dir.join(name).exists()),
+        files,
     }
+}
+
+/// Whether the game finds the file `rel` of the mods folder: under Wine as under Windows, whatever its capitals.
+fn is_there(dir: &Path, rel: &Path) -> bool {
+    if dir.join(rel).is_file() || cfg!(windows) {
+        return dir.join(rel).is_file();
+    }
+    let found = rel.components().try_fold(dir.to_owned(), |at, part| {
+        fs::read_dir(at).ok()?.flatten().find(|entry| entry.file_name().eq_ignore_ascii_case(part)).map(|entry| entry.path())
+    });
+    found.is_some_and(|file| file.is_file())
+}
+
+/// The offered mods of `entries` that bring the files `needs` names, each once.
+fn bringers(entries: &[Mod], needs: &[String]) -> Vec<String> {
+    entries
+        .iter()
+        .filter(|entry| !entry.withdrawn)
+        .filter(|entry| {
+            let brought: Vec<String> = known_targets(entry).iter().map(|rel| slashed(rel)).collect();
+            needs.iter().any(|need| brought.iter().any(|file| file.eq_ignore_ascii_case(need)))
+        })
+        .map(|entry| entry.id.clone())
+        .collect()
+}
+
+/// The keys of `entry` that Mandy reads too, then those that a mod of `there` reads too.
+fn clashes_of(entry: &Mod, there: &[&Mod]) -> Vec<Clash> {
+    let ours = entry.keys.iter().filter_map(|key| {
+        let (_, does) = OURS.iter().find(|(own, _)| own.eq_ignore_ascii_case(key))?;
+        Some(Clash { key: key.clone(), ours: Some(*does), with: None })
+    });
+    let theirs = there.iter().filter(|other| other.id != entry.id).flat_map(|other| {
+        let shared = entry.keys.iter().filter(|key| other.keys.iter().any(|own| own.eq_ignore_ascii_case(key)));
+        shared.map(|key| Clash { key: key.clone(), ours: None, with: Some(other.id.clone()) })
+    });
+    ours.chain(theirs).collect()
 }
 
 fn report_for(entries: &[Mod], dir: &Path) -> Result<Report> {
     let manifest = load_manifest(dir)?;
-    Ok(Report {
-        folder: dir.to_owned(),
-        mods: entries
-            .iter()
-            .map(|entry| status_of(entry, dir, &manifest))
-            .filter(|status| !status.withdrawn || status.state != State::NotInstalled)
-            .collect(),
-    })
+    let mut mods: Vec<Status> = entries
+        .iter()
+        .map(|entry| status_of(entry, dir, &manifest))
+        .filter(|status| !status.withdrawn || status.state != State::NotInstalled)
+        .collect();
+    let there: Vec<&Mod> = entries
+        .iter()
+        .filter(|entry| mods.iter().any(|status| status.id == entry.id && status.state != State::NotInstalled && !status.off))
+        .collect();
+    for status in &mut mods {
+        status.needs_mods = bringers(entries, &status.needs);
+        status.missing_mods = bringers(entries, &status.missing_needs);
+        if let Some(entry) = entries.iter().find(|entry| entry.id == status.id) {
+            status.clashes = clashes_of(entry, &there);
+        }
+    }
+    // A folder whose mods cannot be switched (a linked one) still has its catalogue.
+    let mut others = switch::scan(dir).unwrap_or_default();
+    others.retain(|item| !mods.iter().any(|status| status.files.iter().any(|name| name.eq_ignore_ascii_case(&item.name))));
+    Ok(Report { folder: dir.to_owned(), mods, others, profiles: None })
 }
 
-/// The catalogue's mods and their state in `dir` (a withdrawn one only where its files are there).
-pub fn report(dir: &Path) -> Result<Report> {
-    report_for(catalogue()?, dir)
+/// The catalogue's mods and their state in `dir` (a withdrawn one only where its files are there), the other ones
+/// there, and the profiles kept in `base`.
+pub fn report(base: &Path, dir: &Path) -> Result<Report> {
+    Ok(Report { profiles: profiles::summary(base).ok(), ..report_for(catalogue()?, dir)? })
 }
 
 // ------------------------------------------------------------------------------------------------------ install
@@ -453,12 +685,14 @@ fn file_target(rule: &Rule) -> String {
     }
 }
 
-/// Where a part of a verified download goes.
+/// Where what is written comes from: a part of a verified download, or the catalogue itself.
 enum Source {
     /// The whole downloaded file (asset index).
     Whole(usize),
     /// A member of the downloaded archive (asset index, member index).
     Member(usize, usize),
+    /// A settings file of the catalogue (its index).
+    Setting(usize),
 }
 
 /// The archive's files, by index, as plain relative paths written with `/`; an archive with a member whose name would
@@ -565,14 +799,28 @@ fn stage(source: impl Read, parent: &Path, rel: &str) -> Result<(NamedTempFile, 
     Ok((output, sha))
 }
 
+/// [`write_mod`]; a mod that is off is on for the time of it, its files being replaced at their place, then off again.
+pub fn install(entry: &Mod, dir: &Path, fetch: &mut dyn FnMut(&Asset) -> Result<File>) -> Result<Vec<String>> {
+    let now = || load_manifest(dir).map(|manifest| status_of(entry, dir, &manifest));
+    let off = now().ok().filter(|status| status.off);
+    if let Some(status) = &off {
+        switch::set(dir, &status.files, true)?;
+    }
+    let done = write_mod(entry, dir, fetch);
+    if off.is_some() {
+        switch::set(dir, &now()?.files, false)?;
+    }
+    done
+}
+
 /// Installs (or updates, or repairs) `entry` into `dir`, its files fetched by `fetch` (one temporary file per asset,
 /// outside `dir`). Refused when a file of the mod has no checked SHA-256, before anything is fetched. Gives the files
 /// of an earlier install it kept (changed since it was written) instead of deleting them.
-pub fn install(entry: &Mod, dir: &Path, fetch: &mut dyn FnMut(&Asset) -> Result<File>) -> Result<Vec<String>> {
+fn write_mod(entry: &Mod, dir: &Path, fetch: &mut dyn FnMut(&Asset) -> Result<File>) -> Result<Vec<String>> {
     ensure!(!entry.withdrawn, "{} is no longer offered by the launcher", entry.name);
     ensure!(
         !entry.pending(),
-        "{} has no checked SHA-256 yet: the launcher does not download it (coming soon)",
+        "{} has no checked SHA-256 yet: the launcher does not download it",
         entry.name
     );
     if dir.exists() {
@@ -598,6 +846,18 @@ pub fn install(entry: &Mod, dir: &Path, fetch: &mut dyn FnMut(&Asset) -> Result<
                 }
             }
             None => plan.push((Source::Whole(at), asset.to.clone().unwrap_or_else(|| asset.name.clone()))),
+        }
+    }
+    // A settings file that is there already is the player's: it stays as it is, and stays in the record if it was in it.
+    let mut settings_kept = Vec::new();
+    for (index, setting) in entry.settings.iter().enumerate() {
+        let rel = safe_relative(&setting.to)?;
+        if fs::symlink_metadata(dir.join(&rel)).is_ok() {
+            let path = slashed(&rel);
+            let known = previous.iter().flat_map(|installed| &installed.files).find(|file| file.path == path);
+            settings_kept.extend(known.cloned());
+        } else {
+            plan.push((Source::Setting(index), setting.to.clone()));
         }
     }
     let mut seen = BTreeSet::new();
@@ -628,10 +888,10 @@ pub fn install(entry: &Mod, dir: &Path, fetch: &mut dyn FnMut(&Asset) -> Result<
             "{} is another mod's file: nothing was written. Remove that mod first.",
             slashed(rel)
         );
-        let target = dir.join(rel);
+        let target = place(dir, rel);
         if fs::symlink_metadata(&target).is_ok() {
             ensure!(
-                own.contains(&key) && target.is_file(),
+                own.contains(&key) && target.is_file() && target == dir.join(rel),
                 "{} is already in the mods folder and the launcher did not put it there for {}: nothing was written",
                 slashed(rel),
                 entry.name
@@ -643,9 +903,10 @@ pub fn install(entry: &Mod, dir: &Path, fetch: &mut dyn FnMut(&Asset) -> Result<
     fs::create_dir_all(dir).with_context(|| format!("Creating {}", dir.display()))?;
     let root = fs::canonicalize(dir)?;
     let mut made: Vec<PathBuf> = Vec::new();
-    let staged = (|| -> Result<Vec<(PathBuf, NamedTempFile, String)>> {
+    let staged = (|| -> Result<Vec<(PathBuf, NamedTempFile, String, bool)>> {
         let mut staged = Vec::new();
         for (source, rel) in &planned {
+            let setting = matches!(source, Source::Setting(_));
             for missing in missing_dirs(dir, rel) {
                 fs::create_dir(dir.join(&missing)).with_context(|| format!("Creating {}", missing.display()))?;
                 made.push(missing);
@@ -667,8 +928,9 @@ pub fn install(entry: &Mod, dir: &Path, fetch: &mut dyn FnMut(&Asset) -> Result<
                     let archive = downloads[at].archive.as_mut().context("The archive is gone")?;
                     stage(archive.by_index(index)?, &parent, &shown)?
                 }
+                Source::Setting(index) => stage(entry.settings[index].text.as_bytes(), &parent, &shown)?,
             };
-            staged.push((rel.clone(), file, sha));
+            staged.push((rel.clone(), file, sha, setting));
         }
         Ok(staged)
     })();
@@ -681,7 +943,11 @@ pub fn install(entry: &Mod, dir: &Path, fetch: &mut dyn FnMut(&Asset) -> Result<
     };
 
     // 5. An update's files that the new version no longer has go, if unchanged.
-    let new_paths: BTreeSet<String> = staged.iter().map(|(rel, _, _)| slashed(rel).to_lowercase()).collect();
+    let new_paths: BTreeSet<String> = staged
+        .iter()
+        .map(|(rel, ..)| slashed(rel).to_lowercase())
+        .chain(settings_kept.iter().map(|file| file.path.to_lowercase()))
+        .collect();
     let mut kept = Vec::new();
     if let Some(previous) = &previous {
         for file in previous.files.iter().filter(|file| !new_paths.contains(&file.path.to_lowercase())) {
@@ -690,11 +956,12 @@ pub fn install(entry: &Mod, dir: &Path, fetch: &mut dyn FnMut(&Asset) -> Result<
     }
 
     let mut written = Vec::new();
-    for (rel, file, sha) in staged {
+    for (rel, file, sha, setting) in staged {
         let target = dir.join(&rel);
         file.persist(&target).with_context(|| format!("Installing {}", target.display()))?;
-        written.push(Written { path: slashed(&rel), sha256: sha });
+        written.push(Written { path: slashed(&rel), sha256: sha, setting });
     }
+    written.extend(settings_kept);
     let mut dirs: Vec<String> = previous.map(|installed| installed.dirs).unwrap_or_default();
     for folder in made.iter().map(|rel| slashed(rel)) {
         if !dirs.contains(&folder) {
@@ -709,7 +976,7 @@ pub fn install(entry: &Mod, dir: &Path, fetch: &mut dyn FnMut(&Asset) -> Result<
 
 /// Deletes a file the launcher wrote while it still has those bytes; gives its path when it was kept.
 fn delete_if_unchanged(dir: &Path, file: &Written) -> Result<Option<String>> {
-    let target = dir.join(safe_relative(&file.path)?);
+    let target = place(dir, &safe_relative(&file.path)?);
     let meta = match fs::symlink_metadata(&target) {
         Ok(meta) => meta,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -773,9 +1040,17 @@ mod tests {
             kind: Kind::Menu,
             version: "v1".to_owned(),
             repo: "https://github.com/someone/sample".to_owned(),
+            licence: "MIT".to_owned(),
+            pitch: texts(),
             description: texts(),
+            key: None,
+            keys: Vec::new(),
+            latest: None,
+            tried: None,
+            waits: None,
             withdrawn: false,
             needs: Vec::new(),
+            settings: Vec::new(),
             assets,
         }
     }
@@ -860,6 +1135,35 @@ mod tests {
         out
     }
 
+    /// A mod that is off is known as such, stays off through an update, and is removed from where it is.
+    #[test]
+    fn a_mod_that_is_off_is_still_the_launchers() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let one = |body: &[u8], version: &str| Mod {
+            version: version.into(),
+            ..entry("sample", vec![file_asset("sample.dll", body, "sample.dll"), file_asset("s.txt", b"x", "sample/s.txt")])
+        };
+        let status = |mods: &Mod| report_for(std::slice::from_ref(mods), dir).unwrap().mods.remove(0);
+        fs::write(dir.join("mine.asi"), b"by hand").unwrap();
+        let (v1, v2) = (one(b"one", "v1"), one(b"two", "v2"));
+        install(&v1, dir, &mut Served::new(&[("sample.dll", b"one"), ("s.txt", b"x")]).fetch()).unwrap();
+        assert_eq!((status(&v1).files, status(&v1).off), (vec!["sample.dll".to_owned()], false));
+
+        switch::set(dir, &status(&v1).files, false).unwrap();
+        assert_eq!((status(&v1).state, status(&v1).off), (State::Installed, true));
+        let others = report_for(std::slice::from_ref(&v1), dir).unwrap().others;
+        assert_eq!(others.iter().map(|item| item.name.as_str()).collect::<Vec<_>>(), ["mine.asi"]);
+
+        install(&v2, dir, &mut Served::new(&[("sample.dll", b"two"), ("s.txt", b"x")]).fetch()).unwrap();
+        assert_eq!((status(&v2).state, status(&v2).off), (State::Installed, true));
+        assert_eq!(fs::read(dir.join("sample.dll.disabled")).unwrap(), b"two");
+        assert!(!dir.join("sample.dll").exists());
+
+        assert!(remove("sample", dir).unwrap().is_empty());
+        assert_eq!(listing(dir), ["mine.asi"]);
+    }
+
     /// A withdrawn mod is not listed and not installed; one installed before stays listed, and can be removed.
     #[test]
     fn a_withdrawn_mod_can_only_be_removed() {
@@ -896,12 +1200,23 @@ mod tests {
                 entry.id
             );
             assert!(entry.repo.starts_with("https://github.com/") && !entry.repo.ends_with('/'), "{}", entry.repo);
-            let d = &entry.description;
-            for (lang, text) in
-                [("en", &d.en), ("fr", &d.fr), ("de", &d.de), ("es", &d.es), ("pt", &d.pt), ("ru", &d.ru)]
-            {
+            assert!(entry.withdrawn || !entry.licence.trim().is_empty(), "{}: no licence", entry.id);
+            let each = |t: &'static Texts| [("en", &t.en), ("fr", &t.fr), ("de", &t.de), ("es", &t.es), ("pt", &t.pt), ("ru", &t.ru)];
+            for (lang, text) in each(&entry.description) {
                 assert!(text.trim().len() > 20, "{} has no {lang} description", entry.id);
             }
+            for (lang, text) in each(&entry.pitch) {
+                let long = text.chars().count();
+                assert!((8..=72).contains(&long), "{}: its {lang} pitch has {long} characters: {text}", entry.id);
+                assert!(!text.trim_end().ends_with('.'), "{}: {lang} pitch ends with a full stop", entry.id);
+            }
+            // The page says why a mod waits, and which one the maintainers used: neither is left to guess.
+            assert_eq!(entry.waits.is_some(), entry.pending(), "{}: a pending mod says why, and only it", entry.id);
+            assert!(!(entry.pending() && entry.tried.is_some()), "{}: tried, and still pending", entry.id);
+            for text in entry.key.iter().chain(&entry.tried).chain(&entry.keys).chain(&entry.latest) {
+                assert!(!text.trim().is_empty() && text.len() < 32, "{}: {text:?}", entry.id);
+            }
+            assert!(entry.latest.as_ref() != Some(&entry.version), "{}: the one offered is the latest", entry.id);
             assert!(!entry.assets.is_empty(), "{}", entry.id);
             for asset in &entry.assets {
                 let url = format!("{}/releases/download/{}/{}", entry.repo, entry.version, asset.name);
@@ -924,6 +1239,100 @@ mod tests {
             for need in &entry.needs {
                 safe_relative(need).unwrap();
             }
+            for setting in &entry.settings {
+                safe_relative(&setting.to).unwrap();
+                assert!(setting.text.ends_with('\n') && setting.text.len() < 1024, "{}: {}", entry.id, setting.to);
+            }
+        }
+    }
+
+    /// The layout of `docs/controls.example.ini`, which is the game's own, is all in [`OURS`].
+    #[test]
+    fn our_keys_are_those_the_game_reads() {
+        let ini = include_str!("../../../docs/controls.example.ini");
+        let options = ["profile", "vehicle_auto_center"];
+        let mut read = 0;
+        for line in ini.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with([';', '['])) {
+            let (name, keys) = line.split_once('=').unwrap_or_else(|| panic!("{line}"));
+            if options.contains(&name.trim()) {
+                continue;
+            }
+            for key in keys.split(',').map(str::trim) {
+                if key.eq_ignore_ascii_case("none") || key.parse::<f32>().is_ok() {
+                    continue;
+                }
+                assert!(OURS.iter().any(|(own, _)| own.eq_ignore_ascii_case(key)), "{line}: {key} is not in OURS");
+                read += 1;
+            }
+        }
+        assert!(read > 30, "only {read} keys read");
+        let own: BTreeSet<&str> = OURS.iter().map(|(key, _)| *key).collect();
+        assert_eq!(own.len(), OURS.len(), "a key twice");
+    }
+
+    /// Every key a mod opens with is compared with ours. The keys below were looked at one by one and the page says
+    /// them; one more fails here until it is given another key ([`Setting`]) or is looked at too.
+    #[test]
+    fn the_keys_a_mod_shares_with_mandy_are_known() {
+        let known: [(&str, &[&str]); 6] = [
+            ("vicehook", &["F4"]),
+            // In a police car, an ambulance or a fire truck.
+            ("vice-native-els", &["U", "Y"]),
+            // While a bodyguard is aimed at.
+            ("persistent-bodyguards", &["T", "G", "Y", "H"]),
+            ("nofilter", &["U"]),
+            ("shiftworks", &["M", "T", "G", "R", "Ctrl", "F6", "F8"]),
+            ("companion-pets", &["F6", "Mouse4", "Mouse5"]),
+        ];
+        for entry in catalogue().unwrap().iter().filter(|entry| !entry.withdrawn) {
+            for key in entry.key.iter().flat_map(|keys| keys.split(", ")) {
+                let key = key.replace(' ', "");
+                assert!(entry.keys.contains(&key), "{} opens with {key}, which its keys do not name", entry.id);
+            }
+            let shared: Vec<&str> = entry
+                .keys
+                .iter()
+                .map(String::as_str)
+                .filter(|key| OURS.iter().any(|(own, _)| own.eq_ignore_ascii_case(key)))
+                .collect();
+            let looked_at = known.iter().find(|(id, _)| *id == entry.id).map_or(&[][..], |(_, keys)| keys);
+            assert_eq!(shared, looked_at, "{}: the keys it shares with Mandy", entry.id);
+            assert!(!shared.contains(&"F1") && !shared.contains(&"F3"), "{}: one of our two main keys", entry.id);
+        }
+    }
+
+    #[test]
+    fn a_key_read_twice_is_said() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut one = entry("one", vec![file_asset("one.dll", b"one", "one.dll")]);
+        one.keys = vec!["F7".to_owned(), "F11".to_owned()];
+        let mut two = entry("two", vec![file_asset("two.dll", b"two", "two.dll")]);
+        two.keys = vec!["f11".to_owned()];
+        let mods = [one, two];
+        let ours = Clash { key: "F7".to_owned(), ours: Some(Use::FirstPerson), with: None };
+        let said = |at: usize| report_for(&mods, temp.path()).unwrap().mods[at].clashes.clone();
+        // Another mod only counts once it is in the folder.
+        assert_eq!(said(0), [ours.clone()]);
+        assert!(said(1).is_empty());
+        fs::write(temp.path().join("two.dll"), b"two").unwrap();
+        assert_eq!(said(0), [ours, Clash { key: "F11".to_owned(), ours: None, with: Some("two".to_owned()) }]);
+        assert!(said(1).is_empty(), "one is not there");
+    }
+
+    /// What a plugin needs is brought by a mod of the catalogue.
+    #[test]
+    fn what_a_mod_needs_is_in_the_catalogue() {
+        let mods = catalogue().unwrap();
+        let brought: BTreeSet<String> = mods
+            .iter()
+            .filter(|entry| !entry.withdrawn)
+            .flat_map(known_targets)
+            .map(|rel| slashed(&rel).to_lowercase())
+            .collect();
+        for entry in mods.iter().filter(|entry| !entry.withdrawn && !entry.pending()) {
+            for need in &entry.needs {
+                assert!(brought.contains(&need.to_lowercase()), "{} needs {need}, which no mod brings", entry.id);
+            }
         }
     }
 
@@ -933,10 +1342,12 @@ mod tests {
     fn the_catalogue_names_no_other_port() {
         let names = [concat!("la", "rp"), concat!("dar", "ner"), concat!("vic", "tory")];
         for entry in catalogue().unwrap() {
-            let d = &entry.description;
-            let mut texts = vec![&entry.id, &entry.name, &entry.author, &entry.version, &entry.repo];
-            texts.extend([&d.en, &d.fr, &d.de, &d.es, &d.pt, &d.ru]);
+            let mut texts = vec![&entry.id, &entry.name, &entry.author, &entry.version, &entry.repo, &entry.licence];
+            for t in [&entry.description, &entry.pitch] {
+                texts.extend([&t.en, &t.fr, &t.de, &t.es, &t.pt, &t.ru]);
+            }
             texts.extend(entry.needs.iter());
+            texts.extend(entry.settings.iter().flat_map(|setting| [&setting.to, &setting.text]));
             for asset in &entry.assets {
                 texts.push(&asset.name);
                 texts.push(&asset.url);
@@ -960,7 +1371,7 @@ mod tests {
         let pending = entry("sample", vec![asset]);
         let mut served = Served::new(&[("a.dll", b"abc")]);
         let error = install(&pending, &temp.path().join("mods"), &mut served.fetch()).unwrap_err();
-        assert!(error.to_string().contains("coming soon"), "{error}");
+        assert!(error.to_string().contains("no checked SHA-256"), "{error}");
         assert_eq!(served.calls, 0);
         assert!(!temp.path().join("mods").exists());
         let status = report_for(&[pending], &temp.path().join("mods")).unwrap();
@@ -968,12 +1379,39 @@ mod tests {
         assert_eq!(status.mods[0].state, State::NotInstalled);
     }
 
-    /// Every release file of the shipped catalogue was checked by the maintainers: its size and full SHA-256 are
-    /// pinned, so no mod shows as coming soon.
+    /// The mods the launcher offered before a new one had to be tried in the game first. None of them is pending again:
+    /// players have them. The page says which ones nobody here tried, and one that must go is withdrawn.
+    const OFFERED: [&str; 14] = [
+        "vicehook",
+        "palmline",
+        "vimenu",
+        "fp-drivecam",
+        "vicecam",
+        "vicemon",
+        "vice-native-els",
+        "imz-map-editor",
+        "persistent-bodyguards",
+        "spotify-radio",
+        "sumonoir-achievements",
+        "local-achievements",
+        "french-touch",
+        "cheat-menu",
+    ];
+
+    /// Its phone camera listens on a port of the PC from the start: the launcher leaves it off.
     #[test]
-    fn every_shipped_file_has_its_size_and_sha256_pinned() {
-        for entry in catalogue().unwrap() {
-            assert!(!entry.pending(), "{} is still pending", entry.id);
+    fn the_free_camera_comes_with_its_port_closed() {
+        let camera = find("simple-camera").unwrap();
+        assert!(camera.settings.iter().any(|s| s.text.contains("\n[Phone]\nEnabled=0\n")), "{:?}", camera.settings);
+    }
+
+    /// Every release file that can be installed was checked by the maintainers: its size and full SHA-256 are pinned.
+    #[test]
+    fn every_file_that_can_be_installed_has_its_size_and_sha256_pinned() {
+        for id in OFFERED {
+            assert!(!find(id).unwrap().pending(), "{id} is pending again");
+        }
+        for entry in catalogue().unwrap().iter().filter(|entry| !entry.pending()) {
             for asset in &entry.assets {
                 assert!(asset.size > 0, "{}: no size", asset.name);
                 assert_eq!(asset.sha256.len(), 64, "{}: {}", asset.name, asset.sha256);
@@ -1000,7 +1438,10 @@ mod tests {
         let manifest = load_manifest(&mods).unwrap();
         let installed = &manifest.mods["sample"];
         assert_eq!(installed.version, "v1");
-        assert_eq!(installed.files, [Written { path: "sample/core.dll".to_owned(), sha256: sha(b"core") }]);
+        assert_eq!(
+            installed.files,
+            [Written { path: "sample/core.dll".to_owned(), sha256: sha(b"core"), setting: false }]
+        );
         assert_eq!(installed.dirs, ["sample"]);
         assert_eq!(report_for(&[sample], &mods).unwrap().mods[0].state, State::Installed);
     }
@@ -1172,6 +1613,94 @@ mod tests {
         assert_eq!(report_for(&[sample], temp.path()).unwrap().mods[0].state, State::Installed);
     }
 
+    /// Settings come with the mod, are the player's afterwards, and go with it while nobody changed them.
+    #[test]
+    fn settings_are_written_once_and_are_the_players_afterwards() {
+        let temp = tempfile::tempdir().unwrap();
+        let mods = temp.path();
+        let mut sample = entry("sample", vec![file_asset("a.dll", b"a1", "a.dll")]);
+        sample.settings = vec![Setting { to: "a.toml".to_owned(), text: "auto_update = false\n".to_owned() }];
+        let mut served = Served::new(&[("a.dll", b"a1")]);
+        install(&sample, mods, &mut served.fetch()).unwrap();
+        assert_eq!(listing(mods), ["a.dll", "a.toml", "launcher-mods.json"]);
+        assert_eq!(fs::read(mods.join("a.toml")).unwrap(), b"auto_update = false\n");
+
+        // Changed by the player: not a broken install, and the next version leaves it alone.
+        fs::write(mods.join("a.toml"), b"volume = 3\n").unwrap();
+        assert_eq!(report_for(&[sample.clone()], mods).unwrap().mods[0].state, State::Installed);
+        let mut next = sample.clone();
+        next.version = "v2".to_owned();
+        next.assets = vec![file_asset("a.dll", b"a2", "a.dll")];
+        let mut served = Served::new(&[("a.dll", b"a2")]);
+        assert!(install(&next, mods, &mut served.fetch()).unwrap().is_empty());
+        assert_eq!(fs::read(mods.join("a.toml")).unwrap(), b"volume = 3\n");
+        assert_eq!(fs::read(mods.join("a.dll")).unwrap(), b"a2");
+        assert_eq!(remove("sample", mods).unwrap(), ["a.toml"], "what the player changed stays");
+        assert_eq!(listing(mods), ["a.toml"]);
+
+        // The player's own file is there before the mod: never replaced, never deleted.
+        install(&next, mods, &mut served.fetch()).unwrap();
+        assert_eq!(fs::read(mods.join("a.toml")).unwrap(), b"volume = 3\n");
+        assert!(remove("sample", mods).unwrap().is_empty());
+        assert_eq!(listing(mods), ["a.toml"]);
+
+        // Untouched, it goes with the mod.
+        fs::remove_file(mods.join("a.toml")).unwrap();
+        install(&next, mods, &mut served.fetch()).unwrap();
+        assert!(remove("sample", mods).unwrap().is_empty());
+        assert!(listing(mods).is_empty());
+    }
+
+    /// The Spotify mod replaces its own file with its newest release unless its settings say not to.
+    #[test]
+    fn a_mod_with_an_updater_of_its_own_comes_with_it_off() {
+        let spotify = find("spotify-radio").unwrap();
+        assert!(
+            spotify.settings.iter().any(|s| s.to == "vi_radio.toml" && s.text.lines().any(|l| l == "auto_update = false")),
+            "{:?}",
+            spotify.settings
+        );
+    }
+
+    /// The maintainers' check of the release files themselves, which are not in the repository: with
+    /// `MANDY_MOD_FILES=<folder>` (the files anywhere in it, by their release names) every catalogue mod whose files are
+    /// there is installed as a player's launcher does it, into `MANDY_MOD_INSTALLS=<folder>` (`<id>\mods`; a temporary
+    /// folder without it). `MANDY_MOD_CATALOGUE=<file>` tries another catalogue than the shipped one. Nothing of a mod
+    /// is run. `cargo test the_release_files_install_as_the_catalogue_says -- --ignored --nocapture`
+    #[test]
+    #[ignore = "needs the mods' release files"]
+    fn the_release_files_install_as_the_catalogue_says() {
+        fn find_files(dir: &Path, out: &mut Vec<PathBuf>) {
+            for item in fs::read_dir(dir).unwrap().flatten() {
+                let path = item.path();
+                if path.is_dir() { find_files(&path, out) } else { out.push(path) }
+            }
+        }
+        let mut files = Vec::new();
+        find_files(&PathBuf::from(std::env::var_os("MANDY_MOD_FILES").expect("MANDY_MOD_FILES")), &mut files);
+        let temp = tempfile::tempdir().unwrap();
+        let into = std::env::var_os("MANDY_MOD_INSTALLS").map_or_else(|| temp.path().to_owned(), PathBuf::from);
+        let text = std::env::var_os("MANDY_MOD_CATALOGUE")
+            .map_or_else(|| CATALOGUE.to_owned(), |file| fs::read_to_string(file).unwrap());
+        let mut failed = Vec::new();
+        for entry in parse_catalogue(&text).unwrap().iter().filter(|entry| !entry.withdrawn) {
+            let mut fetch = |asset: &Asset| -> Result<File> {
+                files
+                    .iter()
+                    .filter(|path| path.file_name().is_some_and(|name| name.to_string_lossy() == asset.name.as_str()))
+                    .find(|path| file_hash(path).is_some_and(|hash| hash == asset.sha256))
+                    .with_context(|| format!("{} {} is not in the folder", asset.name, asset.sha256))
+                    .and_then(|path| Ok(File::open(path)?))
+            };
+            let dir = into.join(&entry.id).join("mods");
+            match install(entry, &dir, &mut fetch) {
+                Ok(_) => println!("{} {}: {}", entry.id, entry.version, listing(&dir).join(" ")),
+                Err(error) => failed.push(format!("{} {}: {error:#}", entry.id, entry.version)),
+            }
+        }
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
+
     #[test]
     fn needs_name_the_files_missing_from_the_mods_folder() {
         let temp = tempfile::tempdir().unwrap();
@@ -1180,6 +1709,32 @@ mod tests {
         assert_eq!(report_for(&[plugin.clone()], temp.path()).unwrap().mods[0].missing_needs, ["ViceHook.dll"]);
         fs::write(temp.path().join("ViceHook.dll"), b"hook").unwrap();
         assert!(report_for(&[plugin], temp.path()).unwrap().mods[0].missing_needs.is_empty());
+    }
+
+    /// The page can offer to install ViceHook with the plugin that needs it.
+    #[test]
+    fn the_mods_that_bring_what_is_missing_are_named() {
+        let temp = tempfile::tempdir().unwrap();
+        let hook = entry("hook", vec![file_asset("ViceHook.dll", b"hook", "ViceHook.dll")]);
+        let gone = Mod { withdrawn: true, ..entry("gone", vec![file_asset("ViceHook.dll", b"old", "ViceHook.dll")]) };
+        let mut plugin = entry("plugin", vec![file_asset("p.asi", b"p", "p.asi")]);
+        plugin.needs = vec!["vicehook.dll".to_owned(), "Nobody.dll".to_owned()];
+        let entries = [gone, hook, plugin];
+        let missing = |dir: &Path| {
+            let report = report_for(&entries, dir).unwrap();
+            report.mods.iter().find(|status| status.id == "plugin").unwrap().missing_mods.clone()
+        };
+        assert_eq!(missing(temp.path()), ["hook"]);
+        fs::write(temp.path().join("ViceHook.dll"), b"hook").unwrap();
+        assert!(missing(temp.path()).is_empty());
+        // Off, it is there and brings nothing.
+        switch::set(temp.path(), &["ViceHook.dll".to_owned()], false).unwrap();
+        assert_eq!(missing(temp.path()), ["hook"]);
+        let report = report_for(&entries, temp.path()).unwrap();
+        let of = |id: &str| report.mods.iter().find(|status| status.id == id).unwrap();
+        assert!(of("hook").off);
+        assert_eq!(of("plugin").needs_mods, ["hook"], "what it runs on is named whether it is there or not");
+        assert!(of("hook").needs_mods.is_empty());
     }
 
     #[test]

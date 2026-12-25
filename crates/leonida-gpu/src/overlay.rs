@@ -1,6 +1,6 @@
 //! Panels the layer draws over the frame it presents: the settings menu
 //! (`leonida_hle::settings`) in the middle, what F3 shows ([`perf`]: the fps
-//! pill or the full panel) in the top left corner, and the pipelines' progress
+//! pill or the panel) at the upper left, and the pipelines' progress
 //! (`crate::pipeline`) in the middle of the top, each shown and hidden on
 //! its own.
 //! Drawn on the host side, at the output size, after the title's frame is
@@ -10,19 +10,24 @@
 //! change of its content, into an upload buffer of its own, and each
 //! present while it shows copies that buffer into the back buffer
 //! (`CopyTextureRegion`), on either path a picture reaches the swap chain
-//! by (`Host::present`, and frame generation's own presents). With none
+//! by (`Host::present`, and frame generation's own presents). Over them all
+//! come the small pictures of an online session ([`sprites`]). With none
 //! shown, the present reads one flag and nothing else is done; nothing runs
 //! on the recording threads.
 
+pub mod advisor;
 mod facts;
 pub(crate) mod frametime;
 pub(crate) mod panel;
 pub mod perf;
 pub(crate) mod pill;
+pub mod sprites;
 pub(crate) mod trainer;
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use leonida_menu::overlay::Painted;
 
 /// A place a panel is drawn at, each with a panel of its own: the middle
 /// of the output (the menu's, [`show_tracked`]) and its top left corner
@@ -34,7 +39,7 @@ enum Place {
     /// The trainer menu (F4), against the right side ([`trainer`]).
     Right = 2,
     /// What the Lua mods draw, at the place their drawing says
-    /// ([`show_painted_at`]).
+    /// ([`show_mods`]).
     Mods = 3,
 }
 
@@ -44,9 +49,16 @@ const PLACES: [Place; 4] = [Place::Middle, Place::Corner, Place::Right, Place::M
 static MODS_AT: Mutex<(u32, u32)> = Mutex::new((0, 0));
 
 /// Where a box `(w, h)` drawn by the mods at `at` goes in an output
-/// `(width, height)`: at `at`, moved in where it would pass an edge.
-fn mods_at(at: (u32, u32), (w, h): (u32, u32), (width, height): (u32, u32)) -> (u32, u32) {
-    (at.0.min(width.saturating_sub(w)), at.1.min(height.saturating_sub(h)))
+/// `(width, height)`: at `at` of the title's picture, which stands in the
+/// middle of the output, `squeezed` across and down ([`squeeze_of`]); moved
+/// in where it would pass an edge.
+fn mods_at(at: (u32, u32), (w, h): (u32, u32), (width, height): (u32, u32), squeezed: (u32, u32)) -> (u32, u32) {
+    let inside = |at: u32, long: u32, by: u32, taken: u32| {
+        let by = by as f32 / 4096.0;
+        let at = long as f32 * (1.0 - by) / 2.0 + at as f32 * by;
+        (at.round() as u32).min(long.saturating_sub(taken))
+    };
+    (inside(at.0, width, squeezed.0, w), inside(at.1, height, squeezed.1, h))
 }
 
 /// A place's panel: whether it shows, and the panel with its number (one
@@ -72,6 +84,8 @@ pub type TrackedPainter = std::sync::Arc<
 /// What a place shows: a picture painted by its owner.
 #[derive(Clone)]
 enum Content {
+    /// Painted already, whatever the output.
+    Ready(Arc<Painted>),
     Painted(Painter),
     Tracked(TrackedPainter),
 }
@@ -96,7 +110,13 @@ fn put_content(place: Place, panel: Content) {
 fn take_away(place: Place) {
     let _changing = CHANGING.lock().unwrap_or_else(|e| e.into_inner());
     SLOTS[place as usize].shown.store(false, Ordering::Release);
-    SHOWN.store(SLOTS.iter().any(|s| s.shown.load(Ordering::Acquire)), Ordering::Release);
+    say_shown();
+}
+
+/// [`SHOWN`] as the places and the sprites are now; [`CHANGING`] is held.
+fn say_shown() {
+    let any = SLOTS.iter().any(|s| s.shown.load(Ordering::Acquire)) || sprites::shown();
+    SHOWN.store(any, Ordering::Release);
 }
 
 /// Shows an interactive picture in the middle. Rendering alone does not publish input.
@@ -110,6 +130,29 @@ pub(crate) fn acknowledge(result: windows::core::HRESULT, ack: Option<PresentAck
     {
         ack();
     }
+}
+
+/// Leonida: the numbers of the F1 menu: the frames a second the frame line counted last (an atomic F3's pill reads
+/// too), those shown with frame generation as the pill counts them, and the card's memory in use against its budget, in MB, asked of the system as F3's
+/// panel asks it. Nothing is locked; none of either before there is one.
+pub fn live_figures() -> (Option<f32>, Option<(u64, u64)>) {
+    let vram = crate::host::host_if_initialized()
+        .and_then(|h| h.video_memory())
+        .map(|[budget, used, ..]| (used >> 20, budget >> 20));
+    (pill::fps_now().map(|fps| fps * perf::generation().max(1) as f32), vram)
+}
+
+pub use pill::Limit;
+
+/// Leonida: what holds the frame rate now, for the F1 menu; none while it was not measured, or is not clear.
+pub fn limit() -> Option<Limit> {
+    pill::limit()
+}
+
+/// Leonida: this run's picture preset is the PS5 Pro's, over the Series X's values: F3's panel names it as the F1 menu
+/// does.
+pub fn ps5_pro_preset() {
+    panel::PS5_PRO.store(true, Ordering::Relaxed);
 }
 
 /// Shows no panel in the middle from the next present on.
@@ -138,11 +181,12 @@ pub(crate) fn hide_right() {
     take_away(Place::Right);
 }
 
-/// Shows, from the next present on, the picture `painter` paints for the
-/// Lua mods with its top left corner at `at` (output pixels).
-pub(crate) fn show_painted_at(painter: Painter, at: (u32, u32)) {
-    *MODS_AT.lock().unwrap_or_else(|e| e.into_inner()) = at;
-    put_content(Place::Mods, Content::Painted(painter));
+/// Shows, from the next present on, the picture painted for the Lua mods,
+/// at the place it says.
+pub(crate) fn show_mods(painted: Arc<Painted>) {
+    let (x, y) = painted.origin;
+    *MODS_AT.lock().unwrap_or_else(|e| e.into_inner()) = (x.max(0) as u32, y.max(0) as u32);
+    put_content(Place::Mods, Content::Ready(painted));
 }
 
 /// Shows nothing of the Lua mods from the next present on.
@@ -150,19 +194,22 @@ pub(crate) fn hide_mods() {
     take_away(Place::Mods);
 }
 
-/// The distance from the output's edges of what F3 shows in the corner, on an
-/// output `height` lines high: the pill's or the panel's own.
-fn corner_margin(height: u32) -> u32 {
-    match perf::size() {
-        perf::Size::Medium => panel::margin(height),
-        _ => pill::margin(height),
-    }
-}
-
-/// Where a box `(w, h)` goes in an output `(width, height)`: in the upper
-/// left corner, `margin` from its edges (at the edge where it does not fit).
-fn corner_at((w, h): (u32, u32), (width, height): (u32, u32), margin: u32) -> (u32, u32) {
-    (margin.min(width.saturating_sub(w)), margin.min(height.saturating_sub(h)))
+/// Where F3's picture `(w, h)` goes in an output `(width, height)`: at the
+/// upper left of the title's picture, over the title's own bars where it is
+/// low enough for the room there (the pill), else under them (the panel:
+/// `leonida_menu::hud::corner`). The title's picture stands in the middle of
+/// the output, `squeezed` across and down ([`squeeze_of`]); F3's is moved in
+/// where it would pass an edge.
+fn corner_at((w, h): (u32, u32), (width, height): (u32, u32), squeezed: (u32, u32)) -> (u32, u32) {
+    let (x, y) = leonida_menu::hud::corner((width, height));
+    let inside = |at: f32, long: u32, by: u32, taken: u32| {
+        let by = by as f32 / 4096.0;
+        let at = long as f32 * (1.0 - by) / 2.0 + at * by;
+        (at.round() as u32).min(long.saturating_sub(taken))
+    };
+    let bars = inside(leonida_menu::hud::bars_top(height), height, squeezed.1, 0);
+    let y = bars.checked_sub(h + 1).unwrap_or_else(|| inside(y, height, squeezed.1, h));
+    (inside(x, width, squeezed.0, w), y)
 }
 
 /// Whether a panel is to be drawn.
@@ -170,14 +217,13 @@ pub(crate) fn shown() -> bool {
     SHOWN.load(Ordering::Acquire)
 }
 
-/// A panel drawn: `width` x `height` pixels, RGB, rows top to bottom.
+/// A panel drawn: `width` x `height` pixels, RGBA, rows top to bottom: blended
+/// over the frame by their alpha where the pass for it can be made (`blend`),
+/// else copied without it. Shared with who painted it, not copied to be read.
 pub(crate) struct Picture {
     pub(crate) width: u32,
     pub(crate) height: u32,
-    pub(crate) pixels: Vec<[u8; 3]>,
-    /// A painted picture's own pixels with their alpha: blended over the
-    /// frame where the pass for it can be made (`blend`).
-    pub(crate) rgba: Option<Vec<[u8; 4]>>,
+    pub(crate) pixels: Arc<Vec<[u8; 4]>>,
 }
 
 /// How a back buffer's texel is laid out.
@@ -230,7 +276,7 @@ pub(crate) unsafe fn encode(picture: &Picture, texel: Texel, to: *mut u8, pitch:
         let row = &picture.pixels[y * picture.width as usize..(y + 1) * picture.width as usize];
         // SAFETY: inside the caller's rows.
         let out = unsafe { to.add(y * pitch) };
-        for (x, &[r, g, b]) in row.iter().enumerate() {
+        for (x, &[r, g, b, _]) in row.iter().enumerate() {
             // SAFETY: as above; `x` is below the width.
             unsafe {
                 match texel {
@@ -273,86 +319,39 @@ fn picture(
         }
         (*number, panel.clone())
     };
+    let mut by = squeeze_by;
     let (width, height, pixels, ack) = match panel {
+        Content::Ready(painted) => {
+            // Squeezed already by who painted it, but for the first one or when the window has just changed.
+            let (x, y) = painted.squeeze;
+            by = (by.0 * 4096.0 / x as f32, by.1 * 4096.0 / y as f32);
+            (painted.width, painted.height, painted.pixels.clone(), None)
+        }
         Content::Painted(paint) => {
             let (w, h, pixels) = paint(output.0, output.1)?;
-            (w, h, pixels, None)
+            (w, h, Arc::new(pixels), None)
         }
         Content::Tracked(paint) => {
             let (w, h, pixels, ack) = paint(output.0, output.1)?;
-            (w, h, pixels, Some(ack))
+            (w, h, Arc::new(pixels), Some(ack))
         }
     };
     if width == 0 || height == 0 || pixels.len() != width.checked_mul(height)? as usize {
         return None;
     }
-    let rgb = pixels.iter().map(|&[r, g, b, _]| [r, g, b]).collect();
-    let picture = Picture { width, height, pixels: rgb, rgba: Some(pixels) };
-    Some((number, squeeze(picture, squeeze_by.0, squeeze_by.1), ack))
+    let picture = Picture { width, height, pixels };
+    Some((number, squeeze(picture, by.0, by.1), ack))
 }
 
-/// `picture` made `fx` as wide and `fy` as high, each pixel the mean of what it covers:
+/// `picture` made `fx` as wide and `fy` as high (`leonida_menu::overlay::squeezed`):
 /// the window stretches the swap chain's buffer to another shape (a monitor wider than
 /// 16:9), and the title's picture is drawn narrower to make up for it
 /// (`planes::aspect_viewport`); so is a panel, or the window would stretch it.
 fn squeeze(picture: Picture, fx: f32, fy: f32) -> Picture {
-    let (w, h) = (picture.width as usize, picture.height as usize);
-    let nw = ((w as f32 * fx).round() as usize).clamp(1, w.max(1));
-    let nh = ((h as f32 * fy).round() as usize).clamp(1, h.max(1));
-    if nw == w && nh == h {
-        return picture;
+    match leonida_menu::overlay::squeezed(&picture.pixels, (picture.width, picture.height), (fx, fy)) {
+        Some((width, height, pixels)) => Picture { width, height, pixels: Arc::new(pixels) },
+        None => picture,
     }
-    // Each of `to` taking the mean of the `from` it covers, along one axis.
-    fn weights(from: usize, to: usize) -> Vec<Vec<(usize, f32)>> {
-        let step = from as f32 / to as f32;
-        (0..to)
-            .map(|i| {
-                let (a, b) = (i as f32 * step, (i + 1) as f32 * step);
-                (a.floor() as usize..(b.ceil() as usize).min(from))
-                    .map(|j| (j, ((j + 1) as f32).min(b) - (j as f32).max(a)))
-                    .filter(|&(_, wt)| wt > 0.0)
-                    .map(|(j, wt)| (j, wt / step))
-                    .collect()
-            })
-            .collect()
-    }
-    // The pixels of `N` channels, `w` x `h`, made `nw` x `nh`.
-    fn resample<const N: usize>(from: &[[u8; N]], (w, h): (usize, usize), (nw, nh): (usize, usize)) -> Vec<[u8; N]> {
-        let (wx, wy) = (weights(w, nw), weights(h, nh));
-        let mut across = vec![[0f32; N]; nw * h];
-        for y in 0..h {
-            for (x, taps) in wx.iter().enumerate() {
-                let mut sum = [0f32; N];
-                for &(j, wt) in taps {
-                    let p = from[y * w + j];
-                    for n in 0..N {
-                        sum[n] += f32::from(p[n]) * wt;
-                    }
-                }
-                across[y * nw + x] = sum;
-            }
-        }
-        let mut pixels = vec![[0u8; N]; nw * nh];
-        for (y, taps) in wy.iter().enumerate() {
-            for x in 0..nw {
-                let mut sum = [0f32; N];
-                for &(j, wt) in taps {
-                    let p = across[j * nw + x];
-                    for n in 0..N {
-                        sum[n] += p[n] * wt;
-                    }
-                }
-                pixels[y * nw + x] = sum.map(|v| v.round().clamp(0.0, 255.0) as u8);
-            }
-        }
-        pixels
-    }
-    let rgba = picture.rgba.as_deref().map(|p| resample(p, (w, h), (nw, nh)));
-    let pixels = match &rgba {
-        Some(rgba) => rgba.iter().map(|&[r, g, b, _]| [r, g, b]).collect(),
-        None => resample(&picture.pixels, (w, h), (nw, nh)),
-    };
-    Picture { width: nw as u32, height: nh as u32, pixels, rgba }
 }
 
 /// How much narrower and lower than an output `width` x `height` a painted
@@ -392,8 +391,8 @@ mod blend {
     use crate::host::{Host, transition};
 
     const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=8, b0), SRV(t0)"
-cbuffer Set : register(b0) { uint left; uint top; uint pitch; uint linear_light; uint wide; uint high; uint pq; float paper_white; };
+#define RS "RootConstants(num32BitConstants=9, b0), SRV(t0)"
+cbuffer Set : register(b0) { uint left; uint top; uint pitch; uint linear_light; uint wide; uint high; uint pq; float paper_white; float opacity; };
 ByteAddressBuffer picture : register(t0);
 static const float PQ_M1 = 0.1593017578125, PQ_M2 = 78.84375;
 static const float PQ_C1 = 0.8359375, PQ_C2 = 18.8515625, PQ_C3 = 18.6875;
@@ -423,6 +422,7 @@ float4 shade(float4 at : SV_Position) : SV_Target {
         float3 q = pow(saturate(c.rgb), PQ_M1);
         c.rgb = pow((PQ_C1 + PQ_C2 * q) / (1 + PQ_C3 * q), PQ_M2);
     }
+    c.a *= opacity;
     return c;
 }
 "#;
@@ -526,45 +526,68 @@ float4 shade(float4 at : SV_Position) : SV_Target {
         at: (u32, u32),
         size: (u32, u32),
     ) -> bool {
-        if !takes(format) || at.0 >= width || at.1 >= height {
+        draw_all(host, list, back, format, (width, height), &[Quad { picture, pitch, at, size, opacity: 1.0 }])
+    }
+
+    /// A picture to lay over the frame: its RGBA rows, `pitch` bytes apart, its size and place,
+    /// and how solid it is as a whole (0 to 1).
+    pub(super) struct Quad<'a> {
+        pub(super) picture: &'a ID3D12Resource,
+        pub(super) pitch: u32,
+        pub(super) at: (u32, u32),
+        pub(super) size: (u32, u32),
+        pub(super) opacity: f32,
+    }
+
+    /// [`draw`] for several pictures, the later ones over the earlier: the back buffer is made a
+    /// target once for them all. Those past its edges are left out.
+    pub(super) fn draw_all(
+        host: &Host,
+        list: &ID3D12GraphicsCommandList,
+        back: &ID3D12Resource,
+        format: DXGI_FORMAT,
+        (width, height): (u32, u32),
+        quads: &[Quad<'_>],
+    ) -> bool {
+        if !takes(format) {
+            return false;
+        }
+        let linear = u32::from(format == DXGI_FORMAT_R16G16B16A16_FLOAT);
+        let pq = u32::from(format == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::hdr_active());
+        let white = crate::hdr::paper_white().to_bits();
+        let quads: Vec<(&ID3D12Resource, [u32; 9])> = quads
+            .iter()
+            .filter(|q| q.at.0 < width && q.at.1 < height)
+            .map(|q| {
+                let (w, h) = (q.size.0.max(1), q.size.1.max(1));
+                let opacity = q.opacity.clamp(0.0, 1.0).to_bits();
+                (q.picture, [q.at.0, q.at.1, q.pitch, linear, w, h, pq, white, opacity])
+            })
+            .collect();
+        if quads.is_empty() {
             return false;
         }
         let Some(pass) = pass(host) else { return false };
         let Some(pipeline) = pipeline(&host.device, pass, format) else { return false };
         let rtv = host.rtv(0, Some(back), None);
-        let linear = u32::from(format == DXGI_FORMAT_R16G16B16A16_FLOAT);
-        let pq = u32::from(format == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::hdr_active());
-        let words = [at.0, at.1, pitch, linear, size.0.max(1), size.1.max(1), pq, crate::hdr::paper_white().to_bits()];
-        record_draw(list, back, picture, rtv, pass, &pipeline, (width, height), words);
+        record_draw(list, back, rtv, pass, &pipeline, (width, height), &quads);
         true
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn record_draw(
         list: &ID3D12GraphicsCommandList,
         back: &ID3D12Resource,
-        picture: &ID3D12Resource,
         rtv: D3D12_CPU_DESCRIPTOR_HANDLE,
         pass: &Pass,
         pipeline: &ID3D12PipelineState,
         (width, height): (u32, u32),
-        words: [u32; 8],
+        quads: &[(&ID3D12Resource, [u32; 9])],
     ) {
-        let at = (words[0], words[1]);
-        let size = (words[4], words[5]);
-        let rect = RECT {
-            left: at.0 as i32,
-            top: at.1 as i32,
-            right: (at.0 + size.0).min(width) as i32,
-            bottom: (at.1 + size.1).min(height) as i32,
-        };
         // SAFETY: an open list; live resources; the pass lives as long as the process.
         unsafe {
             list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
             list.SetGraphicsRootSignature(&pass.root);
             list.SetPipelineState(pipeline);
-            list.SetGraphicsRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
-            list.SetGraphicsRootShaderResourceView(1, picture.GetGPUVirtualAddress());
             list.OMSetRenderTargets(1, Some(&rtv), false, None);
             list.RSSetViewports(&[D3D12_VIEWPORT {
                 TopLeftX: 0.0,
@@ -574,9 +597,19 @@ float4 shade(float4 at : SV_Position) : SV_Target {
                 MinDepth: 0.0,
                 MaxDepth: 1.0,
             }]);
-            list.RSSetScissorRects(&[rect]);
             list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
-            list.DrawInstanced(3, 1, 0, 0);
+            for (picture, words) in quads {
+                let (at, size) = ((words[0], words[1]), (words[4], words[5]));
+                list.RSSetScissorRects(&[RECT {
+                    left: at.0 as i32,
+                    top: at.1 as i32,
+                    right: (at.0 + size.0).min(width) as i32,
+                    bottom: (at.1 + size.1).min(height) as i32,
+                }]);
+                list.SetGraphicsRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
+                list.SetGraphicsRootShaderResourceView(1, picture.GetGPUVirtualAddress());
+                list.DrawInstanced(3, 1, 0, 0);
+            }
             list.ResourceBarrier(&[transition(back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST)]);
         }
     }
@@ -595,8 +628,8 @@ float4 shade(float4 at : SV_Position) : SV_Target {
     ) -> (ID3D12RootSignature, ID3D12PipelineState) {
         let pass = make_pass(device).expect("compile the production overlay blend shader");
         let pso = pipeline(device, &pass, DXGI_FORMAT_R8G8B8A8_UNORM).unwrap();
-        let words = [at.0, at.1, size.0 * 4, 0, size.0, size.1, 0, 0];
-        record_draw(list, back, upload, rtv, &pass, &pso, output, words);
+        let words = [at.0, at.1, size.0 * 4, 0, size.0, size.1, 0, 0, 1f32.to_bits()];
+        record_draw(list, back, rtv, &pass, &pso, output, &[(upload, words)]);
         (pass.root, pso)
     }
 }
@@ -611,7 +644,7 @@ mod copy {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
 
-    use super::{PLACES, Place, SLOTS, Texel, corner_at, corner_margin, encode, picture, squeeze_of};
+    use super::{PLACES, Place, SLOTS, Texel, corner_at, encode, picture, squeeze_of};
 
     /// A place's drawn panel: an upload buffer laid out as a texture of the
     /// back buffer's format, for one output, and the number of the panel in
@@ -668,6 +701,9 @@ mod copy {
                 }
             }
         }
+        if super::sprites::shown() {
+            recorded.keep.extend(super::sprites::record(host, list, back, format, (width, height)));
+        }
         (!recorded.keep.is_empty()).then_some(recorded)
     }
 
@@ -685,6 +721,9 @@ mod copy {
     ) -> Option<(ID3D12Resource, Option<super::PresentAck>)> {
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
         let sq = squeeze_of(width, height);
+        if place == Place::Mods {
+            leonida_menu::overlay::set_squeeze(sq);
+        }
         let output = (width, height, format.0, sq);
         if drawn.as_ref().is_some_and(|d| d.output != output) {
             *drawn = None;
@@ -692,11 +731,11 @@ mod copy {
         let d = drawn.get_or_insert_with(|| Drawn { output, buffer: None, number: 0, blend: false, ack: None });
         let (fx, fy) = (sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
         if let Some((number, picture, ack)) = picture(place, d.number, (width, height), (fx, fy)) {
-            if let Some(rgba) = picture.rgba.as_ref().filter(|_| super::blend::ready(host, format)) {
+            if super::blend::ready(host, format) {
                 let pitch = u64::from(picture.width) * 4;
                 let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
                 // SAFETY: the new buffer, mapped, holds the picture's rows; nothing reads it yet.
-                unsafe { std::ptr::copy_nonoverlapping(rgba.as_ptr().cast::<u8>(), data, rgba.len() * 4) };
+                unsafe { std::ptr::copy_nonoverlapping(picture.pixels.as_ptr().cast::<u8>(), data, picture.pixels.len() * 4) };
                 let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                     Offset: 0,
                     Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
@@ -746,9 +785,9 @@ mod copy {
         }
         let (x, y) = match place {
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
-            Place::Corner => corner_at((f.Width, f.Height), (width, height), 0),
+            Place::Corner => corner_at((f.Width, f.Height), (width, height), sq),
             Place::Right => super::trainer::place(super::trainer::scale(height), (f.Width, f.Height), (width, height)),
-            Place::Mods => super::mods_at(*super::MODS_AT.lock().unwrap_or_else(|e| e.into_inner()), (f.Width, f.Height), (width, height)),
+            Place::Mods => super::mods_at(*super::MODS_AT.lock().unwrap_or_else(|e| e.into_inner()), (f.Width, f.Height), (width, height), sq),
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -786,9 +825,9 @@ mod copy {
             return None;
         }
         let at = match place {
-            Place::Corner => corner_at((f.Width, f.Height), (width, height), corner_margin(height)),
+            Place::Corner => corner_at((f.Width, f.Height), (width, height), d.output.3),
             Place::Right => super::trainer::place(super::trainer::scale(height), (f.Width, f.Height), (width, height)),
-            Place::Mods => super::mods_at(*super::MODS_AT.lock().unwrap_or_else(|e| e.into_inner()), (f.Width, f.Height), (width, height)),
+            Place::Mods => super::mods_at(*super::MODS_AT.lock().unwrap_or_else(|e| e.into_inner()), (f.Width, f.Height), (width, height), d.output.3),
             _ => ((width - f.Width) / 2, (height - f.Height) / 2),
         };
         super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height))
@@ -799,21 +838,71 @@ mod copy {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
-    fn what_the_mods_draw_stands_where_they_said_moved_in_at_the_edges() {
-        // The autopilot's banner: 600 x 120 at the top of a 4K output, in its middle.
-        assert_eq!(super::mods_at((1620, 24), (600, 120), (3840, 2160)), (1620, 24));
-        // Past the right and bottom edges it moves in; larger than the output it stands at 0.
-        assert_eq!(super::mods_at((3500, 2100), (600, 120), (3840, 2160)), (3240, 2040));
-        assert_eq!(super::mods_at((10, 10), (4000, 120), (3840, 2160)), (0, 10));
+    fn what_the_mods_painted_is_shown_without_a_copy_of_it() {
+        let pixels = Arc::new(vec![[9, 8, 7, 128]; 6]);
+        let painted = |squeeze| Arc::new(Painted { origin: (40, 30), width: 3, height: 2, pixels: pixels.clone(), squeeze });
+        show_mods(painted((4096, 4096)));
+        assert_eq!(*MODS_AT.lock().unwrap(), (40, 30));
+        let (number, picture, ack) = picture(Place::Mods, 0, (1920, 1080), (1.0, 1.0)).unwrap();
+        assert!(Arc::ptr_eq(&picture.pixels, &pixels) && ack.is_none());
+        assert!(super::picture(Place::Mods, number, (1920, 1080), (1.0, 1.0)).is_none(), "drawn once");
+        // The window stretches the buffer across: narrower, in pixels of its own.
+        let (_, narrow, _) = super::picture(Place::Mods, 0, (1920, 1080), (2.0 / 3.0, 1.0)).unwrap();
+        assert_eq!((narrow.width, narrow.height, narrow.pixels.as_slice()), (2, 2, &[[9, 8, 7, 128]; 4][..]));
+        // Painted for that window: as it is.
+        show_mods(painted((3072, 4096)));
+        let (_, picture, _) = super::picture(Place::Mods, 0, (1920, 1080), (0.75, 1.0)).unwrap();
+        assert!(Arc::ptr_eq(&picture.pixels, &pixels));
+        hide_mods();
     }
 
     #[test]
-    fn f3s_picture_stands_in_the_upper_left_corner_at_its_margin() {
-        assert_eq!(super::corner_at((300, 100), (1920, 1080), 28), (28, 28));
-        // At the edge where it does not fit with the margin.
-        assert_eq!(super::corner_at((1900, 1070), (1920, 1080), 28), (20, 10));
-        assert_eq!(super::corner_at((2000, 1200), (1920, 1080), 28), (0, 0));
+    fn a_picture_copied_without_blending_leaves_its_alpha_out() {
+        let picture = Picture { width: 1, height: 2, pixels: Arc::new(vec![[1, 2, 3, 0], [4, 5, 6, 77]]) };
+        let encoded = |texel| {
+            let mut out = [0u8; 16];
+            // SAFETY: two rows of eight bytes at most.
+            unsafe { encode(&picture, texel, out.as_mut_ptr(), 8) };
+            out
+        };
+        assert_eq!(encoded(Texel::Rgba8), [1, 2, 3, 255, 0, 0, 0, 0, 4, 5, 6, 255, 0, 0, 0, 0]);
+        assert_eq!(encoded(Texel::Bgra8), [3, 2, 1, 255, 0, 0, 0, 0, 6, 5, 4, 255, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn what_the_mods_draw_stands_where_they_said_moved_in_at_the_edges() {
+        // The autopilot's banner: 600 x 120 at the top of a 4K output, in its middle.
+        let whole = (4096, 4096);
+        assert_eq!(super::mods_at((1620, 24), (600, 120), (3840, 2160), whole), (1620, 24));
+        // Past the right and bottom edges it moves in; larger than the output it stands at 0.
+        assert_eq!(super::mods_at((3500, 2100), (600, 120), (3840, 2160), whole), (3240, 2040));
+        assert_eq!(super::mods_at((10, 10), (4000, 120), (3840, 2160), whole), (0, 10));
+        // The title's picture between bars over and under it (a 16:10 window) or at its sides (an ultrawide one): the
+        // same place of that picture, not of the bars.
+        assert_eq!(super::mods_at((3000, 2060), (700, 90), (3840, 2160), (4096, 3686)), (3000, 1962));
+        assert_eq!(super::mods_at((3140, 1800), (520, 300), (3840, 2160), (3048, 4096)), (2828, 1800));
+    }
+
+    #[test]
+    fn f3s_picture_stands_under_the_titles_bars_wherever_its_picture_is() {
+        let whole = (4096, 4096);
+        assert_eq!(super::corner_at((300, 100), (1920, 1080), whole), (33, 117));
+        // The title's picture between bars at the sides (an ultrawide window), then over and under it (a 16:10 one).
+        assert_eq!(super::corner_at((300, 100), (2560, 1440), (3048, 4096)), (327 + 33, 156));
+        assert_eq!(super::corner_at((300, 100), (1920, 1080), (4096, 3686)), (33, 54 + 105));
+        // The pill is low enough to stand over the bars: 22 lines in 1080, 29 in 1440, 44 in 2160.
+        assert_eq!(super::corner_at((148, 22), (1920, 1080), whole), (33, 0));
+        assert_eq!(super::corner_at((200, 29), (2560, 1440), whole), (44, 1));
+        assert_eq!(super::corner_at((300, 44), (3840, 2160), whole), (66, 2));
+        assert_eq!(super::corner_at((148, 24), (1920, 1200), (4096, 3686)), (33, 58));
+        // Too tall for the room there (a small window, where its letters stay legible): under them.
+        assert_eq!(super::corner_at((118, 18), (1280, 720), whole), (22, 78));
+        // At the edge where it does not fit.
+        assert_eq!(super::corner_at((1900, 1070), (1920, 1080), whole), (20, 10));
+        assert_eq!(super::corner_at((2000, 1200), (1920, 1080), whole), (0, 0));
     }
 
 }

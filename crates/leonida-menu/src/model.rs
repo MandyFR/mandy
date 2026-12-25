@@ -50,7 +50,7 @@ impl Item {
     }
 }
 
-/// A page: its caption (in the bar under the banner) and its items.
+/// A page: its title and its items.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Page {
     pub title: &'static str,
@@ -140,11 +140,13 @@ pub struct Row {
 /// Everything there is to draw.
 #[derive(Clone, Debug, PartialEq)]
 pub struct View {
-    /// The caption on the left of the bar under the banner.
+    /// The page's title.
     pub caption: String,
+    /// The titles of the pages it was opened from, the main menu's left out.
+    pub path: Vec<String>,
     /// What is typed, on a search page.
     pub query: Option<String>,
-    /// `selected / count` on its right.
+    /// `selected / count`.
     pub counter: String,
     /// The rows shown (at most [`Menu::visible`]).
     pub rows: Vec<Row>,
@@ -543,6 +545,7 @@ impl Menu {
         let counted = |to: usize| items[..to.min(count)].iter().filter(|i| i.kind != Kind::Section).count();
         View {
             caption: page.title.to_owned(),
+            path: self.stack[..self.depth()].iter().skip(1).map(|c| self.pages[c.page].title.to_owned()).collect(),
             query: self.typing().then(|| self.query.clone()),
             counter: if count == 0 {
                 "0 / 0".into()
@@ -676,6 +679,18 @@ mod tests {
         assert!(m.is_open());
         assert!(m.handle(Input::Toggle, &mut b));
         assert!(!m.is_open());
+    }
+
+    #[test]
+    fn the_view_says_the_pages_between_the_main_menu_and_the_page_shown() {
+        let to = |title, page| Page { title, items: vec![Item::new("go", "Go", "", Kind::Submenu(page))] };
+        let mut m = Menu::new(vec![to("Main", 1), to("Vehicles", 2), to("Spawn", 3), to("Boats", 0)], 5);
+        let mut b = Fake::default();
+        m.handle(Input::Toggle, &mut b);
+        for way in [vec![], vec![], vec!["Vehicles"], vec!["Vehicles", "Spawn"]] {
+            assert_eq!(m.view(&b).path, way);
+            m.handle(Input::Select, &mut b);
+        }
     }
 
     #[test]

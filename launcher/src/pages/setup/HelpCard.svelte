@@ -5,7 +5,7 @@
   import Switch from '../../lib/ui/Switch.svelte'
   import Card from './Card.svelte'
 
-  const { setup, recommend, commands, notices } = useStores()
+  const { setup, recommend, report, commands, notices } = useStores()
 
   let saving = $state(false)
 
@@ -32,6 +32,10 @@
 
 <Card title={t('setup.help.title')}>
   <div class="help">
+    <Button variant="ghost" onclick={() => void report.show(null)}>
+      {t('setup.help.report')}
+      <span aria-hidden="true">→</span>
+    </Button>
     <Button variant="ghost" onclick={() => void setup.copyInfo()}>
       {t('setup.help.copy_info')}
       <span aria-hidden="true">⧉</span>

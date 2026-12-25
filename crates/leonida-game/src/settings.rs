@@ -34,6 +34,54 @@ pub enum Neural {
     Skin,
 }
 
+/// Which of the colour filters on the finished picture an option sets
+/// ([`Target::Color`], `leonida_gpu::color`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Color {
+    /// 0 (black and white) to 1.5, 1 unchanged.
+    Saturation,
+    /// 0.5 to 1.5, 1 unchanged.
+    Contrast,
+    /// -1 (cool) to 1 (warm), 0 unchanged.
+    Warmth,
+    /// The tint's hue in degrees.
+    TintHue,
+    /// 0 (off) to 1.
+    TintStrength,
+    /// The cinema look's strength, 0 (off) to 1.
+    Cine,
+    /// The early colour film's strength, 0 (off) to 1.
+    TwoStrip,
+    /// The local contrast's strength, 0 (off) to 1.
+    Clarity,
+    /// The fine sharpening's strength, 0 (off) to 1.
+    Sharpness,
+    /// The shadows' hue in degrees.
+    ShadowHue,
+    /// The lights' hue in degrees.
+    LightHue,
+    /// How much of the two hues, 0 (off) to 1.
+    Split,
+    /// How much of the pink goes out of the greys, 0 (off) to 1.
+    NeutralGreys,
+    /// The film grain's strength, 0 (off) to 1.
+    Grain,
+    /// The vignette's strength, 0 (off) to 1.
+    Vignette,
+}
+
+impl Color {
+    /// Whether it is a colour (a hue in degrees) rather than an amount.
+    pub const fn is_hue(self) -> bool {
+        matches!(self, Color::TintHue | Color::ShadowHue | Color::LightHue)
+    }
+
+    /// Whether it is a strength, 0 being off.
+    pub const fn is_strength(self) -> bool {
+        !self.is_hue() && !matches!(self, Color::Saturation | Color::Contrast | Color::Warmth)
+    }
+}
+
 /// What an option sets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Target {
@@ -45,6 +93,9 @@ pub enum Target {
     /// The driver's low latency mode (`leonida_gpu::reflex`): 0 off, 1 on,
     /// 2 on with boost.
     Reflex,
+    /// The pacer that shows frames slower than the cap at even intervals
+    /// (`leonida_gpu::frame::ask_pacer`): 0 off, 1 on.
+    FramePacer,
     /// What answers the title's upscaler (`leonida_gpu::dlss`): 0 the
     /// title's own, 1 DLSS, 2 FSR.
     Upscaler,
@@ -58,13 +109,30 @@ pub enum Target {
     NeuralStrength(Neural),
     /// Which of NVIDIA's looks it gives, 0 to 2.
     NeuralStyle,
+    /// Passes of its network a frame, 1 to 3 (`leonida_gpu::dlssnr::ask_level`).
+    NeuralLevel,
+    /// The size its network works at, a part of each side of the output's
+    /// (`leonida_gpu::dlssnr::ask_scale`).
+    NeuralScale,
+    /// Its local contrast's strength, 0 to 1; below 0: that of light and
+    /// colour.
+    NeuralLocalTone,
+    /// Whether it tells people and what stands in front apart by itself: 0
+    /// off, 1 on.
+    NeuralAutoMask,
     /// NVIDIA Reflex 2 Frame Warp (`leonida_gpu::framewarp`): 0 off, 1 on.
     FrameWarp,
+    /// The most Frame Warp turns a frame, in degrees
+    /// (`leonida_gpu::framewarp::ask_reach`).
+    FrameWarpReach,
     /// DLSS Ray Reconstruction in place of DLSS Super Resolution
     /// (`leonida_gpu::rr`): 0 off, 1 on.
     RayReconstruction,
     /// Live exposure brightness offset in EV (`leonida_gpu::planes`): -2.0 to +2.0.
     Exposure,
+    /// One of the colour filters on the finished picture
+    /// (`leonida_gpu::color`), live; all off by default.
+    Color(Color),
     HudPlacement,
     HudScale,
     /// The pictures frame generation makes to each of the title's frames
@@ -84,10 +152,45 @@ pub enum Target {
     /// The title's first-person view (`leonida_hle::firstperson`): 0 off,
     /// 1 on.
     FirstPerson,
+    /// HDR10 output (`leonida_gpu::hdr::ask_hdr`): 0 off, 1 on.
+    Hdr,
+    /// How bright the interface and the menus are on an HDR10 output, in nits
+    /// (`leonida_gpu::hdr::ask_paper_white`).
+    HdrPaperWhite,
+    /// How wide the first-person view sees (`apps/leonida` `first_person_fov.rs`): degrees across a
+    /// 16:9 picture; at default the title's own.
+    FirstPersonFov,
     /// The dark corners the title adds while aiming and at speed
     /// (`apps/leonida` `hooks.rs` `no_vignette`): 0 kept, 1 left out.
     /// Applied once, before the title runs.
     NoVignette,
+    /// The black bars of the title's cutscenes (`apps/leonida` `hooks.rs` `no_letterbox`): 0 kept,
+    /// 1 left out. Applied once, before the title runs.
+    NoLetterbox,
+    /// The ray-traced reflections on the full grid at every quality level, as the title's Ultra has them
+    /// (`apps/leonida` `gi_levels.rs`): 0 the level's own, 1 the full grid. Applied once, before the title runs.
+    FullReflections,
+    /// The title's depth of field (`leonida_shader::emit::postfx`): 0 left out, 1 kept. Applied once, before
+    /// the first translation.
+    DepthOfField,
+    /// Its shimmer of the air in the heat, likewise.
+    HeatHaze,
+    /// How many people the streets have, a factor on the title's own number (`leonida_hle::population`).
+    CrowdDensity,
+    /// How many cars, driving and parked, likewise.
+    TrafficDensity,
+    /// When a performance problem, or what holds the frame rate, is said on the picture
+    /// (`leonida_gpu::overlay::advisor`): 0 never, 1 a problem that lasts, 2 at all times.
+    PerfAlerts,
+    /// The title's limit on how fine a texture is loaded while the player drives fast (`apps/leonida`
+    /// `stream_speed.rs`): 0 kept, 1 let go while the card has room, 2 let go. Applied once, before the title runs.
+    SharpAtSpeed,
+    /// The title's bias for its upscaler, which makes its textures as fine as the picture calls for
+    /// (`leonida_gpu::ask_texture_sharpness`): 0 left out, 1 softened, 2 whole. Read with the title's first sampler.
+    TextureSharpness,
+    /// The title's anisotropic samplers at 16 to 1 (`leonida_gpu::ask_aniso_16`): 0 its own ratio, 1 16. Read as
+    /// [`Target::TextureSharpness`].
+    Anisotropic16,
     /// The trainer menu (`leonida-menu`, F4): 0 off, 1 on. Off, F4 opens
     /// nothing and the menu keeps no key from the title; the Lua mods run
     /// either way.
@@ -115,19 +218,48 @@ impl Target {
             Target::NeuralStrength(Neural::Intensity) => Some("1"),
             Target::NeuralStrength(_) => Some("0.5"),
             Target::NeuralStyle => Some("the DLL's own"),
+            Target::NeuralLevel => Some("x1"),
+            Target::NeuralScale => Some("100%"),
+            Target::NeuralLocalTone => Some("auto"),
+            Target::NeuralAutoMask => Some("off"),
             Target::FrameWarp => Some("off"),
+            Target::FrameWarpReach => Some("1.9"),
             Target::RayReconstruction => Some("off"),
             Target::Exposure => Some("0.0 EV"),
-            Target::HudPlacement => Some("centered"),
+            Target::Color(Color::Saturation | Color::Contrast) => Some("1.0"),
+            Target::Color(Color::Warmth) => Some("0.0"),
+            Target::Color(Color::TintHue | Color::LightHue) => Some("orange"),
+            Target::Color(Color::ShadowHue) => Some("teal"),
+            Target::Color(
+                Color::TintStrength
+                | Color::Cine
+                | Color::TwoStrip
+                | Color::Clarity
+                | Color::Sharpness
+                | Color::Split
+                | Color::NeutralGreys
+                | Color::Grain
+                | Color::Vignette,
+            ) => Some("off"),
+            Target::HudPlacement => Some("screen edges"),
             Target::HudScale => Some("100%"),
             Target::Reflex => Some("on"),
+            Target::FramePacer => Some("on"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
-            Target::NvapiCvv | Target::PicturePreset => Some("off"),
+            Target::NvapiCvv | Target::PicturePreset | Target::Hdr => Some("off"),
+            Target::HdrPaperWhite => Some("150"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
-            Target::NoVignette => Some("off"),
+            Target::FirstPersonFov => Some("the game's own"),
+            Target::NoVignette | Target::NoLetterbox => Some("off"),
+            Target::FullReflections => Some("off"),
+            Target::DepthOfField | Target::HeatHaze => Some("on"),
+            Target::PerfAlerts | Target::SharpAtSpeed => Some("off"),
+            Target::CrowdDensity | Target::TrafficDensity => Some("100%"),
+            Target::TextureSharpness => Some("soft"),
+            Target::Anisotropic16 => Some("on"),
             Target::Trainer => Some("off"),
         }
     }
@@ -139,23 +271,43 @@ impl Target {
             Target::Field { .. } | Target::OutputSize { .. } => true,
             Target::UpscalerScale
             | Target::Reflex
+            | Target::FramePacer
             | Target::Upscaler
             | Target::Sharpening
             | Target::NeuralRendering
             | Target::NeuralStrength(_)
             | Target::NeuralStyle
+            | Target::NeuralLevel
+            | Target::NeuralScale
+            | Target::NeuralLocalTone
+            | Target::NeuralAutoMask
             | Target::FrameWarp
+            | Target::FrameWarpReach
             | Target::RayReconstruction
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
+            | Target::Color(_)
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::PicturePreset
+            | Target::Hdr
+            | Target::HdrPaperWhite
             | Target::FirstPerson
+            | Target::FirstPersonFov
             | Target::NoVignette
+            | Target::NoLetterbox
+            | Target::FullReflections
+            | Target::DepthOfField
+            | Target::HeatHaze
+            | Target::CrowdDensity
+            | Target::TrafficDensity
+            | Target::PerfAlerts
+            | Target::SharpAtSpeed
+            | Target::TextureSharpness
+            | Target::Anisotropic16
             | Target::Trainer
             | Target::Language => false,
         }
@@ -175,6 +327,31 @@ pub fn size_of(v: f64) -> (u32, u32) {
     ((n >> 16) as u32, (n & 0xFFFF) as u32)
 }
 
+/// The output sizes in the title's own fixed mode list (all 16:9). Any
+/// other size of the `resolution` option is one the title is changed for
+/// (`leonida-ultrawide`), or has its interface kept in the middle of
+/// ([`CENTRED_SIZES`]).
+pub const TITLE_SIZES: [(u32, u32); 5] = [(3840, 2160), (2560, 1440), (1920, 1080), (1664, 936), (1280, 720)];
+
+/// The wide sizes whose interface can be kept in the middle, 16:9
+/// (`apps/leonida` hooks' `ultrawide_output`).
+pub const CENTRED_SIZES: [(u32, u32); 2] = [(5120, 1440), (3440, 1440)];
+
+/// Whether the title lists the size itself ([`TITLE_SIZES`]).
+pub fn title_lists(width: u32, height: u32) -> bool {
+    TITLE_SIZES.contains(&(width, height))
+}
+
+/// The largest of the title's own sizes inside `width` x `height` (the
+/// smallest of them when none fits).
+pub fn listed_within(width: u32, height: u32) -> (u32, u32) {
+    TITLE_SIZES
+        .into_iter()
+        .filter(|&(w, h)| w <= width && h <= height)
+        .max_by_key(|&(w, h)| u64::from(w) * u64::from(h))
+        .unwrap_or((1280, 720))
+}
+
 /// The most pixels the automatic output size gives the Series S console:
 /// 1920x1080's, the console's own output. The Series S profile is the one for
 /// small cards, where a larger output costs frames (a 4K output gives 2 to 12
@@ -183,25 +360,19 @@ pub fn size_of(v: f64) -> (u32, u32) {
 pub const SERIES_S_AUTO_PIXELS: u64 = 1920 * 1080;
 
 /// The output size `resolution` left at `default` takes on a `monitor` of
-/// that many pixels: the monitor's own size when the title lists it (the
-/// `resolution` option's choices, the title's fixed list), else the largest
-/// listed size (by its pixels, then its width) that fits inside the monitor
-/// along both axes and has at most `max_pixels`, shown with bars around it.
-/// `None` when no listed size fits (a monitor below 1280x720): the title's
-/// own size, as before.
-///
-/// Only listed sizes are taken: the title makes its display mode from its
-/// own list (`frame_settings_fill_device_cfg`, the comment of the
-/// `resolution` option), and a size not in it was never measured to render
-/// at that size.
+/// that many pixels: the monitor's own size when it is one of
+/// [`TITLE_SIZES`] or [`CENTRED_SIZES`], else the largest of them (by its
+/// pixels, then its width) that fits inside the monitor along both axes and
+/// has at most `max_pixels`, shown with bars around it.
+/// `None` when no such size fits (a monitor below 1280x720): the title's
+/// own size, as before. A wide monitor is asked of
+/// `leonida_ultrawide::automatic` first.
 pub fn auto_output_size(monitor: (u32, u32), max_pixels: Option<u64>) -> Option<(u32, u32)> {
     let (mw, mh) = monitor;
-    let resolution = SETTINGS.iter().find(|s| matches!(s.target, Target::OutputSize { .. }))?;
     let pixels = |(w, h): (u32, u32)| u64::from(w) * u64::from(h);
-    resolution
-        .choices
-        .iter()
-        .map(|c| size_of(c.value))
+    TITLE_SIZES
+        .into_iter()
+        .chain(CENTRED_SIZES)
         .filter(|&(w, h)| w <= mw && h <= mh)
         .filter(|&s| max_pixels.is_none_or(|m| pixels(s) <= m))
         .max_by_key(|&s| (pixels(s), s.0))
@@ -279,9 +450,190 @@ const fn c(text: &'static str, value: f64) -> Choice {
     Choice { text, value }
 }
 
+macro_rules! numbers {
+    ($($number:literal),+ $(,)?) => {
+        &[$(c(stringify!($number), $number as f64)),+]
+    };
+}
+
 const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
+/// How many people or cars the streets have, of the title's own number.
+const DENSITY_SCALE: &[Choice] = &[
+    c("0%", 0.0),
+    c("10%", 0.10),
+    c("25%", 0.25),
+    c("40%", 0.40),
+    c("50%", 0.50),
+    c("65%", 0.65),
+    c("75%", 0.75),
+    c("85%", 0.85),
+    c("100%", 1.0),
+    c("125%", 1.25),
+    c("150%", 1.50),
+];
+/// The nits the title's HDR highlights are offered at.
+const HDR_PEAKS: &[Choice] = numbers![
+    400, 500, 600, 700, 800, 900, 1000, 1100, 1200, 1300, 1400, 1500, 1600, 1700, 1800, 1900, 2000,
+    2500, 3000, 4000,
+];
+/// The title's 0 to 100 HDR sliders, in steps of 5.
+const HDR_LEVELS: &[Choice] = numbers![
+    0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 65, 70, 75, 80, 85, 90, 95, 100,
+];
+/// Nits for the interface's white on an HDR10 output (BT.2408 puts it at 203).
+const HDR_PAPER_WHITES: &[Choice] = numbers![80, 100, 120, 150, 180, 203, 250, 300, 400, 500];
+const TEXTURE_SHARPNESS: &[Choice] = &[c("off", 0.0), c("soft", 1.0), c("full", 2.0)];
+/// The colour filters' contrast.
+const COLOR_SCALE: &[Choice] = &[
+    c("0.5", 0.5),
+    c("0.6", 0.6),
+    c("0.7", 0.7),
+    c("0.8", 0.8),
+    c("0.9", 0.9),
+    c("1.0", 1.0),
+    c("1.1", 1.1),
+    c("1.2", 1.2),
+    c("1.3", 1.3),
+    c("1.4", 1.4),
+    c("1.5", 1.5),
+];
+/// The saturation: [`COLOR_SCALE`], and down to black and white.
+const SATURATION: &[Choice] = &[
+    c("0", 0.0),
+    c("0.1", 0.1),
+    c("0.2", 0.2),
+    c("0.3", 0.3),
+    c("0.4", 0.4),
+    c("0.5", 0.5),
+    c("0.6", 0.6),
+    c("0.7", 0.7),
+    c("0.8", 0.8),
+    c("0.9", 0.9),
+    c("1.0", 1.0),
+    c("1.1", 1.1),
+    c("1.2", 1.2),
+    c("1.3", 1.3),
+    c("1.4", 1.4),
+    c("1.5", 1.5),
+];
+/// The strengths the finishing filters are offered at.
+const STRENGTH: &[Choice] = &[
+    c("off", 0.0),
+    c("0.1", 0.1),
+    c("0.2", 0.2),
+    c("0.3", 0.3),
+    c("0.4", 0.4),
+    c("0.5", 0.5),
+    c("0.6", 0.6),
+    c("0.7", 0.7),
+    c("0.8", 0.8),
+    c("0.9", 0.9),
+    c("1", 1.0),
+];
+/// The tint colours, by their hue in degrees.
+pub const TINT_COLOURS: &[Choice] = &[
+    c("red", 0.0),
+    c("orange", 30.0),
+    c("gold", 50.0),
+    c("green", 120.0),
+    c("teal", 180.0),
+    c("blue", 215.0),
+    c("violet", 275.0),
+    c("rose", 330.0),
+];
+/// A ready-made look of the finished picture: a name for a set of the colour
+/// options' values, which are then the player's to change. An option it does
+/// not name is at its default. The brightness (`exposure`) is none of them:
+/// it is set for the player's screen.
+#[derive(Debug, Clone, Copy)]
+pub struct Look {
+    /// What its texts are kept under (`look.style.<key>.label`).
+    pub key: &'static str,
+    /// Options of [`SETTINGS`] by their keys, and their values' texts.
+    pub values: &'static [(&'static str, &'static str)],
+}
+
+/// The looks offered, in the menu's order.
+pub const LOOKS: &[Look] = &[
+    Look {
+        key: "clean",
+        values: &[("color_saturation", "1.1"), ("color_clarity", "0.4"), ("color_sharpness", "0.3")],
+    },
+    Look {
+        key: "early_cinema",
+        values: &[
+            ("color_two_strip", "0.8"),
+            ("color_cine", "0.25"),
+            ("color_saturation", "1.3"),
+            ("color_contrast", "1.1"),
+            ("color_tint", "gold"),
+            ("color_tint_strength", "0.1"),
+        ],
+    },
+    Look {
+        key: "golden_film",
+        values: &[
+            ("color_cine", "0.25"),
+            ("color_warmth", "+0.8"),
+            ("color_contrast", "1.1"),
+            ("color_light_tint", "gold"),
+            ("color_split", "0.3"),
+            ("color_grain", "0.3"),
+        ],
+    },
+    Look {
+        key: "eighties_sun",
+        values: &[
+            ("color_saturation", "0.9"),
+            ("color_contrast", "0.8"),
+            ("color_warmth", "+0.6"),
+            ("color_shadow_tint", "rose"),
+            ("color_light_tint", "gold"),
+            ("color_split", "0.4"),
+            ("color_grain", "0.3"),
+        ],
+    },
+    Look {
+        key: "neon",
+        values: &[
+            ("color_cine", "0.5"),
+            ("color_saturation", "1.3"),
+            ("color_contrast", "1.1"),
+            ("color_shadow_tint", "blue"),
+            ("color_light_tint", "rose"),
+            ("color_split", "0.3"),
+            ("color_neutral_greys", "0.5"),
+            ("color_clarity", "0.3"),
+        ],
+    },
+    Look {
+        key: "cold_night",
+        values: &[
+            ("color_saturation", "0.7"),
+            ("color_contrast", "1.2"),
+            ("color_warmth", "-0.8"),
+            ("color_shadow_tint", "blue"),
+            ("color_light_tint", "teal"),
+            ("color_split", "0.4"),
+            ("color_vignette", "0.2"),
+        ],
+    },
+    Look {
+        key: "black_and_white",
+        values: &[
+            ("color_saturation", "0"),
+            ("color_contrast", "1.2"),
+            ("color_clarity", "0.3"),
+            ("color_grain", "0.4"),
+        ],
+    },
+];
+
 /// The strengths neural rendering is offered at.
 const NEURAL_STRENGTH: &[Choice] = &[c("0", 0.0), c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0)];
+/// [`NEURAL_STRENGTH`], and following another one.
+const NEURAL_STRENGTH_OR_AUTO: &[Choice] =
+    &[c("auto", -1.0), c("0", 0.0), c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0)];
 /// The title's quality levels (its enum table 0x146D70D18 also has
 /// Custom 4 and Special 5, which are not offered).
 const QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
@@ -329,6 +681,9 @@ pub const RENAMED_KEYS: &[(&str, &str)] = &[
     ("weapon_max_texture_quality", "weapon_texture_limit"),
 ];
 
+/// The key of the option that holds the title's world LOD scale (`leonida_hle::settings` `lod_scale_once`).
+pub const OBJECT_DISTANCE: &str = "object_detail_distance";
+
 /// The key of the picture preset ([`PS5_PRO`]) in the settings file.
 pub const PICTURE_PRESET: &str = "picture_preset";
 
@@ -337,9 +692,12 @@ pub const PICTURE_PRESET: &str = "picture_preset";
 /// the player's keeps it, and nothing of the preset is written into the
 /// settings file, so without the preset everything is as it was.
 ///
-/// The values are another project's preset of that name, all of them
-/// (docs/credits.md), not read from a PS5 Pro nor from the title's data. Each
-/// takes the place of the title's own, a higher one too
+/// The values are another project's preset of that name, all of them but one
+/// (docs/credits.md): `volumetrics_raymarch_resolution_unclamped`, on there,
+/// is left at the console's off, for sunlit fog and exhaust turned to noise
+/// in motion with the preset (issue 3850; not reproduced here). They are not
+/// read from a PS5 Pro nor from the title's data. Each takes the place of the
+/// title's own, a higher one too
 /// (`leonida_hle::settings::applying`): the Series X has 4 (its Custom level)
 /// for water and volumetrics, and asynchronous compute on.
 ///
@@ -369,7 +727,6 @@ pub const PS5_PRO: &[(&str, &str)] = &[
     ("lighting_quality", "high"),
     ("volumetrics_quality", "medium"),
     ("volumetrics_lighting_quality", "medium"),
-    ("volumetrics_raymarch_resolution_unclamped", "on"),
     ("subsurface_scatter_quality", "high"),
     ("particle_quality", "high"),
     ("pom_quality", "high"),
@@ -422,8 +779,7 @@ pub fn renamed_key(key: &str) -> Option<&'static str> {
 /// Every option, in the order of the file and the menu. Left out of the
 /// title's graphics, advanced graphics and video parts: what the layer's
 /// presentation decides on this host (adapter and output, the other
-/// resolutions, refresh rate, the window, triple buffering) and the HDR
-/// fields (the layer's swap chain is not an HDR one).
+/// resolutions, refresh rate, the window, triple buffering).
 pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "language",
@@ -454,17 +810,22 @@ pub const SETTINGS: &[Setting] = &[
         about: "Output size the title renders at: its window, its back buffers and the targets sized from the output (the render size is a part of it).",
         // video.resolutionFullscreen: frame_settings_fill_device_cfg copies
         // it into the device config and takes the mode of that size from
-        // the title's own fixed list (these five sizes; one not in it
+        // the title's own fixed list ([`TITLE_SIZES`]; one not in it
         // becomes a listed one there, while the frame resets take the
         // setting as it is). rdev_init makes the window and the back
         // buffers at the config's size, once; nothing makes the back
-        // buffers again for a changed size.
+        // buffers again for a changed size. For the wide sizes the title is
+        // changed first (`apps/leonida` wide.rs).
         target: Target::OutputSize { width_at: 0x654, height_at: 0x658 },
         choices: &[
+            c("5120x2160", size(5120, 2160)),
             c("3840x2160", size(3840, 2160)),
             c("5120x1440", size(5120, 1440)),
+            c("3840x1600", size(3840, 1600)),
             c("3440x1440", size(3440, 1440)),
+            c("3840x1080", size(3840, 1080)),
             c("2560x1440", size(2560, 1440)),
+            c("2560x1080", size(2560, 1080)),
             c("1920x1080", size(1920, 1080)),
             c("1664x936", size(1664, 936)),
             c("1280x720", size(1280, 720)),
@@ -485,6 +846,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("30", 30.0), c("40", 40.0), c("60", 60.0), c("unlimited", 1000.0)],
         when: When::Now,
         env: Some("LEONIDA_FRAME_RATE"),
+    },
+    Setting {
+        key: "frame_pacer",
+        page: Page::Picture,
+        label: "Even frame intervals",
+        about: "Below the frame-rate cap, holds back a frame that is ready early, so that frames follow one another at even intervals instead of short and long ones. It does not raise the frame rate, and adds a few milliseconds of input delay. Paused during frame generation.",
+        target: Target::FramePacer,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LEONIDA_FRAME_PACER"),
     },
     Setting {
         key: "upscaler",
@@ -599,9 +970,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "neural_skin",
         page: Page::Picture,
         label: "Neural rendering: skin",
-        about: "How strongly neural rendering changes skin.",
+        about: "How strongly neural rendering changes skin; auto as strongly as surfaces.",
         target: Target::NeuralStrength(Neural::Skin),
-        choices: NEURAL_STRENGTH,
+        choices: NEURAL_STRENGTH_OR_AUTO,
         when: When::Now,
         env: Some("LEONIDA_DLSS_NR_SKIN"),
     },
@@ -616,10 +987,127 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LEONIDA_DLSS_NR_STYLE"),
     },
     Setting {
+        key: "neural_level",
+        page: Page::Picture,
+        label: "Neural rendering: level",
+        about: "How many times a frame neural rendering reworks the picture, each time over the last: x1 once, as before; x2 and x3 give a stronger look and cost about as much frame rate and card memory again each. Cards with 8 GB or less stay at x1.",
+        target: Target::NeuralLevel,
+        choices: &[c("x1", 1.0), c("x2", 2.0), c("x3", 3.0)],
+        when: When::Now,
+        env: Some("LEONIDA_DLSS_NR_LEVEL"),
+    },
+    Setting {
+        key: "frame_warp_reach",
+        page: Page::Picture,
+        label: "Frame Warp: reach",
+        about: "The most Frame Warp turns a frame, in degrees (less in third person, at the wheel and at low frame rates). Above 1.9 the edges of the screen look more stretched.",
+        target: Target::FrameWarpReach,
+        choices: &[c("1.0", 1.0), c("1.5", 1.5), c("1.9", 1.9), c("2.5", 2.5), c("3.0", 3.0), c("4.0", 4.0)],
+        when: When::Now,
+        env: Some("LEONIDA_FRAME_WARP_MAX_DEG"),
+    },
+    Setting {
+        key: "neural_scale",
+        page: Page::Picture,
+        label: "Neural rendering: resolution",
+        about: "Size of the picture neural rendering works on, each side as a part of the output's. Smaller costs less frame rate and card memory, for less fine detail in what it changes; the picture keeps its own.",
+        target: Target::NeuralScale,
+        choices: &[c("25%", 0.25), c("50%", 0.5), c("75%", 0.75), c("100%", 1.0)],
+        when: When::Now,
+        env: Some("LEONIDA_DLSS_NR_SCALE"),
+    },
+    Setting {
+        key: "neural_local_tone",
+        page: Page::Picture,
+        label: "Neural rendering: local contrast",
+        about: "How strongly neural rendering changes the contrast from place to place; auto as strongly as light and colour.",
+        target: Target::NeuralLocalTone,
+        choices: NEURAL_STRENGTH_OR_AUTO,
+        when: When::Now,
+        env: Some("LEONIDA_DLSS_NR_LOCAL_TONE"),
+    },
+    Setting {
+        key: "neural_auto_mask",
+        page: Page::Picture,
+        label: "Neural rendering: automatic mask",
+        about: "Lets neural rendering tell people and what stands in front apart from the rest by itself.",
+        target: Target::NeuralAutoMask,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LEONIDA_DLSS_NR_AUTO_MASK"),
+    },
+    Setting {
+        key: "hdr",
+        page: Page::Picture,
+        label: "HDR",
+        about: "HDR10 output. HDR has to be on for the display in Windows; without it the picture stays SDR.",
+        target: Target::Hdr,
+        choices: SWITCH,
+        when: When::Start("the title asks for HDR once, at the start"),
+        env: Some("LEONIDA_HDR"),
+    },
+    // The title's HDR fields, in its graphics part beside gamma: the
+    // hdrPeakBrightness, hdrBlackLevels and hdrIntensity of its
+    // settings.xml. Written into a live block they change nothing; the
+    // title takes them at its settings manager's apply. Their effect was
+    // measured elsewhere on HDR10 captures (scRGB in nits) of one scene,
+    // switching a few seconds apart, as below (docs/credits.md).
+    Setting {
+        key: "hdr_brightness",
+        page: Page::Picture,
+        label: "HDR: picture brightness",
+        about: "Overall brightness of the picture in HDR. Highlights stay under the peak brightness. The title's default is 50.",
+        // graphics.hdrIntensity: the median went to about 9, 55 and 91
+        // nits at 0, 50 and 100; the brightest pixel stayed under the
+        // peak brightness (about 1020 nits at 100 with a 1000 peak).
+        target: field(0x474, Kind::U32),
+        choices: HDR_LEVELS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "hdr_peak_brightness",
+        page: Page::Picture,
+        label: "HDR: peak brightness",
+        about: "Brightest highlights in HDR, in nits: the display's peak brightness. The title's default is 1000.",
+        // graphics.hdrPeakBrightness (the title's default,
+        // hdrPeakBrightnessGameDefaultNits, is 1000): the brightest pixel
+        // went to about 450, 1050 and 1950 nits at 400, 1000 and 2000,
+        // the 99th percentile to 240, 370 and 480, while the median
+        // stayed near 50.
+        target: field(0x484, Kind::U32),
+        choices: HDR_PEAKS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "hdr_black_level",
+        page: Page::Picture,
+        label: "HDR: black level",
+        about: "How dark the shadows get in HDR. Lower gives deeper blacks. The title's default is 50.",
+        // graphics.hdrBlackLevels: the darkest pixel went to about 0.21,
+        // 0.34 and 1.1 nits at 0, 50 and 100, the 0.1th percentile to
+        // 0.59, 0.75 and 1.37; the brighter pixels stayed.
+        target: field(0x488, Kind::U32),
+        choices: HDR_LEVELS,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "hdr_paper_white",
+        page: Page::Picture,
+        label: "HDR: interface brightness",
+        about: "Brightness of the interface, the title's menus and the layer's own in HDR, in nits. The default is 150.",
+        target: Target::HdrPaperWhite,
+        choices: HDR_PAPER_WHITES,
+        when: When::Now,
+        env: Some("LEONIDA_HDR_PAPER_WHITE"),
+    },
+    Setting {
         key: "hud_placement",
         page: Page::Picture,
         label: "HUD placement",
-        about: "Experimental radar placement on native ultrawide output.",
+        about: "On an ultrawide screen: the interface over the whole width, or 16:9 in the middle (3440x1440 and 5120x1440).",
         target: Target::HudPlacement,
         choices: &[c("centered", 0.0), c("screen edges", 1.0)],
         when: When::Now,
@@ -629,7 +1117,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "hud_scale",
         page: Page::Picture,
         label: "HUD scale",
-        about: "Experimental radar size, anchored at the bottom left.",
+        about: "On an ultrawide screen: the size of the interface (80% at least); of the minimap alone with the interface in the middle.",
         target: Target::HudScale,
         choices: &[c("50%", 0.5), c("75%", 0.75), c("100%", 1.0), c("125%", 1.25), c("150%", 1.5)],
         when: When::Now,
@@ -660,6 +1148,178 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LEONIDA_EXPOSURE"),
     },
     Setting {
+        key: "color_cine",
+        page: Page::Picture,
+        label: "Cinema look",
+        about: "A vivid three-strip film look of our own: the red, green and blue pulled apart, a little more contrast and a warmer light. Adds to the other colour settings. Live; off by default.",
+        target: Target::Color(Color::Cine),
+        choices: &[c("off", 0.0), c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0)],
+        when: When::Now,
+        env: Some("LEONIDA_COLOR_CINE"),
+    },
+    Setting {
+        key: "color_saturation",
+        page: Page::Picture,
+        label: "Saturation",
+        about: "How strong the colours are on the finished picture: below 1 paler, above 1 more vivid, 0 a black and white picture. 1 leaves them as they are. Live.",
+        target: Target::Color(Color::Saturation),
+        choices: SATURATION,
+        when: When::Now,
+        env: Some("LEONIDA_COLOR_SATURATION"),
+    },
+    Setting {
+        key: "color_contrast",
+        page: Page::Picture,
+        label: "Contrast",
+        about: "Above 1 darker darks and brighter lights, below 1 a flatter picture, around the middle grey; black and white stay where they are, and HDR highlights are not cut. 1 leaves the picture as it is. Live.",
+        target: Target::Color(Color::Contrast),
+        choices: COLOR_SCALE,
+        when: When::Now,
+        env: Some("LEONIDA_COLOR_CONTRAST"),
+    },
+    Setting {
+        key: "color_warmth",
+        page: Page::Picture,
+        label: "Warm / cool",
+        about: "Moves the white towards warm (above 0, amber) or cool (below 0, blue) at the same brightness. 0 leaves it as it is. Live.",
+        target: Target::Color(Color::Warmth),
+        choices: &[
+            c("-1.0", -1.0),
+            c("-0.8", -0.8),
+            c("-0.6", -0.6),
+            c("-0.4", -0.4),
+            c("-0.2", -0.2),
+            c("0.0", 0.0),
+            c("+0.2", 0.2),
+            c("+0.4", 0.4),
+            c("+0.6", 0.6),
+            c("+0.8", 0.8),
+            c("+1.0", 1.0),
+        ],
+        when: When::Now,
+        env: Some("LEONIDA_COLOR_WARMTH"),
+    },
+    Setting {
+        key: "color_tint",
+        page: Page::Picture,
+        label: "Tint colour",
+        about: "The colour the tint gives the picture, once Tint strength is above off. Live.",
+        target: Target::Color(Color::TintHue),
+        choices: TINT_COLOURS,
+        when: When::Now,
+        env: Some("LEONIDA_COLOR_TINT"),
+    },
+    Setting {
+        key: "color_tint_strength",
+        page: Page::Picture,
+        label: "Tint strength",
+        about: "How much of the tint colour goes into the picture at the same brightness: off none, 1 a picture in shades of that colour alone. Live.",
+        target: Target::Color(Color::TintStrength),
+        choices: &[
+            c("off", 0.0),
+            c("0.1", 0.1),
+            c("0.2", 0.2),
+            c("0.3", 0.3),
+            c("0.4", 0.4),
+            c("0.5", 0.5),
+            c("0.6", 0.6),
+            c("0.8", 0.8),
+            c("1", 1.0),
+        ],
+        when: When::Now,
+        env: Some("LEONIDA_COLOR_TINT_STRENGTH"),
+    },
+    Setting {
+        key: "color_two_strip",
+        page: Page::Picture,
+        label: "Early colour film",
+        about: "The look of the first colour films, printed in two inks: skins and reds go to orange-red, skies and trees to blue-green, greys stay grey. Live; off by default.",
+        target: Target::Color(Color::TwoStrip),
+        choices: STRENGTH,
+        when: When::Now,
+        env: Some("LEONIDA_COLOR_TWO_STRIP"),
+    },
+    Setting {
+        key: "color_shadow_tint",
+        page: Page::Picture,
+        label: "Shadows' colour",
+        about: "The colour the dark parts of the picture take, once Shadows and lights is above off. Live.",
+        target: Target::Color(Color::ShadowHue),
+        choices: TINT_COLOURS,
+        when: When::Now,
+        env: Some("LEONIDA_COLOR_SHADOW_TINT"),
+    },
+    Setting {
+        key: "color_light_tint",
+        page: Page::Picture,
+        label: "Lights' colour",
+        about: "The colour the bright parts of the picture take, once Shadows and lights is above off. Live.",
+        target: Target::Color(Color::LightHue),
+        choices: TINT_COLOURS,
+        when: When::Now,
+        env: Some("LEONIDA_COLOR_LIGHT_TINT"),
+    },
+    Setting {
+        key: "color_split",
+        page: Page::Picture,
+        label: "Shadows and lights",
+        about: "How much of the two colours above goes into the picture: one in the shadows, the other in the lights, at the same brightness. Live; off by default.",
+        target: Target::Color(Color::Split),
+        choices: STRENGTH,
+        when: When::Now,
+        env: Some("LEONIDA_COLOR_SPLIT"),
+    },
+    Setting {
+        key: "color_neutral_greys",
+        page: Page::Picture,
+        label: "Greys without pink",
+        about: "Takes the pink out of roads, pavements and light walls, which a vivid look brings out, and leaves the other colours alone. Live; off by default.",
+        target: Target::Color(Color::NeutralGreys),
+        choices: STRENGTH,
+        when: When::Now,
+        env: Some("LEONIDA_COLOR_NEUTRAL_GREYS"),
+    },
+    Setting {
+        key: "color_clarity",
+        page: Page::Picture,
+        label: "Clarity",
+        about: "Brings out the relief: walls, foliage, faces, without lines around things. A little of the card's time. Live; off by default.",
+        target: Target::Color(Color::Clarity),
+        choices: STRENGTH,
+        when: When::Now,
+        env: Some("LEONIDA_COLOR_CLARITY"),
+    },
+    Setting {
+        key: "color_sharpness",
+        page: Page::Picture,
+        label: "Final sharpness",
+        about: "Sharpens the finished picture, whatever the upscaler. It adds to the upscaler's own sharpening (upscaler_sharpening): one of the two is enough. Live; off by default.",
+        target: Target::Color(Color::Sharpness),
+        choices: STRENGTH,
+        when: When::Now,
+        env: Some("LEONIDA_COLOR_SHARPNESS"),
+    },
+    Setting {
+        key: "color_grain",
+        page: Page::Picture,
+        label: "Film grain",
+        about: "A fine grain over the picture, as on film: none in black nor in white. Live; off by default.",
+        target: Target::Color(Color::Grain),
+        choices: STRENGTH,
+        when: When::Now,
+        env: Some("LEONIDA_COLOR_GRAIN"),
+    },
+    Setting {
+        key: "color_vignette",
+        page: Page::Picture,
+        label: "Darker corners",
+        about: "Darkens the picture towards its corners, as a camera's lens does. The game's own can be taken away (no_vignette). Live; off by default.",
+        target: Target::Color(Color::Vignette),
+        choices: STRENGTH,
+        when: When::Now,
+        env: Some("LEONIDA_COLOR_VIGNETTE"),
+    },
+    Setting {
         key: "no_vignette",
         page: Page::Picture,
         label: "No vignette",
@@ -672,6 +1332,107 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Start("the game's code is changed once, before it runs"),
         env: Some("LEONIDA_NO_VIGNETTE"),
+    },
+    Setting {
+        key: "no_letterbox",
+        page: Page::Picture,
+        label: "Cutscenes without black bars",
+        about: "Leaves out the black bars the game draws above and below its cutscenes. They were framed with the bars: things meant to stay unseen can show at the edges. Off by default. Takes effect at the next start. Game build 1.0.2.1 only.",
+        target: Target::NoLetterbox,
+        choices: SWITCH,
+        when: When::Start("the game's code is changed once, before it runs"),
+        env: Some("LEONIDA_NO_LETTERBOX"),
+    },
+    Setting {
+        key: "full_reflections",
+        page: Page::Picture,
+        label: "Reflections in full detail",
+        about: "Ray-traced reflections on water, glass, wet ground and paint are traced on the full grid at every quality level of the global illumination, as the game does at Ultra alone. Costs frames a second. Off by default. Takes effect at the next start. Game build 1.0.2.1 only.",
+        target: Target::FullReflections,
+        choices: SWITCH,
+        when: When::Start("the game's table of quality levels is changed once, before it runs"),
+        env: Some("LEONIDA_FULL_REFLECTIONS"),
+    },
+    Setting {
+        key: "depth_of_field",
+        page: Page::Picture,
+        label: "Depth of field",
+        // `leonida-shader` `emit/postfx.rs`, as the next one.
+        about: "The game blurs what is out of focus, when you aim and in cutscenes. Off: everything stays in focus. On by default. Takes effect at the next start: the few shaders it concerns are then made again.",
+        target: Target::DepthOfField,
+        choices: SWITCH,
+        when: When::Start("the game's shaders are translated with it once, at the start"),
+        env: Some("LEONIDA_DEPTH_OF_FIELD"),
+    },
+    Setting {
+        key: "heat_haze",
+        page: Page::Picture,
+        label: "Heat haze",
+        about: "The air that shimmers in the heat, far away and above hot ground. Off: it stays still, the sky and the haze of the distance as they are. On by default. Takes effect at the next start: the few shaders it concerns are then made again.",
+        target: Target::HeatHaze,
+        choices: SWITCH,
+        when: When::Start("the game's shaders are translated with it once, at the start"),
+        env: Some("LEONIDA_HEAT_HAZE"),
+    },
+    Setting {
+        key: "crowd_density",
+        page: Page::Picture,
+        label: "People in the streets",
+        about: "How many passers-by the game puts in its streets, of its own number (0% to 150%), at once. Fewer spares the processor and the draws of a dense place. In an online session the host's setting is everybody's. Game build 1.0.2.1 only.",
+        target: Target::CrowdDensity,
+        choices: DENSITY_SCALE,
+        when: When::Now,
+        env: Some("LEONIDA_CROWD_DENSITY"),
+    },
+    Setting {
+        key: "traffic_density",
+        page: Page::Picture,
+        label: "Cars in the streets",
+        about: "How many cars the game has driving and parked, of its own number (0% to 150%), at once. Fewer spares the processor and the draws of a dense place. In an online session the host's setting is everybody's. Game build 1.0.2.1 only.",
+        target: Target::TrafficDensity,
+        choices: DENSITY_SCALE,
+        when: When::Now,
+        env: Some("LEONIDA_TRAFFIC_DENSITY"),
+    },
+    Setting {
+        key: "perf_alerts",
+        page: Page::Picture,
+        label: "Performance alerts",
+        about: "Auto: a word on the screen when a problem you can do something about lasts (the card's memory full, the memory it shares with the PC nearly gone, many shaders being prepared). Always: also what holds the frame rate, at all times. F11 puts it away. Off by default. At once.",
+        target: Target::PerfAlerts,
+        choices: &[c("off", 0.0), c("auto", 1.0), c("always", 2.0)],
+        when: When::Now,
+        env: Some("LEONIDA_PERF_ALERTS"),
+    },
+    Setting {
+        key: "sharp_at_speed",
+        page: Page::Picture,
+        label: "Sharp textures at high speed",
+        about: "While you drive fast the game loads its textures coarser than it wants them. Auto: that is let go while the card's memory and the reads have room. Always: at all times. Off, the default: the game's own. Takes memory of the card: offered on a card of more than 8 GB alone, and left aside on another. Takes effect at the next start. Game build 1.0.2.1 only.",
+        target: Target::SharpAtSpeed,
+        choices: &[c("off", 0.0), c("auto", 1.0), c("always", 2.0)],
+        when: When::Start("the game's code is changed once, before it runs"),
+        env: Some("LEONIDA_SHARP_AT_SPEED"),
+    },
+    Setting {
+        key: "texture_sharpness",
+        page: Page::Picture,
+        label: "Texture sharpness",
+        about: "How fine the game's textures are drawn while DLSS or FSR scales the picture up. Soft, the default: as fine as the output calls for. Full: one level finer still, as the game asks its own upscaler, which can make lit roads sparkle at night. Off: as fine as the smaller picture. Taken into account at the next start.",
+        target: Target::TextureSharpness,
+        choices: TEXTURE_SHARPNESS,
+        when: When::Start("the game's samplers are made once, at its start"),
+        env: Some("LEONIDA_SECONDARY_MIP_BIAS"),
+    },
+    Setting {
+        key: "anisotropic_16",
+        page: Page::Picture,
+        label: "16x anisotropic filtering",
+        about: "Keeps roads, floors and walls sharp far away and at a low angle, for a little of the card's time. On by default. Taken into account at the next start.",
+        target: Target::Anisotropic16,
+        choices: SWITCH,
+        when: When::Start("the game's samplers are made once, at its start"),
+        env: Some("LEONIDA_ANISO_16"),
     },
     Setting {
         key: "frame_generation",
@@ -742,6 +1503,28 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("LEONIDA_FIRST_PERSON"),
+    },
+    Setting {
+        key: "first_person_fov",
+        page: Page::Picture,
+        label: "First-person field of view",
+        about: "How wide the first-person view sees, in degrees across a 16:9 picture (a wider screen sees more at the sides). Aiming keeps its zoom. At default the game's own, about 84. Game build 1.0.2.1 only.",
+        target: Target::FirstPersonFov,
+        choices: &[
+            c("70", 70.0),
+            c("75", 75.0),
+            c("80", 80.0),
+            c("85", 85.0),
+            c("90", 90.0),
+            c("95", 95.0),
+            c("100", 100.0),
+            c("105", 105.0),
+            c("110", 110.0),
+            c("115", 115.0),
+            c("120", 120.0),
+        ],
+        when: When::Now,
+        env: Some("LEONIDA_FIRST_PERSON_FOV"),
     },
     Setting {
         key: "trainer",
@@ -878,7 +1661,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("grass_lod", "Grass detail distance", "Distance scale of grass detail.", 0x518, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
     untested("hair_gpu_memory_budget", "Hair memory budget", "Memory budget of hair on the card.", 0x51c, Kind::I32, QUALITY, When::Now),
     untested("hair_simulation_quality", "Hair simulation quality", "Quality of the hair simulation.", 0x520, Kind::I32, QUALITY, When::Now),
-    untested("object_detail_distance", "Object detail distance", "Distance scale of object detail.", 0x524, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
+    untested(OBJECT_DISTANCE, "Object detail distance", "Distance scale of object detail.", 0x524, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
     untested("texture_distance_all", "Texture distance, all", "Texture detail distance scale, all textures.", 0x528, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
     untested("texture_distance_high_mat", "Texture distance, high mat.", "Texture detail distance scale, high-detail materials.", 0x52c, Kind::F32, &[c("0.0625", 0.0625), c("0.125", 0.125), c("0.1875", 0.1875), c("0.25", 0.25), c("0.375", 0.375), c("0.5", 0.5), c("1", 1.0)], When::Now),
     untested("texture_distance_medium_mat", "Texture distance, medium mat.", "Texture detail distance scale, medium-detail materials.", 0x530, Kind::F32, &[c("0.125", 0.125), c("0.25", 0.25), c("0.375", 0.375), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("2", 2.0)], When::Now),
@@ -957,6 +1740,23 @@ mod auto_output_tests {
     }
 
     #[test]
+    fn every_size_offered_is_the_titles_or_a_wide_one() {
+        use super::{SETTINGS, TITLE_SIZES, listed_within, size_of, title_lists};
+        let choices = SETTINGS.iter().find(|s| s.key == "resolution").unwrap().choices;
+        let sizes: Vec<(u32, u32)> = choices.iter().map(|c| size_of(c.value)).collect();
+        assert!(sizes.windows(2).all(|two| two[0].0 * two[0].1 > two[1].0 * two[1].1), "the largest first");
+        assert!(TITLE_SIZES.iter().all(|s| sizes.contains(s)));
+        for (c, (w, h)) in choices.iter().zip(sizes) {
+            assert_eq!(c.text, format!("{w}x{h}"));
+            assert!(title_lists(w, h) || w * 9 > h * 16, "{}", c.text);
+            assert!(title_lists(listed_within(w, h).0, listed_within(w, h).1));
+        }
+        assert_eq!(listed_within(3440, 1440), (2560, 1440));
+        assert_eq!(listed_within(2560, 1080), (1920, 1080));
+        assert_eq!(listed_within(640, 480), (1280, 720));
+    }
+
+    #[test]
     fn a_monitor_below_every_listed_size_keeps_the_title_s_own() {
         assert_eq!(auto_output_size((1024, 768), None), None);
         assert_eq!(auto_output_size((1080, 1920), None), None);
@@ -1032,6 +1832,10 @@ mod ps5_pro_tests {
                 assert_ne!(own, value(key, ours.1), "{key}");
             }
         }
+        // Fog and exhaust: the console's own ray marching, put back where an earlier preset had it on.
+        let fog = "volumetrics_raymarch_resolution_unclamped";
+        assert!(PS5_PRO.iter().all(|(k, _)| *k != fog));
+        assert!(PS5_PRO_KEPT_BY_TITLE.contains(&(fog, "off")));
         // The console's own already (read in the title's file).
         let same = [
             "shadow_alpha_tinted_shadows", "shadow_particle_shadows", "rt_dynamic_shadows", "tree_tessellation_enabled",
@@ -1071,5 +1875,105 @@ mod renamed_tests {
             let tail = tail.trim_matches('_');
             assert_eq!(s.key, format!("texture_distance_{tail}"), "{}", s.label);
         }
+    }
+}
+
+#[cfg(test)]
+mod look_tests {
+    use super::*;
+
+    fn option(key: &str) -> &'static Setting {
+        SETTINGS.iter().find(|s| s.key == key).unwrap_or_else(|| panic!("{key} is no option"))
+    }
+
+    #[test]
+    fn a_look_names_colour_options_once_and_values_they_have() {
+        for look in LOOKS {
+            let mut seen: Vec<&str> = Vec::new();
+            for &(key, text) in look.values {
+                let def = option(key);
+                assert!(matches!(def.target, Target::Color(_)), "{}: {key} is no colour option", look.key);
+                assert!(def.choices.iter().any(|c| c.text == text), "{}: {key} has no value {text}", look.key);
+                assert_ne!(def.target.layer_default(), Some(text), "{}: {key} is at its default", look.key);
+                assert!(!seen.contains(&key), "{}: {key} twice", look.key);
+                seen.push(key);
+            }
+            assert!(!seen.is_empty(), "{} changes nothing", look.key);
+            // A colour goes with its strength, and the other way round.
+            for (colour, strength) in [
+                ("color_tint", "color_tint_strength"),
+                ("color_shadow_tint", "color_split"),
+                ("color_light_tint", "color_split"),
+            ] {
+                assert!(!seen.contains(&colour) || seen.contains(&strength), "{}: {colour} shows nothing", look.key);
+            }
+        }
+        for (i, look) in LOOKS.iter().enumerate() {
+            assert!(LOOKS[..i].iter().all(|other| other.key != look.key), "{} twice", look.key);
+        }
+    }
+}
+
+#[cfg(test)]
+mod neural_tests {
+    use super::*;
+
+    #[test]
+    fn frame_warp_s_reach_is_live_and_1_9_degrees_where_nothing_is_said() {
+        let reach = SETTINGS.iter().find(|s| s.key == "frame_warp_reach").unwrap();
+        assert_eq!((reach.page, reach.when), (Page::Picture, When::Now));
+        assert_eq!(reach.target.layer_default(), Some("1.9"));
+        assert_eq!(reach.env, Some("LEONIDA_FRAME_WARP_MAX_DEG"));
+        assert!(!reach.target.in_block() && !reach.at_launch());
+        let values: Vec<f64> = reach.choices.iter().map(|c| c.value).collect();
+        assert_eq!(values, [1.0, 1.5, 1.9, 2.5, 3.0, 4.0]);
+        assert!(reach.choices.iter().all(|c| c.text.parse::<f64>() == Ok(c.value)));
+    }
+
+    /// What a player who touches nothing has is what there was before these three rows: the network at the output's
+    /// size, the local contrast with light and colour, no mask.
+    #[test]
+    fn neural_rendering_controls_are_live_and_default_to_what_there_was() {
+        for (key, default) in [("neural_scale", "100%"), ("neural_local_tone", "auto"), ("neural_auto_mask", "off"), ("neural_skin", "0.5")] {
+            let def = SETTINGS.iter().find(|s| s.key == key).unwrap();
+            assert_eq!((def.page, def.when), (Page::Picture, When::Now), "{key}");
+            assert_eq!(def.target.layer_default(), Some(default), "{key}");
+            assert!(def.choices.iter().any(|c| c.text == default), "{key}");
+            assert!(!def.target.in_block() && !def.at_launch(), "{key}");
+            assert!(def.env.is_some_and(|e| e.starts_with("LEONIDA_DLSS_NR_")), "{key}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod hdr_tests {
+    use super::*;
+
+    #[test]
+    fn hdr_picture_settings_are_live_and_in_order() {
+        for (key, offset, first, last) in [
+            ("hdr_brightness", Some(0x474), 0.0, 100.0),
+            ("hdr_peak_brightness", Some(0x484), 400.0, 4000.0),
+            ("hdr_black_level", Some(0x488), 0.0, 100.0),
+            ("hdr_paper_white", None, 80.0, 500.0),
+        ] {
+            let def = SETTINGS.iter().find(|s| s.key == key).expect(key);
+            assert_eq!((def.page, def.when), (Page::Picture, When::Now), "{key}");
+            match offset {
+                Some(at) => assert_eq!(def.target, field(at, Kind::U32), "{key}"),
+                None => {
+                    assert_eq!(def.target, Target::HdrPaperWhite);
+                    assert!(!def.target.in_block());
+                    assert_eq!(def.env, Some("LEONIDA_HDR_PAPER_WHITE"));
+                }
+            }
+            assert_eq!(def.choices.first().map(|c| c.value), Some(first), "{key}");
+            assert_eq!(def.choices.last().map(|c| c.value), Some(last), "{key}");
+            assert!(def.choices.windows(2).all(|w| w[0].value < w[1].value), "{key}");
+        }
+        let hdr = SETTINGS.iter().position(|s| s.key == "hdr").unwrap();
+        assert_eq!(SETTINGS[hdr].target.layer_default(), Some("off"));
+        assert_eq!(Target::HdrPaperWhite.layer_default(), Some("150"));
+        assert!(SETTINGS[hdr + 1..hdr + 5].iter().all(|s| s.key.starts_with("hdr_")));
     }
 }

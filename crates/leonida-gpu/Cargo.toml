@@ -40,6 +40,7 @@ windows = { workspace = true, features = [
 cc = "1"
 
 [dev-dependencies]
+leonida-game.workspace = true
 leonida-shader = { workspace = true, features = ["host"] }
 tempfile.workspace = true
 

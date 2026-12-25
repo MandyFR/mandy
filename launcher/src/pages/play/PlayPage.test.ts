@@ -353,7 +353,7 @@ describe('PC SETUP problems on the status line', () => {
 
   test('a missing runtime package the launcher could not install counts and is named, as in the badge', async () => {
     await start({ commands: { ...dlssMissing, ...gpu('NVIDIA GeForce RTX 4070') } })
-    await waitFor(() => expect(line()).toHaveTextContent('2 to fix: Page file, Runtime files'))
+    await waitFor(() => expect(line()).toHaveTextContent("2 to fix: Page file, Mandy's components"))
     expect(screen.getByTestId('setup-badge')).toHaveTextContent('2')
   })
 
@@ -549,13 +549,13 @@ describe('the buttons', () => {
       title: 'The last request was refused',
       body: 'Windows refused (sample).',
     })
-    await user.click(screen.getByRole('tab', { name: 'Console' }))
+    await user.click(screen.getByRole('tab', { name: 'Log' }))
     await user.click(screen.getByRole('tab', { name: 'Play' }))
     expect(stores.notices.items).toHaveLength(1)
     await user.click(screen.getByRole('button', { name: 'Dismiss' }))
     expect(stores.run.error).toBeNull()
     expect(stores.notices.items).toHaveLength(0)
-    await user.click(screen.getByRole('tab', { name: 'Console' }))
+    await user.click(screen.getByRole('tab', { name: 'Log' }))
     await user.click(screen.getByRole('tab', { name: 'Play' }))
     expect(stores.notices.items).toHaveLength(0)
   })
@@ -569,7 +569,7 @@ describe('the buttons', () => {
     await toPlaying(t)
     await userEvent.setup().click(playButton())
     await waitFor(() => expect(stores.notices.items).toHaveLength(1))
-    expect(stores.notices.items[0]?.body).toBe('Choisissez d’abord le dossier du jeu dans Réglages → Jeu et dossiers.')
+    expect(stores.notices.items[0]?.body).toBe('Choisis d’abord le dossier du jeu dans Réglages → Jeu et dossiers.')
   })
 
   test('PLAY waits while an NVIDIA profile run is active, as the other operations do', async () => {
@@ -627,7 +627,7 @@ describe('a refused start', () => {
     await userEvent.setup().click(playButton())
     const notice = await screen.findByRole('alert')
     expect(notice).toHaveTextContent('Could not start the game')
-    expect(notice).toHaveTextContent('No reason was given. The console may say more.')
+    expect(notice).toHaveTextContent('No reason was given. The log may say more.')
     expect(notice).not.toHaveTextContent('The game closed with an error.')
   })
 
@@ -799,7 +799,7 @@ describe('the crash notice', () => {
   test('minutes are shown when playing was reached while another page was showing', async () => {
     const t = await start()
     const user = userEvent.setup()
-    await user.click(screen.getByRole('tab', { name: 'Console' }))
+    await user.click(screen.getByRole('tab', { name: 'Log' }))
     await toPlaying(t)
     t.emit.status(failed())
     flushSync()
@@ -831,16 +831,16 @@ describe('the crash notice', () => {
     expect(screen.getByRole('alert')).toHaveTextContent('Shader preparation crashed (0xC0000005). Press PLAY again')
   })
 
-  test('"Open the console" goes to the console page', async () => {
+  test('"Open the log" goes to the console page', async () => {
     await crash({})
-    await userEvent.setup().click(screen.getByRole('button', { name: 'Open the console' }))
-    expect(screen.getByRole('tab', { name: 'Console' })).toHaveAttribute('aria-selected', 'true')
+    await userEvent.setup().click(screen.getByRole('button', { name: 'Open the log' }))
+    expect(screen.getByRole('tab', { name: 'Log' })).toHaveAttribute('aria-selected', 'true')
   })
 
-  test('"Open the console" reaches the console panel through navigate, not by clicking the top bar tab', async () => {
+  test('"Open the log" reaches the console panel through navigate, not by clicking the top bar tab', async () => {
     await crash({})
     const tabClicks = vi.spyOn(HTMLButtonElement.prototype, 'click')
-    await userEvent.setup().click(screen.getByRole('button', { name: 'Open the console' }))
+    await userEvent.setup().click(screen.getByRole('button', { name: 'Open the log' }))
     await waitFor(() => expect(screen.getByRole('tabpanel')).toHaveAttribute('data-for', 'console'))
     expect(tabClicks).not.toHaveBeenCalled()
   })
@@ -1688,7 +1688,7 @@ describe('one notice column', () => {
     await toPlaying(t)
     t.emit.status(failed())
     flushSync()
-    await userEvent.setup().click(screen.getByRole('tab', { name: 'Console' }))
+    await userEvent.setup().click(screen.getByRole('tab', { name: 'Log' }))
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
     expect(document.querySelector('[data-notice-slot]')?.childElementCount).toBe(0)
   })
@@ -1786,15 +1786,16 @@ describe('the recommended settings line', () => {
     await userEvent.setup().click(link)
     expect(await within(hint()).findByText('Recommended settings ✓')).toBeInTheDocument()
     expect(stores.settings.config.launch.console).toBe('series-s')
-    expect(stores.settings.values).toMatchObject({
+    // The profile of an 8 GB card (recommend.rs); frame generation only from 10 GB, and Reflex is on by itself.
+    expect(stores.settings.values).toEqual({
       upscaler: 'dlss',
-      upscaler_mode: 'quality',
-      frame_generation: '2x',
-      frame_generator: 'dlss',
-      reflex: 'on',
+      upscaler_mode: 'balanced',
+      texture_detail: '1 level down',
     })
     expect(stores.settings.config.launch.useMfgUnlocker).not.toBe(true)
-    expect(under()).toHaveTextContent(/^Series S · 1080p · DLSS Quality · FG 2×/)
+    expect(under()).toHaveTextContent(/^Series S · 1080p · DLSS Balanced/)
+    // What was there is not lost: "Custom" on SETTINGS puts it back.
+    expect(stores.settings.config.ownSettings).toMatchObject({ console: 'series-x', upscaler_mode: 'quality' })
   })
 
   test('already as advised: only the discreet ✓ line, no link', async () => {
@@ -1803,10 +1804,8 @@ describe('the recommended settings line', () => {
         ...nvidia8(),
         loadSettings: async () => ({
           upscaler: 'dlss',
-          upscaler_mode: 'quality',
-          frame_generation: '2x',
-          frame_generator: 'dlss',
-          reflex: 'on',
+          upscaler_mode: 'balanced',
+          texture_detail: '1 level down',
         }),
       } as never,
     })
@@ -2012,7 +2011,7 @@ describe('the session time', () => {
     const t = await start()
     await toPlaying(t)
     await vi.advanceTimersByTimeAsync(20_000)
-    fireEvent.click(screen.getByRole('tab', { name: 'Console' }))
+    fireEvent.click(screen.getByRole('tab', { name: 'Log' }))
     await vi.advanceTimersByTimeAsync(10_000)
     fireEvent.click(screen.getByRole('tab', { name: 'Play' }))
     await vi.advanceTimersByTimeAsync(0)

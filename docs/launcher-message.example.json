@@ -1,0 +1,33 @@
+{
+  "id": "example-2026-12",
+  "title": {
+    "en": "Our Discord has moved",
+    "fr": "Le Discord a changé d’adresse",
+    "de": "Unser Discord ist umgezogen",
+    "es": "Nuestro Discord ha cambiado de dirección",
+    "pt": "Nosso Discord mudou de endereço",
+    "ru": "Наш Discord переехал"
+  },
+  "text": {
+    "en": "Join the new server for help and news.\nBe careful with links sent to you in private.",
+    "fr": "Rejoins le nouveau serveur pour l’aide et les nouveautés.\nMéfie-toi des liens envoyés en privé.",
+    "de": "Auf dem neuen Server gibt es Hilfe und Neuigkeiten.\nVorsicht bei Links, die privat geschickt werden.",
+    "es": "Únete al nuevo servidor para ayuda y novedades.\nCuidado con los enlaces que te envíen en privado.",
+    "pt": "Entre no novo servidor para ajuda e novidades.\nCuidado com links enviados em privado.",
+    "ru": "Заходите на новый сервер за помощью и новостями.\nОсторожнее со ссылками из личных сообщений."
+  },
+  "button": {
+    "label": {
+      "en": "Join the new Discord",
+      "fr": "Rejoindre le Discord",
+      "de": "Dem Discord beitreten",
+      "es": "Unirse al Discord",
+      "pt": "Entrar no Discord",
+      "ru": "Открыть Discord"
+    },
+    "url": "https://discord.gg/GrandTheftPC"
+  },
+  "start": "2026-12-22",
+  "end": "2027-01-05",
+  "minVersion": "2.2.0"
+}

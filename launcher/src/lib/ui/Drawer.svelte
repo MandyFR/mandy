@@ -138,9 +138,8 @@
       visibility 0s;
   }
   h3 {
-    font-weight: var(--fw-heavy);
-    text-transform: uppercase;
-    font-stretch: var(--stretch-wide);
+    font-weight: var(--fw-bold);
+    font-stretch: var(--stretch-mid);
     font-size: var(--fs-drawer-title);
     letter-spacing: var(--tracking-drawer-title);
     margin-bottom: 4px;

@@ -10,8 +10,7 @@
   )
   /**
    * While playing with the window not seen the chip says "Playing" without its time. Its words with the time, hidden,
-   * keep the chip as wide as when the time shows: the chip opens the top bar's right-anchored group, so a narrower chip
-   * would move its dot and words. Read once when the time goes (`peek` makes no timer), not again until it comes back.
+   * keep the chip as wide as when the time shows: a narrower chip would move what follows it in the bar. Read once when the time goes (`peek` makes no timer), not again until it comes back.
    */
   const holder = $derived(
     stores.screen === 'playing' && stores.session.secs === null
@@ -34,7 +33,7 @@
   The children let presses through, so a drag that starts on the text moves the window. A screen reader gets the chip's
   words once, from the live region (no ticking clock or percentage): the visible text is hidden from it.
 -->
-<span class="chip" data-testid="status-chip" data-tone={chip.tone} data-tauri-drag-region>
+<span class="chip" title={chip.text} data-testid="status-chip" data-tone={chip.tone} data-tauri-drag-region>
   <span class="dot" class:loop={chip.tone === 'busy'}></span>
   <span class="words" aria-hidden="true">
     <span data-testid="chip-text">{chip.text}</span>
@@ -53,15 +52,24 @@
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
   }
+  .chip,
+  .words {
+    min-width: 0;
+  }
   .chip > * {
     pointer-events: none;
   }
-  /* The words and their hidden width holder share one grid cell: the cell is as wide as the wider of the two. */
+  /*
+   * The words and their hidden width holder share one grid cell: the cell is as wide as the wider of the two, and a
+   * state too long for its place is cut there (its title has it whole).
+   */
   .words {
     display: grid;
   }
   .words > * {
     grid-area: 1 / 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .holder {
     visibility: hidden;
@@ -76,6 +84,7 @@
     white-space: nowrap;
   }
   .dot {
+    flex: none;
     width: 7px;
     height: 7px;
     border-radius: var(--r-round);
@@ -83,7 +92,7 @@
     transition: background-color var(--dur-chip-dot) ease;
   }
   .chip[data-tone='busy'] .dot {
-    background: var(--pink);
+    background: var(--accent);
   }
   .chip[data-tone='warn'] .dot {
     background: var(--warn);

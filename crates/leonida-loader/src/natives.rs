@@ -32,6 +32,12 @@ pub struct Natives {
 }
 
 impl Natives {
+    /// The natives of a made-up title, for the tests of what calls them: hashes and the offsets of their handlers.
+    pub fn of(mut list: Vec<(u64, u32)>) -> Natives {
+        list.sort_unstable();
+        Natives { list, ..Natives::default() }
+    }
+
     /// The handler of the native with `hash`, as an offset in the image.
     pub fn find(&self, hash: u64) -> Option<u32> {
         self.list

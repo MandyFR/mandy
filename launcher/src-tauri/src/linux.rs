@@ -1396,6 +1396,22 @@ fn is_dir_writable(path: &Path) -> bool {
     unsafe { libc::access(c_path.as_ptr(), libc::W_OK) == 0 }
 }
 
+/// Whether `path` is on a share of another PC, by the mounts alone (`mounts` is `/proc/self/mounts`): asking the disk about
+/// a share that is gone would wait for it.
+pub fn on_network(mounts: &str, path: &Path) -> bool {
+    const SHARES: &[&str] = &["nfs", "nfs4", "cifs", "smb3", "smbfs", "9p", "afs", "ceph", "davfs", "fuse.sshfs", "fuse.rclone", "fuse.davfs2"];
+    mounts
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split(' ').skip(1);
+            Some((PathBuf::from(fields.next()?.replace("\\040", " ")), fields.next()?))
+        })
+        .filter(|(mount, _)| path.starts_with(mount))
+        // Of two mounts on one folder, the later one is seen.
+        .max_by_key(|(mount, _)| mount.components().count())
+        .is_some_and(|(_, kind)| SHARES.contains(&kind))
+}
+
 /// Lists writable install targets: `$HOME` first, followed by writable mounted local filesystems from `/proc/mounts`.
 pub fn mounted_drives() -> Vec<Drive> {
     const LOCAL_FS: &[&str] = &[
@@ -1715,4 +1731,12 @@ GPU1:
         );
     }
 
+    #[test]
+    fn a_share_is_told_from_a_disk_by_its_mount() {
+        let mounts = "/dev/a / btrfs rw 0 0\nnas:/x /mnt/nas nfs4 rw 0 0\n/dev/b /mnt/nas/usb\\040disk ext4 rw 0 0\n";
+        for (path, share) in [("/home/a/data", false), ("/mnt/nas/data", true), ("/mnt/nas2/data", false), ("/mnt/nas/usb disk/data", false)] {
+            assert_eq!(on_network(mounts, Path::new(path)), share, "{path}");
+        }
+        assert!(!on_network("", Path::new("/home/a")));
+    }
 }

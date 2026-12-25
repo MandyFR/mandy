@@ -94,7 +94,7 @@
 //! tells; a record that carries no entry, or one that ended) are kept in
 //! maps by the record's words ([`SHARED`]), and a change finds those it
 //! meets by their range ([`RANGED_PLACED`]) and says so on the view. All
-//! let a view go that no list used for [`IDLE_FRAMES`] frames ([`sweep`]).
+//! let a view go that no list used for [`IDLE_FRAMES`] frames or a few more ([`sweep`]).
 //!
 //! **Views of per-frame memory** are not kept so. A placed buffer view
 //! whose memory lies in the title's graphics heap (the transient pool and
@@ -139,6 +139,24 @@ const BLOCK: u32 = 256;
 /// the submitting thread looks.
 const IDLE_FRAMES: u64 = 4;
 const SWEEP_FRAMES: u64 = 4;
+/// How often a kept view's last use is written, in frames, with
+/// `LEONIDA_STAGE_TOUCH_SELDOM` ([`touch`]).
+const TOUCH_FRAMES: u64 = 4;
+/// The part of the tables' pages one sweep looks at: a quarter.
+const SWEEP_PARTS: usize = 4;
+/// Frames after the title placed its alias pool anew in which each frame's
+/// sweep looks at the whole tables ([`Pace`]): the three the title may have
+/// recorded ahead, [`idle_frames`] for the views nothing ends but their
+/// disuse, and some for objects it releases later.
+const RESET_FRAMES: u64 = 12;
+const _: () = assert!(RESET_FRAMES >= 3 + idle_frames(true));
+
+/// Frames after the last use *written* of a kept view at which it is let go:
+/// [`IDLE_FRAMES`], and with uses written `seldom` ([`touch`]) the frames the
+/// one written may be behind the last.
+const fn idle_frames(seldom: bool) -> u64 {
+    if seldom { IDLE_FRAMES + TOUCH_FRAMES - 1 } else { IDLE_FRAMES }
+}
 /// The views of per-frame memory a thread has in one set at most: past it
 /// the thread begins another set within the frame (a title that presents
 /// nothing for a long time has no frames to end one).
@@ -149,7 +167,7 @@ const LOG: usize = 4096;
 /// With `LEONIDA_STREAM_HISTORY`, the most changes [`met_since`] looks back
 /// over for one view (the short log's whole length).
 const MET_LOOK: u64 = LOG as u64;
-const BUFFER: u32 = 1;
+pub(super) const BUFFER: u32 = 1;
 
 /// Changes [`CHANGES`] keeps with the switch as it is
 /// (`crate::perf_flags::stream_history`).
@@ -768,6 +786,39 @@ pub(crate) fn memory_changes_in(after: u64, upto: u64) -> Option<Vec<(u64, u64)>
     Some(changes)
 }
 
+/// The changes told, as a thread's kept answers go by them
+/// (`crate::answers`).
+pub(crate) struct Told;
+
+/// The changes a thread goes through at once at most: past it, letting go
+/// all it kept costs less.
+const TOLD_MOST: u64 = 2048;
+
+impl crate::answers::Changes for Told {
+    #[inline]
+    fn memory(&self) -> u64 {
+        memory_seq()
+    }
+    fn seq(&self) -> u64 {
+        seq()
+    }
+    fn each(&self, after: u64, upto: u64, mut f: impl FnMut(u64, u64)) -> bool {
+        // (A change of a mip handle is of no memory.)
+        let mut memory = |start, end| {
+            if !crate::mips::is_handle(start) {
+                f(start, end);
+            }
+        };
+        if upto.saturating_sub(after) > TOLD_MOST {
+            return false;
+        }
+        if super::desc_fast::env_enabled() {
+            return RING.each(after, upto, memory);
+        }
+        changes_in(after, upto).map(|changes| changes.into_iter().for_each(|(start, end)| memory(start, end))).is_some()
+    }
+}
+
 /// The changes told with counts in `(after, upto]` as (start, end); `None`
 /// if the log no longer has them all. With `upto` a count read before a
 /// copy was found ([`seq`]), the changes that copy does not show are those
@@ -815,6 +866,13 @@ pub(crate) fn met_since(stamp: u64, (start, end): (u64, u64)) -> bool {
         return met_in_long(&log, stamp, (start, end));
     }
     log.front().is_some_and(|c| c.0 > stamp + 1) || log.iter().rev().take_while(|c| c.0 > stamp).any(|c| c.1 < end && start < c.2)
+}
+
+/// Whether a change told after `stamp` met what `view` shows (its
+/// [`range`]): for a view a list made at a slot of its own, which no change
+/// finds ([`changed`]).
+pub(crate) fn view_met_since(stamp: u64, view: &View) -> bool {
+    range(view).is_some_and(|range| met_since(stamp, range))
 }
 
 /// [`met_since`] over the long log (`LEONIDA_STREAM_HISTORY`): a view whose
@@ -984,11 +1042,18 @@ struct Ranged<K, T> {
     /// most changes meet nothing, and a search of every class at each was
     /// what a change cost.
     near: HashMap<(usize, u64), u32, BuildHasherDefault<KeyHasher>>,
+    /// Whether a range that begins at a mip handle was ever of another class
+    /// than [`HANDLE_CLASS`] ([`Ranged::classes`]).
+    odd_handle: bool,
 }
+
+/// The class of the range of a mip handle's view: the handle alone
+/// ([`range`]).
+const HANDLE_CLASS: usize = 1;
 
 impl<K, T> Default for Ranged<K, T> {
     fn default() -> Self {
-        Ranged { by_id: HashMap::default(), by_start: Vec::new(), near: HashMap::default() }
+        Ranged { by_id: HashMap::default(), by_start: Vec::new(), near: HashMap::default(), odd_handle: false }
     }
 }
 
@@ -1012,6 +1077,7 @@ impl<K: Copy + Ord + std::hash::Hash + Default, T> Ranged<K, T> {
             self.by_start.resize_with(class + 1, BTreeSet::new);
         }
         self.by_start[class].insert((from, id));
+        self.odd_handle |= class != HANDLE_CLASS && crate::mips::is_handle(from);
         let (first, last) = Self::blocks(class, from, to);
         for block in first..=last {
             *self.near.entry((class, block)).or_default() += 1;
@@ -1037,6 +1103,19 @@ impl<K: Copy + Ord + std::hash::Hash + Default, T> Ranged<K, T> {
         Some(with)
     }
 
+    /// The classes a range that meets `[start, _)` may be in: all, or for a
+    /// change told of a mip handle the one class of the handles' views. No
+    /// range of title memory reaches a handle's bit: the other classes, some
+    /// twenty, were each asked in vain at every texture shown or let go.
+    fn classes(&self, start: u64) -> std::ops::Range<usize> {
+        let all = self.by_start.len();
+        if crate::mips::is_handle(start) && !self.odd_handle {
+            HANDLE_CLASS.min(all)..(HANDLE_CLASS + 1).min(all)
+        } else {
+            0..all
+        }
+    }
+
     /// `f` for the ids whose range meets `[start, end)`, with what is kept
     /// with them; the number of ids looked at, and of classes searched.
     fn meeting(&self, start: u64, end: u64, mut f: impl FnMut(K, &T)) -> (u64, u64) {
@@ -1044,7 +1123,8 @@ impl<K: Copy + Ord + std::hash::Hash + Default, T> Ranged<K, T> {
         /// block by block: the class's starts are searched.
         const FEW: u64 = 4;
         let (mut looked, mut searched) = (0, 0);
-        for (class, starts) in self.by_start.iter().enumerate() {
+        for class in self.classes(start) {
+            let starts = &self.by_start[class];
             if starts.is_empty() {
                 continue;
             }
@@ -1083,11 +1163,13 @@ static RANGED_ENTRIES: Mutex<Option<Ranged<u32, u32>>> = Mutex::new(None);
 #[derive(Default)]
 struct Named {
     /// By the record's words (generation above, `i` below): the entry and
-    /// the generation it was given out at.
+    /// the generation it was given out at. Not of a mip handle's views, which
+    /// are few and found among the handle's own.
     by_record: Map<(u32, u32)>,
     /// By the address the view names (a mip handle's value, for a view of
-    /// one): the entries given out there, with their records' words.
-    by_place: std::collections::BTreeMap<u64, Vec<(u32, u64)>>,
+    /// one): the entries given out there, with the generations they were given
+    /// out at and their records' words.
+    by_place: crate::byplace::ByPlace<crate::byplace::Few<(u32, u32, u64)>>,
     free: Vec<u32>,
     /// Entries never given out start here.
     next: u32,
@@ -1102,9 +1184,16 @@ static NAMED: Mutex<Option<Named>> = Mutex::new(None);
 fn named(key: u64, place: u64) -> Option<(u32, u32)> {
     let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
     let named = named.get_or_insert_with(Named::default);
-    if let Some(&found) = named.by_record.get(&key) {
+    // (A handle is in its record's words: a record is of one handle.)
+    let handle = crate::mips::is_handle(place);
+    let found = if handle {
+        named.by_place.get(&place).and_then(|its| its.iter().find(|its| its.2 == key)).map(|&(i, generation, _)| (i, generation))
+    } else {
+        named.by_record.get(&key).copied()
+    };
+    if found.is_some() {
         count(N::NamedAgain);
-        return Some(found);
+        return found;
     }
     let i = match named.free.pop() {
         Some(i) => i,
@@ -1119,8 +1208,10 @@ fn named(key: u64, place: u64) -> Option<(u32, u32)> {
     // (Moved under this lock alone, here and in [`left`]: 1 at the first.)
     let generation = e.generation.load(Acquire).max(1);
     e.generation.store(generation, Release);
-    named.by_record.insert(key, (i, generation));
-    named.by_place.entry(place).or_default().push((i, key));
+    if !handle {
+        named.by_record.insert(key, (i, generation));
+    }
+    named.by_place.at(place).push((i, generation, key));
     count(N::Named);
     Some((i, generation))
 }
@@ -1136,10 +1227,11 @@ fn named(key: u64, place: u64) -> Option<(u32, u32)> {
 pub(crate) fn left(start: u64, end: u64) {
     let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
     let Some(named) = named.as_mut() else { return };
-    let places: Vec<u64> = named.by_place.range(start..end).map(|(place, _)| *place).collect();
-    for place in places {
-        for (i, key) in named.by_place.remove(&place).unwrap_or_default() {
-            named.by_record.remove(&key);
+    for place in named.by_place.places(start, end) {
+        for &(i, _, key) in named.by_place.remove(&place).unwrap_or_default().iter() {
+            if !crate::mips::is_handle(place) {
+                named.by_record.remove(&key);
+            }
             if let Some(e) = PLACED_TABLE.made(i) {
                 // The generation first: a making that stores its view after
                 // this looks at it again and clears what it stored
@@ -1154,6 +1246,11 @@ pub(crate) fn left(start: u64, end: u64) {
             count(N::NamedEnded);
         }
     }
+}
+
+/// The mip handles with entries given out (`crate::tickrig`).
+pub(crate) fn handles_named() -> usize {
+    NAMED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |n| n.by_place.handles())
 }
 
 /// The kept views of placed memory, in [`SHARDS`] maps by the record's
@@ -1247,6 +1344,31 @@ pub(crate) fn quick(r: &Record) -> Option<Quick> {
         }
         _ => None,
     }
+}
+
+/// The pages of the first `n` entries, made for a test.
+#[cfg(test)]
+pub(crate) fn make_pages(n: u32) {
+    (0..n).step_by(PAGE).for_each(|i| assert!(TABLE.entry(i).is_some()));
+}
+
+/// Asks the processor for the entry [`quick`] will look at for `r`, where its
+/// page is made. A hint: nothing is read, made or followed.
+#[inline]
+pub(crate) fn prefetch(r: &Record) {
+    let entry = match r.generation >> KIND_SHIFT {
+        0 => entry_made(r.i),
+        PLACED | MIP => carried_entry(r).and_then(|(i, _)| PLACED_TABLE.made(i)),
+        _ => None,
+    };
+    #[cfg(target_arch = "x86_64")]
+    if let Some(entry) = entry {
+        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        // SAFETY: a hint, which never faults; the entry of a page made, kept for the run.
+        unsafe { _mm_prefetch::<_MM_HINT_T0>(std::ptr::from_ref(entry).cast()) };
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = entry;
 }
 
 /// A slot carried in a record ([`carry`]).
@@ -1524,9 +1646,23 @@ fn now() -> u64 {
 }
 
 /// A use at frame `now` noted in `used`: written only if it is another
-/// frame's, so a view's word is written once a frame, not at every use.
+/// frame's, so a view's word is written once a frame, not at every use; with
+/// `LEONIDA_STAGE_TOUCH_SELDOM`, once in [`TOUCH_FRAMES`]. The word lies in the
+/// line of memory every thread that names the view reads its slot from, and
+/// each write takes that line from all of them. (From a GPL-3.0 port, see
+/// docs/credits.md; there views are let go by the same count as before, so one
+/// used now and then goes sooner: here never sooner, [`idle_frames`].)
+#[inline]
 fn touch(used: &AtomicU64, now: u64) {
-    if used.load(Relaxed) != now {
+    touch_every(used, now, if crate::perf_flags::stage_touch_seldom() { TOUCH_FRAMES } else { 1 });
+}
+
+/// [`touch`], written if the use written last is `every` frames old or older
+/// (or none is: 0).
+#[inline]
+fn touch_every(used: &AtomicU64, now: u64, every: u64) {
+    let last = used.load(Relaxed);
+    if last == 0 || now.wrapping_sub(last) >= every {
         used.store(now, Relaxed);
     }
 }
@@ -2301,7 +2437,52 @@ fn range(view: &View) -> Option<(u64, u64)> {
     }
 }
 
-/// Sweeps up to `ceil(allocated / 4)` allocated pages of `table` starting at
+/// When [`sweep`] looks at the tables, and at how much of them.
+///
+/// A view whose resource the title released answers no more at once
+/// ([`forgot`]), but holds the host resource until a sweep comes to its
+/// entry: a quarter of the pages every [`SWEEP_FRAMES`] frames, so 16 frames
+/// for all. That is half a second in play. At a change of the render size
+/// (the title's frame reset, which places its alias pool anew) every target
+/// of the old size waits for it, and one view left holds the whole heap of
+/// the pool (`crate::poolheap`): 940 and 1,117 MB of two past sizes stayed
+/// beside the new pool's 1,451 on an RTX 4070 Laptop 8 GB, the card 3.8 GB
+/// over its budget, where a frame took 4.5 s and 16 of them over a minute.
+/// So for [`RESET_FRAMES`] frames from a new placement, every frame's sweep
+/// looks at all of it (`LEONIDA_RESIZE_LET_GO`). What a sweep lets go of, and
+/// what still waits for the lists that may name it ([`retire`]), is the same.
+struct Pace {
+    /// The frame of the last sweep.
+    swept: u64,
+    /// The title's placements of its alias pool at the last look.
+    placements: u64,
+    /// The sweeps before this frame look at the whole tables.
+    until: u64,
+}
+
+impl Pace {
+    const NEW: Pace = Pace { swept: 0, placements: 0, until: 0 };
+
+    /// In `frame`, the title having placed its alias pool `placements` times
+    /// (0: not to be looked at): `None` if no sweep is due, else whether it
+    /// looks at the whole tables. The start's placement ends no view.
+    fn due(&mut self, frame: u64, placements: u64) -> Option<bool> {
+        let anew = placements > 1 && placements != self.placements;
+        self.placements = placements;
+        if anew {
+            self.until = frame.saturating_add(RESET_FRAMES);
+        }
+        let whole = frame < self.until;
+        let every = if whole { 1 } else { SWEEP_FRAMES };
+        if !anew && frame < self.swept.saturating_add(every) {
+            return None;
+        }
+        self.swept = frame;
+        Some(whole)
+    }
+}
+
+/// Sweeps up to `ceil(allocated / parts)` allocated pages of `table` starting at
 /// `*cursor` (wrapping around `0..PAGES`), collecting expired `Ended::Kept`
 /// entries into `retired` outside `e.kept` locks while synchronizing
 /// `ranged.remove()` under `e.kept` only when `kept.range.is_some()`.
@@ -2310,14 +2491,16 @@ fn sweep_table_incremental(
     ranged: &Mutex<Option<Ranged<u32, u32>>>,
     let_go: N,
     cursor: &AtomicUsize,
+    parts: usize,
     now: u64,
     retired: &mut Vec<Ended>,
 ) -> usize {
+    let idle = idle_frames(crate::perf_flags::stage_touch_seldom());
     let alloc_count = table.0.iter().filter(|p| p.get().is_some()).count();
     if alloc_count == 0 {
         return 0;
     }
-    let budget = alloc_count.div_ceil(4);
+    let budget = alloc_count.div_ceil(parts);
     let start = cursor.load(Relaxed) % PAGES;
     let mut swept = 0usize;
     let mut next_cursor = start;
@@ -2331,7 +2514,7 @@ fn sweep_table_incremental(
                 continue;
             }
             let key = e.key.load(Acquire);
-            if key != 0 && (used + IDLE_FRAMES >= now || e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_err()) {
+            if key != 0 && (used + idle >= now || e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_err()) {
                 continue;
             }
             if key != 0 {
@@ -2365,26 +2548,35 @@ fn sweep_table_incremental(
     swept
 }
 
-/// Every [`SWEEP_FRAMES`] frames: lets go of the kept views no list used
-/// for [`IDLE_FRAMES`] frames and of those that answer no more, and ends
+/// Every [`SWEEP_FRAMES`] frames, and at every frame after a change of the
+/// render size ([`Pace`]): lets go of the kept views no list used
+/// for [`idle_frames`] frames and of those that answer no more, and ends
 /// the sets of threads that make views no more. Called before a submission
 /// starts, by the thread that submits.
 pub(crate) fn sweep() {
-    static SWEPT: AtomicU64 = AtomicU64::new(0);
+    static PACE: Mutex<Pace> = Mutex::new(Pace::NEW);
     static TABLE_CURSOR: AtomicUsize = AtomicUsize::new(0);
     static PLACED_CURSOR: AtomicUsize = AtomicUsize::new(0);
     let frame = crate::frame::current();
-    let last = SWEPT.load(Relaxed);
-    if frame < last + SWEEP_FRAMES || SWEPT.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
-        return;
-    }
+    let placements = if crate::perf_flags::resize_let_go() { crate::regions::pool_placements() } else { 0 };
+    let Some(whole) = PACE.lock().unwrap_or_else(|e| e.into_inner()).due(frame, placements) else { return };
+    let parts = if whole { 1 } else { SWEEP_PARTS };
     let now = frame + 1;
+    let idle_for = idle_frames(crate::perf_flags::stage_touch_seldom());
     let mut retired: Vec<Ended> = Vec::new();
     for (table, ranged, let_go, cursor) in [
         (&TABLE, &RANGED, N::LetGo, &TABLE_CURSOR),
         (&PLACED_TABLE, &RANGED_ENTRIES, N::LetGoPlaced, &PLACED_CURSOR),
     ] {
-        sweep_table_incremental(table, ranged, let_go, cursor, now, &mut retired);
+        sweep_table_incremental(table, ranged, let_go, cursor, parts, now, &mut retired);
+    }
+    if whole && !retired.is_empty() {
+        tracing::info!(
+            views = retired.len(),
+            frame,
+            "staged views: let go in one look at the whole tables, the title having placed its alias pool anew \
+             (LEONIDA_RESIZE_LET_GO)"
+        );
     }
     for shared in &SHARED {
         // (Retired and let go after the locks, batched with table sweeps.)
@@ -2393,7 +2585,7 @@ pub(crate) fn sweep() {
         if let Some(shared) = shared.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             let idle: Vec<u64> = shared
                 .iter()
-                .filter(|(_, view)| view.used.load(Relaxed) + IDLE_FRAMES < now)
+                .filter(|(_, view)| view.used.load(Relaxed) + idle_for < now)
                 .map(|(key, _)| *key)
                 .collect();
             gone.extend(idle.iter().filter_map(|key| shared.remove(key)));
@@ -2417,6 +2609,25 @@ pub(crate) fn sweep() {
             heap.free.lock().unwrap_or_else(|e| e.into_inner()).append(slots);
         }
     });
+}
+
+/// [`sweep`]'s look at the whole tables now, and what it finds given back here,
+/// not on another thread: at the title's frame reset, with the card idle, before
+/// the next size's surfaces are made (`crate::roomfirst`). How many views; those a
+/// live list may still name wait for it as ever.
+pub(crate) fn sweep_now() -> usize {
+    if !crate::perf_flags::resize_let_go() {
+        return 0;
+    }
+    let now = crate::frame::current() + 1;
+    let mut retired: Vec<Ended> = Vec::new();
+    for (table, ranged, let_go) in [(&TABLE, &RANGED, N::LetGo), (&PLACED_TABLE, &RANGED_ENTRIES, N::LetGoPlaced)] {
+        sweep_table_incremental(table, ranged, let_go, &AtomicUsize::new(0), 1, now, &mut retired);
+    }
+    let views = retired.len();
+    let ready = ORDER.lock().unwrap_or_else(|e| e.into_inner()).retire_batch(retired);
+    drop(ready);
+    views
 }
 
 /// Threads that make views of per-frame memory no more: their sets end.
@@ -2691,7 +2902,7 @@ pub(crate) fn line(frames: f64) {
     for page in PLACED_TABLE.0.iter().filter_map(OnceLock::get) {
         kept_named += page.iter().filter(|e| e.key.load(Relaxed) != 0).count();
     }
-    let named = NAMED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |n| n.by_record.len());
+    let named = NAMED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |n| n.next as usize - n.free.len());
     tracing::debug!(
         "  entries of views of placed memory whose end is told (placed textures, mip handles, pieces of streamed \
          buffers) per frame: {:.1} given at a view's write and {:.1} writes of a record that had one ({:.1} of both \
@@ -2757,7 +2968,7 @@ pub(crate) fn line(frames: f64) {
          kept views of table entries, {:.1} kept by address and {:.1} views of per-frame memory), {:.1} staged views \
          they cleared at the event and {:.1} kept by address they met at the event, {:.1} met by one while made, {:.1} \
          kept by address found met at a use; let go {:.1} \
-         kept views of table entries and {:.1} kept by address (idle {IDLE_FRAMES} frames, or cleared); now {kept} kept \
+         kept views of table entries and {:.1} kept by address (idle {} frames, or cleared); now {kept} kept \
          views of table entries ({ranged} with a range), {placed} kept by address ({ranged_placed} with a range), {taken} of \
          {slots} staging slots handed out ({back} given back)",
         per(N::Made + 0) + per(N::Made + 1) + per(N::Made + 2) + per(N::Made + 3) + per(N::Nulls.into()),
@@ -2789,6 +3000,7 @@ pub(crate) fn line(frames: f64) {
         per(N::Stale.into()),
         per(N::LetGo.into()),
         per(N::LetGoPlaced.into()),
+        idle_frames(crate::perf_flags::stage_touch_seldom()),
     );
     let [alive, _, given_back, given] = SETS.each_ref().map(|n| n.load(Relaxed));
     let held: usize = {
@@ -2998,6 +3210,80 @@ mod tests {
         assert_eq!(shown(), [None; 2], "free kept and per-frame slots still show a resource");
     }
 
+    /// The views of a mip handle are given an entry each, once, whatever their
+    /// number, and all end with the handle; those of another handle and of
+    /// title memory stand.
+    #[test]
+    fn a_handles_views_are_named_once_until_it_is_let_go() {
+        let handle = crate::mips::HANDLE | 0x0BAD_0021;
+        let (other, memory) = (handle + 1, 0x7FF1_2345_6000u64);
+        let key = |n: u64| 0x5EED_0000_0000_0000 | n;
+        let all = || (0..4).map(|n| named(key(n), handle).expect("room")).collect::<Vec<_>>();
+        let first = all();
+        let beside = [(key(10), other), (key(20), memory)].map(|(key, place)| (key, place, named(key, place)));
+        assert_eq!(all(), first, "found again");
+        assert_eq!(first.iter().map(|e| e.0).collect::<BTreeSet<_>>().len(), 4, "an entry each");
+        left(handle, handle + 1);
+        for &(i, generation) in &first {
+            assert!(PLACED_TABLE.made(i).unwrap().generation.load(Acquire) > generation, "ended");
+        }
+        for (key, place, entry) in beside {
+            assert_eq!(named(key, place), entry, "stands");
+        }
+        assert!(!first.contains(&named(key(0), handle).unwrap()), "given out anew");
+        [handle, other, memory].into_iter().for_each(|place| left(place, place + 1));
+    }
+
+    /// A change meets the ranges a look at every one of them finds, of memory
+    /// and of mip handles; one told of a handle asks the handles' class alone,
+    /// or all of them once a handle's range was of another.
+    #[test]
+    fn a_change_meets_what_a_look_at_every_range_finds() {
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 11) % n
+        };
+        let handle = |n: u64| crate::mips::HANDLE | 7 << 24 | n;
+        for odd in [false, true] {
+            let mut ranged = Ranged::<u32, u32>::default();
+            let mut all: HashMap<u32, (u64, u64)> = HashMap::new();
+            for id in 0..4000 {
+                let (from, len) = match next(3) {
+                    0 => (0x1_0000_0000 + (next(1 << 20) << 8), 1 << next(20)),
+                    1 => (0x1_0000_0000 + (next(1 << 20) << 8), 1),
+                    _ => (handle(next(500)), if odd && next(50) == 0 { 1 + next(8) } else { 1 }),
+                };
+                ranged.insert(id, id, from, from + len);
+                all.insert(id, (from, from + len));
+                if next(4) == 0 {
+                    let gone = next(u64::from(id) + 1) as u32;
+                    assert_eq!(ranged.remove(gone).is_some(), all.remove(&gone).is_some());
+                }
+            }
+            assert_eq!(ranged.odd_handle, odd);
+            for _ in 0..4000 {
+                let (from, len) = match next(2) {
+                    0 => (0x1_0000_0000 + next(1 << 28), 1 << next(16)),
+                    _ => (handle(next(500)), 1),
+                };
+                let mut met = Vec::new();
+                let (_, searched) = ranged.meeting(from, from + len, |id, &with| {
+                    assert_eq!(id, with);
+                    met.push(id);
+                });
+                met.sort_unstable();
+                let mut looked: Vec<u32> =
+                    all.iter().filter(|(_, r)| r.0 < from + len && from < r.1).map(|(&id, _)| id).collect();
+                looked.sort_unstable();
+                assert_eq!(met, looked);
+                assert!(odd || !crate::mips::is_handle(from) || searched <= 1);
+            }
+        }
+    }
+
     /// What a change for a mip handle is to the kept answers for memory:
     /// nothing, and a change of memory beside it is told as ever.
     #[test]
@@ -3101,7 +3387,7 @@ mod tests {
 
         // Empty table returns 0 and leaves cursor unchanged.
         let mut retired = Vec::new();
-        assert_eq!(sweep_table_incremental(&table, &ranged, N::LetGo, &cursor, 100, &mut retired), 0);
+        assert_eq!(sweep_table_incremental(&table, &ranged, N::LetGo, &cursor, SWEEP_PARTS, 100, &mut retired), 0);
         assert!(retired.is_empty());
 
         // Sparse non-contiguous pages including the last page (`PAGES - 1`):
@@ -3117,7 +3403,7 @@ mod tests {
         let expected_batches = [[0, 3], [7, 15], [31, 64], [512, PAGES - 1]];
         for (step, expected) in expected_batches.iter().enumerate() {
             retired.clear();
-            let swept = sweep_table_incremental(&table, &ranged, N::LetGo, &cursor, 100, &mut retired);
+            let swept = sweep_table_incremental(&table, &ranged, N::LetGo, &cursor, SWEEP_PARTS, 100, &mut retired);
             assert_eq!(swept, 2, "step {step} swept wrong page count");
             assert_eq!(retired.len(), 2, "step {step} retired wrong entries");
             for &p in expected {
@@ -3133,9 +3419,70 @@ mod tests {
         put_entry(&table, &ranged, 0, 10, 2, None);
         put_entry(&table, &ranged, (3 * PAGE) as u32, 10, 2, None);
         retired.clear();
-        assert_eq!(sweep_table_incremental(&table, &ranged, N::LetGo, &cursor, 100, &mut retired), 2);
+        assert_eq!(sweep_table_incremental(&table, &ranged, N::LetGo, &cursor, SWEEP_PARTS, 100, &mut retired), 2);
         assert_eq!(retired.len(), 2);
         assert_eq!(cursor.load(Relaxed), 4);
+    }
+
+    /// The frames of `frames` in which a sweep is due, with whether it looks at the whole tables; the alias pool
+    /// placed anew at the frames of `resets`, after that frame's first submission.
+    fn sweeps(frames: std::ops::Range<u64>, resets: &[u64], on: bool) -> Vec<(u64, bool)> {
+        let mut pace = Pace::NEW;
+        let mut placed = 1;
+        let mut out = Vec::new();
+        for frame in frames {
+            for submission in 0..3 {
+                if submission == 1 && resets.contains(&frame) {
+                    placed += 1;
+                }
+                out.extend(pace.due(frame, if on { placed } else { 0 }).map(|whole| (frame, whole)));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_new_placement_is_swept_whole_at_every_frame_for_a_while() {
+        // In play, and at the start's own placement: a part every fourth frame.
+        assert_eq!(sweeps(100..110, &[], true), [(100, false), (104, false), (108, false)]);
+        // At the next submission after the reset, whatever was swept in that frame, then once a frame.
+        let after = sweeps(100..100 + RESET_FRAMES + 4, &[100], true);
+        assert_eq!(after[..3], [(100, false), (100, true), (101, true)]);
+        assert_eq!(after.iter().filter(|s| s.1).count() as u64, RESET_FRAMES);
+        assert_eq!(after.last(), Some(&(100 + RESET_FRAMES + 3, false)));
+        // Another reset within the while starts it again.
+        let twice = sweeps(100..130, &[100, 102], true);
+        assert_eq!(twice.iter().filter(|s| s.1).map(|s| s.0).max(), Some(102 + RESET_FRAMES - 1));
+        // Switched off: as in play.
+        assert_eq!(sweeps(100..110, &[100, 102], false), sweeps(100..110, &[], true));
+    }
+
+    #[test]
+    fn a_whole_sweep_ends_every_released_view_and_leaves_what_is_in_use() {
+        let table = Table([const { OnceLock::new() }; PAGES]);
+        let ranged = Mutex::new(None);
+        let cursor = AtomicUsize::new(5);
+        let pages = [0, 3, 7, 15, 31, 64, 512, PAGES - 1];
+        for &p in &pages {
+            init_page(&table, p);
+            // One the title released this frame ([`forgot`]) and one a list used this frame.
+            for i in 0..2 {
+                put_entry(&table, &ranged, (p * PAGE + i) as u32, 100, 1, None);
+            }
+            table.made((p * PAGE) as u32).unwrap().key.store(0, Release);
+        }
+        let mut retired = Vec::new();
+        assert_eq!(sweep_table_incremental(&table, &ranged, N::LetGo, &cursor, 1, 101, &mut retired), pages.len());
+        assert_eq!(retired.len(), pages.len());
+        for &p in &pages {
+            assert!(table.made((p * PAGE) as u32).unwrap().kept.lock().unwrap().is_none(), "page {p} not swept");
+            assert!(table.made((p * PAGE + 1) as u32).unwrap().kept.lock().unwrap().is_some(), "page {p}: in use");
+        }
+        // They wait for the lists live at the sweep all the same.
+        let mut order = Order { serial: 5, live: BTreeSet::from([5]), ended: VecDeque::new() };
+        assert!(order.retire_batch(retired).is_empty());
+        order.live.remove(&5);
+        assert_eq!(order.ready().len(), pages.len());
     }
 
     #[test]
@@ -3157,8 +3504,8 @@ mod tests {
         // do NOT attempt to acquire `ranged.lock()`.
         let _ranged_guard = ranged_a.lock().unwrap();
         let mut retired = Vec::new();
-        assert_eq!(sweep_table_incremental(&table_a, &ranged_a, N::LetGo, &cursor_a, 100, &mut retired), 1);
-        assert_eq!(sweep_table_incremental(&table_b, &ranged_b, N::LetGoPlaced, &cursor_b, 100, &mut retired), 1);
+        assert_eq!(sweep_table_incremental(&table_a, &ranged_a, N::LetGo, &cursor_a, SWEEP_PARTS, 100, &mut retired), 1);
+        assert_eq!(sweep_table_incremental(&table_b, &ranged_b, N::LetGoPlaced, &cursor_b, SWEEP_PARTS, 100, &mut retired), 1);
         drop(_ranged_guard);
 
         assert_eq!(retired.len(), 40);
@@ -3177,6 +3524,101 @@ mod tests {
         let ready = order.ready();
         assert_eq!(ready.len(), 40);
         assert!(ready.len() >= REAPED_FROM);
+    }
+
+    /// Uses written seldom let no view go sooner than uses written each
+    /// frame, whatever frames it is used in, and at most
+    /// [`TOUCH_FRAMES`] - 1 frames later.
+    #[test]
+    fn a_view_whose_uses_are_written_seldom_goes_no_sooner() {
+        let mut random = 0x9e37_79b9_7f4a_7c15u64;
+        for round in 0..4000u64 {
+            let (each, seldom) = (AtomicU64::new(0), AtomicU64::new(0));
+            let mut gone = [None, None];
+            for now in 1000..1040u64 {
+                // The sweep looks before the frame's lists or after them.
+                let sweep = |gone: &mut [Option<u64>; 2]| {
+                    for (gone, (used, idle)) in gone.iter_mut().zip([(&each, idle_frames(false)), (&seldom, idle_frames(true))]) {
+                        let used = used.load(Relaxed);
+                        if used != 0 && used + idle < now {
+                            gone.get_or_insert(now);
+                        }
+                    }
+                };
+                if round % 2 == 0 {
+                    sweep(&mut gone);
+                }
+                random ^= random << 13;
+                random ^= random >> 7;
+                random ^= random << 17;
+                // (Used in one frame of 1 to 8, until frame 1025.)
+                if gone == [None, None] && now < 1025 && random % (1 + round % 8) == 0 {
+                    touch_every(&each, now, 1);
+                    touch_every(&seldom, now, TOUCH_FRAMES);
+                    assert!(now - seldom.load(Relaxed) < TOUCH_FRAMES);
+                }
+                if round % 2 == 1 {
+                    sweep(&mut gone);
+                }
+                if gone[1].is_some() {
+                    assert!(gone[0].is_some(), "let go at {now}, still kept with its uses written each frame");
+                }
+            }
+            let used = each.load(Relaxed);
+            if used != 0 {
+                let [each, seldom] = gone.map(|g| g.expect("let go in the end"));
+                assert!(each <= seldom && seldom < each + TOUCH_FRAMES, "{each} {seldom}, last used {used}");
+            }
+        }
+    }
+
+    /// What a recording thread pays to find a view others name too: 6,000 of
+    /// 80,000 views, all of them named by every thread in every frame.
+    /// `cargo test --release -p leonida-gpu --lib bench_a_view_every_thread_names -- --ignored --nocapture`
+    #[test]
+    #[ignore = "micro-bench; run alone"]
+    fn bench_a_view_every_thread_names() {
+        const VIEWS: u32 = 80_000;
+        const NAMED: usize = 6_000;
+        const FRAMES: u64 = 200;
+        make_pages(VIEWS);
+        let named: Vec<u32> = (0..NAMED as u32).map(|n| n.wrapping_mul(0x9e37_79b1) % VIEWS).collect();
+        for threads in [1usize, 4, 8] {
+            let mut best = [f64::MAX; 2];
+            for _ in 0..6 {
+                for (best, every) in best.iter_mut().zip([1, TOUCH_FRAMES]) {
+                    let frame = std::sync::Barrier::new(threads);
+                    let took: u64 = std::thread::scope(|s| {
+                        let all: Vec<_> = (0..threads)
+                            .map(|t| {
+                                let (frame, named) = (&frame, &named);
+                                s.spawn(move || {
+                                    let (mut took, mut found) = (0u64, 0u64);
+                                    for now in 1..=FRAMES {
+                                        frame.wait();
+                                        let began = std::time::Instant::now();
+                                        for n in 0..NAMED {
+                                            // (Each from a place of its own.)
+                                            let i = named[(n + t * NAMED / threads) % NAMED];
+                                            let e = entry(i).expect("its page is made");
+                                            found += e.key.load(Acquire) + e.view.load(Acquire) as u64;
+                                            touch_every(&e.used, now, every);
+                                        }
+                                        took += began.elapsed().as_nanos() as u64;
+                                    }
+                                    std::hint::black_box(found);
+                                    took
+                                })
+                            })
+                            .collect();
+                        all.into_iter().map(|t| t.join().unwrap()).sum()
+                    });
+                    named.iter().for_each(|&i| entry(i).unwrap().used.store(0, Relaxed));
+                    *best = best.min(took as f64 / (threads as u64 * FRAMES * NAMED as u64) as f64);
+                }
+            }
+            println!("a view found that {threads} threads name in a frame: {:.1} -> {:.1} ns", best[0], best[1]);
+        }
     }
 
     #[test]
@@ -3280,7 +3722,8 @@ mod tests {
             }
             let t0 = Instant::now();
             retired.clear();
-            let swept_pages = sweep_table_incremental(&new_table, &new_ranged, N::LetGo, &cursor, 100, &mut retired);
+            let swept_pages =
+                sweep_table_incremental(&new_table, &new_ranged, N::LetGo, &cursor, SWEEP_PARTS, 100, &mut retired);
             let retired_n = retired.len();
             if !retired.is_empty() {
                 let ready = new_order.lock().unwrap().retire_batch(retired.drain(..));

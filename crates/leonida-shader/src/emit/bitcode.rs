@@ -100,6 +100,9 @@ pub(crate) enum Bin {
 }
 
 /// `atomicrmw` operations.
+// amd-only: begin
+#[derive(Hash)]
+// amd-only: end
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Rmw {
     Xchg = 0,
@@ -114,6 +117,9 @@ pub(crate) enum Rmw {
     UMin = 10,
 }
 
+// amd-only: begin
+#[derive(Hash)]
+// amd-only: end
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Cast {
     Trunc = 0,
@@ -172,6 +178,9 @@ pub(crate) mod fmf {
     /// `AllowReciprocal` (`arcp`): permits lowering `1.0 / x` to hardware `rcp(x)`
     /// without assuming inputs are non-NaN/non-Inf or ignoring signed zeros.
     pub const ARCP: u8 = 1 << 4;
+    /// `fast`: every flag. The operation may be reordered and fused with others, its operands and
+    /// result supposed finite, the sign of a zero not kept (`opt/fast_math.rs`).
+    pub const FAST: u8 = 0x1F;
 }
 
 /// LLVM 3.7 `OverflowingBinaryOperatorOptionalFlags` for integer `Op::Bin` (`FUNC_CODE_INST_BINOP`).
@@ -180,6 +189,9 @@ pub(crate) mod bin_flags {
     pub const OBO_NSW: u8 = 1 << 1;
 }
 
+// amd-only: begin
+#[derive(PartialEq, Eq, Hash)]
+// amd-only: end
 #[derive(Debug, Clone)]
 enum Op {
     Bin(Bin, V, V, u8),
@@ -274,6 +286,17 @@ pub(crate) struct Module {
     /// `Bin::Add` instruction ids emitted by `v_mad_legacy_f32`/`v_mac_legacy_f32` eligible
     /// for post-guard `FMad` fusion in `Module::fuse_fmad_candidates`.
     fmad_candidates: Vec<u32>,
+    /// The rules of `opt/fast_math.rs` run on this module (`LEONIDA_FAST_MATH=full`).
+    pub(crate) fast_math: bool,
+    /// Instructions of the translation's own, by number, that keep their arithmetic as written
+    /// ([`Module::keep_exact_from`]).
+    exact_code: Vec<std::ops::Range<u32>>,
+    /// Output signature rows two passes compare bit for bit ([`Module::set_strict_outputs`]).
+    strict_outputs: Vec<u32>,
+    /// Selects of legacy products exact for a class test alone ([`Module::note_class_product`]).
+    class_products: Vec<u32>,
+    /// The bits the program's float class tests ask ([`Module::note_class_input`]).
+    class_inputs: Vec<V>,
     /// Synthetic `LOOP_LIMIT` compare instruction ids eligible for `Module::strip_bounded_loop_guards`.
     loop_limit_guards: Vec<u32>,
     /// Set only for an all-lane, exact count plan with real count operands.
@@ -286,6 +309,13 @@ pub(crate) struct Module {
     /// Pixel blocks where the lowerer proved the quad executes together.
     whole_quad: crate::det::HashSet<usize>,
     uniform_solutions: uniform_analysis::UniformityCache,
+    // amd-only: begin
+    /// The values of a compute program are placed once (`opt/shared_values.rs`).
+    pub(crate) place_shared: bool,
+    /// Boolean logic between lane conditions is not shared between blocks
+    /// ([`crate::emit::amd::LOCAL_LANE_MASKS`]).
+    pub(crate) local_masks: bool,
+    // amd-only: end
 }
 
 /// What a float value's instructions prove of it ([`Module::float_sign`]).

@@ -1,12 +1,9 @@
-//! Leonida: the launcher's look for the renderer's own overlays, the F3
-//! stats panel and the F1 settings menu (`leonida-gpu`, `host/hud.rs` and
-//! `host/menu.rs`): its colours, rounded boxes, the violet-to-pink bar and
-//! text in Segoe UI from the system's fonts ([`crate::gdi`]; the dot font
-//! where there are none), painted on the CPU into premultiplied RGBA that
-//! the GPU side lays over the picture as it does the trainer menu.
-//!
-//! `LEONIDA_PANEL_STYLE=classic` keeps the old white-on-black dot-letter
-//! panel and menu (read by `leonida-gpu`'s `host/hud.rs`).
+//! Leonida: what the overlays are painted with, on the CPU, into premultiplied
+//! RGBA that the GPU side lays over the picture: rounded boxes, lines and
+//! text ([`Type`]: the letters by face and size), for the F1 menu
+//! ([`crate::settings`]), what F3 shows ([`crate::hud`]) and the trainer
+//! menu (F4, [`crate::paint`]), all in the colours of
+//! [`crate::settings::ink`].
 
 use std::collections::HashMap;
 
@@ -14,37 +11,6 @@ use crate::font::{Atlas, Face, FontSource, Glyph};
 
 /// Straight RGBA.
 pub type Rgba = [u8; 4];
-
-/// The launcher's colours.
-pub mod colour {
-    use super::Rgba;
-    /// The panel's and the menu's ground, at about 92 % opacity.
-    pub const GROUND: Rgba = [0x15, 0x12, 0x2b, 235];
-    pub const RAIL: Rgba = [0x10, 0x0d, 0x22, 255];
-    pub const SURFACE: Rgba = [0x1f, 0x1a, 0x3d, 255];
-    pub const SURFACE_2: Rgba = [0x26, 0x20, 0x49, 255];
-    pub const HAIRLINE: Rgba = [0x35, 0x2d, 0x63, 255];
-    pub const TEXT: Rgba = [0xec, 0xe9, 0xff, 255];
-    pub const MUTED: Rgba = [0xa5, 0x9f, 0xcf, 255];
-    pub const VIOLET: Rgba = [0x8b, 0x5c, 0xf6, 255];
-    pub const PRIMARY: Rgba = [0x7c, 0x3a, 0xed, 255];
-    /// Only for the DLSS value, and the bar's end.
-    pub const PINK: Rgba = [0xec, 0x48, 0x99, 255];
-    pub const OK: Rgba = [0x34, 0xd3, 0x99, 255];
-    pub const WARN: Rgba = [0xfb, 0xbf, 0x24, 255];
-    pub const BAD: Rgba = [0xf8, 0x71, 0x71, 255];
-    /// A grey line of the history graphs.
-    pub const GRAPH: Rgba = [0x8f, 0x89, 0xb8, 255];
-    /// Keycaps: top and bottom of their face, and their edge.
-    pub const KEY_TOP: Rgba = [0x2e, 0x27, 0x57, 255];
-    pub const KEY_BOTTOM: Rgba = [0x24, 0x1e, 0x48, 255];
-    pub const KEY_EDGE: Rgba = [0x4a, 0x3f, 0x86, 255];
-
-    /// `c` with alpha `a`.
-    pub const fn with_alpha(c: Rgba, a: u8) -> Rgba {
-        [c[0], c[1], c[2], a]
-    }
-}
 
 /// Straight `a` to `b` by `t` (0 to 1).
 pub fn mix(a: Rgba, b: Rgba, t: f32) -> Rgba {
@@ -313,16 +279,6 @@ impl Canvas {
         }
     }
 
-    /// The launcher's signature: a bar from violet to pink across `b`, cut
-    /// to the corners of a box `outer` with radius `r` it lies in.
-    pub fn signature(&mut self, outer: Rect, r: f32, height: f32) {
-        let (x0, w) = (outer.x0, outer.w().max(1.0));
-        let rows = (outer.y0, outer.y0 + height.max(1.0));
-        self.shape(outer, r, rows, |x| {
-            mix(colour::VIOLET, colour::PINK, (x as f32 + 0.5 - x0) / w)
-        });
-    }
-
     /// A line through `points`, `width` pixels wide.
     pub fn polyline(&mut self, points: &[(f32, f32)], width: f32, colour: Rgba) {
         let half = width / 2.0;
@@ -399,17 +355,6 @@ impl Canvas {
         self.text(atlas, x, y, text, colour);
         x
     }
-
-    /// Runs of text of their own colours, ending at `right`; where they start.
-    pub fn runs_right(&mut self, atlas: &Atlas, right: f32, y: f32, runs: &[(&str, Rgba)]) -> f32 {
-        let width: i32 = runs.iter().map(|(t, _)| atlas.measure(t)).sum();
-        let mut x = right - width as f32;
-        let start = x;
-        for (t, c) in runs {
-            x = self.text(atlas, x, y, t, *c);
-        }
-        start
-    }
 }
 
 /// The baseline that centres `atlas`'s capitals and figures in a band from
@@ -448,7 +393,8 @@ pub fn wrap_at_most(atlas: &Atlas, text: &str, width: f32, n: usize) -> Vec<Stri
     lines
 }
 
-/// Leonida: `word` as it is when it fits `width`, else in pieces that do (one character at least each).
+/// Leonida: `word` as it is when it fits `width`, else in pieces that do (one character at least each), a name in Latin
+/// letters inside a Chinese text kept whole where it can be.
 fn pieces(atlas: &Atlas, word: &str, width: f32) -> Vec<String> {
     if atlas.measure(word) as f32 <= width {
         return vec![word.to_owned()];
@@ -459,7 +405,11 @@ fn pieces(atlas: &Atlas, word: &str, width: f32) -> Vec<String> {
         piece.push(ch);
         if atlas.measure(&piece) as f32 > width && piece.chars().count() > 1 {
             piece.pop();
-            out.push(std::mem::replace(&mut piece, ch.to_string()));
+            let name = |c: char| c.is_ascii_alphanumeric();
+            let before = if name(ch) { piece.trim_end_matches(name).len() } else { 0 };
+            let mut next = piece.split_off(if before > 0 { before } else { piece.len() });
+            next.push(ch);
+            out.push(std::mem::replace(&mut piece, next));
         }
     }
     if !piece.is_empty() {
@@ -473,9 +423,23 @@ pub fn wrap(atlas: &Atlas, text: &str, width: f32) -> Vec<String> {
     let mut lines = Vec::new();
     let mut line = String::new();
     // Leonida: a word wider than the line (Chinese has no spaces) is broken between its characters.
-    let words = text
-        .split_whitespace()
-        .flat_map(|word| pieces(atlas, word, width));
+    // (Not at a no-break space: French sets one inside its quotes and before a colon.)
+    let mut words: Vec<String> = Vec::new();
+    for word in text.split(|c: char| c.is_whitespace() && !matches!(c, '\u{a0}' | '\u{202f}')) {
+        match words.last_mut() {
+            _ if word.is_empty() => {}
+            // (Nor before a sign that French sets apart from the word it follows, or after the quote it opens.)
+            Some(last)
+                if last.ends_with('\u{ab}')
+                    || word.chars().all(|c| matches!(c, ';' | ':' | '!' | '?' | '\u{bb}' | '.' | ',')) =>
+            {
+                last.push(' ');
+                last.push_str(word);
+            }
+            _ => words.push(word.to_owned()),
+        }
+    }
+    let words = words.iter().flat_map(|word| pieces(atlas, word, width));
     for word in words {
         let candidate = if line.is_empty() {
             word.to_owned()
@@ -497,6 +461,20 @@ pub fn wrap(atlas: &Atlas, text: &str, width: f32) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::settings::ink;
+
+    #[test]
+    fn a_line_does_not_end_at_a_no_break_space() {
+        let mut fonts = Type::new(Box::new(crate::font::Dots));
+        let [atlas] = fonts.atlases([(Face::Body, 12)]);
+        let width = atlas.measure("use \u{ab} Not") as f32;
+        assert_eq!(wrap(atlas, "use \u{ab} Not", width), ["use \u{ab} Not"]);
+        assert_eq!(wrap(atlas, "use  \u{ab}\u{a0}Nothing", width), ["use", "\u{ab}\u{a0}Nothing"]);
+        assert_eq!(wrap(atlas, "a pied ; Space", atlas.measure("a pied") as f32), ["a", "pied ;", "Space"]);
+        assert_eq!(wrap(atlas, "; a", width), ["; a"]);
+        let width = atlas.measure("use \u{ab} Not") as f32;
+        assert_eq!(wrap(atlas, "use \u{ab} Not \u{bb}.", width), ["use", "\u{ab} Not \u{bb}."]);
+    }
 
     #[test]
     fn a_word_wider_than_the_line_is_broken_between_its_characters() {
@@ -514,6 +492,8 @@ mod tests {
             "nothing lost"
         );
         assert!(lines.len() > 3);
+        // A Latin name in it is not cut in two.
+        assert_eq!(wrap(&atlas, "空格空格空Shift键", width), ["空格空格空", "Shift键"]);
         // A word that fits stays whole.
         assert_eq!(wrap(&atlas, "a bb ccc", width), ["a bb ccc"]);
     }
@@ -590,12 +570,12 @@ mod tests {
     #[test]
     fn rounded_corners_leave_the_corner_out_and_fill_the_middle() {
         let mut c = Canvas::new(40, 30);
-        c.round_rect(Rect::new(0.0, 0.0, 40.0, 30.0), 10.0, colour::SURFACE);
+        c.round_rect(Rect::new(0.0, 0.0, 40.0, 30.0), 10.0, ink::CREAM);
         assert_eq!(c.at(0, 0)[3], 0, "the corner is outside");
-        assert_eq!(c.at(20, 15), colour::SURFACE, "the middle is filled");
+        assert_eq!(c.at(20, 15), ink::CREAM, "the middle is filled");
         assert_eq!(
             c.at(20, 0),
-            colour::SURFACE,
+            ink::CREAM,
             "the top edge's middle is filled"
         );
         let edge = c.at(3, 2)[3];
@@ -605,28 +585,18 @@ mod tests {
     #[test]
     fn an_outline_leaves_the_inside_alone() {
         let mut c = Canvas::new(40, 30);
-        c.outline(Rect::new(0.0, 0.0, 40.0, 30.0), 6.0, 1.0, colour::HAIRLINE);
-        assert_eq!(c.at(20, 0), colour::HAIRLINE);
+        c.outline(Rect::new(0.0, 0.0, 40.0, 30.0), 6.0, 1.0, ink::PINK);
+        assert_eq!(c.at(20, 0), ink::PINK);
         assert_eq!(c.at(20, 15)[3], 0);
-        assert_eq!(c.at(39, 15), colour::HAIRLINE);
-    }
-
-    #[test]
-    fn the_signature_bar_runs_from_violet_to_pink() {
-        let mut c = Canvas::new(100, 10);
-        c.signature(Rect::new(0.0, 0.0, 100.0, 10.0), 0.0, 3.0);
-        let (left, right) = (c.at(0, 1), c.at(99, 1));
-        assert!(left[2] > left[0], "violet: more blue than red");
-        assert!(right[0] > right[2], "pink: more red than blue");
-        assert_eq!(c.at(50, 5)[3], 0, "three rows only");
+        assert_eq!(c.at(39, 15), ink::PINK);
     }
 
     #[test]
     fn premultiplied_blending_keeps_alpha_and_colour_together() {
         let mut c = Canvas::new(1, 1);
-        c.blend(0, 0, colour::GROUND, 255);
+        c.blend(0, 0, ink::GROUND, 255);
         let p = c.at(0, 0);
-        assert_eq!(p[3], 235);
+        assert_eq!(p[3], ink::GROUND[3]);
         assert!(
             p.iter().take(3).all(|&v| v <= p[3]),
             "premultiplied: no channel above alpha"

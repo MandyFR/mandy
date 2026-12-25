@@ -25,12 +25,15 @@ pub const BACK: u32 = 0x20;
 pub const PREV_PAGE: u32 = 0x40;
 pub const NEXT_PAGE: u32 = 0x80;
 pub const TOGGLE: u32 = 0x100;
-/// Not the menu's: F7 switches the `first_person` option, menu open or not.
+/// Not the menu's: F7 (or the player's key, `mouse::first_person_key`) switches the `first_person` option, menu open or
+/// not.
 pub const FIRST_PERSON: u32 = 0x200;
 /// The row picked back to its default (X on a pad, Space).
 pub const RESET: u32 = 0x400;
 /// Every option of the tab back to its default, asked first (Y on a pad, F).
 pub const RESET_ALL: u32 = 0x800;
+/// Held: the picture without the colours' settings, to compare (LT on a pad, C).
+pub const COMPARE: u32 = 0x1000;
 
 /// Whether the last press came from a pad (the menu shows its buttons).
 pub fn from_pad(pad: bool) {
@@ -40,6 +43,8 @@ pub fn from_pad(pad: bool) {
 }
 
 const DIRECTIONS: u32 = UP | DOWN | LEFT | RIGHT;
+/// How often the card "Right now" takes fresh numbers while the menu is open.
+const LIVE_EVERY: Duration = Duration::from_millis(500);
 /// A direction held repeats after this, then this often.
 const REPEAT_AFTER: Duration = Duration::from_millis(350);
 const REPEAT_EVERY: Duration = Duration::from_millis(90);
@@ -99,6 +104,8 @@ pub(super) struct Rebind {
 #[derive(Default)]
 pub(super) struct Menu {
     open: bool,
+    /// When the card "Right now" is painted again with fresh numbers, while the menu is open.
+    live_due: Option<Instant>,
     /// While waiting for the key to bind.
     pub(super) rebind: Option<Rebind>,
     /// Ignore the menu's keys until what opened it (or bound a key) is let go.
@@ -116,14 +123,18 @@ pub(super) struct Menu {
     /// The direction repeating and when it repeats next.
     repeat: Option<(u32, Instant)>,
     /// Closed, and the title ignores everything held at close until released (bounded by `SWALLOW_MAX`).
-    swallow: Option<Swallow>,
+    pub(super) swallow: Option<Swallow>,
     /// A line for the next panel (a confirmation or refused change).
     pub(super) note: Option<String>,
     /// The menu's own file (style, console, see-through and the start
     /// options), as key and value; `None` until read.
     values: Option<std::collections::BTreeMap<String, String>>,
+    /// The file could not be written last: `values` has what it lacks.
+    unwritten: bool,
     /// Where the cursor is.
     pub(super) look: super::look::Place,
+    /// NVIDIA's shader heap, which Windows asks the player about.
+    pub(super) heap: super::extra::HeapAsk,
     /// Clicks and wheel turns the window took for the cards, made at the
     /// next poll (where the keys act).
     mouse: Vec<(MouseAct, super::cards::Pointed)>,
@@ -145,16 +156,22 @@ pub(super) fn value(s: &State, key: &str) -> Option<String> {
     }
 }
 
-/// A value of the menu's own file set (`None`: taken out) and the file written.
+/// A value of the menu's own file set (`None`: taken out) and the file written. The file is read first: the launcher
+/// changes values of it too, with the game open or not, and what was read at the start would take them back.
 pub(super) fn set_value(s: &mut State, key: &str, to: Option<&str>) {
-    let mut v = values(s);
+    let mut v = if s.menu.unwritten { Default::default() } else { super::menu_values(&s.path) };
+    if v.is_empty() {
+        v = values(s);
+    }
     match to {
         Some(to) => v.insert(key.to_owned(), to.to_owned()),
         None => v.remove(key),
     };
     let text: String = v.iter().map(|(k, x)| format!("{k} = {x}\n")).collect();
     s.menu.values = Some(v);
-    if let Err(e) = save(&super::menu_path(&s.path), &text) {
+    let saved = save(&super::menu_path(&s.path), &text);
+    s.menu.unwritten = saved.is_err();
+    if let Err(e) = saved {
         println!("settings       menu: menu file not written ({e})");
     }
 }
@@ -188,6 +205,45 @@ pub(super) fn set_see(s: &mut State, to: u8) {
     set_value(s, "see", Some(&to.to_string()));
 }
 
+/// The menu's sizes, in percent of the size it had so far (`leonida_menu::knobs::MENU_SCALE`, which the trainer
+/// menu and the Lua mods share).
+pub(super) const SIZES: [u8; 7] = [80, 90, 100, 110, 120, 130, 140];
+pub(super) const SIZE_DEFAULT: u8 = 100;
+
+/// A size kept in the menu's file, if it is one of [`SIZES`].
+pub(super) fn size_of_text(text: Option<&str>) -> u8 {
+    text.and_then(|v| v.trim().parse().ok()).filter(|v| SIZES.contains(v)).unwrap_or(SIZE_DEFAULT)
+}
+
+/// The menu's size, in percent.
+pub(super) fn menu_size(s: &State) -> u8 {
+    size_of_text(value(s, "menu_size").as_deref())
+}
+
+/// The menu's size set to `to` percent, at once and in the menu's file.
+pub(super) fn set_menu_size(s: &mut State, to: u8) {
+    set_value(s, "menu_size", (to != SIZE_DEFAULT).then(|| to.to_string()).as_deref());
+    leonida_menu::knobs::MENU_SCALE.set(f32::from(to) / 100.0);
+}
+
+/// How solid the menu's panel is, in percent: the ground under its cards (the text and controls stay solid).
+pub(super) const OPACITIES: [u8; 7] = [70, 75, 80, 85, 90, 95, 100];
+/// The panel's ground so far: 242 of 255.
+pub(super) const OPACITY_DEFAULT: u8 = 95;
+
+/// The panel's opacity, in percent.
+pub(super) fn menu_opacity(s: &State) -> u8 {
+    value(s, "menu_opacity")
+        .and_then(|v| v.trim().parse().ok())
+        .filter(|v| OPACITIES.contains(v))
+        .unwrap_or(OPACITY_DEFAULT)
+}
+
+/// The panel's opacity set to `to` percent and kept in the menu's file.
+pub(super) fn set_menu_opacity(s: &mut State, to: u8) {
+    set_value(s, "menu_opacity", (to != OPACITY_DEFAULT).then(|| to.to_string()).as_deref());
+}
+
 /// The other console for the next start.
 pub(super) fn switch_console(s: &mut State) {
     let to = !series_s(s);
@@ -199,6 +255,8 @@ pub(super) fn switch_console(s: &mut State) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MouseAct {
     Move,
+    /// A move with the left button down.
+    Drag,
     Click,
     /// The wheel turned: notches, up positive.
     Wheel(i32),
@@ -208,8 +266,8 @@ pub enum MouseAct {
 /// 1), while the menu is open: true if the menu took it
 /// (the title is then not to get it). From the window's procedure: a move
 /// only lights what it is over; a click or a wheel turn is made at the next
-/// poll, as a key is (a change can wait on the system, as the heap's
-/// elevation does, and the window must keep answering).
+/// poll, as a key is (a change writes files, and the window must keep
+/// answering).
 pub fn mouse(act: MouseAct, fx: f32, fy: f32) -> bool {
     let mut guard = super::state();
     let Some(s) = guard.as_mut() else {
@@ -218,11 +276,17 @@ pub fn mouse(act: MouseAct, fx: f32, fy: f32) -> bool {
     if !s.menu.open {
         return false;
     }
+    match act {
+        // (Held or not, the slider's value is given at the next poll.)
+        MouseAct::Drag if super::cards::drag(s, fx, fy) => return false,
+        MouseAct::Drag | MouseAct::Wheel(_) => {}
+        MouseAct::Move | MouseAct::Click => s.menu.look.drag = s.menu.look.drag.take().filter(|d| d.to.is_some()),
+    }
     let Some(at) = super::cards::point(fx, fy) else {
         return false;
     };
     match act {
-        MouseAct::Move => {
+        MouseAct::Move | MouseAct::Drag => {
             if super::cards::apply(s, act, &at).1 {
                 show(s);
             }
@@ -242,23 +306,22 @@ pub fn mouse(act: MouseAct, fx: f32, fy: f32) -> bool {
     }
 }
 
-/// The key that opens and closes the menu: F1. Not taken for a binding.
-const MENU_KEYS: [u8; 1] = [0x70];
-
 /// The most clicks and wheel turns kept between two polls.
 const MOUSE_QUEUED_MAX: usize = 8;
 
-/// The clicks and wheel turns taken since the last poll, made.
+/// The clicks and wheel turns taken since the last poll, and the slider the
+/// mouse holds, made.
 fn mouse_queued(s: &mut State) {
     let queued = std::mem::take(&mut s.menu.mouse);
-    if queued.is_empty() || !s.menu.open {
+    if !s.menu.open {
         return;
     }
-    let mut changed = false;
+    let mut changed = super::cards::dragged(s);
     for (act, at) in &queued {
         changed |= super::cards::apply(s, *act, at).1;
     }
-    if changed {
+    // (A click on the way out closed it.)
+    if changed && s.menu.open {
         show(s);
     }
 }
@@ -396,6 +459,27 @@ fn post_close_step(
     (false, expired_while_held)
 }
 
+/// The picture shown without its colours' settings while that is held: the
+/// key on the picture's tab, or Enter, A or the mouse on the row for it.
+fn compare(s: &mut State, held: u32) {
+    let shown = leonida_gpu::color::before_shown();
+    if !s.menu.open {
+        if shown {
+            leonida_gpu::color::show_before(false);
+        }
+        return;
+    }
+    if s.menu.look.comparing && !crate::mapmouse::primary_button_down() {
+        s.menu.look.comparing = false;
+    }
+    let free = s.menu.rebind.is_none() && s.menu.review.is_none() && s.menu.opened_with.is_none();
+    let on = free && (s.menu.look.comparing || super::look::held_to_compare(s, held));
+    if on != shown {
+        leonida_gpu::color::show_before(on);
+        show(s);
+    }
+}
+
 /// The menu's share of a poll of the input: `held` menu actions, `pad_buttons`
 /// (OR of digital button bitmasks across connected pads, excluding analog
 /// stick/trigger drift), and `raw_vks` (currently held keyboard virtual keys).
@@ -409,6 +493,13 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     s.menu.last_pad_buttons = pad_buttons;
     s.menu.last_vks.clear();
     s.menu.last_vks.extend_from_slice(raw_vks);
+    compare(s, held);
+    // The numbers of the card "Right now", fresh about twice a second while the menu shows.
+    if s.menu.open && s.menu.live_due.is_none_or(|due| now >= due) {
+        s.menu.live_due = Some(now + LIVE_EVERY);
+        super::online::follow(s);
+        show(s);
+    }
     // The settings import's file dialog ran on a thread of its own: take its
     // result, and give the title and the menu nothing while it is open.
     if let Some(result) = share::take_picked() {
@@ -474,7 +565,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
                 raw_vks
                     .iter()
                     .copied()
-                    .find(|&vk| !MENU_KEYS.contains(&vk) && !is_modifier(vk) && !is_windows(vk))
+                    .find(|&vk| vk != mouse::menu_key() && !is_modifier(vk) && !is_windows(vk))
             })
             .or_else(|| rb.modifier.filter(|_| !raw_vks.iter().copied().any(is_modifier)));
         let alt = raw_vks.iter().any(|vk| matches!(vk, 0x12 | 0xA4 | 0xA5));
@@ -506,6 +597,29 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         }
     }
 
+    // A text being typed on the Online tab takes every key and click.
+    if s.menu.open
+        && let Some(changed) = super::online::typing(s, held, raw_vks)
+    {
+        s.menu.mouse.clear();
+        s.menu.held = held;
+        if changed {
+            show(s);
+        }
+        return true;
+    }
+
+    // The online chat over the game, F1 closed: its key, then what is typed. None of it is the title's.
+    if !s.menu.open {
+        crate::online::together::poll_key(raw_vks, super::online::chatting() || leonida_menu::typing());
+    }
+    if !s.menu.open
+        && super::online::over_game(s, held, pad_buttons, raw_vks, now)
+    {
+        s.menu.held = held;
+        return true;
+    }
+
     mouse_queued(s);
     let pressed = held & !s.menu.held;
     s.menu.held = held;
@@ -524,6 +638,8 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         } else {
             s.menu.open = true;
             super::set_menu_open(true);
+            // (The first press on a style is then shown at once.)
+            leonida_gpu::planes::make_ready();
             s.menu.swallow = None;
             // The pad's chord and the menu's key that opened it act only
             // once let go: LB + RB + View let go one by one is then
@@ -533,12 +649,13 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
             let keys: Vec<u8> = raw_vks
                 .iter()
                 .copied()
-                .filter(|vk| MENU_KEYS.contains(vk))
+                .filter(|&vk| vk == mouse::menu_key())
                 .collect();
             let chord = crate::modules::gameinput::opening_chord(pad_buttons);
             s.menu.opened_with = Some(Swallow::start(TOGGLE, chord, &keys, now));
             s.menu.look.hover = None;
             s.menu.mouse.clear();
+            super::online::follow(s);
             show(s);
         }
         return true;
@@ -556,7 +673,8 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         }
         return block;
     }
-    let mut act = pressed;
+    // (Held, not pressed: [`compare`].)
+    let mut act = pressed & !COMPARE;
     // LB and RB pressed in the same poll (LB + RB + View, to close it):
     // no page either way. One after the other, the second turns the first
     // back (the tabs wrap around).
@@ -589,8 +707,12 @@ pub(super) fn close(s: &mut State) {
     s.menu.review = None;
     s.menu.look.choosing = None;
     s.menu.look.ask_reset = false;
+    s.menu.look.drag = None;
+    s.menu.look.comparing = false;
+    leonida_gpu::color::show_before(false);
     super::set_menu_open(false);
     s.menu.opened_with = None;
+    super::online::stop_typing();
     s.menu.rebind = None;
     mouse::set_capturing_rebind(false);
     s.menu.dialog_release = None;
@@ -622,13 +744,23 @@ pub(super) fn start_rebind(s: &mut State, control: usize) {
         wait_release: Some(Instant::now() + SWALLOW_MAX),
         modifier: None,
     });
-    s.menu.note = Some(leonida_core::i18n::text("look.key.press").to_owned());
+    s.menu.note = Some(leonida_core::i18n::format("look.key.press", &[&super::look::back_key(s)]));
 }
 
 /// The key `vk` bound to `control`: Escape leaves it as it was, Delete
 /// leaves it with none.
 fn bind(s: &mut State, control: usize, vk: u8) {
     let key = mouse::CONTROLS[control].key;
+    if !matches!(vk, 0x1B | 0x2E)
+        && let Some(why) = mouse::refused(key, vk)
+    {
+        s.menu.note = Some(leonida_core::i18n::format(why, &[&mouse::key_name(vk)]));
+        return;
+    }
+    if vk == 0x2E && mouse::always_has_a_key(key) {
+        s.menu.note = Some(leonida_core::i18n::text("look.key.never_none").to_owned());
+        return;
+    }
     let done = match vk {
         0x1B => {
             s.menu.note = Some(leonida_core::i18n::text("look.key.cancelled").to_owned());
@@ -678,71 +810,99 @@ pub(super) fn neural_on(def: &leonida_game::settings::Setting) -> Pick {
 /// The file's value of option `o` becomes `to`: written to the file at
 /// once, and given to the title at once or at the next start.
 pub(super) fn change(s: &mut State, o: usize, to: Pick) {
-    let opt = &mut s.opts[o];
-    // (An import or a preset may ask for more than holds the option.)
-    let to = opt.within_hold(to, super::Free::now());
-    if opt.wanted == to {
+    change_all(s, &[(o, to)]);
+}
+
+/// [`change`] of several options, the file written once.
+pub(super) fn change_all(s: &mut State, to: &[(usize, Pick)]) {
+    // (The option, its new pick, and what it was, for the log.)
+    let mut changed: Vec<(usize, Pick, String)> = Vec::new();
+    for &(o, to) in to {
+        let opt = &mut s.opts[o];
+        // (An import or a preset may ask for more than holds the option.)
+        let to = opt.within_hold(to, super::Free::now());
+        if opt.wanted == to {
+            continue;
+        }
+        // Neural rendering is not turned on where it cannot run. (Why is a long story, which its card tells: the foot
+        // has room for a short one.)
+        if to.is_some() && neural_on(opt.def) == to && leonida_gpu::dlssnr::missing().is_some() {
+            s.menu.note = Some(leonida_core::i18n::text("look.idle.card").to_owned());
+            continue;
+        }
+        changed.push((o, to, opt.text(opt.wanted)));
+        opt.wanted = to;
+        let text = to.map_or("default", |i| opt.def.choices[i].text);
+        s.file.set(opt.def.key, text, opt.def.page);
+    }
+    if changed.is_empty() {
         return;
     }
-    // Neural rendering is not turned on where it cannot run: why, instead.
-    if to.is_some()
-        && neural_on(opt.def) == to
-        && let Some(why) = leonida_gpu::dlssnr::missing()
-    {
-        s.menu.note = Some(why.to_owned());
-        return;
-    }
-    let (was, def) = (opt.text(opt.wanted), opt.def);
-    opt.wanted = to;
-    let text = to.map_or("default", |i| def.choices[i].text);
-    s.file.set(def.key, text, def.page);
     let saved = match save(&s.path, &s.file.text()) {
         Ok(()) => format!("written to {}", s.path.display()),
         Err(e) => format!("not written to {} ({e})", s.path.display()),
     };
-    let opt = &mut s.opts[o];
-    let when = match opt.when(s.live) {
-        w @ (When::Now | When::Reset) if !def.target.in_block() => {
-            opt.running = to;
-            super::ours(def.target, to.map(|i| def.choices[i].value));
-            if w == When::Now {
-                "at once, by the layer"
-            } else {
-                "at the title's frame reset, which the layer asks for"
+    for (o, to, was) in changed {
+        let opt = &mut s.opts[o];
+        let def = opt.def;
+        let when = match opt.when(s.live) {
+            w @ (When::Now | When::Reset) if !def.target.in_block() => {
+                opt.running = to;
+                super::ours(def.target, to.map(|i| def.choices[i].value));
+                if w == When::Now {
+                    "at once, by the layer"
+                } else {
+                    "at the title's frame reset, which the layer asks for"
+                }
+                .to_owned()
             }
-            .to_owned()
-        }
-        w @ (When::Now | When::Reset) => {
-            opt.queued = Some(to);
-            QUEUED.store(true, std::sync::atomic::Ordering::Release);
-            if w == When::Now {
-                "at once"
-            } else {
-                "at once, by the title's frame reset"
+            w @ (When::Now | When::Reset) => {
+                opt.queued = Some(to);
+                QUEUED.store(true, std::sync::atomic::Ordering::Release);
+                if w == When::Now {
+                    "at once"
+                } else {
+                    "at once, by the title's frame reset"
+                }
+                .to_owned()
             }
-            .to_owned()
+            When::Start(why) => format!("at the next start ({why})"),
+        };
+        println!(
+            "settings       menu: {} {} -> {}, {when}; {saved}",
+            def.key,
+            was,
+            opt.text(to)
+        );
+        if def.target == Target::FrameGenerator {
+            clamp_for_xefg(s);
         }
-        When::Start(why) => format!("at the next start ({why})"),
-    };
-    println!(
-        "settings       menu: {} {} -> {}, {when}; {saved}",
-        def.key,
-        was,
-        opt.text(to)
-    );
-    if def.target == Target::FrameGenerator {
-        clamp_for_xefg(s);
     }
 }
 
-pub(super) fn setting_label(def: &leonida_game::settings::Setting) -> &str {
-    let key = format!("setting.{}.label", def.key);
-    leonida_core::i18n::lookup(&key).unwrap_or(def.label)
+/// What opens the trainer menu, for the texts that name it: its key, or the pad's buttons where it has none.
+pub(crate) fn trainer_key_text() -> String {
+    leonida_menu::input::toggle_name().unwrap_or_else(|| "LB + RB + Menu".to_owned())
 }
 
-pub(super) fn setting_about(def: &leonida_game::settings::Setting) -> &str {
+/// `text` with [`trainer_key_text`] where it names it (`{0}`), and this menu's own key (`{1}`).
+pub(super) fn naming_trainer(text: &str) -> String {
+    text.replace("{0}", &trainer_key_text()).replace("{1}", &mouse::key_name(mouse::menu_key()))
+}
+
+pub(super) fn setting_label(def: &leonida_game::settings::Setting) -> String {
+    let key = format!("setting.{}.label", def.key);
+    naming_trainer(leonida_core::i18n::lookup(&key).unwrap_or(def.label))
+}
+
+pub(super) fn setting_about(def: &leonida_game::settings::Setting) -> String {
+    if def.key == "first_person"
+        && let Some(key) = leonida_menu::input::function_name(mouse::first_person_key())
+    {
+        return leonida_core::i18n::format("setting.first_person.about_key", &[&key]);
+    }
     let key = format!("setting.{}.about", def.key);
-    leonida_core::i18n::lookup(&key).unwrap_or(def.about)
+    naming_trainer(leonida_core::i18n::lookup(&key).unwrap_or(def.about))
 }
 
 /// The menu as it stands, shown from the next present (the review of the
@@ -751,6 +911,49 @@ fn show(s: &State) {
     if !super::cards::show(s) {
         super::cards::retire();
         overlay::hide();
+    }
+}
+
+#[cfg(test)]
+mod function_key_tests {
+    /// F1, F3, F4 and F7 can be other keys: no text names one of them, those that did have the place of the key.
+    #[test]
+    fn no_text_names_a_function_key_that_can_be_changed() {
+        let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../locales");
+        let mut languages = 0;
+        for file in std::fs::read_dir(folder).unwrap().map(|f| f.unwrap().path()) {
+            let text = std::fs::read_to_string(&file).unwrap();
+            languages += 1;
+            for line in text.lines().filter(|line| line.contains("F4") || line.contains("F7")) {
+                panic!("{file:?}: {line}");
+            }
+            // (Those of the keys' own rows say which there are, F1 to F12.)
+            let which = ["look.key.function_about", "look.key.function_only", "look.key.menu_key_about"];
+            for line in text.lines().filter(|line| !which.iter().any(|key| line.contains(&format!("\"{key}\"")))) {
+                let names = |key: &str| line.split(key).skip(1).any(|rest| !rest.starts_with(|c: char| c.is_ascii_digit()));
+                assert!(!names("F1") && !names("F3"), "{file:?}: {line}");
+            }
+            let named = [
+                "setting.trainer.label", "setting.trainer.about", "look.menu_size.about", "online.share.about",
+                "setting.first_person.about_key", "look.key.taken",
+            ];
+            for key in named {
+                let line = text.lines().find(|line| line.contains(&format!("\"{key}\""))).unwrap_or_else(|| panic!("{file:?}: {key}"));
+                assert_eq!(line.matches("{0}").count(), 1, "{file:?}: {line}");
+            }
+        }
+        assert_eq!(languages, 11);
+    }
+
+    #[test]
+    fn a_text_has_the_key_that_is_set() {
+        let trainer = leonida_game::settings::SETTINGS.iter().find(|s| s.key == "trainer").unwrap();
+        // (F4: the tests' keyboard is as it came.)
+        let (label, about) = (super::setting_label(trainer), super::setting_about(trainer));
+        assert!(label.contains("F4") && about.contains("F4"), "{label}: {about}");
+        let view = leonida_game::settings::SETTINGS.iter().find(|s| s.key == "first_person").unwrap();
+        assert!(super::setting_about(view).contains("F7"));
+        assert_eq!(super::naming_trainer("{0}, {1}"), "F4, F1");
     }
 }
 
@@ -929,6 +1132,76 @@ mod dialog_cap_tests {
             assert!(!s.menu.open, "a held key opened the menu: {action:#x}");
             assert!(s.menu.dialog_release.is_none());
         }
+    }
+
+    /// While Windows asks the player for the shader heap (as long as they like, its window perhaps behind the game's), the
+    /// menu answers every key: nothing waits for the answer, and one question is asked at a time. The menu shut, the title
+    /// has its keys.
+    #[test]
+    fn the_menu_answers_while_windows_waits_for_the_player() {
+        use super::super::extra::{Answer, HeapTold};
+        use super::super::look::{self, Item};
+        use std::sync::{Arc, Mutex, mpsc};
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        // Windows: says what it was asked for, and answers when told to, or after a while on this thread's behalf.
+        const PATIENCE: Duration = Duration::from_secs(3);
+        let (asked, was_asked) = mpsc::channel::<u32>();
+        let (answer, answers) = mpsc::channel::<Answer>();
+        let answers = Mutex::new(answers);
+        let mut menu = Menu { open: true, ..Menu::default() };
+        menu.heap.answers = Some(Arc::new(move |mb| {
+            let _ = asked.send(mb);
+            answers.lock().unwrap().recv_timeout(PATIENCE).unwrap_or(Answer::Failed)
+        }));
+        install(menu);
+        let told = || super::super::state().as_ref().unwrap().menu.heap.told();
+        let place = || {
+            let guard = super::super::state();
+            let look = &guard.as_ref().unwrap().menu.look;
+            (look.tab, look.row[look.tab], look.choosing)
+        };
+        let press = |action: u32| {
+            let from = Instant::now();
+            let title_has_none = input_with_state(action, 0, &[]);
+            input_with_state(0, 0, &[]);
+            assert!(from.elapsed() < PATIENCE / 3, "a key waited {:?}", from.elapsed());
+            title_has_none
+        };
+        {
+            let mut guard = super::super::state();
+            let s = guard.as_mut().unwrap();
+            let tab = look::tabs(s).iter().position(|t| look::rows(t).contains(&Item::Heap)).unwrap();
+            let row = look::rows(&look::tabs(s)[tab]).iter().position(|i| *i == Item::Heap).unwrap();
+            look::select(s, tab, row);
+        }
+        let (tab, row, _) = place();
+        // The first press says what is to come; the second does it.
+        press(CONFIRM);
+        assert!(was_asked.try_recv().is_err(), "asked at the first press");
+        press(CONFIRM);
+        assert_eq!(was_asked.recv_timeout(PATIENCE), Ok(1024));
+        assert_eq!(told(), HeapTold { set: None, waiting: Some(1024), last: None });
+        // The menu goes on, and asks for nothing more.
+        press(DOWN);
+        assert_eq!(place(), (tab, row + 1, None));
+        press(UP);
+        for _ in 0..2 {
+            press(CONFIRM);
+            press(RIGHT);
+        }
+        assert_eq!(place(), (tab, row, None));
+        press(TOGGLE);
+        assert!(!is_open() && !super::super::state().as_ref().unwrap().menu.open);
+        assert!(!input_with_state(0, 0, &[]), "the title has its keys");
+        assert!(was_asked.try_recv().is_err(), "two at once");
+        // The player says yes: said by the row, whenever that is.
+        answer.send(Answer::Set).unwrap();
+        let until = Instant::now() + PATIENCE;
+        while told().waiting.is_some() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(told(), HeapTold { set: Some(1024), waiting: None, last: Some(Answer::Set) });
+        take_state();
     }
 
     /// Opened with LB + RB + View (a pad's chord), View and LB let go

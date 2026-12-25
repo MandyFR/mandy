@@ -1,5 +1,6 @@
 //! Leonida's in-game trainer menu: off until the settings' `trainer` option
-//! is on (F1, `settings.ini`, the launcher; [`set_trainer`]), then F4, or
+//! is on (F1, `settings.ini`, the launcher; [`set_trainer`]), then F4 (or the
+//! player's key, [`input::set_toggle_key`]), or
 //! on a pad LB + RB held then Menu held ([`pad_toggle`]), opens and closes it. `LEONIDA_MENU=0` keeps it off
 //! whatever the option says, `LEONIDA_MENU=1` turns it on and
 //! `LEONIDA_MENU_OPEN=1` starts it open. The Lua mods run with it off too;
@@ -23,14 +24,19 @@
 //!   menu painted on the CPU; the GPU side lays it over the frame at
 //!   present (`leonida-gpu`, `host/trainer.rs`).
 //! - [`overlay`], [`mods`]: what the Lua mods (`leonida-lua`) draw over the
-//!   picture, and the "Mods" page they add to the menu.
+//!   picture, and the "Mods" page they add to the menu; [`vector`]: their
+//!   smooth shapes.
 //! - [`png`]: an encoder for the previews.
 //!
-//! Single player only: nothing here reaches other players or anything
-//! online.
+//! Nothing here reaches other players or anything online but [`together`], in a session the player
+//! joined.
+
+// Built from another checkout into the same target folder, it is built again (`.cargo/config.toml`).
+const _: Option<&str> = option_env!("MANDY_SOURCE_TREE");
 
 pub mod actions;
 mod app;
+pub mod embedded;
 pub mod font;
 #[cfg(windows)]
 pub mod gdi;
@@ -56,10 +62,13 @@ pub mod settings;
 pub mod shelf;
 pub mod shown;
 pub mod style;
+pub mod together;
 pub mod tree;
 mod vehicle_signs;
+pub mod vector;
 pub mod vehicles;
 pub mod weapons;
+mod woff2;
 
 pub use app::{
     App, Frame, VISIBLE, enabled, frame, host_pad_buttons, is_open, pad_taken, pad_toggle,

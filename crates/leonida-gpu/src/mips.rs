@@ -158,7 +158,7 @@
 //! the heaps' free space is the budget's reserve and what the use is past
 //! the target less the reserve: `free >= use + reserve - target`, so that
 //! what is in use and not free space fits under the target with the
-//! reserve, which the next textures take. With the use past the target
+//! reserve, which the next textures take ([`holes`]). With the use past the target
 //! from other pools that asks for more free space than the reserve, down
 //! to nothing kept: a heap all of whose textures went is given back to the
 //! system by the allocator. The measure is the heaps' free space and not
@@ -233,7 +233,10 @@ use std::sync::{Arc, Mutex, RwLock};
 use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::descriptor::View;
+use crate::stall::held::Lock;
 use crate::texevents::{Hosted, Shape};
+
+mod holes;
 
 /// The bit every handle has set and no address has.
 pub const HANDLE: u64 = 1 << 62;
@@ -428,15 +431,6 @@ struct Buffer {
     /// in `landed`. Once every request has landed, the bytes none brought
     /// are zeroed ([`zero_unbrought`]): those a zeroed buffer held there.
     brought: BTreeMap<usize, usize>,
-    /// The holds of some bytes on it ([`destination`]; one of none is not
-    /// counted, as [`landed`] ends it at once) whose request has not landed
-    /// yet.
-    /// A pooled buffer is complete only at 0 as well: a request that
-    /// overlaps bytes already covered may still be writing, and the bytes
-    /// none brought are zeroed at completion. Every request's hold ends in
-    /// [`landed`] (`leonida_hle` dstorage: the worker, `drop_unrun`,
-    /// `close_lane`), failed when it never ran.
-    unlanded: usize,
     /// With [`kept_check`], a read of a change answered from the store:
     /// what its bytes are compared with.
     check: Option<Box<Check>>,
@@ -462,6 +456,17 @@ struct Memory {
     /// The class's block size of a pooled block; 0 for zeroed bytes of its
     /// own.
     block: usize,
+    /// The holds of some bytes on it ([`destination`]; one of none is not
+    /// counted, as [`landed`] ends it at once) whose request has not landed
+    /// yet.
+    /// A pooled buffer is complete only at 0 as well: a request that
+    /// overlaps bytes already covered may still be writing, and the bytes
+    /// none brought are zeroed at completion. Every request's hold ends in
+    /// [`landed`] (`leonida_hle` dstorage: the worker, `drop_unrun`,
+    /// `close_lane`), failed when it never ran.
+    /// Beside the bytes, not in the buffer's entry: the thread that made the
+    /// buffer counts its requests without the handles' lock ([`Asked`]).
+    unlanded: AtomicUsize,
 }
 
 // SAFETY: plain heap memory, written by the storage workers through their
@@ -474,7 +479,7 @@ impl Memory {
     /// `len` zeroed bytes.
     fn zeroed(len: usize) -> Arc<Memory> {
         let at = Box::into_raw(vec![0u8; len].into_boxed_slice()).cast::<u8>();
-        Arc::new(Memory { at, len, block: 0 })
+        Arc::new(Memory { at, len, block: 0, unlanded: AtomicUsize::new(0) })
     }
 
     /// `len` bytes (not 0) for a read: a block of the pool with
@@ -493,15 +498,19 @@ impl Memory {
                 None => {
                     READ_POOL_COUNTS[1].fetch_add(1, Relaxed);
                     let layout = ReadPool::layout(block);
+                    // Not zeroed, as a block used again: the bytes no request
+                    // brings are zeroed once all have landed
+                    // ([`zero_unbrought`]). Zeroing them here, a few MB a
+                    // frame, was the title's thread's.
                     // SAFETY: a layout of non-zero size.
-                    let at = unsafe { std::alloc::alloc_zeroed(layout) };
+                    let at = unsafe { std::alloc::alloc(layout) };
                     if at.is_null() {
                         std::alloc::handle_alloc_error(layout);
                     }
                     at
                 }
             };
-            return Arc::new(Memory { at, len, block });
+            return Arc::new(Memory { at, len, block, unlanded: AtomicUsize::new(0) });
         }
         Memory::zeroed(len)
     }
@@ -544,6 +553,11 @@ impl Drop for Memory {
 struct ReadPool {
     free: [Vec<usize>; ReadPool::CLASSES],
     bytes: usize,
+    /// By class, the fewest blocks there were at once since [`ReadPool::idle`]'s
+    /// window began: as many at the bottom of the class were in no use since.
+    fewest: [usize; ReadPool::CLASSES],
+    /// Looks at the window so far; 0: none is open.
+    looks: u8,
 }
 
 impl ReadPool {
@@ -557,7 +571,12 @@ impl ReadPool {
     const ALIGN: usize = 64;
 
     const fn new() -> ReadPool {
-        ReadPool { free: [const { Vec::new() }; ReadPool::CLASSES], bytes: 0 }
+        ReadPool {
+            free: [const { Vec::new() }; ReadPool::CLASSES],
+            bytes: 0,
+            fewest: [0; ReadPool::CLASSES],
+            looks: 0,
+        }
     }
 
     /// The class of a read of `len` bytes and its blocks' size; `None` past
@@ -574,9 +593,41 @@ impl ReadPool {
 
     /// A block of `class` given back before.
     fn take(&mut self, class: usize, block: usize) -> Option<usize> {
-        let at = self.free.get_mut(class)?.pop()?;
+        let free = self.free.get_mut(class)?;
+        let at = free.pop()?;
+        self.fewest[class] = self.fewest[class].min(free.len());
         self.bytes -= block;
         Some(at)
+    }
+
+    /// The looks a window lasts, and what one may give back at most (a block
+    /// larger than that alone).
+    const WINDOW: u8 = 3;
+    const AT_ONCE: usize = 64 << 20;
+
+    /// A look at the pool, once a second while the PC is short of memory: at the
+    /// end of each window, the blocks (address, size) nobody took in it, the
+    /// largest first, out of the pool now and the caller's to free.
+    fn idle(&mut self) -> Vec<(usize, usize)> {
+        if self.looks == 0 {
+            self.fewest = self.free.each_ref().map(Vec::len);
+        }
+        self.looks += 1;
+        let mut out = Vec::new();
+        if self.looks <= Self::WINDOW {
+            return out;
+        }
+        self.looks = 0;
+        let mut room = Self::AT_ONCE;
+        for class in (0..Self::CLASSES).rev() {
+            let block = 1usize << (Self::MIN_SHIFT as usize + class);
+            let most = if out.is_empty() { (room / block).max(1) } else { room / block };
+            let n = self.fewest[class].min(self.free[class].len()).min(most);
+            out.extend(self.free[class].drain(..n).map(|at| (at, block)));
+            self.bytes -= n * block;
+            room = room.saturating_sub(n * block);
+        }
+        out
     }
 
     /// Keeps the block at `at` for a later read; `false` (the caller frees
@@ -599,6 +650,31 @@ static READ_POOL_COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Blocks freed instead of kept (past the pool's cap).
 static READ_POOL_FREED: AtomicU64 = AtomicU64::new(0);
+
+/// Once a second on `crate::ram`'s thread: while the PC is short of memory
+/// (`give`), frees the blocks of the pool nobody took for some seconds, with the
+/// pool's lock let go.
+pub(crate) fn trim_read_pool(give: bool) {
+    let idle = {
+        let mut pool = READ_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if !give {
+            pool.looks = 0;
+            return;
+        }
+        pool.idle()
+    };
+    for (at, block) in idle {
+        crate::ram::gave(crate::ram::Source::ReadBuffers, block as u64);
+        // SAFETY: a block `Memory::for_read` allocated with this layout, given
+        // back by its last reference and taken out of the pool just above.
+        unsafe { std::alloc::dealloc(at as *mut u8, ReadPool::layout(block)) };
+    }
+}
+
+/// Bytes kept for later reads.
+pub(crate) fn read_pool_bytes() -> u64 {
+    READ_POOL.lock().unwrap_or_else(|e| e.into_inner()).bytes as u64
+}
 
 /// Blocks reused and made since the start (`crate::stallcost`'s line).
 pub(crate) fn read_pool_counts() -> [u64; 2] {
@@ -665,8 +741,26 @@ struct Mips {
 
 static MIPS: RwLock<Option<Mips>> = RwLock::new(None);
 
+/// Whether no thread has the handles' lock now (`crate::stall::held`).
+pub(crate) fn handles_free() -> bool {
+    crate::stall::held::is_free_whole(&MIPS)
+}
+
+/// The handles' lock, whole: a wait for it that lasts is said, with who took it
+/// last (`crate::stall::held`).
+fn whole() -> std::sync::RwLockWriteGuard<'static, Option<Mips>> {
+    Lock::MipHandles.write(&MIPS)
+}
+
+/// [`whole`], if no other thread has the lock now.
+fn whole_if_free() -> Option<std::sync::RwLockWriteGuard<'static, Option<Mips>>> {
+    let guard = MIPS.try_write().ok()?;
+    Lock::MipHandles.taken();
+    Some(guard)
+}
+
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
-    let mut g = MIPS.write().unwrap_or_else(|e| e.into_inner());
+    let mut g = whole();
     let m = g.get_or_insert_with(Mips::default);
     let r = f(m);
     sync_kept_bytes(m);
@@ -729,8 +823,68 @@ fn with_mips_read<R>(f: impl FnOnce(Option<&Mips>) -> R) -> R {
         let g = MIPS.read().unwrap_or_else(|e| e.into_inner());
         f(g.as_ref())
     } else {
-        let mut g = MIPS.write().unwrap_or_else(|e| e.into_inner());
+        let mut g = whole();
         f(Some(g.get_or_insert_with(Mips::default)))
+    }
+}
+
+/// The buffer a thread's last [`read_into`] made, while bytes of it are left
+/// to ask a destination for: the title cuts a read into its file's chunks and
+/// puts a request for each on the storage queue, on the thread that made the
+/// buffer and before it makes another, so [`destination`] knows the buffer
+/// with no look at the handles' map, whose lock the storage workers hold while
+/// a texture is swapped. Plain data, with no destructor: a count on the memory
+/// is kept by hand while `left` is not 0, given to the hold of the last bytes,
+/// or given up at the next buffer.
+#[derive(Clone, Copy)]
+struct Asked {
+    memory: *const Memory,
+    left: usize,
+}
+
+thread_local! {
+    static ASKED: std::cell::Cell<Asked> = const { std::cell::Cell::new(Asked { memory: std::ptr::null(), left: 0 }) };
+}
+
+/// The thread's buffer is `memory`, all its bytes to be asked for.
+fn asks_for(memory: &Arc<Memory>) {
+    let before = ASKED.replace(Asked { memory: Arc::into_raw(memory.clone()), left: memory.len });
+    if before.left > 0 {
+        // SAFETY: the count kept for it ([`Asked`]).
+        drop(unsafe { Arc::from_raw(before.memory) });
+    }
+}
+
+/// The hold of `[at, at + len)` where that lies in the thread's buffer
+/// ([`Asked`]) and is no more than is left of it: none of a buffer that could
+/// have landed whole, as each byte is asked for once.
+fn asked(at: usize, len: usize) -> Option<Hold> {
+    let Asked { memory, left } = ASKED.get();
+    if len == 0 || len > left {
+        return None;
+    }
+    // SAFETY: `left` is not 0: a count is kept on it.
+    let (start, size) = unsafe { ((*memory).at as usize, (*memory).len) };
+    let from = at.checked_sub(start).filter(|from| *from <= size && len <= size - from)?;
+    ASKED.set(Asked { memory, left: left - len });
+    // SAFETY: as above; the last bytes' hold takes that count, another its own.
+    let memory = unsafe {
+        if left > len {
+            Arc::increment_strong_count(memory);
+        }
+        Arc::from_raw(memory)
+    };
+    memory.unlanded.fetch_add(1, Relaxed);
+    Some(Hold { memory, from, len, brought: AtomicUsize::new(usize::MAX) })
+}
+
+/// `f` with the handles as [`with_mips_read`], if no other thread changes them
+/// now; not run else.
+fn with_mips_free(f: impl FnOnce(Option<&Mips>)) {
+    match MIPS.try_read() {
+        Ok(g) => f(g.as_ref()),
+        Err(std::sync::TryLockError::Poisoned(e)) => f(e.into_inner().as_ref()),
+        Err(std::sync::TryLockError::WouldBlock) => {}
     }
 }
 
@@ -759,6 +913,15 @@ static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
 
 fn queue(ops: impl IntoIterator<Item = Op>) {
     OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
+}
+
+/// Mip handles with a record, and read buffers not landed (`crate::tickrig`).
+pub(crate) fn held() -> [usize; 2] {
+    with_mips_read(|m| {
+        m.map_or([0; 2], |m| {
+            [m.slots.iter().filter(|s| s.record.as_ref().is_some_and(|r| r.loaded.is_none())).count(), m.buffers.len()]
+        })
+    })
 }
 
 /// What waits for the submission about to start, in order.
@@ -835,11 +998,10 @@ fn record_in(slots: &mut [Slot], handle: u64) -> Result<&mut Record, usize> {
     slot.record.as_mut().ok_or(STALE)
 }
 
-/// Opens a change of `r` to the levels from `first` on, bringing `new`:
-/// with the store's texture of its name if it has one (no read), else a
-/// texture of its own.
-fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
-    let shape = crate::texevents::handle_shape(&r.key, first);
+/// Opens a change of `r` to the levels from `first` on (of `shape`,
+/// `crate::texevents::handle_shape`), bringing `new`: with the store's texture
+/// of its name if it has one (no read), else a texture of its own.
+fn open_change(store: &mut Store, r: &mut Record, shape: Option<Arc<Shape>>, first: u32, new: (u32, u32)) {
     let name = r.range.content.filter(|_| !r.range.cpu_read).map(|c| Name { path: c.path, index: c.index, first });
     let found = match (&shape, name) {
         (Some(_), Some(name)) => store.find(name, &r.key, r.range.texinfo),
@@ -877,14 +1039,15 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
     });
 }
 
-/// The levels of `r`'s description.
-fn levels_of(r: &Record) -> u32 {
-    crate::texevents::handle_shape(&r.key, 0).map_or(0, |s| s.layout().desc.mips)
-}
-
 /// A handle for `range`, with a host texture of its levels being filled: the
 /// change is open until [`issued`]. Never 0.
 pub fn hand_out(range: &Range) -> u64 {
+    hand_out_asking(range).0
+}
+
+/// [`hand_out`], and what [`wants_reads`] says of the handle's change: known
+/// where it is opened, not asked again under the handles' lock.
+pub fn hand_out_asking(range: &Range) -> (u64, bool) {
     add(if range.kind == Kind::Whole { HANDED_WHOLE } else { HANDED_IN_PLACE }, 1);
     let key = crate::resource::placed_desc_key(&range.desc);
     if range.content.is_none() && !range.cpu_read {
@@ -899,16 +1062,22 @@ pub fn hand_out(range: &Range) -> u64 {
         shown_whole: false,
         shown_hashes: None,
         target: range.first,
-        changes: VecDeque::new(),
+        // (Room for the one opened here: most handles have no other. The room
+        // for four asked for at the first is near a KiB.)
+        changes: VecDeque::with_capacity(1),
         next_change: 0,
         cpu_slices: BTreeMap::new(),
         cpu_image: None,
         loaded: None,
     };
-    let mips = levels_of(&record);
+    // Its layout is the full description's, whatever its first level: the
+    // levels there are. Looked up once, before the handles' lock.
+    let shape = crate::texevents::handle_shape(&record.key, range.first);
+    let mips = shape.as_deref().map_or(0, |s| s.layout().desc.mips);
     with_mips(|m| {
-        open_change(&mut m.store, &mut record, range.first, (range.first, mips.max(range.first)));
-        insert(m, record)
+        open_change(&mut m.store, &mut record, shape, range.first, (range.first, mips.max(range.first)));
+        let wants = wants_in(&record);
+        (insert(m, record), wants)
     })
 }
 
@@ -944,12 +1113,207 @@ fn mip_record(m: &mut Mips, handle: u64) -> Result<&mut Record, usize> {
 /// that completes on a worker finds the record gone, and shows nothing at
 /// the handle again).
 fn free(m: &mut Mips, handle: u64) {
-    let Some((index, _)) = parts(handle) else { return };
-    let Some(slot) = m.slots.get_mut(index as usize) else { return };
-    slot.record = None;
+    if let Some(record) = take_out(m, handle) {
+        drop(record);
+        crate::texevents::handle_released(handle);
+    }
+}
+
+/// [`free`] but for the registry and the record's own drop, which the caller
+/// sees to: none, with nothing done, for no handle's index.
+fn take_out(m: &mut Mips, handle: u64) -> Option<Option<Record>> {
+    let (index, _) = parts(handle)?;
+    let slot = m.slots.get_mut(index as usize)?;
+    let record = slot.record.take();
     slot.generation = slot.generation.wrapping_add(1).max(1);
     m.free.push_back(index);
-    crate::texevents::handle_released(handle);
+    Some(record)
+}
+
+/// Whether the texture shown (its first level `base`, none before the first;
+/// `whole`: it holds every piece of its levels) may not hold the levels from
+/// `from` on, which a change is to keep: it lacks a piece, or begins at a
+/// coarser level (a growth between was dropped, [`keeps_shown`], while
+/// `Record::target` went on), or another change comes before this one
+/// (`behind`) and may still fail.
+fn source_lacks(base: Option<u32>, whole: bool, behind: bool, from: u32) -> bool {
+    !whole || behind || base.is_none_or(|base| base > from)
+}
+
+/// The levels change `c` of `r` takes from a read of `len` bytes at `offset`:
+/// those it brings, or every level from its first on, where the read holds
+/// the whole texture and the texture shown may not hold the levels the change
+/// keeps ([`source_lacks`]). Without this each later change copies the gap
+/// on, and the texture stays incomplete, or stays the coarse one, for good.
+/// Only a 2D texture or a volume in place and not shifted; the change takes
+/// them once every piece has landed ([`note_pieces`]). Adapted from a GPL-3.0
+/// port (see docs/credits.md).
+fn read_levels(r: &Record, c: &Change, shape: &Shape, offset: u64, len: usize) -> (u32, u32) {
+    use leonida_formats::texture::Dimension::{Tex2d, Tex3d};
+    let layout = shape.layout();
+    let whole_read = offset == 0
+        && len as u64 >= layout.size
+        && r.range.kind == Kind::InPlace
+        && !r.range.shifted
+        && matches!(layout.desc.dimension, Tex2d | Tex3d);
+    let keeps_levels = !c.found && c.new.0 < c.new.1 && c.new.1 < layout.desc.mips;
+    let base = r.shown.as_ref().map(|(base, ..)| *base);
+    let behind = r.changes.front().is_some_and(|front| front.id != c.id);
+    if whole_read && keeps_levels && source_lacks(base, r.shown_whole, behind, c.new.1) {
+        (c.first, layout.desc.mips)
+    } else {
+        c.new
+    }
+}
+
+/// Notes the pieces a read of `c` brought, detiled for the levels `new`
+/// ([`read_levels`]): where those are more than the change brings, it brings
+/// them all once none of their pieces is missing, and until then keeps its own
+/// (the others are copied from the texture shown, as before).
+fn note_pieces(c: &mut Change, new: (u32, u32), slices: u32, pieces: Vec<(u32, u32)>) {
+    c.done.note(pieces, slices);
+    if new.1 > c.new.1 && c.done.missing(new, slices) == 0 {
+        c.new = new;
+        let n = REPAIRED.fetch_add(1, Relaxed) + 1;
+        if crate::perf_flags::worth_saying(n) {
+            tracing::info!(
+                first = c.first,
+                levels = new.1,
+                repaired = n,
+                "mip handles: a texture that lacked levels takes them all from a read of the whole texture \
+                 (LEONIDA_MIPS_REPAIR)"
+            );
+        }
+    }
+}
+
+/// Changes that took every level from a whole read ([`note_pieces`]), since
+/// the start.
+static REPAIRED: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+mod repair_tests {
+    use super::*;
+
+    /// A handle of a 64x64 RGBA8 2D texture of seven levels and `slices`
+    /// slices in place, that shows nothing.
+    fn handle(slices: u32, kind: Kind, shifted: bool) -> Record {
+        handle_of([3, 0, 0, 0, 64, 0, 64, (7 << 16) | slices, 28, 1, 0, 0x109, 0, 0], kind, shifted)
+    }
+
+    /// A handle of the texture `key` describes, that shows nothing.
+    fn handle_of(key: [u32; 14], kind: Kind, shifted: bool) -> Record {
+        let size = crate::texevents::handle_shape(&key, 0).expect("a console layout").layout().size;
+        Record {
+            range: Range { kind, texinfo: 0, class: 0, desc: key, first: 2, size, cpu_read: false, shifted, content: None },
+            key,
+            shown: None,
+            shown_name: None,
+            shown_whole: false,
+            shown_hashes: None,
+            target: 2,
+            changes: VecDeque::new(),
+            next_change: 0,
+            cpu_slices: BTreeMap::new(),
+            cpu_image: None,
+            loaded: None,
+        }
+    }
+
+    /// A change of `r` to the levels from `first` on, bringing `new`, with no
+    /// host texture.
+    fn change(r: &mut Record, first: u32, new: (u32, u32)) -> usize {
+        r.changes.push_back(Change {
+            id: r.next_change,
+            first,
+            new,
+            shape: crate::texevents::handle_shape(&r.key, first),
+            hosted: None,
+            open: 1,
+            issued: true,
+            done: LevelBits::default(),
+            name: None,
+            found: false,
+            found_hashes: None,
+            hashes: Hashes::new(),
+        });
+        r.next_change += 1;
+        r.changes.len() - 1
+    }
+
+    fn levels(r: &Record, at: usize, offset: u64, short: usize) -> (u32, u32) {
+        let c = &r.changes[at];
+        let shape = c.shape.clone().expect("a console layout");
+        read_levels(r, c, &shape, offset, shape.layout().size as usize - short)
+    }
+
+    #[test]
+    fn the_source_lacks_levels_where_it_is_partial_coarser_or_not_there_yet() {
+        assert!(!source_lacks(Some(2), true, false, 2) && !source_lacks(Some(1), true, false, 2));
+        assert!(source_lacks(Some(2), false, false, 2), "a piece missing");
+        assert!(source_lacks(Some(3), true, false, 2), "coarser than the levels kept");
+        assert!(source_lacks(None, false, false, 2), "nothing shown");
+        assert!(source_lacks(Some(2), true, true, 2), "behind a change that may fail");
+    }
+
+    #[test]
+    fn a_read_of_the_whole_texture_repairs_one_that_lacks_levels() {
+        let mut r = handle(1, Kind::InPlace, false);
+        let at = change(&mut r, 1, (1, 2));
+        assert_eq!(levels(&r, at, 0, 0), (1, 7));
+        // A read of a part of it: the change's own levels, as before.
+        assert_eq!(levels(&r, at, 0, 1), (1, 2));
+        assert_eq!(levels(&r, at, 512, 0), (1, 2));
+        // A change found in the store, a drop, a change that keeps nothing.
+        r.changes[at].found = true;
+        assert_eq!(levels(&r, at, 0, 0), (1, 2));
+        for new in [(3, 3), (1, 7)] {
+            let mut r = handle(1, Kind::InPlace, false);
+            let at = change(&mut r, new.0, new);
+            assert_eq!(levels(&r, at, 0, 0), new);
+        }
+        // A range of its own, or a shifted one, does not hold the full layout.
+        for (kind, shifted) in [(Kind::Whole, false), (Kind::InPlace, true)] {
+            let mut r = handle(1, kind, shifted);
+            let at = change(&mut r, 1, (1, 2));
+            assert_eq!(levels(&r, at, 0, 0), (1, 2));
+        }
+    }
+
+    /// A 64x64x64 RGBA8 volume of seven levels: each level is one piece.
+    #[test]
+    fn a_volume_is_repaired_like_a_2d_texture() {
+        let mut r = handle_of([4, 0, 0, 0, 64, 0, 64, (7 << 16) | 64, 28, 1, 0, 0x109, 0, 0], Kind::InPlace, false);
+        let at = change(&mut r, 1, (1, 2));
+        let shape = r.changes[at].shape.clone().expect("a console layout");
+        assert_eq!((shape.layout().desc.mips, piece_slices(&shape)), (7, 1));
+        let new = levels(&r, at, 0, 0);
+        assert_eq!(new, (1, 7));
+        assert_eq!(levels(&r, at, 0, 1), (1, 2), "a part of it");
+        let c = &mut r.changes[at];
+        note_pieces(c, new, 1, (1..6).map(|l| (l, 0)).collect());
+        assert_eq!(c.new, (1, 2));
+        note_pieces(c, new, 1, vec![(6, 0)]);
+        assert_eq!(c.new, new);
+    }
+
+    #[test]
+    fn a_change_takes_the_levels_only_once_every_piece_has_landed() {
+        for slices in [1, 2] {
+            let mut r = handle(slices, Kind::InPlace, false);
+            let at = change(&mut r, 1, (1, 2));
+            let new = levels(&r, at, 0, 0);
+            let mut pieces: Vec<(u32, u32)> = (new.0..new.1).flat_map(|l| (0..slices).map(move |s| (l, s))).collect();
+            let last = pieces.pop().unwrap();
+            let c = &mut r.changes[at];
+            note_pieces(c, new, slices, pieces);
+            // Until then the levels kept come from the texture shown.
+            assert_eq!(c.new, (1, 2));
+            assert_eq!(c.done.missing(c.new, slices), 0);
+            note_pieces(c, new, slices, vec![last]);
+            assert_eq!(c.new, new);
+        }
+    }
 }
 
 /// The in-place handle's level set becomes the levels from `first` on
@@ -958,16 +1322,20 @@ fn free(m: &mut Mips, handle: u64) {
 /// shows its levels as before until the change is complete. A change may be
 /// opened while an earlier one of the handle still waits for its reads: they
 /// complete in the order they were opened.
-pub fn set_levels(handle: u64, first: u32) {
+/// What [`wants_reads`] says of the handle from then on.
+pub fn set_levels(handle: u64, first: u32) -> bool {
     with_mips(|m| {
         if let Err(kind) = mip_record(m, handle).map(|_| ()) {
-            return premise(kind, || format!("set_levels({handle:#x}, {first})"));
+            premise(kind, || format!("set_levels({handle:#x}, {first})"));
+            return true;
         }
-        let Ok(r) = record_in(&mut m.slots, handle) else { return };
+        let Ok(r) = record_in(&mut m.slots, handle) else { return true };
         let before = r.target;
         add(if first < before { GROWN } else { SHRUNK }, 1);
-        open_change(&mut m.store, r, first, (first, before.max(first)));
-    });
+        let shape = crate::texevents::handle_shape(&r.key, first);
+        open_change(&mut m.store, r, shape, first, (first, before.max(first)));
+        wants_in(r)
+    })
 }
 
 /// Whether the front end makes the storage reads of the handle's open
@@ -976,9 +1344,14 @@ pub fn set_levels(handle: u64, first: u32) {
 /// before ([`read_into`] counts it).
 pub fn wants_reads(handle: u64) -> bool {
     with_mips_read(|m| match m.map_or(Err(UNKNOWN), |m| mip_record_ref(m, handle)) {
-        Ok(r) => kept_check() || !r.changes.back().is_some_and(|c| !c.issued && c.found),
+        Ok(r) => wants_in(r),
         Err(_) => true,
     })
+}
+
+/// [`wants_reads`] of the handle of record `r`.
+fn wants_in(r: &Record) -> bool {
+    kept_check() || !r.changes.back().is_some_and(|c| !c.issued && c.found)
 }
 
 /// The front end made no read of `len` bytes for a change answered from
@@ -995,7 +1368,22 @@ pub fn not_read(len: u64) {
 /// handle not known, or with no open change, the bytes are dropped when they
 /// have landed (counted, said once).
 pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
+    read_for(handle, offset, len, false)
+}
+
+/// [`read_into`] for the last read of the change, which is [`issued`] with it,
+/// under one lock of the handles where that took another once the read was put
+/// on its queue. Nothing lies between the two: the change waits for this read's
+/// bytes either way.
+pub fn read_last_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
+    read_for(handle, offset, len, true)
+}
+
+fn read_for(handle: u64, offset: u64, len: u64, last: bool) -> *mut u8 {
     if len == 0 {
+        if last {
+            issued(handle);
+        }
         return std::ptr::NonNull::<u8>::dangling().as_ptr();
     }
     add(READS, 1);
@@ -1056,6 +1444,7 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
             }
         };
         let memory = early.unwrap_or_else(|| Memory::zeroed(len as usize));
+        asks_for(&memory);
         let at = memory.at;
         m.buffers.insert(
             at as usize,
@@ -1068,11 +1457,13 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
                 covered: 0,
                 failed: false,
                 brought: BTreeMap::new(),
-                unlanded: 0,
                 check,
             },
         );
         BUFFERS.fetch_add(1, Relaxed);
+        if last {
+            issue(m, handle);
+        }
         at
     });
     crate::stallcost::add(crate::stallcost::Kind::MipRead, start.elapsed());
@@ -1083,17 +1474,20 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
 /// ([`read_into`]): the change is complete when they have all landed, at
 /// once if there is none.
 pub fn issued(handle: u64) {
-    with_mips(|m| {
-        if let Err(kind) = mip_record(m, handle).map(|_| ()) {
-            return premise(kind, || format!("issued({handle:#x})"));
-        }
-        let Ok(r) = record_in(&mut m.slots, handle) else { return };
-        match r.changes.iter_mut().rev().find(|c| !c.issued) {
-            Some(c) => c.issued = true,
-            None => return premise(NO_CHANGE, || format!("issued({handle:#x}) with no change open")),
-        }
-        advance(&mut m.store, handle, r);
-    });
+    with_mips(|m| issue(m, handle));
+}
+
+/// [`issued`], the handles locked.
+fn issue(m: &mut Mips, handle: u64) {
+    if let Err(kind) = mip_record(m, handle).map(|_| ()) {
+        return premise(kind, || format!("issued({handle:#x})"));
+    }
+    let Ok(r) = record_in(&mut m.slots, handle) else { return };
+    match r.changes.iter_mut().rev().find(|c| !c.issued) {
+        Some(c) => c.issued = true,
+        None => return premise(NO_CHANGE, || format!("issued({handle:#x}) with no change open")),
+    }
+    advance(&mut m.store, handle, r);
 }
 
 /// Whether a read into the handle is still to land (the title's question
@@ -1111,11 +1505,91 @@ pub fn reads_pending(handle: u64) -> bool {
 
 /// The handle is the title's no longer. Its texture is freed when no
 /// submission in flight can read it and no slot shows it.
+///
+/// With `LEONIDA_MIPS_RELEASE_BESIDE` a thread of its own does it ([`going`]):
+/// the title asks for nothing more of the handle, and nothing it does next
+/// waits for what the release undoes. Later than the title's call, never
+/// earlier: the handle's number is no other's until then, its texture is in
+/// the store as a shown one (a change that wants it finds it there), and the
+/// slots that show it still are told released a little later, or show
+/// another by then.
 pub fn release(handle: u64) {
-    with_mips(|m| {
+    if !going::beside(handle) {
+        release_now(handle);
+    }
+}
+
+/// The releases made beside the title's thread (`LEONIDA_MIPS_RELEASE_BESIDE`,
+/// off by default), in the order asked.
+mod going {
+    use std::sync::{Condvar, Mutex, OnceLock};
+
+    struct Going {
+        handles: Vec<u64>,
+        /// The thread waits for the next: it is to be woken.
+        idle: bool,
+    }
+
+    static GOING: Mutex<Going> = Mutex::new(Going { handles: Vec::new(), idle: false });
+    static ASKED: Condvar = Condvar::new();
+
+    /// Whether the thread runs: asked for, and started at the first release.
+    fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = leonida_core::switch::on("LEONIDA_MIPS_RELEASE_BESIDE")
+                && std::thread::Builder::new().name("leonida-mips-release".into()).spawn(serve).is_ok();
+            if on {
+                tracing::info!("mip handles: released by a thread beside the title's (LEONIDA_MIPS_RELEASE_BESIDE)");
+            }
+            on
+        })
+    }
+
+    /// `handle` left to the thread; false: the caller releases it.
+    pub(super) fn beside(handle: u64) -> bool {
+        if !on() {
+            return false;
+        }
+        let wake = {
+            let mut g = GOING.lock().unwrap_or_else(|e| e.into_inner());
+            g.handles.push(handle);
+            std::mem::take(&mut g.idle)
+        };
+        if wake {
+            ASKED.notify_one();
+        }
+        true
+    }
+
+    fn serve() {
+        let mut batch = Vec::new();
+        loop {
+            {
+                let mut g = GOING.lock().unwrap_or_else(|e| e.into_inner());
+                while g.handles.is_empty() {
+                    g.idle = true;
+                    g = ASKED.wait(g).unwrap_or_else(|e| e.into_inner());
+                }
+                g.idle = false;
+                std::mem::swap(&mut g.handles, &mut batch);
+            }
+            for handle in batch.drain(..) {
+                super::release_now(handle);
+            }
+        }
+    }
+}
+
+/// [`release`], now.
+fn release_now(handle: u64) {
+    let gone = with_mips(|m| {
         let pending = match mip_record(m, handle) {
             Ok(r) => r.changes.iter().any(|c| c.open > 0),
-            Err(kind) => return premise(kind, || format!("release({handle:#x})")),
+            Err(kind) => {
+                premise(kind, || format!("release({handle:#x})"));
+                return None;
+            }
         };
         if pending {
             premise(UNLANDED, || format!("handle {handle:#x} released with reads still to land (dropped as they land)"));
@@ -1124,8 +1598,15 @@ pub fn release(handle: u64) {
         if let Ok(r) = record_in(&mut m.slots, handle) {
             let_go(&mut m.store, r);
         }
-        free(m, handle);
+        take_out(m, handle)
     });
+    // Behind the handles' lock, for which the storage workers wait: the record
+    // is out, so no change shows anything at the handle again, and its number,
+    // generation and all, is no other handle's.
+    if let Some(record) = gone {
+        crate::texevents::handle_released(handle);
+        drop(record);
+    }
 }
 
 /// The store's textures `r` uses (its found changes', the one it shows) are
@@ -1168,7 +1649,10 @@ pub(crate) fn view_of(resource: &[u32; 14], desc: &[u32; 16], slot: u64, via_dev
     let handle = u64::from(desc[10]) | u64::from(desc[11]) << 32;
     add(if via_device { VIEWS_DEVICE } else { VIEWS }, 1);
     let first = crate::resource::first_mip(desc);
-    with_mips_read(|m| match m.map_or(Err(UNKNOWN), |m| record_ref(m, handle)) {
+    // The premises' check alone: the view is written the same whatever it
+    // finds. Not made while another thread has the handles, for which the
+    // title's thread would wait, twice a texture it swaps.
+    with_mips_free(|m| match m.map_or(Err(UNKNOWN), |m| record_ref(m, handle)) {
         Err(kind) => premise(kind, || format!("a view of {handle:#x} at slot {slot:#x}")),
         Ok(r) => {
             if crate::resource::placed_desc_key(resource) != r.key {
@@ -1220,6 +1704,9 @@ pub fn destination(at: usize, len: usize) -> Destination {
         premise(OUTSIDE, || format!("a read names {at:#x}+{len:#x}: a handle, as its destination"));
         return Destination::Refused;
     }
+    if let Some(hold) = asked(at, len) {
+        return Destination::Buffer(hold);
+    }
     if BUFFERS.load(Relaxed) == 0 {
         return Destination::Title;
     }
@@ -1229,14 +1716,14 @@ pub fn destination(at: usize, len: usize) -> Destination {
         let after = m.buffers.range(at..end).next().is_some_and(|(&a, _)| a > at);
         match (before, after) {
             (Some(a), false) => {
-                let b = m.buffers.get_mut(&a)?;
+                let b = m.buffers.get(&a)?;
                 if end > a + b.memory.len {
                     return None;
                 }
                 // A hold of no bytes is not counted: [`landed`] returns
                 // at once for it (`hold.len == 0`), on the same test.
                 if len > 0 {
-                    b.unlanded += 1;
+                    b.memory.unlanded.fetch_add(1, Relaxed);
                 }
                 Some(Destination::Buffer(Hold {
                     memory: b.memory.clone(),
@@ -1288,7 +1775,7 @@ fn note_brought(brought: &mut BTreeMap<usize, usize>, from: usize, len: usize, n
 /// pooled block is not zeroed when taken, and a request zeroing past what it
 /// brought could overwrite what another request that overlaps it brought
 /// there; this runs once every request into the buffer has landed
-/// ([`Buffer::unlanded`] at 0, not only every byte covered), so it zeroes
+/// ([`Memory::unlanded`] at 0, not only every byte covered), so it zeroes
 /// only what none wrote and none writes after.
 ///
 /// # Safety
@@ -1340,7 +1827,8 @@ pub fn landed(into: Destination, ok: bool) {
             });
             return None;
         };
-        b.unlanded = b.unlanded.saturating_sub(1);
+        // (Counted by its hold; the lock orders the landings.)
+        let unlanded = b.memory.unlanded.fetch_sub(1, Relaxed).saturating_sub(1);
         let size = b.memory.len;
         if from + len > size {
             // (Not by `destination`, which refuses it: its bytes are not
@@ -1366,7 +1854,7 @@ pub fn landed(into: Destination, ok: bool) {
                 )
             });
         }
-        if b.covered < size || (b.memory.block != 0 && b.unlanded > 0) {
+        if b.covered < size || (b.memory.block != 0 && unlanded > 0) {
             return None;
         }
         let mut b = m.buffers.remove(&start)?;
@@ -1390,13 +1878,19 @@ pub fn landed(into: Destination, ok: bool) {
         let Some(id) = b.change else { return Some((b, None)) };
         let cpu = r.range.cpu_read;
         let origin = (r.range.kind, r.range.shifted);
-        let Some(c) = r.changes.iter_mut().find(|c| c.id == id) else { return Some((b, None)) };
+        let Some(at) = r.changes.iter().position(|c| c.id == id) else { return Some((b, None)) };
+        let c = &r.changes[at];
         if let (Some(shape), Some(hosted), false) = (c.shape.clone(), c.hosted.clone(), b.failed) {
             let image = (r.range.shifted && c.first > 0).then(|| (shifted_layout(&r.key, c.first), c.first));
-            return Some((b, Some(Work::Change { id, shape, hosted, new: c.new, cpu, image, origin })));
+            let new = if crate::perf_flags::mips_repair() {
+                read_levels(r, c, &shape, b.offset, b.memory.len)
+            } else {
+                c.new
+            };
+            return Some((b, Some(Work::Change { id, shape, hosted, new, cpu, image, origin })));
         }
         // (Nothing to detile: the change goes on without it.)
-        c.open -= 1;
+        r.changes[at].open -= 1;
         advance(&mut m.store, handle, r);
         Some((b, None))
     });
@@ -1434,6 +1928,14 @@ pub fn landed(into: Destination, ok: bool) {
         Work::Change { id, shape, hosted, new, cpu, image, origin } => {
             let image = shifted_image(image);
             let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check(), true);
+            // Its texture, made here on the storage worker with no lock held and before its
+            // upload is queued: the submission that copies into it finds it made, where making
+            // it held the frame's submissions up. The same texture, made once by whoever comes
+            // first (`Hosted::texture`); one the host has no memory for is settled as it would
+            // be there. Adapted from a GPL-3.0-or-later port (docs/credits.md).
+            if d.upload.is_some() && crate::perf_flags::mips_texture_ahead() {
+                let _ = hosted.texture(crate::texevents::Maker::Thread);
+            }
             (id, d, shape, new, origin)
         }
     };
@@ -1473,7 +1975,7 @@ pub fn landed(into: Destination, ok: bool) {
         }
         let Some(c) = r.changes.iter_mut().find(|c| c.id == id) else { return };
         let slices = c.shape.as_deref().map_or(0, piece_slices);
-        c.done.note(d.done, slices);
+        note_pieces(c, new, slices, d.done);
         c.hashes.extend(d.hashes.into_iter().map(|(piece, hash)| (piece, (hash, origin.0, origin.1))));
         c.open -= 1;
         advance(&mut m.store, handle, r);
@@ -2112,7 +2614,11 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
                         match (subresource(old_shape, old, level, slice), subresource(&shape, &hosted, level, slice)) {
                             (Some(from), Some(to)) => {
                                 subresources.push((from, to));
-                                bytes += footprint(hosted.desc(), to).map_or(0, |f| f.3);
+                                // (The device's answer, asked for the count alone: not where
+                                // nothing counts, and the handles' lock is held here.)
+                                if cfg!(feature = "diagnostics") {
+                                    bytes += footprint(hosted.desc(), to).map_or(0, |f| f.3);
+                                }
                                 if let Some(&h) = r.shown_hashes.as_ref().and_then(|h| h.get(&(level, slice))) {
                                     hashes.insert((level, slice), h);
                                 }
@@ -2295,7 +2801,7 @@ struct Stored {
 /// "Kept textures"). Under the handles' lock.
 #[derive(Default)]
 struct Store {
-    by_name: HashMap<Name, Stored>,
+    by_name: crate::host::FastMap<Name, Stored>,
     /// The kept side, least recently kept first: by when, the name.
     kept: BTreeMap<u64, Name>,
     tick: u64,
@@ -2436,10 +2942,10 @@ impl Store {
             return;
         }
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
-        let mut free = heaps.saturating_sub(taken) + going;
-        while free < asked {
+        let mut short = holes::to_drop([f.used, f.reserve(), f.target()], heaps.saturating_sub(taken), going);
+        while short > 0 {
             let Some(bytes) = self.drop_oldest(frame) else { break };
-            free += bytes;
+            short = short.saturating_sub(bytes);
         }
     }
 
@@ -2506,7 +3012,7 @@ impl Store {
                 ms: s.kept_ms,
                 frame: s.kept_frame,
                 bytes: s.bytes,
-                held: Arc::strong_count(&s.hosted) > 1 || !s.hosted.ready(),
+                held: Arc::strong_count(&s.hosted) > 1 || !s.hosted.filled(),
                 back: s.back,
             };
             if s.users == 0 && crate::agetrim::idle(now, &c, ms, frames) {
@@ -2526,7 +3032,7 @@ impl Store {
         for c in chosen {
             let Some(&name) = self.kept.get(&c.key) else { continue };
             let cold = self.by_name.get(&name).is_some_and(|s| {
-                crate::agetrim::still_cold(s.users, s.kept_ms, c, Arc::strong_count(&s.hosted) > 1 || !s.hosted.ready())
+                crate::agetrim::still_cold(s.users, s.kept_ms, c, Arc::strong_count(&s.hosted) > 1 || !s.hosted.filled())
             });
             if !cold {
                 continue;
@@ -2631,7 +3137,7 @@ pub(crate) fn age_trim_offer(now: (u64, u64), ms: u64, frames: u64, out: &mut Ve
 /// that left, to be let go by the caller out of the lock; none when the
 /// handles' lock is held (never waited for).
 pub(crate) fn age_trim_drop(chosen: &[crate::agetrim::Candidate]) -> Vec<(Arc<Hosted>, u64)> {
-    let Ok(mut g) = MIPS.try_write() else {
+    let Some(mut g) = whole_if_free() else {
         crate::agetrim::skipped();
         return Vec::new();
     };
@@ -2650,6 +3156,7 @@ static SUBMISSION_TRIMMED: AtomicU64 = AtomicU64::new(0);
 /// the host submission lock, so repeated submissions take the fast path.
 pub(crate) fn submission() {
     crate::agetrim::start();
+    crate::texreuse::submission();
     if SUBMISSION_TRIMMED.load(Relaxed) <= crate::frame::current() {
         let wait = !crate::perf_flags::mips_trim_try();
         if !trim_store_for_submission(&MIPS, &SUBMISSION_TRIMMED, wait, crate::frame::current, Store::trim) {
@@ -2718,7 +3225,8 @@ pub(crate) fn submission() {
 // unset, never where it is set to `0`): past the same pressure, a pass runs
 // only while the pools' heaps hold at least [`GUARD_FREE_BYTES`] of free
 // space (192 MB, whatever the heaps' size), and, while the card's use alone is not past its
-// target, a quarter of their bytes free ([`guard_lets`]); a pass then moves
+// target, a quarter of their bytes free, an eighth on a small card
+// ([`guard_lets_from`], `LEONIDA_TEX_COMPACT_FREE_PART`); a pass then moves
 // at most [`COMPACT_BYTES`] (a texture that would take it past is passed
 // over, its piece's real size checked again once placed),
 // [`GUARDED_TEXTURES`], and ends after [`GUARDED_REFUSED`] refusals. Without
@@ -2749,11 +3257,20 @@ const GUARDED_REFUSED: u32 = 4;
 /// `crate::cardmem::heap_defaults`) makes the heaps; counted in heaps, 32 MB
 /// ones would let a pass run with half the room, nearer the unguarded
 /// compaction that cost an RTX 4060 its fps.
+#[cfg(test)]
 const GUARD_FREE_BYTES: u64 = GUARD_FREE_HEAPS * GUARD_HEAP;
 /// The heaps of [`GUARD_FREE_BYTES`], and their size. Where
 /// `LEONIDA_TEXHEAP_COMPACT_SLACK` says another number of heaps, the guard
 /// waits for that many instead ([`guard_free_bytes`]).
 const GUARD_FREE_HEAPS: u64 = 3;
+/// On a small card ([`crate::cardmem::small_host_card`]), whose target an eighth of
+/// the textures' heaps left empty is a good part of the room under: two heaps, and one
+/// part in eight. In a drive on an 8 GB card at 1440p the heaps stood at 190 to 300 MB
+/// empty of 1,000, held there by the quarter. In the model of `holes`, 27 to 72 MB
+/// less for 7 to 14 MB more moved a second, and no texture read again more.
+const GUARD_FREE_HEAPS_SMALL: u64 = 2;
+const GUARD_PART: u64 = 4;
+const GUARD_PART_SMALL: u64 = 8;
 const GUARD_HEAP: u64 = 64 << 20;
 /// The most heaps `LEONIDA_TEXHEAP_COMPACT_SLACK` takes (1 GB free).
 const GUARD_FREE_HEAPS_MOST: u64 = 16;
@@ -2900,26 +3417,51 @@ pub(crate) fn compaction_on() -> bool {
 /// The guard of the guarded compaction: whether the pools' heaps, of
 /// `pooled` bytes with `taken` of them in pieces, hold free space enough
 /// for a pass to be worth it. At least `least` ([`guard_free_bytes`]:
-/// [`GUARD_FREE_BYTES`] unless set), whatever the heaps' size, and a
-/// quarter of the heaps' bytes, the quarter not waited for while the card's
-/// use is past its target (`card_over`): the streaming thins the textures
-/// then.
+/// [`GUARD_FREE_BYTES`] unless set), whatever the heaps' size, and one
+/// part in `part` of the heaps' bytes ([`guard_part`]: a quarter, an eighth on
+/// a small card), that not waited for while the card's use is past its target
+/// (`card_over`): the streaming thins the textures then.
 /// Adapted from skuza-oss/vodka 0585b40 (GPL-3.0-or-later), its
 /// `compaction_wanted`.
-fn guard_lets_from(pooled: u64, taken: u64, card_over: bool, least: u64) -> bool {
+fn guard_lets_from(pooled: u64, taken: u64, card_over: bool, least: u64, part: u64) -> bool {
     let free = pooled.saturating_sub(taken);
-    free >= least && (card_over || free.saturating_mul(4) >= pooled)
+    free >= least && (card_over || free.saturating_mul(part) >= pooled)
 }
 
-/// [`guard_lets_from`] at the default free space, [`GUARD_FREE_BYTES`].
+/// [`guard_lets_from`] at the defaults of a card that is not small.
 #[cfg(test)]
 fn guard_lets(pooled: u64, taken: u64, card_over: bool) -> bool {
-    guard_lets_from(pooled, taken, card_over, GUARD_FREE_BYTES)
+    guard_lets_from(pooled, taken, card_over, GUARD_FREE_BYTES, GUARD_PART)
+}
+
+/// The part of the heaps' bytes the guard waits for: one in this many
+/// (`LEONIDA_TEX_COMPACT_FREE_PART`), else [`GUARD_PART_SMALL`] on a small card and
+/// [`GUARD_PART`] on others. Read once.
+fn guard_part() -> u64 {
+    static PART: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *PART.get_or_init(|| {
+        let asked = parse_part(std::env::var("LEONIDA_TEX_COMPACT_FREE_PART").ok().as_deref());
+        let small = crate::cardmem::small_host_card();
+        let part = asked.unwrap_or(if small { GUARD_PART_SMALL } else { GUARD_PART });
+        tracing::info!(
+            part,
+            asked = asked.is_some(),
+            small,
+            "streamed textures: the guarded compaction runs with one part in this many of their heaps empty \
+             (LEONIDA_TEX_COMPACT_FREE_PART)"
+        );
+        part
+    })
+}
+
+/// `LEONIDA_TEX_COMPACT_FREE_PART`: a whole number from 2 to 32; `None` for anything else.
+fn parse_part(value: Option<&str>) -> Option<u64> {
+    value.and_then(|v| v.trim().parse::<u64>().ok()).filter(|n| (2..=32).contains(n))
 }
 
 /// The free space under which the guard lets no pass run: the heaps of
 /// 64 MB that `LEONIDA_TEXHEAP_COMPACT_SLACK` says ([`parse_slack`]), else
-/// [`GUARD_FREE_BYTES`] as before. Read once; an INFO line says a number
+/// [`GUARD_FREE_HEAPS_SMALL`] on a small card and [`GUARD_FREE_BYTES`] on others. Read once; an INFO line says a number
 /// other than the default, a WARN line a value it does not take (the
 /// default is kept).
 fn guard_free_bytes() -> u64 {
@@ -2928,23 +3470,24 @@ fn guard_free_bytes() -> u64 {
         let raw = std::env::var_os("LEONIDA_TEXHEAP_COMPACT_SLACK");
         let said = raw.as_deref().map(|v| v.to_string_lossy());
         let heaps = parse_slack(said.as_deref());
+        let default_heaps = if crate::cardmem::small_host_card() { GUARD_FREE_HEAPS_SMALL } else { GUARD_FREE_HEAPS };
         match heaps {
-            Some(n) if n != GUARD_FREE_HEAPS => tracing::info!(
+            Some(n) if n != default_heaps => tracing::info!(
                 heaps = n,
                 mb = n * (GUARD_HEAP >> 20),
-                default_heaps = GUARD_FREE_HEAPS,
+                default_heaps,
                 "streamed textures: the guarded compaction waits for this many free heaps of 64 MB \
                  (LEONIDA_TEXHEAP_COMPACT_SLACK)"
             ),
             None if said.as_deref().is_some_and(|v| !v.trim().is_empty()) => tracing::warn!(
                 value = %said.as_deref().unwrap_or_default(),
-                default_heaps = GUARD_FREE_HEAPS,
+                default_heaps,
                 "LEONIDA_TEXHEAP_COMPACT_SLACK takes a whole number of heaps from 1 to {GUARD_FREE_HEAPS_MOST}; \
                  the default is kept"
             ),
             _ => {}
         }
-        heaps.unwrap_or(GUARD_FREE_HEAPS) * GUARD_HEAP
+        heaps.unwrap_or(default_heaps) * GUARD_HEAP
     })
 }
 
@@ -3083,7 +3626,12 @@ fn compaction_places(mode: Compact) -> bool {
     let guarded = guarded();
     if guarded {
         let Some([_, pooled, taken]) = crate::texheap::pools_held() else { return false };
-        if !guard_lets_from(pooled, taken, card_over(figures), guard_free_bytes()) {
+        // (Room asked for something larger, `crate::roomfirst::ask`: down to one heap.)
+        let (least, over) = match crate::cardmem::aims_lower() {
+            true => (GUARD_HEAP, true),
+            false => (guard_free_bytes(), card_over(figures)),
+        };
+        if !guard_lets_from(pooled, taken, over, least, guard_part()) {
             COMPACTED[6].fetch_add(1, Relaxed);
             return false;
         }
@@ -3441,16 +3989,16 @@ fn ready_expired(now: u64, since: u64) -> bool {
 /// (the store's count of its users would not be its handles'), and where
 /// the store counts a user out of the window ([`movable`]).
 ///
-/// [`Hosted::ready`] is enough, not a wait for its copies to have finished
+/// [`Hosted::filled`] is enough, not a wait for its copies to have finished
 /// on the card: the move's copy goes on the drains' queue ([`OPS`]) after
 /// whatever the texture's drains put there, and the host's one queue runs
 /// them in that order, so the copy reads the texture as they left it.
-/// `ready` never goes back to false once set ([`Hosted::drained`],
+/// `filled` never goes back to false once set ([`Hosted::drained`],
 /// [`Hosted::set_sent`] only set it), so what was checked here still holds
 /// at the publication.
 /// Adapted from skuza-oss/vodka v0.7.1, GPL-3.0-or-later.
 fn choose(sparse: &[u64]) -> Option<Vec<Moving>> {
-    let Ok(mut guard) = MIPS.try_write() else { return None };
+    let mut guard = whole_if_free()?;
     let m = guard.as_mut()?;
     COMPACTED[0].fetch_add(1, Relaxed);
     let rank = |heap: u64| if heap == 0 { None } else { sparse.iter().position(|&h| h == heap) };
@@ -3466,7 +4014,7 @@ fn choose(sparse: &[u64]) -> Option<Vec<Moving>> {
         let Some((_, _, hosted)) = r.shown.as_ref() else { continue };
         let Some(at) = rank(hosted.heap()) else { continue };
         let key = Arc::as_ptr(hosted);
-        if !r.changes.is_empty() || r.loaded.is_some() || !hosted.ready() {
+        if !r.changes.is_empty() || r.loaded.is_some() || !hosted.filled() {
             blocked.insert(key);
             continue;
         }
@@ -3538,7 +4086,7 @@ fn publish_ready() -> bool {
     if ready.is_empty() {
         return true;
     }
-    let Ok(mut guard) = MIPS.try_write() else {
+    let Some(mut guard) = whole_if_free() else {
         READY_BUSY.fetch_add(1, Relaxed);
         if !ready_expired(crate::frame::current(), READY_FRAME.load(Relaxed)) {
             return false;
@@ -3564,10 +4112,17 @@ fn publish_ready() -> bool {
         moved += 1;
         bytes += p.bytes;
         moved_from.insert(p.source.hosted.heap());
+        p.source.hosted.not_again();
         publish(m, p);
     });
     if !moved_from.is_empty() {
-        let dropped = m.store.drop_kept_where(frame, |s| drops_kept_of(&moved_from, s.hosted.heap()));
+        let dropped = m.store.drop_kept_where(frame, |s| {
+            let drops = drops_kept_of(&moved_from, s.hosted.heap());
+            if drops {
+                s.hosted.not_again();
+            }
+            drops
+        });
         COMPACTED[3].fetch_add(dropped, Relaxed);
     }
     drop(guard);
@@ -3790,9 +4345,9 @@ mod refused_tests {
 #[cfg(test)]
 mod compact_tests {
     use super::{
-        COMPACT_BYTES, COMPACT_REFUSED, COMPACT_TEXTURES, Compact, GUARD_FREE_BYTES, GUARD_FREE_HEAPS_MOST, GUARD_HEAP, GUARDED_DEFAULT, GUARDED_REFUSED,
+        COMPACT_BYTES, COMPACT_REFUSED, COMPACT_TEXTURES, Compact, GUARD_FREE_BYTES, GUARD_FREE_HEAPS_MOST, GUARD_FREE_HEAPS_SMALL, GUARD_HEAP, GUARD_PART_SMALL, GUARDED_DEFAULT, GUARDED_REFUSED,
         GUARDED_TEXTURES, Listing, Move, Name, PassBudget, READY_FRAMES, Seen, card_over, compact_pressed, drops_kept_of, guard_lets, guard_lets_from,
-        member_still, parse_compact, parse_guarded, parse_slack, publish_each, read_listing, ready_expired, run_moves,
+        member_still, parse_compact, parse_guarded, parse_part, parse_slack, publish_each, read_listing, ready_expired, run_moves,
         single_plane_subresources, slot_window, take_window, window_step, window_text, with_guard,
     };
     use windows::Win32::Graphics::Direct3D12::*;
@@ -4124,15 +4679,20 @@ mod compact_tests {
         let b = GUARD_HEAP;
         let two = 2 * GUARD_HEAP;
         for over in [false, true] {
-            assert!(guard_lets_from(8 * b, 6 * b, over, two), "2 heaps free of 8, a quarter");
-            assert!(!guard_lets_from(8 * b, 6 * b + 1, over, two), "a byte short of 2");
+            assert!(guard_lets_from(8 * b, 6 * b, over, two, 4), "2 heaps free of 8, a quarter");
+            assert!(!guard_lets_from(8 * b, 6 * b + 1, over, two, 4), "a byte short of 2");
             assert!(!guard_lets(8 * b, 6 * b, over), "the default waits for 3");
         }
-        assert!(!guard_lets_from(21 * b, 19 * b, false, two), "2 of 21: the quarter still asked");
-        assert!(guard_lets_from(21 * b, 19 * b, true, two), "2 of 21 with the card over");
+        assert!(!guard_lets_from(21 * b, 19 * b, false, two, 4), "2 of 21: the quarter still asked");
+        assert!(guard_lets_from(21 * b, 19 * b, true, two, 4), "2 of 21 with the card over");
+        // A small card's defaults: two heaps, an eighth.
+        let small = |pooled: u64, taken: u64| guard_lets_from(pooled, taken, false, GUARD_FREE_HEAPS_SMALL * b, GUARD_PART_SMALL);
+        assert!(small(16 * b, 14 * b) && !small(17 * b, 15 * b) && small(8 * b, 6 * b) && !small(8 * b, 6 * b + 1));
+        let parts = [None, Some("8"), Some(" 4 "), Some("1"), Some("33"), Some("x")].map(parse_part);
+        assert_eq!(parts, [None, Some(8), Some(4), None, None, None]);
         // The default is the same rule as before.
         for (pooled, taken, over) in [(21 * b, 18 * b, true), (21 * b, 18 * b, false), (20 * b, 15 * b, false), (0, 0, true)] {
-            assert_eq!(guard_lets_from(pooled, taken, over, GUARD_FREE_BYTES), guard_lets(pooled, taken, over));
+            assert_eq!(guard_lets_from(pooled, taken, over, GUARD_FREE_BYTES, 4), guard_lets(pooled, taken, over));
         }
     }
 
@@ -4358,13 +4918,15 @@ fn trim_store_for_submission(
     trim: impl FnOnce(&mut Store),
 ) -> bool {
     let mut mips = if wait {
-        lock.write().unwrap_or_else(|e| e.into_inner())
+        Lock::MipHandles.write(lock)
     } else {
-        match lock.try_write() {
+        let guard = match lock.try_write() {
             Ok(guard) => guard,
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => return false,
-        }
+        };
+        Lock::MipHandles.taken();
+        guard
     };
     // The frame may have advanced while we waited for the store.
     let checked = frame() + 1;
@@ -5466,7 +6028,7 @@ mod read_pool_tests {
     #[test]
     fn only_the_bytes_no_request_brought_are_zeroed() {
         let mut bytes = vec![0xEEu8; 32];
-        let memory = Memory { at: bytes.as_mut_ptr(), len: bytes.len(), block: 0 };
+        let memory = Memory { at: bytes.as_mut_ptr(), len: bytes.len(), block: 0, unlanded: Default::default() };
         let mut brought = BTreeMap::new();
         // Request B: [8, 16) of the buffer, brought whole.
         // SAFETY: our own bytes.
@@ -5492,7 +6054,7 @@ mod read_pool_tests {
         note_brought(&mut none, 0, 16, 0);
         assert!(none.is_empty());
         let mut stale = vec![0x77u8; 8];
-        let memory = Memory { at: stale.as_mut_ptr(), len: stale.len(), block: 0 };
+        let memory = Memory { at: stale.as_mut_ptr(), len: stale.len(), block: 0, unlanded: Default::default() };
         // SAFETY: as above.
         unsafe { zero_unbrought(&memory, &none) };
         std::mem::forget(memory);
@@ -5532,6 +6094,53 @@ mod read_pool_tests {
         assert_eq!(pool.bytes, ReadPool::CAP);
     }
 
+    /// While the PC is short of memory: only what no read took for a whole
+    /// window goes, from the bottom, never a block taken or given back since.
+    #[test]
+    fn only_blocks_nobody_took_for_a_window_are_let_go() {
+        let mut pool = ReadPool::new();
+        let (class, block) = ReadPool::class_of(8192).unwrap();
+        for at in 1..=4 {
+            assert!(pool.give(class, block, at));
+        }
+        assert!(pool.idle().is_empty(), "the window begins");
+        assert_eq!(pool.take(class, block), Some(4));
+        assert_eq!(pool.take(class, block), Some(3));
+        assert!(pool.give(class, block, 3));
+        assert!(pool.give(class, block, 5));
+        for _ in 1..ReadPool::WINDOW {
+            assert!(pool.idle().is_empty(), "too soon");
+        }
+        assert_eq!(pool.idle(), [(1, block), (2, block)]);
+        assert_eq!(pool.bytes, 2 * block);
+        assert_eq!(pool.take(class, block), Some(5));
+        assert_eq!(pool.take(class, block), Some(3));
+        assert_eq!(pool.bytes, 0);
+    }
+
+    #[test]
+    fn a_burst_that_comes_back_keeps_its_blocks_and_a_window_gives_back_so_much() {
+        let mut pool = ReadPool::new();
+        assert!(pool.give(0, 4096, 1));
+        for look in 1..=12 {
+            if look % 3 == 0 {
+                assert_eq!(pool.take(0, 4096), Some(1));
+                assert!(pool.give(0, 4096, 1));
+            }
+            assert!(pool.idle().is_empty(), "look {look}");
+        }
+        let mut pool = ReadPool::new();
+        let mib = |n: usize| (ReadPool::class_of(n << 20).unwrap().0, n << 20);
+        for (at, (class, block)) in [mib(64), mib(32), mib(16), mib(8), mib(4)].into_iter().enumerate() {
+            assert!(pool.give(class, block, at));
+        }
+        let mut window = || (0..=ReadPool::WINDOW).flat_map(|_| pool.idle()).map(|(at, _)| at).collect::<Vec<_>>();
+        assert_eq!(window(), [0], "the largest first, 64 MiB at once");
+        assert_eq!(window(), [1, 2, 3, 4]);
+        assert_eq!(window(), [0; 0]);
+        assert_eq!(pool.bytes, 0);
+    }
+
     /// One at a time for the tests that give blocks to the process's pool.
     fn pool_tests() -> std::sync::MutexGuard<'static, ()> {
         static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -5554,7 +6163,7 @@ mod read_pool_tests {
         let layout = ReadPool::layout(block);
         // SAFETY: a layout of non-zero size.
         let at = unsafe { std::alloc::alloc_zeroed(layout) };
-        let memory = std::sync::Arc::new(Memory { at, len: 10_000, block });
+        let memory = std::sync::Arc::new(Memory { at, len: 10_000, block, unlanded: Default::default() });
         let held = memory.clone();
         drop(memory);
         // SAFETY: the held reference keeps the block; ours to write.
@@ -5567,6 +6176,52 @@ mod read_pool_tests {
         // SAFETY: the block given back above, of `block` bytes, ours again.
         assert_eq!(unsafe { *at }, 0x5A, "taken again as it was, not zeroed");
         unsafe { std::alloc::dealloc(at, layout) };
+    }
+
+    /// The requests of a read, asked for on the thread that made its buffer,
+    /// name the buffer's bytes with no look at the handles' map, each byte
+    /// once: what is asked again, or lies past the buffer, or is another
+    /// thread's question, is looked up. The buffer completes at the last
+    /// landing, and nothing keeps its memory after it.
+    #[test]
+    fn the_requests_of_a_read_are_counted_on_its_memory() {
+        let _one = pool_tests();
+        let size = 5 * 4096usize;
+        let at = super::read_into(super::HANDLE | 0xFF_FFFF, 0, size as u64) as usize;
+        let registered = || super::with_mips(|m| m.buffers.contains_key(&at));
+        let on_memory = || super::with_mips(|m| m.buffers[&at].memory.unlanded.load(Relaxed));
+        assert!(super::asked(at + size - 8, 16).is_none(), "past the buffer");
+        assert!(super::asked(at - 8, 16).is_none(), "before it");
+        assert!(super::asked(at, 0).is_none(), "nothing asked");
+        // Under the handles' lock: the question takes it not.
+        let first = super::with_mips(|_| super::destination(at, 4096));
+        assert_eq!(on_memory(), 1);
+        // Another thread's question is looked up, and counted beside it.
+        let second = std::thread::spawn(move || super::destination(at + 4096, 4096)).join().unwrap();
+        assert_eq!(on_memory(), 2);
+        let rest = super::with_mips(|_| super::destination(at + 2 * 4096, 3 * 4096));
+        assert_eq!(on_memory(), 3);
+        for hold in [&first, &second, &rest] {
+            let super::Destination::Buffer(h) = hold else { panic!("a buffer destination") };
+            assert_eq!(h.memory.at as usize, at);
+        }
+        super::landed(rest, true);
+        super::landed(first, true);
+        assert!(registered(), "bytes left to land");
+        let super::Destination::Buffer(held) = &second else { unreachable!() };
+        let memory = held.memory.clone();
+        super::landed(second, true);
+        assert!(!registered());
+        // (The thread's own count goes with the bytes left to ask for: 4096,
+        // which the other thread asked for, until its next buffer.)
+        assert_eq!(super::ASKED.get().left, 4096);
+        let next = super::read_into(super::HANDLE | 0xFF_FFFF, 0, 64) as usize;
+        assert_eq!(Arc::strong_count(&memory), 1, "no hold left on the memory");
+        let whole = super::with_mips(|_| super::destination(next, 64));
+        assert_eq!(super::ASKED.get().left, 0);
+        assert!(super::asked(next, 64).is_none(), "asked for once");
+        super::landed(whole, true);
+        assert!(matches!(super::destination(next, 64), super::Destination::Title), "landed whole");
     }
 
     /// A request of no bytes beside a whole one: it holds no byte the
@@ -5583,7 +6238,7 @@ mod read_pool_tests {
             let at = unsafe { std::alloc::alloc(layout) };
             // SAFETY: the block's bytes, ours; stale bytes of an earlier read.
             unsafe { std::ptr::write_bytes(at, 0xEE, 64) };
-            let memory = Arc::new(Memory { at, len: 64, block });
+            let memory = Arc::new(Memory { at, len: 64, block, unlanded: Default::default() });
             super::with_mips(|m| {
                 m.buffers.insert(
                     at as usize,
@@ -5596,7 +6251,6 @@ mod read_pool_tests {
                         covered: 0,
                         failed: false,
                         brought: BTreeMap::new(),
-                        unlanded: 0,
                         check: None,
                     },
                 )
@@ -5645,7 +6299,7 @@ mod read_pool_tests {
         let at = unsafe { std::alloc::alloc(layout) };
         // SAFETY: the block's bytes, ours; stale bytes of an earlier read.
         unsafe { std::ptr::write_bytes(at, 0xEE, 64) };
-        let memory = Arc::new(Memory { at, len: 64, block });
+        let memory = Arc::new(Memory { at, len: 64, block, unlanded: Default::default() });
         super::with_mips(|m| {
             m.buffers.insert(
                 at as usize,
@@ -5659,7 +6313,6 @@ mod read_pool_tests {
                     covered: 0,
                     failed: false,
                     brought: BTreeMap::new(),
-                    unlanded: 0,
                     check: None,
                 },
             )

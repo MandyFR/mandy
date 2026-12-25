@@ -24,6 +24,9 @@
 //! - [`thread_name`]: names this thread in the profiler;
 //!   [`title_thread_name`] only if it has no name yet.
 
+// Built from another checkout into the same target folder, it is built again (`.cargo/config.toml`).
+const _: Option<&str> = option_env!("MANDY_SOURCE_TREE");
+
 #[cfg(feature = "tracy")]
 #[doc(hidden)]
 pub use tracy_client as __client;

@@ -57,7 +57,6 @@ pub static PLACES: &[Place] = &[
     place("teleport.place.close_surveillance", "Close Surveillance", [1853.4, 772.8, 26.16]),
     place("teleport.place.coffee_break", "Coffee Break", [-5365.4, 3481.8, 66.74]),
     place("teleport.place.collect_felipe_s_gift", "Collect Felipe's Gift", [-1332.9, 6538.5, 33.30]),
-    place("teleport.place.collect_your_dominator_buggy", "Collect your Dominator Buggy", [-3990.0, -3000.0, 5.00]),
     place("teleport.place.collect_your_venturas_blvd_elegy", "Collect your Venturas BLVD Elegy", [-670.8, 1385.5, 3.50]),
     place("teleport.place.coming_home", "Coming Home", [-2692.4, -2952.0, 12.45]),
     place("teleport.place.company_cars", "Company Cars", [1953.4, 1573.6, 4.54]),
@@ -174,6 +173,12 @@ pub static PLACES: &[Place] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The place where a vehicle of a paid edition is picked up.
+    #[test]
+    fn the_place_of_a_sold_vehicle_is_not_one() {
+        assert!(PLACES.iter().all(|p| !p.id.contains("dominator_buggy")));
+    }
 
     #[test]
     fn places_are_once_each_and_in_the_world() {

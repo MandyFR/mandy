@@ -3,6 +3,8 @@
   import { useStores } from '../../lib/state/context'
   import {
     cardName,
+    dittoMissing,
+    hasDlss,
     isRtx20or30,
     mfgUnlockerShown,
     pastTwoTimes,
@@ -10,7 +12,7 @@
     xefgTwoTimesOnly,
     xefgWrites,
   } from '../../lib/settings/rules'
-  import { PS5_PRO, hasDlss, ps5ProTooHeavy } from '../../lib/settings/profile'
+  import { PS5_PRO, ps5ProTooHeavy } from '../../lib/settings/profile'
   import Button from '../../lib/ui/Button.svelte'
   import Drawer from '../../lib/ui/Drawer.svelte'
   import Segmented from '../../lib/ui/Segmented.svelte'
@@ -30,7 +32,7 @@
     onsettings: () => void
   } = $props()
 
-  const { settings, hardware, fgTools, runtimes } = useStores()
+  const { settings, hardware, fgTools, runtimes, ditto } = useStores()
 
   const config = $derived(settings.config)
   const values = $derived(settings.values)
@@ -96,10 +98,11 @@
     <p class="s">{t('drawer.applies')}</p>
     <div class="quick">
       {#each rows as { row, value, dim, options } (row.id)}
+        {@const noDitto = dittoMissing(row.id, value, ditto.current)}
         <div class="row" class:dim>
           <div class="l">
             <b>{t(row.label)}</b>
-            {#if dim && row.off}<span>{t(row.off)}</span>{/if}
+            {#if dim && row.off}<span>{t(row.off)}</span>{:else if noDitto}<span>{t(noDitto)}</span>{/if}
             {#if row.id === 'console' && value === PS5_PRO}
               <span>
                 {t('settings.graphics.console.ps5_pro.hint', { upscaler: hasDlss(hardware.current) ? 'DLSS' : 'FSR' })}

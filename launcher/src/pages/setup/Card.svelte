@@ -4,7 +4,7 @@
   let { title, children }: { title: string; children: Snippet } = $props()
 </script>
 
-<!-- The mockup's `.side .panel`: a glass card with a small uppercase title. -->
+<!-- A card of the side column, with its title. -->
 <section class="panel">
   <h3>{title}</h3>
   {@render children()}
@@ -19,12 +19,9 @@
     box-shadow: var(--shadow-panel);
   }
   h3 {
-    margin-bottom: 10px;
-    font-size: var(--fs-section);
-    font-weight: var(--fw-label);
-    font-stretch: var(--stretch-mid);
-    letter-spacing: var(--tracking-section);
-    text-transform: uppercase;
-    color: var(--sub);
+    margin-bottom: 8px;
+    font-size: var(--fs-notice-title);
+    font-weight: var(--fw-bold);
+    line-height: 20px;
   }
 </style>

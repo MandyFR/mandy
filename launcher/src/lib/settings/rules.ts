@@ -1,4 +1,5 @@
 import type { Definition, Hardware, LaunchOptions, Package, Values } from '../backend/types'
+import type { MessageId } from '../i18n/index.svelte'
 
 /** What the rules read: the launch options as they are and by default, the title settings, the definitions. */
 export interface RuleState {
@@ -228,6 +229,23 @@ export function streamlineWanting(
   )
 }
 
+/**
+ * DLSS Ray Reconstruction is on, on a card that has it and with DLSS as the upscaler (left at its default, it is DLSS
+ * there), and its DLL is not installed: the game then runs with the driver's copy, or upscales as usual.
+ */
+export function rayReconstructionWanting(
+  values: Values,
+  hardware: Card | null | undefined,
+  packages: readonly Package[],
+): boolean {
+  return (
+    hasDlss(hardware) &&
+    settingValue(values, 'dlss_rr') === 'on' &&
+    ['default', 'dlss'].includes(settingValue(values, 'upscaler')) &&
+    packages.some((p) => p.id === RAY_RECONSTRUCTION_PACKAGE && p.status === 'Missing')
+  )
+}
+
 /** What turning the MFG Unlocker on or off writes: the option itself and the game settings that go with it. */
 export interface MfgUnlockerWrites {
   useMfgUnlocker: boolean
@@ -252,16 +270,26 @@ function isKnownNonNvidia(hardware: Card | null | undefined): boolean {
   return !isNvidiaOrUnknown(hardware)
 }
 
+/** The card runs DLSS: a GeForce or workstation RTX by its name (no name yet is not known to). */
+export function hasDlss(hardware: Card | null | undefined): boolean {
+  return isNvidiaOrUnknown(hardware) && /\brtx\b/i.test(cardName(hardware))
+}
+
+/** The package of nvngx_dlssd.dll, which DLSS Ray Reconstruction (`dlss_rr`) runs with. */
+export const RAY_RECONSTRUCTION_PACKAGE = 'dlss-rr'
+
 /** The packages only an NVIDIA card can use: DLSS (its variants), Streamline and the MFG Unlocker. */
 const NVIDIA_PACKAGES = /^(dlss|streamline|mfg)/
 
 /**
  * The one rule for the runtime packages a card uses (legacy `autoInstallRuntimes`' filter): DLSS, Streamline and the
- * MFG Unlocker only on an NVIDIA card or one not known yet, the MFG Unlocker only on an RTX 20 or 30, the others
+ * MFG Unlocker only on an NVIDIA card or one not known yet, the MFG Unlocker only on an RTX 20 or 30, Ray
+ * Reconstruction only on an RTX (its option can be turned on in the game, where nothing installs it), the others
  * (Agility SDK, SDL, FSR) everywhere. What the card does not use is neither installed by itself nor counted as a
  * problem.
  */
 export function runtimeNeeded(id: string, hardware: Card | null | undefined): boolean {
+  if (id === RAY_RECONSTRUCTION_PACKAGE) return hasDlss(hardware)
   return (!NVIDIA_PACKAGES.test(id) || !isKnownNonNvidia(hardware)) && (id !== 'mfg' || isRtx20or30(hardware))
 }
 
@@ -281,6 +309,23 @@ export function autoInstallIds(packages: Package[], hardware: Card | null | unde
  */
 export function optionalAndMissing(pkg: Pick<Package, 'onRequest' | 'status'>): boolean {
   return !!pkg.onRequest && pkg.status === 'Missing'
+}
+
+/** DittoSR's choice of each setting that has one. The game takes it only with a file no package brings. */
+const DITTO_CHOICES: Readonly<Record<string, string>> = { upscaler: 'dittosr', frame_generator: 'ditto' }
+
+/**
+ * Whether a setting offers `choice`: DittoSR's only while its file is there (`found`), or when it is the player's own
+ * choice already (`current`), which then stays on view with `dittoMissing`'s sentence.
+ */
+export function offeredWithDitto(key: string, choice: string, current: string, found: boolean | null): boolean {
+  return choice !== DITTO_CHOICES[key] || found === true || current === choice
+}
+
+/** DittoSR is the player's choice for this setting and its file is not there: what to say of it, else null. */
+export function dittoMissing(key: string, current: string, found: boolean | null): MessageId | null {
+  if (found !== false || current !== DITTO_CHOICES[key]) return null
+  return key === 'upscaler' ? 'settings.upscaling.ditto.no_upscaler' : 'settings.upscaling.ditto.no_generator'
 }
 
 /** An Intel card by its name (Arc, Iris Xe...); no name yet is not Intel. */

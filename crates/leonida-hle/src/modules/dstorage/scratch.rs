@@ -74,7 +74,23 @@ impl Scratch {
             // (Zeroed by the allocator, as before: fresh pages cost nothing.)
             return Ok(Self { bytes: vec![0; len], len, slot, pooled: false, _local: std::marker::PhantomData });
         }
-        Self::take_with(slot, len, Vec::try_reserve_exact)
+        Self::take_or_release(slot, len, Vec::try_reserve_exact, super::release_caches)
+    }
+
+    /// [`Self::take_with`], and once more where it finds no memory: after
+    /// the thread's idle buffers and what `release` gives back are gone. A
+    /// second failure is the request's, as the first was.
+    fn take_or_release(
+        slot: Slot,
+        len: usize,
+        mut reserve: impl FnMut(&mut Vec<u8>, usize) -> Result<(), TryReserveError>,
+        release: impl FnOnce(),
+    ) -> Result<Self, TryReserveError> {
+        Self::take_with(slot, len, &mut reserve).or_else(|_| {
+            drop(POOL.with_borrow_mut(|pool| std::mem::take(&mut pool.idle)));
+            release();
+            Self::take_with(slot, len, reserve)
+        })
     }
 
     fn take_with(
@@ -177,6 +193,32 @@ impl Drop for Scratch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_memory_gives_back_the_caches_and_tries_once_more() {
+        for second in [true, false] {
+            let mut source = Scratch::read(16).unwrap();
+            source.fill(42);
+            let (mut tries, mut releases) = (0, 0);
+            let taken = Scratch::take_or_release(
+                Slot::Intermediate,
+                RETAIN_CAP + 1,
+                |v, extra| {
+                    tries += 1;
+                    v.try_reserve_exact(if second && tries == 2 { extra } else { usize::MAX })
+                },
+                || releases += 1,
+            );
+            assert_eq!((taken.is_ok(), tries, releases), (second, 2, 1));
+            assert_eq!(&*source, &[42; 16], "the source under way is left alone");
+            drop(taken);
+            POOL.with_borrow(|pool| assert_eq!(pool.live, 1));
+            drop(source);
+            POOL.with_borrow(|pool| assert_eq!(pool.live, 0));
+        }
+        // With memory there: nothing is given back.
+        assert!(Scratch::take_or_release(Slot::Read, 16, Vec::try_reserve_exact, || panic!("not asked for")).is_ok());
+    }
 
     #[test]
     fn simultaneous_stages_expose_only_their_prefix_and_reuse_initialized_bytes() {

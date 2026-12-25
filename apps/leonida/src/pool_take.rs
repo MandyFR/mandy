@@ -14,7 +14,7 @@
 //! [`SAY_EVERY`]th.
 //!
 //! On unless `LEONIDA_POOL_FULL_NULL` is `0`, `off`, `false` or `no`. Nothing
-//! is placed unless both sites hold the bytes the table names.
+//! is placed unless both sites hold the code the table names.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -125,13 +125,13 @@ fn place(
     turn: impl FnOnce() -> Result<(), String>,
     detour: impl FnOnce() -> Result<(), String>,
 ) -> Placed {
-    if take_bytes != table.take.entry {
+    if !table.take.entry.is(take_bytes) {
         return Placed::Nothing(format!(
             "title+{:#x} (the take) is not the code the table names",
             table.take.rva
         ));
     }
-    if trap_bytes != table.trap.old {
+    if !table.trap.old.is(trap_bytes) {
         return Placed::Nothing(format!(
             "title+{:#x} (the trap) is not the code the table names",
             table.trap.rva
@@ -167,10 +167,10 @@ pub fn install(blake3_hex: &str, base: usize) {
     };
     // SAFETY: the table is for this exact image (its hash), mapped at `base`; reads of its code.
     let take_bytes = unsafe {
-        std::slice::from_raw_parts((base + table.take.rva) as *const u8, table.take.entry.len())
+        std::slice::from_raw_parts((base + table.take.rva) as *const u8, table.take.entry.length())
     };
     let trap_bytes = unsafe {
-        std::slice::from_raw_parts((base + table.trap.rva) as *const u8, table.trap.old.len())
+        std::slice::from_raw_parts((base + table.trap.rva) as *const u8, table.trap.old.length())
     };
     let placed = place(
         take_bytes,
@@ -181,7 +181,7 @@ pub fn install(blake3_hex: &str, base: usize) {
         },
         // SAFETY: the bytes were compared above, and no title code runs yet.
         || {
-            unsafe { leonida_loader::patch(base + table.trap.rva, table.trap.old, table.trap.new) }
+            unsafe { leonida_loader::patch_part(base + table.trap.rva, &table.trap.old, table.trap.at, table.trap.to) }
                 .map_err(|e| e.to_string())
         },
         // SAFETY: the prologue was compared above (whole instructions, no relative operand);
@@ -190,7 +190,7 @@ pub fn install(blake3_hex: &str, base: usize) {
             unsafe {
                 leonida_loader::detour(
                     base + table.take.rva,
-                    table.take.entry,
+                    &table.take.entry,
                     table.take.rip_relative,
                     take as *const () as usize,
                     &ORIGINAL,
@@ -216,6 +216,7 @@ pub fn install(blake3_hex: &str, base: usize) {
 mod tests {
     use super::*;
     use iced_x86::{Decoder, DecoderOptions, Mnemonic};
+    use leonida_core::title_code::Code;
 
     const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
@@ -223,6 +224,28 @@ mod tests {
         leonida_game::hooks::hooks(BUILD)
             .and_then(|h| h.pool_take)
             .expect("the build's pool_take entry")
+    }
+
+    /// A take's first instructions and its window, of ours, shaped as the table says the title's
+    /// are: pushes; then `xor edi, edi; jmp` to an epilogue, the `int3`, and `xor edi, edi`.
+    const TAKE: [u8; 8] = [0x53, 0x55, 0x57, 0x56, 0x41, 0x54, 0x41, 0x55];
+    const TRAP: [u8; 10] = [0x31, 0xFF, 0xE9, 0x40, 0, 0, 0, 0xCC, 0x31, 0xFF];
+
+    /// [`TRAP`] with the table's bytes over it.
+    fn turned() -> [u8; 10] {
+        let t = table().trap;
+        let mut new = TRAP;
+        new[t.at..t.at + t.to.len()].copy_from_slice(t.to);
+        new
+    }
+
+    /// The table with our code in the place of the title's.
+    fn ours() -> PoolTake {
+        let mut t = table();
+        assert_eq!((t.take.entry.length(), t.trap.old.length(), t.trap.new.length()), (TAKE.len(), TRAP.len(), TRAP.len()));
+        t.take.entry = Code::of(&TAKE);
+        (t.trap.old, t.trap.new) = (Code::of(&TRAP), Code::of(&turned()));
+        t
     }
 
     fn decode(bytes: &[u8], at: u64) -> Vec<(Mnemonic, u64)> {
@@ -269,65 +292,42 @@ mod tests {
         assert_eq!(t.empty, 0x1_FFFE);
     }
 
-    /// The table's window: the old bytes end in the `int3` the checks branch to; the new bytes
-    /// replace only that `int3` and the byte after with a jump that lands on the `xor edi, edi`
-    /// of the null return at the window's start.
+    /// The window: the `int3` the checks branch to and the byte after it become a jump that lands
+    /// on the `xor edi, edi` of the null return at the window's start.
     #[test]
     fn the_trap_becomes_a_jump_to_the_null_return() {
         let t = table();
         let at = t.trap.rva as u64;
-        assert_eq!(t.trap.old.len(), t.trap.new.len());
-        assert_eq!(t.trap.old[7], 0xCC, "the trap is an int3");
-        assert_eq!(
-            &t.trap.old[..7],
-            &t.trap.new[..7],
-            "the null return is left as it is"
-        );
-        let old = decode(t.trap.old, at);
+        assert_eq!((t.trap.at, t.trap.to.len()), (7, 2), "only the int3 and the byte the short jump needs");
+        let old = decode(&TRAP, at);
         assert_eq!(old[0].0, Mnemonic::Xor);
         assert_eq!(old[1].0, Mnemonic::Jmp);
         assert_eq!(old[2].0, Mnemonic::Int3);
-        let new = decode(t.trap.new, at);
+        let new = decode(&turned(), at);
         assert_eq!(new[2].0, Mnemonic::Jmp, "the int3 is now a jump");
         assert_eq!(new[2].1, at, "it lands on the null return's xor edi, edi");
-        // The jump stays inside the window's ten bytes, and what follows it is not run.
-        let changed: Vec<usize> = (0..10)
-            .filter(|&i| t.trap.old[i] != t.trap.new[i])
-            .collect();
-        assert_eq!(
-            changed,
-            [7, 8],
-            "only the int3 and the byte the short jump needs"
-        );
-        assert_eq!(
-            t.trap.new[9], t.trap.old[9],
-            "the window's last byte is left as it is"
-        );
     }
 
     #[test]
     fn the_take_prologue_meets_the_detour_rules() {
         let t = table();
-        assert!((5..=19).contains(&t.take.entry.len()));
+        assert!((5..=19).contains(&t.take.entry.length()));
         assert!(t.take.rip_relative.is_empty());
-        let ops = decode(t.take.entry, t.take.rva as u64);
-        assert_eq!(ops.len(), 6, "six whole pushes");
-        assert!(ops.iter().all(|(m, _)| *m == Mnemonic::Push));
     }
 
     #[test]
     fn the_trap_lies_inside_the_take() {
         let t = table();
-        assert!(t.trap.rva > t.take.rva && t.trap.rva + t.trap.old.len() < t.take.rva + 0x170);
+        assert!(t.trap.rva > t.take.rva && t.trap.rva + t.trap.old.length() < t.take.rva + 0x170);
     }
 
     #[test]
-    fn retail_bytes_place_both_in_order_and_publish_first() {
-        let t = table();
+    fn the_code_named_places_both_in_order_and_publishes_first() {
+        let t = ours();
         let steps = std::cell::RefCell::new(Vec::new());
         let placed = place(
-            t.take.entry,
-            t.trap.old,
+            &TAKE,
+            &TRAP,
             &t,
             || steps.borrow_mut().push("publish"),
             || {
@@ -345,15 +345,15 @@ mod tests {
 
     #[test]
     fn other_bytes_at_either_site_place_nothing() {
-        let t = table();
-        let mut take = t.take.entry.to_vec();
+        let t = ours();
+        let mut take = TAKE;
         take[0] ^= 1;
-        let mut trap = t.trap.old.to_vec();
+        let mut trap = TRAP;
         trap[2] = 0x90;
         for (take_bytes, trap_bytes) in [
-            (&take[..], t.trap.old),
-            (t.take.entry, &trap[..]),
-            (t.take.entry, t.trap.new),
+            (&take[..], &TRAP[..]),
+            (&TAKE[..], &trap[..]),
+            (&TAKE[..], &turned()[..]),
         ] {
             let steps = std::cell::RefCell::new(Vec::<&str>::new());
             let placed = place(
@@ -377,10 +377,10 @@ mod tests {
 
     #[test]
     fn a_failed_detour_keeps_the_jump_and_a_failed_turn_stops_there() {
-        let t = table();
+        let t = ours();
         let placed = place(
-            t.take.entry,
-            t.trap.old,
+            &TAKE,
+            &TRAP,
             &t,
             || {},
             || Ok(()),
@@ -392,8 +392,8 @@ mod tests {
         );
         let detoured = std::cell::Cell::new(false);
         let placed = place(
-            t.take.entry,
-            t.trap.old,
+            &TAKE,
+            &TRAP,
             &t,
             || {},
             || Err("protect".into()),
@@ -418,10 +418,10 @@ mod tests {
 
         /// Where the table's window sits in the fixture, and where its `jmp rel32` lands.
         const WINDOW: usize = 0x20;
-        const EPILOGUE: usize = WINDOW + 7 + 0xA6;
+        const EPILOGUE: usize = WINDOW + 7 + 0x40;
 
         /// A function shaped like the take's exits: `f(x) -> x`, except that `x == 0` goes to the
-        /// window's trap, as the take's checks do. The window is the table's `window` bytes; its
+        /// window's trap, as the take's checks do. The window is `window`'s bytes; its
         /// null return jumps to the epilogue.
         fn fixture(window: &[u8]) -> Vec<u8> {
             let mut code = vec![0xCCu8; EPILOGUE + 4];
@@ -447,7 +447,7 @@ mod tests {
             code
         }
 
-        fn run(window: &[u8], x: usize, patch: Option<(&[u8], &[u8])>) -> usize {
+        fn run(window: &[u8], x: usize, patch: Option<leonida_game::hooks::Load>) -> usize {
             let code = fixture(window);
             // SAFETY: a page of our own, made executable, freed below.
             let page = unsafe {
@@ -460,10 +460,10 @@ mod tests {
             } as *mut u8;
             assert!(!page.is_null());
             unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), page, code.len()) };
-            if let Some((old, new)) = patch {
+            if let Some(p) = patch {
                 // The call `install` makes.
-                unsafe { leonida_loader::patch(page as usize + WINDOW, old, new) }
-                    .expect("the window holds the table's bytes");
+                unsafe { leonida_loader::patch_part(page as usize + WINDOW, &p.old, p.at, p.to) }
+                    .expect("the window holds the table's code");
             }
             let f: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(page) };
             let got = f(x);
@@ -473,8 +473,7 @@ mod tests {
 
         #[test]
         fn the_unturned_window_stops_where_the_title_stopped() {
-            let t = table();
-            let code = fixture(t.trap.old);
+            let code = fixture(&TRAP);
             // The branch of the empty case lands on the int3 (not run here: it would end the test).
             assert_eq!(code[7] as usize + 8, WINDOW + 7);
             assert_eq!(code[WINDOW + 7], 0xCC);
@@ -482,10 +481,9 @@ mod tests {
 
         #[test]
         fn the_turned_window_returns_null_for_the_empty_case_and_passes_the_rest() {
-            let t = table();
-            let old = (t.trap.old, t.trap.new);
-            assert_eq!(run(t.trap.old, 0, Some(old)), 0);
-            assert_eq!(run(t.trap.old, 0x1234, Some(old)), 0x1234);
+            let trap = ours().trap;
+            assert_eq!(run(&TRAP, 0, Some(trap)), 0);
+            assert_eq!(run(&TRAP, 0x1234, Some(trap)), 0x1234);
         }
     }
 }

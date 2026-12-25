@@ -49,6 +49,14 @@ struct Ray {
 impl<'a> Lower<'a> {
     /// `image_bvh_intersect_ray` and `image_bvh64_intersect_ray`.
     pub(super) fn bvh(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
+        // (ordered compares and edges two triangles share: exact in every float mode)
+        let first = self.s.m.instruction_count();
+        self.bvh_tests(inst, b, i)?;
+        self.s.m.keep_exact_from(first);
+        Ok(())
+    }
+
+    fn bvh_tests(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
         let Fields::Image {
             data,
             addr,

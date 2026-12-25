@@ -382,7 +382,7 @@ impl Context {
         };
         let mut handle: ffx::Context = std::ptr::null_mut();
         let mut result = ffx::ERROR;
-        for pick in ffx::attempts(&offered, None) {
+        for pick in ffx::attempts(&offered, ffx::asked_version(&offered, "LEONIDA_FSR_FG_VERSION")) {
             let mut over = ffx::OverrideVersion { header: Header::new(ffx::OVERRIDE_VERSION), version_id: pick.unwrap_or(0) };
             backend.header.next = if pick.is_some() { &mut over.header } else { std::ptr::null_mut() };
             let mut version = CreateVersion {

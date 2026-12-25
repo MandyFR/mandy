@@ -21,7 +21,8 @@
 //! - *(Untouched WDDM default `NORMAL`, `0x7800_0000`)*: read-only streamed and
 //!   sampled textures, so WDDM trims cold streamed textures before hot targets.
 //! - [`Priority::Low`] (`D3D12_RESIDENCY_PRIORITY_LOW`, `0x5000_0000`):
-//!   system-memory upload, read-back, and shared staging heaps/buffers.
+//!   system-memory upload, read-back, and shared staging heaps/buffers, and
+//!   the heaps of an alias pool the title has placed anew since (`crate::poolheap`).
 //!
 //! Note: D3D12 requires `SetResidencyPriority` to be called on committed
 //! resources or on the owning `ID3D12Heap` (never on placed resources).

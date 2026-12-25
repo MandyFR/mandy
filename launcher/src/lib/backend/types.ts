@@ -68,12 +68,9 @@ export interface Paths {
 export interface LaunchOptions {
   console: string
   resolution: string
-  skipIntro: boolean
   streamBudget: number | null
   cardBudget: number | null
   dlssPreset: string
-  /** `default` (nothing passed: the game's own textures), `auto-soft` or `auto` (LEONIDA_MIP_BIAS). */
-  textureSharpness: string
   /** The game's recording threads, 5 to 8. */
   subrenderWorkers: number
   dstorageCacheGb: number | null
@@ -81,8 +78,10 @@ export interface LaunchOptions {
   mfgUnlocker: string
   /** `default` (nothing passed: the game keeps its own choice, F1 or Alt+Enter), `borderless` or `windowed`. */
   displayMode: string
-  /** `off` (the game's default) or `on` (LEONIDA_HDR=1). */
-  hdr: string
+  /** The display the game opens on: `last` (where it was last), `primary`, or the id of one (displays.rs). */
+  gameDisplay: string
+  /** That display's own name, to show while it is not connected. */
+  gameDisplayName: string
   /** Mandy's advanced options: LEONIDA_* variables, NAME=value separated by ; or new lines. */
   advanced: string
   /** Linux compatibility runner (`auto`, `umu`, `proton`, `wine`). */
@@ -117,11 +116,24 @@ export interface Config {
    * without it reads false.
    */
   savesOffered?: boolean
+  /** HDR was on in the launcher and off in F1 when the two became one setting: said until the notice is closed. */
+  hdrLeftOff?: boolean
   /**
    * What choosing PS5 Pro replaced, by key (a settings.ini key, or `dlssPreset`): the values before and the ones it wrote.
    * Absent while it is not on.
    */
   ps5ProReplaced?: { before: Values; wrote: Values } | null
+  /**
+   * The player's own values of the settings a profile sets (`PROFILE_KEYS`), from before a profile was chosen: "Custom"
+   * puts them back. Absent while no profile replaced any.
+   */
+  ownSettings?: Values | null
+  /** The last version whose news were closed; '' or absent in a config of a launcher that had none. */
+  newsSeen?: string
+  /** The ids of the team's messages already closed, the newest last. */
+  messagesSeen?: string[]
+  /** Count this player's games by version (live_count.rs); absent reads as on. */
+  countPlays?: boolean
 }
 
 /**
@@ -143,6 +155,8 @@ export interface SelfInstallStatus {
    * into `C:\\Mandy`): the download goes into that folder (`currentDir`), pre-chosen.
    */
   inPlace?: boolean
+  /** The version of the Mandy in that folder, when this exe is a newer one saved beside it. */
+  older?: string | null
 }
 
 export interface SelfInstallDrive {
@@ -183,6 +197,25 @@ export interface Bootstrap {
   notice: string | null
   /** Absent (an older backend, the tests' fixtures): installed. */
   selfInstall?: SelfInstallStatus
+  /** This launcher can count its games by version (it has a relay to tell): the switch is shown. */
+  liveCount?: boolean
+  /** The launcher was built with the addresses of Mandy (or has kept some): it can look for updates. */
+  knowsPlaces?: boolean
+  /** It was built with the relay's address: a bug report can be sent, not only saved. */
+  sendsReports?: boolean
+}
+
+/** A text by language; English is always there. */
+export type Texts = Record<string, string>
+
+/** The team's message to every player (message.rs): plain text, and a button to Mandy's Discord, site or GitHub at most. */
+export interface TeamMessage {
+  id: string
+  title: Texts
+  text: Texts
+  button: { label: Texts; url: string } | null
+  /** Its first day, in seconds since 1970. */
+  date: number | null
 }
 
 export interface UpdateInfo {
@@ -192,9 +225,18 @@ export interface UpdateInfo {
   releaseName: string
   releaseUrl: string
   notes: string
-  assetUrl: string | null
   assetSize: number | null
-  checksumsUrl: string | null
+}
+
+/** A Mandy zip the player gave (updater.rs `GivenZip`). */
+export interface GivenZip {
+  path: string
+  version: string
+  currentVersion: string
+  /** `official`: the published file. `unknown`: nobody could tell. `another`: that version has another file. */
+  origin: 'official' | 'unknown' | 'another'
+  /** It is before the version that runs. */
+  older: boolean
 }
 
 export interface UpdateProgress {
@@ -258,7 +300,10 @@ export interface RuntimeProgress {
 }
 
 /** The kinds of the Mods page, in the catalogue's words (src-tauri/catalogue/mods.json). */
-export type ModKind = 'menu' | 'camera' | 'picture' | 'scripts' | 'multiplayer' | 'world'
+export type ModKind = 'menu' | 'camera' | 'driving' | 'picture' | 'sound' | 'world' | 'comfort' | 'multiplayer'
+
+/** Why a mod cannot be installed yet (mods.rs `Waits`): not checked in the game, or a file nobody can trace to its code. */
+export type ModWaits = 'trial' | 'source'
 
 /** Where a mod is (mods.rs `State`): byHand is a mod whose files are there without the launcher's record of them. */
 export type ModState = 'notInstalled' | 'installed' | 'update' | 'changed' | 'byHand'
@@ -273,6 +318,17 @@ export interface ModTexts {
   ru: string
 }
 
+/** What a key of Mandy's own does while the game is played (mods.rs `Use`). */
+export type OwnKeyUse =
+  'menu' | 'panel' | 'trainer' | 'onFoot' | 'mouse' | 'firstPerson' | 'vehicleCamera' | 'online' | 'game'
+
+/** A key of a mod that something else reads too: Mandy (`ours`), or the mod of the folder named in `with` (its id). */
+export interface ModClash {
+  key: string
+  ours: OwnKeyUse | null
+  with: string | null
+}
+
 export interface ModStatus {
   id: string
   name: string
@@ -282,13 +338,32 @@ export interface ModStatus {
   version: string
   /** The mod's official repository. */
   repo: string
+  /** The licence the repository gives (an SPDX name); empty when it gives none. */
+  licence: string
+  /** What it brings, in a few words. */
+  pitch: ModTexts
   description: ModTexts
+  /** The key it opens or works with; null for a mod without one. */
+  key: string | null
+  /** Its keys that Mandy, or another mod of the folder, reads too. */
+  clashes: ModClash[]
+  /** The release its author has out, when it is newer than the one checked here; else null. */
+  latest: string | null
+  /** The version of Mandy this release was used in by the maintainers; null while they did not. */
+  tried: string | null
+  /** Why it is pending; null for a mod that can be installed. */
+  waits: ModWaits | null
   /** Files the mod needs in the mods folder that another mod brings (ViceHook.dll). */
   needs: string[]
+  /** The catalogue's mods that bring them (ids). */
+  needsMods: string[]
+  /** What it needs that is not in the mods folder, or is off. */
   missingNeeds: string[]
+  /** The catalogue's mods that bring what is missing (ids). */
+  missingMods: string[]
   /** The download, in bytes. */
   size: number
-  /** No checked SHA-256 in the catalogue yet: shown as coming soon, never downloaded. */
+  /** No checked SHA-256 in the catalogue yet: never downloaded, the card says why (`waits`). */
   pending: boolean
   /** No longer offered: listed only where it is installed, to be removed (mods.rs `Mod::withdrawn`). */
   withdrawn?: boolean
@@ -296,18 +371,65 @@ export interface ModStatus {
   installedVersion: string | null
   /** The launcher's files of a changed install that are missing or no longer as written. */
   changed: string[]
+  /** Its files the game loads by itself: they can be turned off; none for a mod another one loads. */
+  files: string[]
+  /** They are off. */
+  off: boolean
 }
+
+/** A mod of the folder that is not the catalogue's (mods/switch.rs). */
+export interface ModFile {
+  name: string
+  enabled: boolean
+  size: number
+  /** It is there twice, on and off: it cannot be switched. */
+  conflict: boolean
+}
+
+/** Which mods are on, under a name (mods/profiles.rs); `Default` is the one there is from the start. */
+export interface ModProfiles {
+  active: string
+  saved: string[]
+  /** A change of profile was cut short: it is put back before anything else. */
+  pending: boolean
+}
+
+export type ModProfileAction =
+  { kind: 'create' | 'select' | 'rename'; name: string } | { kind: 'delete' } | { kind: 'restore' }
 
 export interface ModsReport {
   /** The mods folder leonida.exe loads. */
   folder: string
   mods: ModStatus[]
+  others: ModFile[]
+  /** Null when their file cannot be read. */
+  profiles: ModProfiles | null
 }
 
 /** An install's or a removal's answer: the new state, and the launcher's files it kept because they changed since. */
 export interface ModsOutcome {
   report: ModsReport
   kept: string[]
+}
+
+/** A connected display (displays.rs). */
+export interface GameDisplay {
+  id: string
+  /** The monitor's own name, empty where it has none. */
+  name: string
+  /** In physical pixels. */
+  width: number
+  height: number
+  primary: boolean
+  /** Windows' number for it. */
+  number: number
+}
+
+/** The latest release in a mod's repository (mods/releases.rs). */
+export interface ModRelease {
+  tag: string
+  /** Newer than the version there is; null when the two cannot be compared. */
+  newer: boolean | null
 }
 
 export interface ModProgress {
@@ -339,19 +461,43 @@ export interface SetupCheck {
   expected?: SetupFact | null
 }
 
+/** An answer about the saves (pcsetup.rs `SavesAnswer`): a code, and what goes in its sentence (`savesAnswer.ts`). */
+export interface SavesAnswer {
+  code:
+    | 'imported'
+    | 'usable'
+    | 'gameRuns'
+    | 'noSaves'
+    | 'noStory'
+    | 'own'
+    | 'held'
+    | 'notCopied'
+    | 'setAside'
+    | 'inUse'
+    | 'readOnly'
+    | 'noDataFolder'
+  /** `imported`: where Mandy's saves of before are now, null when there was none; else the folder it is about. */
+  folder: string | null
+  /** `imported`: that folder is in the list of the saves found, for it holds a save of the story. */
+  listed: boolean
+  /** What Windows said, in its own language. */
+  detail: string | null
+}
+
 /** Where a source of saves was found (pcsetup.rs, SaveKind): the card names it from this. */
-export type SaveKind = 'mandy15' | 'mandy2' | 'mandyCopy' | 'vodka' | 'folder' | 'chosen'
+export type SaveKind = 'mandy15' | 'mandy2' | 'before' | 'mandyCopy' | 'beforeOnline' | 'vodka' | 'folder' | 'chosen'
 
 export interface SaveSource {
-  /** The saves folder Import copies (a `7952987A\saves` or a `saves-backup-*`). */
+  /** The saves folder Import copies (a `7952987A\saves`, a `saves-backup-*` or an `online\saves-*`). */
   savesDir: string
   kind: SaveKind
-  /** The folder's name, for a `folder` or a `chosen` source; empty otherwise. */
+  /** The folder's name, for a `folder`, a `chosen` or a `before` (used by Mandy before) source; the date a `beforeOnline`
+   * was made, as its folder writes it (`2026-12-21_213005`, this PC's time); empty otherwise. */
   label: string
   slots: number
   /** Newest save, seconds since 1970. */
   newest: number
-  /** When a `mandyCopy` was set aside, seconds since 1970; 0 otherwise. */
+  /** When a `mandyCopy` or a `beforeOnline` was made, seconds since 1970; 0 otherwise. */
   copied: number
   /** The title the game shows for the newest story save (read from its header), without its "(Auto)", or null when it
    * does not read. */
@@ -360,6 +506,8 @@ export interface SaveSource {
   auto: boolean
   /** The source holds the same story saves as Mandy's own (the newest version of each slot has the same content). */
   current: boolean
+  /** The data folder these saves are in, when it is one of Mandy's own: it can be used as it is. */
+  dataDir: string | null
 }
 
 /** Mandy's own story save, the one the game loads now (pcsetup.rs, CurrentSave). */
@@ -401,6 +549,22 @@ export interface GameFilesCheck {
   checkedAt: number
 }
 
+/**
+ * `prepare_report`: a bug report as it would be sent, already without what names the player (scrub.rs). The backend
+ * keeps it: what is sent or saved is this one, with what the player adds.
+ */
+export interface BugReport {
+  v: string
+  /** What tells one bug from another; `manual` for one the player reports by hand. */
+  bug: string
+  title: string
+  pc: string
+  log: string
+}
+
+/** `send_report`: how it went. `development` is a launcher that is not a released one, which sends nothing. */
+export type SentReport = { kind: 'sent'; number: number } | { kind: 'many' | 'failed' | 'development' }
+
 export interface SavedLogs {
   path: string
   warning: string | null
@@ -415,6 +579,21 @@ export interface PreparedFor {
   cacheDir: string
 }
 
+/** How much of the card's memory the last game took at its tightest moment (video_memory.rs). */
+export interface VideoMemory {
+  gpu: string
+  driver: string
+  /** In use, and what Windows let the game have, at that moment. */
+  usedMb: number
+  budgetMb: number
+  /** How many times the game said its figures, and how many of those over its budget. */
+  samples: number
+  over: number
+  at: number
+  /** The settings it was measured with; one that is not there was at its default. */
+  settings: Values
+}
+
 /** The launcher's record of the last runs (launcher-stats.json, stats.rs): Unix times in seconds. */
 export interface LauncherStats {
   known?: number | null
@@ -427,6 +606,8 @@ export interface LauncherStats {
   lastFullPrecompileMade?: number | null
   lastStartAt?: number | null
   lastStopAt?: number | null
+  /** Absent until a game ran for a minute or so. */
+  videoMemory?: VideoMemory | null
   preparedFor: PreparedFor | null
 }
 
@@ -446,6 +627,27 @@ export interface ProcessStatus {
   playedSecs: number | null
   /** PLAY only, when it failed: the mods the game had loaded. */
   mods?: string[]
+  /** It ended on something the team can look into: a report on it can be sent. */
+  reportable?: boolean
+  /** What the game itself gave up with, in English (`gameSaid`). */
+  said?: string | null
+  /** Why the shaders were not prepared, in the game's English words. */
+  unmadeWhy?: string | null
+  /** Why the graphics card was lost, as DXGI names it: `DXGI_ERROR_DEVICE_HUNG (0x887A0006)`. */
+  removed?: string | null
+  /** It crashed in the shader compiler of NVIDIA's driver. */
+  nvidiaCompiler?: boolean
+}
+
+/** `start_check`: what the player is asked before a start. */
+export interface StartCheck {
+  /** The game's archives that are not in its folder: the first names, and how many there are. */
+  missing: string[]
+  missingCount: number
+  /** The drive without the room for the preparation this start begins with (bytes). */
+  room: { drive: string; free: number; needed: number } | null
+  /** The runtime packages' DLLs that are not there: one for each package, under leonida.exe's folder. */
+  gone: { package: string; file: string }[]
 }
 
 /** `prepare_status`: whether the pipelines on record fit this exe, card and driver. */

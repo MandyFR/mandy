@@ -44,7 +44,7 @@ use super::host::{GraphicsState, HostPipeline};
 pub mod recipes;
 // Leonida (this base): the tests of the forced adaptations and of the shipped file.
 #[cfg(test)]
-mod base_tests;
+pub(super) mod base_tests;
 
 const SHADERS: &str = "known-shaders.bin";
 const PIPELINES: &str = "known-pipelines.bin";
@@ -93,57 +93,58 @@ struct Book {
 static BOOK: OnceLock<Option<Mutex<Book>>> = OnceLock::new();
 
 fn book() -> Option<&'static Mutex<Book>> {
-    BOOK.get_or_init(|| {
-        let dir = super::library::folder().filter(|_| on())?;
-        std::fs::create_dir_all(&dir).ok()?;
-        let mut keys = HashSet::new();
-        let mut shaders = HashSet::new();
-        let mut learned = HashSet::new();
-        // Where each file's last whole entry ends; `None` when the file could not be read (held by another
-        // program, a read error): it is then not cut, where an end of 0 cut the whole book away.
-        let ends = [
-            walk_shaders_read(&dir, |_, hash, _, _| {
-                let _ = shaders.insert(hash);
-            }),
-            walk_pipelines_read(&dir, |_, bytes| {
-                keys.extend(bytes.first_chunk::<16>().copied());
-            }),
-            // (Not read without the switch: the file is left as it is.)
-            if learn_on() {
-                walk_entries_read(&dir.join(LEARNED), |_, bytes| {
-                    learned.extend(bytes.first_chunk::<16>().copied());
-                })
-            } else {
-                None
-            },
-        ];
-        for (file, end) in [SHADERS, PIPELINES, LEARNED].iter().zip(ends) {
-            let path = dir.join(file);
-            if let Some(end) = end
-                && std::fs::metadata(&path).is_ok_and(|m| m.len() > end)
-                && let Ok(f) = std::fs::OpenOptions::new().write(true).open(&path)
-            {
-                let _ = f.set_len(end);
-            }
-        }
-        tracing::info!(pipelines = keys.len(), shaders = shaders.len(), "title pipelines known from earlier runs");
+    BOOK.get_or_init(|| super::make::reading(read_book)).as_ref()
+}
+
+fn read_book() -> Option<Mutex<Book>> {
+    let dir = super::library::folder().filter(|_| on())?;
+    std::fs::create_dir_all(&dir).ok()?;
+    let mut keys = HashSet::new();
+    let mut shaders = HashSet::new();
+    let mut learned = HashSet::new();
+    // Where each file's last whole entry ends; `None` when the file could not be read (held by another
+    // program, a read error): it is then not cut, where an end of 0 cut the whole book away.
+    let ends = [
+        walk_shaders_read(&dir, |_, hash, _, _| {
+            let _ = shaders.insert(hash);
+        }),
+        walk_pipelines_read(&dir, |_, bytes| {
+            keys.extend(bytes.first_chunk::<16>().copied());
+        }),
+        // (Not read without the switch: the file is left as it is.)
         if learn_on() {
-            tracing::info!(learned = learned.len(), "pipelines learned in the game by earlier runs (LEONIDA_PIPELINE_LEARN)");
+            walk_entries_read(&dir.join(LEARNED), |_, bytes| {
+                learned.extend(bytes.first_chunk::<16>().copied());
+            })
+        } else {
+            None
+        },
+    ];
+    for (file, end) in [SHADERS, PIPELINES, LEARNED].iter().zip(ends) {
+        let path = dir.join(file);
+        if let Some(end) = end
+            && std::fs::metadata(&path).is_ok_and(|m| m.len() > end)
+            && let Ok(f) = std::fs::OpenOptions::new().write(true).open(&path)
+        {
+            let _ = f.set_len(end);
         }
-        let _ = WRITER.set(writer::Writer::start(flush).ok()?);
-        Some(Mutex::new(Book {
-            dir,
-            keys,
-            shaders,
-            new: Default::default(),
-            added: 0,
-            learned,
-            new_learned: Vec::new(),
-            learned_added: 0,
-            learned_run: 0,
-        }))
-    })
-    .as_ref()
+    }
+    tracing::info!(pipelines = keys.len(), shaders = shaders.len(), "title pipelines known from earlier runs");
+    if learn_on() {
+        tracing::info!(learned = learned.len(), "pipelines learned in the game by earlier runs (LEONIDA_PIPELINE_LEARN)");
+    }
+    let _ = WRITER.set(writer::Writer::start(flush).ok()?);
+    Some(Mutex::new(Book {
+        dir,
+        keys,
+        shaders,
+        new: Default::default(),
+        added: 0,
+        learned,
+        new_learned: Vec::new(),
+        learned_added: 0,
+        learned_run: 0,
+    }))
 }
 
 /// The 16 bytes a key's 32 hex digits stand for (zeros where they do not read).
@@ -530,14 +531,16 @@ pub fn learned_keys(dir: &Path) -> Vec<String> {
     all
 }
 
-/// `LEONIDA_WARM_BAD_FP=1` (off by default): `warm-bad.txt` lines carry the fingerprint
+/// `LEONIDA_WARM_BAD_FP` (on unless `0`): `warm-bad.txt` lines carry the fingerprint
 /// ([`fingerprint`]) a pipeline ended a process on, and [`bad_keys`] keeps it out only under that
-/// one; the game's guard reads it the same way. Off: every line is out for good, as before.
+/// one; the game's guard reads it the same way. A driver or a translation that mends the pipeline
+/// thus gets it back: without, its draws were left out in every later version. Off: every line is
+/// out for good, as before.
 ///
 /// Ported from Darner (https://git.gtahub.st/TrustNo1/Darner; warm.rs by trustno1-coder, commit f93268c; at commit 75441c1, apps/darner/src/warm.rs `bad_keys`; author of that file in
 /// Darner's history: trustno1-coder; Darner at https://git.gtahub.st/TrustNo1/Darner), GPL-3.0.
 pub fn bad_fp_on() -> bool {
-    std::env::var_os("LEONIDA_WARM_BAD_FP").is_some_and(|v| v == "1")
+    leonida_core::switch::on_by_default("LEONIDA_WARM_BAD_FP")
 }
 
 /// The keys `warm-bad.txt` (`text`) holds against `fingerprint`: lines `<key> fp=<fingerprint>
@@ -551,19 +554,33 @@ pub fn bad_keys<'a>(text: &'a str, fingerprint: &str) -> HashSet<&'a str> {
 /// One line of `warm-bad.txt` as [`bad_keys`] reads it under `fingerprint`: the key it keeps out
 /// and the reason it gives ([`bad_why`]; none for `<fingerprint> <key>`).
 pub fn bad_entry<'a>(line: &'a str, fingerprint: &str) -> Option<(&'a str, &'a str)> {
-    let hex = |word: &str, len| word.len() == len && word.bytes().all(|b| b.is_ascii_hexdigit());
+    let (key, recorded, why) = bad_words(line)?;
+    let ours = recorded.is_none_or(|fp| fp.eq_ignore_ascii_case(fingerprint));
+    (is_hex(key, 32) && ours && !interrupted(why)).then_some((key, why))
+}
+
+fn is_hex(word: &str, len: usize) -> bool {
+    word.len() == len && word.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The key of a `warm-bad.txt` line, the fingerprint it names if it names one, and its reason.
+fn bad_words(line: &str) -> Option<(&str, Option<&str>, &str)> {
     let mut words = line.split_whitespace();
     let first = words.next()?;
     let second = words.next();
-    let (key, recorded, why) = match second {
-        Some(key) if hex(first, 16) && hex(key, 32) => (key, Some(first), ""),
+    Some(match second {
+        Some(key) if is_hex(first, 16) && is_hex(key, 32) => (key, Some(first), ""),
         _ => {
-            let recorded = second.and_then(|word| word.strip_prefix("fp=")).filter(|fp| hex(fp, 16));
+            let recorded = second.and_then(|word| word.strip_prefix("fp=")).filter(|fp| is_hex(fp, 16));
             (first, recorded, bad_why(line))
         }
-    };
-    let ours = recorded.is_none_or(|fp| fp.eq_ignore_ascii_case(fingerprint));
-    (hex(key, 32) && ours && !interrupted(why)).then_some((key, why))
+    })
+}
+
+/// Whether a `warm-bad.txt` line names the translation and driver its pipeline ended a process on. One that does not
+/// (every line up to 2.1.4) may be of a driver or of a translation long gone.
+pub fn bad_names_a_fingerprint(line: &str) -> bool {
+    bad_words(line).is_some_and(|(_, recorded, _)| recorded.is_some())
 }
 
 /// What a `warm-bad.txt` line says after its key, and after the `fp=` that follows the key if it
@@ -582,7 +599,8 @@ pub fn bad_why(line: &str) -> &str {
 pub const BAD_FILE: &str = "warm-bad.txt";
 
 /// What a [`BAD_FILE`] line's reason ends with when its pipeline ended a precompile's process a second time, in a
-/// precompile after the one of its first line: out for good. A line without it (every line an earlier build wrote) is
+/// precompile after the one of its first line: out for good (under the translation and driver the line names,
+/// [`bad_fp_on`]). A line without it (every line an earlier build wrote) is
 /// a first end, which a process ended from outside (Task Manager, `Stop-Process`, a bench that ends the game, the game
 /// itself ended) cannot be told from by its exit code: the next precompile makes that pipeline again, and takes the
 /// line out once it is made. Every line keeps the pipeline out of the game meanwhile, in this build and in earlier
@@ -818,9 +836,20 @@ fn go_through(
     let tell = |n: usize, came: Option<(f64, u8)>| (each.lock().unwrap_or_else(|e| e.into_inner()))(n, came);
     let next = std::sync::atomic::AtomicUsize::new(0);
     let failed = std::sync::atomic::AtomicBool::new(false);
+    // (Fewer begin another while the PC is short of memory: `super::admission`.)
+    let (memory, _) = super::precompile::Memory::new(threads.max(1), false);
+    let left = || {
+        next.load(std::sync::atomic::Ordering::Relaxed) < which.len()
+            && until.is_none_or(|until| std::time::Instant::now() < until)
+    };
+    let take = |worker: &super::precompile::Worker| {
+        worker.wait(left, |said| tracing::info!("pipelines: {said}"));
+        which.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    };
     std::thread::scope(|s| {
         for _ in 0..threads.max(1) {
             s.spawn(|| {
+                let worker = memory.worker();
                 let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return };
                 let mut read = |hash: &[u8; 32]| {
                     let &(_, at, len) = places.get(hash)?;
@@ -829,7 +858,7 @@ fn go_through(
                     file.read_exact(&mut bytes).ok()?;
                     Some(bytes)
                 };
-                while let Some(&n) = which.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                while let Some(&n) = take(&worker) {
                     if until.is_some_and(|until| std::time::Instant::now() >= until) {
                         // (Every thread stops here: those left are not begun.)
                         next.store(which.len(), std::sync::atomic::Ordering::Relaxed);
@@ -885,9 +914,10 @@ fn go_through(
 
 /// Makes the host pipelines of those of `which` (numbers in the file) and
 /// lets each go again: the driver's cache on disk keeps them. `each` is told
-/// the number before, and what came of it after: milliseconds and whether
-/// there is one.
-pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, bool)>)) {
+/// the number before, and what came of it after: milliseconds, and 0 for none,
+/// 1 for one, 2 for one that runs a translation where the driver refused a
+/// replacement (`super::refused`): its name ([`names`]) is the replacement's.
+pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, u8)>)) {
     let mut places = HashMap::new();
     walk_shaders(dir, |stage, hash, at, len| {
         let _ = places.insert(hash, (stage, at, len));
@@ -915,7 +945,8 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
         let made = parse(entry, &mut read)
             .and_then(|(shaders, g, quad)| HostPipeline::new(&shaders, g.as_deref(), quad))
             .is_some();
-        each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
+        let came = if made { 1 + u8::from(super::refused::take_own()) } else { 0 };
+        each(*n, Some((began.elapsed().as_secs_f64() * 1e3, came)));
     }
 }
 
@@ -1200,6 +1231,7 @@ mod tests {
                 targets: self.targets,
                 depth_format: self.depth_format,
                 samples: self.samples,
+                ..Default::default()
             }
         }
     }

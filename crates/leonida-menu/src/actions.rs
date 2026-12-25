@@ -17,8 +17,7 @@ use crate::knobs::{self, NO_PLAYER};
 use crate::model::{Id, Value};
 use crate::shelf;
 
-/// The features that need the title's scripts. Single player only: nothing
-/// here touches other players, money or anything online.
+/// The features that need the title's scripts.
 pub trait GameActions: Send {
     /// `Err` with why the feature cannot work now.
     fn available(&self, id: Id) -> Result<(), String>;
@@ -82,7 +81,7 @@ fn goes(id: Id) -> bool {
 
 impl GameActions for Player {
     fn available(&self, id: Id) -> Result<(), String> {
-        if let Some(answer) = knobs::game().and_then(|game| (game.available)(id)) {
+        if let Some(answer) = knobs::hooks().find_map(|hook| (hook.available)(id)) {
             return answer;
         }
         match id {
@@ -105,14 +104,12 @@ impl GameActions for Player {
     }
 
     fn value(&self, id: Id) -> Value {
-        knobs::game()
-            .and_then(|game| (game.value)(id))
-            .unwrap_or(Value::None)
+        knobs::hooks().find_map(|hook| (hook.value)(id)).unwrap_or(Value::None)
     }
 
     fn apply(&mut self, id: Id, value: Value) -> Result<Option<String>, String> {
         self.available(id)?;
-        if let Some(answer) = knobs::game().and_then(|game| (game.apply)(id, value)) {
+        if let Some(answer) = knobs::hooks().find_map(|hook| (hook.apply)(id, value)) {
             return answer;
         }
         if let Some(n) = id.strip_prefix("teleport.forget.") {
@@ -174,6 +171,19 @@ mod tests {
                 Err(OFF_THIS_RUN.into())
             );
             assert_eq!(player.value("player.wanted"), Value::None);
+            // A session's own page works all the same once the runtime lends what it asks, and the rest says why not.
+            let ours = |id: &str| id == "together.bring";
+            assert_eq!(player.available("together.bring"), Err(OFF_THIS_RUN.into()));
+            knobs::provide_session(knobs::GameHook {
+                available: |id| (id == "together.bring").then_some(Ok(())),
+                value: |id| (id == "together.bring").then_some(Value::Bool(true)),
+                apply: |id, _| (id == "together.bring").then(|| Ok(Some("sent".into()))),
+            });
+            for id in ["together.bring", "player.wanted"] {
+                assert_eq!(player.available(id).is_ok(), ours(id), "{id}");
+                assert_eq!(player.apply(id, Value::None), if ours(id) { Ok(Some("sent".into())) } else { Err(OFF_THIS_RUN.into()) });
+            }
+            assert_eq!(player.value("together.bring"), Value::Bool(true));
         }
         knobs::provide_game(knobs::GameHook {
             available,

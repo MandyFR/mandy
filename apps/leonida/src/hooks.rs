@@ -3,7 +3,7 @@
 //! what a hook learns goes to the graphics side.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 static FENCE_WAIT_ORIG: AtomicUsize = AtomicUsize::new(0);
 static DEFAULT_COMPARE: AtomicUsize = AtomicUsize::new(0);
@@ -29,7 +29,7 @@ pub fn fence_wait(blake3_hex: &str, base: usize) {
     // has not started yet.
     match unsafe {
         leonida_loader::detour(
-            base + f.rva, f.entry, f.rip_relative, fence_wait_detour as *const () as usize, &FENCE_WAIT_ORIG,
+            base + f.rva, &f.entry, f.rip_relative, fence_wait_detour as *const () as usize, &FENCE_WAIT_ORIG,
         )
     } {
         Ok(()) => tracing::info!("hook: installed title fence wait"),
@@ -144,6 +144,11 @@ pub fn constant_uploads(blake3_hex: &str, base: usize) {
         tracing::warn!("hook: none for this build (constant buffer uploads): tables' constant views are copied");
         return;
     };
+    // `mov r8d, n`, with a 32-bit immediate.
+    let align = |n: u32| {
+        let [a, b, c, d] = n.to_le_bytes();
+        [0x41, 0xB8, a, b, c, d]
+    };
     let placed = hooks
         .constant_alignments
         .iter()
@@ -151,7 +156,7 @@ pub fn constant_uploads(blake3_hex: &str, base: usize) {
         // `base`, and no title code runs yet; `mov r8d, 10h` becomes
         // `mov r8d, 100h`.
         .filter(|&&rva| match unsafe {
-            leonida_loader::patch(base + rva, &[0x41, 0xB8, 0x10, 0, 0, 0], &[0x41, 0xB8, 0, 1, 0, 0])
+            leonida_loader::patch(base + rva, &align(0x10), &align(0x100))
         } {
             Ok(()) => true,
             Err(e) => {
@@ -211,27 +216,27 @@ pub fn audio_mix_unlock(blake3_hex: &str, base: usize) {
     // SAFETY: the table is for this exact image (its hash), mapped at
     // `base`, and no title code runs yet; `hook_entry` checks the prologue,
     // which is whole instructions without a relative operand.
-    if let Err(e) = unsafe { leonida_loader::callhook::hook_entry(base + f.rva, f.entry, audio_output_mode) } {
+    if let Err(e) = unsafe { leonida_loader::callhook::hook_entry(base + f.rva, &f.entry, audio_output_mode) } {
         tracing::warn!("hook: audio output mode not watched: {e}");
     }
+    // SAFETY: as above, with the mix's own entry.
+    unsafe { leonida_hle::sound_log::watch_mix(base, &p.mix) };
     // SAFETY: the table is for this exact image (its hash), mapped at
     // `base`; a read of its code.
-    let tail = unsafe { std::slice::from_raw_parts((base + p.tail) as *const u8, p.tail_bytes.len()) };
-    if tail != p.tail_bytes {
+    if unsafe { p.tail_code.read(base + p.tail) }.is_none() {
         tracing::warn!(
-            "hook: audio mix lock not patched: the unlocking exit at title+{:#x} is {tail:02x?}, expected {:02x?}",
-            p.tail,
-            p.tail_bytes
+            "hook: audio mix lock not patched: the unlocking exit at title+{:#x} is not the code the table names",
+            p.tail
         );
         return;
     }
-    let Some(new) = p.patched() else {
+    let (Some(old), Some(new)) = (p.stock(), p.patched()) else {
         tracing::warn!("hook: audio mix lock not patched: the unlocking exit is out of a jump's reach");
         return;
     };
     // SAFETY: as above, and no title code runs yet; a `je rel32` becomes
     // one of the same length to another exit of the same function.
-    match unsafe { leonida_loader::patch(base + p.rva, &p.bytes, &new) } {
+    match unsafe { leonida_loader::patch(base + p.rva, &old, &new) } {
         Ok(()) => tracing::debug!("hook: the audio mix gives the stream lock back when it has no output stream"),
         Err(e) => tracing::warn!("hook: audio mix lock at title+{:#x} not patched: {e}", p.rva),
     }
@@ -276,7 +281,7 @@ pub(crate) fn ui_pool_bytes_for_layout(legacy: (u32, u32), output: (u32, u32)) -
     total.next_multiple_of(2 << 20) as u32
 }
 
-const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+pub(crate) const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 
 /// The settings collection's copy (`0x1D70750`), which every settings store
 /// goes through (the init's apply, the runtime updates, the backups): its
@@ -333,6 +338,12 @@ fn settings_copy_bytes() -> anyhow::Result<[u8; SETTINGS_COPY_LEN]> {
     Ok(site)
 }
 
+/// `mov eax, n` (opcode B8h) or `mov ecx, n` (B9h).
+fn mov_immediate(opcode: u8, n: u32) -> [u8; 5] {
+    let [a, b, c, d] = n.to_le_bytes();
+    [opcode, a, b, c, d]
+}
+
 /// Replace the allocator's `mov ecx, immediate` with a read of a mutable
 /// size. The call stub preserves flags and has the same net stack effect.
 fn ui_pool_load_stub(address: usize) -> Vec<u8> {
@@ -349,9 +360,9 @@ pub unsafe fn ultrawide_output(hash: &str, base: usize, series_s: bool, output: 
     let mode = base + 0x0615_c100;
     let scale = base + 0x028f_1e7e;
     let (pool, stock_pool) = if series_s {
-        (base + 0x0247_ad45, [0xb8, 0, 0, 0x20, 5])
+        (base + 0x0247_ad45, mov_immediate(0xB8, 0x0520_0000))
     } else {
-        (base + 0x0247_ad4a, [0xb9, 0, 0, 0, 4])
+        (base + 0x0247_ad4a, mov_immediate(0xB9, 0x0400_0000))
     };
     // SAFETY: the caller holds the mapped retail image, identified above.
     unsafe {
@@ -398,12 +409,19 @@ pub unsafe fn ultrawide_output(hash: &str, base: usize, series_s: bool, output: 
     Ok(())
 }
 
+/// The UI memory pool made `pool` bytes on the console in use: where, the bytes
+/// there and the new ones.
+pub(crate) fn ui_pool_patch(series_s: bool, pool: u32) -> leonida_ultrawide::Patch {
+    const UI_POOL_X: usize = 0x0247_AD4A; // mov ecx, 0x04000000 (64 MiB)
+    const UI_POOL_S: usize = 0x0247_AD45; // mov eax, 0x05200000 (82 MiB)
+    let (rva, opcode, stock) = if series_s { (UI_POOL_S, 0xB8, 0x0520_0000) } else { (UI_POOL_X, 0xB9, 0x0400_0000) };
+    (rva, mov_immediate(opcode, stock).to_vec(), mov_immediate(opcode, pool).to_vec())
+}
+
 /// Patches the Series X (`+0x247AD4A`) and Series S (`+0x247AD45`) UI memory
 /// pool sizes in the retail build when a custom output resolution is requested,
 /// preventing the `+0x247AF2D` (`exit -2147483645`) assert at `System Init`.
 pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w, h): (u32, u32)) {
-    const UI_POOL_X: usize = 0x0247_AD4A; // mov ecx, 0x04000000 (64 MiB)
-    const UI_POOL_S: usize = 0x0247_AD45; // mov eax, 0x05200000 (82 MiB)
     if blake3_hex != RETAIL_BUILD {
         return;
     }
@@ -412,20 +430,7 @@ pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w,
         return;
     }
     let pool = ui_pool_bytes_for(w, h);
-    let bytes = pool.to_le_bytes();
-    let (rva, expected, replacement) = if series_s {
-        (
-            UI_POOL_S,
-            [0xB8, 0x00, 0x00, 0x20, 0x05],
-            [0xB8, bytes[0], bytes[1], bytes[2], bytes[3]],
-        )
-    } else {
-        (
-            UI_POOL_X,
-            [0xB9, 0x00, 0x00, 0x00, 0x04],
-            [0xB9, bytes[0], bytes[1], bytes[2], bytes[3]],
-        )
-    };
+    let (rva, expected, replacement) = ui_pool_patch(series_s, pool);
     // SAFETY: verified retail build hash and exact stock opcode bytes before patching.
     match unsafe { leonida_loader::patch(base + rva, &expected, &replacement) } {
         Ok(()) => {
@@ -634,7 +639,7 @@ pub fn capacities(blake3_hex: &str, base: usize) {
     // SAFETY: the image is mapped at `base`; each entry's bytes are read.
     let differs = entries
         .iter()
-        .find(|(_, f, ..)| unsafe { std::slice::from_raw_parts((base + f.rva) as *const u8, f.entry.len()) } != f.entry);
+        .find(|(_, f, ..)| !unsafe { f.stands(base) });
     match differs {
         Some((name, f, ..)) => tracing::warn!("hook: {name} at title+{:#x} is not the code the table names", f.rva),
         None => {
@@ -642,7 +647,7 @@ pub fn capacities(blake3_hex: &str, base: usize) {
             // entries compared above, and no title code runs yet. The alloc's detour goes
             // first: alone it commits pages that are committed already.
             let placed = entries.iter().all(|&(name, f, hook, original)| {
-                match unsafe { leonida_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
+                match unsafe { leonida_loader::detour(base + f.rva, &f.entry, f.rip_relative, hook, original) } {
                     Ok(()) => true,
                     Err(e) => {
                         tracing::warn!("hook: {name} at title+{:#x} not placed: {e}", f.rva);
@@ -686,17 +691,17 @@ pub fn capacities(blake3_hex: &str, base: usize) {
         }
     };
     // An instruction that addresses the table, aimed at `to`.
-    let lea = |rva: usize, head: [u8; 3], to: usize| -> Option<[u8; 7]> {
+    let lea = |rva: usize, register: u8, to: usize| -> Option<[u8; 7]> {
         let disp = i32::try_from(to as i64 - (base + rva + 7) as i64).ok()?;
-        let mut code = [0u8; 7];
-        code[..3].copy_from_slice(&head);
+        // `lea register, [rip + disp]`, r8 to r15.
+        let mut code = [0x4C, 0x8D, 0x05 | (register & 7) << 3, 0, 0, 0, 0];
         code[3..].copy_from_slice(&disp.to_le_bytes());
         Some(code)
     };
     let image = base + c.alias_page_table;
     let mut moved = 0;
-    for &(rva, head) in &c.alias_page_table_uses {
-        let done = match (lea(rva, head, image), lea(rva, head, table)) {
+    for &(rva, register) in &c.alias_page_table_uses {
+        let done = match (lea(rva, register, image), lea(rva, register, table)) {
             (Some(old), Some(new)) => unsafe { leonida_loader::patch(base + rva, &old, &new) }.map_err(|e| e.to_string()),
             _ => Err("the table of ours is out of reach".to_owned()),
         };
@@ -708,8 +713,8 @@ pub fn capacities(blake3_hex: &str, base: usize) {
     }
     if moved < c.alias_page_table_uses.len() {
         // All four or none: the page allocation fills the table the placer reads.
-        for &(rva, head) in &c.alias_page_table_uses[..moved] {
-            if let (Some(old), Some(new)) = (lea(rva, head, image), lea(rva, head, table)) {
+        for &(rva, register) in &c.alias_page_table_uses[..moved] {
+            if let (Some(old), Some(new)) = (lea(rva, register, image), lea(rva, register, table)) {
                 // SAFETY: as above; the bytes written a moment ago.
                 let _ = unsafe { leonida_loader::patch(base + rva, &new, &old) };
             }
@@ -870,7 +875,7 @@ pub fn range_allocator(blake3_hex: &str, base: usize) {
     match unsafe {
         leonida_loader::detour(
             base + f.rva,
-            f.entry,
+            &f.entry,
             f.rip_relative,
             slot_ensure_locked as *const () as usize,
             &SLOT_ENSURE_ORIGINAL,
@@ -887,7 +892,7 @@ pub fn range_allocator(blake3_hex: &str, base: usize) {
     }
     let p = &r.is_free_node_head;
     // SAFETY: as above; the patch replaces bytes it compares first with as many.
-    match unsafe { leonida_loader::patch(base + p.rva, p.old, p.new) } {
+    match unsafe { leonida_loader::patch_part(base + p.rva, &p.old, p.at, p.to) } {
         Ok(()) => tracing::info!(
             site = format_args!("{:#x}", p.rva),
             "hook: range allocator's free-node check rejects the -1 link (the merge's wild write is unreachable from there)"
@@ -912,12 +917,8 @@ mod range_allocator_tests {
     #[test]
     fn the_free_node_check_rejects_the_negative_index() {
         let p = range_allocator().is_free_node_head;
-        assert_eq!(p.old.len(), p.new.len());
-        assert_eq!(p.old[7], 0x74, "je short");
-        assert_eq!(p.new[7], 0x76, "jbe short");
-        assert_eq!(&p.old[..7], &p.new[..7], "the compare is as it was");
-        assert_eq!(p.old[8], p.new[8], "the same target");
-        assert_eq!(p.old.iter().zip(p.new).filter(|(old, new)| old != new).count(), 1);
+        assert_eq!(p.old.length(), p.new.length());
+        assert_eq!((p.at, p.to), (7, &[0x76][..]), "a jbe short, the compare and the target as they were");
     }
 
     /// The slot ensure's prologue is whole instructions that fit a detour's
@@ -926,8 +927,8 @@ mod range_allocator_tests {
     #[test]
     fn the_slot_ensure_prologue_fits_a_detour() {
         let f = range_allocator().slot_ensure;
-        assert_eq!(f.entry.len(), 15);
-        assert!((5..=19).contains(&f.entry.len()));
+        assert_eq!(f.entry.length(), 15);
+        assert!((5..=19).contains(&f.entry.length()));
         assert!(f.rip_relative.is_empty());
     }
 
@@ -1097,7 +1098,7 @@ pub fn streamed_final(blake3_hex: &str, base: usize) {
     for (((name, hook), f), original) in fills.into_iter().zip(&chunks.vertex_copy_fills).zip(&VERTEX_FILLS) {
         // SAFETY: the table is for this exact image (its hash), mapped at
         // `base`, and no title code runs yet.
-        match unsafe { leonida_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
+        match unsafe { leonida_loader::detour(base + f.rva, &f.entry, f.rip_relative, hook, original) } {
             Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (streamed chunks)", f.rva),
             Err(e) => tracing::warn!(
                 "hook: {name} at title+{:#x} not placed: {e}; vertex copies it fills keep the bytes \
@@ -1115,7 +1116,7 @@ pub fn streamed_final(blake3_hex: &str, base: usize) {
     for (name, f, hook, original) in detours {
         // SAFETY: the table is for this exact image (its hash), mapped at
         // `base`, and no title code runs yet.
-        match unsafe { leonida_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
+        match unsafe { leonida_loader::detour(base + f.rva, &f.entry, f.rip_relative, hook, original) } {
             Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (streamed chunks)", f.rva),
             Err(e) => {
                 tracing::warn!(
@@ -1130,7 +1131,7 @@ pub fn streamed_final(blake3_hex: &str, base: usize) {
     let f = &chunks.place;
     // SAFETY: as above; the function is replaced for good (its entry is
     // compared first).
-    match unsafe { leonida_loader::replace(base + f.rva, f.entry, chunks_placed as *const () as usize) } {
+    match unsafe { leonida_loader::replace(base + f.rva, &f.entry, chunks_placed as *const () as usize) } {
         Ok(()) => tracing::debug!(
             "hook: xmem_pager_writeback_ranges_if_unaliased_q at title+{:#x} replaced (streamed chunks)",
             f.rva
@@ -1310,6 +1311,21 @@ extern "system" fn readback_dest(item: *mut u8) -> u64 {
             set_getter(item, layout);
             return crate::copyback::item_block(item as usize, resource, layout);
         }
+        // Release builds count nothing: say the first few items read from
+        // the title's own memory, so a support bundle shows a reader (phone
+        // photo, image export) that took that path.
+        {
+            static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                tracing::info!(
+                    width = item.add(8).cast::<u16>().read_unaligned(),
+                    height = item.add(0xA).cast::<u16>().read_unaligned(),
+                    format,
+                    resource = resource != 0,
+                    "copies back: a readback item read from the title's memory (texture not seen as written by the card)"
+                );
+            }
+        }
         // The getter's block: the texture's descriptor (its first 14
         // bytes), the memory flags' low two bits, the item's mip (eight
         // bytes), the bind flags, the kind. The title leaves byte 15 and
@@ -1369,7 +1385,7 @@ pub fn stream_pager(blake3_hex: &str, base: usize, budget: Option<u64>) -> Resul
     // SAFETY: the image is mapped at `base`; each entry's bytes are read.
     let differs = replacements
         .iter()
-        .find(|(_, f, _)| unsafe { std::slice::from_raw_parts((base + f.rva) as *const u8, f.entry.len()) } != f.entry);
+        .find(|(_, f, _)| !unsafe { f.stands(base) });
     if let Some((name, f, _)) = differs {
         return Err(format!(
             "{name} at title+{:#x} is not the code the table names (stream pager): the layer serves streamed memory \
@@ -1396,6 +1412,7 @@ pub fn stream_pager(blake3_hex: &str, base: usize, budget: Option<u64>) -> Resul
             starved: base + p.starved,
             peak: base + p.peak,
             categories: base + p.categories,
+            categories_used: base + p.categories_used,
         },
         leonida_hle::modules::dstorage::destination_in_flight,
         budget,
@@ -1403,7 +1420,7 @@ pub fn stream_pager(blake3_hex: &str, base: usize, budget: Option<u64>) -> Resul
     for (name, f, hook) in replacements {
         // SAFETY: the table is for this exact image (its hash), mapped at
         // `base`, its entries compared above, and no title code runs yet.
-        match unsafe { leonida_loader::replace(base + f.rva, f.entry, hook) } {
+        match unsafe { leonida_loader::replace(base + f.rva, &f.entry, hook) } {
             Ok(()) => tracing::debug!("hook: {name} at title+{:#x} replaced (stream pager)", f.rva),
             // With some replaced and not all, hand-outs and releases would
             // go to two allocators.
@@ -1448,7 +1465,7 @@ pub fn stream_park(blake3_hex: &str, base: usize) {
     let f = t.pass;
     // SAFETY: the table is for this exact image (its hash), mapped at
     // `base`; `detour` compares the entry, and no title code runs yet.
-    match unsafe { leonida_loader::detour(base + f.rva, f.entry, f.rip_relative, stream_pass as *const () as usize, &STREAM_PASS) } {
+    match unsafe { leonida_loader::detour(base + f.rva, &f.entry, f.rip_relative, stream_pass as *const () as usize, &STREAM_PASS) } {
         Ok(()) => tracing::info!("hook: the title's streaming thread waits for memory (title+{:#x})", f.rva),
         Err(e) => tracing::warn!("hook: the streaming thread's pass at title+{:#x} not detoured: {e}; it spins as before", f.rva),
     }
@@ -1509,7 +1526,7 @@ pub fn render_phases(blake3_hex: &str, base: usize) {
     let f = phases.invoke;
     // SAFETY: the table is for this exact image (its hash), mapped at
     // `base`, and no title code runs yet.
-    match unsafe { leonida_loader::detour(base + f.rva, f.entry, f.rip_relative, phase_invoke as *const () as usize, &PHASE_INVOKE) } {
+    match unsafe { leonida_loader::detour(base + f.rva, &f.entry, f.rip_relative, phase_invoke as *const () as usize, &PHASE_INVOKE) } {
         Ok(()) => tracing::debug!("hook: frame_render_phase_invoke at title+{:#x} (render phases)", f.rva),
         Err(e) => tracing::warn!("hook: frame_render_phase_invoke at title+{:#x} not placed: {e}; {WITHOUT} (render phases)", f.rva),
     }
@@ -1544,7 +1561,7 @@ pub fn render_phases_create(blake3_hex: &str, base: usize) {
     };
     // SAFETY: the table is for this exact image (its hash), mapped at
     // `base`, and no title code runs yet.
-    match unsafe { leonida_loader::detour(base + f.rva, f.entry, f.rip_relative, phases_created as *const () as usize, &PHASES_CREATE) } {
+    match unsafe { leonida_loader::detour(base + f.rva, &f.entry, f.rip_relative, phases_created as *const () as usize, &PHASES_CREATE) } {
         Ok(()) => {
             leonida_hle::modules::d3d12x::render_phases_hooked();
             tracing::debug!(
@@ -1612,7 +1629,7 @@ pub fn reflex(blake3_hex: &str, base: usize) {
         };
         // SAFETY: the table is for this exact image (its hash), mapped at
         // `base`, and no title code runs yet.
-        match unsafe { leonida_loader::detour(base + f.rva, f.entry, f.rip_relative, replacement, original) } {
+        match unsafe { leonida_loader::detour(base + f.rva, &f.entry, f.rip_relative, replacement, original) } {
             Ok(()) => {
                 tracing::debug!("hook: {name} at title+{:#x} (Reflex)", f.rva);
                 if std::ptr::eq(original, &POST_FRAME_TOKEN) {
@@ -1872,7 +1889,13 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     let original: extern "system" fn(u64, u64) -> u64 =
         unsafe { std::mem::transmute(GLOBAL_TABLE_BINDS[N].load(Ordering::Acquire)) };
     let index = block as u32 as usize;
-    global_table_bound_with_mode(lock_shard_enabled(), N == 0 && crate::subrender::split::watches_blocks(), index, context, block, original)
+    let piece = N == 0 && crate::subrender::split::watches_blocks();
+    if piece {
+        // Ahead of the locks: a piece may wait for another here.
+        let inside = HELD_GLOBAL_SHARDS.get() != 0 || GLOBAL_TABLE_INSIDE.get();
+        crate::subrender::split::block_turn(index, inside, || global_block_written(index));
+    }
+    global_table_bound_with_mode(lock_shard_enabled(), piece, index, context, block, original)
 }
 
 extern "system" fn global_table_bound_gfx(context: u64, block: u64) -> u64 {
@@ -1902,7 +1925,7 @@ pub fn global_tables(blake3_hex: &str, base: usize) {
     for (((name, hook), f), original) in binds.into_iter().zip(&tables.binds).zip(&GLOBAL_TABLE_BINDS) {
         // SAFETY: the table is for this exact image (its hash), mapped at
         // `base`, and no title code runs yet.
-        match unsafe { leonida_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
+        match unsafe { leonida_loader::detour(base + f.rva, &f.entry, f.rip_relative, hook, original) } {
             Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (global tables)", f.rva),
             Err(e) => tracing::warn!("hook: {name} at title+{:#x} not placed: {e}; {WITHOUT} (global tables)", f.rva),
         }
@@ -1911,6 +1934,13 @@ pub fn global_tables(blake3_hex: &str, base: usize) {
 
 /// The two fill functions as they were (graphics, async compute).
 static TABLE_FILLS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+
+/// Whether both places where the title reads what is bound by name go through
+/// us: a table's fill and a global block's bind. A render phase is split by it
+/// (`crate::subrender::split`).
+pub(crate) fn names_are_seen() -> bool {
+    TABLE_FILLS[0].load(Ordering::Relaxed) != 0 && GLOBAL_TABLE_BINDS[0].load(Ordering::Relaxed) != 0
+}
 
 /// In place of a descriptor table fill `fn(binding block, layout, table)`:
 /// the function fills the table, then the layer is told the table and its
@@ -1921,11 +1951,12 @@ fn table_filled<const N: usize>(block: u64, layout: u64, table: u64) -> u64 {
     // nothing, and `rax` is passed back as it comes.
     let original: extern "system" fn(u64, u64, u64) -> u64 =
         unsafe { std::mem::transmute(TABLE_FILLS[N].load(Ordering::Acquire)) };
-    if N == 0 {
-        // SAFETY: the fill's own arguments.
-        unsafe { crate::subrender::split::table_read(block as usize, layout as usize) };
-    }
+    // SAFETY: the fill's own arguments.
+    let given = N == 0 && unsafe { crate::subrender::split::table_read(block as usize, layout as usize) };
     let result = original(block, layout, table);
+    if given {
+        crate::subrender::split::table_filled();
+    }
     leonida_hle::tablefill::filled(table, layout);
     result
 }
@@ -1964,7 +1995,7 @@ pub fn descriptor_tables(blake3_hex: &str, base: usize) {
     for (((name, hook), f), original) in fills.into_iter().zip(&tables.fills).zip(&TABLE_FILLS) {
         // SAFETY: the table is for this exact image (its hash), mapped at
         // `base`, and no title code runs yet.
-        match unsafe { leonida_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
+        match unsafe { leonida_loader::detour(base + f.rva, &f.entry, f.rip_relative, hook, original) } {
             Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (descriptor tables)", f.rva),
             Err(e) => tracing::error!("hook: {name} at title+{:#x} not placed: {e}; {WITHOUT}", f.rva),
         }
@@ -2192,7 +2223,7 @@ pub fn wcheap_final(blake3_hex: &str, base: usize) {
     for (i, (name, f, hook, original)) in detours.into_iter().enumerate() {
         // SAFETY: the table is for this exact image (its hash), mapped at
         // `base`, and no title code runs yet.
-        match unsafe { leonida_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
+        match unsafe { leonida_loader::detour(base + f.rva, &f.entry, f.rip_relative, hook, original) } {
             Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (write-combined heap)", f.rva),
             Err(e) => {
                 tracing::warn!(
@@ -2218,7 +2249,7 @@ pub fn wcheap_final(blake3_hex: &str, base: usize) {
     ];
     for ((f, hook), original) in writes.taken_rings.iter().zip(hooks).zip(&TAKEN_RINGS) {
         // SAFETY: as above.
-        match unsafe { leonida_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
+        match unsafe { leonida_loader::detour(base + f.rva, &f.entry, f.rip_relative, hook, original) } {
             Ok(()) => tracing::debug!("hook: a creation of taken rings at title+{:#x} (write-combined heap)", f.rva),
             Err(e) => tracing::warn!(
                 "hook: a creation of taken rings at title+{:#x} not placed: {e}; its rings' members are \
@@ -2233,7 +2264,7 @@ pub fn wcheap_final(blake3_hex: &str, base: usize) {
     let hooks = [object_rings_made::<0> as *const () as usize];
     for ((f, hook), original) in writes.object_rings.iter().zip(hooks).zip(&OBJECT_RINGS) {
         // SAFETY: as above.
-        match unsafe { leonida_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
+        match unsafe { leonida_loader::detour(base + f.rva, &f.entry, f.rip_relative, hook, original) } {
             Ok(()) => tracing::debug!("hook: a creation of object rings at title+{:#x} (write-combined heap)", f.rva),
             Err(e) => tracing::warn!(
                 "hook: a creation of object rings at title+{:#x} not placed: {e}; its rings' members are \
@@ -2260,7 +2291,7 @@ pub fn wcheap_final(blake3_hex: &str, base: usize) {
         let f = &writes.ring_lock;
         let hook = ring_locked as *const () as usize;
         // SAFETY: as above.
-        match unsafe { leonida_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, &RING_LOCK) } {
+        match unsafe { leonida_loader::detour(base + f.rva, &f.entry, f.rip_relative, hook, &RING_LOCK) } {
             Ok(()) => tracing::debug!("hook: gbuf_ring_lock_write at title+{:#x} (write-combined heap, diagnostics)", f.rva),
             Err(e) => tracing::debug!(
                 "hook: gbuf_ring_lock_write at title+{:#x} not placed: {e}; the watched rings' line is empty \
@@ -2277,7 +2308,7 @@ pub fn wcheap_final(blake3_hex: &str, base: usize) {
     let f = &writes.buffer_release;
     let hook = buffer_released as *const () as usize;
     // SAFETY: as above.
-    match unsafe { leonida_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, &BUFFER_RELEASE) } {
+    match unsafe { leonida_loader::detour(base + f.rva, &f.entry, f.rip_relative, hook, &BUFFER_RELEASE) } {
         Ok(()) => {
             leonida_hle::wcheap::borrowed_releases_seen();
             tracing::debug!("hook: gbuf_release at title+{:#x} (write-combined heap; a piece's end)", f.rva);
@@ -2414,7 +2445,7 @@ pub fn frame_reset_for_hud(base: usize, mode: &leonida_game::hooks::UpscalerMode
     }
     let f = &mode.reset_sizes;
     // SAFETY: this verified build's function is patched before title threads start.
-    match unsafe { leonida_loader::detour(base + f.rva, f.entry, f.rip_relative, reset_sizes as *const () as usize, &RESET_SIZES) } {
+    match unsafe { leonida_loader::detour(base + f.rva, &f.entry, f.rip_relative, reset_sizes as *const () as usize, &RESET_SIZES) } {
         Ok(()) => {
             leonida_hle::dlss::reset_hooked(base + mode.reset_request);
             true
@@ -2475,7 +2506,7 @@ pub fn upscaler_mode_pick_only(base: usize, mode: &leonida_game::hooks::Upscaler
     let entry = upscaler_mode_picked as *const () as usize;
     // SAFETY: the table is for this exact image (its hash), mapped at
     // `base`, and no title code runs yet.
-    match unsafe { leonida_loader::detour(base + f.rva, f.entry, f.rip_relative, entry, &PICK_MODE) } {
+    match unsafe { leonida_loader::detour(base + f.rva, &f.entry, f.rip_relative, entry, &PICK_MODE) } {
         Ok(()) => {
             tracing::debug!(
                 "hook: frame_upscaler_pick_mode at title+{:#x}: fallback to the title's own upscaler when PC upscalers are off",
@@ -2501,7 +2532,7 @@ pub fn upscaler_mode(base: usize, mode: &leonida_game::hooks::UpscalerMode) -> b
     let entry = fsr_render_size as *const () as usize;
     // SAFETY: the table is for this exact image (its hash), mapped at
     // `base`, and no title code runs yet.
-    match unsafe { leonida_loader::detour(base + f.rva, f.entry, f.rip_relative, entry, &FSR_RENDER_SIZE) } {
+    match unsafe { leonida_loader::detour(base + f.rva, &f.entry, f.rip_relative, entry, &FSR_RENDER_SIZE) } {
         Ok(()) => tracing::debug!(
             "hook: frame_upscaler_fsr_render_size at title+{:#x} (LEONIDA_UPSCALER): the settings' part of the output size",
             f.rva
@@ -2516,7 +2547,7 @@ pub fn upscaler_mode(base: usize, mode: &leonida_game::hooks::UpscalerMode) -> b
     let entry = upscaler_mode_picked as *const () as usize;
     // SAFETY: the table is for this exact image (its hash), mapped at
     // `base`, and no title code runs yet.
-    match unsafe { leonida_loader::detour(base + f.rva, f.entry, f.rip_relative, entry, &PICK_MODE) } {
+    match unsafe { leonida_loader::detour(base + f.rva, &f.entry, f.rip_relative, entry, &PICK_MODE) } {
         Ok(()) => {
             tracing::debug!(
                 "hook: frame_upscaler_pick_mode at title+{:#x} (LEONIDA_UPSCALER): the FidelityFX path, answered by DLSS or FSR",
@@ -2527,7 +2558,7 @@ pub fn upscaler_mode(base: usize, mode: &leonida_game::hooks::UpscalerMode) -> b
             let f = &mode.reset_sizes;
             let entry = reset_sizes as *const () as usize;
             // SAFETY: as above.
-            match unsafe { leonida_loader::detour(base + f.rva, f.entry, f.rip_relative, entry, &RESET_SIZES) } {
+            match unsafe { leonida_loader::detour(base + f.rva, &f.entry, f.rip_relative, entry, &RESET_SIZES) } {
                 Ok(()) => {
                     leonida_hle::dlss::reset_hooked(base + mode.reset_request);
                     tracing::debug!(
@@ -2599,7 +2630,7 @@ pub fn bvh_memory(blake3_hex: &str, base: usize) -> bool {
     // SAFETY: the image is mapped at `base`; each entry's bytes are read.
     let differs = [("xmem_alloc_wc_256_or_break", alloc), ("xmem_free_bvh", free)]
         .into_iter()
-        .find(|(_, f)| unsafe { std::slice::from_raw_parts((base + f.rva) as *const u8, f.entry.len()) } != f.entry);
+        .find(|(_, f)| !unsafe { f.stands(base) });
     if let Some((name, f)) = differs {
         tracing::warn!("hook: {name} at title+{:#x} is not the code the table names", f.rva);
         return false;
@@ -2613,7 +2644,7 @@ pub fn bvh_memory(blake3_hex: &str, base: usize) -> bool {
         // SAFETY: the table is for this exact image (its hash), mapped at `base`, its entry
         // compared above, and no title code runs yet. A detour placed before the other fails
         // runs the function as it was until the imports are hooked, which they then are not.
-        match unsafe { leonida_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
+        match unsafe { leonida_loader::detour(base + f.rva, &f.entry, f.rip_relative, hook, original) } {
             Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (host ray tracing)", f.rva),
             Err(e) => {
                 tracing::warn!("hook: {name} at title+{:#x} not placed: {e}", f.rva);
@@ -2655,7 +2686,7 @@ pub fn view_pool_free(blake3_hex: &str, base: usize) {
     };
     // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
     // code runs yet.
-    match unsafe { leonida_loader::detour(base + f.rva, f.entry, f.rip_relative, view_pool_freed as *const () as usize, &VIEW_POOL_FREE) } {
+    match unsafe { leonida_loader::detour(base + f.rva, &f.entry, f.rip_relative, view_pool_freed as *const () as usize, &VIEW_POOL_FREE) } {
         Ok(()) => {
             leonida_hle::slotfree::placed(VIEW_POOL_FREE.load(Ordering::Acquire));
             tracing::debug!("hook: desc_view_pool_free at title+{:#x} (freed view slots, held back from the pool)", f.rva);
@@ -2706,7 +2737,7 @@ pub fn stream_band_choice(blake3_hex: &str, base: usize) {
     };
     // SAFETY: the table is for this exact image (its hash), mapped at `base`, its entry compared by
     // the call; the replacement has the function's signature and no title code runs yet.
-    match unsafe { leonida_loader::replace(base + f.rva, f.entry, stream_band as *const () as usize) } {
+    match unsafe { leonida_loader::replace(base + f.rva, &f.entry, stream_band as *const () as usize) } {
         Ok(()) => {
             leonida_hle::cardmem::texture_drop_placed();
             tracing::debug!("hook: tex_stream_band_from_thresholds at title+{:#x} replaced (texture detail)", f.rva);
@@ -2797,7 +2828,7 @@ pub fn rain_height_range(blake3_hex: &str, base: usize) {
     };
     for site in &r.reads {
         // SAFETY: the table is for this exact image (its hash), mapped at `base`.
-        if unsafe { std::slice::from_raw_parts((base + site.rva) as *const u8, 5) } != site.bytes {
+        if !unsafe { site.stands(base) } {
             tracing::warn!("hook: the height map build's call at title+{:#x} is not the code the table names: {WITHOUT}", site.rva);
             return;
         }
@@ -2807,7 +2838,7 @@ pub fn rain_height_range(blake3_hex: &str, base: usize) {
     // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
     // code runs yet.
     match unsafe {
-        leonida_loader::detour(base + f.rva, f.entry, f.rip_relative, rain_collision_prepared as *const () as usize, &RAIN_PREPARE)
+        leonida_loader::detour(base + f.rva, &f.entry, f.rip_relative, rain_collision_prepared as *const () as usize, &RAIN_PREPARE)
     } {
         Ok(()) => tracing::debug!("hook: pass_rain_collision_render_prepare_q at title+{:#x} (the height range copied with the view)", f.rva),
         Err(e) => {
@@ -2818,7 +2849,7 @@ pub fn rain_height_range(blake3_hex: &str, base: usize) {
     for site in &r.reads {
         // SAFETY: a direct call of this exact image, compared above; the hook has the called
         // function's signature; no title code runs yet.
-        match unsafe { leonida_loader::call_site(base + site.rva, &site.bytes, rain_height_range_read as *const () as usize) } {
+        match unsafe { leonida_loader::call_site(base + site.rva, &site.bytes(), rain_height_range_read as *const () as usize) } {
             Ok(()) => tracing::debug!("hook: the height map build's call at title+{:#x} reads the copied height range", site.rva),
             Err(e) => panic!(
                 "the height map build's call at title+{:#x} not changed after it was compared: {e}; its two reads would \
@@ -2844,7 +2875,7 @@ pub fn settings(blake3_hex: &str, base: usize) {
     // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
     // code runs yet.
     match unsafe {
-        leonida_loader::detour(base + f.rva, f.entry, f.rip_relative, settings_applied as *const () as usize, &SETTINGS_APPLY)
+        leonida_loader::detour(base + f.rva, &f.entry, f.rip_relative, settings_applied as *const () as usize, &SETTINGS_APPLY)
     } {
         Ok(()) => tracing::debug!("hook: frame_settings_mgr_apply at title+{:#x} (settings)", f.rva),
         Err(e) => {
@@ -2855,7 +2886,7 @@ pub fn settings(blake3_hex: &str, base: usize) {
     let f = &m.needs_update;
     // SAFETY: as above.
     let live = match unsafe {
-        leonida_loader::detour(base + f.rva, f.entry, f.rip_relative, settings_asked as *const () as usize, &SETTINGS_ASK)
+        leonida_loader::detour(base + f.rva, &f.entry, f.rip_relative, settings_asked as *const () as usize, &SETTINGS_ASK)
     } {
         Ok(()) => {
             tracing::debug!("hook: frame_settings_mgr_needs_update at title+{:#x} (settings changed while the title runs)", f.rva);
@@ -2871,7 +2902,7 @@ pub fn settings(blake3_hex: &str, base: usize) {
         let f = &m.update;
         // SAFETY: as above.
         match unsafe {
-            leonida_loader::detour(base + f.rva, f.entry, f.rip_relative, settings_updated as *const () as usize, &SETTINGS_UPDATE)
+            leonida_loader::detour(base + f.rva, &f.entry, f.rip_relative, settings_updated as *const () as usize, &SETTINGS_UPDATE)
         } {
             Ok(()) => tracing::debug!("hook: frame_settings_mgr_update at title+{:#x} (counted)", f.rva),
             Err(e) => tracing::debug!("settings: frame_settings_mgr_update at title+{:#x} not placed: {e}; its calls are not counted", f.rva),
@@ -2880,8 +2911,8 @@ pub fn settings(blake3_hex: &str, base: usize) {
     leonida_hle::settings::hooked(m, live);
 }
 
-/// Holds the title's world LOD scale at the value the layer's `lod_scale`
-/// option asked for, in the image at `base`, if it is a build we have them
+/// Holds the title's world LOD scale at the value the object detail distance
+/// asked for, in the image at `base`, if it is a build we have them
 /// for (`leonida_game::hooks::LodScale`). The title's LOD start-up stores 1.0
 /// into it (+0x1df504d) and a subsystem init stores 0.0 (+0x5c7c855), and
 /// its per-frame consumer divides by it, so either would leave the setting
@@ -3012,7 +3043,7 @@ pub fn first_person(blake3_hex: &str, base: usize) {
     // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
     // code runs yet; the hook keeps the selector's registers and stack.
     match unsafe {
-        leonida_loader::detour(base + f.rva, f.entry, f.rip_relative, first_person_select as *const () as usize, &FIRST_PERSON_SELECT)
+        leonida_loader::detour(base + f.rva, &f.entry, f.rip_relative, first_person_select as *const () as usize, &FIRST_PERSON_SELECT)
     } {
         Ok(()) => tracing::debug!("hook: the camera selector at title+{:#x} (first-person view, F7 or the menu)", f.rva),
         Err(e) => tracing::warn!("hook: the camera selector at title+{:#x} not placed: {e}; the first-person option does nothing", f.rva),
@@ -3024,17 +3055,32 @@ pub fn first_person(blake3_hex: &str, base: usize) {
 /// (`leonida_hle::settings::no_vignette`) and it is a build we have it for
 /// (`leonida_game::hooks::NoVignette`): the `jne rel8` over each of the two
 /// exposure profiles' blocks becomes a `jmp rel8`. Every place is compared
-/// before either is written. The option also leaves the composite's permanent
-/// vignette out of its translation (`leonida_shader::emit::vignette`). Call
-/// before the title runs, after the settings are loaded.
+/// before either is written. The option also takes the permanent vignette and
+/// the dark top, bottom and sides away, where the title makes them
+/// (`crate::dark_edges`); where that cannot be placed, the composites'
+/// vignette is left out of their translation instead
+/// (`leonida_shader::emit::vignette`), which then runs in place of the
+/// hand-written ones (`shader_replace`). Call before the title runs, after the
+/// settings are loaded and the replacements opened.
 pub fn no_vignette(blake3_hex: &str, base: usize) {
-    if !leonida_hle::settings::no_vignette() {
+    let option = leonida_hle::settings::no_vignette();
+    // The permanent vignette and the dark edges, at their source: no program changes.
+    let at_its_source = crate::dark_edges::install(blake3_hex, base, option);
+    if !option {
         return;
     }
-    // The composite's permanent vignette, in the translator (before the first translation; on
-    // every build of the title, the program being found by its code's shape).
-    leonida_shader::emit::vignette::leave_out(true);
-    tracing::info!("no_vignette: the composite's vignette is left out of its translation");
+    // Else the composites' permanent vignette, in the translator (before the first translation; on
+    // every build of the title, the programs being found by their code's shape). Their hand-written
+    // programs, which have it too, give way to it. What each one drawn does is said at its first
+    // draw (`leonida-gpu` `pipeline/vignette.rs`).
+    if !at_its_source {
+        leonida_shader::emit::vignette::leave_out(true);
+        tracing::info!(
+            set_aside = %leonida_hle::modules::d3d12x::shader_replace::vignette_set_aside().join(" "),
+            "no_vignette: the final programs are to run translated, without the permanent vignette; the hand-written \
+             ones that have it are set aside"
+        );
+    }
     let Some(p) = leonida_game::hooks::hooks(blake3_hex).and_then(|h| h.no_vignette.as_ref()) else {
         tracing::warn!("hook: none for this build (vignette while aiming): the no_vignette option does nothing");
         return;
@@ -3064,6 +3110,329 @@ pub fn no_vignette(blake3_hex: &str, base: usize) {
             fast.jne
         ),
         Err(e) => tracing::warn!("hook: vignette while aiming kept: {e}"),
+    }
+}
+
+/// Leaves depth of field and the heat haze out of the title's programs, each where its option is off
+/// (`leonida_hle::settings::effects_kept`, `leonida_shader::emit::postfx`): on every build of the title, the
+/// programs being found by their code's shape. Call before the first translation, after the settings are loaded.
+pub fn screen_effects() {
+    let [depth_of_field, heat_haze] = leonida_hle::settings::effects_kept();
+    let strips = leonida_shader::emit::postfx::Strips { dof: !depth_of_field, heat_haze: !heat_haze };
+    leonida_shader::emit::postfx::leave_out(strips);
+    if strips.any() {
+        tracing::info!(
+            depth_of_field,
+            heat_haze,
+            "screen effects left out of the translation (depth_of_field, heat_haze): the programs concerned alone are translated again"
+        );
+    }
+}
+
+/// Leaves out the black bars above and below the title's cutscenes, in the
+/// image at `base`, when the `no_letterbox` option is on
+/// (`leonida_hle::settings::no_letterbox`) and it is a build we have it for
+/// (`leonida_game::hooks::Hooks::letterbox`): the height the title works out for
+/// them each frame is 0. Off by default: the scenes were framed with the bars,
+/// and what they hide was never meant to be seen. Call before the title runs,
+/// after the settings are loaded.
+///
+/// Adapted from a GPL-3.0 port (see docs/credits.md).
+pub fn no_letterbox(blake3_hex: &str, base: usize) {
+    if !leonida_hle::settings::no_letterbox() {
+        return;
+    }
+    let Some(l) = leonida_game::hooks::hooks(blake3_hex).and_then(|h| h.letterbox) else {
+        tracing::warn!("hook: none for this build (cutscene bars): the no_letterbox option does nothing");
+        return;
+    };
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, no title code runs
+    // yet and the patch compares the code first; one whole instruction becomes another of its length.
+    match unsafe { leonida_loader::patch_part(base + l.rva, &l.old, l.at, l.to) } {
+        Ok(()) => tracing::info!("hook: cutscenes without their black bars (no_letterbox, title+{:#x})", l.rva),
+        Err(e) => tracing::warn!("hook: cutscene bars at title+{:#x} kept: {e}", l.rva),
+    }
+}
+
+/// Before the streets' getters were hooked ([`population`]): how to call them as they were.
+static ORIG_PED_DESIRED_SCALE: AtomicUsize = AtomicUsize::new(0);
+static ORIG_PED_DENSITY: AtomicUsize = AtomicUsize::new(0);
+static ORIG_PED_SCENARIO_DENSITY: AtomicUsize = AtomicUsize::new(0);
+static ORIG_VEHICLE_DENSITY: AtomicUsize = AtomicUsize::new(0);
+static ORIG_VEHICLE_PARKED_DENSITY: AtomicUsize = AtomicUsize::new(0);
+
+/// What each getter's answer is multiplied by, as f32 bits (`leonida_hle::population` sets them).
+static HOOK_CROWD_CAP: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
+static HOOK_CROWD: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
+static HOOK_TRAFFIC: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
+
+macro_rules! pop_density_hook {
+    ($name:ident, $orig:ident, $scale:ident) => {
+        #[unsafe(naked)]
+        extern "C" fn $name() {
+            core::arch::naked_asm!(
+                "pushfq",
+                "sub rsp, 0x20",
+                "call qword ptr [rip + {orig}]",
+                "vmulss xmm0, xmm0, dword ptr [rip + {scale}]",
+                "add rsp, 0x20",
+                "popfq",
+                "ret",
+                orig = sym $orig,
+                scale = sym $scale,
+            )
+        }
+    };
+}
+
+pop_density_hook!(ped_desired_scale_hook, ORIG_PED_DESIRED_SCALE, HOOK_CROWD_CAP);
+pop_density_hook!(ped_density_hook, ORIG_PED_DENSITY, HOOK_CROWD);
+pop_density_hook!(ped_scenario_density_hook, ORIG_PED_SCENARIO_DENSITY, HOOK_CROWD);
+pop_density_hook!(vehicle_density_hook, ORIG_VEHICLE_DENSITY, HOOK_TRAFFIC);
+pop_density_hook!(vehicle_parked_density_hook, ORIG_VEHICLE_PARKED_DENSITY, HOOK_TRAFFIC);
+
+fn install_population_group(
+    specs: &[(&str, &leonida_game::hooks::Function, usize, &AtomicUsize)],
+    mut place: impl FnMut(&str, &leonida_game::hooks::Function, usize, &AtomicUsize) -> bool,
+) -> usize {
+    specs
+        .iter()
+        .take_while(|&&(name, f, hook, slot)| place(name, f, hook, slot))
+        .count()
+}
+
+/// Detours the title's population density getters in the image at `base` so
+/// the crowd and traffic density options adjust ambient spawns live
+/// (`leonida_hle::population`). At 100%, the default, each answer goes on as the
+/// title gave it, times 1. Call before the title runs.
+///
+/// Adapted from a GPL-3.0-or-later port (docs/credits.md).
+pub fn population(blake3_hex: &str, base: usize) {
+    let Some(p) = leonida_game::hooks::hooks(blake3_hex).and_then(|h| h.population.as_ref()) else {
+        tracing::warn!("hook: none for this build (population): crowd_density and traffic_density do nothing");
+        leonida_hle::population::mark_hooked(false, false);
+        return;
+    };
+    let mut place = |name: &str, f: &leonida_game::hooks::Function, hook: usize, slot: &AtomicUsize| -> bool {
+        // SAFETY: the table is for this exact image (its hash), mapped at `base`, each function's first
+        // instructions are compared first, and no title code runs yet; the hook keeps its registers and stack.
+        match unsafe { leonida_loader::detour(base + f.rva, &f.entry, f.rip_relative, hook, slot) } {
+            Ok(()) => {
+                tracing::debug!("hook: {name} at title+{:#x}", f.rva);
+                true
+            }
+            Err(e) => {
+                tracing::warn!("hook: {name} at title+{:#x} not placed: {e}", f.rva);
+                false
+            }
+        }
+    };
+    let crowd_specs = [
+        ("ped desired scale", &p.ped_desired_scale, ped_desired_scale_hook as *const () as usize, &ORIG_PED_DESIRED_SCALE),
+        ("ped density", &p.ped_density, ped_density_hook as *const () as usize, &ORIG_PED_DENSITY),
+        ("ped scenario density", &p.ped_scenario_density, ped_scenario_density_hook as *const () as usize, &ORIG_PED_SCENARIO_DENSITY),
+    ];
+    let traffic_specs = [
+        ("vehicle density", &p.vehicle_density, vehicle_density_hook as *const () as usize, &ORIG_VEHICLE_DENSITY),
+        ("vehicle parked density", &p.vehicle_parked_density, vehicle_parked_density_hook as *const () as usize, &ORIG_VEHICLE_PARKED_DENSITY),
+    ];
+    let crowd_placed = install_population_group(&crowd_specs, &mut place);
+    let traffic_placed = install_population_group(&traffic_specs, &mut place);
+    let (crowd_ok, traffic_ok) = (crowd_placed == crowd_specs.len(), traffic_placed == traffic_specs.len());
+    if !crowd_ok {
+        tracing::warn!(
+            "hook: crowd population hooks incomplete ({crowd_placed} of {} placed); crowd_density stays at 1.0",
+            crowd_specs.len()
+        );
+    }
+    if !traffic_ok {
+        tracing::warn!(
+            "hook: traffic population hooks incomplete ({traffic_placed} of {} placed); traffic_density stays at 1.0",
+            traffic_specs.len()
+        );
+    }
+    leonida_hle::population::mark_hooked(crowd_ok, traffic_ok);
+    leonida_hle::population::set_hook_targets(&HOOK_CROWD_CAP, &HOOK_CROWD, &HOOK_TRAFFIC);
+}
+
+/// Takes out the title's limit on the camera's turn between two frames, in
+/// the image at `base`, if it is a build we have it for
+/// (`leonida_game::hooks::Hooks::turn_limit`). Above about 330 degrees a second
+/// the title turns the last frame's camera towards this one's, and makes the
+/// motion vectors from it: at 30 frames a second a quick flick of the mouse
+/// is past it, the vectors tell a part of the motion, and what they are for
+/// (DLSS, FSR, XeSS, frame generation) draws edges twice or breaks up what
+/// the camera follows. `LEONIDA_TURN_LIMIT=1` leaves the limit. Call before
+/// the title runs.
+///
+/// Adapted from a GPL-3.0-or-later port (docs/credits.md).
+pub fn turn_limit(blake3_hex: &str, base: usize) {
+    if leonida_core::switch::on("LEONIDA_TURN_LIMIT") {
+        tracing::info!("hook: the title's limit on the camera's turn between frames is left (LEONIDA_TURN_LIMIT=1)");
+        return;
+    }
+    let Some(l) = leonida_game::hooks::hooks(blake3_hex).and_then(|h| h.turn_limit) else {
+        tracing::warn!("hook: none for this build (camera turn limit): the motion vectors of fast turns stay short");
+        return;
+    };
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, no title code runs
+    // yet and the patch compares the code first; the six bytes are one whole `ja rel32`, whose
+    // fall-through is the way of a slower turn, and no branch lands inside them.
+    match unsafe { leonida_loader::patch_part(base + l.rva, &l.old, l.at, l.to) } {
+        Ok(()) => tracing::info!(
+            "hook: motion vectors follow the camera through fast turns (title+{:#x}; LEONIDA_TURN_LIMIT=1 leaves the title's limit)",
+            l.rva
+        ),
+        Err(e) => tracing::warn!("hook: camera turn limit at title+{:#x} not patched: {e}; the motion vectors of fast turns stay short", l.rva),
+    }
+}
+
+/// `LEONIDA_HAIR_SUN_SHADOWS=1`: characters' hair gets the sun's shadow from
+/// the title's own hair programs with `rt_local_shadows` at Low
+/// (`leonida_game::hooks::Hooks::hair_sun_shadows`). The title gives those
+/// programs the screen areas its CPU side marks as hair, and marks them only
+/// when that setting is above Low, which the console never has and which is
+/// held at Low here (`leonida_hle::settings`): at Low, hair the sun lights
+/// from behind or beside glows through its whole volume. The three flags the
+/// setting sets are left as they are, so the lamps' shadows do not change.
+/// Off by default: the console's picture is the one without it. Call before
+/// the title runs.
+///
+/// Adapted from a GPL-3.0-or-later port (docs/credits.md).
+pub fn hair_sun_shadows(blake3_hex: &str, base: usize) {
+    if !leonida_core::switch::on("LEONIDA_HAIR_SUN_SHADOWS") {
+        return;
+    }
+    let Some(l) = leonida_game::hooks::hooks(blake3_hex).and_then(|h| h.hair_sun_shadows) else {
+        tracing::warn!("hook: none for this build (the sun's shadow on hair)");
+        return;
+    };
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, no title code runs yet and the patch
+    // compares the whole block first; whole instructions give way to whole instructions, entered only at the first.
+    match unsafe { leonida_loader::patch_part(base + l.rva, &l.old, l.at, l.to) } {
+        Ok(()) => tracing::info!("hook: characters' hair gets the sun's hair shadows at Low too (LEONIDA_HAIR_SUN_SHADOWS)"),
+        Err(e) => tracing::warn!("hook: the sun's shadow on hair left as the title has it: {e}"),
+    }
+}
+
+/// `LEONIDA_GI_PROBE_LATCH`: on unless `0` (or `off`, `false`).
+fn gi_probe_latch_on(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+}
+
+/// What the GI probe latch's bytes in the image are.
+#[derive(Debug, PartialEq, Eq)]
+enum LatchBytes {
+    /// The build's own instructions: patch them.
+    Stock,
+    /// Already the replacement: nothing to write.
+    Patched,
+    /// Anything else: leave them.
+    Other,
+}
+
+fn gi_probe_latch_bytes(found: &[u8], l: &leonida_game::hooks::Load) -> LatchBytes {
+    if l.old.is(found) {
+        LatchBytes::Stock
+    } else if l.new.is(found) {
+        LatchBytes::Patched
+    } else {
+        LatchBytes::Other
+    }
+}
+
+/// The GI probe spacing of the selected quality, at every Screen Probes reset
+/// (`leonida_game::hooks::Hooks::gi_probe_latch`). The title keeps the smaller
+/// of the previous spacing and the selected row's: after a reset at Ultra
+/// (spacing 8), a reset at High (32, the Ultra -> High clamp included) keeps 8
+/// while High sizes the probes for 32, and the indirect light seems to follow
+/// the camera over foliage at night. The `cmovae` becomes a `mov`: seven bytes,
+/// compared before they are written. On unless `LEONIDA_GI_PROBE_LATCH=0`.
+///
+/// Ported from Tequila v0.5.0 (recompdev, GPL-3.0-or-later), `rtultra.rs`
+/// (`PROBE_LATCH`), commits b0c0fcc and 1cafbf8; see `docs/credits.md`.
+pub fn gi_probe_latch(blake3_hex: &str, base: usize) {
+    if !gi_probe_latch_on(std::env::var("LEONIDA_GI_PROBE_LATCH").ok().as_deref()) {
+        tracing::info!("hook: GI probe spacing latch left as the title has it (LEONIDA_GI_PROBE_LATCH=0)");
+        return;
+    }
+    let Some(l) = leonida_game::hooks::hooks(blake3_hex).and_then(|h| h.gi_probe_latch) else {
+        tracing::warn!("hook: none for this build (GI probe spacing latch): an Ultra -> High change keeps Ultra's spacing");
+        return;
+    };
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`;
+    // a read of its code at the table's offset, which lies inside it.
+    let found = unsafe { std::slice::from_raw_parts((base + l.rva) as *const u8, l.old.length()) }.to_vec();
+    match gi_probe_latch_bytes(&found, &l) {
+        LatchBytes::Stock => {}
+        LatchBytes::Patched => {
+            tracing::info!("hook: GI probe spacing latch at title+{:#x} already takes the selected row", l.rva);
+            return;
+        }
+        LatchBytes::Other => {
+            tracing::warn!(
+                "hook: GI probe spacing latch at title+{:#x} not patched: it is not the code the table names",
+                l.rva
+            );
+            return;
+        }
+    }
+    // SAFETY: the table is for this exact image, mapped at `base`, the bytes
+    // compared above (and again by the patch), no title thread runs yet; the
+    // seven bytes are whole instructions (`cmp`, `cmovae`) replaced by as many
+    // (`cmp`, `mov`, `nop`), and no branch lands inside them.
+    match unsafe { leonida_loader::patch_part(base + l.rva, &l.old, l.at, l.to) } {
+        Ok(()) => tracing::info!(
+            "hook: GI probe spacing latch at title+{:#x} patched: each Screen Probes reset takes the selected GI quality's spacing (cmovae -> mov)",
+            l.rva
+        ),
+        Err(e) => tracing::warn!("hook: GI probe spacing latch at title+{:#x} not patched: {e}", l.rva),
+    }
+}
+
+#[cfg(test)]
+mod gi_probe_latch_tests {
+    use leonida_core::title_code::Code;
+
+    use super::{LatchBytes, RETAIL_BUILD, gi_probe_latch_bytes, gi_probe_latch_on};
+
+    fn latch() -> leonida_game::hooks::Load {
+        leonida_game::hooks::hooks(RETAIL_BUILD).and_then(|h| h.gi_probe_latch).expect("the build's entry")
+    }
+
+    #[test]
+    fn the_switch_is_on_unless_turned_off() {
+        assert!(gi_probe_latch_on(None));
+        for on in ["1", "on", "", "yes"] {
+            assert!(gi_probe_latch_on(Some(on)), "{on:?}");
+        }
+        for off in ["0", " 0 ", "off", "OFF", "false"] {
+            assert!(!gi_probe_latch_on(Some(off)), "{off:?}");
+        }
+    }
+
+    #[test]
+    fn only_the_stock_bytes_are_patched() {
+        // Seven bytes of ours in the place of the title's.
+        let ours = [1u8, 2, 3, 4, 5, 6, 7];
+        let mut patched = ours;
+        let l = latch();
+        patched[l.at..l.at + l.to.len()].copy_from_slice(l.to);
+        assert_eq!(ours.len(), l.old.length());
+        let l = leonida_game::hooks::Load { old: Code::of(&ours), new: Code::of(&patched), ..l };
+        assert_eq!(gi_probe_latch_bytes(&ours, &l), LatchBytes::Stock);
+        assert_eq!(gi_probe_latch_bytes(&patched, &l), LatchBytes::Patched);
+        for at in 0..ours.len() {
+            let mut other = ours;
+            other[at] ^= 0x01;
+            assert_eq!(gi_probe_latch_bytes(&other, &l), LatchBytes::Other, "byte {at}");
+        }
+        assert_eq!(gi_probe_latch_bytes(&ours[..6], &l), LatchBytes::Other);
+    }
+
+    #[test]
+    fn no_entry_for_another_build() {
+        assert!(leonida_game::hooks::hooks("0000").and_then(|h| h.gi_probe_latch).is_none());
     }
 }
 
@@ -3218,7 +3587,7 @@ pub fn mip_counts(blake3_hex: &str, base: usize) {
     for (i, (name, f, hook)) in detours.into_iter().enumerate() {
         // SAFETY: the table is for this exact image (its hash), mapped at
         // `base`, and no title code runs yet.
-        match unsafe { leonida_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, &MIP_COUNTS[i]) } {
+        match unsafe { leonida_loader::detour(base + f.rva, &f.entry, f.rip_relative, hook, &MIP_COUNTS[i]) } {
             Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (mip counts)", f.rva),
             Err(e) => tracing::debug!("hook: {name} at title+{:#x} not placed: {e} (mip counts)", f.rva),
         }
@@ -3319,7 +3688,7 @@ pub fn video_planes(blake3_hex: &str, base: usize) {
     // SAFETY: the table is for this exact image (its hash), mapped at
     // `base`, and no title code runs yet.
     match unsafe {
-        leonida_loader::detour(base + f.rva, f.entry, f.rip_relative, planes_written_back as *const () as usize, &WRITEBACK)
+        leonida_loader::detour(base + f.rva, &f.entry, f.rip_relative, planes_written_back as *const () as usize, &WRITEBACK)
     } {
         Ok(()) => tracing::debug!("hook: tex_bink_writeback_frame_planes at title+{:#x} (texture events)", f.rva),
         Err(e) => tracing::warn!(
@@ -3445,7 +3814,7 @@ pub fn speech(blake3_hex: &str, base: usize) {
     for (name, f, hook, original) in hooks {
         // SAFETY: the table is for this exact image (its hash), mapped at
         // `base`, and no title code runs yet.
-        match unsafe { leonida_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
+        match unsafe { leonida_loader::detour(base + f.rva, &f.entry, f.rip_relative, hook, original) } {
             Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (speech lines)", f.rva),
             Err(e) => tracing::warn!("hook: {name} at title+{:#x} not placed: {e} (speech lines)", f.rva),
         }

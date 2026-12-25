@@ -174,6 +174,25 @@ pub fn format(key: &str, args: &[&dyn Display]) -> String {
     format_template(text(key), args)
 }
 
+/// A figure written with a point, as the language writes it: "1,9" where a comma goes before the decimals.
+pub fn decimal(figure: &str) -> String {
+    with_decimal(figure, text("cards.decimal"))
+}
+
+/// `figure` with `sign` for each point between two digits.
+fn with_decimal(figure: &str, sign: &str) -> String {
+    let at = |i: usize| figure.as_bytes().get(i).is_some_and(u8::is_ascii_digit);
+    let mut out = String::with_capacity(figure.len());
+    for (i, c) in figure.char_indices() {
+        if c == '.' && i > 0 && at(i - 1) && at(i + 1) {
+            out.push_str(sign);
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// Terminal / overlay column width of a single Unicode scalar value:
 /// 2 for CJK / full-width characters, 1 for ASCII and European Latin.
 pub fn char_width(c: char) -> usize {
@@ -205,6 +224,18 @@ pub fn display_width(text: &str) -> usize {
 mod tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn a_figure_has_the_decimal_sign_of_the_language() {
+        for (point, comma) in [("1.9\u{b0}", "1,9\u{b0}"), ("+0.25", "+0,25"), ("5.7 / 7.5", "5,7 / 7,5"), ("60", "60"), ("Auto.", "Auto.")] {
+            assert_eq!(with_decimal(point, ","), comma);
+            assert_eq!(with_decimal(point, "."), point);
+        }
+        // Each language has one of the two.
+        for catalog in CATALOGS {
+            assert!(matches!(catalog.message("cards.decimal"), Some("." | ",")), "{}", catalog.tag);
+        }
+    }
 
     #[test]
     fn tags_normalise_separators_encodings_aliases_and_subtags() {

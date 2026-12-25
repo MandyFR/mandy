@@ -34,7 +34,7 @@ impl Demand {
 }
 
 impl Module {
-    fn op_of_v(&self, v: V) -> Option<&Op> {
+    pub(super) fn op_of_v(&self, v: V) -> Option<&Op> {
         match v {
             V::Inst(i) => Some(&self.insts[i as usize].op),
             _ => None,
@@ -171,7 +171,7 @@ impl Module {
             .is_some_and(|max| max <= mask(bits))
     }
 
-    fn low_bits_zero(&self, v: V, count: u32, depth: u32) -> bool {
+    pub(super) fn low_bits_zero(&self, v: V, count: u32, depth: u32) -> bool {
         if count == 0 {
             return true;
         }

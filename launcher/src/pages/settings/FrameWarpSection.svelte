@@ -54,16 +54,16 @@
 
 <style>
   .callout {
-    display: grid;
-    grid-template-columns: 1fr auto;
-    align-items: center;
-    gap: 14px;
-    margin: 6px 0;
-    padding: 14px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin: 8px 14px 10px;
+    padding: 12px 14px;
     border-radius: var(--r-callout);
     background: var(--callout-bg);
     box-shadow: inset 0 0 0 1px var(--line);
-    font-size: var(--fs-control);
+    font-size: var(--fs-hint);
+    line-height: 1.4;
     color: var(--mute);
   }
   .callout b {

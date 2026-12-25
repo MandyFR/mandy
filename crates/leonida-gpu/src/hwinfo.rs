@@ -121,6 +121,12 @@ fn os() -> Os {
         let deck = std::env::var("SteamDeck").is_ok_and(|v| v.trim() == "1");
         return if deck { Os::SteamDeck } else { Os::Proton };
     }
+    windows_build().map_or(Os::Windows10, windows_of)
+}
+
+/// The build number of Windows (Wine's own under Wine), `None` if it is not told.
+#[cfg(windows)]
+fn windows_build() -> Option<u32> {
     #[repr(C)]
     struct VersionInfo {
         size: u32,
@@ -143,24 +149,59 @@ fn os() -> Os {
         service_pack: [0; 128],
     };
     // SAFETY: an OSVERSIONINFOW with its size set, only filled by the call.
-    if unsafe { RtlGetVersion(&mut info) } != 0 {
-        return Os::Windows10;
-    }
-    windows_of(info.build)
+    (unsafe { RtlGetVersion(&mut info) } == 0).then_some(info.build)
 }
 
-/// The primary display's mode: width, height and refresh rate (0 when not
-/// known; Windows gives 1 for "the hardware's default").
+/// Asks Direct3D 12 for `GPU_UPLOAD` heaps where Windows does not offer them by itself: before
+/// 11 24H2. Called before any device is made. Agility SDK 1.615 and later offer them there only
+/// after this experimental feature is asked for; 1.614 did wherever developer mode was on. So a
+/// PC with an older Windows, Resizable BAR and developer mode had none with the runtime we carry,
+/// and every write in place in card memory took its slower way. Without developer mode Windows
+/// refuses the ask and nothing changes. `system_runtime`: Windows' own D3D12 runtime was chosen,
+/// which knows no such feature. What was answered, for one line at the start: nothing where it
+/// was not asked.
+/// Adapted from a GPL-3.0-or-later port (docs/credits.md).
 #[cfg(windows)]
-fn display_mode() -> Option<(u32, u32, u32)> {
+pub fn ask_for_upload_heaps(system_runtime: bool) -> Option<String> {
+    use windows::Win32::Graphics::Direct3D12::D3D12EnableExperimentalFeatures;
+    /// `D3D12GPUUploadHeapsOnUnsupportedOS` of `d3d12.h`.
+    const ON_UNSUPPORTED_OS: windows::core::GUID = windows::core::GUID::from_u128(0x45dc51f3_767f_4588_b206_0baa2b16fbae);
+    let build = windows_build()?;
+    if !asks_for_upload_heaps(build, crate::host::on_wine(), system_runtime) {
+        return None;
+    }
+    // SAFETY: one feature id, which takes no configuration.
+    let asked = unsafe { D3D12EnableExperimentalFeatures(1, &ON_UNSUPPORTED_OS, None, None) };
+    Some(match asked {
+        Ok(()) => format!("D3D12 runtime: GPU upload heaps asked for (Windows build {build})"),
+        Err(e) => format!(
+            "D3D12 runtime: no GPU upload heaps on Windows build {build} ({:#010x}): they need developer mode there",
+            e.code().0
+        ),
+    })
+}
+
+/// Whether [`ask_for_upload_heaps`] asks: on Windows itself before build 26100 (11 24H2), with the
+/// runtime we carry.
+fn asks_for_upload_heaps(build: u32, wine: bool, system_runtime: bool) -> bool {
+    build < 26_100 && !wine && !system_runtime
+}
+
+/// A display's mode, by its GDI name (`\\.\DISPLAY2`), the primary one's
+/// without: width, height and refresh rate (0 when not known; Windows gives
+/// 1 for "the hardware's default").
+#[cfg(windows)]
+fn display_mode(device: Option<&str>) -> Option<(u32, u32, u32)> {
     use windows_sys::Win32::Graphics::Gdi::{
         DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW,
     };
     // SAFETY: a zeroed DEVMODEW with its size set, filled by the call.
     let mut mode: DEVMODEW = unsafe { std::mem::zeroed() };
     mode.dmSize = size_of::<DEVMODEW>() as u16;
-    // SAFETY: the primary display (a null name); `mode` outlives the call.
-    if unsafe { EnumDisplaySettingsW(std::ptr::null(), ENUM_CURRENT_SETTINGS, &mut mode) } == 0 {
+    let name: Option<Vec<u16>> = device.map(|name| name.encode_utf16().chain([0]).collect());
+    let name = name.as_ref().map_or(std::ptr::null(), |name| name.as_ptr());
+    // SAFETY: a name that ends with its zero, or null for the primary display; it and `mode` outlive the call.
+    if unsafe { EnumDisplaySettingsW(name, ENUM_CURRENT_SETTINGS, &mut mode) } == 0 {
         return None;
     }
     let hz = if mode.dmDisplayFrequency > 1 {
@@ -176,11 +217,18 @@ fn display_mode() -> Option<(u32, u32, u32)> {
 }
 
 /// The primary display's mode, width and height in its own pixels (a mode
-/// is not scaled by the desktop's DPI): the monitor the layer's window opens
-/// on (`CW_USEDEFAULT`). `None` where it cannot be read.
+/// is not scaled by the desktop's DPI): the monitor a window opens on where
+/// nothing says another (`crate::windowplace::opening_size`). `None` where it
+/// cannot be read.
 #[cfg(windows)]
 pub fn primary_display_size() -> Option<(u32, u32)> {
-    display_mode().map(|(w, h, _)| (w, h))
+    display_mode(None).map(|(w, h, _)| (w, h))
+}
+
+/// The same of the display with the GDI name `device`.
+#[cfg(windows)]
+pub(crate) fn display_size(device: &str) -> Option<(u32, u32)> {
+    display_mode(Some(device)).map(|(w, h, _)| (w, h))
 }
 
 #[cfg(not(windows))]
@@ -252,7 +300,7 @@ fn card() -> Option<(String, Vendor, u64, Option<Display>)> {
         let r = d.DesktopCoordinates;
         // The mode's own size where it can be read: DXGI's is scaled by the
         // desktop's text size for a process that is not DPI-aware.
-        let (width, height, refresh_hz) = display_mode().unwrap_or((
+        let (width, height, refresh_hz) = display_mode(None).unwrap_or((
             (r.right - r.left).unsigned_abs(),
             (r.bottom - r.top).unsigned_abs(),
             0,
@@ -311,6 +359,20 @@ mod tests {
         assert_eq!(Vendor::of(0x1002), Vendor::Amd);
         assert_eq!(Vendor::of(0x8086), Vendor::Intel);
         assert_eq!(Vendor::of(0x1414), Vendor::Other);
+    }
+
+    /// GPU upload heaps are asked for only where Windows itself, before 11 24H2, runs the
+    /// D3D12 runtime we carry.
+    #[test]
+    fn upload_heaps_are_asked_for_on_an_older_windows_only() {
+        for build in [19_045, 22_631, 26_099] {
+            assert!(asks_for_upload_heaps(build, false, false), "{build}");
+            assert!(!asks_for_upload_heaps(build, true, false), "{build}: Wine");
+            assert!(!asks_for_upload_heaps(build, false, true), "{build}: Windows' own runtime");
+        }
+        for build in [26_100, 26_200, 28_000] {
+            assert!(!asks_for_upload_heaps(build, false, false), "{build}: offered already");
+        }
     }
 
     /// Windows reports a little under what is installed: the nearest GiB is

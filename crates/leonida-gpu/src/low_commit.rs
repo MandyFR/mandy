@@ -45,7 +45,7 @@ const CHANGE_EVERY: u64 = 10_000;
 pub(crate) const LINES: [&str; 4] = [
     "WARNING: Windows is almost out of memory (commit). The game may close.",
     "Close other apps, or set a larger or system-managed page file.",
-    "Help: troubleshooting-and-crashes.md, git.leonida.now/leonida/mandy",
+    "Help: troubleshooting-and-crashes.md, git.getmandy.ch/Mandy/Mandy",
     "LEONIDA_LOW_COMMIT_MB=0 hides this warning.",
 ];
 
@@ -60,6 +60,12 @@ fn floor_of(mb: Option<&str>) -> u64 {
 fn floor() -> u64 {
     static FLOOR: OnceLock<u64> = OnceLock::new();
     *FLOOR.get_or_init(|| floor_of(std::env::var("LEONIDA_LOW_COMMIT_MB").ok().as_deref()))
+}
+
+/// Whether commit is watched in this run: what else is said on the screen (`crate::overlay::advisor`) leaves it to
+/// this warning.
+pub(crate) fn watched() -> bool {
+    floor() != 0
 }
 
 /// What a look changed.
@@ -128,10 +134,10 @@ static WATCH: Mutex<Watch> = Mutex::new(Watch {
     changed_at: None,
 });
 
-/// Where the notice's box starts, in pixels of a 1080-line picture: at the
-/// left, under what is drawn at the top (the F3 pill ends at 42, the
-/// autopilot's banner at 80).
-const AT: (f32, f32) = (28.0, 96.0);
+/// Where the notice's box starts, in pixels of a 1080-line picture: under
+/// what is drawn at the top (the autopilot's banner ends at 80) and the F3
+/// pill, and beside the F3 panel (`leonida_menu::hud::corner`).
+const AT: (f32, f32) = (344.0, 152.0);
 
 /// The notice's draw list, in pixels of a 1080-line picture: a dark box with
 /// the lines in it, at [`AT`].
@@ -144,6 +150,11 @@ pub(crate) fn on_screen() -> bool {
     WATCH.lock().unwrap_or_else(|e| e.into_inner()).shown
 }
 
+/// How wide `text` is, in letters of the overlay's font: a Chinese character is as wide as two.
+pub(crate) fn columns(text: &str) -> usize {
+    text.chars().map(|c| if c >= '\u{2e80}' { 2 } else { 1 }).sum()
+}
+
 /// [`notice`]'s box with `lines` in it, the first one amber.
 pub(crate) fn boxed(lines: &[&str]) -> Vec<leonida_menu::overlay::Cmd> {
     use leonida_menu::overlay::Cmd;
@@ -153,7 +164,7 @@ pub(crate) fn boxed(lines: &[&str]) -> Vec<leonida_menu::overlay::Cmd> {
     let (x, y) = AT;
     // The overlay's fonts are proportional: these lines took 0.5 of the em a
     // character in game (Segoe UI); a little more keeps them inside.
-    let longest = lines.iter().map(|l| l.chars().count()).max().unwrap_or(0) as f32;
+    let longest = lines.iter().map(|l| columns(l)).max().unwrap_or(0) as f32;
     let mut cmds = vec![Cmd::Rect {
         x,
         y,
@@ -350,6 +361,17 @@ mod tests {
     }
 
     #[test]
+    fn a_chinese_line_has_a_box_as_wide_as_it_is() {
+        use leonida_menu::overlay::Cmd;
+        let wide = |line: &str| match &boxed(&[line])[0] {
+            Cmd::Rect { w, .. } => *w,
+            _ => unreachable!("the box is first"),
+        };
+        assert_eq!(wide("光线追踪"), wide("12345678"));
+        assert_eq!(columns("свет é ş"), 8);
+    }
+
+    #[test]
     fn the_notice_is_a_box_with_every_line_inside_it() {
         use leonida_menu::overlay::Cmd;
         let cmds = notice();
@@ -372,7 +394,15 @@ mod tests {
             assert!(text.is_ascii() && text.len() <= 72, "{text}");
         }
         assert!(x + w < 1440.0, "fits a 4:3 picture 1080 lines high");
-        assert!(y >= 80.0, "under the F3 pill and a mod's banner at the top");
+        assert!(y >= 80.0, "under a mod's banner at the top");
+        // Under the F3 pill, and beside the panel: at every size, as those are kept readable in a small window.
+        for lines in [720u32, 1080, 1440, 2160] {
+            use leonida_menu::hud;
+            let (at, s) = (hud::corner((lines * 16 / 9, lines)), hud::scale(lines));
+            let own = lines as f32 / 1080.0;
+            assert!(at.1 + hud::PILL_HEIGHT * s <= y * own, "{lines} lines");
+            assert!(at.0 + hud::panel::WIDTH * s <= x * own, "{lines} lines");
+        }
     }
 
     #[test]

@@ -70,13 +70,36 @@ The stand-in pad the keyboard drives when no pad is connected sees them too. A m
 ```lua
 leonida.text(x, y, "hello", {size = 20, color = "#FFE08A"})   -- (x, y) is the top left of the text
 leonida.rect(x, y, w, h, {0, 0, 0, 150})
+leonida.text(x, y, "118", {font = "light", align = "center", base = "line", even = true})
+leonida.line(x0, y0, x1, y1, width, color, {cap = "round"})
+leonida.arc(cx, cy, r, from, to, width, color, {cap = "round"})  -- radians, clockwise from the right
+leonida.disc(cx, cy, r, color, {blur = 8})
+leonida.path("M0 0H40V20Q20 30 0 20Z", {x = 100, y = 50, scale = 2, rotate = 0.1, fill = color,
+                                        stroke = color, width = 1.5, cap = "round", blur = 0})
 ```
 
 Coordinates and sizes are pixels of a 1080-line picture and scale with the real picture's height. The list is cleared
 at the start of each pass: draw again each frame (in a `frame` handler) for what is to stay. Colours: a table
 `{r, g, b[, a]}` or `{r=, g=, b=, a=}` (0 to 255), a string `"#RRGGBB"` or `"#RRGGBBAA"`, or an integer (`0xRRGGBB`, or
 `0xRRGGBBAA` when it is above 24 bits); the default is white for text and translucent black for a rectangle. At most
-1024 commands, 300 characters a text, text 6 to 200 px. The system's own fonts draw it (Segoe UI on Windows).
+1024 commands and 65,536 points of shapes, 300 characters a text, text 6 to 200 px; shapes that would take some tenths
+of a second to paint (very wide strokes of many points, large blurs by the dozen) are left out. The system's own fonts
+draw the texts (Segoe UI on Windows).
+
+- A text's options: `font` is `body` (the default), `bold`, `mono`, `light` (thin, for large figures) or `digital` (thin,
+  the shapes of a road sign's); `align` is `left`, `center` or `right`, the part of it that is at `x`; `base` is `top`,
+  `line` (what the letters stand on) or `middle` (of a figure), the part that is at `y`; `even` gives every figure the
+  width of a 0, so that a number that changes does not move. With another value for one of these four, the text is drawn
+  without them and the log says why, once.
+- Lines, arcs, discs and paths have smooth edges. A `cap` is `butt` (the default) or `round`; joins are round. `blur`
+  spreads the shape as a canvas's `shadowBlur` does (64 at most): a shadow, a glow.
+- `path` reads SVG's letters M L H V C S Q T Z and their small ones, not A; 8192 characters and points at most. It is
+  turned, scaled, then moved; the width, the blur and a gradient's places are in the path's own units. With neither
+  `fill` nor `stroke` it is filled with white.
+- Where these four take a colour, a gradient does too: `{linear = {x0, y0, x1, y1}, stops = {{0, color}, {1, color}}}`,
+  `{radial = {cx, cy, r0, r1}, stops = ...}` or `{conic = {cx, cy, angle}, stops = ...}` (clockwise from that angle).
+- What a frame draws first and the frame before drew too is not painted again: draw a panel and its shadow first, the
+  figures that change last.
 
 The list is painted on the CPU into one picture and laid over the frame in one blended quad, where the F3 panel and
 the F4 menu are; an unchanged list is not painted again. A present pays one atomic load while nothing is drawn. The
@@ -154,8 +177,15 @@ print(...)                -- the same, joined by tabs
 leonida.screenshot()      -- the path the next frame is saved to, or nil and why (diagnostics builds)
 leonida.frame()           -- presents counted so far (as the Lua thread last saw them)
 leonida.time()            -- seconds since the mods started, a float
+leonida.title_menu()      -- true while the player is not playing: a menu of the title over the world (pause, map, shop,
+                          -- weapon and radio wheel, the camera's choices), a cutscene, a black screen: time to hide
+                          -- what a mod keeps on the screen. false when Mandy cannot tell
 leonida.read_file("data.txt")           -- the contents, or nil and why
 leonida.write_file("sub/data.txt", s)   -- true, or false and why
+leonida.keep("unit", "mph")             -- kept for the next runs, with the F4 menu's favourites: true, or false and why.
+                                       -- A name and a string, number or boolean, 40 characters each at most, no spaces
+leonida.kept("unit")                    -- what was kept, as a string, or nil
+leonida.tr("Saved positions")           -- a text of the F4 menu in the language it shows; as given if it has none
 require("helper")         -- helper.lua (or helper/init.lua; dots are folders) of the mod's own folder, run once
 ```
 
@@ -172,7 +202,8 @@ With the game actions on (the trainer menu on at the start, or `LEONIDA_GAME_ACT
 title through the title's own code, on the title's own thread (`apps/leonida/src/game_actions.rs`):
 
 - `leonida.game(command)` queues one of the game actions' commands (time of day, pause, weather, spawning...): true,
-  or nil and why;
+  or nil and why. With `LEONIDA_GAME_ACTIONS=1`, for a test, also `menu world.empty <0|1>` (no people or traffic
+  around the player), `fgsep`, `fgdilated` and `fgformats` ([mod-menu.md](mod-menu.md)), done at once;
 - `leonida.natives({ {hash, slot, ...}, ... })` calls natives by their hashes on the title's next update (at most 64 a
   batch, 32 argument slots each) and returns the batch's ticket; `leonida.native_results()` gives this mod's finished
   batches. `leonida.f32_bits(x)`, `leonida.bits_f32(slot [, high])` and `leonida.vector_slots(x, y, z)` convert
@@ -182,8 +213,20 @@ title through the title's own code, on the title's own thread (`apps/leonida/src
 - `leonida.look(x, y)` pushes the right stick that far (-1 to 1 each axis) until told otherwise;
 - `leonida.exit([seconds])` ends the run.
 
-`mods\autopilot` (the title's own driving tasks drive the player's vehicle) and `mods\leonida_benchmark` (the same
-flight for everyone along `route.txt`, its frame rate in `report.txt`) are made of these; both ship disabled.
+Two hashes of `leonida.natives` are Mandy's own, not the title's; both take a vehicle's two slots and only read:
+
+- `0x4C454F4E44415348` (`VEHICLE_DASH`): the real gearbox, engine speed and lights' state of that vehicle, packed in the
+  four slots as `Game::vehicle_dash` says (`apps/leonida/src/game_actions.rs`);
+- `0x4C454F4E4C495445` (`LIGHTS_DUMP`), with an offset as a third slot: 256 bytes of its lights component, in the batch's
+  `scratch`.
+
+`mods\autopilot` (the title's own driving tasks drive the player's vehicle), `mods\speedometer` (a dash with the speed,
+the gear, the revs, the headlights and the indicators, in ten styles) and `mods\leonida_benchmark` (the same flight for everyone along
+`route.txt`, its frame rate in `report.txt`) are made of these. The first two are compiled into `leonida.exe`
+(`crates/leonida-lua/src/files.rs`): with the trainer menu on they need no file, and have their pages in F4, Vehicles.
+A mod of yours with the same name (its folder's, or the `"name"` of its `mod.json`), on or off, stands in the place of
+Mandy's: a copy of `mods\autopilot` is how its `config.txt` is changed (`key = F9` there gives the autopilot a key; it
+has none as shipped). The benchmark ships disabled.
 `mods\gate_driver` takes an unattended run from the menus into the world for in-game tests (its logic is in
 `driver.lua`, tested by `crates/leonida-lua` on a stub with a simulated clock). A route of your own, a saved place
 to start from and a run's screenshots come from the game: keep them on your machine.

@@ -105,6 +105,9 @@ pub fn changes(container: &[u8]) -> bool {
 /// The shader cache's rules digest of `container` (`rules`, `by_hash::rules_for`), made
 /// another only for a program [`changes`] changes: every other key stays as it was.
 pub fn keyed(container: &[u8], rules: [u8; 32]) -> [u8; 32] {
+    // option-only: begin
+    let rules = super::postfx::keyed(container, rules);
+    // option-only: end
     if !changes(container) {
         return rules;
     }

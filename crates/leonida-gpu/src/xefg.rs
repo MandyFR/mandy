@@ -247,7 +247,8 @@ static PRESENTS: AtomicBool = AtomicBool::new(false);
 /// chain presents, it keeps the copies of depth and motion vectors of the
 /// last [`KEPT_FRAMES`] frames it was given, and the next frame's dispatch
 /// writes into a pair nobody holds (`crate::dlssfg`, `pick_copies`), not
-/// into one it may still read.
+/// into one it may still read; with every pair held, into the one given the
+/// longest ago.
 pub(crate) fn keeps_inputs() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     presents() && *ON.get_or_init(|| leonida_core::switch::on_by_default("LEONIDA_XEFG_KEEP_INPUTS"))
@@ -274,6 +275,16 @@ static CAPPED_TO: AtomicU32 = AtomicU32::new(0);
 static GENERATED: AtomicU64 = AtomicU64::new(0);
 /// Why XeFG asked for does not present (no DLLs, no XeLL, ...), once known.
 static NOT_THERE: OnceLock<String> = OnceLock::new();
+
+/// For the settings menu: the generator named is not one this run can go over to, as Intel's swap chain is made at the
+/// start: XeFG named, with frames asked for, while it does not present, or another while it does. (Asked for at the start
+/// and not there: no next start has it either.)
+pub fn waits_for_start() -> bool {
+    if crate::dlssfg::asked_generator() != GENERATOR {
+        return presents();
+    }
+    crate::dlssfg::asked_count() > 0 && !presents() && NOT_THERE.get().is_none() && !OPTISCALER.load(Relaxed)
+}
 
 /// For the settings menu: how XeFG stands, when the generator named is XeFG or it presents; `None` otherwise.
 pub fn status() -> Option<String> {
@@ -805,6 +816,7 @@ pub(crate) fn hudless_target(
     };
     match (result, made) {
         (Ok(()), Some(t)) => {
+            crate::hostmem::committed(crate::hostmem::Pool::FrameGen, &heap, &t);
             tracing::info!(
                 width = size[0],
                 height = size[1],
@@ -1038,17 +1050,41 @@ pub(crate) fn after_present() {
         set_enabled(api, r, false);
         return;
     }
-    if status.frames_presented > 1 {
-        if GENERATED.fetch_add(u64::from(status.frames_presented - 1), Relaxed) == 0 {
-            tracing::info!(shown = status.frames_presented, "XeSS frame generation: generating (first generated frame presented)");
-        }
-        SHOWN_EACH.store(status.frames_presented, Relaxed);
+    if noted(&SHOWN_EACH, &GENERATED, r.enabled, &status) {
+        tracing::info!(shown = status.frames_presented, "XeSS frame generation: generating (first generated frame presented)");
     }
+}
+
+/// The pictures a present showed for the title's one, for the menu and the
+/// overlay (`shown`: 0 where it generated none, so that a present that was
+/// plain or failed does not leave the last one's multiplier up), and the
+/// generated ones counted. Whether they are the run's first. Adapted from a
+/// GPL-3.0-or-later port (docs/credits.md).
+fn noted(shown: &AtomicU32, generated: &AtomicU64, enabled: bool, status: &PresentStatus) -> bool {
+    let each = if enabled && status.frame_gen_result >= 0 && status.frames_presented > 1 { status.frames_presented } else { 0 };
+    shown.store(each, Relaxed);
+    each != 0 && generated.fetch_add(u64::from(each - 1), Relaxed) == 0
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The multiplier said is the last present's: gone with a plain or failed
+    /// one, back with the next that generates, the first said once.
+    #[test]
+    fn a_plain_or_failed_present_takes_the_multiplier_down() {
+        let (shown, generated) = (AtomicU32::new(0), AtomicU64::new(0));
+        let status = |frames_presented, frame_gen_result| PresentStatus { frames_presented, frame_gen_result, ..Default::default() };
+        assert!(noted(&shown, &generated, true, &status(2, 0)));
+        for (enabled, plain) in [(true, status(1, 0)), (true, status(0, 0)), (true, status(2, -1)), (false, status(2, 0))] {
+            shown.store(2, Relaxed);
+            assert!(!noted(&shown, &generated, enabled, &plain));
+            assert_eq!((shown.load(Relaxed), generated.load(Relaxed)), (0, 1));
+        }
+        assert!(!noted(&shown, &generated, true, &status(4, 0)));
+        assert_eq!((shown.load(Relaxed), generated.load(Relaxed)), (4, 4));
+    }
 
     /// A present without a status counts as a present, its pictures not at all.
     #[test]

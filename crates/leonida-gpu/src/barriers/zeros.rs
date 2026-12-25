@@ -6,6 +6,10 @@
 //! zeros: by a clear where it is a render target, by a copy of zeros
 //! otherwise. Only textures in the pool's heap (`crate::poolheap`) are; a card
 //! with a copy of its own for each member records what it did before.
+//!
+//! With `LEONIDA_DISCARD_ZERO=need` only the kinds the title reads before it
+//! writes them are, and those not known, whatever layout they are discarded into
+//! ([`kinds`]).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
@@ -13,6 +17,10 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 
 use super::*;
+use crate::perf_flags::DiscardZero;
+
+mod kinds;
+pub(crate) use kinds::pictures;
 
 #[cfg(test)]
 const BARRIER_FLAG_DISCARD: u32 = 1;
@@ -29,13 +37,22 @@ pub(super) struct Picks {
     /// texture, zero without one.
     colours: Vec<[f32; 4]>,
     copied: Vec<usize>,
+    /// Of `copied`, those filled with [`LOUD`] instead (`LEONIDA_DISCARD_ZERO=look`).
+    loud: Vec<usize>,
 }
+
+/// What a texture that is taken to need no zeros is filled with to see whether
+/// that is so: loud and finite in every format, in floats and as the bits a copy
+/// writes (65504 in 16-bit floats, bright in the others).
+const LOUD: f32 = 4096.0;
+const LOUD_BITS: u32 = 0x7bff_7bff;
 
 impl Picks {
     pub(super) fn clear(&mut self) {
         self.cleared.clear();
         self.colours.clear();
         self.copied.clear();
+        self.loud.clear();
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -45,7 +62,8 @@ impl Picks {
     /// The title's entry `(layout, flags)`, the `at`th texture entry of its
     /// call, on `copy`: whether it gives the texture zeros.
     pub(super) fn entry(&mut self, at: usize, layout: [u32; 2], flags: u32, copy: &crate::resource::HostTexture) -> bool {
-        if layout[0] != LAYOUT_UNDEFINED || !copy.pooled() || !crate::perf_flags::discard_zero() {
+        let mode = crate::perf_flags::discard_zero();
+        if layout[0] != LAYOUT_UNDEFINED || mode == DiscardZero::Off || !copy.pooled() {
             return false;
         }
         // SAFETY: a plain query on a live resource.
@@ -53,17 +71,46 @@ impl Picks {
         let Some(taken) = taken(layout, flags, desc.Flags, desc.Format.0 as u32, desc.SampleDesc.Count) else {
             return false;
         };
+        let (taken, loud) = by_kind(mode, taken, given(desc.Flags, desc.Format.0 as u32, desc.SampleDesc.Count), || {
+            kinds::needs(kinds::Kind::of(&desc, layout[1])).is_some()
+        });
         note_taken(taken);
         match taken {
             Taken::Cleared => {
                 self.cleared.push(at);
-                self.colours.push(copy.clear_colour().unwrap_or_default());
+                self.colours.push(if loud { [LOUD; 4] } else { copy.clear_colour().unwrap_or_default() });
             }
-            Taken::Copied => self.copied.push(at),
+            Taken::Copied => {
+                self.copied.push(at);
+                self.loud.extend(loud.then_some(at));
+            }
             _ => return false,
         }
         true
     }
+}
+
+/// What becomes of a texture that `taken` says of its layout, and whether it is
+/// filled with [`LOUD`] and not zeros. By its kind but at [`DiscardZero::All`],
+/// whatever writes it in the layout it goes to: `given`, how it can be given
+/// zeros, where it `needs` them. One taken with no discard is left as it is.
+fn by_kind(mode: DiscardZero, taken: Taken, given: Option<Taken>, needs: impl FnOnce() -> bool) -> (Taken, bool) {
+    if mode == DiscardZero::All || taken == Taken::Kept {
+        return (taken, false);
+    }
+    match given {
+        Some(given) if needs() => (given, false),
+        Some(given) if mode == DiscardZero::Look => (given, true),
+        Some(_) => (Taken::Written, false),
+        None => (taken, false),
+    }
+}
+
+/// How a texture of resource flags `made`, `format` and `samples` can be given
+/// zeros: [`Taken::Cleared`], [`Taken::Copied`] or not at all.
+fn given(made: D3D12_RESOURCE_FLAGS, format: u32, samples: u32) -> Option<Taken> {
+    let taken = taken([LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS], 1, made, format, samples)?;
+    matches!(taken, Taken::Cleared | Taken::Copied).then_some(taken)
 }
 
 /// What becomes of an alias-pool texture (pooled or committed) at a title
@@ -430,8 +477,9 @@ pub(super) fn record_zeroed(list: &Recorder, globals: &mut Vec<Global>, textures
             && !scratch.to_copy.is_empty()
         {
             list.barrier(&[], &scratch.to_copy);
-            for t in &scratch.to_copy {
-                copy_zeros(list, t, zeros);
+            for (t, pick) in scratch.to_copy.iter().zip(&scratch.copied_picks) {
+                let from = if picks.loud.contains(pick) { loud_texels().unwrap_or(zeros) } else { zeros };
+                copy_zeros(list, t, from);
             }
             scratch.then.append(&mut scratch.from_copy);
         }
@@ -477,6 +525,20 @@ fn zero_texels() -> Option<&'static ID3D12Resource> {
     };
     crate::host::name(&zeros, || "zeros for the alias pool's textures".to_owned());
     Some(ZEROS.get_or_init(|| zeros))
+}
+
+/// [`ZERO_TEXELS`] bytes of [`LOUD_BITS`] in the PC's memory, for
+/// `LEONIDA_DISCARD_ZERO=look`.
+fn loud_texels() -> Option<&'static ID3D12Resource> {
+    static LOUD_TEXELS: std::sync::OnceLock<Option<ID3D12Resource>> = std::sync::OnceLock::new();
+    LOUD_TEXELS
+        .get_or_init(|| {
+            let (buffer, data) = crate::host::host()?.upload_buffer(crate::hostmem::Pool::Diagnostics, ZERO_TEXELS)?;
+            // SAFETY: the buffer's mapping, of that many bytes, which nothing reads yet.
+            unsafe { std::slice::from_raw_parts_mut(data.cast::<u32>(), ZERO_TEXELS as usize / 4) }.fill(LOUD_BITS);
+            Some(buffer)
+        })
+        .as_ref()
 }
 
 /// The boxes `[y, z, height, depth]` in which a subresource of `height`
@@ -639,11 +701,41 @@ mod tests {
         })
     }
 
-    /// On the card: a target and a texture only shaders write, both full of
-    /// other bytes, hold the clear value and zeros behind the title's discard.
+    #[test]
+    fn by_their_kind_only_the_needed_get_zeros_and_a_look_fills_the_rest_loud() {
+        use super::Taken::{Cleared, Copied, Kept, Other, Written};
+        use DiscardZero::{All, Look, Need};
+        let target = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        let written = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        assert_eq!(given(target | written, 26, 1), Some(Cleared));
+        assert_eq!(given(written, 41, 1), Some(Copied));
+        assert_eq!(given(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, 39, 1), None);
+        assert_eq!(given(target, 26, 4), None);
+        let (yes, no) = (|| true, || false);
+        // One draws write, needed: `1` leaves it, by its kind it is cleared.
+        assert_eq!(by_kind(All, Written, Some(Cleared), yes), (Written, false));
+        assert_eq!(by_kind(Need, Written, Some(Cleared), yes), (Cleared, false));
+        // One shaders read, not needed: `1` clears it, by its kind it is left.
+        assert_eq!(by_kind(All, Cleared, Some(Cleared), no), (Cleared, false));
+        assert_eq!(by_kind(Need, Cleared, Some(Cleared), no), (Written, false));
+        assert_eq!(by_kind(Look, Copied, Some(Copied), no), (Copied, true));
+        assert_eq!(by_kind(Look, Copied, Some(Copied), yes), (Copied, false));
+        // Taken without a discard, and one that cannot be given any.
+        assert_eq!(by_kind(Look, Kept, Some(Cleared), no), (Kept, false));
+        assert_eq!(by_kind(Need, Other, None, yes), (Other, false));
+    }
+
     #[test]
     #[ignore = "needs a D3D12 card"]
     fn discarded_textures_read_as_cleared_on_the_card() {
+        discarded_on_the_card(false);
+        discarded_on_the_card(true);
+    }
+
+    /// On the card: a target and a texture only shaders write, both full of
+    /// other bytes, hold the clear value and zeros behind the title's discard, or
+    /// what a look fills the second with (`loud`).
+    fn discarded_on_the_card(loud: bool) {
         use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_FLOAT, DXGI_SAMPLE_DESC};
         let device = &crate::host::host().expect("a D3D12 card").device;
         let buffer = |kind: D3D12_HEAP_TYPE, size: u64| {
@@ -752,7 +844,7 @@ mod tests {
                 entry(&target, [all, all], [ACCESS_NO_ACCESS, ACCESS_SHADER_RESOURCE], [LAYOUT_UNDEFINED, LAYOUT_SHADER_RESOURCE], 1),
                 entry(&storage, [all, SYNC_COMPUTE_SHADING], [ACCESS_NO_ACCESS, ACCESS_UNORDERED_ACCESS], [LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS], 1),
             ];
-            let picks = Picks { cleared: vec![0], colours: vec![[0.5, 0.0, 0.0, 1.0]], copied: vec![1] };
+            let picks = Picks { cleared: vec![0], colours: vec![[0.5, 0.0, 0.0, 1.0]], copied: vec![1], loud: loud.then_some(1).into_iter().collect() };
             record_zeroed(&list, &mut Vec::new(), &mut textures, &picks);
             list.textures(&[
                 entry(&target, [all, SYNC_COPY], [ACCESS_SHADER_RESOURCE, ACCESS_COPY_SOURCE], [LAYOUT_SHADER_RESOURCE, LAYOUT_COPY_SOURCE], 0),
@@ -772,7 +864,8 @@ mod tests {
             let mut bytes = std::ptr::null_mut();
             down.Map(0, None, Some(&mut bytes)).expect("mapped");
             for (n, at, count, row, pitch) in rows {
-                let texel: &[u8] = if n == 0 { &[0, 0x38, 0, 0, 0, 0, 0, 0x3c] } else { &[0] };
+                let other = if loud { LOUD_BITS.to_le_bytes() } else { [0; 4] };
+                let texel: &[u8] = if n == 0 { &[0, 0x38, 0, 0, 0, 0, 0, 0x3c] } else { &other };
                 for y in 0..count {
                     let line = std::slice::from_raw_parts(bytes.cast::<u8>().add(at as usize + y * pitch), row);
                     assert!(line.chunks(texel.len()).all(|t| t == texel), "texture {n}, row {y} at {at}");

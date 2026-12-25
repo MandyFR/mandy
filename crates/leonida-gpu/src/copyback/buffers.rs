@@ -65,9 +65,13 @@
 //! code, and a reader of a released texture's address faults where it
 //! reads, which names it.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
+#[cfg(feature = "diagnostics")]
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, LazyLock, Mutex, RwLock};
+#[cfg(feature = "diagnostics")]
+use std::sync::Mutex;
+use std::sync::{Arc, LazyLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -188,10 +192,14 @@ pub(crate) struct Kept {
     size: u64,
     /// The host texture's subresource 0 in the buffer, at offset 0.
     footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
-    /// The frames the copies in the air were sent in, oldest first.
+    /// The frames the copies in the air were sent in, oldest first. Only
+    /// the check reads it (diagnostics): other builds keep no lock to take
+    /// at each copy sent and landed.
+    #[cfg(feature = "diagnostics")]
     in_air: Mutex<VecDeque<u64>>,
     /// The frame the last copy that has run was sent in, plus one (0:
-    /// none has run).
+    /// none has run). For the check, as `in_air`.
+    #[cfg(feature = "diagnostics")]
     ran_sent: AtomicU64,
     /// The frame the check last judged a read of it in, plus one.
     #[cfg(feature = "diagnostics")]
@@ -380,7 +388,9 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
         data: block.data,
         size: block.size,
         footprint,
+        #[cfg(feature = "diagnostics")]
         in_air: Mutex::default(),
+        #[cfg(feature = "diagnostics")]
         ran_sent: AtomicU64::new(0),
         #[cfg(feature = "diagnostics")]
         checked: AtomicU64::new(0),
@@ -501,10 +511,12 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, work: &[(Arc<Kept>, Arc<H
 }
 
 /// The copies of `work` were recorded behind a submission sent in `frame`.
+#[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
 pub(super) fn sent(work: &[(Arc<Kept>, Arc<HostTexture>)], frame: u64) {
     for (k, _) in work {
         add(COPIES_BY + k.case as usize, 1);
         add(COPY_BYTES_BY + k.case as usize, k.size);
+        #[cfg(feature = "diagnostics")]
         k.in_air.lock().unwrap_or_else(|e| e.into_inner()).push_back(frame);
     }
 }
@@ -523,9 +535,13 @@ pub(super) fn not_recorded(work: &[(Arc<Kept>, Arc<HostTexture>)]) {
 
 /// A copy sent in `frame` has run (its submission's lists have): counted,
 /// nothing else to do.
+#[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
 pub(super) fn ran(k: &Kept, frame: u64) {
-    k.in_air.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
-    k.ran_sent.store(frame + 1, Relaxed);
+    #[cfg(feature = "diagnostics")]
+    {
+        k.in_air.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+        k.ran_sent.store(frame + 1, Relaxed);
+    }
     let waited = crate::frame::current().saturating_sub(frame);
     add(RAN, 1);
     add(LATENCY_FRAMES, waited);
@@ -670,6 +686,21 @@ pub fn item_block(resource: usize, level: u32, slice: u32, pitch: u32, size: u32
     add(MADE_BY + Case::Item as usize, 1);
     add(MADE_BYTES_BY + Case::Item as usize, block.size);
     add(ITEMS, 1);
+    // Release builds count nothing: say the first few blocks, so a support
+    // bundle shows whether a reader (phone photo, image export) took one.
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    if SAID.fetch_add(1, Relaxed) < 8 {
+        tracing::info!(
+            width = d.Width,
+            height = d.Height,
+            format = d.Format.0,
+            level,
+            pitch,
+            block_pitch = footprint.Footprint.RowPitch,
+            rows,
+            "copies back: a readback item of a texture the card writes got a block"
+        );
+    }
     kept_mut().items.insert(data, ItemBlock { block, resource, subresource, footprint, rows });
     Ok(data)
 }
@@ -709,6 +740,30 @@ pub fn item_free(block: usize) -> bool {
     add(ITEMS_FREED, 1);
     release(b.block);
     true
+}
+
+/// Computes adjusted `(row_pitch, slice_pitch)` for a title `LinearLayout`
+/// reading directly from a layer-owned `ItemBlock` whose D3D12 `RowPitch`
+/// exceeds the unpadded row width.
+pub fn linear_layout_pitches(
+    orig_pitch: u32,
+    orig_rows: u32,
+    block_pitch: u32,
+    block_rows: u32,
+) -> Option<(u32, u32)> {
+    if block_pitch > orig_pitch && block_rows == orig_rows && block_rows > 0 {
+        Some((block_pitch, block_pitch.checked_mul(block_rows)?))
+    } else {
+        None
+    }
+}
+
+/// Returns `(RowPitch, rows)` if `block` is a live layer-owned `ItemBlock`.
+pub fn item_pitch_and_rows(block: usize) -> Option<(u32, u32)> {
+    if block == 0 {
+        return None;
+    }
+    kept().items.get(&block).map(|b| (b.footprint.Footprint.RowPitch, b.rows))
 }
 
 // ----- The check (diagnostics) -----
@@ -881,6 +936,18 @@ mod tests {
                 ..Default::default()
             },
         }
+    }
+
+    #[test]
+    fn a_layout_is_widened_only_to_the_matching_blocks_rows() {
+        assert_eq!(linear_layout_pitches(3456, 536, 3584, 536), Some((3584, 1_921_024)));
+        assert_eq!(linear_layout_pitches(3840, 536, 3840, 536), None);
+        assert_eq!(linear_layout_pitches(3840, 536, 3584, 536), None);
+        assert_eq!(linear_layout_pitches(3456, 536, 3584, 134), None);
+        assert_eq!(linear_layout_pitches(3456, 0, 3584, 0), None);
+        assert_eq!(linear_layout_pitches(1, 2, 1 << 31, 2), None);
+        assert_eq!(linear_layout_pitches(1, 1, u32::MAX, 1), Some((u32::MAX, u32::MAX)));
+        assert_eq!((item_pitch_and_rows(0), item_pitch_and_rows(usize::MAX)), (None, None));
     }
 
     #[test]

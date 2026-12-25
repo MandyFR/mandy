@@ -16,10 +16,17 @@ use std::time::{Duration, Instant};
 
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
 
+mod asked;
+mod pacer;
+mod steady;
+pub(crate) use steady::{Gate, GateStats, take_gate};
+
 /// What a wait returns when its time is up first.
 const TIMEOUT: HRESULT = S_FALSE;
 /// The frame-origin event: the one that starts frames and makes tokens.
 const ORIGIN: u32 = 0;
+/// The flip event: the one the title waits for before each present.
+const FLIP: u32 = 2;
 /// Make the frame's token even if the wait times out (the title starts the
 /// frame early).
 const TOKEN_ON_TIMEOUT: u32 = 2;
@@ -30,6 +37,19 @@ struct Clock {
     interval: Duration,
     /// The tick number at `start` (ticks go on across interval changes).
     first: u64,
+    /// The events' own clocks while the pacer is `steady`, made at its first
+    /// wait from this one's phase.
+    steady: Option<steady::Timer>,
+}
+
+/// The clock, made here where nothing has yet.
+fn made(clock: &mut Option<Clock>) -> &mut Clock {
+    clock.get_or_insert_with(|| Clock {
+        start: Instant::now(),
+        interval: current_interval(),
+        first: 0,
+        steady: None,
+    })
 }
 
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
@@ -60,16 +80,92 @@ fn paced(asked: Duration, cap: u32) -> Duration {
     }
 }
 
-/// [`paced`] with what is kept; the caller holds the clock's lock.
+/// What the title asks for, followed while the pacer is `steady` ([`asked`]);
+/// locked only with the clock locked.
+static FOLLOWED: Mutex<asked::Asked> = Mutex::new(asked::Asked::new());
+
+fn followed() -> std::sync::MutexGuard<'static, asked::Asked> {
+    FOLLOWED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `LEONIDA_FRAME_ASKED_INTERVAL`: on with `LEONIDA_FRAME_PACER=steady` unless
+/// it says otherwise, and only for that pacer's clock.
+fn follows_asked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| comes_with_steady("LEONIDA_FRAME_ASKED_INTERVAL"))
+}
+
+/// Whether `LEONIDA_FRAME_PACER=steady` is asked for, for the whole run.
+pub(crate) fn steady_asked() -> bool {
+    pacer::steady_asked()
+}
+
+/// The start's line of what comes with the steady pacer, where any of it is
+/// on; `woken_late`: whether `LEONIDA_PHASES_WAKE_LATE` has its hooks.
+pub fn say_steady(woken_late: bool) {
+    let parts = [
+        follows_asked(),
+        crate::reflex::from_origin(),
+        crate::reflex_cpu::enabled(),
+        woken_late,
+    ];
+    if let Some(line) = steady_line(steady_asked(), parts) {
+        tracing::info!("{line}");
+    }
+}
+
+fn steady_line(steady: bool, parts: [bool; 4]) -> Option<String> {
+    const NAMES: [&str; 4] = [
+        "the title's own interval followed (LEONIDA_FRAME_ASKED_INTERVAL)",
+        "Reflex's markers from the origin event (LEONIDA_REFLEX_MARKERS=origin)",
+        "Reflex paused while the processor limits the frame rate (LEONIDA_REFLEX_CPU_BOUND)",
+        "the recording threads woken once their batch is queued (LEONIDA_PHASES_WAKE_LATE)",
+    ];
+    let named = |on: bool| {
+        let names: Vec<_> = NAMES.iter().zip(parts).filter(|p| p.1 == on).map(|p| *p.0).collect();
+        if names.is_empty() { "none".to_owned() } else { names.join(", ") }
+    };
+    (steady || parts.contains(&true)).then(|| {
+        format!(
+            "frame pacer: LEONIDA_FRAME_PACER {} steady; on with it: {}; off: {}",
+            if steady { "is" } else { "is not" },
+            named(true),
+            named(false),
+        )
+    })
+}
+
+/// Whether the switch `variable` is on: as it says, or, where it says nothing,
+/// with `LEONIDA_FRAME_PACER=steady`.
+pub fn comes_with_steady(variable: &str) -> bool {
+    pacer::comes_along(variable)
+}
+
+/// The interval to pace by; the caller holds the clock's lock.
 fn current_interval() -> Duration {
+    if pacer::mode() == pacer::Mode::Steady
+        && follows_asked()
+        && let Some(interval) = followed().interval()
+    {
+        return interval;
+    }
     let asked = Duration::from_nanos(ASKED_NS.load(Ordering::Relaxed));
     paced(asked, CAP.load(Ordering::Relaxed))
 }
 
-/// The title's settings are about to be applied with this cap.
-pub fn set_cap(fps: u32) {
+/// Leonida: the frames a second the clock holds the title to now (its cap, else the interval it asked for).
+pub(crate) fn paced_fps() -> f64 {
+    let _clock = clock();
+    1.0 / current_interval().as_secs_f64().max(1e-6)
+}
+
+/// The title's settings are about to be applied with this cap; `ours`: the one
+/// our settings write, where they do.
+pub fn set_cap(fps: u32, ours: Option<u32>) {
     let mut clock = clock();
-    if CAP.swap(fps, Ordering::Relaxed) == fps {
+    let changed = CAP.swap(fps, Ordering::Relaxed) != fps;
+    followed().cap(ours, fps, changed, current());
+    if !changed {
         return;
     }
     if let Some(c) = clock.as_mut() {
@@ -83,6 +179,12 @@ pub fn set_cap(fps: u32) {
 fn restart(c: &mut Clock, interval: Duration) {
     c.first = LAST.iter().map(|t| t.load(Ordering::Relaxed)).max().unwrap_or(0);
     c.start = Instant::now();
+    // (Asked for the same again, the steady pacer keeps its phase and what it
+    // learnt.)
+    if steady::whole_us(c.interval) != steady::whole_us(interval) {
+        c.steady = None;
+        steady::disarm();
+    }
     c.interval = interval;
 }
 
@@ -103,13 +205,9 @@ pub(crate) extern "system" fn set_interval(
     tracing::info!(?interval, "frame interval: asked by the title");
     let mut clock = clock();
     ASKED_NS.store(interval.as_nanos() as u64, Ordering::Relaxed);
+    followed().ask(length, current());
     let interval = current_interval();
-    let c = clock.get_or_insert_with(|| Clock {
-        start: Instant::now(),
-        interval,
-        first: 0,
-    });
-    restart(c, interval);
+    restart(made(&mut clock), interval);
     S_OK
 }
 
@@ -122,6 +220,31 @@ pub(crate) extern "system" fn schedule(
     _flags: u32,
 ) -> HRESULT {
     S_OK
+}
+
+/// Turns the frame pacer (`pacer`) on or off while the title runs.
+pub fn ask_pacer(on: bool) {
+    pacer::ask(on);
+    // (Its clock may go by another interval.)
+    if let Some(c) = clock().as_mut() {
+        let interval = current_interval();
+        if interval != c.interval {
+            restart(c, interval);
+        }
+    }
+}
+
+/// What the frame pacer does now, a line for the menu; empty while off.
+pub fn pacer_status() -> String {
+    pacer::status()
+}
+
+/// Until when a wait of the clock's (from `now`, `wait` long, `limit` at
+/// most) goes on for a frame the pacer has `due` later: never past the time
+/// the title gave the wait; none where the clock's own tick is no earlier.
+fn held_until(now: Instant, wait: Duration, limit: Duration, due: Instant) -> Option<Instant> {
+    let until = due.min(now.checked_add(limit)?);
+    (until > now + wait).then_some(until)
 }
 
 /// Frames begun so far (frame waits that ended).
@@ -143,11 +266,8 @@ fn last(kind: u32) -> &'static AtomicU64 {
 /// and the clock's start and first tick it was counted from.
 fn next_tick(kind: u32) -> (u64, Duration, Duration, Instant, u64) {
     let mut clock = clock();
-    let c = clock.get_or_insert_with(|| Clock {
-        start: Instant::now(),
-        interval: current_interval(),
-        first: 0,
-    });
+    let c = made(&mut clock);
+    c.steady = None;
     let elapsed = c.start.elapsed().as_nanos();
     let interval = c.interval;
     let interval_ns = interval.as_nanos().max(1);
@@ -308,6 +428,18 @@ fn rephase(start: Instant, first: u64, tick: u64, now: Instant) -> bool {
         _ => false,
     }
 }
+
+/// What a wait for an event came to: its answer, and for the diagnostics the
+/// tick it ended on and the time slept.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code, reason = "traced and counted there"))]
+struct Waited {
+    hr: HRESULT,
+    tick: u64,
+    slept: Duration,
+    /// Until the title has its answer (`LEONIDA_CARD_TIMES`).
+    _timed: crate::framewaits::Timed,
+}
+
 /// Device method: blocks until the next tick (or the time-out); an origin
 /// wait then hands out the new frame's token. Other events keep the token
 /// the title passes. Ticks are absolute (start plus whole intervals), so
@@ -323,69 +455,18 @@ pub(crate) extern "system" fn wait(
     leonida_tracy::title_thread_name("title: waits for frame events");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::FrameWait);
     let origin = kind == ORIGIN;
-    let (mut tick, mut wait, interval, start, first) = next_tick(kind);
     let limit = Duration::from_millis(u64::from(timeout_ms));
-    let blocking = limit >= interval;
-    let absolute = absolute();
-    let stats = crate::phasestats::on();
-    let previous = last(kind).load(Ordering::Relaxed);
-    let mut beyond = false;
-    let mut rephased = false;
-    // A poll: its time is up before the clock's next tick can come.
-    let _timed = crate::framewaits::call(if limit < interval {
-        crate::framewaits::Call::EventPoll
+    let waited = if pacer::mode() == pacer::Mode::Steady {
+        steady::wait(kind, limit)
     } else {
-        crate::framewaits::Call::EventWait
-    });
-    // A blocking wait for an event that has happened since the last wait
-    // for it ended (a frame took longer than a tick) ends at once, on the
-    // tick that passed: sleeping on to the next one cost 17 ms of every
-    // 730 ms frame (one run: "2.0 frame waits sleeping 16.8 ms"). Polls (a
-    // time-out shorter than a tick) answer as before.
-    if limit >= wait && tick > last(kind).load(Ordering::Relaxed) + 1 {
-        tick -= 1;
-        wait = Duration::ZERO;
-        // More than an interval late: with absolute deadlines, the ticks
-        // start anew from here (no short frame to catch the old phase up).
-        if blocking && (absolute || stats) && late_beyond_interval(tick, previous, first) {
-            beyond = true;
-            if absolute {
-                rephased = rephase(start, first, tick, Instant::now());
-            }
-        }
-    }
-    crate::framewaits::slept(wait.min(limit).as_micros() as u64);
-    let mut late = None;
-    let mut spun = Duration::ZERO;
-    let hr = if wait > limit {
-        std::thread::sleep(limit);
-        TIMEOUT
-    } else {
-        let deadline = (blocking && !wait.is_zero() && (absolute || stats))
-            .then(|| tick_time(start, first, tick, interval))
-            .flatten();
-        match deadline {
-            Some(deadline) if absolute => {
-                let (s, end) = wait_until(deadline, Instant::now, std::thread::sleep);
-                spun = s;
-                late = Some(end.saturating_duration_since(deadline));
-            }
-            _ => {
-                std::thread::sleep(wait);
-                late = deadline.map(|d| Instant::now().saturating_duration_since(d));
-            }
-        }
-        last(kind).fetch_max(tick, Ordering::Relaxed);
-        S_OK
+        ticked(kind, limit)
     };
-    if stats && blocking {
-        note_pace(late, beyond, rephased, spun, Instant::now());
-    }
+    let hr = waited.hr;
     #[cfg(feature = "diagnostics")]
     {
         use crate::copystat::{C, add};
         add(C::PaceWaits, 1);
-        add(C::PaceUs, wait.min(limit).as_micros() as u64);
+        add(C::PaceUs, waited.slept.as_micros() as u64);
     }
     // A frame begun on a time-out takes no tick: its flip still does.
     if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
@@ -414,12 +495,102 @@ pub(crate) extern "system" fn wait(
         timeout_ms,
         flags,
         hr,
-        tick,
-        wait_us = wait.as_micros() as u64,
+        tick = waited.tick,
+        wait_us = waited.slept.as_micros() as u64,
         frame = current(),
         "frame wait: returned"
     );
     hr
+}
+
+/// Waits for the event `kind` on the one clock, `limit` at most.
+fn ticked(kind: u32, limit: Duration) -> Waited {
+    let (mut tick, mut wait, interval, start, first) = next_tick(kind);
+    let blocking = limit >= interval;
+    let absolute = absolute();
+    let stats = crate::phasestats::on();
+    let previous = last(kind).load(Ordering::Relaxed);
+    let mut beyond = false;
+    let mut rephased = false;
+    // A poll: its time is up before the clock's next tick can come.
+    let timed = crate::framewaits::call(if limit < interval {
+        crate::framewaits::Call::EventPoll
+    } else {
+        crate::framewaits::Call::EventWait
+    });
+    // A blocking wait for an event that has happened since the last wait
+    // for it ended (a frame took longer than a tick) ends at once, on the
+    // tick that passed: sleeping on to the next one cost 17 ms of every
+    // 730 ms frame (one run: "2.0 frame waits sleeping 16.8 ms"). Polls (a
+    // time-out shorter than a tick) answer as before.
+    if limit >= wait && tick > last(kind).load(Ordering::Relaxed) + 1 {
+        tick -= 1;
+        wait = Duration::ZERO;
+        // More than an interval late: with absolute deadlines, the ticks
+        // start anew from here (no short frame to catch the old phase up).
+        if blocking && (absolute || stats) && late_beyond_interval(tick, previous, first) {
+            beyond = true;
+            if absolute {
+                rephased = rephase(start, first, tick, Instant::now());
+            }
+        }
+    }
+    // The frame before a present, let go by the clock: the pacer may hold it
+    // longer (`LEONIDA_FRAME_PACER`).
+    let capped = wait.min(limit);
+    let paced = kind == FLIP && blocking && wait <= limit && pacer::mode() == pacer::Mode::Even;
+    let mut held = None;
+    if paced {
+        let now = Instant::now();
+        held = pacer::arrive(now, interval).and_then(|due| held_until(now, wait, limit, due));
+        if let Some(until) = held {
+            wait = until.saturating_duration_since(now);
+        }
+    }
+    crate::framewaits::slept(wait.min(limit).as_micros() as u64);
+    crate::reflex_cpu::waited_for_tick(capped.as_micros() as u64);
+    let mut late = None;
+    let mut spun = Duration::ZERO;
+    let hr = if wait > limit {
+        // (A poll with no time to wait goes back at once: a sleep of none gives its turn away.)
+        if !limit.is_zero() {
+            std::thread::sleep(limit);
+        }
+        TIMEOUT
+    } else if let Some(until) = held {
+        (spun, _) = wait_until(until, Instant::now, std::thread::sleep);
+        last(kind).fetch_max(tick, Ordering::Relaxed);
+        S_OK
+    } else {
+        let deadline = (blocking && !wait.is_zero() && (absolute || stats))
+            .then(|| tick_time(start, first, tick, interval))
+            .flatten();
+        match deadline {
+            Some(deadline) if absolute => {
+                let (s, end) = wait_until(deadline, Instant::now, std::thread::sleep);
+                spun = s;
+                late = Some(end.saturating_duration_since(deadline));
+            }
+            _ => {
+                std::thread::sleep(wait);
+                late = deadline.map(|d| Instant::now().saturating_duration_since(d));
+            }
+        }
+        last(kind).fetch_max(tick, Ordering::Relaxed);
+        S_OK
+    };
+    if paced {
+        pacer::let_go(Instant::now());
+    }
+    if stats && blocking {
+        note_pace(late, beyond, rephased, spun, Instant::now());
+    }
+    Waited {
+        hr,
+        tick,
+        slept: wait.min(limit),
+        _timed: timed,
+    }
 }
 
 /// Device method: no statistics are kept, so none are returned.
@@ -536,6 +707,22 @@ mod tests {
     }
 
     #[test]
+    fn a_held_frame_waits_past_the_tick_and_never_past_the_titles_time_out() {
+        let now = Instant::now();
+        let ms = Duration::from_millis;
+        let limit = ms(100);
+        // The tick has passed (a zero wait): held until due.
+        assert_eq!(held_until(now, Duration::ZERO, limit, now + ms(8)), Some(now + ms(8)));
+        // The clock's own tick comes later, or at the same time: its wait.
+        assert_eq!(held_until(now, ms(10), limit, now + ms(8)), None);
+        assert_eq!(held_until(now, ms(8), limit, now + ms(8)), None);
+        // Due after the title's time-out: at the time-out.
+        assert_eq!(held_until(now, ms(5), ms(20), now + ms(30)), Some(now + ms(20)));
+        // Due already: nothing to hold.
+        assert_eq!(held_until(now, Duration::ZERO, limit, now), None);
+    }
+
+    #[test]
     fn ticks_are_whole_intervals_from_the_start() {
         let t0 = Instant::now();
         let i = Duration::from_micros(16_667);
@@ -563,6 +750,20 @@ mod tests {
     }
 
     #[test]
+    fn the_start_s_line_names_what_comes_with_the_steady_pacer() {
+        assert_eq!(steady_line(false, [false; 4]), None);
+        let all = steady_line(true, [true; 4]).unwrap();
+        assert!(all.starts_with("frame pacer: LEONIDA_FRAME_PACER is steady; on with it: the title's own"));
+        assert!(all.ends_with("LEONIDA_PHASES_WAKE_LATE); off: none"), "{all}");
+        let some = steady_line(true, [true, false, true, false]).unwrap();
+        let (on, off) = some.split_once("; off: ").unwrap();
+        assert!(on.contains("ASKED_INTERVAL") && on.contains("CPU_BOUND"));
+        assert!(off.contains("MARKERS=origin") && off.contains("WAKE_LATE"));
+        // One of them by hand is said without that mode too.
+        assert!(steady_line(false, [false, false, true, false]).unwrap().contains("is not steady"));
+    }
+
+    #[test]
     fn the_quantile_is_by_nearest_rank() {
         assert_eq!(quantile(&mut [], 0.99), 0);
         assert_eq!(quantile(&mut [7], 0.99), 7);
@@ -577,16 +778,19 @@ mod tests {
     #[test]
     fn the_clock_keeps_to_the_cap_and_to_the_title_without_one() {
         let interval = || clock().as_ref().map(|c| c.interval);
+        // Without the steady pacer, whose clock follows what the title asks for ([`asked`]).
+        pacer::ask(false);
         // A cap seen before the clock is made by a wait.
-        set_cap(40);
+        set_cap(40, None);
         next_tick(ORIGIN);
         assert_eq!(interval(), Some(Duration::from_millis(25)));
         // The title asking for another interval does not undo it.
         set_interval(std::ptr::null_mut(), std::ptr::null_mut(), 33_333, 0, 0);
         assert_eq!(interval(), Some(Duration::from_millis(25)));
         // The cap taken away: the title's last interval again.
-        set_cap(0);
+        set_cap(0, None);
         assert_eq!(interval(), Some(Duration::from_micros(33_333)));
         *clock() = None;
+        pacer::ask(true);
     }
 }

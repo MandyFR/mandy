@@ -2,19 +2,31 @@
 //! SDK's runtime (`src/agility.rs`), and compiles the replacement shaders.
 //!
 //! The replacement shaders (`shaders/replace/`, its `README.md`) go to
-//! `target/shader-replace/`, compiled; the layer loads them only where
-//! `LEONIDA_SHADER_REPLACE` names the folder. They are compiled
+//! `target/shader-replace/`, compiled; the layer loads that folder from
+//! beside the executable (from `target\<profile>\`, one level up) or the
+//! one `LEONIDA_SHADER_REPLACE` names. They are compiled
 //! here so that no build of the program leaves them out or behind their
 //! sources: each `<16 hex>.<stage>.hlsl` into `<16 hex>.<stage>.dxil` when
 //! that is missing or older than the source, any include (`*.hlsli`, `*.h`
-//! under `shaders/`), or the compiler; and a `.views` or `.interface` file
-//! beside a source of the same name is copied beside the output. A file that fails,
+//! under `shaders/`), or the compiler; and a `.views` or `.interface` file, and
+//! the files of a replacement's promoted bindings (`.cbvs`, `.srvs`, `.tsrvs`,
+//! `.tuavs`: `crates/leonida-gpu/src/shader_replace.rs`, `Promoted`), beside a
+//! source of the same name are copied beside the output. A file that fails,
 //! is misnamed, or names no source, and a subdirectory under
 //! `shaders/replace`, fails the build. A source that names
 //! `LEONIDA_HLSL_COMMITTED_GUARD` (its ray queries' committed hit getters read
 //! only on a committed triangle hit) is also compiled with it defined 0 into
 //! `committed-unguarded/` (and its `heap-2097152/`): the reads as they were
-//! before, which the layer takes with `LEONIDA_HLSL_COMMITTED_GUARD=0`.
+//! before, which the layer takes with `LEONIDA_HLSL_COMMITTED_GUARD=0`. A source
+//! with one of the switches of `crates/leonida-gpu/src/title_forms.rs` likewise,
+//! into the folder named there.
+//! A compiled file of an older source, or of a variant its source no longer
+//! has, is taken out of the folder, which a release is made of.
+//!
+//! A retired replacement's source (`crates/leonida-gpu/src/retired_shaders.rs`,
+//! which the loader shares) is kept but not compiled. The folder also gets
+//! [`ATLAS_MARK`]: its shadow atlas programs write the layer's layout.
+//! [`MADE_LIST`] beside it names every file made: the layer takes no other.
 //!
 //! The compiler is dxc: the one `DXC` names, else on a Windows host the
 //! newest of the Windows Kits, else `dxc` on the path. Flags: `-O3` (dxc's
@@ -77,10 +89,12 @@ fn source_commit() {
 
 #[path = "build_support/shader_sources.rs"]
 mod shader_sources;
-use shader_sources::source_files;
+use shader_sources::{prune, source_files};
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    // The shaders go into this checkout's own folder (`.cargo/config.toml`).
+    println!("cargo:rerun-if-env-changed=MANDY_SOURCE_TREE");
     source_commit();
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
@@ -95,6 +109,31 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=delayimp.lib");
     }
     replacements();
+}
+
+include!("../../crates/leonida-gpu/src/retired_shaders.rs");
+include!("../../crates/leonida-gpu/src/title_forms.rs");
+
+/// The switch of the committed-read guard, and the folder of the programs compiled without it.
+const COMMITTED_GUARD: (&str, &str) = ("LEONIDA_HLSL_COMMITTED_GUARD", "committed-unguarded");
+
+/// The list of the files made here, one path in the folder a line
+/// (`crates/leonida-gpu/src/shader_replace.rs`, `MADE_LIST`).
+const MADE_LIST: &str = "made-files";
+
+/// The file the loader requires beside the seven programs of the local shadow
+/// atlas (`shader_replace::ATLAS_MARK`): their sources write the atlas as the
+/// translations do, `round(63 sqrt(v)) << 2 | min(class, 3)`. The folder of an
+/// older package, whose files wrote `min(class, 3) << 6 | ...`, has none.
+const ATLAS_MARK: &str = "shadow-atlas-layout";
+
+/// The one subdirectory of `shaders/replace` compiled: the raw versions of the shadows'
+/// programs, into the output's subdirectory of the same name.
+const RAW: &str = "raw";
+
+/// Whether the source `<stem>.hlsl` is kept out of the build: retired.
+fn not_compiled(stem: &str) -> bool {
+    RETIRED.contains(&stem)
 }
 
 /// A replacement's stage names and dxc's target profiles.
@@ -128,7 +167,7 @@ fn shader_inputs(dir: &Path, newest: &mut Option<SystemTime>) {
         let Some(kind) = path.extension().and_then(|e| e.to_str()) else {
             continue;
         };
-        if !matches!(kind, "hlsl" | "hlsli" | "h" | "views" | "interface") {
+        if !matches!(kind, "hlsl" | "hlsli" | "h" | "views" | "interface" | "cbvs" | "srvs" | "tsrvs" | "tuavs") {
             continue;
         }
         println!("cargo:rerun-if-changed={}", path.display());
@@ -169,7 +208,7 @@ fn compile(
     profile: &str,
     heap_size: Option<u32>,
     opt_flag: &str,
-    unguarded: bool,
+    off: Option<&str>,
 ) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let mut command = Command::new(dxc);
@@ -179,8 +218,8 @@ fn compile(
         // 1.9, and the DXIL it emits is what every existing replacement uses.
         command.arg(format!("-DLEONIDA_VIEW_HEAP_SIZE={size}u"));
     }
-    if unguarded {
-        command.arg("-DLEONIDA_HLSL_COMMITTED_GUARD=0");
+    if let Some(switch) = off {
+        command.arg(format!("-D{switch}=0"));
     }
     let run = command
         .arg(from)
@@ -194,11 +233,10 @@ fn compile(
     std::fs::rename(&part, to).map_err(|e| format!("{}: {e}", to.display()))
 }
 
-/// Whether a replacement source has the committed-read guard
-/// (`#ifndef LEONIDA_HLSL_COMMITTED_GUARD`): it is compiled a second time with
-/// the guard off, for `committed-unguarded/`.
-fn committed_guarded(source: &str) -> bool {
-    source.lines().any(|line| line.trim() == "#ifndef LEONIDA_HLSL_COMMITTED_GUARD")
+/// Whether a replacement source has the switch `switch` (`#ifndef <switch>`): it is compiled a second time with the
+/// switch 0, for a folder of its own.
+fn has_switch(source: &str, switch: &str) -> bool {
+    source.lines().any(|line| line.trim().strip_prefix("#ifndef ") == Some(switch))
 }
 
 /// How many dxc runs go at once. Large sources need no serial pass: dxc peaks
@@ -238,15 +276,29 @@ fn replacements() {
     });
     // `source_files` lists one directory: a subdirectory under it would be
     // skipped without a word, so refuse it instead of building a smaller set.
+    // ... but for `raw/`: the raw versions of the shadows' programs, compiled into `raw/` of
+    // the output (`crates/leonida-gpu/src/raw_shadows.rs`).
+    let raw_sources = sources.join(RAW);
+    files.retain(|path| path != &raw_sources);
     for path in &files {
         if path.is_dir() {
             panic!(
-                "{}: subdirectories under shaders/replace are not compiled; move its files up",
+                "{}: subdirectories under shaders/replace other than {RAW}/ are not compiled; move its files up",
                 path.display()
             );
         }
     }
     files.sort();
+    let mut raw_files = if raw_sources.is_dir() {
+        source_files(&raw_sources).unwrap_or_else(|e| panic!("{e}"))
+    } else {
+        Vec::new()
+    };
+    if let Some(dir) = raw_files.iter().find(|p| p.is_dir()) {
+        panic!("{}: subdirectories under shaders/replace/{RAW} are not compiled", dir.display());
+    }
+    raw_files.sort();
+    let raw_out = out.join(RAW);
     std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
     let mut include = None;
     shader_inputs(&shaders, &mut include);
@@ -256,24 +308,31 @@ fn replacements() {
         include = include.max(modified(&compiler));
     }
     let mut failed: Vec<String> = Vec::new();
-    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str, bool)> = Vec::new();
-    for path in &files {
+    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str, Option<&str>)> = Vec::new();
+    // Every file of a replacement this build makes, made again now or not.
+    let mut made: Vec<PathBuf> = Vec::new();
+    let in_place = files.iter().map(|p| (p, &sources, &out));
+    for (path, sources, out) in in_place.chain(raw_files.iter().map(|p| (p, &raw_sources, &raw_out))) {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
         else {
             continue;
         };
-        if !matches!(kind, "hlsl" | "views" | "interface") {
+        if !matches!(kind, "hlsl" | "views" | "interface" | "cbvs" | "srvs" | "tsrvs" | "tuavs") {
             continue;
         }
         let Some(profile) = profile(name) else {
             failed.push(format!("{}: not named <16 hex digits>.<compute|pixel|vertex|mesh>.{kind}", path.display()));
             continue;
         };
+        if not_compiled(name) {
+            continue;
+        }
         let from = modified(path);
         if kind != "hlsl" {
-            // A `.views`/`.interface` is data for the `.hlsl` of the same
-            // name (the stem): one without it would be copied for nothing.
+            // A `.views`/`.interface` (or a promoted binding's file) is data
+            // for the `.hlsl` of the same name (the stem): one without it
+            // would be copied for nothing.
             let source = sources.join(format!("{name}.hlsl"));
             if !source.is_file() {
                 failed.push(format!(
@@ -289,6 +348,7 @@ fn replacements() {
             {
                 failed.push(format!("{}: {e}", to.display()));
             }
+            made.push(to);
             continue;
         }
         let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
@@ -296,26 +356,28 @@ fn replacements() {
             line.trim_start().starts_with("#include") && line.contains("view_heap_layout.hlsli")
         });
         let needs_nvidia_od = name == "191ecaed66eea3b1.compute";
-        let unguarded = committed_guarded(&source).then(|| out.join("committed-unguarded"));
-        let variants: Vec<(PathBuf, Option<u32>, &str, bool)> = [
-            (out.clone(), uses_layout.then_some(1_000_000), "-O3", false),
-        ]
-        .into_iter()
-        .chain(uses_layout.then(|| (out.join("heap-2097152"), Some(2_097_152), "-O3", false)))
-        .chain(needs_nvidia_od.then(|| (out.join("nvidia-od"), uses_layout.then_some(1_000_000), "-Od", false)))
-        .chain((needs_nvidia_od && uses_layout).then(|| {
-            (out.join("nvidia-od").join("heap-2097152"), Some(2_097_152), "-Od", false)
-        }))
-        .chain(unguarded.clone().map(|dir| (dir, uses_layout.then_some(1_000_000), "-O3", true)))
-        .chain(unguarded.filter(|_| uses_layout).map(|dir| (dir.join("heap-2097152"), Some(2_097_152), "-O3", true)))
-        .collect();
-        for (dir, heap_size, opt_flag, unguarded) in variants {
+        let mut variants: Vec<(PathBuf, Option<u32>, &str, Option<&str>)> = Vec::new();
+        let switched = std::iter::once(&COMMITTED_GUARD).chain(TITLE_FORMS).filter(|(switch, _)| has_switch(&source, switch));
+        for (dir, off) in
+            std::iter::once((out.clone(), None)).chain(switched.map(|&(switch, dir)| (out.join(dir), Some(switch))))
+        {
+            for (dir, opt_flag) in
+                [(dir.clone(), "-O3")].into_iter().chain(needs_nvidia_od.then(|| (dir.join("nvidia-od"), "-Od")))
+            {
+                variants.push((dir.clone(), uses_layout.then_some(1_000_000), opt_flag, off));
+                if uses_layout {
+                    variants.push((dir.join("heap-2097152"), Some(2_097_152), opt_flag, off));
+                }
+            }
+        }
+        for (dir, heap_size, opt_flag, off) in variants {
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             let to = dir.join(format!("{name}.dxil"));
+            made.push(to.clone());
             if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
                 continue;
             }
-            jobs.push((path.as_path(), to, profile, heap_size, opt_flag, unguarded));
+            jobs.push((path.as_path(), to, profile, heap_size, opt_flag, off));
         }
     }
     if !jobs.is_empty() {
@@ -330,10 +392,10 @@ fn replacements() {
                 scope.spawn(|| {
                     loop {
                         let index = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(&(from, ref to, profile, heap_size, opt_flag, unguarded)) = jobs.get(index) else {
+                        let Some(&(from, ref to, profile, heap_size, opt_flag, off)) = jobs.get(index) else {
                             break;
                         };
-                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag, unguarded) {
+                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag, off) {
                             compile_failed.lock().unwrap().push((index, e));
                         }
                     }
@@ -343,6 +405,41 @@ fn replacements() {
         let mut compile_failed = compile_failed.into_inner().unwrap();
         compile_failed.sort_by_key(|(index, _)| *index);
         failed.extend(compile_failed.into_iter().map(|(_, e)| e));
+    }
+    let is_ours = |file: &str| {
+        file.rsplit_once('.').is_some_and(|(name, kind)| {
+            let kinds = ["dxil", "views", "interface", "cbvs", "srvs", "tsrvs", "tuavs"];
+            kinds.contains(&kind) && profile(name).is_some()
+        })
+    };
+    match prune(&out, &made, &is_ours) {
+        Ok(gone) => {
+            for path in gone {
+                println!("cargo:warning={}: no source makes it any more, taken out", path.display());
+            }
+        }
+        Err(e) => failed.push(e),
+    }
+    let mark = out.join(ATLAS_MARK);
+    let said = "the local shadow atlas: round(63 sqrt(v)) << 2 | min(class, 3)\n";
+    if std::fs::read_to_string(&mark).ok().as_deref() != Some(said)
+        && let Err(e) = std::fs::write(&mark, said)
+    {
+        failed.push(format!("{}: {e}", mark.display()));
+    }
+    // The list of what is made here: an update of the game's folder leaves the files of older
+    // packages in it, and the game takes those of this list alone.
+    let mut list: Vec<String> = made
+        .iter()
+        .filter_map(|path| Some(path.strip_prefix(&out).ok()?.to_str()?.replace('\\', "/") + "\n"))
+        .collect();
+    list.sort();
+    list.dedup();
+    let (at, list) = (out.join(MADE_LIST), list.concat());
+    if std::fs::read_to_string(&at).ok().as_deref() != Some(&list)
+        && let Err(e) = std::fs::write(&at, &list)
+    {
+        failed.push(format!("{}: {e}", at.display()));
     }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
 }

@@ -3,7 +3,8 @@
 //! bias, the descriptor untouched. A sharper bias (with the console's secondary
 //! bias, `LEONIDA_SECONDARY_MIP_BIAS`) made lit asphalt at night sparkle with
 //! white grain under DLSS Performance (RTX 4070 Laptop, 18/12); a player who
-//! wants sharper textures picks `auto-soft`.
+//! wants sharper textures picks `auto-soft`. The title has the same curve of
+//! its own for its material samplers alone, which that other switch gives back.
 //!
 //! - `auto`: NVIDIA's advice for DLSS (Programming Guide 3.5, `DlssMipLevelBias
 //!   = NativeBias + log2(render width / display width) - 1.0`): the title's
@@ -13,9 +14,11 @@
 //!   Intel's XeSS / AMD FSR formula): -0.585, -1.0, -1.585.
 //! - a number (`-1.5`, `0.5`): that offset.
 //!
-//! The offset is added to the title's incoming `desc.MipLODBias` (so it stacks
-//! on top of any in-game `manual_mip_bias` or title upscaler bias already
-//! written into the descriptor) and the sum is clamped to the D3D12 range.
+//! The offset is added to the title's incoming `desc.MipLODBias` and the sum is
+//! clamped to the D3D12 range. A number moves whatever the title set. `auto` and
+//! `auto-soft` are the title's own curve for its upscaler: a sampler that has it
+//! already (`LEONIDA_SECONDARY_MIP_BIAS`, `crate::sampler::has_upscaler_bias`)
+//! gets nothing more from them.
 //! Kept as the title made them: comparison samplers (by the filter's
 //! reduction bits; with `LEONIDA_MIP_BIAS_BY_FILTER=0` also any sampler whose
 //! comparison function is not `NEVER`, as before), minimum and maximum
@@ -103,8 +106,8 @@ fn render_ratio() -> Option<f32> {
 fn describe(mode: Mode) -> String {
     match mode {
         Mode::Off => "off, the title's own bias".into(),
-        Mode::Auto => "auto, log2(render/display) - 1 with upscaler on, else 0".into(),
-        Mode::AutoSoft => "auto-soft, log2(render/display) with upscaler on, else 0".into(),
+        Mode::Auto => "auto, log2(render/display) - 1 with upscaler on, else 0; nothing over the title's own".into(),
+        Mode::AutoSoft => "auto-soft, log2(render/display) with upscaler on, else 0; nothing over the title's own".into(),
         Mode::Offset(v) => format!("offset {v:+.3}"),
     }
 }
@@ -123,6 +126,15 @@ pub(crate) fn offset(mode: Mode, ratio: Option<f32>) -> f32 {
         v.clamp(-MAX_OFFSET, MAX_OFFSET)
     } else {
         0.0
+    }
+}
+
+/// [`offset`] for one sampler: nothing of the upscaler's curve where the title's `own` is in its
+/// bias already.
+fn offset_beside(mode: Mode, ratio: Option<f32>, own: bool) -> f32 {
+    match mode {
+        Mode::Auto | Mode::AutoSoft if own => 0.0,
+        _ => offset(mode, ratio),
     }
 }
 
@@ -235,18 +247,55 @@ fn stats() -> &'static Mutex<Stats> {
 }
 
 pub(crate) fn adjust_console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
-    adjust(crate::sampler::console(words))
+    adjust_beside(crate::sampler::console(words), || crate::sampler::has_upscaler_bias(words))
 }
 
-/// The sampler the title made, with the switch's offset on its bias. Off (the
-/// default): `desc` as it came, at the cost of one `OnceLock` read.
+/// `LEONIDA_ROAD_NORMALS` (on): the twins of the title's samplers have no bias of the upscaler's; else they are the
+/// samplers themselves. No shader depends on it.
+fn twins_unbiased() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| leonida_core::switch::on_by_default("LEONIDA_ROAD_NORMALS"))
+}
+
+/// The twin of the title's sampler `words`, for the reads that alias with the bias the title sets for its upscaler
+/// (`crate::descriptor::host`, `SAMPLER_TWINS`): as [`adjust_console`], without it. A number in `LEONIDA_MIP_BIAS`
+/// still moves it.
+pub(crate) fn twin(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
+    let own = adjust_console(words);
+    if !twins_unbiased() || !crate::sampler::asks_upscaler_bias(words) {
+        return own;
+    }
+    let twin = adjust_beside(crate::sampler::console_without_upscaler_bias(words), || true);
+    if twin.MipLODBias != own.MipLODBias {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                elsewhere = own.MipLODBias,
+                there = twin.MipLODBias,
+                "samplers: the grooves of the bridges' concrete are read without the upscaler's level bias, against rings \
+                 under headlights (LEONIDA_ROAD_NORMALS)"
+            );
+        });
+    }
+    twin
+}
+
+/// The sampler the title made, with the anisotropy asked for
+/// (`crate::sampler::filtered`) and the switch's offset on its bias. Both off
+/// (the default): `desc` as it came, at the cost of two `OnceLock` reads.
 pub(crate) fn adjust(desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
+    adjust_beside(desc, || false)
+}
+
+/// [`adjust`], and whether `desc` has the title's own bias for its upscaler.
+fn adjust_beside(desc: D3D12_SAMPLER_DESC, own: impl FnOnce() -> bool) -> D3D12_SAMPLER_DESC {
+    let desc = crate::sampler::filtered(desc);
     let mode = mode();
     if mode == Mode::Off {
         return desc;
     }
     let ratio = render_ratio();
-    let (out, verdict) = apply(desc, offset(mode, ratio));
+    let (out, verdict) = apply(desc, offset_beside(mode, ratio, own()));
     if SUMMARISED.load(Relaxed) {
         return out;
     }
@@ -320,6 +369,19 @@ mod tests {
     }
 
     #[test]
+    fn the_curve_is_not_put_over_the_titles_own_and_a_number_is() {
+        let ratio = Some(0.5);
+        for mode in [Mode::Auto, Mode::AutoSoft] {
+            assert_eq!(offset_beside(mode, ratio, true), 0.0, "{mode:?}");
+            assert_eq!(offset_beside(mode, ratio, false), offset(mode, ratio), "{mode:?}");
+        }
+        for own in [false, true] {
+            assert_eq!(offset_beside(Mode::Offset(0.5), ratio, own), 0.5);
+            assert_eq!(offset_beside(Mode::Off, ratio, own), 0.0);
+        }
+    }
+
+    #[test]
     fn the_offset_adds_to_the_titles_bias_and_clamps() {
         let own = desc(|w| w[11] = (-0.5f32).to_bits());
         let (d, v) = apply(own, -1.5);
@@ -356,6 +418,22 @@ mod tests {
         // Point magnification alone, or anisotropic, are biased.
         assert_eq!(apply(desc(|w| (w[11], w[1], w[2]) = (bias, 0, 1)), -2.0).1, Verdict::Changed);
         assert_eq!(apply(desc(|w| (w[11], w[1], w[2], w[13]) = (bias, 3, 3, 8)), -2.0).1, Verdict::Changed);
+    }
+
+    /// The twin is the sampler the title made, in all but the bias for its upscaler, whatever the option makes of that
+    /// one; and the same as it where there is none.
+    #[test]
+    fn a_twin_has_no_bias_of_the_upscalers() {
+        for (primary, secondary) in [(0.0f32, -1.585f32), (0.25, -2.0), (0.0, -1.0)] {
+            let mut words = [0u32; 27];
+            (words[1], words[2], words[3], words[10], words[13]) = (3, 3, 2, 1000.0f32.to_bits(), 8);
+            (words[11], words[12]) = (primary.to_bits(), secondary.to_bits());
+            let (own, twin) = (adjust_console(&words), twin(&words));
+            assert!(twin.MipLODBias == primary && own.MipLODBias <= twin.MipLODBias, "{own:?} {twin:?}");
+            assert_eq!(format!("{:?}", D3D12_SAMPLER_DESC { MipLODBias: own.MipLODBias, ..twin }), format!("{own:?}"));
+            words[12] = 0.5f32.to_bits();
+            assert_eq!(format!("{:?}", super::twin(&words)), format!("{:?}", adjust_console(&words)));
+        }
     }
 
     /// A plain filter with an unused comparison function (the console's

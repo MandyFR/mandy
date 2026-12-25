@@ -33,9 +33,11 @@ extern "system" fn sleep_from(ms: u32, caller: usize) {
     let place = runtime::main_image()
         .and_then(|base| caller.checked_sub(base))
         .unwrap_or(0);
-    // SAFETY: plain wait.
-    leonida_gpu::framewaits::title_sleep(place, ms, || unsafe {
-        windows_sys::Win32::System::Threading::Sleep(ms)
+    crate::sound_log::title_sleep(ms, || {
+        // SAFETY: plain wait.
+        leonida_gpu::framewaits::title_sleep(place, ms, || unsafe {
+            windows_sys::Win32::System::Threading::Sleep(ms)
+        });
     });
 }
 

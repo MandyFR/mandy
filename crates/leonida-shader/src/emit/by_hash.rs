@@ -58,11 +58,53 @@ const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
 
 const S_NOP: u32 = 0xBF80_0000;
 
-/// The rules of [`CODE`] for a program's GFX10 code as stored, on this host, in the table's
-/// order: a program may have several, each a stretch of its own.
+/// The sun shadow tiles' flag packer (2f03a2df10503cef): two words of its code, after which the
+/// upper field of each tile's packed byte no longer spills into the next one. The OR reduction
+/// read at 0xbe8 sits in s20 until the load at 0x1334 replaces it: its low nibble is kept in s9
+/// first (s9 is not read before the pack), and the pack at 0x1354 adds it to s8 shifted by 4.
+/// s8 is `s21 & 15` or 2 (through a readfirstlane), so neither field carries into the other; no
+/// SCC of the two is read before the shift at 0x1390, and s46 feeds the image_store at 0x13e4.
+/// Without it, 16x16 squares of the sun's shadow come out black. `LEONIDA_SUN_TILE_PACK=0`
+/// leaves the title's code; only this program's key depends on the switch.
+const SUN_TILE_PACK: &[Code] = &[
+    Code {
+        len: 7424,
+        fnv: 0x7c6d_ae8c_1b0c_607b,
+        from: 0x1330,
+        to: 0x1334,
+        words: &[0x8709_8F14], // s_and_b32 s9, s20, 15
+        every_host: true,
+    },
+    Code {
+        len: 7424,
+        fnv: 0x7c6d_ae8c_1b0c_607b,
+        from: 0x1354,
+        to: 0x1358,
+        words: &[0x98AE_0809], // s_lshl4_add_u32 s46, s9, s8
+        every_host: true,
+    },
+];
+
+/// `LEONIDA_SUN_TILE_PACK`: on unless `0`.
+fn sun_tile_pack() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| sun_tile_pack_asked(std::env::var("LEONIDA_SUN_TILE_PACK").ok().as_deref()))
+}
+
+fn sun_tile_pack_asked(value: Option<&str>) -> bool {
+    value.map(str::trim) != Some("0")
+}
+
+/// The rules of [`CODE`] (and [`SUN_TILE_PACK`] when on) for a program's GFX10 code as stored,
+/// on this host, in the table's order: a program may have several, each a stretch of its own.
 pub(super) fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
-    let (len, fnv) = (code.len(), code_key(code));
+    code_rules_with(code.len(), code_key(code), sun_tile_pack())
+}
+
+fn code_rules_with(len: usize, fnv: u64, sun_tiles: bool) -> impl Iterator<Item = &'static Code> {
+    let sun = if sun_tiles { SUN_TILE_PACK } else { &[] };
     CODE.iter()
+        .chain(sun)
         .filter(|r| r.every_host || super::host_uses_wave32())
         .filter(move |r| r.len == len && r.fnv == fnv)
 }
@@ -71,6 +113,11 @@ pub(super) fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
 /// this host.
 pub(crate) fn replace_code(code: &mut [u8]) {
     let rules: Vec<&Code> = code_rules(code).collect();
+    apply_rules(code, rules);
+}
+
+/// `rules`' words written into `code`, each stretch padded with `s_nop`.
+fn apply_rules(code: &mut [u8], rules: Vec<&Code>) {
     for rule in rules {
         let words = rule.words.iter().copied().chain(std::iter::repeat(S_NOP));
         for (at, word) in (rule.from..rule.to).step_by(4).zip(words) {
@@ -164,7 +211,7 @@ pub(super) fn rules(c: &Container) -> Rules {
 }
 
 /// The programs whose legacy multiplies are translated soundly
-/// ([`super::passes::with_sound_legacy_muls`]) where `LEONIDA_FLM3` is on: they multiply zero
+/// ([`super::passes::with_sound_legacy_muls`]) where `LEONIDA_FAST_MATH` is not `0`: they multiply zero
 /// factors read from memory with HDR values that can be infinite (bloom, spatial and temporal
 /// filters, screen probes, shadow masks and their denoising, the final gathers of global
 /// illumination, two decal programs), and went wrong in another port without the zero test.
@@ -232,6 +279,25 @@ const SOUND_LEGACY_MULS: &[u64] = &[
 /// Whether the legacy multiplies of `c` are translated soundly ([`SOUND_LEGACY_MULS`]).
 pub(super) fn sound_legacy_muls(c: &Container) -> bool {
     SOUND_LEGACY_MULS.binary_search(&hash(c)).is_ok()
+}
+
+/// The programs `LEONIDA_FAST_MATH=full` translates as `flm3` does, beside
+/// [`SOUND_LEGACY_MULS`] ([`super::passes::with_own_rounding`]): a rule of this module changes
+/// what they do at the edge of a tile or of a cell, where a last bit decides, or their tiles are
+/// read by a program that must find them where the writer put them.
+const OWN_ROUNDING: &[u64] = &[
+    0x2f03_a2df_1050_3cef, // the sun shadow tiles' flags ([`SUN_TILE_PACK`])
+    0x4e9b_58cc_637d_9272, // CS_WriteRTClassificationResults ([`Lowering::uint_buffer`])
+    0x6735_3810_417f_6c19, // CS_CalcRTClassificationListCounts (the same flags)
+    0x926c_46ba_b3b8_6bd6, // the submerged volume, its columns cut at borders groups share
+    0x9991_e29f_eaa2_6e3e, // CS_ShadowTileClassify (the same flags)
+    0xb8f3_f797_9d6b_bc50, // CS_WriteRasterClassificationResults (the same flags)
+    0xeae3_498e_6553_afa8, // CS_CalcRasterClassificationListCounts (the same flags)
+];
+
+/// Whether `c` is one of [`OWN_ROUNDING`].
+pub(super) fn own_rounding(c: &Container) -> bool {
+    OWN_ROUNDING.binary_search(&hash(c)).is_ok()
 }
 
 thread_local! {
@@ -520,6 +586,27 @@ fn idle_raw_loads_of(h: u64) -> bool {
 /// start but not its end. What the program reads past its view: with the entries.
 const BOUNDED_SCALAR_READS: &[u64] = include!("by_hash/bounded_scalar_reads.rs");
 
+/// Programs whose samples of the console's 2D array dimension read a cube array (`lower`,
+/// `array_kind`): the code works out a face (`v_cubeid`) and adds 8 times the slice, and the title
+/// binds a cube array's view. Read as a 2D array, the sample gives nothing (black).
+/// What each reads: with the entries.
+/// Adapted from a GPL-3.0-or-later port (docs/credits.md).
+const CUBE_ARRAYS: &[u64] = include!("by_hash/cube_arrays.rs");
+
+/// `LEONIDA_CUBE_ARRAYS`: on unless `0`, which leaves [`CUBE_ARRAYS`] out (those samples come back
+/// black, as before). The key of each listed program takes it ([`rules_for`]); no other reads it.
+fn cube_arrays_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LEONIDA_CUBE_ARRAYS").ok().as_deref().map(str::trim) != Some("0"))
+}
+
+/// Pixel programs that read the words of their tables' lists through root constant buffers, as
+/// every compute program does (`shader::root_lists`). The constant cache serves a word every pixel
+/// reads at one place faster than a memory load does, but each draw sets the buffers and the cache is
+/// small, so not every pixel program gains: those here do, or are of a kind that does (with the
+/// entries). `LEONIDA_ROOT_TABLES_PIXEL=0` leaves them all out.
+const ROOT_LISTS: &[u64] = include!("by_hash/root_lists.rs");
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -543,6 +630,8 @@ pub(super) struct Lowering {
     pub rounded_points: bool,
     /// [`BOUNDED_SCALAR_READS`].
     pub bounded_scalar_reads: bool,
+    /// [`CUBE_ARRAYS`].
+    pub cube_arrays: bool,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
     /// [`SHADOW_ATLAS_LAYOUT`]: rewrite shadow-atlas packing/unpacking to `value << 2 | class`.
@@ -555,10 +644,18 @@ pub(super) struct Lowering {
     pub decal_guarded_reciprocals: &'static [usize],
     /// [`RAY_CHECKED_TAPS`].
     pub ray_checked: Option<RayChecked>,
+    /// [`ROOT_LISTS`].
+    pub root_lists: bool,
     /// The program's hash and the ray-tracing diagnostics switched on for it
     /// (`sites::rt_diagnostics`): only where one is on and its sites give the corners
     /// (`sites::gives_corners`).
     pub rt_diagnostics: Option<(u64, u8)>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests: the details [`lowering_of`] gives every program on this thread.
+    static LOWERING_TEST: std::cell::Cell<Option<Lowering>> = const { std::cell::Cell::new(None) };
 }
 
 /// The lowering details of the program in `c`.
@@ -567,6 +664,10 @@ pub(super) fn lowering(c: &Container) -> Lowering {
 }
 
 fn lowering_of(h: u64) -> Lowering {
+    #[cfg(test)]
+    if let Some(l) = LOWERING_TEST.get() {
+        return l;
+    }
     Lowering {
         alike: ALIKE.contains(&h),
         halves: HALF_WAVE_LDS.contains(&h),
@@ -578,6 +679,7 @@ fn lowering_of(h: u64) -> Lowering {
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
         rounded_points: ROUNDED_POINT_SAMPLES.contains(&h),
         bounded_scalar_reads: BOUNDED_SCALAR_READS.contains(&h),
+        cube_arrays: CUBE_ARRAYS.contains(&h) && cube_arrays_on(),
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
         uint_buffer: matches!(
             h,
@@ -589,6 +691,7 @@ fn lowering_of(h: u64) -> Lowering {
         decal_finite_math: DECAL_FINITE_MATH.iter().find(|e| e.0 == h).map_or(0, |e| e.1),
         decal_guarded_reciprocals: DECAL_GUARDED_RECIPROCALS.iter().find(|e| e.0 == h).map_or(&[], |e| e.1),
         ray_checked: RAY_CHECKED_TAPS.iter().find(|e| e.0 == h).map(|e| e.1),
+        root_lists: ROOT_LISTS.contains(&h) && super::shader::root_tables_pixel(),
         rt_diagnostics: rt_diagnostics_of(h, super::sites::rt_diagnostics()),
     }
 }
@@ -612,12 +715,14 @@ thread_local! {
             exchanged_adds: false,
             rounded_points: false,
             bounded_scalar_reads: false,
+            cube_arrays: false,
             uint_buffer: None,
             shadow_atlas: false,
             submerged_volume_columns: false,
             decal_finite_math: 0,
             decal_guarded_reciprocals: &[],
             ray_checked: None,
+            root_lists: false,
             rt_diagnostics: None,
         }) };
 }
@@ -772,6 +877,8 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
             *f.finalize().as_bytes()
         }
     };
+    // And the form a replacement takes, for the programs that have one.
+    let digest = super::shader::replaced_keyed(digest, h);
     // (the code is scanned only with the switch on)
     let on = super::lower::cube_grad_sample();
     let cube_grads = on
@@ -945,8 +1052,8 @@ fn rules_digest_with_scoped(
     if l != Lowering::default() {
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
-            rounded_points, bounded_scalar_reads, uint_buffer, shadow_atlas, submerged_volume_columns,
-            decal_finite_math, decal_guarded_reciprocals, ray_checked,
+            rounded_points, bounded_scalar_reads, cube_arrays, uint_buffer, shadow_atlas, submerged_volume_columns,
+            decal_finite_math, decal_guarded_reciprocals, ray_checked, root_lists,
             // keyed by `rt_diagnostics_keyed`, only where on
             rt_diagnostics: _,
         } = l;
@@ -976,6 +1083,9 @@ fn rules_digest_with_scoped(
         if rounded_points {
             f.u64(10);
         }
+        if cube_arrays {
+            f.u64(26);
+        }
         if shadow_atlas {
             f.u64(19);
         }
@@ -1001,6 +1111,9 @@ fn rules_digest_with_scoped(
             }
             f.u32(no_ray);
             f.list(taps, |f, &at| f.usize(at));
+        }
+        if root_lists {
+            f.u64(25);
         }
         any = true;
     }
@@ -1221,7 +1334,7 @@ mod tests {
     /// depend on the order.
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 13] = [
+        let tables: [(&str, Vec<u64>); 15] = [
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
@@ -1235,6 +1348,8 @@ mod tests {
             ("EXCHANGED_ADDS", EXCHANGED_ADDS.to_vec()),
             ("BOUNDED_SCALAR_READS", BOUNDED_SCALAR_READS.to_vec()),
             ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
+            ("ROOT_LISTS", ROOT_LISTS.to_vec()),
+            ("CUBE_ARRAYS", CUBE_ARRAYS.to_vec()),
         ];
         for (name, table) in tables {
             let mut seen = std::collections::HashSet::new();
@@ -1253,8 +1368,17 @@ mod tests {
         let scoped = crate::scoped_sources();
         let aux = crate::aux_sources();
         assert!(!core.is_empty());
+        // option-only: begin
+        // (and the options' own file, `emit::postfx`, in the key of what it changes alone)
+        assert_eq!(scoped.len(), 9);
+        assert!(!core.contains(&scoped[8]) && !aux.contains(&scoped[8]));
+        let scoped = &scoped[..8];
+        // option-only: end
         assert_eq!(scoped.len(), 8);
-        assert_eq!(aux.len(), 8);
+        // amd-only: begin
+        assert_eq!(aux.len(), 9);
+        // amd-only: end
+        // amd-key: assert_eq!(aux.len(), 8);
         for s in scoped {
             assert!(!core.contains(s), "scoped source leaked into core sources");
             assert!(!aux.contains(s), "scoped source overlapped aux sources");
@@ -1689,6 +1813,34 @@ mod tests {
         assert!(!lowering_of(0xfd67_a8f1_ed9d_bd53).bounded_scalar_reads);
         assert_eq!(BOUNDED_SCALAR_READS.len(), 2);
     }
+
+    /// The cache keeps apart a program that samples a cube array, one that reads its lists through
+    /// the root, one that does both and one that does neither, whichever lists name it.
+    #[test]
+    fn cube_arrays_and_root_lists_are_told_apart_in_a_programs_key() {
+        let of = |cube_arrays: bool, root_lists: bool| {
+            LOWERING_TEST.set(Some(Lowering { cube_arrays, root_lists, ..Lowering::default() }));
+            let digest = rules_digest(1, None, Rules::default(), false, None);
+            LOWERING_TEST.set(None);
+            digest
+        };
+        let forms = [of(false, false), of(true, false), of(false, true), of(true, true)];
+        for (k, form) in forms.iter().enumerate() {
+            assert!(!forms[..k].contains(form), "form {k} has another's key");
+        }
+        assert!(CUBE_ARRAYS.iter().all(|h| !ROOT_LISTS.contains(h)), "no program is in both today");
+    }
+
+    /// The far lamps' six programs, and no other, sample a cube array.
+    #[test]
+    fn cube_arrays_name_the_far_lamps_only() {
+        assert_eq!(CUBE_ARRAYS.len(), 6);
+        for &h in CUBE_ARRAYS {
+            let on = Lowering { cube_arrays: true, ..Lowering::default() };
+            assert_eq!(lowering_of(h), on, "{h:016x}");
+        }
+        assert!(!lowering_of(0).cube_arrays);
+    }
 }
 
 #[cfg(test)]
@@ -1717,5 +1869,43 @@ mod tiled_shadow_tests {
         for h in SHADOWS {
             assert!(stripped_gone_of(h), "{h:#018x}");
         }
+    }
+}
+
+#[cfg(test)]
+mod sun_tile_pack_tests {
+    use super::{CODE, Code, SUN_TILE_PACK, apply_rules, code_rules_with, sun_tile_pack_asked};
+
+    const LEN: usize = 7424;
+    const FNV: u64 = 0x7c6d_ae8c_1b0c_607b;
+
+    #[test]
+    fn the_switch_is_on_unless_zero() {
+        assert!(sun_tile_pack_asked(None));
+        assert!(sun_tile_pack_asked(Some("1")));
+        assert!(sun_tile_pack_asked(Some("")));
+        assert!(!sun_tile_pack_asked(Some("0")));
+        assert!(!sun_tile_pack_asked(Some(" 0 ")));
+    }
+
+    /// Both words, on every host, for the one program only, and only with the switch on.
+    #[test]
+    fn the_two_words_apply_to_the_packer_alone() {
+        let on: Vec<&Code> = code_rules_with(LEN, FNV, true).collect();
+        assert_eq!(on.len(), 2);
+        assert!(on.iter().all(|r| r.every_host));
+        assert_eq!(code_rules_with(LEN, FNV, false).count(), 0);
+        assert_eq!(code_rules_with(LEN, FNV ^ 1, true).count(), 0);
+        assert_eq!(code_rules_with(LEN + 4, FNV, true).count(), 0);
+        // No rule of the main table touches the packer, so the two cannot overlap another stretch.
+        assert!(!CODE.iter().any(|r| r.len == LEN && r.fnv == FNV));
+        let mut code = vec![0u8; LEN];
+        apply_rules(&mut code, on);
+        let word = |at: usize| u32::from_le_bytes(code[at..at + 4].try_into().unwrap());
+        assert_eq!(word(0x1330), 0x8709_8F14);
+        assert_eq!(word(0x1354), 0x98AE_0809);
+        assert_eq!(word(0x1334), 0);
+        assert_eq!(word(0x1350), 0);
+        assert_eq!(SUN_TILE_PACK.iter().map(|r| r.to - r.from).sum::<usize>(), 8);
     }
 }

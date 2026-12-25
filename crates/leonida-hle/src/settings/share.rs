@@ -89,6 +89,13 @@ pub(super) fn snapshot(s: &State) -> Vec<Entry> {
         out.push(entry(SETTINGS_SECTION, o.def.key, text));
     }
     out.push(entry(MENU_SECTION, "see", menu::see(s).to_string()));
+    // The menu's size and opacity only when they were set in the menu (else they stay at their defaults).
+    if menu::value(s, "menu_size").is_some() {
+        out.push(entry(MENU_SECTION, "menu_size", menu::menu_size(s).to_string()));
+    }
+    if menu::value(s, "menu_opacity").is_some() {
+        out.push(entry(MENU_SECTION, "menu_opacity", menu::menu_opacity(s).to_string()));
+    }
     // The console only when it was chosen in the menu: else it follows the host.
     if menu::value(s, "console").is_some() {
         out.push(entry(MENU_SECTION, "console", if menu::series_s(s) { "series-s" } else { "series-x" }));
@@ -106,12 +113,19 @@ pub(super) fn snapshot(s: &State) -> Vec<Entry> {
     out.push(entry(CONTROLS_SECTION, "wheel_invert", if mouse::wheel_invert() { "1" } else { "0" }));
     out.push(entry(CONTROLS_SECTION, "vehicle_auto_center", mouse::vehicle_auto_center_mode().ini_value()));
     out.push(entry(CONTROLS_SECTION, "keyboard_driving", if mouse::keyboard_driving_wanted() { "1" } else { "0" }));
+    out.push(entry(CONTROLS_SECTION, "gas_rise_ms", mouse::gas_rise_ms().to_string()));
     // A preset profile is its name; only a custom layout lists its keys.
     if profile == Profile::Custom {
-        for m in mouse::CONTROLS {
+        for m in mouse::CONTROLS.iter().filter(|m| !mouse::is_function_key(m.key)) {
             if let Some(text) = mouse::binding_text(m.key) {
                 out.push(entry(CONTROLS_SECTION, m.key, text));
             }
+        }
+    }
+    // Of no layout: listed whatever it is.
+    for m in mouse::CONTROLS.iter().filter(|m| mouse::is_function_key(m.key)) {
+        if let Some(text) = mouse::binding_text(m.key) {
+            out.push(entry(CONTROLS_SECTION, m.key, text));
         }
     }
     out.retain(|e| !excluded(&e.key));
@@ -182,6 +196,8 @@ pub(super) fn parse(text: &str) -> Result<Vec<Line>, String> {
 #[derive(Debug, PartialEq)]
 pub(super) enum MenuSet {
     See(u8),
+    Size(u8),
+    Opacity(u8),
     Console { series_s: bool },
 }
 
@@ -262,6 +278,14 @@ pub(super) fn plan(lines: &[Line]) -> Plan {
                     Some(v) => plan.menu.push(MenuSet::See(v)),
                     None => bad(&mut plan),
                 },
+                "menu_size" => match l.value.parse::<u8>().ok().filter(|v| menu::SIZES.contains(v)) {
+                    Some(v) => plan.menu.push(MenuSet::Size(v)),
+                    None => bad(&mut plan),
+                },
+                "menu_opacity" => match l.value.parse::<u8>().ok().filter(|v| menu::OPACITIES.contains(v)) {
+                    Some(v) => plan.menu.push(MenuSet::Opacity(v)),
+                    None => bad(&mut plan),
+                },
                 "console" => match l.value.to_ascii_lowercase().as_str() {
                     "series-s" => plan.menu.push(MenuSet::Console { series_s: true }),
                     "series-x" => plan.menu.push(MenuSet::Console { series_s: false }),
@@ -271,6 +295,12 @@ pub(super) fn plan(lines: &[Line]) -> Plan {
                 // whether or not it was chosen: its default, as "auto" is now.
                 "fg_backend" if l.value.eq_ignore_ascii_case("ngx") => {
                     if let Some(i) = extra::start("fg_backend") {
+                        plan.starts.push((i, 0));
+                    }
+                }
+                // As was the MFG Unlocker's "0".
+                "mfg_unlocker" if l.value == "0" => {
+                    if let Some(i) = extra::start("mfg_unlocker") {
                         plan.starts.push((i, 0));
                     }
                 }
@@ -305,6 +335,10 @@ pub(super) fn plan(lines: &[Line]) -> Plan {
                 },
                 "keyboard_driving" => match flag(&l.value) {
                     Some(v) => plan.controls.keyboard_driving = Some(v),
+                    None => bad(&mut plan),
+                },
+                "gas_rise_ms" => match l.value.parse::<u16>().ok().filter(|ms| *ms <= mouse::GAS_RAMP_MAX_MS) {
+                    Some(ms) => plan.controls.gas_rise_ms = Some(ms),
                     None => bad(&mut plan),
                 },
                 "vehicle_auto_center" => match AutoCenterMode::parse(&l.value) {
@@ -345,19 +379,6 @@ impl Outcome {
     }
 }
 
-/// Whether a start option's change waits for the next start: not the display
-/// mode (set at once, as Alt+Enter does), not the panels' (read at their next
-/// painting), and not live DualSense controls (`ds_trigger_strength`,
-/// `ds_lightbar`, `haptics_gain`, or `ds_haptics` while the mixer hook is active).
-fn start_needs_restart(key: &str) -> bool {
-    start_needs_restart_with_haptics(key, crate::modules::gameinput::dualsense_haptics_live())
-}
-
-fn start_needs_restart_with_haptics(key: &str, haptics_live: bool) -> bool {
-    !matches!(key, "display_mode" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain")
-        && !(key == "ds_haptics" && haptics_live)
-}
-
 /// Whether the Controls values to import wait for the next start: keyboard
 /// driving is read once at the title's start (`running`: what the title runs
 /// with), and the vehicle camera's auto-center only without its hook.
@@ -369,6 +390,8 @@ fn controls_need_restart(c: &ControlsImport, running_keyboard_driving: bool, aut
 /// Puts a checked plan into the menu: every value through the menu's own
 /// way of changing it (so it is saved where the menu saves it).
 pub(super) fn apply(s: &mut State, mut plan: Plan) -> Outcome {
+    // (The colours of the player's own stay in the list of looks.)
+    super::looks::keep(s);
     let mut applied = 0;
     let mut restart = false;
     for (i, pick) in std::mem::take(&mut plan.settings) {
@@ -386,6 +409,8 @@ pub(super) fn apply(s: &mut State, mut plan: Plan) -> Outcome {
     for set in std::mem::take(&mut plan.menu) {
         match set {
             MenuSet::See(v) => menu::set_see(s, v),
+            MenuSet::Size(v) => menu::set_menu_size(s, v),
+            MenuSet::Opacity(v) => menu::set_menu_opacity(s, v),
             MenuSet::Console { series_s } => {
                 if menu::console_fixed() {
                     plan.skipped.push((format!("{MENU_SECTION}.console"), "fixed on the command line".to_owned()));
@@ -407,7 +432,7 @@ pub(super) fn apply(s: &mut State, mut plan: Plan) -> Outcome {
         }
         if extra::current(s, i) != v {
             extra::set(s, i, v);
-            restart |= start_needs_restart(key);
+            restart |= !super::look::start_is_live(s, key);
         }
         applied += 1;
     }
@@ -605,10 +630,10 @@ pub(super) fn start_picker(start: Option<PathBuf>) -> bool {
     true
 }
 
-/// The window the dialog belongs to: the foreground window if it is ours (the
+/// The window a dialog of Windows' belongs to: the foreground window if it is ours (the
 /// menu was just used in it), else none.
 #[cfg(windows)]
-fn game_window() -> isize {
+pub(super) fn game_window() -> isize {
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
     // SAFETY: plain queries; the handle is only passed on.
@@ -624,7 +649,7 @@ fn game_window() -> isize {
 }
 
 #[cfg(not(windows))]
-fn game_window() -> isize {
+pub(super) fn game_window() -> isize {
     0
 }
 
@@ -847,14 +872,17 @@ mod tests {
     /// "ngx" was the default an older version wrote whether it was chosen or not.
     #[test]
     fn an_older_files_default_frame_generation_path_is_not_taken_for_a_choice() {
-        let of = |value: &str| {
-            let plan = plan(&parse(&format!("[leonida-settings]\nversion = 1\n[menu]\nfg_backend = {value}\n")).unwrap());
+        let of = |key: &str, value: &str| {
+            let plan = plan(&parse(&format!("[leonida-settings]\nversion = 1\n[menu]\n{key} = {value}\n")).unwrap());
             plan.starts.iter().map(|&(i, v)| STARTS[i].values[v].0).collect::<Vec<_>>()
         };
-        assert_eq!(of("ngx"), ["auto"]);
-        assert_eq!(of("auto"), ["auto"]);
-        assert_eq!(of("own"), ["own"]);
-        assert_eq!(of("streamline"), ["streamline"]);
+        assert_eq!(of("fg_backend", "ngx"), ["auto"]);
+        assert_eq!(of("fg_backend", "auto"), ["auto"]);
+        assert_eq!(of("fg_backend", "own"), ["own"]);
+        assert_eq!(of("fg_backend", "streamline"), ["streamline"]);
+        // The MFG Unlocker's "0" was so too.
+        assert_eq!([of("mfg_unlocker", "0"), of("mfg_unlocker", "auto")], [["auto"], ["auto"]]);
+        assert_eq!(of("mfg_unlocker", "1"), ["1"]);
     }
 
     #[test]
@@ -933,13 +961,12 @@ mod tests {
 
     #[test]
     fn the_display_mode_and_live_pad_options_do_not_ask_for_a_restart() {
-        assert!(!start_needs_restart("display_mode"));
-        assert!(!start_needs_restart("ds_trigger_strength"));
-        assert!(!start_needs_restart("ds_lightbar"));
-        assert!(!start_needs_restart("haptics_gain"));
-        assert!(!start_needs_restart_with_haptics("ds_haptics", true));
-        assert!(start_needs_restart_with_haptics("ds_haptics", false));
-        assert!(start_needs_restart("advisor"));
+        let s = super::super::cards::tests::state(None);
+        let live = |key| super::super::look::start_is_live(&s, key);
+        assert!(live("display_mode") && live("ds_trigger_strength") && live("ds_lightbar"));
+        assert!(live("ds_haptics_boost") && live("ds_speaker"));
+        // (The haptics are only with the title's mixer hooked, as in no test.)
+        assert!(!live("ds_haptics") && !live("advisor"));
     }
 
     #[test]

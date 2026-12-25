@@ -165,7 +165,7 @@ pub extern "system" fn CreateWindowExW(
     instance: HINSTANCE,
     param: *const c_void,
 ) -> HWND {
-    let (x, y, width, height) = fit(parent, x, y, width, height);
+    let (x, y, width, height) = fit(ex_style, style, parent, x, y, width, height);
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
         wm::CreateWindowExW(
@@ -191,7 +191,7 @@ pub extern "system" fn CreateWindowExA(
     instance: HINSTANCE,
     param: *const c_void,
 ) -> HWND {
-    let (x, y, width, height) = fit(parent, x, y, width, height);
+    let (x, y, width, height) = fit(ex_style, style, parent, x, y, width, height);
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
         wm::CreateWindowExA(
@@ -206,8 +206,20 @@ pub extern "system" fn CreateWindowExA(
 /// the title: 3840x2160 on a Series X), which can exceed the host's screen.
 /// A top-level window larger than the work area is shrunk to fit, keeping
 /// its proportions, and centred; what it shows is scaled to it (the swap
-/// chain stretches).
-fn fit(parent: HWND, x: i32, y: i32, width: i32, height: i32) -> (i32, i32, i32, i32) {
+/// chain stretches). The main window reopens on the display it was last
+/// used on instead, or on the one asked for (`leonida_gpu::windowplace`).
+fn fit(
+    ex_style: u32,
+    style: u32,
+    parent: HWND,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+) -> (i32, i32, i32, i32) {
+    if let Some(place) = leonida_gpu::windowplace::restore(ex_style, style, parent, width, height) {
+        return place;
+    }
     let mut area = RECT::default();
     // SAFETY: `area` receives the primary monitor's work area.
     let known =
@@ -309,6 +321,13 @@ fn detach_ime(hwnd: HWND) {
     }
 }
 
+/// Whether the window is closed by its keys: F4 alone is the trainer menu's, and Alt is a key of the game's.
+fn alt_f4_held() -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F4, VK_MENU};
+    // SAFETY: reads the state of two keys.
+    [VK_MENU, VK_F4].into_iter().all(|key| unsafe { GetAsyncKeyState(i32::from(key)) } < 0)
+}
+
 extern "system" fn window_proc(
     hwnd: HWND,
     message: u32,
@@ -318,7 +337,7 @@ extern "system" fn window_proc(
     // A user close (close button, Alt+F4, window or taskbar menu); a
     // console title never sees one, nor a WM_CLOSE from it.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
-        end_title("window closed", Box::new(|| {}));
+        end_title(if alt_f4_held() { "window closed, Alt and F4 held" } else { "window closed" }, Box::new(|| {}));
         return 0;
     }
     // Alt or F10 puts a window into menu mode: the system runs a modal menu
@@ -380,6 +399,7 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
     if ENDING.swap(true, Ordering::SeqCst) {
         return;
     }
+    leonida_loader::last_steps::said(format_args!("the end: {why}"));
     tracing::info!("title: constraining then suspending ({why})");
     // Whoever comes first (the routines or the deadline) runs `then`; the
     // other waits for it, so the process never ends halfway through.
@@ -472,12 +492,14 @@ pub fn wait_for_previous() {
 }
 
 fn end() {
+    super::xgamesave::settle();
     // Release any stiff DualSense triggers and stop pad rumble before terminating.
     super::gameinput::shutdown();
     // Compiled host pipelines kept for the next run.
     leonida_gpu::pipeline::save_pipeline_cache();
     // The pipelines the title created since the book was last written (Mandy's).
     leonida_gpu::pipeline::known::flush_on_exit();
+    leonida_gpu::windowplace::flush();
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }

@@ -1,29 +1,50 @@
 <script lang="ts">
   import type { ModStatus } from '../../lib/backend/types'
-  import { formatBytes } from '../../lib/i18n/format'
   import { i18n, t, type MessageId } from '../../lib/i18n/index.svelte'
-  import { describe, modRow } from '../../lib/state/modsView'
+  import { describe, modRow, type ModLack } from '../../lib/state/modsView'
   import Button from '../../lib/ui/Button.svelte'
+  import Switch from '../../lib/ui/Switch.svelte'
+  import { KIND_ICON } from './kindIcons'
 
+  /** One mod in the list: what it is in a few words, and the one thing to do with it. The rest is on the card beside. */
   let {
     mod,
+    plus,
+    both,
+    lack,
+    mendable,
+    selected,
     working,
     progress,
     disabled,
+    onselect,
     oninstall,
-    onremove,
-    onopen,
+    onmend,
+    ontoggle,
   }: {
     mod: ModStatus
+    /** The names of what an install brings with it; empty when it comes alone. */
+    plus: string
+    /** Its button installs those too, at once. */
+    both: boolean
+    /** The mod is there and does nothing: what it runs on is missing, or off. */
+    lack: ModLack | null
+    /** The launcher can put that right. */
+    mendable: boolean
+    /** Its card is the one shown. */
+    selected: boolean
     /** An install or a removal of this mod is running. */
     working: boolean
     /** How far its download is (0 to 1); null when not known. */
     progress: number | null
     /** Nothing can change in the mods folder now (the game runs, another change is on, no leonida.exe). */
     disabled: boolean
+    /** `keyboard`: chosen with Enter or Space, not with the mouse. */
+    onselect: (keyboard: boolean) => void
     oninstall: () => void
-    onremove: () => void
-    onopen: () => void
+    /** Installs, or turns on, what the mod runs on. */
+    onmend: () => void
+    ontoggle: (on: boolean) => void
   } = $props()
 
   const row = $derived(modRow(mod))
@@ -36,28 +57,35 @@
   }
 </script>
 
-<li class="mod {row.tone}" data-mod={mod.id}>
-  <div class="txt">
-    <div class="tt">
-      <span class="name">{mod.name}</span>
-      <span class="ver">{mod.version}</span>
-      <span class="by">{t('mods.by', { author: mod.author })}</span>
-    </div>
-    <p class="dd">{describe(mod.description, i18n.lang)}</p>
-    <div class="meta">
-      <span class="state">{t(row.state)}</span>
-      {#if mod.state === 'update' && mod.installedVersion}
-        <span>· {t('mods.installed_version', { version: mod.installedVersion })}</span>
+<li class="mod" class:selected class:off={mod.off} data-mod={mod.id}>
+  <!-- Moving over the list with Tab chooses nothing: the card beside stays the one that was asked for. -->
+  <button
+    type="button"
+    class="open"
+    aria-pressed={selected}
+    onclick={(event: MouseEvent) => onselect(event.detail === 0)}
+  >
+    <svg class="ic" viewBox="0 0 20 20" aria-hidden="true"><path d={KIND_ICON[mod.kind]} /></svg>
+    <span class="txt">
+      <span class="tt">
+        <span class="name">{mod.name}</span>
+        {#if mod.tried}
+          <span class="tried" title={t('mods.tried.title', { version: mod.tried })}>{t('mods.tried')}</span>
+        {/if}
+      </span>
+      <span class="pitch">{describe(mod.pitch, i18n.lang)}</span>
+      {#if plus && row.primary === 'install'}<span class="state">{t('mods.plus', { name: plus })}</span>{/if}
+      {#if lack}
+        <span class="state warn">
+          {t(lack.how === 'off' ? 'mods.broken.off' : 'mods.broken.missing', { name: lack.names })}
+        </span>
+      {:else if mod.withdrawn || mod.off || row.tone === 'warn' || mod.state === 'byHand'}
+        <span class="state" class:warn={row.tone === 'warn' && !mod.off}>
+          {t(mod.off ? 'mods.state.off' : mod.withdrawn ? 'mods.state.withdrawn' : row.state)}
+        </span>
       {/if}
-      <span>· {formatBytes(mod.size)}</span>
-      {#if mod.missingNeeds.length > 0}
-        <span class="needs">· {t('mods.needs', { files: mod.missingNeeds.join(', ') })}</span>
-      {/if}
-    </div>
-    {#if mod.state === 'changed' && mod.changed.length > 0}
-      <div class="changed">{t('mods.changed_files', { files: mod.changed.join(', ') })}</div>
-    {/if}
-  </div>
+    </span>
+  </button>
   <div class="rt">
     {#if working && progress !== null}
       <span
@@ -71,87 +99,124 @@
         <i style="transform: scaleX({progress.toFixed(3)})"></i>
       </span>
     {/if}
-    {#if row.soon}
-      <span class="soon">{t('mods.soon')}</span>
+    {#if lack && mendable}
+      <Button variant="primary" small disabled={disabled || working} onclick={onmend}>
+        {working
+          ? t('mods.working')
+          : t(lack.how === 'off' ? 'mods.action.turn_on' : 'mods.action.install_other', { name: lack.names })}
+      </Button>
     {:else if row.primary}
       <Button variant="primary" small disabled={disabled || working} onclick={oninstall}>
-        {working ? t('mods.working') : t(PRIMARY[row.primary])}
+        {working ? t('mods.working') : both ? t('mods.action.install_with', { name: plus }) : t(PRIMARY[row.primary])}
       </Button>
     {/if}
-    {#if row.removable}
-      <Button variant="ghost" small disabled={disabled || working} onclick={onremove}>
-        {t('mods.action.remove')}
-      </Button>
+    {#if mod.files.length > 0}
+      <Switch label={t('mods.switch', { name: mod.name })} checked={!mod.off} {disabled} onchange={ontoggle} />
     {/if}
-    <Button variant="ghost" small onclick={onopen}>{t('mods.action.page')}</Button>
   </div>
 </li>
 
 <style>
   .mod {
+    position: relative;
     display: grid;
-    grid-template-columns: 1fr auto;
+    grid-template-columns: minmax(0, 1fr) auto;
     align-items: center;
-    gap: 4px 14px;
-    padding: 9px 16px;
-    border-top: 1px solid var(--line);
+    gap: 12px;
+    padding-right: 14px;
+    border-top: 1px solid var(--row-line);
     list-style: none;
+    transition: background-color var(--dur-button) ease;
+  }
+  .mod:hover {
+    background: var(--ui-row-hover);
+  }
+  .mod.selected {
+    background: var(--ui-hover);
+  }
+  .selected::before {
+    content: '';
+    position: absolute;
+    left: 0;
+    top: 11px;
+    bottom: 11px;
+    width: 2px;
+    border-radius: 2px;
+    background: var(--cream);
+  }
+  .open {
+    min-width: 0;
+    display: grid;
+    grid-template-columns: 34px minmax(0, 1fr);
+    align-items: center;
+    gap: 12px;
+    padding: 8px 0 8px 14px;
+    text-align: left;
+  }
+  .open:focus-visible {
+    outline-offset: -2px;
+  }
+  .ic {
+    width: 34px;
+    height: 34px;
+    padding: 7px;
+    border-radius: var(--r-callout);
+    background: var(--ui-field);
+    stroke: var(--mute);
+    stroke-width: 1.5;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    fill: none;
+  }
+  .selected .ic {
+    stroke: var(--fg);
+  }
+  .txt,
+  .pitch,
+  .state {
+    display: block;
+    min-width: 0;
+  }
+  .off .ic,
+  .off .txt {
+    opacity: 0.6;
   }
   .tt {
     display: flex;
     align-items: baseline;
     flex-wrap: wrap;
-    gap: 0 8px;
-    font-size: var(--fs-row);
-    line-height: 1.3;
+    gap: 0 9px;
+    line-height: 1.35;
   }
   .name {
+    font-size: var(--fs-row);
     font-weight: var(--fw-label);
   }
-  .ver,
-  .by {
-    font-size: var(--fs-hint);
-    color: var(--mute);
-  }
-  .dd {
-    margin-top: 2px;
-    font-size: var(--fs-hint);
-    line-height: 1.4;
-    color: var(--sub);
-  }
-  .meta,
-  .changed {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0 5px;
-    margin-top: 3px;
-    font-size: var(--fs-tiny);
-    color: var(--mute);
-    font-variant-numeric: tabular-nums;
-  }
-  .ok .state {
+  .tried {
+    font-size: var(--fs-badge);
+    font-weight: var(--fw-semi);
     color: var(--ok);
   }
-  .warn .state,
-  .needs,
-  .changed {
+  .pitch {
+    font-size: var(--fs-hint);
+    line-height: 1.35;
+    color: var(--mute);
+  }
+  .state {
+    font-size: var(--fs-hint);
+    line-height: 1.35;
+    color: var(--mute);
+  }
+  .state.warn {
     color: var(--warn);
   }
   .rt {
     display: flex;
     align-items: center;
-    gap: 6px;
-  }
-  .soon {
-    font-size: var(--fs-tiny);
-    padding: 3px 8px;
-    border-radius: var(--r-knob);
-    color: var(--sub);
-    box-shadow: inset 0 0 0 1px var(--line);
-    white-space: nowrap;
+    gap: 9px;
   }
   .pbar {
-    width: 80px;
+    width: 64px;
     height: 4px;
     border-radius: var(--r-bar);
     background: var(--update-track);
@@ -160,7 +225,7 @@
   .pbar i {
     display: block;
     height: 100%;
-    background: var(--grad);
+    background: var(--accent);
     transform-origin: 0 50%;
   }
 </style>

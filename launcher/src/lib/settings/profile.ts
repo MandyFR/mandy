@@ -1,5 +1,5 @@
 import type { Hardware, LaunchOptions, Values } from '../backend/types'
-import { cardName, isNvidiaOrUnknown, isRtx40or50, settingValue } from './rules'
+import { hasDlss, isRtx40or50, settingValue } from './rules'
 
 /** settings.ini's key of the picture preset (settings.rs `PICTURE_PRESET`). */
 export const PICTURE_PRESET = 'picture_preset'
@@ -25,11 +25,6 @@ type Card = Pick<Hardware, 'gpu' | 'vendor' | 'series'>
 
 /** The key under which `ps5ProWrites` names the launch option `dlssPreset`; the others are settings.ini's. */
 export const DLSS_PRESET = 'dlssPreset'
-
-/** The card runs DLSS: a GeForce or workstation RTX by its name (no name yet is not known to). */
-export function hasDlss(hardware: Card | null | undefined): boolean {
-  return isNvidiaOrUnknown(hardware) && /\brtx\b/i.test(cardName(hardware))
-}
 
 /**
  * What choosing PS5 Pro in the launcher sets besides the picture, as settings of the player's: the upscaler at Quality

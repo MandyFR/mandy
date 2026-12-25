@@ -98,7 +98,9 @@ describe('mock backend', () => {
     const backend = createMockBackend(name)
     const boot = await backend.commands.bootstrap()
     const c = boot.config
-    await expect(backend.commands.checkUpdate()).resolves.toMatchObject({ updateAvailable: expect.any(Boolean) })
+    const update = backend.commands.checkUpdate()
+    if (name === 'sites-silent') await expect(update).rejects.toMatch(/^\[unreachable\] at /)
+    else await expect(update).resolves.toMatchObject({ updateAvailable: expect.any(Boolean) })
     await expect(backend.commands.prepareStatus(c)).resolves.toEqual({ state: scenarios[name].prepareState })
     await expect(backend.commands.pcChecks(c, 'Console', 'High')).resolves.toBeInstanceOf(Array)
     await expect(backend.commands.hardwareInfo()).resolves.toMatchObject({ logicalCores: expect.any(Number) })
@@ -129,7 +131,7 @@ describe('mock backend', () => {
     }
   })
 
-  test('scenarios cover the 12 play screens plus the four screen scenarios', () => {
+  test('scenarios cover the 12 play screens, the four screen scenarios, SETTINGS by card, what the launcher says by itself, the reports and the refused starts', () => {
     expect([...SCENARIO_NAMES].sort()).toEqual(
       [
         'first-run',
@@ -144,10 +146,32 @@ describe('mock backend', () => {
         'playing',
         'stopping',
         'failed',
+        'card-hung',
+        'card-compiler',
+        'card-refused',
+        'files-missing',
+        'sites-silent',
+        'zip-unknown',
+        'zip-another',
+        'disk-low',
+        'dll-gone',
         'setup-problems',
+        'setup-full',
+        'one-channel',
         'settings-loaded',
         'console-busy',
         'runtime-missing',
+        'card-8gb',
+        'card-12gb',
+        'card-unknown',
+        'memory-over',
+        'memory-brief',
+        'memory-changed',
+        'message',
+        'news',
+        'message-and-news',
+        'report-many',
+        'report-offline',
       ].sort(),
     )
   })
@@ -193,7 +217,8 @@ describe('mock backend', () => {
   })
 
   test('mock data holds no game paths or http(s) urls', () => {
-    const text = JSON.stringify(scenarios)
+    // The sample message's button is Mandy's own Discord, the kind of page it may open.
+    const text = JSON.stringify(scenarios).replaceAll('https://discord.gg/GrandTheftPC', '')
     expect(text).not.toMatch(/https?:\/\//)
     expect(text).not.toMatch(/Users[\\/]|GTA|Documents/i)
   })

@@ -863,7 +863,9 @@ impl Spans {
     }
 }
 
+mod cardstand;
 mod copy_stream;
+pub(crate) mod removal;
 pub(crate) mod sendprep;
 pub(crate) mod coldspare;
 
@@ -2568,7 +2570,10 @@ pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
 }
 
 /// The least free physical RAM, in MiB, for making new host copies
-/// (`LEONIDA_HOST_RAM_FLOOR_MB`, default 768; `0` turns the gate off).
+/// (`LEONIDA_HOST_RAM_FLOOR_MB`, unset or `0`: no gate). Asked for only: no run
+/// showed a gain from it, and a copy refused its side on the card is read from
+/// the PC's memory for the rest of its life, long after the RAM is back.
+/// (`crate::ram` is what gives RAM back.)
 /// Ported from Kelvaroq's 0091 host RAM floor: a run there died
 /// `E_OUTOFMEMORY` with commit still showing 1,682 MB free but only
 /// 147 MB of RAM resident — commit charge is not the resource that ran
@@ -2579,11 +2584,11 @@ fn host_ram_floor_mb() -> u64 {
 }
 
 /// `LEONIDA_HOST_RAM_FLOOR_MB`'s value: the megabyte count it parses to
-/// (default 768, junk reads as the default).
+/// (default 0, junk reads as the default).
 fn host_ram_floor_from(value: Option<&str>) -> u64 {
     value
         .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(768)
+        .unwrap_or(0)
         .min(1 << 26)
 }
 
@@ -2607,11 +2612,12 @@ mod host_ram_floor_tests {
     use super::*;
 
     #[test]
-    fn the_ram_floor_is_a_megabyte_count_with_a_sane_default() {
-        assert_eq!(host_ram_floor_from(None), 768);
-        assert_eq!(host_ram_floor_from(Some("512")), 512);
-        assert_eq!(host_ram_floor_from(Some(" 0 ")), 0);
-        assert_eq!(host_ram_floor_from(Some("soon")), 768);
+    fn the_ram_floor_is_a_megabyte_count_asked_for() {
+        assert_eq!(host_ram_floor_from(None), 0);
+        assert_eq!(host_ram_floor_from(Some(" 768 ")), 768);
+        assert_eq!(host_ram_floor_from(Some("0")), 0);
+        assert_eq!(host_ram_floor_from(Some("soon")), 0);
+        assert_eq!(host_ram_floor_from(Some("999999999")), 1 << 26);
     }
 
     #[test]
@@ -3079,13 +3085,12 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
         std::thread::Builder::new()
             .name("leonida-reaper".into())
             .spawn(move || {
-                #[cfg(windows)]
-                unsafe {
-                    use windows::Win32::System::Threading::{
-                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
-                    };
-                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-                }
+                // Not below the title's threads: a placed buffer let go here gives its
+                // piece back under the pools' lock (`crate::heaps`), which every placed
+                // buffer the frame makes takes. A thread below them that a busy
+                // processor puts off its core there keeps it until nothing else wants
+                // the core. It does nothing else, and little: while driving some 130 host
+                // copies are made in a second, and as many go.
                 while let Ok((bytes, batch)) = rx.recv() {
                     drop(batch);
                     if bytes != 0 {
@@ -3110,10 +3115,8 @@ fn bury(finished: u64) {
         if retired.is_empty() {
             Vec::new()
         } else {
-            let (done, keep) = std::mem::take(&mut *retired)
-                .into_iter()
-                .partition(|(at, _)| *at <= finished);
-            *retired = keep;
+            // What stays is not moved to a new list: most submissions find nothing due.
+            let done: Vec<_> = retired.extract_if(.., |(at, _)| *at <= finished).collect();
             if !done.is_empty() {
                 RETIRED_QUEUED.fetch_sub(done.len(), Ordering::SeqCst);
             }
@@ -3126,10 +3129,7 @@ fn bury(finished: u64) {
         if retired.is_empty() {
             return;
         }
-        let (done, keep) = std::mem::take(&mut *retired)
-            .into_iter()
-            .partition(|(at, ..)| *at <= finished);
-        *retired = keep;
+        let done: Vec<ReleaseEntry> = retired.extract_if(.., |(at, ..)| *at <= finished).collect();
         if !done.is_empty() {
             RETIRED_QUEUED.fetch_sub(done.len(), Ordering::SeqCst);
         }
@@ -3965,6 +3965,8 @@ pub(crate) fn frame_thread() {
 /// the command, on a D3D12 that has the layer).
 pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     let mut text = what.to_string();
+    // One thread reports, and its report has an end.
+    crate::ending::report(&text);
     let mut removed = false;
     if let Some(host) = host() {
         // SAFETY: a plain query.
@@ -3974,7 +3976,7 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
             // A copy/upload/view thread can discover the removal before a
             // submitting thread does. Collect DRED here too, or that first
             // failure loses the fault address and command-list breadcrumbs.
-            if dred_on() && !has_dred_report(&text) {
+            if (dred_on() || crate::lostbefore::lately()) && !has_dred_report(&text) {
                 text.push_str(&host.removal_data(&[]));
             }
             log_removal_context();
@@ -4083,6 +4085,7 @@ pub(crate) fn host() -> Option<&'static Host> {
         }
         Err(e) => {
             tracing::error!(error = %e, "host device: no D3D12 device; command lists will not run");
+            crate::refusal::no_device(&e);
             None
         }
     })
@@ -4287,11 +4290,7 @@ fn require_shader_caps(device: &ID3D12Device) {
                 "{}",
                 shader_caps_refusal(missing_barycentrics, missing_mesh_shaders, on_wine())
             );
-            // A test binary on such a box fails that test instead of leaving.
-            if cfg!(test) {
-                panic!("host device missing required shader capabilities");
-            }
-            std::process::exit(EXIT_UNSUPPORTED_GPU);
+            crate::refusal::stop(&format!("it has no {}", shader_cap_names(missing_barycentrics, missing_mesh_shaders)));
         }
     }
 }
@@ -4450,7 +4449,7 @@ pub(crate) fn tier_text(tier: i32) -> String {
 }
 
 /// Where the GPUs leonida supports are listed.
-const SUPPORTED_GPUS: &str = "https://git.leonida.now/leonida/mandy/blob/main/docs/troubleshooting-and-crashes.md";
+const SUPPORTED_GPUS: &str = "https://git.getmandy.ch/Mandy/Mandy/src/branch/main/docs/troubleshooting-and-crashes.md";
 
 /// Under Wine/Proton the tier is vkd3d-proton's answer, which settings can
 /// lower on a capable card.
@@ -4502,18 +4501,10 @@ fn require_ray_queries(device: &ID3D12Device) {
         RayQueries::Refused => {
             // The log is the process' stderr, so this one line reaches both.
             tracing::error!("{}", ray_queries_refusal(tier.unwrap_or(0), wine));
-            // A test binary on such a box fails that test instead of leaving.
-            if cfg!(test) {
-                panic!("host device below DXR tier 1.0");
-            }
-            std::process::exit(EXIT_UNSUPPORTED_GPU);
+            crate::refusal::stop("it has no DirectX ray tracing (DXR)");
         }
     }
 }
-
-/// The process' exit code for a GPU without ray tracing (not 3: that is
-/// `abort()`'s on Windows and under Wine).
-const EXIT_UNSUPPORTED_GPU: i32 = 78;
 
 #[cfg(test)]
 #[test]
@@ -4611,6 +4602,17 @@ fn create() -> windows::core::Result<Host> {
             } else {
                 tracing::warn!("device-removed data asked (LEONIDA_D3D12_DRED) but this D3D12 gave no settings for it");
             }
+        } else if crate::lostbefore::lately() {
+            let mut dred: Option<ID3D12DeviceRemovedExtendedDataSettings> = None;
+            if D3D12GetDebugInterface(&mut dred).is_ok()
+                && let Some(dred) = dred
+            {
+                dred.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+                tracing::info!(
+                    "one of the last runs lost the card: should it be lost again, the log says whether it read memory \
+                     that was not there (LEONIDA_D3D12_DRED=0 keeps nothing, =1 the commands too, slower)"
+                );
+            }
         }
         // Intel's XeSS frame generation (`crate::xefg`), when the player
         // picked it: fixed for the run here, its DLLs loaded now. One
@@ -4626,7 +4628,7 @@ fn create() -> windows::core::Result<Host> {
                 crate::slfg::init();
             }
         }
-        tracing::info!(build = build_name(), "Mandy (git.leonida.now/leonida/mandy): leonida build {}", build_name());
+        tracing::info!(build = build_name(), "Mandy (git.getmandy.ch/Mandy/Mandy): leonida build {}", build_name());
         let native = !on_wine();
         // PIX can also launch this process with the GPU capturer already loaded.
         let pix = native
@@ -4635,6 +4637,8 @@ fn create() -> windows::core::Result<Host> {
             crate::pix::mark_attached();
         }
         let device = create_host_device()?;
+        // Before anything asks what is on for this card.
+        crate::by_generation::device_made(&device);
         // Before anything else has a static sampler.
         crate::pipeline::samplers::prime(&device);
         crate::tdr::log();
@@ -4737,6 +4741,10 @@ fn create() -> windows::core::Result<Host> {
             vendor == Some(0x8086),
         );
         leonida_shader::emit::set_host_rdna2(rdna2);
+        leonida_shader::emit::set_host_rdna3(
+            amd && desc.as_ref().is_some_and(|d| leonida_shader::emit::rdna3_device(d.DeviceId)),
+        );
+        crate::arc::device_made(&device, vendor.unwrap_or(0), desc.as_ref().map_or(0, |d| d.DeviceId));
         if amd {
             let forms: Vec<String> = leonida_shader::emit::amd::forms()
                 .iter()
@@ -5080,6 +5088,15 @@ fn lately_place(address: usize, places: usize) -> usize {
     ((address >> 6) ^ (address >> 13) ^ (address >> 20)) & (places - 1)
 }
 
+/// A guide of ray reconstruction read by a list ([`HostList::reads_guide`]).
+struct GuideRead {
+    copy: std::sync::Arc<crate::resource::HostTexture>,
+    /// The G-buffer it is of.
+    of: crate::rr::gbuffer::Targets,
+    /// How many of the list's barrier entries come before the read.
+    after: usize,
+}
+
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
 pub(crate) struct HostList {
@@ -5124,6 +5141,9 @@ pub(crate) struct HostList {
     /// to the textures when the list is submitted
     /// ([`HostList::layouts_submitted`]).
     entries: Mutex<Vec<(std::sync::Arc<crate::resource::HostTexture>, [u32; 6], u32)>>,
+    /// The guides of ray reconstruction the list reads whose layout its own
+    /// barriers do not say ([`HostList::reads_guide`]).
+    guides_read: Mutex<Vec<GuideRead>>,
     /// The textures of the layer's own that the list has out of their
     /// resting state now, each with the state it is in
     /// ([`HostList::own_use`]): back there before the list closes.
@@ -5542,8 +5562,10 @@ impl PlanePass {
 /// heap, graphics root signature, pipeline, depth target, viewport,
 /// scissor and topology and puts none of them back: the list records
 /// nothing of the title's after it, or has the title's state set again
-/// (`HostList::pass_state_left`).
+/// (`HostList::pass_state_left`). Only the mips and slices of `range`
+/// (`crate::barriers::twins::plane_range`).
 fn record_plane_pass(
+    range: [u32; 6],
     list: &crate::barriers::Recorder,
     depth: &ID3D12Resource,
     plane: &ID3D12Resource,
@@ -5582,8 +5604,8 @@ fn record_plane_pass(
             windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4),
         );
     }
-    for slice in 0..slices {
-        for mip in 0..mips {
+    for slice in range[2]..range[2] + range[3] {
+        for mip in range[0]..range[0] + range[1] {
             let slot = pass.next.fetch_add(1, Ordering::Relaxed) % PLANE_VIEWS;
             let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT(if steps { 57 } else { 41 }),
@@ -5675,7 +5697,7 @@ fn twin_copy_indices(sub: [u32; 6], mips: u32, slices: u32) -> Vec<u32> {
 /// the twin's into the depth texture, each side where a copy may read or
 /// write it: textures of one size in one format family, which the host
 /// copies as they are; or, for the twin of a stencil plane, that plane
-/// alone and whole, through the twin's buffer.
+/// alone, through the twin's buffer.
 fn record_twin_copy(
     list: &crate::barriers::Recorder,
     depth: &crate::resource::HostTexture,
@@ -5729,9 +5751,14 @@ fn record_twin_copy(
     // the depth plane's; the twin has the one plane.
     let rows = &twin.through_rows;
     let planes = rows.len() as u32;
+    let Some(range) = crate::barriers::twins::plane_range(sub, [mips, slices, 2]) else { return };
     if planes == 0 {
         return;
     }
+    let selected = |i: usize| {
+        let (mip, slice) = (i as u32 % mips, i as u32 / mips);
+        (range[0]..range[0] + range[1]).contains(&mip) && (range[2]..range[2] + range[3]).contains(&slice)
+    };
     let (first_from, first_to) = if colour { (planes, 0) } else { (0, planes) };
     let placed = |row: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: as above.
@@ -5750,12 +5777,12 @@ fn record_twin_copy(
     // as these footprints, and rests in the common state between copies.
     unsafe {
         list.ResourceBarrier(&[transition(through, common, dest)]);
-        for (i, row) in rows.iter().enumerate() {
+        for (i, row) in rows.iter().enumerate().filter(|&(i, _)| selected(i)) {
             let index = first_from + i as u32;
             list.CopyTextureRegion(&placed(row), 0, 0, 0, &subresource(from, index), None);
         }
         list.ResourceBarrier(&[transition(through, dest, source)]);
-        for (i, row) in rows.iter().enumerate() {
+        for (i, row) in rows.iter().enumerate().filter(|&(i, _)| selected(i)) {
             let index = first_to + i as u32;
             list.CopyTextureRegion(&subresource(to, index), 0, 0, 0, &placed(row), None);
         }
@@ -8003,7 +8030,7 @@ pub(crate) fn fill_late() -> bool {
 /// card, waits before a list for its fills' flights and their time
 /// (microseconds), fills that met a flight's writes when their submission
 /// began; the bytes the card copied, and the preludes that did.
-static FILL_LATE: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+pub(crate) static FILL_LATE: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 /// Since the last frame-rate line: tables' constant views in the fed
 /// graphics heap read where they are, in the heap view
@@ -9048,19 +9075,19 @@ fn late_helper() {
 
 /// Starts the threads of [`late`], once: the one that looks at what
 /// queues hold, the lander, and the one that lands flights.
-fn late_threads() {
+pub(crate) fn late_threads() {
     static HELPER: std::sync::Once = std::sync::Once::new();
     HELPER.call_once(|| {
-        if let Err(e) = std::thread::Builder::new().name("leonida-late-wait".into()).spawn(late_helper) {
+        if let Err(e) = std::thread::Builder::new().name("leonida-late-wait".into()).spawn(crate::ending::waited_for(late_helper)) {
             tracing::warn!(error = %e, "submissions: no thread to look at what queues hold once flights land");
         }
         // Without it landed lists would never come back for reuse.
-        if let Err(e) = std::thread::Builder::new().name("leonida-land".into()).spawn(lander) {
+        if let Err(e) = std::thread::Builder::new().name("leonida-land".into()).spawn(crate::ending::waited_for(lander)) {
             fail(format_args!("no thread to reset the lists of landed submissions: {e}"));
         }
         tracing::debug!("submissions: sent to the card without a wait for each, landed by a thread of their own");
         // Without it nothing would ever land.
-        if let Err(e) = std::thread::Builder::new().name("leonida-relay".into()).spawn(relay_worker) {
+        if let Err(e) = std::thread::Builder::new().name("leonida-relay".into()).spawn(crate::ending::waited_for(relay_worker)) {
             fail(format_args!("no thread to land submissions sent ahead: {e}"));
         }
     });
@@ -9812,6 +9839,7 @@ impl Host {
                 scratch: Mutex::default(),
                 named: Mutex::default(),
                 entries: Mutex::default(),
+                guides_read: Mutex::default(),
                 away: Mutex::default(),
                 has_away: std::sync::atomic::AtomicBool::new(false),
                 has_barrier: std::sync::atomic::AtomicBool::new(false),
@@ -10845,6 +10873,8 @@ impl Host {
         for handle in drained.mirrors {
             crate::descriptor::mirror_now(handle);
         }
+        // Slots whose texture's views start at another level now (`crate::texevents::filled`).
+        crate::descriptor::remake_batch(&drained.remakes, crate::descriptor::host::By::Drain);
     }
 
     /// [`Host::texture_send`]'s part for the mip handles (`crate::mips`):
@@ -12217,8 +12247,8 @@ impl Host {
                 })
                 .collect();
             if !flights.is_empty() {
-                // SAFETY: a plain query.
-                if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+                if removal::gone(self) {
+                    crate::ending::claim("host GPU device removed after submissions sent ahead");
                     // A removed device's fences read as reached (vkd3d-proton
                     // with its fault report and breadcrumbs off), so these are
                     // every flight the line held, the ones the card finished
@@ -13070,6 +13100,7 @@ impl Host {
     fn with_queue<R>(&self, queue: usize, f: impl FnOnce(&ID3D12CommandQueue) -> R) -> R {
         with_graphics_lock_for(&self.graphics_queue_lock, queue, || {
             crate::reflex::queue_turn();
+            let _noted = crate::stall::in_driver();
             f(&self.queues[queue])
         })
     }
@@ -13078,17 +13109,20 @@ impl Host {
     /// frame-generation pacer thread cannot race `IDXGISwapChain::Present`
     /// against concurrent `ExecuteCommandLists`/`Signal` on `queues[GRAPHICS]`.
     pub(crate) fn present_swap_chain(&self, swap_chain: &IDXGISwapChain3) -> windows::core::HRESULT {
-        self.present_swap_chain_with(swap_chain, 0, present_flags())
+        self.present_swap_chain_with(swap_chain, 0, present_flags(), &mut std::time::Instant::now())
     }
 
     /// [`Self::present_swap_chain`] at `interval` with `flags` (Streamline's
-    /// swap chain with `LEONIDA_VSYNC`: `crate::slfg::present_params`).
+    /// swap chain with `LEONIDA_VSYNC`: `crate::slfg::present_params`);
+    /// `entry`: when the call was entered, the lock taken.
     pub(crate) fn present_swap_chain_with(
         &self,
         swap_chain: &IDXGISwapChain3,
         interval: u32,
         flags: DXGI_PRESENT,
+        entry: &mut std::time::Instant,
     ) -> windows::core::HRESULT {
+        *entry = std::time::Instant::now();
         // On a queue of its own: behind all the graphics queue was sent.
         if crate::show_queue::presents() {
             return crate::show_queue::present_behind(
@@ -13102,6 +13136,8 @@ impl Host {
             );
         }
         with_graphics_lock_for(&self.graphics_queue_lock, crate::queues::GRAPHICS, || {
+            let _noted = crate::stall::in_driver();
+            *entry = std::time::Instant::now();
             // SAFETY: valid swap chain created on `self.queues[GRAPHICS]`.
             unsafe { swap_chain.Present(interval, flags) }
         })
@@ -13343,6 +13379,7 @@ impl Host {
                 tracing::info!(views = keys.len(), slots, "alias pool: slots of a past placement made null (LEONIDA_ALIAS_LET_GO)");
             }
         }
+        crate::cardmem::placeline::mover();
         crate::submitzones::to(crate::submitzones::Place::Plan);
         let was_working = working(true);
         submitting(1, runs.len());
@@ -13902,7 +13939,7 @@ impl Host {
                     }
                     sent
                 }
-                Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
+                Err(e) => removal::fail_sent(runs, format!("a submission sent ahead could not be followed by a signal ({e})")),
             };
             let mut closed: Vec<Closed> = Vec::new();
             let mut backs: Vec<(usize, usize)> = Vec::new();
@@ -14031,8 +14068,8 @@ impl Host {
                                     tracing::warn!(ms = started.elapsed().as_millis(), submission = this_submission, "host submission: finished after all");
                                 }
                                 WaitSlice::Failed(code) => {
-                                    if host_if_initialized().is_some_and(|h| h.device.GetDeviceRemovedReason().is_err()) {
-                                        fail(format_args!("host GPU device removed while a host submission waited for the card"));
+                                    if host_if_initialized().is_some_and(removal::gone) {
+                                        removal::fail_sent(runs, "host GPU device removed while a host submission waited for the card".to_owned());
                                     }
                                     fail(format_args!(
                                         "WaitForSingleObject failed (status {code:#x}) while a host submission waited for the card"
@@ -14046,7 +14083,7 @@ impl Host {
                     // Not sent, or sent and not waited for: what follows
                     // counts this submission finished, and what it retired
                     // is freed on that count, under lists that may run.
-                    Err(e) => fail(format_args!("a synchronous submission could not be sent and waited for ({e})")),
+                    Err(e) => removal::fail_sent(runs, format!("a synchronous submission could not be sent and waited for ({e})")),
                 }
             }
             // With timing on each group is one of `runs` (and the compare
@@ -14113,8 +14150,8 @@ impl Host {
                 .collect();
             tracing::warn!(ms = gpu.as_millis(), lists = runs.len(), ?pipelines, "host submission: slow, over 250 ms");
         }
-        // SAFETY: a plain query.
-        if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+        if removal::gone(self) {
+            crate::ending::claim("host GPU device removed after a submission");
             // Flights sent ahead were settled before this submission was
             // sent: the card stood in one of these lists.
             for (n, run) in runs.iter().enumerate() {
@@ -14239,6 +14276,8 @@ impl Host {
                 }
                 text.push_str(&crate::shadow::near(va));
                 text.push_str(&crate::descriptor::host::near_heaps(va));
+            } else if (dred_on() || crate::lostbefore::lately()) && dred.GetPageFaultAllocationOutput1().is_ok() {
+                text.push_str("; no page fault");
             }
             // The plain output: the extended one (with marker texts) came
             // back without stopped lists on this host.
@@ -14283,7 +14322,7 @@ impl Host {
                     let run = runs.iter().find(|r| Some(r.list.address()) == list);
                     // The k-th marker command is the k-th note.
                     let markers: Vec<(u32, String)> = run.map_or_else(Vec::new, |r| {
-                        let notes = r.notes.lock().unwrap_or_else(|e| e.into_inner());
+                        let Some(notes) = at_once(&r.notes) else { return Vec::new() };
                         history
                             .iter()
                             .enumerate()
@@ -14298,7 +14337,7 @@ impl Host {
                     if done > 0 {
                         text.push_str(&in_flight(history, &markers, done as usize));
                     } else if let Some(r) = run {
-                        let pipelines = r.pipelines.lock().unwrap_or_else(|e| e.into_inner());
+                        let pipelines = at_once(&r.pipelines).map(|p| p.clone()).unwrap_or_default();
                         text.push_str(&format!(", its pipelines {pipelines:?}"));
                     }
                 }
@@ -14678,6 +14717,7 @@ impl HostList {
             }
         }
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.guides_read.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_away.store(false, Ordering::Relaxed);
         self.has_barrier.store(false, Ordering::Relaxed);
@@ -14765,6 +14805,9 @@ impl HostList {
         // (By what the title asks: unordered access to a depth texture,
         // which its host copy's flags do not allow, writes its twin.)
         let write = wanted & WRITE_STATES != 0;
+        if write {
+            self.list.texture_written(copy.texture.as_raw() as usize);
+        }
         #[cfg(feature = "diagnostics")]
         if legal & WRITE_STATES != 0 && copy.first_use_id != 0 {
             self.first_use.lock().unwrap_or_else(|e| e.into_inner()).invalidate(copy.first_use_id);
@@ -14850,9 +14893,40 @@ impl HostList {
     /// the layouts its barriers leave them in
     /// (`crate::resource::HostTexture::stated`).
     fn layouts_submitted(&self) {
-        for (copy, sub, layout) in self.entries.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        // The layout each guide was read in is known here, and not while the
+        // list was recorded: the lists ahead of it are submitted by now.
+        for read in self.guides_read.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            let own = entries[..read.after].iter().filter(|e| std::sync::Arc::ptr_eq(&e.0, &read.copy));
+            if let Some(layout) = read.copy.layout_after(own.map(|&(_, sub, layout)| (sub, layout)), 0) {
+                crate::rr::gbuffer::was_read(&read.of, layout);
+            }
+        }
+        for (copy, sub, layout) in entries.iter() {
             copy.stated(*sub, *layout);
         }
+        if crate::poolheap::watch::on() {
+            crate::poolheap::watch::submitted(self.id());
+        }
+    }
+
+    /// The host layout the list's own barriers so far leave `copy` in; none
+    /// where they do not name it (a list recorded beside this one may, so
+    /// what the lists submitted so far left is no answer), or for a texture
+    /// of more than one subresource.
+    pub(crate) fn layout_of_its_own(&self, copy: &std::sync::Arc<crate::resource::HostTexture>) -> Option<u32> {
+        if copy.shape() != [1, 1, 1] {
+            return None;
+        }
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries.iter().rev().find(|e| std::sync::Arc::ptr_eq(&e.0, copy)).map(|e| e.2)
+    }
+
+    /// The list reads `copy`, a guide of the G-buffer `of`, from here: the
+    /// layout it is in is looked at when the list is submitted.
+    pub(crate) fn reads_guide(&self, copy: std::sync::Arc<crate::resource::HostTexture>, of: crate::rr::gbuffer::Targets) {
+        let after = self.entries.lock().unwrap_or_else(|e| e.into_inner()).len();
+        self.guides_read.lock().unwrap_or_else(|e| e.into_inner()).push(GuideRead { copy, of, after });
     }
 
     /// The host layout `copy` is in at this point of the list's recording:
@@ -14907,7 +14981,7 @@ impl HostList {
         };
         let barrier = transition(&copy.texture, D3D12_RESOURCE_STATES(from as i32), D3D12_RESOURCE_STATES(to as i32));
         // SAFETY: an open list and a live texture.
-        unsafe { self.list.ResourceBarrier(&[barrier]) };
+        self.list.keeping(|| unsafe { self.list.ResourceBarrier(&[barrier]) });
     }
 
     /// Before the close: every texture of the layer's own the list has out
@@ -14940,8 +15014,11 @@ impl HostList {
     /// into its colour twin (`colour`) or of the twin's into the depth
     /// texture, the depth texture in the common layout
     /// (`crate::barriers`); the twin from its resting state and back.
-    /// False, counted and said once, for a range of a depth texture with a
-    /// stencil plane: its planes' twins are copied whole.
+    /// False where the two are equal already (`crate::barriers::twins`), for
+    /// the depth plane alone into its twin (which is never given it,
+    /// [`record_twin_copy`]), and, counted and said once, for a range of a
+    /// depth texture with a stencil plane that is not inside it or with
+    /// `LEONIDA_PLANE_RANGES=0`: its planes' twins are then copied whole only.
     fn twin_copy(
         &self,
         depth: &std::sync::Arc<crate::resource::HostTexture>,
@@ -14952,7 +15029,22 @@ impl HostList {
         const UNORDERED_ACCESS: u32 = 0x8;
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
-        if twin.through.is_some() && sub != crate::barriers::WHOLE {
+        use crate::barriers::twins::{self, TwinSync};
+        let (depth_raw, colour_raw) = (depth.texture.as_raw() as usize, twin.colour.texture.as_raw() as usize);
+        let ranged = twin.through.is_some() && sub != crate::barriers::WHOLE;
+        let range = if ranged && twins::plane_ranges() { twins::plane_range(sub, depth.shape()) } else { None };
+        if let Some([.., 0, 1]) = range {
+            if colour || twin.plane.is_none() {
+                return false;
+            }
+            // The depth plane alone: the pass that draws it follows.
+            self.list.texture_written(depth_raw);
+            self.holds_twin(twin);
+            let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+            named.entry(std::sync::Arc::as_ptr(depth) as usize).or_insert_with(|| Named::of(depth)).write = true;
+            return true;
+        }
+        if ranged && range.is_none() {
             #[cfg(feature = "diagnostics")]
             crate::barriers::stats::add(crate::barriers::stats::TWINS_NOT, 1);
             static SAID: std::sync::Once = std::sync::Once::new();
@@ -14965,6 +15057,23 @@ impl HostList {
             });
             return false;
         }
+        let pair = TwinSync::for_copy(depth_raw, colour_raw, sub, depth.shape(), twin.plane.is_some())
+            .filter(|_| twins::versioning());
+        let mut equal = self.list.twins();
+        if pair.is_some_and(|pair| equal.covers(pair)) {
+            return false;
+        }
+        let (mut known, mut asked) = (pair, sub);
+        if twin.through.is_none()
+            && depth.shape()[2] == 1
+            && twins::strips()
+            && let Some((union, strip)) = pair.and_then(|pair| equal.extend(pair))
+        {
+            (known, asked) = (Some(union), strip);
+        } else if pair.is_some_and(|pair| pair.is_whole(depth.shape())) {
+            asked = crate::barriers::WHOLE;
+        }
+        equal.invalidate_resource(if colour { colour_raw } else { depth_raw });
         self.holds_twin(twin);
         if !colour {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
@@ -14972,8 +15081,12 @@ impl HostList {
         }
         crate::cardzones::own(self, "layer: depth textures and their twins");
         self.own_use(&twin.colour, if colour { COPY_DEST } else { COPY_SOURCE });
-        record_twin_copy(&self.list, depth, twin, sub, colour);
+        record_twin_copy(&self.list, depth, twin, asked, colour);
         self.own_use(&twin.colour, UNORDERED_ACCESS);
+        if let Some(known) = known {
+            equal.record(known);
+        }
+        self.list.twins_are(&equal);
         true
     }
 
@@ -15014,11 +15127,18 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
         let Some(plane) = &twin.plane else { return };
+        let Some(range) = crate::barriers::twins::plane_range(sub, depth.shape()) else { return };
+        if range[4] != 0 {
+            return;
+        }
         crate::query::outside(self, || {
-            let [write, back] = crate::barriers::depth_written(depth);
+            let [mut write, mut back] = crate::barriers::depth_written(depth);
+            if sub != crate::barriers::WHOLE {
+                (write.sub, back.sub) = (range, range);
+            }
             self.list.textures(&[write]);
             self.own_use(plane, PIXEL_SHADER_RESOURCE);
-            record_plane_pass(&self.list, &depth.texture, &plane.texture);
+            record_plane_pass(range, &self.list, &depth.texture, &plane.texture);
             self.own_use(plane, UNORDERED_ACCESS);
             self.list.textures(&[back]);
         });
@@ -15438,7 +15558,8 @@ impl HostList {
             | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
         // SAFETY: an open list; both buffers are live and the ranges inside
         // them (checked above).
-        unsafe {
+        // (They write that buffer alone, no texture: `Recorder::keeping`.)
+        self.list.keeping(|| unsafe {
             if *readable {
                 self.list.ResourceBarrier(&[transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST)]);
             }
@@ -15458,7 +15579,7 @@ impl HostList {
                 (address + len) as usize,
             ));
             Some((buffer.clone(), at))
-        }
+        })
     }
 
     /// [`copy_late`], at a title buffer copy the submission's plan takes to
@@ -15638,7 +15759,7 @@ impl HostList {
     }
 
     /// A read back: once the list has run, `rows` rows of `row` bytes go
-    /// from `buffer` (rows 256-byte pitched, see `PlacedFootprint::host_rows`)
+    /// from `buffer` (rows 256-byte pitched, see `PlacedFootprint::read_back`)
     /// to title memory at `dst`, pitched `pitch`. The buffer lives until
     /// the list is reset.
     pub(crate) fn defer_read_back(&self, buffer: ID3D12Resource, dst: *mut u8, [row, rows, pitch]: [usize; 3]) {
@@ -15767,6 +15888,16 @@ impl HostList {
         let (place, gpu, data) = self.scratch_at::<256>(len, true)?;
         let (buffer, offset) = place?;
         Some((buffer, offset, gpu, data))
+    }
+
+    /// As [`Self::scratch_view`], for the texels of a copy into a texture: on
+    /// 512 bytes, where a placed footprint begins.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn scratch_texels(&self, len: u64) -> Option<(windows::core::InterfaceRef<'_, ID3D12Resource>, u64, *mut u8)> {
+        const ON: u64 = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as u64;
+        let (place, _, data) = self.scratch_at::<ON>(len, true)?;
+        let (buffer, offset) = place?;
+        Some((buffer, offset, data))
     }
 
     /// Descriptor list words in the chunk's raw SRV. The SRV starts at byte
@@ -16825,6 +16956,16 @@ fn flights_of(line: &Line) -> Vec<&Flight> {
         .collect()
 }
 
+/// What `held` guards, or nothing when another thread has it: the report of a lost device waits for
+/// no thread, which may be stopped, or be the one that reports.
+fn at_once<T>(held: &Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {
+    match held.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
 /// Says `flights` (oldest first, the order they land in; each host queue
 /// runs its own in that order): their numbers, then each one's lists in
 /// the order they run, each with its
@@ -16846,15 +16987,16 @@ fn say_flights(flights: &[&Flight], what: &str, noted: usize, error: bool) {
         let _ = (i, noted);
         for (k, &n) in f.order.iter().enumerate() {
             let Some(list) = f.lists.get(n).map(crate::list::Detached::host) else { continue };
-            let pipelines = list.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let pipelines = at_once(&list.pipelines).map(|p| p.clone()).unwrap_or_default();
             #[cfg(feature = "diagnostics")]
             let notes = list.notes.lock().unwrap_or_else(|e| e.into_inner());
             #[cfg(feature = "diagnostics")]
             let count = format!("{} commands noted, ", notes.len());
             #[cfg(not(feature = "diagnostics"))]
             let count = "";
+            let stood = list.list.stood();
             say!(
-                "{what}, submission {} ({} queue, fence {}), list {n} ({} of {} as they run): {count}pipelines {pipelines:?}",
+                "{what}, submission {} ({} queue, fence {}), list {n} ({} of {} as they run): {stood}{count}pipelines {pipelines:?}",
                 f.number,
                 crate::queues::name(f.queue),
                 f.fence,
@@ -16957,15 +17099,17 @@ fn wait_card_bounded(
 }
 
 fn wait_long(event: HANDLE, what: &str) {
+    let _noted = crate::stall::doing(crate::stall::Doing::CardWait, 0);
+    cardstand::say(what);
     loop {
         match wait_card_bounded(
             60,
             |_| WaitSlice::from_win32(unsafe { WaitForSingleObject(event, 1_000) }),
-            || host_if_initialized().is_some_and(|h| unsafe { h.device.GetDeviceRemovedReason() }.is_err()),
+            || host_if_initialized().is_some_and(removal::gone),
         ) {
             CardWaitOutcome::Signaled => return,
             CardWaitOutcome::DeviceRemoved => {
-                fail(format_args!("host GPU device removed while {what} waited for the card"));
+                removal::fail_in_flight(format!("host GPU device removed while {what} waited for the card"));
             }
             CardWaitOutcome::WaitFailed(code) => {
                 #[cfg(feature = "diagnostics")]
@@ -17002,15 +17146,13 @@ fn wait_card(event: HANDLE, what: &'static str) {
                 if res == WaitSlice::TimedOut && slice == 9 && !warned {
                     warned = true;
                     tracing::warn!(what, "card wait: not ended after 10 s");
+                    cardstand::say(what);
                     #[cfg(feature = "diagnostics")]
                     unfinished_flights();
                 }
                 res
             },
-            || {
-                // SAFETY: a plain query.
-                host_if_initialized().is_some_and(|h| unsafe { h.device.GetDeviceRemovedReason() }.is_err())
-            },
+            || host_if_initialized().is_some_and(removal::gone),
         );
         match outcome {
             CardWaitOutcome::Signaled => {
@@ -17020,7 +17162,7 @@ fn wait_card(event: HANDLE, what: &'static str) {
                 return;
             }
             CardWaitOutcome::DeviceRemoved => {
-                fail(format_args!("host GPU device removed while {what} waited for the card"));
+                removal::fail_in_flight(format!("host GPU device removed while {what} waited for the card"));
             }
             CardWaitOutcome::WaitFailed(code) => {
                 #[cfg(feature = "diagnostics")]
@@ -17033,6 +17175,7 @@ fn wait_card(event: HANDLE, what: &'static str) {
                 #[cfg(feature = "diagnostics")]
                 unfinished_flights();
                 tracing::warn!(what, secs = started.elapsed().as_secs(), "card wait: still not ended; the device is still present, waiting on");
+                cardstand::say(what);
             }
         }
     }
@@ -17881,6 +18024,8 @@ struct Meter {
     /// ([`Meter::intervals_line`]).
     presented: Option<std::time::Instant>,
     intervals: Vec<u32>,
+    /// The waits split between the flip and the present (`crate::frame`).
+    gate: crate::frame::GateStats,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
     plots: Plots,
@@ -17909,6 +18054,7 @@ impl Meter {
             logged: now,
             presented: None,
             intervals: Vec::new(),
+            gate: Default::default(),
             caption: None,
             plots: Plots::new(),
             stalls: crate::overlay::frametime::Meter::new(pipelines_made()),
@@ -17916,12 +18062,15 @@ impl Meter {
     }
 
     /// The line of the times between the title's presents since the last
-    /// such line, each taken where the present call returned: how even
+    /// such line, each taken where the present call was entered, so that a
+    /// driver that blocks in it does not move the frame's time (where frame
+    /// generation of ours presents: where it was done): how even
     /// the frames reach the screen, which the frame line's average does
     /// not say. The title moves its world by the time its frame before took,
     /// so what shows as uneven motion is the change from
     /// one time to the next.
     fn intervals_line(&mut self) {
+        self.gate.report();
         let mut times = std::mem::take(&mut self.intervals);
         if times.len() >= 2 {
             let mut steps: Vec<u32> = times.windows(2).map(|w| w[0].abs_diff(w[1])).collect();
@@ -17975,7 +18124,7 @@ impl Meter {
         let logged_report =
             line && now.saturating_duration_since(self.logged) >= std::time::Duration::from_secs(5);
         // (Before the line below takes the counters F3's panel reads back to 0.)
-        crate::overlay::perf::frame(line, logged_report);
+        crate::overlay::perf::frame(line, logged_report, now);
         crate::cardzones::frame();
         crate::phasestats::frame();
         if !line {
@@ -18091,6 +18240,8 @@ impl Meter {
             busy,
         );
         crate::hostmem::second();
+        // What a long session changes, a line a minute.
+        crate::longsession::second(elapsed.as_secs_f64(), fps, gpu, draws);
         // The player's warning when Windows is almost out of commit (one query a second).
         crate::low_commit::second();
         // Why frame generation, asked for, shows nothing.
@@ -20393,6 +20544,7 @@ impl Host {
         shown: &crate::resource::HostTexture,
         over: &[std::sync::Arc<crate::resource::HostTexture>],
         frame: u64,
+        mut gate: Option<crate::frame::Gate>,
     ) -> Option<bool> {
         let _zone = leonida_tracy::zone!("present: copy and Present");
         let texture = &shown.texture;
@@ -20486,6 +20638,7 @@ impl Host {
         }
         let p = presenter.as_mut()?;
         if (p.width, p.height, p.format) != (width, height, format) {
+            gate = None;
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
@@ -20535,7 +20688,7 @@ impl Host {
         leonida_lua::tick();
         // The trainer menu (F4): its picture handed to the overlay when it
         // changed, before leonida's frame generation may take the present.
-        crate::overlay::trainer::present(height);
+        crate::overlay::trainer::present(width, height);
         // Leonida: for the A/B phase lines, when each frame is handed over to be shown (before
         // frame generation's present and ours alike).
         #[cfg(feature = "diagnostics")]
@@ -20824,8 +20977,12 @@ impl Host {
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
+            let mut entry = std::time::Instant::now();
             {
                 let _zone = leonida_tracy::zone!("swap chain Present");
+                // The rest of the flip's wait: the copy is sent, and only
+                // the presenter is held, which protects the swap chain.
+                let arrival = gate.and_then(crate::frame::Gate::wait);
                 let called = std::time::Instant::now();
                 if streamline {
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height], read_now);
@@ -20846,11 +21003,11 @@ impl Host {
                         present_flags(),
                     );
                     let began = std::time::Instant::now();
-                    let result = self.present_swap_chain_with(&p.swap_chain, interval, flags);
+                    let result = self.present_swap_chain_with(&p.swap_chain, interval, flags, &mut entry);
                     crate::slfg::present_took(began.elapsed());
                     result
                 } else {
-                    self.present_swap_chain(&p.swap_chain)
+                    self.present_swap_chain_with(&p.swap_chain, 0, present_flags(), &mut entry)
                 });
                 #[cfg(feature = "diagnostics")]
                 if _copy_marks[0] != 0 && crate::texture_first_use::enabled() {
@@ -20859,6 +21016,9 @@ impl Host {
                     crate::texture_first_use::presented(frame, result.0 == 0, cutoffs, completed);
                 }
                 presented(result);
+                if let Some(arrival) = arrival {
+                    arrival.finish(entry, result.0 == 0, &mut p.meter.gate);
+                }
                 crate::overlay::acknowledge(result, overlay_ack);
                 if streamline {
                     crate::slfg::after_present(p.hwnd);
@@ -20873,7 +21033,7 @@ impl Host {
                     present_ahead(flown, air, called.elapsed());
                 }
             }
-            p.meter.frame(p.hwnd);
+            p.meter.frame_at(p.hwnd, entry);
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
             #[cfg(not(feature = "diagnostics"))]
@@ -21105,6 +21265,7 @@ impl Host {
                     }
                 }
             }
+            crate::windowplace::begin(hwnd, borderless_now(hwnd));
             SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
             // Apply startup display mode (`LEONIDA_DISPLAY_MODE=borderless|fullscreen|windowed`,
             // borderless when unset: [`starts_borderless`]) asynchronously via PostMessageW to
@@ -21161,15 +21322,26 @@ impl Host {
     }
 }
 
-/// A visible top-level window of this process: the one the title made, if
-/// it made one.
 /// Whether `hwnd` still names a window (`IsWindow`).
 fn window_alive(hwnd: HWND) -> bool {
     // SAFETY: `IsWindow` takes any handle and only asks whether it is a window.
     unsafe { IsWindow(Some(hwnd)) }.as_bool()
 }
 
+/// Whether a window of this style and size may be the title's: not a mod's or an overlay's (a tool window, one that
+/// takes no focus or lets the mouse through), nor a tiny one.
+fn may_be_the_titles(ex_style: u32, width: i32, height: i32) -> bool {
+    ex_style & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT).0 == 0 && width >= 320 && height >= 200
+}
+
+/// A visible top-level window of this process: the one the title made, if it made one. A mod's may be in front of it:
+/// the first that may be the title's ([`may_be_the_titles`]) is taken, and any other only where there is none.
 fn title_window() -> Option<HWND> {
+    #[derive(Default)]
+    struct Found {
+        titles: Option<HWND>,
+        any: Option<HWND>,
+    }
     extern "system" fn visit(hwnd: HWND, found: LPARAM) -> windows::core::BOOL {
         let mut process = 0;
         // SAFETY: a window handle from the enumeration; `found` is ours.
@@ -21178,16 +21350,23 @@ fn title_window() -> Option<HWND> {
             if process == windows::Win32::System::Threading::GetCurrentProcessId()
                 && IsWindowVisible(hwnd).as_bool()
             {
-                *(found.0 as *mut Option<HWND>) = Some(hwnd);
-                return false.into();
+                let found = &mut *(found.0 as *mut Found);
+                found.any.get_or_insert(hwnd);
+                let mut at = windows::Win32::Foundation::RECT::default();
+                let sized = GetWindowRect(hwnd, &mut at).is_ok();
+                let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+                if sized && may_be_the_titles(ex_style, at.right - at.left, at.bottom - at.top) {
+                    found.titles = Some(hwnd);
+                    return false.into();
+                }
             }
         }
         true.into()
     }
-    let mut found: Option<HWND> = None;
+    let mut found = Found::default();
     // SAFETY: the callback only writes `found`, which outlives the call.
     let _ = unsafe { EnumWindows(Some(visit), LPARAM(&raw mut found as isize)) };
-    found
+    found.titles.or(found.any)
 }
 
 /// Gives up the caller's reference to `object`; the references left, as
@@ -21255,10 +21434,18 @@ pub(crate) fn shown_client_size() -> Option<[u32; 2]> {
     (w > 0 && h > 0).then_some([w, h])
 }
 
+static LAST_PRESENT_ACCEPTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Whether the preceding swap chain's Present plainly succeeded (`S_OK`).
+pub(crate) fn last_present_accepted() -> bool {
+    LAST_PRESENT_ACCEPTED.load(Ordering::Relaxed)
+}
+
 /// The result of a swap chain's Present: one other than plain success is
 /// said once for each result, since a swap chain that shows nothing says
 /// why only there.
 pub(crate) fn presented(result: windows::core::HRESULT) {
+    LAST_PRESENT_ACCEPTED.store(result.0 == 0, Ordering::Relaxed);
     if result.0 == 0 {
         return;
     }
@@ -22323,9 +22510,12 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
     if message == WM_APP_BORDERLESS || message == WM_APP_WINDOWED {
         let borderless = is_borderless(WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).as_ref(), hwnd as usize);
         if borderless != (message == WM_APP_BORDERLESS) {
-            switch_borderless(HWND(hwnd));
+            crate::windowplace::placing(HWND(hwnd), switch_borderless, borderless_now);
         }
         return true;
+    }
+    if hwnd as usize == SHOWN_IN.load(Ordering::Acquire) {
+        crate::windowplace::message(HWND(hwnd), message, borderless_now);
     }
     if message == WM_ACTIVATE && hwnd as usize == SHOWN_IN.load(Ordering::Acquire) {
         let topmost = WINDOWED
@@ -22370,7 +22560,7 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
         // On the window's own thread and synchronous: the style and place
         // are changed and `WINDOWED` updated before it returns (only the
         // menu's and the start's switches are posted, as `WM_APP_*`).
-        switch_borderless(HWND(hwnd));
+        crate::windowplace::placing(HWND(hwnd), switch_borderless, borderless_now);
         report_key_switch(ON_ALT_ENTER.get());
     }
     true
@@ -22410,8 +22600,13 @@ fn is_borderless(windowed: Option<&Windowed>, hwnd: usize) -> bool {
     windowed.is_some_and(|w| w.hwnd == hwnd)
 }
 
-/// What decides whether a borderless window stays a pixel short of its
-/// monitor ([`Borderless::stays_short`]).
+/// [`is_borderless`] as things are.
+fn borderless_now(hwnd: HWND) -> bool {
+    is_borderless(WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).as_ref(), hwnd.0 as usize)
+}
+
+/// What decides whether a borderless window stays a line off its
+/// monitor's size ([`Borderless::stays_short`]).
 #[derive(Clone, Copy)]
 struct Borderless {
     /// `LEONIDA_BORDERLESS_EXACT`: always cover the whole monitor.
@@ -22424,15 +22619,22 @@ struct Borderless {
 }
 
 impl Borderless {
-    /// Whether the window stays a pixel short of its monitor (and topmost)
+    /// Whether the window stays a line off its monitor's size (and topmost)
     /// so that DWM keeps it in Composed Flip. Never under Wine: there is no
     /// DWM, and winex11 marks a window full-screen
     /// (`_NET_WM_STATE_FULLSCREEN`) only if it covers its whole monitor; a
-    /// window a pixel short of it is not, and without a frame it is also
+    /// window of another size is not, and without a frame it is also
     /// fixed in size, which window managers float.
     fn stays_short(self) -> bool {
         !self.exact && !self.wine && self.composed
     }
+}
+
+/// The borderless window's height on a monitor of `monitor` lines: all of it, or a line more
+/// where it must stay off the monitor's size (`off`, [`Borderless::stays_short`]).
+/// Adapted from a GPL-3.0-or-later port (docs/credits.md).
+fn borderless_height(monitor: i32, off: bool) -> i32 {
+    if off { monitor.saturating_add(1) } else { monitor }
 }
 
 /// Makes `hwnd` a borderless window over the monitor it is on, or, if it
@@ -22472,11 +22674,11 @@ fn switch_borderless(hwnd: HWND) {
         SetWindowLongPtrW(hwnd, GWL_STYLE, style & !frame);
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style & !edges);
         let m = monitor.rcMonitor;
-        // Only trim 1px off borderless height when the swap chain exceeds the monitor's
+        // Only one line off the monitor's height when the swap chain exceeds the monitor's
         // dimensions (or opted in via LEONIDA_NO_TEARING=1 / LEONIDA_BORDERLESS_COMPOSED=1),
         // keeping full monitor height for normal native-resolution / G-SYNC setups
         // (avoids Windows 11 taskbar auto-hide regressions). Opt out with LEONIDA_BORDERLESS_EXACT=1.
-        // Never under Wine, where the trim stops the window counting as full-screen
+        // Never under Wine, where another size stops the window counting as full-screen
         // ([`Borderless::stays_short`]); the three switches are then ignored.
         let env_on = |name: &str| {
             std::env::var(name)
@@ -22492,14 +22694,11 @@ fn switch_borderless(hwnd: HWND) {
             wine: on_wine(),
         }
         .stays_short();
-        let borderless_h = if short {
-            (m.bottom - m.top).saturating_sub(1)
-        } else {
-            m.bottom - m.top
-        };
-        // When `borderless_h` is 1 px shorter than the monitor to stay in DWM Composed Flip,
-        // Windows Shell does not treat the window as fullscreen and leaves the taskbar on top.
-        // Promote to HWND_TOPMOST while active (cleared on WM_ACTIVATE WA_INACTIVE for Alt+Tab).
+        let borderless_h = borderless_height(m.bottom - m.top, short);
+        // A window a line off its monitor's size stays in DWM Composed Flip. A line taller, not
+        // shorter: a line short, the taskbar's last line showed below it and took clicks.
+        // HWND_TOPMOST while active keeps the taskbar under it (cleared on WM_ACTIVATE
+        // WA_INACTIVE for Alt+Tab).
         let z_after = if short { HWND_TOPMOST } else { HWND_TOP };
         let _ = SetWindowPos(
             hwnd,
@@ -22747,15 +22946,18 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             bottom: height as i32,
         };
         AdjustWindowRect(&mut rect, WS_OVERLAPPEDWINDOW, false)?;
+        let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+        let (x, y, w, h) =
+            crate::windowplace::restore_own(w, h).unwrap_or((CW_USEDEFAULT, CW_USEDEFAULT, w, h));
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
             w!("leonida"),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            rect.right - rect.left,
-            rect.bottom - rect.top,
+            x,
+            y,
+            w,
+            h,
             None,
             None,
             Some(instance.into()),
@@ -22821,6 +23023,33 @@ mod borderless_tests {
             wine,
         }
         .stays_short()
+    }
+
+    #[test]
+    fn an_off_size_window_still_covers_its_monitor() {
+        assert_eq!(super::borderless_height(1080, false), 1080);
+        assert_eq!(super::borderless_height(1080, true), 1081);
+    }
+
+    #[test]
+    fn a_mod_s_window_is_not_taken_for_the_title_s() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+        };
+        assert!(super::may_be_the_titles(0, 2560, 1440));
+        assert!(super::may_be_the_titles((WS_EX_APPWINDOW | WS_EX_TOPMOST).0, 320, 200));
+        for style in [WS_EX_TOOLWINDOW, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT] {
+            assert!(!super::may_be_the_titles((style | WS_EX_TOPMOST).0, 2560, 1440));
+        }
+        assert!(!super::may_be_the_titles(0, 160, 28));
+    }
+
+    #[test]
+    fn a_lost_device_s_report_waits_for_no_thread() {
+        let held = std::sync::Mutex::new(vec![1]);
+        assert_eq!(super::at_once(&held).map(|v| v.clone()), Some(vec![1]));
+        let _other = held.lock().unwrap();
+        assert!(super::at_once(&held).is_none());
     }
 
     #[test]
@@ -23354,6 +23583,7 @@ pub(crate) mod pix_test_support {
             scratch: Mutex::default(),
             named: Mutex::default(),
             entries: Mutex::default(),
+            guides_read: Mutex::default(),
             away: Mutex::default(),
             has_away: std::sync::atomic::AtomicBool::new(false),
             has_barrier: std::sync::atomic::AtomicBool::new(false),

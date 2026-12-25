@@ -1,25 +1,37 @@
 //! What the translation knows of an AMD host: whether the host GPU is a Radeon
-//! (`VendorId == 0x1002`) and whether it is an RX 6000 card (RDNA 2), and the
+//! (`VendorId == 0x1002`) and which generation some of its cards are, and the
 //! forms of translation made for such hosts ([`AmdForm`]).
 //!
 //! The host device sets both (`leonida_gpu::host`) before its first program is
 //! translated; offline translation takes them from `LEONIDA_HOST_AMD` and
 //! `LEONIDA_HOST_RDNA2` (`leonida translate`). Every form here is on by default on
-//! an AMD host and off on every other, so that an NVIDIA or Intel host translates
-//! each program to the same bytes as without this module. Its switch turns a form
+//! an AMD host and off on every other, so that an NVIDIA host translates each
+//! program to the same bytes as without this module. Its switch turns a form
 //! off on an AMD host (`0`) or on elsewhere (`1`), to compare the two.
+//!
+//! An Intel card under Windows ([`host_intel`]) has a few forms too, under the same
+//! rule: those made for its compiler ([`AmdForm::on_intel`]), and one of the AMD
+//! ones ([`NO_LIVE_QUADS`]). On an NVIDIA host none is on, on an AMD one the first
+//! are not.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static HOST_AMD: AtomicBool = AtomicBool::new(false);
 static HOST_RDNA2: AtomicBool = AtomicBool::new(false);
+static HOST_RDNA3: AtomicBool = AtomicBool::new(false);
+static HOST_RX_9000: AtomicBool = AtomicBool::new(false);
+static HOST_INTEL: AtomicBool = AtomicBool::new(false);
 
 #[cfg(test)]
 thread_local! {
     /// For tests on this thread: the host's vendor as [`host_amd`] answers it, whatever
     /// [`set_host_amd`] said.
     pub(crate) static TEST_HOST_AMD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// The same for [`host_intel`].
+    pub(crate) static TEST_HOST_INTEL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// The same for [`host_rx_9000`].
+    pub(crate) static TEST_HOST_RX_9000: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Tells the translation whether the host GPU is AMD's.
@@ -44,6 +56,62 @@ pub fn set_host_rdna2(rdna2: bool) {
 /// Whether the host GPU is an RX 6000 card ([`set_host_rdna2`]).
 pub fn host_rdna2() -> bool {
     HOST_RDNA2.load(Ordering::Relaxed)
+}
+
+/// Tells the translation whether the host GPU is an RDNA 3 card ([`rdna3_device`]).
+pub fn set_host_rdna3(rdna3: bool) {
+    HOST_RDNA3.store(rdna3, Ordering::Relaxed);
+}
+
+/// Whether the host GPU is an RDNA 3 card ([`set_host_rdna3`]).
+pub fn host_rdna3() -> bool {
+    HOST_RDNA3.load(Ordering::Relaxed)
+}
+
+/// Whether the PCI device id of an AMD adapter is an RDNA 3 chip [`HELPER_AT_ENTRY`] is for:
+/// Navi 31 (`0x744C`: RX 7900), Navi 32 (`0x747E`: RX 7700 XT, 7800 XT) and Navi 33
+/// (`0x73F0`, `0x7480`, `0x7483`, `0x7499`, `0x749F`: RX 7600 and mobile ones). No other id is
+/// taken for one.
+// Adapted: see docs/credits.md.
+pub fn rdna3_device(device: u32) -> bool {
+    matches!(device, 0x744C | 0x747E | 0x73F0 | 0x7480 | 0x7483 | 0x7499 | 0x749F)
+}
+
+/// Tells the translation whether the host GPU is a Radeon RX 9000 ([`rx_9000_device`]).
+pub fn set_host_rx_9000(rx_9000: bool) {
+    HOST_RX_9000.store(rx_9000, Ordering::Relaxed);
+}
+
+/// Whether the host GPU is a Radeon RX 9000 ([`set_host_rx_9000`]).
+pub fn host_rx_9000() -> bool {
+    #[cfg(test)]
+    if let Some(rx_9000) = TEST_HOST_RX_9000.get() {
+        return rx_9000;
+    }
+    HOST_RX_9000.load(Ordering::Relaxed)
+}
+
+/// Tells the translation whether the host GPU is an Intel card whose Direct3D 12 driver is
+/// Intel's own: not under Wine or Proton, whose programs another compiler takes.
+pub fn set_host_intel(intel: bool) {
+    HOST_INTEL.store(intel, Ordering::Relaxed);
+}
+
+/// Whether the host GPU is an Intel card under Windows ([`set_host_intel`]).
+pub fn host_intel() -> bool {
+    #[cfg(test)]
+    if let Some(intel) = TEST_HOST_INTEL.get() {
+        return intel;
+    }
+    HOST_INTEL.load(Ordering::Relaxed)
+}
+
+/// Whether the PCI device id of an AMD adapter is an RDNA 4 chip fast maths
+/// ([`super::passes::fast_math_card`]) were played on: Navi 48 (`0x7550`: RX 9070, 9070 XT) and
+/// Navi 44 (`0x7590`: RX 9060 XT). No other id is taken for one.
+// Adapted: see docs/credits.md.
+pub fn rx_9000_device(device: u32) -> bool {
+    matches!(device, 0x7550 | 0x7590)
 }
 
 /// Whether the PCI device id of an AMD adapter is a discrete RDNA 2 chip: Navi 21
@@ -76,17 +144,59 @@ pub struct AmdForm {
     name: &'static str,
     /// Off by default on an RX 6000 card ([`host_rdna2`]) too, where it was not run.
     not_rdna2: bool,
+    /// Off by default under Wine or Proton ([`super::hpairs::wine`]) too: a form around a fault
+    /// of AMD's own compiler, which does not run there.
+    not_wine: bool,
+    /// On by default on the cards of one generation alone.
+    only: Option<Generation>,
+    /// On by default on an AMD host, and on an Intel one ([`host_intel`]).
+    amd: bool,
+    intel: bool,
     asked: OnceLock<Option<bool>>,
+}
+
+/// A generation of AMD cards a form can be for alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Generation {
+    /// RX 6000 ([`host_rdna2`]).
+    Rdna2,
+    /// RX 7000 ([`host_rdna3`]).
+    Rdna3,
 }
 
 impl AmdForm {
     pub const fn new(name: &'static str) -> Self {
-        AmdForm { name, not_rdna2: false, asked: OnceLock::new() }
+        AmdForm { name, not_rdna2: false, not_wine: false, only: None, amd: true, intel: false, asked: OnceLock::new() }
+    }
+
+    /// A form on by default on AMD cards and on Intel ones under Windows.
+    pub const fn and_intel(name: &'static str) -> Self {
+        AmdForm { name, not_rdna2: false, not_wine: false, only: None, amd: true, intel: true, asked: OnceLock::new() }
+    }
+
+    /// A form on by default on Intel cards under Windows alone.
+    pub const fn on_intel(name: &'static str) -> Self {
+        AmdForm { name, not_rdna2: false, not_wine: false, only: None, amd: false, intel: true, asked: OnceLock::new() }
     }
 
     /// A form on by default on AMD cards but RX 6000 ones.
     pub const fn beside_rdna2(name: &'static str) -> Self {
-        AmdForm { name, not_rdna2: true, asked: OnceLock::new() }
+        AmdForm { name, not_rdna2: true, not_wine: false, only: None, amd: true, intel: false, asked: OnceLock::new() }
+    }
+
+    /// A form on by default on AMD cards under Windows.
+    pub const fn on_windows(name: &'static str) -> Self {
+        AmdForm { name, not_rdna2: false, not_wine: true, only: None, amd: true, intel: false, asked: OnceLock::new() }
+    }
+
+    /// A form on by default on RX 6000 cards alone.
+    const fn on_rdna2(name: &'static str) -> Self {
+        AmdForm { name, not_rdna2: false, not_wine: false, only: Some(Generation::Rdna2), amd: true, intel: false, asked: OnceLock::new() }
+    }
+
+    /// A form on by default on RX 7000 cards under Windows alone.
+    const fn on_rdna3_windows(name: &'static str) -> Self {
+        AmdForm { name, not_rdna2: false, not_wine: true, only: Some(Generation::Rdna3), amd: true, intel: false, asked: OnceLock::new() }
     }
 
     /// The switch's name.
@@ -101,7 +211,19 @@ impl AmdForm {
 
     /// Whether the form is on for this host.
     pub fn on(&self) -> bool {
-        form_on(self.asked(), default_on(host_amd(), host_rdna2(), self.not_rdna2))
+        let card = match self.only {
+            None => true,
+            Some(Generation::Rdna2) => host_rdna2(),
+            Some(Generation::Rdna3) => host_rdna3(),
+        };
+        let amd = card && self.default_on(host_amd(), host_rdna2(), super::hpairs::wine());
+        form_on(self.asked(), amd || self.intel && host_intel())
+    }
+
+    /// The form's default on a host that is AMD's (`amd`), an RX 6000 card or not (`rdna2`), under
+    /// Wine or not.
+    fn default_on(&self, amd: bool, rdna2: bool, wine: bool) -> bool {
+        self.amd && default_on(amd, rdna2, self.not_rdna2) && !(self.not_wine && wine)
     }
 }
 
@@ -161,8 +283,12 @@ pub static WAVE32_RETRY: AmdForm = AmdForm::new("LEONIDA_WAVE32_RETRY");
 /// (the form that keeps a quad's partners by asking the quad, `isHelperLane` and quad
 /// reads at the kill, `crate::structure::live_quad_sources`): they leave at the kill, or
 /// every lane goes on past it where [`KILLS_GO_ON`] says. With the first form AMD's
-/// Windows driver removed the device seconds into the world, other ports found.
-pub static NO_LIVE_QUADS: AmdForm = AmdForm::new("LEONIDA_NO_LIVE_QUADS");
+/// Windows driver removed the device seconds into the world, other ports found. So on an Intel
+/// card under Windows, where the lanes leave at the kill: Intel's compiler read a null pointer
+/// making pixel pipelines of the first form on an Arc B580, which ends the process, and made
+/// every pipeline of the title without it.
+// (On Intel cards adapted: see docs/credits.md.)
+pub static NO_LIVE_QUADS: AmdForm = AmdForm::and_intel("LEONIDA_NO_LIVE_QUADS");
 
 /// `LEONIDA_KILLS_GO_ON`: of the pixel programs [`NO_LIVE_QUADS`] takes that kill lanes
 /// in a quad, every lane goes on past the kill, the killed ones until the export, which
@@ -172,6 +298,19 @@ pub static NO_LIVE_QUADS: AmdForm = AmdForm::new("LEONIDA_NO_LIVE_QUADS");
 /// theirs: thin stepped outlines above tree tops). A program that does not translate so
 /// leaves at the kill. On by default on AMD cards but RX 6000 ones, where it was not run.
 pub static KILLS_GO_ON: AmdForm = AmdForm::beside_rdna2("LEONIDA_KILLS_GO_ON");
+
+/// `LEONIDA_SPLIT_JOINS`: in a compute program, a descriptor joined where lanes that took a
+/// branch of their own meet again is each lane's own, a non-uniform handle
+/// (`lower.rs` `Lower::split_join`), from the start: the branch is not taken by the whole wave
+/// instead. AMD's compiler crashed on that wider form, and RX 7000 and RX 9000 cards lost the
+/// device on the way into the world, two other ports found. Each lane's own is what a console
+/// program of 64 lanes gets on a host of 32-lane waves, every NVIDIA card's.
+///
+/// A lane that passed the branch by keeps the descriptor it had, where the console's SGPRs hold
+/// the wave's one. In every program of the title this changes the two are the same descriptor:
+/// each way loads it from one place, or all the lanes that meet went the same way.
+// Adapted: see docs/credits.md.
+pub static SPLIT_JOINS: AmdForm = AmdForm::on_windows("LEONIDA_SPLIT_JOINS");
 
 /// `LEONIDA_HEAP_INDICES_APART`: the clean-up passes keep the index of a heap handle marked
 /// non-uniform and an equal index of one that is not as two values
@@ -271,14 +410,88 @@ pub static HEAP_KINDS: AmdForm = AmdForm::new("LEONIDA_HEAP_KINDS");
 // Adapted: see docs/credits.md.
 pub static OWN_FLOATS: AmdForm = AmdForm::new("LEONIDA_OWN_FLOATS");
 
+/// `LEONIDA_PLACE_VALUES`: in a compute program that repeats much of its arithmetic in sibling
+/// branches, every value that does not depend on where it is made is made once, between its
+/// operands and its readers (`bitcode/opt/shared_values.rs`), where that makes at least a
+/// fifth of the program and 3000 instructions one with another and does not hold more
+/// registers. For `CS_ScreenProbes_ActivateRays`, whose registers AMD's compiler otherwise
+/// keeps in memory. The same arithmetic runs on the same operands: no result changes.
+// Adapted: see docs/credits.md.
+pub static PLACE_VALUES: AmdForm = AmdForm::new("LEONIDA_PLACE_VALUES");
+
+/// `LEONIDA_LOCAL_LANE_MASKS`: on an RX 6000 card, the two programs of the irradiance cache that
+/// shade its probes ([`LOCAL_MASK_PROGRAMS`]) make boolean logic between lane conditions again
+/// in each block that reads it, instead of keeping one block's for the blocks below. Shared,
+/// too many probes were refused there and the shading took much longer at night, other ports
+/// found. The same holds of what [`PLACE_VALUES`] places on such a card, but in
+/// `CS_ScreenProbes_ActivateRays`. No result changes. `1` asks it on any card.
+// Adapted: see docs/credits.md.
+pub static LOCAL_LANE_MASKS: AmdForm = AmdForm::on_rdna2("LEONIDA_LOCAL_LANE_MASKS");
+
+/// The programs [`LOCAL_LANE_MASKS`] takes whole: the irradiance cache's ShadeVerify and Shade.
+const LOCAL_MASK_PROGRAMS: [u64; 2] = [0xa53a_7977_fe76_2268, 0x5a51_983c_7d66_607b];
+
+/// Whether the program `hash` is one of [`LOCAL_MASK_PROGRAMS`], with the form `on`.
+pub(super) fn local_lane_masks(hash: u64, on: bool) -> bool {
+    on && LOCAL_MASK_PROGRAMS.contains(&hash)
+}
+
+/// `LEONIDA_HELPER_AT_ENTRY`: on an RX 7000 card under Windows, the five pixel programs
+/// [`HELPER_AT_ENTRY_PROGRAMS`], whose lanes go on past the kill ([`KILLS_GO_ON`]), ask once at
+/// their entry whether a lane is a helper, not in each round of the loops that take the lanes
+/// apart (`lower.rs` `Lower::helper_reads_own`): the driver hung in them, players of other
+/// ports reported. No lane becomes a helper after the entry in such a program (its kills are
+/// at the export), so the answer is the same. `1` asks it on any card.
+// Adapted: see docs/credits.md.
+pub static HELPER_AT_ENTRY: AmdForm = AmdForm::on_rdna3_windows("LEONIDA_HELPER_AT_ENTRY");
+
+/// The programs [`HELPER_AT_ENTRY`] is for.
+pub(super) const HELPER_AT_ENTRY_PROGRAMS: [u64; 5] = [
+    0x35df_f737_5942_8365,
+    0x43fc_2af1_f709_20f1,
+    0x59b1_ba49_4f18_c894,
+    0xb375_6505_5f2f_7d3b,
+    0xc10e_7d95_d826_6d2a,
+];
+
+/// `LEONIDA_LDS_WAVE_FENCE`: a fence of the thread group's memory, with no wait for its
+/// threads, before each access to that memory in a compute program whose console wave runs as
+/// one host wave (`lower.rs`, `Lower::inst`). The console runs a wave's lanes in step, so that a
+/// lane reads what another stored by an instruction before with no barrier; the host promises no
+/// such thing, and Intel's compiler moves the read ahead: tiles of 8 x 8 shadows lit or dark at
+/// random, indoors and at night, on an Arc B580. On Intel cards under Windows alone.
+// Adapted: see docs/credits.md.
+pub static LDS_WAVE_FENCE: AmdForm = AmdForm::on_intel("LEONIDA_LDS_WAVE_FENCE");
+
+/// `LEONIDA_BYTES_APART`: a `v_perm_b32` that puts bytes together from more than one distance
+/// (a swap of a dword's bytes among them) takes each by itself, as a field of eight bits
+/// (`lower.rs` `Lower::bytes_apart`), not by shifts and masks of the whole. Intel's compiler
+/// knows a byte swap in the second and made a wrong one of it, the low byte twice, on the
+/// B series. The same value on every card. On Intel cards under Windows alone.
+// Adapted: see docs/credits.md.
+pub static BYTES_APART: AmdForm = AmdForm::on_intel("LEONIDA_BYTES_APART");
+
+/// `LEONIDA_TABLE_ATOMICS`: the additions of the exposure's histograms ([`HISTOGRAMS`]) are atomics
+/// of a typed view, as the title's are (`RWBuffer<uint>`), not raw ones through that view's
+/// descriptor (`lower.rs`, `Lower::buffer`). The second is not defined in Direct3D 12; NVIDIA's
+/// and AMD's cards do it, and an Arc B580 lost every bin from the 64th on. On Intel cards under
+/// Windows alone.
+// Adapted: see docs/credits.md.
+pub static TABLE_ATOMICS: AmdForm = AmdForm::on_intel("LEONIDA_TABLE_ATOMICS");
+
+/// The program that adds up the exposure's histograms ([`TABLE_ATOMICS`]): both its buffers of 256
+/// dwords are views of a table, and its atomics go to no other.
+pub(super) const HISTOGRAMS: u64 = 0x214c_ae4f_6e1e_f745;
+
 /// Every form of this module ([`forms`]).
-static FORMS: [&AmdForm; 15] = [
+static FORMS: [&AmdForm; 22] = [
     &COHERENT_VIEWS,
     &HEAP_FIRST_LANE,
     &BVH_FENCES,
     &WAVE32_RETRY,
     &NO_LIVE_QUADS,
     &KILLS_GO_ON,
+    &SPLIT_JOINS,
     &HEAP_INDICES_APART,
     &HELPER_HANDLES,
     &DWORD_COMPARES,
@@ -288,6 +501,12 @@ static FORMS: [&AmdForm; 15] = [
     &LOOP_EXIT,
     &HEAP_KINDS,
     &OWN_FLOATS,
+    &PLACE_VALUES,
+    &LOCAL_LANE_MASKS,
+    &HELPER_AT_ENTRY,
+    &LDS_WAVE_FENCE,
+    &BYTES_APART,
+    &TABLE_ATOMICS,
 ];
 
 /// The forms of this module, for the translation cache's key and the log.
@@ -303,13 +522,27 @@ const ONLY_END: &str = "// amd-only: end";
 /// A line that is a comment in the code and, without this mark, a line of the key's text:
 /// the line an [`ONLY_BEGIN`] part took the place of.
 const KEY_LINE: &str = "// amd-key: ";
+// option-only: begin
+/// The lines around a part of the translator's sources made for an option of the player's
+/// ([`super::postfx`]), which [`key_sources`] leaves out on every host: it does nothing while the
+/// option is as it comes, and the programs it changes then have a key of their own.
+const OPTION_BEGIN: &str = "// option-only: begin";
+const OPTION_END: &str = "// option-only: end";
+// option-only: end
+
+/// The files made for AMD hosts alone, which [`key_sources`] leaves out whole on other hosts.
+const AMD_FILES: [&str; 3] = [
+    include_str!("amd.rs"),
+    include_str!("bitcode/opt/shared_values.rs"),
+    include_str!("bitcode/opt/shared_values/check.rs"),
+];
 
 /// The translator's sources as the translation cache's key takes them (`leonida_shader::sources`,
 /// hashed by `leonida-gpu` `shader_cache`) from `all`, every core source as it is on disk.
 ///
-/// On a host where no AMD form is on (every host but an AMD one, unless a form's switch says
-/// `1`), each source without its [`ONLY_BEGIN`] .. [`ONLY_END`] parts and with its
-/// [`KEY_LINE`] lines as the lines they name, and without this file: the text the
+/// On a host where no form is on (every host but an AMD one, or an Intel one under Windows, unless
+/// a form's switch says `1`), each source without its [`ONLY_BEGIN`] .. [`ONLY_END`] parts and with its
+/// [`KEY_LINE`] lines as the lines they name, and without [`AMD_FILES`]: the text the
 /// translator had before the AMD forms, byte for byte. Such a host makes the same programs
 /// as before (every form off), so it keeps the same key, and with it every translation and
 /// pipeline its players have made already. A change outside those parts changes the key as
@@ -323,17 +556,23 @@ pub fn key_sources(all: &'static [&'static str]) -> &'static [&'static str] {
     if keyed_with_forms() {
         WITH_FORMS.get_or_init(|| {
             let mut sources = all.to_vec();
+            // option-only: begin
+            sources.iter_mut().for_each(|source| *source = without_options(source));
+            // option-only: end
             sources.push(String::leak(key_state()));
             sources
         })
     } else {
         PLAIN.get_or_init(|| {
             all.iter()
-                .filter(|&&source| source != include_str!("amd.rs"))
+                .filter(|&&source| !AMD_FILES.contains(&source))
                 .map(|&source| match without_amd(source) {
                     Some(text) => &*String::leak(text),
                     None => source,
                 })
+                // option-only: begin
+                .map(without_options)
+                // option-only: end
                 .collect()
         })
     }
@@ -347,12 +586,40 @@ fn keyed_with_forms() -> bool {
 /// The host and the forms, as the key takes them on an AMD host ([`key_sources`]).
 fn key_state() -> String {
     let mut state = format!("amd host {} rx 6000 {}", u8::from(host_amd()), u8::from(host_rdna2()));
+    if host_intel() {
+        state.push_str(" intel host 1");
+    }
     for form in forms() {
         state.push_str(&format!("; {} {}", form.name(), u8::from(form.on())));
     }
     state
 }
 
+// option-only: begin
+/// `source` without its [`OPTION_BEGIN`] .. [`OPTION_END`] parts ([`key_sources`]).
+fn without_options(source: &'static str) -> &'static str {
+    if !source.contains(OPTION_BEGIN) {
+        return source;
+    }
+    let mut text = String::with_capacity(source.len());
+    let mut inside = false;
+    for line in source.split_inclusive('\n') {
+        let said = line.trim();
+        if said == OPTION_BEGIN {
+            assert!(!inside, "an option's part opened inside another");
+            inside = true;
+        } else if said == OPTION_END {
+            assert!(inside, "an option's part closed that was not open");
+            inside = false;
+        } else if !inside {
+            text.push_str(line);
+        }
+    }
+    assert!(!inside, "an option's part left open");
+    String::leak(text)
+}
+
+// option-only: end
 /// `source` without its AMD parts, its [`KEY_LINE`] lines put back ([`key_sources`]); `None`
 /// when it has neither.
 fn without_amd(source: &str) -> Option<String> {
@@ -400,6 +667,52 @@ mod tests {
     }
 
     #[test]
+    fn rx_9000_cards_by_device_id() {
+        assert!(rx_9000_device(0x7550) && rx_9000_device(0x7590));
+        for id in [0, 0x73DF, 0x73F0, 0x744C, 0x7480, 0x754F, 0x7551, 0x758F, 0x7591, 0x75A0] {
+            assert!(!rx_9000_device(id), "{id:#06x}");
+        }
+    }
+
+    #[test]
+    fn rx_7000_cards_by_device_id() {
+        for id in [0x744C, 0x747E, 0x73F0, 0x7480, 0x7483, 0x7499, 0x749F] {
+            assert!(rdna3_device(id) && !rdna2_device(id) && !rx_9000_device(id), "{id:#06x}");
+        }
+        for id in [0, 0x164E, 0x731F, 0x73BF, 0x73DF, 0x73FF, 0x743F, 0x74A1, 0x7550, 0x7590] {
+            assert!(!rdna3_device(id), "{id:#06x}");
+        }
+    }
+
+    /// The forms of one generation: off on every host but its own, whatever the vendor says.
+    #[test]
+    fn the_forms_of_one_generation_are_off_on_the_others() {
+        assert_eq!(LOCAL_LANE_MASKS.only, Some(Generation::Rdna2));
+        assert_eq!(HELPER_AT_ENTRY.only, Some(Generation::Rdna3));
+        assert!(HELPER_AT_ENTRY.not_wine && !LOCAL_LANE_MASKS.not_wine);
+        assert_eq!(PLACE_VALUES.only, None);
+        if FORMS.iter().any(|f| f.asked().is_some()) {
+            return; // (a form's switch set where the tests run)
+        }
+        for amd in [false, true] {
+            // (no generation told: an older or unknown card)
+            TEST_HOST_AMD.set(Some(amd));
+            assert_eq!(PLACE_VALUES.on(), amd);
+            assert!(!LOCAL_LANE_MASKS.on() && !HELPER_AT_ENTRY.on());
+        }
+        TEST_HOST_AMD.set(None);
+    }
+
+    #[test]
+    fn lane_masks_stay_local_in_two_programs_alone() {
+        for hash in LOCAL_MASK_PROGRAMS {
+            assert!(local_lane_masks(hash, true));
+            assert!(!local_lane_masks(hash, false) && !local_lane_masks(hash ^ 1, true));
+        }
+        assert!(!local_lane_masks(0, true));
+    }
+
+    #[test]
     fn switch_words() {
         for on in ["1", " on ", "TRUE", "yes"] {
             assert_eq!(switch_word(Some(on)), Some(true), "{on:?}");
@@ -421,6 +734,37 @@ mod tests {
             assert!(form_on(Some(true), amd));
             assert!(!form_on(Some(false), amd));
         }
+    }
+
+    /// An Intel card has its own forms and the one it shares, an AMD card none of the first, and another host none.
+    #[test]
+    fn the_intel_forms_are_the_default_on_intel_cards_alone() {
+        let on = |amd: bool, intel: bool| {
+            (TEST_HOST_AMD.set(Some(amd)), TEST_HOST_INTEL.set(Some(intel)));
+            let on: Vec<&str> = forms().iter().filter(|f| f.asked().is_none() && f.on()).map(|f| f.name()).collect();
+            (TEST_HOST_AMD.set(None), TEST_HOST_INTEL.set(None));
+            on
+        };
+        if forms().iter().any(|f| f.asked().is_some()) {
+            return; // (a form's switch set where the tests run)
+        }
+        assert_eq!(on(false, true), ["LEONIDA_NO_LIVE_QUADS", "LEONIDA_LDS_WAVE_FENCE", "LEONIDA_BYTES_APART", "LEONIDA_TABLE_ATOMICS"]);
+        assert_eq!(on(false, false), [""; 0], "an NVIDIA card, or an Intel one under Wine");
+        let amd = on(true, false);
+        assert!(amd.contains(&"LEONIDA_NO_LIVE_QUADS") && amd.contains(&"LEONIDA_HEAP_KINDS"), "{amd:?}");
+        assert!(!amd.contains(&"LEONIDA_LDS_WAVE_FENCE") && !amd.contains(&"LEONIDA_BYTES_APART"), "{amd:?}");
+    }
+
+    /// The key of an Intel host's translations is its own, and another host's says nothing of it.
+    #[test]
+    fn an_intel_host_has_a_key_of_its_own() {
+        TEST_HOST_INTEL.set(Some(true));
+        let (keyed, intel) = (keyed_with_forms(), key_state());
+        TEST_HOST_INTEL.set(Some(false));
+        let other = key_state();
+        TEST_HOST_INTEL.set(None);
+        assert!(keyed && intel.contains("intel host 1"), "{intel}");
+        assert!(!other.contains("intel"), "{other}");
     }
 
     /// A form beside RX 6000 cards is off there by default, on other AMD cards, and its
@@ -447,6 +791,16 @@ mod tests {
     }
 
     #[test]
+    fn the_split_joins_are_the_default_on_amd_cards_under_windows_alone() {
+        for rdna2 in [false, true] {
+            assert!(SPLIT_JOINS.default_on(true, rdna2, false));
+            assert!(!SPLIT_JOINS.default_on(true, rdna2, true), "Wine or Proton");
+            assert!(!SPLIT_JOINS.default_on(false, rdna2, false), "an NVIDIA or Intel card");
+            assert!(HEAP_KINDS.default_on(true, rdna2, true), "the other forms as before");
+        }
+    }
+
+    #[test]
     fn only_one_programs_variable_indices_are_marked_and_on_rx_6000_cards_only() {
         static FORM: AmdForm = AmdForm::new("LEONIDA_TEST_JOINED_INDEX_UNSET");
         TEST_HOST_AMD.set(Some(true));
@@ -468,8 +822,8 @@ mod tests {
         assert_eq!(without_amd("a\nb\n"), None);
     }
 
-    /// On a host where no form is on, the key's sources have no AMD part, no mark and not
-    /// this file; the others are the files as they are.
+    /// On a host where no form is on, the key's sources have no AMD part, no mark and none of
+    /// [`AMD_FILES`]; the others are the files as they are.
     #[test]
     fn the_key_of_a_host_without_forms_has_no_amd_part() {
         if keyed_with_forms() {
@@ -477,7 +831,7 @@ mod tests {
         }
         let all = crate::all_sources();
         let key = crate::sources();
-        assert_eq!(key.len(), all.len() - 1);
+        assert_eq!(key.len(), all.len() - AMD_FILES.len());
         for text in key {
             for mark in [ONLY_BEGIN, ONLY_END, KEY_LINE, "amd::", "include_str!(\"emit/amd.rs\")"] {
                 assert!(!text.contains(mark), "{mark} in the key's sources");
@@ -485,13 +839,33 @@ mod tests {
         }
         let marked = all.iter().filter(|s| without_amd(s).is_some()).count();
         assert!(marked >= 4, "lib.rs, emit/mod.rs, lower.rs and shader.rs have AMD parts");
-        for (&source, &text) in all.iter().filter(|&&s| s != include_str!("amd.rs")).zip(key) {
+        for (&source, &text) in all.iter().filter(|&s| !AMD_FILES.contains(s)).zip(key) {
+            // option-only: begin
+            assert!(![OPTION_BEGIN, OPTION_END, "postfx::"].iter().any(|mark| text.contains(mark)));
+            if source.contains(OPTION_BEGIN) {
+                continue;
+            }
+            // option-only: end
             if without_amd(source).is_none() {
                 assert!(std::ptr::eq(source, text));
             }
         }
     }
 
+    // option-only: begin
+    /// An option's part goes from every host's key, and the rest stays as it is, line endings included.
+    #[test]
+    fn an_options_part_is_left_out_of_every_key() {
+        let source = "a\r\n    // option-only: begin\r\n    b\n    // option-only: end\n  c\r\n// amd-only: begin\nd\n// amd-only: end\n";
+        assert_eq!(without_options(source), "a\r\n  c\r\n// amd-only: begin\nd\n// amd-only: end\n");
+        assert_eq!(without_options("a\nb\n"), "a\nb\n");
+        for &source in crate::all_sources() {
+            let text = without_options(source);
+            assert!(!text.contains("super::postfx") && !text.lines().any(|line| line.trim() == OPTION_BEGIN));
+        }
+    }
+
+    // option-only: end
     #[test]
     fn the_test_override_answers_for_the_host() {
         let was = host_amd();

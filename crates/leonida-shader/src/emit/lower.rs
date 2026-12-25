@@ -74,6 +74,9 @@ pub(crate) struct Lowered {
     /// (constant row, the value added to it if any; see `bitcode::Module::cbuffer_rows`).
     #[cfg(test)]
     pub(super) user_rows: Vec<(i64, Option<V>)>,
+    /// For tests: the same of the lists read through the root.
+    #[cfg(test)]
+    pub(super) list_rows: Vec<(i64, Option<V>)>,
     /// For tests: the float instructions of the lowered IR, before clean-up, by kind
     /// (`bitcode::Module::float_census`).
     #[cfg(test)]
@@ -881,6 +884,10 @@ struct Lower<'a> {
     quad_whole: Option<Option<Vec<bool>>>,
     /// A pixel lane's position in its quad, once asked ([`Self::quad_position`]).
     quad_pos: Option<V>,
+    // amd-only: begin
+    /// Whether this lane is a helper, asked once at the entry ([`with_helper_at_entry`]).
+    helper_at_entry: Option<V>,
+    // amd-only: end
     /// [`all_lane_blocks`], made at a compute program's first sample with derivatives
     /// ([`Self::quad_lanes`]).
     quad_every: Option<Option<Vec<bool>>>,
@@ -902,6 +909,8 @@ struct Lower<'a> {
     submerged_pixel_uv: Option<(Value, Value)>,
     /// `by_hash::DECAL_FINITE_MATH`: 0 off, 1 guard `rsq`/`sqrt`.
     decal_finite_math: u8,
+    /// Whether the program tests the class of a float (`v_cmp_class_f32` and the like).
+    has_class_test: bool,
     /// `by_hash::DECAL_GUARDED_RECIPROCALS`: the machine offsets of the `v_rcp_f32` guarded.
     decal_guarded_reciprocals: &'static [usize],
     /// `by_hash::RAY_CHECKED_TAPS`: the radiance reads that keep a texel only where a ray wrote it.
@@ -909,7 +918,7 @@ struct Lower<'a> {
     /// The constants read through root constant buffers ([`select_root_constants`]), and of each
     /// register read so far, its handle and its constants' first row there.
     root_constants: std::collections::BTreeMap<(u8, u16), super::RootConstants>,
-    root_rows: HashMap<u8, (V, V)>,
+    root_rows: HashMap<u8, (V, Option<V>)>,
     ray_queries: HashMap<u32, rayquery::OpenQuery>,
     /// The ordinal of a site of the program, where its walks are substituted
     /// ([`super::sites::first_synthetic`]).
@@ -1109,7 +1118,7 @@ pub(super) fn max_min_in(s: &mut Shader, c: usize, max: bool, a: V, b: V) -> V {
         &[a, b],
     );
     // NVIDIA native FMax/FMin (ported from longroad 630bdb4 / VIctory-RTX 7ef45ba4).
-    if host_float_bits() & 1 != 0 {
+    if host_float_bits() & 1 != 0 || super::passes::full_fast_math() {
         return r;
     }
     // amd-only: begin
@@ -1178,8 +1187,7 @@ fn never_zero_bits(m: &super::bitcode::Module, x: V) -> bool {
 /// console takes s and t in [1, 2] (`v_cubesc`/`v_cubetc` over `|v_cubema|`, plus 1.5) and the
 /// face id (`v_cubeid`), which the host's cube sampling turns back into the same texel. The
 /// face coordinates become `u = 2s - 3` and `v = 2t - 3` in -1..1 and the major coordinate ±1.
-// shortcut: the view is taken as a cube, not a cube array (whose face
-// operand adds 8 × the slice).
+/// A cube array's face operand is parted first ([`cube_face_and_slice_in`]).
 pub(super) fn cube_direction_in(s: &mut Shader, c: usize, fs: V, ft: V, face: V) -> [V; 3] {
     let k = |s: &mut Shader, v: f32| s.m.f32(v.to_bits());
     let (two, three) = (k(s, 2.0), k(s, 3.0));
@@ -1198,6 +1206,25 @@ pub(super) fn cube_direction_in(s: &mut Shader, c: usize, fs: V, ft: V, face: V)
         [nu, u, v, nv, one, mone],
     ];
     by_cube_face(s, c, f, table)
+}
+
+/// The console's face operand of a cube array, emitted in block `c` of `s`: the face plus 8 times
+/// the slice, a whole number. The face alone and the slice, as the host's sampler takes it (the
+/// fourth coordinate), both as floats.
+/// Adapted from a GPL-3.0-or-later port (docs/credits.md).
+pub(super) fn cube_face_and_slice_in(s: &mut Shader, c: usize, face: V) -> (V, V) {
+    let whole = s.m.cast(c, Cast::FpToUi, face, s.t.i32);
+    let (three, seven) = (s.m.i32(3), s.m.i32(7));
+    let slice = s.m.bin(c, Bin::LShr, whole, three);
+    let face = s.m.bin(c, Bin::And, whole, seven);
+    (s.m.cast(c, Cast::UiToFp, face, s.t.f32), s.m.cast(c, Cast::UiToFp, slice, s.t.f32))
+}
+
+/// The DXIL shape of an image access `name` of the console's 2D array dimension: a 2D array
+/// (7), or a cube array (9) where the program being emitted samples one
+/// (`by_hash::CUBE_ARRAYS`). The console has one dimension for both.
+fn array_kind(name: &str) -> u8 {
+    if name.starts_with("image_sample") && super::by_hash::current_lowering().cube_arrays { 9 } else { 7 }
 }
 
 /// The change of the direction [`cube_direction_in`] gives for changes `ds` and `dt` of the
@@ -1928,6 +1955,16 @@ thread_local! {
 thread_local! {
     /// See [`with_kills_going_on`].
     static KILLS_GO_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_helper_at_entry`].
+    static HELPER_AT_ENTRY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with a pixel program whose lanes all go on past its kills ([`with_kills_going_on`])
+/// asking whether a lane is a helper once, at its entry, instead of at each first-lane read
+/// ([`Lower::helper_reads_own`]; [`super::amd::HELPER_AT_ENTRY`]): after the entry's own kill
+/// where it has one, and every later one is at the export, so the answer stands.
+pub(super) fn with_helper_at_entry<R>(f: impl FnOnce() -> R) -> R {
+    crate::ir::scoped(&HELPER_AT_ENTRY, true, f)
 }
 
 /// Runs `f` with every lane of a pixel program going on past its kills
@@ -2741,6 +2778,45 @@ mod heap_kind_tests {
 
 /// `dx.op.barrier`'s mode for a fence of device memory (UAVs, global), no wait for the group.
 const DEVICE_FENCE_MODE: u32 = 2;
+/// That for a fence of the group's memory, no wait for the group ([`super::amd::LDS_WAVE_FENCE`]).
+const GROUP_FENCE_MODE: u32 = 8;
+
+impl Lower<'_> {
+    /// `v_perm_b32` of `a` and `b` by the selector `sel`, each byte taken as a field of its own
+    /// ([`super::amd::BYTES_APART`]); `None` where they all move by one distance, or one is a sign:
+    /// no byte swap is seen in those.
+    fn bytes_apart(&mut self, a: V, b: V, sel: u32) -> Option<V> {
+        let picks: Vec<(u32, u32)> = (0..4).map(|at| (at, sel >> (8 * at) & 0xff)).collect();
+        // (The source and the way moved, in bytes.)
+        let moved = |&(at, pick): &(u32, u32)| (pick < 8).then_some((pick / 4, at as i32 - (pick % 4) as i32));
+        let mut moves: Vec<(u32, i32)> = picks.iter().filter_map(moved).collect();
+        moves.dedup();
+        if moves.len() < 2 || picks.iter().any(|&(_, pick)| (8..12).contains(&pick)) {
+            return None;
+        }
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let eight = self.s.m.i32(8);
+        // 12 is a byte of zeros, any higher one of ones.
+        let ones = picks.iter().filter(|p| p.1 > 12).fold(0, |ones, &(at, _)| ones | 0xff_u32 << (8 * at));
+        let mut sum = (ones != 0).then(|| self.s.m.i32(ones));
+        for (at, pick) in picks.into_iter().filter(|p| p.1 < 8) {
+            let from = if pick >= 4 { a } else { b };
+            let offset = self.s.m.i32(8 * (pick % 4));
+            // Ubfe(width, offset, value)
+            let mut byte = self.s.op(c, "tertiary.i32", Attr::ReadNone, i32t, 52, &[eight, offset, from]);
+            if at > 0 {
+                let up = self.s.m.i32(8 * at);
+                byte = self.s.m.bin(c, Bin::Shl, byte, up);
+            }
+            sum = Some(match sum {
+                Some(sum) => self.s.m.bin(c, Bin::Or, sum, byte),
+                None => byte,
+            });
+        }
+        sum
+    }
+}
 
 /// Whether the instruction `name` gets a device memory fence before it
 /// ([`super::amd::BVH_FENCES`], `on`): a buffer or global atomic of the structure builder
@@ -3046,7 +3122,7 @@ fn select_root_constants(
 ) -> std::collections::BTreeMap<(u8, u16), super::RootConstants> {
     use std::collections::BTreeMap;
     let mut out = BTreeMap::new();
-    if x.native.stage != HwStage::Cs || !super::root_tables() {
+    if x.native.stage != HwStage::Cs || !super::shader::program_root_tables() {
         return out;
     }
     #[derive(Default)]
@@ -3054,6 +3130,7 @@ fn select_root_constants(
         load_sites: u32,
         dword_count: u32,
         max_bytes: u32,
+        rows: u32,
     }
 
     let mut disqualified: std::collections::BTreeSet<(u8, u16)> = std::collections::BTreeSet::new();
@@ -3117,6 +3194,7 @@ fn select_root_constants(
                     c.load_sites += 1;
                     c.dword_count += count;
                     c.max_bytes = c.max_bytes.max(end);
+                    c.rows += (end - 1) / 16 - base / 16 + 1;
                 }
                 _ => {}
             }
@@ -3156,8 +3234,11 @@ fn select_root_constants(
     let lists = tables.len().min(super::shader::TABLE_LISTS_MOST) as u32;
     let taken = (user + 4).next_multiple_of(4) + 2 * (views + lists) + 14;
     let room = (64u32.saturating_sub(taken) / 2) as usize;
-    for (reg, ((table, entry), cand)) in ranked.into_iter().take(room.min(super::shader::ROOT_CONSTANTS_MOST)).enumerate() {
-        out.insert((table, entry), super::RootConstants { table, entry, reg: reg as u8, end: cand.max_bytes });
+    ranked.truncate(room.min(super::shader::ROOT_CONSTANTS_MOST));
+    let rows: u32 = ranked.iter().map(|(_, cand)| cand.rows).sum();
+    let named = rows >= super::shader::NAMED_ROWS_LEAST && super::shader::named_constants();
+    for (reg, ((table, entry), cand)) in ranked.into_iter().enumerate() {
+        out.insert((table, entry), super::RootConstants { table, entry, reg: reg as u8, end: cand.max_bytes, named });
     }
     out
 }
@@ -3928,7 +4009,7 @@ pub fn host_nvidia() -> bool {
 /// Whether a program of `stage` adds the host's zero to its user-data rows: on NVIDIA, in the
 /// stages of a graphics pipeline (`super::shader::USER_ZERO`); compute programs and other
 /// GPUs read their rows as before.
-fn user_zero_wanted(stage: HwStage) -> bool {
+pub(super) fn user_zero_wanted(stage: HwStage) -> bool {
     #[cfg(test)]
     if let Some(wanted) = TEST_USER_ZERO.get() {
         return wanted;
@@ -3952,7 +4033,7 @@ pub fn set_host_max_wave(lanes: u32) {
 }
 
 /// The host GPU's widest wave ([`set_host_max_wave`]).
-pub(crate) fn host_max_wave() -> u32 {
+pub fn host_max_wave() -> u32 {
     #[cfg(test)]
     if let Some(lanes) = TEST_HOST_WAVE.get() {
         return lanes;
@@ -4754,10 +4835,11 @@ impl<'a> Lower<'a> {
                 && !LOCAL_WAVES.get()
                 && let Some(every) = every
                 && let Some(blocks) = scan_blocks(p, x.st, &every, exchange.is_none())
-                && s.lds_dwords.saturating_add(group.next_multiple_of(width)) <= host_lds_dwords()
+                && let dwords = if super::passes::wave_scans() { 0 } else { group.next_multiple_of(width) }
+                && s.lds_dwords.saturating_add(dwords) <= host_lds_dwords()
             {
                 scan = Some((s.lds_dwords, width, blocks));
-                s.lds_dwords += group.next_multiple_of(width);
+                s.lds_dwords += dwords;
             }
             if sized {
                 s.wave_size = Some(wave);
@@ -4840,6 +4922,7 @@ impl<'a> Lower<'a> {
             Some((_, false, all)) if !LOCAL_WAVES.get() && MADE.get() => super::made::find(p, x.st, all),
             _ => Default::default(),
         };
+        super::float_counts::begin();
         Lower {
             s,
             x,
@@ -4958,6 +5041,9 @@ impl<'a> Lower<'a> {
             // amd-only: end
             quad_whole: None,
             quad_pos: None,
+            // amd-only: begin
+            helper_at_entry: None,
+            // amd-only: end
             quad_every: None,
             left: &fixed.left,
             inner: vec![None; p.blocks.len()],
@@ -4988,6 +5074,9 @@ impl<'a> Lower<'a> {
             submerged_volume_columns: super::by_hash::current_lowering().submerged_volume_columns,
             submerged_pixel_uv: None,
             decal_finite_math: super::by_hash::current_lowering().decal_finite_math,
+            has_class_test: p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+                matches!(i.name(), "v_cmp_class_f32" | "v_cmp_class_f16" | "v_cmpx_class_f32" | "v_cmpx_class_f16")
+            }),
             decal_guarded_reciprocals: super::by_hash::current_lowering().decal_guarded_reciprocals,
             ray_checked: super::by_hash::current_lowering().ray_checked,
             root_constants: select_root_constants(x, &fixed.descriptors, &fixed.scalar),
@@ -5283,6 +5372,13 @@ impl<'a> Lower<'a> {
         {
             return Err("a wave reduction in a mesh shader");
         }
+        let scans = self.scans(self.cur_ir) && op != Op::AddH && (prefix.is_none() || matches!(op, Op::AddU | Op::AddF));
+        if scans && super::passes::wave_scans() {
+            // Behind a loop each lane left on its own: the lanes of a wave go on together once every
+            // thread of the group has come here.
+            self.close_span();
+            self.group_sync(self.cur);
+        }
         let c = self.cur;
         let &m = self
             .x
@@ -5301,7 +5397,7 @@ impl<'a> Lower<'a> {
                 None => self.half_sum(x),
             };
         }
-        if self.scans(self.cur_ir) && (prefix.is_none() || matches!(op, Op::AddU | Op::AddF)) {
+        if scans && !super::passes::wave_scans() {
             return Ok(self.lds_reduction(op, x, prefix, ident));
         }
         let float = matches!(op, Op::AddF | Op::MinF | Op::MaxF);
@@ -5880,6 +5976,8 @@ impl<'a> Lower<'a> {
         #[cfg(test)]
         let user_rows = self.user_data.map_or_else(Vec::new, |h| self.s.m.cbuffer_rows(h));
         #[cfg(test)]
+        let list_rows = self.s.table_lists.iter().flat_map(|&(_, h)| self.s.m.cbuffer_rows(h)).collect();
+        #[cfg(test)]
         let float_census = self.s.m.float_census();
         #[cfg(test)]
         let umax_calls = self.s.m.dx_calls("binary.i32", 39);
@@ -5894,6 +5992,8 @@ impl<'a> Lower<'a> {
             typed_buffer_accesses,
             #[cfg(test)]
             user_rows,
+            #[cfg(test)]
+            list_rows,
             #[cfg(test)]
             float_census,
             #[cfg(test)]
@@ -6375,22 +6475,7 @@ impl<'a> Lower<'a> {
         };
         let entry = self.s.entry;
         let row = self.s.m.i32(index / 4);
-        // The row plus a dword the host sets to 0 (`USER_ZERO`, which says why).
-        let row = if self.user_zero_loading || !user_zero_wanted(self.x.native.stage) {
-            row
-        } else {
-            let zero = match self.user_zero {
-                Some(z) => z,
-                None => {
-                    self.user_zero_loading = true;
-                    let z = self.host_word(RootType::Other(super::shader::USER_ZERO), 0, 0);
-                    self.user_zero_loading = false;
-                    self.user_zero = Some(z);
-                    z
-                }
-            };
-            self.s.m.bin(entry, Bin::Add, row, zero)
-        };
+        let row = self.unknown_row(entry, row);
         let r = self.s.op(
             entry,
             "cbufferLoadLegacy.i32",
@@ -6400,6 +6485,27 @@ impl<'a> Lower<'a> {
             &[h, row],
         );
         self.s.m.extract(entry, r, index % 4)
+    }
+
+    /// A row of a constant buffer in the root, `row`, plus a dword the host sets to 0 in the stages
+    /// of a draw on NVIDIA (`super::shader::USER_ZERO`, which says why), added in block `at`; `row`
+    /// itself elsewhere, and for the read of that dword.
+    // Adapted: see docs/credits.md.
+    fn unknown_row(&mut self, at: usize, row: V) -> V {
+        if self.user_zero_loading || !user_zero_wanted(self.x.native.stage) {
+            return row;
+        }
+        let zero = match self.user_zero {
+            Some(z) => z,
+            None => {
+                self.user_zero_loading = true;
+                let z = self.host_word(RootType::Other(super::shader::USER_ZERO), 0, 0);
+                self.user_zero_loading = false;
+                self.user_zero = Some(z);
+                z
+            }
+        };
+        self.s.m.bin(at, Bin::Add, row, zero)
     }
 
     /// Whether some instruction computes with `v` (scalar or vector
@@ -7307,6 +7413,10 @@ impl<'a> Lower<'a> {
             return self.s.op(self.cur, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[f]);
         }
         // amd-only: end
+        // (the card's conversion: a last bit of the half)
+        if super::passes::full_fast_math() {
+            return self.s.op(self.cur, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[f]);
+        }
         let x = self.as_int(f);
         f16_bits_in(&mut self.s, self.cur, x, rtz)
     }
@@ -7362,6 +7472,9 @@ impl<'a> Lower<'a> {
     /// is the smallest number among them).
     fn med3(&mut self, a: V, b: V, third: V) -> V {
         let c = self.cur;
+        if super::passes::full_fast_math() {
+            return self.med3_of_numbers(a, b, third);
+        }
         // Native clamp for med3(x, lo_const, hi_const) (ported from longroad 630bdb4 / Darner).
         if host_float_bits() & 4 != 0 {
             let k = [a, b, third].map(|x| self.s.m.float_k(x));
@@ -7393,6 +7506,30 @@ impl<'a> Lower<'a> {
         self.s.m.select(c, nan, least, median)
     }
 
+    /// [`Self::med3`] of three numbers (`LEONIDA_FAST_MATH=full`): a clamp where two are
+    /// constants, a saturation where those are 0 and 1.
+    fn med3_of_numbers(&mut self, a: V, b: V, third: V) -> V {
+        let k = [a, b, third].map(|x| self.s.m.float_k(x).filter(|k| k.is_finite()));
+        let clamped = match k {
+            [Some(x), Some(y), _] => Some((third, (a, x), (b, y))),
+            [Some(x), _, Some(y)] => Some((b, (a, x), (third, y))),
+            [_, Some(x), Some(y)] => Some((a, (b, x), (third, y))),
+            _ => None,
+        };
+        if let Some((v, one, other)) = clamped {
+            let (lo, hi) = if one.1 <= other.1 { (one, other) } else { (other, one) };
+            if lo.1 == 0.0 && hi.1 == 1.0 {
+                return self.unary(7, v);
+            }
+            let raised = self.binary(35, v, lo.0);
+            return self.binary(36, raised, hi.0);
+        }
+        let lo = self.binary(36, a, b);
+        let hi = self.binary(35, a, b);
+        let t = self.binary(36, hi, third);
+        self.binary(35, lo, t)
+    }
+
     /// `a - floor(a)`, which on the hardware never reaches 1.0: where it
     /// would round to it (a tiny negative `a`), the result is `below_one`,
     /// the largest value under 1.0 in the operation's width. Hosts differ
@@ -7422,6 +7559,12 @@ impl<'a> Lower<'a> {
         let zero = self.s.m.f32(0);
         let whole = self.unary(26, x);
         let part = self.s.m.bin(c, Bin::Sub, x, whole);
+        if super::passes::full_fast_math() {
+            // (neither the sign of a zero nor the exact +0 of a half turn)
+            let k = self.s.m.f32(TWO_PI.to_bits());
+            let angle = self.s.m.bin(c, Bin::Mul, part, k);
+            return self.unary(if cosine { 12 } else { 13 }, angle);
+        }
         let is_zero = self.s.m.cmp(c, pred::OEQ, x, zero);
         let part = self.s.m.select(c, is_zero, x, part);
         let k = self.s.m.f32(TWO_PI.to_bits());
@@ -7461,13 +7604,51 @@ impl<'a> Lower<'a> {
         if self.same_fsrc(inst, 0, 1) {
             return self.s.m.bin(c, Bin::Mul, a, a);
         }
-        if super::passes::flm3_enabled() {
-            return self.legacy_mul_of_finite(a, b, guard);
+        super::float_counts::legacy_product();
+        match super::passes::fast_math() {
+            super::passes::FastMath::Exact => legacy_product_in(&mut self.s, c, a, b),
+            super::passes::FastMath::Flm3 => self.legacy_mul_of_finite(a, b, guard),
+            super::passes::FastMath::Full => self.legacy_mul_of_host(a, b),
         }
-        legacy_product_in(&mut self.s, c, a, b)
     }
 
-    /// [`Self::legacy_mul`] with `LEONIDA_FLM3` ([`super::passes::flm3_enabled`]), for a lane
+    /// [`Self::legacy_mul`] with `LEONIDA_FAST_MATH=full`: the host's product where neither factor
+    /// comes right from an operation that makes an infinity
+    /// (`bitcode::Module::may_be_non_finite`); of one that does and one that does not, the zero
+    /// test asks the second alone. A program with a float class test keeps the exact form, noted
+    /// for the clean-up, which takes the host's product where no such test reads it
+    /// (`bitcode::Module::relax_class_products`).
+    fn legacy_mul_of_host(&mut self, a: V, b: V) -> V {
+        let c = self.cur;
+        // (what the factors' own instructions prove holds in every program)
+        if plain_product(&self.s.m, a, b) {
+            return self.s.m.bin(c, Bin::Mul, a, b);
+        }
+        let made = |x: V| self.s.m.may_be_non_finite(x, 3);
+        let (made_a, made_b) = (made(a), made(b));
+        if !self.has_class_test {
+            if !made_a && !made_b {
+                return self.s.m.bin(c, Bin::Mul, a, b);
+            }
+            if made_a != made_b {
+                let number = if made_a { b } else { a };
+                let product = self.s.m.bin(c, Bin::Mul, a, b);
+                if self.s.m.float_k(number).is_some_and(|k| k.is_finite() && k != 0.0) {
+                    return product;
+                }
+                let zero = self.s.m.f32(0);
+                let z = self.s.m.cmp(c, pred::OEQ, number, zero);
+                return self.s.m.select(c, z, zero, product);
+            }
+        }
+        let product = legacy_product_in(&mut self.s, c, a, b);
+        if !made_a && !made_b {
+            self.s.m.note_class_product(product);
+        }
+        product
+    }
+
+    /// [`Self::legacy_mul`] with `LEONIDA_FAST_MATH=flm3` ([`super::passes::flm3_enabled`]), for a lane
     /// that runs under `guard`: the zero test is left out where no infinity or NaN is seen to
     /// reach it, and asked of one factor where the other is seen finite. Not exact: inputs,
     /// constants, textures and buffers are supposed finite, and a zero product may be -0. What
@@ -8966,6 +9147,19 @@ impl<'a> Lower<'a> {
             return first;
         }
         let c = self.cur;
+        // amd-only: begin
+        if KILLS_GO_ON.get() && HELPER_AT_ENTRY.get() {
+            let helper = match self.helper_at_entry {
+                Some(asked) => asked,
+                None => {
+                    let entry = self.s.entry;
+                    let asked = self.s.op(entry, "isHelperLane.i1", Attr::ReadOnly, self.s.t.i1, 221, &[]);
+                    *self.helper_at_entry.insert(asked)
+                }
+            };
+            return self.s.m.select(c, helper, own, first);
+        }
+        // amd-only: end
         let helper = self.s.op(c, "isHelperLane.i1", Attr::ReadOnly, self.s.t.i1, 221, &[]);
         self.s.m.select(c, helper, own, first)
     }
@@ -10053,6 +10247,20 @@ impl<'a> Lower<'a> {
             self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
         }
         // amd-only: begin
+        // (Where the halves of a wave meet before each access, the fence is in the meeting.)
+        if !self.split_lds
+            && self.x.native.stage == HwStage::Cs
+            && self.s.threads.is_some()
+            && self.s.lds_dwords > 0
+            && matches!(inst.fields, Fields::Ds { .. })
+            && !(name.starts_with("ds_swizzle") || name.contains("permute"))
+            && super::amd::LDS_WAVE_FENCE.on()
+        {
+            self.close_span();
+            let mode = self.s.m.i32(GROUP_FENCE_MODE);
+            let void = self.s.t.void;
+            self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        }
         if fence_before_atomic(name, crate::spill::is_spilled(self.x.native), super::amd::BVH_FENCES.on()) {
             // the structure builder's writes before its atomic, seen by every group first
             let mode = self.s.m.i32(DEVICE_FENCE_MODE);
@@ -10939,7 +11147,11 @@ impl<'a> Lower<'a> {
                     Some(&r) => r,
                     None => {
                         let row = self.s.m.i32(byte >> 4);
-                        let row = if byte >> 4 == 0 { first } else { self.s.m.bin(c, Bin::Add, row, first) };
+                        let row = match first {
+                            None => row,
+                            Some(first) if byte >> 4 == 0 => first,
+                            Some(first) => self.s.m.bin(c, Bin::Add, row, first),
+                        };
                         let r = self.s.op(c, "cbufferLoadLegacy.i32", Attr::ReadOnly, self.s.t.cbuf_ret, 59, &[h, row]);
                         rows.insert(byte >> 4, r);
                         r
@@ -11215,7 +11427,7 @@ impl<'a> Lower<'a> {
                         1 => 2,
                         2 => 4,
                         4 => 6,
-                        5 => 7,
+                        5 => array_kind(un).into(),
                         _ => return Err("an image dimension (cube or MSAA)"),
                     };
                     ((kind | u, 0x409), Some(kind))
@@ -12058,6 +12270,12 @@ impl<'a> Lower<'a> {
             && !LANE_PAIRS.get()
             && !LOCAL_WAVES.get()
             && whole.is_some();
+        // amd-only: begin
+        // (on an AMD host each lane's own from the start, `super::amd::SPLIT_JOINS`)
+        if super::amd::SPLIT_JOINS.on() {
+            return Ok(true);
+        }
+        // amd-only: end
         if !widenable || SPLIT_JOINS.get() {
             return Ok(true);
         }
@@ -12135,7 +12353,7 @@ impl<'a> Lower<'a> {
         if props != (11, 0) {
             self.note_slot(src);
             // (a texture's slot has no shift; typed, raw and structured buffers: shapes 10 to 12)
-            if matches!(props.0 & 0xFF, 10..=12) && super::shader::packed_shifts() && self.through_tables(src, false) {
+            if matches!(props.0 & 0xFF, 10..=12) && super::shader::program_packed_shifts() && self.through_tables(src, false) {
                 return self.without_shift(index);
             }
             return index;
@@ -12217,7 +12435,7 @@ impl<'a> Lower<'a> {
         let flag = self.s.m.bin(c, Bin::LShr, entry, top);
         let in_heap = self.s.m.cmp(c, pred::NE, flag, zero);
         let heap_view = self.s.m.i32(super::shader::heap_view_slot());
-        let named = if buffer && super::shader::packed_shifts() { self.without_shift(entry) } else { entry };
+        let named = if buffer && super::shader::program_packed_shifts() { self.without_shift(entry) } else { entry };
         let slot = self.s.m.select(c, in_heap, heap_view, named);
         // (The shift drops the flag: offsets are below 2^32 bytes.) With `CBV_RAW_GROUPS`, the
         // host's bound on the units stated in the code ([`super::shader::IN_HEAP_UNITS`]: every
@@ -12662,7 +12880,7 @@ impl<'a> Lower<'a> {
         if !self.through_tables(src, false) {
             return self.shift_at(index);
         }
-        let shift = if !super::shader::packed_shifts() {
+        let shift = if !super::shader::program_packed_shifts() {
             self.shift_at(index)
         } else if self.through_tables(src, true) {
             let c = self.cur;
@@ -12682,9 +12900,15 @@ impl<'a> Lower<'a> {
     }
 
     /// The handle of the constants `of`, and the row they begin at there
-    /// ([`super::shader::USER_CONSTANT_ROWS`]), made in the entry block.
-    fn root_rows(&mut self, of: super::RootConstants) -> (V, V) {
+    /// ([`super::shader::USER_CONSTANT_ROWS`]), made in the entry block; no row where it is the
+    /// first ([`super::RootConstants::named`]).
+    fn root_rows(&mut self, of: super::RootConstants) -> (V, Option<V>) {
         if let Some(&found) = self.root_rows.get(&of.reg) {
+            return found;
+        }
+        if of.named {
+            let found = (self.s.root_constants_handle(of), None);
+            self.root_rows.insert(of.reg, found);
             return found;
         }
         let rows = self.host_word(RootType::Other(super::shader::USER_CONSTANT_ROWS), 0, 0);
@@ -12693,8 +12917,8 @@ impl<'a> Lower<'a> {
         let (at, keep) = (self.s.m.i32(4 * u32::from(of.reg)), self.s.m.i32(15));
         let first = self.s.m.bin(entry, Bin::LShr, rows, at);
         let first = self.s.m.bin(entry, Bin::And, first, keep);
-        self.root_rows.insert(of.reg, (h, first));
-        (h, first)
+        self.root_rows.insert(of.reg, (h, Some(first)));
+        (h, Some(first))
     }
 
     /// A table list's word without the shift it may hold ([`super::shader::PACKED_SHIFT_BITS`]).
@@ -12862,20 +13086,21 @@ impl<'a> Lower<'a> {
             Some(root @ (RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap)) => root,
             _ => return Err("a descriptor outside the heaps"),
         };
-        // A table's entry at a place fixed in a compute program's code: its word, through a root
-        // constant buffer.
+        // A table's entry at a place fixed in the code of a program that reads its lists so
+        // ([`super::shader::root_lists`]): its word, through a root constant buffer.
         if root == RootType::Table
             && !sampler
-            && self.x.native.stage == HwStage::Cs
             && a.dynamic.is_none()
-            && super::root_tables()
+            && super::shader::root_lists(self.x.native.stage)
             && let Some(at) = a.offset.checked_add(4 * u32::from(first)).filter(|at| at.is_multiple_of(32))
             && at / 32 < super::shader::TABLE_LIST_WORDS
             && let slot = self.x.native.layout[a.param].slot
-            && (self.s.table_lists.len() < super::shader::TABLE_LISTS_MOST || self.s.table_lists.iter().any(|t| t.0 == slot))
+            && (self.s.table_lists.len() < super::shader::table_lists_most(self.x.native.stage)
+                || self.s.table_lists.iter().any(|t| t.0 == slot))
         {
             let h = self.s.table_list_handle(slot);
             let row = self.s.m.i32(at / 32 >> 2);
+            let row = self.unknown_row(self.cur, row);
             let r = self.s.op(self.cur, "cbufferLoadLegacy.i32", Attr::ReadOnly, self.s.t.cbuf_ret, 59, &[h, row]);
             return Ok(self.s.m.extract(self.cur, r, at / 32 & 3));
         }
@@ -15418,6 +15643,14 @@ impl<'a> Lower<'a> {
                         }
                     }
                 };
+                // amd-only: begin
+                if let Ok(x) = sel
+                    && super::amd::BYTES_APART.on()
+                    && let Some(v) = self.bytes_apart(a, b, x)
+                {
+                    return Ok(v);
+                }
+                // amd-only: end
                 match sel {
                     Ok(x) => self.perm_constant(a, b, x),
                     Err(sv) => self.perm_dynamic(a, b, sv),
@@ -15557,6 +15790,7 @@ impl<'a> Lower<'a> {
                     let x = self.fsrc(inst, 0)?;
                     self.as_int(x)
                 };
+                self.s.m.note_class_input(x);
                 let mask = self.src(inst, 1)?;
                 let k = |l: &mut Self, v: u32| l.s.m.i32(v);
                 let (exp_sh, sign_sh, exp_mask, mant_mask, quiet_bit) = if f16 {
@@ -16181,7 +16415,7 @@ impl<'a> Lower<'a> {
                 (5, 3)
             }
             4 => (6, 2),
-            5 => (7, 3),
+            5 => (array_kind(name).into(), 3),
             _ => return Err("an image dimension (cube loads or MSAA)"),
         };
         // Address VGPRs in order.
@@ -16220,6 +16454,8 @@ impl<'a> Lower<'a> {
                 .used_kind(src)
                 .is_some_and(|u| u.kind == ResourceType::Uav);
         let props = (kind | if uav { 0x1000 } else { 0 }, 0x409);
+        // Sampled by a direction: a cube, or a cube array ([`array_kind`]).
+        let cube = kind == 5 || kind == 9;
         if let Some(op) = name.strip_prefix("image_atomic_") {
             // GLC returns the old value. DXIL implements subtraction by adding
             // the two's complement of the operand at the same width.
@@ -16523,7 +16759,7 @@ impl<'a> Lower<'a> {
             // gradients (x then y) come before the coordinates.
             let spatial = coords - usize::from(kind == 6 || kind == 7);
             // A cube's gradients are the two of its face coordinates.
-            let grads = if kind == 5 { 2 } else { spatial };
+            let grads = if cube { 2 } else { spatial };
             let deriv_regs = if op == 63 {
                 if *a16 {
                     grads.div_ceil(2)
@@ -16543,7 +16779,7 @@ impl<'a> Lower<'a> {
                     l.as_float(x)
                 }
             };
-            if kind == 5 && (*unorm || op == 81) {
+            if cube && (*unorm || op == 81) {
                 return Err("a cube sample with texel coordinates or a level query");
             }
             // The coordinates the host's sampler takes, of the coordinate VGPRs' values `raw`
@@ -16561,9 +16797,18 @@ impl<'a> Lower<'a> {
                     }
                     *slot = to_float(l, x);
                 }
-                if kind == 5 {
-                    let dir = l.cube_direction(cs[0], cs[1], cs[2]);
+                if cube {
+                    let (face, slice) = if kind == 9 {
+                        let (face, slice) = l.cube_face_and_slice(cs[2]);
+                        (face, Some(slice))
+                    } else {
+                        (cs[2], None)
+                    };
+                    let dir = l.cube_direction(cs[0], cs[1], face);
                     cs[..3].copy_from_slice(&dir);
+                    if let Some(slice) = slice {
+                        cs[3] = slice;
+                    }
                 }
                 if *unorm {
                     // Texel coordinates: divided by the size of level 0.
@@ -16613,7 +16858,7 @@ impl<'a> Lower<'a> {
                 }
                 return Ok(());
             }
-            let offsets = if kind == 5 {
+            let offsets = if cube {
                 0
             } else {
                 (coords - usize::from(kind == 6 || kind == 7)).min(3)
@@ -16797,7 +17042,7 @@ impl<'a> Lower<'a> {
                     let [c0, c1, c2] = lanes.map(|raw| make_coords(self, &raw));
                     let scale = bias.map(|b| self.unary(21, b)); // 2^bias (Exp is base 2)
                     let mut g = vec![fu; 6];
-                    for k in 0..if kind == 5 { 3 } else { spatial } {
+                    for k in 0..if cube { 3 } else { spatial } {
                         let mut dx = self.s.m.bin(c, Bin::Sub, c1[k], c0[k]);
                         let mut dy = self.s.m.bin(c, Bin::Sub, c2[k], c0[k]);
                         if let Some(s) = scale {
@@ -16836,7 +17081,7 @@ impl<'a> Lower<'a> {
                         Some(("sampleLevel.f32", 62))
                     }
                 }
-                63 if kind == 5 && cube_grad_sample() => {
+                63 if cube && cube_grad_sample() => {
                     // A cube with explicit gradients, by gradients (`LEONIDA_CUBE_GRAD_SAMPLE`):
                     // the console's are the changes of the face coordinates (a face one unit
                     // wide, `cube_direction`); made changes of the direction in the plane of
@@ -16845,6 +17090,7 @@ impl<'a> Lower<'a> {
                     // bias and the `_cl` clamp.
                     let face = addr_packed(self, coord_base, 2)?;
                     let face = to_float(self, face);
+                    let face = if kind == 9 { self.cube_face_and_slice(face).0 } else { face };
                     let mut g = vec![fu; 6];
                     for axis in 0..2 {
                         let mut d = [fu; 2];
@@ -16860,7 +17106,7 @@ impl<'a> Lower<'a> {
                     args.push(clamp);
                     Some(("sampleGrad.f32", 63))
                 }
-                63 if kind == 5 => {
+                63 if cube => {
                     // A cube with explicit gradients: the host wants them
                     // as changes of the direction, the console gives the
                     // changes of the face coordinates (the face is one
@@ -17263,10 +17509,16 @@ impl<'a> Lower<'a> {
     /// console takes s and t in [1, 2] (`v_cubesc`/`v_cubetc` over
     /// `|v_cubema|`, plus 1.5) and the face id (`v_cubeid`), which the
     /// host's cube sampling turns back into the same texel.
-    // shortcut: the view is taken as a cube, not a cube array (whose face
-    // operand adds 8 × the slice).
+    /// A cube array's operand is the face plus 8 times the slice:
+    /// [`Self::cube_face_and_slice`] parts them first.
     fn cube_direction(&mut self, s: V, t: V, face: V) -> [V; 3] {
         cube_direction_in(&mut self.s, self.cur, s, t, face)
+    }
+
+    /// The face alone and the slice, as floats, of a cube array's face operand
+    /// ([`cube_face_and_slice_in`]).
+    fn cube_face_and_slice(&mut self, face: V) -> (V, V) {
+        cube_face_and_slice_in(&mut self.s, self.cur, face)
     }
 
     /// The change of the direction [`Self::cube_direction`] gives for changes `ds` and `dt` of
@@ -17660,6 +17912,23 @@ impl<'a> Lower<'a> {
                 _ => None,
             };
             let at = self.begin_guarded(guard);
+            // amd-only: begin
+            // The title's typed atomics through a table's views, of 32-bit unsigned integers.
+            if super::by_hash::current_hash() == super::amd::HISTOGRAMS
+                && super::amd::TABLE_ATOMICS.on()
+                && self.table_place(src).is_some()
+            {
+                let two = self.s.m.i32(2);
+                let element = self.s.m.bin(self.cur, Bin::LShr, off, two);
+                let th = self.handle(site, src, false, (10 | 0x1000, 0x105))?;
+                let r = self.buffer_atomic(op, th, [element, iu, iu], &vals);
+                let r = self.end_guarded(at, &[(r, old)])[0];
+                if returns {
+                    self.write(inst, Reg::V(reg), r, None);
+                }
+                return Ok(());
+            }
+            // amd-only: end
             let r = match typed_view {
                 None => self.buffer_atomic(op, h, coords, &vals),
                 Some((typed, signed, element)) => {
@@ -20201,6 +20470,41 @@ pub(super) mod int_image_load_tests {
         assert_eq!(dxil, emit_image_load_cs_with(image_load_2d(5, 1, 16, 1), &[vop1(0x006, 0, 256 + 5)]));
     }
 
+    #[test]
+    fn the_quad_mask_of_a_pipeline_without_a_pixel_stage_is_read_at_an_unknown_row() {
+        // The mask's own row, then the zero's and the mask's at that row plus the zero.
+        let rows = |zeroed: bool| {
+            let mut s = crate::emit::shader::Shader::new(true);
+            let h = s.user_data_handle();
+            crate::emit::quad_mask_dword(&mut s, h, zeroed);
+            (s.m.cbuffer_rows(h).into_iter().map(|(row, added)| (row, added.is_some())).collect::<Vec<_>>(), s.user_data)
+        };
+        assert_eq!(rows(false), (vec![(0, false)], 1));
+        assert_eq!(rows(true), (vec![(0, false), (0, true)], 2));
+        // The stage made for a first stage that writes a position alone: a container of one part,
+        // `OSG1`, with SV_Position in four floats at row 0.
+        let mut part: Vec<u8> = [1u32, 8, 0, 40, 0, 1, 3, 0, 0xf, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        part.extend(b"SV_Position\0");
+        let mut first = b"DXBC".to_vec();
+        first.extend([0; 16]);
+        first.extend([1, 44 + part.len() as u32, 1, 36].iter().flat_map(|v: &u32| v.to_le_bytes()));
+        first.extend(b"OSG1");
+        first.extend((part.len() as u32).to_le_bytes());
+        first.extend(part);
+        for nvidia in [false, true] {
+            super::TEST_HOST_NVIDIA.set(Some(nvidia));
+            let made = crate::emit::quad_mask_ps(&first);
+            super::TEST_HOST_NVIDIA.set(None);
+            let made = made.expect("a stage");
+            let mut asked = vec![(0, RootType::Other(crate::emit::USER_QUAD_MASK))];
+            asked.extend(nvidia.then_some((1, RootType::Other(crate::emit::USER_ZERO))));
+            assert_eq!(made.user_data.iter().map(|u| (u.index, u.root)).collect::<Vec<_>>(), asked);
+            if let Ok(mut v) = crate::emit::validator::Validator::load(crate::emit::validator::Validator::default_path().as_deref()) {
+                v.validate(&mut made.dxil.clone()).expect("DXIL validation failed");
+            }
+        }
+    }
+
     /// A pixel program that reads its four root constants (user data 0 to 3, `s0..s3`) and
     /// writes them to its target, lowered on a host that is NVIDIA's (`nvidia`) or not: the
     /// stage and vendor go through [`super::user_zero_wanted`] as on a real host.
@@ -21260,7 +21564,7 @@ mod cube_grad_tests {
     use super::super::bitcode::Host;
     use super::int_image_load_tests::{lower_image_load_cs_using, vop1};
     use super::legacy_mul_tests::with_input;
-    use super::{cube_direction_in, cube_face_gradient_in, cube_grad_sample_asked};
+    use super::{cube_direction_in, cube_face_and_slice_in, cube_face_gradient_in, cube_grad_sample_asked};
     use crate::native::{ResourceType, RootType, UsedResource};
 
     #[test]
@@ -21371,6 +21675,195 @@ mod cube_grad_tests {
         super::int_image_load_tests::dxil_names(&lowered.dxil)
     }
 
+    /// A cube array's operand, the face plus 8 times the slice, gives both back.
+    #[test]
+    fn a_cube_arrays_operand_is_its_face_and_its_slice() {
+        for slice in [0u32, 1, 7, 25, 341] {
+            for face in 0..6u32 {
+                let (mut s, c, x, xf) = with_input();
+                let (f, n) = cube_face_and_slice_in(&mut s, c, xf);
+                let mut run = |v| {
+                    let mut slots = Vec::new();
+                    let operand = ((face + 8 * slice) as f32).to_bits();
+                    f32::from_bits(s.m.straight_line(x, v).run(operand, Host::IEEE, &mut slots))
+                };
+                assert_eq!((run(f), run(n)), (face as f32, slice as f32), "face {face}, slice {slice}");
+            }
+        }
+    }
+
+    /// A sample of the console's 2D array dimension reads a cube array in the programs
+    /// `by_hash::CUBE_ARRAYS` names, and a 2D array in every other.
+    #[test]
+    fn a_sampled_array_is_a_cube_array_only_by_hash() {
+        use super::super::by_hash::{Lowering, enter_lowering};
+        // As in `lowered_names`; image_sample_lz v5, [v1, v2, v3], s[16:23], s[24:27] dmask:0x1
+        // dim:SQ_RSRC_IMG_2D_ARRAY, then v_mov_b32 v0, v5 for the store.
+        let sampler = UsedResource {
+            kind: ResourceType::Sampler,
+            root: RootType::Table,
+            table_offset_dwords: 8,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 6,
+            slot: 2,
+        };
+        let load = [0x3D << 26 | 0x02 << 18 | 24 << 6 | 6 >> 1, 125 << 25 | 32];
+        let body = [
+            0x3C << 26 | 0x27 << 18 | 1 << 8 | 5 << 3,
+            6 << 21 | 4 << 16 | 5 << 8 | 1,
+            vop1(0x001, 0, 256 + 5),
+        ];
+        let lowered = |cube_arrays: bool| {
+            let _lowering = enter_lowering(Lowering { cube_arrays, ..Lowering::default() });
+            lower_image_load_cs_using(load, &body, &[sampler]).dxil
+        };
+        let (array, cubes) = (lowered(false), lowered(true));
+        assert_ne!(array, cubes);
+        for dxil in [&array, &cubes] {
+            let names = super::int_image_load_tests::dxil_names(dxil);
+            assert!(names.iter().any(|n| n == "dx.op.sampleLevel.f32"), "{names:?}");
+        }
+    }
+
+    /// A pixel program that samples an array image, its view and its sampler in the table `s[0:1]`,
+    /// at the coordinates in `s[4:6]`; validated where `dxil.dll` is.
+    fn sampled_array_ps(cube_arrays: bool, root_lists: bool) -> super::Lowered {
+        use super::super::by_hash::{Lowering, enter_lowering};
+        use super::super::shader::ROOT_TABLES_TEST;
+        use super::super::validator::Validator;
+        use crate::native::{HwStage, NativeProgram, RootParam, StageIo};
+        use crate::{io, ir, resource, structure};
+        // s_mov_b32 s1, 0; s_load_dwordx8 s[16:23], s[0:1], 0; s_load_dwordx4 s[24:27], s[0:1], 32;
+        // v_mov_b32 v1..v3, s4..s6; image_sample_lz v5, [v1, v2, v3], s[16:23], s[24:27] dmask:0x1
+        // dim:SQ_RSRC_IMG_2D_ARRAY; exp mrt0 v5, v5, v5, v5 done vm; s_endpgm
+        let words = [
+            0xBE81_0380,
+            0x3D << 26 | 0x03 << 18 | 16 << 6,
+            125 << 25,
+            0x3D << 26 | 0x02 << 18 | 24 << 6,
+            125 << 25 | 32,
+            vop1(0x001, 1, 4),
+            vop1(0x001, 2, 5),
+            vop1(0x001, 3, 6),
+            0x3C << 26 | 0x27 << 18 | 1 << 8 | 5 << 3,
+            6 << 21 | 4 << 16 | 5 << 8 | 1,
+            0xF800_180F,
+            0x0505_0505,
+            0xBF81_0000,
+        ];
+        let param = |root, sgprs, user_data, slot| RootParam {
+            root,
+            table_offset_dwords: 0,
+            sgprs,
+            base_register: 0,
+            user_data,
+            slot,
+        };
+        let used = |kind, table_offset_dwords, dwords| UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords,
+            lower_bound: 0,
+            stride: 0,
+            dwords,
+            user_data: 0,
+            slot: 1,
+        };
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![param(RootType::Table, 1, 0, 1), param(RootType::Constants, 4, 4, 0)],
+            used: vec![used(ResourceType::Srv, 0, 8), used(ResourceType::Sampler, 8, 4)],
+            io: StageIo::Ps {
+                inputs: Vec::new(),
+                input_addr: 0,
+                db_shader_control: 0,
+                cb_shader_mask: 0xf,
+                patches: Vec::new(),
+            },
+            code: words.iter().flat_map(|w: &u32| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        let target = super::SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        };
+        let _lowering = enter_lowering(Lowering { cube_arrays, root_lists, ..Lowering::default() });
+        ROOT_TABLES_TEST.set(Some(true));
+        let lowered = super::lower(&super::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: vec![target],
+            prims: Vec::new(),
+            mesh_stride: 0,
+        });
+        ROOT_TABLES_TEST.set(None);
+        let lowered = lowered.expect("lower");
+        if let Ok(mut v) = Validator::load(Validator::default_path().as_deref()) {
+            v.validate(&mut lowered.dxil.clone()).expect("a valid program");
+        }
+        lowered
+    }
+
+    /// A pixel program both `by_hash::CUBE_ARRAYS` and `by_hash::ROOT_LISTS` name has what each of
+    /// them gives: the cube array sampled, and its lists read through the root.
+    #[test]
+    fn a_program_in_both_lists_samples_a_cube_array_through_root_lists() {
+        let forms = [(false, false), (true, false), (false, true), (true, true)];
+        let lowered = forms.map(|(cube_arrays, root_lists)| sampled_array_ps(cube_arrays, root_lists));
+        for ((cube_arrays, root_lists), l) in forms.iter().zip(&lowered) {
+            let form = format!("cube array {cube_arrays}, root lists {root_lists}");
+            assert_eq!(!l.table_lists.is_empty(), *root_lists, "{form}");
+            let names = super::int_image_load_tests::dxil_names(&l.dxil);
+            assert!(names.iter().any(|n| n == "dx.op.sampleLevel.f32"), "{form}: {names:?}");
+        }
+        for k in 1..forms.len() {
+            for j in 0..k {
+                assert_ne!(lowered[k].dxil, lowered[j].dxil, "{:?} and {:?}", forms[k], forms[j]);
+            }
+        }
+    }
+
+    /// The rows of the lists a stage of a draw reads through its root add the host's zero on
+    /// NVIDIA, as its user data's do: the same one, loaded once. Elsewhere they are constant.
+    #[test]
+    fn the_rows_of_lists_in_a_draws_root_add_the_host_zero() {
+        let of = |nvidia| {
+            super::TEST_HOST_NVIDIA.set(Some(nvidia));
+            let l = sampled_array_ps(false, true);
+            super::TEST_HOST_NVIDIA.set(None);
+            l
+        };
+        let zero = crate::native::RootType::Other(crate::emit::USER_ZERO);
+        let (nv, other) = (of(true), of(false));
+        let rows = |l: &super::Lowered| l.list_rows.iter().map(|&(row, _)| row).collect::<Vec<_>>();
+        // (the texture's entry is word 0 of the list, the sampler's word 1: one row)
+        assert!(!nv.list_rows.is_empty() && rows(&nv) == rows(&other), "{:?} {:?}", nv.list_rows, other.list_rows);
+        let added: std::collections::BTreeSet<_> = nv.list_rows.iter().map(|&(_, z)| z).collect();
+        assert!(added.len() == 1 && !added.contains(&None), "{:?}", nv.list_rows);
+        assert_eq!(nv.user_data.iter().filter(|u| u.root == zero).count(), 1);
+        assert!(other.list_rows.iter().all(|&(_, z)| z.is_none()), "{:?}", other.list_rows);
+        assert!(other.user_data.iter().all(|u| u.root != zero));
+    }
+
     #[test]
     fn a_cube_with_gradients_is_sampled_by_gradients_only_when_asked() {
         let on = lowered_names(true);
@@ -21391,7 +21884,9 @@ mod legacy_mul_tests {
     use super::super::bitcode::{
         Attr, Bin, Cast, FloatSign, Host, Line, MinMaxNan, Module, Round, Step, V, pred,
     };
+    use super::super::float_counts::with;
     use super::super::lmul;
+    use super::super::passes::{FastMath, with_fast_math};
     use super::super::shader::Shader;
     use super::int_image_load_tests::{image_load_2d, lower_image_load_cs_with, vop1};
 
@@ -21767,6 +22262,71 @@ mod legacy_mul_tests {
             ]),
             1
         );
+    }
+
+    const RCP_F32: u16 = 0x2A;
+    const CNDMASK: u8 = 0x01;
+    /// `v_cmp_class_f32 vcc, src0, v(vsrc1)`.
+    const fn cmp_class(src0: u16, vsrc1: u8) -> u32 {
+        0x3E << 25 | 0x88 << 17 | (vsrc1 as u32) << 9 | (src0 as u32 & 0x1FF)
+    }
+
+    /// [`lowered`] in the float mode `mode`.
+    fn in_mode(mode: FastMath, body: &[u32]) -> ([usize; 4], Vec<u8>) {
+        with_fast_math(mode, || lowered(Some(true), body))
+    }
+
+    /// `LEONIDA_FAST_MATH=full`: the host's product of two factors the program reads; one test
+    /// where one factor is a quotient; both where both are; and nothing of it in `0`, whose code
+    /// is as it was.
+    #[test]
+    fn with_full_fast_maths_a_zero_test_stays_only_beside_a_made_infinity() {
+        let cases = [
+            (vec![vop2(MUL_LEGACY, 0, 2, V + 1)], (0, 0)),
+            (vec![vop1(RCP_F32, 6, V + 1), vop2(MUL_LEGACY, 0, 6, V + 2)], (1, 1)),
+            (vec![vop1(RCP_F32, 5, V + 1), vop1(RCP_F32, 6, V + 2), vop2(MUL_LEGACY, 0, 6, V + 5)], (2, 1)),
+            // (a quotient by a constant other than 0: the constant asks nothing)
+            (vec![vop1(RCP_F32, 6, V + 1), vop2(MUL_LEGACY, 0, 6, MINUS_TWO)], (0, 0)),
+        ];
+        for (body, (compares, selects)) in cases {
+            let (n, _) = in_mode(FastMath::Full, &body);
+            assert_eq!((n[FCMP], n[SELECT]), (compares, selects), "{n:?}");
+            let (exact, dxil) = in_mode(FastMath::Exact, &body);
+            assert_eq!(exact[SELECT], 1, "{exact:?}");
+            assert_eq!(dxil, lowered(Some(true), &body).1);
+        }
+    }
+
+    /// A program with a float class test: the product the test reads keeps its zero test, the one
+    /// beside it does not.
+    #[test]
+    fn with_full_fast_maths_a_class_test_keeps_the_products_it_reads() {
+        let body = |read: bool| {
+            [
+                vop2(MUL_LEGACY, 5, 2, V + 1), // v5 = v1 * v2
+                vop2(MUL_LEGACY, 6, 4, V + 3), // v6 = v3 * v4
+                cmp_class(if read { V + 5 } else { V + 1 }, 3),
+                vop2(CNDMASK, 0, 6, V + 5),
+            ]
+        };
+        assert_eq!(in_mode(FastMath::Exact, &body(true)).0[FMUL], 2);
+        let tests = |read| with(|| in_mode(FastMath::Full, &body(read))).1.zero_tests;
+        assert_eq!((tests(true), tests(false)), (1, 0));
+    }
+
+    /// The other operations `full` takes as the card has them: a median of a value, 0 and 1 is a
+    /// saturation, the conversion to 16 bits the card's.
+    #[test]
+    fn with_full_fast_maths_a_median_is_a_clamp_and_a_half_is_the_cards() {
+        let names = |mode, body: &[u32]| super::int_image_load_tests::dxil_names(&in_mode(mode, body).1);
+        // v_med3_f32 v0, v1, 0, 1.0
+        let median = [0x35 << 26 | 0x157 << 16, 242 << 18 | 128 << 9 | (V as u32 + 1)];
+        let full = names(FastMath::Full, &median);
+        assert!(full.iter().any(|n| n == "dx.op.unary.f32") && !full.iter().any(|n| n == "dx.op.binary.f32"), "{full:?}");
+        assert!(names(FastMath::Exact, &median).iter().any(|n| n == "dx.op.binary.f32"));
+        let half = [vop1(0x0A, 0, V + 1)];
+        let narrows = |mode| names(mode, &half).iter().any(|n| n == "dx.op.legacyF32ToF16");
+        assert!(narrows(FastMath::Full) && !narrows(FastMath::Exact) && !narrows(FastMath::Flm3));
     }
 
     /// A hand-written program with two legacy products: `2.0 × float(u32 v1)`, proven, takes
@@ -22849,6 +23409,9 @@ mod settings_tests {
         panics(|| with_quad_mask(|| panic!("a translation panics")));
         panics(|| with_lane_pairs(|| panic!("a translation panics")));
         panics(|| with_kills_going_on(|| panic!("a translation panics")));
+        // amd-only: begin
+        panics(|| with_helper_at_entry(|| panic!("a translation panics")));
+        // amd-only: end
         panics(|| with_forced_wave32(|| panic!("a translation panics")));
         let now = [
             ("made", MADE.get()),
@@ -22860,6 +23423,9 @@ mod settings_tests {
             ("quad mask", QUAD_MASK.get()),
             ("lane pairs", LANE_PAIRS.get()),
             ("kills going on", KILLS_GO_ON.get()),
+            // amd-only: begin
+            ("helper at entry", HELPER_AT_ENTRY.get()),
+            // amd-only: end
             ("forced wave32", FORCED_WAVE32.get()),
         ];
         let left: Vec<&str> = now.iter().filter(|(_, on)| *on).map(|(name, _)| *name).collect();

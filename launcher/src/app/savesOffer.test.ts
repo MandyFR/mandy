@@ -30,6 +30,7 @@ const FOUND: SaveSource = {
   title: null,
   auto: false,
   current: false,
+  dataDir: null,
 }
 
 let stores: Stores

@@ -3,7 +3,16 @@ import type { Bootstrap, Config, Definition, Hardware, LaunchOptions, Paths, Val
 import { i18n, pickLanguage, t, type Lang } from '../i18n/index.svelte'
 import { SETTINGS_LAYOUT, unplacedDefinitions, type SettingsTabId } from '../settings/layout'
 import { DLSS_PRESET, PICTURE_PRESET, PS5_PRO, ps5ProWrites } from '../settings/profile'
-import { applyMfgDefault, mfgUnlockerMenuWrite, mfgUnlockerWrites, settingValue } from '../settings/rules'
+import {
+  CONSOLE,
+  BESIDE_KEYS,
+  PROFILE_KEYS,
+  activeProfile,
+  profileSettings,
+  profileWrites,
+  type ProfileId,
+} from '../settings/profiles'
+import { MENU_PREFIX, applyMfgDefault, mfgUnlockerMenuWrite, mfgUnlockerWrites, settingValue } from '../settings/rules'
 import { tabModifiedCount } from './settingsView'
 import { CHECKED_AT_START } from './setupRules'
 import { THEME_PRESET, themeFromPreset, type ThemeId } from './theme'
@@ -11,6 +20,20 @@ import { messageOf } from '../util'
 
 /** settings.ini's key of the output size, the launch option `resolution` (`#followResolution`). */
 const RESOLUTION = 'resolution'
+
+/** The ids of closed messages that are kept: the team's file holds one message at a time. */
+const MESSAGES_KEPT = 50
+
+/** Settings changed together by one click, with what they were: "Undo" puts them back. */
+interface Change {
+  /** What asked for it: a profile, or the video memory card's advice. */
+  by: 'profile' | 'memory'
+  before: Values
+  after: Values
+  /** The parts of the configuration that went with them. */
+  ps5ProReplaced: Config['ps5ProReplaced']
+  ownSettings: Config['ownSettings']
+}
 
 /** Title settings changed within this time are written together. */
 export const SETTING_WRITE_DELAY_MS = 300
@@ -23,13 +46,19 @@ function without<K extends string>(errors: Partial<Record<K, string>>, key: K): 
   return rest
 }
 
+type SettingsCommands = Pick<Commands, 'saveConfig' | 'loadSettings' | 'saveSettings' | 'checkPath'> &
+  Partial<Pick<Commands, 'findGame'>>
+
+/** In the player's own settings kept aside: the data folder they are of. */
+const KEPT_IN = 'data_dir'
+
 /**
  * The launcher's configuration (config.json), the game's settings (settings.ini) and the theme and language the window
  * shows. Writes are promise chains, so two are never in flight together and they land in the order they were made.
  */
 export class SettingsStore {
   readonly definitions: Definition[]
-  readonly #commands: Pick<Commands, 'saveConfig' | 'loadSettings' | 'saveSettings' | 'checkPath'>
+  readonly #commands: SettingsCommands
   readonly #defaultLaunch: LaunchOptions
 
   #config = $state<Config>() as Config
@@ -64,6 +93,7 @@ export class SettingsStore {
   #loadRequest = 0
   /** The newest `loadValues` read (it never rejects). */
   #lastRead: Promise<void> = Promise.resolve()
+  #findingGame = $state(false)
   /** `setPath` calls not finished (the check, then the save): `flush` waits for them. */
   #pathChanges: readonly Promise<string | null>[] = []
   /** MFG Unlocker switches whose settings.ini write has not answered yet (they answer in order). */
@@ -72,11 +102,10 @@ export class SettingsStore {
   #mfgSwitch = 0
   /** What a refused switch puts the option back to: its value before the oldest switch settings.ini has not agreed with. */
   #mfgAgreed = false
+  /** The last change made of several settings together (a profile, the memory card's advice). */
+  #change = $state<Change | null>(null)
 
-  constructor(
-    deps: { commands: Pick<Commands, 'saveConfig' | 'loadSettings' | 'saveSettings' | 'checkPath'> },
-    boot: Bootstrap,
-  ) {
+  constructor(deps: { commands: SettingsCommands }, boot: Bootstrap) {
     this.#commands = deps.commands
     const config = structuredClone(boot.config)
     // A launch option the stored config does not have yet (saved by an older launcher) reads as its default.
@@ -204,6 +233,115 @@ export class SettingsStore {
     void this.#saveConfig()
   }
 
+  /** A setting a profile or the memory card changes: the console is the launch option, the others settings.ini's. */
+  #valueOf(key: string): string {
+    return key === CONSOLE ? this.#config.launch.console : settingValue(this.values, key)
+  }
+
+  /** Writes settings that go together. The caller saves the configuration. */
+  #writeTogether(writes: Values): void {
+    for (const [key, value] of Object.entries(writes)) {
+      if (this.#valueOf(key) === value) continue
+      if (key === CONSOLE) this.#config.launch.console = value
+      else this.setValue(key, value)
+    }
+  }
+
+  /** Changes settings together for `by`, keeping what they were for "Undo". */
+  #changeTogether(by: Change['by'], writes: Values): void {
+    this.#change = {
+      by,
+      before: Object.fromEntries(Object.keys(writes).map((key) => [key, this.#valueOf(key)])),
+      after: { ...writes },
+      ps5ProReplaced: $state.snapshot(this.#config.ps5ProReplaced),
+      ownSettings: $state.snapshot(this.#config.ownSettings),
+    }
+    this.#writeTogether(writes)
+    // What PS5 Pro had set beside the picture (frame generation, Reflex...) is the player's from here on: a console
+    // chosen later must not put back what was there before all this.
+    if (CONSOLE in writes) this.#config.ps5ProReplaced = null
+  }
+
+  /** The profile the settings are now; null for the player's own. */
+  profile(hardware: Hardware | null): ProfileId | null {
+    return activeProfile(this.#config.launch, this.values, hardware, this.definitions)
+  }
+
+  /**
+   * A profile of the SETTINGS page: its settings (`PROFILE_KEYS`) and nothing else, but for what the advice for this PC
+   * sets `beside` it. The player's own are kept aside first, when that is what is set now, and stay as they were from
+   * one profile to the next; "Custom" puts them back.
+   */
+  applyProfile(id: ProfileId, hardware: Hardware | null, beside: Values = {}): void {
+    const now = this.profile(hardware)
+    const more = Object.fromEntries(Object.entries(beside).filter(([key, value]) => this.#valueOf(key) !== value))
+    if (now === id && Object.keys(more).length === 0) return
+    const valuesOf = (keys: readonly string[]): Values =>
+      Object.fromEntries(keys.map((key) => [key, this.#valueOf(key)]))
+    const before = valuesOf(Object.keys(more))
+    const kept = this.ownSettings
+    const own =
+      now === null
+        ? { ...valuesOf(PROFILE_KEYS), ...before, [KEPT_IN]: this.#config.paths.dataDir }
+        : kept && { ...before, ...kept }
+    const writes = profileWrites(profileSettings(id, hardware, this.definitions), this.values)
+    this.#changeTogether('profile', { ...writes, ...more })
+    this.#config.ownSettings = own
+    void this.#saveConfig()
+  }
+
+  /** The player's own settings, kept aside while a profile is on: those of this data folder, whose settings.ini it is. */
+  get ownSettings(): Values | null {
+    const own = this.#config.ownSettings
+    return own && (own[KEPT_IN] ?? this.#config.paths.dataDir) === this.#config.paths.dataDir ? own : null
+  }
+
+  /** "Custom" can put the player's own settings back. */
+  get hasOwnSettings(): boolean {
+    return this.ownSettings !== null
+  }
+
+  /** "Custom": the player's own settings back as they were before a profile replaced them. */
+  restoreOwnSettings(): void {
+    const own = this.ownSettings
+    if (!own) return
+    // Only what a profile sets, and only values the settings take: the file may have been edited by hand.
+    const writes = [...PROFILE_KEYS, ...BESIDE_KEYS]
+      .filter((key) => {
+        const value = own[key]
+        if (value === undefined) return false
+        if (key === CONSOLE) return value === 'series-s' || value === 'series-x'
+        return value === 'default' || !!this.definitions.find((d) => d.key === key)?.choices.includes(value)
+      })
+      .map((key) => [key, own[key] ?? 'default'])
+    this.#changeTogether('profile', Object.fromEntries(writes) as Values)
+    void this.#saveConfig()
+  }
+
+  /** What the video memory card advises, at the player's click. */
+  applyMemoryFix(writes: Values): void {
+    this.#changeTogether('memory', writes)
+    void this.#saveConfig()
+  }
+
+  /** What "Undo" would take back: the last change made together, while its settings are still as it left them. */
+  get undoable(): Change['by'] | null {
+    const change = this.#change
+    if (!change || !Object.entries(change.after).every(([key, value]) => this.#valueOf(key) === value)) return null
+    return change.by
+  }
+
+  /** Puts the settings of the last change made together back as they were. */
+  undoChange(): void {
+    const change = this.#change
+    if (!change || this.undoable === null) return
+    this.#change = null
+    this.#writeTogether(change.before)
+    this.#config.ps5ProReplaced = change.ps5ProReplaced
+    this.#config.ownSettings = change.ownSettings
+    void this.#saveConfig()
+  }
+
   #ps5ProValue(key: string): string {
     return key === DLSS_PRESET ? this.#config.launch.dlssPreset : settingValue(this.values, key)
   }
@@ -276,9 +414,39 @@ export class SettingsStore {
     if (key === 'dataDir') {
       this.#loadRequest++
       this.#loaded = {}
+      // "Undo" is about the settings of the folder before.
+      this.#change = null
       await this.loadValues()
     }
     return null
+  }
+
+  /** The game is being looked for on this PC's drives. */
+  get findingGame(): boolean {
+    return this.#findingGame
+  }
+
+  /**
+   * Looks for the game on the drives when no folder with the whole of it is known, which can take seconds, and takes the
+   * folder found, with what is in it. Not over a folder chosen meanwhile, nor while `busy` (a game runs with the paths
+   * there are). True when a folder was taken in the place of another.
+   */
+  async findGame(busy: () => boolean = () => false): Promise<boolean> {
+    if (!this.#commands.findGame || this.#findingGame) return false
+    const asked = $state.snapshot(this.#config)
+    this.#findingGame = true
+    try {
+      const found = await this.#commands.findGame(asked)
+      if (!found) return false
+      const before = asked.paths
+      for (const key of ['leonidaExe', 'dataDir', 'gameDir'] as const) {
+        if (busy() || this.#config.paths.gameDir !== before.gameDir) return false
+        if (found[key] !== before[key] && this.#config.paths[key] === before[key]) await this.setPath(key, found[key])
+      }
+      return before.gameDir !== '' && this.#config.paths.gameDir !== before.gameDir
+    } finally {
+      this.#findingGame = false
+    }
   }
 
   /**
@@ -323,10 +491,38 @@ export class SettingsStore {
     void this.#saveConfig()
   }
 
+  /** The notice that HDR is off now was closed or used: it is not shown again. */
+  markHdrSaid(): void {
+    if (!this.#config.hdrLeftOff) return
+    delete this.#config.hdrLeftOff
+    void this.#saveConfig()
+  }
+
   /** The start's saves notice was closed or used: saved with config.json, it is not shown again. */
   markSavesOffered(): void {
     if (this.#config.savesOffered) return
     this.#config.savesOffered = true
+    void this.#saveConfig()
+  }
+
+  /** The news of `version` were closed: they are shown again only on request. */
+  markNewsSeen(version: string): void {
+    if (this.#config.newsSeen === version) return
+    this.#config.newsSeen = version
+    void this.#saveConfig()
+  }
+
+  /** The team's message `id` was closed: it is not shown again. */
+  markMessageSeen(id: string): void {
+    const seen = this.#config.messagesSeen ?? []
+    if (seen.includes(id)) return
+    this.#config.messagesSeen = [...seen, id].slice(-MESSAGES_KEPT)
+    void this.#saveConfig()
+  }
+
+  /** Count this player's games by version, or not (live_count.rs reads the saved choice before each message). */
+  setCountPlays(on: boolean): void {
+    this.#config.countPlays = on
     void this.#saveConfig()
   }
 
@@ -357,6 +553,7 @@ export class SettingsStore {
     for (const { rows } of SETTINGS_LAYOUT[tab]) {
       for (const { source } of rows) {
         if (source.kind === 'setting') settingKeys.push(source.key)
+        else if (source.kind === 'f1') settingKeys.push(MENU_PREFIX + source.key)
         else if (source.kind === 'launch') launchKeys.push(source.key)
       }
     }

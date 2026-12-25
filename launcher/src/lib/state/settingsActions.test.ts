@@ -32,12 +32,14 @@ function fakeStores() {
 
 describe('commitRow sends a change to the store its source names', () => {
   test.each([
-    ['skipIntro', true, ['setLaunch', 'skipIntro', true]],
+    ['skipIntro', true, ['setValue', 'menu_style.skip_intro', '1']],
+    ['skipIntro', false, ['setValue', 'menu_style.skip_intro', 'default']],
     ['console', 'ps5-pro', ['setGraphicsPreset', 'ps5-pro', CARD]],
     ['workers', '6', ['setLaunch', 'subrenderWorkers', 6]],
     ['streamBudget', null, ['setLaunch', 'streamBudget', null]],
     ['streamBudget', 512, ['setLaunch', 'streamBudget', 512]],
-    ['textureSharpness', 'auto-soft', ['setLaunch', 'textureSharpness', 'auto-soft']],
+    ['dlssPreset', 'K', ['setLaunch', 'dlssPreset', 'K']],
+    ['texture_sharpness', 'full', ['setValue', 'texture_sharpness', 'full']],
     ['raw', 'LEONIDA_A=1', ['setLaunch', 'advanced', 'LEONIDA_A=1']],
     ['frame_rate', '30', ['setValue', 'frame_rate', '30']],
     ['gamma', 'default', ['setValue', 'gamma', 'default']],

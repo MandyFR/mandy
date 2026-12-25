@@ -160,31 +160,47 @@ static EARLY_SAID: AtomicU64 = AtomicU64::new(0);
 /// slot's descriptor, and its stride, after the title has cleared the record. An index of its
 /// own, as a slot is registered before that clear, so before it enters the queue.
 // Adapted: see docs/credits.md.
-#[derive(Default)]
+/// Split in [`SHARDS`] sets by the slot's record (32 bytes each), so the
+/// draws' checks ([`waits`]) of slots far apart do not queue on one lock
+/// while a defer or a send of another thread holds it; `count`, the slots
+/// held in all, answers at once while none waits.
 struct Holds {
-    slots: Mutex<HashSet<u64>>,
-    any: AtomicBool,
+    shards: [Mutex<HashSet<u64>>; SHARDS],
+    count: AtomicUsize,
+}
+
+/// [`Holds`]' sets.
+const SHARDS: usize = 16;
+
+impl Default for Holds {
+    fn default() -> Self {
+        Self { shards: std::array::from_fn(|_| Mutex::default()), count: AtomicUsize::new(0) }
+    }
 }
 
 impl Holds {
+    fn shard(&self, slot: u64) -> std::sync::MutexGuard<'_, HashSet<u64>> {
+        // Records are 32 bytes apart: consecutive slots go to consecutive sets.
+        self.shards[(slot >> 5) as usize % SHARDS].lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn register(&self, slot: u64) {
-        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-        if slots.insert(slot) && slots.len() == 1 {
-            self.any.store(true, Release);
+        let mut set = self.shard(slot);
+        if set.insert(slot) {
+            // Under the set's lock: a check that finds the slot sees the count.
+            self.count.fetch_add(1, Release);
         }
     }
 
     fn contains(&self, slot: u64) -> bool {
-        self.any.load(Acquire) && self.slots.lock().unwrap_or_else(|e| e.into_inner()).contains(&slot)
+        self.count.load(Acquire) != 0 && self.shard(slot).contains(&slot)
     }
 
     fn release(&self, ready: &[u64]) {
-        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-        for slot in ready {
-            slots.remove(slot);
-        }
-        if slots.is_empty() {
-            self.any.store(false, Release);
+        for &slot in ready {
+            if self.shard(slot).remove(&slot) {
+                self.count.fetch_sub(1, Release);
+            }
         }
     }
 }
@@ -440,6 +456,32 @@ mod tests {
         holds.release(&[slot]);
         assert!(!holds.contains(slot));
         assert_eq!(words[0], 0);
+    }
+
+    #[test]
+    fn holds_split_over_sets_keep_one_count_for_all_threads() {
+        let holds = Holds::default();
+        std::thread::scope(|scope| {
+            for t in 0..8u64 {
+                let holds = &holds;
+                scope.spawn(move || {
+                    let slots: Vec<u64> = (0..512).map(|i| 0x1000_0000 + (t * 512 + i) * 32).collect();
+                    for &slot in &slots {
+                        holds.register(slot);
+                        holds.register(slot);
+                        assert!(holds.contains(slot));
+                    }
+                    holds.release(&slots[..256]);
+                    assert!(slots[..256].iter().all(|&s| !holds.contains(s)));
+                    assert!(slots[256..].iter().all(|&s| holds.contains(s)));
+                });
+            }
+        });
+        assert_eq!(holds.count.load(Relaxed), 8 * 256);
+        // Releasing a slot not held changes no count.
+        holds.release(&[0x1000_0000, 0x10]);
+        assert_eq!(holds.count.load(Relaxed), 8 * 256);
+        assert!(!holds.contains(0x10));
     }
 
     #[test]

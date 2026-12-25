@@ -5,7 +5,7 @@
 use crate::actions::GameActions;
 use crate::knobs;
 use crate::model::{Backend, Id, Item, Kind, Page, Value};
-use crate::{places, shelf};
+use crate::{places, shelf, together};
 
 const MAIN: usize = 0;
 const PLAYER: usize = 1;
@@ -39,7 +39,12 @@ const SAVE_AS: usize = SAVED + 1;
 const FORGET: usize = SAVE_AS + 1;
 const PLACES: usize = FORGET + 1;
 const SEARCH_ALL: usize = PLACES + 1;
-const SKIN_MODELS: usize = SEARCH_ALL + 1;
+/// What the players of a session do with each other (`crate::together`).
+const TOGETHER: usize = SEARCH_ALL + 1;
+const TOGETHER_GO_TO: usize = TOGETHER + 1;
+const TOGETHER_GIVE: usize = TOGETHER_GO_TO + 1;
+const TOGETHER_EFFECTS: usize = TOGETHER_GIVE + 1;
+const SKIN_MODELS: usize = TOGETHER_EFFECTS + 1;
 const PEDS_MODELS: usize = SKIN_MODELS + crate::peds::PAGES;
 /// The first of the vehicle pages (`crate::vehicles`): a category's, then its groups'.
 const VEHICLES: usize = PEDS_MODELS + crate::peds::PAGES;
@@ -131,7 +136,7 @@ pub const SEARCHES: [(usize, fn(&str) -> Vec<Item>); 5] = [
 ];
 
 /// The pages whose items are made as they open, what makes them, and what is said when there is none.
-pub const LISTS: [(usize, fn() -> Vec<Item>, &str); 3] = [
+pub const LISTS: [(usize, fn() -> Vec<Item>, &str); 7] = [
     (
         FAVOURITES,
         || shelf::favourites(section("Last spawned")),
@@ -139,7 +144,15 @@ pub const LISTS: [(usize, fn() -> Vec<Item>, &str); 3] = [
     ),
     (SAVED, || positions("teleport.slot.", "Go there."), "Nothing saved yet: use Save position first."),
     (FORGET, || positions("teleport.forget.", "Deletes it at once."), "Nothing saved yet: use Save position first."),
+    (TOGETHER, || together::items(TOGETHER_PAGES), NOBODY),
+    (TOGETHER_GO_TO, together::go_to_items, NOBODY),
+    (TOGETHER_GIVE, together::give_items, NOBODY),
+    (TOGETHER_EFFECTS, together::effect_items, NOBODY),
 ];
+
+const NOBODY: &str = "Nobody else is here yet.";
+const TOGETHER_PAGES: together::Pages =
+    together::Pages { go_to: TOGETHER_GO_TO, give: TOGETHER_GIVE, effects: TOGETHER_EFFECTS };
 
 /// The positions kept, the last saved first; an item's id is `id` and its position's number.
 fn positions(id: &str, help: &'static str) -> Vec<Item> {
@@ -313,6 +326,14 @@ pub fn pages() -> Vec<Page> {
         ],
     };
     pages[MAIN].items.retain(|i| APPEARANCE || !of_appearance(i.id));
+    if together::on() {
+        let help = "Go to your friends, call them, give them things.";
+        pages[MAIN].items.insert(0, page("go.together", "Together", help, TOGETHER));
+    }
+    pages[TOGETHER] = Page { title: "Together", items: Vec::new() };
+    pages[TOGETHER_GO_TO] = Page { title: "Go to a player", items: Vec::new() };
+    pages[TOGETHER_GIVE] = Page { title: "Give something", items: Vec::new() };
+    pages[TOGETHER_EFFECTS] = Page { title: "Effects for everyone", items: Vec::new() };
     let mut skins = vec![
         page("go.skin.search", "Search by name", "Type part of a name to find it.", SKIN_SEARCH),
         action("skin.closest", "Copy the closest NPC", "Take the looks of the person or animal closest to you (15 m)."),
@@ -636,15 +657,44 @@ pub fn pages_with_mods() -> Vec<Page> {
     with_mods(pages(), crate::mods::enabled())
 }
 
+/// The pages of the mods that ship with the runtime: shown in the Vehicles
+/// page, after "Spawn vehicle", rather than under Mods.
+const VEHICLE_MODS: [(&str, &str); 2] = [
+    ("Autopilot", "The game's own driving AI drives your vehicle."),
+    ("Speedometer", "A speed gauge, shown only while you are in a vehicle."),
+];
+
 fn with_mods(mut all: Vec<Page>, on: bool) -> Vec<Page> {
     if on {
-        all[MAIN].items.push(page(
-            "go.mods",
-            "Mods",
-            "Pages the Lua mods add, and a reload of them.",
-            MODS,
-        ));
-        all.extend(crate::mods::pages(MODS));
+        let mut mods = crate::mods::pages(MODS);
+        let mut at = 1;
+        for (title, help) in VEHICLE_MODS {
+            let Some(n) = mods.iter().skip(1).position(|p| p.title == title) else {
+                continue;
+            };
+            let to = MODS + 1 + n;
+            all[VEHICLE].items.insert(
+                at,
+                Item::new(
+                    crate::mods::intern(&format!("go.vehmod.{n}")),
+                    title,
+                    help,
+                    Kind::Submenu(to),
+                ),
+            );
+            at += 1;
+            mods[0].items.retain(|item| item.kind != Kind::Submenu(to));
+        }
+        // Mods is on the main page while another mod has a page, or the player's folder has mods to load again.
+        if !mods[0].items.is_empty() {
+            all[MAIN].items.push(page(
+                "go.mods",
+                "Mods",
+                "Pages the Lua mods add, and a reload of them.",
+                MODS,
+            ));
+        }
+        all.extend(mods);
     }
     all
 }
@@ -675,7 +725,7 @@ impl Backend for Leonida {
             ("menu.scale", Value::Number(v)) => knobs::MENU_SCALE.set(v as f32),
             ("settings.about", _) => {
                 return Ok(Some(format!(
-                    "Mandy Trainer, Leonida {}. F4 opens and closes it. Single player only.",
+                    "Mandy Trainer, Leonida {}.",
                     option_env!("LEONIDA_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
                 )));
             }
@@ -754,6 +804,7 @@ mod tests {
             }],
         }]);
         assert_eq!(with_mods(pages(), false).len(), MODS);
+        crate::mods::set_folder(true);
         let all = with_mods(pages(), true);
         assert_eq!(all.len(), MODS + 2);
         assert_eq!(all[MAIN].items.last().unwrap().kind, Kind::Submenu(MODS));
@@ -774,6 +825,46 @@ mod tests {
         let events = crate::mods::take_events();
         assert_eq!(events.len(), 1);
         assert_eq!((events[0].page, events[0].item), (0, 0));
+        crate::mods::set_pages(vec![]);
+    }
+
+    #[test]
+    fn the_bundled_mods_pages_sit_in_vehicles_and_the_others_under_mods() {
+        let _one = knobs::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mod_page = |title: &str| crate::mods::ModPage {
+            title: title.into(),
+            items: vec![crate::mods::ModItem {
+                label: "On".into(),
+                help: String::new(),
+                kind: crate::mods::ModKind::Toggle(false),
+            }],
+        };
+        let alone = pages()[VEHICLE].items.len();
+        let submenus = |p: &Page| {
+            let to = |i: &Item| if let Kind::Submenu(to) = i.kind { Some((i.label, to)) } else { None };
+            p.items.iter().filter_map(to).collect::<Vec<_>>()
+        };
+        // In the order the mods loaded; Vehicles keeps its own order, after its first item.
+        crate::mods::set_pages(vec![mod_page("Speedometer"), mod_page("Mine"), mod_page("Autopilot")]);
+        let all = with_mods(pages(), true);
+        assert_eq!(all[VEHICLE].items.len(), alone + 2);
+        assert_eq!(all[VEHICLE].items[1].kind, Kind::Submenu(MODS + 3));
+        assert_eq!(all[VEHICLE].items[2].kind, Kind::Submenu(MODS + 1));
+        assert_eq!((all[MODS + 3].title, all[MODS + 1].title), ("Autopilot", "Speedometer"));
+        assert_eq!(submenus(&all[MODS]), [("Mine", MODS + 2)]);
+        assert!(all[MAIN].items.iter().any(|i| i.kind == Kind::Submenu(MODS)));
+        // With no other mod's page and no mod in the folder, the main page has no Mods item.
+        crate::mods::set_folder(false);
+        crate::mods::set_pages(vec![mod_page("Autopilot"), mod_page("Speedometer")]);
+        let all = with_mods(pages(), true);
+        assert_eq!(all[VEHICLE].items.len(), alone + 2);
+        assert!(all[MAIN].items.iter().all(|i| i.kind != Kind::Submenu(MODS)));
+        // A mod in the player's folder, even with no page: Mods is there, with the reload.
+        crate::mods::set_folder(true);
+        let all = with_mods(pages(), true);
+        assert_eq!(all[MODS].items.iter().map(|i| i.id).collect::<Vec<_>>(), [crate::mods::RELOAD_ID]);
+        assert!(all[MAIN].items.iter().any(|i| i.kind == Kind::Submenu(MODS)));
+        crate::mods::set_folder(false);
         crate::mods::set_pages(vec![]);
     }
 

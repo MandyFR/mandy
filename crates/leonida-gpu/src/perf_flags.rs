@@ -103,6 +103,84 @@ pub(crate) fn wc_demand_fast() -> bool {
     )
 }
 
+/// Whether a title texture's host copy, once made, is lent without its lock
+/// and without counting its `Arc`s (`LEONIDA_TEX_PUBLISHED`,
+/// `crate::published`; on by default, `0` turns it off: the lock and the
+/// counts of every ask as before, for measuring). Adapted from a GPL-3.0
+/// port (see docs/credits.md).
+#[inline]
+pub(crate) fn tex_published() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_TEX_PUBLISHED", "textures' host copies lent without a lock")
+}
+
+/// Whether the title slots of a view heap that hold buffer views, and those
+/// written since the pass over them, are kept as a bit a slot with no lock
+/// instead of a sorted and a hashed set behind one each (`LEONIDA_SLOT_BITS`,
+/// `crate::descriptor::host` `slotset`; on by default, `0` turns it off).
+/// Read as a heap is made. The idea is from a GPL-3.0 port (see
+/// docs/credits.md).
+pub(crate) fn slot_bits() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_SLOT_BITS", "a view heap's buffer slots, and those written, a bit each with no lock")
+}
+
+/// Whether a frame heaps' flip that tells the card's own ranges as they were
+/// goes on at once (`LEONIDA_FED_SAME_CARDS`, `crate::heapfeed`; on by default,
+/// `0` has it wait for every write of the heap in flight at every frame, as
+/// before, for measuring).
+pub(crate) fn fed_same_cards() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_FED_SAME_CARDS", "a flip of the frame heaps with the card's ranges as they were waits for no write")
+}
+
+/// Whether what the frame heaps' flip finds still to go up is written by a
+/// thread of the layer's (`LEONIDA_FED_FLIP_BESIDE`, `crate::heapfeed`; off
+/// unless asked for).
+pub(crate) fn fed_flip_beside() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_asked(&ON, "LEONIDA_FED_FLIP_BESIDE", "the frame heaps' last bytes written by a thread beside the title's flip")
+}
+
+/// Whether a slot the pass over the heap's buffer views makes is not named
+/// for the next pass by that making (`LEONIDA_VIEW_PASS_ONCE`,
+/// `crate::descriptor::host::By::Pass`; on by default, `0` has every slot
+/// written looked at by two passes, as before).
+pub(crate) fn view_pass_once() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_VIEW_PASS_ONCE", "a slot the buffer views' pass makes is not looked at again by the next")
+}
+
+/// How many answers to "which host copy answers for this title memory" a
+/// thread keeps (`LEONIDA_KEPT_ANSWERS`, `crate::shadow` `kept`): 16 by
+/// default, of the fed heap and of any other title buffer, each until a
+/// change told meets it (`crate::answers`), and a draw state's own memo goes
+/// by the changes in the same way. `4`: as before, four of the fed heap
+/// alone, all let go whenever the table of title buffers is opened for a
+/// change. Up to 64. The idea is from a GPL-3.0 port (see docs/credits.md).
+#[inline]
+pub(crate) fn kept_answers() -> usize {
+    static MOST: OnceLock<usize> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        let raw = std::env::var("LEONIDA_KEPT_ANSWERS").ok();
+        let most = kept_answers_of(raw.as_deref());
+        tracing::info!(most, "perf: host copies found by address a thread remembers (LEONIDA_KEPT_ANSWERS; 4: as before)");
+        most
+    })
+}
+
+/// [`kept_answers`] for the variable's text.
+fn kept_answers_of(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok()).map_or(16, |most| most.clamp(4, 64))
+}
+
+/// Whether the answers kept are only those from before
+/// [`kept_answers`]: `LEONIDA_KEPT_ANSWERS=4` or less.
+#[inline]
+pub(crate) fn kept_as_before() -> bool {
+    kept_answers() <= 4
+}
+
 #[inline]
 pub(crate) fn fast_heap_tables() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -795,6 +873,15 @@ pub(crate) fn shadow_slab_reuse() -> bool {
     env_default_on(&ON, "LEONIDA_SHADOW_SLAB_REUSE", "ranges of small host copies placed again")
 }
 
+/// Whether the streaming allocator's pages stay committed between a release
+/// and the next hand-out while the PC has the memory
+/// (`LEONIDA_STREAM_KEEP_COMMIT`, `crate::pager`; on by default, `0` turns it
+/// off).
+pub(crate) fn stream_keep_commit() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_STREAM_KEEP_COMMIT", "streamed memory kept committed for the next hand-outs")
+}
+
 /// Whether the card's memory for placed buffers and chunks comes from heaps by
 /// use, small ones on a small card, instead of one pool of 128 MiB heaps
 /// (`LEONIDA_CARD_HEAP_KINDS`, `crate::heaps`; on by default, `0` turns it
@@ -833,15 +920,19 @@ pub(crate) fn bind_spare_trim() -> bool {
 /// compacted size once the card has built them
 /// (`LEONIDA_RT_COMPACT_PREBUILT`, `crate::rt`; `0` turns it off, `1` on).
 /// On by default on NVIDIA cards only: it was measured on no other, and one
-/// report elsewhere names a lost device on the Radeon RX 9000 series.
+/// report elsewhere names a lost device on the Radeon RX 9000 series. Not by
+/// default on an RTX 50 (Blackwell) either: the copies into the compacted
+/// ranges were reported to lose the device there too; `1` still turns it on.
 pub(crate) fn rt_compact_prebuilt() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    env_default(
-        &ON,
-        "LEONIDA_RT_COMPACT_PREBUILT",
-        "prebuilt ray-tracing structures compacted",
-        leonida_shader::emit::host_nvidia,
-    )
+    env_default(&ON, "LEONIDA_RT_COMPACT_PREBUILT", "prebuilt ray-tracing structures compacted", || {
+        compact_prebuilt_by_default(leonida_shader::emit::host_nvidia(), crate::mfg::arch() == crate::mfg::Arch::Blackwell)
+    })
+}
+
+/// [`rt_compact_prebuilt`]'s default: an NVIDIA card older than the RTX 50.
+const fn compact_prebuilt_by_default(nvidia: bool, blackwell: bool) -> bool {
+    nvidia && !blackwell
 }
 
 /// Whether the cached table of bottom levels goes once obsolete for a second or
@@ -870,6 +961,86 @@ pub(crate) fn alias_let_go() -> bool {
     env_default_on(&ON, "LEONIDA_ALIAS_LET_GO", "descriptor slots let go of the alias pool's past placements")
 }
 
+/// Whether the title's descriptor slots let go of released targets with memory
+/// of their own too, not only of the alias pool's (`LEONIDA_RESET_TARGET_VIEWS`,
+/// `crate::poolheap`; on by default, needs `LEONIDA_ALIAS_LET_GO`).
+pub(crate) fn reset_target_views() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_RESET_TARGET_VIEWS", "descriptor slots let go of released targets with memory of their own")
+}
+
+/// Whether, at a change of the render size (the title places its alias pool
+/// anew), the memory of the size before goes as soon as no list may name it
+/// (`LEONIDA_RESIZE_LET_GO`; on by default): the staged views are swept whole
+/// at every frame for a while (`crate::descriptor::stage`).
+pub(crate) fn resize_let_go() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_RESIZE_LET_GO", "the render size before goes from the card at once after a change")
+}
+
+/// Whether, at a change of the render size, the surfaces of the size before are
+/// taken off the card before those of the next are made
+/// (`LEONIDA_RESIZE_ROOM_FIRST`, `crate::roomfirst`; on by default).
+pub(crate) fn resize_room_first() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_RESIZE_ROOM_FIRST", "at a change of the render size, the surfaces before leave the card first")
+}
+
+/// Whether, at a change of the render size, the alias pool's next layout takes
+/// the past one's heap where it fits in it (`LEONIDA_RESIZE_KEEP_POOL`,
+/// `crate::roomfirst`; on by default).
+pub(crate) fn resize_keep_pool() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_RESIZE_KEEP_POOL", "at a change of the render size, the alias pool keeps its memory where it is enough")
+}
+
+/// What the heaps the pool keeps so are filled with before its next layout's
+/// textures are made ([`zero_pool`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ZeroPool {
+    /// Nothing: what the past layout left.
+    Off,
+    On,
+    /// A loud colour, to see what is read before it is written.
+    Look,
+}
+
+/// `LEONIDA_RESIZE_ZERO_POOL` (`crate::roomfirst`, its `zeros`; on by default):
+/// an off word, or `look`.
+pub(crate) fn zero_pool() -> ZeroPool {
+    static HOW: OnceLock<ZeroPool> = OnceLock::new();
+    *HOW.get_or_init(|| {
+        const VAR: &str = "LEONIDA_RESIZE_ZERO_POOL";
+        let how = zero_pool_of(std::env::var_os(VAR).as_deref());
+        tracing::info!(?how, "perf: at a change of the render size, zeros in the memory the alias pool keeps ({VAR})");
+        how
+    })
+}
+
+fn zero_pool_of(value: Option<&std::ffi::OsStr>) -> ZeroPool {
+    match value.and_then(|v| v.to_str()) {
+        Some(v) if v.trim().eq_ignore_ascii_case("look") => ZeroPool::Look,
+        _ if default_on_value(value).0 => ZeroPool::On,
+        _ => ZeroPool::Off,
+    }
+}
+
+/// Whether the title is asked to make its surfaces once more where some stayed
+/// in the PC's memory after a change (`LEONIDA_RESIZE_AGAIN`,
+/// `crate::roomfirst`; on by default).
+pub(crate) fn resize_again() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_RESIZE_AGAIN", "after a change of the render size, targets left in the PC's memory are made once more")
+}
+
+/// Whether a larger render size asked for in play with no room on the card has the
+/// streamed textures give it first (`LEONIDA_RESIZE_ASK_ROOM`,
+/// `crate::roomfirst::ask`; on by default).
+pub(crate) fn resize_ask_room() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_RESIZE_ASK_ROOM", "a larger render size with no room on the card is asked of the streamed textures")
+}
+
 /// Whether two members of the shared alias pool overlap in its heap by no more
 /// than the title bytes they have in common (`LEONIDA_ALIAS_OVERLAP_LIMIT`,
 /// `crate::poolheap`; off unless asked for).
@@ -886,13 +1057,41 @@ pub(crate) fn alias_hdr_apart() -> bool {
     env_asked(&ON, "LEONIDA_ALIAS_HDR_APART", "the alias pool's HDR textures overlapping in part kept apart")
 }
 
-/// Whether a texture of the shared alias pool the title takes into use with
-/// discard, for its shaders to read, is given zeros (`LEONIDA_DISCARD_ZERO`,
-/// `crate::barriers`; off by default: 3 to 4 % of the frame rate on an RTX 4070
-/// Laptop, with the HDR textures already kept apart by `LEONIDA_ALIAS_OWN`).
-pub(crate) fn discard_zero() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    env_asked(&ON, "LEONIDA_DISCARD_ZERO", "the alias pool's textures given zeros at the title's discards")
+/// Which textures of the shared alias pool are given zeros where the title takes
+/// them into use with discard ([`discard_zero`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum DiscardZero {
+    Off,
+    /// Those discarded into a layout shaders read.
+    All,
+    /// Those the title reads before it writes them, and those not known.
+    Need,
+    /// As [`Self::Need`], and the others filled with a loud colour.
+    Look,
+}
+
+/// `LEONIDA_DISCARD_ZERO` (`crate::barriers`; off by default: `1`, for all, was
+/// 3 to 4 % of the frame rate on an RTX 4070 Laptop): `need`, `look` or an on word.
+pub(crate) fn discard_zero() -> DiscardZero {
+    static MODE: OnceLock<DiscardZero> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = discard_zero_of(std::env::var_os("LEONIDA_DISCARD_ZERO").as_deref());
+        tracing::info!(?mode, "perf: the alias pool's textures given zeros at the title's discards (LEONIDA_DISCARD_ZERO)");
+        mode
+    })
+}
+
+fn discard_zero_of(value: Option<&std::ffi::OsStr>) -> DiscardZero {
+    let is = |word: &str| value.and_then(|v| v.to_str()).is_some_and(|v| v.trim().eq_ignore_ascii_case(word));
+    if flag_asked(value) {
+        DiscardZero::All
+    } else if is("need") {
+        DiscardZero::Need
+    } else if is("look") {
+        DiscardZero::Look
+    } else {
+        DiscardZero::Off
+    }
 }
 
 /// Whether the takings of submitted lists' host sides exclude each other
@@ -1003,6 +1202,15 @@ pub(crate) fn smart_split() -> bool {
     env_default_on(&ON, "LEONIDA_SMART_SPLIT", "large indirect dispatches in as many parts as the picture needs")
 }
 
+/// Whether the transitions of one barrier call of the title's go to the host
+/// as one texture group, in place of one host barrier call each
+/// (`LEONIDA_BARRIER_GROUPS`; on by default, `0` turns it off;
+/// `crate::barriers::title_transitions`). From another port (docs/credits.md).
+pub(crate) fn barrier_groups() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_BARRIER_GROUPS", "the transitions of one title barrier call in one host barrier call")
+}
+
 /// How far the waits of the title's barriers and of the layer's buffer
 /// copies are narrowed (`LEONIDA_DEEP_BARRIERS`; off unless asked for). `1`:
 /// what the DirectX specification shows to order the same work
@@ -1070,6 +1278,31 @@ pub(crate) fn heap_retry() -> bool {
 pub(crate) fn mips_keep_complete() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_default_on(&ON, "LEONIDA_MIPS_KEEP_COMPLETE", "an incomplete change of mip levels never replaces a complete texture")
+}
+
+/// Whether a streamed texture is made where its read lands (`crate::mips`
+/// `landed`; on by default, `0` leaves it to the submission that copies into
+/// it, as before).
+pub(crate) fn mips_texture_ahead() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_MIPS_TEXTURE_AHEAD", "a streamed texture is made where its read lands, not at the submission")
+}
+
+/// Whether a streamed texture that lacks levels takes them all from a read
+/// that holds the whole texture (`crate::mips` `read_levels`; on by default,
+/// `0` takes only the levels the change brings, as before).
+pub(crate) fn mips_repair() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_MIPS_REPAIR", "a texture that lacks mip levels takes them from a read of the whole texture")
+}
+
+/// Whether a view a list made at a slot of its own (no staged slot was free,
+/// or another thread was making it) is made again where what it shows
+/// changed since, a streamed texture's levels above all (`crate::draw`
+/// `State::single_stands`; on by default, `0` keeps it to the list's end).
+pub(crate) fn single_views_fresh() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_SINGLE_VIEWS_FRESH", "a list's own views are made again when their texture changed")
 }
 
 /// Whether a submission that finds the mip store's lock held passes its turn
@@ -1152,6 +1385,107 @@ pub(crate) fn table_read_batch() -> bool {
     env_default_on(&ON, "LEONIDA_TABLE_READ_BATCH", "a table's records read once and together for its list")
 }
 
+/// Whether what a thread keeps of its list's tables by record (the staged
+/// slots, the lists of transient tables) lasts until a staged slot moves
+/// (`crate::descriptor::stage::moved`), not until any host copy or streamed
+/// texture changes (`crate::draw` `stagedmemo::told`; on by default, `0` turns
+/// it off).
+#[inline]
+pub(crate) fn tables_kept_streaming() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_TABLES_KEPT_STREAMING", "what a list keeps of its tables by record lasts through the title's streaming")
+}
+
+/// Whether a table's list that is built asks the processor for what the
+/// entries ahead will be looked up in (`crate::draw` `StagedMemo::ahead`; on by
+/// default, `0` turns it off).
+#[inline]
+pub(crate) fn stand_prefetch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_STAND_PREFETCH", "the staged views of a table's next entries are fetched ahead")
+}
+
+/// Whether the log's counts of what every recording thread does at each draw
+/// are added to the totals 256 at a time (`crate::counts`; on by default, `0`
+/// turns it off).
+#[inline]
+pub(crate) fn counts_together() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_COUNTS_TOGETHER", "the recording threads' counts go to the totals 256 at a time")
+}
+
+/// Whether a root slot keeps the last list of each table layout bound there,
+/// for the next table of that layout to be built from (`crate::draw`
+/// `SlotTable::turn_to`; on by default, `0` turns it off).
+#[inline]
+pub(crate) fn tables_by_layout() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_TABLES_BY_LAYOUT", "a table's list is built from the last one of its layout at the root slot")
+}
+
+/// How many lists of other layouts a root slot keeps beside the one it has: [`LAYOUTS_KEPT`], or
+/// what `LEONIDA_TABLES_BY_LAYOUT` says where it is a number above 1, [`LAYOUTS_MOST`] at most.
+#[inline]
+pub(crate) fn layouts_kept() -> usize {
+    static KEPT: OnceLock<usize> = OnceLock::new();
+    *KEPT.get_or_init(|| {
+        let kept = layouts_of(std::env::var("LEONIDA_TABLES_BY_LAYOUT").ok().as_deref());
+        if tables_by_layout() {
+            tracing::info!(kept, "perf: lists of other layouts kept at a root slot (LEONIDA_TABLES_BY_LAYOUT)");
+        }
+        kept
+    })
+}
+
+/// [`layouts_kept`] by default, and at most.
+pub(crate) const LAYOUTS_KEPT: usize = 3;
+pub(crate) const LAYOUTS_MOST: usize = 15;
+
+fn layouts_of(value: Option<&str>) -> usize {
+    value.and_then(|v| v.trim().parse().ok()).filter(|&n| n > 1).map_or(LAYOUTS_KEPT, |n: usize| n.min(LAYOUTS_MOST))
+}
+
+#[cfg(test)]
+#[test]
+fn the_layouts_kept_are_a_number_above_one() {
+    for (value, kept) in [(None, 3), (Some("1"), 3), (Some("on"), 3), (Some(" 7 "), 7), (Some("2"), 2), (Some("99"), 15)] {
+        assert_eq!(layouts_of(value), kept, "{value:?}");
+    }
+}
+
+/// Whether the tables of a layout none of which was found again lately are
+/// built without a look (`crate::draw::transient` `worth`; on by default, `0`
+/// turns it off).
+#[inline]
+pub(crate) fn transient_learn() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_TRANSIENT_LEARN", "transient tables of layouts never found again are built without a look")
+}
+
+/// Whether a staged view's last use is written once in four frames, not in
+/// each (`crate::descriptor::stage` `touch`; on by default, `0` turns it off).
+#[inline]
+pub(crate) fn stage_touch_seldom() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_STAGE_TOUCH_SELDOM", "a staged view's last use is written once in four frames")
+}
+
+/// Whether eight view slots in a row share a sequence counter
+/// (`crate::descriptor` `COARSE_SHIFT`; with `LEONIDA_DESCRIPTOR_READ_PARK`; on
+/// by default, `0` turns it off).
+#[inline]
+pub(crate) fn coarse_stripes() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_DESCRIPTOR_COARSE_STRIPES", "eight view slots in a row share a sequence counter")
+}
+
+/// Whether a geometry piece's system copy in the streaming arena is read where
+/// it lies (`crate::pieces` `read_system`; on by default, `0` turns it off).
+pub(crate) fn pieces_read_in_place() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_default_on(&ON, "LEONIDA_PIECES_READ_IN_PLACE", "geometry pieces' system copies are read where they lie")
+}
+
 /// Whether a list keeps the staged slots its tables' records named, by record
 /// (`crate::draw::stagedmemo`; on by default, `0` turns it off), not looked up
 /// at every entry. Ported from a GPL-3.0 port (see docs/credits.md).
@@ -1231,6 +1565,21 @@ pub(crate) fn sends_with_lists() -> bool {
         && env_default_on(&ON, "LEONIDA_SENDS_WITH_LISTS", "the layer's texture uploads go to the queue in one call with the title's lists")
 }
 
+/// Whether the bytes of a large buffer object are staged by a thread beside the
+/// one that closed its write lock (`crate::shadow`, `crate::buswrite::STAGED`;
+/// off by default). Not in diagnostics builds, whose check hashes the bytes at
+/// the close.
+#[inline]
+pub(crate) fn closes_beside() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    !cfg!(feature = "diagnostics")
+        && *ON.get_or_init(|| {
+            let on = leonida_core::switch::on("LEONIDA_CLOSES_BESIDE");
+            tracing::info!(on, "perf: a large buffer's bytes are staged beside the thread that closed its lock (LEONIDA_CLOSES_BESIDE)");
+            on
+        })
+}
+
 /// Whether a closed write lock on a buffer object sends up the pages written
 /// since the last one only (`crate::shadow::object_written`; on by default, `0`
 /// turns it off), not the whole object. Not in diagnostics builds, whose check
@@ -1240,16 +1589,6 @@ pub(crate) fn bufobj_written_pages() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     !cfg!(feature = "diagnostics")
         && env_default_on(&ON, "LEONIDA_BUFOBJ_WRITTEN_PAGES", "a buffer object's written pages go up at a lock's close, not all of it")
-}
-
-/// Whether a console sampler's secondary level bias is added to its first, as
-/// the console does (`LEONIDA_SECONDARY_MIP_BIAS`, `crate::sampler`; off by
-/// default, as before 2.1.0 and as its first commit announced; `1` adds it).
-/// 2.1.0 had it on by default and showed speckled lit surfaces: off until an
-/// in-game A/B clears it.
-pub(crate) fn secondary_mip_bias() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    env_asked(&ON, "LEONIDA_SECONDARY_MIP_BIAS", "the console samplers' secondary mip bias is added")
 }
 
 /// Whether the compaction's textures are chosen and their new places made on a
@@ -1273,6 +1612,15 @@ mod tests {
     use crate::cardmem::{CardMemory, CardSaid};
     use std::ffi::{OsStr, OsString};
     use std::sync::OnceLock;
+
+    /// Prebuilt compaction is on by default on NVIDIA cards but the RTX 50.
+    #[test]
+    fn prebuilt_compaction_defaults_off_on_blackwell_and_other_vendors() {
+        assert!(super::compact_prebuilt_by_default(true, false));
+        assert!(!super::compact_prebuilt_by_default(true, true));
+        assert!(!super::compact_prebuilt_by_default(false, false));
+        assert!(!super::compact_prebuilt_by_default(false, true));
+    }
 
     #[test]
     fn the_stage_switch_is_off_unless_asked_for() {
@@ -1368,12 +1716,23 @@ mod tests {
         assert_eq!(source(true), "set");
     }
 
+    #[test]
+    fn the_memory_a_pool_keeps_is_given_zeros_unless_turned_off() {
+        use super::{ZeroPool, zero_pool_of};
+        let of = |v: &str| zero_pool_of(Some(OsStr::new(v)));
+        assert_eq!((zero_pool_of(None), of(""), of("1")), (ZeroPool::On, ZeroPool::On, ZeroPool::On));
+        assert_eq!((of("0"), of(" off ")), (ZeroPool::Off, ZeroPool::Off));
+        assert_eq!((of("look"), of(" Look\r\n")), (ZeroPool::Look, ZeroPool::Look));
+    }
+
     /// The switches measured useful are on when their variable is not set,
     /// and off with `0` (read from the environment, so only when the test
     /// process left them unset or set to `0`).
     #[test]
     fn the_measured_switches_follow_their_variable() {
-        let flags: [(&str, fn() -> bool); 50] = [
+        let flags: [(&str, fn() -> bool); 69] = [
+            ("LEONIDA_STREAM_KEEP_COMMIT", super::stream_keep_commit),
+            ("LEONIDA_FED_SAME_CARDS", super::fed_same_cards),
             ("LEONIDA_TEXHEAP_NARROW_SEARCH", super::texheap_narrow_search),
             ("LEONIDA_TEXHEAP_INFO_CACHE", super::texheap_info_cache),
             ("LEONIDA_ASYNC_RESIDENT", super::async_resident),
@@ -1386,6 +1745,9 @@ mod tests {
             ("LEONIDA_RT_WRITE_RECHECK", super::rt_write_recheck),
             ("LEONIDA_HEAP_RETRY", super::heap_retry),
             ("LEONIDA_MIPS_KEEP_COMPLETE", super::mips_keep_complete),
+            ("LEONIDA_MIPS_REPAIR", super::mips_repair),
+            ("LEONIDA_MIPS_TEXTURE_AHEAD", super::mips_texture_ahead),
+            ("LEONIDA_SINGLE_VIEWS_FRESH", super::single_views_fresh),
             ("LEONIDA_MIPS_TRIM_TRY", super::mips_trim_try),
             ("LEONIDA_WC_DEMAND_FAST", super::wc_demand_fast),
             ("LEONIDA_DESC_FAST", super::desc_fast),
@@ -1404,6 +1766,12 @@ mod tests {
             ("LEONIDA_RT_TRIM_TABLES", super::rt_trim_tables),
             ("LEONIDA_SPARSE_FAST_IDLE", super::sparse_fast_idle),
             ("LEONIDA_ALIAS_LET_GO", super::alias_let_go),
+            ("LEONIDA_RESIZE_LET_GO", super::resize_let_go),
+            ("LEONIDA_RESET_TARGET_VIEWS", super::reset_target_views),
+            ("LEONIDA_RESIZE_ROOM_FIRST", super::resize_room_first),
+            ("LEONIDA_RESIZE_KEEP_POOL", super::resize_keep_pool),
+            ("LEONIDA_RESIZE_AGAIN", super::resize_again),
+            ("LEONIDA_RESIZE_ASK_ROOM", super::resize_ask_room),
             ("LEONIDA_LIST_TAKE_GUARD", super::list_take_guard),
             ("LEONIDA_STAGE_EXITED_THREADS", super::stage_exited_threads),
             ("LEONIDA_PIECES_ROOM_SPLIT", super::pieces_room_split),
@@ -1417,6 +1785,14 @@ mod tests {
             ("LEONIDA_LIST_BYTE_VIEWS", super::list_byte_views),
             ("LEONIDA_TABLE_READ_BATCH", super::table_read_batch),
             ("LEONIDA_STAGED_MEMO", super::staged_memo),
+            ("LEONIDA_TABLES_KEPT_STREAMING", super::tables_kept_streaming),
+            ("LEONIDA_STAND_PREFETCH", super::stand_prefetch),
+            ("LEONIDA_STAGE_TOUCH_SELDOM", super::stage_touch_seldom),
+            ("LEONIDA_TRANSIENT_LEARN", super::transient_learn),
+            ("LEONIDA_TABLES_BY_LAYOUT", super::tables_by_layout),
+            ("LEONIDA_COUNTS_TOGETHER", super::counts_together),
+            ("LEONIDA_DESCRIPTOR_COARSE_STRIPES", super::coarse_stripes),
+            ("LEONIDA_PIECES_READ_IN_PLACE", super::pieces_read_in_place),
             ("LEONIDA_TABLE_RAW_CACHE", super::table_raw_cache),
             ("LEONIDA_RAW_VIEW_HOLD", super::raw_view_hold),
             ("LEONIDA_ENTRY_BUSY_DIRECT", super::entry_busy_direct),
@@ -1612,7 +1988,11 @@ mod tests {
     fn the_bus_writers_start_up_line_says_on_or_off_set_or_default_why_and_the_card() {
         use super::{WriterAway, writer_away};
         let logged = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        // While a single subscriber lives, tracing caches a line's interest from the default of the thread that reaches
+        // it first: a test without one would turn the line off for this one. With two it asks them all.
+        let _second = tracing::Dispatch::new(Fields(Default::default()));
         tracing::subscriber::with_default(Fields(logged.clone()), || {
+            std::thread::spawn(|| writer_decided(&OnceLock::new(), || None, || None)).join().unwrap();
             let cases: [(Option<&str>, Option<CardMemory>); 6] =
                 [(None, discrete(24576)), (None, discrete(8192)), (None, uma(16384)), (None, None), (Some("0"), discrete(24576)), (Some("1"), discrete(8192))];
             for (raw, card) in cases {
@@ -1654,7 +2034,8 @@ mod tests {
     fn the_switches_left_out_of_the_measured_settings_are_off() {
         let flags: [(&str, fn() -> bool); 6] = [
             ("LEONIDA_OPT_FENCE_WAIT", super::opt_fence_wait),
-            ("LEONIDA_SECONDARY_MIP_BIAS", super::secondary_mip_bias),
+            // (Whole: it is softened by default.)
+            ("LEONIDA_SECONDARY_MIP_BIAS", || crate::sampler::upscaler_bias() == crate::sampler::UpscalerBias::Title),
             ("LEONIDA_COPY_SLAB_REUSE", super::copy_slab_reuse),
             ("LEONIDA_COPY_BATCH_BARRIERS", super::copy_batch_barriers),
             ("LEONIDA_COPY_EARLY", super::copy_early),
@@ -1668,6 +2049,16 @@ mod tests {
         if std::env::var_os("LEONIDA_DEEP_BARRIERS").is_none() {
             assert_eq!(super::deep_barriers(), 0);
         }
+    }
+
+    #[test]
+    fn the_zeros_at_discards_are_off_all_needed_or_looked_at() {
+        use super::DiscardZero::{All, Look, Need, Off};
+        let of = |v: &str| super::discard_zero_of(Some(OsStr::new(v)));
+        assert_eq!(super::discard_zero_of(None), Off);
+        assert_eq!(["", "0", "off", "needs"].map(of), [Off; 4]);
+        assert_eq!(["1", " On "].map(of), [All; 2]);
+        assert_eq!(["need", " NEED", "look"].map(of), [Need, Need, Look]);
     }
 
     /// Not in diagnostics builds, whose checks need each send and each whole
@@ -1708,6 +2099,13 @@ mod tests {
                 "{v:?} should turn the flag off"
             );
         }
+    }
+
+    #[test]
+    fn the_answers_kept_are_four_to_sixty_four() {
+        use super::kept_answers_of as of;
+        assert_eq!([None, Some(""), Some("many"), Some(" 16 ")].map(of), [16; 4]);
+        assert_eq!([Some("0"), Some("4"), Some("32"), Some("1000")].map(of), [4, 4, 32, 64]);
     }
 
     #[test]

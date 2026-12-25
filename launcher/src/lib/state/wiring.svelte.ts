@@ -54,6 +54,7 @@ export async function connectStores(stores: Stores, backend: Backend): Promise<(
         if (!samePrepared(before, s.preparedFor ?? null)) void stores.prepare.refresh()
       }),
     )
+    offs.push(await backend.events.onPlaytimeChanged(() => void stores.playtime.refresh()))
     offs.push(showRunErrors(stores))
   } catch (error) {
     undo()
@@ -98,6 +99,14 @@ function showRunErrors(stores: Stores): () => void {
   })
 }
 
+/** Looks for the game on the drives, and says so when its whole folder takes the place of another. */
+export async function findGame(stores: Stores): Promise<void> {
+  const replaced = await stores.settings.findGame(() => stores.run.active || stores.profileActive.current)
+  if (!replaced) return
+  const folder = stores.settings.config.paths.gameDir
+  stores.notices.push({ tone: 'info', title: t('game.found.title'), body: t('game.found.body', { folder }) })
+}
+
 /**
  * The first reads. The first frame waits only for what the first PLAY screen shows: the pipelines status, the game's
  * settings values and the check of the saved game folder and leonida.exe (one refused since the last start brings the
@@ -105,7 +114,7 @@ function showRunErrors(stores: Stores): () => void {
  * loading state:
  * the PC checks (after the settings values, which they send: texture detail decides the VRAM check on a small card),
  * the runtime packages (the top bar badge counts a missing one), the stats, frame generation tools, the game's recommendation (when shown: gameRecommendation.ts), the hardware (then the MFG default for the card) and the
- * launcher update check (network). Once both the packages and the card are known, the missing packages install
+ * search for the game on the drives, the launcher update check and the team's message (network). Once both the packages and the card are known, the missing packages install
  * themselves (legacy `autoInstallRuntimes`). A rejection of any of them is handled here.
  */
 export async function bootStores(stores: Stores): Promise<void> {
@@ -114,6 +123,7 @@ export async function bootStores(stores: Stores): Promise<void> {
   quiet(values.then(() => stores.setup.refresh()))
   quiet(stores.stats.refresh())
   quiet(stores.fgTools.refresh())
+  quiet(stores.ditto.refresh())
   // Read only for the card on PLAY, which is not shown (gameRecommendation.ts).
   if (gameRecommendation.shown) quiet(stores.recommend.refresh())
   const hardware = stores.hardware.refresh().then(() => stores.settings.applyMfgDefault(stores.hardware.current))
@@ -121,7 +131,11 @@ export async function bootStores(stores: Stores): Promise<void> {
   // While the first start's install box is up (`selfInstall.shown`), nothing is written beside this exe (the runtime
   // packages) and no update is looked for: the launcher is about to move to its own folder, which installs them.
   const installing = stores.selfInstall.shown
-  if (!installing) quiet(stores.update.check())
+  if (!installing) {
+    quiet(findGame(stores))
+    quiet(stores.update.check())
+    quiet(stores.message.start())
+  }
   const runtimes = stores.runtimes.refresh()
   if (!installing) {
     quiet(Promise.allSettled([runtimes, hardware]).then(() => stores.runtimes.autoInstall(stores.hardware.current)))
@@ -153,6 +167,7 @@ export function watchPaths(stores: Stores): () => void {
           if (!stores.selfInstall.shown) return stores.runtimes.autoInstall(stores.hardware.current)
         })
         void stores.prepare.refresh()
+        void stores.ditto.refresh()
       })
     })
     // A LEONIDA_CACHE_DIR typed in Advanced is the cache folder a run uses (process.rs `run_cache_dir`): the pipelines'

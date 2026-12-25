@@ -32,10 +32,7 @@ pub fn run(
     }
 
     let title_dir = exe.parent().unwrap_or(Path::new("."));
-    // A missing manifest leaves id 0 and no storage quota.
-    let manifest =
-        std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
-    let title = leonida_hle::runtime::Title::from_manifest(&manifest);
+    let title = leonida_hle::runtime::Title::beside(title_dir);
     let settings = settings_path(&cfg, title_dir);
     // The trainer menu's favourites and positions, beside the settings.
     leonida_menu::shelf::open(&settings.with_file_name("trainer.txt"));
@@ -138,95 +135,101 @@ pub fn run(
 
     // Native PlayStation button prompts (Cross / Circle / Square / Triangle / L1-R2 / Touchpad)
     // and PC Keyboard key-cap prompts:
-    //   LEONIDA_PROMPTS=auto (default), chosen once at start:
+    //   LEONIDA_PROMPTS=auto (default), followed as the player goes from one to the other:
     //     LEONIDA_CONTROLS=mnk                      -> keyboard key caps
-    //     a DualSense/DS4 pad is connected       -> PlayStation prompts
-    //     LEONIDA_CONTROLS=pad, or an XInput pad    -> stock Xbox prompts
-    //     no controller at all                   -> keyboard key caps
+    //     the last device used                   -> its prompts
+    //     none used yet                          -> those of the pad connected, else key caps
     //   LEONIDA_PROMPTS=playstation|ps|dualsense: force PlayStation prompts
     //   LEONIDA_PROMPTS=keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
     //   LEONIDA_PROMPTS=xbox: keep stock Xbox prompts
     {
-        let style = match prompts_asked(std::env::var_os("LEONIDA_PROMPTS").as_deref()) {
-            PromptsAsked::Auto => auto_prompt_style(),
-            PromptsAsked::Xbox => None,
-            PromptsAsked::Forced(style) => Some(style),
-        };
-        if let Some(style) = style {
-            let label = match style {
-                leonida_game::prompts::Style::PlayStation => "PlayStation symbols",
-                leonida_game::prompts::Style::KeyCaps => "Keyboard key caps",
-            };
-            
-            if style == leonida_game::prompts::Style::KeyCaps
-                && leonida_hle::modules::gameinput::mouse::mnk_enabled()
-            {
-                leonida_game::prompts::use_bound_keys(
-                    leonida_hle::modules::gameinput::mouse::bound_keys(),
-                );
+        use leonida_game::prompts::{self, Style};
+        use leonida_hle::modules::gameinput::{self, LastInput};
+        let plan = prompt_plan(
+            prompts_asked(std::env::var_os("LEONIDA_PROMPTS").as_deref()),
+            gameinput::mouse::controls_mode(),
+        );
+        if plan != PromptPlan::Xbox && gameinput::mouse::mnk_enabled() {
+            prompts::use_bound_keys(gameinput::mouse::bound_keys());
+            prompts::use_printed_signs(gameinput::mouse::printed_signs());
+        }
+        let chosen: Option<(&str, Vec<Style>, prompts::hook::Pick)> = match plan {
+            PromptPlan::Xbox => None,
+            PromptPlan::Fixed(style) => {
+                let label = match style {
+                    Style::PlayStation => "PlayStation symbols",
+                    Style::KeyCaps => "Keyboard key caps",
+                };
+                Some((label, vec![style], Box::new(move || Some(style))))
             }
-            
-            if let Some(b) = build {
-                match unsafe { leonida_game::prompts::hook::install(&image, b.key_prompts, style) } {
-                    Ok(()) => println!("prompts        {label}: hook placed"),
-                    Err(refused) => println!("prompts        {label}: {refused}"),
-                }
+            PromptPlan::Followed if build.is_none() => None,
+            PromptPlan::Followed => {
+                let input = gameinput::auto_prompt_input();
+                let pick = move || match input() {
+                    LastInput::KeyboardMouse => Some(Style::KeyCaps),
+                    LastInput::PlayStationPad => Some(Style::PlayStation),
+                    LastInput::Pad => None,
+                };
+                Some(("the device in use", vec![Style::KeyCaps, Style::PlayStation], Box::new(pick)))
+            }
+        };
+        if let (Some((label, styles, pick)), Some(b)) = (chosen, build) {
+            // SAFETY: the image is mapped and bound, and no title thread runs yet.
+            match unsafe { prompts::hook::install(&image, b.key_prompts, styles, pick) } {
+                Ok(()) => println!("prompts        {label}: hook placed"),
+                Err(refused) => println!("prompts        {label}: {refused}"),
             }
         }
-        leonida_hle::modules::gameinput::install_dualsense_triggers();
+        leonida_hle::modules::gameinput::install_dualsense_triggers(&hash);
     }
     // Reserve a virtual-only cushion below 4 GiB before the host D3D12 device
     // (e.g. AMD `amdxc64.dll`) is created, so the title's 32-bit descriptor
     // heap reservation always fits.
-    leonida_hle::modules::xmem::reserve_low4g_cushion();
-    // Release DualSense adaptive triggers and stop pad rumble if `run` returns
-    // normally or unwinds after startup.
+    // `main` reserved its place first of all: this is the second try.
+    leonida_hle::modules::xmem::reserve_low4g_cushion().log("before device creation");
+    // Release DualSense adaptive triggers and stop pad rumble, and let a save under way be written, if `run`
+    // returns normally or unwinds after startup.
     struct PadReleaseGuard;
     impl Drop for PadReleaseGuard {
         fn drop(&mut self) {
             leonida_hle::modules::gameinput::shutdown();
+            leonida_hle::modules::xgamesave::settle();
         }
     }
     let _pad_release = PadReleaseGuard;
     // Which processors title threads run on, before anything starts one.
     leonida_hle::modules::placement::start();
+    // Where the window was last, before the settings: the output size left to us is that of the display it opens on.
+    leonida_gpu::windowplace::remember_in(leonida_hle::runtime::title().window_file());
     // The settings file before the hooks that read it.
     leonida_hle::settings::load(leonida_hle::runtime::title().settings_file());
-    if let Some(res) = leonida_hle::settings::requested_resolution() {
-        let series_s = matches!(console, Console::SeriesS);
-        if matches!(res, (3440, 1440) | (5120, 1440)) {
-            let legacy = if leonida_hle::modules::d3d12x::virtual_hud() {
-                anyhow::ensure!(!series_s, "experimental virtual HUD requires Series X");
-                let size = leonida_hle::modules::d3d12x::selected_virtual_size(res)
-                    .context("HUD dimensions exceed supported texture limits")?;
-                crate::hud_virtual::install(image.base(), &hash, &original, res)?;
-                size
-            } else {
-                (3840, 2160)
-            };
-            // SAFETY: the mapped image is live and no title thread has started.
-            unsafe { crate::hooks::ultrawide_output(&hash, image.base(), series_s, res, legacy)? };
-            let _ = leonida_core::NATIVE_OUTPUT.set(res);
-            println!("resolution     native SDR display mode {}x{}", res.0, res.1);
-        } else {
-            crate::hooks::ui_pool_for_resolution(&hash, image.base(), series_s, res);
-        }
-    } else if matches!(console, Console::SeriesS) {
-        leonida_hle::modules::d3d12x::set_default_present_cap(1920, 1080);
-    }
+    crate::wide::output(&image, &hash, &original, matches!(console, Console::SeriesS))?;
     drop(original);
+    crate::folders::try_all(
+        &leonida_hle::runtime::title().saves(),
+        &[&cfg.cache_dir, &pipelines_dir(&cfg, &settings)?],
+    );
     leonida_loader::report_crashes();
     leonida_loader::log_crashes_to(temp.with_file_name("crashes.log"));
+    leonida_loader::last_steps::keep_in(temp.with_file_name("last-steps.txt"));
     leonida_hle::modules::kernel::report_host_aborts();
     leonida_hle::runtime::use_console_timers();
     // Every thread's stack when the title stops for good (the stall observer).
     leonida_hle::modules::d3d12x::stacks_at_stall(leonida_loader::dump_stacks);
+    script_guard(&hash, image.base());
     #[cfg(feature = "diagnostics")]
     diagnostics();
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
-    crate::subrender::recording_threads(&hash, image.base());
+    let woken_late = crate::subrender::recording_threads(&hash, image.base());
+    leonida_gpu::frame::say_steady(woken_late);
     crate::jobpool::install(&hash, image.base());
     crate::pool_take::install(&hash, image.base());
+    crate::draw_records::install(&hash, image.base());
+    crate::child_guard::install(&hash, image.base());
+    crate::record_sets::install(&hash, image.base());
+    crate::water_order::install(&hash, image.base());
+    crate::occlusion_stats::install(&hash, image.base());
+    crate::weather::install(&hash, image.base());
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
     crate::hooks::fence_wait(&hash, image.base());
@@ -252,6 +255,8 @@ pub fn run(
     // the runtime, which runs there what the trainer (and the Lua mods) ask.
     // SAFETY: the image stays mapped, and nothing of it has run yet.
     let _ = unsafe { crate::game_actions::install(image.base(), image.info()) };
+    // Where F1's Online tab finds the title once the player hosts or joins; nothing before.
+    crate::game_actions::online::provide(&hash, &image);
     dlss(&hash, &image)?;
     if leonida_hle::modules::d3d12x::virtual_hud()
         && let Some(mode) = leonida_game::hooks::hooks(&hash).and_then(|hooks| hooks.upscaler_mode)
@@ -265,7 +270,16 @@ pub fn run(
     crate::hooks::settings(&hash, image.base());
     crate::hooks::lod_scale(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
+    crate::first_person_fov::install(&hash, image.base());
     crate::hooks::no_vignette(&hash, image.base());
+    crate::hooks::no_letterbox(&hash, image.base());
+    crate::hooks::screen_effects();
+    crate::stream_speed::install(&hash, image.base());
+    crate::hooks::population(&hash, image.base());
+    crate::hooks::turn_limit(&hash, image.base());
+    crate::hooks::hair_sun_shadows(&hash, image.base());
+    crate::hooks::gi_probe_latch(&hash, image.base());
+    crate::gi_levels::install(&hash, image.base());
     if let Some(line) = leonida_shader::emit::reflect::summary() {
         tracing::info!("{line}");
     }
@@ -274,6 +288,9 @@ pub fn run(
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { leonida_hle::mapmouse::install(image.base()) };
+    // And a marker set on it goes where the cursor is.
+    // SAFETY: as above.
+    unsafe { leonida_hle::mapmark::install_for(&hash, image.base()) };
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
     crate::hooks::mip_counts(&hash, image.base());
@@ -314,6 +331,19 @@ pub fn run(
     Ok(())
 }
 
+/// `LEONIDA_SCRIPT_GUARD` (on): two known places of the title's scripts that read through nothing go on. The handler
+/// counts, and the stall observer's thread says it.
+fn script_guard(hash: &str, base: usize) {
+    if !leonida_core::switch::on_by_default("LEONIDA_SCRIPT_GUARD") {
+        tracing::info!("script guard: off (LEONIDA_SCRIPT_GUARD)");
+    } else if leonida_loader::enable_script_guard(hash, base) {
+        leonida_hle::modules::d3d12x::notices_from(leonida_loader::script_guard_notice);
+        tracing::info!("script guard: on, for two known crashes of the story's missions");
+    } else {
+        tracing::info!("script guard: none for this build");
+    }
+}
+
 /// The title's caches as the game uses them, set before the title starts:
 /// the graphics pipelines' residency, the shader translations and the
 /// compiled pipelines' folder, our replacement shaders. The translations'
@@ -330,18 +360,17 @@ pub(crate) fn use_caches(cfg: &leonida_core::Config, settings: &Path) -> Result<
         cfg.cache_subdir("shaders")?,
         pipelines_dir(cfg, settings)?,
     );
-    // Our replacement shaders, if LEONIDA_SHADER_REPLACE names a folder of them, before the title starts.
+    // Our replacement shaders (shader-replace beside the exe, or the folder LEONIDA_SHADER_REPLACE names; none with
+    // LEONIDA_SHADER_REPLACE=0), before the title starts.
     leonida_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
     Ok(())
 }
 
 /// The title's settings file: `settings.ini` in the data folder's folder of
 /// the title's id, from the package's `MicrosoftGame.config` in `title_dir`
-/// (id 0 without one).
+/// (the title's own id without one).
 pub(crate) fn settings_path(cfg: &leonida_core::Config, title_dir: &Path) -> std::path::PathBuf {
-    let manifest =
-        std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
-    let title = leonida_hle::runtime::Title::from_manifest(&manifest);
+    let title = leonida_hle::runtime::Title::beside(title_dir);
     cfg.data_dir
         .join(format!("{:08X}", title.id))
         .join("settings.ini")
@@ -935,57 +964,33 @@ fn prompts_asked(value: Option<&std::ffi::OsStr>) -> PromptsAsked {
     }
 }
 
-/// The prompt style `LEONIDA_PROMPTS=auto` picks, once at start: key caps when
-/// mouse & keyboard is asked for (`LEONIDA_CONTROLS=mnk`) or no controller is
-/// connected, PlayStation symbols for a DualSense/DS4, else the stock Xbox
-/// prompts (`None`).
-fn auto_prompt_style() -> Option<leonida_game::prompts::Style> {
-    use leonida_hle::modules::gameinput::{self, mouse::ControlsMode};
-    let mode = gameinput::mouse::controls_mode();
-    let style = pick_prompt_style(
-        mode,
-        gameinput::playstation_pad_present,
-        gameinput::xinput_pad_present,
-    );
-    tracing::info!(
-        controls = match mode {
-            ControlsMode::Mnk => "mnk",
-            ControlsMode::Pad => "pad",
-            ControlsMode::Auto => "auto",
-        },
-        style = match style {
-            Some(leonida_game::prompts::Style::KeyCaps) => "key caps",
-            Some(leonida_game::prompts::Style::PlayStation) => "PlayStation",
-            None => "Xbox",
-        },
-        "prompts: LEONIDA_PROMPTS=auto picked the button style"
-    );
-    style
+/// What the prompts show ([`prompt_plan`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PromptPlan {
+    /// The device in use, as the player goes from one to the other
+    /// (`gameinput::auto_prompt_input`).
+    Followed,
+    /// One style, whatever is used.
+    Fixed(leonida_game::prompts::Style),
+    /// The title's own prompts: no hook.
+    Xbox,
 }
 
-/// [`auto_prompt_style`]'s choice; the pad checks are asked only when needed
-/// (an empty XInput slot is slow to answer).
-fn pick_prompt_style(
-    mode: leonida_hle::modules::gameinput::mouse::ControlsMode,
-    playstation_pad: impl FnOnce() -> bool,
-    xinput_pad: impl FnOnce() -> bool,
-) -> Option<leonida_game::prompts::Style> {
-    use leonida_game::prompts::Style;
+/// `LEONIDA_PROMPTS=auto` follows the device in use, but with the mouse and
+/// keyboard asked for (`LEONIDA_CONTROLS=mnk`), which shows key caps.
+fn prompt_plan(asked: PromptsAsked, mode: leonida_hle::modules::gameinput::mouse::ControlsMode) -> PromptPlan {
     use leonida_hle::modules::gameinput::mouse::ControlsMode;
-    if mode == ControlsMode::Mnk {
-        Some(Style::KeyCaps)
-    } else if playstation_pad() {
-        Some(Style::PlayStation)
-    } else if mode == ControlsMode::Pad || xinput_pad() {
-        None
-    } else {
-        Some(Style::KeyCaps)
+    match asked {
+        PromptsAsked::Auto if mode == ControlsMode::Mnk => PromptPlan::Fixed(leonida_game::prompts::Style::KeyCaps),
+        PromptsAsked::Auto => PromptPlan::Followed,
+        PromptsAsked::Xbox => PromptPlan::Xbox,
+        PromptsAsked::Forced(style) => PromptPlan::Fixed(style),
     }
 }
 
 #[cfg(test)]
 mod prompt_style_tests {
-    use super::{PromptsAsked, pick_prompt_style, prompts_asked};
+    use super::{PromptPlan, PromptsAsked, prompt_plan, prompts_asked};
     use leonida_game::prompts::Style;
     use leonida_hle::modules::gameinput::mouse::ControlsMode;
     use std::ffi::OsStr;
@@ -1014,34 +1019,18 @@ mod prompt_style_tests {
 
     #[test]
     fn mouse_and_keyboard_asked_for_shows_key_caps_even_with_pads() {
-        assert_eq!(pick_prompt_style(ControlsMode::Mnk, || true, || true), Some(Style::KeyCaps));
+        assert_eq!(prompt_plan(PromptsAsked::Auto, ControlsMode::Mnk), PromptPlan::Fixed(Style::KeyCaps));
     }
 
     #[test]
-    fn playstation_pad_shows_playstation_symbols() {
-        assert_eq!(pick_prompt_style(ControlsMode::Auto, || true, || false), Some(Style::PlayStation));
-        assert_eq!(pick_prompt_style(ControlsMode::Pad, || true, || false), Some(Style::PlayStation));
-    }
-
-    #[test]
-    fn xbox_pad_or_pad_mode_keeps_xbox_prompts() {
-        assert_eq!(pick_prompt_style(ControlsMode::Auto, || false, || true), None);
-        assert_eq!(pick_prompt_style(ControlsMode::Pad, || false, || false), None);
-    }
-
-    #[test]
-    fn no_controller_shows_key_caps() {
-        assert_eq!(pick_prompt_style(ControlsMode::Auto, || false, || false), Some(Style::KeyCaps));
-    }
-
-    #[test]
-    fn mnk_never_asks_about_pads() {
-        let style = pick_prompt_style(
-            ControlsMode::Mnk,
-            || panic!("PlayStation check asked"),
-            || panic!("XInput check asked"),
-        );
-        assert_eq!(style, Some(Style::KeyCaps));
+    fn auto_follows_the_device_in_use_and_a_style_asked_for_stays() {
+        for mode in [ControlsMode::Auto, ControlsMode::Pad] {
+            assert_eq!(prompt_plan(PromptsAsked::Auto, mode), PromptPlan::Followed);
+        }
+        for mode in [ControlsMode::Auto, ControlsMode::Pad, ControlsMode::Mnk] {
+            assert_eq!(prompt_plan(PromptsAsked::Xbox, mode), PromptPlan::Xbox);
+            assert_eq!(prompt_plan(PromptsAsked::Forced(Style::PlayStation), mode), PromptPlan::Fixed(Style::PlayStation));
+        }
     }
 }
 
@@ -1071,6 +1060,36 @@ mod display_mode_var_tests {
         for kept in ["", "fullscreen", "Windowed", "window", "exclusive"] {
             assert_eq!(display_mode_var(kept), None, "{kept:?}");
         }
+    }
+}
+
+/// The model kept by the menu for DLSS Super Resolution, as `LEONIDA_DLSS_PRESET` takes it.
+fn dlss_preset_var(kept: &str) -> Option<&'static str> {
+    ["J", "L", "M", "auto"].into_iter().find(|v| *v == kept)
+}
+
+/// The model kept by the menu for Ray Reconstruction, as `LEONIDA_DLSS_RR_PRESET` takes it.
+fn rr_preset_var(kept: &str) -> Option<&'static str> {
+    ["D", "F"].into_iter().find(|v| *v == kept)
+}
+
+#[cfg(test)]
+#[test]
+fn each_dlss_feature_takes_its_own_model_and_no_shader_is_made_again_for_it() {
+    for kept in ["J", "L", "M", "auto"] {
+        assert_eq!(dlss_preset_var(kept), Some(kept));
+    }
+    for kept in ["D", "F"] {
+        assert_eq!(rr_preset_var(kept), Some(kept));
+        assert_eq!(dlss_preset_var(kept), None, "a model of the other's");
+    }
+    // The defaults, and what no feature has, are passed on to neither.
+    for kept in ["", "K", "E", "A", "13", "default"] {
+        assert_eq!((dlss_preset_var(kept), rr_preset_var(kept)), (None, None), "{kept:?}");
+    }
+    // What the prepared shaders are made for does not take them in.
+    for var in ["LEONIDA_DLSS_PRESET", "LEONIDA_DLSS_RR_PRESET"] {
+        assert!(!leonida_shader::SWITCHES.contains(&var), "{var}");
     }
 }
 
@@ -1104,12 +1123,11 @@ fn only_a_frame_generation_path_chosen_in_the_menu_is_named() {
 pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Option<u64>, Option<u64>) {
     let Ok(cfg) = leonida_core::Config::load() else { return (stream, card) };
     let title_dir = exe.parent().unwrap_or(Path::new("."));
-    let manifest = std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
-    let title = leonida_hle::runtime::Title::from_manifest(&manifest);
+    let title = leonida_hle::runtime::Title::beside(title_dir);
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| leonida_hle::settings::menu_value(&settings, key);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 12] = [
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 15] = [
         ("controls", "LEONIDA_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),
             "pad" => Some("pad"),
@@ -1129,6 +1147,8 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
         ("ds_trigger_strength", "LEONIDA_DS_TRIGGER_STRENGTH", |v| match v {
             "medium" => Some("medium"),
             "weak" => Some("weak"),
+            "stronger" => Some("stronger"),
+            "max" => Some("max"),
             "off" => Some("off"),
             _ => None,
         }),
@@ -1146,16 +1166,6 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             "1" => Some("1"),
             _ => None,
         }),
-        ("haptics_gain", "LEONIDA_HAPTICS_GAIN_DB", |v| match v {
-            "0" => Some("0"),
-            "4" => Some("4"),
-            "6" => Some("6"),
-            "8" => Some("8"),
-            "10" => Some("10"),
-            "12" => Some("12"),
-            "14" => Some("14"),
-            _ => None,
-        }),
         // Off is passed on too: it keeps an MFG Unlocker found in leonida's folders out (`fgtools`).
         ("mfg_unlocker", "LEONIDA_MFG_UNLOCKER", |v| match v {
             "1" => Some("1"),
@@ -1166,7 +1176,12 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
         ("fg_backend", "LEONIDA_FG_BACKEND", fg_backend_var),
         ("advisor", "LEONIDA_NO_ADVISOR", |v| (v == "0").then_some("1")),
         ("stretch", "LEONIDA_STRETCH", |v| (v == "1").then_some("1")),
+        ("skip_intro", "LEONIDA_SKIP_INTRO", |v| (v == "1").then_some("1")),
+        ("steadier_sound", "LEONIDA_STEADIER_SOUND", |v| (v == "1").then_some("1")),
         ("display_mode", "LEONIDA_DISPLAY_MODE", display_mode_var),
+        // The models of DLSS Super Resolution and of Ray Reconstruction, apart; the defaults (K, E) are kept nowhere.
+        ("dlss_preset", "LEONIDA_DLSS_PRESET", dlss_preset_var),
+        ("rr_preset", "LEONIDA_DLSS_RR_PRESET", rr_preset_var),
     ];
     for (key, var, to) in vars {
         // An empty variable counts as unset, as for the menu (`settings::extra`'s `fixed`).

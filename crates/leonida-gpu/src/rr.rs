@@ -10,21 +10,35 @@
 //! ([`gbuffer`]), found by its targets' formats when they are bound, and are
 //! turned into what NGX reads by a compute pass of ours ([`decode`]); the
 //! camera comes from the camera record frame generation reads
-//! ([`crate::dlssfg::camera_matrices`]). A frame without one of them is
+//! ([`crate::dlssfg::title_view`]). A frame without one of them is
 //! upscaled by Super Resolution, and a failed creation or evaluation turns
 //! ray reconstruction off for the run (said once).
 //!
 //! The title's own reflection and shadow denoisers keep running: with them
 //! off, car windows showed red reflection artefacts and the card's time grew.
 //! Nothing of the title's shaders or pipelines changes.
+//!
+//! With `LEONIDA_RR_HIT_DISTANCE` ([`hit`], on by default) how far the reflections' rays went,
+//! which the title holds for a moment, is copied and given to NGX (`DLSSD.SpecularHitDistance`), and
+//! with `LEONIDA_RR_SPECULAR_MOTION` ([`motion`], on by default) so are the motion vectors of what
+//! the reflections show, made of it.
+//! With `LEONIDA_RR_WATER` ([`water`], on by default) the title's
+//! water, drawn after its G-buffer, has its own surface in the guides.
 
+pub(crate) mod check;
 mod decode;
 pub(crate) mod gbuffer;
+pub(crate) mod hit;
+pub(crate) mod motion;
+mod pool;
+#[cfg(test)]
+mod software;
+pub(crate) mod water;
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 
-pub(crate) use decode::{Outputs, record};
+pub(crate) use decode::{Decoded, record};
 
 /// Asked for: [`UNSET`] until the settings say ([`ask`]), then 0 or 1.
 static ASKED: AtomicU32 = AtomicU32::new(UNSET);
@@ -39,6 +53,29 @@ static FELL_BACK: Mutex<Option<&'static str>> = Mutex::new(None);
 /// or fell back: the first frame may already reconstruct, which changes
 /// nothing in [`FELL_BACK`].
 static SAID_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// The number the next upscale of the title's gets: what is recorded now is recorded ahead of it. It
+/// counts the title's own calls, on the thread that makes them, and not its presents, which another
+/// thread makes, or a generated frame adds to.
+static NEXT_UPSCALE: AtomicU64 = AtomicU64::new(1);
+/// Upscales what was copied ahead of one stays good for behind it.
+const FRESH_UPSCALES: u64 = 4;
+
+/// [`NEXT_UPSCALE`].
+fn next_upscale() -> u64 {
+    NEXT_UPSCALE.load(Relaxed)
+}
+
+/// The title calls for an upscale: its number.
+pub(crate) fn begin_upscale() -> u64 {
+    NEXT_UPSCALE.fetch_add(1, Relaxed)
+}
+
+/// The title makes its targets anew (its frame reset, before a change of size or of upscaler).
+pub(crate) fn rebuilt() {
+    hit::rebuilt();
+    gbuffer::release();
+}
+
 /// Evaluations of ray reconstruction since the last report.
 static RECONSTRUCTED: AtomicU64 = AtomicU64::new(0);
 
@@ -62,6 +99,9 @@ pub fn ask(on: bool) {
 
 fn changed(on: bool) {
     gbuffer::watch(on);
+    hit::arm(on);
+    motion::arm(on);
+    water::arm(on);
     if on {
         decode::prepare();
     } else {
@@ -97,7 +137,33 @@ pub(crate) fn broke(why: &str, detail: impl std::fmt::Display) {
     if !BROKEN.swap(true, Relaxed) {
         gbuffer::watch(false);
         gbuffer::clear();
+        hit::arm(false);
+        motion::arm(false);
+        water::arm(false);
         tracing::warn!("DLSS Ray Reconstruction failed ({why}{detail}); DLSS Super Resolution for the rest of the run");
+    }
+}
+
+/// Frames that asked for ray reconstruction and got Super Resolution, since the last line that
+/// counts them and since the last report.
+static FELL: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Counts such a frame; said at most once a minute, the first one with its reason alone
+/// ([`fell_back`]).
+fn count_fallen(why: &'static str) {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    static SAID_AT: AtomicU64 = AtomicU64::new(1);
+    FELL[1].fetch_add(1, Relaxed);
+    let fallen = FELL[0].fetch_add(1, Relaxed) + 1;
+    let now = START.get_or_init(std::time::Instant::now).elapsed().as_secs() + 1;
+    let last = SAID_AT.load(Relaxed);
+    if gbuffer::said_now(last, now) && SAID_AT.compare_exchange(last, now, Relaxed, Relaxed).is_ok() {
+        FELL[0].fetch_sub(fallen, Relaxed);
+        tracing::info!(
+            frames = fallen,
+            "DLSS Ray Reconstruction: asked for, and these frames had Super Resolution since the last such line \
+             (the last one: {why})"
+        );
     }
 }
 
@@ -107,6 +173,7 @@ pub(crate) fn fell_back(why: Option<&'static str>) {
     let was = std::mem::replace(&mut *FELL_BACK.lock().unwrap_or_else(|e| e.into_inner()), why);
     match why {
         Some(why) => {
+            count_fallen(why);
             SAID_ACTIVE.store(false, Relaxed);
             if was != Some(why) {
                 tracing::info!("DLSS Ray Reconstruction: Super Resolution this frame ({why})");
@@ -120,17 +187,29 @@ pub(crate) fn fell_back(why: Option<&'static str>) {
     }
 }
 
+/// Ray reconstruction does not answer any more (another upscaler, turned off, broken): the
+/// textures of its guides, of its hit distance and of the water go, to be made again by the next frame it has.
+/// Costs two free locks where nothing is held.
+pub(crate) fn idle() {
+    decode::release();
+    gbuffer::release();
+    hit::idle();
+    motion::idle();
+    water::idle();
+}
+
 pub(crate) fn evaluated() {
     RECONSTRUCTED.fetch_add(1, Relaxed);
 }
 
-/// The guide targets and the camera for a `render`-sized frame, or why not.
+/// The guide targets and the title's camera for upscale `now` of a `render`-sized frame, or why not.
 pub(crate) fn inputs(
     render: [u32; 2],
     planes: [f32; 2],
     fov: f32,
     depth_inverted: bool,
-) -> Result<(gbuffer::Guides, [[[f32; 4]; 4]; 2]), &'static str> {
+    now: u64,
+) -> Result<(gbuffer::Guides, crate::dlssfg::View), &'static str> {
     if decode::failed() {
         broke("the guide decode pass was not made", "");
         return Err("the guide decode pass was not made");
@@ -138,9 +217,18 @@ pub(crate) fn inputs(
     if !decode::ready() {
         return Err("the guide decode pass is not made yet");
     }
-    let guides = gbuffer::guides(render)?;
-    let camera = crate::dlssfg::camera_matrices(planes, fov, depth_inverted).ok_or("no camera record matches the frame")?;
+    let guides = gbuffer::guides(render, now)?;
+    let camera = crate::dlssfg::title_view(planes, fov, depth_inverted).ok_or("no camera record matches the frame")?;
     Ok((guides, camera))
+}
+
+/// For the F3 display: none while it is not asked for, else whether the last frame had it.
+pub(crate) fn runs() -> Option<bool> {
+    asked().then(|| {
+        wanted()
+            && crate::dlss::upscaler() == crate::dlss::DLSS
+            && FELL_BACK.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+    })
 }
 
 /// For the settings menu.
@@ -168,8 +256,12 @@ pub fn status() -> String {
 pub(crate) fn report() {
     let n = RECONSTRUCTED.swap(0, Relaxed);
     if asked() {
+        let (with_hit, without_hit) = hit::take_counts();
         tracing::info!(
             reconstructed = n,
+            super_resolution_instead = FELL[1].swap(0, Relaxed),
+            with_hit_distance = with_hit,
+            without_hit_distance = without_hit,
             broken = BROKEN.load(Relaxed),
             smaller_gbuffers_passed = gbuffer::smaller_passed(),
             "DLSS Ray Reconstruction"

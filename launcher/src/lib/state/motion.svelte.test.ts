@@ -596,11 +596,13 @@ describe('createMotionEnv', () => {
   test('reads the page and the window it is given', async () => {
     const win = {
       minimize: vi.fn(),
+      restore: vi.fn(),
       toggleMaximize: vi.fn(),
       close: vi.fn(),
       startDragging: vi.fn(),
       isMaximized: vi.fn(),
       isMinimized: vi.fn().mockResolvedValue(true),
+      onFiles: vi.fn(),
       onResized: vi.fn().mockResolvedValue(() => {}),
       isFocused: vi.fn().mockResolvedValue(false),
       onFocusChanged: vi.fn().mockResolvedValue(() => {}),
@@ -632,11 +634,13 @@ describe('createMotionEnv', () => {
   /** A Tauri window that answers `focused` and never sends a focus event. */
   const quietWindow = (focused: boolean) => ({
     minimize: vi.fn(),
+    restore: vi.fn(),
     toggleMaximize: vi.fn(),
     close: vi.fn(),
     startDragging: vi.fn(),
     isMaximized: vi.fn(),
     isMinimized: vi.fn().mockResolvedValue(false),
+    onFiles: vi.fn(),
     onResized: vi.fn().mockResolvedValue(() => {}),
     isFocused: vi.fn().mockResolvedValue(focused),
     onFocusChanged: vi.fn().mockResolvedValue(() => {}),
@@ -676,11 +680,13 @@ describe('createMotionEnv', () => {
     const focusHandlers = new Set<(focused: boolean) => void>()
     const win = {
       minimize: vi.fn(),
+      restore: vi.fn(),
       toggleMaximize: vi.fn(),
       close: vi.fn(),
       startDragging: vi.fn(),
       isMaximized: vi.fn(),
       isMinimized: vi.fn().mockResolvedValue(false),
+      onFiles: vi.fn(),
       onResized: vi.fn().mockResolvedValue(() => {}),
       isFocused: vi.fn().mockResolvedValue(true),
       onFocusChanged: (h: (focused: boolean) => void) => {

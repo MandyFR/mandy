@@ -913,6 +913,12 @@ impl Writer {
 /// most.
 pub(crate) static HOST_COPIES: Writer = Writer::new(64 << 20);
 
+/// The writer of the large closes staged beside the title's thread
+/// (`LEONIDA_CLOSES_BESIDE`, `crate::shadow`): its jobs write upload memory,
+/// which the submission that takes their copies waits for as it takes them
+/// (`crate::shadow::owned_sends`).
+pub(crate) static STAGED: Writer = Writer::new(64 << 20);
+
 /// Before a host submission's lists go (`Host::submit`, after the fed
 /// heap's writes in flight are met): every job pushed to [`HOST_COPIES`]
 /// before now is on the bus ([`Writer::before_lists`]), or, where it waits
@@ -1971,10 +1977,18 @@ mod tests {
         let (w, fence) = a_writer_with_fence(1 << 20, Duration::from_millis(50));
         let (stuck, _) = Mem::new(1, false);
         w.push(job(&stuck, 0, &[1])).ok().expect("queued, held for good");
+        // The writer's thread holds the stuck job first (as in g4): a watch
+        // that took over before it would write that job itself and wait for
+        // good on the gate this test never opens.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !w.queue.lock().unwrap().jobs.is_empty() {
+            assert!(Instant::now() < deadline, "the writer's thread never took the stuck job: {}", w.state());
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let (open, _) = Mem::new(2, true);
         let last = w.push(job(&open, 0, &[2, 2])).ok().expect("queued behind it");
-        assert!(!w.wanted(Mark { value: last }));
         let began = Instant::now();
+        assert!(!w.wanted(Mark { value: last }));
         assert!(fence.reaches(last, Duration::from_secs(10)), "signalled past the stuck job: {}", w.state());
         assert!(began.elapsed() >= Duration::from_millis(40), "not before the watch's time: {:?}", began.elapsed());
         assert_eq!(open.now(), [2, 2], "what was left written");

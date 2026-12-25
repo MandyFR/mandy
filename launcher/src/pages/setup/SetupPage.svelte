@@ -1,9 +1,16 @@
 <script lang="ts">
   import { onMount } from 'svelte'
-  import { t } from '../../lib/i18n/index.svelte'
+  import { t, type MessageId } from '../../lib/i18n/index.svelte'
   import { autoInstallIds, optionalAndMissing, runtimeNeeded } from '../../lib/settings/rules'
   import { useStores } from '../../lib/state/context'
-  import { checkRows, fixableCount, setupSummary, type CheckRowModel } from '../../lib/state/setupView'
+  import {
+    checkRows,
+    fixableCount,
+    groupChecks,
+    setupSummary,
+    type CheckRowModel,
+    type CheckTopic,
+  } from '../../lib/state/setupView'
   import Button from '../../lib/ui/Button.svelte'
   import PageTitle from '../PageTitle.svelte'
   import CheckRow from './CheckRow.svelte'
@@ -36,6 +43,16 @@
     }),
   )
   const summary = $derived(setupSummary(rows))
+  const groups = $derived(groupChecks(rows))
+  /** Something is to fix, or the last run failed: the player came for help. */
+  const trouble = $derived(summary.toFix > 0 || run.state.kind === 'failed')
+
+  // Written out in full so that `pnpm i18n` sees every id.
+  const TOPIC: Record<CheckTopic, MessageId> = {
+    card: 'setup.group.card',
+    windows: 'setup.group.windows',
+    game: 'setup.group.game',
+  }
   const fixable = $derived(fixableCount(rows))
   // The PC checks always include the graphics card: an empty list means they have not run (yet, or they failed).
   const checked = $derived(setup.checks.length > 0)
@@ -144,33 +161,50 @@
       <Button variant="ghost" disabled={setup.loading} onclick={recheck}>
         {t('setup.recheck')}
       </Button>
-      <Button variant="primary" disabled={fixable === 0 || setup.busy !== null} onclick={() => void setup.fixAll()}>
-        {fixable > 0 ? t('setup.fix_all', { n: fixable }) : t('setup.nothing_to_fix')}
-      </Button>
+      {#if fixable > 0}
+        <Button variant="primary" disabled={setup.busy !== null} onclick={() => void setup.fixAll()}>
+          {t('setup.fix_all', { n: fixable })}
+        </Button>
+      {/if}
     </div>
   </div>
 
-  <ul class="panel checks" aria-label={t('setup.checks.label')} aria-busy={setup.loading}>
-    {#each rows as row, i (row.id)}
-      <CheckRow
-        {row}
-        index={i}
-        animate={motion.animate}
-        result={setup.results[row.id]}
-        busy={waits(row.action)}
-        rootMissing={!root}
-        onopen={(id) => void runtimes.openFolder(id)}
-        oncopy={() => void copyRoot()}
-        onaction={(action) => void act(row, action)}
-      />
+  {#snippet list(title: string, items: CheckRowModel[], from: number)}
+    <section aria-label={title}>
+      <h3>{title}</h3>
+      <ul>
+        {#each items as row, i (row.id)}
+          <CheckRow
+            {row}
+            index={from + i}
+            animate={motion.animate}
+            result={setup.results[row.id]}
+            busy={waits(row.action)}
+            rootMissing={!root}
+            onopen={(id) => void runtimes.openFolder(id)}
+            oncopy={() => void copyRoot()}
+            onaction={(action) => void act(row, action)}
+          />
+        {/each}
+      </ul>
+    </section>
+  {/snippet}
+
+  <div class="checks" role="group" aria-label={t('setup.checks.label')} aria-busy={setup.loading}>
+    {#if groups.now.length > 0}
+      {@render list(t('setup.group.now'), groups.now, 0)}
+    {/if}
+    {#each groups.fine as { topic, rows: items } (topic)}
+      {@render list(t(TOPIC[topic]), items, groups.now.length)}
     {/each}
-  </ul>
+  </div>
 
   <div class="side">
     <ThisPc />
-    <!-- Right under This PC: the import is seen without scrolling. -->
-    <SavesCard />
-    <HelpCard />
+    <!-- Right under This PC: seen without scrolling. The help when something is wrong, else the import of saves. -->
+    {#each trouble ? ['help', 'saves'] : ['saves', 'help'] as card (card)}
+      {#if card === 'help'}<HelpCard />{:else}<SavesCard />{/if}
+    {/each}
     <GameFilesCard />
     <!-- More below: the column's last 20 px fade while it can still scroll down. A layer over the cards, not a mask on
          the column: a mask there turns off the cards' backdrop blur. -->
@@ -219,17 +253,34 @@
   .checks {
     position: absolute;
     left: var(--page-margin);
+    right: calc(var(--page-margin) + var(--side-w) + var(--page-gap));
     top: var(--page-content-top);
-    width: var(--checks-w);
     bottom: var(--page-content-bottom);
-    padding: 4px 0;
-    margin: 0;
+    display: flex;
+    flex-direction: column;
+    gap: var(--side-gap);
     overflow: auto;
-    list-style: none;
+    scrollbar-gutter: stable;
+  }
+  /* A card each, as high as what it says: a short list leaves no empty panel. */
+  .checks section {
+    flex: none;
+    padding: 12px 0 4px;
     background: var(--panel);
     backdrop-filter: var(--blur-panel);
     border-radius: var(--r-panel);
     box-shadow: var(--shadow-panel);
+  }
+  h3 {
+    padding: 0 16px 8px;
+    font-size: var(--fs-notice-title);
+    font-weight: var(--fw-bold);
+    line-height: 20px;
+  }
+  ul {
+    margin: 0;
+    padding: 0;
+    list-style: none;
   }
   .side {
     position: absolute;

@@ -18,6 +18,7 @@ leonida-game.workspace = true
 leonida-gpu.workspace = true
 leonida-lua.workspace = true
 leonida-menu.workspace = true
+leonida-ultrawide.workspace = true
 mimalloc.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
@@ -28,7 +29,11 @@ walkdir.workspace = true
 leonida-tracy.workspace = true
 tracing.workspace = true
 # Win32_System_JobObjects, Win32_Security, Win32_System_Threading: the job the precompile's processes are in (`warm.rs`).
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_SystemInformation", "Win32_System_Threading"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_SystemInformation", "Win32_System_Threading"] }
+
+[dev-dependencies]
+# The textures of the tick's test (`mips/tick_tests.rs`), laid out as the title's.
+leonida-formats.workspace = true
 
 [features]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,

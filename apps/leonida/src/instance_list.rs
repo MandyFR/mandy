@@ -56,7 +56,7 @@ impl Bounds {
         let next_at = base.checked_add(table.next_at)?;
         let bytes = next_at.checked_sub(first)?;
         let fits = base != 0
-            && append.checked_add(table.append.entry.len())? <= end
+            && append.checked_add(table.append.entry.length())? <= end
             && next_at.checked_add(size_of::<usize>())? <= end
             && first.is_multiple_of(align_of::<usize>())
             && next_at.is_multiple_of(align_of::<AtomicUsize>())
@@ -178,8 +178,7 @@ pub fn install(blake3_hex: &str, base: usize, size: usize) {
         return;
     };
     // SAFETY: inside the image (`Bounds::of`); a read of its code.
-    let entry = unsafe { std::slice::from_raw_parts(bounds.append as *const u8, table.append.entry.len()) };
-    if entry != table.append.entry {
+    if !unsafe { table.append.stands(base) } {
         tracing::warn!("instance list: title+{:#x} is not the code the table names, nothing placed", table.append.rva);
         return;
     }
@@ -191,7 +190,7 @@ pub fn install(blake3_hex: &str, base: usize, size: usize) {
     match unsafe {
         leonida_loader::detour(
             bounds.append,
-            table.append.entry,
+            &table.append.entry,
             table.append.rip_relative,
             append as *const () as usize,
             &ORIGINAL,
@@ -225,7 +224,7 @@ mod tests {
     fn the_retail_table_is_one_array_of_its_measured_size() {
         let t = table();
         assert_eq!(t.next_at - t.first, RECORDS * STRIDE);
-        assert!(t.append.entry.len() >= 5);
+        assert!(t.append.entry.length() >= 5);
         assert!(t.append.rip_relative.is_empty());
         let b = bounds();
         assert_eq!((b.first, b.next_at), (BASE + t.first, BASE + t.next_at));

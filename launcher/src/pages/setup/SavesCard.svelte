@@ -15,6 +15,34 @@
   const chosen = $derived(saves.sources.find((source) => source.savesDir === selected) ?? null)
   const result = $derived(selected === null ? undefined : saves.results[selected])
 
+  /** "Use this folder" was pressed for this source: the card says what it does and asks once more. */
+  let asked = $state<string | null>(null)
+  const asking = $derived(asked !== null && asked === selected && !!chosen?.dataDir)
+
+  /** The copies of Mandy's own saves shown at first, of each kind: the game keeps up to eighteen, an import every one. */
+  const COPIES_SHOWN = 5
+  /** Every copy is shown. */
+  let every = $state(false)
+  /** The older copies, which only show when asked for (the one chosen always does). */
+  const older = $derived.by(() => {
+    const made = (source: SaveSource): number => (source.kind === 'beforeOnline' ? madeAt(source) : source.copied)
+    const past = (['beforeOnline', 'mandyCopy'] as const).flatMap((kind) =>
+      saves.sources
+        .filter((source) => source.kind === kind)
+        .sort((a, b) => made(b) - made(a))
+        .slice(COPIES_SHOWN),
+    )
+    return new Set(past.filter((source) => source.savesDir !== selected).map((source) => source.savesDir))
+  })
+  /** The latest first, by the date each row shows. */
+  const shown = $derived.by(() => {
+    const date = (source: SaveSource): number => (source.kind === 'beforeOnline' ? madeAt(source) : source.newest)
+    return saves.sources.filter((source) => every || !older.has(source.savesDir)).sort((a, b) => date(b) - date(a))
+  })
+
+  /** Why the folder the player picked gives nothing to import; null once another is picked, or a save is. */
+  let nothing = $state<string | null>(null)
+
   let box = $state<HTMLElement>()
 
   onMount(() => {
@@ -33,6 +61,27 @@
         }).format(seconds * 1000)
       : t('setup.saves.unknown_date')
 
+  /** When a copy of before an online game was made: its folder's name says it in this PC's time, else its own date. */
+  function madeAt(source: SaveSource): number {
+    const at = /^(\d{4})-(\d\d)-(\d\d)_(\d\d)(\d\d)/.exec(source.label)
+    if (!at) return source.copied
+    const [year, month, day, hour, minute] = at.slice(1).map(Number) as [number, number, number, number, number]
+    return new Date(year, month - 1, day, hour, minute).getTime() / 1000
+  }
+
+  /** That date in words, "Mon, Dec 21, 9:30 PM", with its year once it is another one: all that tells two copies apart. */
+  function madeWhen(source: SaveSource): string {
+    const made = new Date(madeAt(source) * 1000)
+    return new Intl.DateTimeFormat(LOCALES[i18n.lang], {
+      weekday: 'short',
+      day: 'numeric',
+      month: 'short',
+      ...(made.getFullYear() === new Date().getFullYear() ? {} : { year: 'numeric' }),
+      hour: '2-digit',
+      minute: '2-digit',
+    }).format(made)
+  }
+
   /** The source's name: an install by its own, a copy by its date, a folder by its name as it is on the disk. */
   function name(source: SaveSource): string {
     switch (source.kind) {
@@ -40,8 +89,12 @@
         return 'Mandy 1.5'
       case 'mandy2':
         return 'Mandy 2'
+      case 'before':
+        return t('setup.saves.before', { folder: lastPart(source.label) })
       case 'mandyCopy':
         return t('setup.saves.copy', { when: format(source.copied, false) })
+      case 'beforeOnline':
+        return t('setup.saves.before_online', { when: format(madeAt(source), true) })
       case 'vodka':
         return t('setup.saves.other_port')
       default:
@@ -51,26 +104,48 @@
 
   /** A found folder's name as a row shows it: its last part (`Leonida-beta\\data-dada` shows `data-dada`), which tells
    * two sources of one parent apart; the whole name stays in the row's tooltip. */
-  function shortName(source: SaveSource): string {
-    const whole = name(source)
-    return source.kind === 'mandy15' ||
-      source.kind === 'mandy2' ||
-      source.kind === 'mandyCopy' ||
-      source.kind === 'vodka'
-      ? whole
-      : (whole.split(/[\\/]/).filter(Boolean).pop() ?? whole)
-  }
+  const shortName = (source: SaveSource): string =>
+    source.kind === 'folder' || source.kind === 'chosen' ? lastPart(name(source)) : name(source)
+
+  const lastPart = (label: string): string => label.split(/[\\/]/).filter(Boolean).pop() ?? label
 
   /** The folder shown under a source: its data folder (the saves folder itself for a copy). */
   const shownFolder = (saves: string): string => saves.replace(/[\\/]7952987A[\\/]saves$/i, '')
+
+  /** Whether `dir` is `top` or in it, as Windows compares them; a drive comes with its backslash. */
+  function isUnder(dir: string, top: string): boolean {
+    const whole = (path: string) => `${path.replace(/[\\/]+$/, '')}\\`.replaceAll('/', '\\').toLowerCase()
+    return whole(dir).startsWith(whole(top))
+  }
+
+  /** Why the folder the player picked gave no save to choose, `listed` of those in the list being in it. */
+  function whyNothing(folder: string, listed: number): string {
+    if (listed > 1) return t('setup.saves.browse_listed', { folder })
+    const own = `${settings.config.paths.dataDir}\\7952987A`
+    const [, parent = '', name = ''] = /([^\\/]*[\\/][^\\/]*)[\\/]([^\\/]+)[\\/]?$/.exec(folder) ?? []
+    // Only the whole copies of before an online game have the name the game gives them; it makes them as `<name>.new`.
+    const copy = /^saves-\d{4}-\d\d-\d\d_\d{6}(\.new)?$/i.exec(name)
+    if (copy?.[1] || (/^7952987A[\\/]online$/i.test(parent) && !copy)) return t('setup.saves.browse_half')
+    // The saves in use: picked themselves, or by the data folder that holds them, or by the folder above that one.
+    const holds = [folder, `${folder}\\data`].some(
+      (dir) => isUnder(own, dir) && isUnder(dir, settings.config.paths.dataDir),
+    )
+    if (holds || isUnder(folder, `${own}\\saves`)) return t('setup.saves.refused.own')
+    return t('setup.saves.browse_none', { folder })
+  }
 
   async function browse(): Promise<void> {
     try {
       const folder = await dialogs.pickFolder(settings.config.paths.dataDir, t('setup.saves.browse'))
       if (!folder) return
+      nothing = null
       await saves.find(folder)
-      const picked = saves.sources.find((source) => source.kind === 'chosen')
-      if (picked) selected = picked.savesDir
+      // Another folder's saves come under their own name; one found already is known by its place.
+      const under = saves.sources.filter((source) => isUnder(source.savesDir, folder))
+      const picked =
+        saves.sources.find((source) => source.kind === 'chosen') ?? (under.length === 1 ? under[0] : undefined)
+      selected = picked?.savesDir ?? null
+      if (!picked) nothing = saves.error ?? whyNothing(folder, under.length)
     } catch (error) {
       notices.push({
         tone: 'error',
@@ -84,6 +159,14 @@
     if (!chosen) return
     await saves.import(chosen.savesDir)
     // Mandy's previous saves are now a copy that can be imported back: list it.
+    await saves.find()
+  }
+
+  async function useChosen(): Promise<void> {
+    if (!chosen) return
+    asked = null
+    await saves.use(chosen.savesDir)
+    // The folder left is now one used before: list it.
     await saves.find()
   }
 </script>
@@ -112,8 +195,8 @@
     {/if}
     <p class="intro">{t('setup.saves.intro')}</p>
     {#if saves.sources.length > 0}
-      <div class="list" role="radiogroup" aria-label={t('setup.saves.list')}>
-        {#each saves.sources as source (source.savesDir)}
+      <div class="list" class:every role="radiogroup" aria-label={t('setup.saves.list')}>
+        {#each shown as source (source.savesDir)}
           <label
             class="src"
             class:on={selected === source.savesDir}
@@ -129,16 +212,23 @@
             <input type="radio" name="save-source" value={source.savesDir} bind:group={selected} />
             <span class="info">
               <span class="head">
-                <b class="name">{source.title || name(source)}</b>
+                <b class="name">{source.kind === 'beforeOnline' ? madeWhen(source) : source.title || name(source)}</b>
                 {#if source.current}<span class="tag">{t('setup.saves.current_tag')}</span>{/if}
               </span>
-              <span class="from">
-                <span class="where">{source.title ? shortName(source) : shownFolder(source.savesDir)}</span><span
-                  class="when"
-                >
-                  &nbsp;· {format(source.newest, true)}
+              {#if source.kind === 'beforeOnline'}
+                <!-- Several of them hold the same chapter: the date is the name, the chapter comes after. -->
+                <span class="where">
+                  {[t('setup.saves.online_copy'), source.title].filter(Boolean).join(' · ')}
                 </span>
-              </span>
+              {:else}
+                <span class="from">
+                  <span class="where">{source.title ? shortName(source) : shownFolder(source.savesDir)}</span><span
+                    class="when"
+                  >
+                    &nbsp;· {format(source.newest, true)}
+                  </span>
+                </span>
+              {/if}
             </span>
             {#if source.auto}
               <!-- An autosave: the game's "(Auto)" is off the title and said here, quietly, on the row's right. -->
@@ -147,20 +237,57 @@
           </label>
         {/each}
       </div>
+      {#if older.size > 0}
+        <button type="button" class="older" aria-expanded={every} onclick={() => (every = !every)}>
+          {every ? t('setup.saves.fewer') : tn('setup.saves.older', older.size)}
+        </button>
+      {/if}
     {:else}
       <p class="intro">{searching ? t('setup.saves.searching') : (saves.error ?? t('setup.saves.none'))}</p>
     {/if}
-    <div class="actions">
-      <Button
-        variant="primary"
-        small
-        disabled={chosen === null || saves.busy !== null}
-        onclick={() => void importChosen()}
-      >
-        {t('setup.saves.import')}
-      </Button>
-      <Button variant="ghost" small onclick={() => void browse()}>{t('setup.saves.browse')}</Button>
-    </div>
+    {#if asking}
+      <!-- Another data folder: its saves and its game settings, nothing copied. -->
+      <div class="ask" role="note" data-testid="saves-use">
+        <p>
+          {t('setup.saves.use_confirm', { folder: chosen?.dataDir ?? '', from: settings.config.paths.dataDir })}
+        </p>
+        <div class="actions">
+          <Button
+            variant="primary"
+            small
+            disabled={saves.busy !== null || saves.locked}
+            onclick={() => void useChosen()}
+          >
+            {t('setup.saves.use')}
+          </Button>
+          <Button variant="ghost" small onclick={() => (asked = null)}>{t('setup.files.cancel')}</Button>
+        </div>
+      </div>
+    {:else}
+      <div class="actions">
+        <Button
+          variant="primary"
+          small
+          disabled={chosen === null || saves.busy !== null || saves.locked}
+          onclick={() => void importChosen()}
+        >
+          {t('setup.saves.import')}
+        </Button>
+        {#if chosen?.dataDir}
+          <Button
+            variant="ghost"
+            small
+            disabled={saves.busy !== null || saves.locked}
+            onclick={() => (asked = selected)}
+          >
+            {t('setup.saves.use')}
+          </Button>
+        {/if}
+        <Button variant="ghost" small onclick={() => void browse()}>{t('setup.saves.browse')}</Button>
+      </div>
+    {/if}
+    {#if nothing && selected === null}<p class="res failed" role="status">{nothing}</p>{/if}
+    {#if saves.locked && chosen}<p class="intro">{t('setup.saves.locked')}</p>{/if}
     {#if result}<span class="res" class:failed={result.failed}>{result.text}</span>{/if}
   </div>
 </Card>
@@ -171,6 +298,8 @@
     flex-direction: column;
     gap: 8px;
     align-items: flex-start;
+    /* Every text here may name a folder: a path has no space to break at. */
+    overflow-wrap: anywhere;
   }
   .intro {
     font-size: var(--fs-hint);
@@ -228,6 +357,20 @@
        stays in view under This PC at 1040 x 700. */
     max-height: 158px;
     overflow-y: auto;
+  }
+  .list.every {
+    max-height: 300px;
+  }
+  .older {
+    padding: 0;
+    font-size: var(--fs-hint);
+    color: var(--mute);
+    text-decoration: underline;
+    text-decoration-color: var(--ui-ghost-line);
+    text-underline-offset: 3px;
+  }
+  .older:hover {
+    color: var(--fg);
   }
   .src {
     display: flex;
@@ -292,6 +435,17 @@
     display: flex;
     flex-wrap: wrap;
     gap: 8px;
+  }
+  .ask {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    width: 100%;
+    padding: 8px 10px;
+    border-radius: 6px;
+    box-shadow: inset 0 0 0 1px var(--line);
+    font-size: var(--fs-hint);
+    color: var(--mute);
   }
   .res {
     font-size: var(--fs-hint);

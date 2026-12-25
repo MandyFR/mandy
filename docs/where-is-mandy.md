@@ -1,0 +1,127 @@
+# Where Mandy is: the address book
+
+Names, servers and accounts are lost one day. The launchers out there still have to find Mandy then, and not somebody who
+took a lost name. So no address of Mandy is written in the launcher's source. A launcher goes by two files:
+
+- **the list of places**, given when it is built: where to look first;
+- **the address book**, `where-is-mandy.json`, the same at each of these places: the latest version, where to download it,
+  where to look next, and what is no longer Mandy's.
+
+The game never waits for any of this.
+
+**The addresses are absent from the source; they are not secret.** Anybody can read them in the exe, or see them on the
+network. The launcher's logs and its bug reports leave out those of the places that publish no release.
+
+## The list of places
+
+`MANDY_BOOK_PLACES` names the file when the launcher is built (`launcher/src-tauri/build.rs`). It stays outside the
+repository. One place a line:
+
+```
+# the folder                                     who speaks there   the repository whose releases are Mandy's
+https://git.forge.example/team/mandy/raw/branch/news/        voice=forge   releases=https://git.forge.example/team/mandy
+https://raw.githubusercontent.com/team/mandy/news/           voice=forge   releases=https://github.com/team/mandy
+https://one.example/mandy/
+https://two.example/
+
+# Mandy's other pages, that a message of the team may open
+link https://mandy.example/
+
+# where the games are counted and the bug reports go
+relay https://relay.example/
+```
+
+- A folder is over https and ends with `/`. The launcher reads `<folder>where-is-mandy.json` and
+  `<folder>launcher-message.json` there. The place gives the file itself, without a redirect to another host.
+- `voice=` is for places that one hand can write to: they count once. **The first line of a voice is the one that writes to
+  the others**: a forge whose mirror writes to GitHub, say. Without it a place is a voice of its own, by its site. GitHub, its
+  files, `github.io` and jsDelivr are one site.
+- `releases=` is for the two places at most that publish releases: one forge (Forgejo), one GitHub repository.
+- `relay` is the address of [the team's relay](../tools/live-count/README.md), one at most: the launcher writes to `v1/play` and
+  `v1/report` there. Without it no game is counted, the switch is not shown, and a bug report can only be saved as a file.
+- What follows a `#` is a note.
+
+The build stops on a bad line and names its number, never what is in it. A release build without the file, or with fewer
+than three voices, says so in a warning; so does `make-release.ps1` (`-About` for that alone). **Without the file the
+launcher works**: it asks nothing of anybody, offers no update, and says so in its settings.
+
+## The book
+
+[where-is-mandy.example.json](where-is-mandy.example.json) is one to start from.
+
+| Field | What it is |
+|---|---|
+| `seq` | a number that only grows: one more for each new book |
+| `version` | the latest version, `2.2.1` |
+| `size`, `sha256` | of its `mandy-win64.zip`, in bytes, and as in `SHA256SUMS.txt` |
+| `hosts` | the full address of that zip at each host, in the order to try them, eight at most. They end with `.zip` |
+| `books` | more folders to read this file from, eight at most: the places renew themselves. They end with `/` |
+| `gone` | the hosts that are no longer Mandy's, sixteen at most: `forge.example` (and all under it), `github.com` (Mandy's page there, and what copies it) |
+
+An address is plain: https, a host name in small letters (no number, no port, no user), no `?`, no `%`. **What is written in
+the book can be read by everyone.**
+
+## How it is agreed on
+
+At its start the launcher reads the book at every place it knows, all at once, eight seconds at most each. It groups the
+answers by what they say (`version`, `size`, `sha256`, `hosts`, `gone`) and counts the voices of each group:
+
+- two voices or more: the book is taken, and kept in the launcher's folder;
+- fewer: the last book kept stays. One place alone is never enough, whatever it says;
+- a book whose `seq` is lower than the kept one's is not taken. `seq` is one that two voices reach, so that one place alone
+  cannot raise it either.
+
+Two numbers are in `launcher/src-tauri/src/address_book.rs`: `VOICES` (2), and `NEW_HOST_WAITS`, how long a site that no book
+named before waits before a zip is downloaded from it (0 today).
+
+## Which version is offered
+
+1. **The book decides**, when two voices agree on one now: its version, its SHA-256, its hosts, whatever the places of
+   releases answer.
+2. **A book older than what is published** was forgotten at a release, most likely. The newer version is taken only when
+   **both** places of releases have it with the same file. One alone never goes over a book: a single name that was lost and
+   registered again by somebody else would be enough.
+3. **No agreement now**: the places of releases decide, as before the book. Each one that answers must have the version, with
+   the same file. The last book kept still holds for a version they do not go beyond.
+4. **Nobody answers**: the last book kept, if it is newer than the launcher. Else nothing, and the player is told that the
+   game works as usual.
+
+Never an older version than the player's. To take a release back, publish a later book with the version before: it is no
+longer offered, and those who have it keep it. `launcher.log` says which way was taken.
+
+## A place that is no longer ours
+
+A dead place does no harm: it says nothing. One that somebody else has taken over does, so say it at once:
+
+1. Put its host in `gone`: `"gone": ["forge.example"]`. The forge gone does not mean GitHub gone: each is named.
+2. Take its address out of `hosts` and `books`, add one to `seq`, and put the file at the places that are left.
+3. Two voices must say it, that host and, for the first of a voice, what it writes to not counting. From then on, and from
+   the first moment of every later start, the launchers do not read it, ask it, download from it or link to it.
+4. A book that would leave fewer than two voices able to agree is refused: open another place first, and name it in `books`.
+5. To take a host back, publish a later book without it in `gone`.
+
+Take it out of the list of places too, for the launchers built from then on.
+
+## At each release
+
+1. Publish the release on the forge and on GitHub as usual.
+2. Change `seq`, `version`, `size`, `sha256` and `hosts`, and check the file with the launcher's own code, from
+   `launcher/src-tauri`:
+
+   ```powershell
+   $env:MANDY_BOOK = 'C:\path\where-is-mandy.json'
+   cargo test --offline book_file -- --ignored --nocapture
+   ```
+
+3. Put **the same file** at every place: on the forge in the branch `news` (GitHub's follows), and at the others.
+
+Until two voices have it, the launchers go by the book before, or by both places of releases together (rule 2).
+
+## What it does not protect from
+
+- Somebody who speaks with two voices. Two passwords of one person, or one mailbox that resets them both, are one place.
+- Somebody who holds both places of releases while no book is agreed on, or one of them while the other is silent too.
+- All the places lost at once: then a player can still be given the zip by hand (dropped on the launcher's window), which
+  says whether it is the official file when it can.
+- A first install: `Mandy.exe` itself has to be found somewhere. Once found, two of the other places are enough for it, the
+  forge and GitHub being both dead.

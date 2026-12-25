@@ -13,11 +13,11 @@
   const applied = $derived(isRecommendedApplied(reco, settings.config, settings.values))
   let busy = $state(false)
 
-  /** The same as the Settings block's Apply: everything at once; the line then turns to its ✓. */
+  /** The advised profile and what goes beside it, at once; the line then turns to its ✓. */
   async function apply(): Promise<void> {
     busy = true
     try {
-      await applyRecommended(settings, reco)
+      await applyRecommended(settings, reco, hardware.current)
     } finally {
       busy = false
     }

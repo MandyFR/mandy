@@ -21,11 +21,12 @@ const table = [
   ['onModProgress', 'mod-progress'],
   ['onUpdateProgress', 'update-progress'],
   ['onLauncherStats', 'launcher-stats'],
+  ['onPlaytimeChanged', 'playtime-changed'],
   ['onSelfInstallProgress', 'selfinstall-progress'],
 ] as const
 
 describe('events', () => {
-  test('the eight names', () => {
+  test('the nine names', () => {
     expect([...EVENT_NAMES].sort()).toEqual(table.map((r) => r[1]).sort())
   })
 

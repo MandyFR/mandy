@@ -20,7 +20,7 @@ pub const SAMPLER_SPACE: u32 = 0;
 /// `t<root parameter index>` in this space.
 pub const ROOT_CBV_SPACE: u32 = 1;
 
-/// Where a compute program's table lists are bound as root constant buffers ([`root_tables`]):
+/// Where the lists of a program's tables are bound as root constant buffers ([`root_lists`]):
 /// `b<root parameter of the table>` in this space, word `k` of the list at dword `k`.
 pub const TABLE_LIST_SPACE: u32 = 3;
 /// Where the constants its tables name are ([`RootConstants`]): `b<reg>` in this space.
@@ -30,6 +30,8 @@ pub const TABLE_LIST_WORDS: u32 = 1 << 14;
 /// The tables, and the constant views, a program has in its root at most.
 pub const TABLE_LISTS_MOST: usize = 4;
 pub const ROOT_CONSTANTS_MOST: usize = 8;
+/// The tables in a program of a draw, which shares the root's 64 dwords with another stage.
+pub const DRAW_LISTS_MOST: usize = 3;
 /// The end of the bytes read through such a view: with up to 15 rows before them, in 64 KiB.
 pub const ROOT_CONSTANTS_END: u32 = 65_280;
 
@@ -43,6 +45,36 @@ pub struct RootConstants {
     pub reg: u8,
     /// The end of the bytes the program reads, at places fixed in its code.
     pub end: u32,
+    /// The constants begin at the root view's address, a copy of them where they do not lie on 256
+    /// bytes, and the code names their rows ([`named_constants`]); else they begin at the row
+    /// [`USER_CONSTANT_ROWS`] says.
+    pub named: bool,
+}
+
+/// The rows a compute program reads of its [`RootConstants`] from which on it is worth a copy of
+/// them to name the rows: a program so large runs a few times a frame, small ones thousands.
+pub(super) const NAMED_ROWS_LEAST: u32 = 64;
+
+/// `LEONIDA_NAMED_CONSTANTS`: whether a compute program that reads [`NAMED_ROWS_LEAST`] rows of its
+/// root constants or more names them ([`RootConstants::named`]). Unset: on NVIDIA's cards, whose
+/// instructions take a constant at a place the code names as an operand and load one at any other
+/// place. Measured on an RTX 4070 Laptop, four passes over 2560x1440 with 48 rows a pixel: 0.47 ms
+/// named, as with none, against 1.04 ms.
+pub(super) fn named_constants() -> bool {
+    #[cfg(test)]
+    if let Some(on) = NAMED_CONSTANTS_TEST.get() {
+        return on;
+    }
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    ASKED
+        .get_or_init(|| super::passes::switch_word(std::env::var("LEONIDA_NAMED_CONSTANTS").ok().as_deref()))
+        .unwrap_or_else(super::host_nvidia)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests: what [`named_constants`] answers on this thread.
+    pub(crate) static NAMED_CONSTANTS_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// `RootType::Other` code of a user-data dword the host computes: four bits per [`RootConstants`]
@@ -57,8 +89,9 @@ pub fn constants_as_cbv() -> u32 {
 }
 
 /// Whether compute programs read their table lists, and the constants those name, through root
-/// constant buffers where the code fixes the place: unless `LEONIDA_ROOT_TABLES` is `0` or
-/// replacement shaders are used ([`set_replacements_used`]).
+/// constant buffers where the code fixes the place: unless `LEONIDA_ROOT_TABLES` is `0` or every
+/// program is kept in the form replacement shaders take ([`set_replacements_used`]). A program
+/// with a replacement is not translated so ([`program_root_tables`]).
 pub fn root_tables() -> bool {
     #[cfg(test)]
     if let Some(on) = ROOT_TABLES_TEST.get() {
@@ -71,6 +104,95 @@ pub fn root_tables() -> bool {
     static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ASKED.get_or_init(|| !std::env::var("LEONIDA_ROOT_TABLES").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no")))
         && !REPLACEMENTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// [`root_tables`] for the program being translated on this thread: not where a replacement is
+/// kept for it ([`replaced`]), whose code reads the lists through [`SLOT_TABLES`].
+pub(super) fn program_root_tables() -> bool {
+    root_tables() && !replaced(super::by_hash::current_hash())
+}
+
+/// Whether the program of stage `stage` being translated on this thread reads the words of its
+/// tables' lists at places fixed in its code through root constant buffers ([`TABLE_LIST_SPACE`]):
+/// every compute program ([`program_root_tables`]); of a draw's, those [`draw_roots`] says, where the
+/// root has room for them ([`without_root_lists`]). (The constants the lists name go through the root
+/// in compute programs alone, [`RootConstants`].)
+pub(super) fn root_lists(stage: crate::native::HwStage) -> bool {
+    use crate::native::HwStage;
+    match stage {
+        HwStage::Cs => program_root_tables(),
+        HwStage::Ps | HwStage::Vs | HwStage::Ms => {
+            let pixel = stage == HwStage::Ps;
+            let asked = pixel && super::by_hash::current_lowering().root_lists
+                || draw_roots() >= if pixel { DrawRoots::Pixel } else { DrawRoots::Every };
+            asked && !NO_ROOT_LISTS.get() && program_root_tables()
+        }
+        _ => false,
+    }
+}
+
+/// The tables whose lists a program of stage `stage` reads through its root at most.
+pub(super) fn table_lists_most(stage: crate::native::HwStage) -> usize {
+    if stage == crate::native::HwStage::Cs || draw_roots() == DrawRoots::Listed { TABLE_LISTS_MOST } else { DRAW_LISTS_MOST }
+}
+
+/// The dwords of a root signature a stage of a draw takes at most where it reads its lists through
+/// it: the two stages of a pipeline share 64.
+pub(super) fn root_share(stage: crate::native::HwStage) -> u32 {
+    if stage == crate::native::HwStage::Ps { 36 } else { 28 }
+}
+
+thread_local! {
+    static NO_ROOT_LISTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with the lists of a draw's program read through [`SLOT_TABLES`], whatever
+/// [`draw_roots`] says.
+pub(super) fn without_root_lists<R>(f: impl FnOnce() -> R) -> R {
+    crate::ir::scoped(&NO_ROOT_LISTS, true, f)
+}
+
+/// Which programs of a draw read their lists through the root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DrawRoots {
+    /// The pixel programs `by_hash::ROOT_LISTS` names, whatever their share of it.
+    Listed,
+    /// Every pixel program.
+    Pixel,
+    /// The vertex and the mesh programs too.
+    Every,
+}
+
+/// `LEONIDA_ROOT_TABLES_DRAWS`, a level of [`DrawRoots`] from `0`, the one where it is unset.
+pub fn draw_roots() -> DrawRoots {
+    #[cfg(test)]
+    if let Some(of) = DRAW_ROOTS_TEST.get() {
+        return of;
+    }
+    static ASKED: std::sync::OnceLock<DrawRoots> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| parse_draw_roots(std::env::var("LEONIDA_ROOT_TABLES_DRAWS").ok().as_deref()))
+}
+
+/// [`draw_roots`] of the switch's value.
+pub(super) fn parse_draw_roots(value: Option<&str>) -> DrawRoots {
+    match value.map(str::trim) {
+        Some("1") => DrawRoots::Pixel,
+        Some("2") => DrawRoots::Every,
+        _ => DrawRoots::Listed,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests: what [`draw_roots`] answers on this thread.
+    pub(crate) static DRAW_ROOTS_TEST: std::cell::Cell<Option<DrawRoots>> = const { std::cell::Cell::new(Some(DrawRoots::Listed)) };
+}
+
+/// `LEONIDA_ROOT_TABLES_PIXEL`, on unless `0`: whether the pixel programs `by_hash::ROOT_LISTS`
+/// names read their lists through the root ([`root_lists`]).
+pub(super) fn root_tables_pixel() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LEONIDA_ROOT_TABLES_PIXEL").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no")))
 }
 
 #[cfg(test)]
@@ -311,19 +433,75 @@ pub fn pack_shift(word: u32, shift_of: impl FnOnce(u32) -> u32) -> u32 {
 
 static REPLACEMENTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Says that replacement shaders are used, which take a list's word as the slot alone:
-/// [`packed_shifts`] is then off. Before the first translation.
+/// The programs replacement shaders stand in for, sorted ([`set_replaced`]).
+static REPLACED: std::sync::OnceLock<Box<[u64]>> = std::sync::OnceLock::new();
+
+/// Says that every program is to keep the form replacement shaders are written for: a list's word
+/// is the slot alone and is read through [`SLOT_TABLES`], so [`packed_shifts`] and [`root_tables`]
+/// are off (`LEONIDA_REPLACE_OWN_FORM=0`). Before the first translation.
 pub fn set_replacements_used() {
     REPLACEMENTS.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Says which programs (their hashes, `by_hash::hash`) replacement shaders stand in for. A
+/// replacement takes a list's word as the slot alone and the program's translated interface as its
+/// own, so these programs are translated in that form ([`replaced`]) and the host gives their
+/// stages lists in it; every other program keeps the forms of its own. Before the first
+/// translation; a later call changes nothing.
+pub fn set_replaced(mut programs: Vec<u64>) {
+    programs.sort_unstable();
+    programs.dedup();
+    let _ = REPLACED.set(programs.into_boxed_slice());
+}
+
+/// Whether the program of hash `hash` is one replacement shaders stand in for ([`set_replaced`]).
+pub fn replaced(hash: u64) -> bool {
+    #[cfg(test)]
+    if let Some(of) = REPLACED_TEST.get() {
+        return of == hash;
+    }
+    REPLACED.get().is_some_and(|programs| programs.binary_search(&hash).is_ok())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests: the one program [`replaced`] names on this thread.
+    pub(crate) static REPLACED_TEST: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
 /// Whether the host puts the shifts of raw views into the words of table lists
 /// ([`PACKED_SHIFT_BITS`]) and translations take them from there: unless
-/// `LEONIDA_PACKED_SHIFTS` is `0` or replacement shaders are used ([`set_replacements_used`]).
+/// `LEONIDA_PACKED_SHIFTS` is `0` or every program is kept in the form replacement shaders take
+/// ([`set_replacements_used`]). A program with a replacement does not take them, and its stages
+/// are given lists without them ([`plain_words`]).
 pub fn packed_shifts() -> bool {
     static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ASKED.get_or_init(|| !std::env::var("LEONIDA_PACKED_SHIFTS").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no")))
         && !REPLACEMENTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether the stages of the program of hash `hash` take a list's words without the shifts the
+/// others' hold ([`packed_shifts`]): where a replacement is kept for it ([`replaced`]), whether it
+/// runs or the translation does.
+pub fn plain_words(hash: u64) -> bool {
+    packed_shifts() && replaced(hash)
+}
+
+/// [`packed_shifts`] for the program being translated on this thread.
+pub(super) fn program_packed_shifts() -> bool {
+    packed_shifts() && !replaced(super::by_hash::current_hash())
+}
+
+/// `rules` (`by_hash::rules_for`) for the shader cache's key of the program of hash `hash`: marked
+/// where a replacement is kept for it, as its translation is then another one ([`replaced`]).
+pub(super) fn replaced_keyed(rules: [u8; 32], hash: u64) -> [u8; 32] {
+    if !(replaced(hash) && (packed_shifts() || root_tables())) {
+        return rules;
+    }
+    let mut h = blake3::Hasher::new();
+    h.update(b"leonida: in the form its replacement takes");
+    h.update(&rules);
+    *h.finalize().as_bytes()
 }
 
 /// With [`CBV_RAW_GROUPS`]: the bits of a dword of the host's table of view shifts
@@ -543,13 +721,18 @@ pub const USER_GROUP_BASE: u32 = 0x104;
 pub const USER_QUAD_MASK: u32 = 0x109;
 /// `RootType::Other` code of a user-data dword the host sets to 0. On NVIDIA,
 /// every other user-data read of a graphics stage adds it to its row
-/// (`lower.rs` `user_at`, `user_zero_wanted`), so the
+/// (`lower.rs` `user_at`, `user_zero_wanted`, `super::quad_mask_dword`), so the
 /// row is one the driver cannot know when it compiles the program: NVIDIA
 /// drivers (seen on generations 20 to 50, drivers 566 to 621) return stale
 /// values for some reads of root constants at a row the code names, in pixel
 /// programs of mesh-shader pipelines (objects drawn black or flashing). The
 /// same rows read at an unknown row are always right.
 pub const USER_ZERO: u32 = 0x10a;
+/// `RootType::Other` code of a user-data dword the host computes for a replacement shader that
+/// declares promoted bindings (`leonida-gpu` `shader_replace`, `.srvs`/`.tsrvs`/`.tuavs`): two bits
+/// per raw view, the bytes it begins before the title's view (0, 4, 8 or 12) over 4. No translation
+/// declares it. (`USER_CONSTANT_ROWS` takes 0x10b.)
+pub const USER_PROMOTED_SHIFTS: u32 = 0x10c;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
@@ -1360,6 +1543,16 @@ impl Shader {
             total_lds_dwords: self.lds_dwords,
         };
         self.m.set_pixel(self.pixel);
+        // amd-only: begin
+        let hash = super::by_hash::current_hash();
+        self.m.local_masks = super::amd::local_lane_masks(hash, super::amd::LOCAL_LANE_MASKS.on());
+        // (a program with choices of its own keeps them as they were measured)
+        self.m.place_shared = ctx.is_compute
+            && !self.m.lane_pairs
+            && !self.m.local_masks
+            && super::tune::current_tune().is_none()
+            && super::amd::PLACE_VALUES.on();
+        // amd-only: end
         let cfg = super::bitcode::pass::PassConfig::resolve(passes);
         self.m.run_passes(&cfg, &ctx);
         self.sync_lds_global();
@@ -1389,6 +1582,11 @@ impl Shader {
     pub fn finish(mut self) -> Vec<u8> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
+        // The rows two passes compare bit for bit: position, target slice, viewport, clip and cull
+        // distances, depth.
+        let strict = |kind: u8| matches!(kind, 3 | 4 | 5 | 6 | 7 | 17 | 18 | 19);
+        let strict = self.outputs.iter().enumerate().filter(|(_, e)| strict(e.kind)).map(|(row, _)| row as u32).collect();
+        self.m.set_strict_outputs(strict);
         let passes = self.optimise_for_finish();
         // One raw load for adjacent dwords (`CBV_RAW_GROUPS`), after the clean-up has made one
         // value of each handle and offset term; the loads and terms it leaves unread go after.
@@ -1398,6 +1596,13 @@ impl Shader {
         {
             self.m.optimise(super::bitcode::opt::DEAD);
         }
+        if self.threads.is_some() && self.mesh.is_none() && super::passes::work_gates() && self.m.gate_work() > 0 {
+            self.m.verify_after("gate_work");
+        }
+        if super::passes::full_fast_math() {
+            self.m.mark_fast_ops();
+        }
+        super::float_counts::note(|| (self.m.float_counts(), self.flags & flags::RAYTRACING_TIER_1_1 != 0));
         if passes != 0 {
             let used = self.m.usage();
             for (flag, used) in [

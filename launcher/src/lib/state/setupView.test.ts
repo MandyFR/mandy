@@ -1,8 +1,18 @@
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { beforeEach, describe, expect, test } from 'vitest'
 import type { LauncherStats, Package, SetupCheck } from '../backend/types'
 import { i18n, LANGS, type Lang } from '../i18n/index.svelte'
 import type { RunState } from './run'
-import { checkRows, fixableCount, setupIssues, setupSummary, setupToFix, type CheckRowModel } from './setupView'
+import {
+  checkRows,
+  fixableCount,
+  groupChecks,
+  setupIssues,
+  setupSummary,
+  setupToFix,
+  type CheckRowModel,
+} from './setupView'
 
 beforeEach(() => i18n.setLang('en'))
 
@@ -128,13 +138,13 @@ describe('the shaders row', () => {
   test('prepared: ok, with the number of pipelines on record', () => {
     expect(rowOf('shaders', { prepare: 'prepared', stats: stats(94112) })).toMatchObject({
       tone: 'ok',
-      detail: 'All 94,112 pipelines compiled',
+      detail: 'All ready (94,112)',
       action: null,
     })
-    expect(rowOf('shaders', { prepare: 'prepared', stats: stats(1) }).detail).toBe('All 1 pipeline compiled')
+    expect(rowOf('shaders', { prepare: 'prepared', stats: stats(1) }).detail).toBe('Ready (1)')
   })
 
-  test('prepared: what the launcher remembers of the pipelines follows the count (legacy Pipelines card facts)', () => {
+  test('prepared: what the launcher remembers of the pipelines is the note of the row, not its text', () => {
     const now = Date.now()
     const known: LauncherStats = {
       ready: 500,
@@ -144,26 +154,26 @@ describe('the shaders row', () => {
       lastStopAt: Math.floor(now / 1000) - 2 * 3600 - 30,
       preparedFor: null,
     }
-    expect(rowOf('shaders', { prepare: 'prepared', stats: known }).detail).toBe(
-      'All 500 pipelines compiled · Pipelines checked in 4 sec · First preparation took 14 min · Last played 2 hours ago',
-    )
+    expect(rowOf('shaders', { prepare: 'prepared', stats: known })).toMatchObject({
+      detail: 'All ready (500)',
+      note: 'Pipelines checked in 4 sec · First preparation took 14 min · Last played 2 hours ago',
+    })
   })
 
   test('the last played time falls back to the last start, and a fact the launcher does not have is left out', () => {
     const now = Date.now()
     const stats: LauncherStats = { ready: 7, lastStartAt: Math.floor(now / 1000) - 86400 - 30, preparedFor: null }
-    expect(rowOf('shaders', { prepare: 'prepared', stats }).detail).toBe(
-      'All 7 pipelines compiled · Last played yesterday',
-    )
+    expect(rowOf('shaders', { prepare: 'prepared', stats }).note).toBe('Last played yesterday')
+    expect(rowOf('shaders', { prepare: 'prepared', stats: { ready: 7, preparedFor: null } })).not.toHaveProperty('note')
   })
 
   test('the facts follow the language', () => {
     i18n.setLang('fr')
     const stats: LauncherStats = { ready: 7, lastCheckSecs: 3.5, preparedFor: null }
     // The unit formats use a no-break space in French: compared as plain spaces.
-    expect(rowOf('shaders', { prepare: 'prepared', stats }).detail.replace(/\s/g, ' ')).toBe(
-      'Les 7 pipelines sont compilés · Pipelines vérifiés en 4 s',
-    )
+    const row = rowOf('shaders', { prepare: 'prepared', stats })
+    expect(row.detail).toBe('Tous prêts (7)')
+    expect(row.note?.replace(/\s/g, ' ')).toBe('Pipelines vérifiés en 4 s')
   })
 
   // A Compile only sets the check's time too (the blob step's "kept as pipeline blobs, in N s", or "nothing to make
@@ -171,9 +181,7 @@ describe('the shaders row', () => {
   test('the last check names no start, and one under a second says so in every language', () => {
     const quick: LauncherStats = { ready: 7, lastCheckSecs: 0.012, preparedFor: null }
     const slow: LauncherStats = { ready: 7, lastCheckSecs: 0.6, preparedFor: null }
-    expect(rowOf('shaders', { prepare: 'prepared', stats: slow }).detail).toBe(
-      'All 7 pipelines compiled · Pipelines checked in 1 sec',
-    )
+    expect(rowOf('shaders', { prepare: 'prepared', stats: slow }).note).toBe('Pipelines checked in 1 sec')
     const said: Record<Lang, string> = {
       en: 'Pipelines checked in under a second',
       fr: 'Pipelines vérifiés en moins d’une seconde',
@@ -184,7 +192,7 @@ describe('the shaders row', () => {
     }
     for (const lang of LANGS) {
       i18n.setLang(lang)
-      expect(rowOf('shaders', { prepare: 'prepared', stats: quick }).detail.split(' · ')[1], lang).toBe(said[lang])
+      expect(rowOf('shaders', { prepare: 'prepared', stats: quick }).note, lang).toBe(said[lang])
     }
   })
 
@@ -268,7 +276,7 @@ describe('the runtimes row', () => {
   test('every package installed: ok', () => {
     const row = rowOf('runtimes', { packages: [pkg('a'), pkg('b')] })
     expect(row).toMatchObject({ tone: 'ok', action: null, progress: null })
-    expect(row.title).toBe('Runtime files')
+    expect(row.title).toBe("Mandy's components")
   })
 
   test('one package missing: a warning that offers to install, naming the package', () => {
@@ -457,7 +465,7 @@ describe('setupIssues (the badge and PLAY read the same rows)', () => {
       check({ id: 'c', title: 'Video memory', status: 'warn' }),
     ]
     const issues = setupIssues(stores({ checks, packages: [pkg('p', 'Missing')] }))
-    expect(issues.map((r) => r.title)).toEqual(['Page file', 'Video memory', 'Runtime files'])
+    expect(issues.map((r) => r.title)).toEqual(['Page file', 'Video memory', "Mandy's components"])
   })
 
   test('the card decides which packages count: a missing DLSS on an AMD card is not a problem', () => {
@@ -501,5 +509,41 @@ describe('a runtime package installed on request (Intel XeSS)', () => {
     const row = rowOf('runtimes', { packages: [pkg('a'), xess('Installed')] })
     expect(row.tone).toBe('warn')
     expect(row.action).toEqual({ kind: 'reinstall-runtimes', ids: ['xess'] })
+  })
+})
+
+describe('groupChecks', () => {
+  const ids = (rows: { id: string }[]): string[] => rows.map((row) => row.id)
+
+  test('what is to do comes first whatever it is about, the rest by topic', () => {
+    const rows = checkRows({
+      checks: [
+        check({ id: 'gpu' }),
+        check({ id: 'driver', status: 'info' }),
+        check({ id: 'pagefile', status: 'bad', fix: 'Fix' }),
+        check({ id: 'hags' }),
+        check({ id: 'gamefiles' }),
+      ],
+      run: { kind: 'ready' },
+      prepare: 'not_prepared',
+      stats: null,
+      packages: [],
+    })
+    const { now, fine } = groupChecks(rows)
+    expect(ids(now)).toEqual(['pagefile', 'shaders'])
+    expect(fine.map(({ topic, rows: items }) => [topic, ids(items)])).toEqual([
+      ['card', ['gpu', 'driver']],
+      ['windows', ['hags']],
+      ['game', ['gamefiles']],
+    ])
+  })
+
+  test('every check pcsetup.rs makes has a topic of its own choosing, or is about the game', () => {
+    const rust = readFileSync(join(process.cwd(), 'src-tauri', 'src', 'pcsetup.rs'), 'utf8')
+    const made = new Set([...rust.matchAll(/Check::new\(\s*"(\w+)"/g)].map((m) => m[1]!))
+    expect(made.size).toBeGreaterThan(8)
+    const about = (id: string): string => groupChecks([rowOf(id, { checks: [check({ id })] })]).fine[0]!.topic
+    const game = [...made].filter((id) => about(id) === 'game')
+    expect(game.sort()).toEqual(['gamefiles', 'preset'])
   })
 })

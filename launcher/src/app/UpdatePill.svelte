@@ -5,6 +5,13 @@
   import { useStores } from '../lib/state/context'
   import Button from '../lib/ui/Button.svelte'
 
+  let {
+    version: label = true,
+  }: {
+    /** Without an update, show the version: a press checks for one. */
+    version?: boolean
+  } = $props()
+
   const { update, notices, version } = useStores()
 
   /** "Up to date" shows on the version label this long after a manual check that found nothing. */
@@ -67,7 +74,8 @@
       clearTimeout(flashTimer)
       flashTimer = setTimeout(() => (upToDate = false), UP_TO_DATE_MS)
     } else if (state.kind === 'failed') {
-      notices.push({ tone: 'error', title: t('update.check_failed'), body: state.message })
+      if (state.silent) notices.push({ tone: 'info', title: t('settings.section.updates'), body: state.message })
+      else notices.push({ tone: 'error', title: t('update.check_failed'), body: state.message })
     }
   }
 
@@ -137,7 +145,7 @@
       {/if}
     </div>
   {/if}
-{:else}
+{:else if label}
   <button type="button" class="ver" disabled={checking} onclick={() => void checkNow()}>
     {checking ? t('top.checking') : upToDate ? t('top.up_to_date') : t('top.version', { version })}
   </button>

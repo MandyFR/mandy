@@ -1,6 +1,6 @@
-//! Leonida: the language of the F1 settings menu and the F3 overlay,
-//! picked as the launcher picks its own (`tools/leonida_launcher.py`,
-//! `pick_language`): `LEONIDA_LANGUAGE` (`en`, `fr`, `es`, `pt`, `de`,
+//! Leonida: the language of the crate's own texts (the F1 menu's words
+//! without a host, the notices, the trainer), picked as the launcher picks
+//! its own (`tools/leonida_launcher.py`, `pick_language`): `LEONIDA_LANGUAGE` (`en`, `fr`, `es`, `pt`, `de`,
 //! `ru`; the launcher passes its "language" setting there) wins; unset or empty, the
 //! Windows display language (`GetUserDefaultUILanguage`, its primary
 //! language by the launcher's `WINDOWS_LANGUAGES`); anything else, English.
@@ -9,9 +9,8 @@
 //! (`i18n_table.rs`) takes the launcher's translation where it has the same
 //! English text, so both say the same thing. A text the table does not have
 //! stays English. Technical words (DLSS, FSR, FG 2x, VRAM, fps, ms, GB,
-//! Series S/X) are not translated, nor are the Details numbers of the F3
-//! panel (support reads them) or the classic dot-letter menu (it has no
-//! accented letters).
+//! Series S/X) are not translated. What F3 shows takes its words from the
+//! host's catalogue ([`crate::hud::Say`]).
 
 use std::sync::OnceLock;
 
@@ -134,29 +133,23 @@ pub fn current_tag() -> &'static str {
     HOST_LANGUAGE.get().map_or_else(|| current().code(), |language| language())
 }
 
-/// The menu's own words (its key hints, marks and badges), as message keys of
+/// The menu's own words (its key hints and buttons), as message keys of
 /// the host's catalog (`locales/*.json`). Once a host gives its lookup
 /// ([`set_host`]), these words come from that catalog, in the host's language.
 pub const WORDS: &[(&str, &str)] = &[
+    ("cards.back_to_default", "Back to default"),
     ("cards.change", "Change"),
-    ("cards.choices", "Choices"),
     ("cards.choose", "Choose"),
     ("cards.choose_change", "Choose \u{b7} change"),
     ("cards.close", "Close"),
     ("cards.confirm", "Confirm"),
-    ("cards.default", "Default"),
-    ("cards.default_lower", "default"),
-    ("cards.impact_high", "fps impact: high"),
-    ("cards.impact_low", "fps impact: low"),
-    ("cards.impact_medium", "fps impact: medium"),
-    ("cards.live", "Live"),
-    ("cards.more_above", "\u{2191} more"),
-    ("cards.more_below", "\u{2193} more"),
-    ("cards.opens", "opens"),
+    // (Before a figure's decimals.)
+    ("cards.decimal", "."),
+    ("cards.gb", "GB"),
+    ("cards.no_figures", "No figures yet"),
     ("cards.page", "Page"),
-    ("cards.recommended", "Recommended"),
-    ("cards.restart", "Restart"),
-    ("cards.title", "Settings \u{b7} F1"),
+    ("cards.reset_tab", "Reset tab"),
+    ("cards.video_memory", "Video memory"),
 ];
 
 /// A host catalog's lookup: the text of a message key in the host's current
@@ -168,7 +161,7 @@ static HOST: OnceLock<HostLookup> = OnceLock::new();
 /// Takes the host's catalog for the menu's own words ([`WORDS`]). From then on
 /// these words follow the host's language (which may change while the game
 /// runs), not `LEONIDA_LANGUAGE` nor the crate's table; every other text
-/// (the F3 panel's) is translated from the crate's table, in the language its
+/// (the notices') is translated from the crate's table, in the language its
 /// caller passes ([`current`]). The first call wins; false when a lookup was already set.
 pub fn set_host(lookup: HostLookup) -> bool {
     HOST.set(lookup).is_ok()
@@ -334,7 +327,7 @@ mod tests {
     fn fake_host(key: &str) -> Option<&'static str> {
         match key {
             "cards.close" => Some("Schließen (host)"),
-            "cards.live" => Some("实时"),
+            "cards.page" => Some("页面"),
             _ => None,
         }
     }
@@ -342,7 +335,7 @@ mod tests {
     #[test]
     fn a_host_catalog_gives_the_menu_words_and_leaves_the_rest() {
         assert_eq!(host_text(fake_host, "Close"), Some("Schließen (host)"));
-        assert_eq!(host_text(fake_host, "Live"), Some("实时"));
+        assert_eq!(host_text(fake_host, "Page"), Some("页面"));
         assert_eq!(
             host_text(fake_host, "Confirm"),
             Some("Confirm"),
@@ -351,7 +344,7 @@ mod tests {
         assert_eq!(
             host_text(fake_host, "Picture"),
             None,
-            "not a menu word: left to the table (the F3 panel's words)"
+            "not a menu word: left to the table"
         );
     }
 
