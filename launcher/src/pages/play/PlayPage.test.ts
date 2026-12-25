@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte'
 import userEvent from '@testing-library/user-event'
 import { flushSync, tick } from 'svelte'
 import { compile } from 'svelte/compiler'
@@ -6,7 +6,7 @@ import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { afterEach, beforeEach, describe, expect, onTestFinished, test, vi } from 'vitest'
 import App from '../../app/App.svelte'
-import type { Hardware, PrepareState, RecommendReport } from '../../lib/backend/types'
+import type { Bootstrap, Config, Hardware, PrepareState, RecommendReport } from '../../lib/backend/types'
 import { i18n } from '../../lib/i18n/index.svelte'
 import { gameRecommendation } from '../../lib/state/gameRecommendation'
 import { processStatus, testBackend, type TestBackendOptions } from '../../lib/state/fixtures/testBackend'
@@ -418,6 +418,31 @@ describe('PC SETUP problems on the status line', () => {
     await start({ scenario: 'setup-problems' })
     await waitFor(() => expect(line()).toHaveTextContent('2 to fix'))
     expect(within(line()).getByTitle('2 to fix: Video memory, Page file')).toBeInTheDocument()
+  })
+})
+
+describe('how many people are in game', () => {
+  const counting = (config: Partial<Config> = {}) => ({
+    bootstrap: (b: Bootstrap) => ({ ...b, liveCount: true, config: { ...b.config, ...config } }),
+  })
+
+  test('is under the headline where PLAY is offered, and not while a game runs', async () => {
+    const t = await start(counting())
+    expect(await screen.findByTestId('players-now')).toHaveTextContent('1,284 players in game now')
+    t.emit.status(processStatus({ message: 'Starting Play' }))
+    await waitFor(() => expect(screen.queryByTestId('players-now')).not.toBeInTheDocument())
+  })
+
+  test('without an answer, or for a player who does not count their games, there is nothing', async () => {
+    const playersNow = vi.fn(() => Promise.resolve(null))
+    await start({ ...counting(), commands: { playersNow } })
+    await waitFor(() => expect(playersNow).toHaveBeenCalledTimes(1))
+    expect(screen.queryByTestId('players-now')).not.toBeInTheDocument()
+    cleanup()
+    playersNow.mockClear()
+    await start({ ...counting({ countPlays: false }), commands: { playersNow } })
+    await waitFor(() => expect(stores.settings.config.countPlays).toBe(false))
+    expect(playersNow).not.toHaveBeenCalled()
   })
 })
 

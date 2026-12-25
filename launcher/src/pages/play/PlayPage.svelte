@@ -13,6 +13,7 @@
   import Headline from './Headline.svelte'
   import Logo from './Logo.svelte'
   import { CTA_IN_DELAY_MS, CTA_IN_MS, EASE_OUT, canAnimate, type PanelPhase } from './motion'
+  import PlayersNow from './PlayersNow.svelte'
   import { portal } from './portal'
   import QuickSettings from './QuickSettings.svelte'
   import RecommendCard from './RecommendCard.svelte'
@@ -110,6 +111,9 @@
 
   <div class="copy" class:first-run={screen === 'first-run'}>
     <Headline text={t(headlineId(screen))} notOpacity={notOpacity(shown, steps)} animate={motion.animate} {phase} />
+    {#if isSummaryScreen(screen)}
+      <PlayersNow />
+    {/if}
   </div>
 
   {#if screen === 'first-run'}

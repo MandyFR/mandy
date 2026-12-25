@@ -17,6 +17,7 @@ import type { Notify } from './notify'
 import { playScreen, type PlayScreen } from './playScreen'
 import { shownRun } from './playView'
 import { PlayWindow } from './playWindow.svelte'
+import { PlayersStore } from './players.svelte'
 import { PrepareStore } from './prepare.svelte'
 import { RecommendStore } from './recommend.svelte'
 import { ReportStore } from './report.svelte'
@@ -61,6 +62,8 @@ export interface Stores {
   ditto: Loaded<boolean>
   /** The connected displays; null until they were looked for. */
   displays: Loaded<GameDisplay[]>
+  /** How many people are in game now. */
+  players: PlayersStore
   /** Seconds played in the games started from here; null until read, or when they cannot be. */
   playtime: Loaded<number | null>
   /** A game, a shader preparation or a profile run is on. */
@@ -257,6 +260,10 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
     fgTools: new FgToolsStore({ commands, config }),
     ditto: new Loaded(() => commands.dittoFound(config())),
     displays: new Loaded(() => commands.gameDisplays()),
+    players: new PlayersStore({
+      commands,
+      wanted: () => boot.liveCount === true && settings.config.countPlays !== false,
+    }),
     playtime: new Loaded(() => commands.playtimeSeconds()),
     processActive,
     recommend,
