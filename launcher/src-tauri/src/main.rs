@@ -24,6 +24,7 @@ mod replace;
 mod report;
 mod report_log;
 mod runtimes;
+mod scramble;
 mod scrub;
 mod selfinstall;
 mod settings;
