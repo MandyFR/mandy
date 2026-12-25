@@ -273,11 +273,22 @@ NVF LeonidaGuard(NVF p[5][5], NVF usmY)
 /// Pixels a CAS thread group writes, across and down (one a thread).
 const CAS_GROUP: u32 = 8;
 
-/// CAS's weight of the cross neighbours at full amplitude, from the
-/// strength (0..1): from -1/8 at 0 to -1/5 at 1, as AMD's.
-pub(crate) fn cas_peak(strength: f32) -> f32 {
+/// Under this strength both filters are weakened evenly, down to nothing at 0.
+const FAINT: f32 = 0.1;
+
+/// The strength a filter's own scale is read at for `strength` (0..1), and the part of what it then adds that is kept.
+/// Both scales begin far from nothing: NIS's correction at their 0.05 is still five sixths of that at 0.1, and CAS's
+/// weight 98 %. So a strength under [`FAINT`] is [`FAINT`]'s, that much weaker; from there on the scales are as they were.
+fn faint(strength: f32) -> (f32, f32) {
     let s = strength.clamp(0.0, 1.0);
-    -1.0 / (8.0 + (5.0 - 8.0) * s)
+    if s < FAINT { (FAINT, s / FAINT) } else { (s, 1.0) }
+}
+
+/// CAS's weight of the cross neighbours at full amplitude, from the
+/// strength (0..1): from AMD's -1/8 at its 0 to -1/5 at 1, weaker under [`FAINT`].
+pub(crate) fn cas_peak(strength: f32) -> f32 {
+    let (s, part) = faint(strength);
+    -part / (8.0 + (5.0 - 8.0) * s)
 }
 
 /// Contrast adaptive sharpening (after AMD FidelityFX CAS, MIT: the
@@ -427,7 +438,8 @@ const _: () = assert!(CONSTANTS == 28);
 /// `NVSharpenUpdateConfig` (`NIS_Config.h`) for the whole of a `width` x
 /// `height` texture, sharpness `sharpness`, linear HDR (`hdr`) or SDR.
 fn config(sharpness: f32, width: u32, height: u32, hdr: bool) -> Config {
-    let slider = sharpness.clamp(0.0, 1.0) - 0.5;
+    let (sharpness, part) = faint(sharpness);
+    let slider = sharpness - 0.5;
     // Different scales below and above the middle: 0 sharpens nothing, 1
     // not too much.
     let (max_scale, min_scale, limit_scale) = if slider >= 0.0 { (1.25, 1.25, 1.25) } else { (1.75, 1.0, 1.0) };
@@ -458,10 +470,10 @@ fn config(sharpness: f32, width: u32, height: u32, hdr: bool) -> Config {
         eps: 1.0 / 255.0,
         sharp_start_y: start_y,
         sharp_scale_y: 1.0 / (end_y - start_y),
-        sharp_strength_min: strength_min,
-        sharp_strength_scale: strength_max - strength_min,
-        sharp_limit_min: limit_min,
-        sharp_limit_scale: limit_max - limit_min,
+        sharp_strength_min: strength_min * part,
+        sharp_strength_scale: (strength_max - strength_min) * part,
+        sharp_limit_min: limit_min * part,
+        sharp_limit_scale: (limit_max - limit_min) * part,
         scale: [1.0, 1.0],
         dst_norm: norm,
         src_norm: norm,
@@ -845,7 +857,7 @@ mod tests {
 
     #[test]
     fn the_cas_weight_goes_from_an_eighth_to_a_fifth() {
-        assert_eq!(cas_peak(0.0), -1.0 / 8.0);
+        assert_eq!(cas_peak(0.0), 0.0, "off is nothing");
         assert_eq!(cas_peak(1.0), -1.0 / 5.0);
         assert_eq!(cas_peak(7.0), -1.0 / 5.0);
         assert!(cas_peak(0.5) < cas_peak(0.1));
@@ -877,6 +889,27 @@ mod tests {
             assert!(guarded.contains("#define LEONIDA_GUARD_RATIO 2.0\n"));
             assert!(guarded.contains("#define LEONIDA_GUARD_FLOOR 0.015625\n"));
         }
+    }
+
+    /// Half of 0.1 is half of what 0.1 adds, in both filters; 0.1 and more are as they were.
+    #[test]
+    fn a_strength_under_a_tenth_is_that_much_of_a_tenth() {
+        for hdr in [false, true] {
+            let of = |s| {
+                let c = config(s, 64, 32, hdr);
+                [c.sharp_strength_min, c.sharp_strength_scale, c.sharp_limit_min, c.sharp_limit_scale]
+            };
+            let tenth = of(0.1);
+            for (half, whole) in of(0.05).into_iter().zip(tenth) {
+                assert!((half - whole / 2.0).abs() < 1e-6, "{hdr}: {half} {whole}");
+            }
+            assert_eq!(of(0.0), [0.0; 4]);
+            // NVIDIA's own figures at 0.1, a tenth of the way up its scale.
+            let (most, limit) = if hdr { (2.2 - 0.4 * 1.75 * 1.8, 0.6 - 0.4 * 0.6) } else { (1.6 - 0.4 * 1.75 * 1.8, 0.5 - 0.4 * 0.6) };
+            assert!((tenth[0] + tenth[1] - most).abs() < 1e-5 && (tenth[2] + tenth[3] - limit).abs() < 1e-5, "{hdr}: {tenth:?}");
+        }
+        assert!((cas_peak(0.05) - cas_peak(0.1) / 2.0).abs() < 1e-6);
+        assert_eq!(cas_peak(0.1), -1.0 / 7.7);
     }
 
     #[test]

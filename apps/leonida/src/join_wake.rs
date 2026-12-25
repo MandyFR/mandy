@@ -54,25 +54,25 @@ const WAKE_CODE: Code = Code::new(150, 0xcb37_03ec_74e3_f60d);
 const MAKE_POOL: usize = 0x0582_CAB0;
 const MAKE_POOL_CODE: Code = Code::new(21, 0xaf2a_f06a_d9fa_954c);
 /// What takes a job from a pool, with the levels' stride in it.
-const TAKE_JOB: usize = 0x04D9_D9F0;
-const TAKE_JOB_CODE: Code = Code::new(33, 0xb19c_7114_db5c_c2a2);
+pub(crate) const TAKE_JOB: usize = 0x04D9_D9F0;
+pub(crate) const TAKE_JOB_CODE: Code = Code::new(33, 0xb19c_7114_db5c_c2a2);
 /// Whether a level is empty: its two counts compared.
 const LEVEL_EMPTY: usize = 0x04D9_DA50;
 const LEVEL_EMPTY_CODE: Code = Code::new(11, 0x8be8_ba7f_8422_c8a8);
 /// The call by which a thread waits for a descriptor, and the function it calls.
 const DESCRIPTOR_WAIT: usize = 0x005D_F640;
-const EVENT_WAIT: usize = 0x0017_84D0;
-const EVENT_WAIT_CODE: Code = Code::new(12, 0xd8c1_df08_8414_edda);
+pub(crate) const EVENT_WAIT: usize = 0x0017_84D0;
+pub(crate) const EVENT_WAIT_CODE: Code = Code::new(12, 0xd8c1_df08_8414_edda);
 
 /// The pools, side by side; the first two are those the frame's jobs go to.
 const POOLS: usize = 0x071B_FD00;
 const POOL_COUNT: usize = 4;
 /// In a pool, the pool its workers also take jobs for, or 0.
-const POOL_LINK: usize = 0x28;
+pub(crate) const POOL_LINK: usize = 0x28;
 const POOL_STRIDE: usize = 0x40;
 const WORKER_STRIDE: usize = 0x40;
 const WORKER_AWAKE: usize = 0x10;
-const LEVEL_STRIDE: usize = 0x6008;
+pub(crate) const LEVEL_STRIDE: usize = 0x6008;
 /// What a level holds at most.
 const LEVEL_ROOM: u32 = 2048;
 

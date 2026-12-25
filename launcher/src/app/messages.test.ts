@@ -40,7 +40,6 @@ let handle: ReturnType<typeof testBackend>
 beforeEach(() => {
   i18n.setLang('en')
   localStorage.clear()
-  localStorage.setItem('mandy.setupSeen', '1')
 })
 afterEach(() => {
   vi.useRealTimers()
@@ -198,13 +197,13 @@ describe('the news of a version', () => {
   })
 
   test('not for a version without a file of its own', async () => {
-    await start({ version: '2.2.1', config: { newsSeen: '2.2.0' } })
+    await start({ version: '2.2.9', config: { newsSeen: '2.2.1' } })
     await waitFor(() => expect(stores.message.settled).toBe(true))
     expect(news()).not.toBeInTheDocument()
   })
 
   test('"What’s new" opens them again, and all the changes open in the browser', async () => {
-    await start({ version: '2.2.1' })
+    await start()
     const user = userEvent.setup()
     await user.click(screen.getByRole('button', { name: 'What’s new' }))
     const dialog = screen.getByRole('dialog', { name: texts.en.title })

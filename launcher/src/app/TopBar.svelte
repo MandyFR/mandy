@@ -145,6 +145,16 @@
       <button type="button" class="link" onclick={onnews}>{t('top.news')}</button>
     {/if}
     <button type="button" class="link" title={t('top.discord')} onclick={() => void openDiscord()}>Discord</button>
+    <!-- The same window as PC SETUP's help card: what goes and what the player reads first are its own. -->
+    <button
+      type="button"
+      class="link"
+      title={t('setup.help.report')}
+      aria-label={t('setup.help.report')}
+      onclick={() => void stores.report.show(null)}
+    >
+      {t('top.bug')}
+    </button>
     <!-- PLAY says its state and the version here; the other pages have them at their foot, beside PLAY. -->
     {#if page === 'play'}<StatusChip />{/if}
     <UpdatePill version={page === 'play'} />
@@ -211,8 +221,9 @@
     filter: var(--logo-play-filter);
   }
 
+  /* What the bar lacks comes from the state's words first (`.right`): the tabs get smaller only after them. */
   .tabs-slot {
-    flex: 1;
+    flex: 1 1 auto;
     min-width: 0;
     height: 100%;
     margin-left: clamp(42px, calc(7vw - 15px), 78px);
@@ -287,13 +298,23 @@
   }
 
   .right {
-    flex: none;
+    flex: 0 1000 auto;
+    min-width: min-content;
     white-space: nowrap;
     margin-left: auto;
     display: flex;
     align-items: center;
     gap: clamp(4px, calc(2vw - 13px), 14px);
     height: 100%;
+  }
+  .right > :global(*) {
+    flex: none;
+  }
+  /* The state's words are cut (their title has them whole), down to their dot and a word. */
+  .right > :global(.chip) {
+    flex: 0 1 auto;
+    min-width: 0;
+    width: auto;
   }
   .link {
     font-size: var(--fs-badge);

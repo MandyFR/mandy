@@ -131,6 +131,7 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
       }
     : base
 
+  let currentSave = scenario.currentSave
   const statusBus = bus<ProcessStatus>()
   const logBus = bus<LogLine[]>()
   const filesBus = bus<GameFilesProgress>()
@@ -345,74 +346,101 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
     },
     checkModRelease: () => Promise.resolve({ tag: 'v9.1.0', newer: true }),
     openModPage: () => Promise.resolve(),
-    findSaves: () =>
-      Promise.resolve([
-        {
-          savesDir: 'C:\\Example\\Older\\data\\7952987A\\saves',
-          kind: 'folder',
-          label: 'Older',
-          slots: 3,
-          newest: 1_765_000_000,
-          copied: 0,
-          title: 'Sample chapter',
-          auto: true,
-          current: true,
-          dataDir: 'C:\\Example\\Older\\data',
-        },
-        {
-          savesDir: 'C:\\Example\\Mandy15\\data\\7952987A\\saves',
-          kind: 'mandy15',
-          label: '',
-          slots: 2,
-          newest: 1_764_000_000,
-          copied: 0,
-          title: 'Sample prologue',
-          auto: false,
-          current: false,
-          dataDir: null,
-        },
-        // Two a day before an online game, as many as the game keeps.
-        ...Array.from({ length: 18 }, (_, at) => {
-          const day = String(5 - Math.floor(at / 2) > 0 ? 5 - Math.floor(at / 2) : 35 - Math.floor(at / 2)).padStart(
-            2,
-            '0',
-          )
-          const label = `2025-${at < 10 ? '12' : '11'}-${day}_${at % 2 === 0 ? '213005' : '184512'}`
-          return {
-            savesDir: `C:\\Example\\Mandy2\\data\\7952987A\\online\\saves-${label}`,
-            kind: 'beforeOnline' as const,
-            label,
+    findSaves: async () => {
+      if (scenario.searchMs) await new Promise((resolve) => setTimeout(resolve, scenario.searchMs))
+      return (
+        scenario.foundSaves ?? [
+          {
+            savesDir: 'C:\\Example\\Older\\data\\7952987A\\saves',
+            kind: 'folder',
+            label: 'Older',
             slots: 3,
-            newest: 1_764_900_000 - at * 40_000,
-            copied: 1_764_966_605 - at * 40_000,
-            title: at < 12 ? 'Sample chapter' : 'Sample prologue',
-            auto: at % 3 === 0,
+            newest: 1_765_000_000,
+            copied: 0,
+            bytes: 0,
+            title: 'Sample chapter',
+            auto: true,
+            current: true,
+            dataDir: 'C:\\Example\\Older\\data',
+          },
+          {
+            savesDir: 'C:\\Example\\Mandy15\\data\\7952987A\\saves',
+            kind: 'mandy15',
+            label: '',
+            slots: 2,
+            newest: 1_764_000_000,
+            copied: 0,
+            bytes: 0,
+            title: 'Sample prologue',
+            auto: false,
             current: false,
             dataDir: null,
-          }
-        }),
-        {
-          savesDir: 'C:\\Example\\Mandy2\\data\\7952987A\\saves-backup-1763000000',
-          kind: 'mandyCopy',
-          label: '',
-          slots: 12,
-          newest: 1_762_900_000,
-          copied: 1_763_000_000,
-          title: null,
-          auto: false,
-          current: false,
-          dataDir: null,
-        },
-      ]),
+          },
+          // One save the game took out of the way of a new one: it goes back alone.
+          {
+            savesDir: 'C:\\Example\\Mandy2\\data\\7952987A\\saves-set-aside\\SARC0001~sample.0',
+            kind: 'setAside',
+            label: '',
+            slots: 1,
+            newest: 1_764_950_000,
+            copied: 0,
+            bytes: 412_000,
+            title: 'Sample chapter',
+            auto: false,
+            current: false,
+            dataDir: null,
+          },
+          // Two a day before an online game, as many as the game keeps.
+          ...Array.from({ length: 18 }, (_, at) => {
+            const day = String(5 - Math.floor(at / 2) > 0 ? 5 - Math.floor(at / 2) : 35 - Math.floor(at / 2)).padStart(
+              2,
+              '0',
+            )
+            const label = `2025-${at < 10 ? '12' : '11'}-${day}_${at % 2 === 0 ? '213005' : '184512'}`
+            return {
+              savesDir: `C:\\Example\\Mandy2\\data\\7952987A\\online\\saves-${label}`,
+              kind: 'beforeOnline' as const,
+              label,
+              slots: 3,
+              newest: 1_764_900_000 - at * 40_000,
+              copied: 1_764_966_605 - at * 40_000,
+              bytes: 0,
+              title: at < 12 ? 'Sample chapter' : 'Sample prologue',
+              auto: at % 3 === 0,
+              current: false,
+              dataDir: null,
+            }
+          }),
+          {
+            savesDir: 'C:\\Example\\Mandy2\\data\\7952987A\\saves-backup-1763000000',
+            kind: 'mandyCopy',
+            label: '',
+            slots: 12,
+            newest: 1_762_900_000,
+            copied: 1_763_000_000,
+            bytes: 0,
+            title: null,
+            auto: false,
+            current: false,
+            dataDir: null,
+          },
+        ]
+      )
+    },
     // Mandy holds a save already: the start's import notice stays away (a test answers 0 slots to see it).
-    currentSave: () => Promise.resolve({ slots: 3, newest: 1_765_000_000, title: 'Sample chapter', auto: true }),
-    importSaves: (_source, dataDir) =>
-      Promise.resolve({
-        code: 'imported',
-        folder: `${dataDir}\\7952987A\\saves-backup-1766000000`,
+    currentSave: () => Promise.resolve(currentSave),
+    importSaves: (source, dataDir) => {
+      if (scenario.importRefused) return Promise.resolve(scenario.importRefused)
+      const from = scenario.foundSaves?.find(({ savesDir }) => savesDir === source)
+      if (from) currentSave = { slots: from.slots, newest: from.newest, title: from.title, auto: from.auto }
+      return Promise.resolve({
+        ...(source.includes('saves-set-aside')
+          ? { code: 'putBack' as const, folder: `${dataDir}\\7952987A\\saves-set-aside\\SARC0001~sample.1` }
+          : { code: 'imported' as const, folder: `${dataDir}\\7952987A\\saves-backup-1766000000` }),
         listed: true,
         detail: null,
-      }),
+      })
+    },
     usableSaveFolder: (savesDir) =>
       Promise.resolve({
         code: 'usable',
@@ -438,6 +466,7 @@ export function createMockBackend(name: ScenarioName, options: MockOptions = {})
     selfInstall: () => Promise.resolve(),
     finishSelfInstall: () => Promise.resolve(null),
     dittoFound: () => Promise.resolve(false),
+    playersNow: () => Promise.resolve(1_284),
     playtimeSeconds: () => Promise.resolve(played),
     resetPlaytime: () => {
       played = 0

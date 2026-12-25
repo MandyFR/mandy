@@ -16,6 +16,7 @@ mod live_count;
 mod memory;
 mod message;
 mod mods;
+mod page_file;
 mod partial;
 mod pcsetup;
 mod place;
@@ -23,11 +24,14 @@ mod playtime;
 mod process;
 #[cfg(target_os = "linux")]
 mod proton_setup;
+mod rebar;
 #[cfg(target_os = "linux")]
 mod render;
 mod replace;
 mod report;
+mod report_log;
 mod runtimes;
+mod scramble;
 mod scrub;
 mod selfinstall;
 mod settings;
@@ -570,6 +574,13 @@ async fn remove_mod(state: State<'_, Launcher>, leonida_exe: PathBuf, id: String
 #[tauri::command]
 async fn game_displays() -> Reply<Vec<displays::Screen>> {
     async_runtime::spawn_blocking(displays::screens).await.map_err(|error| error.to_string())
+}
+
+/// How many people are in game now, for the PLAY page (`live_count.rs`).
+#[tauri::command]
+async fn players_now(state: State<'_, Launcher>) -> Reply<Option<u64>> {
+    let base = state.base.clone();
+    async_runtime::spawn_blocking(move || live_count::now(&base)).await.map_err(|error| error.to_string())
 }
 
 /// The time played in the games started from here, in seconds (`playtime.rs`): for the window alone.
@@ -1534,6 +1545,7 @@ fn main() {
             open_mod_page,
             check_mod_release,
             game_displays,
+            players_now,
             playtime_seconds,
             reset_playtime,
             switch_mods,

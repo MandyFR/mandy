@@ -89,6 +89,7 @@ pub fn all_sources() -> &'static [&'static str] {
         include_str!("emit/bitcode/groups.rs"),
         include_str!("emit/bitcode/opt.rs"),
         include_str!("emit/bitcode/d2.rs"),
+        include_str!("emit/bitcode/even_waits.rs"),
         include_str!("emit/bitcode/mesh_fold.rs"),
         include_str!("emit/bitcode/opt/bitcode_passes.rs"),
         include_str!("emit/bitcode/opt/bounded_loops.rs"),
@@ -100,6 +101,7 @@ pub fn all_sources() -> &'static [&'static str] {
         include_str!("emit/bitcode/opt/guarded_facts.rs"),
         include_str!("emit/bitcode/opt/mesh_fold_v2.rs"),
         include_str!("emit/bitcode/opt/pressure.rs"),
+        include_str!("emit/bitcode/opt/quad_gradients.rs"),
         // amd-only: begin
         include_str!("emit/bitcode/opt/shared_values.rs"),
         include_str!("emit/bitcode/opt/shared_values/check.rs"),
@@ -112,6 +114,7 @@ pub fn all_sources() -> &'static [&'static str] {
         include_str!("emit/bitcode/verify.rs"),
         include_str!("emit/by_hash.rs"),
         include_str!("emit/container.rs"),
+        include_str!("emit/depth_steps.rs"),
         include_str!("emit/float_counts.rs"),
         include_str!("emit/halves.rs"),
         include_str!("emit/hpairs.rs"),
@@ -128,6 +131,7 @@ pub fn all_sources() -> &'static [&'static str] {
         include_str!("emit/shader.rs"),
         include_str!("emit/sites.rs"),
         include_str!("emit/sites/local.rs"),
+        include_str!("emit/store_waits.rs"),
         include_str!("emit/threading.rs"),
         include_str!("emit/tune.rs"),
         include_str!("emit/vignette.rs"),
@@ -160,9 +164,22 @@ pub fn scoped_sources() -> &'static [&'static str] {
         SCOPED_COUNTED,
         // option-only: begin
         include_str!("emit/postfx.rs"),
+        RAW_REFLECTIONS[0],
+        RAW_REFLECTIONS[1],
+        RAW_REFLECTIONS[2],
         // option-only: end
     ]
 }
+// option-only: begin
+
+/// The reflections' second translation (`emit::raw_reflections`), in the key of the programs it is
+/// asked for alone.
+pub(crate) const RAW_REFLECTIONS: [&str; 3] = [
+    include_str!("emit/raw_reflections.rs"),
+    include_str!("emit/lower/raw_reflections.rs"),
+    include_str!("emit/bitcode/opt/pixel_places.rs"),
+];
+// option-only: end
 
 /// Crate source files outside shader translation (`emit::translate` /
 /// `emit::translate_quad_masked`): offline tests, host D3D12 test runner,
@@ -218,6 +235,11 @@ pub const SWITCHES: &[&str] = &[
     "LEONIDA_JOINED_SCANS",
     "LEONIDA_WORK_GATES",
     "LEONIDA_WAVE_SCANS",
+    "LEONIDA_DEPTH16_STEPS",
+    "LEONIDA_LAYER_GRADIENTS",
+    "LEONIDA_EVEN_WAITS",
+    "LEONIDA_STORE_WAITS",
+    "LEONIDA_HALVES_MEET",
     "LEONIDA_LICM_CBUF",
     // `emit::sites::host_ray_queries`: listed walks stay software walks.
     "LEONIDA_SOFTWARE_RT",

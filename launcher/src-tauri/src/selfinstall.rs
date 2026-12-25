@@ -264,8 +264,13 @@ fn is_synced(path: &Path, sync_dirs: &[PathBuf]) -> bool {
 }
 
 /// The version Windows shows for an exe (`2.1.4`); none for a file without one.
-#[cfg(windows)]
 pub(crate) fn file_version(file: &Path) -> Option<String> {
+    file_numbers(file).map(|[major, minor, patch, _]| format!("{major}.{minor}.{patch}"))
+}
+
+/// The four numbers of the version of an exe or a DLL.
+#[cfg(windows)]
+pub(crate) fn file_numbers(file: &Path) -> Option<[u32; 4]> {
     use windows::{
         Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FIXEDFILEINFO, VerQueryValueW},
         core::{HSTRING, w},
@@ -282,13 +287,13 @@ pub(crate) fn file_version(file: &Path) -> Option<String> {
             .then(|| at.cast::<VS_FIXEDFILEINFO>().read_unaligned())?
     };
     let (high, low) = (info.dwFileVersionMS, info.dwFileVersionLS);
-    Some(format!("{}.{}.{}", high >> 16, high & 0xffff, low >> 16))
+    Some([high >> 16, high & 0xffff, low >> 16, low & 0xffff])
 }
 
-/// The same version, read from the file's own version resource: a block named `VS_VERSION_INFO` (UTF-16), then, on a
+/// The same numbers, read from the file's own version resource: a block named `VS_VERSION_INFO` (UTF-16), then, on a
 /// multiple of four bytes, the VS_FIXEDFILEINFO that Windows reads.
 #[cfg(not(windows))]
-pub(crate) fn file_version(file: &Path) -> Option<String> {
+pub(crate) fn file_numbers(file: &Path) -> Option<[u32; 4]> {
     let bytes = fs::read(file).ok()?;
     if !bytes.starts_with(b"MZ") {
         return None;
@@ -298,7 +303,7 @@ pub(crate) fn file_version(file: &Path) -> Option<String> {
     let fixed = after + bytes.get(after..after + 8)?.windows(4).position(|part| part == 0xfeef_04bd_u32.to_le_bytes())?;
     let word = |at: usize| Some(u32::from_le_bytes(bytes.get(fixed + at..fixed + at + 4)?.try_into().ok()?));
     let (high, low) = (word(8)?, word(12)?);
-    Some(format!("{}.{}.{}", high >> 16, high & 0xffff, low >> 16))
+    Some([high >> 16, high & 0xffff, low >> 16, low & 0xffff])
 }
 
 /// The install folder for a place the player chose: `<chosen>\Mandy` (a drive's root gives `X:\Mandy`), or the
@@ -344,8 +349,9 @@ pub fn free_bytes(path: &Path) -> Option<u64> {
     drive_space(existing).map(|(free, _)| free)
 }
 
+/// The free bytes of a drive, and its size.
 #[cfg(windows)]
-fn drive_space(path: &Path) -> Option<(u64, u64)> {
+pub fn drive_space(path: &Path) -> Option<(u64, u64)> {
     use std::os::windows::ffi::OsStrExt;
     use windows::{Win32::Storage::FileSystem::GetDiskFreeSpaceExW, core::PCWSTR};
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
@@ -356,12 +362,12 @@ fn drive_space(path: &Path) -> Option<(u64, u64)> {
 }
 
 #[cfg(target_os = "linux")]
-fn drive_space(path: &Path) -> Option<(u64, u64)> {
+pub fn drive_space(path: &Path) -> Option<(u64, u64)> {
     crate::linux::statvfs_space(path)
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
-fn drive_space(_path: &Path) -> Option<(u64, u64)> {
+pub fn drive_space(_path: &Path) -> Option<(u64, u64)> {
     None
 }
 

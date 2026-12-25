@@ -275,6 +275,29 @@ describe('the crash notice text', () => {
     )
   })
 
+  test('a lost card has the advice of its maker, and no other', () => {
+    const lost = (vendor?: number) => crashBody(failed(), false, vendor)
+    expect(lost(0x10de)).toMatch(/PC Setup checks the shader memory/)
+    expect(lost(0x1002)).toMatch(/Radeon driver/)
+    expect(lost(0x8086)).toMatch(/Intel Arc driver/)
+    for (const other of [undefined, 0x1414]) expect(lost(other)).toBe('The graphics driver reset (0x887A0005).')
+    expect(lost(0x8086)).not.toMatch(/NVIDIA|Series S|AMD/)
+    expect(crashBody(failed({ reason: 'fail_fast' }), false, 0x8086)).not.toMatch(/Arc/)
+  })
+
+  test('on Linux a lost card has the advice of its drivers and Proton, whatever its maker', () => {
+    i18n.setLang('en')
+    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15')
+    const bodies = [0x10de, 0x1002, 0x8086, undefined].map((vendor) => crashBody(failed(), false, vendor))
+    const other = crashBody(failed({ reason: 'fail_fast' }), false, 0x10de)
+    vi.restoreAllMocks()
+    for (const body of bodies) {
+      expect(body).toMatch(/Mesa\) and Proton first/)
+      expect(body).not.toMatch(/shader memory|Radeon|Arc/)
+    }
+    expect(other).not.toMatch(/Mesa/)
+  })
+
   test('the mods the game had loaded are named, after any reason', () => {
     const mods = ['one', 'two']
     const advice = 'Mods were loaded (one, two): try once without them first, a mod can cause this.'

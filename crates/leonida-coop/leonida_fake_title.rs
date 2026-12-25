@@ -1812,6 +1812,24 @@ pub(crate) mod fake_title {
             }
         }
 
+        /// And of one part of a person, `which` of theirs, it has `room`: as many are taken as in the table for people.
+        pub(crate) fn has_part_places(&mut self, which: u64, room: u32) {
+            let block = |bytes: usize, fill: u64| Box::leak(vec![fill; bytes / 8].into_boxed_slice()).as_ptr() as u64;
+            // (No part has a table but that one.)
+            let (keeps, sorts, people) = (block(0x1000, 0), block(0x100, 0), block(0x150 * 80, !0));
+            let (tables, list) = (block(0x20, 0), block(0x18 * 4, 0));
+            put(keeps, 0x40, sorts);
+            put(sorts, 0xA0, people);
+            put(people, (0x150 * which + 0x134) as usize, 3i16);
+            put(keeps, 0xF98, tables);
+            put(tables, 0x10, tables + 0x10);
+            put(tables, 0x18, list);
+            put(list, 3 * 0x18, &raw const PLACES[1][1 + 5] as u64 - 0x10);
+            put(list, 3 * 0x18 + 0x10, room);
+            let at = Box::leak(Box::new(keeps)) as *const u64 as u64;
+            self.table.leonida_set_rva("room_for_what_is_made", at - BASE);
+        }
+
         /// The characters have bodies whose state can be read ([`set_body`]).
         pub(crate) fn has_what_scripts_hold(&mut self) {
             HELD[0].store(&raw const HELD[1] as u64, Ordering::SeqCst);

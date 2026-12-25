@@ -68,20 +68,46 @@
 //! range it leaves comes back like any other of the set and may be placed
 //! again by a buffer object's copy, zeroed as said above.
 //!
+//! **On 4 KiB** (`LEONIDA_TIGHT_COPIES=1`, off until its picture is looked at). D3D12
+//! places a buffer on 64 KiB and gives it whole 64 KiB, and nearly every copy
+//! here is of a few KiB: 5,900 of them took 370 MB of an 8 GB card. With the
+//! switch the copies in the card's memory of these heaps lie on [`FINE`]
+//! instead, [`width`] bytes each. The copies of the PC's memory
+//! ([`shared_copy`]) stay on 64 KiB. Two ways, the first the host has ([`Fine`]):
+//! - **tight**: a runtime and a driver with tight alignment ([`takes_tight`]) place a
+//!   buffer there itself, of its width;
+//! - **lines**: elsewhere a copy's buffer is placed on a 64 KiB line at or below its
+//!   range and ends with it: the copy begins [`Placed::lead`] bytes into its buffer
+//!   ([`seat`]), and the copies before it on that line show in it too, below its lead,
+//!   where none of its views begins. Buffers placed over the same bytes of one heap are
+//!   what the fed graphics heap has on every card (`crate::shadow`'s `on_element`): the
+//!   host is taken to read and write a buffer's bytes where they lie. The lead is a
+//!   multiple of 12 KiB, so that a view of 12-byte elements is on one as before.
+//!
+//! What a shader reads past a copy's last byte stays as it was: a copy on 64 KiB
+//! has zeros to the end of its last 64 KiB, one on 4 KiB has [`TAIL`] bytes of
+//! them at least, or as many as it had where that is less. A view ends there and
+//! gives zeros past it, as before. Only a root view, which has no end, read more
+//! than 4 KiB past the title's buffer finds the next copy's bytes where it found
+//! zeros. The range of a copy placed again is zeroed or written whole, its tail
+//! with it, as on 64 KiB.
+//!
 //! **Counts** ([`counts_line`], on the `zoom stalls` line): per set, the
 //! copies placed in a fresh range, placed again, and left to commit, and
 //! the refusals by reason: past [`LARGEST`], at the limit of [`may_grow`],
-//! or refused by the host.
+//! or refused by the host. And [`line`], once a minute: what the copies placed
+//! here hold, take, and would take on 64 and on 4 KiB, with the switch or not.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use windows::core::Interface as _;
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_PROPERTIES,
-    D3D12_HEAP_TYPE_DEFAULT, ID3D12Heap,
+    D3D12_FEATURE, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_PROPERTIES,
+    D3D12_HEAP_TYPE, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_GPU_UPLOAD, D3D12_RESOURCE_FLAG_NONE,
+    D3D12_RESOURCE_FLAGS, D3D12_RESOURCE_STATE_COMMON, ID3D12Device, ID3D12Heap, ID3D12Resource,
 };
 
 /// The bytes of a heap.
@@ -90,6 +116,206 @@ const HEAP: u64 = 16 << 20;
 const LARGEST: u64 = 1 << 20;
 /// A buffer's placement alignment.
 const ALIGN: u64 = 1 << 16;
+/// The same with `LEONIDA_TIGHT_COPIES`. The runtime asks for 256 bytes at most;
+/// whole pages leave an offset in a copy on every alignment a view, a raw read or a
+/// root constant view asks of it.
+const FINE: u64 = 4 << 10;
+/// The zeros kept behind a copy's last byte on [`FINE`] (the module's notes).
+const TAIL: u64 = 4 << 10;
+/// Where the first range of a heap begins with [`Fine::Lines`]: from there on every one
+/// has a line for its buffer ([`seat`]).
+const FIRST_LINE: u64 = 2 * ALIGN;
+
+// Names of d3d12.h of the Agility SDK 1.618 and later, which the `windows` crate
+// does not have.
+/// `D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT`.
+const USE_TIGHT_ALIGNMENT: D3D12_RESOURCE_FLAGS = D3D12_RESOURCE_FLAGS(0x400);
+/// `D3D12_FEATURE_D3D12_TIGHT_ALIGNMENT`: answered with one
+/// `D3D12_TIGHT_ALIGNMENT_TIER`, of which 1 is for buffers.
+const FEATURE_TIGHT_ALIGNMENT: D3D12_FEATURE = D3D12_FEATURE(54);
+
+/// How the copies on the card are placed (the module's notes).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Fine {
+    /// On 64 KiB.
+    Off,
+    Tight,
+    Lines,
+}
+
+/// `LEONIDA_TIGHT_COPIES`: `lines` where that way is asked for; else, on, tight where the
+/// host `takes` it.
+fn fine_of(asked: Option<&str>, takes: impl FnOnce() -> bool) -> Fine {
+    match asked.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("" | "0" | "off" | "false" | "no") => Fine::Off,
+        Some("lines") => Fine::Lines,
+        _ if takes() => Fine::Tight,
+        _ => Fine::Lines,
+    }
+}
+
+/// Read once, so that the bytes a copy was counted with are those it is taken out with.
+fn fine() -> Fine {
+    static WAY: OnceLock<Fine> = OnceLock::new();
+    *WAY.get_or_init(|| {
+        let asked = std::env::var("LEONIDA_TIGHT_COPIES").ok();
+        let mut takes = None;
+        let fine = fine_of(asked.as_deref(), || {
+            let mapped = |host: &crate::host::Host| host.card_mapped_kind() == Some(crate::cardwrite::MappedKind::GpuUpload);
+            *takes.insert(crate::host::host().is_some_and(|host| takes_tight(&host.device, mapped(host))))
+        });
+        if fine != Fine::Off {
+            tracing::info!(
+                way = ?fine,
+                tight_alignment = ?takes,
+                "small copies of title memory on the card: on 4 KiB in place of 64 (LEONIDA_TIGHT_COPIES; tight_alignment: what \
+                 the Direct3D runtime loaded here and the driver answer, not asked for with `lines`)"
+            );
+        }
+        fine
+    })
+}
+
+/// Whether `device` has tight alignment for buffers, and places one so in a heap
+/// of the card's memory, and with `mapped` in one the CPU maps (the
+/// specification does not name that heap type): tried once each.
+fn takes_tight(device: &ID3D12Device, mapped: bool) -> bool {
+    let mut tier = 0i32;
+    // SAFETY: a plain query into a value of the size the feature asks for; a
+    // runtime that does not know the feature refuses it.
+    let asked = unsafe { device.CheckFeatureSupport(FEATURE_TIGHT_ALIGNMENT, (&raw mut tier).cast(), size_of_val(&tier) as u32) };
+    if asked.is_err() || tier < 1 {
+        return false;
+    }
+    let desc = |size: u64| {
+        let mut desc = crate::poolheap::buffer_desc(size);
+        desc.Flags |= USE_TIGHT_ALIGNMENT;
+        desc
+    };
+    let sized = [2 * FINE, 3 * FINE, ALIGN + FINE, LARGEST].into_iter().all(|size| {
+        // SAFETY: a plain query on a live device.
+        let info = unsafe { device.GetResourceAllocationInfo(0, &[desc(size)]) };
+        info.SizeInBytes <= size && info.Alignment <= FINE
+    });
+    let placed = |kind: D3D12_HEAP_TYPE| {
+        let heap = D3D12_HEAP_DESC {
+            SizeInBytes: ALIGN,
+            Properties: D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let (mut made, mut buffer): (Option<ID3D12Heap>, Option<ID3D12Resource>) = (None, None);
+        // SAFETY: plain creations; the buffer goes before its heap, and nothing
+        // on the card had it.
+        unsafe {
+            device.CreateHeap(&heap, &mut made).is_ok()
+                && made.as_ref().is_some_and(|heap| {
+                    device
+                        .CreatePlacedResource(heap, FINE, &desc(2 * FINE), D3D12_RESOURCE_STATE_COMMON, None, &mut buffer)
+                        .is_ok()
+                        && buffer.is_some()
+                })
+        }
+    };
+    sized && placed(D3D12_HEAP_TYPE_DEFAULT) && (!mapped || placed(D3D12_HEAP_TYPE_GPU_UPLOAD))
+}
+
+/// The bytes of the host buffer of a copy of `len` bytes of title memory: on
+/// 64 KiB, or for one placed here on [`FINE`] with [`TAIL`] bytes behind it, and
+/// never more than on 64 KiB. (Its buffer has its lead before them.)
+pub(crate) fn width(len: u64) -> u64 {
+    width_of(len, fine() != Fine::Off)
+}
+
+fn width_of(len: u64, on: bool) -> u64 {
+    let wide = len.next_multiple_of(ALIGN);
+    if on && wide <= LARGEST { (len + TAIL).next_multiple_of(FINE).min(wide) } else { wide }
+}
+
+/// The line the buffer of a copy at byte `at` of its heap is placed on, and the copy's
+/// first byte in it: a multiple of [`FINE`] and of three. Of three lines in a row one
+/// gives such a lead, and from [`FIRST_LINE`] on a range has three at or below it.
+fn seat(at: u64) -> (u64, u64) {
+    let lead = at % ALIGN;
+    (0..3)
+        .map(|below| lead + below * ALIGN)
+        .find(|lead| lead.is_multiple_of(3) && *lead <= at)
+        .map_or((at, 0), |lead| (at - lead, lead))
+}
+
+/// What a buffer of `size` bytes placed at byte `at` of a heap is described with
+/// besides (`Host::owned_title_buffer`, `Host::uav_buffer_from`): off 64 KiB, that
+/// it is on its own alignment.
+pub(crate) fn placed_flags(at: u64, size: u64) -> D3D12_RESOURCE_FLAGS {
+    flags_of(at, size, || fine() == Fine::Tight)
+}
+
+fn flags_of(at: u64, size: u64, tight: impl FnOnce() -> bool) -> D3D12_RESOURCE_FLAGS {
+    if (at | size) & (ALIGN - 1) != 0 && tight() { USE_TIGHT_ALIGNMENT } else { D3D12_RESOURCE_FLAG_NONE }
+}
+
+/// How a set lays its copies out: their alignment, where a heap's first range begins, and
+/// whether a buffer has a lead ([`seat`]).
+#[derive(Clone, Copy)]
+struct Layout {
+    align: u64,
+    first: u64,
+    leads: bool,
+}
+
+impl Layout {
+    const WIDE: Layout = Layout { align: ALIGN, first: 0, leads: false };
+
+    const fn of(fine: Fine) -> Layout {
+        match fine {
+            Fine::Off => Layout::WIDE,
+            Fine::Tight => Layout { align: FINE, first: 0, leads: false },
+            Fine::Lines => Layout { align: FINE, first: FIRST_LINE, leads: true },
+        }
+    }
+
+    /// Where the buffer of a copy whose range begins at `at` is placed, and its lead.
+    fn seat(self, at: u64) -> (u64, u64) {
+        if self.leads { seat(at) } else { (at, 0) }
+    }
+}
+
+/// That of the copies on the card.
+fn on_card() -> Layout {
+    Layout::of(fine())
+}
+
+/// The copies placed here and alive: how many, the title's bytes in them, and what
+/// their buffers take on 64 and on 4 KiB.
+static HELD: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// A copy of `len` bytes of title memory placed on the card is there, or gone.
+pub(crate) fn holds(len: u64, there: bool) {
+    for (count, n) in HELD.iter().zip([1, len, width_of(len, false), width_of(len, true)]) {
+        if there { count.fetch_add(n, Relaxed) } else { count.fetch_sub(n, Relaxed) };
+    }
+}
+
+/// Once a minute (`crate::shadow`'s memory line), with the switch or not.
+pub(crate) fn line() {
+    let held = HELD.each_ref().map(|n| n.load(Relaxed));
+    let heaps = [&COUNTS, &CARD_COUNTS, &MAPPED_COUNTS];
+    let [taken, kept] = [0, 1].map(|i| heaps.iter().map(|c| [&c.live, &c.kept][i].load(Relaxed)).sum::<u64>());
+    tracing::info!("{}", line_text(held, taken, kept, fine()));
+}
+
+fn line_text([copies, bytes, wide, on_4k]: [u64; 4], taken: u64, kept: u64, fine: Fine) -> String {
+    format!(
+        "  small copies of title memory on the card (LEONIDA_TIGHT_COPIES, {fine:?}): {copies} alive hold {} MB and take {} MB of \
+         heaps of {} MB; on 64 KiB each they take {} MB, on 4 KiB {} MB",
+        bytes >> 20,
+        taken >> 20,
+        kept >> 20,
+        wide >> 20,
+        on_4k >> 20,
+    )
+}
+
 /// What the heaps kept may hold past twice the copies alive.
 const SLACK: u64 = 64 << 20;
 
@@ -121,6 +347,9 @@ struct Book<H: 'static> {
     /// Where ranges let go go; `None`: never placed again.
     defer: Option<Defer<H>>,
     free: Mutex<BTreeMap<u64, u64>>,
+    /// No free range is larger: on 4 KiB a heap has holes by the hundred, and a
+    /// copy that fits none of them passes the heap over without a look at each.
+    largest: AtomicU64,
 }
 
 impl<H: 'static> Drop for Book<H> {
@@ -150,13 +379,21 @@ impl<H: 'static> Book<H> {
             bytes += len;
         }
         free.insert(at, bytes);
+        self.largest.fetch_max(bytes, Relaxed);
     }
 
     /// The offset of a free range of at least `bytes` (the first such by
     /// offset), cut from the free ranges.
     fn take(&self, bytes: u64) -> Option<u64> {
+        if self.largest.load(Relaxed) < bytes {
+            return None;
+        }
         let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
-        let (&at, &len) = free.iter().find(|&(_, &len)| len >= bytes)?;
+        let Some((&at, &len)) = free.iter().find(|&(_, &len)| len >= bytes) else {
+            // (Under the ranges' lock, as every rise of it.)
+            self.largest.store(free.values().copied().max().unwrap_or(0), Relaxed);
+            return None;
+        };
         free.remove(&at);
         if len > bytes {
             free.insert(at + bytes, len - bytes);
@@ -178,9 +415,16 @@ pub(crate) struct Placed<H: 'static = ID3D12Heap> {
     again: bool,
     /// The range was handed over ([`Placed::hand_over`]): nothing to do here.
     handed: bool,
+    /// The copy's first byte in its buffer.
+    lead: u64,
 }
 
 impl<H: 'static> Placed<H> {
+    /// The bytes of its buffer before the copy's own ([`Fine::Lines`]; else none).
+    pub(crate) fn lead(&self) -> u64 {
+        self.lead
+    }
+
     /// Whether the copy's range was placed before (its bytes are another
     /// copy's, not zeros): a copy in the card's memory placed again must
     /// have its whole range written before the card reads it
@@ -265,11 +509,11 @@ impl<H: 'static> Drop for Freed<H> {
 }
 
 /// Where in a heap whose next free offset is `next` a buffer of `size`
-/// bytes goes (the offset, and the next free one after it); `None` if it
-/// does not fit.
-fn fit(next: u64, size: u64) -> Option<(u64, u64)> {
-    let at = next.checked_next_multiple_of(ALIGN)?;
-    let end = at.checked_add(size.checked_next_multiple_of(ALIGN)?)?;
+/// bytes goes on `align` (the offset, and the next free one after it); `None`
+/// if it does not fit.
+fn fit(next: u64, size: u64, align: u64) -> Option<(u64, u64)> {
+    let at = next.checked_next_multiple_of(align)?;
+    let end = at.checked_add(size.checked_next_multiple_of(align)?)?;
     (end <= HEAP).then_some((at, end))
 }
 
@@ -302,7 +546,8 @@ enum Refusal {
 
 /// A place for a copy: its heap and offset, the place to keep with the
 /// copy, and whether the range was placed before (its bytes then are not
-/// zeroed: the caller zeroes them).
+/// zeroed: the caller zeroes them). `at`: where its buffer is placed, its lead
+/// ([`Placed::lead`]) before the range.
 struct Spot<H: 'static> {
     heap: H,
     at: u64,
@@ -314,6 +559,8 @@ struct Spot<H: 'static> {
 /// tests).
 struct Slabs<H: 'static> {
     counts: &'static Counts,
+    /// How its copies lie: [`on_card`], or [`Layout::WIDE`] always.
+    layout: fn() -> Layout,
     now: Option<Now<H>>,
     /// Where ranges of copies let go go, for a set whose ranges may be
     /// placed again; `None` for the others.
@@ -323,9 +570,10 @@ struct Slabs<H: 'static> {
 }
 
 impl<H: Clone + 'static> Slabs<H> {
-    const fn new(counts: &'static Counts, defer: Option<Defer<H>>) -> Self {
+    const fn new(counts: &'static Counts, layout: fn() -> Layout, defer: Option<Defer<H>>) -> Self {
         Slabs {
             counts,
+            layout,
             now: None,
             defer,
             books: Vec::new(),
@@ -359,17 +607,21 @@ impl<H: Clone + 'static> Slabs<H> {
         if size == 0 || size > LARGEST {
             return Err(Refusal::Size);
         }
-        let bytes = size.next_multiple_of(ALIGN);
+        let layout = (self.layout)();
+        let bytes = size.next_multiple_of(layout.align);
+        // A copy's place at `at` of `book`'s heap.
+        let spot = |book: Arc<Book<H>>, at: u64, again: bool| {
+            let (line, lead) = layout.seat(at);
+            let heap = book.heap.clone();
+            Spot { heap, at: line, placed: Placed { book, at, bytes, again, handed: false, lead }, again }
+        };
         let counts = self.counts;
         if let Some(n) = self.now.as_mut()
-            && let Some((at, end)) = fit(n.next, bytes)
+            && let Some((at, end)) = fit(n.next, bytes, layout.align)
         {
             n.next = end;
             counts.live.fetch_add(bytes, Relaxed);
-            let book = n.book.clone();
-            let heap = book.heap.clone();
-            let placed = Placed { book, at, bytes, again: false, handed: false };
-            return Ok(Spot { heap, at, placed, again: false });
+            return Ok(spot(n.book.clone(), at, false));
         }
         let reuse = reuse && self.defer.is_some();
         if reuse && search {
@@ -377,9 +629,7 @@ impl<H: Clone + 'static> Slabs<H> {
             for book in self.books.iter().filter_map(Weak::upgrade) {
                 if let Some(at) = book.take(bytes) {
                     counts.live.fetch_add(bytes, Relaxed);
-                    let heap = book.heap.clone();
-                    let placed = Placed { book, at, bytes, again: true, handed: false };
-                    return Ok(Spot { heap, at, placed, again: true });
+                    return Ok(spot(book, at, true));
                 }
             }
         }
@@ -392,24 +642,18 @@ impl<H: Clone + 'static> Slabs<H> {
         counts.kept.fetch_add(HEAP, Relaxed);
         let book = Arc::new(Book {
             counts,
-            heap: heap.clone(),
+            heap,
             defer: if reuse { self.defer } else { None },
             free: Mutex::new(BTreeMap::new()),
+            largest: AtomicU64::new(0),
         });
         if reuse {
             self.books.push(Arc::downgrade(&book));
         }
-        let (at, end) = fit(0, bytes).ok_or(Refusal::Size)?;
+        let (at, end) = fit(layout.first, bytes, layout.align).ok_or(Refusal::Size)?;
         counts.live.fetch_add(bytes, Relaxed);
-        let placed = Placed {
-            book: book.clone(),
-            at,
-            bytes,
-            again: false,
-            handed: false,
-        };
-        self.now = Some(Now { next: end, book });
-        Ok(Spot { heap, at, placed, again: false })
+        self.now = Some(Now { next: end, book: book.clone() });
+        Ok(spot(book, at, false))
     }
 }
 
@@ -539,7 +783,7 @@ fn attach_with<H: 'static>(
     }
 }
 
-static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs::new(&COUNTS, None));
+static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs::new(&COUNTS, on_card, None));
 
 /// The heaps of `LEONIDA_SHADOW_SLABS` (`crate::perf_flags::shadow_slabs`),
 /// each set with its own counts so that one kind of memory never holds the
@@ -555,8 +799,8 @@ static SHARED_COUNTS: Counts = Counts {
     live: AtomicU64::new(0),
     kept: AtomicU64::new(0),
 };
-static CARD: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs::new(&CARD_COUNTS, Some(retire_freed)));
-static SHARED: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs::new(&SHARED_COUNTS, Some(retire_freed)));
+static CARD: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs::new(&CARD_COUNTS, on_card, Some(retire_freed)));
+static SHARED: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs::new(&SHARED_COUNTS, || Layout::WIDE, Some(retire_freed)));
 
 /// The heaps of the copies written in place (`LEONIDA_HOSTCOPY_INPLACE`,
 /// [`mapped_copy`]): card memory the CPU maps, with counts of their own.
@@ -564,7 +808,7 @@ static MAPPED_COUNTS: Counts = Counts {
     live: AtomicU64::new(0),
     kept: AtomicU64::new(0),
 };
-static MAPPED: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs::new(&MAPPED_COUNTS, Some(retire_freed)));
+static MAPPED: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs::new(&MAPPED_COUNTS, on_card, Some(retire_freed)));
 
 /// Of the mapped set: the bytes of the ranges placed and not yet back in
 /// their heaps (copies alive, and ranges waiting for the card to be done
@@ -637,8 +881,8 @@ pub(crate) fn counts_line() -> String {
 }
 
 /// A heap and an offset in it, never placed before, for a buffer of
-/// `size` bytes, and the place to keep with the copy; `None` for a copy to
-/// commit on its own.
+/// `size` bytes behind the place's lead ([`Placed::lead`]), and the place to keep with
+/// the copy; `None` for a copy to commit on its own.
 pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
     let spot = SLABS
         .lock()
@@ -683,6 +927,7 @@ pub(crate) fn card_copy(size: u64, reuse: bool) -> Option<(windows::Win32::Graph
             return None;
         }
     };
+    let size = placed.lead + size;
     let buffer = crate::host::host()
         .and_then(|host| host.uav_buffer_from(&heap, at, size))
         // The buffer holds its heap: the heap goes after the last buffer in
@@ -787,12 +1032,13 @@ pub(crate) fn mapped_copy(
             return None;
         }
     };
+    let (lead, size) = (placed.lead, placed.lead + size);
     let mapped = crate::host::host()
         .and_then(|host| if enhanced { host.owned_title_buffer(size, Some((&heap, at))) } else { host.uav_buffer_from(&heap, at, size) })
         // As `card_copy`'s: the buffer holds its heap and its range. On a
         // refusal the buffer goes here, and its place with it.
         .filter(|buffer| crate::poolheap::hold(buffer, &heap) && attach(buffer, &mut placed))
-        .and_then(|buffer| crate::cardwrite::map_whole(&buffer).map(|card| (buffer, card)));
+        .and_then(|buffer| crate::cardwrite::map_whole(&buffer)?.behind(lead).map(|card| (buffer, card)));
     let Some((buffer, card)) = mapped else {
         tally(Set::Mapped, Err(Refusal::Host));
         return None;
@@ -884,9 +1130,13 @@ fn make(set: Set) -> Option<ID3D12Heap> {
     };
     crate::hostmem::heap(crate::hostmem::Pool::Copies, &heap);
     // The priority the committed buffers of the set had (`Host::uav_buffer`,
-    // `Host::shared_buffer`); the owned copies' heaps keep the default.
+    // `Host::shared_buffer`); the owned copies' heaps keep the default, but
+    // where the ranks go by what Windows gives such buffers.
     match set {
-        Set::Owned => {}
+        Set::Owned if !crate::residency::as_windows() => {}
+        Set::Owned => {
+            crate::residency::set_heap(&host.device, &heap, crate::residency::Priority::Elevated);
+        }
         Set::Card | Set::Mapped => {
             crate::residency::set_heap(&host.device, &heap, crate::residency::Priority::Elevated);
         }
@@ -921,9 +1171,15 @@ pub(crate) fn placed_for_tests(again: bool) -> Placed<u32> {
         kept: AtomicU64::new(0),
     };
     TEST_COUNTS.kept.fetch_add(HEAP, Relaxed);
-    let book = Arc::new(Book { counts: &TEST_COUNTS, heap: 0u32, defer: None, free: Mutex::new(BTreeMap::new()) });
+    let book = Arc::new(Book {
+        counts: &TEST_COUNTS,
+        heap: 0u32,
+        defer: None,
+        free: Mutex::new(BTreeMap::new()),
+        largest: AtomicU64::new(0),
+    });
     TEST_COUNTS.live.fetch_add(ALIGN, Relaxed);
-    Placed { book, at: 0, bytes: ALIGN, again, handed: false }
+    Placed { book, at: 0, bytes: ALIGN, again, handed: false, lead: 0 }
 }
 
 #[cfg(test)]
@@ -953,7 +1209,7 @@ mod tests {
     }
 
     fn slabs(c: &'static Counts, defer: Option<Defer<u32>>) -> Slabs<u32> {
-        Slabs::new(c, defer)
+        Slabs::new(c, || Layout::WIDE, defer)
     }
 
     /// The shared heaps are the committed shared buffers' memory; each set
@@ -1048,24 +1304,165 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_on_4_kib_has_zeros_behind_it_and_is_never_larger_than_on_64() {
+        assert_eq!(width_of(1, true), 2 * FINE);
+        assert_eq!(width_of(FINE, true), 2 * FINE);
+        assert_eq!(width_of(FINE + 1, true), 3 * FINE);
+        assert_eq!(width_of(ALIGN, true), ALIGN, "none behind it on 64 KiB either");
+        for len in (1..LARGEST + 3 * ALIGN).step_by(97) {
+            let (tight, wide) = (width_of(len, true), width_of(len, false));
+            assert_eq!(wide, len.next_multiple_of(ALIGN));
+            assert!(tight <= wide && tight.is_multiple_of(FINE), "{len}");
+            assert!(tight - len >= TAIL.min(wide - len), "{len}: {tight}");
+            assert!(tight == wide || wide <= LARGEST, "{len}: one made on its own is as before");
+        }
+    }
+
+    #[test]
+    fn only_a_buffer_off_64_kib_says_it_is_on_its_own_alignment() {
+        for (at, size, off) in [(0, ALIGN, false), (3 * ALIGN, 2 * ALIGN, false), (FINE, ALIGN, true), (ALIGN, 3 * FINE, true)] {
+            assert_eq!(flags_of(at, size, || true) == USE_TIGHT_ALIGNMENT, off, "{at:#x}+{size:#x}");
+            assert_eq!(flags_of(at, size, || false), D3D12_RESOURCE_FLAG_NONE);
+        }
+        assert_eq!(flags_of(0, ALIGN, || unreachable!("not asked")), D3D12_RESOURCE_FLAG_NONE);
+    }
+
+    /// On 4 KiB: copies side by side, a hole taken again, and a heap whose holes are
+    /// all too small passed over until a larger one comes back.
+    #[test]
+    fn copies_on_4_kib_lie_side_by_side_and_their_holes_are_taken_again() {
+        let c = counts();
+        let mut slabs = Slabs::<u32>::new(c, || Layout::of(Fine::Tight), Some(defer));
+        let mut first = Some(1);
+        let mut spots: Vec<_> = (0..HEAP / (2 * FINE)).map(|_| slabs.place(2 * FINE, true, || first.take()).unwrap()).collect();
+        assert!(spots.iter().enumerate().all(|(i, s)| s.at == i as u64 * 2 * FINE && s.heap == 1));
+        assert_eq!((c.live.load(Relaxed), c.kept.load(Relaxed)), (HEAP, HEAP));
+        drop(spots.remove(9));
+        finish();
+        let book = slabs.books[0].upgrade().unwrap();
+        assert_eq!(slabs.place(3 * FINE, true, || None).err(), Some(Refusal::Host), "it fits no hole");
+        assert_eq!(book.largest.load(Relaxed), 2 * FINE);
+        drop(spots.remove(9));
+        finish();
+        assert_eq!(book.largest.load(Relaxed), 4 * FINE, "two side by side are one");
+        let again = slabs.place(3 * FINE, true, || unreachable!()).unwrap();
+        assert_eq!((again.at, again.again), (18 * FINE, true));
+        assert_eq!(free_of(&slabs), vec![(21 * FINE, FINE)]);
+        assert_eq!(slabs.place(2 * FINE, true, || None).err(), Some(Refusal::Host));
+        assert_eq!(book.largest.load(Relaxed), FINE, "looked through once, and lowered");
+    }
+
+    /// Without tight alignment: a buffer begins on a line at or below its copy, the copy on
+    /// 4 KiB and on an element of 12 bytes in it.
+    #[test]
+    fn a_copys_buffer_begins_on_a_line_and_the_copy_on_every_element_of_it() {
+        for at in (FIRST_LINE..HEAP).step_by(FINE as usize) {
+            let (line, lead) = seat(at);
+            assert_eq!(line + lead, at);
+            assert!(line.is_multiple_of(ALIGN) && lead.is_multiple_of(12 << 10) && lead < 3 * ALIGN, "{at:#x}: {line:#x} {lead:#x}");
+        }
+        let c = counts();
+        let mut slabs = Slabs::<u32>::new(c, || Layout::of(Fine::Lines), Some(defer));
+        let mut first = Some(1);
+        let spots: Vec<_> = (0..40).map(|_| slabs.place(2 * FINE, true, || first.take()).unwrap()).collect();
+        for (i, s) in spots.iter().enumerate() {
+            assert_eq!(s.at + s.placed.lead(), FIRST_LINE + i as u64 * 2 * FINE, "side by side");
+            assert_eq!(s.placed.offset(), s.at + s.placed.lead());
+        }
+        // Copies on 64 KiB have none.
+        assert_eq!(Slabs::<u32>::new(counts(), || Layout::WIDE, None).place(ALIGN, true, || Some(1)).unwrap().placed.lead(), 0);
+    }
+
+    #[test]
+    fn the_way_is_the_hosts_unless_lines_are_asked_for() {
+        for off in [None, Some(""), Some("0"), Some("off"), Some(" No ")] {
+            assert_eq!(fine_of(off, || panic!("the host is not asked")), Fine::Off, "{off:?}");
+        }
+        assert_eq!(fine_of(Some("lines"), || panic!("nor here")), Fine::Lines);
+        for on in ["1", "on", "tight"] {
+            assert_eq!([true, false].map(|takes| fine_of(Some(on), || takes)), [Fine::Tight, Fine::Lines], "{on}");
+        }
+    }
+
+    #[test]
+    fn the_line_says_what_the_copies_take_and_would_take() {
+        const MB: u64 = 1 << 20;
+        assert_eq!(
+            line_text([5_900, 14 * MB, 369 * MB, 46 * MB], 362 * MB, 416 * MB, Fine::Off),
+            "  small copies of title memory on the card (LEONIDA_TIGHT_COPIES, Off): 5900 alive hold 14 MB and take 362 MB of \
+             heaps of 416 MB; on 64 KiB each they take 369 MB, on 4 KiB 46 MB"
+        );
+    }
+
+    /// Copies on 4 KiB in one heap of card memory the CPU maps, both ways: the card reads each
+    /// copy's own bytes and zeros behind them, none of a neighbour's, and writes none.
+    #[test]
+    #[ignore = "GPU: needs a D3D12 device; run only when no game is running"]
+    fn copies_on_4_kib_of_the_card_keep_apart() {
+        let _one = crate::cardwrite::tests::one_device_test();
+        let host = crate::host::host().expect("a D3D12 device");
+        let mapped = host.card_mapped_kind() == Some(crate::cardwrite::MappedKind::GpuUpload);
+        let takes = takes_tight(&host.device, mapped);
+        println!("tight alignment here: {takes}; card memory the CPU maps: {mapped}");
+        if !mapped {
+            return;
+        }
+        for way in [Fine::Lines, Fine::Tight].into_iter().take(1 + usize::from(takes)) {
+            let layout = Layout::of(way);
+            let heap = make(Set::Mapped).expect("a heap");
+            let lens = [100u64, 4_096, 5_000, 61_000, 256, 7, 12_000];
+            let mut at = layout.first;
+            let copies: Vec<_> = lens
+                .iter()
+                .enumerate()
+                .map(|(i, &len)| {
+                    let size = width_of(len, true);
+                    let (line, lead) = layout.seat(at);
+                    let mut desc = crate::poolheap::buffer_desc(lead + size);
+                    desc.Flags |= flags_of(line, lead + size, || way == Fine::Tight);
+                    let mut buffer: Option<ID3D12Resource> = None;
+                    // SAFETY: a plain creation in a live heap.
+                    unsafe { host.device.CreatePlacedResource(&heap, line, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer) }
+                        .unwrap_or_else(|e| panic!("{way:?}: {size} bytes at {at:#x}: {e}"));
+                    at += size;
+                    let buffer = buffer.expect("a buffer");
+                    let card = crate::cardwrite::map_whole(&buffer).and_then(|card| card.behind(lead)).expect("mapped");
+                    assert_eq!(card.len() as u64, size);
+                    assert!(card.write(0, &vec![i as u8 + 1; len as usize]));
+                    (buffer, card, lead, size)
+                })
+                .collect();
+            crate::cardwrite::fence();
+            for (i, ((buffer, _, lead, size), len)) in copies.iter().zip(lens).enumerate() {
+                // SAFETY: live objects of the host's device; the list is waited for.
+                let held = unsafe { crate::cardwrite::tests::card_holds(&host.device, buffer, *lead, *size) };
+                assert!(held[..len as usize].iter().all(|&b| b == i as u8 + 1), "{way:?}, copy {i}: its bytes");
+                assert!(held[len as usize..].iter().all(|&b| b == 0), "{way:?}, copy {i}: zeros behind them");
+            }
+            println!("{way:?}: {} copies of {} bytes in {}", lens.len(), lens.iter().sum::<u64>(), at - layout.first);
+        }
+        crate::cardwrite::tests::no_debug_layer_error("copies on 4 KiB", &host.device);
+    }
+
+    #[test]
     fn copies_are_placed_one_after_another_on_64_kib() {
-        assert_eq!(fit(0, 1), Some((0, ALIGN)));
-        assert_eq!(fit(ALIGN, 3 * ALIGN), Some((ALIGN, 4 * ALIGN)));
-        assert_eq!(fit(ALIGN + 1, ALIGN), Some((2 * ALIGN, 3 * ALIGN)));
+        assert_eq!(fit(0, 1, ALIGN), Some((0, ALIGN)));
+        assert_eq!(fit(ALIGN, 3 * ALIGN, ALIGN), Some((ALIGN, 4 * ALIGN)));
+        assert_eq!(fit(ALIGN + 1, ALIGN, ALIGN), Some((2 * ALIGN, 3 * ALIGN)));
     }
 
     #[test]
     fn a_copy_that_does_not_fit_asks_for_a_new_heap() {
-        assert_eq!(fit(HEAP - ALIGN, ALIGN), Some((HEAP - ALIGN, HEAP)));
-        assert_eq!(fit(HEAP - ALIGN, ALIGN + 1), None);
-        assert_eq!(fit(HEAP, 1), None);
-        assert_eq!(fit(u64::MAX - 1, ALIGN), None);
+        assert_eq!(fit(HEAP - ALIGN, ALIGN, ALIGN), Some((HEAP - ALIGN, HEAP)));
+        assert_eq!(fit(HEAP - ALIGN, ALIGN + 1, ALIGN), None);
+        assert_eq!(fit(HEAP, 1, ALIGN), None);
+        assert_eq!(fit(u64::MAX - 1, ALIGN, ALIGN), None);
     }
 
     #[test]
     fn the_largest_copy_fits_a_fresh_heap_many_times() {
         const { assert!(LARGEST <= HEAP / 16) };
-        assert_eq!(fit(0, LARGEST), Some((0, LARGEST)));
+        assert_eq!(fit(0, LARGEST, ALIGN), Some((0, LARGEST)));
     }
 
     #[test]
@@ -1382,7 +1779,7 @@ mod tests {
     }
 
     fn slabs_of(c: &'static Counts, defer: Option<Defer<u32>>) -> Slabs<u32> {
-        Slabs::new(c, defer)
+        Slabs::new(c, || Layout::WIDE, defer)
     }
 
     /// The game's ranges go to `crate::host::retire`, which drops them once

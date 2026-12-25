@@ -592,10 +592,40 @@ fn release_held_at_present(late: bool) {
     if late {
         drain_held(false);
     }
+    write_back_ahead_of_the_job();
     drain_held(true);
     drop(guard);
     if crate::perf_flags::opt_release_held() && RECHECK.load(Ordering::SeqCst) {
         release_held(false, Releaser::Present);
+    }
+}
+
+/// Whether what a queue holds has a wait for a memory value that is not `met`.
+fn stands_behind(held: &[Held], met: impl Fn(&crate::list::ValueWait) -> bool) -> bool {
+    held.iter().any(|h| matches!(h, Held::Value(wait) if !met(wait)))
+}
+
+/// At a present, before the waits its queues stand at are passed unmet ([`drain_held`]): the value
+/// the frame's lists wait for is stored by the title's job that writes the frame's heaps back, so
+/// that job is late and the card's copy of those heaps still holds what these addresses held two or
+/// three frames ago. The heaps are told of here instead (`crate::heapfeed::write_back_late`).
+fn write_back_ahead_of_the_job() {
+    let queues = lock(&WAITING).clone();
+    let waits = queues.iter().any(|&q| {
+        // SAFETY: a live queue: one is freed with [`RELEASING`] held, which the present holds.
+        stands_behind(&lock(unsafe { &(*(q as *const Queue)).held }), |w| value_met(w).is_some())
+    });
+    if !waits || !crate::heapfeed::write_back_late() {
+        return;
+    }
+    static TIMES: AtomicU64 = AtomicU64::new(0);
+    let times = TIMES.fetch_add(1, Ordering::Relaxed) + 1;
+    if times.is_power_of_two() {
+        tracing::info!(
+            times,
+            "queues: a present came before the title's job that writes the frame's heaps back; they went to the card as \
+             they stand (LEONIDA_LATE_WRITE_BACK; said at each power of two)"
+        );
     }
 }
 
@@ -779,11 +809,13 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
         leonida_tracy::title_thread_name("title: submits");
+        crate::sampler::before_lists();
         let _between = crate::betweenruns::call();
         // This thread hands the title's lists over in this frame: its
         // write-lock closes count as the submitters' (`crate::submitpath`).
         crate::submitpath::title_submits(presented());
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
+        crate::list::notes::done_all(lists);
         #[cfg(feature = "diagnostics")]
         crate::passes::submitted(
             this as usize,
@@ -1157,7 +1189,7 @@ pub fn on_present(hook: fn()) {
 }
 
 /// Frames presented so far ([`FRAMES`]).
-pub(crate) fn presented() -> u64 {
+pub fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
 
@@ -1307,6 +1339,7 @@ extern "system" fn present(
             // SAFETY: each plane lists `count` resources.
             .filter_map(|(_, plane)| crate::resource::host_copy(unsafe { *plane.resources }))
             .collect();
+        crate::flicker::presented(host, texture, frame);
         let reflex = crate::reflex::present_begin();
         let shown = host.present(texture, &over, frame, gate);
         crate::reflex::present_end(reflex);
@@ -1748,6 +1781,26 @@ mod tests {
         assert_eq!(stack.depth(), 0);
         assert_eq!(host_begins.get(), crate::pix::MAX_QUEUE_EVENT_DEPTH);
         assert_eq!(host_ends.get(), crate::pix::MAX_QUEUE_EVENT_DEPTH);
+    }
+
+    /// A present writes the frame's heaps back itself only where a queue stands at a memory value
+    /// that is not there, wherever in what it holds; and it does before the waits are passed.
+    #[test]
+    fn a_present_writes_the_heaps_back_only_ahead_of_a_wait_that_is_not_met() {
+        // SAFETY: numbers and none: a wait at no address.
+        let wait = || Held::Value(unsafe { std::mem::zeroed() });
+        let run = || Held::Run(Vec::new(), Vec::new(), [0; 2]);
+        for met in [false, true] {
+            assert!(!stands_behind(&[], |_| met) && !stands_behind(&[run()], |_| met));
+            assert_eq!(stands_behind(&[wait(), run()], |_| met), !met);
+            assert_eq!(stands_behind(&[run(), wait(), run()], |_| met), !met);
+        }
+        let source = include_str!("queue.rs").replace("\r\n", "\n");
+        let from = source.find("\nfn release_held_at_present(").expect("the present's pass");
+        let body = &source[from..from + source[from..].find("\n}\n").expect("its end")];
+        let at = |what: &str| body.find(what).unwrap_or_else(|| panic!("`{what}` in {body}"));
+        assert!(at("drain_held(false);") < at("write_back_ahead_of_the_job();"));
+        assert!(at("write_back_ahead_of_the_job();") < at("drain_held(true);"));
     }
 
     #[test]

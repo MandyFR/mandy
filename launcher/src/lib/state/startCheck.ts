@@ -1,30 +1,88 @@
 import type { StartCheck } from '../backend/types'
-import { formatBytes } from '../i18n/format'
+import { formatBytes, formatCount } from '../i18n/format'
 import { t, tn } from '../i18n/index.svelte'
 import { gameSaid } from './gameSaid'
 import type { StoreNotice } from './notify'
 
 const GB = 1024 ** 3
 
-/** What the player is asked before a start, and says yes or nothing to. */
+/** What the player is asked before a start, and says yes or nothing to; or why there is none (`stop`). */
 export interface StartQuestion {
   /** What it is about: a yes holds for the same thing while the launcher is open. */
   about: string
   title: string
   body: string
+  /** There is nothing to start here: another folder is the only way on. */
+  stop?: true
+  /** PC SETUP has the remedy: a button goes there. */
+  setup?: true
+  /** A yes holds for good, for as long as it is about the same thing (`acceptedForGood`). */
+  forGood?: true
 }
 
-/** The questions a check raises, in the order they are asked; none when the start is clear. */
-export function startQuestions(check: StartCheck): StartQuestion[] {
+/** Where the last yes that holds for good is kept: this PC's own, like the window's other marks. */
+const ACCEPTED_KEY = 'mandy.startAccepted'
+
+/** The player said yes to this one, in this opening of the launcher or one before. */
+export function acceptedForGood(about: string): boolean {
+  try {
+    return window.localStorage.getItem(ACCEPTED_KEY) === about
+  } catch {
+    return false
+  }
+}
+
+export function acceptForGood(about: string): void {
+  try {
+    window.localStorage.setItem(ACCEPTED_KEY, about)
+  } catch {
+    // Not kept: it is asked again at the next opening.
+  }
+}
+
+type Memory = NonNullable<StartCheck['memory']>
+
+function memoryQuestion({ why, has, needed, drive }: Memory): StartQuestion {
+  const sizes = { has: formatCount(Math.floor(has / GB)), needed: formatCount(Math.ceil(needed / GB)) }
+  const body =
+    why === 'setting'
+      ? t('start.memory.setting', { ...sizes, page: t('nav.setup') })
+      : why === 'restart'
+        ? t('start.memory.restart', sizes)
+        : t('start.memory.drive', { ...sizes, drive })
+  return {
+    about: `memory ${why} ${sizes.has}`,
+    title: t('start.memory.title'),
+    body,
+    ...(why === 'setting' && { setup: true as const }),
+    forGood: true,
+  }
+}
+
+/**
+ * The questions a check raises before a start of `kind`, in the order they are asked; none when the start is clear. The
+ * memory is the game's: preparing the shaders alone takes a quarter of it.
+ */
+export function startQuestions(
+  check: StartCheck,
+  kind: 'play' | 'shaders' = 'play',
+  folder: string = '',
+): StartQuestion[] {
   const questions: StartQuestion[] = []
+  const names = check.missing.join(', ') + (check.missingCount > check.missing.length ? '…' : '')
+  if (check.notTheGame) {
+    const all = formatCount(check.archives)
+    const body = tn('start.no_game.body', check.missingCount, { names, all, folder })
+    return [{ about: 'game', title: t('start.no_game.title'), body, stop: true }]
+  }
   if (check.missingCount > 0) {
-    const names = check.missing.join(', ') + (check.missingCount > check.missing.length ? '…' : '')
     questions.push({
       about: `files ${check.missingCount} ${names}`,
       title: t('start.files.title'),
       body: tn('start.files.body', check.missingCount, { names }),
     })
   }
+  if (check.memory && kind === 'play') questions.push(memoryQuestion(check.memory))
   if (check.room) {
     const { drive, free, needed } = check.room
     questions.push({

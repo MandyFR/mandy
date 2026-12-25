@@ -7,6 +7,7 @@ mod advisor;
 mod agility;
 mod census;
 mod child_guard;
+mod constant_room;
 mod copyback;
 mod dark_edges;
 mod draw_records;
@@ -20,6 +21,8 @@ mod first_person_fov;
 mod folders;
 mod game_actions;
 mod gi_levels;
+mod glass_under_water;
+mod hdr_peak;
 mod header;
 mod heap_events;
 mod hooks;
@@ -27,17 +30,22 @@ mod host_name;
 mod hud_virtual;
 mod inspect;
 mod instance_list;
+mod job_look;
 mod jobpool;
 mod join_wake;
 mod known_build;
+mod late_unsubscribe;
 #[cfg(test)]
 mod launcher_contract;
 mod mips;
 mod mods;
+mod near_detail;
 mod occlusion_stats;
 mod out;
 mod phasesample;
+mod phone_exposure;
 mod pool_take;
+mod raw_reflections;
 mod player;
 mod pieces;
 #[cfg(windows)]
@@ -58,6 +66,7 @@ mod warm;
 mod water_order;
 mod weather;
 mod wide;
+mod world_light;
 mod ziplogs;
 
 use std::path::PathBuf;
@@ -394,6 +403,8 @@ fn main() -> Result<()> {
     leonida_tracy::wait_for_profiler();
     let cli = cli.unwrap_or_else(|error| error.exit());
     leonida_core::i18n::initialize(cli.lang.as_deref());
+    // The preparation of the shaders and its processes have no window, and the game's may be behind another.
+    leonida_hle::runtime::keep_full_speed();
     // The age of this source, for the shader cache's clean-up of older translators' folders.
     if let Some(time) = header::commit_time() {
         leonida_gpu::shader_cache::set_source_time(time);
@@ -470,6 +481,7 @@ fn main() -> Result<()> {
             let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
             if let Some(host) = host {
                 advisor::check(heap);
+                advisor::again_from_the_menu();
                 mods::load_all(host);
             }
             #[cfg(windows)]

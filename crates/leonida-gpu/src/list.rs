@@ -18,6 +18,9 @@ use crate::object::{
 use crate::queue::Written;
 use crate::resource::PAGEABLE_IIDS;
 
+pub(crate) mod notes;
+pub(crate) mod rooms;
+
 const ALLOCATOR_IIDS: [Iid; 4] = [
     guid(
         0x6102dee4,
@@ -116,7 +119,7 @@ struct List {
     /// calls record into (decision 0007), and the draw state the title set.
     uploads: std::sync::Mutex<Vec<Vec<u8>>>,
     host: Option<crate::host::HostList>,
-    state: std::sync::Mutex<crate::draw::State>,
+    state: std::sync::Mutex<Box<crate::draw::State>>,
     /// The parts of the recording before `host`, in order, each closed: the
     /// list is cut at its waits for memory values ([`cut`]).
     earlier: Vec<Part>,
@@ -142,6 +145,9 @@ struct List {
     /// What was recorded into `host` since it was opened, in the units of
     /// [`cut_long`]; 0 where no list is cut for its length.
     length: u32,
+    /// Where the list can be recorded by a thread of ours: the title's calls
+    /// on it that are still to be carried out.
+    notes: Option<std::sync::Arc<notes::Notes>>,
 }
 
 #[derive(Default)]
@@ -159,6 +165,7 @@ impl OpenEvents {
 
 impl Drop for List {
     fn drop(&mut self) {
+        notes::gone(self);
         crate::dlssfg::discard_recording(std::ptr::from_ref(self).cast());
         if keep_command_memory() {
             for part in self.earlier.drain(..) {
@@ -263,6 +270,7 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
     if this.is_null() {
         return None;
     }
+    notes::settle(this);
     // SAFETY: the title passes one of our lists.
     unsafe { (*this.cast::<List>()).host.as_ref() }
 }
@@ -302,9 +310,11 @@ pub(crate) fn with_recording<R>(
     // SAFETY: the title passes a command list, ours or not: an object whose first field is
     // its function table.
     let table = unsafe { this.cast::<*const ()>().read() };
-    if table != LIST_FUNCTIONS.0.as_ptr().cast() && table != NEWER_LIST_FUNCTIONS.0.as_ptr().cast() {
+    let ours = [&LIST_FUNCTIONS, &NEWER_LIST_FUNCTIONS, &notes::LIST_FUNCTIONS, &notes::NEWER_LIST_FUNCTIONS];
+    if !ours.iter().any(|functions| table == functions.0.as_ptr().cast()) {
         return None;
     }
+    notes::settle(this);
     // SAFETY: one of our lists, by its table.
     let list = unsafe { &*this.cast::<List>() };
     let host = list.host.as_ref()?;
@@ -334,7 +344,7 @@ pub(crate) struct Detached {
     _uploads: Vec<Vec<u8>>,
     /// The recording's draw state; none with an earlier part of a list cut
     /// at waits (the state goes with the list's last part).
-    _state: Option<crate::draw::State>,
+    _state: Option<Box<crate::draw::State>>,
 }
 
 impl Detached {
@@ -483,11 +493,12 @@ fn cut_long_with(this: This, units: u32, most: u32, make_fresh: impl FnOnce() ->
 /// title's lists whose state goes with their submission ([`detach`]): a
 /// state taken new there grew its vectors and maps again in every
 /// recording. At most [`IDLE_MOST`]'s count of them.
-static SPARE_STATES: std::sync::Mutex<Vec<crate::draw::State>> = std::sync::Mutex::new(Vec::new());
+static SPARE_STATES: std::sync::Mutex<Vec<Box<crate::draw::State>>> = std::sync::Mutex::new(Vec::new());
 
 /// A cleared draw state ([`SPARE_STATES`]), or a new one.
-fn spare_state() -> crate::draw::State {
-    SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or_default()
+fn spare_state() -> Box<crate::draw::State> {
+    let spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner()).pop();
+    spare.unwrap_or_else(rooms::spare)
 }
 
 /// A host list that has run and was given back ([`IDLE`]), if one is kept.
@@ -568,7 +579,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         let mut projected = idle_len;
         for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
             if let Some(mut state) = _state {
-                state.clear_for_recycle();
+                state.has_run();
                 states.push(state);
             }
             drop(_uploads);
@@ -615,7 +626,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // The descriptor slots and the upload memory its commands named
         // (the state cleared as dropping it did, and kept for another).
         if let Some(mut state) = _state {
-            state.clear_for_recycle();
+            state.has_run();
             let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
             if spare.len() < IDLE_MOST.0 {
                 spare.push(state);
@@ -1102,11 +1113,13 @@ fn new_list(
         return E_INVALIDARG;
     }
     tracing::debug!(kind, "command lists: made");
+    let notes = notes::made();
     let list = Box::new(List {
-        object: if crate::device::newer() {
-            Object::new(&NEWER_LIST_FUNCTIONS)
-        } else {
-            Object::new(&LIST_FUNCTIONS)
+        object: match (crate::device::newer(), &notes) {
+            (true, None) => Object::new(&NEWER_LIST_FUNCTIONS),
+            (false, None) => Object::new(&LIST_FUNCTIONS),
+            (true, Some(_)) => Object::new(&notes::NEWER_LIST_FUNCTIONS),
+            (false, Some(_)) => Object::new(&notes::LIST_FUNCTIONS),
         },
         kind,
         put: [0; 5],
@@ -1127,7 +1140,7 @@ fn new_list(
             }
         }),
         state: {
-            let mut state = crate::draw::State::default();
+            let mut state = Box::<crate::draw::State>::default();
             state.set_pipeline(pipeline);
             std::sync::Mutex::new(state)
         },
@@ -1139,7 +1152,9 @@ fn new_list(
         open_events: std::sync::Mutex::new(OpenEvents::default()),
         phase: Default::default(),
         length: 0,
+        notes,
     });
+    notes::belong_to(&list);
     object::hand_out(LIST, list, iid, &LIST_IIDS, out)
 }
 
@@ -1148,7 +1163,7 @@ extern "system" fn allocator_query(this: This, iid: *const Iid, out: *mut This) 
     object::answer(ALLOCATOR, iid, found, out)
 }
 extern "system" fn allocator_release(this: This) -> u32 {
-    object::release_boxed::<Allocator>(this)
+    object::release_boxed_unnamed::<Allocator>(this)
 }
 /// Nothing is recorded, so there is nothing to free.
 extern "system" fn allocator_reset(_: This) -> HRESULT {
@@ -1166,22 +1181,41 @@ extern "system" fn list_type(this: This) -> u32 {
     unsafe { (*this.cast::<List>()).kind }
 }
 extern "system" fn close(this: This) -> HRESULT {
+    end_recording(this);
+    phase_closed(this);
+    S_OK
+}
+
+/// Of a list's close, what ends the recording.
+fn end_recording(this: This) {
     let _zone = leonida_tracy::zone!("list: close");
     let _work = crate::phasework::enter(crate::phasework::Kind::ListEnds);
     if let Some(host) = host_list(this) {
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.close();
+        // SAFETY: the title passes one of our lists.
+        rooms::closed(unsafe { &(*this.cast::<List>()).state });
     }
+}
+
+/// And what the title's render phase it was recorded in counts of it.
+fn phase_closed(this: This) {
     if crate::phasestats::on() && !this.is_null() {
         // SAFETY: the title passes one of our lists.
         crate::phasestats::list_closed(unsafe { &(*this.cast::<List>()).phase });
     }
-    S_OK
 }
 extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {
     if allocator.is_null() {
         return E_INVALIDARG;
     }
+    empty(this);
+    begin_recording(this, pipeline);
+    S_OK
+}
+
+/// Of a list's reset, what lets the recording before go.
+fn empty(this: This) {
     leonida_tracy::title_thread_name("title: records lists");
     let _zone = leonida_tracy::zone!("list: reset");
     let _work = crate::phasework::enter(crate::phasework::Kind::ListEnds);
@@ -1216,13 +1250,21 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
             .unwrap_or_else(|e| e.into_inner())
             .clear();
     }
+}
+
+/// And what begins the next one, on the thread that records it.
+fn begin_recording(this: This, pipeline: This) {
+    let _work = crate::phasework::enter(crate::phasework::Kind::ListEnds);
+    if !this.is_null() {
+        // SAFETY: the title passes one of our lists.
+        rooms::opened(unsafe { &(*this.cast::<List>()).state });
+    }
     with_state_raw(this, false, |host, state| {
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.reset();
         crate::cardzones::own(host, crate::cardzones::START);
         state.reset(pipeline);
     });
-    S_OK
 }
 
 /// A resource barrier as titles pass it: type, flags, then a resource and
@@ -1633,6 +1675,19 @@ pub(crate) struct CopyLocation {
     resource: This,
     kind: u32,
     footprint: crate::resource::PlacedFootprint,
+}
+
+/// Whether a copy's rows are read from title memory as it is recorded, not when the list is submitted
+/// (`crate::hairtables`).
+fn rows_read_now(dst: *const CopyLocation, src: *const CopyLocation) -> bool {
+    const FOOTPRINT: u32 = 1;
+    // SAFETY: the title passes both locations (null is tolerated).
+    match unsafe { (dst.as_ref(), src.as_ref()) } {
+        (Some(dst), Some(src)) => {
+            src.kind == FOOTPRINT && crate::hairtables::read_at_recording(dst.kind == FOOTPRINT, dst.resource as usize)
+        }
+        _ => false,
+    }
 }
 
 /// The most bytes of a buffer-to-texture copy that go through a list's scratch
@@ -2145,6 +2200,7 @@ extern "system" fn resolve(
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub(crate) struct Rect {
     left: i32,
     top: i32,
@@ -2516,6 +2572,20 @@ extern "system" fn reset_x(this: This, allocator: This, pipeline: This, _flags: 
 /// its range, and a root view bound inside it takes the block's bytes
 /// (`crate::draw::State::upload_block`).
 extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mut u8 {
+    let at = upload_block(this, size, alignment);
+    if !at.is_null() {
+        upload_block_given(this, at as u64, u64::from(size));
+    }
+    at
+}
+
+/// The list's state is told of a block of its upload memory the title has.
+fn upload_block_given(this: This, at: u64, size: u64) {
+    with_state(this, |_, s| s.upload_block(at, size));
+}
+
+/// The block of [`allocate_upload`], the list's until its reset.
+fn upload_block(this: This, size: u32, alignment: u32) -> *mut u8 {
     let _zone = leonida_tracy::zone_fine!("list: allocate upload");
     let _work = crate::phasework::enter(crate::phasework::Kind::Copies);
     // (both 32 bits wide: the upper halves of their registers are not the title's)
@@ -2534,7 +2604,6 @@ extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mu
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
     // Moving the vector keeps its heap block where it is.
     uploads.lock().unwrap_or_else(|e| e.into_inner()).push(block);
-    with_state(this, |_, s| s.upload_block(at as u64, size));
     at
 }
 
@@ -2671,7 +2740,7 @@ mod state {
     /// use it. Diagnostics: the bind is counted, and with
     /// `LEONIDA_WRITERS=1` its binder noted, apart if the hooks are in and
     /// gave no size.
-    fn root_size(compute: bool, uav: bool, slot: u32, address: u64) -> u64 {
+    pub(super) fn root_size(compute: bool, uav: bool, slot: u32, address: u64) -> u64 {
         let size = crate::rootsize::bound(compute, uav, slot, address);
         #[cfg(feature = "diagnostics")]
         {
@@ -2679,6 +2748,10 @@ mod state {
             crate::writers::view(compute, slot, address, sizeless);
         }
         size.unwrap_or(0)
+    }
+    /// A root view with the size [`root_size`] gave when it was bound.
+    pub(super) fn sized_view(this: This, compute: bool, slot: u32, address: u64, size: u64) {
+        with_state(this, |_, s| s.set_view(compute, slot, address, size));
     }
     /// Root shader resource and unordered access views have entries of
     /// their own: bound as the views above, with the size the engine has
@@ -2740,6 +2813,29 @@ mod state {
     ) {
         let _zone = leonida_tracy::zone_fine!("list: targets");
         let _work = crate::phasework::enter(crate::phasework::Kind::State);
+        with_handles(count, handles, one_range, depth, |handles, depth| {
+            with_state(this, |list, s| s.set_targets(list, handles, depth));
+        });
+    }
+    /// [`targets`] of handles whose views were read when the title set them.
+    pub(super) fn viewed_targets(
+        this: This,
+        handles: &[u64],
+        views: &[Option<crate::descriptor::RtvRecord>],
+        depth: u64,
+        depth_view: Option<crate::descriptor::RtvRecord>,
+    ) {
+        let _work = crate::phasework::enter(crate::phasework::Kind::State);
+        with_state(this, |list, s| s.set_viewed_targets(list, handles, views, depth, depth_view));
+    }
+    /// The render target handles and the depth handle [`targets`] is given, to `f`.
+    pub(super) fn with_handles<R>(
+        count: u32,
+        handles: *const u64,
+        one_range: i32,
+        depth: *const u64,
+        f: impl FnOnce(&[u64], u64) -> R,
+    ) -> R {
         // A copy of the handles, on the stack up to the eight targets a
         // list sets at most.
         let mut fixed = [0u64; 8];
@@ -2774,7 +2870,7 @@ mod state {
         };
         // SAFETY: the title passes a handle or null.
         let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
-        with_state(this, |list, s| s.set_targets(list, &handles, depth));
+        f(handles, depth)
     }
     pub(super) extern "system" fn draw(
         this: This,
@@ -3238,6 +3334,7 @@ fn apply_pix_marker_if(this: This, marker: crate::pix::DecodedMarker, forward: b
     if !forward || this.is_null() {
         return;
     }
+    notes::settle(this);
     // SAFETY: `this` is non-null and points to one of our live `List`s.
     let list = unsafe { &*this.cast::<List>() };
     let Some(host) = list.host.as_ref() else {
@@ -3483,6 +3580,7 @@ mod pix_table_tests {
             open_events: std::sync::Mutex::new(OpenEvents::default()),
             phase: Default::default(),
             length: 0,
+            notes: None,
         })
     }
 

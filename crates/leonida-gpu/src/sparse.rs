@@ -97,6 +97,12 @@ pub(crate) fn early() -> u64 {
     EARLY.load(Ordering::Relaxed)
 }
 
+/// For the line of the card's memory (`crate::cardsave::account`): the bytes of the chunks
+/// with memory, of the positions' pool and of the title's structure memory.
+pub(crate) fn ray_tracing_held() -> [u64; 2] {
+    [Class::Positions, Class::Structures].map(|class| HELD[class as usize].load(Ordering::Relaxed))
+}
+
 /// What a buffer is for, for the counts.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]

@@ -426,7 +426,7 @@ fn refuse(program: &Program, bit: u8, why: &str) {
 }
 
 /// A compute pipeline of `code` under `root`.
-fn make(root: &ID3D12RootSignature, code: &[u8]) -> windows::core::Result<ID3D12PipelineState> {
+pub(crate) fn make(root: &ID3D12RootSignature, code: &[u8]) -> windows::core::Result<ID3D12PipelineState> {
     let mut device: Option<ID3D12Device> = None;
     // SAFETY: a live root signature.
     unsafe { root.GetDevice(&mut device) }?;

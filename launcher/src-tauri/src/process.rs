@@ -69,6 +69,8 @@ struct Status {
     removed: Option<String>,
     /// It crashed in the shader compiler of NVIDIA's driver.
     nvidia_compiler: bool,
+    /// PLAY only: DLSS's frame generation was on and made no picture in all this game ([`generated_none`]).
+    generated_none: bool,
 }
 
 /// The cause of a failed run, as a code the interface words itself (the English message stays in `message`).
@@ -84,8 +86,13 @@ pub(crate) enum CrashReason {
     FailFast,
     UnsupportedGpu,
     InternalError,
+    /// 0xCFFFFFFF: Windows had it closed as a window that did not respond (its cross, or the Task Manager).
+    NotResponding,
     Other,
 }
+
+/// The exit code Windows gives a program it closed for not responding.
+const NOT_RESPONDING: u32 = 0xCFFF_FFFF;
 
 /// Sorts an exit code into a [`CrashReason`], the same way `diagnose_exit_code` words it; a Rust panic wins.
 pub(crate) fn crash_reason(code: Option<i32>, panicked: bool) -> CrashReason {
@@ -98,6 +105,7 @@ pub(crate) fn crash_reason(code: Option<i32>, panicked: bool) -> CrashReason {
         Some(0xE06D_7363) => CrashReason::CppException,
         Some(0xC000_0409) => CrashReason::FailFast,
         Some(78) => CrashReason::UnsupportedGpu,
+        Some(NOT_RESPONDING) => CrashReason::NotResponding,
         _ => CrashReason::Other,
     }
 }
@@ -431,6 +439,16 @@ fn online_reads(set: Option<std::ffi::OsString>) -> std::ffi::OsString {
     set.filter(|value| !value.is_empty()).unwrap_or_else(|| "1".into())
 }
 
+/// The lighting's lists recorded by a thread more, which the game turns on by the processor. It was played on NVIDIA cards
+/// alone before 2.2.1: on another card PLAY says no, until it has been tried on one.
+const LISTS_NOTED: &str = "LEONIDA_LISTS_NOTED";
+
+/// What PLAY says for [`LISTS_NOTED`] on a card of `vendor` (its PCI number, 0 where none was found): the player's own word
+/// when they set the variable in Windows (`set`), nothing on an NVIDIA card, where the game goes by its rule, else no.
+fn lists_noted(set: Option<std::ffi::OsString>, vendor: u32) -> Option<std::ffi::OsString> {
+    set.filter(|value| !value.is_empty()).or_else(|| (vendor != 0x10de).then(|| "0".into()))
+}
+
 /// The child with what PLAY says to the game in its environment (and, for the shader and profile tools, their
 /// arguments too); `prepare_command` adds PLAY's own arguments.
 fn prepare_env(config: &Config, root: &Path, kind: Kind) -> Result<Command> {
@@ -573,6 +591,9 @@ fn env_for(config: &Config, root: &Path, kind: Kind, writes: bool) -> Result<Com
         child.env("LEONIDA_DISPLAY", display);
     }
     child.env(ONLINE_READS, online_reads(std::env::var_os(ONLINE_READS)));
+    if let Some(noted) = lists_noted(std::env::var_os(LISTS_NOTED), crate::pcsetup::facts().vendor) {
+        child.env(LISTS_NOTED, noted);
+    }
     // The advanced options last, so a variable typed there wins over the launcher's own (as in Mandy). The cache
     // folder is set above already, from them too (`run_cache_dir`: an empty one is not passed).
     for (name, value) in parse_advanced(&launch.advanced).0 {
@@ -1024,6 +1045,21 @@ fn unmade(text: &str) -> Option<Unmade> {
     }
 }
 
+/// What a line of the game says of DLSS's frame generation: true, that it was on for hundreds of frames in front of the
+/// player and made none (it is not said with the window behind another, nor with OptiScaler, which makes them itself);
+/// false, that it made some, or that another generator took over (crates/leonida-gpu/src/slfg.rs and slfg/choice.rs).
+/// It goes by what was measured: many a card whose maker does not offer it makes them with MFG Unlocker.
+fn generated_none(text: &str) -> Option<bool> {
+    if text.contains("DLSS Frame Generation is on, but no generated frame was shown") {
+        return Some(true);
+    }
+    if text.contains("DLSS frame generation goes through leonida's own path") {
+        return Some(false);
+    }
+    let made = text.split_once("frames shown by DLSS-G of which ")?.1.split(' ').next()?.parse::<u64>().ok()?;
+    (made > 0).then_some(false)
+}
+
 /// What such a note gives as its reason, between its parentheses: "… precompile failed (<why>); the next start …". The
 /// reason may have some of its own.
 fn unmade_why(text: &str) -> Option<&str> {
@@ -1109,8 +1145,14 @@ pub(crate) fn note_prepared(
     made: bool,
     text: &str,
 ) -> bool {
-    let Some(stats::Identity { exe_sha256: Some(exe_sha256), gpu: Some(gpu), driver: Some(driver), cache_dir, .. }) =
-        identity
+    let Some(stats::Identity {
+        exe_sha256: Some(exe_sha256),
+        gpu: Some(gpu),
+        driver: Some(driver),
+        cache_dir,
+        direct3d,
+        card: _,
+    }) = identity
     else {
         return false;
     };
@@ -1122,6 +1164,7 @@ pub(crate) fn note_prepared(
         gpu: gpu.clone(),
         driver: driver.clone(),
         cache_dir: cache_dir.as_deref().map(|dir| dir.to_string_lossy().into_owned()).unwrap_or_default(),
+        direct3d: direct3d.clone().unwrap_or_default(),
     });
     true
 }
@@ -1331,6 +1374,8 @@ struct RunReport {
     causes: Vec<String>,
     /// The mods the game said it loaded (`Mod <name> loaded (<path>).`).
     mods: Vec<String>,
+    /// The maker of the card, for what to try when it was lost.
+    vendor: Option<u32>,
 }
 
 /// The code Windows ended the run with. Wine and Proton keep the last eight bits of it (0xC0000005 and 0x887A0005 are
@@ -1420,6 +1465,8 @@ struct Taken {
     unmade: Option<Unmade>,
     /// PLAY only: how much of the card's memory this game takes, for the record.
     memory: Option<video_memory::Watch>,
+    /// Generated frames were shown in this game: it is no longer one that made none.
+    generated: bool,
 }
 
 impl Taken {
@@ -1437,6 +1484,7 @@ impl Taken {
             precompile: Precompile::default(),
             unmade: None,
             memory: None,
+            generated: false,
         }
     }
 
@@ -1507,6 +1555,10 @@ impl Taken {
         if let Some(how) = unmade(text) {
             self.unmade = Some(how);
             status.unmade_why = unmade_why(text).map(str::to_owned);
+        }
+        if self.play && let Some(none) = generated_none(text) {
+            self.generated |= !none;
+            status.generated_none = none && !self.generated;
         }
         (line_status(status, ended, text), changed)
     }
@@ -1631,14 +1683,13 @@ impl Runner {
         let root = runtime_dir(&config.paths.leonida_exe)?;
         let mut first = prepare_command(&config, &root, kind)?;
         let diagnostic = diagnostic && kind == Kind::Play;
-        // PLAY checks the game folder against the manifest's sizes first (Mandy's LAUNCHER-FILE-CHECK) and only notes
-        // what differs: a folder that lacks a file may stop at the title's own breakpoint while loading, and the log
-        // then says why; a folder from another packaging, whose sizes differ, still starts.
-        let files_note = if kind == Kind::Play {
-            Some(crate::diagnostics::play_gate(&config.paths.game_dir, &config.launch.advanced)?)
-        } else {
-            None
-        };
+        // The game folder is checked against the manifest's sizes first (Mandy's LAUNCHER-FILE-CHECK): one without the
+        // game in it starts nothing, and PLAY notes what else differs. A folder that lacks a file may stop at the title's
+        // own breakpoint while loading, and the log then says why; one from another packaging, whose sizes differ, starts.
+        let files_note = (kind != Kind::Profile)
+            .then(|| crate::diagnostics::play_gate(&config.paths.game_dir, &config.launch.advanced))
+            .transpose()?
+            .filter(|_| kind == Kind::Play);
         if diagnostic {
             // Mandy's "Run in diagnostic mode": the whole crash tracing (device-removed data: on a device removal
             // the log names the command each list stopped at and the faulting address), over the advanced options.
@@ -1670,6 +1721,7 @@ impl Runner {
                 unmade_why: None,
                 removed: None,
                 nvidia_compiler: false,
+                generated_none: false,
             },
             taken: Taken::new(kind, base, Instant::now()),
         };
@@ -1977,6 +2029,7 @@ impl Runner {
             error,
             causes: causes.unwrap_or_default(),
             mods,
+            vendor: output.taken.identity.as_ref().and_then(|now| now.card).map(|card| card.vendor),
         })
     }
 }
@@ -2051,7 +2104,25 @@ fn diagnose_exit(kind: Kind, report: &RunReport, root: &Path, data_dir: &Path) -
         tail.push('\n');
         tail.push_str(line);
     }
-    diagnose_exit_code(kind, report.code(), &tail)
+    diagnose_exit_code(kind, report.code(), &tail, report.vendor)
+}
+
+/// What to try after the card was lost. Every maker's driver comes from the same two places on Linux, and the shader
+/// memory PC Setup raises for NVIDIA is Windows' registry.
+#[cfg(target_os = "linux")]
+fn lost_card_advice(_vendor: Option<u32>) -> &'static str {
+    "Update your NVIDIA driver or Mesa, and Proton. On an 8 GB card, use Series S and close browsers and overlays. Send a report if it keeps happening."
+}
+
+/// What to try after the card was lost, for its maker: what is said of one card is wrong for another.
+#[cfg(not(target_os = "linux"))]
+fn lost_card_advice(vendor: Option<u32>) -> &'static str {
+    match vendor {
+        Some(0x10de) => "Raise the NVIDIA shader memory in PC Setup (PLAY asks for it once). On an 8 GB card, use Series S and close browsers and overlays.",
+        Some(0x1002) => "Update the Radeon driver first. AMD cards are still being worked on: send a report if it keeps happening.",
+        Some(0x8086) => "Update the Intel Arc driver first. Arc cards are still being worked on: send a report if it keeps happening.",
+        _ => "Update the graphics driver first, and close browsers and overlays.",
+    }
 }
 
 /// The name in the game's line `Mod <name> loaded (<path>).`.
@@ -2087,7 +2158,7 @@ fn diagnose_panic(kind: Kind, code: Option<i32>, panic: &str) -> String {
     )
 }
 
-fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str) -> String {
+fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str, vendor: Option<u32>) -> String {
     let Some(raw) = code else {
         return format!("{} ended unexpectedly", kind.label());
     };
@@ -2130,14 +2201,7 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str) -> String
             }
         }
         0x887A_0005 | 0x887A_0006 => {
-            #[cfg(target_os = "linux")]
-            {
-                "GPU Driver Reset / Device Removed (0x887A0005): update your NVIDIA driver or Mesa, and Proton. On 8 GB GPUs, use Series S and close browsers/overlays. Send us your logs if it keeps happening.".into()
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                "GPU Driver Reset / Device Removed (0x887A0005): On NVIDIA, raise the NVIDIA shader heap in Prepare the PC (PLAY asks for it once). On 8 GB GPUs, use Series S and close browsers/overlays. On AMD Radeon, support is still experimental: update your driver, and send us your logs if it keeps happening.".into()
-            }
+            format!("GPU Driver Reset / Device Removed (0x887A0005): {}", lost_card_advice(vendor))
         }
         0xC000_0409 => {
             #[cfg(target_os = "linux")]
@@ -2164,7 +2228,10 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str) -> String
                 "Game Assertion / Breakpoint (0x80000003): Check data\\7952987A\\crashes.log for the +0x offset, or verify your game files.".into()
             }
         }
-        0xE06D_7363 => diagnose_cpp_exception(kind, crash_tail),
+        0xE06D_7363 => diagnose_cpp_exception(kind, crash_tail, vendor),
+        NOT_RESPONDING => {
+            "Windows closed the game because it had stopped responding (0xCFFFFFFF). Most often shaders were not ready yet: Compile only prepares them before you play.".into()
+        }
         78 => {
             "Unsupported GPU (exit 78): Your GPU does not support DirectX 12 Hardware Ray Tracing (DXR), which GTA VI requires (RTX 20-series / RX 6000-series or newer).".into()
         }
@@ -2175,7 +2242,7 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str) -> String
 /// An unhandled C++ exception (0xE06D7363): thrown by the game or by a graphics
 /// component (driver, Streamline, frame generation). Mandy's crash line names
 /// what was thrown; it is shown, with a hint for the causes it points to.
-fn diagnose_cpp_exception(kind: Kind, crash_tail: &str) -> String {
+fn diagnose_cpp_exception(kind: Kind, crash_tail: &str, vendor: Option<u32>) -> String {
     let lower = crash_tail.to_ascii_lowercase();
     let thrown = crash_tail
         .lines()
@@ -2198,8 +2265,9 @@ fn diagnose_cpp_exception(kind: Kind, crash_tail: &str) -> String {
         message.push_str(&format!(" ({thrown})"));
     }
     message.push_str(". ");
+    let lost = format!("The GPU driver reset. {}", lost_card_advice(vendor));
     let hint = if lower.contains("887a0005") || lower.contains("887a0006") || lower.contains("887a0007") {
-        "The GPU driver reset: on NVIDIA, raise the NVIDIA shader heap in Prepare the PC; use Series S on 8 GB cards, and close browsers and overlays. On AMD Radeon, support is still experimental: update your driver, and send us your logs if it keeps happening."
+        lost.as_str()
     } else if lower.contains("8007000e") || lower.contains("bad_alloc") || lower.contains("out of memory") {
         #[cfg(target_os = "linux")]
         {
@@ -2331,7 +2399,80 @@ mod tests {
         assert_eq!(r(78, false), CrashReason::UnsupportedGpu);
         assert_eq!(r(0xC000_0409, true), CrashReason::InternalError);
         assert_eq!(r(0x8000_0003, false), CrashReason::Other);
+        assert_eq!(r(0xCFFF_FFFF, false), CrashReason::NotResponding);
+        assert_eq!(serde_json::to_value(CrashReason::NotResponding).unwrap(), "not_responding");
+        let message = diagnose_exit_code(Kind::Play, Some(0xCFFF_FFFF_u32 as i32), "", None);
+        assert!(message.contains("0xCFFFFFFF") && message.contains("Compile only"), "{message}");
         assert_eq!(crash_reason(None, false), CrashReason::Other);
+    }
+
+    /// "Frame generation made no picture" is said of a whole game in which it made none: not of one in which it did for a
+    /// while, whatever the card, nor once another generator took over.
+    #[test]
+    fn a_game_without_one_generated_frame_is_told_as_that() {
+        const NONE: &str = "WARN leonida_gpu::slfg: Streamline: DLSS Frame Generation is on, but no generated frame was shown: the generator did not start; a presents=600";
+        const OWN: &str = "WARN leonida_gpu::slfg::choice: frame generation: Streamline showed no generated frame, off-and-on cycles included; DLSS frame generation goes through leonida's own path (NGX) from here on";
+        let period = |made: u32| format!("  Streamline frame generation: 77 presents of the title's, 77 with DLSS-G on (1 generated asked, 5 most), 77 frames shown by DLSS-G of which {made} generated; 77 tagged");
+        let (some, none) = (period(53), period(0));
+        for (lines, said) in [
+            (vec![NONE, &none], true),
+            (vec![&none, &none], false),
+            (vec![NONE, &some], false),
+            (vec![&some, &none, NONE], false),
+            (vec![NONE, OWN], false),
+            (vec!["57 fps"], false),
+        ] {
+            for kind in [Kind::Play, Kind::Shaders] {
+                let temp = tempfile::tempdir().unwrap();
+                let mut taken = Taken::new(kind, temp.path(), Instant::now());
+                let mut status = active(kind);
+                for line in &lines {
+                    taken.line(&mut status, Instant::now(), line);
+                }
+                assert_eq!(status.generated_none, said && kind == Kind::Play, "{lines:?}");
+            }
+        }
+        // The game's own words, as it writes them.
+        let game = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/leonida-gpu/src");
+        for (file, words) in [
+            ("slfg.rs", "DLSS Frame Generation is on, but no generated frame was shown"),
+            ("slfg.rs", "frames shown by DLSS-G of which {} generated"),
+            ("slfg/choice.rs", "DLSS frame generation goes through leonida's own path"),
+        ] {
+            assert!(fs::read_to_string(game.join(file)).unwrap().contains(words), "{file}: {words}");
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_lost_card_is_given_advice_for_linux() {
+        let lost = Some(0x887A_0005_u32 as i32);
+        let tail = "unhandled exception 0xe06d7363 at a.dll+0x1 (C++ 0x887a0005 thrown)";
+        for vendor in [None, Some(0x10de), Some(0x1002), Some(0x8086)] {
+            for said in [
+                diagnose_exit_code(Kind::Play, lost, "", vendor),
+                diagnose_exit_code(Kind::Play, Some(0xE06D_7363_u32 as i32), tail, vendor),
+            ] {
+                assert!(said.contains("Mesa, and Proton") && !said.contains("shader memory"), "{said}");
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(not(target_os = "linux"))]
+    fn a_lost_card_is_given_its_makers_advice() {
+        let lost = Some(0x887A_0005_u32 as i32);
+        let tail = "unhandled exception 0xe06d7363 at a.dll+0x1 (C++ 0x887a0005 thrown)";
+        for (vendor, wants) in [(0x10de, "NVIDIA shader memory"), (0x1002, "Radeon driver"), (0x8086, "Intel Arc driver"), (0x1414, "graphics driver")] {
+            for said in [
+                diagnose_exit_code(Kind::Play, lost, "", Some(vendor)),
+                diagnose_exit_code(Kind::Play, Some(0xE06D_7363_u32 as i32), tail, Some(vendor)),
+            ] {
+                assert!(said.contains(wants), "{said}");
+                assert_eq!(said.contains("NVIDIA"), vendor == 0x10de, "{said}");
+                assert_eq!(said.contains("AMD") || said.contains("Radeon"), vendor == 0x1002, "{said}");
+            }
+        }
     }
 
     #[test]
@@ -2353,7 +2494,7 @@ mod tests {
     fn a_fail_fast_is_told_as_one_with_its_common_causes_as_hints() {
         let code = Some(0xC000_0409_u32 as i32);
         assert_eq!(serde_json::to_value(crash_reason(code, false)).unwrap(), "fail_fast");
-        let message = diagnose_exit_code(Kind::Play, code, "");
+        let message = diagnose_exit_code(Kind::Play, code, "", None);
         assert!(message.contains("0xC0000409"), "{message}");
         assert!(!message.starts_with("Out of"), "{message}");
         assert!(message.contains("Common causes"), "{message}");
@@ -2385,6 +2526,7 @@ mod tests {
             unmade_why: None,
             removed: None,
             nvidia_compiler: false,
+            generated_none: false,
         };
         let fresh = serde_json::to_value(&status).unwrap();
         assert!(fresh["reason"].is_null());
@@ -2550,17 +2692,17 @@ mod tests {
     #[test]
     fn cpp_exceptions_show_what_was_thrown() {
         let tail = "unhandled exception 0xe06d7363 at KERNELBASE.dll+0xc569a (C++ .J = 0x887e0003 thrown)\ntitle said: D3D12 XDXR Error:";
-        let message = diagnose_exit_code(Kind::Play, Some(0xE06D_7363_u32 as i32), tail);
+        let message = diagnose_exit_code(Kind::Play, Some(0xE06D_7363_u32 as i32), tail, None);
         assert!(message.contains("0xE06D7363"), "{message}");
         assert!(message.contains("D3D12 XDXR Error:"), "{message}");
-        let message = diagnose_exit_code(Kind::Play, Some(0xE06D_7363_u32 as i32), "");
+        let message = diagnose_exit_code(Kind::Play, Some(0xE06D_7363_u32 as i32), "", None);
         assert!(message.contains("Update your GPU driver"), "{message}");
         assert!(!message.contains("exit code"), "{message}");
     }
 
     #[test]
     fn shader_prepare_crashes_get_their_own_advice() {
-        let message = diagnose_exit_code(Kind::Shaders, Some(0xC000_0005_u32 as i32), "");
+        let message = diagnose_exit_code(Kind::Shaders, Some(0xC000_0005_u32 as i32), "", None);
         assert!(message.contains("Prepare Shaders again"), "{message}");
         assert!(!message.contains("MFG"), "{message}");
     }
@@ -2604,12 +2746,14 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
             driver: Some("572.16".into()),
             cache_dir: Some(PathBuf::from(r"C:\Games\cache")),
             card: None,
+            direct3d: Some("1.620.2.0".into()),
         };
         let expected = Some(stats::PreparedFor {
             exe_sha256: "aa".into(),
             gpu: "RTX".into(),
             driver: "572.16".into(),
             cache_dir: r"C:\Games\cache".into(),
+            direct3d: "1.620.2.0".into(),
         });
         for line in [
             "12400 made in 678 s (3 have no host pipeline, 0 ended their process); ms each: 4",
@@ -2660,6 +2804,7 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
                 unmade_why: None,
                 removed: None,
                 nvidia_compiler: false,
+                generated_none: false,
             };
             let failure = Err(anyhow::anyhow!("Starting leonida.exe"));
             let message = run_end(kind, false, failure, None, &mut status, temp.path(), temp.path());
@@ -2690,6 +2835,7 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
             unmade_why: None,
             removed: None,
             nvidia_compiler: false,
+            generated_none: false,
         }
     }
 
@@ -2701,6 +2847,7 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
             driver: Some("572.16".into()),
             cache_dir: None,
             card: None,
+            direct3d: None,
         }
     }
 
@@ -2849,6 +2996,7 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
                 gpu: "RTX".into(),
                 driver: "572.16".into(),
                 cache_dir: r"D:\typed".into(),
+                direct3d: String::new(),
             }),
             ..Default::default()
         };
@@ -3100,7 +3248,7 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         let exit = std::os::windows::process::ExitStatusExt::from_raw(code);
         #[cfg(unix)]
         let exit = std::os::unix::process::ExitStatusExt::from_raw((code as i32) << 8);
-        RunReport { exit, unknown_prepare: false, compatibility_mode: false, panic: None, panic_said: None, fault: Vec::new(), removed: None, card_lost: false, frames: Vec::new(), error: None, causes: Vec::new(), mods: Vec::new() }
+        RunReport { exit, unknown_prepare: false, compatibility_mode: false, panic: None, panic_said: None, fault: Vec::new(), removed: None, card_lost: false, frames: Vec::new(), error: None, causes: Vec::new(), mods: Vec::new(), vendor: None }
     }
 
     /// Wine keeps eight bits of a crash's code: what the game said before it ended tells which crash it was, and a
@@ -3764,6 +3912,28 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         config.launch.advanced = String::new();
         let shaders = prepare_command(&config, &root, Kind::Shaders).unwrap();
         assert_eq!(env_value(&shaders, ONLINE_READS), None);
+    }
+
+    /// The thread more for the lighting's lists is left to the game on an NVIDIA card, and turned off on the others, unless
+    /// the player says otherwise: in Windows' own variables, or in the advanced options, which go over them.
+    #[test]
+    fn play_leaves_the_lightings_thread_to_the_game_on_nvidia_cards_alone() {
+        assert_eq!(lists_noted(None, 0x10de), None);
+        for other in [0x1002, 0x8086, 0] {
+            assert_eq!(lists_noted(None, other), Some("0".into()), "{other:#x}");
+            assert_eq!(lists_noted(Some("".into()), other), Some("0".into()), "an empty variable says nothing");
+            assert_eq!(lists_noted(Some("1".into()), other), Some("1".into()), "set in Windows, it is kept");
+        }
+        assert_eq!(lists_noted(Some("0".into()), 0x10de), Some("0".into()));
+
+        let temp = tempfile::tempdir().unwrap();
+        let (mut config, root) = play_config(temp.path());
+        config.launch.advanced = "LEONIDA_LISTS_NOTED=1".into();
+        let play = prepare_command(&config, &root, Kind::Play).unwrap();
+        assert_eq!(env_value(&play, LISTS_NOTED).as_deref(), Some("1"), "typed in the advanced options, it wins");
+        config.launch.advanced = String::new();
+        let shaders = prepare_command(&config, &root, Kind::Shaders).unwrap();
+        assert_eq!(env_value(&shaders, LISTS_NOTED), None);
     }
 
     /// A PLAY config on a temporary game folder, and the launcher folder to start it from.
@@ -4560,6 +4730,7 @@ mod run_end_and_precompile_lines {
             error: None,
             causes: Vec::new(),
             mods: Vec::new(),
+            vendor: None,
         })
     }
 
@@ -4581,6 +4752,7 @@ mod run_end_and_precompile_lines {
             unmade_why: None,
             removed: None,
             nvidia_compiler: false,
+            generated_none: false,
         }
     }
 

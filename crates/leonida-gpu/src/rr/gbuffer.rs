@@ -136,21 +136,20 @@ pub(crate) fn targets_bound(formats: &[u32; 9], slots: &[usize; 8]) {
         SMALLER_PASSED.fetch_add(1, Relaxed);
         return;
     }
-    for (target, &resource) in GUIDE_TARGETS.iter().zip(&seen.slots) {
-        target.store(resource, Relaxed);
-    }
     let at = super::next_upscale();
     BOUND_AT.store(at, Relaxed);
-    bound(&mut SETS_BOUND.lock().unwrap_or_else(|e| e.into_inner()), Set { slots: seen.slots, size: seen.size }, at);
+    {
+        let mut sets = SETS_BOUND.lock().unwrap_or_else(|e| e.into_inner());
+        bound(&mut sets, Set { slots: seen.slots, size: seen.size }, at);
+        show(&SHOWN, &sets, at);
+    }
     *kept = Some(seen);
 }
 
 /// Forgets the G-buffer seen (turned off, or the title remade its targets).
 pub(crate) fn clear() {
     let mut kept = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    for target in &GUIDE_TARGETS {
-        target.store(0, Relaxed);
-    }
+    show(&SHOWN, &[], 0);
     BOUND_AT.store(0, Relaxed);
     *kept = None;
     drop(kept);
@@ -211,11 +210,42 @@ struct Verdict {
 /// the same targets for minutes.
 const NOT_READ_FOR: [u64; 4] = [64, 256, 1024, u64::MAX];
 
-struct Verdicts(Vec<Verdict>);
+/// Upscales a G-buffer never found so before is read all the same: it is known behind the picture
+/// it was read for, and one alone is over by then. Super Resolution in its place for 64 upscales
+/// is a feature made anew (some 30 ms and more) and a picture with no history, twice.
+const LET_PASS: u32 = 2;
+/// Found so again this many upscales later at most, it counts with the times before (the title has two
+/// or three G-buffers, each read in its turn).
+const IN_A_ROW: u64 = 8;
+
+/// A G-buffer found so and let pass: the upscale it last was, and how often in a row.
+struct Passed {
+    of: Set,
+    at: u64,
+    times: u32,
+}
+
+/// Those found so for good ([`Verdict`]), and those let pass.
+struct Verdicts(Vec<Verdict>, Vec<Passed>);
 
 impl Verdicts {
+    /// Whether `of`, found so ahead of upscale `now`, is let pass this time.
+    fn passes(&mut self, of: &Set, now: u64) -> bool {
+        self.1.retain(|p| now.saturating_sub(p.at) <= IN_A_ROW);
+        let Some(passed) = self.1.iter_mut().find(|p| p.of == *of) else {
+            self.1.push(Passed { of: *of, at: now, times: 1 });
+            return true;
+        };
+        // (Its other guides, of the same picture.)
+        if passed.at != now {
+            passed.at = now;
+            passed.times += 1;
+        }
+        passed.times <= LET_PASS
+    }
+
     /// A guide of `of` was read in host layout `layout`, by a list sent now, ahead of upscale `now`:
-    /// what is to be said, and for how many upscales it is not read from here.
+    /// what is to be said, and for how many upscales it is not read from here (0: let pass).
     fn read(&mut self, of: &Set, layout: u32, now: u64) -> Option<(&'static str, u64)> {
         let known = self.0.iter().position(|v| v.of == *of);
         let why = match use_of(layout) {
@@ -235,6 +265,7 @@ impl Verdicts {
             // Of a frame that was recorded before this was known.
             Some(i) if now < self.0[i].until => return None,
             Some(i) => self.0.remove(i).again + 1,
+            None if self.passes(of, now) => return Some((why, 0)),
             None => 0,
         };
         let wait = NOT_READ_FOR[again.min(NOT_READ_FOR.len() - 1)];
@@ -254,7 +285,7 @@ impl Verdicts {
     }
 }
 
-static VERDICTS: Mutex<Verdicts> = Mutex::new(Verdicts(Vec::new()));
+static VERDICTS: Mutex<Verdicts> = Mutex::new(Verdicts(Vec::new(), Vec::new()));
 
 fn verdicts() -> std::sync::MutexGuard<'static, Verdicts> {
     VERDICTS.lock().unwrap_or_else(|e| e.into_inner())
@@ -263,7 +294,7 @@ fn verdicts() -> std::sync::MutexGuard<'static, Verdicts> {
 /// The guides of every G-buffer are looked at anew: turned on again, or the title made its
 /// upscaler's context (its targets are others from then on, maybe at the same addresses).
 pub(crate) fn try_again() {
-    verdicts().0.clear();
+    *verdicts() = Verdicts(Vec::new(), Vec::new());
 }
 
 /// Whether `of` was bound for the upscale that reads it, by the time its list is sent: every list
@@ -273,8 +304,8 @@ fn was_bound(sets: &[(Set, u64)], reading: &Targets) -> bool {
 }
 
 /// A list submitted now read a guide of `reading` in host layout `layout`. One no shader may read
-/// it in: Super Resolution for the next upscales of this G-buffer ([`NOT_READ_FOR`]), but for
-/// those whose guides were copied in time. Not where the title had drawn none for the upscale: the
+/// it in, more than [`LET_PASS`] times in a row: Super Resolution for the next upscales of this
+/// G-buffer ([`NOT_READ_FOR`]), but for those whose guides were copied in time. Not where the title had drawn none for the upscale: the
 /// guides of the frame before were read then, which it had let go as it does.
 pub(crate) fn was_read(reading: &Targets, layout: u32) {
     static SAID: Mutex<Vec<u32>> = Mutex::new(Vec::new());
@@ -299,6 +330,18 @@ pub(crate) fn was_read(reading: &Targets, layout: u32) {
         return;
     }
     let found = verdicts().read(&reading.of, layout, super::next_upscale());
+    if let Some((why, 0)) = found {
+        static COUNT: AtomicU64 = AtomicU64::new(0);
+        static SAID_AT: AtomicU64 = AtomicU64::new(0);
+        if let Some(guides) = count_said(&COUNT, &SAID_AT) {
+            tracing::info!(
+                guides,
+                layout = layout as i32,
+                "DLSS Ray Reconstruction: {why}; not more than {LET_PASS} upscales in a row: it goes on"
+            );
+        }
+        return;
+    }
     if let Some((why, wait)) = found {
         let upscales = if wait == u64::MAX { "all, until the title makes its targets anew".to_owned() } else { wait.to_string() };
         tracing::warn!(
@@ -329,9 +372,10 @@ fn too_soon(bound_at: u64, next: u64) -> bool {
     bound_at == next
 }
 
-/// [`too_soon`], where ray reconstruction is to read it. (Asked where [`keeps_guide_layout`] said no.)
-pub(crate) fn let_go_too_soon() -> bool {
-    too_soon(BOUND_AT.load(Relaxed), super::next_upscale())
+/// [`too_soon`] of a G-buffer bound ahead of upscale `bound_at` ([`guide_slot`]), where ray reconstruction
+/// is to read it. (Asked where [`keeps_guide_layout`] said no.)
+pub(crate) fn let_go_too_soon(bound_at: u64) -> bool {
+    too_soon(bound_at, super::next_upscale())
         && super::wanted()
         && crate::dlss::upscaler() == crate::dlss::DLSS
         && copies_on()
@@ -429,17 +473,47 @@ fn record_copy(list: &Recorder, ours: &ID3D12Resource, theirs: &ID3D12Resource, 
     }
 }
 
-/// The title resources of the guide slots of the G-buffer kept (0: none),
-/// read without the lock by every texture barrier entry ([`guide_slot`]).
-static GUIDE_TARGETS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+/// A G-buffer bound lately, for who has no lock: the title resources of its guide slots (0: none),
+/// and the upscale it was last bound ahead of.
+struct Shown {
+    targets: [AtomicUsize; 3],
+    at: AtomicU64,
+}
 
-/// The guide slot (0 albedo, 1 normals, 2 specular) title resource
-/// `resource` is in, in the G-buffer kept, while binds are watched.
-pub(crate) fn guide_slot(resource: usize) -> Option<usize> {
+/// Those of [`SETS_BOUND`] bound in the last [`FRESH_FRAMES`] upscales, read by every texture barrier
+/// entry that lets one go ([`guide_slot`]). All of them and not the last one alone: the title records
+/// on several threads, and may have bound the next frame's G-buffer when the barrier that lets this
+/// frame's go is recorded. That one was then let go like any other texture, ahead of the upscale that
+/// read it.
+static SHOWN: [Shown; SETS] =
+    [const { Shown { targets: [const { AtomicUsize::new(0) }; 3], at: AtomicU64::new(0) } }; SETS];
+
+/// Shows `sets` in `shown`, as of upscale `now`.
+fn show(shown: &[Shown; SETS], sets: &[(Set, u64)], now: u64) {
+    let mut fresh = sets.iter().filter(|(_, at)| now.saturating_sub(*at) <= FRESH_FRAMES);
+    for row in shown {
+        let (slots, at) = fresh.next().map_or(([0; 3], 0), |(set, at)| (set.slots, *at));
+        row.at.store(at, Relaxed);
+        for (target, resource) in row.targets.iter().zip(slots) {
+            target.store(resource, Relaxed);
+        }
+    }
+}
+
+/// The guide slot (0 albedo, 1 normals, 2 specular) title resource `resource` is in, in a G-buffer
+/// bound lately, while binds are watched; and the upscale that one was last bound ahead of.
+pub(crate) fn guide_slot(resource: usize) -> Option<(usize, u64)> {
     if resource == 0 || !watching() {
         return None;
     }
-    GUIDE_TARGETS.iter().position(|target| target.load(Relaxed) == resource)
+    slot_in(&SHOWN, resource)
+}
+
+fn slot_in(shown: &[Shown; SETS], resource: usize) -> Option<(usize, u64)> {
+    shown.iter().find_map(|row| {
+        let slot = row.targets.iter().position(|target| target.load(Relaxed) == resource)?;
+        Some((slot, row.at.load(Relaxed)))
+    })
 }
 
 /// The undefined layout of a texture barrier entry, and its discard flag.
@@ -666,7 +740,7 @@ mod tests {
 
     #[test]
     fn a_gbuffer_read_undefined_is_left_a_while_and_then_tried_again() {
-        let mut verdicts = Verdicts(Vec::new());
+        let mut verdicts = known_so();
         assert_eq!(verdicts.read(&SET, 6, 10), None);
         assert_eq!(verdicts.allow(&SET, 10), Ok(()), "readable");
         assert_eq!(verdicts.read(&SET, UNDEFINED, 10), Some((LOST, 64)));
@@ -686,19 +760,68 @@ mod tests {
 
     #[test]
     fn a_gbuffer_that_is_readable_again_starts_over() {
-        let mut verdicts = Verdicts(Vec::new());
+        let mut verdicts = known_so();
         verdicts.read(&SET, UNDEFINED, 10);
         verdicts.read(&SET, 6, 74);
         assert_eq!(verdicts.read(&SET, UNDEFINED, 80), Some((LOST, 256)), "too soon to tell");
         verdicts.read(&SET, 6, 336 + 64);
         assert_eq!(verdicts.0.len(), 1);
         verdicts.read(&SET, 6, 336 + 65);
-        assert_eq!(verdicts.read(&SET, UNDEFINED, 5000), Some((LOST, 64)), "a frame like no other, minutes later");
+        assert_eq!(verdicts.read(&SET, UNDEFINED, 5000), Some((LOST, 0)), "a frame like no other, minutes later");
         // More sets than the title has: the oldest leaves.
         for i in 0..20 {
-            verdicts.read(&Set { slots: [i, 1, 1], ..SET }, UNDEFINED, 5000);
+            for now in 5000..5003 {
+                verdicts.read(&Set { slots: [i, 1, 1], ..SET }, UNDEFINED, now);
+            }
         }
         assert_eq!(verdicts.0.len(), SETS);
+    }
+
+    /// [`Verdicts`] that let nothing more pass for [`SET`].
+    fn known_so() -> Verdicts {
+        Verdicts(Vec::new(), vec![Passed { of: SET, at: 9, times: LET_PASS }])
+    }
+
+    /// A guide let go once, or for two pictures, is no reason for another upscaler: it is found behind
+    /// the picture, and the next one has its own.
+    #[test]
+    fn a_guide_let_go_once_changes_nothing() {
+        let mut verdicts = Verdicts(Vec::new(), Vec::new());
+        assert_eq!(verdicts.read(&SET, UNDEFINED, 10), Some((LOST, 0)));
+        assert_eq!(verdicts.read(&SET, UNDEFINED, 10), Some((LOST, 0)), "another guide of the same picture");
+        assert_eq!(verdicts.allow(&SET, 11), Ok(()));
+        // The title's two G-buffers in turn: every other upscale is this one's.
+        assert_eq!(verdicts.read(&SET, UNDEFINED, 12), Some((LOST, 0)));
+        assert_eq!(verdicts.read(&SET, UNDEFINED, 14), Some((LOST, 64)), "it lasts");
+        assert_eq!(verdicts.allow(&SET, 15), Err(LOST));
+        // Now and then is not in a row.
+        let mut verdicts = Verdicts(Vec::new(), Vec::new());
+        for now in (10..2000).step_by(1 + IN_A_ROW as usize) {
+            assert_eq!(verdicts.read(&SET, UNDEFINED, now), Some((LOST, 0)), "{now}");
+        }
+    }
+
+    /// The next frame's G-buffer is bound on one thread before the barrier that lets this frame's go is
+    /// recorded on another: both are known, each with its own upscale.
+    #[test]
+    fn the_guides_of_the_frame_before_are_known_behind_the_next_one_s_binding() {
+        let shown = [const { Shown { targets: [const { AtomicUsize::new(0) }; 3], at: AtomicU64::new(0) } }; SETS];
+        let other = Set { slots: [0x40, 0x50, 0x60], ..SET };
+        let mut sets = Vec::new();
+        bound(&mut sets, SET, 7);
+        show(&shown, &sets, 7);
+        bound(&mut sets, other, 8);
+        show(&shown, &sets, 8);
+        assert_eq!((slot_in(&shown, 0x20), slot_in(&shown, 0x60)), (Some((1, 7)), Some((2, 8))));
+        assert_eq!(slot_in(&shown, 0x70), None);
+        // Copied for the upscale to come alone, and not once more behind its own.
+        assert!(too_soon(8, 8) && !too_soon(7, 8));
+        // One the title has not bound for a while says nothing any more.
+        bound(&mut sets, other, 8 + FRESH_FRAMES);
+        show(&shown, &sets, 8 + FRESH_FRAMES);
+        assert_eq!((slot_in(&shown, 0x20), slot_in(&shown, 0x60)), (None, Some((2, 8 + FRESH_FRAMES))));
+        show(&shown, &[], 0);
+        assert_eq!(slot_in(&shown, 0x60), None);
     }
 
     #[test]
@@ -787,20 +910,18 @@ mod tests {
         assert_eq!(super::super::begin_upscale(), bound_at, "it is the one the G-buffer was bound ahead of");
         assert!(!too_soon(bound_at, super::super::next_upscale()), "it is recorded: what the title does behind it is no concern");
         assert!(!too_soon(0, super::super::next_upscale()), "no G-buffer");
-        assert!(!let_go_too_soon(), "nor where ray reconstruction is not asked for");
+        assert!(!let_go_too_soon(super::super::next_upscale()), "nor where ray reconstruction is not asked for");
     }
 
     #[test]
     fn guide_slots_follow_the_gbuffer_kept_while_watched() {
         let _held = WATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        for (target, resource) in GUIDE_TARGETS.iter().zip([0x1000, 0x2000, 0x3000]) {
-            target.store(resource, Relaxed);
-        }
+        show(&SHOWN, &[(Set { slots: [0x1000, 0x2000, 0x3000], ..SET }, 5)], 5);
         watch(false);
         assert_eq!(guide_slot(0x2000), None, "not watched: no guide");
         watch(true);
-        assert_eq!(guide_slot(0x1000), Some(0));
-        assert_eq!(guide_slot(0x3000), Some(2));
+        assert_eq!(guide_slot(0x1000), Some((0, 5)));
+        assert_eq!(guide_slot(0x3000), Some((2, 5)));
         assert_eq!(guide_slot(0x4000), None);
         assert_eq!(guide_slot(0), None);
         clear();

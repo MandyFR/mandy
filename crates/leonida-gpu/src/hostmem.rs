@@ -517,6 +517,8 @@ pub(crate) fn second() {
     // minute in every run (`LEONIDA_CARD_ACCOUNT`).
     crate::cardsave::line();
     crate::cardsave::account::second();
+    // The placed buffers' heaps made and let go in the minute (`LEONIDA_HEAP_SPARES`).
+    crate::heaps::churn_line();
     // What no pool names, and how it grows (`LEONIDA_CARD_UNNAMED`).
     crate::unnamed::second();
     // What Windows moved to the PC's memory (`LEONIDA_CARD_DEMOTED`).

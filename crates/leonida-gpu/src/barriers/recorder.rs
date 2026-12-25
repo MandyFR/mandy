@@ -61,6 +61,7 @@ use super::{
     SYNC_COMPUTE_SHADING, SYNC_COPY, SYNC_COPY_RTAS, SYNC_NON_PIXEL_SHADING, SYNC_NONE, SYNC_PIXEL_SHADING,
     SYNC_VERTEX_SHADING, Texture, record, stages,
 };
+use super::duetwins::{Due, Step};
 use super::twins::TwinSyncTracker;
 use crate::deferrec::{self, Arg, Chunk, Command, Pipe, Stream};
 #[allow(unused_imports)] // named in the documentation
@@ -463,6 +464,11 @@ pub(crate) struct Recorder {
     equal: AtomicU8,
     /// The depth textures and twins the list's copies made equal (`super::twins`).
     twins: Mutex<TwinSyncTracker>,
+    /// Whether `due` holds anything that the next command that may touch a texture
+    /// has recorded ([`Recorder::textures_written`]).
+    twin_due: AtomicBool,
+    /// The copies into depth textures' twins the list owes (`super::duetwins`).
+    due: Mutex<Vec<Due>>,
 }
 
 /// [`Recorder::equal`]: every pair of [`Recorder::twins`] is equal.
@@ -655,6 +661,8 @@ impl Recorder {
             mesh_pipeline: Mutex::default(),
             equal: AtomicU8::new(0),
             twins: Mutex::default(),
+            twin_due: AtomicBool::new(false),
+            due: Mutex::default(),
         }
     }
 
@@ -710,6 +718,10 @@ impl Recorder {
     /// close, and true comes back); a failure is told by
     /// [`Recorder::finished`].
     pub(crate) fn close(&self, closer: impl FnOnce() -> Option<crate::allocators::Closer>) -> windows::core::Result<bool> {
+        // (Behind the close the title's next list knows of none.)
+        if self.owes_twins() {
+            self.give_twins();
+        }
         self.settle();
         self.leave_mesh();
         if let Some(stream) = &self.stream {
@@ -815,6 +827,9 @@ impl Recorder {
     pub(crate) fn forget(&self) {
         if self.armed.swap(false, Ordering::Relaxed) {
             self.pending().clear();
+        }
+        if self.twin_due.swap(false, Ordering::Relaxed) {
+            self.dues().clear();
         }
         self.no_mesh();
         self.textures_written();
@@ -937,8 +952,78 @@ impl Recorder {
     /// to equal its twin from here (`super::twins`).
     #[inline]
     pub(super) fn textures_written(&self) {
+        if self.twin_due.load(Ordering::Relaxed) {
+            self.give_twins();
+        }
         if self.equal.load(Ordering::Relaxed) != 0 {
             self.equal.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// Owes a copy into a depth texture's twin (`super::duetwins`).
+    pub(super) fn owe_twin(&self, due: Due) {
+        self.dues().push(due);
+        self.twin_due.store(true, Ordering::Relaxed);
+    }
+
+    fn dues(&self) -> MutexGuard<'_, Vec<Due>> {
+        self.due.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether a copy into a twin is owed.
+    #[inline]
+    pub(crate) fn owes_twins(&self) -> bool {
+        self.twin_due.load(Ordering::Relaxed)
+    }
+
+    /// Whether the copy into `twin` is.
+    pub(super) fn owes_twin(&self, twin: &Arc<crate::resource::Twin>) -> bool {
+        self.owes_twins() && self.dues().iter().any(|due| due.is_of(twin))
+    }
+
+    /// Records every copy into a twin that is owed.
+    #[cold]
+    pub(crate) fn give_twins(&self) {
+        self.settle_twins(|_| Step::Give);
+    }
+
+    /// Records, forgets or keeps each copy into a twin that is owed, as `step` says.
+    #[cold]
+    pub(super) fn settle_twins(&self, mut step: impl FnMut(&Due) -> Step) {
+        // (The copies are commands themselves: none is owed while they are recorded.)
+        self.twin_due.store(false, Ordering::Relaxed);
+        let mut dues = std::mem::take(&mut *self.dues());
+        let mut give = Vec::new();
+        let mut at = 0;
+        while let Some(due) = dues.get(at) {
+            match step(due) {
+                Step::Keep => at += 1,
+                Step::Give => give.push(dues.remove(at)),
+                Step::Drop => drop(dues.remove(at)),
+            }
+        }
+        for due in give {
+            due.give(self);
+        }
+        if !dues.is_empty() {
+            *self.dues() = dues;
+            self.twin_due.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Ahead of a command known to touch no twin a copy is owed to (an answer of
+    /// `super::duetwins::ahead_of_dispatch`): none is recorded for it. Whether one is
+    /// owed, for [`Recorder::twins_back`] behind the command.
+    #[inline]
+    pub(crate) fn twins_aside(&self) -> bool {
+        self.twin_due.swap(false, Ordering::Relaxed)
+    }
+
+    /// Behind that command.
+    #[inline]
+    pub(crate) fn twins_back(&self, owed: bool) {
+        if owed {
+            self.twin_due.store(true, Ordering::Relaxed);
         }
     }
 
@@ -980,7 +1065,9 @@ impl Recorder {
     #[inline]
     pub(crate) fn keeping<R>(&self, f: impl FnOnce() -> R) -> R {
         let equal = self.equal.load(Ordering::Relaxed);
+        let owed = self.twins_aside();
         let result = f();
+        self.twins_back(owed);
         self.equal.store(equal, Ordering::Relaxed);
         result
     }

@@ -246,6 +246,19 @@ pub fn title() -> Title {
         .unwrap_or_default()
 }
 
+/// Has Windows run the process at full speed for the whole run, whatever window is in front
+/// (`LEONIDA_FULL_SPEED=0` leaves that to Windows). Windows 11 may give a program whose window is not in front, or that
+/// has none (the shaders' preparation, its processes), a slower clock or the efficiency cores alone, on battery most of
+/// all. From other ports, see docs/credits.md.
+pub fn keep_full_speed() {
+    if !leonida_core::switch::on_by_default("LEONIDA_FULL_SPEED") {
+        return;
+    }
+    if !not_throttled(windows_sys::Win32::System::Threading::PROCESS_POWER_THROTTLING_EXECUTION_SPEED) {
+        tracing::debug!(error = %std::io::Error::last_os_error(), "process: Windows may slow it down behind another window");
+    }
+}
+
 /// Gives the process the console's millisecond timers. Titles pace
 /// themselves with short waits (the title's audio mixer sleeps
 /// about 4 ms per 5.3 ms block) and cannot tune the timer on the console;
@@ -254,25 +267,65 @@ pub fn title() -> Title {
 /// process opts out. Process-wide, for the whole run.
 pub fn use_console_timers() {
     use windows_sys::Win32::Media::timeBeginPeriod;
+    // (Windows 10 refuses this one, and drops no request.)
+    not_throttled(windows_sys::Win32::System::Threading::PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION);
+    // SAFETY: a plain process setting.
+    unsafe { timeBeginPeriod(1) };
+}
+
+/// Opts the process out of one more kind of power throttling; false, and nothing changed, where Windows refuses. Each call
+/// says all the kinds there are: one it does not name is Windows' again. And one Windows does not know has it refuse the
+/// whole call, so a kind that was refused is not named again.
+fn not_throttled(kind: u32) -> bool {
+    static TAKEN: std::sync::Mutex<u32> = std::sync::Mutex::new(0);
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
-        ProcessPowerThrottling, SetProcessInformation,
+        GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling,
+        SetProcessInformation,
     };
-    let keep = PROCESS_POWER_THROTTLING_STATE {
+    let mut taken = TAKEN.lock().unwrap_or_else(|e| e.into_inner());
+    let state = PROCESS_POWER_THROTTLING_STATE {
         Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        ControlMask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        ControlMask: *taken | kind,
         StateMask: 0,
     };
-    // SAFETY: plain process settings; `keep` outlives the call.
-    unsafe {
+    // SAFETY: a plain setting of this process; `state` outlives the call.
+    let done = unsafe {
         SetProcessInformation(
             GetCurrentProcess(),
             ProcessPowerThrottling,
-            (&raw const keep).cast(),
-            size_of_val(&keep) as u32,
-        );
-        timeBeginPeriod(1);
+            (&raw const state).cast(),
+            size_of_val(&state) as u32,
+        ) != 0
+    };
+    if done {
+        *taken = state.ControlMask;
+    }
+    done
+}
+
+#[cfg(test)]
+#[test]
+fn full_speed_and_fine_timers_are_asked_for_together() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetProcessInformation, PROCESS_POWER_THROTTLING_EXECUTION_SPEED as SPEED,
+        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION as TIMERS, PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling,
+    };
+    let now = || {
+        let mut state = PROCESS_POWER_THROTTLING_STATE { Version: 1, ControlMask: 0, StateMask: 0 };
+        // SAFETY: a plain query of this process into a value of the size given.
+        let got = unsafe {
+            GetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, (&raw mut state).cast(), size_of_val(&state) as u32)
+        };
+        (got != 0).then_some((state.ControlMask, state.StateMask))
+    };
+    let speed = not_throttled(SPEED);
+    let timers = not_throttled(TIMERS);
+    // (A kind this Windows does not know, 1 << 30, is refused and takes nothing away.)
+    assert!(!not_throttled(1 << 30));
+    let kinds = if speed { SPEED } else { 0 } | if timers { TIMERS } else { 0 };
+    println!("asked: speed {speed}, timers {timers}; Windows says {:?}", now());
+    if let Some(now) = now() {
+        assert_eq!(now, (kinds, 0));
     }
 }
 

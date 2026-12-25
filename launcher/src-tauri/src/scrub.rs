@@ -201,6 +201,9 @@ impl Private {
 
     fn line(&self, line: &str) -> String {
         let mut line = players(line);
+        // Windows writes the same paths with a device prefix or in the device namespace; take that off first, so the
+        // folders known below and the path rules that follow see an ordinary path.
+        line = unwrap_device_paths(&line);
         for (folder, name) in &self.folders {
             line = replace_where(&line, folder, |text, at| {
                 // `C:\Games` is not `C:\Games2`.
@@ -341,15 +344,40 @@ fn invites(line: &str) -> String {
 // Folders, secrets, addresses
 // ---------------------------------------------------------------------------
 
+/// What stands before a path: the start of a line, a space or a mark, or a word and its colon (not a drive's letter).
+const BEFORE: &str = r"(^|[\s\x22'`=(\[{<|,;]|\w\w:)";
+
+/// The device prefixes and namespaces Windows puts in front of a path, written as an ordinary path: `\\?\C:\...` and
+/// `\??\C:\...` become `C:\...`, `\\?\UNC\server\share\...` becomes `\\server\share\...`, and a volume of
+/// `\Device\` becomes `<folder>` so its folders go with the others. A path written as code has each bar twice.
+fn unwrap_device_paths(line: &str) -> String {
+    static RULES: LazyLock<[(Regex, &str); 5]> = LazyLock::new(|| {
+        let after = |pattern: &str| compiled(&format!("(?i){BEFORE}{pattern}"));
+        [
+            (after(r"\\+(?:\?\??|\.|GLOBAL\?\?)\\+UNC\\+"), r"${1}\\"),
+            (after(r"(?:\\+(?:\?\??|GLOBAL\?\?)|\\\\+\.)\\+"), "${1}"),
+            (after(r"\\*GLOBALROOT\\+"), r"${1}\"),
+            (after(r"\\*DosDevices\\+"), "${1}"),
+            // A device such as `\Device\HarddiskVolume3` stands for a drive: its folders go, its file name stays.
+            (after(r"(?:\\*Volume\{[^}]+\}|\\+Device\\+[^\\/\s\x22<>|*?:]+)"), "${1}<folder>"),
+        ]
+    });
+    RULES.iter().fold(line.to_owned(), |line, (pattern, instead)| pattern.replace_all(&line, *instead).into_owned())
+}
+
 /// The folders of every full path but Mandy's, Windows' own and the installed programs': a file's name stays, the name
 /// of a last folder goes with the others.
 fn paths(line: &str) -> String {
     // A path goes on over spaces and commas, which its folders may have: up to what no path contains.
     static DRIVE: LazyLock<Regex> = LazyLock::new(|| compiled(r"(?:\b[A-Za-z]:|<folder>)[\\/]"));
     static SHARE: LazyLock<Regex> =
-        LazyLock::new(|| compiled(r"(^|[\s\x22'=(\[])\\\\[\w$-][^\\/\x22<>|*?:\t]*[\\/][^\x22<>|*?:\t]*"));
+        LazyLock::new(|| compiled(&format!(r"{BEFORE}\\\\+[\w$-][^\\/\x22<>|*?:\t]*[\\/][^\x22<>|*?:\t]*")));
     static SYSTEM: LazyLock<Regex> =
-        LazyLock::new(|| compiled(r"(?i)^[a-z]:[\\/]+(?:windows|program files(?: \(x86\))?)[\\/]"));
+        LazyLock::new(|| compiled(r"(?i)^(?:[a-z]:)?[\\/]+(?:windows|program files(?: \(x86\))?)[\\/]"));
+    // A path rooted on the current drive: `\Users\Alice\x.log`, `\Windows\a.dll`.
+    static ROOTED: LazyLock<Regex> = LazyLock::new(|| {
+        compiled(&format!(r"(?i){BEFORE}\\+(?:users|home|windows|program files(?: \(x86\))?)[\\/][^\x22<>|*?:\t]*"))
+    });
     static FILE: LazyLock<Regex> = LazyLock::new(|| compiled(r"^[^,;]*?\.\w{1,8}(?:\W|$)"));
     // Where the sentence goes on after a name that may have spaces.
     static AFTER: LazyLock<Regex> = LazyLock::new(|| compiled(r"[,;)\]]| \(| \w+="));
@@ -381,6 +409,10 @@ fn paths(line: &str) -> String {
     let line = out;
     let line = SHARE.replace_all(&line, |found: &Captures| {
         format!("{}{}", &found[1], file(found[0].strip_prefix(&found[1]).unwrap_or(&found[0])))
+    });
+    let line = ROOTED.replace_all(&line, |found: &Captures| {
+        let path = found[0].strip_prefix(&found[1]).unwrap_or(&found[0]);
+        format!("{}{}", &found[1], if SYSTEM.is_match(path) { path.to_owned() } else { file(path) })
     });
     crate::diagnostics::redact_user_paths(&line)
 }
@@ -580,6 +612,44 @@ mod tests {
             // Windows' and the programs' own say nothing of the player.
             (r"C:\WINDOWS\SYSTEM32\WINMM.dll (Windows' own)", r"C:\WINDOWS\SYSTEM32\WINMM.dll (Windows' own)"),
             (r"C:\Program Files\NVIDIA Corporation\x.dll", r"C:\Program Files\NVIDIA Corporation\x.dll"),
+            // Windows device prefixes and the device namespace hide the same paths.
+            (r"\\?\UNC\fileserver\share\Alice\secret.ini", r"<folder>\secret.ini"),
+            (r"\??\UNC\fileserver\share\Alice\secret.ini", r"<folder>\secret.ini"),
+            (r"\\?\unc\fileserver\share\Alice\secret.ini", r"<folder>\secret.ini"),
+            (r"\\?\C:\Users\Alice\AppData\Local\x.log", r"<folder>\x.log"),
+            (r"\\.\C:\Users\Alice\AppData\Local\x.log", r"<folder>\x.log"),
+            (r"\??\C:\Users\Alice\AppData\Local\x.log", r"<folder>\x.log"),
+            (r"\Device\HarddiskVolume3\Users\Alice\secret.ini", r"<folder>\secret.ini"),
+            (r"\GLOBALROOT\Device\HarddiskVolume3\Users\Alice\secret.ini", r"<folder>\secret.ini"),
+            (r"\\?\GLOBALROOT\Device\HarddiskVolume3\Users\Alice\secret.ini", r"<folder>\secret.ini"),
+            (r"\DosDevices\C:\Users\Alice\secret.ini", r"<folder>\secret.ini"),
+            (r"\Users\Alice\secret.ini", r"<folder>\secret.ini"),
+            (r"\Windows\System32\winmm.dll", r"\Windows\System32\winmm.dll"),
+            (r"\GLOBAL??\UNC\fileserver\share\Alice\secret.ini", r"<folder>\secret.ini"),
+            (r"\\?\Volume{12345678-1234-1234-1234-123456789abc}\Alice\secret.ini", r"<folder>\secret.ini"),
+            // After a word and its colon, in angle brackets, and as Rust writes a path between quotes.
+            (r"error:\\?\UNC\fileserver\share\Alice\secret.ini", r"error:<folder>\secret.ini"),
+            (r"opening:\\fileserver\share\Alice\x.ini", r"opening:<folder>\x.ini"),
+            (r"in <\\?\C:\Users\Alice\x.ini>", r"in <<folder>\x.ini>"),
+            (r#"open "\\\\?\\UNC\\fileserver\\share\\Alice\\secret.ini" failed"#, r#"open "<folder>\secret.ini" failed"#),
+            (r#"path="\\\\fileserver\\share\\Alice\\x.ini""#, r#"path="<folder>\x.ini""#),
+            (r#"path="\\\\?\\D:\\Films\\Alice\\x.mkv""#, r#"path="<folder>\x.mkv""#),
+            (r#"path="C:\\Windows\\System32\\winmm.dll""#, r#"path="C:\\Windows\\System32\\winmm.dll""#),
+            // Words of a sentence, and what is no path.
+            ("waits for the device/adapter queue", "waits for the device/adapter queue"),
+            (r"DXGI device\buffer, 3 of them", r"DXGI device\buffer, 3 of them"),
+            (r"D:\a\.\b.txt", r"<folder>\b.txt"),
+            // A known folder keeps its replacement under a device prefix.
+            (r"\\?\D:\Jeux de Jane (perso)\Mandy\DATA\7952987A\crashes.log", r"<data>\7952987A\crashes.log"),
+            (r"\\?\C:\Users\Jane Doe\Mandy\bin\dlss, 3 files", r"<mandy>\bin\dlss, 3 files"),
+            (r#""\\\\?\\C:\\Users\\Jane Doe\\Mandy\\bin\\dlss""#, r#""<mandy>\\bin\\dlss""#),
+            (r"\\?\C:\WINDOWS\SYSTEM32\WINMM.dll", r"C:\WINDOWS\SYSTEM32\WINMM.dll"),
+            // Controls: ordinary paths, URLs, relative paths and version strings are unchanged by the new rules.
+            (r"\\fileserver\share\Alice\secret.ini", r"<folder>\secret.ini"),
+            (r"C:\Users\Alice\AppData\Local\x.log", r"<folder>\x.log"),
+            ("https://example.org/users/Alice/x", "https://example.org/users/Alice/x"),
+            (r"data\users\Alice\secret.ini", r"data\users\Alice\secret.ini"),
+            ("driver 32.0.16.2140, Windows 10.0.26300.8000, plugin v2.9.0.0", "driver 32.0.16.2140, Windows 10.0.26300.8000, plugin v2.9.0.0"),
         ]);
     }
 

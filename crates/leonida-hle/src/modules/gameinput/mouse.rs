@@ -15,6 +15,8 @@
 //!   in the game's process that asks for it takes the look away, and one that lets it go leaves
 //!   nobody with it. While the mouse is captured the registration is looked at once a second and
 //!   taken back ([`keep_raw_mouse`]), and again each time the window comes to the front
+//! - The motion is asked for by a window of a thread of its own and taken as it comes (`listener`);
+//!   the game's window, emptied once a frame, does the rest
 //! - On the world map the mouse is let go and drives the map (`crate::mapmouse`:
 //!   click = waypoint, drag = pan, wheel = zoom); it is taken back when the map closes.
 //!   With `LEONIDA_MAP_MOUSE=wheel` it stays captured there (no cursor): the wheel
@@ -33,6 +35,10 @@ use super::{
     UP, VIEW, X, Y, KeyState,
 };
 
+#[cfg(windows)]
+mod listener;
+pub(crate) mod other_keys;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ControlsMode {
     Auto,
@@ -40,30 +46,49 @@ pub enum ControlsMode {
     Pad,
 }
 
+/// The variable of "What you play with" in F1.
+const CONTROLS_VAR: &str = "LEONIDA_CONTROLS";
+
+/// `LEONIDA_CONTROLS`, as F1 has it now (`leonida_core::live`).
 pub fn controls_mode() -> ControlsMode {
-    static MODE: OnceLock<ControlsMode> = OnceLock::new();
-    *MODE.get_or_init(|| {
-        let v = std::env::var("LEONIDA_CONTROLS")
-            .or_else(|_| std::env::var("DARNER_CONTROLS"))
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase();
-        match v.as_str() {
-            "mnk" | "kbm" | "kb" | "mouse" | "keyboard" => ControlsMode::Mnk,
-            "pad" | "controller" | "gamepad" => ControlsMode::Pad,
-            _ => ControlsMode::Auto,
-        }
-    })
+    static MODE: leonida_core::live::Live = leonida_core::live::Live::new(|| {
+        let said = std::env::var(CONTROLS_VAR).or_else(|_| std::env::var("DARNER_CONTROLS"));
+        controls_mode_of(said.ok().as_deref()) as u32
+    });
+    match MODE.get() {
+        m if m == ControlsMode::Mnk as u32 => ControlsMode::Mnk,
+        m if m == ControlsMode::Pad as u32 => ControlsMode::Pad,
+        _ => ControlsMode::Auto,
+    }
 }
 
-pub fn mnk_enabled() -> bool {
-    if controls_mode() == ControlsMode::Pad {
-        return false;
+/// [`controls_mode`] for the variable's text.
+fn controls_mode_of(said: Option<&str>) -> ControlsMode {
+    match said.unwrap_or_default().trim().to_ascii_lowercase().as_str() {
+        "mnk" | "kbm" | "kb" | "mouse" | "keyboard" => ControlsMode::Mnk,
+        "pad" | "controller" | "gamepad" => ControlsMode::Pad,
+        _ => ControlsMode::Auto,
     }
+}
+
+/// Whether the mouse and the keyboard play now.
+pub fn mnk_enabled() -> bool {
     if !STORE_INIT.load(Ordering::Acquire) {
         let _ = store();
     }
-    MNK_LIVE_ENABLED.load(Ordering::Relaxed)
+    plays_with_mouse(controls_mode(), MNK_LIVE_ENABLED.load(Ordering::Relaxed))
+}
+
+/// [`mnk_enabled`] under F1's `mode`, with `switch` the `enabled` of `controls.ini`: a gamepad alone keeps them out
+/// whatever it says. Asked at each use, for F1 changes the mode in play.
+fn plays_with_mouse(mode: ControlsMode, switch: bool) -> bool {
+    mode != ControlsMode::Pad && switch
+}
+
+/// Whether the mouse and the keyboard play in this run, or may be let in by F1 while the title runs: what they need of
+/// the title is put in its code before it runs, and stands by until then.
+pub fn mnk_may_play() -> bool {
+    mnk_enabled() || crate::settings::follows(CONTROLS_VAR)
 }
 
 static RAW_DX: AtomicI32 = AtomicI32::new(0);
@@ -1357,7 +1382,8 @@ fn store() -> &'static Mutex<LiveStore> {
             .ok()
             .and_then(|v| AutoCenterMode::parse(&v))
             .unwrap_or_default();
-        let mut enabled = controls_mode() != ControlsMode::Pad;
+        // (Under a gamepad alone too, which goes over it: [`plays_with_mouse`].)
+        let mut enabled = true;
 
         let mut custom: HashMap<String, String> = HashMap::new();
         let mut raw_text = String::new();
@@ -1422,7 +1448,7 @@ fn store() -> &'static Mutex<LiveStore> {
         {
             auto_center = mode;
         }
-        if controls_mode() == ControlsMode::Auto
+        if controls_mode() != ControlsMode::Mnk
             && let Some(v) = custom.get("enabled")
         {
             enabled = !(v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off"));
@@ -1643,7 +1669,7 @@ pub(crate) fn live_enabled() -> bool {
 /// Mouse & keyboard let in again after a `controls.ini` that turned them off.
 pub(crate) fn enable() -> Result<PathBuf, String> {
     mutate_and_save(|s| {
-        s.enabled = controls_mode() != ControlsMode::Pad;
+        s.enabled = true;
         s.entries.insert("enabled".to_owned(), "1".to_owned());
         s.raw_text = upsert_ini_key(&s.raw_text, "enabled", &[], "1");
     })
@@ -2330,7 +2356,7 @@ pub(crate) fn reset_defaults() -> Result<PathBuf, String> {
         s.invert_y = false;
         s.wheel_invert = false;
         s.vehicle_auto_center = AutoCenterMode::default();
-        s.enabled = controls_mode() != ControlsMode::Pad;
+        s.enabled = true;
         apply_profile_to(&mut s.raw_text, &mut s.entries, Profile::Classic);
         s.profile = Profile::Classic;
     })
@@ -2544,8 +2570,19 @@ impl RawTarget {
         match self {
             Self::Unknown | Self::Focused => true,
             Self::Nobody => false,
-            Self::Window(target) => target == hwnd,
+            Self::Window(target) => target == hwnd || is_listener(target),
         }
+    }
+}
+
+/// Whether `hwnd` is the window that takes the raw motion for the game's (`listener`).
+fn is_listener(hwnd: usize) -> bool {
+    #[cfg(windows)]
+    return listener::is(hwnd);
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd;
+        false
     }
 }
 
@@ -2747,14 +2784,20 @@ fn os_register_raw_mouse(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
     }) {
         return hook.map_or(default_ok, |f| f(hwnd as usize));
     }
-    use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RegisterRawInputDevices};
-    let rid = RAWINPUTDEVICE {
-        usUsagePage: 0x01, // HID_USAGE_PAGE_GENERIC
-        usUsage: 0x02,     // HID_USAGE_GENERIC_MOUSE
-        dwFlags: 0,
-        hwndTarget: hwnd,
+    use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RIDEV_INPUTSINK, RegisterRawInputDevices};
+    let sent_to = |hwnd, flags| {
+        let rid = RAWINPUTDEVICE {
+            usUsagePage: 0x01, // HID_USAGE_PAGE_GENERIC
+            usUsage: 0x02,     // HID_USAGE_GENERIC_MOUSE
+            dwFlags: flags,
+            hwndTarget: hwnd,
+        };
+        // SAFETY: one device, of the size given.
+        unsafe { RegisterRawInputDevices(&rid, 1, size_of::<RAWINPUTDEVICE>() as u32) != 0 }
     };
-    unsafe { RegisterRawInputDevices(&rid, 1, size_of::<RAWINPUTDEVICE>() as u32) != 0 }
+    // To the window that takes it as it comes, for `hwnd`; else to `hwnd` itself.
+    let listener = listener::window();
+    (listener != 0 && sent_to(listener as _, RIDEV_INPUTSINK)) || sent_to(hwnd, 0)
 }
 
 /// Where Windows sends the mouse's raw motion now.
@@ -3265,8 +3308,58 @@ fn answer_set_cursor(
     }
 }
 
+/// Whether the settings menu or the world map has the mouse now, though the game's window may not have let it go yet.
+#[cfg(windows)]
+fn held_by_a_menu() -> bool {
+    crate::settings::is_open() || (MAP_OPEN_HINT.load(Ordering::Relaxed) && !crate::mapmouse::wheel_only())
+}
+
+/// The relative motion of one report of a mouse (`lparam` of its `WM_INPUT`), given to the camera and the stick.
+#[cfg(windows)]
+fn take_raw_motion(lparam: isize) {
+    let Some((dx, dy, hand)) = os_raw_mouse_delta(lparam) else { return };
+    crate::mousehook::steps::reported();
+    RAW_DX.fetch_add(dx, Ordering::Relaxed);
+    RAW_DY.fetch_add(dy, Ordering::Relaxed);
+    if dx != 0 || dy != 0 {
+        crate::vehicle::note_mouse_motion();
+        if hand {
+            // The prompts go to keyboard/mouse once a hand moves the mouse.
+            super::mouse_moved(dx.unsigned_abs().saturating_add(dy.unsigned_abs()), 1);
+        }
+        MOUSE_TRAVEL.fetch_add(dx.unsigned_abs().saturating_add(dy.unsigned_abs()), Ordering::Relaxed);
+    }
+    // The direct camera's share (LEONIDA_MOUSE_CAMERA=direct; nothing otherwise).
+    if !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) {
+        crate::mousehook::add_motion(dx, dy);
+    }
+}
+
 #[cfg(windows)]
 pub fn handle_window_message(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+    if message == listener::MOVED {
+        // The mouse moved, and its motion is taken already: the rest of what a report does here.
+        listener::heard();
+        crate::mousehook::steps::window_emptied();
+        let _ = window_message(hwnd, wm::WM_INPUT, 0, NO_REPORT);
+        return true;
+    }
+    window_message(hwnd, message, wparam, lparam)
+}
+
+/// `lparam` of a `WM_INPUT` that Windows did not send: it has no report with it.
+#[cfg(windows)]
+const NO_REPORT: isize = 0;
+
+#[cfg(windows)]
+fn window_message(
     hwnd: windows_sys::Win32::Foundation::HWND,
     message: u32,
     wparam: usize,
@@ -3588,25 +3681,9 @@ pub fn handle_window_message(
             false
         }
         wm::WM_INPUT => {
-            if !owns_capture(target) {
-                return false;
-            }
-            if let Some((dx, dy, hand)) = os_raw_mouse_delta(lparam) {
-                // Relative motion
-                RAW_DX.fetch_add(dx, Ordering::Relaxed);
-                RAW_DY.fetch_add(dy, Ordering::Relaxed);
-                if dx != 0 || dy != 0 {
-                    crate::vehicle::note_mouse_motion();
-                    if hand {
-                        // The prompts go to keyboard/mouse once a hand moves the mouse.
-                        super::mouse_moved(dx.unsigned_abs().saturating_add(dy.unsigned_abs()), 1);
-                    }
-                    MOUSE_TRAVEL.fetch_add(dx.unsigned_abs().saturating_add(dy.unsigned_abs()), Ordering::Relaxed);
-                }
-                // The direct camera's share (LEONIDA_MOUSE_CAMERA=direct; nothing otherwise).
-                if !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) {
-                    crate::mousehook::add_motion(dx, dy);
-                }
+            if lparam != NO_REPORT && owns_capture(target) {
+                crate::mousehook::steps::window_emptied();
+                take_raw_motion(lparam);
             }
             false
         }
@@ -5746,6 +5823,25 @@ pub(crate) mod tests {
         wheel_accum: i32,
     }
 
+    /// F1's "What you play with" decides over the switch of `controls.ini` at each use: a gamepad alone keeps the mouse
+    /// and the keyboard out, and they are back as they were with another choice.
+    #[test]
+    fn what_you_play_with_is_asked_at_each_use() {
+        for (said, mode) in [
+            (None, ControlsMode::Auto),
+            (Some("auto"), ControlsMode::Auto),
+            (Some(" MNK "), ControlsMode::Mnk),
+            (Some("keyboard"), ControlsMode::Mnk),
+            (Some("pad"), ControlsMode::Pad),
+            (Some("Controller"), ControlsMode::Pad),
+        ] {
+            assert!(controls_mode_of(said) == mode, "{said:?}");
+            for switch in [false, true] {
+                assert_eq!(plays_with_mouse(mode, switch), switch && mode != ControlsMode::Pad, "{said:?} {switch}");
+            }
+        }
+    }
+
     #[cfg(windows)]
     impl CaptureStateReset {
         fn save_and_reset(install_presenter: bool) -> Self {
@@ -6752,6 +6848,182 @@ pub(crate) mod tests {
         assert_eq!(look(), 0, "the mouse is not captured: nothing to look at");
         assert!(!handle_window_message(game, wm::WM_SETFOCUS, 0, 0));
         assert_eq!(taken(MockOsGuard::take_ops()), 1);
+    }
+
+    /// A window of this thread that nobody sees, for the game's.
+    #[cfg(windows)]
+    struct HiddenWindow(windows_sys::Win32::Foundation::HWND);
+
+    #[cfg(windows)]
+    impl HiddenWindow {
+        fn new() -> Self {
+            use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+            let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+            // SAFETY: a system class, a message-only window of this thread.
+            let hwnd = unsafe {
+                wm::CreateWindowExW(
+                    0,
+                    class.as_ptr(),
+                    std::ptr::null(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    wm::HWND_MESSAGE,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                )
+            };
+            assert!(!hwnd.is_null());
+            listener::heard();
+            Self(hwnd)
+        }
+
+        /// What a frame of the title does: its messages taken, all of them. How many were of the mouse's motion.
+        fn frame(&self) -> usize {
+            use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+            let mut moved = 0;
+            // SAFETY: this thread's window and a message of its own.
+            unsafe {
+                let mut message: wm::MSG = std::mem::zeroed();
+                while wm::PeekMessageW(&mut message, self.0, 0, 0, wm::PM_REMOVE) != 0 {
+                    moved += usize::from(message.message == listener::MOVED);
+                    handle_window_message(self.0, message.message, message.wParam, message.lParam);
+                }
+            }
+            moved
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for HiddenWindow {
+        fn drop(&mut self) {
+            // SAFETY: this thread's window.
+            unsafe { windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(self.0) };
+            // (What was posted to it goes with it.)
+            listener::heard();
+        }
+    }
+
+    /// `counts` of a mouse, reported to the thread that takes them; back once it did.
+    #[cfg(windows)]
+    fn mouse_reports(counts: (i32, i32)) {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+        MockOsGuard::set_raw_mouse_delta(Some(counts));
+        // SAFETY: a window of this process; sent and not posted, so it is taken on its own thread when this returns.
+        unsafe { wm::SendMessageW(listener::window() as _, wm::WM_INPUT, 0, 0xCAFE) };
+    }
+
+    #[cfg(windows)]
+    fn motion() -> (i32, i32) {
+        (RAW_DX.load(Ordering::Relaxed), RAW_DY.load(Ordering::Relaxed))
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_mouse_is_heard_while_the_game_s_window_waits_for_its_frame() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        let _guard = MOUSE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+        assert_ne!(listener::window(), 0);
+        let game = HiddenWindow::new();
+        assert!(handle_window_message(game.0, wm::WM_LBUTTONDOWN, 1, 0));
+        MockOsGuard::set_foreground(game.0 as usize);
+        game.frame();
+
+        // Within one frame: two mice, one of them eight times a millisecond. All of it is there before the window is
+        // emptied, which has one message of it and takes none of the motion again.
+        for _ in 0..800 {
+            mouse_reports((3, -1));
+            mouse_reports((-1, 2));
+        }
+        assert_eq!(motion(), (1600, 800));
+        assert_eq!((game.frame(), motion()), (1, (1600, 800)));
+        // At rest nothing is posted; the next report tells the window again.
+        assert_eq!(game.frame(), 0);
+        mouse_reports((1, 0));
+        assert_eq!((game.frame(), motion()), (1, (1601, 800)));
+
+        // Another program in front: its mouse is none of ours, though Windows sends us its motion.
+        MockOsGuard::set_foreground(0x9999);
+        mouse_reports((50, 50));
+        assert_eq!((game.frame(), motion()), (0, (1601, 800)));
+        MockOsGuard::set_foreground(game.0 as usize);
+        mouse_reports((1, 0));
+        assert_eq!((game.frame(), motion()), (1, (1602, 800)));
+
+        // The capture let go behind another window (Alt+Tab), and taken again by a click.
+        handle_window_message(game.0, wm::WM_KILLFOCUS, 0, 0);
+        assert!(!mouse_captured());
+        let at_rest = motion();
+        mouse_reports((9, 9));
+        assert_eq!(motion(), at_rest);
+        handle_window_message(game.0, wm::WM_SETFOCUS, 0, 0);
+        assert!(handle_window_message(game.0, wm::WM_LBUTTONDOWN, 1, 0));
+        mouse_reports((2, 0));
+        assert_eq!(motion(), (at_rest.0 + 2, at_rest.1));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_menu_the_map_and_a_pad_alone_have_the_mouse_let_go_by_the_game_s_window() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        let _guard = MOUSE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+        let game = HiddenWindow::new();
+        assert!(handle_window_message(game.0, wm::WM_LBUTTONDOWN, 1, 0));
+        MockOsGuard::set_foreground(game.0 as usize);
+
+        // The settings menu, opened on another thread: none of the motion is the camera's from then on, and the pointer,
+        // which the game's window holds still, is let go at the next frame though no pointer move ever reaches it.
+        crate::settings::set_menu_open_for_test(true);
+        mouse_reports((40, 0));
+        assert_eq!((motion(), mouse_captured()), ((0, 0), true));
+        assert_eq!((game.frame(), mouse_captured()), (1, false));
+        mouse_reports((40, 0));
+        assert_eq!((game.frame(), motion(), mouse_captured()), (1, (0, 0), false));
+        // Closed: the first move takes it back.
+        crate::settings::set_menu_open_for_test(false);
+        mouse_reports((40, 0));
+        assert_eq!((game.frame(), mouse_captured()), (1, true));
+        mouse_reports((5, 0));
+        assert_eq!(motion(), (5, 0));
+
+        // The map, as the poll saw it.
+        let hint = MAP_OPEN_HINT.swap(true, Ordering::Relaxed);
+        mouse_reports((40, 0));
+        assert_eq!(motion(), (5, 0));
+        MAP_OPEN_HINT.store(hint, Ordering::Relaxed);
+
+        // A gamepad alone, asked for in F1.
+        MNK_LIVE_ENABLED.store(false, Ordering::Relaxed);
+        game.frame();
+        mouse_reports((1, 0));
+        assert_eq!((game.frame(), mouse_captured()), (1, false));
+    }
+
+    /// Without the stand-in for Windows: where it sends the motion once it is asked for.
+    #[cfg(windows)]
+    #[test]
+    fn windows_sends_the_motion_to_the_thread_that_takes_it() {
+        use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RIDEV_REMOVE, RegisterRawInputDevices};
+
+        let _guard = MOUSE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let game = HiddenWindow::new();
+        assert!(os_register_raw_mouse(game.0));
+        let target = os_raw_mouse_target();
+        assert_eq!(target, RawTarget::Window(listener::window()));
+        assert!(target.reaches(game.0 as usize), "it is the game's window's all the same");
+        let none = RAWINPUTDEVICE { usUsagePage: 1, usUsage: 2, dwFlags: RIDEV_REMOVE, hwndTarget: std::ptr::null_mut() };
+        // SAFETY: one device, of the size given.
+        assert_ne!(unsafe { RegisterRawInputDevices(&none, 1, size_of::<RAWINPUTDEVICE>() as u32) }, 0);
+        assert_eq!(os_raw_mouse_target(), RawTarget::Nobody);
     }
 
     #[cfg(windows)]

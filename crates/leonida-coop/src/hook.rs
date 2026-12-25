@@ -43030,6 +43030,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     slot.spawned_at_tick = tick;
                     slot.applied_dmg = crate::coop::VehDamageSnapshot::default();
                     slot.repair_latched = false;
+                    slot.applied_veh_flags = 0; // Leonida: another one, of which nothing was shown yet.
                     bound = true;
                 }
                 if bound {
@@ -48606,6 +48607,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                     say_it_is_made_anew(base, rvas, slot, pos, now_mono_ms); // Leonida.
                     host_thing_went(true, slot.net_id, crate::meter::Why::Anew);
                     slot.ent_ptr = 0;
+                    slot.applied_veh_flags = 0;
                     continue;
                 }
                 // `#1127`: Skip snaps onto protected player/exited cars or within 2.5 m of another car!

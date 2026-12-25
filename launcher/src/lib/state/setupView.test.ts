@@ -130,7 +130,7 @@ describe('the shaders row', () => {
   test('a new driver: a recommendation with a compile action', () => {
     expect(rowOf('shaders', { prepare: 'new_driver' })).toMatchObject({
       tone: 'rec',
-      detail: 'New driver, recompile',
+      detail: 'The driver or Direct3D changed: recompile',
       action: { kind: 'compile' },
     })
   })

@@ -42,7 +42,6 @@ beforeEach(() => {
   i18n.setLang('en')
   localStorage.clear()
   // PC SETUP was opened once on this PC already: the app starts on PLAY (the first opening has its own tests).
-  localStorage.setItem('mandy.setupSeen', '1')
 })
 
 afterEach(() => {
@@ -404,7 +403,13 @@ describe('the rows', () => {
     expect(row('Shaders')).toHaveTextContent('Not compiled yet')
     state = 'prepared'
     t.emit.stats({
-      preparedFor: { exeSha256: 'a'.repeat(64), gpu: 'Sample GPU 12 GB', driver: '999.99', cacheDir: 'C:\\Example' },
+      preparedFor: {
+        exeSha256: 'a'.repeat(64),
+        gpu: 'Sample GPU 12 GB',
+        driver: '999.99',
+        cacheDir: 'C:\\Example',
+        direct3d: '',
+      },
       ready: 400,
     })
     await waitFor(() => expect(row('Shaders')).toHaveTextContent('All ready (400)'))
@@ -963,6 +968,7 @@ describe('Saves', () => {
     slots: 1,
     newest: 1_765_000_000,
     copied: 0,
+    bytes: 0,
     title: null,
     auto: false,
     current: false,
@@ -984,6 +990,7 @@ describe('Saves', () => {
       kind: 'mandyCopy',
       label: '',
       copied: 1_765_000_000,
+      bytes: 0,
     }),
   ]
   const card = () => screen.getByRole('heading', { name: 'Import saves?' }).closest('section') as HTMLElement
@@ -1020,6 +1027,24 @@ describe('Saves', () => {
     expect(within(card()).getByRole('button', { name: 'Import' })).toBeDisabled()
   })
 
+  test('a save the game set aside says when, how big, and that it goes back alone', async () => {
+    const aside = source({
+      savesDir: 'C:\\Mandy\\data\\7952987A\\saves-set-aside\\SARC0001~x.0',
+      kind: 'setAside',
+      label: '',
+      title: 'Sample chapter two',
+      bytes: 412_000,
+    })
+    const { user } = await openSetup({ commands: { findSaves: () => Promise.resolve([aside, ...SOURCES]) } })
+    const row = await waitFor(() => within(card()).getByRole('radio', { name: /^Sample chapter two/ }))
+    expect(row.closest('label')).toHaveTextContent(/Kept apart · .+ 402 KiB/)
+    expect(card()).not.toHaveTextContent('Only this save goes back')
+    await user.click(row)
+    expect(card()).toHaveTextContent(
+      'The game had moved it out of the way. Only this save goes back in its place; the others do not change.',
+    )
+  })
+
   test('an autosave shows its title without "(Auto)" and a quiet "auto" on the row’s right', async () => {
     const auto = source({
       savesDir: 'C:\\Auto\\data\\7952987A\\saves',
@@ -1046,6 +1071,7 @@ describe('Saves', () => {
     label: '2026-12-21_213005',
     title: 'Sample chapter two',
     copied: 1_700_000_000,
+    bytes: 0,
   })
 
   test('a copy made before an online game is named by the date of its folder, and is imported as the others', async () => {
@@ -1347,7 +1373,13 @@ describe('Saves', () => {
 
 describe('the Shaders row after a Compile only', () => {
   test('shows the count that compile made and how long it took, not an older record’s', async () => {
-    const preparedFor = { exeSha256: 'b'.repeat(64), gpu: 'Sample GPU', driver: '999.99', cacheDir: 'C:\\Example' }
+    const preparedFor = {
+      exeSha256: 'b'.repeat(64),
+      gpu: 'Sample GPU',
+      driver: '999.99',
+      cacheDir: 'C:\\Example',
+      direct3d: '',
+    }
     // An older record (a smaller list, an earlier first preparation), then what the backend records at the compile's end.
     let record: LauncherStats = { known: 2345, ready: 2345, lastFullPrecompileSecs: 1000, preparedFor: null }
     let state: PrepareState = 'not_prepared'

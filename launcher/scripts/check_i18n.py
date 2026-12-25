@@ -330,7 +330,7 @@ def check_unknown_dynamic_ids(launcher, repo):
 
 def backend_texts(repo):
     """{English text: 'source'}: the backend text that has no stable id, as the old checker extracted it (the runtimes'
-    details, the PC checks' fixed details and Measured / Expected templates, config.rs's NOT_SET, and why a mod's latest
+    details, the PC checks' fixed details and Measured / Expected templates, config.rs's NOT_SET and REFUSED, and why a mod's latest
     release was not read). Check titles and fixes, setting labels,
     hints and choices are message ids; layer_default values are shown as they are."""
     texts = {}
@@ -347,8 +347,9 @@ def backend_texts(repo):
             texts.setdefault(text, PCSETUP_RS)
     config = read(os.path.join(repo, *CONFIG_RS.split("/")))
     exe = re.search(r"const GAME_EXE: &str = " + RUST_STR, config)
-    table = re.search(r"const NOT_SET: [^=]*= &\[(.*?)\n\];", config, re.S)
-    for m in re.finditer(RUST_STR + r",\s*" + RUST_STR, table.group(1) if table else ""):
+    # The paths never chosen, and those that were not taken.
+    tables = re.findall(r"const (?:NOT_SET|REFUSED): [^=]*= &\[(.*?)\n\];", config, re.S)
+    for m in re.finditer(RUST_STR + r",\s*" + RUST_STR, "\n".join(tables)):
         texts.setdefault(unescape_rust(m.group(2)).replace("{exe}", exe.group(1) if exe else "{exe}"), CONFIG_RS)
     # Why a mod's latest release was not read, or a profile not changed: the sentences of the program, not those of its
     # tests, nor the one about an address nobody types.

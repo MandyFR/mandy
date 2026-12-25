@@ -2,15 +2,18 @@
 import type {
   Bootstrap,
   Config,
+  CurrentSave,
   FgTools,
   GivenZip,
   Hardware,
-  LaunchOptions,
   LauncherStats,
+  LaunchOptions,
   LogLine,
   Package,
   PrepareState,
   ProcessStatus,
+  SavesAnswer,
+  SaveSource,
   SentReport,
   SetupCheck,
   StartCheck,
@@ -23,6 +26,10 @@ import { definitions } from './definitions'
 
 export const SCENARIO_NAMES = [
   'first-run',
+  'first-steps',
+  'first-steps-nothing',
+  'first-steps-refused',
+  'saves-elsewhere',
   'update-ready',
   'ready',
   'first-start',
@@ -37,11 +44,16 @@ export const SCENARIO_NAMES = [
   'card-hung',
   'card-compiler',
   'card-refused',
+  'none-generated',
   'files-missing',
+  'no-game',
   'sites-silent',
   'zip-unknown',
   'zip-another',
   'disk-low',
+  'memory-short',
+  'memory-restart',
+  'memory-drive',
   'dll-gone',
   'one-channel',
   'setup-problems',
@@ -103,6 +115,13 @@ export interface Scenario {
   startOnLoad: boolean
   /** How long the game takes to stop after STOP, so the Stopping screen can be seen. */
   stopDelayMs: number
+  /** Mandy's own save. */
+  currentSave: CurrentSave
+  /** The saves found on the PC, and how long the search takes; null: the long sample list. */
+  foundSaves: SaveSource[] | null
+  searchMs: number
+  /** What an import is refused for. */
+  importRefused: SavesAnswer | null
 }
 
 const defaultLaunch: LaunchOptions = {
@@ -139,6 +158,55 @@ const sampleConfig: Config = {
   shortcutsAsked: true,
   newsSeen: '2.2.0',
 }
+
+/** A first opening: the launcher made this config by itself, and found the game. */
+const firstConfig: Config = { ...sampleConfig, shortcutsAsked: false, firstSteps: true }
+
+const noSave: CurrentSave = { slots: 0, newest: 0, title: null, auto: false }
+
+/** What other programs left on a made-up PC. */
+function elsewhere(folder: string, save: Partial<SaveSource>): SaveSource {
+  return {
+    savesDir: `${folder}\\7952987A\\saves`,
+    kind: 'folder',
+    label: folder.split('\\').at(-2) ?? '',
+    slots: 1,
+    newest: 1_765_000_000,
+    copied: 0,
+    bytes: 0,
+    title: null,
+    auto: false,
+    current: false,
+    dataDir: null,
+    ...save,
+  }
+}
+const otherSaves: SaveSource[] = [
+  elsewhere('C:\\Example\\Player\\AppData\\Roaming\\app.sample.game\\data', {
+    slots: 6,
+    newest: 1_766_600_000,
+    title: 'Sample chapter four',
+  }),
+  elsewhere('D:\\Games\\OtherLauncher\\data', { slots: 2, newest: 1_766_100_000, title: 'Sample chapter two' }),
+  elsewhere('C:\\Example\\Player\\AppData\\Local\\Leonida\\d3d12\\data', {
+    kind: 'mandy15',
+    label: '',
+    newest: 1_764_000_000,
+    title: 'Sample prologue',
+  }),
+]
+
+/** A first opening on a PC with all of the game found, and `saves` left by other programs. */
+const opening = (saves: SaveSource[], more: Partial<Scenario> = {}): Scenario =>
+  scenario({
+    bootstrap: bootstrap(firstConfig),
+    prepareState: 'not_prepared',
+    stats: freshStats,
+    currentSave: noSave,
+    foundSaves: saves,
+    searchMs: 300,
+    ...more,
+  })
 
 const emptyConfig: Config = {
   ...sampleConfig,
@@ -196,6 +264,7 @@ const preparedFor = {
   gpu: 'Sample GPU 12 GB',
   driver: '999.99',
   cacheDir: 'C:\\Example\\Cache',
+  direct3d: '1.620.2.0',
 }
 
 const readyStats: LauncherStats = {
@@ -354,7 +423,15 @@ const failedStatus = status({
   reportable: true,
 })
 
-const clearStart: StartCheck = { missing: [], missingCount: 0, room: null, gone: [] }
+const clearStart: StartCheck = {
+  missing: [],
+  missingCount: 0,
+  archives: 79,
+  notTheGame: false,
+  room: null,
+  memory: null,
+  gone: [],
+}
 
 const refusedCard: Partial<Scenario> = {
   startOnLoad: true,
@@ -393,6 +470,17 @@ const endedWith = (end: Partial<ProcessStatus>): Partial<Scenario> => ({
     { delayMs: 200, status: { ...failedStatus, ...end } },
   ],
 })
+
+// Turned off in the BIOS of a PC that has it: the backend's own sentence (pcsetup.rs `check_rebar`).
+const rebarOff: SetupCheck = {
+  id: 'rebar',
+  title: 'Resizable BAR',
+  status: 'info',
+  detail:
+    "Off. It is turned on in the PC's BIOS, often with “Above 4G Decoding”: the game then reaches all of the card's memory at once, which is faster.",
+  admin: false,
+  reboot: false,
+}
 
 const oneChannel: SetupCheck = {
   id: 'memory_channels',
@@ -437,6 +525,10 @@ function scenario(overrides: Partial<Scenario>): Scenario {
     statusScript: playScript,
     startOnLoad: false,
     stopDelayMs: 600,
+    currentSave: { slots: 3, newest: 1_765_000_000, title: 'Sample chapter', auto: true },
+    foundSaves: null,
+    searchMs: 0,
+    importRefused: null,
     ...overrides,
   }
 }
@@ -452,6 +544,12 @@ const desktop12: Hardware = {
   gpu: 'NVIDIA GeForce RTX 4070',
   vendor: 0x10de,
   vramBytes: 12282 * 1024 ** 2,
+}
+const arc12: Hardware = {
+  ...hardware,
+  gpu: 'Intel(R) Arc(TM) B580 Graphics',
+  vendor: 0x8086,
+  vramBytes: 12 * 1024 ** 3,
 }
 const performance8: Values = { upscaler: 'dlss', upscaler_mode: 'balanced', texture_detail: '1 level down' }
 const balanced12: Values = { upscaler: 'dlss', upscaler_mode: 'quality' }
@@ -506,8 +604,8 @@ const message: TeamMessage = {
 
 /** A launcher just updated: its last news closed were an older version's. */
 const updated: Bootstrap = {
-  ...bootstrap({ ...sampleConfig, newsSeen: '2.1.4' }),
-  appVersion: '2.2.0',
+  ...bootstrap({ ...sampleConfig, newsSeen: '2.2.0' }),
+  appVersion: '2.2.1',
   liveCount: true,
 }
 
@@ -517,7 +615,15 @@ export const scenarios: Record<ScenarioName, Scenario> = {
     prepareState: 'unknown',
     stats: freshStats,
     checks: problemChecks,
+    currentSave: noSave,
+    foundSaves: [],
   }),
+  'first-steps': opening(otherSaves),
+  'first-steps-nothing': opening([]),
+  'first-steps-refused': opening(otherSaves, {
+    importRefused: { code: 'held', folder: null, listed: false, detail: null },
+  }),
+  'saves-elsewhere': scenario({ currentSave: noSave, foundSaves: otherSaves }),
   'update-ready': scenario({ update: newerRelease }),
   'sites-silent': scenario({
     sitesSilent: '[unreachable] at git.forge.example/team/mandy, mandy.example;: sample',
@@ -563,17 +669,43 @@ export const scenarios: Record<ScenarioName, Scenario> = {
   stopping: scenario({ startOnLoad: true, stopDelayMs: 5000 }),
   failed: scenario(crashed),
   // The card gave up: why, and the driver's own compiler at fault.
-  'card-hung': scenario(endedWith({ removed: 'DXGI_ERROR_DEVICE_HUNG (0x887A0006)' })),
+  // The game ended well, and frame generation made no picture in it.
+  'none-generated': scenario(endedWith({ failed: false, reason: null, message: 'Play finished', generatedNone: true })),
+  'card-hung': scenario({ ...endedWith({ removed: 'DXGI_ERROR_DEVICE_HUNG (0x887A0006)' }), hardware: arc12 }),
   'card-compiler': scenario(endedWith({ reason: 'access_violation', nvidiaCompiler: true })),
   'card-refused': scenario(refusedCard),
   'files-missing': scenario({
     startCheck: { ...clearStart, missing: ['audio.rpf', 'data/ttdb/ui/ttdb_ui.ttpf', 'levels.rpf'], missingCount: 4 },
+  }),
+  'no-game': scenario({
+    startCheck: {
+      ...clearStart,
+      missing: ['anim.rpf', 'appdata0.rpf', 'audio.rpf'],
+      missingCount: 79,
+      notTheGame: true,
+    },
   }),
   'disk-low': scenario({
     prepareState: 'not_prepared',
     stats: freshStats,
     statusScript: firstStartScript,
     startCheck: { ...clearStart, room: { drive: 'C:', free: 3.2 * 1024 ** 3, needed: 4.99 * 1024 ** 3 } },
+  }),
+  'memory-short': scenario({
+    startCheck: {
+      ...clearStart,
+      memory: { why: 'setting', has: 35.8 * 1024 ** 3, needed: 39 * 1024 ** 3, drive: 'C:' },
+    },
+    checks: fullChecks,
+  }),
+  'memory-restart': scenario({
+    startCheck: {
+      ...clearStart,
+      memory: { why: 'restart', has: 21.2 * 1024 ** 3, needed: 39 * 1024 ** 3, drive: 'C:' },
+    },
+  }),
+  'memory-drive': scenario({
+    startCheck: { ...clearStart, memory: { why: 'drive', has: 23.4 * 1024 ** 3, needed: 39 * 1024 ** 3, drive: 'D:' } },
   }),
   'dll-gone': scenario({
     hardware: { ...hardware, gpu: 'NVIDIA GeForce RTX 4070' },
@@ -582,7 +714,7 @@ export const scenarios: Record<ScenarioName, Scenario> = {
   'setup-problems': scenario({ checks: problemChecks }),
   'setup-full': {
     ...onCard(desktop12, { console: 'series-x' }, balanced12, measured(desktop12, 'series-x', balanced12)),
-    checks: fullChecks,
+    checks: [...fullChecks, rebarOff],
   },
   'one-channel': scenario({ checks: [...okChecks, oneChannel] }),
   'settings-loaded': scenario({

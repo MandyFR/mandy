@@ -41,9 +41,10 @@ A first start the player closed, or one cut short (a crash, the PC turned off), 
 One that failed twice for the same list with an error (a driver that cannot make the pipelines) is not tried a third
 time: the game starts, says so, and compiles what is missing while playing. A drive without the room (about 5 GB at a
 first start) is no such failure: nothing is begun, or the making stops before the drive is full, the game says on its
-screen how much is missing, and the first start with the room goes on. A pipeline whose process ends badly is
-listed in `warm-bad.txt`; it is tried again once, and after a second bad end it is left out until the driver or the
-translation changes.
+screen how much is missing, and the first start with the room goes on. Nor is a pipeline the graphics driver refuses
+as it is described (`the host refuses it`): it is said, and the list counts as made without it. A pipeline whose
+process ends badly is listed in `warm-bad.txt`; it is tried again once, and after a second bad end it is left out
+until the driver or the translation changes.
 
 Which of the 95,000 pipelines the game draws with is learned in play (`early-pipelines.txt`) and has them ready at the
 next start. Until a PC has such a list, one made of other PCs' lists stands in (`apps/leonida/drawn-pipelines.txt`,

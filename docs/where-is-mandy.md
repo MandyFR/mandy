@@ -21,8 +21,8 @@ repository. One place a line:
 # the folder                                     who speaks there   the repository whose releases are Mandy's
 https://git.forge.example/team/mandy/raw/branch/news/        voice=forge   releases=https://git.forge.example/team/mandy
 https://raw.githubusercontent.com/team/mandy/news/           voice=forge   releases=https://github.com/team/mandy
-https://one.example/mandy/
-https://two.example/
+https://one.example/notes/       book=palms-41.txt   message=palms-42.txt
+https://two.example/             book=tide.dat
 
 # Mandy's other pages, that a message of the team may open
 link https://mandy.example/
@@ -33,6 +33,8 @@ relay https://relay.example/
 
 - A folder is over https and ends with `/`. The launcher reads `<folder>where-is-mandy.json` and
   `<folder>launcher-message.json` there. The place gives the file itself, without a redirect to another host.
+- `book=` and `message=` are the names these two files have at that place, when they are others
+  ([below](#a-name-of-its-own-at-each-place)). The old name is still asked for where the new file is not there.
 - `voice=` is for places that one hand can write to: they count once. **The first line of a voice is the one that writes to
   the others**: a forge whose mirror writes to GitHub, say. Without it a place is a voice of its own, by its site. GitHub, its
   files, `github.io` and jsDelivr are one site.
@@ -56,10 +58,33 @@ launcher works**: it asks nothing of anybody, offers no update, and says so in i
 | `size`, `sha256` | of its `mandy-win64.zip`, in bytes, and as in `SHA256SUMS.txt` |
 | `hosts` | the full address of that zip at each host, in the order to try them, eight at most. They end with `.zip` |
 | `books` | more folders to read this file from, eight at most: the places renew themselves. They end with `/` |
+| `files` | the same, each the whole address of the file, whatever its name. The launchers up to 2.2.0 leave it aside |
 | `gone` | the hosts that are no longer Mandy's, sixteen at most: `forge.example` (and all under it), `github.com` (Mandy's page there, and what copies it) |
 
 An address is plain: https, a host name in small letters (no number, no port, no user), no `?`, no `%`. **What is written in
 the book can be read by everyone.**
+
+## A name of its own at each place
+
+Under one name everywhere, a search finds every place at once: the spare ones are then known before they are needed. From
+2.2.1 on, a launcher can read at each place a file
+
+- under **a name of its own there**: `book=` and `message=` in the list, `files` in the book. The build refuses a name with
+  `mandy` in it, or the same one at two places, but for those of one voice, where one writes to the other;
+- **scrambled**: nothing of what it says is in it, and two of them have nothing alike. `launcher/scripts/scramble.py`
+  writes one for each place, `--read` gives the text of one back:
+
+  ```powershell
+  python -I launcher/scripts/scramble.py where-is-mandy.json <folder> palms-41.txt tide.dat
+  python -I launcher/scripts/scramble.py --read <folder>\tide.dat
+  ```
+
+A plain file and a scrambled one that say the same agree with each other. **The launchers up to 2.2.0 read only the plain
+file under its old name**, so it stays up to date where it is for as long as they are played, and a new spare place starts
+without it: a name that was once in a repository stays in its history.
+
+This is against a search, not against somebody who reads the source or looks at the network. What guards the book is that
+two voices agree.
 
 ## How it is agreed on
 
@@ -113,7 +138,8 @@ Take it out of the list of places too, for the launchers built from then on.
    cargo test --offline book_file -- --ignored --nocapture
    ```
 
-3. Put **the same file** at every place: on the forge in the branch `news` (GitHub's follows), and at the others.
+3. Put **the same file** at every place: on the forge in the branch `news` (GitHub's follows), and at the others, scrambled
+   under its name there where it has one.
 
 Until two voices have it, the launchers go by the book before, or by both places of releases together (rule 2).
 

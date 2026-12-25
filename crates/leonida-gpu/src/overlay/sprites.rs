@@ -151,13 +151,7 @@ pub(super) fn record(
     drop(sent);
     let quads: Vec<_> = draws
         .iter()
-        .map(|(picture, at, size, opacity)| super::blend::Quad {
-            picture,
-            pitch: size.0 * 4,
-            at: *at,
-            size: *size,
-            opacity: *opacity,
-        })
+        .map(|(picture, at, size, opacity)| super::blend::Quad::solid(picture, *at, *size, *opacity))
         .collect();
     if !super::blend::draw_all(host, list, back, format, output, &quads) {
         return Vec::new();

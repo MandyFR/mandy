@@ -414,9 +414,9 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         uint group = group_id.x + ud[1].w;
         uint k = (view_dword(cbv_at(E_1_c0, 0u), 0u) & 31u) << 3u;
         uint tile = typed_rw_x(view_dword(raw_const(E_1_20, sh_1_20, k), 0u) + group);
-        tile_x = (tile & 0xffu) << 4u;
-        tile_y = ((tile >> 8u) & 0xffu) << 4u;
-        tile_flags = tile >> 16u;
+        tile_x = (tile & 0x1ffu) << 4u;
+        tile_y = ((tile >> 9u) & 0xffu) << 4u;
+        tile_flags = (tile >> 16u) | 1u;
     }
 
     // Clear console-wave exchange flags for both paths before Barrier 1.

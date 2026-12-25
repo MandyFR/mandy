@@ -34,7 +34,6 @@ beforeEach(() => {
   i18n.setLang('en')
   localStorage.clear()
   // PC SETUP was opened once on this PC already: the app starts on PLAY (the first opening has its own tests).
-  localStorage.setItem('mandy.setupSeen', '1')
   paused = true
   vi.spyOn(HTMLMediaElement.prototype, 'play').mockImplementation(() => {
     paused = false

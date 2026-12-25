@@ -261,6 +261,7 @@ fn start_threads(count: usize) -> Vec<Sender<Job>> {
                 super::audiothreads::opus_thread();
                 let mut pcm = Vec::new();
                 while let Ok(job) = taken.recv() {
+                    super::audiothreads::goes_on();
                     run(job, &mut pcm);
                 }
             });

@@ -1096,6 +1096,8 @@ pub(super) fn enough_of(mb: u64) -> u64 {
 pub(super) fn least_mb(key: &str) -> u64 {
     match key {
         "stream_budget" => enough_of(stream_budget_by_itself()),
+        // (A card of 8 GB for the tests, whatever PC they run on.)
+        "card_budget" if cfg!(test) => 8192 / 2,
         "card_budget" => super::recommend::hardware().vram_mb / 2,
         _ => 0,
     }
@@ -1167,17 +1169,26 @@ fn written_as<'a>(key: &str, kept: &'a str) -> &'a str {
 pub(super) fn fixed(i: usize) -> bool {
     match STARTS[i].first {
         Some(first) if first.starts_with("--") => std::env::args().any(|a| a == first || a.starts_with(&format!("{first}="))),
-        Some(var) => std::env::var_os(var).is_some_and(|v| !v.is_empty()) && !SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).contains(&var),
+        Some(var) => set_by_player(var),
         None => false,
     }
 }
 
-/// The variables `leonida run` set from the menu's file (not fixed by the user).
+/// Whether the environment has `var` from elsewhere than the menu: it goes before the menu then.
+pub(super) fn set_by_player(var: &str) -> bool {
+    std::env::var_os(var).is_some_and(|v| !v.is_empty())
+        && !SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|v| *v == var)
+}
+
+/// The variables `leonida run` set from the menu's file, or F1 since (not fixed by the user).
 static SET_BY_MENU: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
 
-/// Notes that `var` was set from the menu's file at the start.
+/// Notes that `var` is set from the menu: from its file at the start, or as its row changes.
 pub fn set_by_menu(var: &'static str) {
-    SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).push(var);
+    let mut set = SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner());
+    if !set.contains(&var) {
+        set.push(var);
+    }
 }
 
 /// A start option set to its value `to` and kept. What it was at the start is noted where it waits for the next one
@@ -1204,6 +1215,7 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
             return;
         }
     }
+    let given = super::live::give(o.key, value);
     if o.key == "controls"
         && value != "pad"
         && !mouse::live_enabled()
@@ -1211,6 +1223,10 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         && let Err(e) = mouse::enable()
     {
         println!("settings       menu: controls.ini not written ({e})");
+    }
+    if given {
+        println!("settings       menu: {} -> {}", o.key, name(o.values[to].1));
+        return;
     }
     if o.key == "display_mode" {
         // Also at once, as Alt+Enter does.
@@ -1366,6 +1382,8 @@ pub(super) fn restart() -> bool {
     for var in SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).iter() {
         cmd.env_remove(var);
     }
+    // A save under way is made before there is another game to read it (and one begun meanwhile, below).
+    crate::modules::xgamesave::settle();
     match cmd.spawn() {
         Ok(_) => {
             println!("settings       menu: restarting");

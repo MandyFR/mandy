@@ -102,22 +102,31 @@ enum Refused {
     TakenByOneWhoGoes,
     /// The title is taking the vehicle away, or it has no seats, or not all of its parts.
     VehicleGoes,
-    /// None of these: the title was asked, and did not.
+    /// It was asked, and gave the character no part to sit by: it has none left.
+    NoPartToSit,
+    /// Nor the vehicle the one it gives those that somebody sits in.
+    NoPartForAnybody,
+    /// They sit in another one.
+    InAnother,
+    /// None of these: that seat of the vehicle is not one it lets them have.
     TheTitle,
 }
 
-const REFUSALS: [(Refused, &str); 7] = [
+const REFUSALS: [(Refused, &str); 10] = [
     (Refused::Animal, "an animal"),
     (Refused::NotWhole, "not all there yet"),
     (Refused::LeavesAnother, "still leaving another seat"),
     (Refused::Taken, "the seat taken"),
     (Refused::TakenByOneWhoGoes, "the seat taken by one who goes"),
     (Refused::VehicleGoes, "the vehicle going"),
-    (Refused::TheTitle, "for a reason the title keeps to itself"),
+    (Refused::NoPartToSit, "with no part left for them to sit by"),
+    (Refused::NoPartForAnybody, "with no part left for a vehicle somebody sits in"),
+    (Refused::InAnother, "in another vehicle"),
+    (Refused::TheTitle, "by the seat itself"),
 ];
 
 /// How often each since the last line of the log.
-static REFUSED: [AtomicU32; 7] = [const { AtomicU32::new(0) }; 7];
+static REFUSED: [AtomicU32; 10] = [const { AtomicU32::new(0) }; 10];
 
 fn count_a_refusal(why: Refused) {
     REFUSED[why as usize].fetch_add(1, Ordering::Relaxed);
@@ -178,6 +187,27 @@ fn why_not_seated(base: u64, rvas: &RvaTable, ped: u64, veh: u64, seat: i32) -> 
         other if other <= 0x10000 || other == ped => None,
         other if trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, other) => Some(Refused::Taken),
         _ => Some(Refused::TakenByOneWhoGoes),
+    }
+}
+
+/// The title was asked to put `ped` into `veh`, had nothing against it that [`why_not_seated`] knows of, and did not. By what its
+/// own function does one after the other: it makes the character the part they sit by, the vehicle the one of those that
+/// somebody sits in (`0x1628958`), and gives up where either is not made.
+fn why_the_title_did_not(base: u64, rvas: &RvaTable, ped: u64, veh: u64) -> Refused {
+    if rvas.fn_get_ped_flags_comp != 0 && seat_part_of(base, rvas, ped).is_none() {
+        return Refused::NoPartToSit;
+    }
+    let part_of = rvas.leonida_rva("part_of_a_car_somebody_sits_in");
+    if part_of != 0 {
+        // SAFETY: the title's own look-up by number, that only reads its tables and answers 0 for none.
+        let part_of: extern "system" fn(u32) -> u64 = unsafe { std::mem::transmute((base + part_of) as usize) };
+        if part_of(entity_number(rvas, veh)) <= 0x10000 {
+            return Refused::NoPartForAnybody;
+        }
+    }
+    match read_ped_vehicle_ptr(base, rvas, ped) {
+        Some(other) if other > 0x10000 && other != veh => Refused::InAnother,
+        _ => Refused::TheTitle,
     }
 }
 

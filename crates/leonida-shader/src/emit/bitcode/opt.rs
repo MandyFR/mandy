@@ -49,9 +49,13 @@ mod gates;
 mod gfx_flow;
 mod mesh_fold_v2;
 mod pressure;
+mod quad_gradients;
 mod trial;
 mod guarded_facts;
 mod bitcode_passes;
+// option-only: begin
+mod pixel_places;
+// option-only: end
 // amd-only: begin
 pub mod shared_values;
 // amd-only: end
@@ -9507,7 +9511,7 @@ impl Module {
     /// Declarations no remaining call names leave the module (the validator
     /// refuses an external function nothing uses); the others keep their
     /// order, so `main` stays function 0.
-    fn drop_unused_functions(&mut self) {
+    pub(super) fn drop_unused_functions(&mut self) {
         let placed = self.placed();
         for (i, inst) in self.insts.iter_mut().enumerate() {
             if !placed[i]

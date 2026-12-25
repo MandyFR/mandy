@@ -167,12 +167,17 @@ const NOT_SET: &[(&str, &str)] = &[
     ("cacheDir", "The cache folder is not set."),
 ];
 
+const REFUSED: &[(&str, &str)] = &[
+    ("gameDir", "The game is not there: no {exe}."),
+];
+
 const OTHER: &[(&str, &str)] = &[("a", "Not a text of the launcher.")];
 """
 
 BACKEND = [
     "The game folder is not set: choose the one with game.exe.",
     "The cache folder is not set.",
+    "The game is not there: no game.exe.",
     "Microsoft’s Direct3D 12 runtime.",
     "Window and controller support.",
     "System managed: Windows grows it.",

@@ -88,5 +88,18 @@
   "vm.overcommit_memory is set to 2 (strict): memory allocations past the commit limit may fail.": "vm.overcommit_memory ist auf 2 (strikt) gesetzt: Speicheranforderungen über dem Commit-Limit können fehlschlagen.",
   "The file DLSS Ray Reconstruction needs on NVIDIA RTX cards (nvngx_dlssd.dll, 48 MB download). The option itself is off by default.": "Die Datei, die DLSS Ray Reconstruction auf NVIDIA-RTX-Karten braucht (nvngx_dlssd.dll, 48 MB Download). Die Option selbst ist standardmäßig aus.",
   "The data folder (saves and settings) is not set. Choose it in Settings → Game & Paths.": "Der Datenordner (Spielstände und Einstellungen) ist nicht festgelegt. Wählen Sie ihn unter Einstellungen → Spiel & Ordner aus.",
-  "The shader cache folder is not set. Choose it in Settings → Game & Paths.": "Der Shader-Cache-Ordner ist nicht festgelegt. Wählen Sie ihn unter Einstellungen → Spiel & Ordner aus."
+  "The shader cache folder is not set. Choose it in Settings → Game & Paths.": "Der Shader-Cache-Ordner ist nicht festgelegt. Wählen Sie ihn unter Einstellungen → Spiel & Ordner aus.",
+  "Limited by drive {drive}: {gb} GB at most with the RAM": "Durch Laufwerk {drive} begrenzt: höchstens {gb} GB mit dem RAM",
+  "Changed: Windows uses it once it is restarted.": "Geändert: Windows nutzt sie nach einem Neustart.",
+  "The game is not in this folder: it has no game_scarlett_master.exe.": "Das Spiel ist nicht in diesem Ordner: Es fehlt game_scarlett_master.exe.",
+  "This is not Mandy's core: choose leonida.exe.": "Das ist nicht der Kern von Mandy: Wählen Sie leonida.exe.",
+  "This folder does not exist.": "Diesen Ordner gibt es nicht.",
+  "Choose a .dll file.": "Wählen Sie eine .dll-Datei.",
+  "Write the whole path, with its drive.": "Geben Sie den ganzen Pfad an, mit seinem Laufwerk.",
+  "This drive does not exist.": "Dieses Laufwerk gibt es nicht.",
+  "This is a file, not a folder.": "Das ist eine Datei, kein Ordner.",
+  "Off. It is turned on in the PC's BIOS, often with “Above 4G Decoding”: the game then reaches all of the card's memory at once, which is faster.": "Aus. Es wird im BIOS des PCs eingeschaltet, oft zusammen mit „Above 4G Decoding“: Das Spiel erreicht dann den ganzen Speicher der Karte auf einmal, was schneller ist.",
+  "On, but this Windows is too old for the game to use it: it takes Windows 11 24H2 or later.": "An, aber dieses Windows ist zu alt, damit das Spiel es nutzt: Nötig ist Windows 11 24H2 oder neuer.",
+  "{gpu} · {gb} GB · Intel Arc support is experimental: the game can start, and your logs help us": "{gpu} · {gb} GB · Intel Arc-Unterstützung ist experimentell: Das Spiel kann starten, und Ihre Logs helfen uns",
+  "{gpu} · Intel Arc support is experimental: the game can start, and your logs help us": "{gpu} · Intel Arc-Unterstützung ist experimentell: Das Spiel kann starten, und Ihre Logs helfen uns"
 }

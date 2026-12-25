@@ -24,6 +24,8 @@
 //! the reflections show, made of it.
 //! With `LEONIDA_RR_WATER` ([`water`], on by default) the title's
 //! water, drawn after its G-buffer, has its own surface in the guides.
+//! With `LEONIDA_RR_RAW_REFLECTIONS` ([`raw`], off by default) the title's reflections come as their
+//! rays gave them, and ray reconstruction alone cleans them.
 
 pub(crate) mod check;
 mod decode;
@@ -31,6 +33,7 @@ pub(crate) mod gbuffer;
 pub(crate) mod hit;
 pub(crate) mod motion;
 mod pool;
+pub mod raw;
 #[cfg(test)]
 mod software;
 pub(crate) mod water;
@@ -174,6 +177,7 @@ pub(crate) fn fell_back(why: Option<&'static str>) {
     match why {
         Some(why) => {
             count_fallen(why);
+            raw::fell_back(why);
             SAID_ACTIVE.store(false, Relaxed);
             if was != Some(why) {
                 tracing::info!("DLSS Ray Reconstruction: Super Resolution this frame ({why})");
@@ -196,10 +200,12 @@ pub(crate) fn idle() {
     hit::idle();
     motion::idle();
     water::idle();
+    raw::idle();
 }
 
 pub(crate) fn evaluated() {
     RECONSTRUCTED.fetch_add(1, Relaxed);
+    raw::answered(true);
 }
 
 /// The guide targets and the title's camera for upscale `now` of a `render`-sized frame, or why not.

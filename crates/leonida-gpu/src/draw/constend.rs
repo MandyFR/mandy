@@ -20,6 +20,10 @@
 //! read elsewhere get zeros to their 256 bytes too ([`zero_tail`]): that
 //! memory is used again from list to list.
 //!
+//! A compute program reads a table's constants through a root view, which has no end at all: a view of
+//! them in a buffer elsewhere showed their 256 bytes, and gave zeros past them. Where its reads end
+//! further, it is given such a copy too ([`State::past_the_view`], `LEONIDA_ROOT_CONSTANTS_END`).
+//!
 //! The idea is another port's (GPL-3.0-or-later, see docs/credits.md).
 
 use std::sync::OnceLock;
@@ -31,6 +35,16 @@ use super::{HostList, State, constonce};
 
 /// Copies made and used again in their list, since the start.
 static MADE: AtomicU64 = AtomicU64::new(0);
+
+/// Root views of constants a program reads past their view's end, since the last line: with zeros
+/// there, and as they lie.
+pub(crate) static PAST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// `LEONIDA_ROOT_CONSTANTS_END`, on by default: [`State::past_the_view`].
+fn root_ends() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| leonida_core::switch::on_by_default("LEONIDA_ROOT_CONSTANTS_END"))
+}
 
 /// `LEONIDA_CONSTANTS_END`, read once: on unless it is `0`, `off`, `false`
 /// or `no`.
@@ -111,10 +125,15 @@ impl State {
         size: u32,
         end: u32,
     ) -> Option<(ID3D12Resource, u64, u64, u64)> {
-        let len = room(size, end)?;
         if noted(address, size) == 0 {
             return None;
         }
+        self.copy_with_zeros(list, address, size, end)
+    }
+
+    /// [`State::ended_constants`] of constants anywhere in title memory the lists' fills read.
+    fn copy_with_zeros(&mut self, list: &HostList, address: u64, size: u32, end: u32) -> Option<(ID3D12Resource, u64, u64, u64)> {
+        let len = room(size, end)?;
         let key = constonce::key_of(list);
         if let Some(((buffer, gpu, room), offset)) = self.constants_ended.find_at(key, address, size)
             && room >= len
@@ -133,6 +152,48 @@ impl State {
             tracing::info!(size, end, "table constants: read past their end, zeros there (LEONIDA_CONSTANTS_END; said once)");
         }
         Some((buffer, offset, gpu, len))
+    }
+
+    /// The root view of the constants of the table entry `entry` at root parameter `table`, whose view
+    /// shows `shown` bytes while program `hash` reads them up to `end`: a copy with zeros behind them,
+    /// as a view of them gave. None where they are on the card alone (what shaders write there, memory
+    /// the GPU owns), or with the switch off: they are read as they lie, with what follows them.
+    pub(super) fn past_the_view(
+        &mut self,
+        list: &HostList,
+        compute: bool,
+        (table, entry): (u8, u16),
+        (shown, end): (u64, u32),
+        hash: &str,
+    ) -> Option<u64> {
+        if !root_ends() {
+            return None;
+        }
+        let Some(crate::descriptor::View::Constant(address, size)) = self.promoted_view(compute, table, u32::from(entry)) else {
+            return None;
+        };
+        let (from, to) = (address as usize, address as usize + size as usize);
+        let on_card = crate::regions::owned(from, size as usize)
+            || crate::pieces::holds(address, u64::from(size))
+            || crate::host::late() && crate::host::flights_write(from, to);
+        let copy = if on_card { None } else { self.copy_with_zeros(list, address, size, end).map(|c| c.2) };
+        PAST[usize::from(copy.is_none())].fetch_add(1, Ordering::Relaxed);
+        // (Each program once, and not for ever.)
+        static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        if said.len() < 64 && !said.iter().any(|s| s == hash) {
+            said.push(hash.to_owned());
+            tracing::info!(
+                program = hash,
+                size,
+                shown,
+                end,
+                on_card,
+                "root constants: a program reads past the end of its view, {} (LEONIDA_ROOT_CONSTANTS_END)",
+                if copy.is_some() { "zeros there" } else { "what follows it on the card" }
+            );
+        }
+        copy
     }
 
     /// The word a stage's own list holds for the constant view at `handle`,

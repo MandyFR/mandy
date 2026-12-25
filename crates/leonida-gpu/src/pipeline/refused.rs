@@ -31,6 +31,21 @@ std::thread_local! {
     /// Whether the last pipeline this thread made runs a translation where the driver refused a replacement. Plain
     /// data, no destructor.
     static OWN: Cell<bool> = const { Cell::new(false) };
+    /// Whether the host refused the last pipeline this thread asked for ([`with_translations`]) as it is described.
+    /// Plain data, no destructor.
+    static DESCRIBED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether the host refused the last pipeline this thread asked for ([`with_translations`]) for what it is
+/// (`E_INVALIDARG`, the device still there), which goes back to false: asked again, this host refuses it again. Any other
+/// error (memory, the device gone, a fault of the driver's compiler) says nothing of the pipeline, and is not told here.
+pub(super) fn take_described() -> bool {
+    DESCRIBED.with(|described| described.replace(false))
+}
+
+/// Notes for [`take_described`] the error of a pipeline that was not made.
+fn note_described(error: &Error) {
+    DESCRIBED.with(|described| described.set(error.code() == windows::Win32::Foundation::E_INVALIDARG));
 }
 
 /// Whether the last pipeline this thread made ([`with_translations`]) runs a translation in place of a refused
@@ -60,6 +75,7 @@ fn with_translations_in<T>(
     passed_over: impl Fn() -> bool,
 ) -> Option<T> {
     OWN.with(|own| own.set(false));
+    DESCRIBED.with(|described| described.set(false));
     let known = if any.load(Ordering::Acquire) { in_place(shaders, &lock(refused)) } else { None };
     let first = known.as_deref().unwrap_or(shaders);
     let mut error = None;
@@ -71,6 +87,7 @@ fn with_translations_in<T>(
     if super::blobs::device_lost(error.code()) || super::compiler_guard::faulted(error.code()) {
         return made;
     }
+    note_described(&error);
     // Nothing of its own to run (no replacement, or a program that does not translate): refused as it was.
     let Some(set) = replaced(first).map(Shader::own).collect::<Option<Set>>().filter(|set| !set.is_empty()) else {
         return made;
@@ -78,6 +95,11 @@ fn with_translations_in<T>(
     let Some(translated) = in_place(first, std::slice::from_ref(&set)) else { return made };
     let mut again = None;
     let made = make(&translated, &mut again);
+    match &again {
+        Some(again) => note_described(again),
+        // Made, passed over for its blob, or none for another reason: not refused.
+        None => DESCRIBED.with(|described| described.set(false)),
+    }
     if again.is_some() || (made.is_none() && !passed_over()) {
         // Refused all the same: the pipeline's own trouble, not its replacements'.
         return made;
@@ -226,6 +248,31 @@ mod tests {
         let made = with_translations_in(&sets, &any, &shaders, driver(&asked, E_INVALIDARG, |_| true), || false);
         assert_eq!((made, asked.borrow().len(), take_own()), (None, 2, false));
         assert!(lock(&sets).is_empty(), "the replacement stays in use for its other pipelines");
+    }
+
+    /// Only a pipeline refused for what it is, both ways where it has a replacement, is told as one the host refuses.
+    #[test]
+    fn a_pipeline_is_told_refused_only_for_what_it_is() {
+        let (sets, any) = (Mutex::new(Vec::new()), AtomicBool::new(false));
+        let ask = |replaced: bool, code: HRESULT, refuses: fn(&[Arc<Shader>]) -> bool| {
+            lock(&sets).clear();
+            any.store(false, Ordering::Relaxed);
+            let asked = Asked::default();
+            let _ = with_translations_in(&sets, &any, &[program("pixel", "aa", replaced)], driver(&asked, code, refuses), || false);
+            take_described()
+        };
+        assert!(ask(false, E_INVALIDARG, |_| true));
+        assert!(!take_described(), "told once");
+        assert!(ask(true, E_INVALIDARG, |_| true), "refused both ways");
+        assert!(!ask(true, E_INVALIDARG, any_replaced), "made as translated");
+        assert!(!ask(false, E_INVALIDARG, |_| false), "made");
+        assert!(!ask(false, E_OUTOFMEMORY, |_| true), "a shortage passes");
+        assert!(!ask(false, DXGI_ERROR_DEVICE_REMOVED, |_| true), "the device is gone");
+        // The one before does not speak for the next.
+        let asked = Asked::default();
+        let _ = with_translations_in(&sets, &any, &[program("pixel", "aa", false)], driver(&asked, E_INVALIDARG, |_| true), || false);
+        let _ = with_translations_in(&sets, &any, &[program("pixel", "bb", false)], driver(&asked, E_INVALIDARG, |_| false), || false);
+        assert!(!take_described());
     }
 
     /// The translation's blob is kept from an earlier run: its creation is passed over, and that is no refusal.

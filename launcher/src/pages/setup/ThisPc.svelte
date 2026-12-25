@@ -24,6 +24,8 @@
   }
 
   const gpu = $derived(hardware.current?.gpu || NONE)
+  /** The name players know a card by, which fits the card: "RTX 4070 Laptop GPU". The whole one is in the title. */
+  const short = $derived(gpu.replace(/^(?:NVIDIA )?GeForce |^AMD |^Intel\(R\) /, ''))
   const vram = $derived.by(() => {
     const bytes = hardware.current?.vramBytes
     return bytes ? t('setup.pc.gb', { n: formatCount(Math.round(bytes / 1024 ** 3)) }) : NONE
@@ -35,7 +37,7 @@
 <Card title={t('setup.pc.title')}>
   <dl class="pc">
     <dt>{t('setup.pc.card')}</dt>
-    <dd title={gpu}>{gpu}</dd>
+    <dd title={gpu}>{short}</dd>
     <dt>{t('setup.pc.vram')}</dt>
     <dd>{vram}</dd>
     <dt>{t('setup.pc.driver')}</dt>
