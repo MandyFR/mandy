@@ -770,6 +770,8 @@
         "setting.directional_shadow_quality.label": "Cienie słońca",
         "setting.dlss_rr.about": "Usuwa ziarno ze świateł i odbić ray tracingu. Kosztuje klatki. NVIDIA RTX z DLSS.",
         "setting.dlss_rr.label": "DLSS Ray Reconstruction",
+        "setting.raw_reflections.label": "Surowe odbicia",
+        "setting.raw_reflections.about": "Ostrzejsze odbicia: czyści je samo Ray Reconstruction, bez filtrów gry. Eksperymentalne. Tylko z Ray Reconstruction. Kosztuje klatki i trochę pamięci karty. Przy zmianie obraz staje na około sekundę.",
         "setting.exposure.about": "Przyciemnia lub rozjaśnia cały obraz. 0 nic nie zmienia.",
         "setting.exposure.label": "Jasność",
         "setting.first_person.about": "Patrz oczami postaci, pieszo i za kierownicą.",

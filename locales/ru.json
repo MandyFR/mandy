@@ -773,6 +773,8 @@
     "setting.directional_shadow_quality.label": "Качество теней солнца",
     "setting.dlss_rr.about": "Убирает зерно света и отражений с трассировкой лучей. Стоит части кадров. NVIDIA RTX с DLSS.",
     "setting.dlss_rr.label": "DLSS Ray Reconstruction",
+    "setting.raw_reflections.label": "Отражения без фильтров",
+    "setting.raw_reflections.about": "Более чёткие отражения: их очищает только Ray Reconstruction, без фильтров игры. Экспериментально. Только с Ray Reconstruction. Снижает частоту кадров и занимает немного памяти видеокарты. При переключении картинка замирает примерно на секунду.",
     "setting.exposure.about": "Делает всю картинку темнее или светлее. 0 ничего не меняет.",
     "setting.exposure.label": "Яркость",
     "setting.first_person.about": "Смотри глазами персонажа, пешком и за рулём.",

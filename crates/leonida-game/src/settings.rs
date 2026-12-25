@@ -128,6 +128,8 @@ pub enum Target {
     /// DLSS Ray Reconstruction in place of DLSS Super Resolution
     /// (`leonida_gpu::rr`): 0 off, 1 on.
     RayReconstruction,
+    /// The title's reflections given to it as their rays gave them (`leonida_gpu::rr::raw`): 0 off, 1 on.
+    RawReflections,
     /// Live exposure brightness offset in EV (`leonida_gpu::planes`): -2.0 to +2.0.
     Exposure,
     /// One of the colour filters on the finished picture
@@ -224,7 +226,7 @@ impl Target {
             Target::NeuralAutoMask => Some("off"),
             Target::FrameWarp => Some("off"),
             Target::FrameWarpReach => Some("1.9"),
-            Target::RayReconstruction => Some("off"),
+            Target::RayReconstruction | Target::RawReflections => Some("off"),
             Target::Exposure => Some("0.0 EV"),
             Target::Color(Color::Saturation | Color::Contrast) => Some("1.0"),
             Target::Color(Color::Warmth) => Some("0.0"),
@@ -284,6 +286,7 @@ impl Target {
             | Target::FrameWarp
             | Target::FrameWarpReach
             | Target::RayReconstruction
+            | Target::RawReflections
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
@@ -915,6 +918,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("LEONIDA_DLSS_RR"),
+    },
+    Setting {
+        key: "raw_reflections",
+        page: Page::Picture,
+        label: "Raw reflections",
+        about: "While DLSS Ray Reconstruction runs, the game sends a ray for every pixel that shows a reflection, leaves its own filters out, and Ray Reconstruction alone cleans the reflections: sharper ones on water, glass, wet ground and paint. Experimental. Does nothing without Ray Reconstruction. Costs frames a second and some of the card's memory. The game makes its reflections again when it changes: the picture stops for about a second. Game build 1.0.2.1 only.",
+        target: Target::RawReflections,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LEONIDA_RR_RAW_REFLECTIONS"),
     },
     Setting {
         key: "frame_warp",

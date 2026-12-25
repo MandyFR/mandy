@@ -774,6 +774,8 @@
         "setting.directional_shadow_quality.label": "Qualität der Sonnenschatten",
         "setting.dlss_rr.about": "Entfernt das Rauschen von Raytracing-Licht und -Spiegelungen. Kostet Bilder pro Sekunde. NVIDIA RTX mit DLSS.",
         "setting.dlss_rr.label": "DLSS Ray Reconstruction",
+        "setting.raw_reflections.label": "Rohe Spiegelungen",
+        "setting.raw_reflections.about": "Schärfere Spiegelungen: Ray Reconstruction säubert sie allein, ohne die Filter des Spiels. Experimentell. Nur mit Ray Reconstruction. Kostet Bilder pro Sekunde und etwas Speicher der Karte. Beim Umschalten steht das Bild etwa eine Sekunde.",
         "setting.exposure.about": "Macht das ganze Bild dunkler oder heller. 0 ändert nichts.",
         "setting.exposure.label": "Helligkeit",
         "setting.first_person.about": "Sieh durch die Augen deiner Figur, zu Fuß und am Steuer.",

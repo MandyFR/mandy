@@ -132,7 +132,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.smooth", &["frame_generation", "frame_generator", "frame_rate", "frame_pacer", "reflex"]),
             (
                 "look.section.dlss",
-                &["+dlss_preset", "dlss_rr", "+rr_preset", "neural_rendering", ">look.fold.neural.label"],
+                &["+dlss_preset", "dlss_rr", "raw_reflections", "+rr_preset", "neural_rendering", ">look.fold.neural.label"],
             ),
         ],
     ),
@@ -1370,6 +1370,7 @@ const NEEDS: &[(&str, &str)] = &[
     ("neural_skin", "neural_rendering"),
     ("neural_auto_mask", "neural_rendering"),
     ("+rr_preset", "dlss_rr"),
+    ("raw_reflections", "dlss_rr"),
     ("+gas_rise_ms", "*keyboard_driving"),
     ("+ds_trigger_strength", "+ds_triggers"),
     ("+ds_trigger_aim", "+ds_triggers"),
@@ -1702,6 +1703,7 @@ fn says_how_it_runs(target: Target) -> bool {
             | Target::Reflex
             | Target::FrameWarp
             | Target::RayReconstruction
+            | Target::RawReflections
             | Target::NeuralRendering
             | Target::NeuralLevel
             | Target::TextureDetail
@@ -1893,7 +1895,7 @@ mod tests {
         "motion_blur_scale", "hud_placement", "hud_scale", "depth_of_field", "heat_haze", "crowd_density", "traffic_density", "perf_alerts", "+steadier_sound", "+skip_intro", "+dlss_preset", "+rr_preset",
         "hdr", "hdr_brightness", "hdr_peak_brightness", "hdr_black_level", "hdr_paper_white",
         "neural_scale", "neural_local_tone", "neural_auto_mask", "frame_warp_reach",
-        "full_reflections",
+        "full_reflections", "raw_reflections",
     ];
 
     /// The key a row had in the layout's notation.

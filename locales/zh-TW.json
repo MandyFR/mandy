@@ -773,6 +773,8 @@
         "setting.directional_shadow_quality.label": "太陽陰影品質",
         "setting.dlss_rr.about": "清除光線追蹤光照和反射中的噪點。會降低幀率。需 NVIDIA RTX 和 DLSS。",
         "setting.dlss_rr.label": "DLSS 光線重建",
+        "setting.raw_reflections.label": "原始反射",
+        "setting.raw_reflections.about": "反射更清晰：只由 Ray Reconstruction 清理，不用遊戲自己的濾鏡。實驗性。僅在 Ray Reconstruction 開啟時有效。會降低影格率並佔用一些顯示記憶體。切換時畫面會停頓約一秒。",
         "setting.exposure.about": "讓整個畫面變暗或變亮。0 表示不變。",
         "setting.exposure.label": "亮度",
         "setting.first_person.about": "從角色視角觀看，步行和駕駛時均可。",
