@@ -656,7 +656,7 @@ const HALVES_MEET: &[(u64, &[usize])] = include!("by_hash/halves_meet.rs");
 /// Programs that write a value to group memory under a branch and read it where the lanes have
 /// come together again, with nothing between the two: on the console the wave does one after the
 /// other, but a driver may read first. A fence of the group's memory goes ahead of each access, as
-/// it does for every program of an Intel card (`amd::LDS_WAVE_FENCE`); no thread waits.
+/// it does for every program of an Intel card (`LDS_WAVE_FENCE`); no thread waits.
 /// Adapted from a GPL-3.0-or-later port (docs/credits.md).
 const GROUP_FENCES: &[u64] = include!("by_hash/group_fences.rs");
 
