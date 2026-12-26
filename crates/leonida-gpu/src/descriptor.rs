@@ -501,31 +501,26 @@ impl Drop for Heap {
 
 /// `LEONIDA_HEAP_RETIRE`: a view heap the title lets go of keeps its host heap,
 /// and with it what the slots show, until the submissions running then have
-/// finished, instead of going at once. On an AMD or Intel card on Windows by
-/// default: other ports do so there, after cards stopped by a read of memory
-/// already given back; `0` or `1` says otherwise on any card.
+/// finished, instead of going at once: shaders index the heap directly, and
+/// nothing tells which slot a list in flight reads. On every card (it was on
+/// AMD's and Intel's alone, where cards stopped by such a read were seen);
+/// `0` lets it go at once.
 // Adapted: see docs/credits.md.
 fn heap_retired() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let card = crate::radeon::on_windows().is_some() || crate::arc::on_windows().is_some();
-        heap_retired_for(std::env::var("LEONIDA_HEAP_RETIRE").ok().as_deref(), card)
-    })
+    *ON.get_or_init(|| heap_retired_for(std::env::var("LEONIDA_HEAP_RETIRE").ok().as_deref()))
 }
 
-/// [`heap_retired`] with the switch saying `asked`, on an AMD or Intel card on
-/// Windows (`card`) or another.
-fn heap_retired_for(asked: Option<&str>, card: bool) -> bool {
-    leonida_shader::emit::amd::switch_word(asked).unwrap_or(card)
+/// [`heap_retired`] with the switch saying `asked`.
+fn heap_retired_for(asked: Option<&str>) -> bool {
+    leonida_shader::emit::amd::switch_word(asked).unwrap_or(true)
 }
 
 #[cfg(test)]
 #[test]
-fn a_heap_let_go_waits_for_a_radeon_or_an_arc_and_for_no_other_unless_asked() {
-    assert!(heap_retired_for(None, true));
-    assert!(!heap_retired_for(None, false), "an NVIDIA card, or Wine: at once, as before");
-    assert!(!heap_retired_for(Some("0"), true));
-    assert!(heap_retired_for(Some("1"), false));
+fn a_heap_let_go_waits_unless_asked_not_to() {
+    assert!(heap_retired_for(None) && heap_retired_for(Some("1")));
+    assert!(!heap_retired_for(Some("0")));
 }
 
 /// Bytes per descriptor, by heap type (views, samplers, render targets,
