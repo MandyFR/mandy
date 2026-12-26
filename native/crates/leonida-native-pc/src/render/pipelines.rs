@@ -48,7 +48,7 @@ use super::slow::{self, On};
 use super::{joined, rectangles, rootsig, sampler_places, values};
 
 /// shaders/quad_mask.hlsl, as its header says how.
-pub const QUAD_MASK_SHADER: &[u8] = include_bytes!("../../shaders/quad_mask.dxil");
+pub const QUAD_MASK_SHADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/quad_mask.dxil"));
 
 /// What [`QUAD_MASK_SHADER`] reads: the mask and a nought.
 static QUAD_MASK_BINDINGS: LazyLock<Bindings> = LazyLock::new(|| Bindings {
@@ -2004,7 +2004,7 @@ pub(crate) mod tests {
         use super::super::bindings::tests::COMPUTE;
         const RENEWED: u64 = 0x0e90_505e_ff27_4aa4;
         let Some(device) = device() else { return };
-        let ours = include_bytes!("../../shaders/programs/0e90505eff274aa4.dxil");
+        let ours = include_bytes!(concat!(env!("OUT_DIR"), "/0e90505eff274aa4.dxil"));
         // (The same in all but its mark: it declares the same.)
         let mut own = ours.to_vec();
         own[4] ^= 1;
@@ -2505,7 +2505,7 @@ pub(crate) mod tests {
     /// make are the 1,230 compute programs that want waves of 32: it has waves of 4.
     fn chosen_device(software: bool) -> ID3D12Device {
         // (Also for the software device: it turns the debug layer on where that is asked for.)
-        let device = device().expect("a D3D12 device");
+        let device = device().expect("LEONIDA_NATIVE_TEST_CARD=1, or =software");
         let software = std::env::var("LEONIDA_NATIVE_WARP").map_or(software, |v| v != "0");
         let device = if software { software_device() } else { device };
         // SAFETY: plain questions.

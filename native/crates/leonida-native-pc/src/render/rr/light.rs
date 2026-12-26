@@ -2,7 +2,7 @@
 //! should not trust (`shaders/rr_light.hlsl`). From an earlier port v0.8.1 and an earlier port, whose raw reflections are by a contributor (GPL-3.0-or-later).
 use super::*;
 
-const PROGRAM: &[u8] = include_bytes!("../../../shaders/rr_light.dxil");
+const PROGRAM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rr_light.dxil"));
 pub(super) const FORMATS: [DXGI_FORMAT; 2] = [DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R8_UNORM];
 
 #[derive(Default)]

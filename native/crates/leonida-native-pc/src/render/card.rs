@@ -272,11 +272,6 @@ fn in_turn() -> Result<Vec<(IDXGIAdapter1, DXGI_ADAPTER_DESC1)>, String> {
     Ok(all)
 }
 
-/// The memory of the card that will draw, before it is made (0: nobody says).
-pub(super) fn memory_of_the_first() -> u64 {
-    in_turn().ok().and_then(|all| all.first().map(|(_, said)| said.DedicatedVideoMemory as u64)).unwrap_or(0)
-}
-
 /// What is to watch over the device has to be there before it: the debug layer (`LEONIDA_NATIVE_D3D12_DEBUG`) and the record of what the card was at when
 /// it stopped (`LEONIDA_NATIVE_D3D12_DRED`, [`crash`]). Both cost speed.
 fn watched() {
@@ -354,6 +349,57 @@ fn device_of(card: &IDXGIAdapter1) -> Result<ID3D12Device, String> {
         if e.code().0 == NO_RUNTIME { format!("{why} (the folder D3D12 with Microsoft's D3D12Core.dll belongs beside the program)") } else { why }
     })?;
     device.ok_or_else(|| "no Direct3D 12 device".into())
+}
+
+/// A card that can do all it takes, asked before anything is made for it.
+pub struct Enough {
+    pub name: String,
+    pub memory: u64,
+    /// Whose programs it runs, in one word: `nvidia-32`, `amd-64-rdna2`, and with `-without-rays` behind it for one that traces none.
+    pub kind: String,
+    /// The processor writes its memory in place (Resizable BAR).
+    pub in_place: bool,
+}
+
+/// The card this renderer would draw with, or what each of this PC's lacks. Nothing stays of the devices it asks.
+pub fn enough() -> Result<Enough, String> {
+    cvv::ask_windows();
+    let mut refused = Vec::new();
+    for (card, said) in in_turn()? {
+        let name = name_of(&said);
+        let device = match device_of(&card) {
+            Ok(device) => device,
+            Err(why) => {
+                refused.push(format!("{name}: {why}"));
+                continue;
+            }
+        };
+        let can = Can::of(&device, said.VendorId);
+        let lacks = can.lacks();
+        if lacks.is_empty() {
+            // SAFETY: a plain query with the structure it is for.
+            let lanes = unsafe { asked::<D3D12_FEATURE_DATA_D3D12_OPTIONS1>(&device, D3D12_FEATURE_D3D12_OPTIONS1) }.WaveLaneCountMax;
+            let kind = kind_of(said.VendorId, said.DeviceId, lanes, can.rays >= D3D12_RAYTRACING_TIER_1_1.0);
+            return Ok(Enough { name, memory: said.DedicatedVideoMemory as u64, kind, in_place: can.in_place });
+        }
+        refused.push(format!("{name} does not have {}", lacks.join(", ")));
+    }
+    Err(if refused.is_empty() { "this PC has no graphics card".into() } else { refused.join("; ") })
+}
+
+/// The word `make-pack --card` takes (`leonida_native_pack::Card` reads it).
+fn kind_of(vendor: u32, device: u32, lanes: u32, rays: bool) -> String {
+    let maker = match vendor {
+        driver_profile::NVIDIA => "nvidia",
+        0x1002 => "amd",
+        _ => "other",
+    };
+    let care = match Radeon::of(vendor, device) {
+        Some(Radeon::Rdna2) => "-rdna2",
+        Some(_) => "-later",
+        None => "",
+    };
+    format!("{maker}-{}{care}{}", if lanes == 0 { 32 } else { lanes }, if rays { "" } else { "-without-rays" })
 }
 
 /// Makes the device of the first card that can do all it takes. An error says what each card lacks. Call once.
@@ -444,6 +490,13 @@ mod tests {
         assert_eq!([0x744c, 0x73f0].map(of), [Some(Radeon::Rdna3); 2]);
         assert_eq!([0x7550, 0x7590, 0x15bf].map(of), [Some(Radeon::Later); 3]);
         assert_eq!(Radeon::of(0x10de, 0x73df), None);
+    }
+
+    #[test]
+    fn a_cards_kind_is_one_word() {
+        let of = |vendor, device, lanes| kind_of(vendor, device, lanes, true);
+        assert_eq!([of(0x10de, 0x2820, 32), of(0x1002, 0x73df, 64), of(0x1002, 0x744c, 64), of(0x8086, 0xe20b, 0)], ["nvidia-32", "amd-64-rdna2", "amd-64-later", "other-32"]);
+        assert_eq!(kind_of(0x10de, 1, 32, false), "nvidia-32-without-rays");
     }
 
     #[test]

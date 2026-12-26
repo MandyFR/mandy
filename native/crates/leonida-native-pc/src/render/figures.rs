@@ -56,6 +56,46 @@ pub(crate) fn made(window: [u32; 2]) -> Made {
     Made { output, upscaler: upscaler::draws_for(output), hdr: hdr::on(), reflex: reflex::now(), rays: hooks::rays(), reconstruction: rr::state() }
 }
 
+/// What the game really runs with now, for the log: not what was asked for. (A setting that quietly became a lesser one is seen here.)
+pub(super) fn runs() -> String {
+    let made = made([0, 0]);
+    let [width, height] = made.output;
+    let drawn = match made.upscaler {
+        Some((who, [w, h])) => {
+            let preset = super::dlss::preset().filter(|_| who.contains("DLSS")).map_or(String::new(), |letter| format!(" preset {letter}"));
+            format!("{who}{preset} from {w}x{h}")
+        }
+        None => "the game's own upscaler".into(),
+    };
+    let textures = crate::system::streamed_aim().map_or(String::new(), |[used, aim]| format!(", streamed {} of {} MiB aimed for", used >> 20, aim >> 20));
+    format!(
+        "runs as: {}, {width}x{height} by {drawn}, rays {}, ray reconstruction {:?}, {} generated a frame, reflex {}, hdr {}{textures}, {} recording threads",
+        crate::system::model(),
+        if made.rays { "on" } else { "OFF" },
+        made.reconstruction,
+        super::generate::to_a_frame(),
+        made.reflex,
+        if made.hdr { "on" } else { "off" },
+        crate::engine::threads::recording(),
+    )
+}
+
+/// Where the card's memory is, for the log: said while the game has more than Windows gives it.
+pub(super) fn over_budget() -> Option<String> {
+    let [used, room] = card::memory_used().filter(|[used, room]| used > room)?;
+    let k = kept();
+    let mib = |bytes: u64| bytes >> 20;
+    Some(format!(
+        "OVER THE CARD'S BUDGET by {} MiB: textures of files {} (and {} kept for later, {} free in their heaps), what is drawn into {}, buffers {}",
+        mib(used - room),
+        mib(k.files),
+        mib(k.later),
+        mib(k.free),
+        mib(k.drawn),
+        mib(k.buffers)
+    ))
+}
+
 /// Bytes of the card's memory by what they are for.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Kept {

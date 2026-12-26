@@ -14,9 +14,8 @@ pub(in super::super) struct Line {
 
 /// `frame`: milliseconds; `shown`: pictures a second, if some are generated.
 fn said(frame: f32, shown: Option<u32>) -> String {
-    let text = leonida_native_core::i18n::text;
-    let line = format!("{} {:.1}", text("hud.fps"), 1000.0 / frame.max(0.001));
-    shown.map_or(line.clone(), |n| format!("{line}  {} {n}", text("hud.frame_generation")))
+    let line = format!("{} {:.1}", "FPS", 1000.0 / frame.max(0.001));
+    shown.map_or(line.clone(), |n| format!("{line}  {} {n}", "with generated"))
 }
 
 fn paint(text: &str, pct: u32) -> Result<([u32; 2], Vec<u32>), String> {

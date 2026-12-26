@@ -8,7 +8,6 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use super::f1::i18n;
 use super::page::{ACCENT, How, Page, QUIET, TEXT};
 use super::waiting;
 
@@ -84,9 +83,9 @@ fn page(says: Says) -> Page {
     page.more(SIZE_OF[1]);
     page.covers = 1.0;
     page.fill([0.0, 0.0], [0.3, SIZE_OF[1]], ACCENT);
-    page.words([MARGIN, 0.8], [ROOM, 1.8], i18n::text(if says.builds { "building.build" } else { "building.load" }), How::of(TEXT).em(1.25).bold());
-    page.words([MARGIN, 2.7], [ROOM, 2.7], i18n::text("building.why"), How::of(QUIET).em(0.92).wrap());
-    page.words([MARGIN, 5.5], [ROOM, 1.4], i18n::format("building.done", &[&says.done]), How::of(TEXT));
+    page.words([MARGIN, 0.8], [ROOM, 1.8], if says.builds { "Building shaders for your graphics card" } else { "Loading this place" }, How::of(TEXT).em(1.25).bold());
+    page.words([MARGIN, 2.7], [ROOM, 2.7], "The game goes on by itself once this is done. It happens where you have not been before.", How::of(QUIET).em(0.92).wrap());
+    page.words([MARGIN, 5.5], [ROOM, 1.4], &format!("{} done", says.done), How::of(TEXT));
     page
 }
 

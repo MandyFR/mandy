@@ -24,7 +24,7 @@ fn of(name: &str) -> Option<PathBuf> {
 
 /// the earlier port folder: `leonida.exe` sets `LEONIDA_NATIVE_HOME` where the player has moved it.
 pub(super) fn home() -> Option<PathBuf> {
-    of("LEONIDA_NATIVE_HOME").or_else(|| Some(of("LOCALAPPDATA")?.join("mandy")))
+    of("LEONIDA_NATIVE_HOME").or_else(|| Some(of("LOCALAPPDATA")?.join("leonida")))
 }
 
 pub(super) fn places(home: Option<&Path>) -> Vec<Place> {
@@ -79,8 +79,8 @@ mod tests {
     #[test]
     fn the_first_folder_with_all_it_takes_is_it() {
         let root = std::env::temp_dir().join(format!("leonida-native-fsr-files-{}", std::process::id()));
-        let (program, home, named) = (root.join("mandy").join("native"), root.join("home"), root.join("named"));
-        let (beside, above, fetched) = (program.join("fsr"), root.join("mandy").join("fsr"), home.join("amd-fidelityfx"));
+        let (program, home, named) = (root.join("leonida").join("native"), root.join("home"), root.join("named"));
+        let (beside, above, fetched) = (program.join("fsr"), root.join("leonida").join("fsr"), home.join("amd-fidelityfx"));
         let look = |named: Option<&PathBuf>| first(&all(named.cloned(), Some(&program), Some(&home)));
         // Nowhere: it says every place.
         let said = look(None).unwrap_err();

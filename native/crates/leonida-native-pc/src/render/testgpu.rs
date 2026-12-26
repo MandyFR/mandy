@@ -34,7 +34,7 @@ pub(crate) fn committed(device: &ID3D12Device, heap: D3D12_HEAP_TYPE, bytes: u64
 }
 
 impl Gpu {
-    /// `None` without a card (the test passes by).
+    /// `None` without a card, or where it may not be used (the test passes by).
     pub(crate) fn get() -> Option<Gpu> {
         // SAFETY: plain creations.
         unsafe {
@@ -46,9 +46,7 @@ impl Gpu {
                     d.EnableDebugLayer();
                 }
             }
-            let mut device: Option<ID3D12Device> = None;
-            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_1, &mut device).ok()?;
-            let device = device?;
+            let device = crate::d3d::tests::open(D3D_FEATURE_LEVEL_12_1)?;
             super::cvv::tried(&device);
             let queue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).ok()?;
             Some(Gpu { device, queue })

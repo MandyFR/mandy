@@ -200,11 +200,6 @@ impl Reader {
         if let Some(script) = &self.script {
             pads[0] = Some(script.over(pads[0].unwrap_or_default()));
         }
-        // (As the script's: no player's hand, and without the focus.)
-        #[cfg(feature = "bench-remote")]
-        if let Some(over) = pads::outside() {
-            over(&mut pads);
-        }
         let hid = self.reports.first().map(|&(_, pad)| pad);
         let used = select_host_pads(mode, &mut pads, active, hid);
         Pads { all: joined_input(mode, &pads, hid), used }
@@ -242,9 +237,6 @@ pub(crate) fn begin(script: Option<Scripted>) {
 /// Reads everything for the frame that begins. The answer is the keyboard's keys.
 pub(crate) fn next() -> Keys {
     let window = keys::window();
-    // (A click or a key of whoever sits at the PC meanwhile is none of the test's.)
-    #[cfg(feature = "bench-remote")]
-    let window = window.filter(|_| pads::outside().is_none());
     let focused = window.is_some();
     let (out, (made, world)) = (crate::held_out(), crate::progress());
     FOCUSED.store(focused, Relaxed);
@@ -287,11 +279,6 @@ pub(crate) fn next() -> Keys {
         touched_a_pad();
     }
     pointer::frame(window, out, reader.out, used.is_some());
-    if out != reader.out
-        && let Some(window) = window.filter(|_| crate::truekeys::takes_pads())
-    {
-        crate::truekeys::pad::panel_changed(window.cast());
-    }
     let passed = reader.keys.pass(out, flight::keys(out, down));
     if out || reader.out {
         // What was pressed for something of ours, the key that closed it among them.
@@ -307,8 +294,7 @@ pub(crate) fn next() -> Keys {
     let mut keyboard = held.without(keys::MOUSE);
     let mut typed = match typed {
         Some(typed) => typed.pad,
-        // (An earlier port has the keys from the engine's table.)
-        None if reader.pad_used || crate::truekeys::on() => PadState::REST,
+        None if reader.pad_used => PadState::REST,
         None => fallback(keyboard),
     };
     match crate::first_look((pad.buttons | typed.buttons) & A != 0, all.buttons & A != 0 || !down.is_empty()) {

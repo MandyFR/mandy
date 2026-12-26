@@ -60,10 +60,12 @@ fn run() -> Result<(), String> {
             "--rdna2" => card = Card { nvidia: false, amd: true, rdna2: true, lanes: 64, ..card },
             "--other" => card = Card { nvidia: false, amd: false, lanes: 32, ..card },
             "--no-rays" => card.rays = false,
+            // (All of it in one word, as `leonida-native card` says it.)
+            "--card" => card = arguments.next().and_then(|word| word.parse().ok()).ok_or("--card wants a kind of card, such as nvidia-32")?,
             _ => files.push(a),
         }
     }
-    let [from, to] = &files[..] else { return Err("make-pack <created-shaders.bin> <render.pack> [--check] [--against <pack>] [--threads n] [--amd | --rdna2 | --other] [--no-rays] [--raw]".to_owned()) };
+    let [from, to] = &files[..] else { return Err("make-pack <created-shaders.bin> <render.pack> [--check] [--against <pack>] [--threads n] [--card <kind> | --amd | --rdna2 | --other] [--no-rays] [--raw]".to_owned()) };
     let of = |e: std::io::Error| format!("{from}: {e}");
     let containers = if std::path::Path::new(from).is_dir() {
         if raw { of_game_raw(from.as_ref(), threads) } else { of_game(from.as_ref(), threads) }.map_err(of)?

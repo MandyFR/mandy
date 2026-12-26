@@ -188,16 +188,12 @@ pub(super) fn prepare(device: &ID3D12Device, models: &[std::path::PathBuf]) -> R
     if map.get(slot::GET_U32, c"mandy.try") != Some(0x1234_5678) {
         return Err("its parameters are laid out in a way we do not know".into());
     }
-    super::neural::core_is(&ngx, able);
     let there = map.get(slot::GET_I32, c"SuperSampling.Available");
     let why = map.get(slot::GET_I32, c"SuperSampling.FeatureInitResult");
     let rays = [c"SuperSamplingDenoising.Available", c"SuperSamplingDenoising.NeedsUpdatedDriver", c"SuperSamplingDenoising.FeatureInitResult"].map(|n| map.get(slot::GET_I32, n));
     // (Which card it is has a say in what is told of frame generation.)
-    super::mfg::card_is(device);
+    super::arch::card_is(device);
     let generates = super::dlssg::able(map);
-    if generates.is_ok() {
-        super::mfg::try_unlock_loaded_providers();
-    }
     // SAFETY: what it made for us.
     unsafe { (ngx.destroy)(can) };
     if there != Some(1) {
@@ -438,6 +434,14 @@ fn quality(part: f32) -> i32 {
     }
 }
 
+/// The preset the last one was made with (its number; 0: the library's own choice).
+static GIVEN: AtomicU32 = AtomicU32::new(0);
+
+/// The letter of that preset; none: the library chooses.
+pub(super) fn preset() -> Option<String> {
+    Some(GIVEN.load(Relaxed)).filter(|&number| number > 0).map(letter)
+}
+
 const PRESET_K: u32 = 11;
 const PRESET_M: u32 = 13;
 /// No model is chosen.
@@ -488,9 +492,13 @@ fn feature(ngx: &Ngx, flags: u32, list: *mut c_void, render: [u32; 2], output: [
             map.u32(name, if model == OURS { PRESET_M } else { model });
         }
     }
+    let given = if model != OURS || rays { model } else if render == output { PRESET_K } else { PRESET_M };
     let mut handle = std::ptr::null_mut();
     // SAFETY: an open list of ours, the parameters just filled, a place for the answer.
     let said = unsafe { (ngx.create)(list, if rays { 13 } else { 1 }, params, &mut handle) };
+    if well(said) && !handle.is_null() {
+        GIVEN.store(given, Relaxed);
+    }
     if !well(said) || handle.is_null() {
         // SAFETY: made just now.
         unsafe { (ngx.destroy)(params) };
@@ -584,7 +592,6 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
     };
     let used: Vec<_> = [&color, &depth, &vectors, &out].into_iter().chain(&exposure).chain(masks.iter().flatten()).chain(found.iter().flat_map(|f| f.textures())).cloned().collect();
     let mut done = Err("no list to be had".to_owned());
-    let mut neural = None;
     let mut inputs = None;
     let said = super::generate::Said {
         render,
@@ -613,7 +620,6 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
             if done.is_ok() {
                 inputs = super::generate::copied(list, &depth, &vectors, said);
             }
-            neural = super::neural::copied(list, &depth, &vectors, said, inputs.as_ref().map(|i| &i.copies));
             return;
         }
         let Some(ngx) = NGX.get() else {
@@ -740,15 +746,11 @@ unsafe fn evaluate(r: &mut Recorder, name: usize, desc: *const u8) -> Result<(),
         if done.is_ok() {
             inputs = super::generate::copied(list, &depth, &vectors, said);
         }
-        neural = super::neural::copied(list, &depth, &vectors, said, inputs.as_ref().map(|i| &i.copies));
     };
     // SAFETY: the caller's.
     unsafe { r.aside(&used, record) };
     if let Some(inputs) = inputs {
         super::generate::recorded(r.last(), inputs);
-    }
-    if let Some(inputs) = neural {
-        super::neural::recorded(r.last(), inputs);
     }
     done
 }
@@ -762,7 +764,7 @@ mod tests {
     #[ignore = "asks NVIDIA's library about a folder"]
     fn what_the_library_has_with_a_folder() {
         let folder = std::path::PathBuf::from(std::env::var_os("LEONIDA_NATIVE_TEST_MODELS").expect("LEONIDA_NATIVE_TEST_MODELS names a folder"));
-        let gpu = super::super::testgpu::Gpu::get().expect("a card");
+        let Some(gpu) = super::super::testgpu::Gpu::get() else { return };
         println!("{folder:?}: {:?}", prepare(&gpu.device, &[folder.clone()]));
         println!("{:?}", rr::there());
     }

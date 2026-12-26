@@ -23,7 +23,7 @@ use super::files::File;
 use super::Patience;
 use super::saves::roomy;
 
-const LETTERS: &[u8; 16] = b"mandy dstorage\0\0\0";
+const LETTERS: &[u8; 16] = b"mandy dstorage\0\0";
 /// How the two files are laid out.
 const LAYOUT: u32 = 1;
 const START: usize = 48;

@@ -481,7 +481,7 @@ impl Scene {
                             Ok(more) => self.steps.extend(more),
                             Err(why) => return Some(End::Lost(why)),
                         },
-                        Step::Tell(told) => crate::panels::benchmark_goes_on(&told),
+                        Step::Tell(told) => tracing::info!("scene: the benchmark goes on ({} of {}), {}", told.nth, told.of, stamp(frame)),
                         Step::Ready(ms) => self.doing = Doing::Ready { until_ms: now + ms, since_ms: None },
                         // (A save that time stands still in does not come to its end, and the title says so in front of everything.)
                         Step::Freeze(true) if world.saving() => {
@@ -1075,7 +1075,6 @@ mod tests {
             ("freeze pause", 1),
             ("player", 1),
             ("key", 1),
-            ("key f1", 1),
             ("key up 0", 1),
             ("key up 2 3", 1),
             ("set taa", 1),

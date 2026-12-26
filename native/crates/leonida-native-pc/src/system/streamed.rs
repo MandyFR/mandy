@@ -674,6 +674,12 @@ extern "system" fn no_pages(_address: usize, _bytes: usize) -> u32 {
 /// card gets what is streamed as a copy.
 extern "system" fn nothing_to_write_back(_list: usize) {}
 
+/// Bytes in use, and how many the engine aims for.
+pub(super) fn aim() -> Option<[u64; 2]> {
+    let pool = pool()?;
+    Some([pool.figures.used.load(Relaxed), pool.figures.budget.load(Relaxed)])
+}
+
 /// How it stands, for the log.
 pub(super) fn line() -> String {
     let Some(mut pool) = pool() else { return "streamed memory: none yet".into() };

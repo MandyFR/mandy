@@ -1,29 +1,8 @@
 [workspace]
 resolver = "3"
-# The game on a PC: `apps/game` is the library its program begins in, `crates/an earlier port-*` its parts.
-members = [
-    "apps/game",
-    "crates/mandy-*",
-    # An earlier port (truekeys/README.md): the keyboard and mouse.
-    "truekeys/crates/*",
-    "crates/leonida-native-core",
-    "crates/leonida-native-deflate",
-    "crates/leonida-native-formats",
-    "crates/leonida-native-game",
-    "crates/leonida-native-loader",
-    "crates/leonida-native-opus",
-    "crates/leonida-native-pe",
-    "crates/leonida-native-tracy",
-]
-# What ran this game before by standing in for a console. Nothing of it is compiled any more.
-exclude = [
-    "apps/mandy",
-    "crates/leonida-native-gpu",
-    "crates/leonida-native-hle",
-    "crates/leonida-native-pipeline",
-    "crates/leonida-native-shader",
-    "crates/leonida-native-ultrawide",
-]
+# A second engine, off by itself (docs/native-engine.md of the repository): a workspace of its own, which shares nothing with the one above it.
+# `apps/game` is the library the game's program begins in, `crates/*` its parts and what makes `render.pack`.
+members = ["apps/game", "crates/*", "pack/crates/*"]
 
 [workspace.package]
 version = "0.1.0"
@@ -47,13 +26,10 @@ leonida-native-deflate = { path = "crates/leonida-native-deflate" }
 # BCPack, AVX2 with scalar fallback (MIT OR Apache-2.0). Verify cache parity before updating.
 fast-bcpack = "=0.2.0"
 leonida-native-opus = { path = "crates/leonida-native-opus" }
-# An earlier port, by a contributor (GPL-3.0-only).
-truekeys-controls = { path = "truekeys/crates/controls" }
-truekeys-runtime = { path = "truekeys/crates/runtime" }
-
-# An earlier port's own, from the workspace this one lies in: the multiplayer (origin: NOTICE.md).
-leonida-native-coop = { path = "../crates/leonida-native-coop" }
-leonida-native-mp = { path = "../crates/leonida-native-mp" }
+# What makes `render.pack` (`pack/README.md`): nothing outside `pack/` depends on it, it is a program that is run.
+leonida-native-archive = { path = "pack/crates/leonida-native-archive" }
+leonida-native-pack = { path = "pack/crates/leonida-native-pack" }
+leonida-native-shader = { path = "pack/crates/leonida-native-shader" }
 
 # External crates
 anyhow = "1.0.104"
@@ -101,17 +77,4 @@ opt-level = 2
 
 [profile.release]
 debug = "line-tables-only"
-# Whole-program Fat LTO across crates (`leonida-native-hle` <-> `leonida-native-gpu` hot path).
 lto = "fat"
-
-# The development build: release code generation plus the `diagnostics`
-# feature (`cargo build --profile diag -p an earlier port --features diagnostics`),
-# kept in its own folder so it does not evict the plain release build.
-[profile.diag]
-inherits = "release"
-
-# The profiling build: release code generation plus the `tracy` feature
-# (`cargo build --profile tracy -p an earlier port --features tracy`), in its own
-# folder beside release and diag.
-[profile.tracy]
-inherits = "release"

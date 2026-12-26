@@ -9,7 +9,7 @@ pub(in super::super) fn in_front() {
     IN_FRONT.store(true, Relaxed);
 }
 
-const PLAIN: Start = Start { wish: Wish::Auto, nvidia: true, card: Arch::Blackwell, unlocker: false, others: false, wine: false, generates: true, upscaled: true, warp: false, unfinished: false };
+const PLAIN: Start = Start { wish: Wish::Auto, nvidia: true, card: Arch::Blackwell, wine: false, generates: true, upscaled: true, warp: false, unfinished: false };
 
 #[test]
 fn the_row_says_who() {
@@ -33,15 +33,11 @@ fn by_itself_it_is_streamline_on_cards_that_have_it() {
         assert_eq!(stays_out(&start), None, "{start:?}");
     }
     let older = Start { card: Arch::AmpereTuring, ..PLAIN };
-    assert_eq!(stays_out(&Start { unlocker: true, others: true, ..older }), None);
     // Nothing of it is loaded for any of these.
     for start in [
         Start { nvidia: false, card: Arch::Other, ..PLAIN },
         Start { card: Arch::Other, ..PLAIN },
         older,
-        Start { unlocker: true, ..older },
-        Start { others: true, ..older },
-        Start { unlocker: true, ..ada },
         Start { wine: true, ..PLAIN },
         Start { warp: true, ..PLAIN },
         Start { unfinished: true, ..PLAIN },
@@ -58,7 +54,7 @@ fn chosen_by_name_it_is_tried_wherever_it_could_be() {
     let named = Start { wish: Wish::Streamline, ..PLAIN };
     for start in [
         named,
-        Start { card: Arch::Ada, unlocker: true, ..named },
+        Start { card: Arch::Ada, ..named },
         Start { card: Arch::AmpereTuring, ..named },
         Start { warp: true, wine: true, ..named },
     ] {

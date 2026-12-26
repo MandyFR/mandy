@@ -4,7 +4,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use super::page::*;
-use super::{Event, lock, tell};
+use super::{lock, tell};
 
 /// How long each is seen.
 const STAYS: Duration = Duration::from_secs(6);
@@ -43,7 +43,7 @@ fn put(notice: Notice) {
     if waiting.len() < MOST {
         waiting.push_back(notice);
         drop(waiting);
-        tell(Event::Changed);
+        tell();
     }
 }
 
@@ -51,7 +51,7 @@ fn put(notice: Notice) {
 pub(crate) fn brief(text: &str) {
     tracing::info!("notice: {text}");
     *lock(&AT_ONCE) = Some(Notice { head: String::new(), text: text.into(), stays: BRIEF });
-    tell(Event::Changed);
+    tell();
 }
 
 /// The one that is seen, and until when.

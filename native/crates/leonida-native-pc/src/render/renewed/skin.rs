@@ -92,7 +92,7 @@ fn run(gpu: &Gpu, code: &[u8], picture: &[u32]) -> (Vec<[u32; 2]>, Vec<u32>) {
 #[ignore = "needs a program to look at"]
 fn what_a_program_makes_of_them() {
     let code = std::fs::read(std::env::var("LEONIDA_NATIVE_SKIN_CODE").unwrap()).unwrap();
-    let gpu = Gpu::get().unwrap();
+    let Some(gpu) = Gpu::get() else { return };
     let mut wrong = [0; 5];
     let mut shown = 0;
     for turn in 0..40 {

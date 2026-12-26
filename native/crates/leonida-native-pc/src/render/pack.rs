@@ -534,11 +534,11 @@ pub(crate) mod tests {
         let _ = std::fs::remove_file(&file);
     }
 
-    /// The one program of ours that has a raw form is also one of those a newer usual form runs in the place of ([`super::super::renewed`]).
+    /// Of a program that a newer usual form runs in the place of ([`super::super::renewed`]), the raw form stays the raw pack's.
     #[test]
     fn a_newer_program_does_not_take_the_place_of_a_raw_form() {
-        const HASH: u64 = 0xf0c9_1b4d_2578_f5bf;
-        const NEWER: &[u8] = include_bytes!("../../shaders/programs/f0c91b4d2578f5bf.tabled.dxil");
+        const HASH: u64 = 0x0e90_505e_ff27_4aa4;
+        const NEWER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/0e90505eff274aa4.dxil"));
         // (Another program that binds the same.)
         let other = |mark: u8| {
             let mut code = NEWER.to_vec();

@@ -7,7 +7,7 @@ use super::*;
 
 /// The programs for the pixels of those draws.
 const SCATTERS: [u64; 2] = [0xe070_816c_3b88_9df0, 0x3fda_1840_1a28_1695];
-const PROGRAM: &[u8] = include_bytes!("../../../shaders/rr_skin.dxil");
+const PROGRAM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rr_skin.dxil"));
 const WORDS: usize = 4;
 /// Less than this is none.
 const LEAST: f32 = 1e-6;

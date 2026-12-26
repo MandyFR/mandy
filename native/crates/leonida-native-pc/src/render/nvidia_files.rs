@@ -1,33 +1,34 @@
 //! Where NVIDIA's files for DLSS are looked for, which the player has: this program brings none.
 //!
 //! In this order: the folder `LEONIDA_NATIVE_DLSS_PATH` names; `dlss` beside the program and beside `leonida.exe`, which is one folder above it; beside either; and
-//! the folder `an earlier port get-dlss` fills, once every file of that is there (origin: NOTICE.md). NGX gets the folders in the order they are to count.
-//!
-//! The library for neural rendering goes about in two kinds with one name: NVIDIA's own, and the one of an earlier port's releases, which nobody signed and
-//! which NGX refuses. So a folder with one that is not signed goes behind the others where one of those has a signed one.
+//! the folder a fetch of NVIDIA's SDK fills, once every file of that is there (origin: NOTICE.md). NGX gets the folders in the order they are to count.
 use std::path::{Path, PathBuf};
 
-pub(super) const NEURAL: &str = "nvngx_dlssnr.dll";
 /// Ray Reconstruction's. (A fetch from before an earlier port fetched it lacks it, and still counts.)
 pub(super) const RAYS: &str = "nvngx_dlssd.dll";
-/// What `an earlier port get-dlss` fetches: only with all of them did it come to its end.
+/// What such a fetch has: only with all of them did it come to its end.
 const FETCHED: [&str; 8] =
     ["sl.interposer.dll", "sl.common.dll", "sl.dlss.dll", "sl.dlss_g.dll", "sl.reflex.dll", "sl.pcl.dll", "nvngx_dlss.dll", "nvngx_dlssg.dll"];
+
+/// The folder above this program's, where `leonida.exe` lies.
+pub(super) fn above() -> Option<PathBuf> {
+    Some(std::env::current_exe().ok()?.parent()?.parent()?.to_owned())
+}
 
 /// The folders there are, in the order they count.
 pub(super) fn folders() -> Vec<PathBuf> {
     let of = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
     let program = std::env::current_exe().ok().and_then(|exe| exe.parent().map(PathBuf::from));
-    let home = of("LEONIDA_NATIVE_HOME").or_else(|| Some(of("LOCALAPPDATA")?.join("mandy")));
-    let programs: Vec<_> = program.into_iter().chain(crate::mods::mandys_folder()).collect();
-    in_order(there(of("LEONIDA_NATIVE_DLSS_PATH"), &programs, home), signed)
+    let home = of("LEONIDA_NATIVE_HOME").or_else(|| Some(of("LOCALAPPDATA")?.join("leonida")));
+    let programs: Vec<_> = program.into_iter().chain(above()).collect();
+    there(of("LEONIDA_NATIVE_DLSS_PATH"), &programs, home)
 }
 
 /// `programs`: this program's folder and that of `leonida.exe`, which may be the same.
 fn there(named: Option<PathBuf>, programs: &[PathBuf], home: Option<PathBuf>) -> Vec<PathBuf> {
     let has = |folder: &PathBuf, file: &str| folder.join(file).is_file();
     let dlss = programs.iter().map(|p| p.join("dlss"));
-    let beside = programs.iter().filter(|p| has(p, NEURAL) || has(p, "nvngx_dlss.dll")).cloned();
+    let beside = programs.iter().filter(|p| has(p, "nvngx_dlss.dll")).cloned();
     let fetched = home.map(|h| h.join("nvidia-sdk").join("Streamline").join("bin").join("x64")).filter(|f| FETCHED.iter().all(|file| has(f, file)));
     let mut all: Vec<PathBuf> = Vec::new();
     for folder in named.into_iter().chain(dlss).chain(beside).chain(fetched).filter(|f| f.is_dir()) {
@@ -36,20 +37,6 @@ fn there(named: Option<PathBuf>, programs: &[PathBuf], home: Option<PathBuf>) ->
         }
     }
     all
-}
-
-/// Those with a library for neural rendering that is not signed go last, if there is a signed one. (To look takes a while, so only where there is a choice.)
-fn in_order(all: Vec<PathBuf>, signed: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
-    let with: Vec<_> = all.iter().map(|f| f.join(NEURAL)).filter(|f| f.is_file()).collect();
-    if with.len() < 2 || signed(&with[0]) {
-        return all;
-    }
-    let not: Vec<_> = with.iter().filter(|f| !signed(f)).filter_map(|f| f.parent()).collect();
-    if not.len() == with.len() {
-        return all;
-    }
-    let (last, first): (Vec<_>, Vec<_>) = all.iter().cloned().partition(|f| not.contains(&f.as_path()));
-    first.into_iter().chain(last).collect()
 }
 
 /// Whether Windows finds the file signed by somebody it trusts, and unchanged since.
@@ -93,7 +80,7 @@ mod tests {
     }
 
     #[test]
-    fn the_players_folders_count_and_a_signed_library_goes_first() {
+    fn the_players_folders_count() {
         let root = std::env::temp_dir().join(format!("leonida-native-nvidia-{}", std::process::id()));
         let (program, home) = (root.join("program"), root.join("home"));
         let (dlss, fetched) = (program.join("dlss"), home.join(r"nvidia-sdk\Streamline\bin\x64"));
@@ -101,25 +88,21 @@ mod tests {
         put(&program, &[]);
         put(&dlss, &["nvngx_dlss.dll"]);
         // Half a fetch is none.
-        put(&fetched, &["sl.interposer.dll", NEURAL]);
+        put(&fetched, &["sl.interposer.dll", "nvngx_dlss.dll"]);
         assert_eq!(all(), [dlss.clone()]);
         put(&fetched, &FETCHED);
         assert_eq!(all(), [dlss.clone(), fetched.clone()]);
-        put(&program, &[NEURAL]);
+        put(&program, &["nvngx_dlss.dll"]);
         assert_eq!(all(), [dlss.clone(), program.clone(), fetched.clone()]);
         assert_eq!(there(Some(dlss.clone()), std::slice::from_ref(&program), None), [dlss.clone(), program.clone()]);
-        // The one beside the program is not signed, the fetched one is.
-        assert_eq!(in_order(all(), |f| f.starts_with(&home)), [dlss.clone(), fetched.clone(), program.clone()]);
-        assert_eq!(in_order(all(), |_| false), all());
-        assert_eq!(in_order(all(), |_| true), all());
-        assert!(!signed(&program.join(NEURAL)));
+        assert!(!signed(&program.join("nvngx_dlss.dll")));
         std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
     fn what_lies_beside_mandy_counts_for_the_program_in_the_folder_below() {
         let root = std::env::temp_dir().join(format!("leonida-native-nvidia-above-{}", std::process::id()));
-        let (mandy, named, home) = (root.join("mandy"), root.join("named"), root.join("moved"));
+        let (mandy, named, home) = (root.join("leonida"), root.join("named"), root.join("moved"));
         let programs = [mandy.join("native"), mandy.clone()];
         let fetched = home.join(r"nvidia-sdk\Streamline\bin\x64");
         put(&programs[0], &[]);

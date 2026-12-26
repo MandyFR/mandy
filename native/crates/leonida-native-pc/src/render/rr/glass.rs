@@ -13,7 +13,7 @@ const LAYER: (u8, u32) = (0, 117);
 const FAR: (u8, u32) = (1, 2);
 const WHOSE: (u8, u32) = (1, 5);
 
-const PROGRAM: &[u8] = include_bytes!("../../../shaders/rr_glass.dxil");
+const PROGRAM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rr_glass.dxil"));
 const WORDS: usize = 20;
 pub(super) const DEPTH: DXGI_FORMAT = DXGI_FORMAT_R32_FLOAT;
 

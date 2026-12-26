@@ -49,12 +49,12 @@ pub(super) fn strength() -> f32 {
 
 /// RCAS, CAS, NIS; each for a picture of numbers from 0 to 1 and for one of light.
 const PROGRAMS: [&[u8]; 6] = [
-    include_bytes!("../../shaders/rcas.dxil"),
-    include_bytes!("../../shaders/rcas_hdr.dxil"),
-    include_bytes!("../../shaders/cas.dxil"),
-    include_bytes!("../../shaders/cas_hdr.dxil"),
-    include_bytes!("../../shaders/nis.dxil"),
-    include_bytes!("../../shaders/nis_hdr.dxil"),
+    include_bytes!(concat!(env!("OUT_DIR"), "/rcas.dxil")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/rcas_hdr.dxil")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/cas.dxil")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/cas_hdr.dxil")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nis.dxil")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/nis_hdr.dxil")),
 ];
 
 /// What the programs take for a strength, and the size: RCAS a part of its most, CAS what a neighbour weighs (a fifth less than nothing at the most),

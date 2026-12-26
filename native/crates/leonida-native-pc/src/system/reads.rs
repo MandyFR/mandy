@@ -53,7 +53,7 @@ impl Read {
     /// kept unpacked, and is large by itself.)
     fn piece(&self) -> Option<(&'static File, u64, u64)> {
         let Source::File(file, at) = self.from else { return None };
-        let fits = !matches!(self.packing, Packing::Blocks(_)) && self.stored > 0 && self.bytes > 0 && self.to != 0 && !file.each_by_itself();
+        let fits = !matches!(self.packing, Packing::Blocks(_)) && self.stored > 0 && self.bytes > 0 && self.to != 0;
         fits.then(|| (file, at, at + u64::from(self.stored)))
     }
 }

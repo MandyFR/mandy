@@ -14,12 +14,12 @@
 //!   [`met`]: what it answers and hears.
 //! * [`engine`]: what is read of the engine's state. [`recorder`]: draws, dispatches, clears, copies and queries, made of it; [`layouts`]: the
 //!   barriers between them. [`submit`]: the lists on the card's queues. [`present`]: the end of a frame. [`screen`]: the window.
-//! * [`neural`]: NVIDIA's neural rendering on the finished picture, under the interface.
 //! * [`dlss`]: NVIDIA's upscaler in the place of the engine's. [`generate`], [`dlssg`]: pictures between the engine's frames.
 //! * [`hooks`]: the engine's functions that all this takes the place of, [`on256`]: numbers changed in others; [`start`]: how it gets there. [`sheet`]: what is in our textures,
 //!   [`listing`]: what was drawn, [`figures`]: what the player's panel shows of it, [`crash`]: what the card was at when it stopped, [`driver`]: what the driver does about pipelines,
 //!   [`broken`]: those its compiler crashes on.
 mod ahead;
+mod arch;
 pub mod bindings;
 mod broken;
 pub(crate) mod buffers;
@@ -37,10 +37,7 @@ mod driver_profile;
 pub(crate) mod created;
 pub mod desc;
 pub(crate) mod dlss;
-pub(crate) mod neural;
-mod neural_direct;
 mod dlssg;
-pub(crate) mod mfg;
 mod nvidia_files;
 mod device;
 pub mod formats;
@@ -137,6 +134,7 @@ mod barriers_cost;
 #[cfg(test)]
 mod indirect_cost;
 
+pub use card::{Enough, enough};
 pub(crate) use files::Landing;
 pub use prepare::{compile_everything, only_compiles};
 pub use start::{Places, install};
@@ -203,21 +201,6 @@ pub(crate) fn how_far() -> String {
 /// How many bytes of memory the card has (0: there is no card yet).
 pub(crate) fn card_memory() -> u64 {
     card::get().map_or(0, |card| card.memory)
-}
-
-/// The same before the renderer has its card: of the one it will take.
-pub(crate) fn card_memory_to_be() -> u64 {
-    card::memory_of_the_first()
-}
-
-/// The card runs programs that trace rays (`true` while none is chosen).
-pub(crate) fn card_traces() -> bool {
-    card::traces()
-}
-
-/// The graphics cards of this PC by name, the fastest first.
-pub(crate) fn card_names() -> Vec<String> {
-    card::names()
 }
 
 /// What the game has of the card's memory, and what it may have.

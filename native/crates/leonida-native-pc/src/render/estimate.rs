@@ -158,21 +158,21 @@ enum Part {
     Measured,
 }
 const CODE: [&[u8]; 12] = [
-    include_bytes!("../../shaders/estimate_keep.dxil"),
-    include_bytes!("../../shaders/estimate_mean.dxil"),
-    include_bytes!("../../shaders/estimate_place.dxil"),
-    include_bytes!("../../shaders/estimate_gather.dxil"),
-    include_bytes!("../../shaders/estimate_gather_more.dxil"),
-    include_bytes!("../../shaders/estimate_raise.dxil"),
-    include_bytes!("../../shaders/estimate_clear_air.dxil"),
-    include_bytes!("../../shaders/estimate_reflect_light.dxil"),
-    include_bytes!("../../shaders/estimate_bound_light.dxil"),
-    include_bytes!("../../shaders/estimate_neutral.dxil"),
-    include_bytes!("../../shaders/estimate_nothing.dxil"),
-    include_bytes!("../../shaders/estimate_measured.dxil"),
+    include_bytes!(concat!(env!("OUT_DIR"), "/estimate_keep.dxil")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/estimate_mean.dxil")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/estimate_place.dxil")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/estimate_gather.dxil")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/estimate_gather_more.dxil")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/estimate_raise.dxil")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/estimate_clear_air.dxil")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/estimate_reflect_light.dxil")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/estimate_bound_light.dxil")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/estimate_neutral.dxil")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/estimate_nothing.dxil")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/estimate_measured.dxil")),
 ];
-const CORNER: &[u8] = include_bytes!("../../shaders/estimate_corner.dxil");
-const MIRROR: &[u8] = include_bytes!("../../shaders/estimate_mirror.dxil");
+const CORNER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/estimate_corner.dxil"));
+const MIRROR: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/estimate_mirror.dxil"));
 
 /// The bytes of what is kept from frame to frame, as `shaders/estimate.hlsl` has it: the cells and the points.
 const CELLS: u64 = 64 * 36;

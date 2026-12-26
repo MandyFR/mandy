@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
 
 use crate::keys::Keys;
 use crate::pad;
-use crate::{feedback, frame, rumble, truekeys, vibration};
+use crate::{feedback, frame, rumble, vibration};
 
 /// Where the program is mapped.
 static BASE: AtomicUsize = AtomicUsize::new(0);
@@ -232,7 +232,6 @@ unsafe extern "system" fn update_pad(pad: Object) {
         word(field::BUTTONS_BEFORE).write(word(field::BUTTONS).read());
         word(field::BUTTONS).write(0);
 
-        let through = truekeys::takes_pads();
         let there = has_pad(pad);
         PAD_SET_THERE.get()(pad, there.into());
         let tell = *(at(TELL) as *const usize);
@@ -249,26 +248,13 @@ unsafe extern "system" fn update_pad(pad: Object) {
         if there {
             let shown = frame::shown();
             let read = shown.pad;
-            if through && shown.ours & pad::A != 0 {
-                // (The start screen's. The first press only brings the buttons back, the next one two seconds later is heard.)
-                truekeys::pad::pressed_for_the_player();
-            }
             for (number, button) in BUTTONS {
-                // (What this program presses for the player goes to the engine whatever an earlier port makes of the pads.)
-                if through && shown.ours & button == 0 {
-                    truekeys::pad::button(pad.cast(), number, read.buttons & button);
-                } else {
-                    PAD_SET_BUTTON.get()(pad, number, read.buttons & button);
-                }
+                PAD_SET_BUTTON.get()(pad, number, read.buttons & button);
             }
             for (number, pull) in [read.left_trigger, read.right_trigger].into_iter().enumerate() {
                 let [rest, rest_over, end, end_over] = field::TRIGGER_PARTS[number].map(level);
                 let (rest, end) = (PAD_SETTING.get()(rest, rest_over), PAD_SETTING.get()(end, end_over));
-                if through {
-                    truekeys::pad::trigger(pad.cast(), number as u32, pull, rest, end);
-                } else {
-                    PAD_SET_TRIGGER.get()(pad, number as u32, pull, rest, end);
-                }
+                PAD_SET_TRIGGER.get()(pad, number as u32, pull, rest, end);
             }
             let sticks = [read.left_x, -read.left_y, read.right_x, -read.right_y];
             pad.add(field::STICKS).cast::<[f32; 4]>().write_unaligned(sticks);
@@ -293,12 +279,8 @@ unsafe extern "system" fn update_pad(pad: Object) {
         if pad.add(field::THERE).read() == 1 {
             word(field::BUTTONS).write(word(field::PRESSED).read());
             let sticks = [0, 4, 8, 12].map(|at| level(field::STICKS + at));
-            if through {
-                truekeys::pad::sticks(pad.cast(), [sticks[0], sticks[1]], [sticks[2], sticks[3]]);
-            } else {
-                PAD_SET_LEFT_STICK.get()(pad, sticks[0], sticks[1]);
-                PAD_SET_RIGHT_STICK.get()(pad, sticks[2], sticks[3]);
-            }
+            PAD_SET_LEFT_STICK.get()(pad, sticks[0], sticks[1]);
+            PAD_SET_RIGHT_STICK.get()(pad, sticks[2], sticks[3]);
         } else {
             let functions = pad.cast::<usize>().read();
             let rest = *((functions + field::REST) as *const usize);

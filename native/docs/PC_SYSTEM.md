@@ -52,7 +52,7 @@ Before it, `leonida.exe` writes the monitor's size into the settings of a player
    (The process that only compiles pipelines goes no further than this: PC_RENDER.md, "Pipelines before play".)
 4. Nobody else plays with the same saves (`system/alone.rs`): two would write over each other's. A file in the player's folder is held open that nobody can
    open meanwhile. If another game has it, that one's window comes to the front and this one ends; if it is just about to end, it is waited for.
-5. Mods (`src/mods.rs`): others change the program as it is, before us. The `mods` folders are those `leonida.exe` reads (above it, beside it, in `%LOCALAPPDATA%`), then the one beside this program; a `winmm.dll` proxy beside `leonida.exe` comes first. `LEONIDA_NATIVE_NO_MODS=1`: no folder is read. Mods know the build by the size, the number of sections and the date in the headers in memory, or by the size in Windows' list of modules; the program made is larger than the original by its two sections, so the original's numbers are written to both first (`system/program.rs`, `shows_the_original`). The program's file stays as it is: a mod that reads that one finds ours. While they load they read `leonida.exe`'s folder as the program's, and it is the current folder from then on.
+5. (Mods would come here: others change the program as it is, before us. There is no loader for them.)
 6. The settings, for the next steps ask for them.
 7. The engine's recording threads: that step aims the engine's instructions at larger arrays, so it comes before everything that copies instructions.
 8. The card and its device; the size the game draws in; the sound; the changes in the engine; the settings' hook; the renderer.
@@ -112,10 +112,6 @@ instruction each that reads a number of ours. It has not been measured in the ga
 | `rain_range` | the ground's fog jumped in the rain |
 | `first_person`, `view_angle`, `crowds`, `effects` | what the player's settings ask for |
 | `weather`, `rain` | only when asked for |
-
-## The trainer
-
-`src/trainer/` is an earlier port's: what F1's Trainer tab does (`rows.rs` is what the menu shows and calls), by the engine's own script functions, called after its script update (`src/scripthook.rs`). Each function is checked by the hash its handler names before the start; one that does not match is never called, and without the player's all are off. `trainer.ini` beside `settings.ini` keeps the switches, the keys and "Don't tempt me". Time, weather, wind, rain, waves and the sea's level are among its rows. Bound keys and noclip's steering are taken out of the frame's input before the game sees it (`leonida-native-input`'s `flight.rs`).
 
 ## The census
 
@@ -194,8 +190,7 @@ would want one. **Their number must stay 0009000000000001: the saves are filed u
 ### The game and its machine
 
 `system/title.rs`. The game's number; the names of the machine (the game picks its settings by them); the screen's high range; the folder for other
-files, a real path; no network; the game as a package that is there whole; the add-ons the player says they own (`LEONIDA_NATIVE_OWNED`), and no
-others.
+files, a real path; no network; the game as a package that is there whole; no add-ons.
 
 ## Memory
 
@@ -352,21 +347,6 @@ engine's threads that record and send the drawing are as important as those of i
 
 `system/network.rs`. None. What the game would send are reports about crashes and about how it is played. Sockets, connections and requests answer with an
 error; names are answered only as far as this computer knows them by itself.
-
-### Playing together
-
-`online/mod.rs`, `online/menu.rs`, `scripthook.rs`. The one thing of ours that goes out: an earlier port's multiplayer (`crates/leonida-native-coop`, `leonida-native-mp`,
-`leonida-native-mp-relay` of the repository this workspace lies in: an earlier port v4.3.2's engine by a contributor, MIT). Its sockets are its own, not the game's.
-
-- Off until the player hosts, joins or asks for something on the Online tab: before that there is no socket and no thread, and nothing of the game is
-  touched but one hook on the script update (`+0x4f677a0`), after which a flag is looked at.
-- From then on the engine takes its step right after the script update, by its own table of addresses (`rvas-1.0.2.1.json`). The game runs that
-  update on whichever of its worker threads takes it, several a frame: a thread that finds another in the step skips its turn. In a session it puts hooks of its own on functions of the game, comparing the bytes first: 26 places, none of them one this
-  port changes, and their bytes are those of this build's file (compared 2026-12-23).
-- Its files are in `online\` beside `settings.ini` (`menyooConfig.ini`), the same as an earlier port's.
-- `online::menu` has the rows of F1's Online tab with an earlier port's names: `rows`, `label`, `value`, `switch`, `about`, `run`, `field`, `commit`, `page`,
-  `parent`; each takes `online::settings()`. The words are an earlier port's own (`leonida_native_core::i18n`, twelve languages).
-- In the log: "script update: hooked" at the start, "online: an earlier port's multiplayer attached" with the first session.
 
 ## Layouts of textures
 

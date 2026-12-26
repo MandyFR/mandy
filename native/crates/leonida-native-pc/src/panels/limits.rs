@@ -13,8 +13,6 @@ pub(super) struct Also {
     pub(super) promise: Option<u64>,
     /// Milliseconds Reflex holds each frame back, if it is on.
     pub(super) reflex: Option<f32>,
-    /// The memory runs slower than it is made for.
-    pub(super) slow_memory: Option<(u16, u16)>,
 }
 
 impl Also {
@@ -26,7 +24,7 @@ impl Also {
             all.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
             (GlobalMemoryStatusEx(&mut all) != 0).then_some(all.ullAvailPageFile)
         };
-        Also { most: crate::render::frames::most(), for_screen: crate::render::frames::screen_holds(), promise, reflex: crate::render::reflex::holds(), slow_memory: crate::advice::slow_memory() }
+        Also { most: crate::render::frames::most(), for_screen: crate::render::frames::screen_holds(), promise, reflex: crate::render::reflex::holds() }
     }
 }
 
@@ -69,9 +67,6 @@ fn causes(f: &Figures, also: &Also) -> Vec<(String, &'static str)> {
     if let Some([has, may]) = f.card_memory.filter(|&[has, may]| may > 0 && has.saturating_sub(f.card_later) >= may / 100 * 97) {
         let [has, may] = [has, may].map(|n| n as f64 / f64::from(1 << 30));
         all.push((format!("The card's memory is nearly full ({has:.1} of {may:.1} GB)"), "Lower textures, a higher memory limit, or close what else uses the card"));
-    }
-    if let Some((runs, made_for)) = also.slow_memory {
-        all.push((format!("The memory runs at {runs} MT/s and is made for {made_for}"), "Turn on XMP or EXPO in the BIOS"));
     }
     all
 }

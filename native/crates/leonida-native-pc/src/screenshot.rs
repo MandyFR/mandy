@@ -4,7 +4,6 @@
 //! `LEONIDA_NATIVE_SCREENSHOT_DIR`: `an earlier port` (its folder `screenshots`), `pictures`, `captures`, or a folder; without it the setting `screenshot_folder` says it.
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use windows::Win32::Foundation::{E_FAIL, S_OK};
@@ -20,7 +19,7 @@ const WAITS: Duration = Duration::from_secs(10);
 
 fn folder() -> Option<PathBuf> {
     let of = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
-    let home = of("LEONIDA_NATIVE_HOME").or_else(|| Some(of("LOCALAPPDATA")?.join("mandy")));
+    let home = of("LEONIDA_NATIVE_HOME").or_else(|| Some(of("LOCALAPPDATA")?.join("leonida")));
     let set = std::env::var("LEONIDA_NATIVE_SCREENSHOT_DIR").ok().filter(|set| !set.trim().is_empty());
     folder_for(Some(set.as_deref().unwrap_or(crate::settings::screenshot_folder())), of("USERPROFILE"), home)
 }
@@ -150,7 +149,7 @@ mod tests {
     fn the_game_gets_a_name_that_ends() {
         assert_eq!((size_of::<Shot>(), std::mem::offset_of!(Shot, formats)), (252, 250));
         let shot = Shot::of(&Path::new("H").join("Mandy_1.png"));
-        assert_eq!((&shot.name[..13], shot.formats), (&b"Mandy_1.png\0"[..], 1));
+        assert_eq!((&shot.name[..12], shot.formats), (&b"Mandy_1.png\0"[..], 1));
         let long = Shot::of(Path::new(&"x".repeat(400)));
         assert_eq!((long.name[248], long.name[249]), (b'x', 0));
     }

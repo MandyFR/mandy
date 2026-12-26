@@ -836,6 +836,9 @@ mod tests {
         use crate::emit::host::{GPU_TEST_LOCK, Host};
 
         fn open_device(warp: bool) -> Result<Host, String> {
+            if !warp && std::env::var("LEONIDA_NATIVE_TEST_CARD").as_deref() != Ok("1") {
+                return Err("this PC's card is only for tests by hand (LEONIDA_NATIVE_TEST_CARD=1)".into());
+            }
             let err = |e: windows::core::Error| e.message().to_string();
             // SAFETY: standard DXGI/D3D12 device initialization with valid out pointers.
             unsafe {

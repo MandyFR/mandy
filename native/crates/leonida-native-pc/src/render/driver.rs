@@ -25,7 +25,7 @@ use windows::core::Interface;
 
 use crate::d3d::err;
 
-const WAKE: &[u8] = include_bytes!("../../shaders/wake.dxil");
+const WAKE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/wake.dxil"));
 /// Where such files are, below the user's `AppData\Local`.
 const FOLDERS: [&str; 5] = [r"NVIDIA\DXCache\", r"D3DSCache\", r"AMD\DxCache\", r"AMD\DxcCache\", r"Intel\ShaderCache\"];
 

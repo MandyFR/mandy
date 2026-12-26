@@ -14,7 +14,10 @@ use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
 use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
 
 use crate::system::{self, Game};
-use crate::{achievements, advice, engine, impulse, mods, online, panels, player, render, rows, scale, scene, scripthook, session, settings, title, trainer, update_check};
+use crate::{engine, panels, player, render, rows, scale, scene, session, settings, title};
+
+/// The player's settings for this engine, beside the other one's: that one has its own, and neither writes into the other's.
+const SETTINGS: &str = "native-settings.ini";
 
 /// Everything of ours is in place when this comes back: with where the thread goes on, at the engine's own entry point. If the game cannot start, the
 /// process ends here and says why.
@@ -154,7 +157,7 @@ fn set_up() -> Result<Option<usize>, String> {
     };
     if let Some(threads) = render::only_compiles() {
         system::somebody_waits();
-        settings::of_the_card(&at.data.join("settings.ini"));
+        settings::of_the_card(&at.data.join(SETTINGS));
         render::card()?;
         return render::compile_everything(&places, threads).map(|()| None);
     }
@@ -163,27 +166,17 @@ fn set_up() -> Result<Option<usize>, String> {
         return Ok(None);
     }
     tracing::info!("the PC: {}", panels::pc());
-    at.own = player::begins(&at.data, &at.game);
+    at.own = player::begins(&at.data);
     render::begins_again(&places);
     render::streamline::remembers_in(&places.pipelines);
-    // (Mods know the game by its size and its sections: ours would be another one's to them.)
-    if !system::program::shows_the_original(&own.info) {
-        tracing::warn!("mods: the program shows its own size or sections, not the original's: mods that look for those do nothing");
-    }
-    // (Others' changes go into the program as it is, before ours.)
-    mods::load_mods();
     let image = leonida_native_loader::own_program(own.info, at.game.join(title::PROGRAM)).map_err(said)?;
     let base = image.base();
-    settings::load(at.data.join("settings.ini"));
+    settings::load(at.data.join(SETTINGS));
     rows::begins(base, image.info().size_of_image as usize);
-    leonida_native_core::i18n::initialize(None);
-    online::install(at.data.join("settings.ini"));
-    panels::load(at.data.join("settings.ini"));
-    trainer::rows::load(&at.data.join("settings.ini"));
     crashes(&at, base);
     let game = game(&at)?;
     session::begins(&game, &at.data);
-    let host = leonida_native_input::Host { image: image.clone(), game: at.game.clone(), frame: render::frames::now, world_drawn: render::frames::world_drawn, held_out: panels::open, first_look: achievements::pause::first_look, ask: panels::asked, tell: panels::brief, controls_ready: trainer::controls_ready, hold: trainer::hold_controls };
+    let host = leonida_native_input::Host { image: image.clone(), frame: render::frames::now, world_drawn: render::frames::world_drawn, held_out: panels::open, first_look: |_, _| leonida_native_input::Look::Games, ask: panels::asked, tell: panels::brief, controls_ready: || false, hold: |_| {} };
     // SAFETY: the program of this build, by the hash of the file it was made from; nothing of it has run, and this is its first thread.
     unsafe {
         engine::threads::recording_threads(base);
@@ -198,20 +191,10 @@ fn set_up() -> Result<Option<usize>, String> {
         settings::install(base)?;
         render::install(base, &places)?;
         panels::install();
-        advice::begins();
-        achievements::install(base);
-        achievements::pause::install(base);
-        update_check::start();
         // (Only with `LEONIDA_NATIVE_SCENE`: a test's.)
         scene::install(base, image.info(), &game.temporary);
         system::install(title::BUILD, base, game)?;
-        #[cfg(feature = "bench-remote")]
-        crate::bench_remote::begins(base, image.info().size_of_image as usize);
         leonida_native_input::install(base, host)?;
-        achievements::tell_of_steps();
-        scripthook::install(title::BUILD, base);
-        trainer::install(base);
-        impulse::install();
     }
     let libraries = system::libraries();
     let programs: Vec<_> = std::iter::once((title::PROGRAM, &image)).chain(libraries.iter().map(|(name, library)| (&**name, library))).collect();
@@ -226,7 +209,7 @@ fn set_up() -> Result<Option<usize>, String> {
 /// What a crash leaves behind for whoever looks for its cause.
 fn crashes(at: &Folders, base: usize) {
     leonida_native_loader::report_crashes();
-    leonida_native_loader::log_crashes_to(at.data.join("crashes.log"));
+    leonida_native_loader::log_crashes_to(at.data.join("native-crashes.log"));
     if variable("LEONIDA_NATIVE_PARACHUTE_GUARD").is_some_and(|on| on.trim() == "1") {
         // (A mission in which the engine reads past the end of what a parachute has.)
         let on = leonida_native_loader::enable_parachute_guard(title::BUILD, base);

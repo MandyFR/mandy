@@ -429,8 +429,8 @@ pub(super) struct Field {
     pub(super) size: [u32; 2],
 }
 
-const EDGES: &[u8] = include_bytes!("../../shaders/warp_edges.dxil");
-const FIELD: &[u8] = include_bytes!("../../shaders/warp_field.dxil");
+const EDGES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/warp_edges.dxil"));
+const FIELD: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/warp_field.dxil"));
 const FIELD_WORDS: usize = 35;
 
 /// A matrix as the library and our program read it: row by row.

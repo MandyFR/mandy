@@ -2145,7 +2145,7 @@ mod tests {
             let mut pick = || pool[next(&mut state) as usize % pool.len()];
             let (f, g, h) = (pick(), pick(), pick());
             let a = next(&mut state) as u32 % ATOMS;
-            let mut on = |b: &mut Bools, f: Bool, g: Bool, h: Bool| match step % 6 {
+            let on = |b: &mut Bools, f: Bool, g: Bool, h: Bool| match step % 6 {
                 0 => b.and(f, g),
                 1 => b.xor(f, g),
                 2 => b.ite(f, g, h),

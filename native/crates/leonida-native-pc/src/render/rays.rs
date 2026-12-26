@@ -280,10 +280,10 @@ pub(super) enum Program {
 }
 
 const CODE: [&[u8]; 4] = [
-    include_bytes!("../../shaders/rays_triangles.dxil"),
-    include_bytes!("../../shaders/rays_corners.dxil"),
-    include_bytes!("../../shaders/rays_positions.dxil"),
-    include_bytes!("../../shaders/rays_instances.dxil"),
+    include_bytes!(concat!(env!("OUT_DIR"), "/rays_triangles.dxil")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/rays_corners.dxil")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/rays_positions.dxil")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/rays_instances.dxil")),
 ];
 
 /// Since the start.

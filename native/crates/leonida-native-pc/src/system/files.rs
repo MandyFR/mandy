@@ -76,7 +76,7 @@ fn drives() -> &'static [Drive] {
 pub(super) struct File {
     /// Handles nobody reads with just now. They are not for overlapped reads, so that the reading thread itself waits for the drive: with an
     /// overlapped one Windows leaves that to threads of its own if it has not got the bytes in memory, and on a busy processor such a read took five
-    /// times as long. A mod that changes what is read ([`crate::mods::file_reads`]) needs reads that have ended when Windows answers, too.
+    /// times as long.
     /// (With one such handle Windows makes one read wait for the other, so there are as many as there were reads at once.)
     free: Mutex<Vec<Handle>>,
     /// Where it is, for Windows; it ends with a nought.
@@ -140,11 +140,6 @@ impl File {
             Ok(_) => tracing::warn!("files: {} is another file by now", self.name),
             Err(why) => tracing::info!(%why, "files: {} cannot be opened anew yet", self.name),
         }
-    }
-
-    /// A mod changes what is read, and may know a read only as the engine asks for it.
-    pub(super) fn each_by_itself(&self) -> bool {
-        crate::mods::file_reads::changed()
     }
 
     /// All of `out`, from the file's byte `at` on. What cannot be read now is tried again for some seconds ([`PAUSES`]).

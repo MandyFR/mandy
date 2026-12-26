@@ -182,17 +182,11 @@ pub(super) fn usual() -> Duration {
 pub(super) fn shown() {
     static RATE: Mutex<Option<Rate>> = Mutex::new(None);
     let (now, drawn) = (Instant::now(), DRAWN.load(Relaxed));
-    #[cfg(feature = "bench-remote")]
-    let gone;
     let (past, slow, felt) = {
         let mut rate = RATE.lock().unwrap_or_else(PoisonError::into_inner);
         let rate = rate.get_or_insert_with(|| Rate::from(now, Duration::ZERO, drawn));
         let (took, usual) = (now.saturating_duration_since(rate.last), SHOWN.usual());
         SHOWN.one(took);
-        #[cfg(feature = "bench-remote")]
-        {
-            gone = took;
-        }
         if world_drawn() {
             crate::engine::jobs::frame(took);
         }
@@ -206,8 +200,6 @@ pub(super) fn shown() {
         let slow = if past.is_some() { rate.slow.told() } else { Vec::new() };
         (past, slow, felt)
     };
-    #[cfg(feature = "bench-remote")]
-    crate::bench_remote::shown(so_far(), gone, drawn, super::card::memory);
     if let Some((line, pc)) = felt {
         let memory = super::card::memory().map_or(String::new(), |memory| format!("; {}", super::card::memory_line(memory)));
         tracing::info!("{line}{memory}; the driver's own threads worked {:.1} ms a second lately{pc}", super::driver::lately());
@@ -217,8 +209,25 @@ pub(super) fn shown() {
         let all = with_generated().map_or(String::new(), |n| format!("; {n} fps with generated ones"));
         tracing::info!("{past}{all}{}", memory.map_or(String::new(), |memory| format!("; {}", super::card::memory_line(memory))));
         slow.iter().for_each(|long| tracing::info!("{long}"));
+        said_now(&super::figures::runs(), super::figures::over_budget());
         let mut times: Vec<_> = SHOWN.back().take(past.frames as usize).map(ms).collect();
         crate::session::figures(&mut times, past.gone, past.draws, memory);
+    }
+}
+
+/// What the game runs with, when that is something else than before and once a minute; and that the card is over its budget, every time it is.
+fn said_now(runs: &str, over: Option<String>) {
+    const AGAIN: Duration = Duration::from_secs(60);
+    static LAST: Mutex<Option<(String, Instant)>> = Mutex::new(None);
+    // (How much is streamed changes all the time.)
+    let same = |text: &str| text.split(", streamed ").next().map(str::to_owned);
+    let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+    if last.as_ref().is_none_or(|(before, at)| same(before) != same(runs) || at.elapsed() >= AGAIN) {
+        tracing::info!("{runs}");
+        *last = Some((runs.to_owned(), Instant::now()));
+    }
+    if let Some(over) = over {
+        tracing::warn!("{over}");
     }
 }
 

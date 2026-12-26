@@ -366,8 +366,8 @@ fn tell(o: &Opt) {
         Target::HudScale => crate::render::laid::set_radar_scale(value.unwrap_or(1.0) as f32),
         Target::Exposure => crate::render::laid::set_exposure(value.unwrap_or(0.0) as f32),
         Target::Warmth => crate::render::laid::set_warmth(value.unwrap_or(0.0) as f32),
-        Target::NeuralRendering => crate::render::neural::ask(value == Some(1.0)),
-        Target::NeuralRenderingScale => crate::render::neural::ask_part(value.unwrap_or(1.0) as f32),
+        // (Not here: the picture goes to the screen as the engine and the upscaler made it.)
+        Target::NeuralRendering | Target::NeuralRenderingScale => {}
         Target::FrameGeneration => crate::render::generate::ask(value.unwrap_or(0.0) as u32),
         Target::FrameGenerator => crate::render::generate::ask_generator(value.map(|v| v as u32)),
         Target::UnderScreen => crate::render::frames::keep_under_screen(value == Some(1.0)),

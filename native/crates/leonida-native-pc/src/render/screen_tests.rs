@@ -573,25 +573,24 @@ fn an_interface_for_an_ordinary_screen_is_brought_to_a_bright_one() {
 }
 
 /// The driver's own library makes pictures between ours and the window shows them all, in turn. Only with `LEONIDA_NATIVE_DLSSG=1` (the library stays for the
-/// whole process), on a card that has it; `LEONIDA_NATIVE_DLSSG=neural`: of what neural rendering makes of ours; `LEONIDA_NATIVE_DLSSG=fsr`: by AMD's library, from
+/// whole process), on a card that has it; `LEONIDA_NATIVE_DLSSG=fsr`: by AMD's library, from
 /// the folder `LEONIDA_NATIVE_FSR_PATH` names.
 #[test]
 fn a_library_makes_pictures_between_those_of_a_window() {
-    use super::super::{dlss, fsr, generate, neural, nvidia_files};
+    use super::super::{dlss, fsr, generate, nvidia_files};
     let how = std::env::var("LEONIDA_NATIVE_DLSSG").unwrap_or_default();
-    let (neural_too, amds) = (how == "neural", how == "fsr");
-    if how != "1" && !neural_too && !amds {
+    let amds = how == "fsr";
+    if how != "1" && !amds {
         return;
     }
     const SIZE: [u32; 2] = [1280, 720];
-    let gpu = Gpu::get().unwrap();
+    let Some(gpu) = Gpu::get() else { return };
     if amds {
         fsr::install(&gpu.device);
         generate::ask_generator(Some(2));
     } else {
         println!("{:?}", dlss::prepare(&gpu.device, &nvidia_files::folders()));
     }
-    neural::ask(neural_too);
     generate::ask(std::env::var("LEONIDA_NATIVE_DLSSG_EACH").ok().and_then(|n| n.parse().ok()).unwrap_or(1));
     let each = generate::wanted().unwrap();
     assert!(each > 0);
@@ -610,12 +609,6 @@ fn a_library_makes_pictures_between_those_of_a_window() {
             gpu.run(|l| inputs = generate::copied(l, &depth, &vectors, generate::tests::SAID_LARGE));
             let mut inputs = inputs.unwrap_or_else(|| panic!("{:?}", generate::wanted()));
             inputs.view = Some(generate::tests::view_at(n as f32 * 0.1));
-            if neural_too {
-                let mut same = None;
-                gpu.run(|l| same = neural::copied(l, &depth, &vectors, generate::tests::SAID_LARGE, Some(&inputs.copies)));
-                neural::recorded(1 << 40 | n, same.unwrap());
-                neural::ran(1 << 40 | n);
-            }
             generate::recorded(1 << 40 | n, inputs);
             generate::ran(1 << 40 | n);
         }
@@ -629,10 +622,6 @@ fn a_library_makes_pictures_between_those_of_a_window() {
     assert_eq!((s.shown, s.generated.made()), (40, 28 * u64::from(each)), "{:?}", s.whys);
     assert!(s.whys.is_empty(), "{:?}", s.whys);
     drop(s);
-    if neural_too {
-        assert_eq!(neural::tests::state(), ("it works on the picture as shown".to_owned(), 30));
-        neural::ask(false);
-    }
     println!("{}", generate::status());
     // Off: all of it goes, and frames are shown as they are.
     generate::ask(0);
@@ -652,7 +641,7 @@ fn generated_pictures_come_evenly_on_a_busy_card() {
     let (each, load) = (number("LEONIDA_NATIVE_DLSSG_EACH", 2), f64::from(number("LEONIDA_NATIVE_DLSSG_LOAD", 26)));
     const AHEAD: usize = 2;
     const LISTS: usize = AHEAD + 2;
-    let gpu = Gpu::get().unwrap();
+    let Some(gpu) = Gpu::get() else { return };
     println!("{:?}", dlss::prepare(&gpu.device, &nvidia_files::folders()));
     generate::ask(each);
     let textures = Arc::new(Textures::new(&gpu.device).unwrap());
@@ -747,7 +736,7 @@ fn streamline_makes_pictures_and_leaves_the_window_to_ours() {
     streamline::tests::in_front();
     streamline::before_device(&card, &name);
     println!("{name}: {}", streamline::status());
-    let mut gpu = Gpu::get().unwrap();
+    let Some(mut gpu) = Gpu::get() else { return };
     gpu.queue = streamline::device_made(&gpu.device).expect("Streamline's queue");
     // (As at a start: our own NGX comes after its.)
     println!("{:?}", dlss::prepare(&gpu.device, &nvidia_files::folders()));

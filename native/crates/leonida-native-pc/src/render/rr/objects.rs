@@ -24,11 +24,11 @@ const PAIR_BYTES: u64 = 16 + (MOST as u64 + 1) * (96 + 4 + 4 + 4) + BUCKETS as u
 const THREADS: u32 = 64;
 
 const PROGRAMS: [&[u8]; 5] = [
-    include_bytes!("../../../shaders/rr_objects_take.dxil"),
-    include_bytes!("../../../shaders/rr_objects_ask.dxil"),
-    include_bytes!("../../../shaders/rr_objects_pair.dxil"),
-    include_bytes!("../../../shaders/rr_objects_reset.dxil"),
-    include_bytes!("../../../shaders/rr_objects_keep.dxil"),
+    include_bytes!(concat!(env!("OUT_DIR"), "/rr_objects_take.dxil")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/rr_objects_ask.dxil")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/rr_objects_pair.dxil")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/rr_objects_reset.dxil")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/rr_objects_keep.dxil")),
 ];
 const TAKE: usize = 0;
 

@@ -651,7 +651,7 @@ pub(crate) mod tests {
     fn every_pipeline_of_the_game_has_a_signature() {
         let began = std::time::Instant::now();
         let pack = Pack::open(&real()).unwrap();
-        let device = crate::d3d::tests::device().expect("a D3D12 device");
+        let Some(device) = crate::d3d::tests::device() else { return };
         // The programs of a pipeline and whether it reads vertex buffers are all a signature depends on.
         let mut sets: BTreeMap<_, usize> = BTreeMap::new();
         for p in created::pipelines(&created::real()).unwrap() {

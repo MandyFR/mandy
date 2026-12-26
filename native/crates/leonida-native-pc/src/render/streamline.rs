@@ -20,10 +20,10 @@ use windows::core::Interface;
 
 use super::driver_profile::NVIDIA;
 use super::generate::{self, Copies, Inputs, Said, View, single};
-use super::mfg::{self, Arch};
+use super::arch::{self, Arch};
 use super::nvidia_files;
 
-#[path = "../../../../../crates/leonida-native-gpu/src/slfg/abi.rs"]
+#[path = "streamline_abi.rs"]
 mod abi;
 
 const INTERPOSER: &str = "sl.interposer.dll";
@@ -70,9 +70,6 @@ struct Start {
     wish: Wish,
     nvidia: bool,
     card: Arch,
-    /// The player asks for more pictures than the card's maker allows, and has another maker's library for that (which needs Streamline).
-    unlocker: bool,
-    others: bool,
     wine: bool,
     /// Pictures of DLSS's are asked for, and of an upscaler that says what they are made of.
     generates: bool,
@@ -85,7 +82,7 @@ struct Start {
 /// Why ours makes the pictures, before Streamline's files are looked at; none: they decide.
 fn stays_out(s: &Start) -> Option<&'static str> {
     let auto = s.wish == Wish::Auto;
-    let without = matches!(s.card, Arch::AmpereTuring) && !(s.unlocker && s.others);
+    let without = s.card == Arch::AmpereTuring;
     [
         (s.wish == Wish::Own, "it was chosen"),
         (!s.nvidia, "Streamline's frame generation is for NVIDIA's cards"),
@@ -94,7 +91,6 @@ fn stays_out(s: &Start) -> Option<&'static str> {
         (auto && s.wine, "Streamline is not tried by itself under Wine"),
         (auto && without, "DLSS frame generation needs an RTX 40 or 50"),
         (auto && s.card == Arch::Other, "this card is not known to have DLSS frame generation"),
-        (auto && s.card == Arch::Ada && s.unlocker, "more than 2x on an RTX 40 does not work through Streamline"),
         (auto && s.warp, "Frame Warp is on, which goes with Streamline only where that is chosen by name"),
         // (By name too: it would end the next start at the same place.)
         (s.unfinished, "the last start with Streamline ended early. Pick Streamline here again to try it once more"),
@@ -122,7 +118,7 @@ fn files(folders: &[PathBuf], signed: impl Fn(&Path) -> bool) -> Result<PathBuf,
 /// The folders Streamline may be in, and those with DLSS's libraries: the first is the one that counts.
 fn folders() -> Vec<PathBuf> {
     let named = std::env::var_os("LEONIDA_NATIVE_STREAMLINE_DIR").filter(|v| !v.is_empty()).map(PathBuf::from);
-    let beside = crate::mods::mandys_folder().map(|f| f.join("streamline"));
+    let beside = nvidia_files::above().map(|f| f.join("streamline"));
     let first = named.or(beside).filter(|f| f.is_dir());
     first.into_iter().chain(nvidia_files::folders()).collect()
 }
@@ -463,14 +459,11 @@ pub(super) fn before_device(card: &DXGI_ADAPTER_DESC1, name: &str) {
     if super::only_compiles().is_some() || ONCE.swap(true, Relaxed) {
         return;
     }
-    let kind = if card.VendorId == NVIDIA { mfg::classify_adapter_description(name) } else { Arch::Other };
-    let others = crate::mods::unlocker();
+    let kind = if card.VendorId == NVIDIA { arch::of_name(name) } else { Arch::Other };
     let start = Start {
         wish: wish(std::env::var("LEONIDA_NATIVE_FG_BACKEND").ok().as_deref()),
         nvidia: card.VendorId == NVIDIA,
         card: kind,
-        unlocker: mfg::enabled() || std::env::var_os("LEONIDA_NATIVE_MFG_UNLOCKER_DLL").is_some_and(|v| !v.is_empty()),
-        others: others.is_some(),
         wine: crate::panels::on_wine(),
         generates: generate::asked_of_streamline() > 0,
         upscaled: super::upscaler::may_be_ours() && !crate::settings::upscaler_kept(),
@@ -486,13 +479,6 @@ pub(super) fn before_device(card: &DXGI_ADAPTER_DESC1, name: &str) {
         Err(why) => return out(format!("Streamline's files: {why}")),
     };
     tries(|t| t.starts += 1);
-    // (Another maker's library for the RTX 20 and 30 changes what Streamline finds, so it comes before it.)
-    if kind == Arch::AmpereTuring
-        && start.unlocker
-        && let Some(dll) = others
-    {
-        crate::mods::load_unlocker(&dll);
-    }
     match begin(&folder, &folders, card.AdapterLuid) {
         Ok(()) => {
             tracing::info!("Streamline: loaded from {} for {name}", folder.display());

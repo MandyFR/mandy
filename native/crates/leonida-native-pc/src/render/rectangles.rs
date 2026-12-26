@@ -8,11 +8,11 @@ use std::sync::OnceLock;
 use super::values::{self, Value};
 
 const STAGES: [&[u8]; 5] = [
-    include_bytes!("../../shaders/rectangles.dxil"),
-    include_bytes!("../../shaders/rectangles_t2.dxil"),
-    include_bytes!("../../shaders/rectangles_t4.dxil"),
-    include_bytes!("../../shaders/rectangles_t4_t4.dxil"),
-    include_bytes!("../../shaders/rectangles_c4_t2.dxil"),
+    include_bytes!(concat!(env!("OUT_DIR"), "/rectangles.dxil")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/rectangles_t2.dxil")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/rectangles_t4.dxil")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/rectangles_t4_t4.dxil")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/rectangles_c4_t2.dxil")),
 ];
 
 /// The stage behind the vertex program with this code.

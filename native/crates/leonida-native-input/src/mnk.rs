@@ -1244,7 +1244,7 @@ fn resolve_bindings_path(
         candidates.push(dir.join("bindings.ini"));
     }
     if let Some(lad) = local_app_data {
-        candidates.push(lad.join("mandy").join("bindings.ini"));
+        candidates.push(lad.join("leonida").join("bindings.ini"));
     }
     for cand in &candidates {
         if cand.is_file() {
@@ -1262,7 +1262,7 @@ fn resolve_bindings_path(
         return (dir.join("bindings.ini"), false);
     }
     if let Some(lad) = local_app_data {
-        return (lad.join("mandy").join("bindings.ini"), false);
+        return (lad.join("leonida").join("bindings.ini"), false);
     }
     (PathBuf::from("bindings.ini"), false)
 }
@@ -1286,21 +1286,6 @@ fn controller_prompts(b: &Bindings) -> PromptMode {
     }
 }
 
-/// The player wants neither keyboard nor mouse: said by the variable, or in their file.
-pub(crate) fn turned_off() -> bool {
-    let variable = std::env::var("LEONIDA_NATIVE_MNK").ok().and_then(|v| flag(&v));
-    let (path, exists) = configured_path();
-    let file = || exists.then(|| text_of(&path).ok()).flatten().and_then(|text| understood(&text, false).ok());
-    variable.map_or_else(|| file().is_some_and(|(b, _)| !b.enabled), |on| !on)
-}
-
-/// How the camera turned by the mouse with a player's `bindings.ini`, if they have one: radians for a count, and whether up and down are swapped.
-pub(crate) fn look_before() -> Option<(f32, bool)> {
-    let (path, exists) = configured_path();
-    let (b, _) = exists.then(|| text_of(&path).ok()).flatten().and_then(|text| understood(&text, false).ok())?;
-    Some((b.aim.sensitivity.unwrap_or(DEFAULT_AIM_SENSITIVITY), b.aim.invert_y))
-}
-
 fn store() -> Option<&'static LiveStore> {
     static STORE: OnceLock<Option<LiveStore>> = OnceLock::new();
     STORE
@@ -1311,10 +1296,6 @@ fn store() -> Option<&'static LiveStore> {
                 == Some(false)
             {
                 tracing::info!("mouse and keyboard: off (LEONIDA_NATIVE_MNK=0)");
-                return None;
-            }
-            if crate::truekeys::on() {
-                tracing::info!("mouse and keyboard: TrueKeys has them, and Mandy's own controls are off");
                 return None;
             }
             let (mut path, exists) = configured_path();
@@ -1366,7 +1347,7 @@ fn begin(path: &mut PathBuf, exists: bool) -> std::io::Result<String> {
     if exists {
         return read(path);
     }
-    let elsewhere = fallback_base().map(|base| base.join("mandy").join("bindings.ini"));
+    let elsewhere = fallback_base().map(|base| base.join("leonida").join("bindings.ini"));
     let first = crate::controls_ini::first_bindings(DEFAULT_BINDINGS_INI);
     let mut why = None;
     for place in std::iter::once(path.clone()).chain(elsewhere) {

@@ -18,14 +18,12 @@ doctest = false
 name = "leonida-native"
 path = "src/main.rs"
 
-[features]
-# For the bench kit (tools/bench-kit) only.
-bench-remote = ["leonida-native-pc/bench-remote"]
-
 [dependencies]
 blake3.workspace = true
+leonida-native-core.workspace = true
 leonida-native-pc.workspace = true
 mimalloc.workspace = true
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 
 [lints]
 workspace = true

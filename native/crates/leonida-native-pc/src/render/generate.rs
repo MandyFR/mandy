@@ -96,7 +96,7 @@ fn answers() -> [Result<u32, String>; 2] {
         Some(why) => Err(why.clone()),
         None => {
             let offered = OFFERED[i].get().cloned().unwrap_or_else(|| Err(UNHEARD[i].into()));
-            if i == 0 { offered.map(super::mfg::most) } else { offered }
+            offered
         }
     })
 }
@@ -125,15 +125,6 @@ pub(super) fn refused(is: bool) {
     REFUSED.store(is, Relaxed);
 }
 
-/// None are made while a cutscene plays, if the player wants that.
-static NOT_IN_CUTSCENES: AtomicBool = AtomicBool::new(false);
-
-pub(crate) fn rest_in_cutscenes(on: bool) {
-    if NOT_IN_CUTSCENES.swap(on, Relaxed) != on {
-        tracing::info!("frame generation: {} while a cutscene plays", if on { "rests" } else { "goes on" });
-    }
-}
-
 /// What it does now, for the menu.
 pub(crate) fn status() -> String {
     if asked_of_streamline() > 0
@@ -141,19 +132,14 @@ pub(crate) fn status() -> String {
     {
         return does;
     }
-    told(&stands(), REFUSED.load(Relaxed), super::mfg::is_left_off())
+    told(&stands(), REFUSED.load(Relaxed))
 }
 
-/// `more`: DLSS would make more to a frame on this card with the unlocker, which is off.
-fn told((asked, who, wanted): &(u32, Generator, Result<u32, String>), refused: bool, more: bool) -> String {
+fn told((asked, who, wanted): &(u32, Generator, Result<u32, String>), refused: bool) -> String {
     match wanted {
         _ if *asked == 0 => "Frame generation is off".into(),
         Err(why) => format!("No frame generation: {why}"),
-        Ok(0) => "Frame generation rests while a cutscene plays".into(),
         Ok(_) if refused => format!("No frame generation: {who} refuses pictures of this size (the log says how)"),
-        Ok(made) if made < asked && more && *who == Generator::Dlss => {
-            format!("Frame generation: {}x by {who}. For more, turn on the MFG unlocker and restart", made + 1)
-        }
         Ok(made) if made < asked => format!("Frame generation: {}x by {who}, the most it makes here", made + 1),
         Ok(made) => format!("Frame generation: {}x by {who}", made + 1),
     }
@@ -164,12 +150,10 @@ pub(super) fn stands() -> (u32, Generator, Result<u32, String>) {
     let (count, number, answers) = (ASKED.load(Relaxed), WHO.load(Relaxed), answers());
     let streamline = super::streamline::live();
     let who = chosen(number, [answers[0].is_ok() || streamline, answers[1].is_ok()]);
-    let each = if who == Generator::Dlss { forced(count) } else { count };
-    let wanted = match allowed(each, who, number, &answers) {
+    let wanted = match allowed(count, who, number, &answers) {
         // (The window is Streamline's until the game ends.)
         Ok(1..) if streamline && who != Generator::Dlss => Err(format!("{who}'s counts from the next start on")),
         Ok(1..) if super::upscaler::is_own() => Err(OWN.into()),
-        Ok(1..) if NOT_IN_CUTSCENES.load(Relaxed) && crate::trainer::cutscene_plays() => Ok(0),
         wanted => wanted,
     };
     (count, who, wanted)
@@ -188,18 +172,12 @@ pub(super) fn to_a_frame() -> u32 {
     if super::streamline::live() { super::streamline::generated() } else { wanted().unwrap_or(0) }
 }
 
-/// ("Force 3x": what is 2x becomes 3x where the card makes so many.)
-fn forced(count: u32) -> u32 {
-    if count == 1 && super::mfg::forced() { 2 } else { count }
-}
-
 /// How many Streamline is to make to each frame, where it is the one who does ([`super::streamline`]).
 pub(super) fn asked_of_streamline() -> u32 {
     let count = ASKED.load(Relaxed);
-    let rests = count > 0 && NOT_IN_CUTSCENES.load(Relaxed) && crate::trainer::cutscene_plays();
     // (Whether DLSS's own library is there besides does not count: Streamline has its own.)
     let who = chosen(WHO.load(Relaxed), [true, false]);
-    if who != Generator::Dlss || rests || GAVE_UP[0].get().is_some() { 0 } else { forced(count) }
+    if who != Generator::Dlss || GAVE_UP[0].get().is_some() { 0 } else { count }
 }
 
 /// `number`: whom the settings name.

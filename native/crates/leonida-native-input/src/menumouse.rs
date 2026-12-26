@@ -99,9 +99,9 @@ pub fn take_drag() -> Option<DragStep> {
     lock(&DRAG).take()
 }
 
-/// The map is open: as an earlier port's own hook on it sees it, or an earlier port', whichever is in.
+/// The map is open: as our own hook on it sees it.
 pub(super) fn map_open() -> bool {
-    crate::mouselook::map_active() || crate::truekeys::map_open()
+    crate::mouselook::map_active()
 }
 
 /// How many pixels the touchpad's width is, where the map cannot be asked what lies under a point.
@@ -123,18 +123,12 @@ fn touchpad_drag([x, y]: [f32; 2]) {
     if !x.is_finite() || !y.is_finite() || (x == 0.0 && y == 0.0) {
         return;
     }
-    if crate::truekeys::map_open() {
-        return crate::truekeys::pad::map_drag(x, y);
-    }
     pads_cursor();
     add_touchpad_drag(&mut lock(&DRAG), x, y);
 }
 
 /// Two fingers zoom it, about its middle: `delta` as a wheel's (120 a notch, positive: in).
 fn touchpad_zoom(delta: i32) {
-    if crate::truekeys::map_open() {
-        return crate::truekeys::pad::map_zoom(delta as f32 / 120.0);
-    }
     pads_cursor();
     ZOOM_WHEEL.fetch_add(delta, Ordering::AcqRel);
 }

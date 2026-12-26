@@ -242,10 +242,8 @@ pub(super) unsafe fn install_asked(base: usize) {
         tracing::info!("mouse aiming: through the right stick (NativeAim = 0)");
     }
     let Some(aim) = aim.filter(|aim| aim.native) else {
-        if !crate::truekeys::on() {
-            // SAFETY: the caller's promise.
-            unsafe { watch(base) };
-        }
+        // SAFETY: the caller's promise.
+        unsafe { watch(base) };
         return;
     };
     // SAFETY: the caller's promise.
@@ -275,11 +273,6 @@ unsafe fn hook(base: usize) -> Result<(), String> {
         WATCHED.store(0, Ordering::Release);
         format!("the look's entry is not the code expected: {e}")
     })
-}
-
-/// Somebody else's hook (an earlier port') tells of the look in the title at `base` ([`looked`]).
-pub(crate) fn watched_elsewhere(base: usize) {
-    WATCHED.store(base, Ordering::Release);
 }
 
 /// Installs the look hook: `base` the title's image;
@@ -1169,9 +1162,6 @@ const MAP_MGR_RESET_IDLE: usize = 0x022d_dfc0;
 const MAP_MGR_RESET_IDLE_PROLOGUE: [u8; 8] = [0xc7, 0x81, 0xb8, 0x04, 0x00, 0x00, 0x00, 0x00];
 /// The map counts as open this long after its handler last updated.
 const MAP_UPDATE_STALE_US: u64 = 250_000;
-/// Map drag: an earlier port's default 2.5, at which the map follows the cursor 1:1.
-const MAP_DRAG_SENS: f32 = 2.5;
-
 const UI_SCREENS_LOOP: usize = 0x022b_f310;
 const UI_SCREENS_LOOP_PROLOGUE: [u8; 7] = [0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20];
 const FWUI_GET_BOUNDS: usize = 0x0108_abf0;

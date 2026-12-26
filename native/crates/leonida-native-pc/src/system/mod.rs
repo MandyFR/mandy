@@ -47,7 +47,7 @@ pub(crate) use imports::Ours;
 pub(crate) use memory::{Allocate, Free, allocator};
 pub use movies::libraries;
 pub(crate) use leonida_native_core::patience::Patience;
-pub(crate) use saves::{roomy, settle as saves_settle};
+pub(crate) use saves::roomy;
 pub(crate) use skip::skip_films;
 pub(crate) use threads::{hold_render_threads, somebody_waits};
 pub use window::Messages;
@@ -163,7 +163,7 @@ pub unsafe fn install(hash: &str, base: usize, game: Game) -> Result<(), String>
         follows: game.stream_budget.is_none(),
         awaited: reads::into,
     };
-    let store = game.unpacked.as_ref().filter(|_| !crate::mods::file_reads::changed()).and_then(|(folder, bytes)| {
+    let store = game.unpacked.as_ref().and_then(|(folder, bytes)| {
         let store = store::Store::open(folder, *bytes);
         store.inspect_err(|why| tracing::warn!("files: textures are unpacked each time, for {} cannot be used: {why}", folder.display())).ok()
     });
@@ -205,6 +205,11 @@ fn small_card(bytes: u64) -> Option<u64> {
 /// The engine begins a frame: once a second what it aims to have follows the room on the card, if that has little memory.
 pub(crate) fn frame() {
     streamed::follow();
+}
+
+/// Bytes of what is streamed that are in use, and how many the engine aims for.
+pub(crate) fn streamed_aim() -> Option<[u64; 2]> {
+    (base() != 0).then(streamed::aim).flatten()
 }
 
 /// How the game's memory stands, for the log; nothing if it is not ours.

@@ -16,7 +16,7 @@ const SAMPLES: u32 = 9;
 const WHOSE: u32 = 5;
 const LIT: [u32; 2] = [10, 11];
 
-const PROGRAM: &[u8] = include_bytes!("../../../shaders/rr_own.dxil");
+const PROGRAM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rr_own.dxil"));
 static PASS: Mutex<Option<Pass>> = Mutex::new(None);
 
 /// What a program with this sum leaves to do: the bits.

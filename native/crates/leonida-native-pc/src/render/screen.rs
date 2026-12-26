@@ -42,9 +42,9 @@ use generated::{Engines, Generated};
 const BUFFERS: u32 = 3;
 /// Lists of a present the card may not be through with. The next one waits.
 const IN_THE_AIR: usize = 8;
-const CORNER: &[u8] = include_bytes!("../../shaders/screen_corner.dxil");
-const TEXEL: &[u8] = include_bytes!("../../shaders/screen_texel.dxil");
-const PANE: &[u8] = include_bytes!("../../shaders/screen_pane.dxil");
+const CORNER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/screen_corner.dxil"));
+const TEXEL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/screen_texel.dxil"));
+const PANE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/screen_pane.dxil"));
 
 /// One of the pictures of a present, as the engine describes it. (Each covers the whole screen: it asks for nothing else.)
 #[repr(C)]
@@ -161,7 +161,6 @@ impl Screen {
         s.microseconds += began.elapsed().as_micros() as u64;
         slow::spent(On::Screen, began.elapsed());
         if let Err(why) = done {
-            super::neural::not_run();
             ends_if_gone(&s.device, &why);
             note(&mut s.whys, why);
         }
@@ -193,7 +192,6 @@ fn is_gone(device: &ID3D12Device) -> bool {
 fn ends_if_gone(device: &ID3D12Device, why: &str) {
     if is_gone(device) {
         let told = super::crash::told(device);
-        super::neural::lost();
         system::lost(&format!("a present: {why}{told}"));
     }
 }
@@ -234,7 +232,7 @@ impl State {
         };
         let (picture, format) = texture(&planes[under])?;
         // (More than one over the picture never comes.)
-        let over = planes.iter().enumerate().find(|&(i, _)| i != under && !crate::trainer::interface_hidden()).map(|(_, p)| texture(p).map(|(t, f)| (t, f, p.colours == BRIGHT))).transpose()?;
+        let over = planes.iter().enumerate().find(|&(i, _)| i != under).map(|(_, p)| texture(p).map(|(t, f)| (t, f, p.colours == BRIGHT))).transpose()?;
         let size = [picture.title.width as u32, picture.title.height];
         super::figures::shows(size);
         let shown = hdr::buffers(format);
@@ -265,7 +263,6 @@ impl State {
             system::end("its window is gone");
             return Ok(());
         }
-        self.generated.worked = None;
         if self.chain.as_ref().is_some_and(|c| (c.size, c.format) != (size, shown)) {
             self.catch_up()?;
             self.settle()?;
@@ -318,15 +315,7 @@ impl State {
         // SAFETY: an open list of ours; the buffer, the pictures (kept with the list) and the panels' sheets live until it has run.
         let read = unsafe {
             let bright = planes[under].colours == BRIGHT;
-            // (Before the interface and the panels come over it.)
-            let worked = match self.generated.worked.take() {
-                Some(worked) => {
-                    flight.keeps.push(Box::new(worked.0.clone()));
-                    Some(worked)
-                }
-                None => super::neural::over(&self.device, &list, &picture.resource, bright.then_some(chain.white), &mut flight.keeps),
-            };
-            let (texture, format_of_it) = worked.as_ref().map_or((&picture.resource, format), |(t, f)| (t, *f));
+            let (texture, format_of_it) = (&picture.resource, format);
             let turned = if gathers {
                 let of = warp::Picture { texture, size: picture_is, format: format_of_it };
                 let turned = self.warp.before_streamline(&self.device, &list, of, inputs.as_ref(), size, &mut flight.keeps);

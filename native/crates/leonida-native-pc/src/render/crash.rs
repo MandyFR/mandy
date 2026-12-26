@@ -229,11 +229,6 @@ pub(crate) fn told(device: &ID3D12Device) -> String {
 /// The report named a program that only one option brings.
 static BLAMED: AtomicBool = AtomicBool::new(false);
 
-/// Whether the report itself says which option the card was lost with. (Nobody has to guess then.)
-pub(super) fn blamed() -> bool {
-    BLAMED.load(Relaxed)
-}
-
 /// The option without which the program the card was at does not run, if there is one. (These two trace the shadows of hair in the light of lamps, and
 /// the game takes them only where that option is raised. Cards were lost at the first again and again, at every start for some players.)
 fn to_blame(known: &str) -> Option<&'static str> {

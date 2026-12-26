@@ -7,14 +7,8 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
-[features]
-# The bench kit drives the program from outside (src/bench_remote): never in one for players.
-bench-remote = ["leonida-native-input/bench-remote"]
-
 [dependencies]
 blake3.workspace = true
-leonida-native-coop.workspace = true
-leonida-native-mp.workspace = true
 leonida-native-input.workspace = true
 leonida-native-sound.workspace = true
 leonida-native-core.workspace = true

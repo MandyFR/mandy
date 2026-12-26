@@ -853,6 +853,13 @@ fn asked(most: usize) -> Option<usize> {
     resolve_workers(std::env::var("LEONIDA_NATIVE_SUBRENDER_WORKERS").ok().as_deref(), most, logical)
 }
 
+/// How many recording threads the title has: its own five, or what it was given.
+static THREADS: AtomicUsize = AtomicUsize::new(BUILT);
+
+pub(crate) fn recording() -> usize {
+    THREADS.load(Ordering::Relaxed)
+}
+
 /// Gives the title in the image at `base` the recording threads
 /// [`asked`] says, if it is a build we have the table
 /// for. Call before any other hook is placed (a detour's moved
@@ -898,9 +905,10 @@ pub fn recording_threads(base: usize) {
     }
 
     match place(s, base, tls, threads) {
-        Ok(replayed) => tracing::info!(
-            "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
-        ),
+        Ok(replayed) => {
+            THREADS.store(threads, Ordering::Relaxed);
+            tracing::info!("recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off");
+        }
         Err(e) => tracing::warn!("recording threads: {e}; the title keeps its {BUILT}"),
     }
 }

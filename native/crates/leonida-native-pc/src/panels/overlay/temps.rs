@@ -106,7 +106,7 @@ fn give_up(why: &str) {
 }
 
 fn start() {
-    if super::super::f1::base::rig::on_wine() {
+    if super::super::on_wine() {
         return give_up("Wine");
     }
     let Some(card) = crate::render::figures::card_ids() else { return give_up("no card") };

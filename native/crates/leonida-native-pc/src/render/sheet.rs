@@ -29,8 +29,8 @@ const PICTURE: u64 = 4 * (WIDTH * HEIGHT) as u64;
 pub(super) const RANGE: u64 = 64;
 /// Frames until the card is through with one for certain.
 const FRAMES: u32 = 8;
-const RANGES: &[u8] = include_bytes!("../../shaders/sheet_range.dxil");
-const TILES: &[u8] = include_bytes!("../../shaders/sheet_tile.dxil");
+const RANGES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sheet_range.dxil"));
+const TILES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sheet_tile.dxil"));
 
 static ASKED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 static ANY: AtomicBool = AtomicBool::new(false);

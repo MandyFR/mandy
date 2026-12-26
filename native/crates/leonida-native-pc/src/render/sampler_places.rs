@@ -58,7 +58,7 @@ const TWELVE: u32 = 0x4140_0000;
 const READS: [f32; 27] = [
     0.5, 0.75, 1.0, 0.5, 0.75, 0.75, 0.25, 1.0, 0.5, 0.75, 0.75, 1.0, 0.75, 0.75, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 0.75, 0.25, 0.25, 1.0, 0.5, 0.5, 1.0,
 ];
-const PROBE: &[u8] = include_bytes!("../../shaders/sampler_places.dxil");
+const PROBE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sampler_places.dxil"));
 /// The program that is kept: a number, and what the driver made of it.
 const FILE: &str = "places.bin";
 
@@ -341,7 +341,7 @@ mod tests {
     fn one_run() {
         let Ok(asked) = std::env::var(ASKED) else { return };
         let (others, folder) = asked.split_once(';').unwrap();
-        let gpu = Gpu::get().expect("a card");
+        let Some(gpu) = Gpu::get() else { return };
         let _theirs = (others == "first").then(|| OTHERS.map(|w| signature(&gpu.device, &[w], 0).expect("another's root signature")));
         let _places = take(&gpu.device).expect("the places");
         let began = std::time::Instant::now();

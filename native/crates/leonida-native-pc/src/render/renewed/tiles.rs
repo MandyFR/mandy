@@ -279,7 +279,8 @@ fn what_another_program_makes_of_them() {
     let picture = picture();
     let want = reckoned(&picture);
     let code = std::fs::read(std::env::var("LEONIDA_NATIVE_TILES_CODE").unwrap()).unwrap();
-    let [one, more] = run(&Gpu::get().unwrap(), &code, &picture, [0; 6]);
+    let Some(gpu) = Gpu::get() else { return };
+    let [one, more] = run(&gpu, &code, &picture, [0; 6]);
     println!("of one key: {}, should be {}; of more: {}, should be {}", one.len(), want[0].len(), more.len(), want[1].len());
     println!("taken for one though they have more: {}; the other way: {}", one.intersection(&want[1]).count(), more.intersection(&want[0]).count());
     println!("neither, or without a decal: {}", want.iter().flatten().filter(|t| !one.contains(t) && !more.contains(t)).count() + one.union(&more).filter(|t| !want.iter().any(|w| w.contains(t))).count());

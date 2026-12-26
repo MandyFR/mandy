@@ -6,19 +6,13 @@
 //!
 //! What was put right:
 //! * the sorting of tiles for projected decals, translated: with waves of 32 a tile of two objects, one in its upper and one in its lower half,
-//!   was taken for one, and whole squares of 8 by 8 pixels lost their stains. Ours; its source is beside it in `shaders/programs`;
-//!
-//! and these, from `shaders/replace` (origin: NOTICE.md):
-//! * the shadows of local lights, five programs: a tile's entry in the atlas and its flags reached half of the tile's pixels by luck;
-//! * their two filters: the sum of nine values, where their mean was meant, does not fit the atlas's byte;
-//! * the masks of materials: the surface's specular colour by the game's own curve.
+//!   was taken for one, and whole squares of 8 by 8 pixels lost their stains. Ours; its source is in `shaders/programs`.
 //!
 //! And one that a single kind of PC runs ([`ROUNDS_ON_RADV`]): the program that works out animation graphs in rounds. On AMD cards under
 //! vkd3d-proton RADV can read old values between two rounds, which deforms faces; ours keeps the first 4096 words in group memory. Nobody
 //! has seen the fault on another PC, and the pack's stays there. Its source is beside it in `shaders/programs`.
 //!
-//! They are made with `dxc -T cs_6_6 -E main -HV 2021 -O3 -Qstrip_reflect -Qstrip_debug -DLEONIDA_NATIVE_VIEW_HEAP_SIZE=1000000u -I shaders/replace`
-//! from `shaders/replace/<hash>.compute.hlsl`, those with `.tabled` with `-DLEONIDA_NATIVE_PACK_TABLES` too, as `crates/leonida-native-pack/build.rs` makes them.
+//! `build.rs` makes them, as `pack/crates/leonida-native-pack/build.rs` makes those of the pack.
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use super::desc::Stage;
@@ -26,20 +20,10 @@ use super::desc::Stage;
 const AMD: u32 = 0x1002;
 
 /// Compute programs by hash, each in the forms a pack may have it in.
-static RENEWED: [(u64, &[&[u8]]); 9] = [
-    (0x002e_93a6_cc2a_a355, &[include_bytes!("../../shaders/programs/002e93a6cc2aa355.dxil")]),
-    (0x07c9_3bfb_77fe_cebb, &[include_bytes!("../../shaders/programs/07c93bfb77fecebb.dxil")]),
-    (0x0e64_f14f_ae06_0d04, &[include_bytes!("../../shaders/programs/0e64f14fae060d04.dxil")]),
-    (0x0e90_505e_ff27_4aa4, &[include_bytes!("../../shaders/programs/0e90505eff274aa4.dxil")]),
-    (0x96cc_b14e_f981_fd85, &[include_bytes!("../../shaders/programs/96ccb14ef981fd85.dxil")]),
-    (0xdbdb_f362_9872_7135, &[include_bytes!("../../shaders/programs/dbdbf36298727135.dxil")]),
-    (0xb1eb_5db3_61c1_0621, &[include_bytes!("../../shaders/programs/b1eb5db361c10621.tabled.dxil"), include_bytes!("../../shaders/programs/b1eb5db361c10621.dxil")]),
-    (0xc078_2359_1d4c_66c0, &[include_bytes!("../../shaders/programs/c07823591d4c66c0.tabled.dxil"), include_bytes!("../../shaders/programs/c07823591d4c66c0.dxil")]),
-    (0xf0c9_1b4d_2578_f5bf, &[include_bytes!("../../shaders/programs/f0c91b4d2578f5bf.tabled.dxil"), include_bytes!("../../shaders/programs/f0c91b4d2578f5bf.dxil")]),
-];
+static RENEWED: [(u64, &[&[u8]]); 1] = [(0x0e90_505e_ff27_4aa4, &[include_bytes!(concat!(env!("OUT_DIR"), "/0e90505eff274aa4.dxil"))])];
 
 /// For AMD cards under Wine alone. (Of the size of a wave it asks nothing: it goes by the group's own numbers, and has no operation on waves.)
-static ROUNDS_ON_RADV: (u64, &[&[u8]]) = (0x0aa7_9340_9479_4dbf, &[include_bytes!("../../shaders/programs/0aa7934094794dbf.dxil")]);
+static ROUNDS_ON_RADV: (u64, &[&[u8]]) = (0x0aa7_9340_9479_4dbf, &[include_bytes!(concat!(env!("OUT_DIR"), "/0aa7934094794dbf.dxil"))]);
 
 /// The renderer's card is AMD's, and this is Wine.
 static RADV: AtomicBool = AtomicBool::new(false);
@@ -126,68 +110,6 @@ mod tests {
                 assert_eq!(of(hash, Stage::Compute, form).unwrap().as_ptr(), forms[n].as_ptr(), "{hash:016x}");
             }
             assert!(of(hash, Stage::Pixel, forms[0]).is_none());
-        }
-    }
-
-    /// The shadows of local lights trace. In a pack for a card without rays that program does not, and stays, though it may bind the same.
-    #[test]
-    fn a_program_that_traces_takes_no_place_of_one_that_does_not() {
-        let tracing: Vec<_> = RENEWED.iter().filter(|(_, forms)| traces(forms[0])).collect();
-        assert_eq!(tracing.len(), 5);
-        for (hash, forms) in tracing {
-            let mut without = forms[0].to_vec();
-            let wants = part(&without, b"SFI0").unwrap().as_ptr() as usize - without.as_ptr() as usize;
-            without[wants + 2] &= !0x10;
-            assert!(!traces(&without) && declared(&without) == declared(forms[0]));
-            assert!(of(*hash, Stage::Compute, &without).is_none() && of(*hash, Stage::Compute, forms[0]).is_some(), "{hash:016x}");
-        }
-    }
-
-    #[test]
-    fn the_graphs_program_is_ours_on_an_amd_card_under_wine_alone() {
-        let (hash, forms) = ROUNDS_ON_RADV;
-        for (vendor, wine, ours) in [(AMD, true, true), (AMD, false, false), (0x10de, true, false), (0x10de, false, false), (0x8086, true, false), (0, true, false)] {
-            assert_eq!(is_radv(vendor, wine), ours, "{vendor:#x} {wine}");
-            let new = on(is_radv(vendor, wine), hash, Stage::Compute, forms[0]);
-            assert_eq!(new.map(<[u8]>::as_ptr), ours.then_some(forms[0].as_ptr()), "{vendor:#x} {wine}");
-            // The others do not ask for the card.
-            assert!(RENEWED.iter().all(|(hash, forms)| on(is_radv(vendor, wine), *hash, Stage::Compute, forms[0]).is_some()));
-        }
-        // Nobody has said which card it is (and none of these tests does): the pack's.
-        assert!(of(hash, Stage::Compute, forms[0]).is_none());
-        // Not where the pack's binds anything else, and not in another stage.
-        assert!(on(true, hash, Stage::Compute, RENEWED[0].1[0]).is_none() && on(true, hash, Stage::Pixel, forms[0]).is_none());
-    }
-
-    /// What the converter's own binds in a pack for any card: the words, the constants of its table at a register, the tables' lists.
-    #[test]
-    fn the_graphs_program_binds_what_the_packs_does() {
-        assert_eq!(declared(ROUNDS_ON_RADV.1[0]).unwrap(), [[2, 0, 0, 0], [2, 1, 128, 128], [4, 1, 252, 252]]);
-    }
-
-    #[test]
-    fn one_that_binds_anything_else_stays() {
-        let (hash, forms) = RENEWED[0];
-        let mut other = forms[0].to_vec();
-        let part = other.windows(4).position(|w| w == b"PSV0").unwrap() + 8;
-        let list = part + 4 + u32::from_le_bytes(other[part..part + 4].try_into().unwrap()) as usize;
-        other[list + 8 + 8] ^= 1;
-        assert!(of(hash, Stage::Compute, &other).is_none());
-        assert!(of(hash, Stage::Compute, b"no container").is_none());
-        assert!(of(hash ^ 1, Stage::Compute, forms[0]).is_none());
-        for n in 0..forms[0].len().min(4096) {
-            let _ = declared(&forms[0][..n]);
-        }
-    }
-
-    /// The pack of this PC has every one of them in a form there is a newer one for.
-    #[test]
-    #[ignore = "needs the pack of the game's programs"]
-    fn every_one_has_its_place_in_the_real_pack() {
-        let pack = super::super::pack::Pack::open(&super::super::pack::tests::real()).unwrap();
-        for (hash, forms) in RENEWED {
-            let program = pack.program(hash, Stage::Compute).unwrap();
-            assert!(forms.iter().any(|f| **f == program.code[..]), "{hash:016x}");
         }
     }
 }

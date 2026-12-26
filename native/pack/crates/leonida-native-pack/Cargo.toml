@@ -1,6 +1,6 @@
 [package]
 name = "leonida-native-pack"
-description = "Makes render.pack: the game's programs as PC programs, from the player's own files (native/docs/MAKING_THE_PACK.md)."
+description = "Makes render.pack: the game's programs as PC programs, from the player's own files (native/pack/README.md)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -21,6 +21,35 @@ pub(crate) mod tests {
         std::env::var_os("LEONIDA_NATIVE_D3D_DEBUG").is_some()
     }
 
+    fn asked() -> &'static str {
+        static ASKED: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| std::env::var("LEONIDA_NATIVE_TEST_CARD").unwrap_or_default());
+        &ASKED
+    }
+
+    /// The tests that draw with this PC's card, or show a window, are for by hand (`LEONIDA_NATIVE_TEST_CARD=1`): somebody may be playing or measuring
+    /// beside them. Without it they pass by, or draw on the processor (`=software`; not all of them can there).
+    pub(crate) fn may_use_the_card() -> bool {
+        asked() == "1"
+    }
+
+    /// The device tests draw with, if there is to be one.
+    pub(crate) fn open(least: windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL) -> Option<ID3D12Device> {
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain creations.
+        unsafe {
+            match asked() {
+                "1" => D3D12CreateDevice(None, least, &mut device).ok()?,
+                "software" => {
+                    let soft: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?.EnumWarpAdapter().ok()?;
+                    D3D12CreateDevice(&soft, least, &mut device).ok()?;
+                }
+                _ => return None,
+            }
+        }
+        device
+    }
+
     /// A device (the process has one for all tests); `None` on a PC without. With `LEONIDA_NATIVE_D3D_DEBUG=1` the debug layer watches it ([`complaints`]):
     /// run the tests on one thread then, or one hears what another did.
     pub(crate) fn device() -> Option<ID3D12Device> {
@@ -35,10 +64,7 @@ pub(crate) mod tests {
                 }
             }
         });
-        let mut device: Option<ID3D12Device> = None;
-        // SAFETY: a plain creation.
-        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.ok()?;
-        device
+        open(D3D_FEATURE_LEVEL_12_0)
     }
 
     /// What the debug layer has said against the use of `device` since the last call: its warnings, errors and worse.

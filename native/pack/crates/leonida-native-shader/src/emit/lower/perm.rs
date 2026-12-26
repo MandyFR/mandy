@@ -395,6 +395,9 @@ mod tests {
         }
 
         fn device(warp: bool) -> Result<Host, String> {
+            if !warp && std::env::var("LEONIDA_NATIVE_TEST_CARD").as_deref() != Ok("1") {
+                return Err("this PC's card is only for tests by hand (LEONIDA_NATIVE_TEST_CARD=1)".into());
+            }
             let err = |e: windows::core::Error| e.message().to_string();
             // SAFETY: plain D3D12/DXGI calls with valid out pointers.
             unsafe {

@@ -12,7 +12,7 @@ use crate::policy::{PolicyError, ensure_outside_repo};
 pub struct Config {
     /// The user's dump of the title (`LEONIDA_NATIVE_GAME_DIR`).
     pub game_dir: Option<PathBuf>,
-    /// Root for all derived data (`LEONIDA_NATIVE_CACHE_DIR`). Always outside the
+    /// Root for all derived data (`LEONIDA_NATIVE_CACHE_DIR`, else `native` in the other engine's). Always outside the
     /// repository.
     pub cache_dir: PathBuf,
     /// What titles write and must keep, persistent local storage
@@ -25,7 +25,7 @@ impl Config {
     /// Loads configuration from the environment.
     pub fn load() -> Result<Self> {
         let env_path = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
-        let cache_dir = env_path("LEONIDA_NATIVE_CACHE_DIR").map_or_else(|| default_dir("cache"), Ok)?;
+        let cache_dir = env_path("LEONIDA_NATIVE_CACHE_DIR").map_or_else(|| default_dir("cache").map(|cache| cache.join("native")), Ok)?;
         let data_dir = env_path("LEONIDA_NATIVE_DATA_DIR").map_or_else(|| default_dir("data"), Ok)?;
         Ok(Config { game_dir: env_path("LEONIDA_NATIVE_GAME_DIR"), cache_dir, data_dir })
     }
@@ -50,7 +50,7 @@ fn subdir(root: &Path, sub: &str) -> Result<PathBuf> {
 
 /// `<name>` beside the running executable when that folder already exists
 /// (a portable install keeps `data` and `cache` there), else
-/// NOTICE.md (elsewhere the XDG or home cache).
+/// `%LOCALAPPDATA%/leonida/<name>` (elsewhere the XDG or home cache), where the other engine has its own.
 fn default_dir(name: &str) -> Result<PathBuf> {
     let exe = std::env::current_exe().ok();
     if let Some(dir) = exe
@@ -71,7 +71,7 @@ fn default_dir_from(name: &str, var: impl Fn(&str) -> Option<OsString>) -> Resul
         .map(PathBuf::from)
         .or_else(|| var("HOME").map(|home| PathBuf::from(home).join(".cache")))
         .context("cannot determine a user directory; set LEONIDA_NATIVE_CACHE_DIR and LEONIDA_NATIVE_DATA_DIR")?;
-    Ok(base.join("mandy").join(name))
+    Ok(base.join("leonida").join(name))
 }
 
 /// `<dir>/<name>` when it is an existing folder outside the source tree.
@@ -107,17 +107,17 @@ mod tests {
         ];
         assert_eq!(
             dir(&all).unwrap(),
-            Path::new("/local").join("mandy").join("cache")
+            Path::new("/local").join("leonida").join("cache")
         );
         assert_eq!(
             dir(&all[..2]).unwrap(),
-            Path::new("/xdg").join("mandy").join("cache")
+            Path::new("/xdg").join("leonida").join("cache")
         );
         assert_eq!(
             dir(&all[..1]).unwrap(),
             Path::new("/home/u")
                 .join(".cache")
-                .join("mandy")
+                .join("leonida")
                 .join("cache")
         );
         assert_eq!(dir(&[]), None);
@@ -136,7 +136,7 @@ mod tests {
             .unwrap(),
             Path::new("/home/u")
                 .join(".cache")
-                .join("mandy")
+                .join("leonida")
                 .join("cache")
         );
         assert_eq!(dir(&[("XDG_CACHE_HOME", "")]), None);

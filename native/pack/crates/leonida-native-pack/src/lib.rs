@@ -1,4 +1,4 @@
-//! Makes `render.pack` from the player's own game files: every program of the game as a PC program (docs/MAKING_THE_PACK.md).
+//! Makes `render.pack` from the player's own game files: every program of the game as a PC program (pack/README.md).
 //!
 //! The game's programs go through an earlier port's converter (`leonida-native-shader`); for those it has a better one for, our own is taken ([`ours`]). A
 //! program that cannot be made is told with its reason and left out, and the others go on.

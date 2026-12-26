@@ -17,7 +17,7 @@ pub(super) fn wanted(missed: u32) -> bool {
     missed < FEW
 }
 
-const PROGRAM: &[u8] = include_bytes!("../../shaders/stretch.dxil");
+const PROGRAM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/stretch.dxil"));
 static PASS: Mutex<Option<Pass>> = Mutex::new(None);
 
 /// Records it: the first `from` pixels of `color`, which is at home before and after, drawn `jitter` beside their middles, over the first `to` pixels

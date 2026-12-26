@@ -10,7 +10,7 @@ use windows::core::Interface;
 
 use super::dlss::{Map, NGX, ONE, Params, held, slot, well};
 use super::generate::{Inputs, MOST, View, single};
-use super::mfg::{Arch, arch};
+use super::arch::{Arch, arch};
 
 /// `NVSDK_NGX_Feature_FrameGeneration`.
 const FEATURE: i32 = 11;
@@ -32,7 +32,7 @@ pub(super) fn able(can: Map) -> Result<u32, String> {
         return Err(format!("the driver is too old for it (at least {least:?})"));
     }
     if number(c"FrameGeneration.Available") != Some(1) {
-        let without = arch() == Arch::AmpereTuring && !crate::mods::unlocker_loaded();
+        let without = arch() == Arch::AmpereTuring;
         return Err(none(without, number(c"FrameGeneration.FeatureInitResult")));
     }
     Ok(can.get(slot::GET_U32, c"DLSSG.MultiFrameCountMax").unwrap_or(1).clamp(1, MOST))
@@ -98,12 +98,9 @@ impl Feature {
         ] {
             map.u32(name, value);
         }
-        super::mfg::try_unlock_loaded_providers();
         let mut handle = std::ptr::null_mut();
         // SAFETY: an open list of ours, the parameters just filled, a place for the answer.
         let said = unsafe { (ngx.create)(list.as_raw(), FEATURE, params, &mut handle) };
-        // (The library may have come only now.)
-        super::mfg::try_unlock_loaded_providers();
         if !well(said) || handle.is_null() {
             // SAFETY: made just now.
             unsafe { (ngx.destroy)(params) };

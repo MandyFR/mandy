@@ -17,7 +17,7 @@ pub const START: &str = "leonida_native_start";
 const OURS: [&str; 3] = ["ws2_32.dll", "winhttp.dll", "gameinput.dll"];
 
 /// Microsoft's Direct3D 12 runtime beside the program: the system's Direct3D asks the program's exports for its version and folder.
-const D3D12_VERSION: u32 = 620;
+pub const D3D12_VERSION: u32 = 620;
 const D3D12_FOLDER: &str = ".\\D3D12\\";
 
 const DATA: &[u8; 8] = b".pcdata\0";
@@ -319,37 +319,6 @@ pub fn own() -> Option<Own> {
     unsafe { read(base) }
 }
 
-/// Shows this process's program with the size and the number of sections of the original (`info`), as a start without this program does. Mods know the
-/// build by those and the date beside them, in the headers in memory or in Windows' list of modules, and do nothing in another program: ours has two
-/// sections more, behind the original's. ([`own`] knows it all the same.)
-pub fn shows_the_original(info: &ImageInfo) -> bool {
-    // SAFETY: the handle of the process's program, mapped for as long as the process lives.
-    let base = unsafe { windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()) } as usize;
-    // SAFETY: as above.
-    let shown = unsafe { shows(base, info.size_of_image, info.sections.len() as u16) };
-    crate::mods::host_name::list_size(base, info.size_of_image).is_some() && shown
-}
-
-/// # Safety
-/// `base` is an image Windows has mapped.
-unsafe fn shows(base: usize, size: u32, sections: u16) -> bool {
-    use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
-    // SAFETY: the first page of an image holds its headers; it is made writable for the writes, and then what it was.
-    unsafe {
-        let head = std::slice::from_raw_parts(base as *const u8, 0x1000);
-        let (Some(file), Some(opt)) = (layout::file_header_offset(head), layout::optional_header_offset(head)) else { return false };
-        let mut was = 0;
-        if VirtualProtect(base as *const _, 0x1000, PAGE_READWRITE, &mut was) == 0 {
-            return false;
-        }
-        ((base + file + 2) as *mut u16).write_unaligned(sections);
-        ((base + opt + 56) as *mut u32).write_unaligned(size);
-        let mut ignored = 0;
-        VirtualProtect(base as *const _, 0x1000, was, &mut ignored);
-        true
-    }
-}
-
 /// # Safety
 /// `base` is an image Windows has mapped.
 unsafe fn read(base: usize) -> Option<Own> {
@@ -493,7 +462,6 @@ mod tests {
 
     fn check(original: &[u8]) {
         let info = ImageInfo::parse(original).unwrap();
-        let mut whole = None;
         mapped(original, |module| {
             let base = module as usize;
             // SAFETY: Windows has just mapped it.
@@ -515,33 +483,6 @@ mod tests {
                 assert!((base..base + 0x1000_0000).contains(&folder), "not moved with the image: {folder:#x} of {base:#x}");
                 assert_eq!(std::ffi::CStr::from_ptr(folder as *const _).to_str().unwrap(), D3D12_FOLDER);
                 assert_eq!((export(c"NvOptimusEnablement") as *const u32).read(), 1);
-            }
-            // Mods know the build by the size, the sections and the date in the headers in memory, or by the size in Windows' list. What stands behind
-            // the original's end is found all the same.
-            // SAFETY: Windows has just mapped it.
-            unsafe {
-                let head = || std::slice::from_raw_parts(base as *const u8, 0x1000);
-                let size = || read_u32(head(), layout::optional_header_offset(head()).unwrap() + 56);
-                let count = || read_u16(head(), layout::file_header_offset(head()).unwrap() + 2).map(usize::from);
-                let listed = || {
-                    use windows_sys::Win32::System::{ProcessStatus::*, Threading::GetCurrentProcess};
-                    let mut said: MODULEINFO = std::mem::zeroed();
-                    assert_ne!(GetModuleInformation(GetCurrentProcess(), module, &mut said, size_of::<MODULEINFO>() as u32), 0);
-                    said.SizeOfImage
-                };
-                assert_ne!(size(), Some(info.size_of_image));
-                assert_eq!((size(), count()), (Some(listed()), Some(info.sections.len() + 2)));
-                let before = read(base).expect("one of ours");
-                assert!(shows(base, info.size_of_image, info.sections.len() as u16));
-                whole = crate::mods::host_name::list_size(base, info.size_of_image);
-                assert_eq!((size(), listed(), count()), (Some(info.size_of_image), info.size_of_image, Some(info.sections.len())));
-                // (The system's part of the start asks again, after the mods.)
-                let after = read(base).expect("still one of ours");
-                assert_eq!((after.hash, after.name, after.info.imports.len()), (before.hash, before.name, before.info.imports.len()));
-                assert_eq!((after.info.size_of_image, after.info.entry_rva), (before.info.size_of_image, before.info.entry_rva));
-                assert_eq!(read_u32(head(), layout::file_header_offset(head()).unwrap() + 4), Some(info.timestamp));
-                let version = GetProcAddress(module, c"D3D12SDKVersion".as_ptr().cast()).map(|f| f as usize).expect("still exported");
-                assert_eq!((version as *const u32).read(), D3D12_VERSION);
             }
             for export in info.exports.iter().filter(|e| e.rva.is_some()) {
                 let name = std::ffi::CString::new(export.name.clone().unwrap()).unwrap();
@@ -567,8 +508,6 @@ mod tests {
                     assert!(wanted.contains(&(dll.clone(), symbol.clone(), slot)), "{dll} {symbol} {slot:#x}");
                 }
             }
-            // (It goes away, which the game's program never does: as it came.)
-            crate::mods::host_name::list_size(base, whole.expect("in Windows' list"));
         });
     }
 

@@ -1,243 +1,110 @@
-//! The texts of the F1 menu: an earlier port's own in every language it has (`locales/*.json`), as a table in the program.
-mod build_pictures;
+//! Compiles the programs of `shaders/` for the card (HLSL of ours, which `render/` has in it), with Microsoft's compiler: `DXC` names it, else the
+//! newest one of the Windows SDK is taken, which signs what it makes.
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-use std::collections::BTreeMap;
-use std::fmt::Write;
-use std::path::Path;
+/// Each program: its name, its source, the kind, where it begins, and what else it is compiled with.
+const PROGRAMS: &[(&str, &str, &str, &str, &[&str])] = &[
+    ("cas", "cas", "cs_6_0", "main", &[]),
+    ("cas_hdr", "cas", "cs_6_0", "main", &["-DCAS_HDR=1"]),
+    ("rcas", "rcas", "cs_6_0", "main", &[]),
+    ("rcas_hdr", "rcas", "cs_6_0", "main", &["-DRCAS_HDR=1"]),
+    ("nis", "nis", "cs_6_0", "main", &["-HV", "2018", "-DNIS_HDR_MODE=0", "-DNIS_CLAMP_OUTPUT=1"]),
+    ("nis_hdr", "nis", "cs_6_0", "main", &["-HV", "2018", "-DNIS_HDR_MODE=1", "-DNIS_CLAMP_OUTPUT=0"]),
+    ("estimate_keep", "estimate", "cs_6_6", "keep", &["-HV", "2018"]),
+    ("estimate_mean", "estimate", "cs_6_6", "mean", &["-HV", "2018"]),
+    ("estimate_place", "estimate", "cs_6_6", "place", &["-HV", "2018"]),
+    ("estimate_gather", "estimate", "cs_6_6", "gather", &["-HV", "2018"]),
+    ("estimate_gather_more", "estimate", "cs_6_6", "gather_more", &["-HV", "2018"]),
+    ("estimate_raise", "estimate", "cs_6_6", "raise", &["-HV", "2018"]),
+    ("estimate_clear_air", "estimate", "cs_6_6", "clear_air", &["-HV", "2018"]),
+    ("estimate_reflect_light", "estimate", "cs_6_6", "reflect_light", &["-HV", "2018"]),
+    ("estimate_bound_light", "estimate", "cs_6_6", "bound_light", &["-HV", "2018"]),
+    ("estimate_neutral", "estimate", "cs_6_6", "neutral", &["-HV", "2018"]),
+    ("estimate_nothing", "estimate", "cs_6_6", "nothing", &["-HV", "2018"]),
+    ("estimate_measured", "estimate", "cs_6_6", "measured", &["-HV", "2018"]),
+    ("estimate_corner", "estimate", "vs_6_6", "corner", &["-HV", "2018"]),
+    ("estimate_mirror", "estimate", "ps_6_6", "mirror", &["-HV", "2018"]),
+    ("guides", "guides", "cs_6_0", "main", &[]),
+    ("quad_mask", "quad_mask", "ps_6_0", "main", &[]),
+    ("rays_triangles", "rays", "cs_6_6", "triangles", &[]),
+    ("rays_corners", "rays", "cs_6_6", "corners", &[]),
+    ("rays_positions", "rays", "cs_6_6", "positions", &[]),
+    ("rays_instances", "rays", "cs_6_6", "instances", &[]),
+    ("rectangles", "rectangles", "gs_6_0", "main", &[]),
+    ("rectangles_c4_t2", "rectangles", "gs_6_0", "main", &["-DCOLOUR=float4", "-DFIRST=float2"]),
+    ("rectangles_t2", "rectangles", "gs_6_0", "main", &["-DFIRST=float2"]),
+    ("rectangles_t4", "rectangles", "gs_6_0", "main", &["-DFIRST=float4"]),
+    ("rectangles_t4_t4", "rectangles", "gs_6_0", "main", &["-DFIRST=float4", "-DSECOND=float4"]),
+    ("rr_energy", "rr_energy", "cs_6_0", "main", &[]),
+    ("rr_glass", "rr_glass", "cs_6_0", "main", &[]),
+    ("rr_light", "rr_light", "cs_6_0", "main", &[]),
+    ("rr_motion", "rr_motion", "cs_6_0", "main", &[]),
+    ("rr_objects_take", "rr_objects", "cs_6_0", "take", &[]),
+    ("rr_objects_ask", "rr_objects", "cs_6_0", "ask", &[]),
+    ("rr_objects_pair", "rr_objects", "cs_6_0", "pair", &[]),
+    ("rr_objects_reset", "rr_objects", "cs_6_0", "reset", &[]),
+    ("rr_objects_keep", "rr_objects", "cs_6_0", "keep", &[]),
+    ("rr_own", "rr_own", "cs_6_0", "main", &[]),
+    ("rr_skin", "rr_skin", "cs_6_0", "main", &[]),
+    ("rr_water", "rr_water", "cs_6_0", "main", &[]),
+    ("sampler_places", "sampler_places", "cs_6_0", "main", &[]),
+    ("screen_corner", "screen", "vs_6_6", "corner", &[]),
+    ("screen_texel", "screen", "ps_6_6", "texel", &[]),
+    ("screen_pane", "screen", "ps_6_6", "pane", &[]),
+    ("sheet_range", "sheet", "cs_6_6", "range", &[]),
+    ("sheet_tile", "sheet", "cs_6_6", "tile", &[]),
+    ("stretch", "stretch", "cs_6_0", "main", &[]),
+    ("wake", "wake", "cs_6_0", "main", &[]),
+    ("warp_edges", "warp_edges", "cs_6_0", "main", &[]),
+    ("warp_field", "warp_field", "cs_6_0", "main", &[]),
+    ("0e90505eff274aa4", "programs/0e90505eff274aa4.compute", "cs_6_6", "main", OF_THE_GAME),
+    ("0aa7934094794dbf", "programs/0aa7934094794dbf.compute", "cs_6_6", "main", OF_THE_GAME),
+];
+/// Those that stand in the place of one of the pack's (`render/renewed.rs`), as the pack's are made.
+const OF_THE_GAME: &[&str] = &["-HV", "2021", "-O3", "-Qstrip_reflect", "-Qstrip_debug", "-DLEONIDA_NATIVE_VIEW_HEAP_SIZE=1000000u"];
 
-struct Locale {
-    tag: String,
-    name: String,
-    aliases: Vec<String>,
-    messages: BTreeMap<String, String>,
+fn compiler() -> PathBuf {
+    if let Some(named) = std::env::var_os("DXC").filter(|d| !d.is_empty()) {
+        return named.into();
+    }
+    let kits = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
+    let newest = std::fs::read_dir(kits).into_iter().flatten().flatten().map(|v| v.path().join(r"x64\dxc.exe")).filter(|p| p.is_file()).max();
+    newest.unwrap_or_else(|| "dxc".into())
 }
 
-struct Parser<'a> {
-    src: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> Parser<'a> {
-    fn new(src: &'a str) -> Self {
-        let src = src.strip_prefix('\u{feff}').unwrap_or(src);
-        Self { src: src.as_bytes(), pos: 0 }
-    }
-
-    fn skip_ws(&mut self) {
-        while let Some(&b) = self.src.get(self.pos) {
-            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
-                self.pos += 1;
-            } else {
-                break;
-            }
-        }
-    }
-
-    fn peek(&mut self) -> Option<u8> {
-        self.skip_ws();
-        self.src.get(self.pos).copied()
-    }
-
-    fn expect(&mut self, expected: u8) -> Result<(), String> {
-        self.skip_ws();
-        match self.src.get(self.pos) {
-            Some(&b) if b == expected => {
-                self.pos += 1;
-                Ok(())
-            }
-            Some(&b) => Err(format!("expected {:?} at byte {}, got {:?}", expected as char, self.pos, b as char)),
-            None => Err(format!("expected {:?} at EOF", expected as char)),
-        }
-    }
-
-    fn parse_hex4(&mut self) -> Result<u16, String> {
-        let mut val = 0u16;
+fn programs(out: &Path) {
+    println!("cargo:rerun-if-changed=shaders");
+    println!("cargo:rerun-if-env-changed=DXC");
+    let (dxc, next, failed) = (compiler(), AtomicUsize::new(0), Mutex::new(Vec::new()));
+    std::thread::scope(|s| {
         for _ in 0..4 {
-            let b = *self.src.get(self.pos).ok_or("unexpected EOF in \\u escape")?;
-            self.pos += 1;
-            let digit = match b {
-                b'0'..=b'9' => b - b'0',
-                b'a'..=b'f' => b - b'a' + 10,
-                b'A'..=b'F' => b - b'A' + 10,
-                _ => return Err(format!("invalid hex digit {:?} in \\u escape", b as char)),
-            };
-            val = (val << 4) | u16::from(digit);
-        }
-        Ok(val)
-    }
-
-    fn parse_string(&mut self) -> Result<String, String> {
-        self.expect(b'"')?;
-        let mut out = String::new();
-        while self.pos < self.src.len() {
-            let b = self.src[self.pos];
-            if b == b'"' {
-                self.pos += 1;
-                return Ok(out);
-            }
-            if b == b'\\' {
-                self.pos += 1;
-                let esc = *self.src.get(self.pos).ok_or("unexpected EOF after \\")?;
-                self.pos += 1;
-                match esc {
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    b'/' => out.push('/'),
-                    b'b' => out.push('\u{0008}'),
-                    b'f' => out.push('\u{000c}'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
-                    b'u' => {
-                        let code = self.parse_hex4()?;
-                        if (0xD800..=0xDBFF).contains(&code) {
-                            if self.src.get(self.pos..self.pos + 2) != Some(b"\\u") {
-                                return Err("unpaired high surrogate in \\u escape".into());
-                            }
-                            self.pos += 2;
-                            let low = self.parse_hex4()?;
-                            if !(0xDC00..=0xDFFF).contains(&low) {
-                                return Err("invalid low surrogate in \\u escape".into());
-                            }
-                            let cp = 0x10000 + (((u32::from(code) - 0xD800) << 10) | (u32::from(low) - 0xDC00));
-                            let ch = char::from_u32(cp).ok_or("invalid Unicode scalar value")?;
-                            out.push(ch);
-                        } else {
-                            let ch = char::from_u32(u32::from(code)).ok_or("invalid Unicode scalar value")?;
-                            out.push(ch);
-                        }
+            s.spawn(|| {
+                while let Some((name, source, kind, begins, more)) = PROGRAMS.get(next.fetch_add(1, Relaxed)) {
+                    let run = Command::new(&dxc)
+                        .args(["-nologo", "-T", kind, "-E", begins])
+                        .args(*more)
+                        .args(["-I", "shaders/programs", "-Fo"])
+                        .arg(out.join(format!("{name}.dxil")))
+                        .arg(format!("shaders/{source}.hlsl"))
+                        .output();
+                    match run {
+                        Ok(run) if run.status.success() => {}
+                        Ok(run) => failed.lock().unwrap().push(format!("{name}: {}", String::from_utf8_lossy(&run.stderr))),
+                        Err(e) => failed.lock().unwrap().push(format!("{}: {e}; name the compiler in DXC", dxc.display())),
                     }
-                    other => return Err(format!("unsupported escape \\{}", other as char)),
                 }
-                continue;
-            }
-            if b < 0x20 {
-                return Err(format!("unescaped control byte 0x{b:02X} in string"));
-            }
-            let rest = std::str::from_utf8(&self.src[self.pos..]).map_err(|e| format!("invalid UTF-8: {e}"))?;
-            let ch = rest.chars().next().unwrap();
-            out.push(ch);
-            self.pos += ch.len_utf8();
+            });
         }
-        Err("unterminated string".into())
-    }
-
-    fn parse_string_array(&mut self) -> Result<Vec<String>, String> {
-        self.expect(b'[')?;
-        let mut items = Vec::new();
-        if self.peek() == Some(b']') {
-            self.pos += 1;
-            return Ok(items);
-        }
-        loop {
-            items.push(self.parse_string()?);
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b']') => {
-                    self.pos += 1;
-                    return Ok(items);
-                }
-                other => return Err(format!("expected ',' or ']' in array, got {other:?}")),
-            }
-        }
-    }
-
-    fn parse_messages(&mut self) -> Result<BTreeMap<String, String>, String> {
-        self.expect(b'{')?;
-        let mut map = BTreeMap::new();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            return Ok(map);
-        }
-        loop {
-            let key = self.parse_string()?;
-            self.expect(b':')?;
-            let val = self.parse_string()?;
-            if map.insert(key.clone(), val).is_some() {
-                return Err(format!("duplicate message key {key:?}"));
-            }
-            match self.peek() {
-                Some(b',') => self.pos += 1,
-                Some(b'}') => {
-                    self.pos += 1;
-                    return Ok(map);
-                }
-                other => return Err(format!("expected ',' or '}}' in messages, got {other:?}")),
-            }
-        }
-    }
-
-    fn parse_locale(&mut self) -> Result<Locale, String> {
-        self.expect(b'{')?;
-        let mut tag = None;
-        let mut name = None;
-        let mut aliases = Vec::new();
-        let mut messages = None;
-
-        if self.peek() != Some(b'}') {
-            loop {
-                let field = self.parse_string()?;
-                self.expect(b':')?;
-                match field.as_str() {
-                    "tag" => tag = Some(self.parse_string()?),
-                    "name" => name = Some(self.parse_string()?),
-                    "aliases" => aliases = self.parse_string_array()?,
-                    "messages" => messages = Some(self.parse_messages()?),
-                    other => return Err(format!("unknown top-level field {other:?}")),
-                }
-                match self.peek() {
-                    Some(b',') => self.pos += 1,
-                    Some(b'}') => {
-                        self.pos += 1;
-                        break;
-                    }
-                    other => return Err(format!("expected ',' or '}}' at top level, got {other:?}")),
-                }
-            }
-        } else {
-            self.pos += 1;
-        }
-        if self.peek().is_some() {
-            return Err(format!("trailing content at byte {}", self.pos));
-        }
-
-        Ok(Locale {
-            tag: tag.ok_or("missing \"tag\"")?,
-            name: name.ok_or("missing \"name\"")?,
-            aliases,
-            messages: messages.ok_or("missing \"messages\"")?,
-        })
-    }
-}
-
-/// `forward/nvngx.rs` as a library in `OUT_DIR`, which `render/neural_direct.rs` has in it. (As in an earlier port's build.)
-fn forwarder() {
-    println!("cargo:rerun-if-changed=forward/nvngx.rs");
-    let var = |name: &str| std::env::var_os(name).expect("cargo sets it");
-    // (A cross build names its linker to cargo, which hands it on.)
-    let linker = std::env::var_os("RUSTC_LINKER").map(|path| {
-        let mut arg = std::ffi::OsString::from("linker=");
-        arg.push(path);
-        ["-C".into(), arg]
     });
-    let status = std::process::Command::new(var("RUSTC"))
-        .args(["--crate-type", "cdylib", "--crate-name", "leonida_native_nvngx", "--edition", "2021"])
-        .args(["-C", "opt-level=2", "-C", "panic=abort", "-C", "strip=symbols", "-C", "target-feature=+crt-static"])
-        // (A debug record would name this machine's folders in the program.)
-        .args(["-C", "link-arg=/DEBUG:NONE"])
-        .arg("--target")
-        .arg(var("TARGET"))
-        .arg("-o")
-        .arg(Path::new(&var("OUT_DIR")).join("leonida_native_nvngx.dll"))
-        .arg("forward/nvngx.rs")
-        .args(linker.into_iter().flatten())
-        .status()
-        .expect("rustc runs");
-    assert!(status.success(), "forward/nvngx.rs did not compile");
+    let failed = failed.into_inner().unwrap();
+    assert!(failed.is_empty(), "programs for the card:\n{}", failed.join("\n"));
 }
 
 /// `LEONIDA_NATIVE_USUAL=<file>`: the names of what runs usually draw with (`render/usual.rs`, whose tests make the file). Without it there are none.
-fn usual() {
+fn usual(out: &Path) {
     println!("cargo:rerun-if-env-changed=LEONIDA_NATIVE_USUAL");
     let names = match std::env::var_os("LEONIDA_NATIVE_USUAL").filter(|file| !file.is_empty()) {
         Some(file) => {
@@ -247,7 +114,7 @@ fn usual() {
         None => Vec::new(),
     };
     assert!(names.len().is_multiple_of(16), "LEONIDA_NATIVE_USUAL is no list of names");
-    std::fs::write(Path::new(&std::env::var_os("OUT_DIR").unwrap()).join("usual.bin"), names).expect("writing usual.bin");
+    std::fs::write(out.join("usual.bin"), names).expect("writing usual.bin");
 }
 
 fn main() {
@@ -257,75 +124,7 @@ fn main() {
         println!("cargo:rustc-cfg=leonida_native_profile_train");
     }
     println!("cargo:rerun-if-changed=build.rs");
-    build_pictures::write();
-    forwarder();
-    usual();
-    let dir = Path::new("../../../locales");
-    println!("cargo:rerun-if-changed={}", dir.display());
-    let mut files: Vec<_> = std::fs::read_dir(dir)
-        .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
-        .map(|entry| entry.unwrap().path())
-        .filter(|path| path.extension().is_some_and(|extension| extension == "json"))
-        .collect();
-    files.sort();
-    for path in &files {
-        println!("cargo:rerun-if-changed={}", path.display());
-    }
-    let locales: Vec<Locale> = files
-        .iter()
-        .map(|path| {
-            let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-            Parser::new(&text)
-                .parse_locale()
-                .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
-        })
-        .collect();
-    let english = locales
-        .iter()
-        .position(|locale| locale.tag == "en")
-        .expect("missing English catalog");
-    let mut output = format!("const ENGLISH: usize = {english};\nconst CATALOGS: &[Catalog] = &[\n");
-    for (i, locale) in locales.iter().enumerate() {
-        let path = &files[i];
-        assert!(
-            !locale.tag.trim().is_empty() && !locale.name.trim().is_empty(),
-            "{}: missing language tag or name",
-            path.display()
-        );
-        assert!(
-            !locales[..i].iter().any(|other| other.tag.eq_ignore_ascii_case(&locale.tag)),
-            "{}: duplicate language tag {:?}",
-            path.display(),
-            locale.tag,
-        );
-        writeln!(
-            output,
-            "Catalog {{ tag: {:?}, name: {:?}, aliases: &{:?}, messages: &[",
-            locale.tag, locale.name, locale.aliases
-        )
-        .unwrap();
-        for (key, text) in &locale.messages {
-            assert!(
-                key.contains('.')
-                    && key.split('.').all(|part| {
-                        !part.is_empty()
-                            && part
-                                .bytes()
-                                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-                    }),
-                "{}: invalid message key {key:?}",
-                path.display(),
-            );
-            assert!(
-                locales[english].messages.contains_key(key),
-                "{}: message key {key:?} has no English text",
-                path.display(),
-            );
-            writeln!(output, "({key:?}, {text:?}),").unwrap();
-        }
-        output.push_str("]},\n");
-    }
-    output.push_str("];\n");
-    let out = std::env::var_os("OUT_DIR").unwrap();
-    std::fs::write(Path::new(&out).join("locales.rs"), output).unwrap();
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("cargo sets it"));
+    programs(&out);
+    usual(&out);
 }

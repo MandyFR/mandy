@@ -6,7 +6,7 @@
 //! the other. From an earlier port's `dlss/rr/specular_motion.rs` (GPL-3.0-or-later).
 use super::*;
 
-const PROGRAM: &[u8] = include_bytes!("../../../shaders/rr_motion.dxil");
+const PROGRAM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rr_motion.dxil"));
 const WORDS: usize = 44;
 pub(super) const FORMAT: DXGI_FORMAT = DXGI_FORMAT_R32G32_FLOAT;
 /// From this roughness on a surface's own movement takes over, up to the second, where it is all.

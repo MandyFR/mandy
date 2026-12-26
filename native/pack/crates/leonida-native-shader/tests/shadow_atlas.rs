@@ -159,7 +159,7 @@ fn the_filters_of_nine_values_keep_their_mean() {
 /// The masks of materials decode the specular colour as the game does: x^2 (2 - x^2).
 #[test]
 fn material_masks_square_the_specular_before_the_decode() {
-    for name in ["f0c91b4d2578f5bf.compute.hlsl", "f0c91b4d2578f5bf.compute.rooted.hlsl"] {
+    for name in ["f0c91b4d2578f5bf.compute.hlsl"] {
         let text = replacement(name);
         assert_eq!(text.matches("specSq * (2.0f - specSq)").count(), 1, "{name}");
         assert!(!text.contains("(2.0f - gbSpec"), "{name}");

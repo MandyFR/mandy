@@ -27,7 +27,7 @@ const WHOSE: u32 = 17;
 /// Red, green, blue, alpha in their places.
 const PLAIN: u32 = 0x1688;
 
-const PROGRAM: &[u8] = include_bytes!("../../../shaders/rr_energy.dxil");
+const PROGRAM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rr_energy.dxil"));
 pub(super) const WORDS: usize = 7;
 
 /// Whose the rays are, as told last, and in which frame.

@@ -83,11 +83,6 @@ pub(super) fn raw() -> bool {
     RAW.load(Relaxed) && filters::raw()
 }
 
-/// What becomes of the raw reflections now, for the menu.
-pub(crate) fn raw_status() -> String {
-    raw_said(RAW.load(Relaxed), RAW_THERE.load(Relaxed), filters::raw()).into()
-}
-
 fn raw_said(asked: bool, there: bool, unfiltered: bool) -> &'static str {
     match (asked, there, unfiltered) {
         (false, ..) => "Raw reflections are off",
@@ -595,7 +590,7 @@ pub(super) fn refused(why: &str) {
 
 // ---- The shape it takes ---------------------------------------------------------------------------------------------------------------------
 
-const PROGRAM: &[u8] = include_bytes!("../../shaders/guides.dxil");
+const PROGRAM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/guides.dxil"));
 const WORDS: usize = 18;
 
 /// Colours; what is mirrored head on; the way surfaces face and how rough they are; how far what they mirror is.

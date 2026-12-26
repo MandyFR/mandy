@@ -28,7 +28,7 @@ fn moved(before: isize, now: isize) -> bool {
 /// Neither an earlier port's own controls nor an earlier port have the mouse: the player chose a pad, or turned mouse and keyboard off. (Until the next start.)
 fn pads_only() -> bool {
     static ONLY: OnceLock<bool> = OnceLock::new();
-    *ONLY.get_or_init(|| !crate::mnk::enabled() && !crate::truekeys::on())
+    *ONLY.get_or_init(|| !crate::mnk::enabled())
 }
 
 /// Whether the pointer is hidden: not over a panel of ours (`out`), which is clicked. `pads_only`: the mouse is for nothing else.
@@ -104,18 +104,18 @@ mod tests {
         assert!(!asks(false, false, false) && !asks(true, false, true) && !asks(true, true, false));
     }
 
-    /// Where the variable of the row "Controls" turns the mouse off, and where an earlier port has it.
+    /// Where the variable of the row "Controls" turns the mouse off.
     #[test]
     fn who_has_the_mouse_says_whether_pads_are_all_there_is() {
-        if crate::alone(concat!(module_path!(), "::who_has_the_mouse_says_whether_pads_are_all_there_is"), &[("LEONIDA_NATIVE_MNK", &"0"), ("LEONIDA_NATIVE_CONTROLS", &"truekeys")]) {
-            assert!(pads_only() && !crate::truekeys::on());
+        if crate::alone(concat!(module_path!(), "::who_has_the_mouse_says_whether_pads_are_all_there_is"), &[("LEONIDA_NATIVE_MNK", &"0")]) {
+            assert!(pads_only());
         }
     }
 
     #[test]
-    fn with_truekeys_the_mouse_is_the_games() {
-        if crate::alone(concat!(module_path!(), "::with_truekeys_the_mouse_is_the_games"), &[("LEONIDA_NATIVE_MNK", &"1"), ("LEONIDA_NATIVE_CONTROLS", &"truekeys")]) {
-            assert!(!pads_only() && crate::truekeys::on());
+    fn with_a_mouse_it_is_the_games() {
+        if crate::alone(concat!(module_path!(), "::with_a_mouse_it_is_the_games"), &[("LEONIDA_NATIVE_MNK", &"1")]) {
+            assert!(!pads_only());
         }
     }
 

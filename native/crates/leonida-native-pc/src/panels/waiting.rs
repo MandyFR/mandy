@@ -378,6 +378,9 @@ mod tests {
     /// written into that file, to be looked at.)
     #[test]
     fn the_window_hears_what_is_pressed_and_goes_when_it_is_told_to() {
+        if !crate::d3d::tests::may_use_the_card() {
+            return;
+        }
         assert!(open());
         let window = WINDOW.load(Acquire) as HWND;
         assert!(!window.is_null() && wish() == Wish::Wait);

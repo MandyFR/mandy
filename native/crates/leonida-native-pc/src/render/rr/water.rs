@@ -19,7 +19,7 @@ const ROUGHER: u64 = 0x264;
 const RESOLVED: u64 = 0x441c_0b39_40dd_fa2d;
 const WHOSE: u32 = 5;
 
-const PROGRAM: &[u8] = include_bytes!("../../../shaders/rr_water.dxil");
+const PROGRAM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rr_water.dxil"));
 const WORDS: usize = 16;
 
 pub(super) struct Water {

@@ -10,23 +10,14 @@
 //!   (`leonida-native-input`, `leonida-native-sound`).
 //! * [`engine`]: what is changed in the engine itself: mistakes of its own, sizes, and what the settings ask of it. [`settings`]: the player's file.
 //!   [`scale`]: the size it draws in.
-//! * [`panels`]: figures and the settings' menu over the picture.
-//!   `achievements`: the game's, kept on this PC. `screenshot`: the key for one.
-//! * [`trainer`]: options that change the play, by the title's own script functions ([`scripthook`]).
-//! * [`scene`]: scripted scenes for tests. [`mods`]: libraries of others beside the program.
-//!
-//! * [`online`]: playing together (F1's Online tab), off until the player hosts or joins.
+//! * [`panels`]: figures over the picture, and words for the player.
+//! * [`scene`]: scripted scenes for tests.
 //!
 //! [`title`] names the build all addresses are of; [`d3d`] is what every caller of Direct3D shares.
-mod achievements;
-mod advice;
-#[cfg(feature = "bench-remote")]
-mod bench_remote;
+#![allow(dead_code, reason = "what a settings' menu asks and sets has nobody to call it until there is one here")]
+
 pub mod d3d;
 pub mod engine;
-mod impulse;
-pub mod mods;
-pub mod online;
 pub mod panels;
 pub mod player;
 pub mod render;
@@ -34,13 +25,8 @@ pub mod rows;
 pub mod scale;
 pub mod scene;
 mod screenshot;
-mod scripthook;
 mod session;
 pub mod settings;
 pub mod start;
 pub mod system;
 pub mod title;
-// (Its rows are for the menu to call.)
-#[allow(dead_code)]
-pub(crate) mod trainer;
-mod update_check;

@@ -89,8 +89,6 @@ pub(super) struct Generated {
     made: u64,
     /// The times of what is shown; none inside: they are not to be had.
     even: Option<Option<Even>>,
-    /// The picture as neural rendering made it, of a frame that came to nothing here afterwards: it is shown as it is, and that works on it once.
-    pub(super) worked: Option<(ID3D12Resource, DXGI_FORMAT)>,
 }
 
 impl Generated {
@@ -267,13 +265,9 @@ impl State {
             }
         };
         let reset = inputs.said.reset || earlier.is_none();
-        let bright_white = self.chain.as_ref().filter(|_| of.bright).map(|c| c.white);
         let n = self.air.open(&self.device)?;
         let list = self.air.all[n].list.clone();
-        // SAFETY: an open list of ours; the engine's picture is at home and kept with the list.
-        let worked = unsafe { super::super::neural::over(&self.device, &list, &of.picture.resource, bright_white, &mut self.air.all[n].keeps) };
-        // (Neural rendering's has the format of the engine's, or a kin the card copies.)
-        let copies: Vec<_> = std::iter::once((worked.as_ref().map_or(&of.picture.resource, |w| &w.0), &pictures.real)).chain(of.over.map(|o| &o.0.resource).zip(pictures.over.as_ref())).collect();
+        let copies: Vec<_> = std::iter::once((&of.picture.resource, &pictures.real)).chain(of.over.map(|o| &o.0.resource).zip(pictures.over.as_ref())).collect();
         let into: Vec<_> = copies.iter().map(|&(_, to)| to).collect();
         // SAFETY: an open list of ours; the engine's pictures are at home, as are ours, and all are kept with the list.
         unsafe {
@@ -327,7 +321,6 @@ impl State {
         }
         self.air.fly(n, &self.queue)?;
         let g = &mut self.generated;
-        g.worked = worked;
         match feature {
             Ok(feature) => g.feature = Some(feature),
             Err(_) => g.refused = Some(made_for),

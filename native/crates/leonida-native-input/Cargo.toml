@@ -7,9 +7,6 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
-[features]
-bench-remote = []
-
 [dependencies]
 leonida-native-core.workspace = true
 leonida-native-game.workspace = true
@@ -17,8 +14,6 @@ leonida-native-loader.workspace = true
 # The encoder for the DualSense's speaker over Bluetooth.
 opus-pure.workspace = true
 tracing.workspace = true
-truekeys-controls.workspace = true
-truekeys-runtime.workspace = true
 # The sound device of a DualSense (`haptics.rs`), and the motors in an Xbox pad's triggers (`impulse`).
 windows = { workspace = true, features = [
     "Foundation_Collections",

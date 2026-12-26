@@ -291,7 +291,7 @@ pub(super) mod tests {
     #[ignore = "needs the pack and the list a run of the game kept"]
     fn what_a_pipeline_costs_that_is_kept_alive() {
         let number = |name: &str, or: usize| std::env::var(name).map_or(or, |v| v.parse().expect("a number"));
-        let gpu = crate::render::testgpu::Gpu::get().expect("a card");
+        let Some(gpu) = crate::render::testgpu::Gpu::get() else { return };
         let (pipelines, drawn) = of_a_run(&gpu.device);
         let pipelines = pipelines.at_most(number("LEONIDA_NATIVE_TEST_ALIVE", KEPT));
         let before = memory(&gpu.device);
