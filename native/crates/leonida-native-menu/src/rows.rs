@@ -57,7 +57,7 @@ impl Own {
 
     pub(crate) fn does(self) -> Does {
         match self {
-            Own::Console | Own::See | Own::MenuSize | Own::MenuOpacity | Own::Export | Own::Import | Own::Recommend => Does::Kept,
+            Own::Look | Own::Compare | Own::LookReset | Own::Console | Own::See | Own::MenuSize | Own::MenuOpacity | Own::Export | Own::Import | Own::Recommend => Does::Kept,
             Own::KeyboardDriving | Own::Layout | Own::KeyReset => Does::Keys,
             _ => Does::Nothing,
         }

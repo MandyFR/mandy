@@ -41,6 +41,10 @@ impl Engine for Card {
     }
     fn functions(&self, _: Functions) {}
     fn trainer(&self, _: bool) {}
+    fn runs(&self, _: &str) -> Option<String> {
+        None
+    }
+    fn before(&self, _: bool) {}
     fn size(&self, _: f32) {}
     fn large_card(&self) -> bool {
         false

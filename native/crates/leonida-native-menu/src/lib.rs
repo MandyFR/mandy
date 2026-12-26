@@ -14,6 +14,7 @@ pub mod does;
 #[allow(dead_code, reason = "another crate's source")]
 mod file;
 mod files;
+mod looks;
 mod menu;
 mod picture;
 /// What the source below asks of its crate.
@@ -74,6 +75,10 @@ pub trait Engine: Send {
     fn functions(&self, keys: Functions);
     /// The trainer (F4) is there, or not.
     fn trainer(&self, on: bool);
+    /// How an option of the usual engine's stands here right now, for the player to read; none: there is nothing to say.
+    fn runs(&self, key: &str) -> Option<String>;
+    /// The picture is shown without the filters of the player, to compare, or with them again.
+    fn before(&self, on: bool);
     /// How large the menu and the trainer are (1: as they are by themselves).
     fn size(&self, of: f32);
     /// The card has more than 8 GB.

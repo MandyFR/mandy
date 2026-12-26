@@ -84,6 +84,8 @@ fn about(menu: &Menu, item: Item) -> String {
 /// What the button of a row says, or the key bound.
 fn action(menu: &Menu, item: Item) -> String {
     let key = match item {
+        Item::Own(Own::Compare) if menu.place.before => "look.compare.now",
+        Item::Own(Own::Compare) => return i18n::format("look.compare.value", &[&if menu.place.pad { "LT" } else { "C" }]),
         Item::Bind(control) if menu.place.rebind == Some(control) => "look.key.waiting",
         Item::Bind(control) => return menu.key_text(control),
         Item::Own(Own::KeyReset | Own::LookReset) => "look.key_reset.value",
@@ -251,6 +253,12 @@ fn detail(menu: &Menu, item: Item) -> Detail {
             Item::Start(i) => STARTS[i].key,
             _ => "",
         };
+        if matches!(item, Item::Opt(_)) {
+            status.extend(menu.engine.runs(key).filter(|says| !says.is_empty()).map(|says| (says, Tone::Info)));
+        }
+        if item == Item::Own(Own::Look) {
+            status.extend(menu.about_look().map(|about| (about.to_owned(), Tone::Info)));
+        }
         if applies(menu, item) == Some("look.fact.next_start") {
             let why = if item == Item::Own(Own::Console) { Some("look.why.console") } else { WHY_LATER.iter().find(|(keys, _)| keys.contains(&key)).map(|(_, why)| *why) };
             status.extend(why.map(|why| (t(why).to_owned(), Tone::Info)));

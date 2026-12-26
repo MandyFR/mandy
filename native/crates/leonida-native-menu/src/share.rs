@@ -132,6 +132,8 @@ impl Menu {
 
     fn takes(&mut self, lines: &[Line]) -> (Came, Result<(), String>) {
         let mut came = Came::default();
+        // (The colours of the player's own stay in the list of looks.)
+        self.keep_colours();
         let (mut options, mut keys, mut done) = (Vec::new(), false, Ok(()));
         // (A layout first: it puts away the keys there were.)
         let mut lines = last_line_wins(lines);

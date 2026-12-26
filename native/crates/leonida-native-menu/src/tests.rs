@@ -73,6 +73,14 @@ impl Engine for Heard {
         self.write(format!("trainer {on}"));
     }
 
+    fn runs(&self, key: &str) -> Option<String> {
+        (key == "upscaler").then(|| "it runs".to_owned())
+    }
+
+    fn before(&self, on: bool) {
+        self.write(format!("before {on}"));
+    }
+
     fn size(&self, of: f32) {
         self.write(format!("size {of}"));
     }

@@ -73,7 +73,10 @@ pub(crate) struct Place {
     pub(crate) note: Option<String>,
     /// What suits this PC is shown over the menu.
     pub(crate) review: Option<crate::recommend::Review>,
-    /// All keys back to their defaults: the next press does it.
+    /// The mouse holds the row for the picture without its look, and that picture is shown.
+    pub(crate) comparing: bool,
+    pub(crate) before: bool,
+    /// All keys back to their defaults, or the picture: the next press does it.
     armed: bool,
 }
 
@@ -127,6 +130,7 @@ impl Menu {
 
     pub fn close(&mut self) {
         self.is_open = false;
+        self.shows_before(false);
         let place = &mut self.place;
         place.review = None;
         (place.choosing, place.ask_reset, place.drag, place.rebind, place.note, place.armed) = (None, false, None, None, None, false);
@@ -169,7 +173,8 @@ impl Menu {
 
     /// How much of the game shows around the menu, in percent: all of it on the rows whose colours are chosen on it.
     pub fn seen_through(&self) -> u8 {
-        let colours = matches!(self.picked(), Some(Item::Opt(o)) if matches!(SETTINGS[o].target, Target::Color(_) | Target::Exposure) || SETTINGS[o].key == "gamma");
+        let colours = matches!(self.picked(), Some(Item::Own(Own::Look | Own::Compare | Own::LookReset)));
+        let colours = colours || matches!(self.picked(), Some(Item::Opt(o)) if matches!(SETTINGS[o].target, Target::Color(_) | Target::Exposure) || SETTINGS[o].key == "gamma");
         if colours { 100 } else { self.sees() }
     }
 
@@ -264,6 +269,10 @@ impl Menu {
                 choices::of_start(i, at, own)
             }
             Item::Own(Own::Console) => Choices::plain(["Series S", "Series X", "PS5 Pro"].map(str::to_owned), self.console(), None, Control::Choice),
+            Item::Own(Own::Look) => {
+                let (names, at) = self.looks();
+                Choices::plain(names, at, Some(0), Control::Choice)
+            }
             Item::Own(Own::See) => steps("see", &SEES, SEE_DEFAULT),
             Item::Own(Own::MenuSize) => steps("menu_size", &SIZES, SIZE_DEFAULT),
             Item::Own(Own::MenuOpacity) => steps("menu_opacity", &OPACITIES, OPACITY_DEFAULT),
@@ -320,7 +329,7 @@ impl Menu {
             Item::Opt(_) => later(),
             Item::Start(i) => later() || matches!(item.does(), Does::Variable(..)) || STARTS[i].key == "prompts",
             Item::Own(Own::Console) => true,
-            Item::Own(Own::See | Own::MenuSize | Own::MenuOpacity | Own::KeyboardDriving | Own::Layout) | Item::Bind(_) => false,
+            Item::Own(Own::Look | Own::See | Own::MenuSize | Own::MenuOpacity | Own::KeyboardDriving | Own::Layout) | Item::Bind(_) => false,
             _ => return None,
         })
     }
@@ -486,6 +495,7 @@ impl Menu {
                     self.change(&[(o, pro.filter(|_| raw == PRO))]);
                 }
             }
+            Item::Own(Own::Look) => self.take_look(raw),
             Item::Own(Own::See) => self.set_style("see", Some(&SEES[raw].to_string())),
             Item::Own(Own::MenuSize) => {
                 self.set_style("menu_size", percent(SIZES[raw], SIZE_DEFAULT).as_deref());
@@ -666,6 +676,13 @@ impl Menu {
                     }
                 };
                 self.place.note = Some(note);
+            }
+            Item::Own(Own::LookReset) if enter => {
+                self.place.armed = !armed;
+                self.place.note = Some(t(if armed { "look.style_reset.done" } else { "look.style_reset.again" }).to_owned());
+                if armed {
+                    self.reset_look();
+                }
             }
             Item::Own(Own::Export) if enter => self.export(),
             Item::Own(Own::Import) if enter => self.ask_for_file(),
@@ -866,7 +883,8 @@ impl Menu {
             _ if !item.is_there() || self.fixed(item).is_some() => self.say_why_not(item),
             (Item::Bind(_), _) => self.act_on(item, Act::Confirm, false),
             (Item::Own(Own::Export | Own::Import | Own::Recommend), Hit::Choice { .. }) => self.act_on(item, Act::Confirm, false),
-            (Item::Own(Own::KeyReset), Hit::Choice { .. }) => self.act_on(item, Act::Confirm, armed),
+            (Item::Own(Own::Compare), Hit::Choice { .. }) => self.place.comparing = true,
+            (Item::Own(Own::KeyReset | Own::LookReset), Hit::Choice { .. }) => self.act_on(item, Act::Confirm, armed),
             // (A set of keys replaces every key: a click lights it, the next one takes it.)
             (Item::Own(Own::Layout), Hit::Choice { value, .. }) => {
                 if was_on && was_choosing == Some(value) {
