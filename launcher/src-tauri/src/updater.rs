@@ -1683,13 +1683,24 @@ fn install_latest(app: &AppHandle, base: &Path, core_exe: &Path) -> Result<Updat
     // The download takes minutes: started meanwhile, from a shortcut?
     ensure_game_closed(&install_dir)?;
     #[cfg(target_os = "linux")]
-    let launcher = new_linux_launcher(app, &client, &offer, &temp, &install_dir, base);
+    let launcher = {
+        let launcher = new_linux_launcher(app, &client, &offer, &temp, &install_dir, base);
+        // That download took its time too.
+        ensure_game_closed(&install_dir)?;
+        launcher
+    };
     let installed = apply_and_restart(app, base, &install_dir, temp, &info.latest_version)?;
     #[cfg(target_os = "linux")]
-    if let Some((bytes, exe)) = launcher {
-        match linux_launcher::put(&bytes, &exe) {
+    match launcher {
+        Ok(None) => {}
+        Ok(Some((bytes, exe))) => match linux_launcher::put(&bytes, &exe) {
             Ok(()) => start_new_launcher(app, base, &exe, &info.latest_version),
             Err(error) => log_line(base, &format!("The launcher stays the one there is: {error:#}")),
+        },
+        // It may be there next time: the version is not noted as installed, so it is offered again.
+        Err(error) => {
+            log_line(base, &format!("The launcher could not be downloaded, and stays the one there is for now: {error:#}"));
+            note_runtime_version(&install_dir, CURRENT_VERSION)?;
         }
     }
     // Linux: when the launcher did not start again, its window is told that there is nothing left to install.
@@ -1697,7 +1708,7 @@ fn install_latest(app: &AppHandle, base: &Path, core_exe: &Path) -> Result<Updat
 }
 
 /// Linux: the launcher of the release in `temp`, checked, and where it goes: in the place of this one. None: the release
-/// has none, this one is the package manager's, or it could not be had, which launcher.log says.
+/// has none, or this one is the package manager's or in a folder that cannot be written.
 #[cfg(target_os = "linux")]
 fn new_linux_launcher(
     app: &AppHandle,
@@ -1706,25 +1717,20 @@ fn new_linux_launcher(
     temp: &NamedTempFile,
     dir: &Path,
     base: &Path,
-) -> Option<(Vec<u8>, PathBuf)> {
+) -> Result<Option<(Vec<u8>, PathBuf)>> {
     // (Asked before it is replaced: the system says "deleted" of it then.)
-    let exe = std::env::current_exe().ok().filter(|exe| !crate::selfinstall::is_packaged(exe))?;
-    let found = temp.reopen().context("Reopening the release").and_then(linux_launcher::sum_in).and_then(|sum| {
-        let Some(sum) = sum else { return Ok(None) };
-        let own = linux_launcher::offer_of(offer, sum);
-        let fetch = HttpFetch::new(client.clone(), &address_book::last(base)).with(own.addresses());
-        linux_launcher::fetch(&fetch, &own, dir, &|stage, message, bytes, total| {
-            if stage == SOURCE_STAGE { log_line(base, &message) } else { emit_progress(app, stage, message, bytes, total) }
-        })
-        .map(Some)
-    });
-    match found {
-        Ok(bytes) => Some((bytes?, exe)),
-        Err(error) => {
-            log_line(base, &format!("The launcher stays the one there is: {error:#}"));
-            None
-        }
+    let Some(exe) = std::env::current_exe().ok().filter(|exe| !crate::selfinstall::is_packaged(exe)) else { return Ok(None) };
+    if let Some(Err(error)) = exe.parent().map(NamedTempFile::new_in) {
+        log_line(base, &format!("The launcher stays the one there is, its folder cannot be written: {error}"));
+        return Ok(None);
     }
+    let Some(sum) = linux_launcher::sum_in(temp.reopen().context("Reopening the release")?)? else { return Ok(None) };
+    let own = linux_launcher::offer_of(offer, sum);
+    let fetch = HttpFetch::new(client.clone(), &address_book::last(base)).with(own.addresses());
+    let bytes = linux_launcher::fetch(&fetch, &own, dir, &|stage, message, bytes, total| {
+        if stage == SOURCE_STAGE { log_line(base, &message) } else { emit_progress(app, stage, message, bytes, total) }
+    })?;
+    Ok(Some((bytes, exe)))
 }
 
 #[cfg(target_os = "linux")]

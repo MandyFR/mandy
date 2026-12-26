@@ -24,7 +24,8 @@
   legacy migration). mandy-launcher.exe is the name it takes for the launcher itself.
 
   SHA256SUMS.txt is one line "<sha256 in lower case>  mandy-win64.zip" (updater.rs, parse_checksum), LF, no BOM, and one
-  for mandy-linux64.tar.gz with -LinuxFile.
+  for mandy-linux64.tar.gz with -LinuxFile. Lines of Mandy's other packages for Linux already in it are kept. The order is
+  make-release-linux.sh first, this script after it: a tar.gz made again is another file, which the zip does not know.
 
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File launcher\scripts\make-release.ps1 `
@@ -198,6 +199,10 @@ New-Item -ItemType Directory -Force -Path $Out | Out-Null
 $outDir = (Resolve-Path -LiteralPath $Out).Path
 $zipPath = Join-Path $outDir $AssetName
 $sumsPath = Join-Path $outDir $ChecksumsName
+$packages = ''
+if (Test-Path -LiteralPath $sumsPath) {
+  $packages = -join @([System.IO.File]::ReadAllLines($sumsPath) | Where-Object { $_ -cmatch '^[0-9a-f]{64}  mandy[-_]\d\S*$' } | ForEach-Object { "$_`n" })
+}
 foreach ($old in @($zipPath, $sumsPath)) {
   if (Test-Path -LiteralPath $old) { Remove-Item -LiteralPath $old -Force }
 }
@@ -234,7 +239,7 @@ if ((Compare-Object -CaseSensitive $names $expected) -or $names.Count -ne $expec
 }
 
 $hash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-[System.IO.File]::WriteAllText($sumsPath, "$hash  $AssetName`n" + $linuxLine, (New-Object System.Text.UTF8Encoding($false)))
+[System.IO.File]::WriteAllText($sumsPath, "$hash  $AssetName`n" + $linuxLine + $packages, (New-Object System.Text.UTF8Encoding($false)))
 
 $mib = [math]::Round($zipItem.Length / 1MB, 1)
 Write-Host ''

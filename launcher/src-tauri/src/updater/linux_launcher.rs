@@ -8,14 +8,17 @@
 //! would not start, and a player without a launcher cannot update either. Whatever fails here, the game's files are
 //! updated all the same and this launcher goes on.
 
+#[cfg(any(unix, test))]
+use std::io::Write;
 use std::{
     fs::File,
-    io::{Read, Write},
+    io::Read,
     path::Path,
     process::Stdio,
 };
 
 use anyhow::{Context, Result, ensure};
+#[cfg(unix)]
 use tempfile::NamedTempFile;
 use zip::ZipArchive;
 
@@ -26,6 +29,7 @@ pub(super) const SUM_ENTRY: &str = "linux/SHA256SUMS.txt";
 /// The launcher in [`LINUX_NAME`] (scripts/make-release-linux.sh).
 const MEMBER: &str = "mandy-linux64/Mandy";
 /// What a launcher is asked with to say that it starts: it ends at once, and well.
+#[cfg(unix)]
 pub(crate) const STARTS: &str = "--starts";
 
 /// What the release in `zip`, whose SHA-256 was checked, says of its Linux launcher's file. None: nothing.
