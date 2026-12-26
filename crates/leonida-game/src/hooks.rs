@@ -1727,6 +1727,102 @@ pub const UNSUBSCRIBES: [Unsubscribe; 2] = [
     },
 ];
 
+/// One of the title's two small pools of slots (`apps/leonida` `slot_pools.rs`): a 64-bit word with a bit for each free
+/// slot, and the slots.
+#[derive(Debug, Clone, Copy)]
+pub struct SlotPool {
+    /// Takes the lowest free slot: no arguments, its address. The entry is what a replacement writes over.
+    pub take: Function,
+    /// The whole of it.
+    pub whole: Code,
+    /// Offsets in the image: the word, and the first slot.
+    pub free: usize,
+    pub slots: usize,
+    pub stride: usize,
+    pub count: u32,
+}
+
+/// The two of the build in [`hooks`] (a constant: a replacement has no other way to know which pool it stands for): the
+/// events the batches of jobs are waited for with, and locks. The title's set-up frees 40 and 16 of them.
+pub const SLOT_POOLS: [SlotPool; 2] = [
+    SlotPool {
+        // mov rax, [rip + ...].
+        take: Function { rva: 0x55D_43A0, entry: Code::new(7, 0x07c2_6fc7_512e_9dea), rip_relative: &[3] },
+        whole: Code::new(48, 0xef36_c9a9_4fd7_0874),
+        free: 0x9FE_5F00,
+        slots: 0x9FE_5BC0,
+        stride: 8,
+        count: 40,
+    },
+    SlotPool {
+        take: Function { rva: 0xAD_5DB0, entry: Code::new(7, 0xd0c4_8284_7f5b_b83f), rip_relative: &[3] },
+        whole: Code::new(55, 0xccfd_5ed6_4f72_9824),
+        free: 0x9FE_5F08,
+        slots: 0x9FE_5D00,
+        stride: 0x20,
+        count: 16,
+    },
+];
+
+/// A search in the title's table of what a frame draws that has no end where there is nothing to find (`apps/leonida`
+/// `list_search.rs`). Every other search of the table ends at a group with a place never used.
+#[derive(Debug, Clone, Copy)]
+pub struct ListSearch {
+    /// The function, whole.
+    pub whole: Function,
+    /// The jump with which it goes on to the next group (`eax`, counted up right before), and the look it goes back to.
+    pub next: usize,
+    pub look: usize,
+    /// Its own way out, with nothing done.
+    pub leave: usize,
+}
+
+impl ListSearch {
+    /// The jump's five bytes.
+    pub const fn jump(&self) -> [u8; 5] {
+        CallSite { rva: self.next, target: self.look }.jump_bytes()
+    }
+}
+
+/// How the title makes an entry of the pool a clearing of the world walks (`apps/leonida` `late_mark.rs`): it marks the
+/// place as taken before the entry is made.
+#[derive(Debug, Clone, Copy)]
+pub struct LateMark {
+    /// The function, whole.
+    pub whole: Function,
+    /// The mark: two loads from the pool and the `or` into the place's word. (Not a function: what a patch takes out.)
+    pub mark: Function,
+    /// The last step: `(at, number)`, a store.
+    pub last: CallSite,
+    /// The offset in the image of the pool's address.
+    pub pool: usize,
+}
+
+/// Two questions of the title as what was fixed to an object that broke goes over to its other half (`apps/leonida`
+/// `broken_halves.rs`).
+#[derive(Debug, Clone, Copy)]
+pub struct BrokenHalves {
+    /// `(skeleton, number, out) -> record` of the first half: the bone a thing is fixed to. The one call of it.
+    pub bone: CallSite,
+    /// The function, whole.
+    pub bone_code: Function,
+    /// `(skeleton, out, name)` of the other half: the bone of that name.
+    pub named: CallSite,
+    pub named_code: Function,
+}
+
+/// The collection of the scripts' objects as a session ends (`apps/leonida` `script_end.rs`), between the scripts' end
+/// and that of the pools the objects are in.
+#[derive(Debug, Clone, Copy)]
+pub struct ScriptEnd {
+    /// The calls around it, one after the other.
+    pub around: Function,
+    /// The one call of it there.
+    pub once: CallSite,
+    /// The collection, whole: no arguments, `al` whether any object had something to do at its end.
+    pub collect: Function,
+}
+
 /// The title's sets of state records, whose sizes are 16-bit
 /// (`apps/leonida` `record_sets.rs`).
 #[derive(Debug, Clone, Copy)]
@@ -1992,6 +2088,11 @@ pub struct Hooks {
     pub pool_take: Option<PoolTake>,
     pub child_guard: Option<ChildGuard>,
     pub unsubscribes: Option<[Unsubscribe; 2]>,
+    pub slot_pools: Option<[SlotPool; 2]>,
+    pub list_search: Option<ListSearch>,
+    pub late_mark: Option<LateMark>,
+    pub broken_halves: Option<BrokenHalves>,
+    pub script_end: Option<ScriptEnd>,
     pub record_sets: Option<RecordSets>,
     pub water_order: Option<WaterOrder>,
     pub occlusion: Option<Occlusion>,
@@ -2531,6 +2632,30 @@ const HOOKS: &[Hooks] = &[Hooks {
         ask_next: 0xDA_B196,
     }),
     unsubscribes: Some(UNSUBSCRIBES),
+    slot_pools: Some(SLOT_POOLS),
+    list_search: Some(ListSearch {
+        whole: Function { rva: 0x50E_B750, entry: Code::new(881, 0x857e_ebfd_91af_0300), rip_relative: &[] },
+        next: 0x50E_B9D3,
+        look: 0x50E_B80F,
+        leave: 0x50E_B910,
+    }),
+    late_mark: Some(LateMark {
+        whole: Function { rva: 0xE5_0F40, entry: Code::new(272, 0x55f6_aaf3_37e2_fb0c), rip_relative: &[] },
+        mark: Function { rva: 0xE5_0F92, entry: Code::new(11, 0xecac_06d4_b997_eadf), rip_relative: &[] },
+        last: CallSite { rva: 0xE5_1040, target: 0x4EA_3F00 },
+        pool: 0xA04_EC10,
+    }),
+    broken_halves: Some(BrokenHalves {
+        bone: CallSite { rva: 0x131_A8FA, target: 0x4DA_1090 },
+        bone_code: Function { rva: 0x4DA_1090, entry: Code::new(81, 0xee8f_c7b7_89ac_dbc1), rip_relative: &[] },
+        named: CallSite { rva: 0x131_A940, target: 0x6_E840 },
+        named_code: Function { rva: 0x6_E840, entry: Code::new(52, 0xb33b_ace0_9aa2_bb8f), rip_relative: &[] },
+    }),
+    script_end: Some(ScriptEnd {
+        around: Function { rva: 0x29D_FB5A, entry: Code::new(36, 0x6640_fa8f_53d3_b460), rip_relative: &[] },
+        once: CallSite { rva: 0x29D_FB69, target: 0x404_6C20 },
+        collect: Function { rva: 0x404_6C20, entry: Code::new(31, 0x4a2b_6165_6a37_3ebe), rip_relative: &[] },
+    }),
     record_sets: Some(RecordSets {
         // push r14, rsi, rdi, rbx; sub rsp, 28h.
         push: Function { rva: 0x4E4_E010, entry: Code::new(9, 0x1c97_65a5_486c_d103), rip_relative: &[] },
@@ -3606,7 +3731,7 @@ mod tests {
         for &(rva, code) in &all {
             assert!(there(rva, code.length()).is_some_and(|found| code.is(found)), "title+{rva:#x}");
         }
-        assert_eq!(all.len(), 264);
+        assert_eq!(all.len(), 277);
         let p = h.audio_mix_unlock.unwrap();
         assert_eq!(there(p.rva, 6), p.stock().as_ref().map(|je| &je[..]), "the early return");
         for &rva in h.constant_alignments {

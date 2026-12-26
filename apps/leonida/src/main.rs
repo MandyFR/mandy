@@ -5,6 +5,7 @@
 
 mod advisor;
 mod agility;
+mod broken_halves;
 mod census;
 mod child_guard;
 mod constant_room;
@@ -34,9 +35,11 @@ mod job_look;
 mod jobpool;
 mod join_wake;
 mod known_build;
+mod late_mark;
 mod late_unsubscribe;
 #[cfg(test)]
 mod launcher_contract;
+mod list_search;
 mod mips;
 mod mods;
 mod near_detail;
@@ -55,7 +58,9 @@ mod recommend;
 mod room;
 mod record_sets;
 mod run;
+mod script_end;
 mod shader;
+mod slot_pools;
 mod stream_speed;
 mod subrender;
 mod translate;
