@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 use std::ffi::{CString, c_char, c_void};
 use std::io::{Error, ErrorKind, Read as _, Result as Io, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering::AcqRel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -64,6 +65,17 @@ static LINE: Line = Line { turns: Mutex::new((0, 0)), moved: Condvar::new() };
 struct Ticket(u64);
 struct Turn;
 
+impl Line {
+    /// Takes the last turn there will be, and keeps it. Whether it came within that time.
+    fn shut(&self, at_most: Duration) -> bool {
+        let mut turns = lock(&self.turns);
+        let last = turns.0;
+        turns.0 += 1;
+        let (turns, _) = self.moved.wait_timeout_while(turns, at_most, |turns| turns.1 < last).unwrap_or_else(|e| e.into_inner());
+        turns.1 >= last
+    }
+}
+
 fn ticket() -> Ticket {
     let mut turns = lock(&LINE.turns);
     turns.0 += 1;
@@ -88,8 +100,9 @@ impl Drop for Turn {
     }
 }
 
-/// Before the process ends: what was handed in goes to disk, for as long as that may take. Says whether all of it did.
-pub fn settle(at_most: Duration) -> bool {
+/// What was handed in goes to disk, for as long as that may take. Says whether all of it did.
+#[cfg(test)]
+fn settle(at_most: Duration) -> bool {
     let turns = lock(&LINE.turns);
     let last = turns.0;
     let until = Instant::now() + at_most;
@@ -98,6 +111,14 @@ pub fn settle(at_most: Duration) -> bool {
         .wait_timeout_while(turns, until - Instant::now(), |turns| turns.1 < last)
         .unwrap_or_else(|e| e.into_inner());
     turns.1 >= last
+}
+
+/// Right before the process ends: what was handed in goes to disk, for as long as that may take (says whether all of it did), and nothing is written any more behind it: none that the game still asks for is cut in the middle. (Even then
+/// the version before it would count, as a new one has its place only once it is whole.)
+pub(super) fn shut(at_most: Duration) -> bool {
+    static CLOSED: AtomicBool = AtomicBool::new(false);
+    // (Whoever ends the game a second time, as a crash meanwhile does, finds it closed.)
+    CLOSED.swap(true, AcqRel) || LINE.shut(at_most)
 }
 
 // ---- On disk -----------------------------------------------------------------------------------------------------------------------------
@@ -1297,6 +1318,23 @@ mod tests {
         // What it replaces counts for it.
         assert_eq!(write(root, "test", None, &vec![new("small", b"3")]), Ok(()));
         assert_eq!(room_left(root), 0);
+    }
+
+    /// What was handed in before the end is waited for, and nothing begins behind it.
+    #[test]
+    fn the_last_turn_is_never_given_back() {
+        let line = Arc::new(Line { turns: Mutex::new((2, 1)), moved: Condvar::new() });
+        assert!(!line.shut(Duration::from_millis(5)), "one is at work still");
+        let line = Arc::new(Line { turns: Mutex::new((2, 1)), moved: Condvar::new() });
+        let theirs = line.clone();
+        let writes = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            lock(&theirs.turns).1 += 1;
+            theirs.moved.notify_all();
+        });
+        assert!(line.shut(Duration::from_secs(20)));
+        writes.join().unwrap();
+        assert_eq!(*lock(&line.turns), (3, 2), "the next one asked for waits for a turn that does not end");
     }
 
     #[test]

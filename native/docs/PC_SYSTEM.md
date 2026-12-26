@@ -328,8 +328,8 @@ What would replace or delete something says so and does nothing until it is call
 
 ## The end
 
-`system/ending.rs`. However the game ends, three things happen in this order: the engine is told that it is put aside (it has a routine for that,
-which gets a second), saves on their way go to disk (eight seconds at the most), gamepads stop shaking. Then the process goes at once, with all threads as they
+`system/ending.rs`. However the game ends, three things happen in this order: the engine is told that it is held back and then that it is put aside (it has a
+routine for each, and the second waits until the first is through; together they get a second), saves on their way go to disk (eight seconds at the most), gamepads stop shaking. Then the process goes at once, with all threads as they
 are. Nothing is taken down, for everything runs until the last moment. A game that begins anew starts the same program with the new arguments.
 The player can have it begin again as it is, or with another profile (`system::again`).
 
