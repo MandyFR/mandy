@@ -83,6 +83,8 @@ The relay keeps, for a bug, its title, versions and number, and nothing of the r
 ## Reading it
 
 - `GET /v1/now`, open to all: `{ "playing": 31, "today": 185, "everyone": 185, "since": "2026-12-25", "days": [...] }`.
+- `GET /v1/followed?n=16,21`, open to all, twenty numbers at most: `{ "reports": [{ "number": 16, "state": "fixed", "answer": "..." }] }`,
+  with `looking`, `dev`, `fixed` or `answered`. The launcher asks it for the reports it sent, and the forum says the same.
 - `GET /v1/counts` and `GET /v1/reports?since=<seconds>`, with `Authorization: Bearer <READ_KEY>`: what is behind the
   counts, with the refusals (`"refusals": { "refused": 12, "back": 3, "days": [["2026-12-26", 12, 3]] }`: in all, then
   refused and back for each of the last sixty days that had any), and the last reports read back from Discord.
@@ -94,7 +96,7 @@ The relay keeps, for a bug, its title, versions and number, and nothing of the r
 player was given with their own words, or what happened; then what they wrote, the PC, the log and our answer. The bot sets
 the forum's tags of these names, if they are there: `Looking into it`, `In dev` (being corrected), `Fixed` (it is, and comes with
 the next update) or `Answered` (there was nothing to correct), and `Crash`. `"state": "Fixed"` in the request says which; without it an
-answer that says "fixed" or "from 2.2.2 on" means `Fixed`. An answer to `<bug>#<number>` goes to that report alone, one to `<bug>` to all of the
+answer that says "fixed" or "from 2.2.2 on" means `Fixed`. The title stays: a new one would write a line in the post. An answer to `<bug>#<number>` goes to that report alone, one to `<bug>` to all of the
 bug's that wait. The launcher takes the names, the folders and the addresses out before a report leaves; what goes there
 is looked through once more for the name of an account. `{ "done": "<bug>", "copy": true }` puts a bug there that came before
 the forum did. The bot needs, there: View Channel, Create Posts, Send Messages in Posts, Attach Files and Read Message

@@ -89,6 +89,8 @@ export class Reports {
     sql.exec('CREATE TABLE IF NOT EXISTS sent (hour INTEGER PRIMARY KEY, reports INTEGER NOT NULL)')
     // Each report's post in the forum every player reads (`show`), by its bug and, for a crash, its number.
     sql.exec('CREATE TABLE IF NOT EXISTS posts (bug TEXT PRIMARY KEY, post TEXT NOT NULL) WITHOUT ROWID')
+    // Where we are with each report, for the launcher it came from: it asks by the number.
+    sql.exec('CREATE TABLE IF NOT EXISTS followed (bug TEXT PRIMARY KEY, number INTEGER NOT NULL, state TEXT NOT NULL, said TEXT NOT NULL) WITHOUT ROWID')
     // The number of the last report: kept by itself, so that it only goes up. It begins above those written by hand there are.
     sql.exec('CREATE TABLE IF NOT EXISTS numbers (name TEXT PRIMARY KEY, last INTEGER NOT NULL) WITHOUT ROWID')
     sql.exec(
@@ -188,6 +190,7 @@ export class Reports {
     const told = await this.tell(message, report, number)
     if (!told.ok) return { status: 503 }
     shown()
+    this.follow(`${report.bug}#${number}`, number)
     await this.show(`${report.bug}#${number}`, report.title, report)
     // Reported again: it is to be looked into again. (The report is in: a mark that stays is no failure.)
     if (known?.message === message) await this.discord(`${channel}/messages/${message}/${DONE}`, 'DELETE').catch(() => {})
@@ -212,8 +215,10 @@ export class Reports {
     const thread = await this.discord(`${channel}/messages/${message}/threads`, 'POST', { name: title, auto_archive_duration: 10080 })
     if (!thread.ok) return { status: 503 }
     const told = await this.tell(message, report, number)
-    if (told.ok) await this.show(`${BY_HAND}-${number}`, title, report)
-    return told.ok ? { status: 200, number } : { status: 503 }
+    if (!told.ok) return { status: 503 }
+    this.follow(`${BY_HAND}-${number}`, number)
+    await this.show(`${BY_HAND}-${number}`, title, report)
+    return { status: 200, number }
   }
 
   lastNumber() {
@@ -299,29 +304,40 @@ export class Reports {
     return names.flatMap(name => there.filter(tag => tag.name === name).slice(0, 1)).map(tag => tag.id)
   }
 
-  /** Where we are with a report, in its title and tag, with our answer if there is one; of a bug, in all the posts of its
-   *  reports that are not done with. */
+  /** Where we are with a report, with our answer if there is one: for its launcher, and in its post, by the tag alone (a new
+   *  title would write a line in the post each time). Of a bug, in all its reports that are not done with. */
   async moveOn(key, say, state) {
+    this.sql.exec(
+      `UPDATE followed SET state = ?, said = CASE ? WHEN '' THEN said ELSE ? END WHERE bug = ? OR (SUBSTR(bug, 1, ?) = ? AND state NOT IN (${DONE_WITH.map(() => '?').join()}))`,
+      state, say, say, key, key.length + 1, `${key}#`, ...DONE_WITH,
+    )
     const forum = this.env.CHANNEL_ANSWERS
     try {
       const posts = this.postsOf(key)
+      if (!posts.length) return
+      const [now, over, states] = [await this.tags(forum, [state]), await this.tags(forum, DONE_WITH), await this.tags(forum, Object.keys(STATES))]
       for (const { bug, post } of posts) {
         const there = await this.discord(post, 'GET')
         if (!there.ok) continue
-        const { name, applied_tags: tags = [] } = await there.json()
-        if (bug !== key && name.startsWith('✅ ')) continue
+        const { applied_tags: tags = [] } = await there.json()
+        if (bug !== key && tags.some(tag => over.includes(tag))) continue
         if (say) await this.discord(`${post}/messages`, 'POST', { content: `${ANSWER}\n${say}`, allowed_mentions: nobody })
-        const states = await this.tags(forum, Object.keys(STATES))
-        const now = await this.tags(forum, [state])
-        await this.discord(post, 'PATCH', {
-          archived: false,
-          name: `${STATES[state]}${name.replace(/^(?:✅|🛠️) /, '')}`.slice(0, 100),
-          applied_tags: [...now, ...tags.filter(tag => !states.includes(tag))],
-        })
+        await this.discord(post, 'PATCH', { archived: false, applied_tags: [...now, ...tags.filter(tag => !states.includes(tag))] })
       }
     } catch (error) {
       console.error(`answer shown: ${error?.name ?? 'error'}`)
     }
+  }
+
+  /** From now on its launcher can ask where we are with it (`followed`). */
+  follow(key, number) {
+    this.sql.exec("INSERT OR IGNORE INTO followed VALUES (?, ?, 'Looking into it', '')", key, number)
+  }
+
+  /** Where we are with the reports of these numbers: as the forum says it, to anybody. */
+  followed(numbers) {
+    const rows = this.sql.exec(`SELECT number, state, said FROM followed WHERE number IN (${numbers.map(() => '?').join()}) ORDER BY number`, ...numbers).toArray()
+    return rows.map(({ number, state, said }) => ({ number, state: STATES[state], answer: said }))
   }
 
   /** A bug from before there was the forum: its reports are put there, with their logs and our answer. */
@@ -415,10 +431,11 @@ function reportIn(content) {
   return { version, reply, said: blocks.find(block => block !== pc) ?? '', pc }
 }
 
-/** Where we are with a report: the forum's tags, and what stands before the post's title. `Looking into it`: the
+/** Where we are with a report: the forum's tags, and what the launcher is told. `Looking into it`: the
  *  cause is searched; `In dev`: it is being corrected; `Fixed`: it is, and comes with the next update; `Answered`: there was
  *  nothing to correct. */
-export const STATES = { 'Looking into it': '', 'In dev': '🛠️ ', Fixed: '✅ ', Answered: '✅ ' }
+export const STATES = { 'Looking into it': 'looking', 'In dev': 'dev', Fixed: 'fixed', Answered: 'answered' }
+const DONE_WITH = ['Fixed', 'Answered']
 
 /** What our answer makes of a report, by its own words, where it is not said. */
 export const stateOf = say => (/\bfixed\b|\bfrom \d+\.\d+\.\d+ on\b/i.test(say) ? 'Fixed' : 'Answered')

@@ -472,7 +472,7 @@ function openDesk({ tags = ['Looking into it', 'In dev', 'Fixed', 'Answered', 'C
       return Response.json({ id })
     }
     const post = forum.get(channel)
-    if (post && !what) return init.method === 'GET' ? Response.json({ name: post.name, applied_tags: post.tags }) : (Object.assign(post, { name: JSON.parse(init.body).name, tags: JSON.parse(init.body).applied_tags }), Response.json({}))
+    if (post && !what) return init.method === 'GET' ? Response.json({ name: post.name, applied_tags: post.tags }) : (Object.assign(post, { tags: JSON.parse(init.body).applied_tags }), assert.equal(JSON.parse(init.body).name, undefined), Response.json({}))
     if (channel.startsWith('4') && !post) return new Response('{}', { status: 404 })
     if (init.method === 'GET') return Response.json([...(team.get(channel) ?? [])].reverse())
     if (more === 'threads' || init.method === 'PATCH') return Response.json({ id: '1' })
@@ -497,13 +497,15 @@ test('a report is a post of the forum: its title, the words, the PC, the log, th
   assert.equal(post.posts[0].content, `the road is blurred\n-# Mandy 2.2.1 · sent by someone\n\`\`\`\n${PC}\n\`\`\``)
   assert.equal(post.posts[0].log, REPORT.log)
   assert.deepEqual(await box.reports.done('manual-1', 'Fixed in 2.2.2.'), { status: 200 })
-  assert.deepEqual([post.name, post.tags, post.posts[1].content], ['✅ #1 the road is blurred', ['Fixed'], `${ANSWER}\nFixed in 2.2.2.`])
-  // Answered twice: one mark.
+  assert.deepEqual([post.name, post.tags, post.posts[1].content], ['#1 the road is blurred', ['Fixed'], `${ANSWER}\nFixed in 2.2.2.`])
+  assert.deepEqual(box.reports.followed([1, 2]), [{ number: 1, state: 'fixed', answer: 'Fixed in 2.2.2.' }])
+  // Answered again: the title never moves.
   await box.reports.done('manual-1', 'More.')
-  assert.equal(post.name, '✅ #1 the road is blurred')
+  assert.equal(post.name, '#1 the road is blurred')
   // Being corrected: said without a word.
   assert.deepEqual(await box.reports.done('manual-1', '', 'In dev'), { status: 200 })
-  assert.deepEqual([post.name, post.tags, post.posts.length], ['🛠️ #1 the road is blurred', ['In dev'], 3])
+  assert.deepEqual([post.name, post.tags, post.posts.length], ['#1 the road is blurred', ['In dev'], 3])
+  assert.deepEqual(box.reports.followed([1]), [{ number: 1, state: 'dev', answer: 'More.' }])
   // Crashes of one name are posts of their own, each with a number no other report has.
   assert.equal((await box.take()).number, 2)
   assert.equal((await box.take({ ...REPORT, said: 'driving at night' })).number, 3)
@@ -511,12 +513,24 @@ test('a report is a post of the forum: its title, the words, the PC, the log, th
   assert.deepEqual([one.name, two.name, two.tags], ['#2 The game stopped by itself', '#3 driving at night', ['Looking into it', 'Crash']])
   // Answered one by one, or all that wait at once.
   assert.deepEqual(await box.reports.done(`${REPORT.bug}#3`, 'Turn the overclock off.'), { status: 200 })
-  assert.deepEqual([one.posts.length, two.posts.length, two.name, two.tags], [1, 2, '✅ #3 driving at night', ['Answered', 'Crash']])
+  assert.deepEqual([one.posts.length, two.posts.length, two.name, two.tags], [1, 2, '#3 driving at night', ['Answered', 'Crash']])
   assert.deepEqual(await box.reports.done(REPORT.bug, 'Fixed in 2.2.2.'), { status: 200 })
   assert.deepEqual([one.posts.length, two.posts.length, one.tags], [2, 2, ['Fixed', 'Crash']])
+  assert.deepEqual(box.reports.followed([3, 2, 99]), [{ number: 2, state: 'fixed', answer: 'Fixed in 2.2.2.' }, { number: 3, state: 'answered', answer: 'Turn the overclock off.' }])
   // One deleted by hand is not in the way of the others.
   forum.delete([...forum.keys()][0])
   assert.deepEqual(await box.reports.done('manual-1', 'Still here?'), { status: 200 })
+})
+
+test('a launcher asks where we are with its reports by their numbers, twenty at most', async () => {
+  const asked = []
+  const env = { COUNTS: { idFromName: name => name, get: () => ({ fetch: async url => (asked.push(url), Response.json({ reports: [] })) }) } }
+  const ask = (query, method = 'GET') => worker.fetch(new Request(`https://relay/v1/followed${query}`, { method }), env).then(r => r.status)
+  assert.equal(await ask('?n=16,21'), 200)
+  assert.deepEqual(asked, ['https://counts/followed?n=16,21'])
+  for (const bad of ['', '?n=', '?n=a', '?n=1,', '?n=12345678', `?n=${Array(21).fill(1).join()}`]) assert.equal(await ask(bad), 400, bad)
+  assert.equal(await ask('?n=1', 'POST'), 405)
+  assert.equal(asked.length, 1)
 })
 
 test('a forum that takes nothing, or has no tags, is no failure of the report', async () => {
@@ -525,6 +539,7 @@ test('a forum that takes nothing, or has no tags, is no failure of the report', 
   assert.equal((await box.take()).status, 200)
   assert.deepEqual(await box.reports.done(REPORT.bug, 'Fixed.'), { status: 200 })
   assert.equal(posts().length, 0)
+  assert.equal(box.reports.followed([1])[0].state, 'fixed', 'its launcher is told all the same')
   box.refuse = undefined
   assert.equal((await box.take()).status, 200)
   assert.deepEqual(posts()[0].tags, [])
@@ -552,7 +567,7 @@ test('a bug of before is put in the forum once, with its reports, logs and answe
   await box.take({ ...REPORT, said: 'two' })
   box.reports.env = { ...ENV, CHANNEL_ANSWERS: PLAYERS }
   assert.deepEqual(await box.reports.copy(REPORT.bug), { status: 200 })
-  assert.deepEqual(posts().slice(1).map(post => [post.name, post.posts.length]), [['✅ one', 2], ['two', 1]])
+  assert.deepEqual(posts().slice(1).map(post => [post.name, post.posts.length]), [['one', 2], ['two', 1]])
 })
 
 test('the title of a post is in words a player knows', () => {

@@ -22,6 +22,9 @@ const READ = '/v1/reports'
 const COUNTED = '/v1/counts'
 /** For the status page: the numbers the channels say, and those of the days before, for anybody. */
 const NOW = '/v1/now'
+/** Where the team is with some reports, by their numbers (`?n=16,21`): their launchers ask, and the forum says it too. */
+const FOLLOWED = '/v1/followed'
+const NUMBERS = /^\d{1,7}(?:,\d{1,7}){0,19}$/
 const MAX_BODY = 128
 /** What is answered to a report, at most: a message of Discord's holds 2,000 characters. */
 const MAX_ANSWER = 1500
@@ -137,6 +140,12 @@ export default {
         now = { at: Date.now(), body: await said.json() }
       }
       return answer(200, now.body)
+    }
+    if (url.pathname === FOLLOWED) {
+      if (request.method !== 'GET') return answer(405)
+      const asked = url.searchParams.get('n') ?? ''
+      if (!NUMBERS.test(asked)) return answer(400)
+      return env.COUNTS.get(env.COUNTS.idFromName('all')).fetch(`https://counts/followed?n=${asked}`)
     }
     const sent = SENT[url.pathname]
     if (!sent) return answer(404)
@@ -274,6 +283,7 @@ export class Counts {
         shown: Object.fromEntries(this.sql.exec("SELECT key, value FROM kept WHERE key LIKE 'name %'").toArray().map(k => [k.key.slice(5), k.value])),
       })
     }
+    if (url.pathname === '/followed') return answer(200, { reports: this.reports.followed(url.searchParams.get('n').split(',').map(Number)) })
     if (url.pathname === '/done') {
       try {
         const { bug, say, state, copy } = await request.json()
