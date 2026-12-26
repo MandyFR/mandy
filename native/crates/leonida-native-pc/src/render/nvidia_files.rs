@@ -21,7 +21,10 @@ pub(super) fn folders() -> Vec<PathBuf> {
     let program = std::env::current_exe().ok().and_then(|exe| exe.parent().map(PathBuf::from));
     let home = of("LEONIDA_NATIVE_HOME").or_else(|| Some(of("LOCALAPPDATA")?.join("leonida")));
     let programs: Vec<_> = program.into_iter().chain(above()).collect();
-    there(of("LEONIDA_NATIVE_DLSS_PATH"), &programs, home)
+    let mut all = there(of("LEONIDA_NATIVE_DLSS_PATH"), &programs, home);
+    // (Neural rendering's own folder, if the player has one: [`super::neural`].)
+    all.extend(of("LEONIDA_DLSS_NR_DIR").filter(|f| f.is_dir()));
+    all
 }
 
 /// `programs`: this program's folder and that of `leonida.exe`, which may be the same.
@@ -40,7 +43,7 @@ fn there(named: Option<PathBuf>, programs: &[PathBuf], home: Option<PathBuf>) ->
 }
 
 /// Whether Windows finds the file signed by somebody it trusts, and unchanged since.
-pub(super) fn signed(file: &Path) -> bool {
+pub(crate) fn signed(file: &Path) -> bool {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Security::WinTrust::*;
     let path: Vec<u16> = file.as_os_str().encode_wide().chain([0]).collect();

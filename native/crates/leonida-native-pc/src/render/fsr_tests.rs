@@ -72,7 +72,7 @@ fn the_engine_s_calls_go_on_with_our_device_list_and_textures() {
     let mut console = Backend { header: Header { kind: 0x99, next: &mut version.header }, device: std::ptr::null_mut() };
     let desc = Create { header: Header { kind: CREATE, next: &mut console.header }, flags: 1, most: [64, 32], output: [128, 64], message: None };
     // SAFETY: a description as the engine's.
-    let mut context = unsafe { Context::new(&gpu.device, (&raw const desc).cast()) }.unwrap();
+    let mut context = unsafe { Context::new(&gpu.device, (&raw const desc).cast(), false) }.unwrap();
     assert_eq!(*MADE.lock().unwrap(), (vec![CREATE, BACKEND, VERSION], 0x40_1000, gpu.device.as_raw() as usize));
 
     let mut count = 0i32;
@@ -137,9 +137,35 @@ fn the_player_s_upscaler_takes_the_place_of_amd_s_in_a_copy() {
 fn the_library_makes_a_picture_larger() {
     let Some(folder) = std::env::var_os("LEONIDA_NATIVE_FSR_PATH").map(PathBuf::from).filter(|f| [LIBRARY, UPSCALER].iter().all(|n| f.join(n).is_file())) else { return };
     let Some(gpu) = Gpu::get() else { return };
-    let library: &'static Library = Box::leak(Box::new(load(&folder).unwrap().0));
-    const SMALL: [u32; 2] = [640, 360];
-    const LARGE: [u32; 2] = [1280, 720];
+    let library: &'static Library = Box::leak(Box::new(load(&folder, LIBRARY).unwrap().0));
+    let mut version = Version { header: alone(VERSION), version: 4 << 22 | 2 };
+    // (Bright pictures, and depth that is greatest near by.)
+    let desc = Create { header: Header { kind: CREATE, next: &mut version.header }, flags: FLAGS, most: SMALL, output: LARGE, message: None };
+    // SAFETY: a description as the engine's.
+    let mut context = unsafe { Context::of(library, &gpu.device, (&raw const desc).cast()) }.unwrap();
+    // SAFETY: a structure of plain numbers.
+    let mut picture: Picture = unsafe { std::mem::zeroed() };
+    (picture.header.kind, picture.render, picture.output) = (0x1_0001, SMALL, LARGE);
+    (picture.vectors, picture.milliseconds, picture.pre_exposure) = ([1.0, 1.0], 20.0, 1.0);
+    (picture.planes, picture.fov, picture.meters) = ([f32::MAX, 0.1], 1.0, 1.0);
+    a_square_is_made_larger(&gpu, &mut |list, [color, depth, vectors, exposure, mask, out], n| {
+        picture.reset = u8::from(n == 0);
+        // (One mask for both.)
+        let textures = [Some(color), Some(depth), Some(vectors), Some(exposure), Some(mask), Some(mask), Some(out)];
+        // SAFETY: a description as the engine's, an open list; the textures live until it has run.
+        unsafe { context.record(list, (&raw const picture).cast(), textures, 0.0) }.unwrap();
+    });
+    drop(context);
+}
+
+/// The sizes of [`a_square_is_made_larger`], and what the engine says of such pictures.
+pub(in super::super) const SMALL: [u32; 2] = [640, 360];
+pub(in super::super) const LARGE: [u32; 2] = [1280, 720];
+pub(in super::super) const FLAGS: u32 = 1 | 1 << 3;
+
+/// A light square is as sharp and where it was in the picture `record` makes twice as large, of the picture, its depth, how it moved (not at all), the
+/// exposure and a mask, into the last. They lie as compute programs read and write them.
+pub(in super::super) fn a_square_is_made_larger(gpu: &Gpu, record: &mut dyn FnMut(&ID3D12GraphicsCommandList7, [&ID3D12Resource; 6], u32)) {
     let format = DXGI_FORMAT_R16G16B16A16_FLOAT;
     let texture = |size, format, flags| generate::texture(&gpu.device, &plain(size, format, flags)).unwrap();
     let buffer = committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, u64::from(LARGE[0] * 8 * LARGE[1]), D3D12_RESOURCE_FLAG_NONE);
@@ -169,27 +195,13 @@ fn the_library_makes_a_picture_larger() {
     filled(&exposure, [1, 1], 256, DXGI_FORMAT_R32_FLOAT, &|_, _| 1f32.to_le_bytes().to_vec());
     filled(&mask, SMALL, SMALL[0], DXGI_FORMAT_R8_UNORM, &|_, _| vec![0]);
 
-    let mut version = Version { header: alone(VERSION), version: 4 << 22 | 2 };
-    // (Bright pictures, and depth that is greatest near by.)
-    let desc = Create { header: Header { kind: CREATE, next: &mut version.header }, flags: 1 | 1 << 3, most: SMALL, output: LARGE, message: None };
-    // SAFETY: a description as the engine's.
-    let mut context = unsafe { Context::of(library, &gpu.device, (&raw const desc).cast()) }.unwrap();
-    // SAFETY: a structure of plain numbers.
-    let mut picture: Picture = unsafe { std::mem::zeroed() };
-    (picture.header.kind, picture.render, picture.output) = (0x1_0001, SMALL, LARGE);
-    (picture.vectors, picture.milliseconds, picture.pre_exposure) = ([1.0, 1.0], 20.0, 1.0);
-    (picture.planes, picture.fov, picture.meters) = ([f32::MAX, 0.1], 1.0, 1.0);
     for n in 0..8 {
-        picture.reset = u8::from(n == 0);
         gpu.run(|list| {
-            // (One mask for both.)
-            let textures = [Some(&color), Some(&depth), Some(&vectors), Some(&exposure), Some(&mask), Some(&mask), Some(&out)];
             // (As `dlss.rs` does it around the engine's call.)
             let reads = [&color, &depth, &vectors, &exposure, &mask];
             turn(list, &out, Is::Home, Is::Written);
             reads.iter().for_each(|t| turn(list, t, Is::Home, Is::Read));
-            // SAFETY: a description as the engine's, an open list; the textures live until it has run.
-            unsafe { context.record(list, (&raw const picture).cast(), textures, 0.0) }.unwrap();
+            record(list, [&color, &depth, &vectors, &exposure, &mask, &out], n);
             reads.iter().for_each(|t| turn(list, t, Is::Read, Is::Home));
             turn(list, &out, Is::Written, Is::Home);
         });
@@ -200,7 +212,6 @@ fn the_library_makes_a_picture_larger() {
     let (from, to) = (light[0], light[light.len() - 1]);
     println!("the square lies from {from} to {to}");
     assert!(from.abs_diff(400) <= 3 && to.abs_diff(559) <= 3 && light.len() == to - from + 1, "{from} to {to}, not 400 to 559");
-    drop(context);
     if std::env::var("LEONIDA_NATIVE_D3D_DEBUG").is_ok_and(|v| v == "1") {
         assert!(gpu.device.cast::<ID3D12InfoQueue>().is_ok(), "the debug layer is not there to complain");
     }

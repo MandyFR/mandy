@@ -3,6 +3,7 @@ use std::sync::Once;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 
 use super::frames;
+use super::screen::Filters;
 use super::textures::Shape;
 
 /// In EV, the bits of it.
@@ -70,6 +71,8 @@ pub(super) struct Wanted {
     /// There is a radar.
     pub(super) radar: bool,
     pub(super) lift: f32,
+    /// The filters, if one is on.
+    pub(super) filters: Option<Filters>,
 }
 
 impl Wanted {
@@ -83,6 +86,7 @@ impl Wanted {
             scale: f32::from_bits(RADAR.load(Relaxed)),
             at_edge: AT_EDGE.load(Relaxed),
             lift: f32::from_bits(LIFT.load(Relaxed)),
+            filters: Filters::now(),
             radar: drew != 0 && frames::so_far() <= drew + LATELY,
         }
     }
@@ -124,7 +128,7 @@ mod tests {
 
     #[test]
     fn the_radar_moves_only_if_it_is_there_and_somebody_wants_it() {
-        let w = |scale, at_edge, radar| Wanted { exposure: 0.0, warmth: 0.0, lift: 0.0, scale, at_edge, radar };
+        let w = |scale, at_edge, radar| Wanted { exposure: 0.0, warmth: 0.0, lift: 0.0, scale, at_edge, radar, filters: None };
         let (own, usual, ultra) = ([3840, 2160], [2560, 1440], [3440, 1440]);
         assert_eq!(w(1.0, false, true).places(usual, own), [1.0, 0.0, 0.0]);
         assert_eq!(w(1.0, true, true).places(usual, own), [1.0, 0.0, 0.0], "the edges are the same");

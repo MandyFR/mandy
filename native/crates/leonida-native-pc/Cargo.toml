@@ -8,6 +8,10 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+# The words of the usual engine's menu, which its files taken over here use.
+leonida-core = { path = "../../../crates/leonida-core" }
+leonida-game = { path = "../../../crates/leonida-game" }
+leonida-tracy = { path = "../../../crates/leonida-tracy" }
 blake3.workspace = true
 leonida-native-input.workspace = true
 leonida-native-sound.workspace = true
@@ -58,6 +62,7 @@ windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Direct3D_Fxc",
     "Win32_Graphics_DirectComposition",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",

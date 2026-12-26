@@ -5,7 +5,7 @@
 //! buffers have ten bits a colour in PQ over BT.2020, for as long as the program runs: what the engine makes for an ordinary screen is brought there by
 //! the present's shader. From an earlier port's `hdr.rs` (GPL-3.0-or-later).
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -50,7 +50,7 @@ fn told() -> Option<[f32; 3]> {
 }
 
 /// Whether the window shows it.
-pub(super) fn on() -> bool {
+pub(crate) fn on() -> bool {
     told().is_some()
 }
 
@@ -95,9 +95,20 @@ fn metadata([least, most, whole]: [f32; 3]) -> DXGI_HDR_METADATA_HDR10 {
     }
 }
 
-/// `LEONIDA_NATIVE_HDR_PAPER_WHITE`: how bright the interface's white is, 80 to 500 nits.
-fn white() -> f32 {
-    nits(std::env::var("LEONIDA_NATIVE_HDR_PAPER_WHITE").ok().as_deref(), 80.0, 500.0).unwrap_or(150.0)
+/// How bright the interface's white is, the bits of it.
+static WHITE: AtomicU32 = AtomicU32::new(USUAL_WHITE.to_bits());
+const USUAL_WHITE: f32 = 150.0;
+
+/// The player wants it so bright (nits), from the next picture on.
+pub(crate) fn set_white(nits: Option<f64>) {
+    WHITE.store(nits.map_or(USUAL_WHITE, |n| (n as f32).clamp(80.0, 500.0)).to_bits(), Relaxed);
+}
+
+/// How bright it is; `LEONIDA_NATIVE_HDR_PAPER_WHITE` goes before the player's setting.
+pub(super) fn white() -> f32 {
+    static SAID: OnceLock<Option<f32>> = OnceLock::new();
+    let said = SAID.get_or_init(|| nits(std::env::var("LEONIDA_NATIVE_HDR_PAPER_WHITE").ok().as_deref(), 80.0, 500.0));
+    said.unwrap_or_else(|| f32::from_bits(WHITE.load(Relaxed)))
 }
 
 fn nits(text: Option<&str>, least: f32, most: f32) -> Option<f32> {

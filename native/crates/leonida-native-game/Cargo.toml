@@ -8,6 +8,8 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+# The usual engine's settings: the options that are the same here have their words and values from there.
+leonida-game = { path = "../../../crates/leonida-game" }
 memchr.workspace = true
 leonida-native-core.workspace = true
 leonida-native-formats.workspace = true

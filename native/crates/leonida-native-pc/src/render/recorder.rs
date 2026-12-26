@@ -1231,6 +1231,9 @@ impl Recorder {
                 self.write_down(pipe, "LEFT OUT (arguments)", None, None, None);
                 return;
             }
+            if self.program.as_ref().is_some_and(|(_, program)| program.adds_up) {
+                self.tracker.memory();
+            }
             self.tracker.emit(&list);
             let role = self.role();
             if role == Some(Role::Misses) && self.misses_nothing(pipe) {

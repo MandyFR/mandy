@@ -266,6 +266,7 @@ dependencies = [
 name = "leonida-native-game"
 version = "0.1.0"
 dependencies = [
+ "leonida-game",
  "leonida-native-core",
  "leonida-native-formats",
  "leonida-native-loader",
@@ -349,6 +350,8 @@ name = "leonida-native-pc"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "leonida-core",
+ "leonida-game",
  "leonida-native-core",
  "leonida-native-deflate",
  "leonida-native-formats",
@@ -359,6 +362,7 @@ dependencies = [
  "leonida-native-pe",
  "leonida-native-sound",
  "leonida-native-trainer",
+ "leonida-tracy",
  "memchr",
  "tracing",
  "windows",

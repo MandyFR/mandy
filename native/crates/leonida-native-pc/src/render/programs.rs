@@ -35,6 +35,27 @@ pub(crate) struct Program {
     light: u8,
     /// What of ours follows it while rays find nothing.
     pub(crate) role: Option<super::recorder::estimate::Role>,
+    /// It adds to what the dispatch right before it has cleared ([`adds_up`]).
+    pub(crate) adds_up: bool,
+}
+
+/// The program that adds up how much of the picture is how bright, from which the exposure is measured. The engine clears its two buffers with one dispatch
+/// and adds to them with the next, and says no barrier between the two. A console runs them one behind the other all the same; Direct3D promises that
+/// on no card. Where they ran side by side the exposure ran away, and everything but the interface was white, mostly from a cut of the camera on. So a
+/// wait stands there on every card, as in the usual engine. (It was seen on Intel's.)
+const ADDS_UP: u64 = 0x214c_ae4f_6e1e_f745;
+/// The one that measures the exposure from them: Intel's newer cards stopped there with the engine's own barrier, which names nobody who waits.
+const MEASURES: u64 = 0xe622_b718_b6d9_b057;
+
+/// `LEONIDA_EXPOSURE_WAIT=0`: the engine's own barriers alone, as for the usual engine.
+fn adds_up(of: &Pipeline) -> bool {
+    static WAITS: OnceLock<bool> = OnceLock::new();
+    let intels = || super::figures::card_ids().is_some_and(|(vendor, ..)| vendor == 0x8086);
+    (of.compute == Some(ADDS_UP) || of.compute == Some(MEASURES) && intels()) && *WAITS.get_or_init(|| waits(std::env::var("LEONIDA_EXPOSURE_WAIT").ok().as_deref()))
+}
+
+fn waits(said: Option<&str>) -> bool {
+    !said.is_some_and(|said| matches!(said.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
 /// The words the engine described an object with.
@@ -166,7 +187,7 @@ impl Programs {
                 let (samples, sample_mask) = of.graphics.as_ref().map_or((1, 1), |g| (g.samples.Count.max(1), g.sample_mask));
                 self.counts.objects.fetch_add(1, Relaxed);
                 let light = light::part_of(&of);
-                Some(Arc::new(Program { light, role: super::recorder::estimate::role_of(&of), of, words: words.clone(), whole, quad: OnceLock::new(), raw, samples, sample_mask }))
+                Some(Arc::new(Program { light, role: super::recorder::estimate::role_of(&of), adds_up: adds_up(&of), of, words: words.clone(), whole, quad: OnceLock::new(), raw, samples, sample_mask }))
             }
             Err(why) => {
                 self.counts.unknown.fetch_add(1, Relaxed);

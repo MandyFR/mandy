@@ -3,7 +3,7 @@
 //! It describes one in the console's words, which name the fields of the card there, and has 16 bytes for it, into which a description of the PC's
 //! does not fit. So what is written there is a number: which one of those made so far it is.
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
 use leonida_native_game::settings::{MIP_AUTO, MIP_AUTO_SOFT};
 use windows::Win32::Graphics::Direct3D12::*;
@@ -46,13 +46,21 @@ impl Samplers {
     }
 }
 
+/// The player leaves surfaces seen at a slant to be read finer than the engine asks (`anisotropic_16`).
+static FINER: AtomicBool = AtomicBool::new(true);
+
+/// Counts for the engine's samplers, which it makes as it starts: before that.
+pub(crate) fn set_finer(on: bool) {
+    FINER.store(on, Relaxed);
+}
+
 /// `LEONIDA_NATIVE_ANISO`: 16 texels unless it says otherwise (0: as the engine wants it, which is one). `LEONIDA_NATIVE_ANISO_ALL=0`: only for the samplers that ask for
 /// several themselves. (The engine has the writing on trucks and the like read by others: seen from the side it was a smear with 16 texels, too.)
 fn finer() -> (u32, bool) {
     static SAID: OnceLock<(u32, bool)> = OnceLock::new();
     *SAID.get_or_init(|| {
         let var = |name| std::env::var(name).ok();
-        let texels = var("LEONIDA_NATIVE_ANISO").and_then(|v| v.trim().parse::<u32>().ok()).map_or(16, |n| n.min(16));
+        let texels = var("LEONIDA_NATIVE_ANISO").and_then(|v| v.trim().parse::<u32>().ok()).map_or(if FINER.load(Relaxed) { 16 } else { 0 }, |n| n.min(16));
         (texels, var("LEONIDA_NATIVE_ANISO_ALL").is_none_or(|v| v.trim() != "0"))
     })
 }

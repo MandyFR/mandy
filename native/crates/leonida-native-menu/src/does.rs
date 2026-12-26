@@ -64,58 +64,18 @@ const fn one(pairs: &'static [(&'static str, As)]) -> Does {
 const OPTIONS: &[(&str, Does)] = &[
     ("dlss_rr", one(&[("ray_reconstruction", As::Same)])),
     ("raw_reflections", one(&[("rr_raw", As::Same)])),
-    ("color_warmth", one(&[("color_temperature", As::Same)])),
     // (The corners of the picture, its edges, and what comes while aiming.)
     ("no_vignette", one(&[("vignette", As::Not), ("dark_edges", As::Not), ("aim_vignette", As::Not)])),
     ("no_letterbox", one(&[("cutscene_bars", As::Not)])),
     ("texture_sharpness", one(&[("mip_bias", As::Words(&[("off", "off"), ("soft", "auto-soft"), ("full", "auto")]))])),
-    // (There is no "while the card has room" here.)
-    ("sharp_at_speed", one(&[("sharper_textures", As::Words(&[("off", "off"), ("always", "on")]))])),
-    ("upscaler", one(&[("upscaler", As::Words(&[("", ""), ("off", "off"), ("dlss", "dlss"), ("fsr", "fsr")]))])),
-    ("frame_generator", one(&[("frame_generator", As::Words(&[("", ""), ("dlss", "dlss"), ("fsr", "fsr")]))])),
+    ("sharp_at_speed", one(&[("sharper_textures", As::Words(&[("off", "off"), ("auto", "at speed, with room"), ("always", "at speed")]))])),
     ("language", Does::Kept),
     ("trainer", Does::Kept),
     (IN_CONSOLE_ROW, Does::Kept),
 ];
 
 /// The options this engine has nothing for, and what is missing. (That none is forgotten is a test's.)
-pub(crate) const NOTHING: &[(&str, &str)] = &[
-    ("color_cine", "filters of the finished picture"),
-    ("color_saturation", "filters of the finished picture"),
-    ("color_contrast", "filters of the finished picture"),
-    ("color_tint", "filters of the finished picture"),
-    ("color_tint_strength", "filters of the finished picture"),
-    ("color_two_strip", "filters of the finished picture"),
-    ("color_shadow_tint", "filters of the finished picture"),
-    ("color_light_tint", "filters of the finished picture"),
-    ("color_split", "filters of the finished picture"),
-    ("color_neutral_greys", "filters of the finished picture"),
-    ("color_clarity", "filters of the finished picture"),
-    ("color_sharpness", "filters of the finished picture"),
-    ("color_grain", "filters of the finished picture"),
-    ("color_vignette", "filters of the finished picture"),
-    ("neural_rendering", "its setting is there, and nothing hears of it"),
-    ("neural_intensity", "neural rendering"),
-    ("neural_level", "neural rendering"),
-    ("neural_scale", "neural rendering"),
-    ("neural_style", "neural rendering"),
-    ("neural_tone", "neural rendering"),
-    ("neural_local_tone", "neural rendering"),
-    ("neural_structure", "neural rendering"),
-    ("neural_skin", "neural rendering"),
-    ("neural_auto_mask", "neural rendering"),
-    ("hdr_brightness", "the game's three fields for HDR are not in its table"),
-    ("hdr_peak_brightness", "the game's three fields for HDR are not in its table"),
-    ("hdr_black_level", "the game's three fields for HDR are not in its table"),
-    ("hdr_paper_white", "the interface's white is a fixed one"),
-    ("frame_pacer", "its own pacing is by the screen's refreshes, which is another thing"),
-    ("effect_vignettes", "the vignettes of the game's effects are not told apart"),
-    ("full_reflections", "the change of the game's code for it"),
-    ("reflection_sparkles", "the pass that bounds them"),
-    ("anisotropic_16", "samplers are made as the game asks"),
-    ("perf_alerts", "the advisor"),
-    ("ultimate_edition", "the game is always told that there is no add-on"),
-];
+pub(crate) const NOTHING: &[(&str, &str)] = &[("ultimate_edition", "the game is always told that there is no add-on")];
 
 /// Words for the light of a pad.
 const LIGHT: As = As::Words(&[("", "same"), ("1", "blue"), ("2", "red"), ("3", "amber"), ("4", "magenta"), ("5", "green"), ("6", "purple"), ("7", "white")]);
@@ -124,7 +84,7 @@ const ON: As = As::Words(&[("0", "off"), ("1", "on")]);
 /// The start options, by their keys, and how their words are said.
 const OF_STARTS: &[(&str, Does, As)] = &[
     ("dlss_preset", one(&[("dlss_preset", As::Words(&[("K", "k"), ("J", "j"), ("L", "l"), ("M", "m"), ("auto", "")]))]), As::Same),
-    ("rr_preset", one(&[("rr_preset", As::Words(&[("E", "e"), ("D", "d")]))]), As::Same),
+    ("rr_preset", one(&[("rr_preset", As::Words(&[("E", "e"), ("D", "d"), ("F", "f")]))]), As::Same),
     ("display_mode", one(&[("display_mode", As::Same)]), As::Same),
     ("stretch", one(&[("stretch", ON)]), As::Same),
     ("skip_intro", one(&[("skip_intro", ON)]), As::Same),
@@ -443,10 +403,7 @@ mod tests {
             lacking.extend(start.values.iter().filter(|(word, _)| !there(word)).map(|(word, _)| format!("+{}={word}", start.key)));
         }
         lacking.sort();
-        let known = [
-            "+rr_preset=F", "frame_generator=ditto", "frame_generator=mvfg", "frame_generator=xefg", "resolution=3840x1080", "resolution=5120x2160", "sharp_at_speed=auto",
-            "upscaler=dittosr", "upscaler=xess", "upscaler_sharpening=0.05",
-        ];
+        let known = ["resolution=3840x1080", "resolution=5120x2160"];
         assert_eq!(lacking, known);
     }
 
@@ -460,7 +417,7 @@ mod tests {
         let want = [
             ("upscaler", "default"), ("upscaler_mode", "performance"), ("dlss_preset", "k"), ("rr_preset", "e"), ("upscaler_sharpening", "off"), ("hud_placement", "screen edges"),
             ("ray_tracing", "hardware"), ("mip_bias", "auto-soft"), ("vignette", "on"), ("cutscene_bars", "on"), ("resolution", "2560x1440"), ("water_quality", "default"),
-            ("frame_generation", "off"), ("color_temperature", "0%"), ("display_mode", "borderless"),
+            ("frame_generation", "off"), ("color_warmth", "0.0"), ("display_mode", "borderless"),
         ];
         for (key, value) in want {
             assert_eq!(by_itself(key), value, "{key}");
@@ -470,7 +427,7 @@ mod tests {
             "dlss_preset = M\nray_tracing = 0\n",
         );
         let want = [
-            ("upscaler_mode", "quality"), ("vignette", "off"), ("dark_edges", "off"), ("aim_vignette", "off"), ("cutscene_bars", "off"), ("color_temperature", "+40%"), ("resolution", "1920x1080"),
+            ("upscaler_mode", "quality"), ("vignette", "off"), ("dark_edges", "off"), ("aim_vignette", "off"), ("cutscene_bars", "off"), ("color_warmth", "+0.4"), ("resolution", "1920x1080"),
             ("object_detail_distance", "1.5"), ("dlss_preset", "m"), ("ray_tracing", "off"),
         ];
         for (key, value) in want {
@@ -505,10 +462,10 @@ mod tests {
         }
         let there = |(key, values): &(&str, &[&str])| SETTINGS.iter().any(|d| d.key == *key && values.iter().all(|v| d.choices.iter().any(|c| c.text == *v)));
         assert!(native::USUAL_LACKS.iter().all(there));
-        let set = "upscaler = xess\nupscaler_mode = quality\ncolor_cine = 0.5\nneural_rendering = default\ntrainer = on\n";
+        let set = "upscaler = xess\nupscaler_mode = quality\ncolor_cine = 0.5\nneural_rendering = default\ntrainer = on\nresolution = 5120x2160\nultimate_edition = on\n";
         let mut said = lacking(set);
         said.sort();
-        assert_eq!(said, ["color_cine = 0.5", "upscaler = xess"]);
+        assert_eq!(said, ["resolution = 5120x2160", "ultimate_edition = on"]);
     }
 
     #[test]

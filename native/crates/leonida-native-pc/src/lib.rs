@@ -13,9 +13,12 @@
 //! * [`panels`]: figures over the picture, and words for the player.
 //! * [`scene`]: scripted scenes for tests.
 //!
+//! `classic`: files of the usual engine that this one has as they are.
+//!
 //! [`title`] names the build all addresses are of; [`d3d`] is what every caller of Direct3D shares.
 #![allow(dead_code, reason = "what a settings' menu asks and sets has nobody to call it until there is one here")]
 
+mod classic;
 pub mod d3d;
 pub mod engine;
 pub mod panels;

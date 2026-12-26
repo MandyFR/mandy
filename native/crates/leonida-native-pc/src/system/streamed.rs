@@ -674,10 +674,12 @@ extern "system" fn no_pages(_address: usize, _bytes: usize) -> u32 {
 /// card gets what is streamed as a copy.
 extern "system" fn nothing_to_write_back(_list: usize) {}
 
-/// Bytes in use, and how many the engine aims for.
+/// Bytes in use, and how many the engine aims for: the budgets of all kinds, which follow the room on the card, and not the pool, which stays as large as it
+/// is.
 pub(super) fn aim() -> Option<[u64; 2]> {
     let pool = pool()?;
-    Some([pool.figures.used.load(Relaxed), pool.figures.budget.load(Relaxed)])
+    let shares = of_kinds(place::SHARES).iter().map(|share| share.load(Relaxed)).sum::<u64>();
+    Some([pool.figures.used.load(Relaxed), shares.min(pool.figures.budget.load(Relaxed))])
 }
 
 /// How it stands, for the log.

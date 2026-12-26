@@ -306,7 +306,7 @@ fn drawn_on(gpu: &Gpu, pass: &mut Pass, canvas: Canvas, format: DXGI_FORMAT, whi
     }
 }
 
-const PLAIN: Wanted = Wanted { exposure: 0.0, warmth: 0.0, lift: 0.0, scale: 1.0, at_edge: false, radar: true };
+const PLAIN: Wanted = Wanted { exposure: 0.0, warmth: 0.0, lift: 0.0, scale: 1.0, at_edge: false, radar: true, filters: None };
 
 /// The radar's corner gets smaller, larger or goes to the edge; the rest of the interface stays where it is.
 #[test]
@@ -580,13 +580,13 @@ fn an_interface_for_an_ordinary_screen_is_brought_to_a_bright_one() {
 
 /// The driver's own library makes pictures between ours and the window shows them all, in turn. Only with `LEONIDA_NATIVE_DLSSG=1` (the library stays for the
 /// whole process), on a card that has it; `LEONIDA_NATIVE_DLSSG=fsr`: by AMD's library, from
-/// the folder `LEONIDA_NATIVE_FSR_PATH` names.
+/// the folder `LEONIDA_NATIVE_FSR_PATH` names; `=mvfg`: by our own, which needs nothing.
 #[test]
 fn a_library_makes_pictures_between_those_of_a_window() {
-    use super::super::{dlss, fsr, generate, nvidia_files};
+    use super::super::{dlss, fsr, generate, nvidia_files, xess};
     let how = std::env::var("LEONIDA_NATIVE_DLSSG").unwrap_or_default();
     let amds = how == "fsr";
-    if how != "1" && !amds {
+    if !["1", "fsr", "mvfg"].contains(&how.as_str()) {
         return;
     }
     const SIZE: [u32; 2] = [1280, 720];
@@ -594,6 +594,9 @@ fn a_library_makes_pictures_between_those_of_a_window() {
     if amds {
         fsr::install(&gpu.device);
         generate::ask_generator(Some(2));
+    } else if how == "mvfg" {
+        xess::install(&gpu.device, false);
+        generate::ask_generator(Some(3));
     } else {
         println!("{:?}", dlss::prepare(&gpu.device, &nvidia_files::folders()));
     }
@@ -836,4 +839,90 @@ fn the_game_ends_when_the_device_is_gone() {
     unsafe { device.cast::<ID3D12Device5>().unwrap().RemoveDevice() };
     ends_if_gone(&device, "a test's failure");
     println!("gone: goes on");
+}
+
+/// The filters give what the usual engine's own reference on the processor gives, on either kind of screen, and leave the interface as it is; the picture
+/// before them, and with every one at its default, is the one without them, to the bit.
+#[test]
+fn the_filters_are_the_usual_engines() {
+    use crate::classic::color::Grade;
+    use crate::classic::finish::reference::{Around, finished};
+    use crate::classic::finish::{Finish, Frame, RINGS};
+    use filters::Filters;
+
+    const SIZE: [u32; 2] = [48, 32];
+    fn given(grade: Grade) -> Option<Filters> {
+        Some(Filters { grade, seed: 7 })
+    }
+    let finish = Finish::default();
+    let colours = Grade { saturation: 1.3, contrast: 1.2, warmth: -0.6, tint_hue: 45.0, tint_strength: 0.2, cine: 0.5, ..Grade::default() };
+    let each: [(&str, Grade, fn() -> Wanted); 5] = [
+        ("colours", colours, || Wanted { filters: given(Grade { saturation: 1.3, contrast: 1.2, warmth: -0.6, tint_hue: 45.0, tint_strength: 0.2, cine: 0.5, ..Grade::default() }), ..PLAIN }),
+        ("grey", Grade { saturation: 0.0, ..Grade::default() }, || Wanted { filters: given(Grade { saturation: 0.0, ..Grade::default() }), ..PLAIN }),
+        ("relief", Grade { finish: Finish { clarity: 1.0, sharpness: 1.0, ..finish }, ..Grade::default() }, || Wanted {
+            filters: given(Grade { finish: Finish { clarity: 1.0, sharpness: 1.0, ..Finish::default() }, ..Grade::default() }),
+            ..PLAIN
+        }),
+        ("film", Grade { finish: Finish { two_strip: 0.8, split: 0.4, neutral_greys: 0.5, ..finish }, ..Grade::default() }, || Wanted {
+            filters: given(Grade { finish: Finish { two_strip: 0.8, split: 0.4, neutral_greys: 0.5, ..Finish::default() }, ..Grade::default() }),
+            ..PLAIN
+        }),
+        ("grain and corners", Grade { finish: Finish { grain: 1.0, vignette: 1.0, ..finish }, ..Grade::default() }, || Wanted {
+            filters: given(Grade { finish: Finish { grain: 1.0, vignette: 1.0, ..Finish::default() }, ..Grade::default() }),
+            ..PLAIN
+        }),
+    ];
+    let Some(gpu) = Gpu::get() else { return };
+    let textures = Textures::new(&gpu.device).unwrap();
+    // Soft waves with some grain of their own: neighbours within the reach of the local contrast.
+    let wave = |x: u32, y: u32, of: u32| 0.5 + 0.28 * (f64::from(x * (of + 1) + y * 2) * 0.21).sin() + 0.02 * f64::from((x * 7 + y * 13 + of) % 5);
+    let over = texture(&gpu, &textures, 0x200, SIZE, 28, |_, y| if y == 0 { 0xff30_60c0 } else { 0 });
+    let mut pass = Pass::new(&gpu.device).unwrap();
+    for (hdr, format, most) in [(false, DXGI_FORMAT_R8G8B8A8_UNORM, 255u32), (true, DXGI_FORMAT_R10G10B10A2_UNORM, 1023)] {
+        // (PQ of 0.75 is about a thousand nits.)
+        let code = |x: u32, y: u32| [0, 1, 2].map(|c| (wave(x, y, c) * if hdr { 0.75 } else { 1.0 } * f64::from(most)).round() as u32);
+        let step = if hdr { 10 } else { 8 };
+        let word = |x: u32, y: u32| code(x, y).iter().enumerate().fold(if hdr { 3 << 30 } else { 0xff00_0000 }, |all, (i, c)| all | c << (step * i as u32));
+        let under = texture(&gpu, &textures, 0x100 + usize::from(hdr), SIZE, if hdr { 24 } else { 28 }, word);
+        let white = if hdr { 200.0 } else { 0.0 };
+        let mut look = |wanted: fn() -> Wanted| {
+            pass.wanted = wanted;
+            drawn(&gpu, &mut pass, SIZE, format, white, &under, hdr, Some(&over))
+        };
+        let plain = look(|| PLAIN);
+        let of = |x: i32, y: i32| code(x.clamp(0, SIZE[0] as i32 - 1) as u32, y.clamp(0, SIZE[1] as i32 - 1) as u32).map(|c| c as f32 / most as f32);
+        for (name, grade, wanted) in each {
+            let shot = look(wanted);
+            let frame = Frame { plane: SIZE, shown: SIZE.map(|n| n as f32), hdr, paper_white: white, seed: 7 };
+            let (mut worst, mut other) = (0, 0);
+            for (x, y) in (0..SIZE[0]).flat_map(|x| (1..SIZE[1]).map(move |y| (x, y))) {
+                let (i, j) = (x as i32, y as i32);
+                // Each tap of the rings lies between four texels.
+                let tap = |[a, b]: [f32; 2]| {
+                    let (l, t) = (i + (a - 0.5).floor() as i32, j + (b - 0.5).floor() as i32);
+                    let four = [of(l, t), of(l + 1, t), of(l, t + 1), of(l + 1, t + 1)];
+                    [0, 1, 2].map(|c| four.iter().map(|f| f[c]).sum::<f32>() / 4.0)
+                };
+                let [[a, b], [c, d]] = RINGS;
+                let rings = [[a, b], [-b, a], [-a, -b], [b, -a], [c, -d], [d, c], [-c, d], [-d, -c]].map(tap);
+                let around = Around { near: [of(i + 1, j), of(i - 1, j), of(i, j + 1), of(i, j - 1)], rings };
+                let uv = [(x as f32 + 0.5) / SIZE[0] as f32, (y as f32 + 0.5) / SIZE[1] as f32];
+                let want = finished(of(i, j), &around, (uv, [x, y]), &grade, &frame, 1.0).map(|c| (c.clamp(0.0, 1.0) * most as f32).round() as i32);
+                let is = if hdr { ten(at(&shot, x, y)) } else { eight(at(&shot, x, y)) };
+                worst = is.iter().zip(want).map(|(a, b)| (a - b).abs()).max().unwrap().max(worst);
+                other += usize::from(at(&shot, x, y) != at(&plain, x, y));
+            }
+            assert!(worst <= if hdr { 3 } else { 1 }, "{name}, HDR {hdr}: {worst} off");
+            assert!(other > 1000, "{name}, HDR {hdr}: it changes the picture ({other})");
+            for x in 0..SIZE[0] {
+                assert_eq!(at(&shot, x, 0), at(&plain, x, 0), "{name}: the interface");
+            }
+        }
+        // Off again: as before.
+        assert!(look(|| PLAIN).rows == plain.rows);
+    }
+    let said = gpu.complaints();
+    assert!(said.is_empty(), "{}", said.join(" | "));
+    // Nothing is set: there is nothing of them.
+    assert_eq!(Filters::now(), None);
 }
