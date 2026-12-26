@@ -116,8 +116,9 @@ fn sources() -> &'static str {
 
 /// The hash of [`NAMING_SOURCES`] with the static samplers' places under Wine, and the one of 2.2.1 it is taken for: but
 /// for what [`naming`] says of those places, both name every blob alike, and nobody's list is to be gone over again. A
-/// later change of one of the files gives a hash that is not here, as it should; this and [`as_before`] can then go.
-const AS_BEFORE: (&str, &str) = ("7c3b9cdcba32", "1a95a0b46c99");
+/// later change of one of the files gives a hash that is not here, and `the_naming_files_hash_is_settled` fails until
+/// somebody says whether the names changed with it.
+const AS_BEFORE: (&str, &str) = ("2155c4dfe843", "1a95a0b46c99");
 
 fn as_before(hash: String) -> String {
     if hash == AS_BEFORE.0 { AS_BEFORE.1.to_owned() } else { hash }
@@ -330,6 +331,21 @@ mod tests {
             .map(|f| f.iter().filter(|&&b| b != b'\r').flat_map(|&b| if b == b'\n' { vec![b'\r', b'\n'] } else { vec![b] }).collect())
             .collect();
         assert_eq!(now, naming_of(crlf.iter().map(Vec::as_slice)), "CRLF line ends");
+    }
+
+    /// Somebody has said what the naming files' hash means for the players: the last version's own, or taken for it
+    /// ([`AS_BEFORE`]). One of the files changed and nobody looked, and every first start goes over its whole list,
+    /// be it for a comment.
+    #[test]
+    fn the_naming_files_hash_is_settled() {
+        let now = naming_of(NAMING_SOURCES.iter().copied());
+        let (taken, published) = AS_BEFORE;
+        assert!(
+            now == taken || now == published,
+            "host.rs, samplers.rs or library.rs changed: their hash is {now}, and AS_BEFORE takes {taken} for the last \
+             version's, {published}. If they still name every blob alike: AS_BEFORE = (\"{now}\", \"{published}\"). If \
+             not: (\"{now}\", \"{now}\"), and every first start goes over its list again."
+        );
     }
 
     /// What 2.2.1 made stays made but where the static samplers have their places under Wine, whose list is gone over
