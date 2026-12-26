@@ -1,0 +1,20 @@
+[package]
+name = "leonida-native-menu"
+description = "The settings menu of the usual engine (F1) for this one: its pages, words, files and keys, and what this engine does with each row."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The usual engine's own: how the menu looks, its words, its settings.
+leonida-core = { path = "../../../crates/leonida-core" }
+leonida-game = { path = "../../../crates/leonida-game" }
+leonida-menu = { path = "../../../crates/leonida-menu" }
+leonida-native-game.workspace = true
+tracing.workspace = true
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+
+[lints]
+workspace = true

@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
-# A second engine, off by itself (docs/native-engine.md of the repository): a workspace of its own, which shares nothing with the one above it.
+# A second engine, off by itself (docs/native-engine.md of the repository): a workspace of its own. It shares with the one above it what the player sees of
+# Mandy whichever engine plays: the menus and their words (`leonida-native-menu` has the usual engine's `leonida-menu`, `leonida-core` and `leonida-game`).
 # `apps/game` is the library the game's program begins in, `crates/*` its parts and what makes `render.pack`.
 members = ["apps/game", "crates/*", "pack/crates/*"]
 
@@ -14,6 +15,7 @@ publish = false
 [workspace.dependencies]
 # Internal crates
 leonida-native-input = { path = "crates/leonida-native-input" }
+leonida-native-menu = { path = "crates/leonida-native-menu" }
 leonida-native-pc = { path = "crates/leonida-native-pc" }
 leonida-native-recipes = { path = "crates/leonida-native-recipes" }
 leonida-native-sound = { path = "crates/leonida-native-sound" }
