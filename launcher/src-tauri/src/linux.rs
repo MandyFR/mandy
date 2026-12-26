@@ -1321,8 +1321,9 @@ pub fn read_running_comms() -> Vec<String> {
 
 fn run_pkexec(script: &str, action: &str) -> Result<()> {
     let pkexec = which("pkexec").context("pkexec (PolicyKit) is not installed on this system")?;
+    // By its whole path: pkexec looks a bare name up in the player's own PATH, and would run what it finds there as root.
     let output = Command::new(pkexec)
-        .args(["sh", "-c", script])
+        .args(["/bin/sh", "-c", script])
         .stdin(Stdio::null())
         .output()
         .with_context(|| format!("Running pkexec for {action}"))?;
@@ -1391,7 +1392,7 @@ if command -v selinuxenabled >/dev/null 2>&1 && selinuxenabled; then
 fi
 swapon "$SWAPFILE"
 trap - EXIT
-if ! grep -Fq "$SWAPFILE" {fstab}; then
+if ! awk -v file="$SWAPFILE" '$1 == file {{ found = 1 }} END {{ exit !found }}' {fstab}; then
   printf '\n%s none swap defaults,nofail 0 0\n' "$SWAPFILE" >> {fstab}
 fi"#
     )
