@@ -15,7 +15,7 @@ use crate::{Act, Engine, Functions, Menu, Mouse, Painter};
 /// The language is the program's: one test at a time has it.
 static ONE: Mutex<()> = Mutex::new(());
 
-fn one() -> MutexGuard<'static, ()> {
+pub(crate) fn one() -> MutexGuard<'static, ()> {
     ONE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 

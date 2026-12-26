@@ -243,6 +243,13 @@ impl Side {
         self.settled();
     }
 
+    /// What came of a file the player was asked for.
+    pub(super) fn turn(&mut self) {
+        if self.menu.turn() {
+            self.settled();
+        }
+    }
+
     /// The presses of the pads, which nobody else reads while the menu is open.
     pub(super) fn pads(&mut self, now: Instant) {
         if !self.menu.is_open() {

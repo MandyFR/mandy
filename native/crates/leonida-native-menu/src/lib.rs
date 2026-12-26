@@ -16,7 +16,23 @@ mod file;
 mod files;
 mod menu;
 mod picture;
+/// What the source below asks of its crate.
+mod host {
+    pub(crate) fn on_wine() -> bool {
+        // SAFETY: a plain question about a library every program has; the name ends with a nought.
+        unsafe {
+            let module = windows_sys::Win32::System::LibraryLoader::GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+            !module.is_null() && windows_sys::Win32::System::LibraryLoader::GetProcAddress(module, c"wine_get_version".as_ptr().cast()).is_some()
+        }
+    }
+}
+/// What this PC is: the usual engine's own look at it.
+#[allow(dead_code, clippy::all, reason = "another crate's source")]
+#[path = "../../../../crates/leonida-gpu/src/hwinfo.rs"]
+mod hwinfo;
+mod recommend;
 mod rows;
+mod share;
 #[cfg(test)]
 mod tests;
 mod usual;

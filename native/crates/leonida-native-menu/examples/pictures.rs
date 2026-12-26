@@ -162,6 +162,14 @@ fn main() {
         menu.act(Act::NextPage);
     }
 
+    // What suits this PC: the first row of the first page, over the one the cursor is on.
+    menu.act(Act::Up);
+    menu.act(Act::Confirm);
+    let mut picture = Picture::new(size);
+    picture.shade(shade(menu.seen_through()));
+    picture.lay(&painter.menu(&menu.view(live, None), size, 1.0).expect("room for it"));
+    picture.save(&out, "f1-recommande");
+
     use trainer::model::Input;
     let layers = trainer::preview(&[Input::Down, Input::Down], trainer::scale_for(size[1]));
     let mut picture = Picture::new(size);

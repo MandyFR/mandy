@@ -217,7 +217,8 @@ impl Controls {
         self.put(control, &name)
     }
 
-    fn put(&mut self, control: &str, keys: &str) -> Result<(), String> {
+    /// The same with the keys as the file names them.
+    pub(crate) fn put(&mut self, control: &str, keys: &str) -> Result<(), String> {
         let meta = meta(control).ok_or("nobody knows it")?;
         let was = self.layout();
         self.said_whole(was);

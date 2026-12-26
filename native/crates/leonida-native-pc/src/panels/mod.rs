@@ -261,6 +261,7 @@ impl Panels {
     }
 
     fn turn(&mut self, now: Instant) {
+        self.menu.turn();
         self.menu.pads(now);
         let picture = picture();
         let another = std::mem::replace(&mut self.picture, picture) != picture;

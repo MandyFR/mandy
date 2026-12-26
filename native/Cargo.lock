@@ -314,6 +314,7 @@ dependencies = [
  "leonida-menu",
  "leonida-native-game",
  "tracing",
+ "windows",
  "windows-sys",
 ]
 
