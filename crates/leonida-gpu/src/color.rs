@@ -485,7 +485,7 @@ pub(crate) fn reference(
     }
 }
 
-#[cfg(test)]
+/// The light of a PQ signal, in nits.
 pub(crate) fn pq_to_nits(pq: f32) -> f32 {
     let p = pq.max(0.0).powf(1.0 / 78.843_75);
     let num = (p - 0.835_937_5).max(0.0);

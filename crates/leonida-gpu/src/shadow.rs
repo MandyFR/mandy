@@ -1116,7 +1116,7 @@ fn workers() -> &'static Workers {
         more: std::sync::Condvar::new(),
     });
     STARTED.call_once(|| {
-        let n = std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6);
+        let n = leonida_core::processors().map_or(4, |n| n.get() / 4).clamp(2, 6);
         for i in 0..n {
             let work = crate::ending::waited_for(move || {
                 crate::host::frame_thread();

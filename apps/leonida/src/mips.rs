@@ -192,8 +192,16 @@ impl At {
     }
 
     fn pool_release(&self, bytes: u64) {
-        // SAFETY: `xmem_stream_pool_release(bytes)`.
-        unsafe { self.call1(self.m.calls.pool_release, bytes) };
+        self.pool_gives(i64::try_from(bytes).unwrap_or(i64::MAX));
+    }
+
+    /// `bytes` given back to the stream pool's count, or taken from it where they are below 0 ([`pool_count::settle`]).
+    fn pool_gives(&self, bytes: i64) {
+        let release = pool_count::settle(bytes);
+        if release != 0 {
+            // SAFETY: `xmem_stream_pool_release(bytes)`.
+            unsafe { self.call1(self.m.calls.pool_release, release) };
+        }
         leonida_hle::pager::freed();
     }
     fn round_size(&self, bytes: u32) -> u32 {
@@ -685,7 +693,7 @@ extern "system" fn residency_update(job: u64) -> u64 {
         let out = get::<i32>(job + 0x7C);
         if out < 0 {
             // 0x140122DBB
-            t.pool_release(out.wrapping_mul(-65536) as i64 as u64);
+            t.pool_release(u64::from(out.unsigned_abs()) << 16);
         }
         let mut i = get::<u32>(job + 0x68);
         let write_at = get::<u32>(job + 0x6C);
@@ -764,7 +772,7 @@ extern "system" fn residency_update(job: u64) -> u64 {
         }
         // 0x14012308B
         let pages_in = get::<i32>(job + 0x78);
-        t.pool_release((i64::from(pages_in.wrapping_shl(16))).wrapping_sub(i64::from(counter)) as u64);
+        t.pool_gives(pool_count::job_gives(pages_in, counter));
         put::<u64>(job + 0x58, u64::MAX);
         let pending = t.g(t.m.globals.jobs_pending);
         put::<usize>(pending, get::<usize>(get::<usize>(pending)));
@@ -2767,9 +2775,12 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
                               would be half replaced", f.rva),
         }
     }
+    // SAFETY: the table of the image mapped at `base`; no title code runs yet.
+    unsafe { pool_count::first_range(m, base) };
     beside::install(at())
 }
 
+mod pool_count;
 mod beside;
 pub(crate) use beside::{over as tick_over, ticking};
 

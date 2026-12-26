@@ -1878,6 +1878,47 @@ pub struct LateMark {
     pub pool: usize,
 }
 
+/// The pool of what the title's streaming knows of each texture, made once, of a fixed count (`apps/leonida`
+/// `texture_room.rs`). The title stops itself where a take finds it empty (`+0x3E425DA`).
+#[derive(Debug, Clone, Copy)]
+pub struct TexturePool {
+    /// The one call of what makes it: `(pool, count, bytes of a record)`.
+    pub made: CallSite,
+    /// The records the title asks for, and the most there can be: an index is 16 bits, the highest few are marks, and the
+    /// table made after it from the same count is `table_more` longer.
+    pub stock: u32,
+    pub most: u32,
+    pub table_more: u32,
+    /// Where that table's length is worked out: `table_more`, then the pool's own count added to it.
+    pub table_made: usize,
+}
+
+/// A callback of the title's frame reset that makes a pass's states again from the pass's render target and its effect, and
+/// reads through both without a look (`apps/leonida` `reset_pass.rs`).
+#[derive(Debug, Clone, Copy)]
+pub struct ResetPass {
+    /// Takes nothing; nobody uses what it returns.
+    pub pass: Function,
+    /// The pointers to the target and to the effect.
+    pub target: Loaded,
+    pub effect: Loaded,
+}
+
+/// A global of the title that holds a pointer, and an instruction that loads it: a `mov` of seven bytes, the distance to the
+/// global from its fourth on. It is compared before the global is read.
+#[derive(Debug, Clone, Copy)]
+pub struct Loaded {
+    pub at: usize,
+    pub by: usize,
+}
+
+impl Loaded {
+    /// Where the distance is in the image, and what it is.
+    pub const fn distance(&self) -> (usize, [u8; 4]) {
+        (self.by + 3, (self.at.wrapping_sub(self.by + 7) as u32).to_le_bytes())
+    }
+}
+
 /// Two questions of the title as what was fixed to an object that broke goes over to its other half (`apps/leonida`
 /// `broken_halves.rs`).
 #[derive(Debug, Clone, Copy)]
@@ -2171,6 +2212,12 @@ pub struct Hooks {
     pub slot_pools: Option<[SlotPool; 2]>,
     pub list_search: Option<ListSearch>,
     pub late_mark: Option<LateMark>,
+    pub texture_pool: Option<TexturePool>,
+    pub reset_pass: Option<ResetPass>,
+    /// Where the title stores how far a drawable came since its last frame, for what its rays hit (`apps/leonida`
+    /// `first_move.rs`): `eax` the way packed, `rdi` the drawable, `rsi` its old matrix. (Not a function: the one
+    /// instruction a stub stands in for.)
+    pub way_stored: Option<Function>,
     pub broken_halves: Option<BrokenHalves>,
     pub script_end: Option<ScriptEnd>,
     pub record_sets: Option<RecordSets>,
@@ -2729,6 +2776,20 @@ const HOOKS: &[Hooks] = &[Hooks {
         last: CallSite { rva: 0xE5_1040, target: 0x4EA_3F00 },
         pool: 0xA04_EC10,
     }),
+    texture_pool: Some(TexturePool {
+        made: CallSite { rva: 0x5DC_1061, target: 0x5B5_5A90 },
+        stock: 40_000,
+        most: 60_000,
+        table_more: 4_096,
+        table_made: 0x1D4_B850,
+    }),
+    reset_pass: Some(ResetPass {
+        // push r14, rsi, rdi, rbp.
+        pass: Function { rva: 0x577_D3C0, entry: Code::new(5, 0x46f5_a0ae_9142_b9a8), rip_relative: &[] },
+        target: Loaded { at: 0x7B9_7610, by: 0x577_D590 },
+        effect: Loaded { at: 0x861_5FE8, by: 0x577_D44D },
+    }),
+    way_stored: Some(Function { rva: 0x8_FBD8, entry: Code::new(6, 0xf436_f8a6_1824_9ffd), rip_relative: &[] }),
     broken_halves: Some(BrokenHalves {
         bone: CallSite { rva: 0x131_A8FA, target: 0x4DA_1090 },
         bone_code: Function { rva: 0x4DA_1090, entry: Code::new(81, 0xee8f_c7b7_89ac_dbc1), rip_relative: &[] },
@@ -3878,7 +3939,7 @@ mod tests {
         for &(rva, code) in &all {
             assert!(there(rva, code.length()).is_some_and(|found| code.is(found)), "title+{rva:#x}");
         }
-        assert_eq!(all.len(), 293);
+        assert_eq!(all.len(), 297);
         let menu = h.pause_menu.unwrap();
         for at in [menu.row, menu.texts[0], menu.texts[1], menu.picture, menu.focusable, menu.confirm] {
             let first = u64::from_le_bytes(there(at, 8).unwrap().try_into().unwrap());

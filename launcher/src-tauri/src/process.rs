@@ -2169,7 +2169,18 @@ impl Runner {
                 thread::sleep(Duration::from_millis(60));
             }
         }
-        self.active.lock().unwrap().child = None;
+        let ended = self.active.lock().unwrap().child.take();
+        // A fast fail goes past the game's own handlers: only Windows saw where.
+        #[cfg(windows)]
+        if panic.is_none()
+            && fault.is_empty()
+            && exit.and_then(|exit| exit.code()).is_some_and(|code| code as u32 == crate::windows_log::FAST_FAIL)
+            && let Some(said) = ended.as_ref().and_then(|child| crate::windows_log::fast_fail(child.id()))
+        {
+            output.note(said.clone());
+            fault.push(said);
+        }
+        drop(ended);
         Ok(RunReport {
             exit: exit.unwrap(),
             unknown_prepare,
@@ -2261,6 +2272,12 @@ fn diagnose_exit(kind: Kind, report: &RunReport, root: &Path, data_dir: &Path) -
         tail.push_str(line);
     }
     let mut said = diagnose_exit_code(kind, report.code(), &tail, report.vendor);
+    // (The message of a fast fail names no place of its own.)
+    if crash_reason(report.code(), false) == CrashReason::FailFast
+        && let Some((at, _)) = report.fault.first().and_then(|line| line.split_once(" at ")?.1.split_once(' '))
+    {
+        said.push_str(&format!(" It ended in {at}."));
+    }
     if let Some(clocks) = report.raised_clocks.as_ref().filter(|_| crash_reason(report.code(), false) == CrashReason::DeviceLost) {
         said.push_str(&format!(" The card is overclocked ({clocks}, core and memory): set it back to 0 before anything else."));
     }

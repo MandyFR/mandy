@@ -2981,10 +2981,11 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     map.set_u32(c"DLSSG.NotRenderingGameFrames", 0);
     map.set_u32(c"DLSSG.OrthoProjection", 0);
     map.set_u32(c"DLSSG.MvecDilated", u32::from(vectors_dilated()));
-    if let Some(metres) = separation_metres() {
-        // (Unset, NGX keeps its own, as before.)
-        map.set_f32(c"DLSSG.MinRelativeLinearDepthObjectSeparation", object_separation(Some(metres), view.near));
-    }
+    // What NVIDIA's own call for this always gives and Streamline does too: what is left out here is whatever the driver's
+    // file takes it for. The same values as our route through Streamline ([`Camera`]'s constants).
+    map.set_f32(c"DLSSG.MinRelativeLinearDepthObjectSeparation", object_separation(separation_metres(), view.near));
+    map.set_f32(c"DLSSG.MvecInvalidValue", crate::slfg::abi::INVALID_FLOAT);
+    map.set_u32(c"DLSSG.AutomodeOverrideReset", 0);
     map.set_u32(c"DLSSG.MvecJittered", u32::from(inputs.vectors_jittered));
     map.set_u32(c"DLSSG.MenuDetectionEnabled", 0);
     // The title's textures may be larger than the part a frame uses.
