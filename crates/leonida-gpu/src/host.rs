@@ -4432,9 +4432,10 @@ fn ray_queries_refusal(tier: i32, wine: bool) -> String {
     format!(
         "host device: unsupported GPU: it reports no DirectX ray tracing (DXR tier {}), and leonida needs DXR \
          (tier 1.1 for full lighting); without it the title stalls or crashes once it reaches its first 3D scene. \
-         This is a missing GPU capability, not a lost device. GPUs below DXR 1.1 (GTX 10- and 16-series, \
+         This is a missing GPU capability, not a lost device. GPUs with no DXR at all (GTX 10-series and GTX 1650, \
          RX 5000 / RDNA 1, many integrated GPUs) are not supported: {SUPPORTED_GPUS}. LEONIDA_RT=off starts the title \
-         anyway, with ray tracing off: not tried on such a card.{}",
+         anyway, with ray tracing off and an estimate of its light: not tried on a card without any DXR (a GTX 1660, which \
+         has DXR 1.0, starts so by itself).{}",
         tier_text(tier),
         if wine { WINE_TIER } else { "" }
     )
@@ -4443,8 +4444,8 @@ fn ray_queries_refusal(tier: i32, wine: bool) -> String {
 /// The warning a tier-1.0 run goes on with.
 fn ray_queries_partial(wine: bool) -> String {
     format!(
-        "host device: DXR tier 1.0: the title runs, but host ray tracing needs tier 1.1 and stays off: \
-         its light is an estimate. GPUs below DXR 1.1 are not supported: {SUPPORTED_GPUS}.{}",
+        "host device: DXR tier 1.0: the title runs, without ray tracing, which needs tier 1.1: its indirect light is an \
+         estimate. Few players have tried it on such a card (GTX 1660): {SUPPORTED_GPUS}.{}",
         if wine { WINE_TIER } else { "" }
     )
 }
@@ -4480,6 +4481,7 @@ fn the_refusal_names_the_tier_the_cards_and_the_way_round() {
     assert!(!native.contains("vkd3d"), "{native}");
     assert!(ray_queries_refusal(0, true).contains("nodxr"));
     assert!(ray_queries_partial(true).contains("nodxr") && !ray_queries_partial(false).contains("nodxr"));
+    assert!(ray_queries_partial(false).contains("the title runs") && !ray_queries_partial(false).contains("not supported"));
 }
 
 #[cfg(test)]
@@ -4688,10 +4690,11 @@ fn create() -> windows::core::Result<Host> {
         leonida_shader::emit::set_host_amd(amd);
         // And whether it takes ray queries, and an Intel card's guard around the committed
         // hit's getters: the listed structure walks (`leonida_shader::emit::sites`).
-        leonida_shader::emit::sites::set_host_rt(
-            raytracing_tier(&device).is_none_or(|t| t >= D3D12_RAYTRACING_TIER_1_1.0),
-            vendor == Some(0x8086),
-        );
+        let queries = raytracing_tier(&device).is_none_or(|t| t >= D3D12_RAYTRACING_TIER_1_1.0);
+        let intel = vendor == Some(0x8086);
+        // (Where rays all miss, the programs that trace are translated for their replacements, which stand in for all.)
+        let rays_miss = crate::shader_replace::rays_miss(queries, intel);
+        leonida_shader::emit::sites::set_host_rt(queries || rays_miss, intel);
         leonida_shader::emit::set_host_rdna2(rdna2);
         leonida_shader::emit::set_host_rdna3(
             amd && desc.as_ref().is_some_and(|d| leonida_shader::emit::rdna3_device(d.DeviceId)),
@@ -5092,6 +5095,10 @@ pub(crate) struct HostList {
     /// texture the list names alive until it is reset, even if the title
     /// releases the resource first.
     named: Mutex<FastMap<usize, Named>>,
+    /// The list's place in the order of lists (`crate::descriptor::stage::Live`) where freed memory is held
+    /// (`crate::pieces::holds_freed`): from its first hold of a buffer of pieces, by whatever command, until it has run or is
+    /// cleared. The hold keeps the buffer, and not the space of a piece in it.
+    names_pieces: Mutex<crate::descriptor::stage::Live>,
     /// The layouts the list's title barriers leave their textures in, in
     /// recorded order: host copy, subresource range, host layout. Applied
     /// to the textures when the list is submitted
@@ -9794,6 +9801,7 @@ impl Host {
                 bound_lately: std::array::from_fn(|_| [const { std::sync::atomic::AtomicUsize::new(0) }; 2]),
                 scratch: Mutex::default(),
                 named: Mutex::default(),
+                names_pieces: Mutex::default(),
                 entries: Mutex::default(),
                 guides_read: Mutex::default(),
                 away: Mutex::default(),
@@ -14682,6 +14690,9 @@ impl HostList {
                 read.store(0, Ordering::Relaxed);
             }
         }
+        // (Let go with no lock held: what waited for it runs there.)
+        let live = std::mem::take(&mut *self.names_pieces.lock().unwrap_or_else(|e| e.into_inner()));
+        drop(live);
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.guides_read.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -16189,6 +16200,9 @@ impl HostList {
             lately.store(copy, Ordering::Relaxed);
             first
         };
+        if first && shadow.pieces_buffer() && crate::pieces::holds_freed() {
+            self.names_pieces.lock().unwrap_or_else(|e| e.into_inner()).begin();
+        }
         #[cfg(feature = "diagnostics")]
         {
             use crate::descriptor::host::drawstat;
@@ -23564,6 +23578,7 @@ pub(crate) mod pix_test_support {
             bound_lately: std::array::from_fn(|_| [const { std::sync::atomic::AtomicUsize::new(0) }; 2]),
             scratch: Mutex::default(),
             named: Mutex::default(),
+            names_pieces: Mutex::default(),
             entries: Mutex::default(),
             guides_read: Mutex::default(),
             away: Mutex::default(),

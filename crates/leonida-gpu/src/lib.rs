@@ -149,6 +149,9 @@ pub mod phaseorder;
 mod phasedelay;
 pub mod phasestats;
 pub mod phasework;
+mod fedback;
+mod fedchanged;
+mod fedsame;
 mod fillclose;
 mod flicker;
 mod formatviews;
@@ -171,6 +174,7 @@ pub(crate) mod fg_notice;
 pub mod refusal;
 mod rt_notice;
 mod rtmode;
+pub use rtmode::rays_off;
 pub use rt_notice::in_the_world;
 pub use stall::no_ghost;
 /// A cap on the frames shown with DLSS frame generation, off unless asked for.

@@ -44,12 +44,14 @@ mod mips;
 mod mods;
 mod native;
 mod near_detail;
+mod no_rays;
 mod occlusion_stats;
 mod out;
 mod phasesample;
 mod phone_exposure;
 mod pool_take;
 mod raw_reflections;
+mod pause_entry;
 mod player;
 mod pieces;
 #[cfg(windows)]

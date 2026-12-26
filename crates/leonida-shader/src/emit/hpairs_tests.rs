@@ -19,7 +19,7 @@ use crate::dxbc::FourCC;
 use crate::native::{HwStage, NativeProgram, PsInput, StageIo, Usage, VsOutput};
 use crate::{io, ir, resource, structure};
 
-const S_ENDPGM: u32 = 0xBF81_0000;
+pub(super) const S_ENDPGM: u32 = 0xBF81_0000;
 
 /// What the producers export in parameter 0, dword 0 (the first vertex's: they XOR it with the
 /// vertex's number): an f16 signalling NaN low, a negative denormal high.
@@ -29,11 +29,11 @@ pub(super) const PARAM0_DWORD1: u32 = 0x7BFF_8000;
 /// Parameter 1, dwords 0 and 1: 1.0 and 2.0, 0.5 and -1.0.
 pub(super) const PARAM1: [u32; 2] = [0x4000_3C00, 0xBC00_3800];
 
-const fn vop1(op: u32, vdst: u32, src0: u32) -> u32 {
+pub(super) const fn vop1(op: u32, vdst: u32, src0: u32) -> u32 {
     0x7E00_0000 | vdst << 17 | op << 9 | (src0 & 0x1FF)
 }
 
-const fn vop2(op: u32, vdst: u32, vsrc1: u32, src0: u32) -> u32 {
+pub(super) const fn vop2(op: u32, vdst: u32, vsrc1: u32, src0: u32) -> u32 {
     op << 25 | vdst << 17 | vsrc1 << 9 | (src0 & 0x1FF)
 }
 
@@ -50,7 +50,7 @@ const fn vintrp(op: u32, vdst: u32, attr: u32, chan: u32, vsrc: u32) -> u32 {
 }
 
 /// `exp <target> v[srcs]` with the channels `en` enables.
-const fn exp(target: u32, en: u32, done: bool, vm: bool, srcs: [u32; 4]) -> [u32; 2] {
+pub(super) const fn exp(target: u32, en: u32, done: bool, vm: bool, srcs: [u32; 4]) -> [u32; 2] {
     [
         0xF800_0000 | (vm as u32) << 12 | (done as u32) << 11 | target << 4 | en,
         srcs[3] << 24 | srcs[2] << 16 | srcs[1] << 8 | srcs[0],
@@ -1298,7 +1298,7 @@ pub(super) fn steep_vs(mode: u8, slant: bool) -> (NativeProgram, Vec<SigElement>
 
 /// A pixel program over the varyings with parameter 1's rows in mode `mode`, its barycentrics
 /// those of `input_addr` (one enabled pair, in v0 and v1), its target four floats, running `body`.
-fn float_ps(
+pub(super) fn float_ps(
     mode: u8,
     input_addr: u32,
     body: &[u32],
@@ -1411,7 +1411,7 @@ fn f16_value(bits: u16) -> f64 {
 /// Draws with the translations on the hardware adapter and WARP: the pixel reads what the
 /// producer exported.
 #[cfg(windows)]
-mod gpu {
+pub(super) mod gpu {
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Direct3D::*;
     use windows::Win32::Graphics::Direct3D12::*;
@@ -1527,7 +1527,7 @@ mod gpu {
     /// Draws one triangle over a `side` by `side` target of 4 channels (u32 or float, as `ps`
     /// writes) with `first` (a vertex program, or a mesh program with `mesh`) and `ps`; the
     /// target's pixels, row by row.
-    fn draw(
+    pub(in super::super) fn draw(
         host: &Host,
         first: &HostShader,
         ps: &HostShader,

@@ -1639,11 +1639,18 @@ extern "system" fn ingame_ticking(state: usize) -> usize {
     leonida_hle::reflex::tick_begin();
     let result = original(state);
     leonida_hle::reflex::tick_end();
+    // (What leaving the game asks of the title, on this thread of its.)
+    crate::pause_entry::updated();
     // SAFETY: the state machine's object, which its caller reads there next.
     if unsafe { leaves_the_game(state) } {
         leonida_gpu::playing::over();
     }
     result
+}
+
+/// Whether [`ingame_ticking`] is in place: something of ours is done at each of the title's updates.
+pub fn updates_are_seen() -> bool {
+    INGAME_TICK.load(Ordering::Acquire) != 0
 }
 
 /// Whether the state machine's object at `state` goes on to another state than the one it is in.

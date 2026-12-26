@@ -53,6 +53,14 @@ lets AMD's compiler take out a guard against an infinite number or one that is n
 NVIDIA, Intel and Wine take the builds beside it, and `made-files` names those of `exact/` for no other card, so a change of
 the option alone makes nobody else prepare anything again. The programs no Radeon runs have none (`NOT_ON_A_RADEON`).
 
+## The builds whose rays all miss
+
+A card below DirectX ray tracing 1.1 (a GTX 1660) takes no program with a `RayQuery`, so each source that traces is compiled
+once more for it, into `no-rays/`: the same source behind `no_rays.hlsli`, where `RayQuery` is a type of ours that finds
+nothing. The program writes what it writes for a ray that met nothing, and reads no structure. The header has every method
+the sources use; a source that uses another fails the build until it is there. No card that traces takes these builds, and
+nothing is prepared again on one when they change. Intel's cards have none (their atomics are other builds' too).
+
 ## What we add to a title's program
 
 Where a source does something the title's program does not, it has a switch for it: `#ifndef LEONIDA_STEADY_<what>`, 1 there,

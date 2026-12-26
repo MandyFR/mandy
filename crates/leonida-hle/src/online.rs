@@ -596,6 +596,29 @@ pub fn leave() {
     }
 }
 
+/// As the game ends: the others are told, where a session is on, instead of finding out after twenty seconds of silence.
+/// `most` is what the end waits for it: a network that does not answer holds nobody up.
+pub(crate) fn leave_within(most: Duration) {
+    if !active() && !connecting() {
+        return;
+    }
+    if in_time(most, leave) {
+        tracing::info!("online: the session was left as the game ends");
+    } else {
+        tracing::warn!("online: the game ends before the session was left");
+    }
+}
+
+/// Does `work` on a thread of its own and waits `most` for it: whether it was done by then.
+fn in_time(most: Duration, work: impl FnOnce() + Send + 'static) -> bool {
+    let (done, is_done) = std::sync::mpsc::channel::<()>();
+    let there = std::thread::Builder::new().name("leonida: goodbye".into()).spawn(move || {
+        work();
+        let _ = done.send(());
+    });
+    there.is_ok() && is_done.recv_timeout(most).is_ok()
+}
+
 /// Whether a session is on. Lock-free.
 pub fn active() -> bool {
     attached() && coop::is_active()
@@ -1205,6 +1228,14 @@ mod tests {
     /// How many steps came to what they say, and which of them fails there (0: none).
     static SAID: AtomicU32 = AtomicU32::new(0);
     static FAILS_AT: AtomicU32 = AtomicU32::new(0);
+
+    #[test]
+    fn a_goodbye_that_takes_too_long_holds_nobody_up() {
+        assert!(in_time(Duration::from_secs(10), || ()));
+        let from = Instant::now();
+        assert!(!in_time(Duration::from_millis(30), || std::thread::sleep(Duration::from_secs(3))));
+        assert!(from.elapsed() < Duration::from_secs(2));
+    }
 
     pub(super) fn a_step_says() {
         let nth = SAID.fetch_add(1, Ordering::SeqCst) + 1;

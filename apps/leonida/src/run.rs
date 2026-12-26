@@ -292,6 +292,7 @@ pub fn run(
     crate::gi_levels::install(&hash, image.base());
     crate::raw_reflections::install(&hash, image.base());
     crate::world_light::install(&hash, image.base());
+    crate::no_rays::install(&hash, image.base());
     crate::glass_under_water::install(&hash, image.base());
     crate::phone_exposure::install(&hash, image.base());
     crate::near_detail::install(&hash, image.base());
@@ -316,6 +317,8 @@ pub fn run(
     // Direct 1:1 mouse camera (`LEONIDA_MOUSE_CAMERA=direct`), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { leonida_hle::mousehook::install(image.base()) };
+    // « Quit game » in the title's own pause menu (`LEONIDA_QUIT_ENTRY`).
+    crate::pause_entry::install(&hash, image.base());
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { leonida_hle::vehicle::install(&hash, image.base()) };

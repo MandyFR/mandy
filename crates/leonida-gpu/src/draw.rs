@@ -4869,6 +4869,11 @@ impl State {
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let _zone = leonida_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
         let _work = crate::phasework::enter(crate::phasework::Kind::Bind);
+        // Where freed memory is held for the lists that may read it, the list is live from before any address is looked up
+        // (`HostList::hold_copy` has the commands that bind nothing).
+        if crate::pieces::holds_freed() {
+            self.live.begin();
+        }
         // The constants this bind copies on the card wait once for the shader
         // work recorded before it (`crate::barriers::card_copy_before`).
         list.owe_card_copy_wait();
@@ -4948,7 +4953,11 @@ impl State {
                 l.goes_on_with(&p.name);
                 // SAFETY: an open list and a live pipeline (a raw one lives for the run).
                 let set = || unsafe { if p.mesh { l.set_mesh_pipeline(pso) } else { l.SetPipelineState(pso) } };
-                if raw.pso.is_some() { set() } else { p.first_bind.run(pso.as_raw() as usize, set) }
+                if raw.pso.is_some() {
+                    set();
+                } else {
+                    p.first_bind.run(pso.as_raw() as usize, p.stages.iter().map(|s| s.shader.hash.as_str()), set);
+                }
             }
             self.host_pipeline = pso.as_raw() as usize;
             list.binds_pipeline(pso, &p.root, &p.name);
@@ -4974,8 +4983,8 @@ impl State {
             }
             // A program that reads title memory by address and traces no host structure walks
             // the console's structures, which nothing builds: dropped where `rt::drop_unbuilt`
-            // says (an AMD card), else run with them.
-            if plan.memory && !plan.structures && !crate::rt::walks_unbuilt(&stage.shader.hash) {
+            // says (an AMD card), else run with them. (One whose rays all miss walks nothing.)
+            if plan.memory && !plan.structures && !stage.rays_miss && !crate::rt::walks_unbuilt(&stage.shader.hash) {
                 return false;
             }
             STORES.set(t.stores);
@@ -5462,6 +5471,7 @@ impl State {
             crate::rootsize::used(true, a, 0, len, s.left(a));
             s.refresh(list, a, len, Ask::sizeless(Who::RootUav));
             if writes {
+                crate::fedsame::declared(a, len);
                 s.gpu_writes(list, a, len);
             }
         };
@@ -10229,6 +10239,7 @@ fn readable(
             // A shader that cannot store to buffers leaves the range as
             // the title has it: nothing to find afterwards.
             if STORES.get() {
+                crate::fedsame::declared(address, len);
                 shadow.gpu_writes(list, address, len);
             } else {
                 #[cfg(feature = "diagnostics")]

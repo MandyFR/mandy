@@ -27,11 +27,14 @@ The card's **family** comes from its name and PCI vendor: `rtx20`, `rtx30`, `rtx
 | `card_budget` (menu / launcher `--card-budget`) | `default` while above the card's memory | same | same | same | same |
 | `global_illumination_quality` | `high` only while `ultra` is set on an RX 9000 | | | | |
 
+A card of 4 GB or less (up to 4,300 MB as the driver says it; a GTX 16 too) is offered `ray_tracing` off (the menu's
+*Ray tracing*) while the player has chosen neither: it gives back most of what such a card lacks. No larger card is.
+
 A guarded line ("only while") keeps a choice the player made: frame generation turned off stays off, a stream budget
 under half the card's memory stays.
 
 Cards the release builds do not run on (GTX, Radeon before the RX 6000, Arc A, a processor's graphics) and a Steam
-Deck get advice and no settings.
+Deck get advice and no settings. A GTX 16 is told that the game starts on it without ray tracing, little tried.
 
 ## Advice
 

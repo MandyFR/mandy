@@ -278,6 +278,40 @@ pub(crate) fn fed_gather() -> bool {
     env_asked(&ON, "LEONIDA_FED_GATHER", "the fed heap's short ranges gathered and sent up as one copy a run")
 }
 
+/// Whether, where the fed graphics heap is fed by copies under the feed's
+/// lock, the title's one long write-back a frame goes up by what changed in
+/// it (`LEONIDA_FED_CHANGED`, `crate::fedchanged`; off by default until
+/// measured in game, `1` turns it on). Not with
+/// `LEONIDA_FED_STAGE_UNLOCKED`, `LEONIDA_FED_GATHER`, in place or with the
+/// heap check.
+pub(crate) fn fed_changed() -> FedChanged {
+    static HOW: OnceLock<FedChanged> = OnceLock::new();
+    *HOW.get_or_init(|| {
+        const VAR: &str = "LEONIDA_FED_CHANGED";
+        let how = fed_changed_of(std::env::var_os(VAR).as_deref());
+        tracing::info!(?how, "perf: the fed heap's long write-back sent up by what changed in it ({VAR})");
+        how
+    })
+}
+
+/// How the fed heap's long write-back goes up ([`fed_changed`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum FedChanged {
+    Off,
+    /// Whole, as when off, and timed: what [`FedChanged::On`] is held
+    /// against.
+    Look,
+    On,
+}
+
+fn fed_changed_of(value: Option<&std::ffi::OsStr>) -> FedChanged {
+    match value.and_then(|v| v.to_str()) {
+        Some(v) if v.trim().eq_ignore_ascii_case("look") => FedChanged::Look,
+        _ if flag_asked(value) => FedChanged::On,
+        _ => FedChanged::Off,
+    }
+}
+
 /// Whether, where the fed graphics heap is written in place, each host
 /// submission waits ahead of its lists for the writes in place that began
 /// before it, and for their store fence (`LEONIDA_FED_INPLACE_WAIT`,
@@ -1758,6 +1792,15 @@ mod tests {
         }
         assert_eq!(source(false), "default");
         assert_eq!(source(true), "set");
+    }
+
+    #[test]
+    fn the_long_write_back_goes_whole_unless_asked() {
+        use super::{FedChanged, fed_changed_of};
+        let of = |v: &str| fed_changed_of(Some(OsStr::new(v)));
+        assert_eq!((fed_changed_of(None), of(""), of("0"), of("off")), (FedChanged::Off, FedChanged::Off, FedChanged::Off, FedChanged::Off));
+        assert_eq!((of("1"), of(" on ")), (FedChanged::On, FedChanged::On));
+        assert_eq!((of("look"), of(" Look\r\n")), (FedChanged::Look, FedChanged::Look));
     }
 
     #[test]

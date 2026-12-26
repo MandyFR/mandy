@@ -9,11 +9,14 @@
 //!   none; what it asks to be built all the same is not (`crate::rt`);
 //! - its programs that trace are bound the layer's empty top level. They are the same programs under the same names, so
 //!   no pipeline and no shader of the player's is made again for it, one way or the other;
+//! - most of them do not run at all: the title is made to go the way it has where there is nothing to trace
+//!   (`apps/leonida` `no_rays.rs`, by [`rays_off`]);
 //! - the light those rays would have brought is worked out from the picture instead (`crate::ambient`).
 //!
-//! A card without tier 1.1 has it off whatever was chosen, as the host structures were before. Its driver takes none of
-//! the programs that trace, so their dispatches are dropped. One without any ray tracing starts only where the player
-//! turned it off (or with `LEONIDA_ALLOW_NO_RT`): nobody has seen the game on one.
+//! A card without tier 1.1 (a GTX 1660) has it off whatever was chosen. Its driver takes none of the programs that trace:
+//! it runs their replacements in a build whose rays all miss (`crate::shader_replace::rays_miss`), and what has none is
+//! dropped. The game starts there, and few have tried it. One without any ray tracing (a GTX 1650) starts only where the
+//! player turned it off (or with `LEONIDA_ALLOW_NO_RT`): nobody has seen the game on one.
 
 use std::sync::OnceLock;
 
@@ -68,12 +71,12 @@ fn line(asked: bool, traces: bool) -> &'static str {
         }
         (true, false) => {
             "ray tracing: off, by the player's choice (F1, Advanced, Ray tracing, or LEONIDA_RT), on a card that has not \
-             what it needs (DirectX ray tracing 1.1): the programs that trace are left out, and the title's indirect \
-             light is an estimate made from the picture"
+             what it needs (DirectX ray tracing 1.1): the title's rays find nothing, and its indirect light is an \
+             estimate made from the picture"
         }
         (false, _) => {
-            "ray tracing: off, the card has not what it needs (DirectX ray tracing 1.1): the programs that trace are left \
-             out, and the title's indirect light is an estimate made from the picture"
+            "ray tracing: off, the card has not what it needs (DirectX ray tracing 1.1): the title's rays find nothing, and \
+             its indirect light is an estimate made from the picture"
         }
     }
 }
@@ -86,6 +89,12 @@ fn mode() -> Mode {
 /// The title's rays find nothing.
 pub(crate) fn off() -> bool {
     mode() != Mode::On
+}
+
+/// [`off`], for what is put in the title's code before it runs: the host device is made here if it was not, as DLSS and
+/// FSR make it at that point of every start that has them.
+pub fn rays_off() -> bool {
+    crate::host::host().is_some() && off()
 }
 
 /// By the player's choice: nothing went wrong.
@@ -162,7 +171,7 @@ mod tests {
             let said = line(asked, traces);
             assert!(said.starts_with("ray tracing: off, "), "{said}");
             assert_eq!(said.contains("by the player's choice"), asked, "{said}");
-            assert_eq!(said.contains("the programs that trace are left"), !traces, "{said}");
+            assert_eq!(said.contains("the card has not what it needs") || said.contains("a card that has not"), !traces, "{said}");
         }
     }
 }
