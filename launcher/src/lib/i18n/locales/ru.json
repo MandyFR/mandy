@@ -47,7 +47,7 @@
   "benchmark.reportCopy": "Копировать",
   "benchmark.reportCopied": "Отчёт скопирован в буфер обмена.",
   "benchmark.reportGenerate": "Создать отчёт",
-  "benchmark.reportNeedsTwo": "Выбери 2 или 3 завершённых прогона на одном маршруте.",
+  "benchmark.reportNeedsRuns": "Выбери от 1 до 3 завершённых прогонов на одном маршруте.",
   "benchmark.chartMean": "Средний FPS",
   "benchmark.chartP95": "FPS на p95",
   "benchmark.chartP99": "FPS на p99",
