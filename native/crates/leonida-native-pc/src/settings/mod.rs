@@ -652,6 +652,11 @@ fn take(key: &str, pick: Option<usize>) -> Result<(PathBuf, &'static Setting), S
         }
         CHANGED.store(true, Release);
     }
+    if def.target == Target::Upscaler {
+        // (It goes by who upscales: [`level_bias`].)
+        s.changed.push(LEVEL_BIAS);
+        CHANGED.store(true, Release);
+    }
     Ok((s.path.clone(), def))
 }
 
@@ -762,12 +767,21 @@ fn at_distance(key: &str, own: f64, scale: f64) -> Option<f64> {
     })
 }
 
+const LEVEL_BIAS: &str = "texture_level_bias";
+
+/// The engine adds so many levels to every texture by hand, -1.5 as a Series S and none as a Series X, beside what its upscaler asks for: too sharp
+/// for ours, fine patterns are grain. So none under them, and its own again under its own; none said: it does not concern this one.
+fn level_bias(key: &str, own: f64, ours_upscales: bool) -> Option<f64> {
+    (key == LEVEL_BIAS && own < 0.0).then_some(if ours_upscales { 0.0 } else { own })
+}
+
 /// The engine is about to make these settings current: the player's go in. What there is to say, the first time.
 ///
 /// # Safety
 /// `block` is a block of the engine's settings, and nobody else is at it.
 unsafe fn applying(s: &mut State, block: Block) -> Option<String> {
     let first = s.output.is_none();
+    let ours_upscales = crate::render::upscaler::to_be_ours();
     let scale = s.opts.iter().find(|o| o.def.target == Target::DrawScale).and_then(Opt::value);
     let mut ours = Vec::new();
     // SAFETY: by contract; the places of the fields are the table's.
@@ -775,7 +789,7 @@ unsafe fn applying(s: &mut State, block: Block) -> Option<String> {
         for o in &mut s.opts {
             let Some(was) = block.has(o.def.target) else { continue };
             let own = *o.own.get_or_insert(was);
-            let now = o.value().or_else(|| at_distance(o.def.key, own, scale?));
+            let now = o.value().or_else(|| at_distance(o.def.key, own, scale?)).or_else(|| level_bias(o.def.key, own, ours_upscales));
             if let Some(v) = now {
                 block.takes(o.def.target, v);
                 ours.push(format!("{} = {} (it had {})", o.def.key, o.text(v), o.text(was)));
@@ -921,12 +935,13 @@ const BY_DISTANCE: [&str; 3] = ["object_detail_distance", "grass_lod", "small_cu
 unsafe fn changing(s: &mut State, block: Block) -> String {
     let changed = std::mem::take(&mut s.changed);
     let farther = changed.contains(&"draw_distance");
+    let ours_upscales = crate::render::upscaler::to_be_ours();
     let scale = s.opts.iter().find(|o| o.def.target == Target::DrawScale).and_then(Opt::value);
     let mut given = Vec::new();
     for o in &s.opts {
         let key = o.def.key;
         let Some(own) = o.own.filter(|_| changed.contains(&key) || (farther && BY_DISTANCE.contains(&key))) else { continue };
-        let v = o.value().or_else(|| at_distance(key, own, scale?)).unwrap_or(own);
+        let v = o.value().or_else(|| at_distance(key, own, scale?)).or_else(|| level_bias(key, own, ours_upscales)).unwrap_or(own);
         // SAFETY: by contract.
         unsafe { block.takes(o.def.target, v) };
         if key == "object_detail_distance" {
@@ -1362,6 +1377,15 @@ mod tests {
         turn(&mut s);
         assert_eq!((get("object_detail_distance"), get("small_cull_threshold")), (1.0, 1.0));
         assert!(s.changed.is_empty());
+    }
+
+    /// The Series S's sharpness by hand goes under our upscalers and is written again under the engine's own; the Series X has none.
+    #[test]
+    fn the_engines_level_bias_goes_by_who_upscales() {
+        assert_eq!([true, false].map(|ours| level_bias(LEVEL_BIAS, -1.5, ours)), [Some(0.0), Some(-1.5)]);
+        assert_eq!([true, false].map(|ours| level_bias(LEVEL_BIAS, 0.0, ours)), [None; 2]);
+        assert_eq!(level_bias("grass_lod", -1.5, true), None);
+        assert!(SETTINGS.iter().any(|def| def.key == LEVEL_BIAS));
     }
 
     #[test]

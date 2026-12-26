@@ -888,7 +888,7 @@ describe('the profiles', () => {
   test('each says what it sets on this card: DLSS and lower textures on an 8 GB RTX', async () => {
     await open(RTX_4070_LAPTOP)
     const says = (id: string) => [...profile(id).querySelectorAll('.name, .line')].map((e) => e.textContent?.trim())
-    expect(says('performance')).toEqual(['Performance', 'Series S · textures −1', 'DLSS Balanced'])
+    expect(says('performance')).toEqual(['Performance', 'Series S', 'DLSS Quality'])
     expect(says('balanced')).toEqual(['Balanced', 'Series X · textures −1', 'DLSS Quality'])
     expect(says('quality')).toEqual(['Quality', 'PS5 Pro · textures −1', 'DLSS Quality'])
     expect(says('ultra')).toEqual(['Ultra', 'PS5 Pro · textures −1', 'DLAA'])
@@ -962,7 +962,8 @@ describe('the profiles', () => {
     // From one profile to another, the player's own stay aside; Custom puts them back as they were.
     await user.click(profile('ultra'))
     await user.click(profile('performance'))
-    expect(stores.settings.values.upscaler_mode).toBe('balanced')
+    expect(stores.settings.values.upscaler_mode).toBe('quality')
+    expect(stores.settings.values.texture_detail ?? 'default').toBe('default')
     await user.click(profile('custom'))
     expect(pressed()).toEqual(['custom'])
     expect(stores.settings.values).toMatchObject(own)
@@ -999,7 +1000,7 @@ describe('the profiles', () => {
   test('Custom has nothing to put back before a change of the player’s', async () => {
     await open({
       ...RTX_4070_LAPTOP,
-      values: { upscaler: 'dlss', upscaler_mode: 'balanced', texture_detail: '1 level down' },
+      values: { upscaler: 'dlss', upscaler_mode: 'quality' },
       bootstrap: (boot) => ({
         ...boot,
         definitions,
@@ -1091,8 +1092,8 @@ describe('the help card', () => {
       values: { upscaler: 'dlss', upscaler_mode: 'performance' },
     })
     expect(advised('Graphics preset')).toBe('Series S')
-    expect(advised('Upscaling mode')).toBe('DLSS Balanced')
-    expect(advised('Texture detail')).toBe('−1 level')
+    expect(advised('Upscaling mode')).toBe('DLSS Quality')
+    expect(advised('Texture detail')).toBeNull()
     // As advised already, or by itself; frame generation is advised from 10 GB on.
     expect(advised('Upscaler')).toBeNull()
     expect(advised('NVIDIA Reflex')).toBeNull()

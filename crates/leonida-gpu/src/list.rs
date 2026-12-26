@@ -227,6 +227,11 @@ fn with_state_raw(
     crate::copystat::recorded(started);
 }
 
+/// The host queue a title list of ours is submitted to.
+pub(crate) fn host_queue(this: This) -> usize {
+    crate::queues::for_kind(list_type(this))
+}
+
 /// Runs `f` with the host list and draw state of a title list, if there
 /// is a host GPU.
 pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {

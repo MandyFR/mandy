@@ -943,7 +943,7 @@ the model from seeing the rays themselves (`raw_reflections` in `leonida-native-
 engine's own budget still says how many of the points get a ray, but its passes for reflections work on four times as many, and up to four times the rays
 are traced where the budget allows it. The last of the engine's four presets has that grid by itself. What it costs is not measured.
 Once Ray Reconstruction is off, given up, DLSS is not the upscaler, or it made no picture for 300 frames, the filters and all of that are back from the next
-frame on (`rr/filters.rs`; the log: `the engine's own filters of reflections are back`), but for the finer grid, which stays until the game ends: F1 says so.
+frame on (`rr/filters.rs`; the log: `the engine's own filters of reflections are back`), but for the finer grid, which stays until the game ends, and the step that makes a half grid larger, which has nothing to do there (`engine/full_reflections.rs`): F1 says so.
 What it does now stands beside its row in F1, with the reason if it does nothing (`rr::state`), and short behind the upscaler's name in F3: `+ RR`,
 `+ RR (RESTART)` (switched on during play, so the engine's filters run too), `NO RR`.
 

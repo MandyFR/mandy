@@ -11,9 +11,7 @@ use leonida_coop::gifts::{self, Happened};
 use leonida_coop::hook::{self, TogetherAsk};
 use leonida_coop::{coop, guard};
 
-pub use leonida_coop::hook::{
-    LEONIDA_CASH_MOST as CASH_MOST, TogetherSaid, leonida_ask_cash as ask_cash, leonida_pocket as pocket,
-};
+pub use leonida_coop::hook::{LEONIDA_CASH_MOST as CASH_MOST, TogetherSaid};
 pub use leonida_coop::{Offer, OfferKind};
 
 use super::{format, hosting, printable, t};
@@ -208,6 +206,18 @@ pub fn answer(yes: bool) -> bool {
 /// The next of what this player took, once.
 pub fn taken() -> Option<Taken> {
     TAKEN.try_lock().ok().and_then(|mut t| t.pop_front())
+}
+
+/// The inventory of the character played and the cash in their pocket, by the title's own count, in a session or not. On
+/// the title's thread.
+pub fn pocket() -> Option<(usize, i64)> {
+    let (base, table) = super::the_title()?;
+    hook::leonida_pocket(base, &table).map(|(inventory, cash)| (inventory as usize, cash))
+}
+
+/// Asks the title for `dollars` more there ([`hook::leonida_ask_cash`]), in a session or not. On the title's thread.
+pub fn ask_cash(dollars: u32) -> bool {
+    super::the_title().is_some_and(|(base, table)| hook::leonida_ask_cash(base, &table, dollars))
 }
 
 /// Says over the game what came of something asked in F1, or in the F4 menu since closed.

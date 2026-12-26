@@ -20,7 +20,7 @@ export const BESIDE_KEYS = ['frame_generation', 'frame_generator', 'reflex'] as 
 
 /** The console (PS5 Pro is the Series X with the picture preset) and the upscaler's modes, the first one offered. */
 const RECIPES: Record<ProfileId, { preset: string; modes: readonly string[] }> = {
-  performance: { preset: 'series-s', modes: ['balanced'] },
+  performance: { preset: 'series-s', modes: ['quality'] },
   balanced: { preset: 'series-x', modes: ['quality'] },
   quality: { preset: PS5_PRO, modes: ['quality'] },
   // DLAA, or FSR's own: the upscaler as anti-aliasing alone, at the full size.
@@ -31,13 +31,14 @@ type Card = Pick<Hardware, 'gpu' | 'vendor' | 'series' | 'vramBytes'>
 
 /**
  * The texture detail for a card's memory: the game's own table (`tier` and the texture lines of `propose`,
- * crates/leonida-hle/src/settings/recommend.rs; change both together). Null when the memory is not known.
+ * crates/leonida-hle/src/settings/recommend.rs; change both together). The Series S leaves a card of 8 GB room for the
+ * whole textures. Null when the memory is not known.
  */
-export function textureForMemory(vramBytes: number | null | undefined): string | null {
+export function textureForMemory(vramBytes: number | null | undefined, preset?: string): string | null {
   const mb = (vramBytes ?? 0) / 2 ** 20
   if (mb <= 0) return null
   if (mb < 7000) return '2 levels down'
-  if (mb < 9000) return '1 level down'
+  if (mb < 9000 && preset !== 'series-s') return '1 level down'
   return 'default'
 }
 
@@ -69,7 +70,7 @@ export function profileSettings(
     preset,
     upscaler: upscalerOf(hardware),
     mode: modes.find((mode) => offered.includes(mode)) ?? modes[0] ?? 'quality',
-    texture: textureForMemory(hardware?.vramBytes),
+    texture: textureForMemory(hardware?.vramBytes, preset),
   }
 }
 

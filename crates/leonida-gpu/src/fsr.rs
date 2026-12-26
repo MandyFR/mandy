@@ -592,19 +592,37 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         let missing = missing_slots(&prepared.host, &mut slots);
         let mut result = None;
         if missing.is_empty() {
+            // With `LEONIDA_UPSCALER_CLEAN`, the colour and the motion
+            // vectors without their broken texels, in copies of ours.
+            let cleaned = match (prepared.host[0], prepared.host[2]) {
+                (Some(colour), Some(vectors)) => {
+                    crate::upscaler_clean::record(list, state, title_list, colour, vectors, title.render)
+                }
+                _ => Default::default(),
+            };
             // With `LEONIDA_UPSCALER_FIREFLY_CLAMP`, the colour's lone
             // over-bright pixels clamped into a texture of ours (resting in
             // a shader-read state), given in its place.
-            let clamped = prepared.host[0].and_then(|colour| crate::firefly::record(list, state, colour, title.render));
+            let clamped = cleaned
+                .colour
+                .as_ref()
+                .or(prepared.host[0])
+                .and_then(|colour| crate::firefly::record(list, state, colour, title.render))
+                .or(cleaned.colour);
             let mut d = title;
             d.header.next = std::ptr::null_mut();
             let _direct = list.list.section();
             d.command_list = list.list.as_raw();
             for (i, resource) in d.resources.iter_mut().enumerate() {
-                *resource = match (i, &clamped, prepared.host[i]) {
-                    (0, Some(ours), _) => ffx::resource(ours, ffx::STATE_COMPUTE_READ),
-                    (_, _, Some(h)) => ffx::resource(h, prepared.stated[i]),
-                    (_, _, None) => ffx::Resource::NONE,
+                let ours = match i {
+                    0 => clamped.as_ref(),
+                    2 => cleaned.vectors.as_ref(),
+                    _ => None,
+                };
+                *resource = match (ours, prepared.host[i]) {
+                    (Some(ours), _) => ffx::resource(ours, ffx::STATE_COMPUTE_READ),
+                    (None, Some(h)) => ffx::resource(h, prepared.stated[i]),
+                    (None, None) => ffx::Resource::NONE,
                 };
             }
             d.pre_exposure = sound_pre_exposure(d.pre_exposure);

@@ -411,7 +411,9 @@ mod tests {
         told(&mut s, Why::Refused, t);
         assert!(ask());
         assert_eq!(poll(&mut s, 0, 0, &[], t), Some(true));
-        assert_eq!(stage(&s), Some(Stage::Asked(0)));
+        // (Whether the title can save is told by its own calls, and another test makes some.)
+        let can_save = s.menu.leaving.as_ref().is_some_and(|leave| leave.can_save);
+        assert_eq!(stage(&s), Some(Stage::Asked(Leave::first(can_save))));
     }
 
     #[test]

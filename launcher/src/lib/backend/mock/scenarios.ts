@@ -584,7 +584,7 @@ const arc12: Hardware = {
   vendor: 0x8086,
   vramBytes: 12 * 1024 ** 3,
 }
-const performance8: Values = { upscaler: 'dlss', upscaler_mode: 'balanced', texture_detail: '1 level down' }
+const performance8: Values = { upscaler: 'dlss', upscaler_mode: 'quality' }
 const balanced12: Values = { upscaler: 'dlss', upscaler_mode: 'quality' }
 
 /** The last game's memory on `card`, within its budget. */

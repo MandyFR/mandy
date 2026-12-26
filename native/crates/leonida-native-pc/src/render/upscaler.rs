@@ -154,6 +154,11 @@ pub(crate) fn who() -> Who {
     taken().who
 }
 
+/// Whether it is to be one of ours, by what the player wishes now: a change counts before the engine has taken it. (Nothing is settled by the question.)
+pub(crate) fn to_be_ours() -> bool {
+    asked().who != Who::Own
+}
+
 /// Whether that is DLSS; before the engine asks: whether it would be.
 pub(super) fn is_dlss() -> bool {
     let taken = *held(&TAKEN);
@@ -194,6 +199,7 @@ static REQUEST: AtomicUsize = AtomicUsize::new(0);
 /// The engine's thread for drawing begins a frame. (Called by [`super::reflex`], which takes the place of the function for that.)
 pub(crate) fn frame_begins() {
     static SINCE: Mutex<Option<(Choice, Instant)>> = Mutex::new(None);
+    crate::engine::full_reflections::frame_begins();
     let request = REQUEST.load(Relaxed);
     let Some(taken) = *held(&TAKEN) else { return };
     let (wish, mut since) = (asked(), held(&SINCE));

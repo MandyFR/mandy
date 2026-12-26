@@ -405,30 +405,19 @@ pub fn propose(hw: &Hardware, heap: Option<Option<u32>>, optiscaler_generates: b
         }
         // The upscaler's mode barely moves the frame rate (the processor is
         // the limit): it follows the card's memory.
-        match tier {
-            Tier::Gb8 => lines.push(line(Settings, "upscaler_mode", "balanced", Always, "recommend.why.mode_balanced", "player reports: an RTX 4060 preset with 6 confirmations, 4 more on RTX 3060 Ti/3070")),
-            Tier::Gb12 | Tier::Gb16 => lines.push(line(Settings, "upscaler_mode", "quality", Always, "recommend.why.mode_quality", "player reports: 8 (RTX 3080, 4070 family, 4090, RX 6700/6700 XT); 4 say the mode does not change the frame rate")),
-            _ => {}
+        if matches!(tier, Tier::Gb8 | Tier::Gb12 | Tier::Gb16) {
+            lines.push(line(Settings, "upscaler_mode", "quality", Always, "recommend.why.mode_quality", "player reports: 8 (RTX 3080, 4070 family, 4090, RX 6700/6700 XT); 4 say the mode does not change the frame rate"));
         }
-        // Texture detail: memory on the card.
-        match tier {
-            Tier::Small | Tier::Gb6 => lines.push(line(
+        // Texture detail: memory on the card. (On the Series S a card of 8 GB has room for the whole textures.)
+        if matches!(tier, Tier::Small | Tier::Gb6) {
+            lines.push(line(
                 Settings,
                 "texture_detail",
                 "2 levels down",
                 Always,
                 "recommend.why.tex_2",
                 "player reports: 2 (low confidence); the launcher's 6 GB preset",
-            )),
-            Tier::Gb8 => lines.push(line(
-                Settings,
-                "texture_detail",
-                "1 level down",
-                Always,
-                "recommend.why.tex_1",
-                "player reports: an RTX 4060 preset with 6 confirmations, 3 more",
-            )),
-            _ => {}
+            ));
         }
         // Frame generation where the base frame rate carries it, only while
         // the player left it at its default, and not where OptiScaler
@@ -1329,7 +1318,7 @@ mod tests {
         assert_eq!(tier(24576), Tier::Gb16);
     }
 
-    /// The 8 GB row: Series S, balanced, textures one level down, the stream
+    /// The 8 GB row: Series S, quality, the textures as they are, the stream
     /// budget the layer's own, frame generation left alone.
     #[test]
     fn an_8_gb_card_gets_the_tables_row() {
@@ -1342,8 +1331,8 @@ mod tests {
             let p = propose(&pc(name, vendor, 8192), None, false);
             assert_eq!(p.tier, Tier::Gb8, "{name}");
             assert_eq!(value(&p, "console"), Some("series-s"), "{name}");
-            assert_eq!(value(&p, "upscaler_mode"), Some("balanced"), "{name}");
-            assert_eq!(value(&p, "texture_detail"), Some("1 level down"), "{name}");
+            assert_eq!(value(&p, "upscaler_mode"), Some("quality"), "{name}");
+            assert_eq!(value(&p, "texture_detail"), None, "{name}");
             assert_eq!(value(&p, "stream_budget"), Some("default"), "{name}");
             assert_eq!(value(&p, "frame_generation"), None, "{name}");
         }
@@ -1757,13 +1746,10 @@ mod tests {
     fn changes_are_what_differs_and_guards_hold() {
         let p = propose(&pc("NVIDIA GeForce RTX 3070", Vendor::Nvidia, 8192), None, false);
         let keys = |list: &[Compared]| list.iter().map(|c| c.line.key).collect::<Vec<_>>();
-        assert_eq!(
-            keys(&changes(&p, &nothing_set)),
-            ["console", "upscaler_mode", "texture_detail"]
-        );
+        assert_eq!(keys(&changes(&p, &nothing_set)), ["console", "upscaler_mode"]);
         let set = |place: Place, key: &str| match (place, key) {
             (Place::Menu, "console") => "series-s".to_owned(),
-            (_, "upscaler_mode") => "Balanced".to_owned(),
+            (_, "upscaler_mode") => "Quality".to_owned(),
             (_, "texture_detail") => "1 level down".to_owned(),
             (_, "stream_budget") => "4000".to_owned(),
             (_, "resolution") => "4k".to_owned(),
@@ -1840,10 +1826,10 @@ mod tests {
         let again = changes(&p, &current_in_files(&settings));
         let answer = answer_in_files(&settings);
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(n, 4, "{list:?}");
+        assert_eq!(n, 3, "{list:?}");
         assert!(text.contains("motion_blur = off"), "{text}");
-        assert!(text.contains("upscaler_mode = balanced ; mine"), "{text}");
-        assert!(text.contains("texture_detail = 1 level down"), "{text}");
+        assert!(text.contains("upscaler_mode = quality ; mine"), "{text}");
+        assert!(!text.contains("texture_detail"), "{text}");
         assert!(
             menu.contains("console = series-s") && menu.contains("style = cards"),
             "{menu}"

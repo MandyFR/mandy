@@ -1,8 +1,9 @@
 //! The F4 menu's Together page (`together.*`), in a session with other players only, and what this player took of what
 //! they hold out: given here, on the title's thread, by the same functions as the menu's own Weapons and Player pages.
-//! With the menu or without it (`online.rs`): what a friend gives is taken with a key or in F1.
+//! With the menu or without it (`online.rs`): what a friend gives is taken with a key or in F1. And, session or not, cash
+//! the title is asked for ([`Money`]).
 
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use leonida_hle::online::share::{self, ObjectSaid};
@@ -27,9 +28,11 @@ fn tell(line: &str, warns: bool) {
     }
 }
 
-/// Whether the page is to be looked at: in a session, and once after it. Lock-free.
+/// Whether the page is to be looked at, in a session, and once after it, or cash the title was asked for. Waits for
+/// nobody.
 pub(super) fn waits(frame: u64) -> bool {
-    frame.is_multiple_of(LOOK_EVERY) && SHOWN.load(Ordering::Relaxed) && !share::on()
+    (frame.is_multiple_of(LOOK_EVERY) && SHOWN.load(Ordering::Relaxed) && !share::on())
+        || MONEY.try_lock().is_ok_and(|money| money.is_some())
 }
 
 /// Once an update of the title: what the page shows, what came of what was asked, and what this player took.
@@ -38,6 +41,7 @@ pub(super) fn waits(frame: u64) -> bool {
 /// On the title's thread, from the deferred call, in the world.
 pub(super) unsafe fn step(game: &Game, frame: u64) {
     let on = share::on();
+    let cash_waits = look_at_cash(frame);
     if !on && !SHOWN.load(Ordering::Relaxed) {
         return;
     }
@@ -77,16 +81,8 @@ pub(super) unsafe fn step(game: &Game, frame: u64) {
             share::weapon_gone(weapon, !carried);
         }
     }
-    // (Cash the title was asked for comes some updates later: one at a time, so that it is known whose it is.)
-    let mut money = MONEY.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(waits) = *money {
-        if let Some(there) = waits.look(pocket().map(|p| p.1), frame) {
-            *money = None;
-            let what = if there { "there" } else { "the game did not give it" };
-            log(&format!("update {frame}: a gift of cash: {what}"));
-            tracing::info!("online: a gift of cash: {what}");
-            together::given(waits.taken, there);
-        }
+    // (One at a time, so that it is known whose the cash is.)
+    if cash_waits {
         return;
     }
     if let Some(taken) = together::taken() {
@@ -95,7 +91,9 @@ pub(super) unsafe fn step(game: &Game, frame: u64) {
         log(&format!("update {frame}: a gift taken: {done:?}"));
         tracing::info!("online: a gift taken ({:?}): {done:?}", taken.offer.kind);
         match done {
-            Ok(Took::Later { before }) => *money = Some(Money { taken, before, until: frame + MONEY_WAIT }),
+            Ok(Took::Later { before }) => {
+                *money() = Some(Money { whose: Whose::Gift(taken), before, until: frame + MONEY_WAIT });
+            }
             Ok(Took::There(_)) => together::given(taken, true),
             Ok(Took::Not(_)) | Err(_) => together::given(taken, false),
         }
@@ -111,17 +109,108 @@ enum Took {
     Later { before: i64 },
 }
 
-/// Cash the title was asked for.
+/// Cash the title was asked for: it comes some updates later.
 #[derive(Clone, Copy, Debug)]
 struct Money {
-    taken: Taken,
+    whose: Whose,
     before: i64,
     until: u64,
+}
+
+/// Who asked for it.
+#[derive(Clone, Copy, Debug)]
+enum Whose {
+    /// A friend's gift.
+    Gift(Taken),
+    /// The Player page's own item.
+    Player,
 }
 
 static MONEY: Mutex<Option<Money>> = Mutex::new(None);
 /// The updates the title may take to give it: a second or two.
 const MONEY_WAIT: u64 = 90;
+
+fn money() -> MutexGuard<'static, Option<Money>> {
+    MONEY.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether cash the title was asked for still waits; who asked is told once it is there or was not given.
+fn look_at_cash(frame: u64) -> bool {
+    let mut money = money();
+    let Some(waits) = *money else { return false };
+    let carried = pocket().map(|p| p.1);
+    let Some(there) = waits.look(carried, frame) else { return true };
+    *money = None;
+    drop(money);
+    let what = if there { "there" } else { "the game did not give it" };
+    match waits.whose {
+        Whose::Gift(taken) => {
+            log(&format!("update {frame}: a gift of cash: {what}"));
+            tracing::info!("online: a gift of cash: {what}");
+            // (The session may be over: there is nobody to tell.)
+            if share::on() {
+                together::given(taken, there);
+            }
+        }
+        Whose::Player => {
+            log(&format!("update {frame}: cash asked of the game: {what}, {carried:?} $ carried"));
+            match carried.filter(|_| there) {
+                Some(now) => tell(&carries(now), false),
+                None => tell(NOT_GIVEN, true),
+            }
+        }
+    }
+    false
+}
+
+const NOT_GIVEN: &str = "The game did not give the money.";
+
+fn carries(dollars: i64) -> String {
+    format!("You carry {dollars} $ now.")
+}
+
+/// The Player page's own item where there is no cash of the character's to write over: the title is asked for it, session or
+/// not, and the player told what came of it, some updates later.
+///
+/// # Safety
+/// As [`step`].
+pub(super) unsafe fn cash_for_player(dollars: u32) -> Result<String, String> {
+    let frame = super::FRAMES.load(Ordering::Relaxed);
+    let done = ask_for_player(&mut money(), pocket().map(|p| p.1), || together::ask_cash(dollars), frame);
+    match done {
+        Ok(None) => Ok("the game is asked for it".into()),
+        Ok(Some(carried)) => {
+            tell(&carries(carried), false);
+            Ok(format!("{carried} $ carried already"))
+        }
+        Err(line) => {
+            tell(line, true);
+            Err("the game took no request for it".into())
+        }
+    }
+}
+
+/// [`cash_for_player`] with what they carry by the title's count and how the title is asked: `None`, it was, and `money`
+/// waits for it; else what they carry already, or what the player is told.
+fn ask_for_player(
+    money: &mut Option<Money>,
+    carried: Option<i64>,
+    ask: impl FnOnce() -> bool,
+    frame: u64,
+) -> Result<Option<i64>, &'static str> {
+    if money.is_some() {
+        return Err("Wait a moment.");
+    }
+    let before = carried.ok_or(NOT_GIVEN)?;
+    if before >= together::CASH_MOST {
+        return Ok(Some(before));
+    }
+    if !ask() {
+        return Err(NOT_GIVEN);
+    }
+    *money = Some(Money { whose: Whose::Player, before, until: frame + MONEY_WAIT });
+    Ok(None)
+}
 
 impl Money {
     /// Whether it is there, once that is known; `carried` by the title's own count.
@@ -288,10 +377,29 @@ pub(super) mod tests {
     #[test]
     fn cash_is_there_once_the_title_counts_it_and_given_up_after_a_while() {
         let offer = Offer { kind: OfferKind::Money, item: 0, amount: 5_000 };
-        let money = Money { taken: Taken { offer, of: Some((5, 1)) }, before: 0, until: 190 };
+        let money = Money { whose: Whose::Gift(Taken { offer, of: Some((5, 1)) }), before: 0, until: 190 };
         assert_eq!([money.look(Some(0), 100), money.look(None, 189)], [None, None], "not yet");
         assert_eq!(money.look(Some(5_000), 101), Some(true));
         assert_eq!(money.look(Some(10), 101), Some(true), "they spent some meanwhile");
         assert_eq!([money.look(Some(0), 190), money.look(None, 500)], [Some(false); 2]);
+    }
+
+    /// The Player page's item for who carries nothing: the title is asked once, and never while something is on its way.
+    #[test]
+    fn who_carries_nothing_has_the_title_asked_once_from_the_player_page() {
+        let mut money = None;
+        assert_eq!(ask_for_player(&mut money, None, || panic!("asked"), 100), Err(NOT_GIVEN), "no character now");
+        assert_eq!(ask_for_player(&mut money, Some(20_000), || panic!("asked"), 100), Ok(Some(20_000)));
+        assert_eq!(ask_for_player(&mut money, Some(0), || false, 100), Err(NOT_GIVEN));
+        assert!(money.is_none(), "nothing is waited for");
+        assert_eq!(ask_for_player(&mut money, Some(0), || true, 100), Ok(None));
+        let waits = money.expect("it is waited for");
+        assert!(matches!(waits.whose, Whose::Player));
+        assert_eq!([waits.look(Some(0), 189), waits.look(Some(20_000), 104), waits.look(Some(0), 190)], [None, Some(true), Some(false)]);
+        assert_eq!(ask_for_player(&mut money, Some(0), || panic!("asked"), 101), Err("Wait a moment."));
+        // What the player is told reads in their language.
+        for line in [carries(20_000).as_str(), NOT_GIVEN, "Wait a moment."] {
+            assert_ne!(leonida_menu::i18n_trainer::tr_in("fr", line), line);
+        }
     }
 }

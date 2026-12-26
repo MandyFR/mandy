@@ -52,7 +52,7 @@ Before it, `leonida.exe` writes the monitor's size into the settings of a player
    (The process that only compiles pipelines goes no further than this: PC_RENDER.md, "Pipelines before play".)
 4. Nobody else plays with the same saves (`system/alone.rs`): two would write over each other's. A file in the player's folder is held open that nobody can
    open meanwhile. If another game has it, that one's window comes to the front and this one ends; if it is just about to end, it is waited for.
-5. (Mods would come here: others change the program as it is, before us. There is no loader for them.)
+5. The player's mods (`leonida-native-usual`, `mods.rs`), from the same folders as with the usual engine: they change the program as it is, before us.
 6. The settings, for the next steps ask for them.
 7. The engine's recording threads: that step aims the engine's instructions at larger arrays, so it comes before everything that copies instructions.
 8. The card and its device; the size the game draws in; the sound; the changes in the engine; the settings' hook; the renderer.

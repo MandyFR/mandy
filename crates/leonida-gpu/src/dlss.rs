@@ -1998,6 +1998,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
     };
     crate::indirect::upscaler_made(ctx.max_render, ctx.max_upscale);
     crate::rr::gbuffer::try_again();
+    crate::upscaler_clean::prepare();
     tracing::info!(
         upscaler = name(upscaler),
         flags = format_args!("{:#x}", ctx.flags),
@@ -2027,6 +2028,7 @@ pub extern "system" fn destroy_context(context: *mut *mut c_void, _alloc: *const
     let ctx = unsafe { Box::from_raw(ctx.cast::<Context>()) };
     crate::indirect::upscaler_gone(ctx.max_render);
     drop(ctx);
+    crate::upscaler_clean::release();
     // SAFETY: the title's slot.
     unsafe { context.write(std::ptr::null_mut()) };
     tracing::debug!("upscaler: the title destroyed its FidelityFX context");
@@ -2773,6 +2775,17 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 tracing::info!("DLSS: the title's reactive mask is given (said once)");
             }
         }
+        // With `LEONIDA_UPSCALER_CLEAN`, both without their broken texels, in
+        // copies of ours, which the list holds.
+        // SAFETY: the host textures of the title's colour and motion vectors,
+        // alive while the title's resources are, through this call.
+        let given = unsafe { (ID3D12Resource::from_raw_borrowed(&color), ID3D12Resource::from_raw_borrowed(&vectors)) };
+        let cleaned = match given {
+            (Some(colour), Some(vectors)) => crate::upscaler_clean::record(list, state, title_list, colour, vectors, render),
+            _ => Default::default(),
+        };
+        let color = cleaned.colour.as_ref().map_or(color, ID3D12Resource::as_raw);
+        let vectors = cleaned.vectors.as_ref().map_or(vectors, ID3D12Resource::as_raw);
         // With `LEONIDA_UPSCALER_FIREFLY_CLAMP`, the colour's lone
         // over-bright pixels clamped into a texture of ours, given in its place.
         let clamped = crate::firefly::settings().and_then(|_| {

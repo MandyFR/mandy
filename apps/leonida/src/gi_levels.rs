@@ -5,7 +5,9 @@
 //!   for each of its three kinds of reflecting surface, whether reflections are traced on half the
 //!   grid. They are at every level but Ultra. The switch takes that one choice of Ultra's for the
 //!   levels below it ([`full_grids`]): none of Ultra's other costs, no code of the title's and no
-//!   shader changed.
+//!   shader changed. Another switch of the title's says that a picture of half the grid is to be
+//!   enlarged, and the title leaves it on: water and glass then take the passes of the half grid, and
+//!   the sea shows no reflection at all. It is held off while the table has the full grid ([`enlarging`]).
 //! - **Ultra's ranges** (with `LEONIDA_RT_GI_ULTRA=1`, which lets that level run). Every frame
 //!   reset the title takes the reciprocal of the length of three ranges of the level. Ultra ships
 //!   with three ranges of no length, which no other level has: the reciprocals are infinite. They
@@ -27,7 +29,7 @@
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
 use std::time::Instant;
 
 use leonida_game::hooks::{GiLevels, ReflectionLists};
@@ -48,6 +50,12 @@ static TABLE: AtomicUsize = AtomicUsize::new(0);
 static WANTED: AtomicBool = AtomicBool::new(false);
 static WRITTEN: AtomicBool = AtomicBool::new(false);
 static CHANGED_MS: AtomicU64 = AtomicU64::new(0);
+/// Where the title says that reflections of half the grid are to be enlarged, and what it said before that was held off
+/// (0: nothing to give back).
+static ENLARGE: AtomicUsize = AtomicUsize::new(0);
+static ENLARGED: AtomicU8 = AtomicU8::new(0);
+/// Where the table's first switch of the half grid is, which every level below Ultra has alike.
+static HALF: AtomicUsize = AtomicUsize::new(0);
 /// Whether `LEONIDA_RT_GI_ULTRA` lets Ultra run.
 static ULTRA: AtomicBool = AtomicBool::new(false);
 /// The reset is asked for once a change has stood this long, for it takes about a second.
@@ -66,6 +74,12 @@ fn changed(value: Option<f64>) {
 
 /// The title's render thread begins a frame: its frame reset is asked for while a change stands and is not taken.
 pub fn frame_begins() {
+    let (enlarge, half) = (ENLARGE.load(Relaxed), HALF.load(Relaxed));
+    if enlarge != 0 && half != 0 {
+        // SAFETY: a byte and an aligned dword of the title's data (`install`), which it reads and writes whole.
+        let (enlarge, half) = unsafe { (AtomicU8::from_ptr(enlarge as *mut u8), AtomicU32::from_ptr(half as *mut u32)) };
+        enlarging(enlarge, &ENLARGED, half.load(Relaxed) != 0);
+    }
     if WANTED.load(Relaxed) != WRITTEN.load(Relaxed)
         && TABLE.load(Relaxed) != 0
         && now_ms().saturating_sub(CHANGED_MS.load(Relaxed)) >= STANDS_MS
@@ -88,6 +102,23 @@ pub fn resetting() {
     }
     leonida_gpu::indirect::lighting(full, ULTRA.load(Relaxed));
     tracing::info!(full, "global illumination: the reflections' grid changed by F1, at the title's frame reset (full_reflections)");
+}
+
+/// Has the title enlarge its reflections only where they are of `half` the grid: held off on the full one at every frame, for
+/// its settings may set it anew, and as it `was` again behind that. (The raw reflections hold it off too,
+/// `crate::raw_reflections`: whichever comes first keeps what it was.)
+fn enlarging(enlarge: &AtomicU8, was: &AtomicU8, half: bool) {
+    if half {
+        let was = was.swap(0, Relaxed);
+        if was != 0 {
+            let _ = enlarge.compare_exchange(0, was, Relaxed, Relaxed);
+        }
+    } else {
+        let now = enlarge.swap(0, Relaxed);
+        if now != 0 {
+            was.store(now, Relaxed);
+        }
+    }
 }
 
 /// Writes the three switches of the half grid at every level below Ultra: off for the `full` grid, on as shipped.
@@ -124,6 +155,15 @@ pub fn install(blake3_hex: &str, base: usize) {
     // of data in it; no title code runs yet.
     let table = unsafe { std::slice::from_raw_parts(start as *const u8, GiLevels::SIZE) }.to_vec();
     let shipped = full_grids(&table).is_some();
+    // SAFETY: as above, at the offsets of the build's code.
+    let code = |at: usize, len: usize| unsafe { std::slice::from_raw_parts((base + at) as *const u8, len) }.to_vec();
+    match leonida_game::raw_reflections::raw_reflections(blake3_hex).filter(|build| build.mismatch(code).is_none()) {
+        Some(build) => {
+            HALF.store(start + GiLevels::HALF_GRID, Relaxed);
+            ENLARGE.store(base + build.upscale, Relaxed);
+        }
+        None => tracing::warn!("reflections: the game's code is not as known: in full detail, water and glass can go without theirs"),
+    }
     if full {
         write(start, &table, full_grids(&table), "reflections on the full grid at every level (LEONIDA_FULL_REFLECTIONS)");
     }
@@ -309,6 +349,22 @@ mod tests {
             table[*at..at + new.len()].copy_from_slice(new);
         }
         table
+    }
+
+    #[test]
+    fn only_reflections_of_half_the_grid_are_enlarged() {
+        let (enlarge, was) = (AtomicU8::new(1), AtomicU8::new(0));
+        let frame = |half| {
+            enlarging(&enlarge, &was, half);
+            enlarge.load(Relaxed)
+        };
+        assert_eq!([true, false, false, true, true].map(frame), [1, 0, 0, 1, 1]);
+        // The title's settings turn it on again in between, or have it off themselves.
+        frame(false);
+        enlarge.store(1, Relaxed);
+        assert_eq!([false, true].map(frame), [0, 1]);
+        enlarge.store(0, Relaxed);
+        assert_eq!([false, true].map(frame), [0, 0]);
     }
 
     #[test]
