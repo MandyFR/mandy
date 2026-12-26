@@ -37,3 +37,13 @@ fn the_reads_found_by_going_over_every_program_are_named_once() {
         assert!(!IDLE_LDS_READS.contains(&h), "{h:#018x}");
     }
 }
+
+/// The program that takes a register of a row by each lane's own number runs with two console lanes to a
+/// thread: as two host waves that exchange, a wait of the whole group stood in a loop the lanes leave one
+/// by one.
+#[test]
+fn no_wait_of_the_group_stands_in_the_shadow_cones_loop() {
+    let rules = include_str!("../src/emit/by_hash/whole.rs");
+    let of = |rule: &str| rules.matches(&format!("(0x2620_6188_6907_2a85, Rule::{rule}),")).count();
+    assert_eq!((of("LanePairs"), rules.matches("0x2620_6188_6907_2a85").count()), (1, 1));
+}
