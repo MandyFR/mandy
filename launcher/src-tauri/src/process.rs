@@ -3465,7 +3465,9 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         let temp = tempfile::tempdir().unwrap();
         let end = |code: u32| {
             let mut status = active(Kind::Play);
-            let report = RunReport { raised_clocks: Some("+250 / +1000 MHz".into()), ..exited(code) };
+            // (The exit code keeps eight bits on Linux: what the game said tells there that the card was lost.)
+            let card_lost = code == 0x887A_0005;
+            let report = RunReport { raised_clocks: Some("+250 / +1000 MHz".into()), card_lost, ..exited(code) };
             (run_end(Kind::Play, false, Ok(report), None, &mut status, temp.path(), temp.path()), status.raised_clocks)
         };
         let (message, clocks) = end(0x887A_0005);
