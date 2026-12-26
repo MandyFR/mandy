@@ -775,10 +775,14 @@ const WAVE32_ONLY: [u64; 86] = [
 /// heap; everywhere else its translation runs.
 const FACE_RIG: u64 = 0x0aa7_9340_9479_4dbf;
 
-/// The volumetric fog and cloud upsample and composite (`577248728544d74b`). Its replacement, from
-/// another port, was written and measured on NVIDIA cards only; on any other its translation runs, as
-/// there.
-const NVIDIA_ONLY: u64 = 0x5772_4872_8544_d74b;
+/// Replacements from another port, written and measured on NVIDIA cards only; on any other the
+/// translation runs.
+///
+/// - `577248728544d74b`, the volumetric fog and cloud upsample and composite: so in that port too.
+/// - `117143a278e9a631`, the screen space bent cones of the ambient light (ScreenSpaceBentConesCheckerboard):
+///   on a Radeon RX 6650 XT it took the ambient light in the shade down to black, and leaving out
+///   this one replacement of 141 brought it back. What in it a Radeon does otherwise is not known yet.
+const NVIDIA_ONLY: [u64; 2] = [0x5772_4872_8544_d74b, 0x1171_43a2_78e9_a631];
 
 /// What [`host_allows`] reads of the host.
 #[derive(Debug, Clone, Copy)]
@@ -815,7 +819,7 @@ fn host_allows(hash: u64, stage: &str, host: &Host) -> bool {
     if hash == FACE_RIG {
         return host.amd && host.wine && host.max_wave == 64 && host.null_slot == 999_999;
     }
-    if hash == NVIDIA_ONLY && !host.nvidia {
+    if NVIDIA_ONLY.contains(&hash) && !host.nvidia {
         return false;
     }
     !(WAVE32_ONLY.contains(&hash) && host.max_wave != 0 && host.max_wave < 32)
@@ -2611,10 +2615,13 @@ mod tests {
         for other in [nvidia, arc, host(true, false, 64, 999_999), host(true, true, 32, 999_999), host(true, true, 64, 2_097_151)] {
             assert!(!host_allows(FACE_RIG, "compute", &other), "{other:?}");
         }
-        assert!(host_allows(super::NVIDIA_ONLY, "compute", &nvidia));
-        assert!(!host_allows(super::NVIDIA_ONLY, "compute", &radv));
         let intel = Host { amd: false, nvidia: false, wine: false, max_wave: 32, null_slot: 999_999 };
-        assert!(!host_allows(super::NVIDIA_ONLY, "compute", &intel));
+        for hash in super::NVIDIA_ONLY {
+            assert!(host_allows(hash, "compute", &nvidia), "{hash:016x}");
+            for other in [&radv, &host(true, false, 64, 999_999), &intel] {
+                assert!(!host_allows(hash, "compute", other), "{hash:016x} on {other:?}");
+            }
+        }
     }
 
     /// The hand-written programs that have a screen effect or the vignette give way to their translation, each while its
