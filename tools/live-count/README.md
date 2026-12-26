@@ -87,7 +87,8 @@ The relay keeps, for a bug, its title, versions and number, and nothing of the r
   counts, with the refusals (`"refusals": { "refused": 12, "back": 3, "days": [["2026-12-26", 12, 3]] }`: in all, then
   refused and back for each of the last sixty days that had any), and the last reports read back from Discord.
   `POST /v1/reports` with `{ "done": "<bug>" }` puts a mark on a bug that was looked into; it goes when the bug is
-  reported again. With `"say": "<words>"` too (1,500 characters at most) the bot writes them in the bug's thread first. Without the secret `READ_KEY` (32 characters or more)
+  reported again. With `"say": "<words>"` too (1,500 characters at most) the bot writes them in the bug's thread first, and
+  in `CHANNEL_ANSWERS`, which players can read: the report's number and those words, nothing of the player's. Without the secret `READ_KEY` (32 characters or more)
   nobody reads them.
 
 ## Watching pages

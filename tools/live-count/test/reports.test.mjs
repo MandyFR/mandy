@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 
 import worker from '../src/index.js'
-import { ANSWER, Reports, entry, headline, readReport } from '../src/reports.js'
+import { ANSWER, Reports, entry, headline, readReport, shownAs } from '../src/reports.js'
 
 const CHANNEL = '100000000000000009'
 const ENV = { DISCORD_BOT_TOKEN: 'secret-token', CHANNEL_REPORTS: CHANNEL }
@@ -406,11 +406,13 @@ test('an answer goes through the same door as the mark: with the key alone, word
 test('a bug that is settled is told so in its thread, then marked; the answer is not read back as a report', async () => {
   const box = desk()
   const asked = []
+  const open = []
   let refused = false
   const send = box.send
   box.reports.send = async (url, init) => {
     const path = url.replace('https://discord.com/api/v10/channels/', '')
     if (path.includes('/reactions/')) return asked.push([init.method, path.split('/').at(-3)]), new Response(null, { status: 204 })
+    if (path.startsWith('1'.repeat(19))) return open.push([path, JSON.parse(init.body)]), new Response('{}')
     if (init.method === 'POST' && typeof init.body === 'string' && init.body.includes(ANSWER)) {
       asked.push([init.method, path, JSON.parse(init.body)])
       return new Response('{}', { status: refused ? 403 : 200 })
@@ -424,6 +426,14 @@ test('a bug that is settled is told so in its thread, then marked; the answer is
   assert.deepEqual(asked.map(([method]) => method), ['POST', 'PUT'], 'the words before the mark')
   assert.match(asked[0][1], /^\d+\/messages$/)
   assert.deepEqual(asked[0][2], { content: `${ANSWER}\nFixed in the next version. @everyone`, allowed_mentions: { parse: [] } })
+  // Where players read: the report's name and our words, once the channel is there.
+  asked.length = 0
+  box.reports.env.CHANNEL_ANSWERS = '1'.repeat(19)
+  assert.deepEqual(await box.reports.done(REPORT.bug, 'Fixed.'), { status: 200 })
+  assert.equal(asked.length, 2, 'the open channel is not asked for with the mark of a thread')
+  assert.deepEqual(open.map(([path, body]) => [path, body.allowed_mentions]), [[`${'1'.repeat(19)}/messages`, { parse: [] }]])
+  assert.equal(open[0][1].content, `**${shownAs(REPORT.bug, REPORT.title)}**\nFixed.`)
+  assert.equal(shownAs('manual-13', 'Report 13: what they wrote'), 'Report 13')
   // Not said: not marked either.
   asked.length = 0
   refused = true

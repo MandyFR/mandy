@@ -250,11 +250,17 @@ export class Reports {
   async done(bug, say = '') {
     const channel = this.env.CHANNEL_REPORTS ?? ''
     if (!CHANNEL.test(channel) || !this.env.DISCORD_BOT_TOKEN) return { status: 503 }
-    const known = this.sql.exec('SELECT message FROM bugs WHERE bug = ?', bug).toArray()[0]
+    const known = this.sql.exec('SELECT message, title FROM bugs WHERE bug = ?', bug).toArray()[0]
     if (!known) return { status: 404 }
     if (say) {
       const said = await this.discord(`${known.message}/messages`, 'POST', { content: `${ANSWER}\n${say}`, allowed_mentions: nobody })
       if (!said.ok) return { status: said.status === 404 ? 404 : 503 }
+      // And where every player can read it: which report, and our words. Nothing of the player's goes there, not even what
+      // they wrote. (It is in the thread by now: a channel that takes nothing is no failure.)
+      const open = this.env.CHANNEL_ANSWERS ?? ''
+      if (CHANNEL.test(open)) {
+        await this.discord(`${open}/messages`, 'POST', { content: `**${shownAs(bug, known.title)}**\n${say}`, allowed_mentions: nobody }).catch(() => {})
+      }
     }
     const marked = await this.discord(`${channel}/messages/${known.message}/${DONE}`, 'PUT')
     return { status: marked.ok ? 200 : 503 }
@@ -275,6 +281,13 @@ export class Reports {
 }
 
 const nobody = { parse: [] }
+/** How a report is named where every player reads it: one written by hand by its number, which its player was given; a
+ *  crash by its place in the program. */
+export function shownAs(bug, title) {
+  const number = new RegExp(`^${BY_HAND}-(\\d+)$`).exec(bug)?.[1]
+  return number ? `Report ${number}` : title
+}
+
 /** How an answer of ours starts in a bug's thread: it is no report, and is not read back as one. */
 export const ANSWER = '**From the team**'
 /** On a bug's message once somebody looked into it; gone when it is reported again. */
