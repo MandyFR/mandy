@@ -762,12 +762,19 @@ fn at_distance(key: &str, own: f64, scale: f64) -> Option<f64> {
     })
 }
 
+/// The engine adds so many levels to every texture by hand, -1.5 as a Series S and none as a Series X, beside what its upscaler asks for: too sharp
+/// for ours, fine patterns are grain. So none under them, as with the usual engine; none said: it does not concern this one.
+fn level_bias(key: &str, own: f64, ours_upscales: bool) -> Option<f64> {
+    (key == "texture_level_bias" && own < 0.0 && ours_upscales).then_some(0.0)
+}
+
 /// The engine is about to make these settings current: the player's go in. What there is to say, the first time.
 ///
 /// # Safety
 /// `block` is a block of the engine's settings, and nobody else is at it.
 unsafe fn applying(s: &mut State, block: Block) -> Option<String> {
     let first = s.output.is_none();
+    let ours_upscales = crate::render::upscaler::is_ours();
     let scale = s.opts.iter().find(|o| o.def.target == Target::DrawScale).and_then(Opt::value);
     let mut ours = Vec::new();
     // SAFETY: by contract; the places of the fields are the table's.
@@ -775,7 +782,7 @@ unsafe fn applying(s: &mut State, block: Block) -> Option<String> {
         for o in &mut s.opts {
             let Some(was) = block.has(o.def.target) else { continue };
             let own = *o.own.get_or_insert(was);
-            let now = o.value().or_else(|| at_distance(o.def.key, own, scale?));
+            let now = o.value().or_else(|| at_distance(o.def.key, own, scale?)).or_else(|| level_bias(o.def.key, own, ours_upscales));
             if let Some(v) = now {
                 block.takes(o.def.target, v);
                 ours.push(format!("{} = {} (it had {})", o.def.key, o.text(v), o.text(was)));
@@ -921,12 +928,13 @@ const BY_DISTANCE: [&str; 3] = ["object_detail_distance", "grass_lod", "small_cu
 unsafe fn changing(s: &mut State, block: Block) -> String {
     let changed = std::mem::take(&mut s.changed);
     let farther = changed.contains(&"draw_distance");
+    let ours_upscales = crate::render::upscaler::is_ours();
     let scale = s.opts.iter().find(|o| o.def.target == Target::DrawScale).and_then(Opt::value);
     let mut given = Vec::new();
     for o in &s.opts {
         let key = o.def.key;
         let Some(own) = o.own.filter(|_| changed.contains(&key) || (farther && BY_DISTANCE.contains(&key))) else { continue };
-        let v = o.value().or_else(|| at_distance(key, own, scale?)).unwrap_or(own);
+        let v = o.value().or_else(|| at_distance(key, own, scale?)).or_else(|| level_bias(key, own, ours_upscales)).unwrap_or(own);
         // SAFETY: by contract.
         unsafe { block.takes(o.def.target, v) };
         if key == "object_detail_distance" {

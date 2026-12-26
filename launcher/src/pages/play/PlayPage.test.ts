@@ -1798,13 +1798,9 @@ describe('the recommended settings line', () => {
     expect(await within(hint()).findByText('Recommended settings ✓')).toBeInTheDocument()
     expect(stores.settings.config.launch.console).toBe('series-s')
     // The profile of an 8 GB card (recommend.rs); frame generation only from 10 GB, and Reflex is on by itself.
-    expect(stores.settings.values).toEqual({
-      upscaler: 'dlss',
-      upscaler_mode: 'balanced',
-      texture_detail: '1 level down',
-    })
+    expect(stores.settings.values).toEqual({ upscaler: 'dlss', upscaler_mode: 'quality' })
     expect(stores.settings.config.launch.useMfgUnlocker).not.toBe(true)
-    expect(under()).toHaveTextContent(/^Series S · 1080p · DLSS Balanced/)
+    expect(under()).toHaveTextContent(/^Series S · 1080p · DLSS Quality/)
     // What was there is not lost: "Custom" on SETTINGS puts it back.
     expect(stores.settings.config.ownSettings).toMatchObject({ console: 'series-x', upscaler_mode: 'quality' })
   })
@@ -1815,8 +1811,7 @@ describe('the recommended settings line', () => {
         ...nvidia8(),
         loadSettings: async () => ({
           upscaler: 'dlss',
-          upscaler_mode: 'balanced',
-          texture_detail: '1 level down',
+          upscaler_mode: 'quality',
         }),
       } as never,
     })

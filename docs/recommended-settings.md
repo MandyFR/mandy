@@ -20,8 +20,8 @@ The card's **family** comes from its name and PCI vendor: `rtx20`, `rtx30`, `rtx
 | --- | --- | --- | --- | --- | --- |
 | `console` (menu / launcher `--console`) | `series-s` | `series-s` | `series-s` | `series-s` under 11 GB (11264 MiB), `series-x` from it | `series-x` |
 | `resolution` (settings.ini) | `1920x1080` only while `3840x2160` is set | same | same | `2560x1440` on a 16:9 display of 1440p or more | same, but an RTX 5090 (30 GB and more) keeps a 4K display's own size |
-| `upscaler_mode` | (left alone) | (left alone) | `balanced` | `quality` | `quality` |
-| `texture_detail` | `2 levels down` | `2 levels down` | `1 level down` | (left alone) | (left alone) |
+| `upscaler_mode` | (left alone) | (left alone) | `quality` | `quality` | `quality` |
+| `texture_detail` | `2 levels down` | `2 levels down` | (left alone) | (left alone) | (left alone) |
 | `frame_generation` | - | - | - | `2x` on RTX 40/50 and RX 6000/7000/9000, only while at `default`, and never while OptiScaler next to `leonida.exe` generates frames by itself | same |
 | `stream_budget` (menu / launcher `--stream-budget`) | `default` | `default` | `default` | `default` while above half the card's memory | same |
 | `card_budget` (menu / launcher `--card-budget`) | `default` while above the card's memory | same | same | same | same |
@@ -48,7 +48,7 @@ processors or fewer.
 Player reports per hardware class (each line's `source` in the JSON says how many and on which cards) and our own
 measurements of the stream and VRAM budgets. The launcher's older `recommended_preset` (Series S under 11 GB,
 textures two levels down under 7 GB, Series X from 11 GB; also the console profile of a first start) is a subset of
-this table, except that the table also proposes one level down on 8 GB cards. Both put the console's bound at 11 GB
+this table. Both put the console's bound at 11 GB
 (`SERIES_X_FROM_MB`): Series S under it, Series X from it.
 
 ## `leonida recommend`

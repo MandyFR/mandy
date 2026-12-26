@@ -39,7 +39,7 @@ describe('what a profile sets', () => {
     expect(of('performance')).toEqual({
       preset: 'series-s',
       upscaler: 'dlss',
-      mode: 'balanced',
+      mode: 'quality',
       texture: 'default',
     })
     expect(of('balanced')).toEqual({ preset: 'series-x', upscaler: 'dlss', mode: 'quality', texture: 'default' })
@@ -66,7 +66,10 @@ describe('what a profile sets', () => {
     [24, 'default'],
   ])('the textures of a card with %s GB: %s', (gb, texture) => {
     expect(textureForMemory(gb === null ? null : gb * 2 ** 30)).toBe(texture)
-    for (const id of PROFILE_IDS) expect(profileSettings(id, card('NVIDIA GeForce RTX 4060', gb)).texture).toBe(texture)
+    const of = (id: ProfileId) => profileSettings(id, card('NVIDIA GeForce RTX 4060', gb)).texture
+    for (const id of PROFILE_IDS.slice(1)) expect(of(id)).toBe(texture)
+    // The Series S leaves a card of 8 GB room for the whole textures.
+    expect(of('performance')).toBe(texture === '1 level down' ? 'default' : texture)
   })
 
   test('Ultra takes the sharpest mode the game offers', () => {
@@ -128,7 +131,8 @@ describe('the profile the settings are now', () => {
     expect(active({ upscaler: 'fsr' })).toBeNull()
     expect(active({ upscaler: 'off' })).toBeNull()
     expect(active({ texture_detail: '1 level down' })).toBeNull()
-    expect(active({}, 'series-s')).toBeNull()
+    // (On a card of 12 GB the two consoles' profiles differ by the console alone.)
+    expect(active({}, 'series-s')).toBe('performance')
     expect(active({ picture_preset: 'ps5-pro' })).toBe('quality')
     // What a profile does not touch does not take the player out of it.
     expect(active({ frame_generation: '2x', gamma: '18', resolution: '1920x1080' })).toBe('balanced')

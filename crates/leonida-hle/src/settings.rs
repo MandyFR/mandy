@@ -1826,6 +1826,20 @@ fn allows_taa_off(value: Option<&str>) -> bool {
     value.is_some_and(|v| v.trim() == "1")
 }
 
+/// The levels the title adds to every texture by hand.
+const LEVEL_BIAS: &str = "texture_level_bias";
+
+/// The [`LEVEL_BIAS`] written into a block: `asked`, ours. With none, the title's own, which is -1.5 on the Series S
+/// (0 on the Series X) beside what its upscaler asks for: made for the console's upscaler, it draws fine patterns too
+/// sharp for DLSS, FSR and XeSS (`ours`), as grain that changes with every frame, and is left out under them. After
+/// another port ([credits.md](../../../docs/credits.md)).
+fn level_bias(asked: Option<f64>, title: Option<f64>, ours: bool) -> Option<f64> {
+    match title {
+        Some(title) if asked.is_none() && title < 0.0 => Some(if ours { 0.0 } else { title }),
+        _ => asked,
+    }
+}
+
 /// The `taa` value written into a block: ours, unless it is 0 while the
 /// jitter is needed ([`jitter_needed`]); then the title's own value when it
 /// is above 0, else 1 (the title's default). The file keeps its `taa = 0`,
@@ -1866,6 +1880,7 @@ pub unsafe fn applying(block: *mut u8) {
 /// As [`applying`].
 unsafe fn apply_to(s: &mut State, block: *mut u8) -> Option<f64> {
     let mut distance = None;
+    let ours_upscales = leonida_gpu::dlss::external_requested();
     let first = !s.applied;
     s.applied = true;
     let mut ours = Vec::new();
@@ -1891,6 +1906,9 @@ unsafe fn apply_to(s: &mut State, block: *mut u8) -> Option<f64> {
         let mut value = clamp_ultra_setting(o.def.key, asked, o.title, Free::now());
         if o.def.key == "taa" {
             value = jitter_kept(value, o.title, jitter_needed());
+        }
+        if o.def.key == LEVEL_BIAS {
+            value = level_bias(value, o.title, ours_upscales);
         }
         if o.def.key == "rt_local_shadows" {
             if first {
@@ -2043,6 +2061,7 @@ pub unsafe fn asking(manager: usize) {
         std::ptr::copy_nonoverlapping((manager + m.current_at) as *const u8, block, BLOCK_SIZE)
     };
     let mut given = Vec::new();
+    let ours_upscales = leonida_gpu::dlss::external_requested();
     for o in &mut s.opts {
         let Some(pick) = o.queued.take() else {
             continue;
@@ -2050,7 +2069,8 @@ pub unsafe fn asking(manager: usize) {
         o.running = pick;
         if o.def.target.in_block()
             && let asked = pick.map(|i| o.def.choices[i].value).or(o.preset).or(o.auto)
-            && let Some(v) = clamp_ultra_setting(o.def.key, asked, o.title, Free::now()).or(o.title)
+            && let asked = clamp_ultra_setting(o.def.key, asked, o.title, Free::now())
+            && let Some(v) = (if o.def.key == LEVEL_BIAS { level_bias(asked, o.title, ours_upscales) } else { asked }).or(o.title)
             && let Some(v) = if o.def.key == "taa" { jitter_kept(Some(v), o.title, jitter_needed()) } else { Some(v) }
         {
             let v = within_local_pool(o.def.key, Some(v), LocalPool::now()).unwrap_or(v);
@@ -2328,7 +2348,7 @@ mod tests {
         size_of,
     };
 
-    use super::{allows_taa_off, auto_for, jitter_kept};
+    use super::{allows_taa_off, auto_for, jitter_kept, level_bias, LEVEL_BIAS};
     use super::{
         Opt, Pick, Preset, State, apply_to, applying, effects_kept_in, env, file, get, legacy_ui_size, lod_hold,
         lod_say, menu, on_in, parse, parse_scale_env, put, sharp_at_speed_in, state, take_preset,
@@ -2464,6 +2484,18 @@ mod tests {
         assert_eq!(held(&[(OBJECT_DISTANCE, "0.5")]), (Some(0.5), Some(0.5)));
         assert_eq!(held(&[(OBJECT_DISTANCE, "4")]), (Some(4.0), Some(4.0)));
         assert_eq!(held(&[]), (None, Some(1.0)));
+    }
+
+    /// The Series S's sharpness by hand goes under our upscalers alone, comes back with the title's own, and is never
+    /// put in the place of the player's.
+    #[test]
+    fn the_titles_level_bias_is_left_out_under_an_external_upscaler() {
+        assert_eq!(level_bias(None, Some(-1.5), true), Some(0.0));
+        assert_eq!(level_bias(None, Some(-1.5), false), Some(-1.5));
+        assert_eq!(level_bias(Some(-1.0), Some(-1.5), true), Some(-1.0));
+        assert_eq!(level_bias(None, Some(0.0), true), None, "Series X");
+        assert_eq!(level_bias(None, None, true), None);
+        assert!(SETTINGS.iter().any(|o| o.key == LEVEL_BIAS));
     }
 
     /// `taa = 0` is kept out of the block only while DLSS or FSR is to
