@@ -56,6 +56,7 @@ mod room;
 mod record_sets;
 mod run;
 mod shader;
+mod slot_pools;
 mod stream_speed;
 mod subrender;
 mod translate;

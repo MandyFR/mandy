@@ -1727,6 +1727,43 @@ pub const UNSUBSCRIBES: [Unsubscribe; 2] = [
     },
 ];
 
+/// One of the title's two small pools of slots (`apps/leonida` `slot_pools.rs`): a 64-bit word with a bit for each free
+/// slot, and the slots.
+#[derive(Debug, Clone, Copy)]
+pub struct SlotPool {
+    /// Takes the lowest free slot: no arguments, its address. The entry is what a replacement writes over.
+    pub take: Function,
+    /// The whole of it.
+    pub whole: Code,
+    /// Offsets in the image: the word, and the first slot.
+    pub free: usize,
+    pub slots: usize,
+    pub stride: usize,
+    pub count: u32,
+}
+
+/// The two of the build in [`hooks`] (a constant: a replacement has no other way to know which pool it stands for): the
+/// events the batches of jobs are waited for with, and locks. The title's set-up frees 40 and 16 of them.
+pub const SLOT_POOLS: [SlotPool; 2] = [
+    SlotPool {
+        // mov rax, [rip + ...].
+        take: Function { rva: 0x55D_43A0, entry: Code::new(7, 0x07c2_6fc7_512e_9dea), rip_relative: &[3] },
+        whole: Code::new(48, 0xef36_c9a9_4fd7_0874),
+        free: 0x9FE_5F00,
+        slots: 0x9FE_5BC0,
+        stride: 8,
+        count: 40,
+    },
+    SlotPool {
+        take: Function { rva: 0xAD_5DB0, entry: Code::new(7, 0xd0c4_8284_7f5b_b83f), rip_relative: &[3] },
+        whole: Code::new(55, 0xccfd_5ed6_4f72_9824),
+        free: 0x9FE_5F08,
+        slots: 0x9FE_5D00,
+        stride: 0x20,
+        count: 16,
+    },
+];
+
 /// The title's sets of state records, whose sizes are 16-bit
 /// (`apps/leonida` `record_sets.rs`).
 #[derive(Debug, Clone, Copy)]
@@ -1992,6 +2029,7 @@ pub struct Hooks {
     pub pool_take: Option<PoolTake>,
     pub child_guard: Option<ChildGuard>,
     pub unsubscribes: Option<[Unsubscribe; 2]>,
+    pub slot_pools: Option<[SlotPool; 2]>,
     pub record_sets: Option<RecordSets>,
     pub water_order: Option<WaterOrder>,
     pub occlusion: Option<Occlusion>,
@@ -2531,6 +2569,7 @@ const HOOKS: &[Hooks] = &[Hooks {
         ask_next: 0xDA_B196,
     }),
     unsubscribes: Some(UNSUBSCRIBES),
+    slot_pools: Some(SLOT_POOLS),
     record_sets: Some(RecordSets {
         // push r14, rsi, rdi, rbx; sub rsp, 28h.
         push: Function { rva: 0x4E4_E010, entry: Code::new(9, 0x1c97_65a5_486c_d103), rip_relative: &[] },
@@ -3606,7 +3645,7 @@ mod tests {
         for &(rva, code) in &all {
             assert!(there(rva, code.length()).is_some_and(|found| code.is(found)), "title+{rva:#x}");
         }
-        assert_eq!(all.len(), 264);
+        assert_eq!(all.len(), 266);
         let p = h.audio_mix_unlock.unwrap();
         assert_eq!(there(p.rva, 6), p.stock().as_ref().map(|je| &je[..]), "the early return");
         for &rva in h.constant_alignments {
