@@ -32,6 +32,14 @@ fn rcx(ctx: &mut CONTEXT) -> &mut u64 {
     &mut ctx.Rcx
 }
 
+fn rdx(ctx: &mut CONTEXT) -> &mut u64 {
+    &mut ctx.Rdx
+}
+
+fn r8(ctx: &mut CONTEXT) -> &mut u64 {
+    &mut ctx.R8
+}
+
 /// What is wrong at a place.
 enum Fault {
     /// A read through `register`, which holds `holds` (what the title made of nothing), at `field` behind it.
@@ -50,6 +58,8 @@ static ZEROS: Bytes = Bytes([0.; 16]);
 enum Answer {
     /// At this place, `eax` with this in it where the title reads one there.
     At(usize, Option<u32>),
+    /// At the first of these places if `eax` is 0, else at the second.
+    ByAnswer(usize, usize),
     /// With the same read, of these bytes: the register then holds their address.
     Instead(&'static Bytes),
 }
@@ -82,7 +92,10 @@ const fn legs(at: usize, code: &'static [(usize, Code)]) -> Place {
     }
 }
 
-static PLACES: [Place; 12] = [
+const PAIR: &[(usize, Code)] =
+    &[(0x51c_350a, Code::new(38, 0xa2fe_3893_e16e_58ca)), (0x51c_3534, Code::new(17, 0x0c72_a106_9512_953b))];
+
+static PLACES: [Place; 14] = [
     // The kind of a streamed object: three tables are asked for its number, and only the first two answers are tested.
     // Met at the end of the loading, on some PCs at every start. The caller asks a table with the kind; 255 is the one
     // number that table answers "none" for, and the caller then leaves by its own way out.
@@ -163,6 +176,24 @@ static PLACES: [Place; 12] = [
     legs(0xd_1823, &[(0xd_181c, Code::new(12, 0x0dff_a586_d2cc_99f4))]),
     legs(0xc_aa81, &[(0xc_aa76, Code::new(17, 0xcc0f_fa49_b339_4a33))]),
     legs(0x202_6fde, &[(0x202_6fd2, Code::new(17, 0xcb97_13ca_beac_2226))]),
+    // Two fast bodies that may have met: one was taken away by another thread since the pair was noted. A pair that did
+    // not meet is ended as it always is (its slot given back); of one that did, nothing is left to do.
+    Place {
+        name: "pair",
+        at: 0x51c_3516,
+        fault: reads(rdx, 0x156),
+        answer: Answer::ByAnswer(0x51c_3534, 0x51c_3539),
+        code: PAIR,
+        what: "one of two fast bodies was gone before their meeting was worked out: no meeting",
+    },
+    Place {
+        name: "pair",
+        at: 0x51c_351f,
+        fault: reads(r8, 0x156),
+        answer: Answer::ByAnswer(0x51c_3534, 0x51c_3539),
+        code: PAIR,
+        what: "one of two fast bodies was gone before their meeting was worked out: no meeting",
+    },
 ];
 
 /// Where the known image is, 0 without it or with the guard off.
@@ -262,6 +293,7 @@ fn answer(
             }
             ctx.Rip = (base + at) as u64;
         }
+        Answer::ByAnswer(none, some) => ctx.Rip = (base + if ctx.Rax as u32 == 0 { none } else { some }) as u64,
         Answer::Instead(bytes) => {
             let Fault::Reads { register, .. } = place.fault else { return false };
             *register(ctx) = bytes.0.as_ptr() as u64;
@@ -412,6 +444,19 @@ mod tests {
         }
     }
 
+    /// A pair that did not meet gives its slot back; one that did ends there.
+    #[test]
+    fn a_pair_without_one_of_its_bodies_ends_by_what_was_found() {
+        for at in [0x51c_3516, 0x51c_351f] {
+            for (found, on) in [(0, 0x51c_3534), (1, 0x51c_3539), (2, 0x51c_3539)] {
+                let (fault, mut ctx) = faulting(place(at));
+                ctx.Rax = 0xffff_ffff_0000_0000 | found;
+                assert!(answer(place(at), BASE_AT, &fault, &mut ctx, there));
+                assert_eq!(ctx.Rip, (BASE_AT + on) as u64);
+            }
+        }
+    }
+
     /// Every place: its own fault is answered, and no other.
     #[test]
     fn any_other_fault_stays_a_crash() {
@@ -471,6 +516,7 @@ mod tests {
         for place in &PLACES {
             let mut on: Vec<usize> = match &place.answer {
                 Answer::At(at, _) => vec![*at],
+                Answer::ByAnswer(none, some) => vec![*none, *some],
                 Answer::Instead(_) => vec![],
             };
             on.push(place.at);
