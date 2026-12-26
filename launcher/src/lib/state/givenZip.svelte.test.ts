@@ -17,12 +17,15 @@ function setup(patch: Partial<GivenZip> = {}, deps: Partial<GivenZipDeps> = {}) 
   const commands = {
     lookAtZip: vi.fn(async () => zip(patch)),
     installZip: vi.fn(async (): Promise<string | null> => null),
+    olderVersions: vi.fn(async () => ['2.1.0']),
+    fetchOlder: vi.fn(async (version: string) => zip({ version, older: true })),
   }
   const notify = vi.fn()
   const installed = vi.fn(async () => {})
   const store = new GivenZipStore({
     commands,
     dialogs: { pickFiles: async () => [PATH] },
+    events: { onUpdateProgress: async () => () => {} },
     config: () => testConfig(),
     waits: () => null,
     installed,
@@ -67,6 +70,48 @@ describe('a Mandy zip given by hand', () => {
     expect(commands.installZip).not.toHaveBeenCalled()
   })
 
+  test('an older version is downloaded, and goes in only once the player says so', async () => {
+    let why: string | null = 'Stop the game first'
+    const { store, commands, notify } = setup({}, { waits: () => why })
+    await store.goBack('2.1.0')
+    expect(commands.fetchOlder).not.toHaveBeenCalled()
+    why = null
+    const asked = store.goBack('2.1.0')
+    expect(store.state).toEqual({ kind: 'fetching', version: '2.1.0', bytes: 0, total: null })
+    await store.goBack('2.1.0')
+    await asked
+    expect(commands.fetchOlder).toHaveBeenCalledOnce()
+    expect(store.state).toMatchObject({ kind: 'asked', zip: { version: '2.1.0', older: true } })
+    expect(commands.installZip).not.toHaveBeenCalled()
+    await store.install()
+    expect(commands.installZip).toHaveBeenCalledOnce()
+    const silent = setup()
+    silent.commands.fetchOlder.mockRejectedValue('nobody answers')
+    await silent.store.goBack('2.1.0')
+    expect(silent.store.state).toEqual({ kind: 'idle' })
+    expect(silent.notify).toHaveBeenCalledWith(expect.objectContaining({ tone: 'error' }))
+    expect(notify).toHaveBeenCalledOnce()
+  })
+
+  test('the older versions are looked for, shown, and closed', async () => {
+    const { store, commands, notify } = setup()
+    expect(store.older).toBeUndefined()
+    const shown = store.offerOlder()
+    expect(store.older).toBeNull()
+    await shown
+    expect(store.older).toEqual(['2.1.0'])
+    store.closeOlder()
+    // Closed while it looks: it stays closed.
+    const late = store.offerOlder()
+    store.closeOlder()
+    await late
+    expect(store.older).toBeUndefined()
+    commands.olderVersions.mockRejectedValue('nobody answers')
+    await store.offerOlder()
+    expect(store.older).toBeUndefined()
+    expect(notify).toHaveBeenCalledOnce()
+  })
+
   test('a file that is not the official one of its version cannot be installed', async () => {
     const { store, commands } = setup({ origin: 'another' })
     await store.pick()
@@ -99,7 +144,10 @@ describe('a Mandy zip given by hand', () => {
 
   test('what the backend refuses is said in words', async () => {
     const refused = { lookAtZip: async () => Promise.reject('[not-mandy] a.zip: it has no leonida.exe') }
-    const { store, notify } = setup({}, { commands: { ...refused, installZip: vi.fn() } })
+    const { store, notify } = setup(
+      {},
+      { commands: { ...refused, installZip: vi.fn(), olderVersions: vi.fn(), fetchOlder: vi.fn() } },
+    )
     await store.pick()
     expect(store.state).toEqual({ kind: 'idle' })
     expect(notify.mock.lastCall![0]).toMatchObject({ body: 'It is not a Mandy zip (mandy-win64.zip).' })

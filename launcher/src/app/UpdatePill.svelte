@@ -9,11 +9,11 @@
   let {
     version: label = true,
   }: {
-    /** Without an update, show the version: a press checks for one. */
+    /** Without an update, show the version: a press checks for one, and shows the older versions. */
     version?: boolean
   } = $props()
 
-  const { update, notices, version } = useStores()
+  const { update, notices, version, givenZip } = useStores()
 
   /** "Up to date" shows on the version label this long after a manual check that found nothing. */
   const UP_TO_DATE_MS = 3000
@@ -36,6 +36,8 @@
   let card = $state<HTMLElement>()
   let pill = $state<HTMLButtonElement>()
 
+  /** The version's own card: the older versions to go back to. */
+  const about = $derived(givenZip.older !== undefined)
   const checking = $derived(update.state.kind === 'checking')
   const installing = $derived(update.state.kind === 'installing')
   const mb = (bytes: number) => formatCount(Math.max(1, Math.round(bytes / MB)))
@@ -80,6 +82,18 @@
     }
   }
 
+  function close(): void {
+    open = false
+    givenZip.closeOlder()
+  }
+
+  /** Not on Linux: the launcher is not in the zip, stays this version there, and would offer no way back up. */
+  function press(): void {
+    if (about) return givenZip.closeOlder()
+    if (!onLinux()) void givenZip.offerOlder()
+    void checkNow()
+  }
+
   async function install(): Promise<void> {
     await update.install()
     const state = update.state
@@ -91,20 +105,21 @@
   // Nothing to show once there is no update: the card closes with it.
   $effect(() => {
     if (known === null) open = false
+    else givenZip.closeOlder()
   })
 
   // A press outside the card and the pill closes it (not while it installs); Escape too, unless a control inside already
   // used it (a nested handler that took Escape wins, as in the drawer).
   $effect(() => {
-    if (!open) return
+    if (!open && !about) return
     const onPress = (event: PointerEvent) => {
       if (installing) return
       const target = event.target as Node | null
       if (target && (card?.contains(target) || pill?.contains(target))) return
-      open = false
+      close()
     }
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !event.defaultPrevented && !installing) open = false
+      if (event.key === 'Escape' && !event.defaultPrevented && !installing) close()
     }
     document.addEventListener('pointerdown', onPress, true)
     document.addEventListener('keydown', onKey)
@@ -147,17 +162,60 @@
     </div>
   {/if}
 {:else if label}
-  <button type="button" class="ver" disabled={checking} onclick={() => void checkNow()}>
+  <button
+    type="button"
+    class="ver"
+    data-bar-popup
+    bind:this={pill}
+    aria-haspopup="dialog"
+    aria-expanded={about}
+    disabled={checking}
+    onclick={press}
+  >
     {checking ? t('top.checking') : upToDate ? t('top.up_to_date') : t('top.version', { version })}
+    {#if !onLinux()}
+      <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 4.5 6 8l3.5-3.5" /></svg>
+    {/if}
   </button>
+  {#if givenZip.older !== undefined}
+    <div class="card" role="dialog" aria-label={t('update.older')} data-testid="older-versions" bind:this={card}>
+      <b>{t('update.older')}</b>
+      {#if givenZip.older === null}
+        <p role="status">{t('update.older_looking')}</p>
+      {:else if givenZip.older.length === 0}
+        <p role="status">{t('update.older_none')}</p>
+      {:else}
+        <p>{t('update.older_body')}</p>
+        <div class="acts">
+          {#each givenZip.older as older (older)}
+            <Button variant="ghost" small onclick={() => void givenZip.goBack(older)}>{older}</Button>
+          {/each}
+        </div>
+      {/if}
+    </div>
+  {/if}
 {/if}
 
 <style>
   /* A button (it checks for updates) drawn as the mockup's plain version text: no padding. */
   .ver {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
     padding: 0;
     font-size: var(--fs-hint);
     color: var(--sub);
+  }
+  .ver svg {
+    width: 11px;
+    height: 11px;
+    stroke: currentColor;
+    fill: none;
+    stroke-width: 1.8;
+    transition: transform var(--dur-update-fade) var(--ease-out);
+  }
+  .ver[aria-expanded='true'] svg {
+    transform: rotate(180deg);
   }
   .ver:hover:not(:disabled) {
     color: var(--fg);
@@ -204,6 +262,7 @@
     margin-bottom: 3px;
   }
   .card p {
+    white-space: normal;
     font-size: var(--fs-control);
     color: var(--mute);
     font-variant-numeric: tabular-nums;

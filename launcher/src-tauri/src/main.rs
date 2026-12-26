@@ -833,6 +833,42 @@ async fn look_at_zip(state: State<'_, Launcher>, path: PathBuf) -> Reply<updater
     .map_err(|error| error.to_string())?
 }
 
+/// The versions the player can go back to, as far as a site still has them.
+#[tauri::command]
+async fn older_versions(state: State<'_, Launcher>) -> Reply<Vec<&'static str>> {
+    let base = state.base.clone();
+    async_runtime::spawn_blocking(move || {
+        let answer = reply(updater::older_versions(&base));
+        if let Err(error) = &answer {
+            updater::log_line(&base, &format!("The older versions were not found: {error}"));
+        }
+        answer
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Downloads one of them and says what it is: nothing is installed.
+#[tauri::command]
+async fn fetch_older(app: AppHandle, state: State<'_, Launcher>, version: String) -> Reply<updater::GivenZip> {
+    let state = state.inner().clone();
+    async_runtime::spawn_blocking(move || {
+        let answer = reply((|| {
+            let _operation = state
+                .operations
+                .try_lock()
+                .map_err(|_| anyhow::anyhow!("Another installation or update is already in progress"))?;
+            updater::fetch_older(&app, &state.base, &version)
+        })());
+        if let Err(error) = &answer {
+            updater::log_line(&state.base, &format!("v{version} was not downloaded: {error}"));
+        }
+        answer
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 /// Installs the zip looked at last, as an update. The launcher starts again; on Linux it goes on, and gets the game's
 /// runtime that is there now.
 #[tauri::command]
@@ -1714,6 +1750,8 @@ fn main() {
             install_update,
             look_at_zip,
             install_zip,
+            older_versions,
+            fetch_older,
             open_logs,
             open_link,
             create_shortcuts,

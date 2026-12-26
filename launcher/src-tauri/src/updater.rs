@@ -1879,6 +1879,81 @@ pub fn look_at_zip(base: &Path, path: &Path) -> Result<GivenZip> {
     Ok(given)
 }
 
+/// The versions the player may go back to, newest first, each with the SHA-256 of its mandy-win64.zip. They are written
+/// here, when this version is made: no host nor address book can have another old file installed in their name. Not before
+/// 2.1.4: the launchers of older ones look for updates where Mandy no longer is, and would not come back.
+pub(crate) const OLDER: &[(&str, &str)] = &[
+    ("2.2.1", "eee33be65a8a3b085af9933c18b0271c1648a992624edc19929419bbd94ffa3c"),
+    ("2.2.0", "a7b8a80d3343e8710ac26f71f8108cf5fa04c019a349bddb4bd1705a973f8148"),
+    ("2.1.4", "5912254b21218326fdcfe7d2ea80612b8a9fa26eff893341200694a0c1b7c8fe"),
+];
+
+/// Those of `older` that a host still has, with that very file.
+fn still_there<'a>(fetch: &dyn Fetch, known: &Known, older: &[(&'a str, &str)], log: Log<'_>) -> Result<Vec<&'a str>> {
+    let sides = Sides::ask(fetch, known);
+    let (mut there, mut silent) = (Vec::new(), None);
+    for (version, sha256) in older {
+        let forge = Word::ask(fetch, Host::Forge, &sides.forge, version);
+        let github = Word::ask(fetch, Host::GitHub, &sides.github, version);
+        log(&format!("v{version}, to go back to: {} {forge}, {} {github}", Host::Forge.name(), Host::GitHub.name()));
+        if [&forge, &github].into_iter().any(|word| matches!(word, Word::Has(has) if has == sha256)) {
+            there.push(*version);
+        } else if let (Word::Silent(forge), Word::Silent(github)) = (&forge, &github) {
+            silent = Some(sides.no_answer(forge, github));
+        }
+    }
+    match silent {
+        Some(error) if there.is_empty() => Err(error),
+        _ => Ok(there),
+    }
+}
+
+/// The versions the player can go back to now.
+pub fn older_versions(base: &Path) -> Result<Vec<&'static str>> {
+    ensure_places(base)?;
+    let log = |line: &str| log_line(base, line);
+    let known = address_book::current(base, &log);
+    let fetch = HttpFetch::new(http_client(Duration::from_secs(20))?, &known);
+    still_there(&fetch, &known, OLDER, &log).map_err(|error| with_places(base, error))
+}
+
+/// Where the zips of [`OLDER`] are kept between their download and their install.
+fn older_folder() -> PathBuf {
+    std::env::temp_dir().join("mandy-previous")
+}
+
+/// The zip of `version` whose SHA-256 is known here: from the forge, and from GitHub when that fails. What they say of it
+/// is not asked, since nothing but that file is kept.
+fn offer_of(sides: &Sides, (version, sha256): (&str, &str)) -> Offer {
+    let sources = Host::BOTH.into_iter().filter(|host| !sides.left(*host)).map(Source::Host).collect();
+    Offer { file: ASSET_NAME, version: version.to_owned(), sha256: sha256.to_owned(), sources, size: None, both: false }
+}
+
+/// Downloads one of the versions of [`OLDER`], for the player who wants it back, and looks at it as at a zip they gave:
+/// nothing is installed before they say so ([`install_zip`]). One downloaded already is not downloaded again.
+pub fn fetch_older(app: &AppHandle, base: &Path, version: &str) -> Result<GivenZip> {
+    let older = *OLDER.iter().find(|(known, _)| *known == version).context("No version to go back to")?;
+    let folder = older_folder();
+    let path = folder.join(format!("mandy-{}.zip", older.0));
+    let there = selfinstall::file_digest(&path).is_ok_and(|(_, sha256)| sha256 == older.1);
+    if !there {
+        ensure_places(base)?;
+        fs::create_dir_all(&folder).map_err(local("Keeping the zip"))?;
+        let log = |line: &str| log_line(base, line);
+        let known = address_book::current(base, &log);
+        let client = http_client(Duration::from_secs(300))?;
+        let offer = offer_of(&Sides::ask(&HttpFetch::new(client.clone(), &known), &known), older);
+        let temp = download_verified_zip(app, &client, &offer, &folder, base)?;
+        temp.persist(&path).map_err(|error| error.error).map_err(local("Keeping the zip"))?;
+    }
+    let mut given = look_at_zip(base, &path)?;
+    // The one looked at is the one known here, whether or not a site could be asked.
+    ensure!(given.sha256 == older.1, "{} has changed meanwhile", path.display());
+    given.origin = Origin::Official;
+    *GIVEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(given.clone());
+    Ok(given)
+}
+
 /// The version of a release: the one Windows shows for its launcher. The game has to be there too.
 fn release_version(release: &ReleaseFiles) -> Result<String> {
     ensure!(release.entries.iter().any(|(rel, _)| rel == Path::new(GAME_RUNTIME)), "it has no {GAME_RUNTIME}");
@@ -1917,6 +1992,11 @@ pub fn install_zip(app: &AppHandle, base: &Path, core_exe: &Path, path: &Path) -
     let (_, sha256) = selfinstall::file_digest(temp.path())?;
     ensure!(sha256 == given.sha256, "{} has changed since it was looked at: give it again", path.display());
     log_line(base, &format!("installing v{} from a zip given by hand ({sha256}, {:?})", given.version, given.origin));
+    // The one downloaded to go back is of no more use: the copy is what is installed.
+    if path.parent() == Some(older_folder().as_path()) {
+        drop(from);
+        let _ = fs::remove_file(path);
+    }
     apply_and_restart(app, base, &install_dir, temp, &given.version)
 }
 
@@ -2659,6 +2739,49 @@ pub(crate) mod tests {
             (&nobody, &known, "9.1.0", EVIL, Origin::Unknown),
         ] {
             assert_eq!(origin_of(hosts, version, &sha256(zip), book, &|_| {}), origin, "{version} {origin:?}");
+        }
+    }
+
+    /// Only the versions a host still has are shown, with the file that is known here.
+    #[test]
+    fn the_versions_to_go_back_to_are_those_a_host_still_has() {
+        let (zip, nobody) = (sha256(ZIP), Known::default());
+        let older = [("9.0.0", zip.as_str()), ("8.0.0", zip.as_str())];
+        let there = |hosts: &Table| still_there(hosts, &nobody, &older, &|_| {});
+        let one = Table::new().publishes(Host::Forge, "9.0.0", ZIP).publishes(Host::GitHub, "9.0.0", ZIP);
+        assert_eq!(there(&one).unwrap(), ["9.0.0"]);
+        assert_eq!(there(&Table::new().without(Host::Forge, "down").publishes(Host::GitHub, "9.0.0", ZIP)).unwrap(), ["9.0.0"]);
+        let other = Table::new().publishes(Host::Forge, "9.0.0", EVIL).publishes(Host::GitHub, "9.0.0", EVIL);
+        assert!(there(&other).unwrap().is_empty());
+        let nobody_answers = Table::new().without(Host::Forge, "down").without(Host::GitHub, "down");
+        assert!(is_unreachable(&there(&nobody_answers).unwrap_err()) || no_answer(&there(&nobody_answers).unwrap_err()).is_some());
+    }
+
+    /// Going back: an older version, and that very file, whatever the hosts have or say.
+    #[test]
+    fn the_version_to_go_back_to_is_an_older_one_and_its_own_file() {
+        let versions = OLDER.iter().map(|(version, _)| *version).chain(["2.1.3"]).collect::<Vec<_>>();
+        assert!(is_newer(versions[0], CURRENT_VERSION), "OLDER is to begin with the version before this one");
+        assert!(versions.windows(2).all(|pair| is_newer(pair[1], pair[0])), "newest first, none before 2.1.4: {versions:?}");
+        assert!(OLDER.iter().all(|(_, sha256)| sha256_of(sha256).as_deref() == Some(*sha256)));
+        let nobody = Known::default();
+        let got = |hosts: &Table| {
+            let offer = offer_of(&Sides::ask(hosts, &nobody), ("9.0.0", &sha256(ZIP)));
+            let temp = download_verified_zip_with(hosts, &offer, None, &|_, _, _, _| {})?;
+            Ok::<_, anyhow::Error>(fs::read(temp.path())?)
+        };
+        for (hosts, there) in [
+            (Table::new().publishes(Host::Forge, "9.0.0", ZIP).publishes(Host::GitHub, "9.0.0", ZIP), true),
+            // One host is down, or has another file: the other one is enough.
+            (Table::new().without(Host::Forge, "down").publishes(Host::GitHub, "9.0.0", ZIP), true),
+            (Table::new().publishes(Host::Forge, "9.0.0", EVIL).publishes(Host::GitHub, "9.0.0", ZIP), true),
+            // Both agree on another file: it is not taken.
+            (Table::new().publishes(Host::Forge, "9.0.0", EVIL).publishes(Host::GitHub, "9.0.0", EVIL), false),
+        ] {
+            match got(&hosts) {
+                Ok(bytes) => assert!(there && bytes == ZIP),
+                Err(error) => assert!(!there, "{error:#}"),
+            }
         }
     }
 

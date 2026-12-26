@@ -112,6 +112,8 @@ const rows: Row[] = [
     command: 'install_zip',
     args: { path: 'a.zip', leonidaExe: 'exe' },
   },
+  { method: 'olderVersions', run: (c) => c.olderVersions(), command: 'older_versions', args: undefined },
+  { method: 'fetchOlder', run: (c) => c.fetchOlder('2.2.0'), command: 'fetch_older', args: { version: '2.2.0' } },
   {
     method: 'checkGameFiles',
     run: (c) => c.checkGameFiles(config),
@@ -327,7 +329,7 @@ describe('commands', () => {
   test('the table covers every command exactly once', () => {
     expect(rows.map((r) => r.command).sort()).toEqual([...COMMAND_NAMES].sort())
     expect(new Set(rows.map((r) => r.method)).size).toBe(rows.length)
-    expect(COMMAND_NAMES).toHaveLength(69)
+    expect(COMMAND_NAMES).toHaveLength(71)
   })
 
   test.each(rows)('$method sends $command with the exact arguments', async (row) => {

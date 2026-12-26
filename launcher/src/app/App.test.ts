@@ -811,6 +811,26 @@ describe('version and update', () => {
     expect(screen.getByRole('button', { name: 'v2.0.0' })).toBeInTheDocument()
   })
 
+  test('the version shows the older ones still online; one is asked about before it goes in', async () => {
+    const installZip = vi.fn(async () => null)
+    await startPlain({ commands: { installZip, olderVersions: async () => ['2.2.1', '2.1.4'] } })
+    const user = userEvent.setup()
+    await user.click(screen.getByRole('button', { name: 'v2.0.0' }))
+    const card = await screen.findByTestId('older-versions')
+    expect(card).toHaveTextContent('Your saves stay.')
+    expect([...card.querySelectorAll('button')].map((button) => button.textContent.trim())).toEqual(['2.2.1', '2.1.4'])
+    await user.keyboard('{Escape}')
+    expect(screen.queryByTestId('older-versions')).not.toBeInTheDocument()
+    await waitFor(() => expect(stores.update.state.kind).toBe('up-to-date'))
+    await user.click(screen.getByRole('button', { name: /v2\.0\.0|Up to date/ }))
+    await user.click(await screen.findByRole('button', { name: '2.1.4' }))
+    expect(screen.queryByTestId('older-versions')).not.toBeInTheDocument()
+    const asked = await screen.findByTestId('given-zip')
+    expect(asked).toHaveTextContent('Mandy 2.1.4')
+    expect(asked).toHaveTextContent('This version is older than yours')
+    expect(installZip).not.toHaveBeenCalled()
+  })
+
   test('a failed manual check raises an error notice', async () => {
     await startPlain({ commands: { checkUpdate: () => Promise.reject(new Error('offline')) } })
     await waitFor(() => expect(stores.update.state.kind).toBe('failed'))
