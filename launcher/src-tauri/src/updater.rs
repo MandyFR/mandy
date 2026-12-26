@@ -1620,16 +1620,26 @@ fn install_folder(core_exe: &Path, launcher: &Path, own: Option<PathBuf>) -> Opt
 
 /// Linux: an update replaces leonida.exe and its files and leaves the launcher as it is (the releases hold none for
 /// Linux), so the launcher's own version no longer says what is installed. This file in the launcher's folder does.
-#[cfg(target_os = "linux")]
 const RUNTIME_VERSION_FILE: &str = "runtime-version.txt";
+
+/// The version of the installed leonida.exe, as far as an update or an install noted it: the file itself does not say.
+pub fn runtime_version(base: &Path) -> Option<String> {
+    let text = fs::read_to_string(base.join(RUNTIME_VERSION_FILE)).ok()?;
+    Some(text.trim().to_owned()).filter(|version| is_version(version))
+}
+
+#[cfg(target_os = "linux")]
+pub fn note_runtime_version(base: &Path, version: &str) -> Result<()> {
+    fs::write(base.join(RUNTIME_VERSION_FILE), version).context("Noting the installed version")
+}
 
 /// `info` against the runtime that is installed, when an update made it newer than this launcher.
 #[cfg(target_os = "linux")]
 pub fn against_installed_runtime(mut info: UpdateInfo, base: &Path) -> UpdateInfo {
-    if let Ok(text) = fs::read_to_string(base.join(RUNTIME_VERSION_FILE))
-        && is_newer(&info.current_version, text.trim())
+    if let Some(version) = runtime_version(base)
+        && is_newer(&info.current_version, &version)
     {
-        info.current_version = text.trim().to_owned();
+        info.current_version = version;
         info.update_available &= is_newer(&info.current_version, &info.latest_version);
     }
     info
@@ -1693,7 +1703,7 @@ fn apply_and_restart(
     {
         let _ = launcher_bytes;
         #[cfg(target_os = "linux")]
-        fs::write(base.join(RUNTIME_VERSION_FILE), version).context("Noting the installed version")?;
+        note_runtime_version(base, version)?;
         let runtime = install_dir.join(if installed_mandy_exe { "mandy.exe" } else { GAME_RUNTIME });
         if let Ok(mut cfg) = Config::load(base)
             && cfg.paths.leonida_exe.as_os_str().is_empty()

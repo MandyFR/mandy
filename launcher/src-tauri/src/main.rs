@@ -110,7 +110,7 @@ fn bootstrap(state: State<'_, Launcher>) -> Bootstrap {
         Ok(config) => (config, None),
         Err(error) => (Config::initial(&state.base), Some(format!("{error:#}"))),
     };
-    let self_install = self_install_status(&config);
+    let self_install = self_install_status(&config, &state.base);
     Bootstrap {
         self_install,
         app_version: updater::CURRENT_VERSION.to_owned(),
@@ -952,7 +952,7 @@ async fn create_shortcuts() -> Reply<Vec<PathBuf>> {
 }
 
 /// The first start's install decision for this exe. A developer's build (debug) is never offered it.
-fn self_install_status(config: &Config) -> selfinstall::Status {
+fn self_install_status(config: &Config, base: &Path) -> selfinstall::Status {
     let skip = || selfinstall::Status {
         state: selfinstall::State::Skip,
         mode: None,
@@ -966,7 +966,7 @@ fn self_install_status(config: &Config) -> selfinstall::Status {
     if cfg!(debug_assertions) {
         return skip();
     }
-    selfinstall::Places::of_this_process(&config.install_dir).map(|places| selfinstall::status(&places)).unwrap_or_else(|_| skip())
+    selfinstall::Places::of_this_process(&config.install_dir, base).map(|places| selfinstall::status(&places)).unwrap_or_else(|_| skip())
 }
 
 /// Where an install in a chosen place goes (`<place>\Mandy`) and the free space on its drive.
@@ -983,7 +983,7 @@ fn self_install_target(state: State<'_, Launcher>, dir: PathBuf) -> Reply<SelfIn
     reply((|| {
         // This runs on the window's thread: the card, which a first start's settings go by, is not asked.
         let installed = Config::saved_in(&state.base).map(|config| config.install_dir).unwrap_or_default();
-        let places = selfinstall::Places::of_this_process(&installed)?;
+        let places = selfinstall::Places::of_this_process(&installed, &state.base)?;
         let mode = selfinstall::status(&places).mode.context("Mandy is already installed")?;
         let dir = selfinstall::resolve_target(&dir, &places, mode, &selfinstall::forbidden_of_this_pc())?;
         Ok(SelfInstallTarget { free_bytes: selfinstall::free_bytes(&dir), dir })
@@ -1013,7 +1013,7 @@ fn run_self_install(app: &AppHandle, state: &Launcher, chosen: &Path) -> Result<
         .try_lock()
         .map_err(|_| anyhow::anyhow!("Another installation is in progress"))?;
     let config = Config::load(&state.base).unwrap_or_else(|_| Config::initial(&state.base));
-    let places = selfinstall::Places::of_this_process(&config.install_dir)?;
+    let places = selfinstall::Places::of_this_process(&config.install_dir, &state.base)?;
     let status = selfinstall::status(&places);
     ensure!(status.state == selfinstall::State::Offer, "Mandy is already installed");
     let mode = status.mode.context("Mandy is already installed")?;
@@ -1040,6 +1040,8 @@ fn run_self_install(app: &AppHandle, state: &Launcher, chosen: &Path) -> Result<
         selfinstall::Mode::Copy if places.package.is_some() => {
             let package = places.package.as_deref().unwrap_or(Path::new(""));
             selfinstall::copy_release(package, &target, &progress)?;
+            #[cfg(target_os = "linux")]
+            updater::note_runtime_version(&state.base, updater::CURRENT_VERSION)?;
             None
         }
         // The zip was unpacked in the install folder itself (a folder called Mandy): installed where it is.

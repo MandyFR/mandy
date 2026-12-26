@@ -132,6 +132,8 @@ pub struct Places {
     pub beside: Option<String>,
     /// The PC's package manager installed the exe ([`is_packaged`]): the folder its package has the release files in.
     pub package: Option<PathBuf>,
+    /// The version of the program in the install folder ([`updater::runtime_version`]), when it was noted.
+    pub installed: Option<String>,
 }
 
 /// Where a Linux package (`scripts/make-release-linux.sh`) has the release files. They are installed from there as from an
@@ -145,7 +147,8 @@ pub fn is_packaged(exe: &Path) -> bool {
 }
 
 impl Places {
-    pub fn of_this_process(configured: &Path) -> Result<Self> {
+    /// `configured`: the install folder of the config; `base`: the launcher's own folder.
+    pub fn of_this_process(configured: &Path, base: &Path) -> Result<Self> {
         let exe = std::env::current_exe().context("Locating the launcher's exe")?;
         let env_dir = |key: &str| std::env::var_os(key).filter(|v| !v.is_empty()).map(PathBuf::from);
         let mut temp_dirs = vec![std::env::temp_dir()];
@@ -165,6 +168,7 @@ impl Places {
         Ok(Self {
             beside,
             package: is_packaged(&exe).then(|| PACKAGE_DIR.into()),
+            installed: updater::runtime_version(base),
             exe,
             system_drive,
             drives: fixed_drives(),
@@ -207,17 +211,13 @@ pub fn status(places: &Places) -> Status {
         // The package manager replaces its own files only: what was installed from them is offered the newer ones here.
         let installed = places.configured.as_deref().filter(|dir| dir.join(GAME_RUNTIME).is_file());
         let Some(dir) = installed else { return status(State::Offer, Some(Mode::Copy)) };
-        let runtime = dir.join(GAME_RUNTIME);
-        if same_file(&newer, &runtime) {
-            return status(State::Installed, None);
-        }
-        let version = file_version(&runtime).unwrap_or_default();
-        // Not over a newer one, which the launcher's own update put there.
-        if file_version(&newer).is_some_and(|package| updater::is_newer(&package, &version)) {
+        // The package's files are this launcher's version. A newer one there is from the launcher's own update: it stays.
+        let own_update = places.installed.as_deref().is_some_and(|there| updater::is_newer(updater::CURRENT_VERSION, there));
+        if own_update || same_file(&newer, &dir.join(GAME_RUNTIME)) {
             return status(State::Installed, None);
         }
         let offer = status(State::Offer, Some(Mode::Copy));
-        return Status { in_place: true, older: Some(version), current_dir: dir.to_owned(), ..offer };
+        return Status { in_place: true, older: places.installed.clone(), current_dir: dir.to_owned(), ..offer };
     }
     // A newer Mandy.exe saved in the folder of an older Mandy: started as it is, it would run the older game for good, as
     // no update is newer than itself.
@@ -772,6 +772,7 @@ mod tests {
             portable: false,
             beside: None,
             package: None,
+            installed: None,
         }
     }
 
@@ -819,18 +820,6 @@ mod tests {
         assert_eq!(status(&there).state, State::Installed);
     }
 
-    /// An exe with a version resource, as far as [`file_numbers`] reads it.
-    #[cfg(not(windows))]
-    fn exe_of(version: [u16; 3], rest: &[u8]) -> Vec<u8> {
-        let mut bytes = b"MZ".to_vec();
-        bytes.extend("VS_VERSION_INFO\0".encode_utf16().flat_map(u16::to_le_bytes));
-        bytes.extend(0xfeef_04bd_u32.to_le_bytes());
-        bytes.extend([0; 4]);
-        bytes.extend([version[1], version[0], 0, version[2]].into_iter().flat_map(u16::to_le_bytes));
-        bytes.extend(rest);
-        bytes
-    }
-
     /// A Linux package: its files are installed as those of an unpacked zip, and offered again once the package manager
     /// brought others; never over a newer one.
     #[cfg(not(windows))]
@@ -843,7 +832,6 @@ mod tests {
         assert_eq!(status(&here).state, State::Skip, "a package of the launcher alone");
 
         unpacked(&package);
-        write(&package.join(GAME_RUNTIME), &exe_of([2, 2, 1], b"one"));
         let first = status(&here);
         assert_eq!((first.state, first.mode, first.in_place), (State::Offer, Some(Mode::Copy), false));
         assert_eq!(first.default_dir, home);
@@ -851,15 +839,16 @@ mod tests {
         here.configured = Some(home.clone());
         assert_eq!(status(&here).state, State::Installed);
 
-        // The next package, and another build of the same version: into the same folder.
-        for (version, rest) in [([2, 2, 2], b"two"), ([2, 2, 1], b"six")] {
-            write(&package.join(GAME_RUNTIME), &exe_of(version, rest));
+        // The next package, another build of the same version, and one installed before versions were noted.
+        write(&package.join(GAME_RUNTIME), b"the next game");
+        for installed in [Some("0.9.0"), Some(updater::CURRENT_VERSION), None] {
+            here.installed = installed.map(str::to_owned);
             let next = status(&here);
             assert_eq!((next.state, next.mode, next.in_place), (State::Offer, Some(Mode::Copy), true));
-            assert_eq!((next.older.as_deref(), &next.current_dir), (Some("2.2.1"), &home));
+            assert_eq!((next.older.as_deref(), &next.current_dir), (installed, &home));
         }
         // The launcher's own update was faster than the package.
-        write(&home.join(GAME_RUNTIME), &exe_of([2, 2, 3], b"new"));
+        here.installed = Some("999.0.0".into());
         assert_eq!(status(&here).state, State::Installed);
     }
 
@@ -1584,6 +1573,7 @@ mod tests {
         write(&bin, b"elf");
         let places = Places {
             package: None,
+            installed: None,
             beside: None,
             exe: bin,
             system_drive: Some(home.clone()),
