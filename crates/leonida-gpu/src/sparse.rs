@@ -24,7 +24,7 @@
 //! mapping not yet on a queue) or mapped. A taken chunk whose users go to none gives its piece
 //! back at once: nothing on a queue maps it. A mapped chunk with no user for [`IDLE_US`] is
 //! unmapped: a structure freed and another built in its place a frame later costs no queue
-//! operation.
+//! operation. (Not one of ray tracing's on AMD cards: [`ray_tracing_stays_mapped`].)
 //!
 //! Acceleration structures (the ray-tracing specification, "Acceleration structure memory
 //! restrictions"): "if a tile is ever mapped into an ASB and a non-ASB simultaneously ... this
@@ -184,13 +184,14 @@ struct Entry {
 
 /// The buffers alive and the work for the next [`send`]: chunks taken (to be mapped), chunks
 /// whose last user went (by that time, oldest first; one used again since is passed over), and
-/// buffers ended with chunks mapped.
+/// buffers ended with chunks mapped, each with the last submission started and the frame when it ended
+/// ([`stays_mapped`]).
 struct Registry {
     buffers: BTreeMap<u64, Entry>,
     next: u64,
     to_map: BTreeSet<(u64, u32)>,
     idle: VecDeque<(u64, u64, u32)>,
-    dead: Vec<u64>,
+    dead: Vec<(u64, u64, u64)>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -489,7 +490,7 @@ impl Drop for Sparse {
                 r.buffers.remove(&self.id).map(|e| e.resource)
             } else {
                 entry.dead = true;
-                r.dead.push(self.id);
+                r.dead.push((self.id, crate::host::started(), crate::frame::current()));
                 PENDING.store(true, Ordering::Release);
                 None
             }
@@ -548,6 +549,53 @@ struct Op {
     heap: Option<(ID3D12Heap, u32)>,
 }
 
+/// The variable of [`ray_tracing_stays_mapped`].
+const RT_STAYS_MAPPED: &str = "LEONIDA_RT_STAYS_MAPPED";
+
+/// The frames an ended ray-tracing buffer keeps its chunks past the submissions started before its end.
+const ENDED_FRAMES: u64 = 4;
+
+/// `LEONIDA_RT_STAYS_MAPPED`, on by default on an AMD card on Windows: no idle chunk of a ray-tracing buffer that lives
+/// (its structures, their positions) is mapped to NULL, and those of one that ended only once the submissions started
+/// before its end have finished, and [`ENDED_FRAMES`] more. The structures, and so the picture, are the same.
+///
+/// Another port saw an RX 9060 XT lose the card (`0x887A0006`) in the rays of 3592426e3e9142d8 in 3 of 4 runs of the same
+/// teleports, and in none with this; players on the RX 6000 to 9000 name the same program, ours too. It held 971 MB for
+/// ray tracing there, 934 without. Not tried on an AMD card here.
+// Adapted: see docs/credits.md.
+fn ray_tracing_stays_mapped() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = stays_mapped_for(std::env::var(RT_STAYS_MAPPED).ok().as_deref(), crate::radeon::on_windows().is_some());
+        if on {
+            tracing::info!(
+                "ray tracing: idle memory of the structures alive stays theirs, that of ended ones waits for their submissions \
+                 and {ENDED_FRAMES} frames ({RT_STAYS_MAPPED}; 0 turns it off)"
+            );
+        }
+        on
+    })
+}
+
+/// [`ray_tracing_stays_mapped`] for the variable's value `asked` and the card's default.
+fn stays_mapped_for(asked: Option<&str>, by_default: bool) -> bool {
+    match asked.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true" | "yes") => true,
+        Some("0" | "off" | "false" | "no") => false,
+        _ => by_default,
+    }
+}
+
+/// Whether the chunks of a buffer of `class` stay mapped while it lives, with [`ray_tracing_stays_mapped`] `on`.
+fn stays_mapped(on: bool, class: Class) -> bool {
+    on && class != Class::Geometry
+}
+
+/// Whether the chunks of a buffer that ended after the submission `ended.0` was started, in the frame `ended.1`, may go.
+fn may_end(ended: (u64, u64), finished: u64, frame: u64) -> bool {
+    finished >= ended.0 && frame >= ended.1.saturating_add(ENDED_FRAMES)
+}
+
 /// The buffers' queue operations, ahead of the lists of the submission being prepared
 /// (`Host::submit`, under the submission lock): every taken chunk mapped; every chunk idle for
 /// [`idle_timeout`], and every mapped chunk of a buffer that ended, mapped to NULL, its piece going
@@ -562,6 +610,8 @@ pub(crate) fn send(host: &crate::host::Host) {
     let oldest = if fast { registry().idle.front().map(|f| f.0) } else { None };
     let idle_us =
         idle_timeout(fast, now, oldest, || crate::cardmem::figures().is_some_and(|f| f.over_budget()));
+    let keeps = ray_tracing_stays_mapped();
+    let (finished, frame) = (crate::host::finished(), crate::frame::current());
     let (mut maps, mut unmaps) = (Vec::new(), Vec::new());
     // Whether a chunk of the pieces' buffers is among those mapped (module comment).
     let mut geometry = false;
@@ -597,6 +647,10 @@ pub(crate) fn send(host: &crate::host::Host) {
             if !e.chunks.get(&c).is_some_and(|k| k.mapped && k.users == 0 && k.idle_at == Some(at)) {
                 continue;
             }
+            // (It goes with its buffer.)
+            if stays_mapped(keeps, e.class) {
+                continue;
+            }
             let Some(k) = e.chunks.remove(&c) else { continue };
             let tiles = (e.chunk / TILE) as u32;
             unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
@@ -607,7 +661,11 @@ pub(crate) fn send(host: &crate::host::Host) {
             UNMAPS[class].fetch_add(1, Ordering::Relaxed);
             HELD[class].fetch_sub(e.chunk, Ordering::Relaxed);
         }
-        for id in std::mem::take(dead) {
+        for (id, after, at_frame) in std::mem::take(dead) {
+            if buffers.get(&id).is_some_and(|e| stays_mapped(keeps, e.class)) && !may_end((after, at_frame), finished, frame) {
+                dead.push((id, after, at_frame));
+                continue;
+            }
             let Some(e) = buffers.remove(&id) else { continue };
             let (tiles, class) = ((e.chunk / TILE) as u32, e.class as usize);
             for (c, k) in e.chunks {
@@ -803,5 +861,28 @@ mod idle_tests {
         assert_eq!(of(true, PRESSURE_IDLE_US, false), IDLE_US);
         assert_eq!(of(true, PRESSURE_IDLE_US, true), PRESSURE_IDLE_US);
         assert_eq!(of(true, IDLE_US, false), IDLE_US);
+    }
+}
+
+#[cfg(test)]
+mod stays_mapped_tests {
+    use super::{Class, ENDED_FRAMES, may_end, stays_mapped, stays_mapped_for};
+
+    #[test]
+    fn ray_tracing_keeps_its_memory_on_amd_cards_unless_told_otherwise() {
+        for unset in [None, Some(""), Some("auto")] {
+            assert_eq!([true, false].map(|radeon| stays_mapped_for(unset, radeon)), [true, false], "{unset:?}");
+        }
+        assert!(!stays_mapped_for(Some(" OFF "), true) && !stays_mapped_for(Some("0"), true) && stays_mapped_for(Some("1"), false));
+        assert_eq!([Class::Positions, Class::Structures, Class::Geometry].map(|c| stays_mapped(true, c)), [true, true, false]);
+        assert!(!stays_mapped(false, Class::Structures));
+    }
+
+    #[test]
+    fn an_ended_buffers_memory_waits_for_its_submissions_and_some_frames() {
+        assert!(!may_end((10, 100), 9, 100 + ENDED_FRAMES), "a submission started before its end runs");
+        assert!(!may_end((10, 100), 10, 99 + ENDED_FRAMES));
+        assert!(may_end((10, 100), 10, 100 + ENDED_FRAMES));
+        assert!(!may_end((0, u64::MAX), 1, 1));
     }
 }

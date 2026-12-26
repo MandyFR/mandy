@@ -438,12 +438,14 @@ pub(super) fn local_lane_masks(hash: u64, on: bool) -> bool {
     on && LOCAL_MASK_PROGRAMS.contains(&hash)
 }
 
-/// `LEONIDA_HELPER_AT_ENTRY`: on an RX 7000 card under Windows, the five pixel programs
+/// `LEONIDA_HELPER_AT_ENTRY`: on an RX 7000 card under Windows, the pixel programs
 /// [`HELPER_AT_ENTRY_PROGRAMS`], whose lanes go on past the kill ([`KILLS_GO_ON`]), ask once at
 /// their entry whether a lane is a helper, not in each round of the loops that take the lanes
 /// apart (`lower.rs` `Lower::helper_reads_own`): the driver hung in them, players of other
 /// ports reported. No lane becomes a helper after the entry in such a program (its kills are
-/// at the export), so the answer is the same. `1` asks it on any card.
+/// at the export), so the answer is the same. `1` asks it on any card. 1af4a50c7fb40c97 is the
+/// twin of b37565055f2f7d3b, the same kills and quad masks: two reports of another port, of
+/// RX 7600 XT cards indoors and in a garage, stopped in its draw.
 // Adapted: see docs/credits.md.
 pub static HELPER_AT_ENTRY: AmdForm = AmdForm::on_rdna3_windows("LEONIDA_HELPER_AT_ENTRY");
 
@@ -453,7 +455,8 @@ pub static HELPER_AT_ENTRY: AmdForm = AmdForm::on_rdna3_windows("LEONIDA_HELPER_
 pub static MESH_PLAIN_RASTER: AmdForm = AmdForm::on_rdna3_windows("LEONIDA_MESH_PLAIN_RASTER");
 
 /// The programs [`HELPER_AT_ENTRY`] is for.
-pub(super) const HELPER_AT_ENTRY_PROGRAMS: [u64; 5] = [
+pub(super) const HELPER_AT_ENTRY_PROGRAMS: [u64; 6] = [
+    0x1af4_a50c_7fb4_0c97,
     0x35df_f737_5942_8365,
     0x43fc_2af1_f709_20f1,
     0x59b1_ba49_4f18_c894,
