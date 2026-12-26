@@ -1082,6 +1082,9 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     if let Some(text) = crate::title_faults::for_the_report() {
         line(text);
     }
+    if let Some(text) = crate::one_bit::for_the_report(context) {
+        line(text);
+    }
     // A breakpoint is a title assertion. One of them fires on a pointer
     // read from the thread's static block (the texture-request job's lists
     // at +0x188 to +0x1C8): the words

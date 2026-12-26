@@ -47,6 +47,7 @@ mod windows;
 // The title's script natives by the shape of their handlers, and the sites the game actions (trainer, Lua mods) hook.
 pub mod game_actions;
 pub mod natives;
+mod one_bit;
 mod pattern;
 
 pub use crash::{
