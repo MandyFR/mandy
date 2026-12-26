@@ -1,10 +1,11 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
 use std::time::Duration;
 
-use super::super::{carriers, tape};
+use super::super::{Here, carriers, tape};
 use super::*;
 use crate::object::{self, Object, RESOURCE, Table};
 
+const LIST: Here = Here { list: 1, phase: 1, row: 1 };
 const ROUNDS: usize = 300;
 const THREADS: usize = 4;
 const EACH: usize = 8;
@@ -71,9 +72,9 @@ fn held_up(go: &'static AtomicBool) -> Arc<Notes> {
         assert!(until(|| go.load(SeqCst)), "the title's thread waited for the calls");
         tape::one::<&'static AtomicBool>()
     }
-    assert_eq!(carriers::count(), 1);
+    assert_eq!(carriers::start(1), 1);
     let notes = Arc::new(Notes::new());
-    notes.begin(1);
+    notes.begin(LIST);
     notes.tape.write(holds_up, go);
     notes
 }
@@ -156,7 +157,7 @@ fn what_a_noted_call_names_is_whole_until_it_is_carried_out_and_ends_once() {
         EARLY.fetch_add(ended_times(number), SeqCst);
         tape::one::<usize>()
     }
-    assert_eq!(carriers::count(), 1);
+    assert_eq!(carriers::start(1), 1);
     let recorded = |thread: usize| {
         let mut dice = (thread as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
         let mut below = move |n: u64| {
@@ -168,7 +169,7 @@ fn what_a_noted_call_names_is_whole_until_it_is_carried_out_and_ends_once() {
         let notes = Arc::new(Notes::new());
         for round in 0..ROUNDS {
             notes.finish_by(false);
-            notes.begin(1);
+            notes.begin(LIST);
             for k in 0..EACH {
                 let number = (round * THREADS + thread) * EACH + k;
                 let from = 1000 + number as u64 * 10;

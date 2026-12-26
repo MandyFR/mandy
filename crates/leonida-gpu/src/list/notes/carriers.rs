@@ -1,45 +1,99 @@
-//! The threads that carry the noted calls out ([`super`]): `LEONIDA_LISTS_NOTED_THREADS`, 1 unless it says more, 6 at most.
+//! The threads that carry the noted calls out ([`super`]): `LEONIDA_LISTS_NOTED_THREADS`, one for each phase that is noted
+//! unless it says otherwise, 6 at most.
 //!
 //! They take lists from one queue in the order they were asked for. The title's thread asks while it still notes a list,
-//! every few draws, so a list is asked for several times, and one carrier alone goes through the lists as the title
-//! records them: a list is asked for at its close, before the next one is begun.
+//! every few draws, so a list is asked for several times. Two lists of one row ([`super::Row`]) are never carried out at
+//! once, and the row's lists stand in the queue as the title recorded them: a list is asked for at its close, before the
+//! next one is begun.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
-use super::{Notes, ends};
+use super::{Notes, Row, ends};
 
 /// Looks at the queue before a carrier sleeps: some 20 microseconds, less than what Windows takes to wake it. The next
 /// draws are often noted by then.
 const LOOKS: u32 = 1000;
 const MOST: usize = 6;
 
+struct Asked {
+    notes: Arc<Notes>,
+    /// The number it was asked for by ([`super::ASKED`]).
+    number: u32,
+    row: Row,
+}
+
 struct Queue {
-    /// The lists, each with the number it was asked for by.
-    lists: VecDeque<(Arc<Notes>, u32)>,
+    lists: VecDeque<Asked>,
+    /// The rows a carrier is at.
+    busy: Vec<Row>,
     asleep: usize,
 }
 
-static QUEUE: Mutex<Queue> = Mutex::new(Queue { lists: VecDeque::new(), asleep: 0 });
-static ASKED_FOR: Condvar = Condvar::new();
-/// The lists in the queue, to be looked at without its lock.
-static LEFT: AtomicUsize = AtomicUsize::new(0);
+impl Queue {
+    /// The first list whose row nobody is at: its row is taken.
+    fn next(&mut self) -> Option<Asked> {
+        let at = self.lists.iter().position(|asked| !self.busy.contains(&asked.row))?;
+        let next = self.lists.remove(at)?;
+        self.busy.push(next.row);
+        Some(next)
+    }
 
-fn queue() -> std::sync::MutexGuard<'static, Queue> {
-    QUEUE.lock().unwrap_or_else(|e| e.into_inner())
+    /// The lists a carrier could take now.
+    fn free(&self) -> usize {
+        self.lists.iter().filter(|asked| !self.busy.contains(&asked.row)).count()
+    }
 }
 
-/// The carriers there are, started when first asked for.
-pub(super) fn count() -> usize {
+/// The queue and those who serve it.
+pub(super) struct Carriers {
+    queue: Mutex<Queue>,
+    asked_for: Condvar,
+    /// [`Queue::free`], to be looked at without the lock.
+    free: AtomicUsize,
+    /// Each list is a row of its own.
+    side_by_side: AtomicBool,
+}
+
+pub(super) static OURS: Carriers = Carriers::new();
+
+/// Starts those of this run, for `phases` noted phases, once: how many there are.
+pub(super) fn start(phases: usize) -> usize {
     static STARTED: OnceLock<usize> = OnceLock::new();
     *STARTED.get_or_init(|| {
-        let wanted = wanted(std::env::var("LEONIDA_LISTS_NOTED_THREADS").ok().as_deref());
+        let wanted = wanted(std::env::var("LEONIDA_LISTS_NOTED_THREADS").ok().as_deref(), phases);
+        OURS.started(wanted, wanted > phases)
+    })
+}
+
+/// Whether this run's lists are carried out side by side, whatever row they are in.
+pub(super) fn side_by_side() -> bool {
+    OURS.side_by_side()
+}
+
+fn wanted(value: Option<&str>, phases: usize) -> usize {
+    value.and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(phases).clamp(1, MOST)
+}
+
+impl Carriers {
+    pub(super) const fn new() -> Self {
+        Carriers {
+            queue: Mutex::new(Queue { lists: VecDeque::new(), busy: Vec::new(), asleep: 0 }),
+            asked_for: Condvar::new(),
+            free: AtomicUsize::new(0),
+            side_by_side: AtomicBool::new(false),
+        }
+    }
+
+    /// Starts `wanted` threads that serve the queue: how many it was.
+    pub(super) fn started(&'static self, wanted: usize, side_by_side: bool) -> usize {
+        self.side_by_side.store(side_by_side, Ordering::Relaxed);
         (0..wanted)
             .take_while(|n| {
                 // (A title thread that records has a megabyte and more of its own.)
                 let thread = std::thread::Builder::new().name(format!("leonida-lists-{n}")).stack_size(8 << 20);
-                match thread.spawn(crate::ending::waited_for(carry)) {
+                match thread.spawn(crate::ending::waited_for(|| self.carry())) {
                     Ok(_) => true,
                     Err(e) => {
                         tracing::warn!(error = %e, "LEONIDA_LISTS_NOTED: a thread that carries the calls out was not started");
@@ -48,70 +102,104 @@ pub(super) fn count() -> usize {
                 }
             })
             .count()
-    })
-}
-
-fn wanted(value: Option<&str>) -> usize {
-    value.and_then(|v| v.trim().parse::<usize>().ok()).map_or(1, |n| n.clamp(1, MOST))
-}
-
-/// Puts a list into the queue, unless it is there or a thread has its turn.
-pub(super) fn ask(notes: &Arc<Notes>) {
-    let mut queue = queue();
-    let Some(asked) = notes.asked_for() else { return };
-    queue.lists.push_back((Arc::clone(notes), asked));
-    LEFT.store(queue.lists.len(), Ordering::SeqCst);
-    let wake = queue.asleep > 0;
-    drop(queue);
-    if wake {
-        ASKED_FOR.notify_one();
     }
-}
 
-fn next() -> (Arc<Notes>, u32) {
-    // (Behind the lists carried out last, and only with nothing asked for: the frame waits for this thread.)
-    if LEFT.load(Ordering::SeqCst) == 0 {
-        ends::look();
+    pub(super) fn side_by_side(&self) -> bool {
+        self.side_by_side.load(Ordering::Relaxed)
     }
-    for _ in 0..LOOKS {
-        if LEFT.load(Ordering::Relaxed) != 0 {
-            let mut queue = queue();
-            if let Some(next) = queue.lists.pop_front() {
-                LEFT.store(queue.lists.len(), Ordering::SeqCst);
+
+    fn queue(&self) -> std::sync::MutexGuard<'_, Queue> {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The queue was changed: how many lists can be taken, and a carrier woken if one sleeps by one of them.
+    fn changed(&self, queue: std::sync::MutexGuard<'_, Queue>) {
+        let free = queue.free();
+        self.free.store(free, Ordering::SeqCst);
+        let wake = free > 0 && queue.asleep > 0;
+        drop(queue);
+        if wake {
+            self.asked_for.notify_one();
+        }
+    }
+
+    /// Puts a list into the queue, unless it is there or a thread has its turn.
+    pub(super) fn ask(&self, notes: &Arc<Notes>) {
+        let mut queue = self.queue();
+        let Some(number) = notes.asked_for() else { return };
+        queue.lists.push_back(Asked { notes: Arc::clone(notes), number, row: notes.row.load(Ordering::Relaxed) });
+        self.changed(queue);
+    }
+
+    fn next(&self) -> Asked {
+        // (Behind the lists carried out last, and only with nothing asked for: the frame waits for this thread.)
+        if self.free.load(Ordering::SeqCst) == 0 {
+            ends::look();
+        }
+        for _ in 0..LOOKS {
+            if self.free.load(Ordering::Relaxed) != 0 {
+                let mut queue = self.queue();
+                if let Some(next) = queue.next() {
+                    self.changed(queue);
+                    return next;
+                }
+            }
+            std::hint::spin_loop();
+        }
+        let mut queue = self.queue();
+        loop {
+            if let Some(next) = queue.next() {
+                self.changed(queue);
                 return next;
             }
+            queue.asleep += 1;
+            queue = self.asked_for.wait(queue).unwrap_or_else(|e| e.into_inner());
+            queue.asleep -= 1;
         }
-        std::hint::spin_loop();
     }
-    let mut queue = queue();
-    loop {
-        if let Some(next) = queue.lists.pop_front() {
-            LEFT.store(queue.lists.len(), Ordering::SeqCst);
-            return next;
-        }
-        queue.asleep += 1;
-        queue = ASKED_FOR.wait(queue).unwrap_or_else(|e| e.into_inner());
-        queue.asleep -= 1;
-    }
-}
 
-fn carry() {
-    crate::host::frame_thread();
-    loop {
-        let (notes, asked) = next();
-        // (Not taken: another thread was at it since, and left nothing.)
-        if notes.take(asked) {
-            notes.carry_out();
+    fn carry(&self) {
+        crate::host::frame_thread();
+        loop {
+            let next = self.next();
+            // (Not taken: another thread was at it since, and left nothing.)
+            if next.notes.take(next.number) {
+                next.notes.carry_out();
+            }
+            let mut queue = self.queue();
+            queue.busy.retain(|&row| row != next.row);
+            self.changed(queue);
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
-    fn there_is_one_carrier_unless_more_are_asked_for() {
-        use super::wanted;
-        assert_eq!([None, Some(""), Some("x"), Some("0"), Some("3"), Some(" 5 "), Some("99")].map(wanted), [1, 1, 1, 1, 3, 5, 6]);
+    fn there_is_a_carrier_for_each_phase_unless_another_number_is_asked_for() {
+        let asked = [None, Some(""), Some("x"), Some("0"), Some("3"), Some(" 5 "), Some("99")];
+        assert_eq!(asked.map(|value| wanted(value, 1)), [1, 1, 1, 1, 3, 5, 6]);
+        assert_eq!(asked.map(|value| wanted(value, 3)), [3, 3, 3, 1, 3, 5, 6]);
+    }
+
+    #[test]
+    fn two_lists_of_a_row_are_not_carried_out_at_once() {
+        let mut queue = Queue { lists: VecDeque::new(), busy: Vec::new(), asleep: 0 };
+        let notes = Arc::new(Notes::new());
+        for (number, row) in [(3, 1), (4, 1), (5, 2), (6, 1), (7, 3), (8, 2)] {
+            queue.lists.push_back(Asked { notes: Arc::clone(&notes), number, row });
+        }
+        let mut next = |done: Option<Row>| {
+            queue.busy.retain(|&row| Some(row) != done);
+            let free = queue.free();
+            let next = queue.next().map(|asked| asked.number);
+            assert_eq!(free == 0, next.is_none());
+            next
+        };
+        assert_eq!([None, None, None, None].map(&mut next), [Some(3), Some(5), Some(7), None]);
+        assert_eq!([Some(3), Some(1), None, Some(2), Some(1), Some(1)].map(&mut next), [None, Some(4), None, Some(8), Some(6), None]);
     }
 
     /// Another thread may ask for a list while the title notes it (an object's end does): the title finds it asked for only
@@ -119,11 +207,10 @@ mod tests {
     #[test]
     fn a_list_is_asked_for_as_it_goes_into_the_queue() {
         use super::super::FREE;
-        use super::*;
         let notes = Arc::new(Notes::new());
         notes.tape.begin();
         std::thread::scope(|scope| {
-            let queue = queue();
+            let queue = OURS.queue();
             let asks = scope.spawn(|| notes.ask());
             std::thread::sleep(std::time::Duration::from_millis(50));
             let turn = notes.turn.load(Ordering::SeqCst);

@@ -815,15 +815,26 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         // write-lock closes count as the submitters' (`crate::submitpath`).
         crate::submitpath::title_submits(presented());
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Queue);
-        crate::list::notes::done_all(lists);
-        #[cfg(feature = "diagnostics")]
-        crate::passes::submitted(
-            this as usize,
-            if this.is_null() { u32::MAX } else { queue(this).kind },
-            lists.iter().flat_map(|&l| crate::list::host_parts(l)),
-        );
+        let here = |lists: &[This]| {
+            #[cfg(feature = "diagnostics")]
+            crate::passes::submitted(
+                this as usize,
+                if this.is_null() { u32::MAX } else { queue(this).kind },
+                lists.iter().flat_map(|&l| crate::list::host_parts(l)),
+            );
+            if !this.is_null() {
+                submit_cut(this, lists);
+            }
+        };
+        // Lists that a thread of the layer's still records: those ahead of
+        // them go to the card first.
+        let first = if this.is_null() { 0 } else { crate::list::notes::ready_first(lists) };
+        if first > 0 {
+            here(&lists[..first]);
+        }
+        crate::list::notes::done_all(&lists[first..]);
+        here(&lists[first..]);
         if !this.is_null() {
-            submit_cut(this, lists);
             return;
         }
         let kept = hold(this, || {
