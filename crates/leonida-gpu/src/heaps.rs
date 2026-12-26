@@ -721,10 +721,12 @@ fn make(device: &ID3D12Device, kind: Kind, ahead: bool) -> Option<ID3D12Heap> {
     };
     let mut heap: Option<ID3D12Heap> = None;
     let _noted = crate::stall::in_driver();
+    let before = on_card(kind as usize).then(|| crate::demoted::before(device)).flatten();
     let began = std::time::Instant::now();
     // SAFETY: plain creation.
     let made = unsafe { device.CreateHeap(&desc, &mut heap) };
     let us = began.elapsed().as_micros() as u64;
+    crate::demoted::made(device, before, size);
     CHURN[kind as usize].made(us);
     if us >= LONG_US {
         long_made(kind, size, us);

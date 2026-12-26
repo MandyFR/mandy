@@ -313,6 +313,7 @@ pub(crate) fn texture(
     let grow = crate::cardmem::may_grow(block());
     // (It may make a heap.)
     let noted = crate::stall::in_driver();
+    let before = crate::demoted::before(&host.device).zip(self::bytes());
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
     let made = unsafe {
@@ -329,6 +330,10 @@ pub(crate) fn texture(
         )
     };
     drop(noted);
+    if let Some((before, [heaps, _])) = before {
+        let grown = self::bytes().map_or(0, |[now, _]| now.saturating_sub(heaps));
+        crate::demoted::made(&host.device, Some(before), grown);
+    }
     crate::stallcost::add(crate::stallcost::Kind::Place, start.elapsed());
     if made.is_err() || texture.is_null() {
         let error = windows::core::Error::from(if made.is_err() { made } else { windows::Win32::Foundation::E_FAIL });
