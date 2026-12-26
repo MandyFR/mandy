@@ -1032,13 +1032,22 @@ fn pick_guard_variant_for(file: &File, guard: bool) -> &File {
 }
 
 /// Whether what `switch` names (one of [`TITLE_FORMS`]) is in the replacements that have it: on unless its variable is
-/// `0`, `off`, `false` or `no`; [`RAW_ATOMICS`], on every host but one whose translations have typed atomics too
+/// `0`, `off`, `false` or `no`, but for [`STEADY_AMBIENT`], off unless asked for; [`RAW_ATOMICS`], on every host but one whose translations have typed atomics too
 /// (`LEONIDA_TABLE_ATOMICS`: an Intel card under Windows).
 fn steady(switch: &str) -> bool {
     if switch == RAW_ATOMICS {
         return !leonida_shader::emit::amd::TABLE_ATOMICS.on();
     }
-    steady_from(std::env::var(switch).ok().as_deref())
+    let value = std::env::var(switch).ok();
+    if switch == STEADY_AMBIENT { steady_if_asked(value.as_deref()) } else { steady_from(value.as_deref()) }
+}
+
+/// The switch of the indirect light's resolve over time. Off by default since 2.2.2: another port's smoothing in the same
+/// program left a dark, stepped trail behind moving cars, and the title's own resolve has none.
+const STEADY_AMBIENT: &str = "LEONIDA_STEADY_AMBIENT";
+
+fn steady_if_asked(value: Option<&str>) -> bool {
+    value.is_some_and(|v| !v.trim().is_empty() && steady_from(Some(v)))
 }
 
 /// [`steady`], and for one of [`ASKED_FORMS`] whether the player's option leaves the folder's own build.
@@ -3250,7 +3259,11 @@ mod tests {
         }
         for off in ["0", " 0 ", "off", "OFF", "false", "No"] {
             assert!(!super::steady_from(Some(off)), "{off:?}");
+            assert!(!super::steady_if_asked(Some(off)), "{off:?}");
         }
+        // The indirect light's is the title's own unless it is asked for.
+        assert!(!super::steady_if_asked(None) && !super::steady_if_asked(Some(" ")) && super::steady_if_asked(Some("1")));
+        assert!(super::TITLE_FORMS.iter().any(|(switch, _)| *switch == super::STEADY_AMBIENT));
     }
 
     /// A program with a build without its switch takes it with that switch off alone, in every folder (the wide heap's and
