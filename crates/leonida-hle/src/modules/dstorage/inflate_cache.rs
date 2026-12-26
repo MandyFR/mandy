@@ -740,7 +740,7 @@ pub(super) mod tests {
             };
             NOTIFIED.set(None);
             LIMIT.set(Some(limit));
-            let result = execute(&request, Some(&Destination::Title)).map(drop);
+            let result = execute(&request, Some(&Destination::Title), None).map(drop);
             LIMIT.set(None);
             assert_eq!(result, expected, "{key:?} limit={limit}");
             assert_eq!(NOTIFIED.take(), Some((request.destination as usize, size)));
@@ -872,7 +872,7 @@ pub(super) mod tests {
         let (mut request, _) = memory_request(&compressed, 8192);
         request.options |= 1 << 1;
         request.intermediate_size = 8192;
-        let packed = super::super::unpacked_source(&request, 1).unwrap();
+        let packed = super::super::unpacked_source(&request, 1, None).unwrap();
         assert_eq!(packed.as_ptr(), at);
         assert_eq!(&*packed, &[0x33; 4096]);
     }
@@ -1339,7 +1339,7 @@ pub(super) mod tests {
         fn serve_with_limit(request: &Request, limit: usize) -> Option<Result<Entry<'_>, HRESULT>> {
             match lookup_with_limit(request, limit) {
                 Lookup::Hit(bytes) => Some(Ok(Entry::Decoded(bytes))),
-                Lookup::Miss(miss) => Some(super::super::unpacked_source(request, 0)
+                Lookup::Miss(miss) => Some(super::super::unpacked_source(request, 0, None)
                     .and_then(|source| miss.serve(request, source))),
                 Lookup::Direct => None,
             }

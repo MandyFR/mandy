@@ -480,6 +480,10 @@ thread_local! {
 /// Exceptions handled (diagnostics).
 #[cfg(windows)]
 static EMULATED: AtomicU64 = AtomicU64::new(0);
+/// The turns of the title's wait for the card among them: an `mwaitx`, and a
+/// `monitorx` before it, each an exception (`LEONIDA_PATCH_WAIT_PAIR`).
+#[cfg(windows)]
+static WAITS: AtomicU64 = AtomicU64::new(0);
 /// Questions to Windows about memory (diagnostics).
 #[cfg(windows)]
 static QUERIES: AtomicU64 = AtomicU64::new(0);
@@ -556,6 +560,22 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     -1
 }
 
+/// Says at each power of two from [`REPORT_FROM`] on how many turns the title's
+/// wait for the card has had, and in how long: a line or two a minute.
+#[cfg(windows)]
+fn say_waits(turns: u64) {
+    static SINCE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let since = SINCE.get_or_init(std::time::Instant::now);
+    if turns >= REPORT_FROM && turns.is_power_of_two() {
+        tracing::info!(
+            turns,
+            seconds = since.elapsed().as_secs(),
+            "console instructions: the title's wait for the card, two exceptions a turn on this processor \
+             (LEONIDA_PATCH_WAIT_PAIR=1 makes them plain instructions)"
+        );
+    }
+}
+
 /// Does `op`'s work on `ctx`, `next` the address after it. False when it
 /// cannot be done (memory that may not be written), `ctx` then unchanged.
 ///
@@ -615,7 +635,10 @@ unsafe fn apply(ctx: &mut CONTEXT, op: Op, next: u64) -> bool {
             *r = u64::from(processor);
         }
         Op::Monitorx => {}
-        Op::Mwaitx => std::hint::spin_loop(),
+        Op::Mwaitx => {
+            say_waits(WAITS.fetch_add(1, Relaxed) + 1);
+            std::hint::spin_loop();
+        }
         Op::Clwb { plain } => {
             let len = next.saturating_sub(ctx.Rip) as usize;
             // SAFETY: the instruction's bytes, which the processor fetched.

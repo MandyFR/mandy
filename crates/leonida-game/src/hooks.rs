@@ -1590,6 +1590,14 @@ pub struct SpatialAudioInit {
     pub engine: usize,
 }
 
+/// The two instructions by which a loop of the title's waits for a line of memory to change, as only the console's
+/// processor has them: where each is.
+#[derive(Debug, Clone, Copy)]
+pub struct WaitPair {
+    pub monitorx: usize,
+    pub mwaitx: usize,
+}
+
 /// The title's fence wait and its default comparison helper.
 #[derive(Debug, Clone, Copy)]
 pub struct FenceWait {
@@ -1967,6 +1975,8 @@ pub struct Hooks {
     /// and the item makes no device call.
     pub post_frame_token: Option<Function>,
     pub fence_wait: Option<FenceWait>,
+    /// The loops of [`FenceWait::wait`], the only code of the title's that waits so.
+    pub wait_pairs: &'static [WaitPair],
     pub global_tables: Option<GlobalTables>,
     pub descriptor_tables: Option<DescriptorTables>,
     pub wcheap: Option<WcHeapWrites>,
@@ -2124,6 +2134,10 @@ const HOOKS: &[Hooks] = &[Hooks {
         },
         default_compare: 0x10_A330,
     }),
+    wait_pairs: &[
+        WaitPair { monitorx: 0x4FB_0BD7, mwaitx: 0x4FB_0C00 },
+        WaitPair { monitorx: 0x4FB_0D21, mwaitx: 0x4FB_0D52 },
+    ],
     constant_alignments: &[0x4D9_F530, 0x4EE_CCD0, 0x3_78DD, 0x4_C11D, 0x248_D6ED, 0x248_D79D],
     pieces: Some(Pieces {
         create: Function {
@@ -3597,6 +3611,10 @@ mod tests {
         assert_eq!(there(p.rva, 6), p.stock().as_ref().map(|je| &je[..]), "the early return");
         for &rva in h.constant_alignments {
             assert_eq!(there(rva + 2, 4), Some(&0x10u32.to_le_bytes()[..]), "title+{rva:#x}: the alignment");
+        }
+        for pair in h.wait_pairs {
+            assert_eq!(there(pair.monitorx, 3), Some(&[0x0F, 0x01, 0xFA][..]), "title+{:#x}", pair.monitorx);
+            assert_eq!(there(pair.mwaitx, 3), Some(&[0x0F, 0x01, 0xFB][..]), "title+{:#x}", pair.mwaitx);
         }
         for (rva, register) in h.capacities.unwrap().alias_page_table_uses {
             let found = there(rva, 7).unwrap();
