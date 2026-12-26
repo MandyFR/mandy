@@ -16,6 +16,7 @@ publish = false
 # Internal crates
 leonida-native-input = { path = "crates/leonida-native-input" }
 leonida-native-menu = { path = "crates/leonida-native-menu" }
+leonida-native-online = { path = "crates/leonida-native-online" }
 leonida-native-pc = { path = "crates/leonida-native-pc" }
 leonida-native-recipes = { path = "crates/leonida-native-recipes" }
 leonida-native-sound = { path = "crates/leonida-native-sound" }
@@ -24,6 +25,7 @@ leonida-native-pe = { path = "crates/leonida-native-pe" }
 leonida-native-loader = { path = "crates/leonida-native-loader" }
 leonida-native-formats = { path = "crates/leonida-native-formats" }
 leonida-native-game = { path = "crates/leonida-native-game" }
+leonida-native-trainer = { path = "crates/leonida-native-trainer" }
 leonida-native-tracy = { path = "crates/leonida-native-tracy" }
 leonida-native-deflate = { path = "crates/leonida-native-deflate" }
 # BCPack, AVX2 with scalar fallback (MIT OR Apache-2.0). Verify cache parity before updating.

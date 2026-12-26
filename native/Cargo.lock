@@ -318,6 +318,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "leonida-native-online"
+version = "0.1.0"
+dependencies = [
+ "leonida-loader",
+ "leonida-pe",
+ "tracing",
+]
+
+[[package]]
 name = "leonida-native-opus"
 version = "0.1.0"
 dependencies = [
@@ -402,6 +411,19 @@ version = "0.1.0"
 dependencies = [
  "tracy-client",
  "tracy-client-sys",
+ "windows-sys",
+]
+
+[[package]]
+name = "leonida-native-trainer"
+version = "0.1.0"
+dependencies = [
+ "leonida-core",
+ "leonida-loader",
+ "leonida-menu",
+ "leonida-native-online",
+ "leonida-pe",
+ "tracing",
  "windows-sys",
 ]
 
