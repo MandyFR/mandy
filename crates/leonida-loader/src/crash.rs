@@ -64,12 +64,20 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
     }
 }
 
+/// Prints `text`, or does not: `eprint!` panics where the write fails, and one fails for good once nobody reads it (the
+/// launcher is gone) or the disk is full. A panic in an exception handler ends the process with the first failure unsaid.
+/// Adapted from a GPL-3.0-or-later port (docs/credits.md).
+fn say(text: &str) {
+    use std::io::Write;
+    let _ = std::io::stderr().write_all(text.as_bytes());
+}
+
 /// Appends a failure that is not an exception (the host GPU's) to the crash
 /// log, with the title's last debug output, and prints it.
 pub fn log_crash(text: &str) {
     let text = format!("{text}
 {}", title_output());
-    eprint!("{text}");
+    say(&text);
     append_to_log(&text);
 }
 
@@ -234,7 +242,7 @@ mod no_stack {
             text.push_str(&format!("  #{i:<2} {}\n", locate(pc as usize)));
         }
         text.push_str(&title_output());
-        eprint!("{text}");
+        say(&text);
         append_to_log(&text);
     }
 }
@@ -753,11 +761,11 @@ unsafe fn handle(info: *mut EXCEPTION_POINTERS) -> i32 {
             // SAFETY: as above.
             FirstChance::Report => unsafe { report("first-chance exception", info, false) },
             FirstChance::Quiet => {}
-            FirstChance::Summary(seen) => eprintln!(
-                "leonida: first-chance exception {:#010x} at {} seen {seen} times; only the first {REPORTS_PER_SITE} were reported in full",
+            FirstChance::Summary(seen) => say(&format!(
+                "leonida: first-chance exception {:#010x} at {} seen {seen} times; only the first {REPORTS_PER_SITE} were reported in full\n",
                 code as u32,
                 locate(at)
-            ),
+            )),
         }
         // SAFETY: as above.
         if unsafe { writes_zero(&*(*info).ExceptionRecord) } && stacks_at_kill() {
@@ -989,7 +997,7 @@ fn access_violation_detail(
 unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     if info.is_null() {
         let text = format!("leonida: {what}: null exception pointers\n");
-        eprint!("{text}");
+        say(&text);
         if to_file {
             append_to_log(&text);
         }
@@ -999,7 +1007,7 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     let pointers = unsafe { &*info };
     if pointers.ExceptionRecord.is_null() || pointers.ContextRecord.is_null() {
         let text = format!("leonida: {what}: exception record or context is null\n");
-        eprint!("{text}");
+        say(&text);
         if to_file {
             append_to_log(&text);
         }
@@ -1039,7 +1047,7 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     // lines before it), and kept for the file.
     let mut text = String::new();
     let mut line = |l: String| {
-        eprintln!("{l}");
+        say(&format!("{l}\n"));
         text.push_str(&l);
         text.push('\n');
     };
@@ -1150,7 +1158,7 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     }
     if to_file {
         let said = title_output();
-        eprint!("{said}");
+        say(&said);
         text.push_str(&said);
         append_to_log(&text);
     }
@@ -1829,6 +1837,32 @@ mod heap_report {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// In a process of its own whose stderr nobody reads any more: `eprint!` panics there, [`say`] does not.
+    #[test]
+    fn a_report_nobody_reads_does_not_end_the_process() {
+        use std::io::Read;
+        use std::process::{Command, Stdio};
+        const INNER: &str = "LEONIDA_TEST_NOBODY_READS";
+        if std::env::var_os(INNER).is_some() {
+            // (Until the reader is gone.)
+            let _ = std::io::stdin().read_to_end(&mut Vec::new());
+            assert!(std::panic::catch_unwind(|| eprint!("x")).is_err());
+            say("x");
+            return;
+        }
+        let mut run = Command::new(std::env::current_exe().unwrap())
+            .args(["crash::tests::a_report_nobody_reads_does_not_end_the_process", "--exact", "--nocapture"])
+            .env(INNER, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        drop(run.stderr.take());
+        drop(run.stdin.take());
+        assert!(run.wait().unwrap().success());
+    }
 
     #[repr(C, align(8))]
     struct ThrowStorage([u8; 128]);

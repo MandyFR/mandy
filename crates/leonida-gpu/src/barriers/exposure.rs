@@ -1,12 +1,14 @@
-//! The waits ahead of the exposure's programs (`LEONIDA_EXPOSURE_WAIT`), on Intel cards under Windows.
+//! The waits ahead of the exposure's programs (`LEONIDA_EXPOSURE_WAIT`): one on every card, two on some Intel ones.
 //!
 //! The title clears the two buffers of its exposure histograms with one dispatch and adds into them with the next, with
-//! no barrier between the two. A console, and NVIDIA's and AMD's cards, run them one behind the other all the same. On an
-//! Intel Arc card they may run side by side: the exposure runs away and everything but the interface turns white, mostly
-//! from a cut of the camera on (429 of 969 pictures of a B580 were white, none of 768 with the wait). And the barrier the
-//! title does give, ahead of these dispatches, names no access that waits for what was just stored: a B580 stopped there.
+//! no barrier between the two. A console runs them one behind the other all the same, and so do NVIDIA's and AMD's cards as
+//! far as is known; Direct3D 12 promises it on none. On an Intel Arc card they may run side by side: the exposure runs away
+//! and everything but the interface turns white, mostly from a cut of the camera on (429 of 969 pictures of a B580 were
+//! white, none of 768 with the wait). So the wait the title leaves out stands there on every card. And the barrier the title
+//! does give, ahead of these dispatches, names no access that waits for what was just stored: a B580 stopped there, and a
+//! wait for everything earlier stands there on that card and its like.
 //!
-//! A wait orders work and changes no result: about two a frame, on these cards alone.
+//! A wait orders work and changes no result: one a frame, of compute work behind compute work; about two on those cards.
 // Adapted: see docs/credits.md.
 
 use super::{
@@ -44,11 +46,11 @@ const BEHIND_STORES: Global = Global {
     access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
 };
 
-/// The barriers ahead of `step`, with the switch saying `asked` and on the Intel card `card`: an Arc of the A series ran
-/// without the first, which has the card do nothing else for a moment.
+/// The barriers ahead of `step`, with the switch saying `asked` and on the Intel card `card` (none: another's): an Arc of
+/// the A series ran without the first, which has the card do nothing else for a moment.
 fn waits(asked: Option<bool>, card: Option<Card>, step: Step) -> impl Iterator<Item = Global> {
     let all = asked.unwrap_or(card.is_some_and(Card::careful));
-    let stores = step == Step::Sums && asked.unwrap_or(card.is_some());
+    let stores = step == Step::Sums && asked.unwrap_or(true);
     all.then_some(BEHIND_ALL).into_iter().chain(stores.then_some(BEHIND_STORES))
 }
 
@@ -89,18 +91,20 @@ mod tests {
     }
 
     #[test]
-    fn the_waits_are_an_intel_cards_and_the_switchs() {
+    fn every_card_waits_ahead_of_the_sums_and_some_intel_cards_for_more() {
         let of = |asked, vendor, device, step| waits(asked, crate::arc::of_ids(vendor, device), step).collect::<Vec<_>>();
         let both = [BEHIND_ALL, BEHIND_STORES];
         assert_eq!(of(None, 0x8086, 0xE20B, Step::Sums), both, "B580");
         assert_eq!(of(None, 0x8086, 0xE20B, Step::Meters), [BEHIND_ALL]);
         assert_eq!(of(None, 0x8086, 0x56A1, Step::Sums), [BEHIND_STORES], "A750");
         assert_eq!(of(None, 0x8086, 0x56A1, Step::Meters), []);
+        for (vendor, device) in [(0x10DE, 0x2820), (0x1002, 0x7550), (0, 0)] {
+            assert_eq!(of(None, vendor, device, Step::Sums), [BEHIND_STORES], "{vendor:#06x}");
+            assert_eq!(of(None, vendor, device, Step::Meters), [], "{vendor:#06x}: the title's barrier alone");
+        }
         for step in [Step::Sums, Step::Meters] {
-            for (vendor, device) in [(0x10DE, 0x2820), (0x1002, 0x7550), (0, 0)] {
-                assert_eq!(of(None, vendor, device, step), [], "{vendor:#06x}: the title's barriers alone");
-            }
             assert_eq!(of(Some(false), 0x8086, 0xE20B, step), []);
+            assert_eq!(of(Some(false), 0x10DE, 0x2820, step), []);
         }
         assert_eq!(of(Some(true), 0x10DE, 0x2820, Step::Sums), both);
     }

@@ -463,7 +463,7 @@ fn bound_to() -> Option<usize> {
 pub fn effective_frame_threads() -> usize {
     bound_to()
         .map(|m| m.count_ones() as usize)
-        .unwrap_or_else(|| std::thread::available_parallelism().map_or(8, |n| n.get()))
+        .unwrap_or_else(|| leonida_core::processors().map_or(8, |n| n.get()))
 }
 
 /// Whether the title's threads, the ones that make its sound and the layer's all share few processors of one kind: 16
@@ -473,7 +473,7 @@ pub fn effective_frame_threads() -> usize {
 pub fn few_like_cores() -> bool {
     static FEW: OnceLock<bool> = OnceLock::new();
     *FEW.get_or_init(|| {
-        let logical = std::thread::available_parallelism().map_or(0, |n| n.get());
+        let logical = leonida_core::processors().map_or(0, |n| n.get());
         classed_cores().is_ok_and(|cores| few_alike(logical, &cores))
     })
 }
