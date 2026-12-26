@@ -210,7 +210,11 @@ pub(crate) fn alias_pool() -> bool {
 /// `LEONIDA_RESIDENCY_PRIORITY` on).
 ///
 /// Windows has classes of priority, and counts a value between two of them as the lower
-/// one: `Elevated` is `NORMAL` to it, the cold textures' class. In the port this comes from,
+/// one: `Elevated` is `NORMAL` to it, the cold textures' class. Seen here too, outside the
+/// game (RTX 4070 Laptop 8 GB, driver 621.40): a card filled with heaps of 128 MB of the class
+/// `HIGH` moved a heap of 176 MB that was read all the while to the PC's memory at
+/// `0x9000_0000` as at `NORMAL`, counted it in that class, and read it in 15.2 ms for 1.9
+/// before; at `HIGH` it stayed. In the port this comes from,
 /// a card near its budget that had to take a new heap of 128 MB of the class `HIGH` moved
 /// this heap to the PC's memory to make room, and it stayed there: on an RTX 5070 of 12 GB at
 /// 1440p without an upscaler in 6 of 11 flights of its benchmark, for 2.9 ms a frame at the
