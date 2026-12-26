@@ -12,6 +12,8 @@
 #
 # The launcher must be built on the oldest system it is for: it needs that system's glibc or a newer one.
 set -euo pipefail
+# Whatever the one who makes them has set: every user reads what a package installs.
+umask 022
 
 die() { echo "make-release-linux: $*" >&2; exit 1; }
 here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd); launcher_dir=$(dirname "$here"); repo=$(dirname "$launcher_dir")
@@ -52,12 +54,22 @@ root=$work/root; mkdir -p "$root/usr/bin" "$root/usr/share/applications" "$root/
 install -m755 "${in[launcher]}" "$root/usr/bin/Mandy"
 cp -r "$files" "$root/usr/share/mandy"
 install -m644 "$repo/LICENSE" "$root/usr/share/licenses/mandy/LICENSE"
-install -m644 "$here/linux/Mandy.desktop" "$root/usr/share/applications/"
+install -m644 "$here/linux/app.mandy.launcher.desktop" "$root/usr/share/applications/"
 install -m644 "$here/linux/app.mandy.launcher.metainfo.xml" "$root/usr/share/metainfo/"
 for icon in 32x32:32x32 128x128:128x128 icon:256x256; do
   install -Dm644 "$launcher_dir/src-tauri/icons/${icon%%:*}.png" "$root/usr/share/icons/hicolor/${icon##*:}/apps/app.mandy.launcher.png"
 done
-rm -f "${in[out]}"/{mandy*.deb,mandy*.rpm,mandy*.pkg.tar.zst,mandy-linux64.tar.gz}
+# What is made again here goes first. A package only another system can make stays when it is of this version (pacman's from
+# Arch, then the rpm on Fedora, in the same folder).
+rm -f "${in[out]}"/{mandy_*.deb,mandy-linux64.tar.gz}
+for old in "${in[out]}"/{mandy-*.rpm,mandy-*.pkg.tar.zst}; do
+  case ${old##*/} in
+    "mandy-$version-1.x86_64.rpm") tool=rpmbuild ;;
+    "mandy-$version-1-x86_64.pkg.tar.zst") tool=makepkg ;;
+    *) tool= ;;
+  esac
+  if [ -z "$tool" ] || command -v "$tool" > /dev/null; then rm -f "$old"; fi
+done
 packed() { tar --owner=0 --group=0 --numeric-owner --sort=name "$@"; }
 
 glibc=$(objdump -T "${in[launcher]}" | grep -oE 'GLIBC_[0-9.]+' | sort -uV | tail -1)
@@ -100,5 +112,6 @@ packed -C "$work" -czf "${in[out]}/mandy-linux64.tar.gz" mandy-linux64
 cd "${in[out]}"
 # Of the Windows files, when make-release.ps1 made them here: one list for the whole release.
 others=$(grep -E '  mandy-win64\.zip$' SHA256SUMS.txt 2> /dev/null || true)
+[ -n "$others" ] || echo "no line of mandy-win64.zip in ${in[out]}/SHA256SUMS.txt: Windows' launcher needs it, so add it before the release (or give make-release.ps1's folder as --out)" >&2
 { [ -z "$others" ] || echo "$others"; sha256sum mandy-linux64.tar.gz mandy[-_][0-9]*; } > SHA256SUMS.new
 mv SHA256SUMS.new SHA256SUMS.txt; ls -l; cat SHA256SUMS.txt

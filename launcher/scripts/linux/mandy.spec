@@ -23,6 +23,6 @@ cp -r %{mandy_root}/. %{buildroot}/
 %license /usr/share/licenses/mandy
 /usr/bin/Mandy
 /usr/share/mandy
-/usr/share/applications/Mandy.desktop
+/usr/share/applications/app.mandy.launcher.desktop
 /usr/share/icons/hicolor/*/apps/app.mandy.launcher.png
 /usr/share/metainfo/app.mandy.launcher.metainfo.xml
