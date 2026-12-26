@@ -196,6 +196,8 @@ fn drivers_wanted(
         })
         // (In a wreck there is nobody but who was in it when it blew up.)
         .map(|c| if !c.has && wrecks.contains(&c.net_id) { DrivenCar { away: f32::INFINITY, ..c } } else { c })
+        // (Nor is anybody made for one of a model that seats nobody: `leonida_seats.rs`.)
+        .map(|c| if !c.has && seats_nobody(read_entity_model_hash64(c.veh), hook_monotonic_ms()) { DrivenCar { away: f32::INFINITY, ..c } } else { c })
         .collect();
     let go = cars.iter().filter(|c| c.away.is_finite()).count();
     let part = BROUGHT.lock().unwrap_or_else(|e| e.into_inner()).part;
@@ -361,6 +363,7 @@ fn sits_down(base: u64, rvas: &RvaTable, ped: u64, one: &RiderWanted) -> Result<
         call_damage_proof(base, rvas, ped, true);
     }
     if one.seat == 0 {
+        note_seat_taken(read_entity_model_hash64(one.veh));
         drivers_here().push((one.net_id, one.veh, ped));
     } else {
         passengers().push((one.net_id, one.veh, one.seat, ped));
@@ -578,7 +581,12 @@ fn refused(one: &RiderWanted, ped: u64, why: Refused, tick: u64) -> Option<u64> 
         | Refused::TheTitle => {
             let (_, gone) = with_ws_seating(|q| q.failed(one.key(), tick))?;
             // Somebody else is asked soon, even if the host said who it is.
-            gone.inspect(|_| somebody_else_for(one.who(), tick))
+            gone.inspect(|_| {
+                somebody_else_for(one.who(), tick);
+                if one.seat == 0 && why == Refused::TheTitle {
+                    note_no_seat(read_entity_model_hash64(one.veh), hook_monotonic_ms());
+                }
+            })
         }
     }
 }
@@ -942,6 +950,7 @@ mod leonida_drivers_tests {
         leonida_forget_faces();
         leonida_walkers_tests::begins_anew();
         leonida_walkers_tests::CLOCK.set(None);
+        SEATS_NOBODY.lock().unwrap_or_else(|e| e.into_inner()).clear();
         take_passengers();
         drivers_here().clear();
         COOP_WS_DRIVER_HP.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -1000,6 +1009,32 @@ mod leonida_drivers_tests {
         assert!(s.sits(car, 0).is_some(), "after five seconds");
         assert_eq!(refusals_since(), "6 by the seat itself");
         assert_eq!(refusals_since(), "");
+    }
+
+    /// Of a model the title seats nobody in three are tried, and then no more: the car is seen at once, and takes no places. Once
+    /// somebody sat in one, they are all asked for as ever.
+    #[test]
+    fn a_model_that_seats_nobody_is_let_be() {
+        let made = || {
+            let mut s = Street::new();
+            s.t.seats_people(u32::MAX);
+            s.car(40.0);
+            s.updates(1_200);
+            s.asked.len()
+        };
+        assert_eq!(made(), 3);
+        SAY_NO.with_borrow_mut(|no| no.push("LEONIDA_ONLINE_NO_SEAT"));
+        let before = made();
+        SAY_NO.with_borrow_mut(Vec::clear);
+        assert!(before >= 7, "before: {before}, for ever");
+        (0..3).for_each(|_| note_no_seat(7, 1_000));
+        assert_eq!([seats_nobody(7, 1_000), seats_nobody(7, 61_001), seats_nobody(8, 1_000)], [true, false, false]);
+        note_no_seat(7, 61_001);
+        assert!(seats_nobody(7, 62_000), "one more, and they are let be again");
+        note_seat_taken(7);
+        note_no_seat(7, 63_000);
+        assert!(!seats_nobody(7, 63_000));
+        forget_all();
     }
 
     /// The title says nothing when it does not seat somebody: by what is missing after it was asked it is known why.

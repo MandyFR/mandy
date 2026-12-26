@@ -502,7 +502,9 @@ second after it changed at the latest, passengers too, who are there within 120 
 one of the people around, and not the same for every car. A model this game does not have at hand is asked for and held until
 who has it is there (`leonida_model_pins.rs`); after 120 updates it is somebody of the people around all the same. An animal is none of them: the title has no seat for one, and says
 nothing when it is asked. A driver the title refuses is asked for again, another one after four tries whoever the host says it
-is, and one who fell out of the seat is put back unless a player stands at the car. Nobody is made for a wreck, nor for a car
+is, and one who fell out of the seat is put back unless a player stands at the car. Of a few models the
+title never seats anybody: after three no more are made for those for a minute, and they are seen at once (`LEONIDA_ONLINE_NO_SEAT=0`:
+one after the other, as before). Nobody is made for a wreck, nor for a car
 that has not all its parts yet, of which the title would read one that is not there. A car that was just made, more than 12 m
 from the player and a second and a half before the two meet, is not seen before its driver is in it, for two and a half seconds
 at the most. Every ten seconds the guest's log says how many of the
