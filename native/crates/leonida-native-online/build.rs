@@ -86,8 +86,9 @@ fn write(path: &Path, text: &str) {
     std::fs::write(path, text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
 }
 
+/// (Its tests run where it is at home and name more of that program: `any()` is never so.)
 fn copy(from: &Path, to: &Path) {
-    write(to, &read(from));
+    write(to, &read(from).replace("#[cfg(test)]", "#[cfg(any())]"));
 }
 
 /// The module `file` with the parts in the folder of its name, which are found beside it once it is `mod.rs`.

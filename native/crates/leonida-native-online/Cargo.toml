@@ -8,7 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [lib]
-# (Its source's own tests run where it is at home, in `crates/leonida-hle` and `apps/leonida`: they are of that engine as well. Ours are in `tests/`.)
+# (The tests of what is taken from the usual engine run there; ours are in `tests/`.)
 test = false
 doctest = false
 
