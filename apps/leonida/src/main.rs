@@ -34,6 +34,7 @@ mod job_look;
 mod jobpool;
 mod join_wake;
 mod known_build;
+mod late_mark;
 mod late_unsubscribe;
 #[cfg(test)]
 mod launcher_contract;

@@ -1784,6 +1784,20 @@ impl ListSearch {
     }
 }
 
+/// How the title makes an entry of the pool a clearing of the world walks (`apps/leonida` `late_mark.rs`): it marks the
+/// place as taken before the entry is made.
+#[derive(Debug, Clone, Copy)]
+pub struct LateMark {
+    /// The function, whole.
+    pub whole: Function,
+    /// The mark: two loads from the pool and the `or` into the place's word. (Not a function: what a patch takes out.)
+    pub mark: Function,
+    /// The last step: `(at, number)`, a store.
+    pub last: CallSite,
+    /// The offset in the image of the pool's address.
+    pub pool: usize,
+}
+
 /// The title's sets of state records, whose sizes are 16-bit
 /// (`apps/leonida` `record_sets.rs`).
 #[derive(Debug, Clone, Copy)]
@@ -2051,6 +2065,7 @@ pub struct Hooks {
     pub unsubscribes: Option<[Unsubscribe; 2]>,
     pub slot_pools: Option<[SlotPool; 2]>,
     pub list_search: Option<ListSearch>,
+    pub late_mark: Option<LateMark>,
     pub record_sets: Option<RecordSets>,
     pub water_order: Option<WaterOrder>,
     pub occlusion: Option<Occlusion>,
@@ -2596,6 +2611,12 @@ const HOOKS: &[Hooks] = &[Hooks {
         next: 0x50E_B9D3,
         look: 0x50E_B80F,
         leave: 0x50E_B910,
+    }),
+    late_mark: Some(LateMark {
+        whole: Function { rva: 0xE5_0F40, entry: Code::new(272, 0x55f6_aaf3_37e2_fb0c), rip_relative: &[] },
+        mark: Function { rva: 0xE5_0F92, entry: Code::new(11, 0xecac_06d4_b997_eadf), rip_relative: &[] },
+        last: CallSite { rva: 0xE5_1040, target: 0x4EA_3F00 },
+        pool: 0xA04_EC10,
     }),
     record_sets: Some(RecordSets {
         // push r14, rsi, rdi, rbx; sub rsp, 28h.
@@ -3672,7 +3693,7 @@ mod tests {
         for &(rva, code) in &all {
             assert!(there(rva, code.length()).is_some_and(|found| code.is(found)), "title+{rva:#x}");
         }
-        assert_eq!(all.len(), 267);
+        assert_eq!(all.len(), 270);
         let p = h.audio_mix_unlock.unwrap();
         assert_eq!(there(p.rva, 6), p.stock().as_ref().map(|je| &je[..]), "the early return");
         for &rva in h.constant_alignments {
