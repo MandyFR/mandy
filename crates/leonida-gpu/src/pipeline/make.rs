@@ -282,9 +282,9 @@ impl Pending {
             let (began, work) = (Instant::now(), Began::now());
             let _running = super::compiler_guard::making();
             let made = super::library::making_title(&self.key, || match &self.base {
-                None => HostPipeline::new(shaders, self.graphics.as_deref(), false),
+                None => HostPipeline::new(shaders, super::plain_raster::state(shaders, self.graphics.as_deref()).as_deref(), false),
                 Some(base) => {
-                    let made = HostPipeline::new(shaders, base.graphics.as_deref(), true);
+                    let made = HostPipeline::new(shaders, super::plain_raster::state(shaders, base.graphics.as_deref()).as_deref(), true);
                     if let Some(p) = &made {
                         tracing::debug!(shaders = ?self.shaders, pixel_stage_added = p.quad_stage, "quad mask variant: made");
                         #[cfg(feature = "diagnostics")]

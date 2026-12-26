@@ -1247,6 +1247,9 @@ mod make;
 mod no_dxil;
 /// Leonida (this base): what the first start and the precompile ask of this base beside Mandy's book.
 pub mod precompile;
+// amd-only: begin
+mod plain_raster;
+// amd-only: end
 mod refused;
 pub(crate) mod samplers;
 /// Leonida (this base): Mandy's tags. Not reached here: the run's notes (`note_drawn`, `note_compiled`,

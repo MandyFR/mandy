@@ -445,6 +445,11 @@ pub(super) fn local_lane_masks(hash: u64, on: bool) -> bool {
 // Adapted: see docs/credits.md.
 pub static HELPER_AT_ENTRY: AmdForm = AmdForm::on_rdna3_windows("LEONIDA_HELPER_AT_ENTRY");
 
+/// `LEONIDA_MESH_PLAIN_RASTER`: on an RX 7000 card under Windows, the mesh pipelines are drawn without conservative
+/// rasterization, with which AMD's driver hung there. No form of a program: the pipelines' (`leonida_gpu`, `pipeline/plain_raster.rs`).
+// Adapted: see docs/credits.md.
+pub static MESH_PLAIN_RASTER: AmdForm = AmdForm::on_rdna3_windows("LEONIDA_MESH_PLAIN_RASTER");
+
 /// The programs [`HELPER_AT_ENTRY`] is for.
 pub(super) const HELPER_AT_ENTRY_PROGRAMS: [u64; 5] = [
     0x35df_f737_5942_8365,

@@ -764,7 +764,7 @@ pub fn names(dir: &Path, which: &[usize], threads: usize) -> Vec<Option<String>>
                         .map(|i| {
                             // Leonida (this base): with the quad mask variant's flag ([`parse`]).
                             let name = parse(&entries[i], &mut read)
-                                .and_then(|(shaders, g, quad)| HostPipeline::name_of(&shaders, g.as_deref(), quad));
+                                .and_then(|(shaders, g, quad)| HostPipeline::name_of(&shaders, super::plain_raster::state(&shaders, g.as_deref()).as_deref(), quad));
                             (i, name)
                         })
                         .collect::<Vec<_>>()
@@ -943,7 +943,7 @@ fn go_through(
                     // as soon as it is made (`is_some`): nothing is held for the game.
                     let mut make = || {
                         parse(entry, &mut read)
-                            .and_then(|(shaders, g, quad)| HostPipeline::new(&shaders, g.as_deref(), quad))
+                            .and_then(|(shaders, g, quad)| HostPipeline::new(&shaders, super::plain_raster::state(&shaders, g.as_deref()).as_deref(), quad))
                             .is_some()
                     };
                     let told = match how {
@@ -1016,7 +1016,7 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
         // Leonida (this base): with the quad mask variant's flag ([`parse`]).
         let parsed = parse(entry, &mut read);
         let given_up = parsed.as_ref().is_some_and(|(shaders, ..)| gives_up(&key_said(entry), shaders));
-        let made = parsed.and_then(|(shaders, g, quad)| HostPipeline::new(&shaders, g.as_deref(), quad)).is_some();
+        let made = parsed.and_then(|(shaders, g, quad)| HostPipeline::new(&shaders, super::plain_raster::state(&shaders, g.as_deref()).as_deref(), quad)).is_some();
         let came = if made { 1 + u8::from(super::refused::take_own() || given_up) } else { 0 };
         each(*n, Some((began.elapsed().as_secs_f64() * 1e3, came)));
     }
