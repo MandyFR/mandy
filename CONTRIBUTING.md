@@ -36,7 +36,7 @@ forge. Anyone can register there, fork it and open a pull request. The repositor
 ([MandyFR/mandy](https://github.com/MandyFR/mandy)) and git.gtahub.st are copies: what is merged there is wiped by
 the next copy, so pull requests are not taken there.
 
-**Pull requests target `main`.** Mandy 2 is on it; the `beta` branch is gone.
+**Pull requests target `main`.** Mandy 2 is on it; the `beta` branch is not used any more.
 
 Search the open [issues](https://git.getmandy.ch/Mandy/Mandy/issues) and
 [pull requests](https://git.getmandy.ch/Mandy/Mandy/pulls) first. For something large, open an issue that says you
