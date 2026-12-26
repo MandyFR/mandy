@@ -1777,6 +1777,8 @@ fn ran_in_order(sent: impl Iterator<Item = u64>, finished: u64) -> Vec<usize> {
 /// title lays over its picture, each with the format it is read in.
 struct Pictures {
     kept: ID3D12Resource,
+    /// `kept` is a texture no shader writes ([`Presenting::pictures_for`]).
+    kept_plain: bool,
     generated: Vec<ID3D12Resource>,
     over: Vec<(ID3D12Resource, DXGI_FORMAT)>,
     made_for: (u32, u32, i32),
@@ -2163,7 +2165,7 @@ impl Presenting {
     ) -> bool {
         // SAFETY: our fence.
         let finished = unsafe { self.fence.GetCompletedValue() };
-        self.retiring.retain(|(value, _)| *value > finished);
+        let_go(&mut self.retiring, finished);
         // (Behind the fence's reading: the list taken below has landed.)
         self.land();
         run_on(host, &mut self.lists, &mut self.sent, finished, Some(name), record, |list, value| {
@@ -2183,7 +2185,7 @@ impl Presenting {
         let Some(side) = self.show.as_mut() else { return false };
         // SAFETY: our fence.
         let finished = unsafe { side.fence.GetCompletedValue() };
-        side.retiring.retain(|(value, _)| *value > finished);
+        let_go(&mut side.retiring, finished);
         run_on(host, &mut side.lists, &mut side.sent, finished, None, record, |list, value| {
             turn.run(list, (&self.fence, made), &side.fence, value)
         })
@@ -2448,14 +2450,26 @@ impl Presenting {
 
     /// Our pictures for a frame of this size and format, with `count`
     /// generated ones, and our copies for the planes `over` it.
-    fn pictures_for(&mut self, size: [u32; 2], format: DXGI_FORMAT, count: usize, over: &[Over]) -> Option<Arc<Pictures>> {
+    ///
+    /// `kept_plain`: the title's own picture goes into a texture that shaders may not write, as FSR 3.1 has to be given
+    /// it (`crate::fgcar` `Pair` says why). Nothing but a copy writes it either way.
+    fn pictures_for(
+        &mut self,
+        size: [u32; 2],
+        format: DXGI_FORMAT,
+        count: usize,
+        over: &[Over],
+        kept_plain: bool,
+    ) -> Option<Arc<Pictures>> {
         let key = (size[0], size[1], format.0);
         let (over_descs, over_for): (Vec<_>, Vec<_>) = over.iter().map(|plane| describe(&plane.0.texture)).unzip();
+        let fits = |p: &Pictures| {
+            p.made_for == key && p.generated.len() == count && p.over_for == over_for && p.kept_plain == kept_plain
+        };
         if let Some(side) = self.show.as_mut() {
             // Not the last frame's, which may wait yet: one nothing reads.
             // SAFETY: our fence.
             let finished = unsafe { side.fence.GetCompletedValue() };
-            let fits = |p: &Pictures| p.made_for == key && p.generated.len() == count && p.over_for == over_for;
             side.asked += 1;
             // Those of another size, and those this many frames did without.
             // (Lists that still name one hold it: [`Self::retiring`] and
@@ -2487,9 +2501,7 @@ impl Presenting {
                 Set::New => self.pictures = None,
             }
         }
-        if let Some(p) =
-            self.pictures.as_ref().filter(|p| p.made_for == key && p.generated.len() == count && p.over_for == over_for)
-        {
+        if let Some(p) = self.pictures.as_ref().filter(|p| fits(p)) {
             return Some(p.clone());
         }
         let desc = D3D12_RESOURCE_DESC {
@@ -2503,7 +2515,11 @@ impl Presenting {
             Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             ..Default::default()
         };
-        let kept = texture(&desc, PICTURE_REST)?;
+        let kept = if kept_plain {
+            texture(&D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_NONE, ..desc }, PICTURE_REST)?
+        } else {
+            texture(&desc, PICTURE_REST)?
+        };
         let generated = (0..count).map(|_| texture(&desc, PICTURE_REST)).collect::<Option<Vec<_>>>()?;
         // As the title's, less what only its own use needs: a copy is
         // written by copies and read by the draw.
@@ -2516,7 +2532,7 @@ impl Presenting {
                 Some((texture(&desc, OVER_REST)?, plane.1))
             })
             .collect::<Option<Vec<_>>>()?;
-        let made = Arc::new(Pictures { kept, generated, over, made_for: key, over_for });
+        let made = Arc::new(Pictures { kept, kept_plain, generated, over, made_for: key, over_for });
         if let Some(old) = self.pictures.replace(made.clone()) {
             self.retire(Box::new(old));
         }
@@ -2529,6 +2545,12 @@ impl Presenting {
         }
         Some(made)
     }
+}
+
+/// Lets go of what the lists of ours that have run named: each of `retiring` with the fence's value behind its list,
+/// the fence at `finished`.
+pub(crate) fn let_go<T>(retiring: &mut Vec<(u64, T)>, finished: u64) {
+    retiring.retain(|(value, _)| *value > finished);
 }
 
 /// Records with `record` into a list of `lists` whose last run has `finished`
@@ -3893,7 +3915,10 @@ pub(crate) fn present(
     if p.refused == Some(wanted) {
         return aside(p, failed);
     }
-    let Some(pictures) = p.pictures_for(size, format, each as usize, over) else {
+    // (Known once its context is made: from the second frame on, and then the pictures are made once more.)
+    let kept_plain =
+        p.feature.as_ref().is_some_and(|f| f.made_for == wanted && matches!(&f.of, Of::Fsr(context) if context.sets_car_apart()));
+    let Some(pictures) = p.pictures_for(size, format, each as usize, over, kept_plain) else {
         if p.show.as_mut().is_some_and(|side| std::mem::take(&mut side.full)) {
             // Every set waits or is read: this frame is presented as it is.
             return aside(p, &STEPPED_ASIDE);
@@ -3916,6 +3941,8 @@ pub(crate) fn present(
     // Why the generation failed, if it did; and whether NGX said `PlatformError`.
     let mut failure: Option<String> = None;
     let mut platform_error = false;
+    // The place the views of FSR's corrected inputs are in, until the list has run.
+    let mut car_views = None;
     let swap_chain = p.swap_chain.as_raw();
     let frame_ms = p.step.as_secs_f32() * 1000.0;
     // The colour without the interface is only wanted where the interface is no
@@ -4007,11 +4034,37 @@ pub(crate) fn present(
                                 (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
                             }
                         });
+                        // For FSR 3.1: the depth and motion vectors with the player's car set apart.
+                        let car = context.sets_car_apart().then(|| {
+                            zones.mark(list, crate::fgcar::CARD);
+                            let given = context.car_apart(
+                                list,
+                                &crate::fgcar::Inputs {
+                                    depth: &inputs.copies.depth,
+                                    vectors: &inputs.copies.vectors,
+                                    picture: &pictures.kept,
+                                    format,
+                                    render: inputs.render,
+                                    vectors_size: inputs.vectors_size,
+                                    vectors_scale: inputs.vectors_scale,
+                                    depth_inverted: inputs.depth_inverted,
+                                    fov: inputs.fov,
+                                    reset,
+                                },
+                            );
+                            zones.mark(list, feature.made_for.generator.card_name());
+                            given
+                        });
+                        let car = car.flatten().map(|given| {
+                            car_views = Some(given.table);
+                            [given.depth, given.vectors]
+                        });
+                        let [depth, vectors] = car.as_ref().map_or([&inputs.copies.depth, &inputs.copies.vectors], |[d, v]| [d, v]);
                         let [right, up, forward, position] = view.axes();
                         let frame = crate::fsrfg::Frame {
                             swap_chain,
-                            depth: &inputs.copies.depth,
-                            vectors: &inputs.copies.vectors,
+                            depth,
+                            vectors,
                             picture: bare.unwrap_or(&pictures.kept),
                             output: &pictures.generated[0],
                             size,
@@ -4075,7 +4128,7 @@ pub(crate) fn present(
         }
     });
     // What the list names, until it has run.
-    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
+    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone(), car_views)));
     match made {
         Some(Some(new)) => {
             if let Some(old) = p.feature.replace(new) {
@@ -4996,6 +5049,7 @@ mod pacing_tests {
 #[cfg(test)]
 mod card_time_tests {
     use super::{CARD_KEPT, CARD_SHOWN, Generator, ran_in_order};
+    use crate::fgcar::CARD;
 
     /// The card's time is summed by a mark's name: two kinds of work under
     /// one name are one row, and a name changed changes the rows a report
@@ -5003,7 +5057,7 @@ mod card_time_tests {
     #[test]
     fn each_generator_and_each_list_of_ours_has_a_card_name_of_its_own() {
         let mut names: Vec<&str> = Generator::ALL.iter().map(|g| g.card_name()).collect();
-        names.extend([CARD_KEPT, CARD_SHOWN]);
+        names.extend([CARD_KEPT, CARD_SHOWN, CARD]);
         let wanted = [
             "layer: DLSS frame generation",
             "layer: FSR frame generation",
@@ -5011,6 +5065,7 @@ mod card_time_tests {
             "layer: DittoSR frame generation",
             "layer: frame generation's copies of the title's picture",
             "layer: frame generation's pictures into the window",
+            "layer: FSR frame generation's car",
         ];
         assert_eq!(names, wanted);
     }

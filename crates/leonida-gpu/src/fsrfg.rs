@@ -37,7 +37,7 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use windows::Win32::Graphics::Direct3D12::{ID3D12GraphicsCommandList, ID3D12Resource};
+use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12GraphicsCommandList, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT};
 use windows::core::Interface;
 
@@ -164,6 +164,10 @@ const _: () = {
 /// `amd_fidelityfx_framegeneration_dx12.dll`, seen by other ports after the title's work
 /// had removed the device): the crash report then named the runtime, not the removal.
 fn refuse_removed() -> Result<(), String> {
+    // (The title's contexts are made on the host device. It is not made to be asked after.)
+    if crate::host::host_if_initialized().is_none() {
+        return Ok(());
+    }
     match crate::descriptor::host::device_removed() {
         Some(why) => Err(format!("the host device is removed ({why})")),
         None => Ok(()),
@@ -295,6 +299,8 @@ pub(crate) struct Context {
     pub(crate) provider: String,
     /// The card memory it took, in bytes (0: not said).
     pub(crate) memory: u64,
+    /// For FSR 3.1's interpolation: what sets the player's car apart in its inputs ([`Self::car_apart`]).
+    car: Option<crate::fgcar::Fix>,
 }
 
 // SAFETY: the runtime's handle, used under [`crate::dlssfg`]'s lock.
@@ -366,17 +372,30 @@ impl Context {
         render: [u32; 2],
         flags: u32,
     ) -> Result<Context, String> {
+        let host = crate::host::host().ok_or("no host device")?;
+        Context::make_on(&host.device, library, size, format, render, flags)
+    }
+
+    /// [`Self::make`] on `device`.
+    pub(crate) fn make_on(
+        device: &ID3D12Device,
+        library: ffx::Library,
+        size: [u32; 2],
+        format: DXGI_FORMAT,
+        render: [u32; 2],
+        flags: u32,
+    ) -> Result<Context, String> {
         let api = ffx::api(library).ok_or("no FidelityFX runtime")?;
         refuse_removed()?;
         let surface = ffx::surface_format(format);
         if let Some(why) = unfit_context(size, render, surface) {
             return Err(format!("the context is not asked for: {why}"));
         }
-        let mut backend = ffx::backend().ok_or("no host device")?;
+        let mut backend = ffx::BackendDx12 { header: Header::new(ffx::CREATE_BACKEND_DX12), device: device.as_raw() };
         // The providers AMD's runtime offers, for a fallback to FSR 3.1
         // where its own pick is refused.
         let offered = if library == ffx::Library::Amd {
-            ffx::versions(library, ffx::CREATE_FRAMEGENERATION)
+            ffx::versions_on(device, library, ffx::CREATE_FRAMEGENERATION)
         } else {
             Vec::new()
         };
@@ -417,7 +436,19 @@ impl Context {
         let mut query = MemoryQuery { header: Header::new(ffx::QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE), usage: &mut usage };
         // SAFETY: a context the runtime made; it writes the usage.
         let memory = if unsafe { (api.query)(&mut handle, &mut query.header) } == OK { usage.total } else { 0 };
-        Ok(Context { library, handle, size, max_render: render, next: AtomicU64::new(0), provider, memory })
+        let car = crate::fgcar::for_context(device, library, &provider, render);
+        Ok(Context { library, handle, size, max_render: render, next: AtomicU64::new(0), provider, memory, car })
+    }
+
+    /// Whether [`Self::car_apart`] records anything for this context.
+    pub(crate) fn sets_car_apart(&self) -> bool {
+        self.car.is_some()
+    }
+
+    /// The depth and motion vectors to give the generation in the place of the title's, recorded on `list` before it
+    /// ([`crate::fgcar`]); None: the title's own.
+    pub(crate) fn car_apart(&self, list: &ID3D12GraphicsCommandList, inputs: &crate::fgcar::Inputs) -> Option<crate::fgcar::Given> {
+        self.car.as_ref()?.record(list, inputs)
     }
 
     /// Records the generation of the frame before `f`'s picture on `list`;

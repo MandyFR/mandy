@@ -101,6 +101,7 @@ pub mod xefg;
 pub mod ffx;
 pub mod fsr;
 mod fsrfg;
+mod fgcar;
 mod mvfg;
 pub mod capture;
 pub mod console;
