@@ -16,8 +16,14 @@ pub(crate) enum Why {
     NeedsUpscaler,
     /// Streamline is on and the window is without the focus.
     NoFocus,
-    /// No generator starts.
+    /// The generator asked for does not start: FSR does.
     NotStarted,
+    /// Neither it nor FSR: Mandy's own does.
+    OnlyMvfg,
+    /// None starts.
+    NoneStarts,
+    /// Intel's does not start.
+    NoXess,
     /// Streamline's files are not all there: DLSS's own path generates.
     NoFiles,
     /// Streamline gave way: another generator took over.
@@ -26,8 +32,17 @@ pub(crate) enum Why {
     NoHardwareScheduling,
 }
 
-const ALL: [Why; 6] =
-    [Why::NeedsUpscaler, Why::NoFocus, Why::NotStarted, Why::NoFiles, Why::GaveWay, Why::NoHardwareScheduling];
+const ALL: [Why; 9] = [
+    Why::NeedsUpscaler,
+    Why::NoFocus,
+    Why::NotStarted,
+    Why::OnlyMvfg,
+    Why::NoneStarts,
+    Why::NoXess,
+    Why::NoFiles,
+    Why::GaveWay,
+    Why::NoHardwareScheduling,
+];
 
 impl Why {
     /// What the player reads: what happens, and what to do (the keys of
@@ -41,6 +56,18 @@ impl Why {
             Why::NoFocus => ["Frame generation is paused: the game is not the active window.", "Click the game to resume it."],
             Why::NotStarted => [
                 "Frame generation did not start on this card.",
+                "Press F1 and set the frame generator to FSR.",
+            ],
+            Why::OnlyMvfg => [
+                "Frame generation did not start on this card.",
+                "Press F1 and set the frame generator to MVFG.",
+            ],
+            Why::NoneStarts => [
+                "Frame generation did not start on this card.",
+                "Press F1: the line under Frame generation says why.",
+            ],
+            Why::NoXess => [
+                "XeSS frame generation did not start: Intel's files are missing or refused.",
                 "Press F1 and set the frame generator to FSR.",
             ],
             Why::NoFiles => [
@@ -65,7 +92,7 @@ impl Why {
             // (Longer than Streamline waits before it lends its frames
             // (`crate::slfg`): said only where nothing takes them.)
             Why::NoFocus => 8,
-            Why::NeedsUpscaler | Why::NotStarted => 12,
+            Why::NeedsUpscaler | Why::NotStarted | Why::OnlyMvfg | Why::NoneStarts | Why::NoXess => 12,
             Why::NoFiles | Why::GaveWay | Why::NoHardwareScheduling => 2,
         }
     }
@@ -100,7 +127,8 @@ impl Watch {
         };
         if let Some((shown, left)) = self.shown {
             // (One that gave way or is not there stays so: shown its time.)
-            let gone = matches!(shown, Why::NoFocus | Why::NeedsUpscaler | Why::NotStarted) && why != Some(shown);
+            let stays = matches!(shown, Why::NoFiles | Why::GaveWay | Why::NoHardwareScheduling);
+            let gone = !stays && why != Some(shown);
             if gone || left <= 1 {
                 self.shown = None;
                 return Some(Change::Hide);
