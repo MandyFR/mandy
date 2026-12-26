@@ -637,23 +637,83 @@ fn goes_through_lanes(program: &crate::native::NativeProgram) -> bool {
         && crate::gfx10::has_instruction(&program.patched_code(), |name| name == "s_ff1_i32_b32")
 }
 
+/// `LEONIDA_FAST_GRAPHICS`: off unless `1` asks it, on a Radeon alone. The programs that draw take the card's own arithmetic
+/// ([`super::passes::FastMath::Full`], as on NVIDIA's cards), and those that compute keep what the card has by default: some
+/// keep from frame to frame what once was no number. So a port for Radeons has it by default, after timing the two forms on
+/// an RX 7900 XT; not tried on one here. [`OWN_ARITHMETIC`] keep theirs.
+// Adapted: see docs/credits.md.
+pub static FAST_GRAPHICS: AmdForm = AmdForm::on_windows("LEONIDA_FAST_GRAPHICS");
+
+/// The programs [`FAST_GRAPHICS`] leaves as they are, as that port does: with one of the first, which was not found out,
+/// the windows of cars came out black and mirrored nothing; two make them dark; two mesh programs go with those; and the
+/// last discard pixels in loops RX 7000 cards were lost in.
+const OWN_ARITHMETIC: [u64; 34] = [
+    0x11bf_217a_d13e_dd7c,
+    0x1407_289e_381d_f336,
+    0x311d_36f1_c9e4_eaa9,
+    0x3212_e1d1_8510_4746,
+    0x3ae2_5b11_290c_adde,
+    0x4cde_9067_81d9_b043,
+    0x4eb4_07bd_8e8d_0223,
+    0x5277_115a_95ef_db8d,
+    0x55e5_2a40_b5d7_9b20,
+    0x5630_e9f8_8a7b_f24d,
+    0x7364_4c6a_0b7b_5b35,
+    0x7586_49b5_5984_55c8,
+    0x8607_7023_d6c1_ec62,
+    0x8f84_b284_82aa_eca9,
+    0x91ab_4f26_e3c6_f348,
+    0x98d6_4e44_9af3_9d03,
+    0x9ff3_db5a_b860_9686,
+    0xa5d8_f398_92a6_3276,
+    0xa885_ba5d_98ce_46bf,
+    0xb611_cae9_27f4_1d36,
+    0xc4a2_69f4_eeba_3cac,
+    0xc5d4_ff74_b695_d1f2,
+    0xc94c_4c7b_5775_cc2b,
+    0xd7b9_7830_ede6_1511,
+    0xe63b_dd53_a9b4_7da8,
+    0xef8d_349e_75ba_18d5,
+    0xb375_6505_5f2f_7d3b,
+    0x573d_1857_e903_fab5,
+    0xcf43_bdbf_c75c_9296,
+    0x656f_dcac_1e85_f2ea,
+    0x35df_f737_5942_8365,
+    0x43fc_2af1_f709_20f1,
+    0x59b1_ba49_4f18_c894,
+    0xc10e_7d95_d826_6d2a,
+];
+
+/// Whether the program `hash` of `stage` takes the card's own arithmetic by [`FAST_GRAPHICS`].
+pub(super) fn fast_graphics(stage: crate::native::HwStage, hash: u64) -> bool {
+    FAST_GRAPHICS.asked() == Some(true) && host_amd() && draws_fast(stage, hash)
+}
+
+/// [`fast_graphics`] with the form on.
+fn draws_fast(stage: crate::native::HwStage, hash: u64) -> bool {
+    stage != crate::native::HwStage::Cs && !OWN_ARITHMETIC.contains(&hash)
+}
+
 /// The forms of a Radeon's that take some programs only, for the log.
-pub fn forms_by_program() -> [(&'static str, bool); 3] {
+pub fn forms_by_program() -> [(&'static str, bool); 4] {
     [
         (UPPER_LANES.name(), upper_lanes()),
         (NEST_JOINS.name(), NEST_JOINS.on()),
         (WHOLE_WAVES.name(), form_on(WHOLE_WAVES.asked(), WHOLE_WAVES.on() && host_rx_9000()) && host_amd()),
+        (FAST_GRAPHICS.name(), FAST_GRAPHICS.asked() == Some(true) && host_amd()),
     ]
 }
 
 /// `digest` ([`super::by_hash::rules_for`]) of the program `hash` with those of these forms that change it: a program none
 /// changes keeps its key, and on another maker's card all do.
 pub(super) fn keyed(digest: [u8; 32], hash: u64, program: Option<&crate::native::NativeProgram>) -> [u8; 32] {
+    let stage = program.map_or(crate::native::HwStage::Ps, |p| p.stage);
     let made = [
         (UPPER_LANES.name(), upper_lanes() && program.is_none_or(goes_through_lanes)),
         // (with the pass itself, which no other program's key takes)
         (NESTS, nests_joins(hash)),
         (WHOLE_WAVES.name(), whole_waves(hash)),
+        (FAST_GRAPHICS.name(), fast_graphics(stage, hash)),
     ];
     keyed_with(digest, &made)
 }
@@ -1133,7 +1193,7 @@ mod tests {
     /// maker's card, where no program's key says anything of them.
     #[test]
     fn the_forms_by_program_are_a_radeons_and_change_no_other_cards_keys() {
-        if [&UPPER_LANES, &NEST_JOINS, &WHOLE_WAVES].iter().any(|form| form.asked().is_some()) {
+        if [&UPPER_LANES, &NEST_JOINS, &WHOLE_WAVES, &FAST_GRAPHICS].iter().any(|form| form.asked().is_some()) {
             return; // (a form's switch set where the tests run)
         }
         let on = |amd: bool, rx_9000: bool| {
@@ -1143,10 +1203,10 @@ mod tests {
             got
         };
         for rx_9000 in [false, true] {
-            assert_eq!(on(false, rx_9000), ([false; 3], [7; 32]), "NVIDIA's, Intel's");
+            assert_eq!(on(false, rx_9000), ([false; 4], [7; 32]), "NVIDIA's, Intel's");
         }
-        assert_eq!(on(true, false).0, [true, true, false]);
-        assert_eq!(on(true, true).0, [true, true, true]);
+        assert_eq!(on(true, false).0, [true, true, false, false]);
+        assert_eq!(on(true, true).0, [true, true, true, false], "the fast graphics only where they are asked for");
         assert_ne!(on(true, false).1, [7; 32], "code that does not decode goes through lanes, as far as the key goes");
         assert!(!nests_joins(NESTED_PROGRAM), "not on this thread's own host, no Radeon");
         // Which are on, not which there are, makes the key.
@@ -1158,11 +1218,20 @@ mod tests {
 
     #[test]
     fn the_lists_by_program_name_each_once() {
-        for list in [&WHOLE_WAVE_PROGRAMS[..]] {
+        for list in [&WHOLE_WAVE_PROGRAMS[..], &OWN_ARITHMETIC] {
             let mut once = list.to_vec();
             once.sort_unstable();
             assert!(once.windows(2).all(|w| w[0] != w[1]));
         }
+    }
+
+    /// Of the programs that draw, all but those listed; none that computes.
+    #[test]
+    fn the_fast_graphics_leave_out_what_computes_and_the_cars_windows() {
+        use crate::native::HwStage;
+        assert!(draws_fast(HwStage::Ps, 1) && draws_fast(HwStage::Vs, 1) && draws_fast(HwStage::Ms, 1));
+        assert!(!draws_fast(HwStage::Cs, 1));
+        assert!(OWN_ARITHMETIC.iter().all(|&hash| !draws_fast(HwStage::Ps, hash)));
     }
 
     // option-only: end
