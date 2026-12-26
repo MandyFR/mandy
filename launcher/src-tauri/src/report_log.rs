@@ -1,7 +1,9 @@
 //! The game's log as a bug report carries it (`report.rs`): the last run alone, its beginning (the settings, the card,
 //! the memory) and its end, without the middle when it is long; what is said over and over is said once, and counted.
 //!
-//! A card that is lost has the game write hundreds of lines about it: they pushed all the rest out of the report.
+//! A card that is lost has the game write hundreds of lines about it: they pushed all the rest out of the report. And a
+//! long game's stalls are in its middle: of what is left out, the last stalls and errors are kept where they were
+//! ([`Telling`]).
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -18,12 +20,19 @@ const HEAD: usize = 50_000;
 const FIRST: usize = 4;
 const LAST: usize = 8;
 
+/// Of the stalls and of the errors that are left out, the most lines that are kept all the same, and the most they take
+/// written as JSON (so no more in UTF-16 units either): 60 lines and 12,000 in all. Each has its own share, for the errors
+/// of a lost card would leave none of the stalls. The last ones, not the worst: those are the loading of the world.
+const STALLS: (usize, usize) = (45, 9_000);
+const ERRORS: (usize, usize) = (15, 3_000);
+
 /// The last run of a kind.
 #[derive(Default)]
 pub struct Run {
     head: Lines,
-    /// The lines between the two that were not kept.
+    /// The lines between the two that were not kept, and those of them that are kept after all.
     left_out: usize,
+    telling: Telling,
     end: Lines,
 }
 
@@ -61,16 +70,17 @@ impl Run {
         }
         self.end.push(line);
         while self.end.units > 2 * most {
-            self.left_out += self.end.drop_first();
+            let Some(item) = self.end.drop_first() else { return };
+            self.left_out += item.lines();
+            self.telling.keep(self.left_out, &item.text(), usize::MAX);
         }
     }
 
     /// The run in `most` units, and in `room` once written as JSON, each line changed by `clean` first: a name that the
     /// cut goes through would no longer be known.
     pub fn text(&self, clean: impl Fn(&str) -> String, most: usize, room: usize) -> String {
-        let (head, end) = (clean(&self.head.text()), clean(&self.end.text()));
-        let gap = if self.left_out > 0 { left_out(self.left_out) } else { String::new() };
-        let whole = format!("{head}{gap}{end}");
+        let (head, telling, end) = (clean(&self.head.text()), clean(&self.telling.text()), clean(&self.end.text()));
+        let whole = format!("{head}{}{telling}{end}", left_out(self.left_out.saturating_sub(self.telling.lines())));
         let whole = whole.trim_end();
         if fits(whole, most, room) {
             return whole.to_owned();
@@ -79,19 +89,118 @@ impl Run {
         let rest = &whole[first.len()..];
         // (Room for the line between the two, whatever its number.)
         let used = first.encode_utf16().count() + 40;
-        let written: usize = first.chars().map(escaped_char).sum::<usize>() + 40;
-        let last = tail(rest, most.saturating_sub(used), room.saturating_sub(written));
-        let middle = &rest[..rest.len() - last.len()];
-        let mut lines = middle.lines().count();
-        if !gap.is_empty() && middle.contains(&gap) {
-            lines += self.left_out - 1;
+        let most = most.saturating_sub(used);
+        let room = room.saturating_sub(written(first) + 40);
+        // As if the telling lines took all they may; what they leave is the end's, and those that are in it then are not
+        // said twice.
+        let share = (STALLS.1 + ERRORS.1).min(most / 8).min(room / 8);
+        let last = tail(rest, most - share, room - share);
+        let mut telling = Telling::default();
+        let mut at = 0;
+        for line in rest[..rest.len() - last.len()].split_inclusive('\n') {
+            at += line.len();
+            telling.keep(at, line, share);
         }
-        format!("{first}{}{last}", left_out(lines))
+        let left = share - telling.written();
+        let last = tail(rest, most - share + left, room - share + left);
+        let middle = &rest[..rest.len() - last.len()];
+        telling.lines.retain(|line| line.at <= middle.len());
+        let lines: usize = middle.lines().map(stands_for).sum();
+        format!("{first}{}{}{last}", left_out(lines.saturating_sub(telling.lines())), telling.text())
     }
 }
 
+/// The line that says so; nothing for none.
 fn left_out(lines: usize) -> String {
-    format!("[{lines} lines left out]\n")
+    if lines == 0 { String::new() } else { format!("[{lines} lines left out]\n") }
+}
+
+/// How many lines of the log a line of the report stands for: one, or as many as [`left_out`] or [`Item::text`] says.
+fn stands_for(line: &str) -> usize {
+    let number = |text: &str| text.parse().ok();
+    let whole = line.strip_prefix('[').and_then(|line| {
+        line.strip_suffix(" lines left out]").or_else(|| line.strip_suffix(" more like these]")).and_then(number)
+    });
+    let again = || line.strip_suffix(']')?.rsplit_once(" times, until ")?.0.rsplit_once(" [").and_then(|(_, n)| number(n));
+    whole.or_else(again).unwrap_or(1)
+}
+
+/// What a line that is left out would have told.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tells {
+    /// Frames of more than 100 ms (those over a second are among them): the game's line of frame times, every five
+    /// seconds (`leonida-gpu`, `overlay/frametime.rs`).
+    Stalls,
+    Error,
+}
+
+impl Tells {
+    fn of(line: &str) -> Option<Self> {
+        let (time, said) = told(line);
+        if time.is_empty() {
+            return None;
+        }
+        if said.trim_start().starts_with("ERROR ") {
+            return Some(Self::Error);
+        }
+        let (_, times) = said.split_once("leonida_gpu::overlay::frametime: frame times over ")?;
+        let (before, _) = times.split_once(" over 100 ms")?;
+        let frames = before.rsplit(' ').next()?;
+        frames.parse().is_ok_and(|frames: u32| frames > 0).then_some(Self::Stalls)
+    }
+}
+
+/// The last telling lines of those left out ([`STALLS`], [`ERRORS`]), in their order.
+#[derive(Default)]
+struct Telling {
+    lines: VecDeque<Told>,
+}
+
+struct Told {
+    /// Where the line ended in what is left out.
+    at: usize,
+    tells: Tells,
+    text: String,
+    written: usize,
+}
+
+impl Telling {
+    /// Keeps `line` if it is one of them, in place of the first of its kind where there are too many; `share` is what
+    /// both kinds may take together.
+    fn keep(&mut self, at: usize, line: &str, share: usize) {
+        let Some(tells) = Tells::of(line.trim_end()) else { return };
+        let (most, room) = match tells {
+            Tells::Stalls => (STALLS.0, STALLS.1.min(share / 4 * 3)),
+            Tells::Error => (ERRORS.0, ERRORS.1.min(share / 4)),
+        };
+        let written = written(line);
+        // (One too long for the share would push all the others out, and not be there itself.)
+        if written > room {
+            return;
+        }
+        self.lines.push_back(Told { at, tells, text: line.to_owned(), written });
+        loop {
+            let alike = || self.lines.iter().filter(|line| line.tells == tells);
+            if alike().count() <= most && alike().map(|line| line.written).sum::<usize>() <= room {
+                return;
+            }
+            let first = self.lines.iter().position(|line| line.tells == tells);
+            first.and_then(|first| self.lines.remove(first));
+        }
+    }
+
+    /// How many lines of the log they stand for.
+    fn lines(&self) -> usize {
+        self.lines.iter().map(|line| stands_for(line.text.trim_end())).sum()
+    }
+
+    fn written(&self) -> usize {
+        self.lines.iter().map(|line| line.written).sum()
+    }
+
+    fn text(&self) -> String {
+        self.lines.iter().map(|line| line.text.as_str()).collect()
+    }
 }
 
 /// Lines in their order, the repeated ones counted.
@@ -121,6 +230,17 @@ struct Item {
 impl Item {
     fn lines(&self) -> usize {
         self.stands_for.max(1) + self.again
+    }
+
+    /// As the report has it, with the end of its line.
+    fn text(&self) -> String {
+        if self.stands_for > 0 {
+            format!("[{} more like these]\n", self.lines())
+        } else if self.again > 0 {
+            format!("{} [{} times, until {}]\n", self.text, self.lines(), self.until)
+        } else {
+            format!("{}\n", self.text)
+        }
     }
 }
 
@@ -163,28 +283,15 @@ impl Lines {
         }
     }
 
-    /// Lets the first line go; how many lines it was.
-    fn drop_first(&mut self) -> usize {
-        self.items.pop_front().map_or(0, |item| {
-            self.units -= item.text.encode_utf16().count() + 1;
-            item.lines()
-        })
+    /// Lets the first line go.
+    fn drop_first(&mut self) -> Option<Item> {
+        let item = self.items.pop_front()?;
+        self.units -= item.text.encode_utf16().count() + 1;
+        Some(item)
     }
 
     fn text(&self) -> String {
-        let mut text = String::new();
-        for item in &self.items {
-            if item.stands_for > 0 {
-                text.push_str(&format!("[{} more like these]\n", item.lines()));
-                continue;
-            }
-            text.push_str(&item.text);
-            if item.again > 0 {
-                text.push_str(&format!(" [{} times, until {}]", item.lines(), item.until));
-            }
-            text.push('\n');
-        }
-        text
+        self.items.iter().map(Item::text).collect()
     }
 }
 
@@ -223,7 +330,12 @@ fn shape(said: &str) -> Option<String> {
 }
 
 fn fits(text: &str, most: usize, room: usize) -> bool {
-    text.encode_utf16().count() <= most && text.chars().map(escaped_char).sum::<usize>() <= room
+    text.encode_utf16().count() <= most && written(text) <= room
+}
+
+/// The UTF-16 units `text` takes in JSON.
+fn written(text: &str) -> usize {
+    text.chars().map(escaped_char).sum()
 }
 
 /// The beginning of `text`, up to the end of a line: `most` UTF-16 units at most, and `room` once written as JSON.
@@ -322,15 +434,91 @@ mod tests {
         assert!(text.contains("no upload buffer size=262144 [71 times, until 05:00:01]\n"));
         assert_eq!(text.matches(" lines left out]\n").count(), 1);
         // Nothing is lost without being said: the lines there are, and those that are counted.
+        assert_eq!(lines_in(&text), log.lines().count());
+    }
+
+    /// The lines of the log a report accounts for, those that are there and those that are counted.
+    fn lines_in(text: &str) -> usize {
         let number = |line: &str, before: &str, after: &str| line.split_once(before)?.1.split_once(after)?.0.parse::<usize>().ok();
-        let lines: usize = text
-            .lines()
+        text.lines()
             .map(|line| match line.strip_prefix('[').and_then(|line| line.split_once(' ')) {
                 Some((n, "lines left out]" | "more like these]")) => n.parse().unwrap(),
                 _ => number(line, " [", " times, until ").unwrap_or(1),
             })
-            .sum();
-        assert_eq!(lines, log.lines().count());
+            .sum()
+    }
+
+    /// The game's line of frame times, `slow` of them over 100 ms.
+    fn frame_times(second: usize, slow: usize) -> String {
+        let longest = if slow > 0 { 412.5 } else { 21.0 };
+        at(second, &format!(
+            " INFO leonida_gpu::overlay::frametime: frame times over 5.0 s, 300 frames: median 16.4 ms, 95th percentile 19.0, \
+             99th 20.5, longest {longest:.1}; {slow} over 100 ms, 0 over 1 s; host pipelines 3 queued, 0.4 made a second; \
+             commit left 21.3 GB"
+        ))
+    }
+
+    /// Hours of play, with a stall now and then in the part that is left out.
+    fn with_stalls(seconds: usize, stalls: impl Fn(usize) -> usize) -> String {
+        let mut log = "[launcher] Play • C:\\a.exe\n".to_owned();
+        for second in 0..seconds {
+            for what in ["frames", "copies", "memory", "budget"] {
+                log.push_str(&at(second, &format!(" INFO leonida_gpu::{what}: over the last second, {second}.5 of them {}", "and more ".repeat(12))));
+            }
+            log.push_str(&frame_times(second, stalls(second)));
+        }
+        log
+    }
+
+    #[test]
+    fn the_stalls_and_the_errors_of_the_middle_are_kept_where_they_were() {
+        let mut log = with_stalls(3_000, |second| if second % 500 == 250 { second } else { 0 });
+        let half = log[..log.len() / 2].rfind('\n').unwrap() + 1;
+        let error = at(1_499, "ERROR leonida_gpu::host: a pipeline of Somebody's was refused");
+        log.insert_str(half, &error);
+        let text = Run::last(log.as_bytes(), Kind::Play, MOST).unwrap().text(|t| t.replace("Somebody", "_"), MOST, usize::MAX);
+        assert!(fits(&text, MOST, usize::MAX));
+        // Right after the line that says how many are not there, in their order, each once, without anybody's name.
+        let after = text.split_once(" lines left out]\n").unwrap().1;
+        let kept: Vec<&str> = after.lines().take_while(|line| Tells::of(line).is_some()).collect();
+        let slow = |line: &str| line.split(" over 100 ms").next().unwrap().rsplit(' ').next().unwrap().parse::<usize>().ok();
+        assert_eq!(kept.iter().map(|line| slow(line)).collect::<Vec<_>>(), [Some(250), Some(750), Some(1_250), None, Some(1_750), Some(2_250), Some(2_750)]);
+        assert!(kept[3].contains("a pipeline of _'s was refused") && !text.contains("Somebody"));
+        assert_eq!(text.matches(" lines left out]\n").count(), 1);
+        assert_eq!(lines_in(&text), log.lines().count());
+    }
+
+    /// Too many of them: the last ones, no more than their share, whatever the errors are.
+    #[test]
+    fn the_last_stalls_are_kept_and_the_errors_do_not_push_them_out() {
+        let mut log = with_stalls(6_000, |second| second);
+        let end = log.len();
+        for n in 0..4_000 {
+            log.push_str(&at(6_000 + n, &format!("ERROR leonida_gpu::{}: {n} of them", ["a", "b", "c"][n % 3])));
+            log.push_str(&at(6_000 + n, &format!(" INFO leonida_gpu::other: {n} of them, {}", "and more ".repeat(20))));
+        }
+        assert!(log.len() - end > 4 * MOST, "the stalls are all in what is left out");
+        for (most, room) in [(MOST, usize::MAX), (MOST, 100_000), (20_000, 30_000)] {
+            let text = Run::last(log.as_bytes(), Kind::Play, most).unwrap().text(str::to_owned, most, room);
+            assert!(fits(&text, most, room), "{most} {room}");
+            assert_eq!(lines_in(&text), log.lines().count(), "{most} {room}");
+            let after = text.split_once(" lines left out]\n").unwrap().1;
+            let kept: Vec<&str> = after.lines().take_while(|line| Tells::of(line).is_some()).collect();
+            let of = |tells| kept.iter().filter(|line| Tells::of(line) == Some(tells)).count();
+            let (stalls, errors) = (of(Tells::Stalls), of(Tells::Error));
+            assert!(stalls >= 3 && stalls <= STALLS.0 && errors >= 1 && errors <= ERRORS.0 + 1, "{most} {room}: {stalls}, {errors}");
+            assert!(kept.iter().map(|line| written(line) + 1).sum::<usize>() <= STALLS.1 + ERRORS.1 + 200);
+            assert!(kept[stalls - 1].contains("; 5999 over 100 ms") && kept[..stalls].is_sorted());
+        }
+    }
+
+    #[test]
+    fn a_line_tells_of_stalls_only_where_there_were() {
+        let of = |line: &str| Tells::of(line.trim_end()).map(|tells| tells == Tells::Stalls);
+        assert_eq!([of(&frame_times(1, 0)), of(&frame_times(1, 1)), of(&frame_times(1, 20))], [None, Some(true), Some(true)]);
+        assert_eq!(of(&at(1, "ERROR leonida_gpu::host: x")), Some(false));
+        assert_eq!([of(&at(1, " WARN a: ERROR x")), of("[stdout] ERROR x"), of("")], [None; 3]);
+        assert_eq!(["[7 lines left out]", "[3 more like these]", "x [12 times, until 05:00:01]", "x [y]", ""].map(stands_for), [7, 3, 12, 1, 1]);
     }
 
     #[test]
