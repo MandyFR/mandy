@@ -128,6 +128,7 @@
   "play.notice.lost_amd": "Mets d’abord à jour le pilote Radeon. Les cartes AMD sont encore en travaux : un rapport nous aide.",
   "play.notice.lost_intel": "Mets d’abord à jour le pilote Intel Arc. Les cartes Arc sont encore en travaux : un rapport nous aide.",
   "play.notice.lost_nvidia": "Configuration PC vérifie la mémoire des shaders dont la carte a besoin. Avec 8 Go, la Series S demande moins de mémoire vidéo.",
+  "play.notice.lost_raised": "La carte est overclockée ({clocks}, cœur et mémoire). Remets-la d’abord à 0 : une carte qui tient dans d’autres jeux peut s’arrêter dans celui-ci.",
   "play.notice.removed_why": "Windows donne cette raison : {why}.",
   "crash.fail_fast": "Le jeu s’est arrêté sur une erreur fatale (0xC0000409). Causes fréquentes : mémoire vidéo ou virtuelle épuisée, ou GPU intégré utilisé. Configuration PC vérifie le fichier d’échange et la carte graphique utilisée par leonida.exe ; la Series S demande moins de mémoire vidéo.",
   "crash.internal_error": "Mandy a rencontré une erreur interne.",

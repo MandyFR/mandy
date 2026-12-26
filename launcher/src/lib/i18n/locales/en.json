@@ -128,6 +128,7 @@
   "play.notice.lost_amd": "Update the Radeon driver first. AMD cards are still being worked on: a report helps us.",
   "play.notice.lost_intel": "Update the Intel Arc driver first. Arc cards are still being worked on: a report helps us.",
   "play.notice.lost_nvidia": "PC Setup checks the shader memory the card needs. With 8 GB, Series S takes less video memory.",
+  "play.notice.lost_raised": "The card is overclocked ({clocks}, core and memory). Set it back to 0 first: a card that runs other games so can stop in this one.",
   "play.notice.removed_why": "Windows gives this reason: {why}.",
   "crash.fail_fast": "The game stopped on a fatal error (0xC0000409). Common causes: video or virtual memory running out, or the integrated GPU in use. PC Setup checks the pagefile and the GPU leonida.exe uses; Series S needs less video memory.",
   "crash.internal_error": "Mandy hit an internal error.",

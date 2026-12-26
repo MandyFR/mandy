@@ -128,6 +128,7 @@
   "play.notice.lost_amd": "Aktualisieren Sie zuerst den Radeon-Treiber. An AMD-Karten wird noch gearbeitet: Ein Bericht hilft uns.",
   "play.notice.lost_intel": "Aktualisieren Sie zuerst den Intel-Arc-Treiber. An Arc-Karten wird noch gearbeitet: Ein Bericht hilft uns.",
   "play.notice.lost_nvidia": "Die PC-Einrichtung prüft den Shader-Speicher, den die Karte braucht. Mit 8 GB braucht Series S weniger Grafikspeicher.",
+  "play.notice.lost_raised": "Die Karte ist übertaktet ({clocks}, Kern und Speicher). Stellen Sie zuerst beides auf 0: Eine Karte, die andere Spiele so schafft, kann in diesem anhalten.",
   "play.notice.removed_why": "Windows nennt diesen Grund: {why}.",
   "crash.fail_fast": "Das Spiel wurde durch einen schweren Fehler beendet (0xC0000409). Häufige Ursachen: Video- oder virtueller Speicher erschöpft, oder die integrierte GPU wird genutzt. Die PC-Einrichtung prüft die Auslagerungsdatei und die von leonida.exe genutzte Grafikkarte; Series S braucht weniger Videospeicher.",
   "crash.internal_error": "In Mandy ist ein interner Fehler aufgetreten.",

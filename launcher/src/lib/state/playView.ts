@@ -165,7 +165,8 @@ export function crashMinutes(run: Failed, reachedPlaying: boolean): number | nul
  * gave up with comes before any reason. The reason "other" is what the backend said in its own words (an assertion's advice, a refused start), so that text wins over the id's
  * general one; it is in the language when the backend's table has it (`tBackend`). A refused start the backend gave no
  * words for says so: the game never ran, so no crash sentence fits it. A card that was lost has the advice of its maker
- * (`vendor`, its PCI number): what helps one is wrong for another.
+ * (`vendor`, its PCI number): what helps one is wrong for another. Where its clocks are raised, that is said in its
+ * place: a player's card stopped at one place every time with them, whatever else was tried, and never without.
  */
 export function crashBody(run: Failed, reachedPlaying: boolean, vendor?: number | null): string {
   const said = run.message.trim() !== ''
@@ -185,8 +186,11 @@ export function crashBody(run: Failed, reachedPlaying: boolean, vendor?: number 
   const parts = [reason]
   if (run.removed) parts.push(t('play.notice.removed_why', { why: run.removed }))
   if (minutes !== null) parts.push(tn('play.notice.after_minutes', minutes))
-  const advice = run.reason === 'device_lost' && !run.said ? LOST_CARD[vendor ?? 0] : undefined
-  if (advice) parts.push(t(advice))
+  if (run.reason === 'device_lost' && !run.said) {
+    const advice = LOST_CARD[vendor ?? 0]
+    if (run.raisedClocks) parts.push(t('play.notice.lost_raised', { clocks: run.raisedClocks }))
+    else if (advice) parts.push(t(advice))
+  }
   if (run.mods?.length) parts.push(t('play.notice.mods_loaded', { mods: run.mods.join(', ') }))
   return parts.join(' ')
 }

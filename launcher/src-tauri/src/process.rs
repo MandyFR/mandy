@@ -67,6 +67,8 @@ struct Status {
     unmade_why: Option<String>,
     /// Why the graphics card was lost, as DXGI names it (`device_removed.rs`).
     removed: Option<String>,
+    /// By how much the clocks of the card that was lost were raised: "+250 / +1000 MHz", core and memory.
+    raised_clocks: Option<String>,
     /// It crashed in the shader compiler of NVIDIA's driver.
     nvidia_compiler: bool,
     /// PLAY only: DLSS's frame generation was on and made no picture in all this game ([`generated_none`]).
@@ -1248,7 +1250,9 @@ fn run_end(
             }
             status.mods = blamed_mods(kind, &report);
             status.said = (kind != Kind::Profile).then(|| last_words(&report)).flatten();
-            status.removed = report.removed.clone().filter(|_| status.reason == Some(CrashReason::DeviceLost));
+            let lost = status.reason == Some(CrashReason::DeviceLost);
+            status.removed = report.removed.clone().filter(|_| lost);
+            status.raised_clocks = report.raised_clocks.clone().filter(|_| lost);
             status.nvidia_compiler = report.crash(kind).is_some_and(|crash| crash.in_nvidia_compiler());
             if kind == Kind::Profile && report.exit.code() == Some(2) {
                 "NVIDIA shader profile requires administrator rights".into()
@@ -1281,6 +1285,8 @@ struct RunReport {
     frames: Vec<String>,
     /// Why the graphics card was lost, when the game said it (`device_removed.rs`).
     removed: Option<String>,
+    /// By how much the card's clocks were raised, as the game said last.
+    raised_clocks: Option<String>,
     /// The last `Error: …` leonida.exe gave up with.
     error: Option<String>,
     /// The lines under it, after `Caused by:`.
@@ -1602,6 +1608,7 @@ impl Runner {
                 said: None,
                 unmade_why: None,
                 removed: None,
+                raised_clocks: None,
                 nvidia_compiler: false,
                 generated_none: false,
             },
@@ -1757,6 +1764,7 @@ impl Runner {
         let mut frames: Vec<String> = Vec::new();
         // The first line on a lost card, then the one right after it.
         let mut card: Option<(String, Option<String>)> = None;
+        let mut raised_clocks: Option<String> = None;
         let mut error: Option<String> = None;
         let mut causes: Option<Vec<String>> = None;
         let mut mods: Vec<String> = Vec::new();
@@ -1807,6 +1815,9 @@ impl Runner {
                         Some((_, next @ None)) => *next = Some(line.text.clone()),
                         _ => {}
                     }
+                }
+                if lower.contains("card clocks ") {
+                    raised_clocks = device_removed::raised_clocks(&line.text);
                 }
                 if !fault.is_empty() && frames.len() < 40 && lower.trim_start().starts_with('#') {
                     frames.push(line.text.trim().to_owned());
@@ -1863,6 +1874,7 @@ impl Runner {
             fault,
             frames,
             removed: card.and_then(|(line, next)| device_removed::reason(&line, next.as_deref())),
+            raised_clocks,
             error,
             causes: causes.unwrap_or_default(),
             mods,
@@ -1938,7 +1950,11 @@ fn diagnose_exit(kind: Kind, report: &RunReport, root: &Path, data_dir: &Path) -
         tail.push('\n');
         tail.push_str(line);
     }
-    diagnose_exit_code(kind, report.exit.code(), &tail, report.vendor)
+    let mut said = diagnose_exit_code(kind, report.exit.code(), &tail, report.vendor);
+    if let Some(clocks) = report.raised_clocks.as_ref().filter(|_| crash_reason(report.exit.code(), false) == CrashReason::DeviceLost) {
+        said.push_str(&format!(" The card is overclocked ({clocks}, core and memory): set it back to 0 before anything else."));
+    }
+    said
 }
 
 /// What to try after the card was lost, for its maker: what is said of one card is wrong for another.
@@ -2295,6 +2311,7 @@ mod tests {
             said: None,
             unmade_why: None,
             removed: None,
+            raised_clocks: None,
             nvidia_compiler: false,
             generated_none: false,
         };
@@ -2559,6 +2576,7 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
                 said: None,
                 unmade_why: None,
                 removed: None,
+                raised_clocks: None,
                 nvidia_compiler: false,
                 generated_none: false,
             };
@@ -2590,6 +2608,7 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
             said: None,
             unmade_why: None,
             removed: None,
+            raised_clocks: None,
             nvidia_compiler: false,
             generated_none: false,
         }
@@ -3004,7 +3023,7 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
         let exit = std::os::windows::process::ExitStatusExt::from_raw(code);
         #[cfg(unix)]
         let exit = std::os::unix::process::ExitStatusExt::from_raw((code as i32) << 8);
-        RunReport { exit, unknown_prepare: false, compatibility_mode: false, panic: None, panic_said: None, fault: Vec::new(), removed: None, frames: Vec::new(), error: None, causes: Vec::new(), mods: Vec::new(), vendor: None }
+        RunReport { exit, unknown_prepare: false, compatibility_mode: false, panic: None, panic_said: None, fault: Vec::new(), removed: None, raised_clocks: None, frames: Vec::new(), error: None, causes: Vec::new(), mods: Vec::new(), vendor: None }
     }
 
     /// What the game gave up with is what the player is told, on the exit codes it gives up with, whole and with its
@@ -3037,6 +3056,22 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
             let (message, said, _) = end(report);
             assert!(said.is_none() && !message.contains("sound"), "{message}");
         }
+    }
+
+    /// Raised clocks are told where the card was lost, and only there.
+    #[test]
+    fn an_overclocked_card_that_was_lost_is_told_so() {
+        let temp = tempfile::tempdir().unwrap();
+        let end = |code: u32| {
+            let mut status = active(Kind::Play);
+            let report = RunReport { raised_clocks: Some("+250 / +1000 MHz".into()), ..exited(code) };
+            (run_end(Kind::Play, false, Ok(report), None, &mut status, temp.path(), temp.path()), status.raised_clocks)
+        };
+        let (message, clocks) = end(0x887A_0005);
+        assert!(message.ends_with("The card is overclocked (+250 / +1000 MHz, core and memory): set it back to 0 before anything else."), "{message}");
+        assert_eq!(clocks.as_deref(), Some("+250 / +1000 MHz"));
+        let (message, clocks) = end(0xC000_0005);
+        assert!(clocks.is_none() && !message.contains("overclocked"), "{message}");
     }
 
     /// The reason a first start gives for its list not made, whole, as the four lines of first_start.rs write it.
@@ -4413,6 +4448,7 @@ mod run_end_and_precompile_lines {
             fault: Vec::new(),
             frames: Vec::new(),
             removed: None,
+            raised_clocks: None,
             error: None,
             causes: Vec::new(),
             mods: Vec::new(),
@@ -4437,6 +4473,7 @@ mod run_end_and_precompile_lines {
             said: None,
             unmade_why: None,
             removed: None,
+            raised_clocks: None,
             nvidia_compiler: false,
             generated_none: false,
         }

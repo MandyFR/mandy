@@ -128,6 +128,7 @@
   "play.notice.lost_amd": "Atualize primeiro o driver Radeon. As placas AMD ainda estão em desenvolvimento: um relatório nos ajuda.",
   "play.notice.lost_intel": "Atualize primeiro o driver Intel Arc. As placas Arc ainda estão em desenvolvimento: um relatório nos ajuda.",
   "play.notice.lost_nvidia": "A Configuração do PC verifica a memória de shaders de que a placa precisa. Com 8 GB, o Series S usa menos memória de vídeo.",
+  "play.notice.lost_raised": "A placa está com overclock ({clocks}, núcleo e memória). Volte primeiro a 0: uma placa que aguenta assim em outros jogos pode parar neste.",
   "play.notice.removed_why": "O Windows dá este motivo: {why}.",
   "crash.fail_fast": "O jogo parou por um erro grave (0xC0000409). Causas comuns: memória de vídeo ou virtual esgotada, ou a placa integrada em uso. A Configuração do PC verifica o arquivo de paginação e a placa de vídeo usada pelo leonida.exe; o Series S precisa de menos memória de vídeo.",
   "crash.internal_error": "O Mandy encontrou um erro interno.",

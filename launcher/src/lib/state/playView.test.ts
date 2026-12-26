@@ -285,6 +285,14 @@ describe('the crash notice text', () => {
     expect(crashBody(failed({ reason: 'fail_fast' }), false, 0x8086)).not.toMatch(/Arc/)
   })
 
+  test('a lost card whose clocks are raised is told so, in the place of its maker’s advice', () => {
+    const raisedClocks = '+250 / +1000 MHz'
+    expect(crashBody(failed({ raisedClocks }), false, 0x10de)).toBe(
+      'The graphics driver reset (0x887A0005). The card is overclocked (+250 / +1000 MHz, core and memory). Set it back to 0 first: a card that runs other games so can stop in this one.',
+    )
+    expect(crashBody(failed({ raisedClocks, reason: 'fail_fast' }), false, 0x10de)).not.toMatch(/overclocked/)
+  })
+
   test('the mods the game had loaded are named, after any reason', () => {
     const mods = ['one', 'two']
     const advice = 'Mods were loaded (one, two): try once without them first, a mod can cause this.'

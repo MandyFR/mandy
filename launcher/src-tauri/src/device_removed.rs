@@ -61,6 +61,21 @@ fn code(words: &str) -> Option<String> {
     Some(format!("{name} (0x{code:08X})"))
 }
 
+/// What the game says of the card's clocks where they are raised (`crates/leonida-gpu/src/cardclock.rs`).
+const RAISED: &str = "card clocks raised over the driver's default: ";
+
+/// By how much, core and memory, where `line` says that a card's clocks are raised: "+250 / +1000 MHz", the same in every
+/// language. Of several cards, the first with raised ones.
+pub fn raised_clocks(line: &str) -> Option<String> {
+    let (_, cards) = line.split_once(RAISED)?;
+    let clock = |text: &str, name: &str| text.trim().strip_prefix(name)?.strip_suffix(" MHz")?.trim().parse::<i32>().ok();
+    cards.split(". ").next()?.split(';').find_map(|card| {
+        let (core, memory) = card.split_once(',')?;
+        let (core, memory) = (clock(core, "core")?, clock(memory, "memory")?);
+        (core > 0 || memory > 0).then(|| format!("{core:+} / {memory:+} MHz"))
+    })
+}
+
 /// Places in the driver 621.47 where its own shader compiler, at work in the background, crashed on several PCs, with and
 /// without frame generation. Another version has other code there.
 const NVIDIA_COMPILER: [u64; 5] = [0x46_0b97, 0xfd_8ab9, 0xb1_722c, 0xb1_7200, 0x52_8d58];
@@ -73,6 +88,20 @@ pub fn in_nvidia_compiler(module: &str, offset: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raised_clocks_are_read_from_the_games_line() {
+        let line = |cards: &str| {
+            format!("2026-12-26T00:41:42.485532Z ERROR leonida_gpu::host::removal: {RAISED}{cards}. A card that runs other games so can stop in this one: try 0 first")
+        };
+        assert_eq!(raised_clocks(&line("core +250 MHz, memory +1000 MHz")).unwrap(), "+250 / +1000 MHz");
+        assert_eq!(raised_clocks(&line("core -100 MHz, memory +500 MHz")).unwrap(), "-100 / +500 MHz");
+        assert_eq!(raised_clocks(&line("core +0 MHz, memory +0 MHz; core +50 MHz, memory +0 MHz")).unwrap(), "+50 / +0 MHz");
+        for other in ["", "card clocks at the driver's default", "card clocks lowered under the driver's default: core -100 MHz, memory +0 MHz"] {
+            assert_eq!(raised_clocks(other), None, "{other}");
+        }
+        assert_eq!(raised_clocks(&line("core fast, memory +0 MHz")), None);
+    }
 
     const HUNG: &str = "leonida: host GPU failure: queue 1 submission; device removed: Der Grafiktreiber antwortet nicht. \
                         (0x887A0006); page fault at 0x1f00; no debug layer messages (LEONIDA_D3D12_DEBUG=1)";

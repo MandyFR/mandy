@@ -641,6 +641,8 @@ export interface ProcessStatus {
   unmadeWhy?: string | null
   /** Why the graphics card was lost, as DXGI names it: `DXGI_ERROR_DEVICE_HUNG (0x887A0006)`. */
   removed?: string | null
+  /** By how much the clocks of the card that was lost were raised, core and memory: `+250 / +1000 MHz`. */
+  raisedClocks?: string | null
   /** It crashed in the shader compiler of NVIDIA's driver. */
   nvidiaCompiler?: boolean
   /** PLAY only: DLSS's frame generation was on and made no picture in all this game. */
