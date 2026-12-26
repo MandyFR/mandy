@@ -2756,7 +2756,8 @@ mod tests {
         let tired = Host { tired_compiler: true, ..nvidia };
         for hash in super::SUN_SHADOWS_IN_TWO {
             assert!(!host_allows(hash, "compute", &tired), "{hash:016x}");
-            for other in [nvidia, arc, radv, intel, radeon] {
+            // (Not `arc`: with waves of 16 neither runs, whatever the driver.)
+            for other in [nvidia, radv, intel, radeon] {
                 assert!(host_allows(hash, "compute", &other), "{hash:016x} on {other:?}");
             }
         }
