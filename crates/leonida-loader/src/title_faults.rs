@@ -40,10 +40,15 @@ fn r8(ctx: &mut CONTEXT) -> &mut u64 {
     &mut ctx.R8
 }
 
+/// How far the title's image goes at the least: its tables of functions are in it.
+const IMAGE: usize = 0xAC0_0000;
+
 /// What is wrong at a place.
 enum Fault {
     /// A read through `register`, which holds `holds` (what the title made of nothing), at `field` behind it.
     Reads { register: Register, holds: u64, field: u64 },
+    /// The call of an object's second function (`[rax + 8]`), where `rax` is no table of the title's.
+    NoTable,
 }
 
 /// Bytes read in the place of an object that is not there, on a boundary any of the title's reads can ask for.
@@ -95,7 +100,7 @@ const fn legs(at: usize, code: &'static [(usize, Code)]) -> Place {
 const PAIR: &[(usize, Code)] =
     &[(0x51c_350a, Code::new(38, 0xa2fe_3893_e16e_58ca)), (0x51c_3534, Code::new(17, 0x0c72_a106_9512_953b))];
 
-static PLACES: [Place; 16] = [
+static PLACES: [Place; 17] = [
     // The kind of a streamed object: three tables are asked for its number, and only the first two answers are tested.
     // Met at the end of the loading, on some PCs at every start. The caller asks a table with the kind; 255 is the one
     // number that table answers "none" for, and the caller then leaves by its own way out.
@@ -218,6 +223,19 @@ static PLACES: [Place; 16] = [
         ],
         what: "the other half of an object that broke was gone before what was fixed to it went over: left out",
     },
+    // A queued job whose object was destroyed before its turn: its table of functions is no table. The title has a kind
+    // of object it does not call there either; this one goes the same way.
+    Place {
+        name: "job",
+        at: 0x27_efbe,
+        fault: Fault::NoTable,
+        answer: Answer::At(0x27_efc1, None),
+        code: &[
+            (0x27_efb1, Code::new(16, 0x500a_6b05_a3e9_1f2e)),
+            (0x27_efc1, Code::new(11, 0x1f5b_4365_6c8f_5b4c)),
+        ],
+        what: "a queued job's object was destroyed before its turn: the job is left out",
+    },
 ];
 
 /// Where the known image is, 0 without it or with the guard off.
@@ -285,10 +303,16 @@ fn read_failed(fault: &EXCEPTION_RECORD, address: Option<usize>) -> bool {
 }
 
 /// Whether `fault` is what is wrong at a place of the image at `base`.
-fn is_the_fault(kind: &Fault, _base: usize, fault: &EXCEPTION_RECORD, ctx: &mut CONTEXT) -> bool {
+fn is_the_fault(kind: &Fault, base: usize, fault: &EXCEPTION_RECORD, ctx: &mut CONTEXT) -> bool {
     match *kind {
         Fault::Reads { register, holds, field } => {
             read_failed(fault, Some((holds + field) as usize)) && *register(ctx) == holds
+        }
+        // (An address no pointer can have is told as the last one.)
+        Fault::NoTable => {
+            let slot = ctx.Rax.wrapping_add(8) as usize;
+            (read_failed(fault, Some(slot)) || read_failed(fault, Some(usize::MAX)))
+                && (ctx.Rax as usize).wrapping_sub(base) >= IMAGE
         }
     }
 }
@@ -413,6 +437,7 @@ mod tests {
                 *register(&mut ctx) = holds;
                 fault.ExceptionInformation[1] = (holds + field) as usize;
             }
+            Fault::NoTable => (ctx.Rax, fault.ExceptionInformation[1]) = (0, 8),
         }
         (fault, ctx)
     }
@@ -488,6 +513,21 @@ mod tests {
         }
     }
 
+    /// Only where the table is no part of the title: a read that fails in one of its tables is something else.
+    #[test]
+    fn a_job_of_a_destroyed_object_is_left_out() {
+        let place = place(0x27_efbe);
+        let asked = |table: usize, address: usize| {
+            let (mut fault, mut ctx) = faulting(place);
+            (ctx.Rax, fault.ExceptionInformation[1]) = (table as u64, address);
+            answer(place, BASE_AT, &fault, &mut ctx, there).then_some(ctx.Rip as usize - BASE_AT)
+        };
+        for (table, address) in [(0, 8), (0x1000_0170_0e05_e7a0, usize::MAX), (0x2_0000_0000, 0x2_0000_0008)] {
+            assert_eq!(asked(table, address), Some(0x27_efc1), "{table:#x}");
+        }
+        assert_eq!(asked(BASE_AT + 0x600_0000, BASE_AT + 0x600_0008), None);
+    }
+
     /// Every place: its own fault is answered, and no other.
     #[test]
     fn any_other_fault_stays_a_crash() {
@@ -517,6 +557,7 @@ mod tests {
                     refused(&|fault, _| fault.ExceptionInformation[1] += 8);
                     refused(&|_, ctx| *register(ctx) += 0x1000);
                 }
+                Fault::NoTable => refused(&|fault, _| fault.ExceptionInformation[1] += 8),
             }
         }
     }
