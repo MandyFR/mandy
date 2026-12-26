@@ -377,12 +377,21 @@ fn export(module: usize, name: &std::ffi::CStr) -> Result<usize, String> {
 /// The versions the runtime offers on the host device for an effect,
 /// newest first as the runtime lists them: (id, name).
 pub fn versions(library: Library, create_desc_type: u64) -> Vec<(u64, String)> {
-    let (Some(api), Some(host)) = (api(library), crate::host::host()) else { return Vec::new() };
+    crate::host::host().map_or_else(Vec::new, |host| versions_on(&host.device, library, create_desc_type))
+}
+
+/// [`versions`] on `device`.
+pub(crate) fn versions_on(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    library: Library,
+    create_desc_type: u64,
+) -> Vec<(u64, String)> {
+    let Some(api) = api(library) else { return Vec::new() };
     let mut count = 0u64;
     let mut q = GetVersions {
         header: Header::new(QUERY_GET_VERSIONS),
         create_desc_type,
-        device: host.device.as_raw(),
+        device: device.as_raw(),
         count: &mut count,
         ids: std::ptr::null_mut(),
         names: std::ptr::null_mut(),
@@ -512,16 +521,35 @@ fn load_effects_beside(loader: &str) {
 }
 
 fn load(library: Library) -> Result<String, String> {
-    use windows_sys::Win32::System::LibraryLoader::{LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
     crate::host::host().ok_or("no host D3D12 device")?;
     let path = library_path(library)?;
-    if !std::path::Path::new(&path).is_file() {
+    open(library, &path)?;
+    let names = |kind| {
+        let v: Vec<String> = versions(library, kind).into_iter().map(|(_, name)| name).collect();
+        if v.is_empty() { "none".to_owned() } else { v.join(", ") }
+    };
+    let upscaler = names(CREATE_UPSCALE);
+    match library {
+        Library::Amd => {
+            let framegeneration = names(CREATE_FRAMEGENERATION);
+            Ok(format!("FidelityFX loader {path}; upscaler versions {upscaler}; frame generation versions {framegeneration}"))
+        }
+        // (DittoSR lists no frame generation versions: its own context is
+        // made where its ini has `frame_gen=1`.)
+        Library::Ditto => Ok(format!("DittoSR {path}; upscaler versions {upscaler}")),
+    }
+}
+
+/// Loads the DLL at `path` as `library`'s; its calls are then [`api`]'s.
+pub(crate) fn open(library: Library, path: &str) -> Result<(), String> {
+    use windows_sys::Win32::System::LibraryLoader::{LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
+    if !std::path::Path::new(path).is_file() {
         return Err(format!("no {path}"));
     }
     if library == Library::Amd {
-        load_effects_beside(&path);
+        load_effects_beside(path);
     }
-    let w = wide(&path);
+    let w = wide(path);
     // SAFETY: a terminated path. The altered search finds the libraries the
     // loader itself links to in its own folder.
     let module = unsafe { LoadLibraryExW(w.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
@@ -547,20 +575,7 @@ fn load(library: Library) -> Result<String, String> {
         }
     };
     let _ = API[library.index()].set(api);
-    let names = |kind| {
-        let v: Vec<String> = versions(library, kind).into_iter().map(|(_, name)| name).collect();
-        if v.is_empty() { "none".to_owned() } else { v.join(", ") }
-    };
-    let upscaler = names(CREATE_UPSCALE);
-    match library {
-        Library::Amd => {
-            let framegeneration = names(CREATE_FRAMEGENERATION);
-            Ok(format!("FidelityFX loader {path}; upscaler versions {upscaler}; frame generation versions {framegeneration}"))
-        }
-        // (DittoSR lists no frame generation versions: its own context is
-        // made where its ini has `frame_gen=1`.)
-        Library::Ditto => Ok(format!("DittoSR {path}; upscaler versions {upscaler}")),
-    }
+    Ok(())
 }
 
 #[cfg(test)]
