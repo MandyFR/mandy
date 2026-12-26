@@ -51,6 +51,9 @@ enum Fault {
     NoTable,
     /// A stop of the title's own (`int3`).
     Stop,
+    /// The same, where the head of a list of free contexts (`eax`) says there is none. (`rsi` tells the way there from
+    /// another to the same stop.)
+    NoneFree,
 }
 
 /// Bytes read in the place of an object that is not there, on a boundary any of the title's reads can ask for.
@@ -69,6 +72,8 @@ enum Answer {
     ByAnswer(usize, usize),
     /// With the same read, of these bytes: the register then holds their address.
     Instead(&'static Bytes),
+    /// At this place once this is so, which is asked for [`WAIT`] at the most; if it does not come, not at all.
+    Wait { until: fn(&CONTEXT) -> bool, then: usize },
 }
 
 struct Place {
@@ -102,7 +107,18 @@ const fn legs(at: usize, code: &'static [(usize, Code)]) -> Place {
 const PAIR: &[(usize, Code)] =
     &[(0x51c_350a, Code::new(38, 0xa2fe_3893_e16e_58ca)), (0x51c_3534, Code::new(17, 0x0c72_a106_9512_953b))];
 
-static PLACES: [Place; 19] = [
+/// What the head of the list of contexts has in its low half when none is free.
+const NONE_FREE: u64 = 0x1_fffe;
+const WAIT: Duration = Duration::from_secs(5);
+
+/// Whether the list of contexts of the pool in `rcx` has a free one now.
+fn context_free(ctx: &CONTEXT) -> bool {
+    let mut head = [0; 8];
+    diagnostic_read((ctx.Rcx as usize).wrapping_add(0x20), &mut head)
+        && u64::from_le_bytes(head) & 0xffff_ffff != NONE_FREE
+}
+
+static PLACES: [Place; 20] = [
     // The kind of a streamed object: three tables are asked for its number, and only the first two answers are tested.
     // Met at the end of the loading, on some PCs at every start. The caller asks a table with the kind; 255 is the one
     // number that table answers "none" for, and the caller then leaves by its own way out.
@@ -263,6 +279,16 @@ static PLACES: [Place; 19] = [
         code: &[(0x3dd_e89c, Code::new(21, 0xc232_114e_57b0_9405))],
         what: "a pool of the scripts' objects still had some as the session ended: taken down all the same",
     },
+    // The contexts of the frame's jobs are all taken: the title stops instead of waiting for one. The wait is here, and
+    // the title then takes one as if it had just come. (`LEONIDA_JOBPOOL_SCALE` gives it four times as many.)
+    Place {
+        name: "batch",
+        at: 0x8f_67e7,
+        fault: Fault::NoneFree,
+        answer: Answer::Wait { until: context_free, then: 0x8f_660e },
+        code: &[(0x8f_660e, Code::new(15, 0xf888_3876_4eeb_7d64)), (0x8f_67e7, Code::new(1, 0xaf64_814c_8603_04eb))],
+        what: "the contexts of the frame's jobs were all taken: waited for one",
+    },
 ];
 
 /// Where the known image is, 0 without it or with the guard off.
@@ -342,6 +368,11 @@ fn is_the_fault(kind: &Fault, base: usize, fault: &EXCEPTION_RECORD, ctx: &mut C
                 && (ctx.Rax as usize).wrapping_sub(base) >= IMAGE
         }
         Fault::Stop => fault.ExceptionCode == EXCEPTION_BREAKPOINT,
+        Fault::NoneFree => {
+            fault.ExceptionCode == EXCEPTION_BREAKPOINT
+                && ctx.Rax & 0xffff_ffff == NONE_FREE
+                && ctx.Rsi == 0xffff_ffff_0000_0000
+        }
     }
 }
 
@@ -373,6 +404,16 @@ fn answer(
         Answer::Instead(bytes) => {
             let Fault::Reads { register, .. } = place.fault else { return false };
             *register(ctx) = bytes.0.as_ptr() as u64;
+        }
+        Answer::Wait { until, then } => {
+            let since = Instant::now();
+            while !until(ctx) {
+                if since.elapsed() >= WAIT {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            ctx.Rip = (base + then) as u64;
         }
     }
     true
@@ -447,6 +488,8 @@ mod tests {
     use leonida_core::title_code::{in_file, player_copy};
 
     const BASE_AT: usize = 0x1_8000_0000;
+    /// A pool of contexts whose first is free.
+    static A_FREE_ONE: [u64; 5] = [0; 5];
 
     fn place(at: usize) -> &'static Place {
         PLACES.iter().find(|place| place.at == at).expect("a place of the table")
@@ -467,6 +510,11 @@ mod tests {
             }
             Fault::NoTable => (ctx.Rax, fault.ExceptionInformation[1]) = (0, 8),
             Fault::Stop => (fault.ExceptionCode, fault.NumberParameters) = (EXCEPTION_BREAKPOINT, 1),
+            Fault::NoneFree => {
+                (fault.ExceptionCode, fault.NumberParameters) = (EXCEPTION_BREAKPOINT, 1);
+                (ctx.Rax, ctx.Rsi) = (7 << 32 | NONE_FREE, 0xffff_ffff_0000_0000);
+                ctx.Rcx = A_FREE_ONE.as_ptr() as u64;
+            }
         }
         (fault, ctx)
     }
@@ -564,6 +612,29 @@ mod tests {
         }
     }
 
+    /// A pool of contexts whose head says none is free; another thread gives one back.
+    #[test]
+    fn a_context_is_waited_for() {
+        let place = place(0x8f_67e7);
+        let pool: [AtomicU64; 5] = std::array::from_fn(|_| AtomicU64::new(0));
+        pool[4].store(7 << 32 | NONE_FREE, Relaxed);
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                std::thread::sleep(Duration::from_millis(30));
+                pool[4].store(8 << 32 | 3, Relaxed);
+            });
+            let (fault, mut ctx) = faulting(place);
+            ctx.Rcx = pool.as_ptr() as u64;
+            assert!(answer(place, BASE_AT, &fault, &mut ctx, there));
+            assert_eq!(ctx.Rip, (BASE_AT + 0x8f_660e) as u64);
+        });
+        assert_eq!(pool[4].load(Relaxed), 8 << 32 | 3, "the title takes it itself");
+        // The other way to the same stop, with a context taken, is none of this.
+        let (fault, mut ctx) = faulting(place);
+        ctx.Rsi = 0;
+        assert!(!answer(place, BASE_AT, &fault, &mut ctx, there));
+    }
+
     /// Every place: its own fault is answered, and no other.
     #[test]
     fn any_other_fault_stays_a_crash() {
@@ -595,6 +666,7 @@ mod tests {
                 }
                 Fault::NoTable => refused(&|fault, _| fault.ExceptionInformation[1] += 8),
                 Fault::Stop => {}
+                Fault::NoneFree => refused(&|_, ctx| ctx.Rax += 1),
             }
         }
     }
@@ -627,6 +699,7 @@ mod tests {
                 Answer::At(at, _) => vec![*at],
                 Answer::ByAnswer(none, some) => vec![*none, *some],
                 Answer::Instead(_) => vec![],
+                Answer::Wait { then, .. } => vec![*then],
             };
             on.push(place.at);
             for (at, code) in place.code {
