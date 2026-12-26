@@ -27,7 +27,7 @@
    * NVIDIA did not sign, made by a third party, experimental, which the game loads itself from its own folder after
    * checking its SHA-256. Downloaded here with a click too, never by itself.
    */
-  const { hardware, runtimes, settings, commands, notices, engine } = useStores()
+  const { hardware, runtimes, settings, commands, notices } = useStores()
   const touch = useTouch()
 
   const rtx50 = $derived(isRtx50(hardware.current))
@@ -73,7 +73,6 @@
       id="dlssNr"
       label={t('settings.upscaling.dlssNr.label')}
       {help}
-      note={engine.native ? t('native.row.none') : ''}
       changed={on}
     >
       <Switch label={t('settings.upscaling.dlssNr.label')} checked={on} onchange={setOn} />
