@@ -1144,8 +1144,8 @@ fn missing_beside(value: Option<&std::ffi::OsStr>, at: &Path) -> Option<PathBuf>
 /// What a start says of the folder [`missing`] from `dir`: what is lost without it, and how to have it back.
 pub fn missing_said(dir: &Path) -> String {
     format!(
-        "the shader-replace folder is missing ({}): every shader runs as translated, without ray traced shadows and \
-         reflections. Extract the whole package again, so that the folder is beside leonida.exe",
+        "the shader-replace folder is missing ({}): every shader runs as translated, without what the replacements \
+         mend, and slower. Extract the whole package again, so that the folder is beside leonida.exe",
         dir.display()
     )
 }
@@ -1520,10 +1520,9 @@ fn is_hlsl(name: &str) -> bool {
 }
 
 /// Why a folder that gave no usable replacement deserves a warning: every
-/// program then runs as translated, and the ray tracing programs among them
-/// (the distant shadow traces, the shadow rays, the VBuffer trace) walk the
-/// console's own structures, which nothing builds under host ray tracing, so
-/// their effects silently miss (`rt::walks_unbuilt`). The usual cause is
+/// program then runs as translated, without what the replacements mend and
+/// save. (The rays stay: the 59 ray tracing programs, translated without a
+/// replacement, all give theirs to the card.) The usual cause is
 /// naming the HLSL sources (`shaders\replace`) in place of the compiled
 /// folder the build writes (`target\shader-replace`). `None` when something
 /// is usable.
@@ -1536,11 +1535,12 @@ fn nothing_usable(usable: usize, names: &[String]) -> Option<String> {
         format!(
             "no usable replacement: the folder holds {sources} HLSL sources (.hlsl), not compiled .dxil files; \
              name the compiled folder the build writes (target\\shader-replace, or bin\\shader-replace in the \
-             package). Without them ray traced shadows and reflections are missing"
+             package). Without them every program runs as translated: rays and all, but without what the \
+             replacements mend, and slower"
         )
     } else {
-        "no usable replacement in the folder: every program runs as translated, and ray traced shadows and \
-         reflections are missing (LEONIDA_SHADER_REPLACE unset or 0 is the way to run without them on purpose)"
+        "no usable replacement in the folder: every program runs as translated, rays and all, but without what the \
+         replacements mend, and slower (LEONIDA_SHADER_REPLACE=0 is the way to run without them on purpose)"
             .to_owned()
     })
 }
@@ -2606,7 +2606,7 @@ mod tests {
             assert_eq!(super::missing_beside(Some(OsStr::new(value)), &at), None, "{value}");
         }
         let said = super::missing_said(&beside);
-        assert!(said.contains(&beside.display().to_string()) && said.contains("without ray traced shadows"), "{said}");
+        assert!(said.contains(&beside.display().to_string()) && said.contains("without what the replacements mend"), "{said}");
         let tree = temp.path().join("target").join("shader-replace");
         std::fs::create_dir(&tree).unwrap();
         assert_eq!(super::missing_beside(None, &at), None, "the build tree's");
