@@ -125,8 +125,12 @@ pub(crate) fn png([width, height]: [u32; 2], texels: &[u8]) -> Vec<u8> {
 mod tests {
     use super::*;
 
+    /// One of these tests at a time: what one gives would be the other's picture, too.
+    static ONE: Mutex<()> = Mutex::new(());
+
     #[test]
     fn a_photo_is_of_the_next_picture_that_is_not_black() {
+        let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
         let path = std::env::temp_dir().join(format!("leonida-native-photo-{}.png", std::process::id()));
         let from = want_photo(&path);
         let picture = |of: u8| Ok(([2, 2], vec![of; 12]));
@@ -149,6 +153,7 @@ mod tests {
 
     #[test]
     fn a_picture_is_written_for_who_asked_and_told_once() {
+        let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
         let folder = std::env::temp_dir().join(format!("leonida-native-pictures-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         let (one, two, nowhere) = (folder.join("one.png"), folder.join("two.png"), folder.join("no such folder").join("three.png"));
