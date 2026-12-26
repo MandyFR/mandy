@@ -157,6 +157,8 @@ fn report(lparam: isize) {
     }
     if super::owns_capture(game) && !super::held_by_a_menu() {
         super::take_raw_motion(lparam);
+    } else if super::held_by_a_menu() && super::mnk_enabled() {
+        super::moved_over_a_menu(lparam);
     }
     // SAFETY: a plain query.
     let now = unsafe { GetTickCount64() };
