@@ -51,9 +51,70 @@ fn walks_closer() -> bool {
     *CLOSER.get_or_init(|| std::env::var("LEONIDA_ONLINE_WALK").map_or(true, |v| v.trim() != "0"))
 }
 
+/// `LEONIDA_ONLINE_STREET_WALK=0`: the host's people go at a walk, a run or a sprint and nothing between, as before.
+fn street_walks_closer() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    stays_on(&ON, "LEONIDA_ONLINE_STREET_WALK")
+}
+
+/// The pace of one of the host's people, `behind_m` where they are, whose gait is `pace`: slower than a walk as well, for who
+/// strolls was two metres ahead before long.
+fn pace_of_a_stroller(pace: f32, behind_m: f32) -> f32 {
+    let more = if behind_m.is_finite() { (behind_m * 0.55).clamp(-0.25 - 0.2 * pace, 1.2) } else { 0.0 };
+    (pace + more).clamp(0.55, 3.0)
+}
+
+/// How fast one of the host's people goes by the last two words of them and the time between the two getting here. Of two
+/// that come in one picture after a late one that is twice as fast and more, and whoever walked broke into a run for a
+/// moment. Whose way is known (`leonida_path.rs`) goes as fast as that says.
+fn speed_by_words(way_is_known: bool, by_words: f32) -> f32 {
+    if way_is_known && street_walks_closer() { 0.0 } else { by_words }
+}
+
 #[cfg(test)]
 mod leonida_walk_tests {
+    use super::fake_title::{self, BASE, Did, Kind, title};
     use super::*;
+
+    /// Somebody of the host's who goes at `mps` for twenty seconds: how far off the one here is at the most once it is on its way,
+    /// and how often it was moved by hand.
+    fn goes_along(mps: f32) -> (f32, usize) {
+        let mut t = title();
+        t.can_walk();
+        COOP_WS_NPC_LOCO_STATE.lock().unwrap().clear();
+        let ped = t.make(Kind::Ped, [100.0, 100.0, 20.0]);
+        let (dt, mut most, mut by_hand) = (1.0 / 30.0, 0.0f32, 0);
+        for i in 0..600 {
+            let to = [100.0 + mps * dt * i as f32, 100.0, 20.0];
+            assert!(drive_world_sync_npc_locomotion(BASE, &t.table, 7, ped, to, -90.0, [mps, 0.0, 0.0], 0.0, dt));
+            // (An update takes no time here: when they were sent on goes back by as much.)
+            COOP_WS_NPC_LOCO_STATE.lock().unwrap().iter_mut().for_each(|one| one.last_dispatch -= Duration::from_millis(33));
+            by_hand += t.did().iter().filter(|d| matches!(d, Did::Moved(..))).count();
+            let is = fake_title::place(ped);
+            most = most.max(if i > 60 { (to[0] - is[0]).abs() } else { 0.0 });
+            fake_title::set_place(ped, [is[0] + fake_title::walks_at(ped) * dt, is[1], is[2]]);
+        }
+        fake_title::forget_orders();
+        (most, by_hand)
+    }
+
+    /// The title's walk is one speed and its run another; people go at any. They were two metres off and fetched along by hand,
+    /// for as long as they went.
+    #[test]
+    fn the_hosts_people_go_at_their_own_pace() {
+        for mps in [1.0, 1.4, 1.9, 2.8, 4.4] {
+            let (off, by_hand) = goes_along(mps);
+            println!("{mps} m/s: {off:.2} m off, {by_hand} times by hand");
+            assert!(off < 1.0 && by_hand == 0, "{mps} m/s: {off} m off, {by_hand} times by hand");
+        }
+        SAY_NO.with_borrow_mut(|no| no.push("LEONIDA_ONLINE_STREET_WALK"));
+        let before = [1.9, 4.4].map(goes_along);
+        SAY_NO.with_borrow_mut(Vec::clear);
+        println!("before: {before:?}");
+        assert!(before.iter().all(|(off, by_hand)| *off > 2.0 && *by_hand > 40), "before: {before:?}");
+        // Two words of a walk that came in one picture of 33 ms, after a late one.
+        assert_eq!([speed_by_words(true, 0.093 / 0.033), speed_by_words(false, 1.4)], [0.0, 1.4]);
+    }
 
     #[test]
     fn a_character_behind_hurries_and_one_ahead_waits() {

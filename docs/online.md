@@ -538,6 +538,11 @@ street: `test_player --invite INVITATION --scenario passager --enregistre FILE` 
 `--heberge SECRET --rejoue FILE` tells it to a real guest again and again (`tape.rs`). The file stays on the PC and has no name,
 no message, no other player and nothing of the invitation in it.
 
+**They go at their own pace.** The title's walk, run and sprint are three speeds, and people go at any: whoever did was two
+metres off before long and was then slid along by hand, for as long as they went. Now the pace of each follows how far behind
+or ahead of the true one they are, as it does for the players' characters (`crates/leonida-coop/leonida_walk.rs`;
+`LEONIDA_ONLINE_STREET_WALK=0`: as before).
+
 **Blows, and who goes down by them**: each move of a player's fight is made again by the character that stands for them, by
 the title's own number of it, and so is each move of the host's people around the players, theirs when they are struck among
 them. Whose body goes loose at the host's goes loose at the guests' in the same instant, lies where the true one does and

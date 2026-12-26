@@ -39975,7 +39975,6 @@ fn drive_world_sync_npc_locomotion(
         && has_go_task
         && let Some(ped_h) = get_entity_script_handle(base, rvas, ped_ptr)
     {
-        let eff_blend = desired_blend.max(0.75);
         let vel_dir = if vel_horiz >= 0.20 {
             [vel[0] / vel_horiz, vel[1] / vel_horiz]
         } else if dist_xy >= 0.20 {
@@ -39983,6 +39982,14 @@ fn drive_world_sync_npc_locomotion(
         } else {
             let rad = target_heading.to_radians();
             [-rad.sin(), rad.cos()]
+        };
+        // Leonida: at the pace it takes to be where they are (`leonida_walk.rs`): there were three, and whoever went at another
+        // was fetched along by hand each time they were two metres off.
+        let closer = street_walks_closer();
+        let eff_blend = if closer {
+            pace_of_a_stroller(desired_blend.max(0.75), dx * vel_dir[0] + dy * vel_dir[1])
+        } else {
+            desired_blend.max(0.75)
         };
         let lead_dist = (horiz_speed * 1.50).clamp(3.0, 10.0);
         let lead_pos = [
@@ -40071,7 +40078,7 @@ fn drive_world_sync_npc_locomotion(
                 go_s(&ped_h, eff_blend, &pt, 0, 0);
             }
         }
-        if ((should_issue && !used_real_go) || (!should_issue && tier_changed))
+        if ((should_issue && !used_real_go) || (!should_issue && (tier_changed || closer)))
             && rvas.fn_set_ped_desired_move_blend != 0
         {
             let set_blend: extern "system" fn(u64, f32) =
@@ -48765,7 +48772,7 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
                         pred_pos,
                         pred_hdg,
                         pred_vel,
-                        slot.last_disp_speed,
+                        speed_by_words(path.is_some(), slot.last_disp_speed), // Leonida.
                         tick_dt_s,
                     ) {
                         slot.ent_ptr = 0;
