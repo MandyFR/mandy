@@ -1574,12 +1574,19 @@ pub fn on_network(mounts: &str, path: &Path) -> bool {
         .is_some_and(|(_, kind)| SHARES.contains(&kind))
 }
 
+/// Whether a mounted filesystem is a place to install in: not the system's own, and not a folder the system empties by
+/// itself (systemd: `/tmp` after 10 days, `/var/tmp` after 30), which CachyOS, among others, mounts as a volume of its own.
+fn is_install_target(mount: &Path) -> bool {
+    const SYSTEM: &[&str] = &["/", "/home", "/var", "/usr"];
+    const SYSTEM_AND_BELOW: &[&str] = &["/boot", "/sys", "/proc", "/tmp", "/var/tmp"];
+    !SYSTEM.iter().any(|dir| mount == Path::new(dir)) && !SYSTEM_AND_BELOW.iter().any(|dir| mount.starts_with(dir))
+}
+
 /// Lists writable install targets: `$HOME` first, followed by writable mounted local filesystems from `/proc/mounts`.
 pub fn mounted_drives() -> Vec<Drive> {
     const LOCAL_FS: &[&str] = &[
         "ext4", "btrfs", "xfs", "ntfs3", "fuseblk", "exfat", "vfat", "zfs", "f2fs",
     ];
-    const SKIP_MOUNTS: &[&str] = &["/", "/home", "/var", "/usr", "/boot", "/sys", "/proc"];
     let mut seen = BTreeSet::new();
     let mut drives = Vec::new();
     if let Some(home) = std::env::var_os("HOME")
@@ -1607,15 +1614,8 @@ pub fn mounted_drives() -> Vec<Drive> {
             continue;
         }
         let decoded = mount.replace("\\040", " ");
-        if SKIP_MOUNTS.contains(&decoded.as_str())
-            || decoded.starts_with("/boot")
-            || decoded.starts_with("/sys")
-            || decoded.starts_with("/proc")
-        {
-            continue;
-        }
         let root = PathBuf::from(&decoded);
-        if !is_dir_writable(&root) {
+        if !is_install_target(&root) || !is_dir_writable(&root) {
             continue;
         }
         if !seen.insert(decoded) {
@@ -1756,6 +1756,17 @@ mod tests {
         assert_eq!(folder(exe), Some(at("elsewhere")));
         fs::remove_file(at("proc/cwd")).unwrap();
         assert_eq!(folder(exe), None);
+    }
+
+    #[test]
+    fn a_folder_the_system_empties_is_no_place_to_install_in() {
+        for mount in ["/tmp", "/var/tmp", "/var/tmp/portage", "/", "/home", "/var", "/usr", "/boot", "/boot/efi"] {
+            assert!(!is_install_target(Path::new(mount)), "{mount}");
+        }
+        // A disk of the player's, wherever the system mounts it: by hand, by the desktop, on Bazzite.
+        for mount in ["/mnt/Games", "/run/media/player/Games", "/var/mnt/games", "/games", "/tmpgames"] {
+            assert!(is_install_target(Path::new(mount)), "{mount}");
+        }
     }
 
     #[test]
