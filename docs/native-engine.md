@@ -1,0 +1,77 @@
+# The native engine (experimental, off by default)
+
+`native/` is a second engine beside the usual one. The usual engine answers the game as the console's Direct3D would, call by call.
+This one takes the place of the game's own drawing functions and records Direct3D 12 itself, from the state the game keeps in
+memory. It is a workspace of its own: nothing in `crates/` or `apps/` depends on it, and `cargo` at the top does not build it.
+
+`LEONIDA_NATIVE=1` asks for it. Whenever something is missing, `leonida.exe` says why in one line and the usual engine starts.
+
+## What is there
+
+| Folder | What |
+|---|---|
+| `native/apps/game` | `leonida-native.exe` (`play`, `card`, `pc-program`) and `leonida_native.dll`, the library the game's program begins in |
+| `native/crates` | the engine: `-pc` (drawing, system, settings), `-input`, `-sound`, `-loader`, `-game` (the tables of 1.0.2.1), and small ones |
+| `native/pack` | what turns the game's shaders into programs for the player's card (`make-pack.exe`). **Nothing else depends on it**: it is a program that is run, and `render.pack` is what it leaves. The whole folder can be replaced |
+| `native/docs` | how it works: `PC_RENDER.md`, `PC_SYSTEM.md` |
+| `native/NOTICE.md` | where the source comes from, and the licences |
+
+## Building it
+
+Rust as in `rust-toolchain.toml`, a C compiler (Visual Studio's), and `dxc.exe` of the Windows SDK (or `DXC=<path>`).
+
+```powershell
+cd native
+cargo build --release
+```
+
+Then put these beside `leonida.exe`, in a folder `native`: `leonida-native.exe`, `leonida_native.dll`, `make-pack.exe`, and
+`D3D12\D3D12Core.dll` (the same file as in `leonida.exe`'s own `D3D12\`; version 1.620). `LEONIDA_NATIVE_FOLDER` names another folder.
+
+## A start
+
+`leonida.exe run <game> --execute` with `LEONIDA_NATIVE=1` runs `leonida-native.exe play <game>`, which looks at each of these in turn:
+
+1. its files are there; 2. the game is version 1.0.2.1; 3. nobody plays with these saves; 4. the card has shader model 6.6, resource
+binding tier 3, tiled resources tier 2, mesh shaders and enhanced barriers; 5. the disk has room (11 GB the first time);
+6. `render.pack` is made once for this kind of card; 7. the game's program is made into one Windows starts; 8. it runs.
+
+The first start has no list of the game's pipelines, so only those that need none are made before play. **Quit once the menu is
+there and start again**: the second start knows the list, and makes everything in a window that says how far it is.
+
+| Where | What |
+|---|---|
+| `<cache>\native\program` | `leonida-native-game.exe`, `render.pack`: **made of the player's own game. Never to be shared, zipped or uploaded** (`leonida zip-logs` leaves out anything that begins like them) |
+| `<cache>\native\pipelines`, `dstorage`, `images` | what can be made again |
+| `<cache>\native\logs\native.log` | the log |
+| `<data>\7952987A\native-settings.ini` | its settings: a copy of `settings.ini` the first time, then its own |
+| `<data>\7952987A\saves`, `storage` | the same saves as the usual engine. Only one of the two can have them open |
+| `<data>\7952987A\saves-before-native` | the saves as they were before each of the last three starts with this engine |
+
+## Measuring
+
+The log has, every five seconds: `… fps, … ms a frame, the longest … ms`, with what the game has of the card's memory, what Windows
+gives it, and what lies beside it in ordinary memory; the long frames and why; and, whenever it is so, `OVER THE CARD'S BUDGET by …`
+with what takes it. Once a minute, and whenever it changes, `runs as: …` says what it **really** runs with: the console's settings, the
+output, the upscaler with its preset and the size drawn, rays, ray reconstruction, generated pictures, and how much is streamed.
+
+The same conditions as our other measurements:
+
+```powershell
+$env:LEONIDA_NATIVE = "1"
+$env:LEONIDA_NATIVE_CONSOLE = "series-x"
+$env:LEONIDA_NATIVE_RESOLUTION = "2560x1440"
+$env:LEONIDA_NATIVE_UPSCALER = "dlss"
+$env:LEONIDA_NATIVE_UPSCALER_SCALE = "quality"
+$env:LEONIDA_NATIVE_DLSS_PRESET = "K"          # its own choice would be M
+$env:LEONIDA_NATIVE_RAY_TRACING = "hardware"
+$env:LEONIDA_NATIVE_RR = "off"
+$env:LEONIDA_NATIVE_FRAME_GENERATION = "off"
+```
+
+F9 shows the figures, F2 what limits the frames, F4 the frame rate alone. `LEONIDA_NATIVE_SCENE=<file>` plays a script (`native/docs/scenes`).
+
+## What it does not have
+
+The F1 menu, multiplayer, mods, Lua, the trainer, achievements, the usual engine's picture fixes, and any version of the game but 1.0.2.1.
+Add-ons the player owns on a console are not recognised: the game is told there are none.

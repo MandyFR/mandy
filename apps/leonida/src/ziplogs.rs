@@ -334,11 +334,21 @@ fn decode_text(bytes: &[u8]) -> String {
     }
 }
 
+/// Whether a file begins as a program does, or as what the native engine makes of the game's shaders: both are the
+/// player's own game (`native/apps/game/src/play.rs`), and nothing of that ever goes into a zip.
+fn is_program_or_pack(bytes: &[u8]) -> bool {
+    const STARTS: [&[u8]; 4] = [b"MZ", b"DXBC", b"LNPACK", b"LNPSHD"];
+    STARTS.iter().any(|start| bytes.starts_with(start))
+}
+
 /// Adds the file at `path`, decoded ([`decode_text`]) and redacted
 /// ([`redact`]), to `entries` as `zip_name`; a file that cannot be
-/// read is left out.
+/// read is left out, and so is one that is no text whatever its name says
+/// ([`is_program_or_pack`]).
 fn add_text_file(entries: &mut Vec<(String, Vec<u8>)>, zip_name: String, path: &Path) {
-    if let Ok(bytes) = fs::read(path) {
+    if let Ok(bytes) = fs::read(path)
+        && !is_program_or_pack(&bytes)
+    {
         let clean = redact(&decode_text(&bytes), own_profile());
         entries.push((zip_name, clean.into_bytes()));
     }
@@ -623,6 +633,20 @@ fn add_logs(entries: &mut Vec<(String, Vec<u8>)>, root: &Path, bin_dir: &Path) {
     }
 }
 
+/// The logs of the native engine (`LEONIDA_NATIVE=1`), from its own folder in the cache. The game's program and the pack
+/// lie in the folder beside that one, which is not looked into.
+fn add_native_logs(entries: &mut Vec<(String, Vec<u8>)>, cache: &Path) {
+    for ent in fs::read_dir(cache.join("native").join("logs")).into_iter().flatten().flatten() {
+        let path = ent.path();
+        if path.is_file()
+            && is_log_text(&path)
+            && let Some(name) = path.file_name()
+        {
+            add_text_file(entries, format!("native/{}", name.to_string_lossy()), &path);
+        }
+    }
+}
+
 pub fn run() -> Result<()> {
     let exe = std::env::current_exe().context("locating leonida.exe")?;
     let bin_dir = exe.parent().unwrap_or_else(|| Path::new("."));
@@ -654,7 +678,7 @@ pub fn run() -> Result<()> {
                 if sub.is_dir() {
                     let title_id = sub.file_name().unwrap_or_default().to_string_lossy();
                     for fname in
-                        ["crashes.log", "settings.ini", "last-steps.txt", "last-steps.1.txt", "last-steps.2.txt", "last-steps.3.txt"]
+                        ["crashes.log", "settings.ini", "native-crashes.log", "native-settings.ini", "last-steps.txt", "last-steps.1.txt", "last-steps.2.txt", "last-steps.3.txt"]
                     {
                         let p = sub.join(fname);
                         if p.is_file() {
@@ -666,8 +690,11 @@ pub fn run() -> Result<()> {
         }
     }
 
-    // 4. the text files beside the compiled pipelines
+    // 4. the text files beside the compiled pipelines, and the native engine's logs
     let cache = leonida_core::Config::load().ok().map(|c| c.cache_dir);
+    if let Some(cache) = &cache {
+        add_native_logs(&mut entries, cache);
+    }
     let explicit = std::env::var("LEONIDA_PIPELINE_CACHE_DIR").ok();
     add_pipeline_notes(&mut entries, &pipeline_dirs(explicit.as_deref(), cache.as_deref(), root));
 
@@ -693,6 +720,33 @@ pub fn run() -> Result<()> {
     println!("Logs zipped ({kb} KB): {}", zip_path.display());
     println!("Review the ZIP before sharing. File names and other personal information may remain.");
     Ok(())
+}
+
+#[cfg(test)]
+mod native_tests {
+    use super::{add_native_logs, add_text_file};
+
+    /// The native engine makes a program and a pack out of the player's own game: neither goes into a zip, by its place
+    /// or by any name it is given.
+    #[test]
+    fn nothing_made_of_the_game_goes_into_the_zip() {
+        let cache = std::env::temp_dir().join(format!("leonida-zip-native-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cache);
+        let (logs, made) = (cache.join("native").join("logs"), cache.join("native").join("program"));
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::create_dir_all(&made).unwrap();
+        std::fs::write(logs.join("native.log"), "a line").unwrap();
+        for (name, start) in [("game.log", &b"MZ\x90\0"[..]), ("pack.txt", b"LNPACK02...."), ("render.pack", b"LNPACK02"), ("shader.log", b"DXBC....")] {
+            std::fs::write(logs.join(name), start).unwrap();
+            std::fs::write(made.join(name), start).unwrap();
+        }
+        let mut entries = Vec::new();
+        add_native_logs(&mut entries, &cache);
+        assert_eq!(entries, [("native/native.log".to_owned(), b"a line".to_vec())]);
+        add_text_file(&mut entries, "logs/play.log".into(), &made.join("game.log"));
+        assert_eq!(entries.len(), 1, "whatever asks for it");
+        std::fs::remove_dir_all(&cache).unwrap();
+    }
 }
 
 #[cfg(test)]
