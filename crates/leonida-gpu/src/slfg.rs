@@ -67,6 +67,7 @@
 
 pub(crate) mod abi;
 mod choice;
+mod focus;
 
 pub use choice::{Choice, choose, facts, line, pick};
 pub(crate) use choice::{Fallback, Load, fell_back, gave_way, loads, note, past_2x_is_own};
@@ -448,6 +449,7 @@ fn load_and_init() -> Result<(), String> {
     let reflex = supported(abi::FEATURE_REFLEX, "Reflex");
     // (Here, not once the device is in: what fails there is when it helps.)
     log_plugins();
+    focus::install();
     tracing::info!(
         library = %path.display(),
         adapter = adapter.as_ref().map_or("?", |a| a.0.as_str()),
@@ -2037,10 +2039,12 @@ pub(crate) fn after_present(hwnd: windows::Win32::Foundation::HWND) {
     }
     let Some(functions) = FUNCTIONS.get() else { return };
     let Some(get_state) = functions.dlssg_get_state else { return };
+    // (Answered with the title's window, Streamline goes on without the focus.)
     let focused = has_focus(hwnd);
     let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
     keep_cap(hwnd, guard.as_ref().map_or(1, |s| if s.on { s.generated + 1 } else { 1 }));
     let Some(own) = guard.as_mut() else { return };
+    focus::presents(hwnd, own.on);
     if !own.on {
         // Followed while off too: the focus coming back while it is off is
         // not a return to make a cycle for.

@@ -22,7 +22,7 @@
 //! For FSR 3.1's interpolation ([`wanted`]), unless `LEONIDA_FG_CAR_FIX=0`: not for FSR 4's model, DittoSR, XeSS or the
 //! layer's own generator, which are given what they were.
 //!
-//! And for DLSS's, with `LEONIDA_FG_CAR_FIX_DLSS=1` only ([`ForDlss`]), on both its ways: Streamline's (`crate::slfg`)
+//! And for DLSS's, unless `LEONIDA_FG_CAR_FIX_DLSS=0` ([`ForDlss`]), on both its ways: Streamline's (`crate::slfg`)
 //! and leonida's own (`crate::dlssfg`). It takes the same depth and motion vectors by the same rules (NVIDIA's DLSS-FG
 //! guide: from the current frame to the one before, y down, in pixels of their own texture once scaled), and mixes them
 //! with an optical flow of its own, which keeps the car itself whole: only the edges of what stays with it are held
@@ -42,7 +42,7 @@ const SOURCE: &str = include_str!("fgcar.hlsl");
 
 /// The variable that turns it off.
 const SWITCH: &str = "LEONIDA_FG_CAR_FIX";
-/// The one that turns it on for DLSS's frame generation.
+/// The one that turns it off for DLSS's frame generation.
 const SWITCH_DLSS: &str = "LEONIDA_FG_CAR_FIX_DLSS";
 
 /// What the card's time of the passes goes under (`crate::cardzones`).
@@ -167,10 +167,10 @@ fn made(device: &ID3D12Device, render: [u32; 2], to: &'static For) -> Option<Fix
     }
 }
 
-/// `LEONIDA_FG_CAR_FIX_DLSS=1` (off unless asked: nobody has compared it in play yet); read once.
+/// On unless `LEONIDA_FG_CAR_FIX_DLSS=0`; read once.
 fn dlss_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| leonida_core::switch::on(SWITCH_DLSS))
+    *ON.get_or_init(|| leonida_core::switch::on_by_default(SWITCH_DLSS))
 }
 
 /// Whether DLSS's frame generation is given corrected inputs: a test's answer, else the environment's.
