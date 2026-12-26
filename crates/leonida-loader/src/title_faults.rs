@@ -49,6 +49,8 @@ enum Fault {
     Reads { register: Register, holds: u64, field: u64 },
     /// The call of an object's second function (`[rax + 8]`), where `rax` is no table of the title's.
     NoTable,
+    /// A stop of the title's own (`int3`).
+    Stop,
 }
 
 /// Bytes read in the place of an object that is not there, on a boundary any of the title's reads can ask for.
@@ -100,7 +102,7 @@ const fn legs(at: usize, code: &'static [(usize, Code)]) -> Place {
 const PAIR: &[(usize, Code)] =
     &[(0x51c_350a, Code::new(38, 0xa2fe_3893_e16e_58ca)), (0x51c_3534, Code::new(17, 0x0c72_a106_9512_953b))];
 
-static PLACES: [Place; 17] = [
+static PLACES: [Place; 19] = [
     // The kind of a streamed object: three tables are asked for its number, and only the first two answers are tested.
     // Met at the end of the loading, on some PCs at every start. The caller asks a table with the kind; 255 is the one
     // number that table answers "none" for, and the caller then leaves by its own way out.
@@ -236,6 +238,31 @@ static PLACES: [Place; 17] = [
         ],
         what: "a queued job's object was destroyed before its turn: the job is left out",
     },
+    // Stops of the title's own (`int3`), after which it goes on by itself where a debugger lets it.
+    //
+    // The world's paths for walkers are emptied while a piece of them is still loading or in use: the piece stays, as in
+    // the two stores beside it, which look before they ask.
+    Place {
+        name: "paths",
+        at: 0x1bb_686b,
+        fault: Fault::Stop,
+        answer: Answer::At(0x1bb_686c, None),
+        code: &[
+            (0x1bb_685e, Code::new(14, 0xbdce_55a8_7cff_f5c7)),
+            (0x1bb_686c, Code::new(8, 0x6997_7fa9_61b8_61cf)),
+        ],
+        what: "a piece of the walkers' paths was still in use as they were emptied: it stays",
+    },
+    // A pool of the scripts' objects is taken down with some left in it. The title has cleared the pool's marks right
+    // before it stops, and takes the pool down right after.
+    Place {
+        name: "scripts",
+        at: 0x3dd_e8ad,
+        fault: Fault::Stop,
+        answer: Answer::At(0x3dd_e8ae, None),
+        code: &[(0x3dd_e89c, Code::new(21, 0xc232_114e_57b0_9405))],
+        what: "a pool of the scripts' objects still had some as the session ended: taken down all the same",
+    },
 ];
 
 /// Where the known image is, 0 without it or with the guard off.
@@ -314,6 +341,7 @@ fn is_the_fault(kind: &Fault, base: usize, fault: &EXCEPTION_RECORD, ctx: &mut C
             (read_failed(fault, Some(slot)) || read_failed(fault, Some(usize::MAX)))
                 && (ctx.Rax as usize).wrapping_sub(base) >= IMAGE
         }
+        Fault::Stop => fault.ExceptionCode == EXCEPTION_BREAKPOINT,
     }
 }
 
@@ -438,6 +466,7 @@ mod tests {
                 fault.ExceptionInformation[1] = (holds + field) as usize;
             }
             Fault::NoTable => (ctx.Rax, fault.ExceptionInformation[1]) = (0, 8),
+            Fault::Stop => (fault.ExceptionCode, fault.NumberParameters) = (EXCEPTION_BREAKPOINT, 1),
         }
         (fault, ctx)
     }
@@ -528,6 +557,13 @@ mod tests {
         assert_eq!(asked(BASE_AT + 0x600_0000, BASE_AT + 0x600_0008), None);
     }
 
+    #[test]
+    fn a_stop_of_the_title_s_own_is_stepped_over() {
+        for at in [0x1bb_686b, 0x3dd_e8ad] {
+            assert_eq!(goes_on(at).0, at + 1);
+        }
+    }
+
     /// Every place: its own fault is answered, and no other.
     #[test]
     fn any_other_fault_stays_a_crash() {
@@ -558,6 +594,7 @@ mod tests {
                     refused(&|_, ctx| *register(ctx) += 0x1000);
                 }
                 Fault::NoTable => refused(&|fault, _| fault.ExceptionInformation[1] += 8),
+                Fault::Stop => {}
             }
         }
     }
