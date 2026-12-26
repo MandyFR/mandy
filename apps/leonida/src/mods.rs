@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use crate::mod_files::*;
-pub use crate::mod_files::fills_the_pause_menu;
+pub(crate) use crate::mod_files::fills_the_pause_menu;
 
 /// Non-system `winmm.dll` proxy loaded beside `leonida.exe` by [`load_winmm`].
 static WINMM_PROXY: OnceLock<PathBuf> = OnceLock::new();
