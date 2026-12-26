@@ -3330,6 +3330,16 @@ fn held_by_a_menu() -> bool {
     crate::settings::is_open() || (MAP_OPEN_HINT.load(Ordering::Relaxed) && !crate::mapmouse::wheel_only())
 }
 
+/// Looks, with every reading of the pads, whether the settings menu or the world map has closed since the last one.
+#[cfg(windows)]
+pub(super) fn look_for_a_closed_menu() {
+    static OPEN: AtomicBool = AtomicBool::new(false);
+    let open = crate::settings::is_open() || (crate::mapmouse::is_map_active() && !crate::mapmouse::wheel_only());
+    if OPEN.swap(open, Ordering::Relaxed) && !open {
+        listener::menu_closed();
+    }
+}
+
 /// The relative motion of one report of a mouse (`lparam` of its `WM_INPUT`), given to the camera and the stick.
 #[cfg(windows)]
 fn take_raw_motion(lparam: isize) {
@@ -3365,6 +3375,15 @@ pub fn handle_window_message(
         listener::heard();
         crate::mousehook::steps::window_emptied();
         let _ = window_message(hwnd, wm::WM_INPUT, 0, NO_REPORT);
+        if wparam == listener::CLOSED
+            && !owns_capture(hwnd as usize)
+            && !held_by_a_menu()
+            && !MOUSE_LET_GO.load(Ordering::Relaxed)
+            && os_is_foreground(hwnd)
+        {
+            // Windows asks for a shape only when the mouse moves: the menu's arrow goes now.
+            os_set_cursor(ClientCursor::Hidden);
+        }
         return true;
     }
     window_message(hwnd, message, wparam, lparam)
@@ -7011,6 +7030,26 @@ pub(crate) mod tests {
         assert_eq!((game.frame(), mouse_captured()), (1, true));
         mouse_reports((5, 0));
         assert_eq!(motion(), (5, 0));
+
+        // Closed with a gamepad, the mouse at rest: the pointer goes all the same, captured before or not.
+        crate::settings::set_menu_open_for_test(true);
+        look_for_a_closed_menu();
+        mouse_reports((40, 0));
+        assert_eq!((game.frame(), mouse_captured()), (1, false));
+        crate::settings::set_menu_open_for_test(false);
+        look_for_a_closed_menu();
+        assert_eq!((game.frame(), mouse_captured()), (1, true));
+        look_for_a_closed_menu();
+        assert_eq!(game.frame(), 0);
+        set_capture(game.0, false);
+        crate::settings::set_menu_open_for_test(true);
+        look_for_a_closed_menu();
+        crate::settings::set_menu_open_for_test(false);
+        look_for_a_closed_menu();
+        MockOsGuard::take_ops();
+        assert_eq!((game.frame(), mouse_captured()), (1, false));
+        assert_eq!(MockOsGuard::take_ops(), vec![MockOsOp::SetCursor(ClientCursor::Hidden)]);
+        assert!(set_capture(game.0, true));
 
         // The map, as the poll saw it.
         let hint = MAP_OPEN_HINT.swap(true, Ordering::Relaxed);

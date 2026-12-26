@@ -1867,6 +1867,8 @@ impl State {
             // must not all become one turn of the camera on hand-off.
             mouse::discard_motion();
         }
+        #[cfg(windows)]
+        mouse::look_for_a_closed_menu();
         let typed = if mapped { fallback(&keys) } else { PadState::default() };
         let capture = mapped && mouse::mouse_captured();
         let ramped = mapped && mouse::gas_ramped();

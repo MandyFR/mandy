@@ -31,6 +31,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
 /// Posted to the game's window when the mouse moved. (`WM_APP + 0x4C` and `+ 0x4D` are `leonida_gpu::host`'s.)
 pub(super) const MOVED: u32 = wm::WM_APP + 0x4E;
+/// Its `wparam` when the mouse did not move but a menu closed ([`menu_closed`]).
+pub(super) const CLOSED: usize = 1;
 /// One not answered in this long is not waited for: another may go out.
 const LOST_MS: u64 = 250;
 /// How long the start may wait for the thread's window.
@@ -71,6 +73,16 @@ pub(super) fn is(hwnd: usize) -> bool {
 /// The game's window has the [`MOVED`] posted last.
 pub(super) fn heard() {
     TOLD_AT.store(0, Ordering::Release);
+}
+
+/// A menu that had the mouse has closed: the game's window is told so at once, with the word it gets for a move. The
+/// pointer would else stay over the picture until the mouse moves, which on a gamepad is never.
+pub(super) fn menu_closed() {
+    let game = super::raw_input_hwnd();
+    if game != 0 && super::os_is_foreground(game as HWND) {
+        // SAFETY: a post to a window's handle; one gone by now only fails.
+        unsafe { wm::PostMessageW(game as HWND, MOVED, CLOSED, 0) };
+    }
 }
 
 /// Whether another [`MOVED`] goes out at `now`, the last posted at `at` and not answered yet (0: it is).
