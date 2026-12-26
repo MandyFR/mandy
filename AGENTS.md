@@ -10,7 +10,7 @@ Mandy runs the Xbox Series build of the game natively on Windows, on Direct3D 12
 `leonida.exe` (`apps/leonida` and the crates under `crates/`, Rust) maps the game's executable, binds its imports to
 our implementation of the console's system APIs, translates its shaders to DXIL and runs its Direct3D 12 work on the
 PC's. The Mandy launcher (`launcher/`, Tauri 2) installs, configures, updates and starts it. Nothing of the game is
-in the repository. Version 2 is developed on the `beta` branch; `main` holds the earlier runtime.
+in the repository. Mandy 2 is on `main`, and pull requests go there.
 
 ## Hard rules
 
@@ -28,41 +28,39 @@ These are CONTRIBUTING.md's, restated because an agent breaks them most easily:
 - **Nothing online**: no Xbox Live or Rockstar services or domains.
 - **Fix, don't disable**: a shader the translator gets wrong gets a rule or a fix at its cause, not a skip list; a
   crash gets its cause found, not the feature switched off.
-- **Never push directly to `beta` or `main`**, and never merge your own pull request. Every change goes through a
+- **Never push directly to `main`**, and never merge your own pull request. Every change goes through a
   branch and a pull request.
 - **No binaries and no proprietary SDK files** in the repository: the launcher downloads them from their publishers.
 
 ## Claim before you start
 
-- Work is claimed in the coordination issue before a pull request is opened: the open issue titled "Coordinating
-  who works on what". It moves to a new issue when the thread gets long, so look it up instead of using an old
-  number. The forge is Forgejo (Gitea's API; `gh` does not reach it), and reading needs no account:
+- The one place to work is [git.getmandy.ch/Mandy/Mandy](https://git.getmandy.ch/Mandy/Mandy) (Forgejo, Gitea's API;
+  `gh` does not reach it, and reading needs no account). GitHub and git.gtahub.st hold copies that take no pull
+  requests: open nothing there.
+- Look at the open issues and pull requests before you write anything:
 
   ```sh
-  curl -s "https://clearfieldswimming.com/api/v1/repos/leonida/mandy/issues?state=open&type=issues&q=Coordinating%20who%20works%20on%20what" |
-    python -I -c "import json, sys; [print(i['number'], i['title']) for i in json.load(sys.stdin)]"
+  curl -s "https://git.getmandy.ch/api/v1/repos/Mandy/Mandy/issues?state=open&limit=50" |
+    python -I -c "import json, sys; [print(i['number'], 'pull' if i['pull_request'] else 'issue', i['title']) for i in json.load(sys.stdin)]"
   ```
 
-  The search reads whole issues, not titles alone: the coordination issue is the open one whose title starts with
-  "Coordinating who works on what". If you cannot reach the forge, say so to the user rather than guessing that a
-  thing is unclaimed.
-- Check its tables and the open pull requests first. If someone has claimed the item or has a pull request for it,
-  stop and tell the user instead of writing it a second time.
-- Put the item ID in the pull request, and `Depends on: #N` for every pull request yours builds on.
-- Found work you won't do yourself? Post it in the coordination issue as `finding: <one line>`, with where it is
-  (file and line), why it matters, and whether it needs game files or particular hardware.
-- **The launcher goes through OreoFR.** A pull request that changes `launcher/` is claimed with him in the
-  coordination issue first and needs his review or written OK before it is merged.
-- The original repository (`ItsNotRexed/Leonida`) went private on 23 November 2026. A `#N` written before that is an
-  old number and links nowhere: do not cite one as if it could be read. Numbers quoted in comments of code taken from
-  other projects are those projects' numbers, not this forge's.
+  If someone is on the same thing, stop and tell the user instead of writing it a second time. If you cannot reach
+  the forge, say so to the user rather than guessing that nobody is.
+- An issue that says who is on it, or a draft pull request, is the claim. Something small needs none beside its pull
+  request. Put `Depends on: #N` for every pull request yours builds on.
+- Found work you won't do yourself? Open an issue, with where it is (file and line), why it matters, and whether it
+  needs game files or particular hardware.
+- **The launcher goes through OreoFR.** A pull request that changes `launcher/` needs his review or written OK before
+  it is merged; for something large there, ask him in an issue first.
+- Numbers below 4000 are of an older forge that is only an archive now, and many a `#N` in a comment of code taken
+  from another project is that project's: do not cite one as if it could be read here.
 
 ## Before you guess, look
 
 - What a switch, file or format does may already be written: [docs/environment-variables.md](docs/environment-variables.md)
   for every `LEONIDA_*` variable and subcommand, the module documentation (`//!`) of the file you touch, and the
   other notes indexed by [docs/README.md](docs/README.md). Quote the file a claim comes from, or call it a hypothesis.
-- Show that a new test **fails without the fix**, not just that it passes with it: run it on `beta`, or revert only
+- Show that a new test **fails without the fix**, not just that it passes with it: run it on `main`, or revert only
   the source the change touches and run it again. Say which you did.
 - **Say which GPU answered.** When no card is named, `D3D12CreateDevice(None, ..)` takes Windows' default adapter,
   which on a PC whose monitor hangs off the motherboard is the processor's integrated graphics. Print the adapter's

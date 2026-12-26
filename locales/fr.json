@@ -1023,6 +1023,8 @@
         "setting.timecycle_quality.label": "Qualité du cycle jour-nuit",
         "setting.trainer.about": "{0} ouvre un menu pour se téléporter, faire venir des véhicules ou changer la météo. Activé en cours de partie, certaines actions attendent le prochain démarrage.",
         "setting.trainer.label": "Menu trainer ({0})",
+        "setting.ultimate_edition.about": "Pour les propriétaires de l’Ultimate Edition ou de sa mise à niveau : le jeu la compte comme la tienne. Prend effet au prochain lancement.",
+        "setting.ultimate_edition.label": "Ultimate Edition",
         "setting.transfer_queues_enabled.about": "Autorise le jeu à utiliser ses files de transfert.",
         "setting.transfer_queues_enabled.label": "Files de transfert",
         "setting.tree_quality.about": "La finesse des arbres.",

@@ -203,6 +203,8 @@ pub enum Target {
     /// nothing and the menu keeps no key from the title; the Lua mods run
     /// either way.
     Trainer,
+    /// The Ultimate Edition's add-on answered as owned (`leonida_hle` `modules/xstore.rs`): 0 not owned, 1 owned.
+    UltimateEdition,
     /// Display language for the layer's menu, overlay and advisor
     /// (`leonida_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
@@ -269,6 +271,7 @@ impl Target {
             Target::TextureSharpness => Some("soft"),
             Target::Anisotropic16 => Some("on"),
             Target::Trainer => Some("off"),
+            Target::UltimateEdition => Some("off"),
         }
     }
 
@@ -320,6 +323,7 @@ impl Target {
             | Target::TextureSharpness
             | Target::Anisotropic16
             | Target::Trainer
+            | Target::UltimateEdition
             | Target::Language => false,
         }
     }
@@ -1583,6 +1587,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("LEONIDA_MENU"),
+    },
+    Setting {
+        key: "ultimate_edition",
+        page: Page::Picture,
+        label: "Ultimate Edition",
+        about: "For owners of the Ultimate Edition or its upgrade: the game is told that you own it, and gives you its content as the story reaches it. Off by default: without the store nothing here can tell which edition is yours. No other add-on is touched. Takes effect at the next start.",
+        target: Target::UltimateEdition,
+        choices: SWITCH,
+        when: When::Start("the game asks which add-ons are owned while it starts"),
+        env: Some("LEONIDA_ULTIMATE_EDITION"),
     },
     Setting {
         key: "scaling_mode",

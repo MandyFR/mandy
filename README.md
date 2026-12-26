@@ -26,6 +26,11 @@
   <a href="https://discord.gg/GrandTheftPC">Discord</a>
 </p>
 
+> [!IMPORTANT]
+> **Want to contribute? Only at [git.getmandy.ch/Mandy/Mandy](https://git.getmandy.ch/Mandy/Mandy).** Pull requests are
+> taken there and nowhere else: the repositories on GitHub and git.gtahub.st are copies. You can sign in there with your
+> GitHub account.
+
 **Mandy** runs the Xbox Series build of Grand Theft Auto VI natively on Windows, on Direct3D 12, from a copy the
 player supplies. The console's processor is x86-64 like a PC's, so the game's own code is loaded and run as it is;
 the console's system software is reimplemented, and its graphics programs are translated for the PC's graphics card.
@@ -322,6 +327,8 @@ in [docs/setup-and-quickstart.md](docs/setup-and-quickstart.md), how the pieces 
 
 The biggest open piece is **the frame rate**: a steady 30 frames a second is the goal ([above](#where-it-stands)),
 then the [known problems](#known-problems).
+
+Pull requests go to [git.getmandy.ch/Mandy/Mandy](https://git.getmandy.ch/Mandy/Mandy) only, on `main`.
 
 Read [CONTRIBUTING.md](CONTRIBUTING.md) first (the rules, the claim before a pull request, the tests to run), and
 [AGENTS.md](AGENTS.md) before letting a coding agent work on the repository. Never attach game files, extracted

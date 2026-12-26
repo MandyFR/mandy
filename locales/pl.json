@@ -1019,6 +1019,8 @@
         "setting.timecycle_quality.label": "Jakość pory dnia",
         "setting.trainer.about": "{0} otwiera menu teleportacji, pojazdów i pogody. Włączone w trakcie gry: część działań czeka na następny start.",
         "setting.trainer.label": "Menu trainera ({0})",
+        "setting.ultimate_edition.about": "Dla posiadaczy Ultimate Edition lub jej ulepszenia: gra uznaje ją za twoją. Działa po następnym uruchomieniu.",
+        "setting.ultimate_edition.label": "Ultimate Edition",
         "setting.transfer_queues_enabled.about": "Pozwala grze używać kolejek transferu.",
         "setting.transfer_queues_enabled.label": "Kolejki transferu",
         "setting.tree_quality.about": "Szczegółowość drzew.",

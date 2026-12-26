@@ -1020,6 +1020,8 @@
         "setting.timecycle_quality.label": "Time-of-day quality",
         "setting.trainer.about": "{0} opens a menu to teleport, bring vehicles or change the weather. Turned on while playing, some actions wait for the next start.",
         "setting.trainer.label": "Trainer menu ({0})",
+        "setting.ultimate_edition.about": "For owners of the Ultimate Edition or its upgrade: the game counts it as yours. Takes effect at the next start.",
+        "setting.ultimate_edition.label": "Ultimate Edition",
         "setting.transfer_queues_enabled.about": "Lets the game use its transfer queues.",
         "setting.transfer_queues_enabled.label": "Transfer queues",
         "setting.tree_quality.about": "How detailed the trees are.",

@@ -1022,6 +1022,8 @@
     "setting.timecycle_quality.label": "Качество смены времени суток",
     "setting.trainer.about": "{0} открывает меню телепорта, машин и погоды. Если включить во время игры, часть действий заработает после перезапуска.",
     "setting.trainer.label": "Меню трейнера ({0})",
+    "setting.ultimate_edition.about": "Для владельцев Ultimate Edition или улучшения до неё: игра считает её твоей. Действует со следующего запуска.",
+    "setting.ultimate_edition.label": "Ultimate Edition",
     "setting.transfer_queues_enabled.about": "Разрешает игре использовать очереди копирования (transfer queues).",
     "setting.transfer_queues_enabled.label": "Очереди передачи",
     "setting.tree_quality.about": "Детализация деревьев.",

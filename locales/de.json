@@ -1023,6 +1023,8 @@
         "setting.timecycle_quality.label": "Qualität des Tageszeitzyklus",
         "setting.trainer.about": "{0} öffnet ein Menü zum Teleportieren, für Fahrzeuge und Wetter. Im Spiel eingeschaltet, warten manche Aktionen auf den nächsten Start.",
         "setting.trainer.label": "Trainer-Menü ({0})",
+        "setting.ultimate_edition.about": "Für Besitzer der Ultimate Edition oder ihres Upgrades: Das Spiel zählt sie als deine. Gilt ab dem nächsten Start.",
+        "setting.ultimate_edition.label": "Ultimate Edition",
         "setting.transfer_queues_enabled.about": "Erlaubt dem Spiel seine Transfer-Queues zu nutzen.",
         "setting.transfer_queues_enabled.label": "Transfer-Queues",
         "setting.tree_quality.about": "Wie detailliert die Bäume sind.",

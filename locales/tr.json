@@ -1020,6 +1020,8 @@
         "setting.timecycle_quality.label": "Günün saati kalitesi",
         "setting.trainer.about": "{0}, ışınlanma, araç ve hava durumu menüsünü açar. Oyun sırasında açılırsa bazı işlemler sonraki açılışı bekler.",
         "setting.trainer.label": "Trainer menüsü ({0})",
+        "setting.ultimate_edition.about": "Ultimate Edition’a veya yükseltmesine sahip olanlar için: oyun onu senin sayar. Bir sonraki başlatmada geçerli olur.",
+        "setting.ultimate_edition.label": "Ultimate Edition",
         "setting.transfer_queues_enabled.about": "Oyunun aktarım kuyruklarını kullanmasına izin verir.",
         "setting.transfer_queues_enabled.label": "Aktarım kuyrukları",
         "setting.tree_quality.about": "Ağaçların ayrıntısı.",

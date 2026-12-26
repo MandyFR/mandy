@@ -1022,6 +1022,8 @@
         "setting.timecycle_quality.label": "晝夜效果品質",
         "setting.trainer.about": "{0} 開啟選單，可傳送、召喚載具或變更天氣。遊戲中開啟時，部分功能需下次啟動生效。",
         "setting.trainer.label": "修改器選單 ({0})",
+        "setting.ultimate_edition.about": "供擁有 Ultimate Edition 或其升級包的玩家使用：遊戲會視為你已擁有。下次啟動時生效。",
+        "setting.ultimate_edition.label": "Ultimate Edition",
         "setting.transfer_queues_enabled.about": "允許遊戲使用傳輸佇列。",
         "setting.transfer_queues_enabled.label": "傳輸佇列",
         "setting.tree_quality.about": "樹木的精細程度。",

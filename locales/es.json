@@ -1021,6 +1021,8 @@
         "setting.timecycle_quality.label": "Calidad del ciclo día/noche",
         "setting.trainer.about": "{0} abre un menú para teletransportarte, traer vehículos o cambiar el tiempo. Activado durante la partida, algunas acciones esperan al próximo inicio.",
         "setting.trainer.label": "Menú del trainer ({0})",
+        "setting.ultimate_edition.about": "Para quienes tienen la Ultimate Edition o su mejora: el juego la da por tuya. Se aplica en el próximo inicio.",
+        "setting.ultimate_edition.label": "Ultimate Edition",
         "setting.transfer_queues_enabled.about": "Deja al juego usar sus colas de transferencia.",
         "setting.transfer_queues_enabled.label": "Colas de transferencia",
         "setting.tree_quality.about": "El detalle de los árboles.",
