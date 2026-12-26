@@ -11,7 +11,7 @@ memory. It is a workspace of its own: nothing in `crates/` or `apps/` depends on
 | Folder | What |
 |---|---|
 | `native/apps/game` | `leonida-native.exe` (`play`, `card`, `pc-program`) and `leonida_native.dll`, the library the game's program begins in |
-| `native/crates` | the engine: `-pc` (drawing, system, settings), `-input`, `-sound`, `-loader`, `-game` (the tables of 1.0.2.1), and small ones |
+| `native/crates` | the engine: `-pc` (drawing, system, settings), `-input`, `-sound`, `-loader`, `-game` (the tables of 1.0.2.1), `-recipes` (our list of pipelines as its own), and small ones |
 | `native/pack` | what turns the game's shaders into programs for the player's card (`make-pack.exe`). **Nothing else depends on it**: it is a program that is run, and `render.pack` is what it leaves. The whole folder can be replaced |
 | `native/docs` | how it works: `PC_RENDER.md`, `PC_SYSTEM.md` |
 | `native/NOTICE.md` | where the source comes from, and the licences |
@@ -36,8 +36,9 @@ Then put these beside `leonida.exe`, in a folder `native`: `leonida-native.exe`,
 binding tier 3, tiled resources tier 2, mesh shaders and enhanced barriers; 5. the disk has room (11 GB the first time);
 6. `render.pack` is made once for this kind of card; 7. the game's program is made into one Windows starts; 8. it runs.
 
-The first start has no list of the game's pipelines, so only those that need none are made before play. **Quit once the menu is
-there and start again**: the second start knows the list, and makes everything in a window that says how far it is.
+What pipelines to make before play comes from `pipeline-recipes.bin` beside `leonida.exe`, turned into this engine's own list
+(`native/crates/leonida-native-recipes`) at every start. A window says how far they are; "Play now" does not wait for the rest. Without
+that file the game plays, stutters at first, and knows more at the next start.
 
 | Where | What |
 |---|---|

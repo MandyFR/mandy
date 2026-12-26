@@ -6,6 +6,8 @@
 //! 1. the parts of this engine are there; 2. the game is the one version all of it is for; 3. nobody plays already; 4. a card of this PC can do what is
 //!    asked of it; 5. the disk has room; 6. `render.pack`, the game's programs for this kind of card, is made once (minutes: `make-pack`, the one way to
 //!    what lies in `pack/`); 7. the game's program is made into one Windows starts; 8. it runs. Its own window shows how far its pipelines are.
+//!
+//! The list of those comes from the one shipped beside `leonida.exe` ([`list`]). Without it the game plays all the same, and compiles in play.
 use std::io::Write as _;
 use std::os::windows::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
@@ -104,6 +106,7 @@ fn begin(exe: &Path) -> Said<u8> {
     let program = at.made.join(PROGRAM);
     super::make(exe, &program, option_env!("LEONIDA_NATIVE_BUILD_ID").unwrap_or("dev"))?;
     settings(&at.data);
+    list(&at.here, &at.made);
     keep_saves(&at.data).map_err(|e| format!("the saves could not be copied first, and without that this engine does not touch them: {e}"))?;
     run(&at, &program, game)
 }
@@ -201,6 +204,18 @@ fn make_pack(maker: &Path, game: &Path, made: &Path, kind: &str, made_for: &str)
     std::fs::write(note(made), format!("{made_for} {bytes}")).map_err(|e| of(&note(made), e))?;
     println!("native: ready in {} s, {} MB", began.elapsed().as_secs(), bytes >> 20);
     Ok(())
+}
+
+/// The pipelines to compile before play, out of the list shipped beside `leonida.exe` (or beside this program). One that is right already is not
+/// touched. Whatever goes wrong is said, and keeps nobody from playing: what is not listed is compiled when it is first drawn with.
+fn list(here: &Path, made: &Path) {
+    const SHIPPED: &str = "pipeline-recipes.bin";
+    let shipped = [here.join(SHIPPED), here.join("..").join(SHIPPED)].into_iter().find(|p| p.is_file());
+    let came = shipped.ok_or_else(|| format!("{SHIPPED} is missing")).and_then(|shipped| leonida_native_recipes::make(&shipped, &made.join("render.pipelines")));
+    match came {
+        Ok((turned, new)) => println!("native: the list of pipelines {}: {turned}", if new { "is made" } else { "is there" }),
+        Err(why) => println!("native: no new list of pipelines, so more of them are compiled in play: {why}"),
+    }
 }
 
 /// The first time, the player's settings are those of the other engine. From then on each has its own.
@@ -397,6 +412,20 @@ mod tests {
         assert_eq!([1, 2, 3, 4, 5].map(kept), [None, None, Some("3".into()), Some("4".into()), Some("5".into())]);
         assert_eq!(std::fs::read_to_string(&save).unwrap(), "5");
         assert_eq!(std::fs::read_dir(at.0.join(BEFORE)).unwrap().count(), COPIES);
+    }
+
+    #[test]
+    fn without_a_list_of_pipelines_the_game_plays_all_the_same() {
+        let at = Scratch::new("list");
+        let (here, made) = (at.0.join("native"), at.0.join("made"));
+        std::fs::create_dir_all(&here).unwrap();
+        std::fs::create_dir_all(&made).unwrap();
+        std::fs::write(made.join("render.pipelines"), b"the one before").unwrap();
+        // None there, and one that is none: the list of before stays.
+        list(&here, &made);
+        std::fs::write(at.0.join("pipeline-recipes.bin"), b"no such list").unwrap();
+        list(&here, &made);
+        assert_eq!(std::fs::read(made.join("render.pipelines")).unwrap(), b"the one before");
     }
 
     #[test]

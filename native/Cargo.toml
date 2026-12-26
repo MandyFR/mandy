@@ -15,6 +15,7 @@ publish = false
 # Internal crates
 leonida-native-input = { path = "crates/leonida-native-input" }
 leonida-native-pc = { path = "crates/leonida-native-pc" }
+leonida-native-recipes = { path = "crates/leonida-native-recipes" }
 leonida-native-sound = { path = "crates/leonida-native-sound" }
 leonida-native-core = { path = "crates/leonida-native-core" }
 leonida-native-pe = { path = "crates/leonida-native-pe" }
