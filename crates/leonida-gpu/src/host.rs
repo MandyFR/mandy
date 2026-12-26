@@ -13587,6 +13587,9 @@ impl Host {
             }
             Some(combined)
         };
+        // Behind which of the lists the copies of what the title's CPU reads
+        // run, where it is not the last (`crate::copyback`).
+        let backs = if late && !own { crate::copyback::Places::of(runs) } else { crate::copyback::Places::default() };
         for (i, list) in runs.iter().enumerate() {
             crate::submitzones::to(crate::submitzones::Place::Steps);
             // Fills of this list to be done on the CPU once the flights
@@ -13678,12 +13681,19 @@ impl Host {
             if late && list.ends_at_write() {
                 ends.push(lists.len());
             }
+            // Its host textures' layouts are as it leaves them, and no later
+            // list's are applied yet.
+            if backs.any_at(i) {
+                lists.extend(crate::copyback::behind(self, runs, backs, Some(i), this_submission, &mut noted.moves).map(Some));
+                crate::cardzones::layers_before(i + 1, queue);
+            }
         }
         // Copies of the textures the title reads by raw address
-        // (`crate::copyback`), behind the lists that wrote them; every
+        // (`crate::copyback`), behind the lists that wrote them, but for
+        // those that ran among the lists above; every
         // host texture's layouts are as the lists leave them.
         if !own {
-            if let Some(behind) = crate::copyback::behind(self, runs, this_submission, &mut noted.moves) {
+            if let Some(behind) = crate::copyback::behind(self, runs, backs, None, this_submission, &mut noted.moves) {
                 lists.push(Some(behind));
             }
         }
@@ -15774,16 +15784,31 @@ impl HostList {
         self.deferred().wrote.iter().map(|(&k, c)| (k, c.clone())).collect()
     }
 
-    /// For `crate::copyback`: records the list that runs behind the
-    /// submission this list ends (`record` fills it) and returns it closed.
+    /// Whether [`HostList::wrote`] names a texture that `texture` says yes to.
+    pub(crate) fn wrote_any(&self, texture: impl Fn(usize) -> bool) -> bool {
+        self.deferred().wrote.keys().any(|&resource| texture(resource))
+    }
+
+    /// Whether [`HostList::readback_writes`] has any.
+    pub(crate) fn wrote_readbacks(&self) -> bool {
+        !self.deferred().readbacks.is_empty()
+    }
+
+    /// For `crate::copyback`: records the list of the layer's that runs
+    /// right behind this one (`record` fills it; the card's time in it goes
+    /// under `name`) and returns it closed.
     /// As for the prelude, the list is not executing: a host list is
     /// submitted again only once its last submission has run.
-    pub(crate) fn record_behind(&self, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> Option<ID3D12CommandList> {
+    pub(crate) fn record_behind(
+        &self,
+        name: &'static str,
+        record: impl FnOnce(&ID3D12GraphicsCommandList),
+    ) -> Option<ID3D12CommandList> {
         let list = self.behind.get_or_init(|| host().and_then(|h| h.prelude_list())).as_ref()?;
         // SAFETY: as above; the caller records commands on live objects.
         let recorded = unsafe {
             self.open_side(LEASE_BEHIND, list).and_then(|()| {
-                crate::cardzones::layer(list, false, "layer: copies back behind the lists");
+                crate::cardzones::layer(list, false, name);
                 record(list);
                 crate::cardzones::layer_close(list);
                 list.Close()

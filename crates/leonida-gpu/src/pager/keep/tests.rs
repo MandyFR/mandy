@@ -1343,3 +1343,71 @@ fn reclaim_is_bounded_and_only_decommits_returned_pages() {
     assert_eq!(query_page_state(map_dest(&pinned)), MEM_COMMIT);
     unsafe { free_map(pinned.as_mut_ptr()) };
 }
+
+/// The place fills a lowered budget and leaves nothing: a load that is refused for seconds gets in all the same, and
+/// the budget goes back as the memory does.
+#[test]
+fn a_load_refused_for_seconds_is_let_in_and_the_budget_comes_back_down() {
+    use super::super::waited::tests::{have_waited_long, start_over, waiting};
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let page = PAGE as u64;
+    let arena = TestArena::open(64, 8 * page);
+    start_over(8 * page, 14 * page);
+    let budget = || TEST_BUDGET.load(Relaxed) / page;
+    let map = |pages: u64| single_virtual_map(pages * page);
+    let (mut world, mut gun, mut wall) = (map(8), map(2), map(4));
+    // SAFETY: single-chunk maps in the test arena.
+    unsafe {
+        assert!(alloc_map(world.as_mut_ptr()));
+        // Refused, and again: it has not waited long.
+        assert!(!alloc_map(gun.as_mut_ptr()) && !alloc_map(gun.as_mut_ptr()));
+        assert_eq!((budget(), waiting(), TEST_STARVED.load(Relaxed)), (8, 1, 1));
+        have_waited_long();
+        assert!(alloc_map(gun.as_mut_ptr()), "the story goes on");
+        assert_eq!((TEST_USED.load(Relaxed) / page, budget(), waiting()), (10, 12, 0));
+        // One that would take the pool past the title's own budget stays out, however long it waits.
+        assert!(!alloc_map(wall.as_mut_ptr()));
+        have_waited_long();
+        assert!(!alloc_map(wall.as_mut_ptr()));
+        assert_eq!((TEST_USED.load(Relaxed) / page, budget(), waiting()), (10, 12, 1));
+        // The place goes, and with it the raise.
+        free_map(world.as_mut_ptr());
+        change::frame_begins();
+        assert_eq!(budget(), 8);
+        assert!(alloc_map(wall.as_mut_ptr()), "there is room now");
+        assert_eq!(waiting(), 0);
+        free_map(wall.as_mut_ptr());
+        free_map(gun.as_mut_ptr());
+    }
+    start_over(0, 0);
+    drop(arena);
+}
+
+/// Small chunks of the processor's and of the card's never share a page, which the title's estimate does not count: at
+/// the budget's edge such a load fits the estimate and is refused its second page. It waits as any other.
+#[test]
+fn a_load_refused_its_last_small_page_for_seconds_gets_it() {
+    use super::super::waited::tests::{have_waited_long, start_over, waiting};
+    let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let page = PAGE as u64;
+    let arena = TestArena::open(64, 4 * page);
+    start_over(4 * page, 16 * page);
+    let mut world = single_virtual_map(3 * page);
+    let mut small = resource_map(1, &[4096, 4096]);
+    // SAFETY: maps in the test arena.
+    unsafe {
+        assert!(alloc_map(world.as_mut_ptr()));
+        assert!(!alloc_map(small.as_mut_ptr().cast()));
+        assert_eq!((TEST_USED.load(Relaxed), waiting()), (3 * page, 1));
+        have_waited_long();
+        // The ask that finds it has waited long raises the budget; the next, a moment later, is served.
+        assert!(!alloc_map(small.as_mut_ptr().cast()));
+        assert!(alloc_map(small.as_mut_ptr().cast()));
+        assert_eq!((TEST_USED.load(Relaxed), waiting()), (5 * page, 0));
+        free_map(small.as_mut_ptr().cast());
+        free_map(world.as_mut_ptr());
+    }
+    start_over(0, 0);
+    change::frame_begins();
+    drop(arena);
+}

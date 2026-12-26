@@ -37,6 +37,14 @@ pub fn follows() -> bool {
     OWN.get().is_some_and(|own| own.pool != 0)
 }
 
+/// The pool's budget was raised over `base`, its choice (`super::waited`): it follows the use down there again. (The
+/// elastic budget comes down by its own steps.)
+pub(super) fn follow_down(base: u64) {
+    if elastic_armed(&ELASTIC).is_none() {
+        GOAL.store(base, Relaxed);
+    }
+}
+
 /// The menu's streaming budget in bytes, none for what this card has by itself.
 pub fn ask(budget: Option<u64>) {
     ASKED.store(budget.unwrap_or(0), Relaxed);
@@ -101,6 +109,7 @@ fn take() {
     let (pool, categories, lower) = goal(own, launch, card, |launch, process| {
         auto_stream_budget(launch, process, own.physical)
     });
+    waited::budget_is(if lower { pool } else { 0 }, own.pool);
     let t = title();
     // What the render size's change took off for a while (`super::thin`) is taken off the new budgets, by it.
     let mut whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
