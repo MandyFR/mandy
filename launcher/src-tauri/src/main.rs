@@ -2,6 +2,7 @@
 
 mod address_book;
 mod benchmark;
+mod closing;
 mod config;
 mod device_removed;
 mod diagnostics;
@@ -1558,7 +1559,9 @@ fn main() {
         })
         .on_window_event(|window, event| {
             if matches!(event, WindowEvent::CloseRequested { .. }) {
-                let _ = window.state::<Launcher>().runner.stop();
+                // Out of sight at once: a game that finishes its save takes a moment.
+                let _ = window.hide();
+                window.state::<Launcher>().runner.stop_and_wait();
                 window.state::<Launcher>().benchmark.cancel.store(true, Ordering::Release);
                 window.state::<Launcher>().fix_cancel.store(true, Ordering::SeqCst);
                 // The launcher ends right after: what sets Proton up (tar, umu-run) is stopped first, not left behind.

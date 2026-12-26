@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
 
 use crate::{
+    closing,
     config::{self, Config, GAME_EXE},
     device_removed, displays,
     live_count, playtime,
@@ -123,6 +124,26 @@ struct Active {
     kind: Option<Kind>,
     child: Option<Child>,
     cancelled: bool,
+    /// When the game was asked to close ([`closing::ask`]): it ends by itself, or is ended once that took too long.
+    asked: Option<Instant>,
+}
+
+impl Active {
+    /// Ends the game that was asked to close and did not in time. True when it did so.
+    fn end_if_late(&mut self, now: Instant) -> Result<bool> {
+        let late = self.asked.is_some_and(|asked| now.saturating_duration_since(asked) >= closing::CLOSES_WITHIN);
+        if !late {
+            return Ok(false);
+        }
+        self.asked = None;
+        if let Some(child) = self.child.as_mut()
+            && child.try_wait()?.is_none()
+        {
+            child.kill().context("Stopping leonida.exe")?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
 }
 
 #[derive(Clone, Default)]
@@ -1662,12 +1683,18 @@ impl Runner {
     }
 
     pub fn stop(&self) -> Result<()> {
-        let mut active = self.active.lock().unwrap();
+        let active = &mut *self.active.lock().unwrap();
         if active.kind.is_some() {
             active.cancelled = true;
-            if let Some(child) = active.child.as_mut()
+            // (Asked once: a second stop leaves the game the time the first one gave it.)
+            if active.asked.is_none()
+                && let Some(child) = active.child.as_mut()
                 && child.try_wait()?.is_none()
             {
+                if active.kind == Some(Kind::Play) && closing::ask(child.id()) {
+                    active.asked = Some(Instant::now());
+                    return Ok(());
+                }
                 #[cfg(target_os = "linux")]
                 crate::linux::kill_process_group(child);
                 #[cfg(not(target_os = "linux"))]
@@ -1675,6 +1702,20 @@ impl Runner {
             }
         }
         Ok(())
+    }
+
+    /// [`Runner::stop`] for the launcher's own end: a game that was asked to close is waited for, and does not go on alone.
+    pub fn stop_and_wait(&self) {
+        let _ = self.stop();
+        loop {
+            let mut active = self.active.lock().unwrap();
+            let ended = active.child.as_mut().is_none_or(|child| !matches!(child.try_wait(), Ok(None)));
+            if ended || active.asked.is_none() || !matches!(active.end_if_late(Instant::now()), Ok(false)) {
+                return;
+            }
+            drop(active);
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 
     pub fn start(
@@ -1739,6 +1780,7 @@ impl Runner {
             kind: Some(kind),
             child: None,
             cancelled: false,
+            asked: None,
         };
         drop(active);
         let runner = self.clone();
@@ -2005,6 +2047,12 @@ impl Runner {
                 output.message(message);
             }
             if exit.is_none() {
+                if self.active.lock().unwrap().end_if_late(Instant::now())? {
+                    output.note(format!(
+                        "The game was asked to close, did not within {} seconds, and was ended.",
+                        closing::CLOSES_WITHIN.as_secs()
+                    ));
+                }
                 let polled =
                     self.active.lock().unwrap().child.as_mut().unwrap().try_wait().map_err(anyhow::Error::from);
                 // Before the pipes are drained, or an error returned.
@@ -2582,6 +2630,40 @@ mod tests {
             child.arg(seconds.to_string());
             child
         }
+    }
+
+    /// The game is asked to close where it has a window; one that has none yet is ended, as is whatever is no game.
+    #[test]
+    fn a_stop_ends_at_once_what_has_no_window_to_ask() {
+        for kind in RUNS {
+            let runner = Runner::default();
+            *runner.active.lock().unwrap() =
+                Active { kind: Some(kind), child: Some(sleeper(30).stdout(Stdio::null()).spawn().unwrap()), cancelled: false, asked: None };
+            let start = Instant::now();
+            runner.stop().unwrap();
+            runner.stop_and_wait();
+            let mut active = runner.active.lock().unwrap();
+            assert!(active.cancelled && active.asked.is_none());
+            active.child.as_mut().unwrap().wait().unwrap();
+            assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+        }
+    }
+
+    #[test]
+    fn a_game_that_was_asked_to_close_has_its_time_and_no_more() {
+        let asked = Instant::now();
+        let child = sleeper(30).stdout(Stdio::null()).spawn().unwrap();
+        let runner = Runner::default();
+        *runner.active.lock().unwrap() = Active { kind: Some(Kind::Play), child: Some(child), cancelled: true, asked: Some(asked) };
+        // A second stop does not cut it short.
+        runner.stop().unwrap();
+        let mut active = runner.active.lock().unwrap();
+        assert!(!active.end_if_late(asked + closing::CLOSES_WITHIN / 2).unwrap());
+        assert!(active.child.as_mut().unwrap().try_wait().unwrap().is_none(), "it is still at work");
+        assert!(active.end_if_late(asked + closing::CLOSES_WITHIN).unwrap());
+        assert!(!active.child.as_mut().unwrap().wait().unwrap().success());
+        // Once is enough; and nothing is late where nothing was asked.
+        assert!(!active.end_if_late(asked + closing::CLOSES_WITHIN * 2).unwrap());
     }
 
     /// A child that prints "hello" and ends at once.
