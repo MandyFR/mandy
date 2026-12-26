@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use super::{Files, Version, holds_no_more};
@@ -26,6 +26,9 @@ pub(super) struct Known {
     pub is_late: bool,
     /// When it asked last, it was told that there is nothing, or nothing that can be read.
     pub is_hidden: bool,
+    /// The blobs that it read or wrote last in another version than its own, of which it read a part since: whether its game
+    /// goes on from the one or the other is not to be told.
+    pub apart: BTreeMap<String, Arc<Vec<u8>>>,
     /// The folder of the one before its own, with what it was seen to hold.
     pub kept: Option<(PathBuf, Files)>,
     /// Those of its own versions from before that, which another program held.
@@ -113,6 +116,7 @@ impl Told {
             Some(own) if own.is(version) => {
                 if has_read {
                     own.data.extend(version.data.clone());
+                    known.apart.retain(|name, _| !version.data.contains_key(name));
                 }
                 (own.dir, own.next, own.files) = (version.dir.clone(), version.next, version.files.clone());
             }
@@ -120,6 +124,8 @@ impl Told {
             Some(own) if !has_read && !own.data.is_empty() => {}
             _ => {
                 let data = if has_read { version.data.clone() } else { BTreeMap::new() };
+                known.apart.extend(known.own.take().into_iter().flat_map(|own| own.data));
+                known.apart.retain(|name, _| !data.contains_key(name));
                 (known.own, known.is_late) = (Some(Version { data, ..version.clone() }), !is_expected);
             }
         }
@@ -226,6 +232,18 @@ fn what_its_game_goes_on_from_is_the_titles_own_and_what_came_since_is_late() {
     assert_eq!((own(&told, &a), &told.of(&a).unwrap().own.unwrap().files), (Some((Some(5), false, false)), &restored.files));
     told.shown(&a, &read(9), true);
     assert_eq!(own(&told, &a), Some((Some(9), true, false)), "read: it is, and came late");
+    // Of another one it reads a part: what it knows of the rest is of the one from before, until it has read that too.
+    let part = |name: &str| {
+        let data = [(name.to_owned(), Arc::new(vec![7]))].into();
+        Version { blobs: vec![("a".into(), 1), ("b".into(), 1)], data, ..version(7) }
+    };
+    let apart = |told: &Told| told.of(&b).unwrap().apart.into_keys().collect::<Vec<_>>();
+    told.wrote(&b, Known { own: Some(read(6)), ..Known::default() });
+    told.shown(&b, &part("b"), true);
+    assert_eq!((own(&told, &b), apart(&told)), (Some((Some(7), true, false)), vec!["a".to_owned()]));
+    told.shown(&b, &part("a"), true);
+    assert_eq!((own(&told, &b), apart(&told)), (Some((Some(7), true, false)), vec![]));
+    told.containers.remove(&b);
     told.shown(&a, &read(9), true);
     assert_eq!(own(&told, &a), Some((Some(9), true, false)));
     // Not shown, and shown again; one that was not there at first; one it makes, and one it takes away.

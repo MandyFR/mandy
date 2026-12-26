@@ -438,6 +438,72 @@ fn a_question_for_the_size_is_no_reading() {
     saves.end();
 }
 
+/// The title reads one blob of another PC's save, and saves that one: the other one was taken from there, unread.
+#[test]
+fn a_blob_read_alone_does_not_bring_the_rest_of_another_version() {
+    let saves = Saves::new("read-alone");
+    let dir = saves.dir("slot");
+    assert_eq!(save_blobs(&saves, &[("a", Some("one")), ("b", Some("one"))], NOW), S_OK);
+    commit(&dir, 9, "slot", "", &["a", "b"].map(|name| (name, Source::Data(b"theirs")))).unwrap();
+    let c = Container { dir, name: "slot".into() };
+    assert_eq!(read(&c, Some(vec!["a".into()])).unwrap(), [("a".to_owned(), b"theirs".to_vec())]);
+    let is_made = save_blobs(&saves, &[("a", Some("two"))], NOW) == S_OK;
+    assert!(!is_made || blobs_of(&saves) == ["a: two", "b: one"], "the title never saw it: {:?}", blobs_of(&saves));
+    saves.end();
+}
+
+/// Of two versions the title knows a part each. Which of them its game goes on from is not to be told, by what it read or by
+/// what it saves: a save of all is made, and one of a part once it has read the rest, or where the rest is the same.
+#[test]
+fn a_title_that_knows_a_part_of_two_versions_saves_all_or_nothing() {
+    let saves = Saves::new("two-parts");
+    let dir = saves.dir("slot");
+    let theirs = |number: u64, blobs: &[(&str, &str)]| {
+        let blobs: Vec<_> = blobs.iter().map(|(name, data)| (*name, Source::Data(data.as_bytes()))).collect();
+        commit(&dir, number, "slot", "", &blobs).unwrap();
+    };
+    let look = |names: &[&str]| {
+        let names = names.iter().map(|name| (*name).to_owned()).collect();
+        read(&Container { dir: dir.clone(), name: "slot".into() }, Some(names)).map(|blobs| blobs.len())
+    };
+    let begin = || assert_eq!(save_blobs(&saves, &[("a", Some("one")), ("b", Some("one"))], NOW), S_OK);
+    // It looks at one blob, and saves the one or the other.
+    begin();
+    theirs(9, &[("a", "theirs"), ("b", "theirs")]);
+    assert_eq!(look(&["a"]), Ok(1));
+    assert_eq!(save_blobs(&saves, &[("a", Some("two"))], NOW), NO_ACCESS);
+    assert_eq!(save_blobs(&saves, &[("b", Some("two"))], NOW), NO_ACCESS);
+    assert_eq!(names_in(&saves, "slot"), ["v1", "v9"]);
+    // All of it is a save of its own.
+    begin();
+    assert_eq!((blobs_of(&saves), names_in(&saves, "slot")), (vec!["a: one".into(), "b: one".into()], vec!["v10".into()]));
+    // It reads the rest as well: that is the one it goes on from. What it never knew of is that one's too, and what that one
+    // has not is not in it.
+    begin();
+    assert_eq!(save_blobs(&saves, &[("d", Some("one"))], NOW), S_OK);
+    theirs(19, &[("a", "theirs"), ("b", "theirs"), ("c", "theirs")]);
+    assert_eq!((look(&["b"]), save_blobs(&saves, &[("a", Some("two"))], NOW)), (Ok(1), NO_ACCESS));
+    assert_eq!((look(&["a"]), save_blobs(&saves, &[("a", Some("two"))], NOW)), (Ok(1), S_OK));
+    assert_eq!(blobs_of(&saves), ["a: two", "b: theirs", "c: theirs"]);
+    // All that this one has is the blob that it reads: what it knew of the other is in the version set aside.
+    begin();
+    theirs(24, &[("a", "theirs")]);
+    let aside = saves.aside().len();
+    assert_eq!((look(&["a"]), save_blobs(&saves, &[("a", Some("two"))], NOW)), (Ok(1), S_OK));
+    assert_eq!((blobs_of(&saves), saves.aside().len()), (vec!["a: two".to_owned()], aside + 1));
+    // The rest is the same in both.
+    begin();
+    theirs(29, &[("a", "theirs"), ("b", "one")]);
+    assert_eq!((look(&["a"]), save_blobs(&saves, &[("a", Some("two"))], NOW)), (Ok(1), S_OK));
+    assert_eq!(blobs_of(&saves), ["a: two", "b: one"]);
+    // Over three versions, and one between that has none of it.
+    theirs(39, &[("a", "theirs")]);
+    assert_eq!(look(&["a"]), Ok(1));
+    theirs(49, &[("a", "others"), ("b", "others")]);
+    assert_eq!((look(&["a"]), save_blobs(&saves, &[("a", Some("three"))], NOW)), (Ok(1), NO_ACCESS));
+    saves.end();
+}
+
 /// The game's own is known by what is in it: with every date changed it is saved over as ever, and lost it leaves the one
 /// before in its place. Nobody is told of anything, and what the game wrote last is in the next save either way.
 #[test]
@@ -834,6 +900,13 @@ impl Chance {
     }
 }
 
+/// What the title is given of a version.
+enum Seen {
+    Told,
+    FirstBlob,
+    All,
+}
+
 /// The title and all that can happen to one container, with what is promised of each save by its length.
 struct Game<'a> {
     // (First, to be let go before the folder is removed.)
@@ -848,8 +921,11 @@ struct Game<'a> {
     /// The length of the second blob in the last version that the title saw, if there is one: what a save has that leaves it
     /// out, and nothing else.
     second: Option<u64>,
-    /// It has read or written that version, and was not only told of it.
+    /// It has read or written that version, or a part of it, and was not only told of it.
     has_content: bool,
+    /// The length of the second blob that it read or wrote last, in whatever version: another one than that of the version
+    /// it saw last, and it saves all or nothing.
+    remembered: Option<u64>,
     /// Those of them that were a whole version: its manifest must be beside each.
     whole: BTreeSet<u64>,
     /// The versions of which the manifest has not come yet, with what it will be.
@@ -870,7 +946,7 @@ impl<'a> Game<'a> {
     fn new(chance: &'a mut Chance) -> Self {
         let saves = Saves::new("random");
         std::fs::create_dir_all(&saves.root).unwrap();
-        Game { saves, chance, held: vec![], promised: BTreeMap::new(), game: 0, games: 0, second: None, has_content: false, whole: BTreeSet::new(), halves: vec![], shown: None, own: None, has_asked: false, next: 1000, log: vec![] }
+        Game { saves, chance, held: vec![], promised: BTreeMap::new(), game: 0, games: 0, second: None, remembered: None, has_content: false, whole: BTreeSet::new(), halves: vec![], shown: None, own: None, has_asked: false, next: 1000, log: vec![] }
     }
 
     fn data(&mut self) -> Vec<u8> {
@@ -900,7 +976,7 @@ impl<'a> Game<'a> {
     }
 
     /// The title has the version there for its own, having read it or only been told of it.
-    fn is_its_own(&mut self, has_content: bool) {
+    fn is_its_own(&mut self, seen: Seen) {
         let now = current(&self.saves.dir(Self::NAME)).ok().flatten();
         let own = now.as_ref().map(|now| now.blobs[0].1);
         if own != self.own
@@ -911,7 +987,11 @@ impl<'a> Game<'a> {
         }
         self.own = own;
         self.second = now.and_then(|now| now.blobs.get(1).map(|(_, length)| *length));
-        self.has_content = has_content;
+        match seen {
+            Seen::Told => (self.has_content, self.remembered) = (false, None),
+            Seen::FirstBlob => self.has_content = true,
+            Seen::All => (self.has_content, self.remembered) = (true, self.second),
+        }
     }
 
     /// The version folders of the container.
@@ -963,18 +1043,20 @@ impl<'a> Game<'a> {
                 let shown = !self.saves.shown((!all).then_some(Self::NAME)).is_empty();
                 self.shown = if shown { self.newest_whole() } else { None };
                 if shown && !self.has_content {
-                    self.is_its_own(false);
+                    self.is_its_own(Seen::Told);
                 }
                 self.has_asked = true;
                 self.note("lists", format!("all: {all}, shown: {:?}", self.shown))
             }
             11 | 12 => {
-                self.shown = self.saves.read(Self::NAME).ok().map(|data| data.len() as u64);
+                let (c, is_all) = (Container { dir: self.saves.dir(Self::NAME), name: Self::NAME.into() }, self.chance.below(2) == 0);
+                let blobs = read(&c, (!is_all).then(|| vec!["a".to_owned()]));
+                self.shown = blobs.ok().map(|blobs| blobs[0].1.len() as u64);
                 if self.shown.is_some() {
-                    self.is_its_own(true);
+                    self.is_its_own(if is_all { Seen::All } else { Seen::FirstBlob });
                 }
                 self.has_asked = true;
-                self.note("reads", format!("{:?}", self.shown))
+                self.note(if is_all { "reads" } else { "reads the first" }, format!("{:?}", self.shown))
             }
             13 => self.delete(),
             14 | 15 => self.hold(),
@@ -987,7 +1069,7 @@ impl<'a> Game<'a> {
             21 => {
                 // The game is closed and started again.
                 Told::forget(&self.saves.root);
-                (self.shown, self.own, self.second) = (None, None, None);
+                (self.shown, self.own, self.second, self.remembered) = (None, None, None, None);
                 (self.has_asked, self.has_content) = (false, false);
                 self.note("starts again", String::new())
             }
@@ -1014,7 +1096,7 @@ impl<'a> Game<'a> {
         let (data, before) = (self.data(), self.there());
         if !self.has_asked {
             self.shown = self.newest_whole();
-            self.is_its_own(false);
+            self.is_its_own(Seen::Told);
         }
         let mut changes = vec![("a".to_owned(), Some(data.clone()))];
         // The other blob: written, taken away, or left out, and then it is what the title saw last.
@@ -1059,7 +1141,10 @@ impl<'a> Game<'a> {
         // (Told that there is nothing, the title saves all that it needs: what it was only told of before may be gone.)
         let is_new = shown.is_none() && !self.has_content && length("1").is_none();
         assert!(length("1") == second || is_new, "{made} has {:?} and not {second:?}, {what}: {:?}", length("1"), self.log);
+        let is_apart = self.remembered.is_some() && self.second.is_some() && self.remembered != self.second;
+        assert!(what == "all" || what == "without the second" || !is_apart, "{made} may be of two games: {:?}", self.log);
         (self.second, self.has_content) = (length("1"), true);
+        self.remembered = self.second;
         self.note("saves", format!("{made} over {own:?}, shown {shown:?}, {what}, unseen: {unseen}"))
     }
 
@@ -1073,7 +1158,7 @@ impl<'a> Game<'a> {
             let of = self.promised.get(&shown).map(|(game, _)| *game);
             self.promised.retain(|length, (game, since)| *length != shown && (Some(*game) != of || *since == 0));
         }
-        (self.shown, self.own, self.second) = (None, None, None);
+        (self.shown, self.own, self.second, self.remembered) = (None, None, None, None);
         (self.has_asked, self.has_content) = (true, false);
         self.note("deletes", format!("shown {shown:?}"))
     }
