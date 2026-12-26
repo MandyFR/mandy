@@ -20,12 +20,12 @@ fn nothing_is_missing_only_for_what_was_looked_at() {
     };
     let (pack, list, kept) = (file("render.pack", 100), file("render.pipelines", 50), file(compiled::LIST, 64 + 48));
     let from = |program: &str, head: &[u8]| Ready::new(&folder, Path::new(program), head, &[pack.clone(), list.clone(), folder.join("not there")]);
-    let ready = |head: &[u8]| from(r"D:\Games\VI\larp.exe", head);
+    let ready = |head: &[u8]| from(r"D:\Games\VI\game.exe", head);
     assert!(!ready(b"a card").is(), "nobody looked yet");
     ready(b"a card").say(None).unwrap();
     assert!(ready(b"a card").is() && !ready(b"another driver").is());
     // Windows keeps its half for one path, however that is written.
-    assert!(from(r"d:\games\vi\LARP.exe", b"a card").is() && !from(r"D:\Games\Other\larp.exe", b"a card").is());
+    assert!(from(r"d:\games\vi\GAME.exe", b"a card").is() && !from(r"D:\Games\Other\game.exe", b"a card").is());
     // More is kept than then: that is as good. Less: somebody deleted it.
     file(compiled::LIST, 64 + 2 * 48);
     assert!(ready(b"a card").is());
@@ -438,7 +438,7 @@ fn what_a_pipeline_costs() {
 /// What is to be compiled anew goes, and what says what there is to compile stays.
 #[test]
 fn a_new_beginning_takes_away_only_what_can_be_compiled_again() {
-    let at = std::env::temp_dir().join(format!("larp-again-{}", std::process::id()));
+    let at = std::env::temp_dir().join(format!("mandy-again-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&at);
     std::fs::create_dir_all(&at).unwrap();
     let there = || {
@@ -463,7 +463,7 @@ fn a_new_beginning_is_not_kept_from_looking() {
     const AT: &str = "LEONIDA_NATIVE_TEST_AGAIN";
     let Some(at) = std::env::var_os(AT).map(PathBuf::from) else {
         for (anew, asked, stays) in [("clear", "later: no room", false), ("look", "later: ", false), ("", "later: no room", true), ("clear", "0", true)] {
-            let at = std::env::temp_dir().join(format!("larp-look-{}", std::process::id()));
+            let at = std::env::temp_dir().join(format!("mandy-look-{}", std::process::id()));
             std::fs::create_dir_all(at.join("pc")).unwrap();
             let mut other = Command::new(std::env::current_exe().unwrap());
             other.args(["--exact", "render::prepare::tests::a_new_beginning_is_not_kept_from_looking"]).env(AT, &at).env(LOOKS, asked).env("STAYS", if stays { asked } else { "" });

@@ -203,7 +203,7 @@ mod tests {
     use super::*;
 
     fn folder_for(name: &str) -> PathBuf {
-        let p = std::env::temp_dir().join(format!("larp-profiles-{name}-{}", std::process::id()));
+        let p = std::env::temp_dir().join(format!("mandy-profiles-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).unwrap();
         p
