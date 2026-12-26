@@ -47,6 +47,8 @@ const IMAGE: usize = 0xAC0_0000;
 enum Fault {
     /// A read through `register`, which holds `holds` (what the title made of nothing), at `field` behind it.
     Reads { register: Register, holds: u64, field: u64 },
+    /// A read somewhere behind this register, which holds nothing.
+    ReadsFrom(Register),
     /// The call of an object's second function (`[rax + 8]`), where `rax` is no table of the title's.
     NoTable,
     /// A stop of the title's own (`int3`).
@@ -118,7 +120,7 @@ fn context_free(ctx: &CONTEXT) -> bool {
         && u64::from_le_bytes(head) & 0xffff_ffff != NONE_FREE
 }
 
-static PLACES: [Place; 20] = [
+static PLACES: [Place; 21] = [
     // The kind of a streamed object: three tables are asked for its number, and only the first two answers are tested.
     // Met at the end of the loading, on some PCs at every start. The caller asks a table with the kind; 255 is the one
     // number that table answers "none" for, and the caller then leaves by its own way out.
@@ -289,6 +291,19 @@ static PLACES: [Place; 20] = [
         code: &[(0x8f_660e, Code::new(15, 0xf888_3876_4eeb_7d64)), (0x8f_67e7, Code::new(1, 0xaf64_814c_8603_04eb))],
         what: "the contexts of the frame's jobs were all taken: waited for one",
     },
+    // The table of what a frame draws, looked in before it is made: no table, so nothing is found. (Where the table is
+    // there and the entry is not, `LEONIDA_LIST_SEARCH` has the search end.)
+    Place {
+        name: "table",
+        at: 0x50e_b81a,
+        fault: Fault::ReadsFrom(rdx),
+        answer: Answer::At(0x50e_b910, None),
+        code: &[
+            (0x50e_b80f, Code::new(27, 0xe6b4_cc97_ae96_7ce1)),
+            (0x50e_b910, Code::new(17, 0xa8cb_c5f5_ec1e_4f4e)),
+        ],
+        what: "the table of what the frame draws was not made yet: nothing found",
+    },
 ];
 
 /// Where the known image is, 0 without it or with the guard off.
@@ -361,6 +376,7 @@ fn is_the_fault(kind: &Fault, base: usize, fault: &EXCEPTION_RECORD, ctx: &mut C
         Fault::Reads { register, holds, field } => {
             read_failed(fault, Some((holds + field) as usize)) && *register(ctx) == holds
         }
+        Fault::ReadsFrom(register) => read_failed(fault, None) && *register(ctx) == 0,
         // (An address no pointer can have is told as the last one.)
         Fault::NoTable => {
             let slot = ctx.Rax.wrapping_add(8) as usize;
@@ -508,6 +524,7 @@ mod tests {
                 *register(&mut ctx) = holds;
                 fault.ExceptionInformation[1] = (holds + field) as usize;
             }
+            Fault::ReadsFrom(register) => *register(&mut ctx) = 0,
             Fault::NoTable => (ctx.Rax, fault.ExceptionInformation[1]) = (0, 8),
             Fault::Stop => (fault.ExceptionCode, fault.NumberParameters) = (EXCEPTION_BREAKPOINT, 1),
             Fault::NoneFree => {
@@ -635,6 +652,15 @@ mod tests {
         assert!(!answer(place, BASE_AT, &fault, &mut ctx, there));
     }
 
+    #[test]
+    fn a_table_that_is_not_there_has_nothing() {
+        let place = place(0x50e_b81a);
+        let (mut fault, mut ctx) = faulting(place);
+        fault.ExceptionInformation[1] = 0x12_3450; // the place of a group, from nothing
+        assert!(answer(place, BASE_AT, &fault, &mut ctx, there));
+        assert_eq!(ctx.Rip, (BASE_AT + 0x50e_b910) as u64);
+    }
+
     /// Every place: its own fault is answered, and no other.
     #[test]
     fn any_other_fault_stays_a_crash() {
@@ -664,6 +690,7 @@ mod tests {
                     refused(&|fault, _| fault.ExceptionInformation[1] += 8);
                     refused(&|_, ctx| *register(ctx) += 0x1000);
                 }
+                Fault::ReadsFrom(register) => refused(&|_, ctx| *register(ctx) += 0x1000),
                 Fault::NoTable => refused(&|fault, _| fault.ExceptionInformation[1] += 8),
                 Fault::Stop => {}
                 Fault::NoneFree => refused(&|_, ctx| ctx.Rax += 1),
