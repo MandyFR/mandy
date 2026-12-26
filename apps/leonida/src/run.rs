@@ -231,6 +231,7 @@ pub fn run(
     crate::slot_pools::install(&hash, image.base());
     crate::list_search::install(&hash, image.base());
     crate::late_mark::install(&hash, image.base());
+    crate::broken_halves::install(&hash, image.base());
     crate::record_sets::install(&hash, image.base());
     crate::water_order::install(&hash, image.base());
     crate::occlusion_stats::install(&hash, image.base());

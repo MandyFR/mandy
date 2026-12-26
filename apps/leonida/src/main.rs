@@ -5,6 +5,7 @@
 
 mod advisor;
 mod agility;
+mod broken_halves;
 mod census;
 mod child_guard;
 mod constant_room;
