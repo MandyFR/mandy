@@ -18,7 +18,7 @@ CHANNEL_VERSION = ""
 CHANNEL_OTHERS = ""
 # The text channel bug reports go to, one message a bug; empty: none are taken.
 CHANNEL_REPORTS = "1584799428567502950"
-# The channel every player can read: which report, its version and card, and our answer; nothing the player wrote.
+# The channel every player can read: the same as the one above, with our answers. Empty: none.
 CHANNEL_ANSWERS = "1586267064413192356"
 
 # The pages looked at every two minutes; what is lost and what is back goes to CHANNEL_ALERTS, else to CHANNEL_REPORTS.

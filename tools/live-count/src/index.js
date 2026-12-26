@@ -116,12 +116,10 @@ export default {
     if (url.pathname === READ || url.pathname === COUNTED) {
       if (!(await holdsKey(request, env.READ_KEY))) return answer(404)
       if (url.pathname === READ && request.method === 'POST') {
-        const { done, say = '', players } = (await request.json().catch(() => null)) ?? {}
+        const { done, say = '', copy = false } = (await request.json().catch(() => null)) ?? {}
         if (typeof done !== 'string' || done.length > 80 || typeof say !== 'string' || say.length > MAX_ANSWER) return answer(400)
-        // `players`: for the channel players read alone, with the version and the card of a report from before it was there.
-        const text = value => (typeof value === 'string' ? value.slice(0, 160) : undefined)
-        const before = players && typeof players === 'object' ? { version: text(players.version), card: text(players.card) } : undefined
-        const body = JSON.stringify({ bug: done, say: say.trim(), ...(before && { before }) })
+        // `copy`: into the channel the players read, for a bug from before it was there; nothing else is done to it.
+        const body = JSON.stringify({ bug: done, say: say.trim(), ...(copy === true && { copy }) })
         return env.COUNTS.get(env.COUNTS.idFromName('all')).fetch('https://counts/done', { method: 'POST', body })
       }
       if (request.method !== 'GET') return answer(405)
@@ -278,8 +276,8 @@ export class Counts {
     }
     if (url.pathname === '/done') {
       try {
-        const { bug, say, before } = await request.json()
-        return answer((await (before ? this.reports.showBefore(bug, say, before) : this.reports.done(bug, say))).status)
+        const { bug, say, copy } = await request.json()
+        return answer((await (copy ? this.reports.copy(bug) : this.reports.done(bug, say))).status)
       } catch (error) {
         console.error(`done: ${error?.name ?? 'error'}`)
         return answer(503)

@@ -90,10 +90,11 @@ The relay keeps, for a bug, its title, versions and number, and nothing of the r
   reported again. With `"say": "<words>"` too (1,500 characters at most) the bot writes them in the bug's thread first.
   Without the secret `READ_KEY` (32 characters or more) nobody reads them.
 
-`CHANNEL_ANSWERS` is a channel every player can read. It has one message a bug: the number of the report or the name of the
-crash, the version, the graphics card with its driver, and whether it was answered, with the answer. What the player wrote,
-their name and their log are in the team's channel alone. `{ "done": "<bug>", "say": "", "players": { "version": "2.2.1",
-"card": "<as in the report>" } }` shows a report there that came before the channel did, without marking it.
+`CHANNEL_ANSWERS` is a channel every player can read: the same messages and threads as `CHANNEL_REPORTS`, with the reports,
+their logs and the answers. The launcher takes the names, the folders and the addresses out before a report leaves; what
+goes there is looked through once more for the name of an account. `{ "done": "<bug>", "copy": true }` copies a bug there
+that came before the channel did. The bot needs, there: View Channel, Send Messages, Create Public Threads, Send Messages in
+Threads, Attach Files, Add Reactions and Read Message History.
 
 ## Watching pages
 

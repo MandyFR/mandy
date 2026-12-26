@@ -87,10 +87,8 @@ export class Reports {
       'CREATE TABLE IF NOT EXISTS bugs (bug TEXT PRIMARY KEY, message TEXT NOT NULL, reports INTEGER NOT NULL, title TEXT NOT NULL, first TEXT NOT NULL, last TEXT NOT NULL, at INTEGER NOT NULL) WITHOUT ROWID',
     )
     sql.exec('CREATE TABLE IF NOT EXISTS sent (hour INTEGER PRIMARY KEY, reports INTEGER NOT NULL)')
-    // What players read of each bug (`show`).
-    sql.exec(
-      'CREATE TABLE IF NOT EXISTS shown (bug TEXT PRIMARY KEY, message TEXT NOT NULL, version TEXT NOT NULL, card TEXT NOT NULL, reports INTEGER NOT NULL, said TEXT NOT NULL) WITHOUT ROWID',
-    )
+    // Each bug's message in the channel every player reads (`show`).
+    sql.exec('CREATE TABLE IF NOT EXISTS copies (bug TEXT PRIMARY KEY, message TEXT NOT NULL) WITHOUT ROWID')
     // The number of the last report written by hand: kept by itself, so that it only goes up. It begins above those there are.
     sql.exec('CREATE TABLE IF NOT EXISTS numbers (name TEXT PRIMARY KEY, last INTEGER NOT NULL) WITHOUT ROWID')
     sql.exec(
@@ -189,7 +187,7 @@ export class Reports {
     const told = await this.tell(message, report, bug.reports)
     if (told.ok) shown()
     if (!told.ok) return { status: 503 }
-    await this.show(report.bug, { title: bug.title, version: report.version, card: cardOf(report.pc), reports: bug.reports })
+    await this.show(report.bug, bug, at, report, bug.reports)
     // Reported again: it is to be looked into again. (The report is in: a mark that stays is no failure.)
     if (known?.message === message) await this.discord(`${channel}/messages/${message}/${DONE}`, 'DELETE').catch(() => {})
     return { status: 200, number: bug.reports }
@@ -213,7 +211,7 @@ export class Reports {
     const thread = await this.discord(`${channel}/messages/${message}/threads`, 'POST', { name: title, auto_archive_duration: 10080 })
     if (!thread.ok) return { status: 503 }
     const told = await this.tell(message, report, number)
-    if (told.ok) await this.show(`${BY_HAND}-${number}`, { title, version: report.version, card: cardOf(report.pc), reports: 1 })
+    if (told.ok) await this.show(`${BY_HAND}-${number}`, bug, at, report, number)
     return told.ok ? { status: 200, number } : { status: 503 }
   }
 
@@ -251,47 +249,84 @@ export class Reports {
     return { status: 200, body: { bugs: said, more: Math.max(0, bugs.length - READ_BUGS) } }
   }
 
-  /** Where every player reads (`CHANNEL_ANSWERS`): one message a bug, with its name, the version, the graphics card, and
-   *  our answer once there is one. What the player wrote and their log stay in the team's channel, as the launcher tells
-   *  them. Never a failure of the report's: it is in the team's channel by now. */
-  async show(bug, { title, version, card, reports, say }) {
+  /** The same report in the channel every player reads (`CHANNEL_ANSWERS`): the bug's message and its thread, as in the
+   *  team's. Never a failure of the report's: it is in the team's channel by now. */
+  async show(key, bug, at, report, number) {
     const open = this.env.CHANNEL_ANSWERS ?? ''
-    if (!CHANNEL.test(open)) return false
+    if (!CHANNEL.test(open)) return
     try {
-      const before = this.sql.exec('SELECT * FROM shown WHERE bug = ?', bug).toArray()[0]
-      // Reported again after an answer: the answer stays to be read.
-      const now = {
-        version: version ?? before?.version ?? '',
-        card: (reports > 1 ? '' : card) ?? before?.card ?? '',
-        reports: reports ?? before?.reports ?? 1,
-        said: say ?? before?.said ?? '',
-      }
-      const body = openly(shownAs(bug, title), now)
-      let message = before?.message
-      if (message) {
-        const edited = await this.discord(`${open}/messages/${message}`, 'PATCH', body)
-        if (edited.status === 404) message = undefined
-        else if (!edited.ok) return false
-      }
-      if (!message) {
-        const posted = await this.discord(`${open}/messages`, 'POST', body)
-        if (!posted.ok) return false
-        message = (await posted.json()).id
-      }
-      this.sql.exec('INSERT OR REPLACE INTO shown VALUES (?, ?, ?, ?, ?, ?)', bug, message, now.version, now.card, now.reports, now.said)
-      return true
+      const before = this.copyOf(key)
+      const edited = before && (await this.discord(`${open}/messages/${before}`, 'PATCH', headline(named(bug), at)))
+      const message = before && edited.status !== 404 ? before : await this.open(open, key, bug, at)
+      if (!message) return
+      await this.tell(message, unnamed(report), number)
+      if (message === before) await this.discord(`${open}/messages/${message}/${DONE}`, 'DELETE')
     } catch (error) {
       console.error(`shown: ${error?.name ?? 'error'}`)
-      return false
     }
   }
 
-  /** A bug of before the channel players read, shown there: `say`, if it was answered. */
-  async showBefore(bug, say, { version, card }) {
-    const known = this.sql.exec('SELECT title, last, reports FROM bugs WHERE bug = ?', bug).toArray()[0]
-    if (!known) return { status: 404 }
-    const shown = await this.show(bug, { title: known.title, version: version ?? known.last, card: cardOf(`GPU: ${card ?? ''}`), reports: known.reports, say: say || undefined })
-    return { status: shown ? 200 : 503 }
+  copyOf(key) {
+    return this.sql.exec('SELECT message FROM copies WHERE bug = ?', key).toArray()[0]?.message
+  }
+
+  /** A bug's message for the players, with its thread; undefined where one of the two is refused. */
+  async open(channel, key, bug, at) {
+    const posted = await this.discord(`${channel}/messages`, 'POST', headline(named(bug), at))
+    if (!posted.ok) return undefined
+    const message = (await posted.json()).id
+    const thread = await this.discord(`${channel}/messages/${message}/threads`, 'POST', { name: named(bug).title, auto_archive_duration: 10080 })
+    if (!thread.ok) {
+      await this.discord(`${channel}/messages/${message}`, 'DELETE')
+      return undefined
+    }
+    this.sql.exec('INSERT OR REPLACE INTO copies VALUES (?, ?)', key, message)
+    return message
+  }
+
+  async answerInCopy(bug, say) {
+    const message = this.copyOf(bug)
+    if (!message) return
+    try {
+      if (say) await this.discord(`${message}/messages`, 'POST', { content: `${ANSWER}\n${say}`, allowed_mentions: nobody })
+      await this.discord(`${this.env.CHANNEL_ANSWERS}/messages/${message}/${DONE}`, 'PUT')
+    } catch (error) {
+      console.error(`answer shown: ${error?.name ?? 'error'}`)
+    }
+  }
+
+  /** A bug from before there was a channel for the players, copied there with all that is in its thread. */
+  async copy(key) {
+    const [team, open] = [this.env.CHANNEL_REPORTS ?? '', this.env.CHANNEL_ANSWERS ?? '']
+    if (!CHANNEL.test(team) || !CHANNEL.test(open) || !this.env.DISCORD_BOT_TOKEN) return { status: 503 }
+    const bug = this.sql.exec('SELECT * FROM bugs WHERE bug = ?', key).toArray()[0]
+    if (!bug) return { status: 404 }
+    if (this.copyOf(key)) return { status: 200 }
+    const thread = await this.discord(`${bug.message}/messages?limit=50`, 'GET')
+    if (!thread.ok) return { status: 503 }
+    const message = await this.open(open, key, bug, bug.at)
+    if (!message) return { status: 503 }
+    let answered = false
+    for (const post of (await thread.json()).reverse()) {
+      if (!post.content) continue
+      answered = post.content.startsWith(ANSWER)
+      const body = new FormData()
+      body.set('payload_json', JSON.stringify({ content: withoutNames(post.content), allowed_mentions: nobody }))
+      const [file] = post.attachments ?? []
+      if (file && FILE.test(file.url)) {
+        const got = await this.send(file.url, { method: 'GET', headers: {} })
+        if (got.ok) body.set('files[0]', new Blob([withoutNames(await got.text())], { type: 'text/plain' }), file.filename)
+      }
+      const told = await this.discord(`${message}/messages`, 'POST', body)
+      if (!told.ok) {
+        // Not half of it: the next time begins anew.
+        await this.discord(`${open}/messages/${message}`, 'DELETE')
+        this.sql.exec('DELETE FROM copies WHERE bug = ?', key)
+        return { status: 503 }
+      }
+    }
+    if (answered) await this.discord(`${open}/messages/${message}/${DONE}`, 'PUT')
+    return { status: 200 }
   }
 
   /** Marks a bug as looked into, with `say` in its thread first when there is something to say: a mark without the words
@@ -304,9 +339,9 @@ export class Reports {
     if (say) {
       const said = await this.discord(`${known.message}/messages`, 'POST', { content: `${ANSWER}\n${say}`, allowed_mentions: nobody })
       if (!said.ok) return { status: said.status === 404 ? 404 : 503 }
-      await this.show(bug, { title: known.title, say })
     }
     const marked = await this.discord(`${channel}/messages/${known.message}/${DONE}`, 'PUT')
+    await this.answerInCopy(bug, say)
     return { status: marked.ok ? 200 : 503 }
   }
 
@@ -325,34 +360,28 @@ export class Reports {
 }
 
 const nobody = { parse: [] }
-/** What the launcher names a crash (`name` in report.rs), up to where words of the game's or the PC's begin. Anybody can send
- *  a title, so nothing else of one is repeated. */
-const SAID =
-  /^(?:Preparing shaders: )?(?:Crash 0x[0-9a-f]{1,8}(?: in (?:game|[\w-]{1,40}(?:\.[\w-]{1,20})?\.(?:dll|exe))\+0x[0-9a-f]{1,16})?|Panic in [\w-]{1,40}\.rs|Graphics device lost|Ended with (?:exit code -?\d{1,10}|0x[0-9a-f]{1,8}))/
+/** Words that are nobody's name, in a path or a log. */
+const NOBODY = /^(?:admin|administrat(?:eu|o)r|all users|default(?: user)?|deck|desktop|game|gam(?:er|ing)|home|leonida|mandy|owner|player|public|steam|user|users|utilisateur|windows|<\w+>)$/i
 
-/** How a report is named where every player reads it: one written by hand by its number, which its player was given; a
- *  crash by its place in the program. */
-export function shownAs(bug, title) {
-  const number = new RegExp(`^${BY_HAND}-(\\d+)$`).exec(bug)?.[1]
-  return number ? `Report ${number}` : (SAID.exec(title)?.[0] ?? 'Crash report')
+/** `text` for the channel everybody reads. The launcher takes the names, the folders and the addresses out before a report
+ *  leaves; whatever account's folder one still names has its name taken out here, wherever it stands. */
+export function withoutNames(text) {
+  const names = new Set()
+  let out = text.replace(/((?:\b[a-z]:)?[\\/]+(?:users|home|documents and settings)[\\/]+)([^\\/\r\n"'`<>|:*?]{1,64})/gi, (whole, before, name) => {
+    if (NOBODY.test(name.trim())) return whole
+    names.add(name.trim())
+    return `${before}<user>`
+  })
+  for (const name of names) {
+    if (name.length < 3) continue
+    const said = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    out = out.replace(new RegExp(`(?<![\\p{L}\\p{N}])${said}(?![\\p{L}\\p{N}])`, 'giu'), '<user>')
+  }
+  return out.replace(/[\w.+-]{1,64}@[\w-]{1,64}(?:\.[\w-]{1,64}){1,4}/g, '<address>')
 }
 
-/** The card of a report's list of the PC with its driver, and nothing else of it. Anybody can send a report, and this is
- *  read by everybody: it is one of the three makers' names and what follows one, or nothing. */
-export function cardOf(pc) {
-  const line = /^GPU: ((?:NVIDIA|AMD|Intel)\b[^\n]{0,150})$/m.exec(pc ?? '')?.[1].replace(/\((?:R|TM)\)/g, '') ?? ''
-  const [name, ...rest] = line.split(',').map(part => part.trim())
-  if (!/^(?:NVIDIA|AMD|Intel)(?: (?:GeForce|Radeon|Arc|Graphics|RTX|GTX|RX|XT|XTX|GRE|Ti|SUPER|Laptop|GPU|Pro|[A-B]?\d{3,4}[MSX]{0,2}))+$/i.test(name)) return ''
-  const driver = rest.map(part => /^driver (\d[\d.]{2,20})$/.exec(part)?.[1]).find(Boolean)
-  return driver ? `${name}, driver ${driver}` : name
-}
-
-/** A bug as players read it. */
-export function openly(name, { version, card, reports, said }) {
-  const about = [version, card, reports > 1 ? `${reports} reports` : ''].filter(Boolean).join(' · ')
-  const state = said ? `✅ **Answered**\n${said}` : '🔎 **Received**, we are looking into it.'
-  return { content: `**${name}**${about ? ` · ${about}` : ''}\n${state}`, allowed_mentions: nobody }
-}
+const named = bug => ({ ...bug, title: withoutNames(bug.title).slice(0, 100) })
+const unnamed = report => ({ ...report, said: withoutNames(report.said), pc: withoutNames(report.pc), log: withoutNames(report.log) })
 
 /** How an answer of ours starts in a bug's thread: it is no report, and is not read back as one. */
 export const ANSWER = '**From the team**'
