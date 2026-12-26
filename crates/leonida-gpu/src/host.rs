@@ -5092,6 +5092,10 @@ pub(crate) struct HostList {
     /// texture the list names alive until it is reset, even if the title
     /// releases the resource first.
     named: Mutex<FastMap<usize, Named>>,
+    /// The list's place in the order of lists (`crate::descriptor::stage::Live`) where freed memory is held
+    /// (`crate::pieces::holds_freed`): from its first hold of a buffer of pieces, by whatever command, until it has run or is
+    /// cleared. The hold keeps the buffer, and not the space of a piece in it.
+    names_pieces: Mutex<crate::descriptor::stage::Live>,
     /// The layouts the list's title barriers leave their textures in, in
     /// recorded order: host copy, subresource range, host layout. Applied
     /// to the textures when the list is submitted
@@ -9794,6 +9798,7 @@ impl Host {
                 bound_lately: std::array::from_fn(|_| [const { std::sync::atomic::AtomicUsize::new(0) }; 2]),
                 scratch: Mutex::default(),
                 named: Mutex::default(),
+                names_pieces: Mutex::default(),
                 entries: Mutex::default(),
                 guides_read: Mutex::default(),
                 away: Mutex::default(),
@@ -14682,6 +14687,9 @@ impl HostList {
                 read.store(0, Ordering::Relaxed);
             }
         }
+        // (Let go with no lock held: what waited for it runs there.)
+        let live = std::mem::take(&mut *self.names_pieces.lock().unwrap_or_else(|e| e.into_inner()));
+        drop(live);
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.guides_read.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -16189,6 +16197,9 @@ impl HostList {
             lately.store(copy, Ordering::Relaxed);
             first
         };
+        if first && shadow.pieces_buffer() && crate::pieces::holds_freed() {
+            self.names_pieces.lock().unwrap_or_else(|e| e.into_inner()).begin();
+        }
         #[cfg(feature = "diagnostics")]
         {
             use crate::descriptor::host::drawstat;
@@ -23564,6 +23575,7 @@ pub(crate) mod pix_test_support {
             bound_lately: std::array::from_fn(|_| [const { std::sync::atomic::AtomicUsize::new(0) }; 2]),
             scratch: Mutex::default(),
             named: Mutex::default(),
+            names_pieces: Mutex::default(),
             entries: Mutex::default(),
             guides_read: Mutex::default(),
             away: Mutex::default(),
