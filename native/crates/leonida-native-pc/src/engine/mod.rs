@@ -87,7 +87,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         small::install(base, hooks)?;
         jobs::install(base)?;
         order::install(base, hooks)?;
-        effects::install(base)?;
+        effects::install(base, known(hooks.aim_vignette.as_ref(), "the dark corners while aiming")?)?;
         first_person::install(base, hooks)?;
         view_angle::install(base)?;
         crowds::install(base, hooks)?;

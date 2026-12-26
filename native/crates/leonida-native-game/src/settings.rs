@@ -1117,7 +1117,7 @@ pub const SETTINGS: &[Setting] = &[
         about: "Experimental, game build 1.0.2.1 only. Off: no dark vignette when aiming or moving fast; the exposure then stays as it is too.",
         target: Target::ScreenEffect(ScreenEffect::AimVignette),
         choices: SWITCH,
-        when: When::Start("the title's code is patched for it once, before it runs"),
+        when: When::Now,
         env: Some("LEONIDA_NATIVE_AIM_VIGNETTE"),
     },
     Setting {
@@ -1839,8 +1839,7 @@ mod tests {
             assert_eq!(s.target.layer_default(), Some("on"), "{key}");
             assert!(!s.target.in_block(), "{key}");
             assert!(!s.at_launch(), "{key}");
-            // (The one of them that is a jump in the engine's code is changed before that runs.)
-            assert_eq!(matches!(s.when, When::Start(_)), key == "aim_vignette", "{key}");
+            assert!(matches!(s.when, When::Now), "{key}: each frame asks for it");
             assert_eq!(s.env, Some(format!("LEONIDA_NATIVE_{}", key.to_ascii_uppercase()).as_str()), "{key}");
             assert!(lines(s.about, 74) <= 2, "{key}: {}", s.about);
         }

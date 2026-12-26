@@ -2,10 +2,10 @@
 //! shimmer over hot ground, and the blur of what is out of focus.
 //!
 //! The engine has a way without each of them, for frames that want none. It takes that way whenever the player wants it to; a change counts from
-//! the next frame on. (The corners that go dark when the player aims or moves fast are another matter: `small.rs`.)
+//! the next frame on.
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::*};
 
-use leonida_native_game::hooks::Function;
+use leonida_native_game::hooks::{AimVignette, Function};
 use leonida_native_game::settings::ScreenEffect;
 
 const CORNERS: usize = 0;
@@ -14,8 +14,9 @@ const HAZE: usize = 2;
 const FOCUS: usize = 3;
 const OVERLAY: usize = 4;
 const FLARES: usize = 5;
+const AIM: usize = 6;
 /// Which of them are left out.
-static WITHOUT: [AtomicBool; 6] = [const { AtomicBool::new(false) }; 6];
+static WITHOUT: [AtomicBool; 7] = [const { AtomicBool::new(false) }; 7];
 
 fn left_out(effect: usize) -> bool {
     WITHOUT[effect].load(Relaxed)
@@ -30,7 +31,7 @@ pub fn keep(effect: ScreenEffect, kept: bool) {
         ScreenEffect::DepthOfField => FOCUS,
         ScreenEffect::Overlay => OVERLAY,
         ScreenEffect::LensFlare => FLARES,
-        ScreenEffect::AimVignette => return,
+        ScreenEffect::AimVignette => AIM,
     };
     WITHOUT[effect].store(!kept, Relaxed);
 }
@@ -130,6 +131,37 @@ extern "system" fn flares(of: usize) {
     }
 }
 
+/// The corners go dark while the player aims or moves fast, and the brightness is measured at another place: two of those named sets of numbers. In place
+/// of the engine's two calls that have the frame changed by them. (Origin: NOTICE.md.)
+extern "system" fn aims(set: usize, how_much: f32, order: i32) {
+    if !left_out(AIM) {
+        // SAFETY: the engine's function, with its own arguments; neither caller reads an answer.
+        unsafe {
+            let apply: extern "system" fn(usize, f32, i32) = std::mem::transmute(BASE.load(Relaxed) + flares::APPLY);
+            apply(set, how_much, order);
+        }
+    }
+}
+
+/// # Safety
+/// See [`super::install`].
+unsafe fn install_aims(base: usize, of: &AimVignette) -> Result<(), String> {
+    if of.blend != flares::APPLY {
+        return Err("the engine: the dark corners while aiming go another way".into());
+    }
+    for (rva, code) in of.guards {
+        // SAFETY: the engine's code, which nobody runs yet.
+        if unsafe { std::slice::from_raw_parts((base + rva) as *const u8, code.len()) } != code {
+            return Err(format!("the engine: the dark corners while aiming at +{rva:#x} are others"));
+        }
+    }
+    for at in of.blends {
+        // SAFETY: as above; the call's place is compared before it changes.
+        unsafe { leonida_native_loader::call_site(base + at, &of.call(at), aims as *const () as usize) }.map_err(|e| format!("the engine: the dark corners while aiming at +{at:#x}: {e}"))?;
+    }
+    Ok(())
+}
+
 /// Where darker corners lie, how they run out, their colour, and how much there is of them: at nought the engine's programs leave them out.
 type Corners = [f32; 16];
 const HOW_MUCH: usize = 7;
@@ -190,11 +222,12 @@ unsafe fn focus(kept: usize) {
 
 /// # Safety
 /// See [`super::install`].
-pub(super) unsafe fn install(base: usize) -> Result<(), String> {
+pub(super) unsafe fn install(base: usize, aim: &AimVignette) -> Result<(), String> {
     let at = |rva, entry| Function { rva, entry, rip_relative: &[] };
     BASE.store(base, Relaxed);
     // SAFETY: by contract; the signatures are read in the engine's code.
     unsafe {
+        install_aims(base, aim)?;
         super::before(base, &at(0x25F_2A60, &[0x48, 0x81, 0xEC, 0xD8, 0, 0, 0]), edges as *const () as usize, &ENGINES_EDGES, "the darker edges")?;
         let entry = &[0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0xA0, 0, 0, 0];
         super::before(base, &at(0x67_E110, entry), corners as *const () as usize, &ENGINES_CORNERS, "the darker corners")?;
