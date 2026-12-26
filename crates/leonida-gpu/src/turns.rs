@@ -78,6 +78,12 @@ impl Switch {
         self.set.get_or_init(|| self.read()).unwrap_or_else(|| NOW.load(Relaxed))
     }
 
+    /// Whether it is on now, if it goes by turns: for a switch that has more to say than on or off.
+    #[inline]
+    pub fn turning(&self) -> Option<bool> {
+        self.set.get_or_init(|| self.read()).is_none().then(|| NOW.load(Relaxed))
+    }
+
     /// Whether it is on now, or may be at another turn.
     pub fn ever_on(&self) -> bool {
         self.set.get_or_init(|| self.read()).unwrap_or(true)

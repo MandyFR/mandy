@@ -809,11 +809,17 @@ fn short(cell: &OnceLock<Short>, var: &str, label: &str) -> Short {
     })
 }
 
+/// `LEONIDA_TURNS=LEONIDA_PIPELINE_LATELY`: this one and [`slot_views_asked`] go by turns, together.
+static LATELY_BY_TURNS: crate::turns::Switch = crate::turns::Switch::off_by_default("LEONIDA_PIPELINE_LATELY");
+
 /// Whether a list answers a pipeline it bound lately from its own short table
 /// (`LEONIDA_PIPELINE_LATELY`, `crate::host` `HostList::binds_pipeline`; off).
 pub(crate) fn pipeline_lately() -> Short {
     static ON: OnceLock<Short> = OnceLock::new();
-    short(&ON, "LEONIDA_PIPELINE_LATELY", "a list's pipeline bound lately not noted again")
+    match LATELY_BY_TURNS.turning() {
+        Some(on) => if on { Short::On } else { Short::Off },
+        None => short(&ON, "LEONIDA_PIPELINE_LATELY", "a list's pipeline bound lately not noted again"),
+    }
 }
 
 /// Whether a bind looks for the entries of a table its program takes as a
@@ -821,7 +827,10 @@ pub(crate) fn pipeline_lately() -> Short {
 /// `crate::draw` `slot_views`; off).
 pub(crate) fn slot_views_asked() -> Short {
     static ON: OnceLock<Short> = OnceLock::new();
-    short(&ON, "LEONIDA_SLOT_VIEWS_ASKED", "a table's entries taken as slots looked for only where a program has some")
+    match LATELY_BY_TURNS.turning() {
+        Some(on) => if on { Short::On } else { Short::Off },
+        None => short(&ON, "LEONIDA_SLOT_VIEWS_ASKED", "a table's entries taken as slots looked for only where a program has some"),
+    }
 }
 
 /// A shortcut checked ([`Short::Check`]) answered as the long way, or not: the

@@ -49,6 +49,11 @@ fn threads() -> usize {
 }
 
 fn split_max_inflight() -> u64 {
+    /// By turns (`LEONIDA_TURNS`): no limit, and the usual one.
+    static TURNS: crate::turns::Switch = crate::turns::Switch::off_by_default("LEONIDA_SEND_AS_PREPARED_MAX_INFLIGHT");
+    if let Some(on) = TURNS.turning() {
+        return if on { 0 } else { 2 };
+    }
     static MAX: OnceLock<u64> = OnceLock::new();
     *MAX.get_or_init(|| {
         std::env::var("LEONIDA_SEND_AS_PREPARED_MAX_INFLIGHT")
