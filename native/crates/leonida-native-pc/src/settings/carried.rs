@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use leonida_native_game::settings::{SETTINGS, Setting, taken_as};
+use leonida_native_game::settings::{Setting, taken_as};
 
 use super::{file, one_writes, read, write};
 
