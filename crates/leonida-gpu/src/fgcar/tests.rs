@@ -133,6 +133,8 @@ struct Road {
     car: bool,
     /// The car bounces, and its distance from the camera changes.
     sways: bool,
+    /// From the second frame on the camera lets the car go to the side, by this much a frame, in metres.
+    slides: f32,
     /// None: night, with the car's lamps on the road behind it.
     sun: Option<V3>,
 }
@@ -201,16 +203,18 @@ impl Road {
             drift: 0.0,
             car: true,
             sways: false,
+            slides: 0.0,
             sun,
         }
     }
 
     /// How far the car is from its place at `time`.
     fn swayed(&self, time: f32) -> V3 {
+        let aside = self.slides * (time - 1.0).max(0.0);
         if self.sways {
-            [0.0, 0.03 * (2.1 * time).sin(), 0.12 * (1.3 * time).sin()]
+            [aside, 0.03 * (2.1 * time).sin(), 0.12 * (1.3 * time).sin()]
         } else {
-            [0.0; 3]
+            [aside, 0.0, 0.0]
         }
     }
 
@@ -444,7 +448,7 @@ impl Warp {
         use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, IDXGIAdapter, IDXGIFactory4};
         let one = crate::cardwrite::tests::one_device_test();
         // SAFETY: plain creation calls on the software adapter.
-        unsafe {
+        let device = unsafe {
             let factory: IDXGIFactory4 = CreateDXGIFactory2(Default::default()).unwrap();
             let adapter = factory
                 .EnumWarpAdapter::<IDXGIAdapter>()
@@ -456,7 +460,15 @@ impl Warp {
                 &mut device,
             )
             .unwrap();
-            let device = device.unwrap();
+            device.unwrap()
+        };
+        Warp::on(device, one)
+    }
+
+    /// The same on another device than the software adapter's.
+    fn on(device: ID3D12Device, one: MutexGuard<'static, ()>) -> Warp {
+        // SAFETY: plain creation calls.
+        unsafe {
             let allocator: ID3D12CommandAllocator = device
                 .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
                 .unwrap();
@@ -768,6 +780,7 @@ fn given_to<'a>(
         vectors,
         picture,
         format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        part: WHOLE,
         render: road.render,
         vectors_size: road.render,
         vectors_scale: [1.0, 1.0],
@@ -779,10 +792,15 @@ fn given_to<'a>(
 
 /// What the passes hand over for `road`'s second frame.
 fn handed_over(road: &Road) -> (Vec<f32>, Vec<[f32; 2]>) {
+    handed_over_to(&FSR, road, 2)
+}
+
+/// What the passes hand over to the generator `to` for the last of `road`'s first `frames`.
+fn handed_over_to(to: &'static For, road: &Road, frames: usize) -> (Vec<f32>, Vec<[f32; 2]>) {
     let mut warp = Warp::new();
-    let fix = Fix::new(&warp.device, road.render).expect("the passes");
+    let fix = Fix::new(&warp.device, road.render, to).expect("the passes");
     let mut given = None;
-    for time in 0..2 {
+    for time in 0..frames {
         let frame = warp.frame(road, time as f32);
         given = Some(
             fix.record(&warp.list, &given_to(road, &frame, time == 0))
@@ -906,6 +924,119 @@ fn the_car_is_nearer_its_shadows_edge_stays_and_the_rest_is_untouched() {
     assert!(stays < car * 2, "{stays} pixels stay with a car of {car}");
 }
 
+/// The textures the passes write hold what their copies do.
+#[test]
+fn without_a_copy_the_same_is_handed_over() {
+    let road = Road::new();
+    let bits_of = |(depth, motion): (Vec<f32>, Vec<[f32; 2]>)| {
+        let depth: Vec<u32> = depth.into_iter().map(f32::to_bits).collect();
+        (depth, bits(&motion))
+    };
+    static UNCOPIED: For = For {
+        copied: false,
+        ..FSR
+    };
+    assert!(FSR.copied && !DLSS.copied);
+    assert!(
+        bits_of(handed_over_to(&FSR, &road, 3)) == bits_of(handed_over_to(&UNCOPIED, &road, 3))
+    );
+}
+
+/// Of what stays with the car, DLSS is given the edges alone; and nothing at all where the road goes slowly.
+#[test]
+fn dlss_is_given_a_shades_edges_and_only_at_speed() {
+    let road = Road {
+        speed: 1.6,
+        ..Road::new()
+    };
+    let stays = |to| {
+        let was = road.inputs(1.0).2;
+        let (_, given) = handed_over_to(to, &road, 2);
+        let other = |i: usize| given[i].map(f32::to_bits) != was[i].map(f32::to_bits);
+        (0..was.len()).filter(|&i| other(i)).collect::<Vec<_>>()
+    };
+    let (fsr, dlss) = (stays(&FSR), stays(&DLSS));
+    assert!(
+        dlss.len() > 200 && dlss.len() * 5 < fsr.len() * 4,
+        "{} of {}",
+        dlss.len(),
+        fsr.len()
+    );
+    assert!(dlss.iter().all(|i| fsr.contains(i)));
+    let slow = Road {
+        speed: 0.3,
+        ..Road::new()
+    };
+    let (depth, _, motion) = slow.inputs(1.0);
+    assert!(handed_over_to(&DLSS, &slow, 2) == (depth.clone(), motion.clone()));
+    assert!(handed_over_to(&FSR, &slow, 2) != (depth, motion));
+}
+
+/// The picture in a wider texture, bars at its sides: the same is made of it.
+#[test]
+fn a_picture_between_bars_is_read_where_it_is() {
+    let road = Road::new();
+    let whole = handed_over(&road);
+    let mut warp = Warp::new();
+    let fix = Fix::new(&warp.device, road.render, &FSR).expect("the passes");
+    let [w, h] = road.picture;
+    let bar = w / 4;
+    let wide = [w + 2 * bar, h];
+    let mut given = None;
+    for time in 0..2 {
+        let [depth, vectors, _] = warp.frame(&road, time as f32);
+        let drawn = road.drawn(time as f32);
+        let texels: Vec<[u8; 4]> = drawn
+            .chunks(w as usize)
+            .flat_map(|row| {
+                let side = vec![[0, 0, 0, 255]; bar as usize];
+                [side.clone(), row.to_vec(), side].concat()
+            })
+            .collect();
+        let picture = warp.texture(
+            wide,
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            D3D12_RESOURCE_FLAG_NONE,
+            COPIED_TO,
+        );
+        warp.fill(&picture, 0, wide, DXGI_FORMAT_R8G8B8A8_UNORM, &texels);
+        // SAFETY: an open list and a live texture.
+        unsafe {
+            warp.list
+                .ResourceBarrier(&[transition(&picture, COPIED_TO, REST)])
+        };
+        warp.keep.push(picture.clone());
+        let textures = [depth, vectors, picture];
+        let inputs = Inputs {
+            part: [
+                [bar as f32 / wide[0] as f32, 0.0],
+                [w as f32 / wide[0] as f32, 1.0],
+            ],
+            ..given_to(&road, &textures, time == 0)
+        };
+        given = Some(fix.record(&warp.list, &inputs).expect("a frame that fits"));
+        warp.run();
+    }
+    let given = given.unwrap();
+    let motion: Vec<[f32; 2]> =
+        warp.read(&given.vectors, REST, road.render, DXGI_FORMAT_R32G32_FLOAT);
+    // (The places the picture is read at are rounded another way: an edge may fall a pixel aside.)
+    let other =
+        |(a, b): (&[f32; 2], &[f32; 2])| (a[0] - b[0]).abs().max((a[1] - b[1]).abs()) > 0.01;
+    let apart = motion.iter().zip(&whole.1).filter(|p| other(*p)).count();
+    let stays = road
+        .inputs(1.0)
+        .2
+        .iter()
+        .zip(&whole.1)
+        .filter(|p| other(*p))
+        .count();
+    assert!(
+        stays > 500 && apart * 20 < stays,
+        "{apart} other than {stays}"
+    );
+}
+
 // ---- AMD's generator ---------------------------------------------------------------------------------------------
 
 /// A picture as a file to look at, in the folder `LEONIDA_TEST_PICTURES` names.
@@ -1017,6 +1148,13 @@ fn off(picture: &[[u8; 4]], truth: &[[u8; 4]], there: impl Fn(usize) -> bool) ->
     (sum.0 / sum.1.max(1) as f32, sum.1)
 }
 
+/// The pixels of `picture` further than a tenth of the brightest from `truth` where `there`: what an eye takes for a
+/// flash or a smear between two frames that are right.
+fn astray(picture: &[[u8; 4]], truth: &[[u8; 4]], there: impl Fn(usize) -> bool) -> usize {
+    let far = |i: usize| (0..3).any(|c| picture[i][c].abs_diff(truth[i][c]) > 25);
+    (0..truth.len()).filter(|&i| far(i) && there(i)).count()
+}
+
 /// AMD's own generator over the road, on the software adapter: with our inputs the frame it makes is nearer the one
 /// that belongs there, on the car's lower half and on the road by the car, and no worse elsewhere; and it is the same
 /// without a car, but for the pixels in which two runs of it differ (some of its shaders go by who writes first).
@@ -1103,38 +1241,10 @@ fn amds_generator_keeps_the_car_apart_from_the_road_with_our_inputs() {
             }
             continue;
         }
-        let scale = road.picture[0] as f32 / road.render[0] as f32;
-        let [left, top, right, bottom] = box_of(&road, 10.5).map(|v| (v as f32 * scale) as i32);
-        let (wide, high) = (right - left, bottom - top);
-        let what = |i: usize| {
-            let [w, h] = road.picture;
-            let (x, y) = (i as u32 % w, i as u32 / w);
-            (
-                road.seen(
-                    [(x as f32 + 0.5) / w as f32, (y as f32 + 0.5) / h as f32],
-                    10.5,
-                )
-                .what,
-                x as i32,
-                y as i32,
-            )
-        };
-        let near = |x: i32, y: i32| {
-            x > left - wide && x < right + wide && y > top - high / 2 && y < bottom + high * 5 / 4
-        };
-        let rows = |i: usize| matches!(what(i), (What::Body | What::Wheel, _, y) if y > (top + bottom) / 2);
-        let beside = |i: usize| matches!(what(i), (What::Ground, x, y) if near(x, y));
-        let elsewhere = |i: usize| {
-            let (_, x, y) = what(i);
-            !near(x, y)
-        };
-        let places: [(&str, &dyn Fn(usize) -> bool, f32); 3] = [
-            ("the car's lower half", &rows, most[0]),
-            ("the road by the car", &beside, most[1]),
-            ("elsewhere", &elsewhere, 1.0),
-        ];
-        for (place, there, most) in places {
-            let ((was, count), (is, _)) = (off(&before, &truth, there), off(&after, &truth, there));
+        let most = [most[0], most[1], 1.0];
+        for ((place, there), most) in places(&road, 10.5).into_iter().zip(most) {
+            let ((was, count), (is, _)) =
+                (off(&before, &truth, &there), off(&after, &truth, &there));
             println!("  {place}: {was:.2} -> {is:.2} ({count} pixels)");
             if is > was * most + 0.02 {
                 wrong.push(format!("{name}, {place}: {was} -> {is}"));
@@ -1142,4 +1252,324 @@ fn amds_generator_keeps_the_car_apart_from_the_road_with_our_inputs() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+// ---- NVIDIA's generator ------------------------------------------------------------------------------------------
+
+/// What the passes take of this PC's card, in milliseconds, over frames of `road`.
+fn card_time(warp: &mut Warp, road: &Road) -> f64 {
+    let fix = Fix::new(&warp.device, road.render, &DLSS).expect("the passes");
+    let desc = D3D12_QUERY_HEAP_DESC {
+        Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+        Count: 2,
+        NodeMask: 0,
+    };
+    let mut heap: Option<ID3D12QueryHeap> = None;
+    // SAFETY: plain creation.
+    unsafe { warp.device.CreateQueryHeap(&desc, &mut heap) }.unwrap();
+    let heap = heap.unwrap();
+    // SAFETY: a live queue.
+    let per_second = unsafe { warp.queue.GetTimestampFrequency() }.unwrap() as f64;
+    let mut times = Vec::new();
+    let textures = [0.0, 1.0].map(|time| warp.frame(road, time));
+    warp.run();
+    for k in 0..40 {
+        let back = warp.buffer(16, D3D12_HEAP_TYPE_READBACK, COPIED_TO);
+        let mut given = Vec::new();
+        // (Fourteen ahead of it: a card with nothing to do runs at a low clock.)
+        for ahead in (0..15).rev() {
+            if ahead == 0 {
+                // SAFETY: an open list and a live heap.
+                unsafe { warp.list.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, 0) };
+            }
+            let inputs = given_to(road, &textures[(k + ahead) % 2], false);
+            given.push(fix.record(&warp.list, &inputs).expect("a frame that fits"));
+        }
+        // SAFETY: as above.
+        unsafe {
+            warp.list.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+            warp.list
+                .ResolveQueryData(&heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &back, 0);
+        }
+        warp.run();
+        // SAFETY: mapped for its own length and read inside it.
+        let [from, to] = unsafe {
+            let mut at = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut at)).unwrap();
+            let read = at.cast::<[u64; 2]>().read();
+            back.Unmap(0, None);
+            read
+        };
+        times.push((to - from) as f64 / per_second * 1e3);
+    }
+    times.sort_by(f64::total_cmp);
+    times[times.len() / 2]
+}
+
+/// The frames NGX's generator makes between those of `road` whose textures are `frames`, from the third on, from the
+/// title's inputs or from ours.
+fn made_by_ngx(
+    warp: &mut Warp,
+    road: &Road,
+    frames: &[[ID3D12Resource; 3]],
+    ours: bool,
+) -> Vec<Vec<[u8; 4]>> {
+    let format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    let mut made = Vec::new();
+    let kept = warp.texture(road.picture, format, D3D12_RESOURCE_FLAG_NONE, REST);
+    let output = warp.texture(
+        road.picture,
+        format,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+    );
+    let mut rig =
+        crate::dlssfg::NgxRig::make(&warp.list, kept.clone(), vec![output.clone()], road.render)
+            .expect("NGX's frame generation feature");
+    warp.run();
+    let mut car = ForDlss::default();
+    for (k, textures) in frames.iter().enumerate() {
+        let time = k as f32;
+        let given = ours.then(|| {
+            let inputs = given_to(road, textures, k == 0);
+            let device = warp.device.clone();
+            car.record(&device, &warp.list, &inputs)
+                .expect("a frame that fits")
+        });
+        // SAFETY: an open list and live textures, each left as it was.
+        unsafe {
+            let from = D3D12_RESOURCE_STATE_COPY_SOURCE;
+            warp.list.ResourceBarrier(&[
+                transition(&textures[2], REST, from),
+                transition(&kept, REST, COPIED_TO),
+            ]);
+            warp.list.CopyResource(&kept, &textures[2]);
+            warp.list.ResourceBarrier(&[
+                transition(&textures[2], from, REST),
+                transition(&kept, COPIED_TO, REST),
+            ]);
+        }
+        let (sin, cos) = PITCH.sin_cos();
+        let camera = crate::dlssfg::Camera {
+            matrix: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, cos, sin, 0.0],
+                [0.0, sin, -cos, 0.0],
+                [road.drift * time, EYE[1], road.speed * time, 1.0],
+            ],
+            near: NEAR,
+            far: FAR,
+            fov_degrees: FOV.to_degrees(),
+            aspect: road.aspect(),
+        };
+        let inputs = given
+            .as_ref()
+            .map_or([&textures[0], &textures[1]], |([d, v], _)| [d, v]);
+        let results = rig.evaluate(&warp.list, camera, inputs, road.render);
+        assert!(
+            results.iter().all(|r| crate::dlss::succeeded(*r)),
+            "{results:x?}"
+        );
+        let rests = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        let picture = warp.read(&output, rests, road.picture, format);
+        if k >= 2 {
+            made.push(picture);
+        }
+    }
+    made
+}
+
+/// NVIDIA's own generator over the road, on this PC's card, from the title's inputs and from ours, against the frames
+/// that belong there: with ours far fewer pixels are far off where it draws a shard of the shadow down the road or
+/// stretches the lamps' light, about as many everywhere else, and it is the same without a car.
+#[test]
+#[ignore = "needs an RTX 40 or 50 and LEONIDA_DLSS_PATH, the folder of nvngx_dlss.dll and nvngx_dlssg.dll"]
+fn nvidias_generator_keeps_the_car_apart_from_the_road_with_our_inputs() {
+    let one = crate::cardwrite::tests::one_device_test();
+    println!("{}", crate::dlss::prepare().expect("NGX"));
+    let host = crate::host::host().expect("a device");
+    let mut warp = Warp::on(host.device.clone(), one);
+    let plain = Road {
+        picture: [1920, 1080],
+        render: [1280, 720],
+        ..Road::new()
+    };
+    for render in [[1280, 720], [1707, 960], [1920, 1080]] {
+        let ms = card_time(&mut warp, &Road { render, ..plain });
+        println!("the passes at {render:?}: {ms:.3} ms");
+    }
+    let wanted = std::env::var("LEONIDA_TEST_ROADS").unwrap_or_default();
+    let model = || {
+        let path = crate::dlssfg::loaded_from(crate::dlssfg::DLSSG_FILE)?;
+        Some((crate::dlssfg::file_version_at(&path), path))
+    };
+    let mut wrong = Vec::new();
+    for (name, road) in [
+        (
+            "none",
+            Road {
+                car: false,
+                ..plain
+            },
+        ),
+        (
+            "fast",
+            Road {
+                speed: 1.6,
+                ..plain
+            },
+        ),
+        ("shadow", plain),
+        (
+            "slow",
+            Road {
+                speed: 0.4,
+                ..plain
+            },
+        ),
+        (
+            "middling",
+            Road {
+                speed: 0.65,
+                ..plain
+            },
+        ),
+        (
+            "faster",
+            Road {
+                speed: 2.2,
+                ..plain
+            },
+        ),
+        (
+            "overhead",
+            Road {
+                sun: Some([0.05, 1.0, 0.05]),
+                ..plain
+            },
+        ),
+        (
+            "turning",
+            Road {
+                drift: 0.25,
+                ..plain
+            },
+        ),
+        (
+            "fastsway",
+            Road {
+                sways: true,
+                speed: 1.6,
+                ..plain
+            },
+        ),
+        (
+            "fastturn",
+            Road {
+                drift: 0.25,
+                speed: 1.6,
+                ..plain
+            },
+        ),
+        (
+            "sliding",
+            Road {
+                slides: 0.06,
+                drift: 0.25,
+                speed: 1.6,
+                ..plain
+            },
+        ),
+        (
+            "swaying",
+            Road {
+                sways: true,
+                ..plain
+            },
+        ),
+        ("night", Road { sun: None, ..plain }),
+    ] {
+        if !wanted.is_empty() && !wanted.split(',').any(|w| w == name) {
+            continue;
+        }
+        let frames: Vec<_> = (0..6).map(|k| warp.frame(&road, k as f32)).collect();
+        warp.run();
+        let before = made_by_ngx(&mut warp, &road, &frames, false);
+        let after = made_by_ngx(&mut warp, &road, &frames, true);
+        println!("{name}: off the true frame, the title's inputs -> ours");
+        if !road.car {
+            let apart = off(&before.concat(), &after.concat(), |_| true).0;
+            println!("  the two are {apart:.3} apart");
+            if apart > 0.02 {
+                wrong.push(format!("{name}: {apart} apart"));
+            }
+            continue;
+        }
+        // The mean of the frames, and all their pixels that are far off.
+        let mut sums = [("", [0.0f32; 2], [0usize; 2]); 3];
+        for (k, (before, after)) in before.iter().zip(&after).enumerate() {
+            let time = k as f32 + 1.5;
+            let truth = road.drawn(time);
+            for (which, picture) in [("truth", &truth), ("dlss", before), ("ours", after)] {
+                show(&format!("{name}-{k}-{which}"), road.picture, picture);
+            }
+            for ((place, there), sum) in places(&road, time).into_iter().zip(&mut sums) {
+                sum.0 = place;
+                for (i, picture) in [before, after].into_iter().enumerate() {
+                    sum.1[i] += off(picture, &truth, &there).0 / 4.0;
+                    sum.2[i] += astray(picture, &truth, &there);
+                }
+            }
+        }
+        for (place, [was, is], [bad, still_bad]) in sums {
+            println!("  {place}: {was:.2} -> {is:.2}, {bad} -> {still_bad} far off");
+            let share = match (name, place) {
+                ("fast" | "shadow" | "night", "the road by the car") => 0.8,
+                _ => 1.05,
+            };
+            if is > was + 0.1 || still_bad as f32 > bad as f32 * share + 100.0 {
+                wrong.push(format!(
+                    "{name}, {place}: {was} -> {is}, {bad} -> {still_bad} far off"
+                ));
+            }
+        }
+    }
+    println!("the model: {:?}", model());
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The places a frame of `road` at `time` is judged at: the car's lower half, the road by the car, and the rest.
+fn places(road: &Road, time: f32) -> [(&'static str, Box<dyn Fn(usize) -> bool>); 3] {
+    let scale = road.picture[0] as f32 / road.render[0] as f32;
+    let [left, top, right, bottom] = box_of(road, time).map(|v| (v as f32 * scale) as i32);
+    let (wide, high) = (right - left, bottom - top);
+    let [w, h] = road.picture;
+    let road = *road;
+    let what = move |i: usize| {
+        let (x, y) = (i as u32 % w, i as u32 / w);
+        let uv = [(x as f32 + 0.5) / w as f32, (y as f32 + 0.5) / h as f32];
+        (road.seen(uv, time).what, x as i32, y as i32)
+    };
+    let near = move |x: i32, y: i32| {
+        x > left - wide && x < right + wide && y > top - high / 2 && y < bottom + high * 5 / 4
+    };
+    [
+        (
+            "the car's lower half",
+            Box::new(
+                move |i| matches!(what(i), (What::Body | What::Wheel, _, y) if y > (top + bottom) / 2),
+            ),
+        ),
+        (
+            "the road by the car",
+            Box::new(move |i| matches!(what(i), (What::Ground, x, y) if near(x, y))),
+        ),
+        (
+            "elsewhere",
+            Box::new(move |i| {
+                let (_, x, y) = what(i);
+                !near(x, y)
+            }),
+        ),
+    ]
 }

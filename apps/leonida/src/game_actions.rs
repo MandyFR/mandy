@@ -26,9 +26,9 @@
 //!   session as F1's Online tab would (with its name), and logs the session in one line, `***` for its invitation; `online share` logs what the
 //!   players made appear, `online share:see:<0|1>` hides or shows the others', `online share:all:<0|1>` is « share
 //!   everything », `online share:door` pushes the nearest free door, and `online together:<...>` does what the F4 menu's page of that name does. `fgsep <metres|0>`,
-//!   `fgdilated <0|1>` and `fgformats <0|1>` change what DLSS frame generation is told while the game runs, in place
-//!   of `LEONIDA_FG_SEPARATION` (0: DLSS-G's own), `LEONIDA_FG_DILATED` and `LEONIDA_FG_FORMATS`, to compare its
-//!   pictures within one run; these and `menu world.empty <0|1>` a mod can ask for too, with
+//!   `fgdilated <0|1>`, `fgformats <0|1>` and `fgcar <0|1>` change what DLSS frame generation is told while the game
+//!   runs, in place of `LEONIDA_FG_SEPARATION` (0: DLSS-G's own), `LEONIDA_FG_DILATED`, `LEONIDA_FG_FORMATS` and
+//!   `LEONIDA_FG_CAR_FIX_DLSS`, to compare its pictures within one run; these and `menu world.empty <0|1>` a mod can ask for too, with
 //!   `LEONIDA_GAME_ACTIONS=1` ([`test_command`]). `setting <key> <value>` gives a row of F1 a value by the words of
 //!   `settings.ini` and of the menu's file, as if it was picked there, and logs what it had, what it has and whether that
 //!   is taken now or waits for the next start: with `LEONIDA_GAME_ACTIONS=1` alone, and never for a mod ([`setting`]).
@@ -1112,6 +1112,7 @@ fn parse_command(text: &str) -> Result<Command, String> {
         }
         "fgdilated" => return Ok(Command::Compare(leonida_hle::dlssfg::Compared::Dilated(int(0)? != 0))),
         "fgformats" => return Ok(Command::Compare(leonida_hle::dlssfg::Compared::Formats(int(0)? != 0))),
+        "fgcar" => return Ok(Command::Compare(leonida_hle::dlssfg::Compared::Car(int(0)? != 0))),
         "online" => {
             // (An invitation may have a space in it.)
             let what = Some(rest.join(" ")).filter(|w| !w.is_empty());
@@ -4218,6 +4219,7 @@ mod tests {
         assert_eq!(parse_command("fgsep 0"), c(Compared::Separation(None)));
         assert_eq!(parse_command("fgdilated 1"), c(Compared::Dilated(true)));
         assert_eq!(parse_command("fgformats 0"), c(Compared::Formats(false)));
+        assert_eq!(parse_command("fgcar 1"), c(Compared::Car(true)));
         for wrong in ["fgsep", "fgsep -1", "fgsep 200", "fgsep near", "fgdilated", "fgformats on"] {
             assert!(parse_command(wrong).is_err(), "{wrong:?}");
         }

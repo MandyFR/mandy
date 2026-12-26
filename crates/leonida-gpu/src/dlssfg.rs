@@ -1953,6 +1953,8 @@ struct Presenting {
     failures: u32,
     /// The title's frames in a row that came without inputs ([`idle`]).
     idle_frames: u32,
+    /// What sets the player's car apart in DLSS's inputs, where it is asked for (`crate::fgcar`).
+    car: crate::fgcar::ForDlss,
     /// The feature was made anew after an evaluation NGX failed with
     /// `PlatformError`, and no evaluation has succeeded since
     /// ([`remakes_after`]).
@@ -2180,6 +2182,7 @@ impl Presenting {
             step: Duration::from_micros(33_333),
             failures: 0,
             idle_frames: 0,
+            car: crate::fgcar::ForDlss::default(),
             platform_remade: false,
             anchor: None,
             show: if crate::show_queue::presents() { Some(ShowSide::new(host)?) } else { None },
@@ -2909,6 +2912,9 @@ struct Evaluation<'a> {
     feature: &'a NgxFeature,
     pictures: &'a Pictures,
     inputs: &'a Inputs,
+    /// The depth and motion vectors: the inputs' copies, or those with the player's car set apart (`crate::fgcar`).
+    depth: &'a ID3D12Resource,
+    vectors: &'a ID3D12Resource,
     view: &'a View,
     clip_to_earlier: [[f32; 4]; 4],
     earlier_to_clip: [[f32; 4]; 4],
@@ -2933,8 +2939,8 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
     let _held = crate::dlss::lock();
     map.set_resource(c"DLSSG.Backbuffer", e.pictures.kept.as_raw());
-    map.set_resource(c"DLSSG.MVecs", inputs.copies.vectors.as_raw());
-    map.set_resource(c"DLSSG.Depth", inputs.copies.depth.as_raw());
+    map.set_resource(c"DLSSG.MVecs", e.vectors.as_raw());
+    map.set_resource(c"DLSSG.Depth", e.depth.as_raw());
     map.set_resource(
         c"DLSSG.HUDLess",
         e.hudless.map_or(std::ptr::null_mut(), |t| t.as_raw() as *mut c_void),
@@ -3003,8 +3009,8 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
 }
 
 /// What a comparison of the generated frames changes while the game runs
-/// (`apps/leonida` `game_actions`, the commands `fgsep`, `fgdilated` and
-/// `fgformats` of a test): two settings filmed in one run, turn by turn, are
+/// (`apps/leonida` `game_actions`, the commands `fgsep`, `fgdilated`,
+/// `fgformats` and `fgcar` of a test): two settings filmed in one run, turn by turn, are
 /// compared at the same place and light; two runs are not.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Compared {
@@ -3014,6 +3020,8 @@ pub enum Compared {
     Dilated(bool),
     /// In place of `LEONIDA_FG_FORMATS`.
     Formats(bool),
+    /// In place of `LEONIDA_FG_CAR_FIX_DLSS`.
+    Car(bool),
 }
 
 impl Compared {
@@ -3032,6 +3040,8 @@ static SEPARATION_ASKED: AtomicU32 = AtomicU32::new(NOT_ASKED);
 /// [`Compared::Dilated`] and [`Compared::Formats`] as last asked, 0 or 1.
 static DILATED_ASKED: AtomicU32 = AtomicU32::new(NOT_ASKED);
 static FORMATS_ASKED: AtomicU32 = AtomicU32::new(NOT_ASKED);
+/// [`Compared::Car`] likewise.
+static CAR_ASKED: AtomicU32 = AtomicU32::new(NOT_ASKED);
 /// The environment decides (as a distance's bits: not a number).
 const NOT_ASKED: u32 = u32::MAX;
 
@@ -3041,6 +3051,7 @@ pub fn compare(what: Compared) {
         Compared::Separation(metres) => SEPARATION_ASKED.store(metres.map_or(0, f32::to_bits), Relaxed),
         Compared::Dilated(on) => DILATED_ASKED.store(u32::from(on), Relaxed),
         Compared::Formats(on) => FORMATS_ASKED.store(u32::from(on), Relaxed),
+        Compared::Car(on) => CAR_ASKED.store(u32::from(on), Relaxed),
     }
     tracing::info!(?what, "frame generation: a test asks for another setting");
 }
@@ -3050,6 +3061,12 @@ fn asked_or(asked: &AtomicU32, otherwise: impl FnOnce() -> bool) -> bool {
         NOT_ASKED => otherwise(),
         on => on != 0,
     }
+}
+
+/// Whether DLSS-G is given its inputs with the player's car set apart: a test's answer, else `otherwise`
+/// (`crate::fgcar`).
+pub(crate) fn car_asked(otherwise: fn() -> bool) -> bool {
+    asked_or(&CAR_ASKED, otherwise)
 }
 
 /// `LEONIDA_FG_FORMATS=1` (off unless asked), or a test's answer: DLSS-G's
@@ -3612,6 +3629,11 @@ fn forget_inputs() {
     held(&COPIES).clear();
 }
 
+/// Our copies made so far are let go of; whoever holds a pair has it still, and the next dispatch makes one again.
+pub(crate) fn let_copies_go() {
+    held(&COPIES).clear();
+}
+
 /// Takes up `wanted`, the generator and count asked for, at this present
 /// of the title's where they are not the ones in use (the module's comment
 /// says what each change does); the count in use after.
@@ -3856,6 +3878,24 @@ fn remakes_after(platform_error: bool, remade: bool, on: bool) -> bool {
     on && platform_error && !remade
 }
 
+/// What sets the player's car apart (`crate::fgcar`) is given of a frame whose `picture`, of `format` and readable by
+/// shaders, is all of its texture.
+fn car_inputs<'a>(inputs: &'a Inputs, picture: &'a ID3D12Resource, format: DXGI_FORMAT, reset: bool) -> crate::fgcar::Inputs<'a> {
+    crate::fgcar::Inputs {
+        depth: &inputs.copies.depth,
+        vectors: &inputs.copies.vectors,
+        picture,
+        format,
+        part: crate::fgcar::WHOLE,
+        render: inputs.render,
+        vectors_size: inputs.vectors_size,
+        vectors_scale: inputs.vectors_scale,
+        depth_inverted: inputs.depth_inverted,
+        fov: inputs.fov,
+        reset,
+    }
+}
+
 /// The title presents `shown` (a title texture's host copy of `size`)
 /// with the planes `over` it, in a window of `window`; `format` is the
 /// swap chain's, which fits `shown`. True: its picture is shown by us,
@@ -4030,6 +4070,12 @@ pub(crate) fn present(
     let mut car_views = None;
     let swap_chain = p.swap_chain.as_raw();
     let frame_ms = p.step.as_secs_f32() * 1000.0;
+    // (Taken out while the list is recorded, which borrows `p`.)
+    let mut dlss_car = std::mem::take(&mut p.car);
+    if generator != Generator::Dlss || !crate::fgcar::for_dlss() {
+        dlss_car.clear();
+    }
+    let mut dlss_lent = None;
     // The colour without the interface is only wanted where the interface is no
     // plane of the present ([`crate::hudless`]).
     let hudless = if over.is_empty() { hudless } else { None };
@@ -4079,13 +4125,27 @@ pub(crate) fn present(
                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                     )]);
                 }
+                // For DLSS where it is asked for: the depth and motion vectors with the player's car set apart.
+                let dlss_given = (matches!(feature.of, Of::Ngx(_)) && crate::fgcar::for_dlss()).then(|| {
+                    zones.mark(list, crate::fgcar::CARD_DLSS);
+                    dlss_car.record(&host.device, list, &car_inputs(&inputs, &pictures.kept, format, reset))
+                });
+                let dlss_given = dlss_given.flatten().map(|(given, lent)| {
+                    dlss_lent = Some(lent);
+                    given
+                });
                 zones.mark(list, feature.made_for.generator.card_name());
                 match &feature.of {
                     Of::Ngx(ngx) => {
+                        let [depth, vectors] = dlss_given
+                            .as_ref()
+                            .map_or([&inputs.copies.depth, &inputs.copies.vectors], |[d, v]| [d, v]);
                         let evaluation = Evaluation {
                             feature: ngx,
                             pictures: &pictures,
                             inputs: &inputs,
+                            depth,
+                            vectors,
                             view: &view,
                             clip_to_earlier: single(&view.clip_to_clip_of(&earlier)),
                             earlier_to_clip: single(&earlier.clip_to_clip_of(&view)),
@@ -4122,21 +4182,7 @@ pub(crate) fn present(
                         // For FSR 3.1: the depth and motion vectors with the player's car set apart.
                         let car = context.sets_car_apart().then(|| {
                             zones.mark(list, crate::fgcar::CARD);
-                            let given = context.car_apart(
-                                list,
-                                &crate::fgcar::Inputs {
-                                    depth: &inputs.copies.depth,
-                                    vectors: &inputs.copies.vectors,
-                                    picture: &pictures.kept,
-                                    format,
-                                    render: inputs.render,
-                                    vectors_size: inputs.vectors_size,
-                                    vectors_scale: inputs.vectors_scale,
-                                    depth_inverted: inputs.depth_inverted,
-                                    fov: inputs.fov,
-                                    reset,
-                                },
-                            );
+                            let given = context.car_apart(list, &car_inputs(&inputs, &pictures.kept, format, reset));
                             zones.mark(list, feature.made_for.generator.card_name());
                             given
                         });
@@ -4212,8 +4258,9 @@ pub(crate) fn present(
             list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
         }
     });
+    p.car = dlss_car;
     // What the list names, until it has run.
-    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone(), car_views)));
+    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone(), car_views, dlss_lent)));
     match made {
         Some(Some(new)) => {
             if let Some(old) = p.feature.replace(new) {
@@ -4917,6 +4964,30 @@ impl ForStreamline {
         self.camera.is_some()
     }
 
+    /// What sets the player's car apart (`crate::fgcar`) is given of the frame, whose `picture`, of `format` and readable
+    /// by shaders, takes the `part` of its texture. `reset_history` as [`Self::constants`] is told.
+    pub(crate) fn car_inputs<'a>(
+        &'a self,
+        picture: &'a ID3D12Resource,
+        format: DXGI_FORMAT,
+        part: [[f32; 2]; 2],
+        reset_history: bool,
+    ) -> crate::fgcar::Inputs<'a> {
+        crate::fgcar::Inputs {
+            depth: &self.depth,
+            vectors: &self.vectors,
+            picture,
+            format,
+            part,
+            render: self.render,
+            vectors_size: self.vectors_size,
+            vectors_scale: self.vectors_scale,
+            depth_inverted: self.depth_inverted,
+            fov: self.projection.fov,
+            reset: self.reset || reset_history,
+        }
+    }
+
     /// Streamline's common constants of the frame. The title's vectors
     /// include the camera's motion (`camera_motion_included`); the camera
     /// itself is the title's when there is one ([`StreamlineCameraConstants::of`]).
@@ -5134,7 +5205,7 @@ mod pacing_tests {
 #[cfg(test)]
 mod card_time_tests {
     use super::{CARD_KEPT, CARD_SHOWN, Generator, ran_in_order};
-    use crate::fgcar::CARD;
+    use crate::fgcar::{CARD, CARD_DLSS};
 
     /// The card's time is summed by a mark's name: two kinds of work under
     /// one name are one row, and a name changed changes the rows a report
@@ -5142,7 +5213,7 @@ mod card_time_tests {
     #[test]
     fn each_generator_and_each_list_of_ours_has_a_card_name_of_its_own() {
         let mut names: Vec<&str> = Generator::ALL.iter().map(|g| g.card_name()).collect();
-        names.extend([CARD_KEPT, CARD_SHOWN, CARD]);
+        names.extend([CARD_KEPT, CARD_SHOWN, CARD, CARD_DLSS]);
         let wanted = [
             "layer: DLSS frame generation",
             "layer: FSR frame generation",
@@ -5151,6 +5222,7 @@ mod card_time_tests {
             "layer: frame generation's copies of the title's picture",
             "layer: frame generation's pictures into the window",
             "layer: FSR frame generation's car",
+            "layer: DLSS frame generation's car",
         ];
         assert_eq!(names, wanted);
     }
@@ -5326,5 +5398,74 @@ mod pause_and_remake_tests {
             }
             assert_eq!(made as usize, (held + 1).min(4), "{held} held");
         }
+    }
+}
+
+/// NGX's generator on a device of a test's, for a comparison of what it makes of inputs drawn there
+/// (`crate::fgcar`'s tests).
+#[cfg(test)]
+pub(crate) struct NgxRig {
+    feature: NgxFeature,
+    pictures: Pictures,
+    earlier: Option<View>,
+}
+
+#[cfg(test)]
+impl NgxRig {
+    /// The feature made on `list`, for pictures as `kept` and as many generated ones as `generated` (in unordered access).
+    pub(crate) fn make(
+        list: &ID3D12GraphicsCommandList,
+        kept: ID3D12Resource,
+        generated: Vec<ID3D12Resource>,
+        render: [u32; 2],
+    ) -> Option<NgxRig> {
+        let (_, made_for) = describe(&kept);
+        let made_for = (made_for.0 as u32, made_for.1, made_for.2);
+        let feature = make_ngx(list, made_for, render)?;
+        let pictures = Pictures { kept, kept_plain: true, generated, over: Vec::new(), made_for, over_for: Vec::new() };
+        Some(NgxRig { feature, pictures, earlier: None })
+    }
+
+    /// The frame `kept` holds (readable by shaders), of `camera`: its generated ones recorded on `list`; NGX's results.
+    pub(crate) fn evaluate(
+        &mut self,
+        list: &ID3D12GraphicsCommandList,
+        camera: Camera,
+        [depth, vectors]: [&ID3D12Resource; 2],
+        render: [u32; 2],
+    ) -> Vec<u32> {
+        let made_for = [depth, vectors].map(|t| describe(t).1);
+        let inputs = Inputs {
+            copies: Arc::new(InputCopies { depth: depth.clone(), vectors: vectors.clone(), made_for }),
+            render,
+            vectors_size: render,
+            vectors_scale: [1.0; 2],
+            jitter: [0.0; 2],
+            reset: self.earlier.is_none(),
+            planes: [camera.far, camera.near],
+            fov: camera.fov_degrees.to_radians(),
+            depth_inverted: true,
+            vectors_jittered: false,
+            vectors_at_output: false,
+            camera: Some(camera),
+            consumed: Default::default(),
+        };
+        let view = View::of(&camera, &inputs).expect("a camera");
+        let earlier = self.earlier.replace(view).unwrap_or(view);
+        let count = self.pictures.generated.len() as u32;
+        let evaluation = Evaluation {
+            feature: &self.feature,
+            pictures: &self.pictures,
+            inputs: &inputs,
+            depth,
+            vectors,
+            view: &view,
+            clip_to_earlier: single(&view.clip_to_clip_of(&earlier)),
+            earlier_to_clip: single(&earlier.clip_to_clip_of(&view)),
+            reset: inputs.reset,
+            count,
+            hudless: None,
+        };
+        (1..=count).map(|index| evaluate(list, &evaluation, index)).collect()
     }
 }
