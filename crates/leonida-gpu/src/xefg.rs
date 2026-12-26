@@ -286,6 +286,11 @@ pub fn waits_for_start() -> bool {
     crate::dlssfg::asked_count() > 0 && !presents() && NOT_THERE.get().is_none() && !OPTISCALER.load(Relaxed)
 }
 
+/// Asked for at the start and not there (its files, or a call refused); not where OptiScaler has its place.
+pub(crate) fn failed() -> bool {
+    NOT_THERE.get().is_some() && !OPTISCALER.load(Relaxed)
+}
+
 /// For the settings menu: how XeFG stands, when the generator named is XeFG or it presents; `None` otherwise.
 pub fn status() -> Option<String> {
     use leonida_core::i18n::{format, text};

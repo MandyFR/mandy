@@ -351,22 +351,70 @@ pub(crate) fn asked_generator() -> u32 {
 
 /// For the player's notice (`crate::fg_notice`): why frame generation, asked
 /// for, shows nothing now, or goes another way than meant; none where it is
-/// off, Intel's, or as it should be.
+/// off, or as it should be.
 pub(crate) fn why_nothing() -> Option<crate::fg_notice::Why> {
+    let stands = Stands {
+        named: asked_generator(),
+        count: asked(),
+        upscaler: crate::dlss::on(),
+        intel: crate::xefg::presents(),
+        intel_failed: crate::xefg::failed(),
+        out_of_focus: crate::slfg::out_of_focus(),
+        streamline: left_to_streamline(),
+    };
+    why_of(stands, can, generates, crate::slfg::gave_way)
+}
+
+/// What [`why_nothing`] goes by.
+#[derive(Clone, Copy)]
+struct Stands {
+    /// The generator and the frames asked for (as [`ASKED_GENERATOR`]).
+    named: u32,
+    count: u32,
+    /// The layer's upscaler answers, whose dispatch gives the inputs.
+    upscaler: bool,
+    /// Intel's swap chain presents, or was asked for at the start and could not be made.
+    intel: bool,
+    intel_failed: bool,
+    out_of_focus: bool,
+    streamline: bool,
+}
+
+/// The rule of [`why_nothing`]. A generator is advised only where it can generate, and what Streamline did
+/// (`gave_way`) is said only of DLSS: a player with FSR or MVFG chosen misses nothing of it.
+fn why_of(
+    s: Stands,
+    can: impl Fn(Generator) -> bool,
+    generates: impl Fn(Generator) -> Option<u32>,
+    gave_way: impl Fn() -> Option<crate::fg_notice::Why>,
+) -> Option<crate::fg_notice::Why> {
     use crate::fg_notice::Why;
-    if asked() == 0 || asked_generator() == crate::xefg::GENERATOR || crate::xefg::presents() {
+    if s.count == 0 {
         return None;
     }
-    if !crate::dlss::on() {
+    if s.named == crate::xefg::GENERATOR && !s.intel {
+        // (Named since the start: it comes with the next one, as the menu says.)
+        return s.intel_failed.then_some(Why::NoXess);
+    }
+    if !s.upscaler {
         return Some(Why::NeedsUpscaler);
     }
-    if crate::slfg::out_of_focus() {
+    if s.intel {
+        return None;
+    }
+    if s.out_of_focus {
         return Some(Why::NoFocus);
     }
-    if !left_to_streamline() && wanted().1 == 0 {
-        return Some(Why::NotStarted);
+    if !s.streamline && pick(s.named, s.count, &can, &generates).1 == 0 {
+        return Some(if can(Generator::Fsr) {
+            Why::NotStarted
+        } else if can(Generator::Mvfg) {
+            Why::OnlyMvfg
+        } else {
+            Why::NoneStarts
+        });
     }
-    crate::slfg::gave_way()
+    if s.named <= 1 { gave_way() } else { None }
 }
 
 /// For the settings menu: how frame generation stands against what was
@@ -3251,6 +3299,43 @@ mod give_up_tests {
         slots[Generator::Ditto.index()].set("gone".into()).unwrap();
         assert_eq!(pick(3, 2, can(&slots), generates(&slots)), (Generator::Mvfg, 0));
         assert_eq!(pick(4, 2, can(&slots), generates(&slots)), (Generator::Ditto, 0));
+    }
+
+    /// The player's notice advises a generator that can generate, and says nothing of DLSS to who chose another.
+    #[test]
+    fn the_notice_names_a_generator_that_starts() {
+        use super::{Stands, why_of};
+        use crate::fg_notice::Why;
+        const WELL: Stands =
+            Stands { named: 0, count: 5, upscaler: true, intel: false, intel_failed: false, out_of_focus: false, streamline: false };
+        let why = |s: Stands, there: &[Generator]| {
+            why_of(s, |g| there.contains(&g), |g| there.contains(&g).then_some(1), || Some(Why::NoFiles))
+        };
+        let named = |named: u32| Stands { named, ..WELL };
+        let (fsr, mvfg) = (&[Generator::Fsr, Generator::Mvfg][..], &[Generator::Mvfg][..]);
+        // FSR where it can (DittoSR's add-on not there); where FSR is what does not start, never FSR.
+        assert_eq!(why(named(4), fsr), Some(Why::NotStarted));
+        for n in [0, 1, 2, 4] {
+            assert_eq!(why(named(n), mvfg), Some(Why::OnlyMvfg), "{n}");
+            assert_eq!(why(named(n), &[]), Some(Why::NoneStarts), "{n}");
+        }
+        assert_eq!(why(named(3), &[Generator::Fsr]), Some(Why::NotStarted));
+        // Streamline's files are DLSS's matter: not said to who chose FSR or MVFG.
+        for n in [0, 1] {
+            assert_eq!(why(named(n), &Generator::ALL), Some(Why::NoFiles), "{n}");
+        }
+        for n in [2, 3, 4] {
+            assert_eq!(why(named(n), &Generator::ALL), None, "{n}");
+        }
+        assert_eq!(why(Stands { count: 0, upscaler: false, ..WELL }, &[]), None);
+        assert_eq!(why(Stands { out_of_focus: true, streamline: true, ..WELL }, &[]), Some(Why::NoFocus));
+        // Intel's: could not be made, waits for the next start, presents, and presents without its inputs.
+        let xefg = named(crate::xefg::GENERATOR);
+        assert_eq!(why(Stands { intel_failed: true, ..xefg }, fsr), Some(Why::NoXess));
+        assert_eq!(why(xefg, fsr), None);
+        assert_eq!(why(Stands { intel: true, ..xefg }, fsr), None);
+        assert_eq!(why(Stands { intel: true, upscaler: false, ..xefg }, fsr), Some(Why::NeedsUpscaler));
+        assert_eq!(why(Stands { intel: true, ..named(2) }, &[]), None, "it presents until the next start");
     }
 
     /// XeSS frame generation named (Intel's swap chain, `crate::xefg`):

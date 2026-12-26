@@ -48,13 +48,15 @@ impl Why {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Change<W> {
+pub(crate) enum Change<W> {
     Show(W),
     Hide,
 }
 
 /// The turn on the screen of one thing to say, for the reason `W` (this one, and `crate::disk`'s).
 pub(crate) struct Watch {
+    /// Those it takes before it is said ([`WAIT`]).
+    wait: u32,
     /// Seconds in a row in the world with a reason.
     world: u32,
     /// Seconds it has yet to be on the screen.
@@ -64,11 +66,16 @@ pub(crate) struct Watch {
 
 impl Watch {
     pub(crate) const fn new() -> Watch {
-        Watch { world: 0, left: SHOWN_FOR, shown: false }
+        Watch::after(WAIT)
+    }
+
+    /// One whose reason has had its time already: said after `wait` seconds of it.
+    pub(crate) const fn after(wait: u32) -> Watch {
+        Watch { wait, world: 0, left: SHOWN_FOR, shown: false }
     }
 
     /// A second: `why`, whether the player is in the world, and whether another notice has the place.
-    fn second<W>(&mut self, why: Option<W>, world: bool, taken: bool) -> Option<Change<W>> {
+    pub(crate) fn second<W>(&mut self, why: Option<W>, world: bool, taken: bool) -> Option<Change<W>> {
         if taken {
             // Its box took the place of ours.
             (self.shown, self.world) = (false, 0);
@@ -83,7 +90,7 @@ impl Watch {
             }
             return None;
         }
-        let wait = if self.left == SHOWN_FOR { WAIT } else { BACK };
+        let wait = if self.left == SHOWN_FOR { self.wait } else { BACK };
         let why = why.filter(|_| self.left > 0 && self.world >= wait)?;
         self.shown = true;
         Some(Change::Show(why))

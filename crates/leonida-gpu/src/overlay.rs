@@ -204,6 +204,11 @@ pub fn live_figures() -> (Option<f32>, Option<(u64, u64)>) {
     (pill::fps_now().map(|fps| fps * perf::generation().max(1) as f32), vram)
 }
 
+/// Leonida: the frames shown for each of the title's while frame generation runs, whichever generator it is (0: off).
+pub(crate) fn shown_each() -> u32 {
+    perf::generation()
+}
+
 pub use pill::Limit;
 
 /// Leonida: what holds the frame rate now, for the F1 menu; none while it was not measured, or is not clear.

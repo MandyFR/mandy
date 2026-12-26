@@ -651,7 +651,7 @@
   "setting.frame_generation.choice.5x": "5×",
   "setting.frame_generation.choice.6x": "6×",
   "setting.frame_generation.choice.off": "Выкл",
-  "setting.frame_generation.hint": "Дополнительные кадры между отрисованными",
+  "setting.frame_generation.hint": "Дополнительные кадры между отрисованными. Для чистой картинки нужно около 40 настоящих кадров в секунду или больше",
   "setting.frame_generation.label": "Генерация кадров",
   "setting.frame_generator.choice.ditto": "DittoSR",
   "setting.frame_generator.choice.dlss": "DLSS",

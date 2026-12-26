@@ -643,7 +643,7 @@
   "setting.frame_generation.choice.5x": "5×",
   "setting.frame_generation.choice.6x": "6×",
   "setting.frame_generation.choice.off": "Desactivado",
-  "setting.frame_generation.hint": "Fotogramas extra entre los renderizados",
+  "setting.frame_generation.hint": "Fotogramas extra entre los renderizados. Para una imagen limpia hacen falta unos 40 fotogramas reales por segundo o más",
   "setting.frame_generation.label": "Generación de fotogramas",
   "setting.frame_generator.choice.ditto": "DittoSR",
   "setting.frame_generator.choice.dlss": "DLSS",

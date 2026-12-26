@@ -643,7 +643,7 @@
   "setting.frame_generation.choice.5x": "5×",
   "setting.frame_generation.choice.6x": "6×",
   "setting.frame_generation.choice.off": "Desligado",
-  "setting.frame_generation.hint": "Quadros extras entre os renderizados",
+  "setting.frame_generation.hint": "Quadros extras entre os renderizados. Para uma imagem limpa, são precisos cerca de 40 quadros reais por segundo ou mais",
   "setting.frame_generation.label": "Geração de quadros",
   "setting.frame_generator.choice.ditto": "DittoSR",
   "setting.frame_generator.choice.dlss": "DLSS",
