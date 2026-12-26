@@ -58,6 +58,46 @@ version was that version's default and is read as auto.
   14.2 ms on the own path, which had fewer of the title's frames over 100 ms (10 against 18; 2026-12-16, one run
   each). `RTX_40_PAST_2X` in `choice.rs` gives 3x and up back to the own path.
 
+## How many real frames it takes
+
+A generated frame is computed between two of the title's. The further apart those are, the more of what moves breaks
+up or leaves a copy: broken edges, a second bumper behind a car. The real frame rate decides, not the upscaler's scale
+(filmed from the screen while driving, RTX 5090, DLSS frame generation at 2x):
+
+| Real frames a second | Detail kept on the road behind the car (1 = as in the real frames) |
+|---|---|
+| 22, DLSS Performance | 0.45 |
+| 42.6, same settings | 0.92 |
+
+The other generators were watched, not measured, and none avoids it: FSR leaves a clear transparent copy of the bumper,
+MVFG breaks shadows and draws lines even at 44 real frames a second. Not measured: anything between 22 and 42.6, how much
+more 6x shows than 2x, and which rule of MVFG leaves the traces. A player's report has MVFG at 6x on 19 to 30 real
+frames a second (RX 7900 XTX, FSR 4.1.2 Quality to 1440p), where five of six frames shown are computed from two that are
+some 40 ms apart.
+
+So F1 and the launcher say beside **Frame generation** that it takes about 40 real frames a second, and the game says so
+on the picture (`crates/leonida-gpu/src/fg_low.rs`), once a run and 20 s in all, when they stay too few:
+
+- **Too few** is under 40 from 3x on and under 28 at 2x, where every other frame is real. 40 is the measure above; 28 is
+  a choice, just under the 30 that 2x with vertical sync leaves on a 60 Hz screen.
+- **For 45 s of play.** A second with enough takes three of them back, so that a rate around the floor is not told and
+  one that is low four seconds in five is. A menu, the map, a load, a cutscene, another window in front and four shaders
+  or more in the making count neither way; frame generation turned off starts over.
+- **Not when the player's cap holds the rate** (90 % of it reached): **Frame-rate cap** at 30 or 40, or
+  `LEONIDA_FG_FRAME_CAP`. 20 under a cap of 30 is told. A cap of the driver's or of another program is not known here.
+- **What it says**: how many real frames there are; then to lower the upscaling mode or the quality, or, where the
+  graphics card has time to spare, that this will not help much; then to choose a lower factor, or at 2x to turn frame
+  generation off.
+- `LEONIDA_FG_NOTICE=0` turns it off with the other notices of frame generation.
+
+It goes by the title's own frames and by what the generator says it shows, so it is the same for DLSS (Streamline's or
+leonida's own path), FSR, MVFG, DittoSR and XeFG. What generates outside leonida is not seen: NVIDIA's Smooth Motion
+(turned on in the driver) and OptiScaler alone say nothing here, and F3 does not count their frames. With one of them
+*and* leonida's own generation on, the notice still goes by the title's real frames, and names leonida's factor alone.
+
+The notices of a generator that does not start name one that can: FSR, else MVFG, else F1's line that says why. XeFG
+that could not start has its own, and NVIDIA Streamline is spoken of only where DLSS is the generator.
+
 ## What is detected, and how
 
 At every start (`leonida run`, before the D3D12 device is made) and on `leonida fg-tools`:
