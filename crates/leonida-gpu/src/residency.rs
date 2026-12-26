@@ -39,6 +39,9 @@
 //! what is ranked `NORMAL` is off the card. The rule was read in another port
 //! (GPL-3.0-or-later, `docs/credits.md`); not measured yet, so not the default.
 //!
+//! `LEONIDA_RESIDENCY_TITLE_HEAP=1` ([`title_heap`]) does it for one of them alone, the
+//! copy of the title's graphics heap, by the rank of the targets.
+//!
 //! Enabled by default; set `LEONIDA_RESIDENCY_PRIORITY=0` (or `off`/`false`/`no`)
 //! to disable for A/B testing: the heaps then rank with the streamed textures too, which
 //! is no test of the rule above.
@@ -200,6 +203,34 @@ pub(crate) fn alias_pool() -> bool {
     })
 }
 
+/// The rank of the heap of the title's graphics heap's copy (174 MB that the shaders
+/// of every frame read: `Host::uav_buffer_in_heap`, `Host::uav_buffer_in_mapped_heap`):
+/// [`Priority::Critical`] with `LEONIDA_RESIDENCY_TITLE_HEAP=1`, else
+/// [`Priority::Elevated`] as before (off by default until measured here; needs
+/// `LEONIDA_RESIDENCY_PRIORITY` on).
+///
+/// Windows has classes of priority, and counts a value between two of them as the lower
+/// one: `Elevated` is `NORMAL` to it, the cold textures' class. In the port this comes from,
+/// a card near its budget that had to take a new heap of 128 MB of the class `HIGH` moved
+/// this heap to the PC's memory to make room, and it stayed there: on an RTX 5070 of 12 GB at
+/// 1440p without an upscaler in 6 of 11 flights of its benchmark, for 2.9 ms a frame at the
+/// same place of the route; at `HIGH` it stayed on the card in 5 of 5. Nothing changes while
+/// the card has room: a priority only says who goes first.
+///
+/// Adapted from a GPL-3.0-or-later port (`docs/credits.md`).
+pub(crate) fn title_heap() -> Priority {
+    static ON: OnceLock<bool> = OnceLock::new();
+    title_heap_rank(*ON.get_or_init(|| {
+        let on = leonida_core::switch::on("LEONIDA_RESIDENCY_TITLE_HEAP");
+        tracing::info!(on, "residency: the title's graphics heap at the render targets' priority (LEONIDA_RESIDENCY_TITLE_HEAP)");
+        on
+    }))
+}
+
+const fn title_heap_rank(on: bool) -> Priority {
+    if on { Priority::Critical } else { Priority::Elevated }
+}
+
 /// Classifies a committed texture's `D3D12_RESOURCE_FLAGS` bitmask into a
 /// residency tier, or `None` to leave read-only/streamed textures at WDDM's
 /// default `NORMAL` priority.
@@ -312,8 +343,18 @@ mod tests {
 
     use super::{
         Priority, Ranks, alias_pool_wanted, counts, flag_on, for_texture_flags, left_alone, rank_of_heap, ranks_of, set_heap,
-        set_resource,
+        set_resource, title_heap_rank,
     };
+
+    #[test]
+    fn the_titles_graphics_heap_ranks_with_the_targets_where_asked() {
+        let rank = |on, windows| rank_of_heap(title_heap_rank(on), 174 << 20, windows).0 as u32;
+        assert_eq!(rank(false, false), 0x9000_0000, "as before");
+        // Windows counts anything under `HIGH` as `NORMAL`: it gave way to every new heap at `HIGH`.
+        assert_eq!(rank(true, false), D3D12_RESIDENCY_PRIORITY_HIGH.0 as u32);
+        // Where the ranks go by Windows' own it has its size with it either way.
+        assert_eq!([rank(false, true), rank(true, true)], [0xA001_0000 + 18; 2]);
+    }
 
     #[test]
     fn as_windows_ranks_nothing_the_card_writes_goes_under_windows_own() {

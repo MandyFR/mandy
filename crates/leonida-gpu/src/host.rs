@@ -22184,7 +22184,7 @@ impl Host {
             }
         };
         crate::hostmem::heap(pool, &heap);
-        crate::residency::set_heap(&self.device, &heap, crate::residency::Priority::Elevated);
+        crate::residency::set_heap(&self.device, &heap, crate::residency::title_heap());
         let buffer = self.uav_buffer_from(&heap, lead, size)?;
         note_buffer("unordered access, over a heap of its own", &buffer, size);
         Some((buffer, heap))
@@ -22225,7 +22225,7 @@ impl Host {
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
         crate::hostmem::heap(pool, &heap);
-        crate::residency::set_heap(&self.device, &heap, crate::residency::Priority::Elevated);
+        crate::residency::set_heap(&self.device, &heap, crate::residency::title_heap());
         note_buffer("unordered access, over a mapped heap of its own", &buffer, size);
         tally.made(bytes);
         Some((buffer, heap, card))
