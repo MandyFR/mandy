@@ -1857,6 +1857,41 @@ impl Module {
         !(arm_ok(a, true) && arm_ok(b, false))
     }
 
+    /// Whether a join has no ways in yet: while a program is lowered its joins are empty
+    /// (`Lower::fill_phis` comes last), and with `LEONIDA_FAST_MATH=stored` nothing is supposed of
+    /// what they will carry. The clean-up asks again once they are filled.
+    fn unfilled(inc: &[(V, usize)]) -> bool {
+        inc.is_empty() && crate::emit::passes::doubts_memory()
+    }
+
+    /// Whether `v`, a value the analysis has no other rule for, comes from memory that may hold an
+    /// infinity or a NaN, or from an operation that makes any bits of such a value: none is
+    /// supposed to but with `LEONIDA_FAST_MATH=stored`
+    /// ([`crate::emit::passes::FastMath::Stored`]). Constant buffers (`cbufferLoad` 58,
+    /// `cbufferLoadLegacy` 59) are never doubted.
+    fn doubted_read(&self, v: V) -> bool {
+        if !crate::emit::passes::doubts_memory() {
+            return false;
+        }
+        let V::Inst(i) = v else { return false };
+        let code = |x: V| match x {
+            V::Inst(j) => match &self.insts[j as usize].op {
+                Op::Call(_, args) => args.first().and_then(|&c| self.int_k(c)).map(|(_, c)| c),
+                _ => None,
+            },
+            _ => None,
+        };
+        match self.insts[i as usize].op {
+            Op::Load(_) | Op::AtomicRmw(..) => true,
+            Op::Extract(from, _) => !matches!(code(from), Some(58 | 59)),
+            // atomicBinOp, atomicCompareExchange: what memory held. bfrev, waveActiveBit: any bits.
+            // calculateLOD: of coordinates that may be no numbers, or -infinity. A ray query's instance
+            // transform, barycentrics and distances (188, 193, 194, 199, 200): of the structure's.
+            Op::Call(..) => matches!(code(v), Some(30 | 78 | 79 | 81 | 120 | 188 | 193 | 194 | 199 | 200)),
+            _ => false,
+        }
+    }
+
     fn may_produce_nonfinite_inner(
         &self,
         v: V,
@@ -1932,9 +1967,10 @@ impl Module {
             }
             // Clear `guard` across `Phi`: loop-carried incoming values may come from an earlier
             // iteration where a loop-varying guard condition held a different value.
-            Op::Phi(inc) => inc
-                .iter()
-                .any(|&(x, _)| x != v && self.may_produce_nonfinite_inner(x, next, None, visit)),
+            Op::Phi(inc) => {
+                Self::unfilled(inc)
+                    || inc.iter().any(|&(x, _)| x != v && self.may_produce_nonfinite_inner(x, next, None, visit))
+            }
             Op::Call(_, args) => {
                 let Some((_, code)) = args.first().and_then(|&x| self.int_k(x)) else {
                     return false;
@@ -2022,10 +2058,10 @@ impl Module {
                     // LegacyF16ToF32 (131): preserve taint from `FpTrunc` / `LegacyF32ToF16`
                     // overflow or non-finite f16 bit literals while treating clean f16 loads as finite.
                     (131, [x]) => self.may_produce_nonfinite_f16_bits(*x, next, guard, visit),
-                    _ => false,
+                    _ => self.doubted_read(v),
                 }
             }
-            _ => false,
+            _ => self.doubted_read(v),
         }
     }
 
@@ -2053,6 +2089,11 @@ impl Module {
             return true;
         };
         let tight = true;
+        // Some bit of the exponent is 0: a number, whatever memory held.
+        let doubts = crate::emit::passes::doubts_memory();
+        if doubts && self.known_zero_bits(bits, 32, 4) & 0x7f80_0000 != 0 {
+            return false;
+        }
         match &self.insts[j as usize].op {
             Op::Cast(Cast::Bitcast, y) if self.type_of(*y) == float_ty => {
                 let d = if tight { depth } else { next };
@@ -2071,9 +2112,10 @@ impl Module {
                     })
                 }
             }
-            Op::Phi(inc) => inc.iter().any(|&(u, _)| {
-                u != bits && self.may_produce_nonfinite_bits(u, float_ty, next, None, visit)
-            }),
+            Op::Phi(inc) => {
+                Self::unfilled(inc)
+                    || inc.iter().any(|&(u, _)| u != bits && self.may_produce_nonfinite_bits(u, float_ty, next, None, visit))
+            }
             Op::Bin(Bin::And, a, b, _) => {
                 // Clearing bits via a constant mask (e.g. `0x7fff_ffff` abs) cannot synthesize Inf/NaN.
                 let check = |u: V, v: &mut NonfiniteVisit| {
@@ -2100,9 +2142,15 @@ impl Module {
                 Some((_, 117 | 118 | 119 | 121 | 122 | 123)) if args.len() >= 2 => {
                     self.may_produce_nonfinite_bits(args[1], float_ty, next, None, visit)
                 }
-                _ => false,
+                // IMax, IMin, UMax, UMin: the bits of one or the other.
+                Some((_, 37..=40)) if crate::emit::passes::doubts_memory() => {
+                    args[1..].iter().any(|&u| self.may_produce_nonfinite_bits(u, float_ty, next, guard, visit))
+                }
+                _ => self.doubted_read(bits),
             },
-            _ => false,
+            // Bits put together some other way: of memory's, they may be anything.
+            Op::Bin(..) | Op::Cast(..) => doubts,
+            _ => self.doubted_read(bits),
         }
     }
 
@@ -2167,9 +2215,10 @@ impl Module {
                     })
                 }
             }
-            Op::Phi(inc) => inc.iter().any(|&(u, _)| {
-                u != bits && self.may_produce_nonfinite_f16_bits(u, next, None, visit)
-            }),
+            Op::Phi(inc) => {
+                Self::unfilled(inc)
+                    || inc.iter().any(|&(u, _)| u != bits && self.may_produce_nonfinite_f16_bits(u, next, None, visit))
+            }
             Op::Bin(Bin::And, a, b, _) => {
                 let clears_exp = |u: V| self.int_k(u).is_some_and(|(_, k)| ((k as u32) & 0x7c00) != 0x7c00);
                 if clears_exp(*a) || clears_exp(*b) {
@@ -2222,7 +2271,8 @@ impl Module {
                 Some((_, s)) if s >= 16 => false,
                 _ => true,
             },
-            Op::Extract(..) | Op::Load(..) | Op::Cmp(..) => false,
+            Op::Extract(..) | Op::Load(..) => self.doubted_read(bits),
+            Op::Cmp(..) => false,
             Op::Call(_, args) => match args.first().and_then(|&c| self.int_k(c)) {
                 // LegacyF32ToF16 (130) can overflow > 65504 to +Inf.
                 Some((_, 130)) => true,
@@ -2230,7 +2280,11 @@ impl Module {
                 Some((_, 117 | 118 | 119 | 121 | 122 | 123)) if args.len() >= 2 => {
                     self.may_produce_nonfinite_f16_bits(args[1], next, None, visit)
                 }
-                _ => false,
+                // IMax, IMin, UMax, UMin: the bits of one or the other.
+                Some((_, 37..=40)) if crate::emit::passes::doubts_memory() => {
+                    args[1..].iter().any(|&u| self.may_produce_nonfinite_f16_bits(u, next, guard, visit))
+                }
+                _ => self.doubted_read(bits),
             },
             _ => true,
         }
@@ -2334,10 +2388,12 @@ impl Module {
                     })
                 }
             }
-            Op::Phi(inc) => inc.iter().any(|&(u, _)| {
-                u != bits && self.may_produce_nonfinite_f16_high_bits(u, next, None, visit)
-            }),
-            Op::Extract(..) | Op::Load(..) | Op::Cmp(..) => false,
+            Op::Phi(inc) => {
+                Self::unfilled(inc)
+                    || inc.iter().any(|&(u, _)| u != bits && self.may_produce_nonfinite_f16_high_bits(u, next, None, visit))
+            }
+            Op::Extract(..) | Op::Load(..) => self.doubted_read(bits),
+            Op::Cmp(..) => false,
             Op::Call(_, args) => match args.first().and_then(|&c| self.int_k(c)) {
                 // LegacyF32ToF16 (130) writes only low 16 bits; high 16 bits are zero.
                 Some((_, 130)) => false,
@@ -2345,7 +2401,11 @@ impl Module {
                 Some((_, 117 | 118 | 119 | 121 | 122 | 123)) if args.len() >= 2 => {
                     self.may_produce_nonfinite_f16_high_bits(args[1], next, None, visit)
                 }
-                _ => false,
+                // IMax, IMin, UMax, UMin: the bits of one or the other.
+                Some((_, 37..=40)) if crate::emit::passes::doubts_memory() => {
+                    args[1..].iter().any(|&u| self.may_produce_nonfinite_f16_high_bits(u, next, guard, visit))
+                }
+                _ => self.doubted_read(bits),
             },
             _ => true,
         }

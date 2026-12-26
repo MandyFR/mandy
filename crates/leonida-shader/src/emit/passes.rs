@@ -176,6 +176,11 @@ pub enum FastMath {
     /// The zero test goes where no infinity or NaN is seen to reach the multiply, with inputs,
     /// constants, textures and buffers supposed finite.
     Flm3,
+    /// [`FastMath::Flm3`], but what is read from memory (textures, buffers, group memory) may be an
+    /// infinity or a NaN: the zero test stays wherever such a value reaches the multiply, so none
+    /// that was once stored spreads by a weight of 0. Inputs and what constant buffer views
+    /// read are supposed finite.
+    Stored,
     /// The host's own arithmetic (`bitcode/opt/fast_math.rs`): the zero test goes where neither
     /// factor comes right from an operation that makes an infinity, sums and products may be
     /// reordered and fused, and maxima, minima, medians, sines and the narrowing to 16 bits are
@@ -185,17 +190,20 @@ pub enum FastMath {
 }
 
 /// The mode with neither switch set: [`FastMath::Full`] on NVIDIA's cards, the ones it was played
-/// on; [`FastMath::Flm3`] on the others that take fast maths ([`fast_math_card`]).
-fn card_default(takes_it: bool, nvidia: bool) -> FastMath {
-    match (takes_it, nvidia) {
+/// on; [`FastMath::Flm3`] on the others that may trust what memory holds ([`fast_math_card`]);
+/// [`FastMath::Exact`] on the rest, for as long as nobody whose card showed the points that took
+/// `flm3` off them has looked at [`FastMath::Stored`].
+fn card_default(trusts_memory: bool, nvidia: bool) -> FastMath {
+    match (trusts_memory, nvidia) {
         (false, _) => FastMath::Exact,
         (true, true) => FastMath::Full,
         (true, false) => FastMath::Flm3,
     }
 }
 
-/// Whether the host card takes fast maths by default: NVIDIA's, Intel's and the Radeon RX 9000;
-/// not the other Radeons, where an infinity or a NaN spreads through the indirect lighting.
+/// Whether the host card takes the fast maths that suppose memory finite by default: NVIDIA's,
+/// Intel's and the Radeon RX 9000; not the other Radeons, where an infinity or a NaN spreads
+/// through the indirect lighting.
 pub fn fast_math_card() -> bool {
     // amd-only: begin
     if super::amd::host_amd() && !super::amd::host_rx_9000() {
@@ -205,12 +213,13 @@ pub fn fast_math_card() -> bool {
     true
 }
 
-/// The mode the switches ask for: `LEONIDA_FAST_MATH` (`flm3`, `full`, or an off word or `exact`), else
-/// `LEONIDA_FLM3` (on or off), else `None`.
+/// The mode the switches ask for: `LEONIDA_FAST_MATH` (`flm3`, `stored`, `full`, or an off word or
+/// `exact`), else `LEONIDA_FLM3` (on or off), else `None`.
 fn fast_math_asked(mode: Option<&str>, flm3: Option<&str>) -> Option<FastMath> {
     let word = mode.map(|v| v.trim().to_ascii_lowercase());
     match word.as_deref() {
         Some("flm3") => return Some(FastMath::Flm3),
+        Some("stored") => return Some(FastMath::Stored),
         Some("full") => return Some(FastMath::Full),
         Some("exact") => return Some(FastMath::Exact),
         Some(w) if switch_word(Some(w)) == Some(false) => return Some(FastMath::Exact),
@@ -237,7 +246,9 @@ pub fn fast_math() -> FastMath {
         let var = |name| std::env::var(name).ok();
         fast_math_asked(var("LEONIDA_FAST_MATH").as_deref(), var("LEONIDA_FLM3").as_deref())
     });
-    asked.unwrap_or_else(|| card_default(!cfg!(test) && fast_math_card(), super::host_nvidia()))
+    asked.unwrap_or_else(|| {
+        if cfg!(test) { FastMath::Exact } else { card_default(fast_math_card(), super::host_nvidia()) }
+    })
 }
 
 /// Runs `f` with the translations of this thread in `mode`.
@@ -246,10 +257,15 @@ pub fn with_fast_math<R>(mode: FastMath, f: impl FnOnce() -> R) -> R {
 }
 
 /// Whether the zero test of the legacy multiply goes where nothing not finite is seen to reach
-/// it ([`FastMath::Flm3`]); the programs of `by_hash::sound_legacy_muls` keep it unless bounds
-/// prove it useless.
+/// it ([`FastMath::Flm3`], [`FastMath::Stored`]); the programs of `by_hash::sound_legacy_muls` keep
+/// it unless bounds prove it useless.
 pub(crate) fn flm3_enabled() -> bool {
-    fast_math() == FastMath::Flm3
+    matches!(fast_math(), FastMath::Flm3 | FastMath::Stored)
+}
+
+/// Whether a value read from memory may be an infinity or a NaN ([`FastMath::Stored`]).
+pub(crate) fn doubts_memory() -> bool {
+    fast_math() == FastMath::Stored
 }
 
 /// Whether the program being translated takes the host's own arithmetic ([`FastMath::Full`]).
@@ -358,7 +374,7 @@ pub(crate) fn demand_sink_exit_loads_on() -> bool {
 
 #[cfg(test)]
 mod tests {
-    /// Full fast maths on NVIDIA's cards alone, none on a card that takes none.
+    /// Full fast maths on NVIDIA's cards alone; none on a card that may not trust its memory.
     #[test]
     fn full_fast_maths_are_the_default_of_nvidias_cards_alone() {
         use super::{FastMath, card_default};
@@ -377,11 +393,12 @@ mod tests {
 
     #[test]
     fn the_fast_math_switches_read_as_documented() {
-        use super::FastMath::{Exact, Flm3, Full};
+        use super::FastMath::{Exact, Flm3, Full, Stored};
         for (mode, flm3, want) in [
             (None, None, None),
             (Some("flm3"), None, Some(Flm3)),
             (Some(" FLM3 "), Some("0"), Some(Flm3)),
+            (Some("stored"), Some("0"), Some(Stored)),
             (Some("full"), None, Some(Full)),
             (Some(" Full"), Some("1"), Some(Full)),
             (Some("0"), Some("1"), Some(Exact)),
@@ -400,9 +417,10 @@ mod tests {
     }
 
     // amd-only: begin
-    /// NVIDIA's and Intel's cards and the Radeon RX 9000 take fast maths; the other Radeons do not.
+    /// NVIDIA's and Intel's cards and the Radeon RX 9000 trust what memory holds; the other Radeons
+    /// do not.
     #[test]
-    fn a_radeon_before_the_rx_9000_takes_no_fast_maths() {
+    fn a_radeon_before_the_rx_9000_does_not_trust_memory() {
         use crate::emit::amd::{TEST_HOST_AMD, TEST_HOST_RX_9000};
         for (amd, rx_9000, want) in [(false, false, true), (true, false, false), (true, true, true)] {
             TEST_HOST_AMD.set(Some(amd));
@@ -434,6 +452,7 @@ mod tests {
         for (mode, want) in [
             (FastMath::Full, FastMath::Flm3),
             (FastMath::Flm3, FastMath::Flm3),
+            (FastMath::Stored, FastMath::Stored),
             (FastMath::Exact, FastMath::Exact),
         ] {
             with_fast_math(mode, || {
