@@ -205,7 +205,7 @@ title through the title's own code, on the title's own thread (`apps/leonida/src
 
 - `leonida.game(command)` queues one of the game actions' commands (time of day, pause, weather, spawning...): true,
   or nil and why. With `LEONIDA_GAME_ACTIONS=1`, for a test, also `menu world.empty <0|1>` (no people or traffic
-  around the player), `fgsep`, `fgdilated` and `fgformats` ([mod-menu.md](mod-menu.md)), done at once;
+  around the player), `fgsep`, `fgdilated`, `fgformats` and `fgcar` ([mod-menu.md](mod-menu.md)), done at once;
 - `leonida.natives({ {hash, slot, ...}, ... })` calls natives by their hashes on the title's next update (at most 64 a
   batch, 32 argument slots each) and returns the batch's ticket; `leonida.native_results()` gives this mod's finished
   batches. `leonida.f32_bits(x)`, `leonida.bits_f32(slot [, high])` and `leonida.vector_slots(x, y, z)` convert

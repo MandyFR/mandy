@@ -1173,6 +1173,9 @@ struct State {
     /// options DLSS-G was last given.
     formats: Option<Formats>,
     formats_given: Option<Formats>,
+    /// What sets the player's car apart in the tagged depth and motion
+    /// vectors, where it is asked for ([`car_apart`]).
+    car: crate::fgcar::ForDlss,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -1485,6 +1488,7 @@ fn tag_frame(
     }
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let sizes = inputs.as_ref().map(|f| [f.render, f.vectors_size, size]);
+    let car = car_apart(state, list, inputs.as_mut(), hudless, size, previous_sizes != sizes);
     let lifecycle = if list.is_some() { abi::ONLY_VALID_NOW } else { abi::VALID_UNTIL_PRESENT };
     let tagged = inputs.as_ref().is_some_and(|f| {
         let constants = f.constants(previous_sizes != sizes);
@@ -1495,8 +1499,9 @@ fn tag_frame(
             once!(warn, "Streamline: slSetConstants: {} ({code})", abi::result_name(code));
             return false;
         }
-        let mut depth = described(&f.depth, INPUT_STATE);
-        let mut vectors = described(&f.vectors, INPUT_STATE);
+        let [depth, vectors] = car.as_ref().map_or([&f.depth, &f.vectors], |[d, v]| [d, v]);
+        let mut depth = described(depth, INPUT_STATE);
+        let mut vectors = described(vectors, INPUT_STATE);
         // Where the picture is in the back buffer: all of it, or the middle
         // with bars where the window's aspect differs (`planes::aspect_viewport`).
         // Untold, DLSS-G lays the depth and vectors over the whole buffer, the
@@ -1596,6 +1601,52 @@ fn tag_frame(
     (tagged, sizes)
 }
 
+/// With `LEONIDA_FG_CAR_FIX_DLSS`: the depth and motion vectors to tag in the place of the frame's own, with the car
+/// the player drives set apart in them (`crate::fgcar`), recorded on `list` before its tags; the frame then keeps what
+/// that names with its copies. Only on the present's list (Streamline copies them there) and from the picture without
+/// the interface: without either, or without the switch, nothing is recorded and the frame's own are tagged.
+fn car_apart(
+    state: &mut State,
+    list: Option<&ID3D12GraphicsCommandList>,
+    frame: Option<&mut crate::dlssfg::ForStreamline>,
+    hudless: Option<(&ID3D12Resource, u32)>,
+    size: [u32; 2],
+    reset_history: bool,
+) -> Option<[ID3D12Resource; 2]> {
+    if !crate::fgcar::for_dlss() {
+        state.car.clear();
+        return None;
+    }
+    let (Some(list), Some(frame), Some((picture, rests))) = (list, frame, hudless) else {
+        state.car.miss();
+        return None;
+    };
+    let device = &crate::host::host()?.device;
+    // SAFETY: a live texture of ours.
+    let format = unsafe { picture.GetDesc() }.Format;
+    let part = part_of(picture_in(crate::planes::aspect_viewport(size), size), size);
+    let (rests, read) = (D3D12_RESOURCE_STATES(rests as i32), D3D12_RESOURCE_STATES(INPUT_STATE as i32));
+    crate::cardzones::layer_mark(list, crate::fgcar::CARD_DLSS);
+    // SAFETY: the present's list, open; our picture, in the state it rests in and left in it.
+    unsafe { list.ResourceBarrier(&[crate::host::transition(picture, rests, read)]) };
+    let given = state.car.record(device, list, &frame.car_inputs(picture, format, part, reset_history));
+    // SAFETY: as above.
+    unsafe { list.ResourceBarrier(&[crate::host::transition(picture, read, rests)]) };
+    let (textures, lent) = given?;
+    let copies = std::mem::replace(&mut frame.keep, Box::new(()));
+    frame.keep = Box::new((copies, lent));
+    Some(textures)
+}
+
+/// Where `picture` is in a back buffer of `size`, and how much of it it takes, in parts of its size.
+fn part_of(picture: abi::Extent, size: [u32; 2]) -> [[f32; 2]; 2] {
+    let [w, h] = size.map(|side| side.max(1) as f32);
+    [
+        [picture.left as f32 / w, picture.top as f32 / h],
+        [picture.width as f32 / w, picture.height as f32 / h],
+    ]
+}
+
 /// The input copies of a frame, kept until enough later ones came.
 fn keep_inputs(state: &mut State, inputs: Option<crate::dlssfg::ForStreamline>) {
     let Some(f) = inputs else { return };
@@ -1605,6 +1656,19 @@ fn keep_inputs(state: &mut State, inputs: Option<crate::dlssfg::ForStreamline>) 
         let old = state.kept.remove(0);
         crate::host::retire(old);
     }
+}
+
+/// Frame generation is no longer asked for: the frames kept for DLSS-G go, and the copies made for them, some tens of
+/// megabytes of the card's that nothing would let go of until it is turned on again. (Whoever else reads such copies
+/// has them made again at the next frame.)
+fn let_inputs_go(state: &mut State) {
+    if state.kept.is_empty() {
+        return;
+    }
+    for kept in state.kept.drain(..) {
+        crate::host::retire(kept);
+    }
+    crate::dlssfg::let_copies_go();
 }
 
 /// Before the present of frame `frame` (its Reflex number) of a picture of
@@ -1624,6 +1688,8 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], plain: bool) {
     if idle(wanted, state) {
         // (A frame's inputs left from when it was on are of no later frame.)
         let _ = crate::dlssfg::for_streamline(false);
+        state.car.clear();
+        let_inputs_go(state);
         // Turned off while DLSS-G was off for a frame or a menu already.
         let_go(functions, state);
         return;
@@ -1647,6 +1713,8 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2], plain: bool) {
         // Whatever [`switch`] did: DLSS-G may have been off already (a menu, a
         // frame without tags) when frame generation was turned off.
         release_hudless();
+        state.car.clear();
+        let_inputs_go(state);
     }
 }
 
@@ -1688,6 +1756,7 @@ pub(crate) fn stand_aside() {
     state.prepared = None;
     state.previous_sizes = None;
     state.rearm_pending = false;
+    state.car.clear();
     for kept in state.kept.drain(..) {
         crate::host::retire(kept);
     }
@@ -2532,6 +2601,14 @@ mod tests {
         assert_eq!(send_picture(false, false), (false, false));
     }
 
+    /// What sets the car apart reads the picture where it is, not the bars beside it.
+    #[test]
+    fn a_barred_picture_is_read_in_its_own_place() {
+        assert_eq!(part_of(picture_in(None, [2560, 1440]), [2560, 1440]), crate::fgcar::WHOLE);
+        let middle = abi::Extent { top: 0, left: 440, width: 2560, height: 1440 };
+        assert_eq!(part_of(middle, [3440, 1440]), [[440.0 / 3440.0, 0.0], [2560.0 / 3440.0, 1.0]]);
+    }
+
     #[test]
     fn a_barred_picture_is_its_part_of_the_back_buffer() {
         // 2560x1440 shown on 3440x1440: 1905.1 wide, centred.
@@ -2972,6 +3049,18 @@ mod tests {
         state.tries = STUCK_TRIES;
         assert_eq!(stuck_step(&mut state, 1, true, true, t), Stuck::Regained);
         assert_eq!((state.stuck, state.tries, state.last_retry), (0, 0, None));
+    }
+
+    /// What the frames tagged for DLSS-G name is not held once frame generation is off.
+    #[test]
+    fn the_frames_kept_go_when_frame_generation_is_turned_off() {
+        let mut state = State { kept: vec![Box::new(1), Box::new(2)], ..State::default() };
+        let_inputs_go(&mut state);
+        assert!(state.kept.is_empty());
+        let text = include_str!("slfg.rs").replace("\r\n", "\n");
+        let present = &text[text.find("pub(crate) fn before_present(").expect("before_present")..];
+        let present = &present[..present.find("\n}\n").expect("its end")];
+        assert_eq!(present.matches("let_inputs_go(state);").count(), 2, "off already, and turned off at this present");
     }
 
     #[test]

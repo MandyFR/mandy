@@ -1,7 +1,7 @@
-// fgcar.hlsl - the frame's depth and motion vectors as FSR 3.1's frame generation needs them around the car the player
-// drives (crate::fgcar, which says why). How the car is known (the stencil's values, where the chase camera holds it,
-// the numbers) and what its shadow needs are adapted from a GPL-3.0-or-later port (docs/credits.md); the passes are
-// this layer's own. One source, compiled once per pass with PASS defined.
+// fgcar.hlsl - the frame's depth and motion vectors as a frame generator that goes by them needs them around the car
+// the player drives (crate::fgcar, which says why). How the car is known (the stencil's values, where the chase camera
+// holds it, the numbers) and what its shadow needs are adapted from a GPL-3.0-or-later port (docs/credits.md); the
+// passes are this layer's own. One source, compiled once per pass with PASS defined.
 //
 // Convention: m(p), a motion vector in render pixels, points from the current frame to the one before it. FSR shows a
 // surface at p + m(p) / 2 in the frame it generates, and takes what is at q there from q + m / 2 in the frame before and
@@ -19,6 +19,10 @@ cbuffer Settings : register(b0)
     uint BeforeValid;    // 0: no brightness of the frame before (a reset)
     uint PictureLinear;  // 1: the picture is linear light, not encoded for a screen
     float Zoom;          // how much larger the current frame shows what stays before the camera (field of view)
+    float2 PictureAt;    // where the picture begins in its texture (0: at its corner), and how much of it it takes
+    float2 PicturePart;
+    float RoadLeastPx;   // the least the road moves under the car, in render pixels, for there to be anything to do
+    uint Whole;          // 1: the whole of a shade stays with its edge, and what the generator would find no sample for
 };
 
 Texture2D<uint2> Stencil : register(t0);
@@ -59,8 +63,6 @@ static const float StillPx = 4.0f;
 // Body pixels within this ratio of the nearest one's distance are the same car's; its other parts within the wider one.
 static const float BodyRatio = 1.25f;
 static const float CarRatio = 2.2f;
-// The least the road moves under the car, in render pixels, for there to be anything to do.
-static const float RoadLeastPx = 6.0f;
 // What under the car moves at most this share of the road's motion moves with the car.
 static const float UnderShare = 0.2f;
 // Under the body: this share of the picture's height, and half the road's motion, at most the second share.
@@ -144,7 +146,8 @@ void main(uint2 p : SV_DispatchThreadID, uint t : SV_GroupIndex)
     GroupMemoryBarrierWithGroupSync();
     if (all(p < Size))
     {
-        float3 colour = max(Picture.SampleLevel(Linear, (float2(p) + 0.5f) / float2(Size), 0.0f).rgb, 0.0f);
+        const float2 at = PictureAt + (float2(p) + 0.5f) / float2(Size) * PicturePart;
+        float3 colour = max(Picture.SampleLevel(Linear, at, 0.0f).rgb, 0.0f);
         float light = (colour.r + colour.g + colour.b) / 3.0f;
         Light[p] = PictureLinear != 0u ? pow(light, 1.0f / 2.2f) : light;
         if (Candidate(p))
@@ -419,7 +422,7 @@ void main(uint2 at : SV_DispatchThreadID)
         const float2 centre = float2(p) + 0.5f;
         mark = Mark[at];
         // Both samples would be refused: the generator would then make this up.
-        if (mark == 0u && length(m) >= StillPx && ZoneWeight(p, int4(BoxOf())) > 0.0f && !IsVehicle(p)
+        if (Whole != 0u && mark == 0u && length(m) >= StillPx && ZoneWeight(p, int4(BoxOf())) > 0.0f && !IsVehicle(p)
             && (InItsShade(centre, m) || (IsRefused(centre, 0.5f * m) && IsRefused(centre, -0.5f * m))))
             mark = 2u;
         if (mark != 0u)

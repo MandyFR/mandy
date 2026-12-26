@@ -382,8 +382,8 @@ static PROBES: AtomicU64 = AtomicU64::new(0);
 /// What the measured read-backs took since the last report, per host queue.
 static READ_BACKS: [Mutex<Sum>; 2] = [const { Mutex::new(Sum { stretches: 0, ticks: 0, longest: 0 }) }; 2];
 
-/// A list of the layer's own ([`layer`]), one recording of it: its one
-/// mark, the host queue that runs it, and where among its submission's
+/// A list of the layer's own ([`layer`]), one recording of it: its
+/// marks, the host queue that runs it, and where among its submission's
 /// lists it runs.
 pub(crate) struct Layer {
     /// The list, for [`layer_close`] to find it by.
@@ -426,8 +426,8 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
     let mut layer = match spare {
         Some(layer) => layer,
         None => {
-            // One mark, the close's, and a measured read-back's.
-            let Some(stamps) = stamps(3) else {
+            // Its mark, one of [`layer_mark`]'s, the close's, and a measured read-back's.
+            let Some(stamps) = stamps(LAYER_MARKS as u32 + 2) else {
                 return;
             };
             let zones = OnList::default();
@@ -440,6 +440,29 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
     layer.sent = Sending::default();
     marked(list, &layer.zones, key(name), None, Cow::Borrowed(name));
     LAYERS.with(|l| l.borrow_mut().push(layer));
+}
+
+/// The marks a list of the layer's own takes: [`layer`]'s, and one for work of another kind ([`layer_mark`]).
+const LAYER_MARKS: usize = 2;
+
+/// Before the last work of `list`, a list of the layer's own that [`layer`] began, where it is of another kind: a mark
+/// under `name`. Nothing if [`layer`] took none; one past [`LAYER_MARKS`] is not taken but counted ([`FULL`]).
+pub(crate) fn layer_mark(list: &ID3D12GraphicsCommandList, name: &'static str) {
+    if !on() {
+        return;
+    }
+    let at = list.as_raw() as usize;
+    LAYERS.with(|layers| {
+        let layers = layers.borrow();
+        let Some(layer) = layers.iter().rev().find(|x| x.list == at && x.zones.marks().closed == 0) else {
+            return;
+        };
+        if layer.zones.marks().marks.len() == LAYER_MARKS {
+            FULL.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        marked(list, &layer.zones, key(name), None, Cow::Borrowed(name));
+    });
 }
 
 /// Before `list`, a list of the layer's own that [`layer`] began, is
@@ -470,8 +493,9 @@ fn key(name: &'static str) -> u64 {
 }
 
 /// Marks a list its owner lands keeps ([`OwnerLanded`]): frame generation's
-/// take two, or three with the player's car set apart for FSR's (`crate::fgcar`).
-const OWNER_LANDED_MARKS: usize = 3;
+/// take two, or four with the player's car set apart for FSR's (`crate::fgcar`: the generator's name comes before it and
+/// again behind it).
+const OWNER_LANDED_MARKS: usize = 4;
 
 /// The marks of a list of the layer's own that is no flight's (frame
 /// generation's, `crate::dlssfg`): its owner sends it to the graphics

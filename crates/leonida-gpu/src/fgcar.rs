@@ -19,8 +19,14 @@
 //! sample behind something nearer is refused, and the other real frame's taken alone. Every other pixel is handed over
 //! bit for bit, and so is every pixel where no car is held by a chase camera or the road does not move.
 //!
-//! Only for FSR 3.1's interpolation ([`wanted`]): not for FSR 4's model, DittoSR, DLSS, XeSS or the layer's own
-//! generator, which are given what they were. `LEONIDA_FG_CAR_FIX=0` turns it off.
+//! For FSR 3.1's interpolation ([`wanted`]), unless `LEONIDA_FG_CAR_FIX=0`: not for FSR 4's model, DittoSR, XeSS or the
+//! layer's own generator, which are given what they were.
+//!
+//! And for DLSS's, with `LEONIDA_FG_CAR_FIX_DLSS=1` only ([`ForDlss`]), on both its ways: Streamline's (`crate::slfg`)
+//! and leonida's own (`crate::dlssfg`). It takes the same depth and motion vectors by the same rules (NVIDIA's DLSS-FG
+//! guide: from the current frame to the one before, y down, in pixels of their own texture once scaled), and mixes them
+//! with an optical flow of its own, which keeps the car itself whole: only the edges of what stays with it are held
+//! ([`DLSS`]).
 //!
 //! What marks the car in the title's stencil, where its chase camera holds it and what its shadow needs are adapted
 //! from a GPL-3.0-or-later port (docs/credits.md), which puts programs of its own in the place of two of AMD's.
@@ -36,9 +42,45 @@ const SOURCE: &str = include_str!("fgcar.hlsl");
 
 /// The variable that turns it off.
 const SWITCH: &str = "LEONIDA_FG_CAR_FIX";
+/// The one that turns it on for DLSS's frame generation.
+const SWITCH_DLSS: &str = "LEONIDA_FG_CAR_FIX_DLSS";
 
 /// What the card's time of the passes goes under (`crate::cardzones`).
 pub(crate) const CARD: &str = "layer: FSR frame generation's car";
+pub(crate) const CARD_DLSS: &str = "layer: DLSS frame generation's car";
+
+/// What differs by the generator the inputs are for.
+#[derive(Debug)]
+struct For {
+    name: &'static str,
+    switch: &'static str,
+    /// `RoadLeastPx` in the shader: so many render pixels, and this share of the render height.
+    road_least: [f32; 2],
+    /// `Whole` in the shader.
+    whole: bool,
+    /// It is given copies no shader writes ([`Pair`]).
+    copied: bool,
+}
+
+const FSR: For = For {
+    name: "FSR frame generation",
+    switch: SWITCH,
+    road_least: [6.0, 0.0],
+    whole: true,
+    copied: true,
+};
+/// DLSS keeps the car's lower rows by itself, on its optical flow, and draws a shard of the shadow's side edge a road's
+/// step down the road (seen with its own DLL 310.9 over the road of the tests). So the edges alone are held for it: with
+/// the whole shade held as FSR needs, the road's grain in it stands still, and an edge that bounces with the car is
+/// drawn twice. And only from where the road goes a twentieth of the picture's height a frame: slower, its own frame is
+/// the better one.
+const DLSS: For = For {
+    name: "DLSS frame generation",
+    switch: SWITCH_DLSS,
+    road_least: [0.0, 0.05],
+    whole: false,
+    copied: false,
+};
 
 // The shader's PASS numbers.
 const START: usize = 0;
@@ -75,9 +117,13 @@ struct Settings {
     before_valid: u32,
     picture_linear: u32,
     zoom: f32,
+    picture_at: [f32; 2],
+    picture_part: [f32; 2],
+    road_least_px: f32,
+    whole: u32,
 }
 const SETTINGS: u32 = (size_of::<Settings>() / 4) as u32;
-const _: () = assert!(size_of::<Settings>() == 32);
+const _: () = assert!(size_of::<Settings>() == 56);
 
 /// `LEONIDA_FG_CAR_FIX`: on unless `0` or an off word; read once.
 fn on() -> bool {
@@ -101,17 +147,85 @@ pub(crate) fn for_context(
     if !wanted(library, provider, on()) {
         return None;
     }
-    match Fix::new(device, render) {
+    made(device, render, &FSR)
+}
+
+/// The fix for inputs of `render` for the generator `to`, if it can be made; said either way.
+fn made(device: &ID3D12Device, render: [u32; 2], to: &'static For) -> Option<Fix> {
+    let (name, switch) = (to.name, to.switch);
+    match Fix::new(device, render, to) {
         Ok(fix) => {
             tracing::info!(
-                "FSR frame generation: the player's car and its shadow are kept from being dragged along with the road ({SWITCH}=0: as before)"
+                "{name}: the player's car and its shadow are kept from being dragged along with the road ({switch}=0: as before)"
             );
             Some(fix)
         }
         Err(why) => {
-            tracing::warn!("FSR frame generation: the player's car is left as it is: {why}");
+            tracing::warn!("{name}: the player's car is left as it is: {why}");
             None
         }
+    }
+}
+
+/// `LEONIDA_FG_CAR_FIX_DLSS=1` (off unless asked: nobody has compared it in play yet); read once.
+fn dlss_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| leonida_core::switch::on(SWITCH_DLSS))
+}
+
+/// Whether DLSS's frame generation is given corrected inputs: a test's answer, else the environment's.
+pub(crate) fn for_dlss() -> bool {
+    crate::dlssfg::car_asked(dlss_on)
+}
+
+/// The fix of one of DLSS's two ways, made with the first frame it is asked for and again for inputs of another size.
+/// Whoever records keeps the [`Lent`] until the list has run, and with it the fix: letting go of this one is safe at
+/// any time.
+#[derive(Default)]
+pub(crate) struct ForDlss(Option<([u32; 2], Option<Arc<Fix>>)>);
+
+/// What a list of DLSS's names of a fix, until it has run.
+pub(crate) struct Lent {
+    _table: Table,
+    _fix: Arc<Fix>,
+}
+
+impl ForDlss {
+    /// Records on `list` the depth and motion vectors DLSS is to be given for `f`. None: `f`'s own are to be given, and
+    /// nothing was recorded.
+    pub(crate) fn record(
+        &mut self,
+        device: &ID3D12Device,
+        list: &ID3D12GraphicsCommandList,
+        f: &Inputs,
+    ) -> Option<([ID3D12Resource; 2], Lent)> {
+        if self
+            .0
+            .as_ref()
+            .is_none_or(|(render, _)| *render != f.render)
+        {
+            // (One that cannot be made is not asked for again at every frame.)
+            self.0 = Some((f.render, made(device, f.render, &DLSS).map(Arc::new)));
+        }
+        let fix = self.0.as_ref()?.1.as_ref()?;
+        let given = fix.record(list, f)?;
+        let lent = Lent {
+            _table: given.table,
+            _fix: fix.clone(),
+        };
+        Some(([given.depth, given.vectors], lent))
+    }
+
+    /// A frame is given to DLSS as it is: the next one finds no brightness of the frame before.
+    pub(crate) fn miss(&mut self) {
+        if let Some((_, Some(fix))) = &self.0 {
+            fix.miss();
+        }
+    }
+
+    /// No longer asked for: its textures go, once the lists that name them have run.
+    pub(crate) fn clear(&mut self) {
+        self.0 = None;
     }
 }
 
@@ -229,6 +343,9 @@ pub(crate) struct Inputs<'a> {
     /// Its picture, of `format`.
     pub picture: &'a ID3D12Resource,
     pub format: DXGI_FORMAT,
+    /// Where the title's picture is in it, and how much of it it takes, in parts of its size: a window of another shape
+    /// has bars beside it.
+    pub part: [[f32; 2]; 2],
     pub render: [u32; 2],
     /// The part of the motion vectors in use, and their scale to its pixels.
     pub vectors_size: [u32; 2],
@@ -240,6 +357,9 @@ pub(crate) struct Inputs<'a> {
     pub reset: bool,
 }
 
+/// [`Inputs::part`] for a picture that is all of its texture.
+pub(crate) const WHOLE: [[f32; 2]; 2] = [[0.0; 2], [1.0; 2]];
+
 /// What the generator is given in the place of the title's, in [`REST`].
 pub(crate) struct Given {
     pub depth: ID3D12Resource,
@@ -248,16 +368,17 @@ pub(crate) struct Given {
     pub table: Table,
 }
 
-/// A texture the passes write, resting in unordered access, and the copy of it the generator reads, in [`REST`].
+/// A texture the passes write, and the copy of it the generator reads, in [`REST`]; the first then rests in unordered
+/// access. Without a copy (`given`) the generator reads the first, which rests in [`REST`] too.
 ///
-/// The generator is not given the first: AMD's runtime (3.1.6) makes another, worse frame where a texture it is given is
+/// FSR 3.1 is not given the first: AMD's runtime (3.1.6) makes another, worse frame where a texture it is given is
 /// one that shaders may write (`D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS`), whatever use its description names: what
 /// comes out from behind an object is smeared. Seen with its own DLL on the software adapter, over the road of the tests
 /// without a car: 20,000 of 518,400 pixels differ with the same depth, the same vectors or the same picture in such a
 /// texture, against about 800 between two runs alike.
 struct Pair {
     written: ID3D12Resource,
-    given: ID3D12Resource,
+    given: Option<ID3D12Resource>,
 }
 
 impl Pair {
@@ -265,12 +386,23 @@ impl Pair {
         device: &ID3D12Device,
         size: [u32; 2],
         format: DXGI_FORMAT,
+        copied: bool,
         what: &str,
     ) -> Result<Pair, String> {
+        let written = if copied { WRITTEN } else { REST };
         Ok(Pair {
-            written: texture(device, size, format, true, WRITTEN, what)?,
-            given: texture(device, size, format, false, REST, what)?,
+            written: texture(device, size, format, true, written, what)?,
+            given: if copied {
+                Some(texture(device, size, format, false, REST, what)?)
+            } else {
+                None
+            },
         })
+    }
+
+    /// The one the generator reads.
+    fn read(&self) -> &ID3D12Resource {
+        self.given.as_ref().unwrap_or(&self.written)
     }
 }
 
@@ -285,6 +417,7 @@ struct Between {
 /// The passes and textures of one context, for inputs of one size. The caller keeps it, as the context, until the last
 /// list that names it has run.
 pub(crate) struct Fix {
+    to: &'static For,
     device: ID3D12Device,
     root: ID3D12RootSignature,
     pipelines: Vec<ID3D12PipelineState>,
@@ -433,7 +566,7 @@ fn root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, String> 
 
 impl Fix {
     /// The passes and textures for inputs of `render`.
-    fn new(device: &ID3D12Device, render: [u32; 2]) -> Result<Fix, String> {
+    fn new(device: &ID3D12Device, render: [u32; 2], to: &'static For) -> Result<Fix, String> {
         let root = root_signature(device)?;
         let pipelines = programs()?
             .iter()
@@ -473,6 +606,7 @@ impl Fix {
             )
         };
         Ok(Fix {
+            to,
             root,
             pipelines,
             views,
@@ -481,7 +615,13 @@ impl Fix {
             step,
             tables: Tables::new(TABLES, TABLE),
             render,
-            depth: Pair::new(device, render, DXGI_FORMAT_R32_FLOAT, "the depth given")?,
+            depth: Pair::new(
+                device,
+                render,
+                DXGI_FORMAT_R32_FLOAT,
+                to.copied,
+                "the depth given",
+            )?,
             vectors: OnceLock::new(),
             light: [
                 texture(
@@ -532,15 +672,22 @@ impl Fix {
         match self.recorded(list, f) {
             Ok(given) => Some(given),
             Err(why) => {
-                // The next frame finds no brightness of this one.
-                self.between.lock().unwrap_or_else(|e| e.into_inner()).valid = false;
+                self.miss();
                 static SAID: std::sync::Once = std::sync::Once::new();
+                let name = self.to.name;
                 SAID.call_once(|| {
-                    tracing::warn!("FSR frame generation: frames go on without the player's car set apart: {why} (said once)");
+                    tracing::warn!(
+                        "{name}: frames go on without the player's car set apart: {why} (said once)"
+                    );
                 });
                 None
             }
         }
+    }
+
+    /// The next frame finds no brightness of this one.
+    fn miss(&self) {
+        self.between.lock().unwrap_or_else(|e| e.into_inner()).valid = false;
     }
 
     fn recorded(&self, list: &ID3D12GraphicsCommandList, f: &Inputs) -> Result<Given, String> {
@@ -567,6 +714,7 @@ impl Fix {
                     &self.device,
                     self.render,
                     motion,
+                    self.to.copied,
                     "the motion vectors given",
                 )
                 .map(|t| (t, motion))
@@ -595,6 +743,13 @@ impl Fix {
                 crate::mvfg::read_format(f.format) == DXGI_FORMAT_R16G16B16A16_FLOAT,
             ),
             zoom: zoom(between.fov.filter(|_| !f.reset), f.fov),
+            picture_at: f.part[0],
+            picture_part: f.part[1],
+            road_least_px: {
+                let [pixels, share] = self.to.road_least;
+                pixels + share * self.render[1] as f32
+            },
+            whole: u32::from(self.to.whole),
         };
         let (now, before) = (&self.light[between.next], &self.light[1 - between.next]);
 
@@ -663,6 +818,9 @@ impl Fix {
         // it; all kept by the caller until the list has run.
         unsafe {
             list.ResourceBarrier(&[transition(now, REST, WRITTEN)]);
+            if !self.to.copied {
+                list.ResourceBarrier(&pairs.map(|p| transition(&p.written, REST, WRITTEN)));
+            }
             list.SetDescriptorHeaps(&[Some(self.views.clone())]);
             list.SetComputeRootSignature(&self.root);
             list.SetComputeRoot32BitConstants(0, SETTINGS, (&raw const settings).cast(), 0);
@@ -688,13 +846,21 @@ impl Fix {
             const FROM: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_COPY_SOURCE;
             const TO: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_COPY_DEST;
             list.ResourceBarrier(&[transition(now, WRITTEN, REST)]);
-            list.ResourceBarrier(&pairs.map(|p| transition(&p.written, WRITTEN, FROM)));
-            list.ResourceBarrier(&pairs.map(|p| transition(&p.given, REST, TO)));
-            for pair in pairs {
-                list.CopyResource(&pair.given, &pair.written);
+            for Pair { written, given } in pairs {
+                let Some(given) = given else {
+                    list.ResourceBarrier(&[transition(written, WRITTEN, REST)]);
+                    continue;
+                };
+                list.ResourceBarrier(&[
+                    transition(written, WRITTEN, FROM),
+                    transition(given, REST, TO),
+                ]);
+                list.CopyResource(given, written);
+                list.ResourceBarrier(&[
+                    transition(written, FROM, WRITTEN),
+                    transition(given, TO, REST),
+                ]);
             }
-            list.ResourceBarrier(&pairs.map(|p| transition(&p.written, FROM, WRITTEN)));
-            list.ResourceBarrier(&pairs.map(|p| transition(&p.given, TO, REST)));
         }
         *between = Between {
             next: 1 - between.next,
@@ -702,8 +868,8 @@ impl Fix {
             fov: Some(f.fov),
         };
         Ok(Given {
-            depth: self.depth.given.clone(),
-            vectors: vectors.given.clone(),
+            depth: self.depth.read().clone(),
+            vectors: vectors.read().clone(),
             table,
         })
     }
