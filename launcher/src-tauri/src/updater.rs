@@ -1619,24 +1619,28 @@ fn install_folder(core_exe: &Path, launcher: &Path, own: Option<PathBuf>) -> Opt
 }
 
 /// Linux: an update replaces leonida.exe and its files and leaves the launcher as it is (the releases hold none for
-/// Linux), so the launcher's own version no longer says what is installed. This file in the launcher's folder does.
+/// Linux), so the launcher's own version no longer says what is installed. This file beside leonida.exe does: the player
+/// may choose another folder, with another version in it.
 const RUNTIME_VERSION_FILE: &str = "runtime-version.txt";
 
-/// The version of the installed leonida.exe, as far as an update or an install noted it: the file itself does not say.
-pub fn runtime_version(base: &Path) -> Option<String> {
-    let text = fs::read_to_string(base.join(RUNTIME_VERSION_FILE)).ok()?;
+/// The version of the leonida.exe in `folder`, as far as an update or an install noted it: the file itself does not say.
+pub fn runtime_version(folder: &Path) -> Option<String> {
+    if folder.as_os_str().is_empty() {
+        return None;
+    }
+    let text = fs::read_to_string(folder.join(RUNTIME_VERSION_FILE)).ok()?;
     Some(text.trim().to_owned()).filter(|version| is_version(version))
 }
 
 #[cfg(target_os = "linux")]
-pub fn note_runtime_version(base: &Path, version: &str) -> Result<()> {
-    fs::write(base.join(RUNTIME_VERSION_FILE), version).context("Noting the installed version")
+pub fn note_runtime_version(folder: &Path, version: &str) -> Result<()> {
+    fs::write(folder.join(RUNTIME_VERSION_FILE), version).context("Noting the installed version")
 }
 
-/// `info` against the runtime that is installed, when an update made it newer than this launcher.
+/// `info` against the runtime in use (`core_exe`), when an update made it newer than this launcher.
 #[cfg(target_os = "linux")]
-pub fn against_installed_runtime(mut info: UpdateInfo, base: &Path) -> UpdateInfo {
-    if let Some(version) = runtime_version(base)
+pub fn against_installed_runtime(mut info: UpdateInfo, core_exe: &Path) -> UpdateInfo {
+    if let Some(version) = core_exe.parent().and_then(runtime_version)
         && is_newer(&info.current_version, &version)
     {
         info.current_version = version;
@@ -1646,13 +1650,13 @@ pub fn against_installed_runtime(mut info: UpdateInfo, base: &Path) -> UpdateInf
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn against_installed_runtime(info: UpdateInfo, _base: &Path) -> UpdateInfo {
+pub fn against_installed_runtime(info: UpdateInfo, _core_exe: &Path) -> UpdateInfo {
     info
 }
 
 fn install_latest(app: &AppHandle, base: &Path, core_exe: &Path) -> Result<UpdateInfo> {
     let Checked { info, offer } = checked(base)?;
-    let info = against_installed_runtime(info, base);
+    let info = against_installed_runtime(info, core_exe);
     let Some(offer) = offer.filter(|_| info.update_available) else {
         bail!("Mandy v{} is already up to date", info.current_version)
     };
@@ -1703,7 +1707,7 @@ fn apply_and_restart(
     {
         let _ = launcher_bytes;
         #[cfg(target_os = "linux")]
-        note_runtime_version(base, version)?;
+        note_runtime_version(install_dir, version)?;
         let runtime = install_dir.join(if installed_mandy_exe { "mandy.exe" } else { GAME_RUNTIME });
         if let Ok(mut cfg) = Config::load(base)
             && cfg.paths.leonida_exe.as_os_str().is_empty()
@@ -1864,7 +1868,11 @@ pub(crate) mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn an_updated_runtime_is_not_offered_again() {
-        let base = tempfile::tempdir().unwrap();
+        let games = tempfile::tempdir().unwrap();
+        let (updated, other) = (games.path().join("one").join(GAME_RUNTIME), games.path().join("two").join(GAME_RUNTIME));
+        for folder in ["one", "two"] {
+            fs::create_dir(games.path().join(folder)).unwrap();
+        }
         let info = |latest: &str| UpdateInfo {
             current_version: "2.1.4".into(),
             latest_version: latest.into(),
@@ -1875,13 +1883,16 @@ pub(crate) mod tests {
             asset_size: None,
             installed: None,
         };
-        assert!(against_installed_runtime(info("2.1.5"), base.path()).update_available);
-        fs::write(base.path().join(RUNTIME_VERSION_FILE), "2.1.5").unwrap();
-        let same = against_installed_runtime(info("2.1.5"), base.path());
+        assert!(against_installed_runtime(info("2.1.5"), &updated).update_available);
+        note_runtime_version(updated.parent().unwrap(), "2.1.5").unwrap();
+        let same = against_installed_runtime(info("2.1.5"), &updated);
         assert_eq!((same.current_version.as_str(), same.update_available), ("2.1.5", false));
-        assert!(against_installed_runtime(info("2.1.6"), base.path()).update_available);
-        fs::write(base.path().join(RUNTIME_VERSION_FILE), "2.1.3").unwrap();
-        assert_eq!(against_installed_runtime(info("2.1.4"), base.path()).current_version, "2.1.4");
+        assert!(against_installed_runtime(info("2.1.6"), &updated).update_available);
+        // Another folder chosen since has its own version, and one never updated has none.
+        assert!(against_installed_runtime(info("2.1.5"), &other).update_available);
+        assert!(against_installed_runtime(info("2.1.5"), Path::new("")).update_available);
+        note_runtime_version(other.parent().unwrap(), "2.1.3").unwrap();
+        assert_eq!(against_installed_runtime(info("2.1.4"), &other).current_version, "2.1.4");
     }
 
     #[test]

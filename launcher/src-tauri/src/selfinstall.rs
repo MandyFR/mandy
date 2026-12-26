@@ -147,8 +147,7 @@ pub fn is_packaged(exe: &Path) -> bool {
 }
 
 impl Places {
-    /// `configured`: the install folder of the config; `base`: the launcher's own folder.
-    pub fn of_this_process(configured: &Path, base: &Path) -> Result<Self> {
+    pub fn of_this_process(configured: &Path) -> Result<Self> {
         let exe = std::env::current_exe().context("Locating the launcher's exe")?;
         let env_dir = |key: &str| std::env::var_os(key).filter(|v| !v.is_empty()).map(PathBuf::from);
         let mut temp_dirs = vec![std::env::temp_dir()];
@@ -168,7 +167,7 @@ impl Places {
         Ok(Self {
             beside,
             package: is_packaged(&exe).then(|| PACKAGE_DIR.into()),
-            installed: updater::runtime_version(base),
+            installed: updater::runtime_version(configured),
             exe,
             system_drive,
             drives: fixed_drives(),
