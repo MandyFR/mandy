@@ -3360,7 +3360,10 @@ fn moved_over_a_menu(lparam: isize) {
 #[cfg(windows)]
 pub(super) fn look_for_a_closed_menu() {
     static OPEN: AtomicBool = AtomicBool::new(false);
-    let open = crate::settings::is_open() || (crate::mapmouse::is_map_active() && !crate::mapmouse::wheel_only());
+    let map = crate::mapmouse::is_map_active();
+    // ([`mnk_pad`] is not asked for a while after a gamepad was used: the map such a player opens is seen here.)
+    MAP_OPEN_HINT.store(map, Ordering::Relaxed);
+    let open = crate::settings::is_open() || (map && !crate::mapmouse::wheel_only());
     if OPEN.swap(open, Ordering::Relaxed) && !open {
         listener::menu_closed();
     }
@@ -7118,6 +7121,9 @@ pub(crate) mod tests {
         let hint = MAP_OPEN_HINT.swap(true, Ordering::Relaxed);
         mouse_reports((40, 0));
         assert_eq!(motion(), (5, 0));
+        // Closed again while the mouse is not read for the pad: that is seen all the same.
+        look_for_a_closed_menu();
+        assert!(!MAP_OPEN_HINT.load(Ordering::Relaxed));
         MAP_OPEN_HINT.store(hint, Ordering::Relaxed);
 
         // A gamepad alone, asked for in F1.

@@ -8,6 +8,8 @@
 // is in them: the title's own way of having two things pass through each other, which leaves both as solid as ever for the
 // ground and for everything else (what SET_ENTITY_NO_COLLISION_ENTITY calls, `(handle, handle, for now)`). It is said again
 // at every update for as long as it is so. Whoever drives into a car that was there hits it as ever.
+//
+// One the title is still making, or takes away, is not told of (`leonida_all_there.rs`): it is once it is all there.
 
 /// How long one is new here after it was made or put somewhere else.
 const NEW_HERE_MS: u64 = 1_000;
@@ -93,13 +95,14 @@ fn keep_new_ones_apart(base: u64, rvas: &RvaTable, cars: &[(u64, [f32; 3])], (pe
             let soon = |of: &Takes| Takes { middle: std::array::from_fn(|i| of.middle[i] + (i_go[i] - goes[i]) * JUST_BEFORE_S), ..*of };
             in_them = wide.touches(&takes) || wide.touches(&soon(&takes));
         }
-        if in_them {
-            in_them = pass_through_each_other(base, rvas, veh, mine);
-            if in_them && vehicle > 0x10000 {
-                // (Who sits on a motorbike is a body of their own.)
-                let _ = pass_through_each_other(base, rvas, veh, ped);
+        if in_them && vehicle_is_all_there(base, rvas, veh, number) {
+            // (Who sits on a motorbike is a body of their own.)
+            let on = vehicle > 0x10000 && vehicle_is_all_there(base, rvas, vehicle, entity_number(rvas, vehicle));
+            let mut told = on && pass_through_each_other(base, rvas, veh, vehicle);
+            if person_is_all_there(base, rvas, ped, entity_number(rvas, ped)) {
+                told |= pass_through_each_other(base, rvas, veh, ped);
             }
-            if in_them && !last.is_some_and(|s| s.in_them) {
+            if told && !last.is_some_and(|s| s.in_them) {
                 tracing::info!(new = last.is_none(), "online: one of the host's cars came to stand in the player; it passes through them");
             }
         }
@@ -109,7 +112,7 @@ fn keep_new_ones_apart(base: u64, rvas: &RvaTable, cars: &[(u64, [f32; 3])], (pe
 
 #[cfg(test)]
 mod leonida_apart_tests {
-    use super::fake_title::{BASE, Kind, set_place, title};
+    use super::fake_title::{BASE, Kind, has_state, set_model, set_place, title};
     use super::*;
 
     const HERE: [f32; 3] = [100.0, 100.0, 20.0];
@@ -128,6 +131,7 @@ mod leonida_apart_tests {
         let ped = t.make(Kind::Ped, HERE);
         let bike = t.make(Kind::Vehicle, HERE);
         let car = t.make(Kind::Vehicle, [HERE[0], HERE[1] + 30.0, HERE[2]]);
+        [ped, bike, car].into_iter().for_each(|one| set_model(one, 7));
         let mut now = 10_000;
         let mut update = |goes: [f32; 3]| {
             now += 16;
@@ -141,6 +145,11 @@ mod leonida_apart_tests {
         for _ in 0..200 {
             assert_eq!(update([0.0; 3]), 2);
         }
+        // The title brings it to another state: it is left alone, and told of again when that is done.
+        has_state(car, 4, 6);
+        assert_eq!(update([0.0; 3]), 0);
+        has_state(car, 4, 4);
+        assert_eq!(update([0.0; 3]), 2);
         set_place(car, [HERE[0], HERE[1] + 30.0, HERE[2]]);
         (0..100).for_each(|_| assert_eq!(update([0.0; 3]), 0));
         // It comes along the road, step by step, and is hit as ever.
