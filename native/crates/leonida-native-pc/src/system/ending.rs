@@ -18,6 +18,8 @@ use super::{saves, text};
 /// How long the engine may take to put itself aside, and how long the saves may. (They wait for others: [`super::patience`].)
 const ASIDE: Duration = Duration::from_secs(1);
 const SAVES: Duration = Duration::from_secs(8);
+/// And telling a session's other players.
+const GOODBYE: Duration = Duration::from_millis(700);
 
 pub(super) fn imports() -> Vec<Ours> {
     const NOTICES: [&str; 2] = ["api-ms-win-core-psm-appnotify-l1-1-0.dll", "api-ms-win-core-psm-appnotify-l1-1-1.dll"];
@@ -182,6 +184,8 @@ fn end_then(why: &str, then: impl FnOnce() + Send + 'static) {
 }
 
 fn last_things() {
+    // (Friends hear of it at once, not after twenty seconds of silence.)
+    leonida_native_online::goodbye(GOODBYE);
     if !saves::shut(SAVES) {
         tracing::warn!("saves: not everything handed in is on disk yet, and the game ends");
     }

@@ -8,15 +8,15 @@ use super::Pane;
 /// Before the game asks for its first key.
 pub(super) fn install() {
     leonida_native_input::beside::has_beside(Beside {
-        on: || menu::enabled() && !super::open(),
+        on: || menu::enabled() && !super::takes_all(),
         keeps_key: menu::withheld_key,
         keeps_buttons: menu::withheld_pad,
         pads: menu::set_host_pad_buttons,
         axes: menu::flight::set_axes,
         turn: menu::pad_toggle,
     });
-    // (With the settings open the keys are theirs.)
-    menu::knobs::provide_keyboard_elsewhere(super::open);
+    // (With the settings open the keys are theirs, and while a line of the chat is typed they are its.)
+    menu::knobs::provide_keyboard_elsewhere(super::takes_all);
     menu::knobs::provide_title_menu(leonida_native_input::paused);
 }
 

@@ -1,137 +1,116 @@
-//! Playing together with this engine. **Nothing here runs yet**: no session can be asked for, no socket is open, and the game's code is as it was.
+//! Playing together with this engine: the usual engine's session as it is (`build.rs` takes its files from there), so that a player of one engine and a
+//! player of the other are in the same game: who comes and goes, the characters and vehicles, hits, the chat, the names over the players, F1's page.
 //!
-//! What is here is the first thing a session needs: a turn at each of the game's updates, on the game's own thread, at the point of rest where the game runs
-//! its own cheats. It is the place the usual engine has it too (`apps/leonida/src/game_actions/online.rs`), and none of the functions on the way is one this
-//! engine has taken the place of. With the trainer on, that has the place already and passes the turn on ([`wants_step`], [`step`]); without it the game's
-//! call is changed when the first session begins ([`hook`]), while the game runs, and never for who plays alone.
+//! What that source asks of the engine around it is said once, at the start ([`provide`]): where the game is, where the player's files are, and a few
+//! questions ([`Host`]). **Nothing happens for a player who plays alone**: until a session is hosted or joined no thread of it runs, no socket is open and
+//! the game's code is as it was ([`online`]).
 //!
-//! What comes next: `crates/leonida-hle/src/online.rs` attached here, over the same session engine (`crates/leonida-coop`). The one address of its table that
-//! this engine uses too, the update of the weather (`main_tick_orig_target`), is only looked at there to know the build by, at the place it is called from,
-//! which nobody changes.
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+//! The trainer's actions are here too ([`install`]), for a session has the game do things by the same functions, in the same turn of the game's update.
+//!
+//! On the way none of the functions is one this engine has taken the place of (`docs/PC_SYSTEM.md`, "Playing together").
+#![allow(dead_code, unused_imports, unused_variables, unexpected_cfgs, clippy::all, reason = "another program's source, some of which only that program calls")]
 
-/// A session as the game's update sees it.
-pub struct Session {
-    /// Whether it has something to do in this update. Asked in every one: a look at a number.
-    pub wants: fn() -> bool,
-    /// Its work of one update.
-    pub step: fn(),
+// (That source names the usual engine's parts by those crates' names: here they are the few below.)
+extern crate self as leonida_hle;
+extern crate self as leonida_gpu;
+
+pub mod image;
+mod keys;
+pub mod modules;
+mod mousehook;
+pub mod out;
+pub mod overlay;
+mod population;
+pub mod settings;
+pub mod sprites;
+mod trainer;
+
+include!(concat!(env!("OUT_DIR"), "/modules.rs"));
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+pub use online::{active, connecting, step, wants_step};
+pub use settings::{page, poll, typing, typing_over_game};
+pub use trainer::{Section, install};
+
+/// The build the session's addresses are for, by the hash of its program.
+pub mod hooks {
+    pub const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 }
 
-static SESSION: OnceLock<Session> = OnceLock::new();
+/// What of the title's frame generation a test of the usual engine compares.
+pub mod dlssfg {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub enum Compared {
+        Separation(Option<f32>),
+        Dilated(bool),
+        Formats(bool),
+    }
 
-/// There is one, from now on.
-pub fn provide(session: Session) {
-    let _ = SESSION.set(session);
-}
-
-pub fn wants_step() -> bool {
-    SESSION.get().is_some_and(|s| (s.wants)())
-}
-
-/// Its turn. The game may run its update on one worker while another is still in ours: then this one has none.
-pub fn step() {
-    static BUSY: AtomicBool = AtomicBool::new(false);
-    struct Over;
-    impl Drop for Over {
-        fn drop(&mut self) {
-            BUSY.store(false, Ordering::Release);
+    impl Compared {
+        pub fn separation(_metres: f32) -> Option<Compared> {
+            None
         }
     }
-    if wants_step() && !BUSY.swap(true, Ordering::AcqRel) {
-        let _over = Over;
-        if let Some(session) = SESSION.get() {
-            (session.step)();
-        }
-    }
+
+    pub fn compare(_what: Compared) {}
 }
 
-/// The game's deferred call takes four words: what the function is given, the function, how its argument is copied into the queue and how the copy goes.
-#[repr(C)]
-struct Closure {
-    data: *mut u32,
-    call: unsafe extern "win64" fn(*mut u32),
-    copy: unsafe extern "win64" fn(*mut u32, *const u32),
-    drop: unsafe extern "win64" fn(*mut u32),
+/// The engine around the session.
+pub struct Host {
+    /// F1 is open.
+    pub menu_open: fn() -> bool,
+    /// The pad as the game has it: its buttons, and the triggers from 0 to 1.
+    pub pad: fn() -> (u32, f32, f32),
+    /// Copies the player's saves to a folder while none is being written, and says how many files that were.
+    pub copy_saves: fn(&Path) -> std::io::Result<usize>,
+    /// The streets are the host's: how many people and cars this player wants is for their own.
+    pub streets_are_anothers: fn(bool),
+    /// Lays what a session shows over the picture.
+    pub sprites: &'static dyn sprites::Sprites,
 }
 
-/// The game's functions on the way: the one whose call becomes ours, and its deferred call.
-struct Update {
-    cheats: unsafe extern "win64" fn(),
-    defer: unsafe extern "win64" fn(u32, *const Closure),
+static HOST: OnceLock<Host> = OnceLock::new();
+static SETTINGS: OnceLock<PathBuf> = OnceLock::new();
+
+pub(crate) fn host() -> Option<&'static Host> {
+    HOST.get()
 }
 
-static UPDATE: OnceLock<Update> = OnceLock::new();
-
-/// The game's update calls [`step`] from now on. Only for a game whose trainer is off, and once.
-///
-/// # Safety
-/// `base` is the game's program that `info` describes, no other thread writes its code now.
-pub unsafe fn hook(base: usize, info: &leonida_pe::ImageInfo) -> Result<(), String> {
-    let found = |cheats: usize, defer: usize| {
-        // SAFETY: the addresses of the game's functions, found by the shape of their code.
-        let update = unsafe { Update { cheats: std::mem::transmute::<usize, unsafe extern "win64" fn()>(cheats), defer: std::mem::transmute::<usize, unsafe extern "win64" fn(u32, *const Closure)>(defer) } };
-        let _ = UPDATE.set(update);
-    };
-    // SAFETY: the caller's promise; the hook is a function of this program, which stays.
-    unsafe { leonida_loader::game_actions::install_live(base, info, updates as extern "win64" fn() as usize, found) }?;
-    tracing::info!("online: the game's update has a place for a session");
-    Ok(())
+/// `settings.ini`, beside which `online.ini` is and the folder of what the sessions leave.
+pub(crate) fn settings_file() -> &'static Path {
+    SETTINGS.get().map_or(Path::new("settings.ini"), PathBuf::as_path)
 }
 
-/// The game's update calls this in the place of its function for the cheats.
-extern "win64" fn updates() {
-    let Some(update) = UPDATE.get() else { return };
-    // SAFETY: the game's own function, called where the game called it, with what it takes: nothing.
-    unsafe { (update.cheats)() };
-    if !wants_step() {
+/// A file of the player's beside `settings.ini`.
+pub fn beside_settings(name: &str) -> PathBuf {
+    settings_file().with_file_name(name)
+}
+
+/// Where the game is, before any of it runs: its program mapped at `base` (whose hash is `build`), of `size` bytes with these sections; the player's
+/// files are in `folder`. Keeps that and does nothing else.
+pub fn provide(build: &str, base: usize, size: u32, sections: &[Section], folder: &Path, host: Host) {
+    if !online::enabled() {
         return;
     }
-    let closure = Closure { data: ARGUMENT.as_ptr(), call: turn, copy: copied, drop: nothing_to_drop };
-    // SAFETY: the game's deferred call as its cheats use it: their queue, and four words it copies before it returns.
-    unsafe { (update.defer)(leonida_loader::game_actions::CHEAT_QUEUE, &closure) };
+    let _ = SETTINGS.set(folder.join("settings.ini"));
+    let _ = HOST.set(host);
+    if build == hooks::RETAIL_BUILD {
+        mousehook::known(base);
+    }
+    static IMAGE: OnceLock<Arc<image::LoadedImage>> = OnceLock::new();
+    let image = IMAGE.get_or_init(|| Arc::new(image::LoadedImage::new(base, trainer::info(base, size, sections))));
+    game_actions::online::provide(build, image);
 }
 
-unsafe extern "win64" fn turn(_: *mut u32) {
-    // (Nothing of ours may unwind into the game.)
-    if std::panic::catch_unwind(step).is_err() {
-        tracing::error!("online: the session's turn failed");
-    }
+/// The game ends: the others are told, where a session is on. `most` is all that waits for it.
+pub fn goodbye(most: Duration) {
+    online::leave_within(most);
 }
 
-/// The function is given nothing it needs, but the queue copies a word, as with the cheats' own.
-static ARGUMENT: AtomicU32 = AtomicU32::new(0);
-
-unsafe extern "win64" fn copied(to: *mut u32, from: *const u32) {
-    if !to.is_null() && !from.is_null() {
-        // SAFETY: the queue's room for one entry, and the word above.
-        unsafe { to.write_unaligned(from.read_unaligned()) };
-    }
-}
-
-unsafe extern "win64" fn nothing_to_drop(_: *mut u32) {}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_session_has_a_turn_only_while_it_wants_one() {
-        static TURNS: AtomicU32 = AtomicU32::new(0);
-        static WANTS: AtomicBool = AtomicBool::new(false);
-        step();
-        assert!(!wants_step());
-        let turn = || {
-            // (Another worker's turn meanwhile is none.)
-            step();
-            TURNS.fetch_add(1, Ordering::Relaxed);
-        };
-        provide(Session { wants: || WANTS.load(Ordering::Relaxed), step: turn });
-        step();
-        assert_eq!(TURNS.load(Ordering::Relaxed), 0);
-        WANTS.store(true, Ordering::Relaxed);
-        [step, step].iter().for_each(|step| step());
-        assert_eq!(TURNS.load(Ordering::Relaxed), 2);
-    }
+/// See the usual engine's of that name: its renderer takes some of the game's memory away for a moment to map it anew. This one never does.
+pub(crate) fn title_memory_comes_back(_at: usize, _over_before: u64, _until: std::time::Instant) -> Option<bool> {
+    Some(false)
 }

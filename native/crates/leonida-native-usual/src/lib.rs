@@ -17,14 +17,14 @@ extern crate self as leonida_hle;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Duration;
 
-use leonida_native_trainer::game_actions;
+use leonida_native_online::game_actions;
 
 pub mod mods;
 mod quit;
 pub use quit::{hooks, modules, mousehook, settings};
 
 // (What that source says goes to this engine's log, as the trainer's does.)
-#[path = "../../leonida-native-trainer/src/out.rs"]
+#[path = "../../leonida-native-online/src/out.rs"]
 pub mod out;
 
 include!(concat!(env!("OUT_DIR"), "/modules.rs"));
@@ -48,21 +48,9 @@ pub mod photos {
     }
 }
 
+/// Whether a session is under way: its host then has the say in the weather, and it is left before the game is saved.
 pub mod online {
-    /// Whether a session is under way: its host then has the say in the weather, and it is left before the game is saved.
-    pub fn active() -> bool {
-        leonida_native_online::wants_step()
-    }
-
-    pub fn connecting() -> bool {
-        false
-    }
-
-    pub fn wants_step() -> bool {
-        leonida_native_online::wants_step()
-    }
-
-    pub fn leave() {}
+    pub use leonida_native_online::online::{active, connecting, leave, wants_step};
 }
 
 mod vehicle {

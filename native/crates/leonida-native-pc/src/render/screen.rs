@@ -356,6 +356,7 @@ impl State {
                 white: chain.white,
             };
             self.pass.draw(&self.device, &list, n as u32, *view, canvas, picture_is, shown, &laid, true)?;
+            Sheet::keep(&mut self.sheets, &panes);
             for pane in &panes {
                 let sheet = Sheet::of(&mut self.sheets, &self.device, pane, air.fence.GetCompletedValue());
                 let laid = sheet.and_then(|at| self.pass.lay(&self.device, &list, shown, pane, at, chain.white));
@@ -629,7 +630,8 @@ struct Sheet {
     /// Where it lies for the processor, and how many texels fit.
     at: *mut u32,
     texels: usize,
-    has: Arc<Pane>,
+    /// What it has, by its place in memory: a picture that only moves is sent once.
+    has: Arc<Vec<u32>>,
     /// The present that read it last ([`Air`]); [`u64::MAX`]: the one that is made now.
     until: u64,
 }
@@ -638,6 +640,13 @@ struct Sheet {
 unsafe impl Send for Sheet {}
 
 impl Sheet {
+    /// A present is about to read these: none of their sheets is another panel's before that.
+    fn keep(all: &mut [Sheet], panes: &[Arc<Pane>]) {
+        for sheet in all.iter_mut().filter(|s| panes.iter().any(|pane| Arc::ptr_eq(&s.has, &pane.texels))) {
+            sheet.until = u64::MAX;
+        }
+    }
+
     /// Where the card finds `pane`; the card is through with every present up to `done`. A sheet has a panel for as long as that is shown; then
     /// another gets it.
     fn of(all: &mut Vec<Sheet>, device: &ID3D12Device, pane: &Arc<Pane>, done: u64) -> Result<u64, String> {
@@ -645,7 +654,7 @@ impl Sheet {
         if pane.texels.len() != 1 && pane.texels.len() != pane.size.iter().map(|&n| n as usize).product::<usize>() {
             return Err(format!("{} texels for {:?}", pane.texels.len(), pane.size));
         }
-        let i = match all.iter().position(|s| Arc::ptr_eq(&s.has, pane)) {
+        let i = match all.iter().position(|s| Arc::ptr_eq(&s.has, &pane.texels)) {
             Some(i) => i,
             None => {
                 let texels = pane.texels.len();
@@ -655,13 +664,13 @@ impl Sheet {
                     None => {
                         // (One that is too small is of no use any more.)
                         all.retain(|s| s.until > done);
-                        all.push(Sheet::new(device, texels, pane.clone())?);
+                        all.push(Sheet::new(device, texels, pane.texels.clone())?);
                         all.len() - 1
                     }
                 };
                 // SAFETY: there is room for as many; nobody reads it now.
                 unsafe { std::ptr::copy_nonoverlapping(pane.texels.as_ptr(), all[i].at, texels) };
-                all[i].has = pane.clone();
+                all[i].has = pane.texels.clone();
                 i
             }
         };
@@ -670,7 +679,7 @@ impl Sheet {
         Ok(unsafe { all[i].buffer.GetGPUVirtualAddress() })
     }
 
-    fn new(device: &ID3D12Device, texels: usize, has: Arc<Pane>) -> Result<Sheet, String> {
+    fn new(device: &ID3D12Device, texels: usize, has: Arc<Vec<u32>>) -> Result<Sheet, String> {
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
             Width: 4 * texels.max(1) as u64,
@@ -1230,7 +1239,7 @@ impl Pass {
         let pipeline = self.pipeline(device, format, Draws::Panel)?;
         let ([x, y], [width, height]) = (pane.at, pane.size);
         // (One texel is the colour of all of it.)
-        let constants = [x, y, width, height, white.to_bits(), u32::from(pane.texels.len() == 1)];
+        let constants = [x, y, width, height, white.to_bits(), u32::from(pane.texels.len() == 1), pane.solid.to_bits()];
         let room = RECT { left: x as i32, top: y as i32, right: (x + width) as i32, bottom: (y + height) as i32 };
         // SAFETY: the caller's.
         unsafe {

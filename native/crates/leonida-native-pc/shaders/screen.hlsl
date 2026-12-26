@@ -158,6 +158,8 @@ cbuffer P : register(b0) {
     float nits;
     // The sheet is one texel, the colour of all of the panel.
     uint one;
+    // How solid all of it is, 1: as it was painted.
+    float solid;
 };
 ByteAddressBuffer sheet : register(t0);
 
@@ -165,5 +167,5 @@ float4 pane(float4 at : SV_Position) : SV_Target {
     uint2 p = min(uint2(at.xy) - begins, extent - 1);
     uint c = sheet.Load(one ? 0 : 4 * (p.y * extent.x + p.x));
     float4 t = float4(c >> 16 & 255, c >> 8 & 255, c & 255, c >> 24) / 255.0;
-    return nits > 0.0 ? brought(t, nits) : t;
+    return (nits > 0.0 ? brought(t, nits) : t) * solid;
 }

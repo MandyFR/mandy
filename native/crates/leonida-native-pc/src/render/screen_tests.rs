@@ -89,13 +89,13 @@ fn panels(size: [u32; 2]) -> Vec<Arc<Pane>> {
 
 /// A panel over all of such a picture, of one colour.
 fn shade() -> Pane {
-    Pane { at: [0; 2], size: [16, 8], texels: vec![0x4010_0830] }
+    Pane { at: [0; 2], size: [16, 8], texels: Arc::new(vec![0x4010_0830]), solid: 1.0 }
 }
 
 /// A panel whose texels cover nothing, half, all.
 fn panel(at: [u32; 2], size: [u32; 2], n: u32) -> Pane {
     let texels = (0..size[0] * size[1]).map(|i| [0, 0x8020_4060, 0xff00_0000 | (n & 63) << 18 | i][i as usize % 3]).collect();
-    Pane { at, size, texels }
+    Pane { at, size, texels: Arc::new(texels), solid: 1.0 }
 }
 
 fn plane(object: &usize, colours: u32) -> Plane {

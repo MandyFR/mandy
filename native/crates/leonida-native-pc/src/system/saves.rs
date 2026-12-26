@@ -113,6 +113,31 @@ fn settle(at_most: Duration) -> bool {
     turns.1 >= last
 }
 
+/// Copies all of the player's saves to the folder `to`, which is made if there is one, while none is written: how many files.
+pub fn copy_to(to: &Path) -> Io<usize> {
+    let _turn = turn();
+    copied(&game().saves, to)
+}
+
+fn copied(from: &Path, to: &Path) -> Io<usize> {
+    if !from.is_dir() {
+        return Ok(0);
+    }
+    std::fs::create_dir_all(to)?;
+    let mut files = 0;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let (at, to) = (entry.path(), to.join(entry.file_name()));
+        if entry.file_type()?.is_dir() {
+            files += copied(&at, &to)?;
+        } else {
+            std::fs::copy(&at, &to)?;
+            files += 1;
+        }
+    }
+    Ok(files)
+}
+
 /// Right before the process ends: what was handed in goes to disk, for as long as that may take (says whether all of it did), and nothing is written any more behind it: none that the game still asks for is cut in the middle. (Even then
 /// the version before it would count, as a new one has its place only once it is whole.)
 pub(super) fn shut(at_most: Duration) -> bool {

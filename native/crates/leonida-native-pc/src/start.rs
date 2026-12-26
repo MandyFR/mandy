@@ -185,11 +185,13 @@ fn set_up() -> Result<Option<usize>, String> {
     crashes(&at, base);
     let game = game(&at)?;
     session::begins(&game, &at.data);
-    let host = leonida_native_input::Host { image: image.clone(), frame: render::frames::now, world_drawn: render::frames::world_drawn, held_out: panels::open, first_look: |_, _| leonida_native_input::Look::Games, ask: panels::asked, tell: panels::brief, controls_ready: || false, hold: |_| {} };
+    let host = leonida_native_input::Host { image: image.clone(), frame: render::frames::now, world_drawn: render::frames::world_drawn, held_out: panels::takes_all, first_look: |_, _| leonida_native_input::Look::Games, ask: panels::asked, tell: panels::brief, controls_ready: || false, hold: |_| {} };
     // SAFETY: the program of this build, by the hash of the file it was made from; nothing of it has run, and this is its first thread.
     unsafe {
         // (First of all: it finds its places by the game's code as it is.)
         trainer(&image, leonida_native_menu::has_trainer(&set));
+        // (Kept for the player who hosts or joins a session; nothing of the game's code is changed before that.)
+        panels::session::provide(&image, &is, &sections(&image), &at.data);
         engine::threads::recording_threads(base);
         render::card()?;
         scale::install(base)?;
@@ -245,10 +247,14 @@ fn given(set: &str, style: &str) -> Vec<(&'static str, &'static str)> {
 /// The program of this build, of which nothing has run.
 unsafe fn trainer(image: &leonida_native_loader::LoadedImage, on: bool) {
     leonida_native_menu::trainer::set_trainer(on);
-    let info = image.info();
-    let of = |s: &leonida_native_pe::SectionInfo| leonida_native_trainer::Section { name: s.name.clone(), rva: s.rva, size: s.virtual_size, characteristics: s.characteristics };
     // SAFETY: the caller's promise.
-    unsafe { leonida_native_trainer::install(image.base(), info.size_of_image, &info.sections.iter().map(of).collect::<Vec<_>>()) };
+    unsafe { leonida_native_online::install(image.base(), image.info().size_of_image, &sections(image)) };
+}
+
+/// The parts of the game's program, for who looks for a place in it by the shape of its code.
+fn sections(image: &leonida_native_loader::LoadedImage) -> Vec<leonida_native_online::Section> {
+    let of = |s: &leonida_native_pe::SectionInfo| leonida_native_online::Section { name: s.name.clone(), rva: s.rva, size: s.virtual_size, characteristics: s.characteristics };
+    image.info().sections.iter().map(of).collect()
 }
 
 /// What a crash leaves behind for whoever looks for its cause.

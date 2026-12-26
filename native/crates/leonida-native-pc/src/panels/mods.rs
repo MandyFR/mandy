@@ -100,7 +100,7 @@ fn pane(of: &Arc<overlay::Painted>, picture: [u32; 2]) -> Option<Pane> {
         let by = |c: u8| (u32::from(c) * u32::from(a) + 127) / 255;
         u32::from(a) << 24 | by(r) << 16 | by(g) << 8 | by(b)
     });
-    Some(Pane { at: [x, y], size: [width, height], texels: texels.collect() })
+    Some(Pane::new([x, y], [width, height], texels.collect()))
 }
 
 #[cfg(test)]
@@ -116,7 +116,7 @@ mod tests {
         let corner = pane(&drawn((-2, -1)), [100, 50]).unwrap();
         assert_eq!((corner.at, corner.size, corner.texels.len(), corner.texels[0]), ([0, 0], [2, 2], 4, 0x8003_0080));
         let edge = pane(&drawn((98, 49)), [100, 50]).unwrap();
-        assert_eq!((edge.at, edge.size, edge.texels), ([98, 49], [2, 1], vec![0xFF00_00FF, 0xFF01_00FF]));
+        assert_eq!((edge.at, edge.size, edge.texels.to_vec()), ([98, 49], [2, 1], vec![0xFF00_00FF, 0xFF01_00FF]));
         assert!(pane(&drawn((100, 0)), [100, 50]).is_none() && pane(&drawn((-4, 0)), [100, 50]).is_none());
     }
 }

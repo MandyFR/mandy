@@ -775,6 +775,8 @@ the program has in it and writes beside itself. `LEONIDA_NATIVE_DLSS5_DIRECT=0` 
 the usual engine's own, painted by the same code with the same words (`leonida-native-menu`, over `crates/leonida-menu` and `locales/` of the repository).
 Nothing of a panel is drawn by the card but the panel itself: a thread of ours makes a picture of it in ordinary memory, and the present lays that over the
 frame, texel for texel, from memory the card reads directly. A panel is painted anew when something on it changes, the figures twice a second at most.
+What a session with other players shows (the names over them, who is there, the messages: `panels/session.rs`) moves with every picture: the same texels lie elsewhere, more
+or less solid, and go to the card once (`Sheet`, which knows them by their place in memory).
 While none is open, that is a look at one number a frame, and the thread sleeps.
 
 **What a row of F1 does here** stands in one place, `leonida-native-menu/src/does.rs`: which of this engine's settings it is, with what a value is called
@@ -787,7 +789,7 @@ what this engine begins with (`given`), Mandy's defaults with them, which are ot
 
 The keys come from the window (`panels::message`, before the input side sees them) and are the player's (`menu_key`, `panel_key`, `first_person_key` and
 `trainer_key` of `controls.ini`); pads are read by the thread while the menu is open, and the game hears of neither then. The trainer goes on beside the game: only
-the keys and buttons it reads are kept from that (`leonida-native-input/src/beside.rs`). Its actions are the usual engine's too (`leonida-native-trainer`): they call the
+the keys and buttons it reads are kept from that (`leonida-native-input/src/beside.rs`). Its actions are the usual engine's too (`leonida-native-online`): they call the
 game's own functions from the place where it runs its cheats, and none of those is one this engine has taken the place of.
 
 Pixels are drawn four at a time, and at a panel's edge some of the four lie outside of it. Nobody sees what comes of those, but they read too, and
