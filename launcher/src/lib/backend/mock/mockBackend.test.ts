@@ -152,6 +152,7 @@ describe('mock backend', () => {
         'failed',
         'card-hung',
         'card-compiler',
+        'card-driver',
         'card-refused',
         'none-generated',
         'files-missing',

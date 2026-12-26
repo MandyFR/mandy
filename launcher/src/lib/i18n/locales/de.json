@@ -146,6 +146,7 @@
   "play.notice.fail_fast_linux": "Das Spiel wurde durch einen schweren Fehler beendet (0xC0000409). Häufige Ursachen: Video- oder virtueller Speicher erschöpft, oder die integrierte GPU wird genutzt. Die PC-Einrichtung prüft Swap und vm.max_map_count; Series S braucht weniger Videospeicher.",
   "crash.internal_error": "In Mandy ist ein interner Fehler aufgetreten.",
   "play.notice.nvidia_compiler": "Das Spiel ist im Shader-Compiler des NVIDIA-Treibers abgestürzt, ein bekannter Fehler der Version 621.47. Installieren Sie eine andere Treiberversion. Ohne Frame-Generierung kann er seltener auftreten.",
+  "play.notice.in_driver": "Das Spiel ist im Treiber der Grafikkarte abgestürzt ({module}, 0xC0000005). Eine andere Version des Treibers kann genügen: eine neuere, oder die vorherige, wenn Sie ihn gerade aktualisiert haben. Tritt es weiter auf, senden Sie einen Bericht.",
   "crash.not_responding": "Windows hat das Spiel beendet, weil es nicht mehr reagierte (0xCFFFFFFF). Meist waren Shader noch nicht bereit: „Nur kompilieren“ bereitet sie vor dem Spielen vor.",
   "crash.other": "Das Spiel wurde mit einem Fehler beendet.",
   "crash.prepare.access_violation": "Die Shader-Vorbereitung ist abgestürzt (0xC0000005). Klicken Sie erneut auf SPIELEN: Fertige Shader bleiben erhalten.",

@@ -72,6 +72,8 @@ struct Status {
     raised_clocks: Option<String>,
     /// It crashed in the shader compiler of NVIDIA's driver.
     nvidia_compiler: bool,
+    /// The part of the graphics card's driver it crashed in: `nvgpucomp64.dll`.
+    driver: Option<String>,
     /// PLAY only: DLSS's frame generation was on and made no picture in all this game ([`generated_none`]).
     generated_none: bool,
 }
@@ -1361,7 +1363,9 @@ fn run_end(
             let lost = status.reason == Some(CrashReason::DeviceLost);
             status.removed = report.removed.clone().filter(|_| lost);
             status.raised_clocks = report.raised_clocks.clone().filter(|_| lost);
-            status.nvidia_compiler = report.crash(kind).is_some_and(|crash| crash.in_nvidia_compiler());
+            let crash = report.crash(kind);
+            status.nvidia_compiler = crash.as_ref().is_some_and(Crash::in_nvidia_compiler);
+            status.driver = crash.as_ref().and_then(Crash::in_driver);
             if kind == Kind::Profile && report.exit.code() == Some(2) {
                 "NVIDIA shader profile requires administrator rights".into()
             } else {
@@ -1772,6 +1776,7 @@ impl Runner {
                 removed: None,
                 raised_clocks: None,
                 nvidia_compiler: false,
+                driver: None,
                 generated_none: false,
             },
             taken: Taken::new(kind, base, Instant::now()),
@@ -2245,7 +2250,7 @@ fn diagnose_exit_code(kind: Kind, code: Option<i32>, crash_tail: &str, vendor: O
         0xC000_0005 => {
             if lower.contains("amdxc64.dll") {
                 "Crash (0xC0000005 in AMD shader compiler): Update your AMD Radeon driver, delete the cache folder, and try Series S.".into()
-            } else if lower.contains("nvwgf2umx.dll") || lower.contains("sl.interposer") || lower.contains("mfgunlocker") {
+            } else if lower.contains("nvwgf2umx.dll") || lower.contains("nvgpucomp64.dll") || lower.contains("sl.interposer") || lower.contains("mfgunlocker") {
                 "Crash (0xC0000005 in NVIDIA / Frame Gen driver): Try turning off Built-in MFG-Unlocker or Frame Generation, and update your NVIDIA driver.".into()
             } else if lower.contains("leonida-image-") {
                 #[cfg(target_os = "linux")]
@@ -2594,6 +2599,7 @@ mod tests {
             removed: None,
             raised_clocks: None,
             nvidia_compiler: false,
+            driver: None,
             generated_none: false,
         };
         let fresh = serde_json::to_value(&status).unwrap();
@@ -2907,6 +2913,7 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
                 removed: None,
                 raised_clocks: None,
                 nvidia_compiler: false,
+                driver: None,
                 generated_none: false,
             };
             let failure = Err(anyhow::anyhow!("Starting leonida.exe"));
@@ -2939,6 +2946,7 @@ foo=1;LEONIDA_A=3;LEONIDA_C;LEONIDA_D=\"x\"y;leonida_e=1");
             removed: None,
             raised_clocks: None,
             nvidia_compiler: false,
+            driver: None,
             generated_none: false,
         }
     }
@@ -4876,6 +4884,7 @@ mod run_end_and_precompile_lines {
             removed: None,
             raised_clocks: None,
             nvidia_compiler: false,
+            driver: None,
             generated_none: false,
         }
     }

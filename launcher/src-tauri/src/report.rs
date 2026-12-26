@@ -137,6 +137,12 @@ impl Crash {
         })
     }
 
+    /// The part of the graphics card's driver the game's code was in when it crashed (`nvgpucomp64.dll`).
+    pub fn in_driver(&self) -> Option<String> {
+        let (_, at) = self.end.fault.as_deref().and_then(fault)?;
+        place(at).map(|(module, _)| module).filter(|module| device_removed::is_driver(module))
+    }
+
     /// What tells this bug from another, and its title. What the run said is cleaned before a name is made of it: a
     /// name whose digits are gone would no longer be known.
     fn named(&self, private: &Private) -> (String, String) {
@@ -433,6 +439,21 @@ mod tests {
 
     fn named(bug: &str, title: &str) -> (String, String) {
         (bug.to_owned(), title.to_owned())
+    }
+
+    #[test]
+    fn a_crash_in_the_cards_driver_names_the_part_it_was_in() {
+        let part = |fault: &str| {
+            let end = Ending { code: Some(0xC000_0005_u32 as i32), fault: Some(fault.into()), ..Ending::default() };
+            Crash::of(Kind::Play, end).unwrap().in_driver()
+        };
+        assert_eq!(part("unhandled exception 0xc0000005 at nvgpucomp64.dll+0x1A2b (read 0x0)").as_deref(), Some("nvgpucomp64.dll"));
+        for driver in ["NVWGF2UMX.DLL", "amdxc64.dll", "amdxx64.dll", "igd12umd64.dll", "igc64.dll"] {
+            assert_eq!(part(&format!("unhandled exception 0xc0000005 at {driver}+0x10")), Some(driver.to_ascii_lowercase()));
+        }
+        for other in ["ntdll.dll+0x10", "sl.interposer.dll+0x10", "nvngx_dlss.dll+0x10", "leonida-image-abc.dll+0x10", "0x1055ed49 (execute)"] {
+            assert_eq!(part(&format!("unhandled exception 0xc0000005 at {other}")), None, "{other}");
+        }
     }
 
     #[test]

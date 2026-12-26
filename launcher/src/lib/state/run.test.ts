@@ -94,6 +94,9 @@ describe('reduceRun: starting a run', () => {
       'removed',
     )
     expect(reduceRun(STARTING, status({ ...failed, nvidiaCompiler: true }))).toMatchObject({ nvidiaCompiler: true })
+    const driver = 'nvgpucomp64.dll'
+    expect(reduceRun(STARTING, status({ ...failed, driver }))).toMatchObject({ driver })
+    expect(reduceRun(STARTING, status({ ...failed, driver: null }))).not.toHaveProperty('driver')
   })
 
   test('a failure the backend reports at the end of a run is not a refused start', () => {

@@ -43,6 +43,7 @@ export const SCENARIO_NAMES = [
   'failed',
   'card-hung',
   'card-compiler',
+  'card-driver',
   'card-refused',
   'none-generated',
   'files-missing',
@@ -673,6 +674,7 @@ export const scenarios: Record<ScenarioName, Scenario> = {
   'none-generated': scenario(endedWith({ failed: false, reason: null, message: 'Play finished', generatedNone: true })),
   'card-hung': scenario({ ...endedWith({ removed: 'DXGI_ERROR_DEVICE_HUNG (0x887A0006)' }), hardware: arc12 }),
   'card-compiler': scenario(endedWith({ reason: 'access_violation', nvidiaCompiler: true })),
+  'card-driver': scenario(endedWith({ reason: 'access_violation', driver: 'nvgpucomp64.dll' })),
   'card-refused': scenario(refusedCard),
   'files-missing': scenario({
     startCheck: { ...clearStart, missing: ['audio.rpf', 'data/ttdb/ui/ttdb_ui.ttpf', 'levels.rpf'], missingCount: 4 },
