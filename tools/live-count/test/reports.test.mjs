@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 
 import worker from '../src/index.js'
-import { ANSWER, Reports, entry, headline, kindOf, opening, readReport, stateOf, topic, withoutNames } from '../src/reports.js'
+import { ANSWER, Reports, entry, headline, opening, readReport, stateOf, topic, withoutNames } from '../src/reports.js'
 
 const CHANNEL = '100000000000000009'
 const ENV = { DISCORD_BOT_TOKEN: 'secret-token', CHANNEL_REPORTS: CHANNEL }
@@ -438,7 +438,7 @@ test('a bug that is settled is told so in its thread, then marked; the answer is
 
 const PLAYERS = '1'.repeat(19)
 /** A desk with the players' forum too, as Discord keeps it: `forum` has its posts, `team` the messages of the team's threads. */
-function openDesk({ tags = ['Looking into it', 'Fixed', 'Answered', 'Need your answer', 'Crash', 'Visual bug', 'AMD'].map(name => ({ id: name, name })) } = {}) {
+function openDesk({ tags = ['Looking into it', 'Fixed', 'Answered', 'Crash'].map(name => ({ id: name, name })) } = {}) {
   const box = desk()
   box.reports.env = { ...ENV, CHANNEL_ANSWERS: PLAYERS }
   const forum = new Map()
@@ -493,27 +493,27 @@ test('a report is a post of the forum: its title, the words, the PC, the log, th
   const { box, forum, posts } = openDesk()
   assert.equal((await box.take({ ...REPORT, v: '2.2.1', bug: 'manual', title: 'x', said: 'the road is blurred', reply: 'someone', pc: PC })).number, 1)
   const [post] = posts()
-  assert.deepEqual([post.name, post.tags], ['#1 the road is blurred', ['Looking into it', 'Visual bug', 'AMD']])
+  assert.deepEqual([post.name, post.tags], ['#1 the road is blurred', ['Looking into it']])
   assert.equal(post.posts[0].content, `the road is blurred\n-# Mandy 2.2.1 · sent by someone\n\`\`\`\n${PC}\n\`\`\``)
   assert.equal(post.posts[0].log, REPORT.log)
   assert.deepEqual(await box.reports.done('manual-1', 'Fixed in 2.2.2.'), { status: 200 })
-  assert.deepEqual([post.name, post.tags, post.posts[1].content], ['✅ #1 the road is blurred', ['Fixed', 'Visual bug', 'AMD'], `${ANSWER}\nFixed in 2.2.2.`])
+  assert.deepEqual([post.name, post.tags, post.posts[1].content], ['✅ #1 the road is blurred', ['Fixed'], `${ANSWER}\nFixed in 2.2.2.`])
   // Answered twice: one mark.
   await box.reports.done('manual-1', 'More.')
   assert.equal(post.name, '✅ #1 the road is blurred')
-  await box.reports.done('manual-1', 'Which card do you have?')
-  assert.deepEqual([post.name, post.tags[0]], ['❓ #1 the road is blurred', 'Need your answer'])
-  // A crash: the next one goes into the same post, which waits again.
-  await box.take()
-  await box.reports.done(REPORT.bug, 'Turn the overclock off.')
-  await box.take({ ...REPORT, said: 'again' })
-  const crash = posts()[1]
-  assert.deepEqual([posts().length, crash.posts.length, crash.tags], [2, 3, ['Looking into it', 'Crash']])
-  assert.ok(crash.name === 'The game stopped by itself' && crash.posts[2].content.startsWith('**#2**'))
-  // Deleted by hand: a new one.
-  forum.delete([...forum.keys()][1])
-  await box.take()
-  assert.equal(posts().length, 2)
+  // Crashes of one name are posts of their own, each with a number no other report has.
+  assert.equal((await box.take()).number, 2)
+  assert.equal((await box.take({ ...REPORT, said: 'driving at night' })).number, 3)
+  const [, one, two] = posts()
+  assert.deepEqual([one.name, two.name, two.tags], ['#2 The game stopped by itself', '#3 driving at night', ['Looking into it', 'Crash']])
+  // Answered one by one, or all that wait at once.
+  assert.deepEqual(await box.reports.done(`${REPORT.bug}#3`, 'Turn the overclock off.'), { status: 200 })
+  assert.deepEqual([one.posts.length, two.posts.length, two.name, two.tags], [1, 2, '✅ #3 driving at night', ['Answered', 'Crash']])
+  assert.deepEqual(await box.reports.done(REPORT.bug, 'Fixed in 2.2.2.'), { status: 200 })
+  assert.deepEqual([one.posts.length, two.posts.length, one.tags], [2, 2, ['Fixed', 'Crash']])
+  // One deleted by hand is not in the way of the others.
+  forum.delete([...forum.keys()][0])
+  assert.deepEqual(await box.reports.done('manual-1', 'Still here?'), { status: 200 })
 })
 
 test('a forum that takes nothing, or has no tags, is no failure of the report', async () => {
@@ -542,21 +542,29 @@ test('a bug of before is put in the forum once, with its reports, logs and answe
   assert.deepEqual(posts(), now.posts())
   assert.deepEqual(await box.reports.copy('manual-1'), { status: 200 })
   assert.equal(posts().length, 1)
+  // A crash of several players: a post for each.
+  box.reports.env = ENV
+  await box.take({ ...REPORT, said: 'one' })
+  await box.reports.done(REPORT.bug, 'Fixed.')
+  await box.take({ ...REPORT, said: 'two' })
+  box.reports.env = { ...ENV, CHANNEL_ANSWERS: PLAYERS }
+  assert.deepEqual(await box.reports.copy(REPORT.bug), { status: 200 })
+  assert.deepEqual(posts().slice(1).map(post => [post.name, post.posts.length]), [['✅ one', 2], ['two', 1]])
 })
 
 test('the title of a post is in words a player knows', () => {
   for (const [key, title, said, name] of [
     ['manual-9', 'x', 'shadows are dark\nin C:\\Users\\Jane\\x', '#9 shadows are dark in C:\\Users\\<user>\\x'],
     ['manual-9', 'x', '', '#9 Report'],
-    ['gpu:887a0005:887a0006', 'Graphics device lost: DXGI_ERROR_DEVICE_HUNG (0x887A0006)', 'driving', 'The graphics card stopped responding'],
-    ['crash:game+2279daa', 'Crash 0x80000003 in game+0x2279daa', '', 'The game crashed (game+0x2279daa)'],
-    ['prepare-exit:3', 'Preparing shaders: Ended with exit code 3', '', 'The game stopped by itself while preparing the shaders'],
-    ['panic:host.rs', 'Panic in host.rs: no heap', '', 'Mandy stopped on an error'],
+    ['gpu:887a0005:887a0006#16', 'Graphics device lost: DXGI_ERROR_DEVICE_HUNG (0x887A0006)', 'driving', '#16 driving'],
+    ['gpu:887a0005:887a0006#16', 'Graphics device lost: DXGI_ERROR_DEVICE_HUNG (0x887A0006)', '', '#16 The graphics card stopped responding'],
+    ['crash:game+2279daa#17', 'Crash 0x80000003 in game+0x2279daa', '', '#17 The game crashed'],
+    ['crash:game+2279daa#old-1', 'Crash 0x80000003 in game+0x2279daa', '', 'The game crashed'],
+    ['prepare-exit:3#18', 'Preparing shaders: Ended with exit code 3', '', '#18 The game stopped by itself while preparing the shaders'],
+    ['panic:host.rs#19', 'Panic in host.rs: no heap', '', '#19 Mandy stopped on an error'],
   ])
     assert.equal(topic(key, title, said), name)
-  assert.deepEqual(['Found and fixed.', 'From 2.2.2 on, it works.', 'Your card is full.', 'Fixed? Can you try?'].map(stateOf), ['Fixed', 'Fixed', 'Answered', 'Need your answer'])
-  assert.deepEqual(kindOf('manual-1', { said: 'my fps are low', pc: 'System: Linux 6.1\nGPU: Intel(R) Arc(TM) B580' }), ['Performance', 'Intel', 'Linux'])
-  assert.deepEqual(kindOf('manual-1', { said: 'hello', pc: '' }), [])
+  assert.deepEqual(['Found and fixed.', 'From 2.2.2 on, it works.', 'Your card is full.'].map(stateOf), ['Fixed', 'Fixed', 'Answered'])
   const said = opening('manual-1', 'x', { version: '2.2.1', said: '**hey** @everyone https://bad.example/x', pc: '', reply: '' })
   assert.equal(said, '\\*\\*hey\\*\\* \\@everyone `https://bad.example/x`\n-# Mandy 2.2.1')
   // The longest there can be, as readReport lets them through.
