@@ -1899,12 +1899,22 @@ impl Runner {
                 .taken
                 .read_identity(&config, stats::Identity::of);
             output.taken.watch_memory(&config);
-            let result = runner.run(first, &config, &root, &base_dir, diagnostic, &mut output);
+            let began = stats::now();
+            let mut result = runner.run(first, &config, &root, &base_dir, diagnostic, &mut output);
             if output.status.native {
                 // leonida.exe hands on a few lines of it alone: the Console and a report have the rest from here.
                 const LINES: usize = 400;
                 let end = native_engine::log_end(&config, LINES);
                 output.lines(&end.into_iter().map(|text| Line { source: "native", text }).collect::<Vec<_>>());
+                if let Ok(report) = &mut result {
+                    report.mods.extend(native_engine::last_mods(&config).into_iter().take(5).map(|name| name.chars().take(40).collect::<String>()));
+                    // (Where Windows' own code, or a driver, was called from: the game's place is in the calls.)
+                    if report.native.is_some()
+                        && let Some(crash) = native_engine::last_crash(&config, began)
+                    {
+                        (report.fault, report.frames) = (crash.fault, crash.frames);
+                    }
+                }
             }
             let mut active = runner.active.lock().unwrap();
             output.status.active = false;
@@ -2064,7 +2074,6 @@ impl Runner {
         let mut causes: Option<Vec<String>> = None;
         let mut mods: Vec<String> = Vec::new();
         let mut native: Option<Option<i32>> = None;
-        let began = stats::now();
         let mut exit = None;
         let mut disconnected = false;
         let mut exited_at = None;
@@ -2203,19 +2212,6 @@ impl Runner {
             fault.push(said);
         }
         drop(ended);
-        if output.status.native {
-            for name in native_engine::last_mods(config).into_iter().take(5) {
-                if !mods.contains(&name) {
-                    mods.push(name.chars().take(40).collect());
-                }
-            }
-            // (Where Windows' own code, or a driver, was called from: the game's place is in the calls.)
-            if native.is_some()
-                && let Some(crash) = native_engine::last_crash(config, began)
-            {
-                (fault, frames) = (crash.fault, crash.frames);
-            }
-        }
         Ok(RunReport {
             exit: exit.unwrap(),
             unknown_prepare,
