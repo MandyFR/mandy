@@ -4,7 +4,7 @@ pkgver=${MANDY_VERSION:?}
 pkgrel=1
 pkgdesc="Launcher and runtime of Mandy, a compatibility layer for your own copy of the game (holds no game files)"
 arch=(x86_64)
-license=(GPL-3.0-only)
+license=(GPL-3.0-or-later)
 depends=(webkit2gtk-4.1 gtk3 libsoup3 dbus gcc-libs python tar xdg-utils hicolor-icon-theme)
 optdepends=(
   'umu-launcher: used instead of the one the launcher downloads'

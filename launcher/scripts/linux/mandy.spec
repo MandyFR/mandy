@@ -8,7 +8,7 @@ Name:           mandy
 Version:        %{mandy_version}
 Release:        1
 Summary:        Launcher and runtime of Mandy
-License:        GPL-3.0-only
+License:        GPL-3.0-or-later
 ExclusiveArch:  x86_64
 Requires:       python3 tar xdg-utils hicolor-icon-theme
 Recommends:     gstreamer1-plugins-good vulkan-tools gamemode umu-launcher polkit
