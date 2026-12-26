@@ -120,10 +120,11 @@ fn making(made: &Made, runs: &Runs) -> Making {
         Some(name) => Up::Other(name),
         None => Up::Own,
     };
-    let running = match (runs.each, runs.by_dlss) {
+    let running = match (runs.each, runs.by) {
         (0, _) => FgRun::Off,
-        (each, true) => FgRun::Dlss(each + 1, dlss(&GENERATED, "nvngx_dlssg.dll")),
-        (_, false) => FgRun::Fsr(Tech { family: "FSR", version: None }),
+        (each, "DLSS") => FgRun::Dlss(each + 1, dlss(&GENERATED, "nvngx_dlssg.dll")),
+        (_, "FSR") => FgRun::Fsr(Tech { family: "FSR", version: None }),
+        (each, name) => FgRun::Other(name, each + 1),
     };
     let off = match (runs.each, runs.asked) {
         (0, 1..) if made.upscaler.is_none() => Some(FgOff::NeedsUpscaler),
@@ -258,7 +259,7 @@ mod tests {
     use super::*;
 
     fn runs() -> Runs {
-        Runs { newer_model: false, part: 2.0 / 3.0, each: 0, asked: 0, by_dlss: true }
+        Runs { newer_model: false, part: 2.0 / 3.0, each: 0, asked: 0, by: "DLSS" }
     }
 
     #[test]
@@ -297,6 +298,9 @@ mod tests {
         // (The library is not loaded here: the family alone.)
         assert_eq!(of(&made, &runs()), (vec!["DLSS".to_owned()], Some("menu.choice.quality"), None));
         assert_eq!(of(&made, &Runs { newer_model: true, each: 1, asked: 1, ..runs() }).0, ["DLSS 4.5", "FG 2x"]);
+        // Each generator has its own name.
+        let by = |by| making(&made, &Runs { each: 2, asked: 2, by, ..runs() }).fg.running.name();
+        assert_eq!(["DLSS", "FSR", "MVFG", "DittoSR", "XeFG"].map(|name| by(name).unwrap()), ["DLSS FG 3x", "FSR FG", "MVFG FG 3x", "DittoSR FG 3x", "XeFG FG 3x"]);
         made.reconstruction = State::Not("no rays".into());
         assert_eq!(of(&made, &runs()).2, Some(false));
         (made.upscaler, made.reconstruction) = (None, State::Off);

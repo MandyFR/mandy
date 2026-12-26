@@ -63,10 +63,10 @@ pub(crate) struct Runs {
     pub(crate) newer_model: bool,
     /// How much of the picture's width and height is drawn.
     pub(crate) part: f32,
-    /// How many pictures are generated to each frame, how many the player asked for, and whether DLSS makes them (else AMD's).
+    /// How many pictures are generated to each frame, how many the player asked for, and who makes them, by its name.
     pub(crate) each: u32,
     pub(crate) asked: u32,
-    pub(crate) by_dlss: bool,
+    pub(crate) by: &'static str,
 }
 
 pub(crate) fn runs() -> Runs {
@@ -76,7 +76,7 @@ pub(crate) fn runs() -> Runs {
         part: upscaler::drawn_part(),
         each: super::generate::to_a_frame(),
         asked,
-        by_dlss: who == super::generate::Generator::Dlss,
+        by: who.name(),
     }
 }
 
@@ -91,13 +91,16 @@ pub(super) fn runs_as() -> String {
         }
         None => "the game's own upscaler".into(),
     };
+    let generated = match super::generate::to_a_frame() {
+        0 => "none generated".to_owned(),
+        n => format!("{n} generated a frame by {}", super::generate::stands().1),
+    };
     let textures = crate::system::streamed_aim().map_or(String::new(), |[used, aim]| format!(", streamed {} of {} MiB aimed for", used >> 20, aim >> 20));
     format!(
-        "runs as: {}, {width}x{height} by {drawn}, rays {}, ray reconstruction {:?}, {} generated a frame, reflex {}, hdr {}{textures}, {} recording threads",
+        "runs as: {}, {width}x{height} by {drawn}, rays {}, ray reconstruction {:?}, {generated}, reflex {}, hdr {}{textures}, {} recording threads",
         crate::system::model(),
         if made.rays { "on" } else { "OFF" },
         made.reconstruction,
-        super::generate::to_a_frame(),
         made.reflex,
         if made.hdr { "on" } else { "off" },
         crate::engine::threads::recording(),
