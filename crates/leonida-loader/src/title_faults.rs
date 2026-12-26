@@ -44,6 +44,7 @@ struct Bytes([f32; 16]);
 
 /// Bounds, least and most, that hold nothing.
 static NO_ROOM: Bytes = Bytes([1., 1., 1., 0., -1., -1., -1., 0., 0., 0., 0., 0., 0., 0., 0., 0.]);
+static ZEROS: Bytes = Bytes([0.; 16]);
 
 /// How the title goes on.
 enum Answer {
@@ -70,7 +71,18 @@ const fn reads(register: Register, field: u64) -> Fault {
     Fault::Reads { register, holds: 0, field }
 }
 
-static PLACES: [Place; 6] = [
+const fn legs(at: usize, code: &'static [(usize, Code)]) -> Place {
+    Place {
+        name: "legs",
+        at,
+        fault: reads(rax, 0x28),
+        answer: Answer::Instead(&ZEROS),
+        code,
+        what: "a character's shape was gone as its legs were set on the ground: height 0",
+    }
+}
+
+static PLACES: [Place; 12] = [
     // The kind of a streamed object: three tables are asked for its number, and only the first two answers are tested.
     // Met at the end of the loading, on some PCs at every start. The caller asks a table with the kind; 255 is the one
     // number that table answers "none" for, and the caller then leaves by its own way out.
@@ -142,6 +154,15 @@ static PLACES: [Place; 6] = [
         code: &[(0x50e_7321, Code::new(41, 0x37a1_9d8a_6abf_e30f)), (0x50e_7610, Code::new(5, 0x8670_1411_c015_e3fc))],
         what: "a place in the pool of rooms had none: passed over",
     },
+    // The legs of a character on uneven ground: how high its shape stands is read from the shape, which another thread
+    // takes away while a character is put together anew. Six functions read it; without a shape it is 0. None of them
+    // uses the register again.
+    legs(0x202_1665, &[(0x202_1659, Code::new(17, 0xdfd3_8f8f_ed0c_8300))]),
+    legs(0x340_a489, &[(0x340_a482, Code::new(12, 0x0de4_2586_d2b4_f8bc))]),
+    legs(0xd_6458, &[(0xd_644c, Code::new(17, 0xd406_106a_73bd_30d8))]),
+    legs(0xd_1823, &[(0xd_181c, Code::new(12, 0x0dff_a586_d2cc_99f4))]),
+    legs(0xc_aa81, &[(0xc_aa76, Code::new(17, 0xcc0f_fa49_b339_4a33))]),
+    legs(0x202_6fde, &[(0x202_6fd2, Code::new(17, 0xcb97_13ca_beac_2226))]),
 ];
 
 /// Where the known image is, 0 without it or with the guard off.
@@ -377,6 +398,18 @@ mod tests {
         // SAFETY: the bytes the register now holds the address of.
         let bounds = unsafe { *(bounds as *const [[f32; 4]; 2]) };
         assert!((0..3).all(|axis| bounds[0][axis] > bounds[1][axis]));
+    }
+
+    #[test]
+    fn a_shape_that_is_gone_stands_at_height_0() {
+        let legs: Vec<_> = PLACES.iter().filter(|place| place.name == "legs").collect();
+        assert_eq!(legs.len(), 6);
+        for place in legs {
+            let (at, shape) = goes_on(place.at);
+            assert_eq!(at, place.at, "the same read again");
+            // SAFETY: the bytes the register now holds the address of.
+            assert_eq!(unsafe { *((shape + 0x28) as *const f32) }, 0.0);
+        }
     }
 
     /// Every place: its own fault is answered, and no other.
