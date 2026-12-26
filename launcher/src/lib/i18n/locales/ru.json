@@ -429,6 +429,7 @@
   "play.summary.auto": "Авто",
   "play.under.cancel": "Отмена",
   "play.under.change": "Изменить",
+  "play.under.compile_note": "Эту работу выполняет процессор: видеокарта при этом простаивает, это нормально. Если остановить, всё готовое сохранится.",
   "play.under.next_start": "Настройки следующего запуска",
   "play.under.opening": "Открывается окно игры",
   "play.under.pipelines_progress": "Скомпилировано пайплайнов: {done} / {total}",

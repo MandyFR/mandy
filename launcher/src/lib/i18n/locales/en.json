@@ -421,6 +421,7 @@
   "play.summary.auto": "Auto",
   "play.under.cancel": "Cancel",
   "play.under.change": "Change",
+  "play.under.compile_note": "The processor does this work: an idle graphics card is normal. If you stop, what is done is kept.",
   "play.under.next_start": "Settings for next start",
   "play.under.opening": "Opening the game window",
   "play.under.pipelines_progress": "{done} / {total} pipelines compiled",

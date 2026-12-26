@@ -421,6 +421,7 @@
   "play.summary.auto": "Auto",
   "play.under.cancel": "Abbrechen",
   "play.under.change": "Ändern",
+  "play.under.compile_note": "Der Prozessor macht diese Arbeit: Eine untätige Grafikkarte ist normal. Beim Abbrechen bleibt das Fertige erhalten.",
   "play.under.next_start": "Einstellungen für den nächsten Start",
   "play.under.opening": "Spielfenster wird geöffnet",
   "play.under.pipelines_progress": "{done} / {total} Pipelines kompiliert",

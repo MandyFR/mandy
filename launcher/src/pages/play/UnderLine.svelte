@@ -81,6 +81,10 @@
     <Lnk onclick={onchange}>{t('play.under.next_start')}</Lnk>
   {/if}
 </div>
+{#if compiling}
+  <!-- Players took the idle graphics card for a fault, and did not dare to stop a long compile. -->
+  <p class="note" data-testid="compile-note">{t('play.under.compile_note')}</p>
+{/if}
 
 <style>
   .under {
@@ -90,6 +94,12 @@
     display: flex;
     justify-content: space-between;
     gap: 10px;
+  }
+  .note {
+    margin: 0;
+    font-size: var(--fs-control);
+    line-height: 1.4;
+    color: var(--mute);
   }
   b {
     color: var(--fg);
