@@ -95,7 +95,7 @@ const fn legs(at: usize, code: &'static [(usize, Code)]) -> Place {
 const PAIR: &[(usize, Code)] =
     &[(0x51c_350a, Code::new(38, 0xa2fe_3893_e16e_58ca)), (0x51c_3534, Code::new(17, 0x0c72_a106_9512_953b))];
 
-static PLACES: [Place; 14] = [
+static PLACES: [Place; 16] = [
     // The kind of a streamed object: three tables are asked for its number, and only the first two answers are tested.
     // Met at the end of the loading, on some PCs at every start. The caller asks a table with the kind; 255 is the one
     // number that table answers "none" for, and the caller then leaves by its own way out.
@@ -193,6 +193,30 @@ static PLACES: [Place; 14] = [
         answer: Answer::ByAnswer(0x51c_3534, 0x51c_3539),
         code: PAIR,
         what: "one of two fast bodies was gone before their meeting was worked out: no meeting",
+    },
+    // What was fixed to an object that broke in two goes over to its other half; one of the halves is gone already.
+    // The title goes on to the next thing that was fixed to it.
+    Place {
+        name: "halves",
+        at: 0x131_a8c5,
+        fault: reads(rcx, 0),
+        answer: Answer::At(0x131_ab2a, None),
+        code: &[
+            (0x131_a8c2, Code::new(12, 0xaa62_1d85_6bdd_61df)),
+            (0x131_ab2a, Code::new(15, 0x5453_661f_fa67_a653)),
+        ],
+        what: "an object that broke was gone before what was fixed to it went over to its other half: left out",
+    },
+    Place {
+        name: "halves",
+        at: 0x131_a90e,
+        fault: reads(rcx, 0),
+        answer: Answer::At(0x131_ab2a, None),
+        code: &[
+            (0x131_a906, Code::new(11, 0xafdc_fee3_d693_4374)),
+            (0x131_ab2a, Code::new(15, 0x5453_661f_fa67_a653)),
+        ],
+        what: "the other half of an object that broke was gone before what was fixed to it went over: left out",
     },
 ];
 
@@ -454,6 +478,13 @@ mod tests {
                 assert!(answer(place(at), BASE_AT, &fault, &mut ctx, there));
                 assert_eq!(ctx.Rip, (BASE_AT + on) as u64);
             }
+        }
+    }
+
+    #[test]
+    fn a_half_that_is_gone_gets_nothing() {
+        for at in [0x131_a8c5, 0x131_a90e] {
+            assert_eq!(goes_on(at).0, 0x131_ab2a);
         }
     }
 
