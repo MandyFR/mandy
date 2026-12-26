@@ -18,6 +18,7 @@
 //! boundary before it makes the renderer's resources again
 //! (`leonida_game::settings::When::Reset`).
 
+mod by_room;
 mod by_words;
 mod cards;
 mod choices;
@@ -74,8 +75,9 @@ struct Opt {
     /// and the number.
     env: Option<(String, f64)>,
     /// The output size's automatic value, what `default` gives it
-    /// ([`auto_output`]); `None` for the other options and where the
-    /// monitor is not known.
+    /// ([`auto_output`]), and that of the texture upgrades a frame while it
+    /// goes by the card's memory ([`by_room`]); `None` for the other options
+    /// and where the monitor is not known.
     auto: Option<f64>,
     /// What this run's picture preset gives the option while it is at
     /// `default` ([`PS5_PRO`], [`take_preset`]).
@@ -1959,6 +1961,7 @@ pub unsafe fn asking(manager: usize) {
     }
     // SAFETY: the caller's.
     unsafe { highlights::keep_up(manager) };
+    by_room::keep_up();
     if !QUEUED.load(Ordering::Acquire) {
         return;
     }
@@ -1992,7 +1995,7 @@ pub unsafe fn asking(manager: usize) {
         };
         o.running = pick;
         if o.def.target.in_block()
-            && let asked = pick.map(|i| o.def.choices[i].value).or(o.preset)
+            && let asked = pick.map(|i| o.def.choices[i].value).or(o.preset).or(o.auto)
             && let Some(v) = clamp_ultra_setting(o.def.key, asked, o.title, Free::now()).or(o.title)
             && let Some(v) = if o.def.key == "taa" { jitter_kept(Some(v), o.title, jitter_needed()) } else { Some(v) }
         {
