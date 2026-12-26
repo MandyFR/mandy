@@ -232,6 +232,7 @@ pub fn run(
     crate::list_search::install(&hash, image.base());
     crate::late_mark::install(&hash, image.base());
     crate::texture_room::install(&hash, image.base());
+    crate::reset_pass::install(&hash, image.base());
     crate::broken_halves::install(&hash, image.base());
     crate::script_end::install(&hash, image.base());
     crate::record_sets::install(&hash, image.base());

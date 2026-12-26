@@ -1880,6 +1880,32 @@ pub struct TexturePool {
     pub table_made: usize,
 }
 
+/// A callback of the title's frame reset that makes a pass's states again from the pass's render target and its effect, and
+/// reads through both without a look (`apps/leonida` `reset_pass.rs`).
+#[derive(Debug, Clone, Copy)]
+pub struct ResetPass {
+    /// Takes nothing; nobody uses what it returns.
+    pub pass: Function,
+    /// The pointers to the target and to the effect.
+    pub target: Loaded,
+    pub effect: Loaded,
+}
+
+/// A global of the title that holds a pointer, and an instruction that loads it: a `mov` of seven bytes, the distance to the
+/// global from its fourth on. It is compared before the global is read.
+#[derive(Debug, Clone, Copy)]
+pub struct Loaded {
+    pub at: usize,
+    pub by: usize,
+}
+
+impl Loaded {
+    /// Where the distance is in the image, and what it is.
+    pub const fn distance(&self) -> (usize, [u8; 4]) {
+        (self.by + 3, (self.at.wrapping_sub(self.by + 7) as u32).to_le_bytes())
+    }
+}
+
 /// Two questions of the title as what was fixed to an object that broke goes over to its other half (`apps/leonida`
 /// `broken_halves.rs`).
 #[derive(Debug, Clone, Copy)]
@@ -2174,6 +2200,7 @@ pub struct Hooks {
     pub list_search: Option<ListSearch>,
     pub late_mark: Option<LateMark>,
     pub texture_pool: Option<TexturePool>,
+    pub reset_pass: Option<ResetPass>,
     pub broken_halves: Option<BrokenHalves>,
     pub script_end: Option<ScriptEnd>,
     pub record_sets: Option<RecordSets>,
@@ -2736,6 +2763,12 @@ const HOOKS: &[Hooks] = &[Hooks {
         most: 60_000,
         table_more: 4_096,
         table_made: 0x1D4_B850,
+    }),
+    reset_pass: Some(ResetPass {
+        // push r14, rsi, rdi, rbp.
+        pass: Function { rva: 0x577_D3C0, entry: Code::new(5, 0x46f5_a0ae_9142_b9a8), rip_relative: &[] },
+        target: Loaded { at: 0x7B9_7610, by: 0x577_D590 },
+        effect: Loaded { at: 0x861_5FE8, by: 0x577_D44D },
     }),
     broken_halves: Some(BrokenHalves {
         bone: CallSite { rva: 0x131_A8FA, target: 0x4DA_1090 },
@@ -3851,7 +3884,7 @@ mod tests {
         for &(rva, code) in &all {
             assert!(there(rva, code.length()).is_some_and(|found| code.is(found)), "title+{rva:#x}");
         }
-        assert_eq!(all.len(), 292);
+        assert_eq!(all.len(), 293);
         let menu = h.pause_menu.unwrap();
         for at in [menu.row, menu.texts[0], menu.texts[1], menu.picture, menu.focusable, menu.confirm] {
             let first = u64::from_le_bytes(there(at, 8).unwrap().try_into().unwrap());

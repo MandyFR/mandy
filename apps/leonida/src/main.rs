@@ -64,6 +64,7 @@ mod shader;
 mod slot_pools;
 mod stream_speed;
 mod subrender;
+mod reset_pass;
 mod texture_room;
 mod translate;
 #[cfg(windows)]
