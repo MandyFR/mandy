@@ -17,7 +17,7 @@ use crate::render::pictures;
 static UNDER_WAY: AtomicBool = AtomicBool::new(false);
 const WAITS: Duration = Duration::from_secs(10);
 
-fn folder() -> Option<PathBuf> {
+pub(crate) fn folder() -> Option<PathBuf> {
     let of = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
     let home = of("LEONIDA_NATIVE_HOME").or_else(|| Some(of("LOCALAPPDATA")?.join("leonida")));
     let set = std::env::var("LEONIDA_NATIVE_SCREENSHOT_DIR").ok().filter(|set| !set.trim().is_empty());
@@ -56,11 +56,11 @@ pub(crate) fn is_key(vk: usize) -> bool {
 
 /// Takes one of what is shown now, and says so when it is there. Nobody waits for it.
 pub(crate) fn take() {
-    begin();
+    begin(folder(), pictures::want_next);
 }
 
 /// The same; the path it will have, or none if there is one under way or it cannot be.
-fn begin() -> Option<PathBuf> {
+fn begin(folder: Option<PathBuf>, want: fn(&Path) -> u64) -> Option<PathBuf> {
     if UNDER_WAY.swap(true, Relaxed) {
         return None;
     }
@@ -69,9 +69,9 @@ fn begin() -> Option<PathBuf> {
         panels::notice("Screenshot", format!("not taken: {why}"));
         UNDER_WAY.store(false, Relaxed);
     };
-    let path = place().map_err(failed).ok()?;
+    let path = place(folder).map_err(failed).ok()?;
     // (Now, not when the thread has begun: frames go by meanwhile.)
-    pictures::want_next(&path);
+    want(&path);
     let work = {
         let path = path.clone();
         move || match taken(&path) {
@@ -102,9 +102,13 @@ impl Shot {
     }
 }
 
-/// The game takes a photo: the picture goes where the key's go. (`XAppCaptureTakeScreenshot`, as an earlier port's `modules/display.rs` answers it.)
+/// The game takes a photo: the picture goes where the usual engine's go, the `Mandy` folder of the player's own Pictures or `LEONIDA_PHOTO_DIR`.
+/// `LEONIDA_PHOTOS=0`: there is none, as the game then says. (`XAppCaptureTakeScreenshot`, as an earlier port's `modules/display.rs` answers it.)
 pub(crate) extern "system" fn of_the_game(_user: usize, shot: *mut Shot) -> HRESULT {
-    let Some(path) = begin() else { return E_FAIL };
+    if !leonida_native_usual::photos::on() {
+        return E_FAIL;
+    }
+    let Some(path) = begin(Some(leonida_native_usual::photos::folder()), pictures::want_photo) else { return E_FAIL };
     if !shot.is_null() {
         // SAFETY: the game's room for it, by the function's contract.
         unsafe { shot.write_unaligned(Shot::of(&path)) };
@@ -112,8 +116,8 @@ pub(crate) extern "system" fn of_the_game(_user: usize, shot: *mut Shot) -> HRES
     S_OK
 }
 
-fn place() -> Result<PathBuf, String> {
-    let folder = folder().ok_or("there is no folder for it")?;
+fn place(folder: Option<PathBuf>) -> Result<PathBuf, String> {
+    let folder = folder.ok_or("there is no folder for it")?;
     std::fs::create_dir_all(&folder).map_err(|e| format!("{}: {e}", folder.display()))?;
     name(&folder, &time()).ok_or_else(|| "every name for it is taken".into())
 }

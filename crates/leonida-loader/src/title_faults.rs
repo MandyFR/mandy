@@ -362,6 +362,19 @@ pub(crate) fn recover(fault: &EXCEPTION_RECORD, ctx: &mut CONTEXT) -> bool {
     true
 }
 
+/// For an engine with an exception handler of its own, once [`enable_title_faults`] is done: whether `ctx` now goes on
+/// past the fault, at one of the places here or at the title's own stop after slow frames. If not, nothing was changed.
+pub fn answer_known_fault(fault: &EXCEPTION_RECORD, ctx: &mut CONTEXT) -> bool {
+    let base = BASE.load(Relaxed);
+    base != 0 && (recover(fault, ctx) || crate::crash::step_over_frame_stall_at(base, fault, ctx))
+}
+
+/// What such an engine's report of a crash can say besides: what the places here did, and an address that is right but
+/// for one bit.
+pub fn known_faults_in_a_report(ctx: &CONTEXT) -> Vec<String> {
+    [for_the_report(), crate::one_bit::for_the_report(ctx)].into_iter().flatten().collect()
+}
+
 /// Whether a read, at `address` where that is known, is what failed.
 fn read_failed(fault: &EXCEPTION_RECORD, address: Option<usize>) -> bool {
     fault.ExceptionCode == EXCEPTION_ACCESS_VIOLATION

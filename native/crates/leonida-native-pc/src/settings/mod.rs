@@ -450,6 +450,11 @@ pub(crate) fn wanted(target: Target) -> Option<f64> {
     state().as_ref()?.opts.iter().find(|o| o.def.target == target)?.value()
 }
 
+/// [`wanted`], by the name the file has.
+pub(crate) fn wanted_by_name(key: &str) -> Option<f64> {
+    state().as_ref()?.opts.iter().find(|o| o.def.key == key)?.value()
+}
+
 /// Whether one of the engine's effects of the screen stays.
 pub fn screen_effect_kept(effect: ScreenEffect) -> bool {
     wanted(Target::ScreenEffect(effect)) != Some(0.0)

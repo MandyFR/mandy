@@ -24,6 +24,18 @@ pub struct Beside {
 
 static BESIDE: OnceLock<Beside> = OnceLock::new();
 
+/// Keys somebody holds down for the game besides the player (a mod).
+static HOLDS: OnceLock<fn() -> Vec<u8>> = OnceLock::new();
+
+/// `keys` is asked once a frame which keys the game is to see down as well.
+pub fn also_holds(keys: fn() -> Vec<u8>) {
+    let _ = HOLDS.set(keys);
+}
+
+pub(crate) fn held_for_it() -> Keys {
+    HOLDS.get().map(|keys| keys().into_iter().collect()).unwrap_or_default()
+}
+
 /// There is such a menu.
 pub fn has_beside(menu: Beside) {
     let _ = BESIDE.set(menu);

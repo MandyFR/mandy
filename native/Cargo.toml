@@ -26,6 +26,7 @@ leonida-native-loader = { path = "crates/leonida-native-loader" }
 leonida-native-formats = { path = "crates/leonida-native-formats" }
 leonida-native-game = { path = "crates/leonida-native-game" }
 leonida-native-trainer = { path = "crates/leonida-native-trainer" }
+leonida-native-usual = { path = "crates/leonida-native-usual" }
 leonida-native-tracy = { path = "crates/leonida-native-tracy" }
 leonida-native-deflate = { path = "crates/leonida-native-deflate" }
 # BCPack, AVX2 with scalar fallback (MIT OR Apache-2.0). Verify cache parity before updating.

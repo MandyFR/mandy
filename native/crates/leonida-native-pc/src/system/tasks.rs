@@ -87,6 +87,21 @@ impl Queue {
         lock(&self.life).ended
     }
 
+    /// [`Queue::hand_in`], but never by the thread that is here: who asked for the work has not heard yet that it was taken.
+    fn hand_in_elsewhere(self: &Arc<Self>, to: usize, job: Job) {
+        let at_once = match self.ports[to].mode {
+            Mode::AtOnce => true,
+            Mode::Asked => self.ended(),
+            Mode::Pool | Mode::InOrder => false,
+        };
+        if !at_once {
+            return self.hand_in(to, job);
+        }
+        lock(&self.life).open += 1;
+        let queue = self.clone();
+        on_the_pool(Box::new(move || queue.run(job)));
+    }
+
     /// Every callback handed in is run, also by a queue that has ended: a block is only freed by the one that belongs to it.
     fn hand_in(self: &Arc<Self>, to: usize, job: Job) {
         let ended = {
@@ -147,7 +162,16 @@ pub(super) fn on_the_pool(work: Box<dyn FnOnce() + Send>) {
     if unsafe { TrySubmitThreadpoolCallback(Some(begin), Some(work.cast()), None) }.is_err() {
         // SAFETY: Windows has not taken it.
         let work = unsafe { Box::from_raw(work) };
-        work();
+        // (Not here either, unless there is no other way: whoever handed it in may hold what it waits for.)
+        let work = Arc::new(Mutex::new(Some(work)));
+        let theirs = work.clone();
+        let does = move |work: &Mutex<Option<Box<Box<dyn FnOnce() + Send>>>>| {
+            let work = lock(work).take();
+            work.into_iter().for_each(|work| work());
+        };
+        if std::thread::Builder::new().spawn(move || does(&theirs)).is_err() {
+            does(&work);
+        }
     }
 }
 
@@ -309,6 +333,10 @@ impl Call {
 
     /// The answer, once, by whoever took the work.
     pub fn finish(&self, outcome: Result<Outcome, HRESULT>) {
+        self.finish_and(outcome, Queue::hand_in);
+    }
+
+    fn finish_and(&self, outcome: Result<Outcome, HRESULT>, hand_in: fn(&Arc<Queue>, usize, Job)) {
         let (answer, Outcome { kept, size }) = match outcome {
             Ok(outcome) => (S_OK, outcome),
             Err(answer) => (answer, Outcome::nothing()),
@@ -330,17 +358,18 @@ impl Call {
         }
         if let Some(done) = self.done {
             let block = self.block;
-            self.queue.hand_in(DONE, Box::new(move |_| done(block as *mut Block)));
+            hand_in(&self.queue, DONE, Box::new(move |_| done(block as *mut Block)));
         }
     }
 }
 
-/// An answer that is there at once: the block has it when this returns, and its callback is on its way.
+/// An answer that is there at once: the block has it when this returns, and its callback is on its way, on another thread. (The game notes that it waits for
+/// a save to go only once this has returned, behind a lock its callback takes: called from here, the callback would come first and the game wait for ever.)
 pub(super) fn answered(block: *mut Block, outcome: Result<Outcome, HRESULT>) -> HRESULT {
     match begin(block) {
         Ok(call) => {
             call.take();
-            call.finish(outcome);
+            call.finish_and(outcome, Queue::hand_in_elsewhere);
             S_OK
         }
         Err(e) => e,
@@ -482,6 +511,33 @@ pub(super) mod tests {
         assert_eq!(bytes, 9);
         free(one);
         assert_eq!(status(std::ptr::null_mut(), true), E_INVALIDARG);
+    }
+
+    /// As the game has a save go: it notes that it waits only behind the call, and the callback notes the end.
+    #[test]
+    fn an_answer_that_is_there_at_once_is_told_by_another_thread() {
+        const WAITS: u32 = 8;
+        static STATE: Mutex<(u32, u32)> = Mutex::new((0, 0));
+        extern "system" fn over(at: *mut Block) {
+            assert_eq!(status(at, false), HRESULT(-7));
+            free(at);
+            let mut state = lock(&STATE);
+            *state = (1, state.1 + 1);
+        }
+        let ended = queue(0, 0);
+        assert_eq!(end_queue(ended, false, std::ptr::null_mut(), None), S_OK);
+        for (n, queue) in [std::ptr::null(), queue(1, 1), queue(1, 2), queue(1, 3), ended].into_iter().enumerate() {
+            let one = block(queue, std::ptr::null_mut(), Some(over));
+            {
+                let mut state = lock(&STATE);
+                assert_eq!(answered(one, Err(HRESULT(-7))), S_OK);
+                std::thread::sleep(Duration::from_millis(5));
+                state.0 = WAITS;
+            }
+            until(|| lock(&STATE).1 == n as u32 + 1);
+            std::thread::sleep(Duration::from_millis(5));
+            assert_eq!(*lock(&STATE), (1, n as u32 + 1), "once, and last");
+        }
     }
 
     #[test]

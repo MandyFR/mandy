@@ -20,6 +20,8 @@ pub mod d3d;
 pub mod engine;
 pub mod panels;
 pub mod player;
+#[cfg(test)]
+mod places_tests;
 pub mod render;
 pub mod rows;
 pub mod scale;

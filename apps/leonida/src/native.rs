@@ -82,6 +82,8 @@ fn run(exe: &Path, asked: &Asked) -> Result<i32, String> {
         .arg(exe)
         .env("LEONIDA_NATIVE_CACHE_DIR", config.cache_dir.join("native"))
         .env("LEONIDA_NATIVE_DATA_DIR", &config.data_dir)
+        // (Where the player's mods are looked for: `mod_files.rs`, `crates/leonida-lua`.)
+        .env("LEONIDA_PROGRAM_DIR", &beside)
         .envs(told(|name| std::env::var(name).ok()));
     other.envs(as_asked(asked));
     // (The player's keys: the other engine takes them over the first time. It finds those beside the settings by itself.)

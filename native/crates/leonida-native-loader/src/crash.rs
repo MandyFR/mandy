@@ -20,7 +20,7 @@ use windows_sys::Win32::Foundation::{
 };
 
 use windows_sys::Win32::System::Diagnostics::Debug::{
-    AddVectoredExceptionHandler, CONTEXT, EXCEPTION_POINTERS, IMAGE_RUNTIME_FUNCTION_ENTRY, M128A,
+    AddVectoredExceptionHandler, CONTEXT, EXCEPTION_POINTERS, EXCEPTION_RECORD, IMAGE_RUNTIME_FUNCTION_ENTRY, M128A,
     RtlLookupFunctionEntry, RtlVirtualUnwind, SetUnhandledExceptionFilter, UNW_FLAG_NHANDLER,
 };
 use windows_sys::Win32::System::LibraryLoader::{
@@ -447,6 +447,22 @@ fn sse4a(code: &[u8], xmm: &mut [M128A; 16]) -> Option<usize> {
     Some(len)
 }
 
+/// More faults of the title's that somebody else has an answer for, and what they say of them in a report.
+pub struct Known {
+    /// Whether the thread goes on, its registers changed for that; if not, they are as they were. It runs in the handler: no heap, no lock.
+    pub answers: fn(&EXCEPTION_RECORD, &mut CONTEXT) -> bool,
+    pub says: fn(&CONTEXT) -> Vec<String>,
+    /// Whether an exception (its code, and where) that somebody may still take is reported in full: a mod that catches its own faults can raise thousands.
+    pub reports: fn(i32, usize) -> bool,
+}
+
+static KNOWN: std::sync::OnceLock<Known> = std::sync::OnceLock::new();
+
+/// `known` is asked from now on where this file has no answer itself. Once.
+pub fn also_answer(known: Known) {
+    let _ = KNOWN.set(known);
+}
+
 pub(crate) unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     // SAFETY: the system passes valid exception pointers.
     let fault = unsafe { &*(*info).ExceptionRecord };
@@ -470,6 +486,10 @@ pub(crate) unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i
     {
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
+    // SAFETY: as above.
+    if matches!(fault.ExceptionCode, EXCEPTION_ACCESS_VIOLATION | EXCEPTION_BREAKPOINT) && KNOWN.get().is_some_and(|k| (k.answers)(fault, unsafe { &mut *(*info).ContextRecord })) {
+        return -1; // EXCEPTION_CONTINUE_EXECUTION
+    }
     if fault.ExceptionCode == EXCEPTION_BREAKPOINT
         // SAFETY: as above.
         && steps_over(fault.ExceptionAddress as usize, unsafe { &mut *(*info).ContextRecord })
@@ -486,7 +506,7 @@ pub(crate) unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i
     static REPORTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     // SAFETY: a plain question.
     let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
-    if FATAL.contains(&fault.ExceptionCode) && REPORTS.swap(thread, std::sync::atomic::Ordering::Relaxed) != thread {
+    if FATAL.contains(&fault.ExceptionCode) && KNOWN.get().is_none_or(|k| (k.reports)(fault.ExceptionCode, fault.ExceptionAddress as usize)) && REPORTS.swap(thread, std::sync::atomic::Ordering::Relaxed) != thread {
         // SAFETY: as above.
         unsafe { report("first-chance exception", info, false) };
         REPORTS.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -769,6 +789,9 @@ unsafe fn report_in(what: &str, info: *const EXCEPTION_POINTERS, file: Option<&s
         // SAFETY: the thread's TLS array pointer, a plain load.
         unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags)) };
         report_tls(array, index, &mut line);
+    }
+    for said in KNOWN.get().map(|k| (k.says)(context)).unwrap_or_default() {
+        line(said);
     }
     if all {
         for l in memory_around(context) {

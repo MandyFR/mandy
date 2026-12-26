@@ -14,6 +14,8 @@ struct Wish {
     /// The first frame it may be of.
     from: u64,
     taken: bool,
+    /// Pictures that may be black before one is taken for what it is; 0: any will do.
+    black: u32,
     done: Option<Result<(), String>>,
 }
 
@@ -26,20 +28,33 @@ fn wishes() -> MutexGuard<'static, Vec<Wish>> {
 /// Wants the window's picture as it will be a few frames from now, as the file `path`. Which frame that is. (Asked for the same file again, the wish
 /// before is forgotten.)
 pub fn want(path: &Path) -> u64 {
-    want_from(path, LATER)
+    want_from(path, LATER, 0)
 }
 
 /// Wants the picture the window shows next, as an earlier port's screenshots are. The game's camera for photos asks for what is there now: right behind that it
 /// closes its shutter, and two frames later the picture was black at times (seen where pictures are generated between the frames).
 pub fn want_next(path: &Path) -> u64 {
-    want_from(path, 1)
+    want_from(path, 1, 0)
 }
 
-fn want_from(path: &Path, later: u64) -> u64 {
+/// The same for the game's own camera, whose shutter may be closed by then: the next picture that is not black, as the usual engine has it
+/// (`crates/leonida-gpu/src/photo.rs`).
+pub fn want_photo(path: &Path) -> u64 {
+    want_from(path, 1, 30)
+}
+
+/// Black, or as good as (a faded screen is dithered), at every point of a grid over it.
+fn is_black(([width, height], texels): &([u32; 2], Vec<u8>)) -> bool {
+    let (w, h) = (*width as usize, *height as usize);
+    let dark = |x: usize, y: usize| texels.get(3 * (y * w + x)..).is_some_and(|rest| rest.iter().take(3).all(|&c| c <= 4));
+    (0..64.min(h)).all(|y| (0..64.min(w)).all(|x| dark(x * w / 64.min(w), y * h / 64.min(h))))
+}
+
+fn want_from(path: &Path, later: u64, black: u32) -> u64 {
     let from = frames::so_far() + later;
     let mut all = wishes();
     all.retain(|w| w.path != path);
-    all.push(Wish { path: path.to_owned(), from, taken: false, done: None });
+    all.push(Wish { path: path.to_owned(), from, taken: false, black, done: None });
     from
 }
 
@@ -59,7 +74,13 @@ pub(super) fn wanted(n: u64) -> bool {
 pub(super) fn give(n: u64, picture: Result<([u32; 2], Vec<u8>), String>) {
     let paths: Vec<_> = {
         let mut all = wishes();
-        all.iter_mut().filter(|w| !w.taken && w.from <= n).map(|w| (w.taken = true, w.path.clone()).1).collect()
+        let black = all.iter().any(|w| !w.taken && w.from <= n && w.black > 0) && picture.as_ref().is_ok_and(is_black);
+        let mut waits = |w: &mut Wish| {
+            let waits = black && w.black > 0;
+            w.black = w.black.saturating_sub(u32::from(waits));
+            waits
+        };
+        all.iter_mut().filter(|w| !w.taken && w.from <= n).filter_map(|w| (!waits(w)).then_some(w)).map(|w| (w.taken = true, w.path.clone()).1).collect()
     };
     // (Packing it takes longer than a frame.)
     let write = move || {
@@ -103,6 +124,28 @@ pub(crate) fn png([width, height]: [u32; 2], texels: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_photo_is_of_the_next_picture_that_is_not_black() {
+        let path = std::env::temp_dir().join(format!("leonida-native-photo-{}.png", std::process::id()));
+        let from = want_photo(&path);
+        let picture = |of: u8| Ok(([2, 2], vec![of; 12]));
+        give(from, picture(0));
+        give(from + 1, picture(4));
+        assert!(wanted(from + 2) && there(&path).is_none());
+        give(from + 2, picture(5));
+        assert!(!wanted(from + 3));
+        let done = (0..2000).find_map(|_| there(&path).or_else(|| (std::thread::sleep(std::time::Duration::from_millis(5)), None).1));
+        assert_eq!(done, Some(Ok(())));
+        // Night is black, too: not for ever.
+        let from = want_photo(&path);
+        (0..30).for_each(|n| give(from + n, picture(0)));
+        assert!(wanted(from + 30));
+        give(from + 30, picture(0));
+        assert!(!wanted(from + 31));
+        let _ = (0..2000).find_map(|_| there(&path).or_else(|| (std::thread::sleep(std::time::Duration::from_millis(5)), None).1));
+        let _ = std::fs::remove_file(path);
+    }
 
     #[test]
     fn a_picture_is_written_for_who_asked_and_told_once() {

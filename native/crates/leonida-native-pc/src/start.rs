@@ -207,11 +207,16 @@ fn set_up() -> Result<Option<usize>, String> {
         scene::install(base, image.info(), &game.temporary);
         system::install(title::BUILD, base, game)?;
         leonida_native_input::install(base, host)?;
+        // (Last: each looks first at whether the game's code is still as it was, and is left out where not.)
+        let weather = if engine::own_weather() { leonida_native_usual::Weather::Theirs } else { leonida_native_usual::Weather::Ours };
+        leonida_native_usual::install(base, leonida_native_usual::Host { end: system::end, updates: render::reflex::sees_updates(), weather });
     }
     let libraries = system::libraries();
     let programs: Vec<_> = std::iter::once((title::PROGRAM, &image)).chain(libraries.iter().map(|(name, library)| (&**name, library))).collect();
     // (Only with `LEONIDA_NATIVE_CENSUS`.)
     system::census::install(&programs)?;
+    // SAFETY: as above; all of ours is in place.
+    unsafe { leonida_native_usual::mods::begin(base, image.info().size_of_image as usize) };
     tracing::info!("everything is in place; the game begins");
     leonida_native_core::logging::write_behind();
     // SAFETY: all that the program and its libraries ask for is filled in.
@@ -248,6 +253,7 @@ fn sections(image: &leonida_native_loader::LoadedImage) -> Vec<leonida_native_on
 fn crashes(at: &Folders, base: usize) {
     leonida_native_loader::report_crashes();
     leonida_native_loader::log_crashes_to(at.data.join("native-crashes.log"));
+    leonida_native_usual::keep_last_steps(at.data.join("last-steps.txt"));
     if variable("LEONIDA_NATIVE_PARACHUTE_GUARD").is_some_and(|on| on.trim() == "1") {
         // (A mission in which the engine reads past the end of what a parachute has.)
         let on = leonida_native_loader::enable_parachute_guard(title::BUILD, base);

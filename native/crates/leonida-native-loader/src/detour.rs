@@ -223,6 +223,21 @@ fn reach(target: usize, hook: usize) -> Result<i32, DetourError> {
 /// as the process; no thread is executing those bytes (replacements go in
 /// before the title runs).
 pub unsafe fn replace(target: usize, entry: &[u8], hook: usize) -> Result<(), DetourError> {
+    // SAFETY: forwarded.
+    unsafe { replace_code(target, entry, hook) }?;
+    REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push(target);
+    Ok(())
+}
+
+/// The functions [`replace`] took the place of: nothing of them runs any more.
+static REPLACED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+/// Where they are, in the order they were replaced.
+pub fn replaced() -> Vec<usize> {
+    REPLACED.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+unsafe fn replace_code(target: usize, entry: &[u8], hook: usize) -> Result<(), DetourError> {
     let len = entry.len();
     if !(5..=MAX_DISPLACED).contains(&len) {
         return Err(DetourError::Length(len));

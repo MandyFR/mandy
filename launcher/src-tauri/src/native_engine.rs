@@ -152,6 +152,53 @@ pub fn fault(code: Option<i32>, why: &str) -> Option<String> {
     Some(format!("unhandled exception {:#010x} at {at}", code? as u32))
 }
 
+/// What its game wrote of its crash: the line of it with what the title said last, and the calls on the way there.
+#[derive(Debug, Default, PartialEq)]
+pub struct Crash {
+    pub fault: Vec<String>,
+    pub frames: Vec<String>,
+}
+
+/// The last crash in its `native-crashes.log`, of a game that began at `since` (seconds since 1970) or later: leonida.exe hands on where it was, and no more.
+pub fn last_crash(config: &Config, since: u64) -> Option<Crash> {
+    let bytes = fs::read(config.paths.data_dir.join("7952987A/native-crashes.log")).ok()?;
+    let end = String::from_utf8_lossy(&bytes[bytes.len().saturating_sub(256 << 10)..]).into_owned();
+    crash_in(&end, since)
+}
+
+/// Each entry begins with `unix time <seconds>, process <number>` (`native/crates/leonida-native-loader/src/crash.rs`).
+fn crash_in(log: &str, since: u64) -> Option<Crash> {
+    const BEGINS: &str = "unix time ";
+    let entry = &log[log.rfind(&format!("\n{BEGINS}")).map_or(0, |at| at + 1)..];
+    let time: u64 = entry.strip_prefix(BEGINS)?.split_once(',')?.0.parse().ok()?;
+    if time < since {
+        return None;
+    }
+    let mut crash = Crash::default();
+    for line in entry.lines().map(str::trim) {
+        if let Some(at) = line.find("unhandled exception 0x").filter(|_| crash.fault.is_empty()) {
+            crash.fault.push(line[at..].to_owned());
+        } else if !crash.fault.is_empty() && crash.fault.len() < 4 && line.to_ascii_lowercase().starts_with("title said:") {
+            crash.fault.push(line.to_owned());
+        } else if line.starts_with('#') && crash.frames.len() < 40 {
+            crash.frames.push(line.to_owned());
+        }
+    }
+    (!crash.fault.is_empty()).then_some(crash)
+}
+
+/// The mods its log says were loaded.
+pub fn mods(log: &str) -> Vec<String> {
+    let name = |line: &str| Some(line.split_once("mod loaded mod_name=")?.1.split_once(" path=")?.0.trim_matches('"').to_owned());
+    log.lines().filter_map(name).filter(|name| !name.is_empty()).collect()
+}
+
+/// [`mods`] of its last game.
+pub fn last_mods(config: &Config) -> Vec<String> {
+    let log = folder(config).and_then(|folder| fs::read(folder.join("logs/native.log")).ok());
+    log.map_or_else(Vec::new, |log| mods(&String::from_utf8_lossy(&log)))
+}
+
 /// The end of its log, for the Console and a report: what leonida.exe says of it is a few lines alone.
 pub fn log_end(config: &Config, lines: usize) -> Vec<String> {
     let Some(path) = folder(config).map(|folder| folder.join("logs/native.log")) else { return Vec::new() };
@@ -201,6 +248,29 @@ mod tests {
         assert!(play.contains("const ROOM: [u64; 3] = [2 * GIB, 7 * GIB, 2 * GIB];"));
         assert_eq!([PACK, PIPELINES, SPARE].map(|room| room >> 30), [2, 7, 2]);
         assert!(include_str!("../../../native/apps/game/src/kept.rs").contains(&format!("const FOLDER: &str = \"{COPIES}\"")));
+    }
+
+    #[test]
+    fn its_last_crash_is_read_with_its_calls() {
+        let log = "unix time 100, process 7\nmandy: unhandled exception 0xc0000005 at old.dll+0x1\n  #0  old.dll+0x1\n\n\
+                   unix time 200, process 8\nmandy: unhandled exception 0xc0000005 at ntdll.dll+0x10 (read 0x0: nothing mapped there)\n  rax 0x0 rbx 0x0\n  \
+                   #0  ntdll.dll+0x10\n  #1  leonida-native-game.exe+0x4e2b10\n  title said: the last words\n\n";
+        let crash = crash_in(log, 200).unwrap();
+        assert_eq!(crash.fault, ["unhandled exception 0xc0000005 at ntdll.dll+0x10 (read 0x0: nothing mapped there)", "title said: the last words"]);
+        assert_eq!(crash.frames, ["#0  ntdll.dll+0x10", "#1  leonida-native-game.exe+0x4e2b10"]);
+        assert_eq!(crash_in(log, 201), None, "of a game before");
+        assert_eq!((crash_in("", 0), crash_in("unix time 5, process 1\nmandy: panic on thread x", 0)), (None, None));
+        // The line is the engine's own.
+        let engine = include_str!("../../../native/crates/leonida-native-loader/src/crash.rs");
+        assert!(engine.contains(r#""unix time {now}, process {}\n{text}""#) && engine.contains(r#""mandy: {what} {:#010x} at {}{detail}""#));
+        assert!(include_str!("../../../native/crates/leonida-native-pc/src/start.rs").contains(r#"join("native-crashes.log")"#));
+    }
+
+    #[test]
+    fn its_mods_are_named() {
+        let log = "11:02:03 INFO x: mods: loading a, b\n11:02:03 INFO x: mod loaded mod_name=my mod path=C:\\m\\my mod.dll\n11:02:03 WARN x: mod failed to load mod_name=b path=C:\\m\\b.dll error=5\n";
+        assert_eq!(mods(log), ["my mod"]);
+        assert!(include_str!("../../../apps/leonida/src/mod_files.rs").contains(r#"tracing::info!(mod_name = %name, path = %dll.display(), "mod loaded")"#));
     }
 
     #[test]
