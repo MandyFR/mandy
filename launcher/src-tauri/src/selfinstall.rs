@@ -668,7 +668,12 @@ pub fn remove_old_folder(old: &Path, installed: &Path, wait: Duration) -> Result
     }
     let deadline = Instant::now() + wait;
     let mut kept = Vec::new();
-    for rel in release_files_in(old)? {
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut files = release_files_in(old)?;
+    // Linux's launcher has no name of the Windows release, which is what the updater takes.
+    #[cfg(target_os = "linux")]
+    files.extend(Some(PathBuf::from(NATIVE_LAUNCHER)).filter(|name| old.join(name).is_file()));
+    for rel in files {
         let (file, copy) = (old.join(&rel), installed.join(&rel));
         let same = copy.is_file() && matches!((file_digest(&file), file_digest(&copy)), (Ok(a), Ok(b)) if a == b);
         if !same || remove_with_retries(&file, deadline).is_err() {
@@ -1083,6 +1088,22 @@ mod tests {
         // The installed folder itself is never cleaned as an old copy.
         assert!(remove_old_folder(&to, &to, Duration::ZERO).is_err());
         assert_eq!(release_files_in(&to).unwrap().len(), 10);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_clean_up_removes_linuxs_launcher_too() {
+        let root = tempfile::tempdir().unwrap();
+        let (old, to) = (root.path().join("Downloads").join("mandy-linux64"), root.path().join("Mandy"));
+        for (installed, gone) in [(b"launcher", true), (b"another!", false)] {
+            unpacked(&old);
+            write(&old.join(NATIVE_LAUNCHER), b"launcher");
+            copy_release(&old, &to, &no_progress()).unwrap();
+            write(&to.join(NATIVE_LAUNCHER), installed);
+            assert_eq!(remove_old_folder(&old, &to, Duration::ZERO).is_ok(), gone);
+            assert_eq!(!old.exists(), gone);
+            assert!(to.join(NATIVE_LAUNCHER).is_file());
+        }
     }
 
     #[cfg(windows)]
