@@ -435,6 +435,19 @@ pub fn is_title_menu_open() -> bool {
         }
 }
 
+/// Whether the title's pause menu itself is open, as [`is_title_menu_open`] tells it with the map and the other pages.
+pub fn is_pause_menu_open() -> bool {
+    let base = KNOWN.load(Ordering::Acquire);
+    // SAFETY: as in [`is_title_menu_open`].
+    base != 0
+        && unsafe { hud_table(base).is_some_and(|(entries, count)| hud_page_up(base, entries, count, HUD_PAUSE_MENU)) }
+}
+
+/// Whether this build's menus are known: else none of them is ever said to be open.
+pub fn knows_the_menus() -> bool {
+    known_image() != 0
+}
+
 /// The title's image once it is known to be build 1.0.2.1; 0 else.
 pub(crate) fn known_image() -> usize {
     KNOWN.load(Ordering::Acquire)
