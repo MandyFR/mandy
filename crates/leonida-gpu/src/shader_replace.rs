@@ -299,6 +299,10 @@ pub(crate) fn identity() -> [u8; 32] {
             if !sun_shadows_replaced(&host) {
                 hash.update(&SUN_SHADOWS.to_le_bytes());
             }
+            // And what a compiler does not get to the end of: its pipelines, kept out as bad, are made again.
+            if host.tired_compiler {
+                hash.update(&SUN_SHADOWS_IN_TWO.map(u64::to_le_bytes).concat());
+            }
             // And the builds a Radeon takes, on it alone.
             if takes_exact(&host) {
                 hash.update(EXACT_IDENTITY.get().map_or(&[0u8; 32][..], |id| &id[..]));
@@ -820,6 +824,25 @@ const NVIDIA_ONLY: [u64; 2] = [0x5772_4872_8544_d74b, 0x1171_43a2_78e9_a631];
 // Adapted: see docs/credits.md.
 const SUN_SHADOWS: u64 = 0x191e_caed_66ee_a3b1;
 
+/// The same shadows drawn a pixel in two (`CS_ShadowRenderTiledCascadesCB`) and the same with see-through casters
+/// (`CS_ShadowRenderTiledCascadesAlphaCB`). NVIDIA's compiler of the drivers 616 to 620 does not come to an end with their
+/// replacements for an RTX 50 ([`tires_the_compiler`]): on an RTX 5070 Ti Laptop with 616.87 each took the precompile's
+/// 180 s twice, was kept out for good, and some 300 draws a frame were missing, the picture in blocks. With the two
+/// replacements away it was whole. The build of [`SUN_SHADOWS`] for those drivers (`nvidia-od/`) has none of its kind here:
+/// the translation is what was seen to work.
+const SUN_SHADOWS_IN_TWO: [u64; 2] = [0xbe6c_e5d8_49d5_1127, 0x922e_1d0e_e1e1_9a85];
+
+/// Whether NVIDIA's compiler of `driver` (`61687` for 616.87) runs out of memory or time on the longest replacements of the
+/// sun's shadows for an RTX 50 (`blackwell`).
+fn tires_the_compiler(driver: Option<u32>, blackwell: bool) -> bool {
+    blackwell && driver.is_some_and(|v| (61600..62100).contains(&v))
+}
+
+/// Whether `value` (`LEONIDA_NVIDIA_SHADOW_REPLACE`) asks for the replacements of the sun's shadows as they are.
+fn sun_shadows_forced(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "o3" | "on"))
+}
+
 /// Whether `value` (`LEONIDA_NVIDIA_SHADOW_REPLACE`) names a build of the replacement of [`SUN_SHADOWS`].
 fn sun_shadows_asked(value: Option<&str>) -> bool {
     value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "o3" | "on" | "od"))
@@ -844,6 +867,8 @@ struct Host {
     shadows_asked: bool,
     /// `LEONIDA_EXACT_REPLACEMENTS`: on unless `0`, `off`, `false` or `no`.
     exact_asked: bool,
+    /// [`tires_the_compiler`], unless [`sun_shadows_forced`] (false before the host device is made, offline).
+    tired_compiler: bool,
 }
 
 impl Host {
@@ -851,7 +876,13 @@ impl Host {
         static SHADOWS_ASKED: OnceLock<bool> = OnceLock::new();
         let asked = || sun_shadows_asked(std::env::var("LEONIDA_NVIDIA_SHADOW_REPLACE").ok().as_deref());
         static EXACT_ASKED: OnceLock<bool> = OnceLock::new();
+        static FORCED: OnceLock<bool> = OnceLock::new();
+        let forced = || sun_shadows_forced(std::env::var("LEONIDA_NVIDIA_SHADOW_REPLACE").ok().as_deref());
+        let (driver, blackwell) = initialized_nvidia_shadow_info(crate::host::host_cell(), |h| {
+            (h.nvidia_driver_version(), h.is_nvidia_blackwell())
+        });
         Self {
+            tired_compiler: tires_the_compiler(driver, blackwell) && !*FORCED.get_or_init(forced),
             exact_asked: *EXACT_ASKED
                 .get_or_init(|| steady_from(std::env::var("LEONIDA_EXACT_REPLACEMENTS").ok().as_deref())),
             shadows_asked: *SHADOWS_ASKED.get_or_init(asked),
@@ -868,7 +899,8 @@ impl Host {
 /// [`WAVE32_ONLY`] needs waves of 32 lanes or more (an unknown width, 0, is
 /// let through: the pipeline's creation is then the test), [`FACE_RIG`] an AMD
 /// card under Wine with waves of 64 and the 1,000,000-slot heap, [`SUN_SHADOWS`]
-/// a card that is not AMD's under Windows.
+/// a card that is not AMD's under Windows, [`SUN_SHADOWS_IN_TWO`] a driver whose
+/// compiler gets to their end.
 fn host_allows(hash: u64, stage: &str, host: &Host) -> bool {
     if stage != "compute" {
         return true;
@@ -877,6 +909,9 @@ fn host_allows(hash: u64, stage: &str, host: &Host) -> bool {
         return host.amd && host.wine && host.max_wave == 64 && host.null_slot == 999_999;
     }
     if NVIDIA_ONLY.contains(&hash) && !host.nvidia || hash == SUN_SHADOWS && !sun_shadows_replaced(host) {
+        return false;
+    }
+    if SUN_SHADOWS_IN_TWO.contains(&hash) && host.tired_compiler {
         return false;
     }
     !(WAVE32_ONLY.contains(&hash) && host.max_wave != 0 && host.max_wave < 32)
@@ -2046,7 +2081,7 @@ fn nvidia_shadow_policy(
         Some("0" | "off" | "skip") => return NvidiaShadowPolicy::SkipByOverride,
         _ => {}
     }
-    if is_blackwell && driver_version.is_some_and(|v| (61600..62100).contains(&v)) {
+    if tires_the_compiler(driver_version, is_blackwell) {
         return if has_od {
             NvidiaShadowPolicy::UseOd
         } else {
@@ -2685,6 +2720,7 @@ mod tests {
             null_slot,
             shadows_asked: false,
             exact_asked: true,
+            tired_compiler: false,
         };
         let nvidia = host(false, false, 32, 999_999);
         let arc = host(false, false, 16, 999_999);
@@ -2715,6 +2751,22 @@ mod tests {
             assert!(host_allows(super::SUN_SHADOWS, "compute", &other), "{other:?}");
         }
         assert!(host_allows(super::SUN_SHADOWS + 1, "compute", &radeon));
+        // Their two siblings drawn a pixel in two: the translation where NVIDIA's compiler does not get to the end of the
+        // replacement, on an RTX 50 with the drivers 616 to 620, and nowhere else.
+        let tired = Host { tired_compiler: true, ..nvidia };
+        for hash in super::SUN_SHADOWS_IN_TWO {
+            assert!(!host_allows(hash, "compute", &tired), "{hash:016x}");
+            for other in [nvidia, arc, radv, intel, radeon] {
+                assert!(host_allows(hash, "compute", &other), "{hash:016x} on {other:?}");
+            }
+        }
+        assert!(host_allows(super::SUN_SHADOWS, "compute", &tired), "that one has a build of its own for them");
+        for driver in [61600, 61687, 62099] {
+            assert!(super::tires_the_compiler(Some(driver), true) && !super::tires_the_compiler(Some(driver), false));
+        }
+        assert!([Some(61599), Some(62100), Some(62147), None].iter().all(|&d| !super::tires_the_compiler(d, true)));
+        assert!(["1", " O3 ", "on"].iter().all(|v| super::sun_shadows_forced(Some(v))));
+        assert!([None, Some("od"), Some("0"), Some("auto")].iter().all(|&v| !super::sun_shadows_forced(v)));
         // The builds without the `fast` flag: a Radeon's under Windows, unless they are turned off; and the list of the
         // programs that have none is of those no such card runs, all of them.
         assert!(super::takes_exact(&radeon) && !super::takes_exact(&Host { exact_asked: false, ..radeon }));
