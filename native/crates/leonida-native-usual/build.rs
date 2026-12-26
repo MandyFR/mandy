@@ -5,11 +5,12 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 /// Of `apps/leonida/src`. `src/lib.rs` says of each what it does, and why others are not here.
-const TAKEN: [&str; 23] = [
+const TAKEN: [&str; 24] = [
     "broken_halves",
     "child_guard",
     "first_move",
     "glass_under_water",
+    "host_name",
     "jobpool",
     "late_mark",
     "late_unsubscribe",
@@ -37,7 +38,14 @@ const OF_THE_LIGHT: [&str; 1] = ["world_light"];
 const OF_THE_SYSTEM: [(&str, &str, bool); 4] =
     [("mapmark", "mapmark", true), ("leaving", "leaving", true), ("modules/xgamesave/story", "story", false), ("settings/leave", "leave", false)];
 /// Of files there of which the rest is that engine's: items by how their line begins, whoever may see them.
-const PARTS: [(&str, &str, &[&str]); 3] = [
+const PARTS: [(&str, &str, &[&str]); 4] = [
+    (
+        "../../../apps/leonida/src/fgtools",
+        "tools",
+        &[
+            "enum Tool {", "struct Identified {", "const RSRC_LIMIT:", "fn le16(", "fn le32(", "fn rsrc_range(", "fn rsrc_string(", "fn tool_named(", "fn identify_rsrc(", "fn identify(",
+        ],
+    ),
     ("../../leonida-gpu/src/photo", "photos", &["fn on(", "fn folder(", "fn pictures("]),
     (
         "mousehook",

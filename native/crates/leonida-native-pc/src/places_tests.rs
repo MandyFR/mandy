@@ -70,6 +70,15 @@ fn the_usual_engines_fixes_find_their_places_behind_this_engines() {
         return;
     };
     assert_eq!(blake3::hash(&file).to_hex().as_str(), title::BUILD);
+    // (Each change can be made once in a process, and other tests make some of them.)
+    const ALONE: &str = "LEONIDA_NATIVE_TEST_ALONE";
+    if std::env::var_os(ALONE).is_none() {
+        let name = std::thread::current().name().unwrap().to_owned();
+        let ran = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", &name, "--nocapture"]).env(ALONE, "1").output().unwrap();
+        let said = String::from_utf8_lossy(&ran.stdout);
+        assert!(ran.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&ran.stderr));
+        return;
+    }
     let (base, _) = mapped(&file);
     let _log = tracing::subscriber::set_default(Log);
     let hooks = leonida_native_game::hooks::hooks(title::BUILD).unwrap();

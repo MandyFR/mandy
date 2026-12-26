@@ -80,9 +80,9 @@ What the usual engine does to the game itself, picture aside, is done here too, 
 files of `apps/leonida/src` and `crates/leonida-hle/src`): its fixes of the game's crashes and faults, each with the switch it has there (`LEONIDA_USUAL_FIXES=0`
 leaves all out), « Quit game » in the pause menu (`LEONIDA_QUIT_ENTRY`), and where the photos of the game's camera go (`LEONIDA_PHOTO_DIR`, `LEONIDA_PHOTOS`).
 
-Mods are looked for in the same folders. Lua mods have all they have with the usual engine ([lua-modding.md](lua-modding.md)) but `dlss_sharpness` and `panel`.
+Mods are looked for in the same folders. Lua mods have all they have with the usual engine ([lua-modding.md](lua-modding.md)).
 `.dll` and `.asi` files are loaded once this engine is in place. One that changes a function of the game's which this engine does itself has no effect there: the log
-names the mod and the function. A loader that works as `winmm.dll` beside `leonida.exe` is not loaded.
+names the mod and the function. Loaders beside `leonida.exe` (`winmm.dll`) are loaded too, but for MFG Unlocker and OptiScaler.
 
 ## Measuring
 

@@ -4,8 +4,9 @@
 //!   code lies over it, as it does with any program. What a mod changes inside a function this engine does itself is never reached, and that is said in the
 //!   log ([`watch`]): the mod is without effect there, and nothing ends for it.
 //! - **Lua mods** have all the usual engine gives them: the trainer's pages, the drawing over the picture, keys, the game's memory.
-//! - Left out, and said: loaders that work as a file of Windows' beside `leonida.exe` (`winmm.dll`), as the game is another program elsewhere here; and MFG
-//!   Unlocker, which stands in for libraries of NVIDIA's that this engine has its own way with.
+//! - **Loaders beside `leonida.exe`** (`winmm.dll`, and the one that puts its mods' rows into the pause menu) are loaded by their full path, as the game is
+//!   another program elsewhere here. `LEONIDA_HOST_NAME` is the name that program goes by meanwhile.
+//! - Left out, and said: MFG Unlocker and OptiScaler, which stand in for libraries of NVIDIA's that this engine has its own way with.
 use std::path::Path;
 use std::time::Duration;
 
@@ -18,6 +19,11 @@ use windows_sys::Win32::System::LibraryLoader::{
 use crate::mod_files;
 pub(crate) use crate::mod_files::fills_the_pause_menu;
 use crate::player::mem;
+
+mod tools {
+    use std::path::Path;
+    include!(concat!(env!("OUT_DIR"), "/tools.rs"));
+}
 
 fn off(name: &str) -> bool {
     std::env::var(name).is_ok_and(|v| v.trim() == "1")
@@ -54,24 +60,30 @@ fn files(base: usize) {
         .map(|file| mod_files::file_stem(&file))
         .collect();
     let beside = std::env::var_os("LEONIDA_PROGRAM_DIR").map(std::path::PathBuf::from);
+    let mut loaders = Vec::new();
     if let Some(proxy) = beside.as_ref().map(|dir| dir.join("winmm.dll")).filter(|file| file.is_file()) {
-        tracing::warn!("mods: {} is not loaded with the native engine: loaders beside leonida.exe work with the usual one", proxy.display());
+        match tools::identify(&proxy) {
+            None => loaders.push(proxy),
+            Some(is) => tracing::warn!("mods: {} is {:?}, which works with the usual engine only: it is not loaded", proxy.display(), is.tool),
+        }
     }
-    // (One loader is known to look for the game by itself once it runs.)
-    let host = mod_files::fills_the_pause_menu().and(beside).map(|dir| dir.join("xinput1_4.dll"));
-    if names.is_empty() && host.is_none() {
+    // (This one looks for the game by itself once it runs.)
+    loaders.extend(mod_files::fills_the_pause_menu().and(beside).map(|dir| dir.join("xinput1_4.dll")));
+    if names.is_empty() && loaders.is_empty() {
         return;
     }
     // (Before them: one that ends the program as it is loaded is then the last thing the log has.)
-    tracing::info!("mods: loading {}", if names.is_empty() { "the loader beside leonida.exe".to_owned() } else { names.join(", ") });
+    tracing::info!("mods: loading {}", loaders.iter().map(|file| file.display().to_string()).chain(names).collect::<Vec<_>>().join(", "));
     let before = ours(base);
-    if let Some(host) = host {
-        match mod_files::load_library(&host) {
-            Ok(()) => tracing::info!("mods: {} is loaded", host.display()),
-            Err(code) => tracing::warn!("mods: {} does not load (Windows error {code})", host.display()),
+    let host = crate::host_name::apply();
+    for loader in loaders {
+        match mod_files::load_library(&loader) {
+            Ok(()) => tracing::info!("mods: {} is loaded", loader.display()),
+            Err(code) => tracing::warn!("mods: {} does not load (Windows error {code})", loader.display()),
         }
     }
     mod_files::load_dirs(&dirs);
+    drop(host);
     let watches = move || watch(base, &before);
     if let Err(e) = std::thread::Builder::new().name("mods' changes".into()).stack_size(256 << 10).spawn(watches) {
         tracing::warn!("mods: what they change in vain is not said: {e}");
@@ -172,6 +184,7 @@ mod tests {
         let end = leads_to(code.as_ptr() as usize).unwrap();
         assert!(module_of(end).is_some_and(|name| name.to_ascii_lowercase().ends_with(".dll")), "{end:#x}");
         assert_eq!((leads_to(8), module_of(8)), (None, None));
+        assert!(tools::identify(Path::new(r"C:\Windows\System32\winmm.dll")).is_none(), "Windows' own is no tool");
         assert_eq!((changed(&[1, 2, 3], &[1, 2, 3]), changed(&[1, 2, 3], &[1, 9, 3])), (None, Some(1)));
     }
 }

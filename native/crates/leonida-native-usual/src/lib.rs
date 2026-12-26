@@ -9,7 +9,7 @@
 //! - the lock of the sound's mixer and the spatial output (`leonida-native-sound`);
 //! - what follows the usual engine's way of drawing: its recording threads, streaming, copies back, tables of views;
 //! - `join_wake`: this engine's workers look on for the next job before they sleep (`engine/jobs.rs`), which changes the very function that one calls.
-#![allow(dead_code, unused_imports, unexpected_cfgs, clippy::all, reason = "another program's source, some of which only that program calls")]
+#![allow(dead_code, private_interfaces, unused_imports, unexpected_cfgs, clippy::all, reason = "another program's source, some of which only that program calls")]
 
 // (That source names the usual engine's parts by that crate's name: here they are the few below.)
 extern crate self as leonida_hle;
