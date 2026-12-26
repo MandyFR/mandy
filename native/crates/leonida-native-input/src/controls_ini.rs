@@ -125,6 +125,7 @@ pub fn follow(whole: &str) -> Result<(), String> {
     *FOLLOWED.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(said.clone());
     crate::actions::bind(|line| said.get(line).cloned());
     crate::ways::sync(|line| said.get(line).cloned());
+    crate::gas::follow(&said);
     if !super::mnk::enabled() {
         return Ok(());
     }

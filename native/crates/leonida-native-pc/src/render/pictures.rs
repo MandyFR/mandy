@@ -75,7 +75,7 @@ pub(super) fn give(n: u64, picture: Result<([u32; 2], Vec<u8>), String>) {
     let paths: Vec<_> = {
         let mut all = wishes();
         let black = all.iter().any(|w| !w.taken && w.from <= n && w.black > 0) && picture.as_ref().is_ok_and(is_black);
-        let mut waits = |w: &mut Wish| {
+        let waits = |w: &mut Wish| {
             let waits = black && w.black > 0;
             w.black = w.black.saturating_sub(u32::from(waits));
             waits

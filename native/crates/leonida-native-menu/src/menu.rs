@@ -717,6 +717,14 @@ impl Menu {
                 };
                 self.place.note = Some(note);
             }
+            Item::Own(Own::Restart) if enter => {
+                self.place.armed = !armed;
+                if armed {
+                    self.engine.restart(self.console() == 0);
+                } else {
+                    self.place.note = Some(t("look.restart.again").to_owned());
+                }
+            }
             Item::Own(Own::LookReset) if enter => {
                 self.place.armed = !armed;
                 self.place.note = Some(t(if armed { "look.style_reset.done" } else { "look.style_reset.again" }).to_owned());
@@ -924,7 +932,7 @@ impl Menu {
             (Item::Bind(_), _) => self.act_on(item, Act::Confirm, false),
             (Item::Own(Own::Export | Own::Import | Own::Recommend), Hit::Choice { .. }) => self.act_on(item, Act::Confirm, false),
             (Item::Own(Own::Compare), Hit::Choice { .. }) => self.place.comparing = true,
-            (Item::Own(Own::KeyReset | Own::LookReset), Hit::Choice { .. }) => self.act_on(item, Act::Confirm, armed),
+            (Item::Own(Own::KeyReset | Own::LookReset | Own::Restart), Hit::Choice { .. }) => self.act_on(item, Act::Confirm, armed),
             // (A set of keys replaces every key: a click lights it, the next one takes it.)
             (Item::Own(Own::Layout), Hit::Choice { value, .. }) => {
                 if was_on && was_choosing == Some(value) {

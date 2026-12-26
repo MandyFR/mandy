@@ -73,6 +73,10 @@ impl Engine for Heard {
         self.write(format!("trainer {on}"));
     }
 
+    fn restart(&self, small: bool) {
+        self.write(format!("restart {small}"));
+    }
+
     fn runs(&self, key: &str) -> Option<String> {
         (key == "upscaler").then(|| "it runs".to_owned())
     }
@@ -380,4 +384,19 @@ fn the_performance_mode_gives_back_what_was_there() {
     let [settings, style, _] = files(&at);
     assert!(settings.contains("upscaler_mode = quality") && settings.contains("texture_detail = default"), "{settings}");
     assert!(!style.contains("performance"), "{style}");
+}
+
+#[test]
+fn a_restart_is_asked_for_twice() {
+    let _one = one();
+    let at = Folder::new("restart");
+    let (mut menu, heard) = menu(&at, "");
+    go(&mut menu, Item::Own(Own::Restart));
+    menu.act(Act::Confirm);
+    menu.act(Act::Down);
+    menu.act(Act::Up);
+    menu.act(Act::Confirm);
+    assert!(heard.take().is_empty(), "the one before was forgotten");
+    menu.act(Act::Confirm);
+    assert_eq!(heard.take(), ["restart false"]);
 }

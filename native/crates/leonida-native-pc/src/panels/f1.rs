@@ -372,6 +372,12 @@ impl Engine for Native {
         trainer::set_trainer(on);
     }
 
+    fn restart(&self, small: bool) {
+        // (What this start was given as variables of the player's files is read there anew, and the console as the menu has it now.)
+        let console = if small { "series-s" } else { "series-x" }.to_owned();
+        system::again(vec![("LEONIDA_NATIVE_CONSOLE", console)], crate::start::said_by_the_files());
+    }
+
     fn runs(&self, key: &str) -> Option<String> {
         match key {
             "upscaler" => render::xess::status(),

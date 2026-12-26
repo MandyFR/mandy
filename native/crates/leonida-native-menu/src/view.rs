@@ -90,6 +90,7 @@ fn action(menu: &Menu, item: Item) -> String {
         Item::Bind(control) => return menu.key_text(control),
         Item::Own(Own::KeyReset | Own::LookReset) => "look.key_reset.value",
         Item::Own(Own::Recommend) => "recommend.row.value",
+        Item::Own(Own::Restart) => "look.restart.value",
         Item::Own(Own::Export) => "look.share.export.value",
         Item::Own(Own::Import) => "look.share.import.value",
         _ => return String::new(),

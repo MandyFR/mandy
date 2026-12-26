@@ -44,6 +44,7 @@ impl Engine for Card {
     fn runs(&self, _: &str) -> Option<String> {
         None
     }
+    fn restart(&self, _: bool) {}
     fn before(&self, _: bool) {}
     fn size(&self, _: f32) {}
     fn large_card(&self) -> bool {

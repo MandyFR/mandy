@@ -2410,6 +2410,7 @@ fn eval_pad(
         }
     }
 
+    let mut at_the_wheel = false;
     if driving {
         // W / S are gas / brake, Shift / Ctrl lean (left stick Y).
         // VehicleAim is handled separately from the brake. Cinematic cameras
@@ -2441,6 +2442,7 @@ fn eval_pad(
             buttons |= mapped;
             left_trigger = lt;
             right_trigger = rt;
+            at_the_wheel = !radial_wheel;
         }
         // A side-specific horn or handbrake consumes just that side. A
         // generic Shift/Ctrl binding consumes both physical keys.
@@ -2458,6 +2460,12 @@ fn eval_pad(
         } else {
             lean
         };
+    }
+
+    // (The gas of a key may come and go over a time.)
+    let eased = crate::gas::eased(at_the_wheel.then_some(right_trigger));
+    if at_the_wheel {
+        right_trigger = eased;
     }
 
     // UI input and explicit physical chords bypass gameplay remapping.
