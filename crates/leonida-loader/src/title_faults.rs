@@ -38,10 +38,19 @@ enum Fault {
     Reads { register: Register, holds: u64, field: u64 },
 }
 
+/// Bytes read in the place of an object that is not there, on a boundary any of the title's reads can ask for.
+#[repr(C, align(64))]
+struct Bytes([f32; 16]);
+
+/// Bounds, least and most, that hold nothing.
+static NO_ROOM: Bytes = Bytes([1., 1., 1., 0., -1., -1., -1., 0., 0., 0., 0., 0., 0., 0., 0., 0.]);
+
 /// How the title goes on.
 enum Answer {
     /// At this place, `eax` with this in it where the title reads one there.
     At(usize, Option<u32>),
+    /// With the same read, of these bytes: the register then holds their address.
+    Instead(&'static Bytes),
 }
 
 struct Place {
@@ -61,7 +70,7 @@ const fn reads(register: Register, field: u64) -> Fault {
     Fault::Reads { register, holds: 0, field }
 }
 
-static PLACES: [Place; 5] = [
+static PLACES: [Place; 6] = [
     // The kind of a streamed object: three tables are asked for its number, and only the first two answers are tested.
     // Met at the end of the loading, on some PCs at every start. The caller asks a table with the kind; 255 is the one
     // number that table answers "none" for, and the caller then leaves by its own way out.
@@ -122,6 +131,16 @@ static PLACES: [Place; 5] = [
             (0x4be_bbb1, Code::new(13, 0x874a_5405_1e7e_2b41)),
         ],
         what: "a search for a free character met one that has no tasks yet: it is not free",
+    },
+    // A walk over the rooms loaded, by their bounds: a place in the pool without its room. The bounds read instead are
+    // those of nothing, their least past their most, which the title's next test passes over.
+    Place {
+        name: "interior",
+        at: 0x50e_732e,
+        fault: Fault::Reads { register: rax, holds: 0x70, field: 0 },
+        answer: Answer::Instead(&NO_ROOM),
+        code: &[(0x50e_7321, Code::new(41, 0x37a1_9d8a_6abf_e30f)), (0x50e_7610, Code::new(5, 0x8670_1411_c015_e3fc))],
+        what: "a place in the pool of rooms had none: passed over",
     },
 ];
 
@@ -221,6 +240,10 @@ fn answer(
                 ctx.Rax = value.into();
             }
             ctx.Rip = (base + at) as u64;
+        }
+        Answer::Instead(bytes) => {
+            let Fault::Reads { register, .. } = place.fault else { return false };
+            *register(ctx) = bytes.0.as_ptr() as u64;
         }
     }
     true
@@ -346,6 +369,16 @@ mod tests {
         assert_eq!(goes_on(0x4be_bb60).0, 0x4be_bbb1, "the way out of the other tests, which clears the answer");
     }
 
+    /// The bounds of nothing are what the title's own test (least at most most, on each axis) passes over.
+    #[test]
+    fn a_missing_room_has_the_bounds_of_nothing() {
+        let (at, bounds) = goes_on(0x50e_732e);
+        assert_eq!((at, bounds % 16), (0x50e_732e, 0), "the same read again, on a boundary it can ask for");
+        // SAFETY: the bytes the register now holds the address of.
+        let bounds = unsafe { *(bounds as *const [[f32; 4]; 2]) };
+        assert!((0..3).all(|axis| bounds[0][axis] > bounds[1][axis]));
+    }
+
     /// Every place: its own fault is answered, and no other.
     #[test]
     fn any_other_fault_stays_a_crash() {
@@ -405,6 +438,7 @@ mod tests {
         for place in &PLACES {
             let mut on: Vec<usize> = match &place.answer {
                 Answer::At(at, _) => vec![*at],
+                Answer::Instead(_) => vec![],
             };
             on.push(place.at);
             for (at, code) in place.code {
