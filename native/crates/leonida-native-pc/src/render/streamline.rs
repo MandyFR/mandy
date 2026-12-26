@@ -260,16 +260,12 @@ pub(crate) fn status() -> String {
     if why.is_empty() { AUTO.into() } else { format!("Mandy's own, because: {why}. {AUTO}") }
 }
 
-/// What it does now, for the row "Frame generation"; none: it is not the one who does it.
+/// What it does now, for the row "Frame generation", in the player's language; none: it is not the one who does it.
 pub(super) fn does() -> Option<String> {
     live().then(|| {
         let state = held(&STATE);
-        match () {
-            () if state.on => format!("Frame generation: {}x, by Streamline", state.generated + 1),
-            () if state.focus.held => "Frame generation (Streamline) rests while another window is in front".into(),
-            () if state.calm.waits() => "Frame generation (Streamline) begins when the world has settled".into(),
-            () => "Frame generation (Streamline) waits for a frame of the world".into(),
-        }
+        // (Not on, it waits for a frame of a world that has settled, or for this window to be in front.)
+        if state.on { leonida_core::i18n::format("status.fg_sl_active", &[&(state.generated + 1)]) } else { leonida_core::i18n::text("status.fg_sl_waiting").to_owned() }
     })
 }
 

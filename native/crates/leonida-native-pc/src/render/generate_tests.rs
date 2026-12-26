@@ -108,12 +108,19 @@ fn whoever_can_does_it_unless_one_is_named() {
 #[test]
 fn the_menu_says_what_is_made_or_why_not() {
     let said = |asked, who, wanted, refused| told(&(asked, who, wanted), refused);
-    assert_eq!(said(0, Generator::Fsr, Ok(0), false), "Frame generation is off");
-    assert_eq!(said(1, Generator::Fsr, Ok(1), false), "Frame generation: 2x by FSR");
-    assert_eq!(said(3, Generator::Fsr, Ok(1), false), "Frame generation: 2x by FSR, the most it makes here");
-    assert_eq!(said(2, Generator::Dlss, Ok(1), false), "Frame generation: 2x by DLSS, the most it makes here");
-    assert!(said(1, Generator::Fsr, Ok(1), true).starts_with("No frame generation: FSR refuses"));
-    assert_eq!(said(1, Generator::Fsr, Err("FSR: no library".into()), true), "No frame generation: FSR: no library");
+    use leonida_core::i18n::{format, text};
+    assert_eq!(said(0, Generator::Fsr, Ok(0), false), text("menu.choice.off"));
+    let twice = format("status.fg_mvfg_active", &[&1, &2]);
+    assert_eq!(said(1, Generator::Mvfg, Ok(1), false), twice);
+    assert_eq!(said(3, Generator::Mvfg, Ok(1), false), twice + " " + &format("status.fg_most", &[&2]));
+    for who in [Generator::Dlss, Generator::Fsr, Generator::Mvfg, Generator::Ditto] {
+        let made = said(2, who, Ok(2), false);
+        assert!(made.contains(who.name()) && made.contains("3x") && !made.contains('{'), "{made}");
+        let none = format("status.not_there", &[&who.name()]);
+        assert_eq!([said(1, who, Ok(1), true), said(1, who, Err("no library".into()), true)], [none.clone(), none]);
+        assert_eq!(said(1, who, Err(later(who)), false), text("status.taken_next_start"));
+        assert_eq!(said(1, who, Err(OWN.into()), false), text("status.fg_needs_upscaler"));
+    }
 }
 
 const SAID: Said =

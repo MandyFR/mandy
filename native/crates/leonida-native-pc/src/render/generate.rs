@@ -178,7 +178,8 @@ pub(super) fn refused(is: bool) {
     REFUSED.store(is, Relaxed);
 }
 
-/// What it does now, for the menu.
+/// What it does now, for the menu: in the words of the usual engine's F1, in the player's language. (Why there is none by somebody stands in the log, as
+/// that library says it.)
 pub(crate) fn status() -> String {
     if let Some(does) = crate::classic::xefg::status() {
         return does;
@@ -192,13 +193,25 @@ pub(crate) fn status() -> String {
 }
 
 fn told((asked, who, wanted): &(u32, Generator, Result<u32, String>), refused: bool) -> String {
-    match wanted {
-        _ if *asked == 0 => "Frame generation is off".into(),
-        Err(why) => format!("No frame generation: {why}"),
-        Ok(_) if refused => format!("No frame generation: {who} refuses pictures of this size (the log says how)"),
-        Ok(made) if made < asked => format!("Frame generation: {}x by {who}, the most it makes here", made + 1),
-        Ok(made) => format!("Frame generation: {}x by {who}", made + 1),
-    }
+    use leonida_core::i18n::{format, text};
+    let made = match wanted {
+        _ if *asked == 0 => return text("menu.choice.off").to_owned(),
+        Err(why) if why == OWN => return text("status.fg_needs_upscaler").to_owned(),
+        Err(why) if *why == later(*who) => return text("status.taken_next_start").to_owned(),
+        Err(_) => return format("status.not_there", &[&who.name()]),
+        Ok(_) if refused => return format("status.not_there", &[&who.name()]),
+        Ok(made) => *made,
+    };
+    let key = match who {
+        Generator::Dlss => "status.fg_dlss_active",
+        Generator::Fsr => "status.fg_fsr_active",
+        Generator::Mvfg => "status.fg_mvfg_active",
+        Generator::Ditto => "status.fg_ditto_active",
+        // (It speaks for itself, above.)
+        Generator::Xefg => "status.xefg_waiting",
+    };
+    let said = format(key, &[&made, &(made + 1), &"AMD FidelityFX"]);
+    if made < *asked { said + " " + &format("status.fg_most", &[&(made + 1)]) } else { said }
 }
 
 /// How many the player asks for, who is to make them, and how many are made to each frame, or why none.
@@ -208,13 +221,18 @@ pub(super) fn stands() -> (u32, Generator, Result<u32, String>) {
     let who = chosen(number, [answers[0].is_ok() || streamline, answers[1].is_ok(), answers[2].is_ok(), answers[3].is_ok()]);
     let wanted = match allowed(count, who, number, &answers) {
         // (So are they Intel's.)
-        Ok(1..) if crate::classic::xefg::presents() => Err(format!("{who}'s counts from the next start on")),
+        Ok(1..) if crate::classic::xefg::presents() => Err(later(who)),
         // (The window is Streamline's until the game ends.)
-        Ok(1..) if streamline && who != Generator::Dlss => Err(format!("{who}'s counts from the next start on")),
+        Ok(1..) if streamline && who != Generator::Dlss => Err(later(who)),
         Ok(1..) if super::upscaler::is_own() => Err(OWN.into()),
         wanted => wanted,
     };
     (count, who, wanted)
+}
+
+/// Why there is none by somebody who is asked for now and has to be there from the start on.
+fn later(who: Generator) -> String {
+    format!("{who}'s counts from the next start on")
 }
 
 /// Why there is none while the engine makes its picture as large as the screen itself.
