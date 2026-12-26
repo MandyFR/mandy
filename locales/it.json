@@ -1013,6 +1013,8 @@
         "setting.timecycle_quality.label": "Qualità dell'ora del giorno",
         "setting.trainer.about": "{0} apre un menu per teletrasportarsi, far apparire veicoli o cambiare il meteo. Attivato durante il gioco, alcune azioni attendono il prossimo avvio.",
         "setting.trainer.label": "Menu trainer ({0})",
+        "setting.ultimate_edition.about": "Per chi possiede la Ultimate Edition o il suo upgrade: il gioco la considera tua. Ha effetto dal prossimo avvio.",
+        "setting.ultimate_edition.label": "Ultimate Edition",
         "setting.transfer_queues_enabled.about": "Permette al gioco di usare le sue code di trasferimento.",
         "setting.transfer_queues_enabled.label": "Code di trasferimento",
         "setting.tree_quality.about": "Il dettaglio degli alberi.",

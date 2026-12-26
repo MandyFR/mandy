@@ -192,7 +192,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.wide", &["hud_placement", "hud_scale"]),
             ("look.section.menu", &["language", "*menu_size", "*menu_opacity", "*see", "perf_alerts", "trainer"]),
             ("look.section.sound", &["+steadier_sound"]),
-            ("look.section.settings", &["+skip_intro", "*export", "*import", "*restart"]),
+            ("look.section.settings", &["+skip_intro", "ultimate_edition", "*export", "*import", "*restart"]),
         ],
     ),
     (
@@ -2009,7 +2009,7 @@ mod tests {
         "motion_blur_scale", "hud_placement", "hud_scale", "depth_of_field", "heat_haze", "crowd_density", "traffic_density", "perf_alerts", "+steadier_sound", "+skip_intro", "+dlss_preset", "+rr_preset",
         "hdr", "hdr_brightness", "hdr_peak_brightness", "hdr_black_level", "hdr_paper_white",
         "neural_scale", "neural_local_tone", "neural_auto_mask", "frame_warp_reach",
-        "full_reflections", "raw_reflections", "reflection_sparkles", "effect_vignettes",
+        "full_reflections", "raw_reflections", "reflection_sparkles", "effect_vignettes", "ultimate_edition",
     ];
 
     /// The key a row had in the layout's notation.

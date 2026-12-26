@@ -1012,6 +1012,8 @@
         "setting.timecycle_quality.label": "Qualidade do ciclo de horário",
         "setting.trainer.about": "{0} abre um menu para teletransportar, trazer veículos ou mudar o clima. Ativado durante o jogo, algumas ações aguardam o próximo início.",
         "setting.trainer.label": "Menu do trainer ({0})",
+        "setting.ultimate_edition.about": "Para quem tem a Ultimate Edition ou o upgrade dela: o jogo a considera sua. Vale a partir do próximo início.",
+        "setting.ultimate_edition.label": "Ultimate Edition",
         "setting.transfer_queues_enabled.about": "Permite que o jogo use suas filas de transferência.",
         "setting.transfer_queues_enabled.label": "Filas de transferência",
         "setting.tree_quality.about": "O detalhe das árvores.",

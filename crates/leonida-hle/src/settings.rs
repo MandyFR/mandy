@@ -530,6 +530,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         | Target::NeuralAutoMask
         | Target::NvapiCvv
         | Target::Trainer
+        | Target::UltimateEdition
         | Target::NoVignette
         | Target::EffectVignettes
         | Target::NoLetterbox
@@ -681,6 +682,8 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Anisotropic16 => leonida_gpu::ask_aniso_16(value != Some(0.0)),
         // Off or on from the next sample of the menu's thread on (`leonida_menu::set_trainer`).
         Target::Trainer => leonida_menu::set_trainer(value == Some(1.0)),
+        // Asked by the title with its add-ons, at its start.
+        Target::UltimateEdition => crate::modules::xstore::set_ultimate_edition(value == Some(1.0)),
         Target::Language => {
             const LANG_TAGS: [&str; 11] =
                 ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru", "it"];
@@ -792,6 +795,7 @@ fn ours_status(target: Target) -> String {
         | Target::TextureSharpness
         | Target::Anisotropic16
         | Target::Trainer
+        | Target::UltimateEdition
         | Target::Field { .. }
         | Target::OutputSize { .. } => String::new(),
     }
@@ -1673,6 +1677,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::TextureSharpness
             | Target::Anisotropic16
             | Target::Trainer
+            | Target::UltimateEdition
             | Target::Language => None,
         }
     }
@@ -1750,6 +1755,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::TextureSharpness
             | Target::Anisotropic16
             | Target::Trainer
+            | Target::UltimateEdition
             | Target::Language => {}
         }
     }

@@ -67,6 +67,7 @@ export const definitions: Definition[] = [
   def('first_person', SWITCH, { by: 'off' }),
   def('first_person_fov', ['70', '75', '80', '85', '90', '95', '100', '105', '110', '115', '120']),
   def('trainer', SWITCH, { by: 'off' }),
+  def('ultimate_edition', SWITCH, { by: 'off' }),
   def('scaling_mode', ['1/1', '1/2', '2/3', '3/4']),
   def('taa', ['0', '1', '2']),
   def('motion_blur', SWITCH),
