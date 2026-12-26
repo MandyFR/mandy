@@ -31,6 +31,9 @@ pub enum Pad {
     Haptics,
     /// What an extra button presses, by its name in `bind_<name>`: 0 nothing, else 1 to 16.
     Extra(&'static str),
+    /// What a button presses instead on foot, at a wheel, in a boat or in the air: 1 to 16, by its name in the menu's file (`pad_drive_l1`). Its own number
+    /// is itself.
+    Instead(&'static str),
 }
 
 /// What comes of a row here.
@@ -62,7 +65,7 @@ const OPTIONS: &[(&str, Does)] = &[
     ("dlss_rr", one(&[("ray_reconstruction", As::Same)])),
     ("raw_reflections", one(&[("rr_raw", As::Same)])),
     ("color_warmth", one(&[("color_temperature", As::Same)])),
-    // (The corners of the picture, its edges, and what comes while aiming, which this engine leaves out at the start only.)
+    // (The corners of the picture, its edges, and what comes while aiming.)
     ("no_vignette", one(&[("vignette", As::Not), ("dark_edges", As::Not), ("aim_vignette", As::Not)])),
     ("no_letterbox", one(&[("cutscene_bars", As::Not)])),
     ("texture_sharpness", one(&[("mip_bias", As::Words(&[("off", "off"), ("soft", "auto-soft"), ("full", "auto")]))])),
@@ -176,8 +179,7 @@ const OF_STARTS: &[(&str, Does, As)] = &[
     ("ds_edge_right_fn", Does::Pad(Pad::Extra("paddle_r2")), As::Same),
 ];
 
-/// The start options this engine has nothing for. (All of a pad's buttons for each way of moving, `pad_*`, are among them: here a button is another one
-/// everywhere.)
+/// The start options this engine has nothing for.
 #[cfg(test)]
 pub(crate) const NOTHING_AT_THE_START: &[&str] = &["controls", "gas_rise_ms", "steadier_sound", "fg_backend", "mfg_unlocker", "advisor", "graphics_preset"];
 
@@ -195,6 +197,9 @@ pub fn of_option(key: &str) -> Does {
 
 /// What comes of a start option, and how its words are said to it.
 pub fn of_start(key: &str) -> (Does, As) {
+    if let Some(start) = STARTS.iter().find(|s| s.key == key && key.starts_with("pad_")) {
+        return (Does::Pad(Pad::Instead(start.key)), As::Same);
+    }
     OF_STARTS.iter().find(|(of, ..)| *of == key).map_or((Does::Nothing, As::Same), |&(_, does, r#as)| (does, r#as))
 }
 
@@ -407,7 +412,7 @@ mod tests {
             }
         }
         for start in STARTS {
-            let nothing = NOTHING_AT_THE_START.contains(&start.key) || start.key.starts_with("pad_");
+            let nothing = NOTHING_AT_THE_START.contains(&start.key);
             assert_eq!(nothing, matches!(of_start(start.key).0, Does::Nothing), "{}", start.key);
         }
         assert!(NOTHING.iter().all(|(key, why)| SETTINGS.iter().any(|d| d.key == *key) && !why.is_empty()));

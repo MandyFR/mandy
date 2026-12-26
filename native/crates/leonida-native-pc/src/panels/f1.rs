@@ -320,6 +320,7 @@ impl Engine for Native {
             Pad::Word(key) => dualsense::say(key, value),
             Pad::Haptics => dualsense::set_haptics(value),
             Pad::Vibration => number.map(|part| vibration::set_strength(vibration::STRENGTH_KEY, 100.0 * part)).is_some(),
+            Pad::Instead(key) => leonida_native_input::situations::press_instead(key, number),
             Pad::Extra(name) => {
                 let Some(button) = pad_bindings::button_index(name) else { return false };
                 pad_bindings::set(Combo { modifier: None, button }, pressed(number.unwrap_or(0.0) as usize));
@@ -420,6 +421,9 @@ mod tests {
                 leonida_native_menu::does::Goes::Pad(Pad::Word(key)) => assert!(dualsense::knows(key, value), "{key} = {value}"),
                 leonida_native_menu::does::Goes::Pad(Pad::Number(key)) => assert!(dualsense::is(key) && (value.is_empty() || value.parse::<f32>().is_ok()), "{key} = {value}"),
                 leonida_native_menu::does::Goes::Pad(Pad::Extra(name)) => assert!(pad_bindings::button_index(name).is_some(), "{name}"),
+                leonida_native_menu::does::Goes::Pad(Pad::Instead(key)) => {
+                    assert!(leonida_native_input::situations::is(key) && value.parse::<u8>().is_ok_and(|n| (1..=16).contains(&n)), "{key} = {value}");
+                }
                 leonida_native_menu::does::Goes::Pad(Pad::Vibration) => assert!(value.parse::<f32>().is_ok(), "{value}"),
                 leonida_native_menu::does::Goes::Pad(Pad::Haptics) => assert!(matches!(value, "auto" | "0" | "1"), "{value}"),
             }

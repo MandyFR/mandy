@@ -200,8 +200,7 @@ fn a_grey_row_takes_nothing() {
         assert_eq!((files(&at), heard.take()), (before, Vec::new()), "{item:?}");
         assert_eq!(menu.place.note, Some(not_yet()), "{item:?}");
     }
-    // (The buttons of a pad for each way of moving are most of them.)
-    assert!((64 + 40..64 + 70).contains(&grey), "{grey}");
+    assert!((30..70).contains(&grey), "{grey}");
     i18n::set_language(Some("en"));
 }
 

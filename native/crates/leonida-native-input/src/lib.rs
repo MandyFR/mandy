@@ -22,6 +22,7 @@ mod frame;
 mod generic;
 mod endpoint;
 mod haptics;
+pub mod situations;
 mod speaker;
 pub mod hotkeys;
 pub mod impulse;
