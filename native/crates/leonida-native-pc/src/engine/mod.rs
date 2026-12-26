@@ -13,6 +13,7 @@ pub mod cutscene_bars;
 pub mod finer;
 pub mod effects;
 pub mod first_person;
+pub mod full_reflections;
 mod instance_list;
 pub(crate) mod jobs;
 pub(crate) mod order;
@@ -93,6 +94,7 @@ pub unsafe fn install(base: usize) -> Result<(), String> {
         crowds::install(base, hooks)?;
         rain_range::install(base, hooks)?;
         reflection_tiles::install(base, hooks)?;
+        full_reflections::install(base);
         weathers::install(base)?;
     }
     cutscene_bars::install(base);

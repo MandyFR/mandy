@@ -150,6 +150,9 @@ impl Pace {
             Duration::ZERO
         });
         let slept = left.max(hold).min(limit);
+        if holds && !slept.is_zero() && steady::on() {
+            super::reflex::submit_ends();
+        }
         sleep(slept);
         if let Some(even) = even.as_deref_mut().and_then(Option::as_mut) {
             even.released(Instant::now());

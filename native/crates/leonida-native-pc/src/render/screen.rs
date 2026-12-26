@@ -27,6 +27,7 @@ use super::slow::{self, On};
 use super::submit::lock;
 use super::textures::{Tex, Textures};
 use super::{frames, generate, hdr, pictures, reflex, refresh, streamline, warp};
+use crate::classic::xefg;
 use crate::d3d::err;
 use crate::panels::Pane;
 use crate::system::{self, window};
@@ -292,7 +293,8 @@ impl State {
         let through = self.chain.as_ref().is_some_and(|c| c.through);
         let panes = (self.over)(size);
         let engines = Engines { picture: &picture, bright: planes[under].colours == BRIGHT, over: over.as_ref(), size: picture_is, canvas, format, panes: &panes };
-        if !through && self.generates(&engines, self.shots.wants(frame))? {
+        let intels = self.chain.as_ref().is_some_and(|c| c.intels);
+        if !through && !intels && self.generates(&engines, self.shots.wants(frame))? {
             self.shown += 1;
             self.covered += u64::from(over.is_some());
             frames::shown();
@@ -302,7 +304,8 @@ impl State {
         let gathers = through && self.gathers();
         let inputs = if gathers { generate::take() } else { None };
         // (Apart from it, if there is something apart.)
-        let apart = inputs.is_some() && (over.is_some() || !panes.is_empty());
+        // (Intel's take a picture without the interface in any case.)
+        let apart = intels || inputs.is_some() && (over.is_some() || !panes.is_empty());
         // (A frame is not to be lost for it.)
         let plain = apart.then(|| self.plain(size, shown).map_err(streamline::retire).ok()).flatten();
         let chain = self.chain.as_ref().ok_or("there is no window")?;
@@ -361,6 +364,11 @@ impl State {
                     note(&mut self.whys, format!("a panel: {why}"));
                 }
             }
+            if intels {
+                // (What it names stays until the card is through with it.)
+                let without = plain.as_ref().map(|(texture, _)| xefg::Hudless { texture, state: D3D12_RESOURCE_STATE_COMMON, copied: false, ours: true });
+                flight.keeps.extend(xefg::tag(&list, without, size));
+            }
             let mut now = Use::Target;
             let read = if self.shots.wants(frame) {
                 barrier(&list, buffer, now, Use::CopiedFrom);
@@ -391,14 +399,20 @@ impl State {
             streamline::before_present(&streamline::Shows { frame: marked, size, inputs: inputs.as_ref(), plain, field: field.as_ref(), canvas });
         }
         // (Who sees to the times of generated pictures wants no wait here.)
-        let done = chain.present(if through { streamline::on() } else { self.generated.on() });
+        if intels {
+            xefg::before_present();
+        }
+        let done = chain.present(if through { streamline::on() } else { intels || self.generated.on() });
+        if intels {
+            xefg::after_present();
+        }
         reflex::present_end(marked);
         if through && let Err(why) = &done {
             streamline::retire(why.clone());
         }
         super::lead::whole(marked);
         done?;
-        let between = if through { streamline::after_present() } else { 0 };
+        let between = if through { streamline::after_present() } else if intels { generate::to_a_frame() } else { 0 };
         (0..between).for_each(|_| frames::given(true));
         frames::given(false);
         self.shown += 1;
@@ -823,6 +837,8 @@ struct Chain {
     buffers: u32,
     /// They are Streamline's, which generates at their present ([`streamline`]).
     through: bool,
+    /// They are Intel's, which do so too ([`xefg`]).
+    intels: bool,
     /// They lie on the window and are not its own: it still has others that somebody holds.
     _lies: Option<over::Over>,
     /// Presents so far; what the last answered; how Windows brought them to the screen.
@@ -844,6 +860,9 @@ impl Chain {
             Some(Err(why)) => streamline::retire(why),
             None => {}
         }
+        if let Some(chain) = Chain::of_intels(device, &factory, queue, window, size, format) {
+            return Ok(chain);
+        }
         let own = factory.cast().map_err(err("a window's buffers"))?;
         let plain = Chain::made(device, &factory, (&own, queue, BUFFERS), window, size, format);
         let Err(why) = &plain else { return plain };
@@ -862,6 +881,22 @@ impl Chain {
                 static ONCE: std::sync::Once = std::sync::Once::new();
                 ONCE.call_once(|| tracing::warn!("PC renderer: buffers on the window: {also}"));
                 plain
+            }
+        }
+    }
+
+    /// Intel's, if the player chose its frame generation before the start and it is to be had: else none, and why is said once.
+    fn of_intels(device: &ID3D12Device, factory: &IDXGIFactory5, queue: &ID3D12CommandQueue, window: usize, size: [u32; 2], format: DXGI_FORMAT) -> Option<Chain> {
+        if !xefg::on() {
+            return None;
+        }
+        let desc = described(size, format, BUFFERS, true);
+        let swap = xefg::swap_chain(factory, device, queue, HWND(window as *mut _), &desc, xefg::host_vendor())?;
+        match swap.cast().map_err(err("a window's buffers")).and_then(|swap| Chain::with(device, factory, swap, window, (size, format, BUFFERS, true), None)) {
+            Ok(chain) => Some(Chain { intels: true, ..chain }),
+            Err(why) => {
+                tracing::warn!("PC renderer: Intel's buffers for the window: {why}");
+                None
             }
         }
     }
@@ -900,7 +935,7 @@ impl Chain {
             let desc = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: buffers, ..Default::default() };
             let views = device.CreateDescriptorHeap(&desc).map_err(err("views of a window's buffers"))?;
             let swap = swap.cast::<IDXGISwapChain3>().map_err(err("a window's buffers"))?;
-            Chain { swap, window, size, format, tears, views, targets: Vec::new(), white: 0.0, buffers, through: false, _lies: lies, presents: Cell::new(0), answered: Cell::new(0), brought: Cell::new(-1) }
+            Chain { swap, window, size, format, tears, views, targets: Vec::new(), white: 0.0, buffers, through: false, intels: false, _lies: lies, presents: Cell::new(0), answered: Cell::new(0), brought: Cell::new(-1) }
         };
         chain.take(device)?;
         tracing::info!(

@@ -4,9 +4,9 @@
 //! the screen and may write again before that is shown, so they are copied there ([`copied`]); its camera, read at the same place ([`camera`]); and
 //! the picture itself, at the present (`screen_generated.rs`). The engine records the next frame while this one is still to be shown: what was
 //! gathered waits until the list it belongs to goes to the card ([`ran`]), which the thread that shows frames does. From an earlier port's `dlssfg.rs`
-//! (GPL-3.0-or-later). There are two generators: NVIDIA's, by way of us ([`super::dlssg`]) or of Streamline ([`super::streamline`]), and AMD's
-//! ([`super::fsr::generated`]). Ours and AMD's take what is gathered here, whoever made the engine's picture as large as the screen, as long as that was
-//! one of ours and not the engine's own.
+//! (GPL-3.0-or-later). There are three generators: NVIDIA's, by way of us ([`super::dlssg`]) or of Streamline ([`super::streamline`]), AMD's
+//! ([`super::fsr::generated`]), and MVFG, the usual engine's own, which needs no library ([`crate::classic::mvfg`]). All but Streamline take what is
+//! gathered here, whoever made the engine's picture as large as the screen, as long as that was one of ours and not the engine's own.
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::*};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -34,8 +34,12 @@ fn held<T>(lock: &'static Mutex<T>) -> MutexGuard<'static, T> {
 pub(super) enum Generator {
     Dlss,
     Fsr,
-    /// Another one the settings know and that is not here yet.
-    Later(&'static str),
+    /// The usual engine's own.
+    Mvfg,
+    /// DittoSR's, by its library, which has the same calls as AMD's.
+    Ditto,
+    /// Intel's, which is a window's buffers of its own that make them at the present ([`crate::classic::xefg`]): settled at the start.
+    Xefg,
 }
 
 impl Generator {
@@ -44,7 +48,9 @@ impl Generator {
         match self {
             Generator::Dlss => Some(0),
             Generator::Fsr => Some(1),
-            Generator::Later(_) => None,
+            Generator::Mvfg => Some(2),
+            Generator::Ditto => Some(3),
+            Generator::Xefg => None,
         }
     }
 }
@@ -54,19 +60,23 @@ impl std::fmt::Display for Generator {
         f.write_str(match self {
             Generator::Dlss => "DLSS",
             Generator::Fsr => "FSR",
-            Generator::Later(name) => name,
+            Generator::Mvfg => "MVFG",
+            Generator::Ditto => "DittoSR",
+            Generator::Xefg => "XeFG",
         })
     }
 }
 
 static ASKED: AtomicU32 = AtomicU32::new(0);
-/// As the settings have it: 1 DLSS, 2 FSR, 3 XeSS, else whichever there is ([`chosen`]).
+/// As the settings have it: 1 DLSS, 2 FSR, 3 MVFG, 4 DittoSR, 5 XeFG, else whichever there is ([`chosen`]).
 static WHO: AtomicU32 = AtomicU32::new(0);
 /// How many each makes at the most on this card, or why none.
-static OFFERED: [OnceLock<Result<u32, String>>; 2] = [const { OnceLock::new() }; 2];
-static GAVE_UP: [OnceLock<String>; 2] = [const { OnceLock::new() }; 2];
+static OFFERED: [OnceLock<Result<u32, String>>; ALL] = [const { OnceLock::new() }; ALL];
+static GAVE_UP: [OnceLock<String>; ALL] = [const { OnceLock::new() }; ALL];
+/// How many there are here ([`Generator::place`]).
+const ALL: usize = 4;
 /// Why there is none by one that was never heard of.
-const UNHEARD: [&str; 2] = ["DLSS is not to be had here", "AMD's library is not to be had here (`mandy get-fsr` fetches it)"];
+const UNHEARD: [&str; ALL] = ["DLSS is not to be had here", "AMD's library is not to be had here (`mandy get-fsr` fetches it)", "there is no card", "DittoSR is not to be had here (its folder `dittosr` beside leonida.exe)"];
 /// The library refuses pictures like the ones there are now.
 static REFUSED: AtomicBool = AtomicBool::new(false);
 
@@ -77,21 +87,60 @@ pub fn ask(count: u32) {
 
 pub fn ask_generator(who: Option<u32>) {
     WHO.store(who.unwrap_or(0), Relaxed);
+    if who == Some(DITTO) {
+        super::fsr::ditto_asked();
+    }
 }
 
-/// Whom the settings' number means: if they leave it open, DLSS where it makes any, else FSR where that does.
-fn chosen(who: u32, can: [bool; 2]) -> Generator {
+const MVFG: u32 = 3;
+const DITTO: u32 = 4;
+const XEFG: u32 = 5;
+
+/// How many the player asks for to each frame, and whether that is Intel's to do.
+pub(crate) fn asked() -> u32 {
+    ASKED.load(Relaxed)
+}
+
+pub(crate) fn asks_intel() -> bool {
+    WHO.load(Relaxed) == XEFG
+}
+
+/// What Intel's buffers take of the frame that is shown now.
+pub(crate) fn for_xefg() -> Option<crate::classic::dlssfg::XefgInputs> {
+    let Inputs { copies, said, view, .. } = take()?;
+    Some(crate::classic::dlssfg::XefgInputs {
+        depth: copies.depth.clone(),
+        vectors: copies.vectors.clone(),
+        vectors_size: said.vectors_size,
+        vectors_scale: said.vectors_scale.map(|v| if v == 0.0 { 1.0 } else { v }),
+        jitter: said.jitter,
+        reset: said.reset,
+        depth_inverted: said.inverted,
+        vectors_jittered: said.vectors_jittered,
+        vectors_at_output: said.vectors_size != said.render,
+        camera: view.map(|view| (single(&view.from_world), single(&view.to_clip))),
+        keep: copies,
+    })
+}
+
+/// Whom the settings' number means: if they leave it open, DLSS where it makes any, else FSR where that does, else MVFG.
+fn chosen(who: u32, can: [bool; ALL]) -> Generator {
     match who {
         1 => Generator::Dlss,
         2 => Generator::Fsr,
-        3 => Generator::Later("XeSS"),
-        _ if !can[0] && can[1] => Generator::Fsr,
-        _ => Generator::Dlss,
+        XEFG => Generator::Xefg,
+        MVFG => Generator::Mvfg,
+        DITTO => Generator::Ditto,
+        _ => match can {
+            [false, true, ..] => Generator::Fsr,
+            [false, false, true, _] => Generator::Mvfg,
+            _ => Generator::Dlss,
+        },
     }
 }
 
 /// How many each makes at the most, or why none.
-fn answers() -> [Result<u32, String>; 2] {
+fn answers() -> [Result<u32, String>; ALL] {
     std::array::from_fn(|i| match GAVE_UP[i].get() {
         Some(why) => Err(why.clone()),
         None => {
@@ -127,6 +176,9 @@ pub(super) fn refused(is: bool) {
 
 /// What it does now, for the menu.
 pub(crate) fn status() -> String {
+    if let Some(does) = crate::classic::xefg::status() {
+        return does;
+    }
     if asked_of_streamline() > 0
         && let Some(does) = super::streamline::does()
     {
@@ -149,8 +201,10 @@ fn told((asked, who, wanted): &(u32, Generator, Result<u32, String>), refused: b
 pub(super) fn stands() -> (u32, Generator, Result<u32, String>) {
     let (count, number, answers) = (ASKED.load(Relaxed), WHO.load(Relaxed), answers());
     let streamline = super::streamline::live();
-    let who = chosen(number, [answers[0].is_ok() || streamline, answers[1].is_ok()]);
+    let who = chosen(number, [answers[0].is_ok() || streamline, answers[1].is_ok(), answers[2].is_ok(), answers[3].is_ok()]);
     let wanted = match allowed(count, who, number, &answers) {
+        // (So are they Intel's.)
+        Ok(1..) if crate::classic::xefg::presents() => Err(format!("{who}'s counts from the next start on")),
         // (The window is Streamline's until the game ends.)
         Ok(1..) if streamline && who != Generator::Dlss => Err(format!("{who}'s counts from the next start on")),
         Ok(1..) if super::upscaler::is_own() => Err(OWN.into()),
@@ -169,6 +223,9 @@ pub(super) fn wanted() -> Result<u32, String> {
 
 /// So many are made to each frame by now, whoever makes them.
 pub(super) fn to_a_frame() -> u32 {
+    if crate::classic::xefg::presents() {
+        return crate::classic::xefg::shown_each().map_or(0, |(_, shown)| shown.saturating_sub(1));
+    }
     if super::streamline::live() { super::streamline::generated() } else { wanted().unwrap_or(0) }
 }
 
@@ -181,20 +238,20 @@ pub(crate) fn makes() -> bool {
 pub(super) fn asked_of_streamline() -> u32 {
     let count = ASKED.load(Relaxed);
     // (Whether DLSS's own library is there besides does not count: Streamline has its own.)
-    let who = chosen(WHO.load(Relaxed), [true, false]);
+    let who = chosen(WHO.load(Relaxed), [true, false, false, false]);
     if who != Generator::Dlss || GAVE_UP[0].get().is_some() { 0 } else { count }
 }
 
 /// `number`: whom the settings name.
-fn allowed(count: u32, who: Generator, number: u32, answers: &[Result<u32, String>; 2]) -> Result<u32, String> {
+fn allowed(count: u32, who: Generator, number: u32, answers: &[Result<u32, String>; ALL]) -> Result<u32, String> {
     if count == 0 {
         return Ok(0);
     }
-    let Some(i) = who.place() else { return Err(format!("{who}'s is not in Native yet. Choose DLSS or FSR")) };
+    let Some(i) = who.place() else { return Err(format!("{who} makes them at the window's present, from the next start on")) };
     match (&answers[i], answers) {
         (Ok(most), _) => Ok(count.min(*most)),
         // (Nobody was named, and neither can.)
-        (_, [Err(dlss), Err(fsr)]) if !(1..=2).contains(&number) => Err(format!("DLSS: {dlss}; FSR: {fsr}")),
+        (_, [Err(dlss), Err(fsr), Err(_), _]) if !(1..=XEFG).contains(&number) => Err(format!("DLSS: {dlss}; FSR: {fsr}")),
         (Err(why), _) => Err(format!("{who}: {why}")),
     }
 }
@@ -465,7 +522,7 @@ pub(super) fn copy(list: &ID3D12GraphicsCommandList7, depth: &Tex, vectors: &Tex
 /// The upscaler's work is in `list`, which is open: the frame's depth and movements are copied behind it. Nothing, if nobody wants them.
 /// [`recorded`] has to follow.
 pub(super) fn copied(list: &ID3D12GraphicsCommandList7, depth: &Tex, vectors: &Tex, said: Said) -> Option<Inputs> {
-    if !matches!(wanted(), Ok(1..)) && super::streamline::wants() == 0 && !super::warp::wanted() {
+    if !matches!(wanted(), Ok(1..)) && !crate::classic::xefg::presents() && super::streamline::wants() == 0 && !super::warp::wanted() {
         return None;
     }
     let copies = match copy(list, depth, vectors) {

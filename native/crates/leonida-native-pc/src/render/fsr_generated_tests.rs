@@ -142,7 +142,7 @@ fn a_frame_is_three_calls_of_one_number_and_a_refusal_says_which() {
 fn the_library_makes_the_picture_between_two() {
     let Some(folder) = std::env::var_os("LEONIDA_NATIVE_FSR_PATH").map(PathBuf::from).filter(|f| f.join(PART).is_file()) else { return };
     let Some(gpu) = Gpu::get() else { return };
-    let library: &'static Library = Box::leak(Box::new(load(&folder).unwrap().0));
+    let library: &'static Library = Box::leak(Box::new(load(&folder, LIBRARY).unwrap().0));
     println!("{:?}", versions(library, &gpu.device, CREATE));
     const SIZE: [u32; 2] = [1280, 720];
     const PITCH: u32 = SIZE[0] * 4;

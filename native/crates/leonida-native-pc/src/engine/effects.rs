@@ -35,6 +35,14 @@ pub fn keep(effect: ScreenEffect, kept: bool) {
     WITHOUT[effect].store(!kept, Relaxed);
 }
 
+/// The corners that the game's passing effects darken stay where those that are always there are left out.
+static EFFECTS_CORNERS: AtomicBool = AtomicBool::new(true);
+
+/// Whether they stay. (With the corners that are always there they do in any case.)
+pub fn keep_effects_corners(kept: bool) {
+    EFFECTS_CORNERS.store(kept, Relaxed);
+}
+
 /// How much there is of the darker edges and of what is laid over the picture, the bits of it. [`BY_EACH`]: whether there is all or nothing of each is
 /// the player's choice for it.
 static DARKENING: AtomicU32 = AtomicU32::new(BY_EACH);
@@ -133,7 +141,7 @@ extern "system" fn flares(of: usize) {
 /// Where darker corners lie, how they run out, their colour, and how much there is of them: at nought the engine's programs leave them out.
 type Corners = [f32; 16];
 const HOW_MUCH: usize = 7;
-/// The engine has two of them. This is what it knows of the one that is always there.
+/// The engine has two of them. This is what it knows of the one that is always there; the other is for the game's effects.
 const ALWAYS: usize = 0x765_9A80;
 
 extern "system" fn corners(which: usize, out: *mut Corners, settings: usize) {
@@ -141,7 +149,7 @@ extern "system" fn corners(which: usize, out: *mut Corners, settings: usize) {
     unsafe {
         let engine: extern "system" fn(usize, *mut Corners, usize) = std::mem::transmute(ENGINES_CORNERS.load(Acquire));
         engine(which, out, settings);
-        if left_out(CORNERS) && which == BASE.load(Relaxed) + ALWAYS {
+        if left_out(CORNERS) && (which == BASE.load(Relaxed) + ALWAYS || !EFFECTS_CORNERS.load(Relaxed)) {
             (*out)[HOW_MUCH] = 0.0;
         }
     }
@@ -297,6 +305,11 @@ mod tests {
         let (always, other) = without(ScreenEffect::Vignette, || (ask(ALWAYS), ask(ALWAYS + 0x110)));
         assert_eq!(always, std::array::from_fn(|i| if i == HOW_MUCH { 0.0 } else { 3.0 }));
         assert_eq!(other, [3.0; 16]);
+        // Those of the game's effects go along if the player wants none of them, but only with the others.
+        keep_effects_corners(false);
+        assert_eq!(ask(ALWAYS + 0x110), [3.0; 16]);
+        assert_eq!(without(ScreenEffect::Vignette, || ask(ALWAYS + 0x110))[HOW_MUCH], 0.0);
+        keep_effects_corners(true);
     }
 
     #[test]

@@ -24,7 +24,7 @@ const CANNOT: i32 = 77;
 const TITLE: &str = "7952987A";
 
 /// What the other engine is told by names of its own, from what this one was told.
-const TOLD: [(&str, &str); 14] = [
+const TOLD: [(&str, &str); 16] = [
     ("LEONIDA_DLSS_PATH", "LEONIDA_NATIVE_DLSS_PATH"),
     ("LEONIDA_FSR_PATH", "LEONIDA_NATIVE_FSR_PATH"),
     ("LEONIDA_STREAMLINE_DIR", "LEONIDA_NATIVE_STREAMLINE_DIR"),
@@ -41,6 +41,8 @@ const TOLD: [(&str, &str); 14] = [
     ("LEONIDA_DLSS_PRESET", "LEONIDA_NATIVE_DLSS_PRESET"),
     ("LEONIDA_FRAME_GENERATION", "LEONIDA_NATIVE_FRAME_GENERATION"),
     ("LEONIDA_DLSS_RR", "LEONIDA_NATIVE_RR"),
+    ("LEONIDA_RT", "LEONIDA_NATIVE_RAY_TRACING"),
+    ("LEONIDA_DLSS_RR_PRESET", "LEONIDA_NATIVE_RR_PRESET"),
 ];
 
 /// How the game is to start, as this program was told on its command line.
@@ -93,8 +95,13 @@ fn run(exe: &Path, asked: &Asked) -> Result<i32, String> {
     {
         other.env("LEONIDA_NATIVE_CONTROLS_INI", controls);
     }
-    // (It runs from the cache, where nothing of NVIDIA's or AMD's lies beside it.)
-    for (ours, theirs, name) in [("LEONIDA_DLSS_PATH", "LEONIDA_NATIVE_DLSS_PATH", "dlss"), ("LEONIDA_FSR_PATH", "LEONIDA_NATIVE_FSR_PATH", "fsr")] {
+    // (It runs from the cache, where nothing of NVIDIA's, AMD's or Intel's lies beside it. What it looks for beside this program by itself: Intel's
+    // libraries, there or in `xess`, and `dittosr`.)
+    other.env("LEONIDA_NATIVE_BESIDE", &beside);
+    for (ours, theirs, name) in [
+        ("LEONIDA_DLSS_PATH", "LEONIDA_NATIVE_DLSS_PATH", "dlss"),
+        ("LEONIDA_FSR_PATH", "LEONIDA_NATIVE_FSR_PATH", "fsr"),
+    ] {
         let folder = beside.join(name);
         if std::env::var_os(ours).is_none() && folder.is_dir() {
             other.env(theirs, folder);

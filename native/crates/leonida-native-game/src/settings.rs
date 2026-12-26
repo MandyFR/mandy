@@ -9,6 +9,9 @@
 //! at +0x4E0 and its video part at +0x628. Offsets here are of the
 //! block, as read in the title's code.
 
+// The usual engine's settings. (`title` stands beside this file in the launcher as well, which reads both.)
+use super::title;
+
 /// The size of a settings block.
 pub const BLOCK_SIZE: usize = 0x6F8;
 
@@ -72,9 +75,14 @@ pub enum Target {
     /// DLSS 5 neural rendering on the finished picture
     /// (`leonida_native_gpu::dlss::nr`, experimental): 0 off, 1 on.
     NeuralRendering,
-    /// The size its model works at, each side as a part of the picture's
-    /// (`leonida_native_gpu::dlss::nr::ask_scale`): 1, 0.75 or 0.5.
-    NeuralRenderingScale,
+    /// How strongly it changes one part of the picture; its look; its passes a frame; its size, as a part of the picture's; the contrast from place to
+    /// place by itself; whether it tells people apart by itself (`leonida_gpu::dlssnr`).
+    NeuralStrength(Neural),
+    NeuralStyle,
+    NeuralLevel,
+    NeuralScale,
+    NeuralLocalTone,
+    NeuralAutoMask,
     /// The pictures frame generation makes to each of the title's frames
     /// (`leonida_native_gpu::dlssfg`): 0 none, 1 to 5.
     FrameGeneration,
@@ -82,7 +90,7 @@ pub enum Target {
     FrameGenerator,
     /// Fewer of the title's frames where the finished ones, generated ones too, would be more than the screen shows: 0 off, 1 on.
     UnderScreen,
-    /// Textures loaded for the screen's size and at every speed: 0 as the engine does it, 1 so.
+    /// Textures loaded for the screen's size and at every speed: 0 as the engine does it, 1 so, 2 only at every speed, 3 that while the card has room.
     SharperTextures,
     /// The levels below the title's choice every streamed texture is asked
     /// for (`leonida_native_gpu::cardmem` `ask_texture_drop`): 0 to 2.
@@ -94,6 +102,12 @@ pub enum Target {
     /// One of the title's screen effects ([`ScreenEffect`]): 0 left out, 1 kept (the
     /// title's own look).
     ScreenEffect(ScreenEffect),
+    /// With [`ScreenEffect::Vignette`] left out, the corners the title's passing effects darken: 0 left out as well, 1 kept.
+    EffectVignettes,
+    /// Reflections are traced for every pixel at every quality of the light: 0 as each quality has it, 1 so.
+    FullReflections,
+    /// Points that flash in what shines are bounded ahead of DLSS (`leonida_gpu::firefly`): 0 as they come, 1 bounded.
+    ReflectionSparkles,
     /// How much of the darker screen edges and of the overlay there is, 0 to 1. Default (or less than 0) leaves it to their own options.
     Darkening,
     /// Something of the light ([`Light`]).
@@ -115,6 +129,8 @@ pub enum Target {
     HdrPaperWhite,
     /// Frames that come slower than the limit are shown at even intervals, by the usual engine's pacer (`leonida_gpu::frame`): 0 off, 1 on.
     FramePacer,
+    /// A word on the picture when a problem of the performance lasts (`leonida_gpu::overlay::advisor`): 0 never, 1 then, 2 what holds the frame rate too.
+    PerfAlerts,
     /// Surfaces seen at a slant are read with up to 16 texels: 0 as the title asks, 1 so.
     Anisotropic16,
     /// Composite draw distance scale (`object_detail_distance`, `grass_lod`, and inverse
@@ -182,7 +198,7 @@ impl Target {
             Target::Sharpening => Some("0.2"),
             Target::Exposure => Some("0.0 EV"),
             Target::Warmth => Some("0%"),
-            Target::Filter(of) => leonida_game::settings::Target::Color(of).layer_default(),
+            Target::Filter(of) => title::Target::Color(of).layer_default(),
             Target::HudPlacement => Some("centered"),
             Target::HudScale => Some("100%"),
             Target::RayReconstruction | Target::Fsr4Int8 => Some("off"),
@@ -190,7 +206,12 @@ impl Target {
             Target::RrPreset => Some("auto"),
             Target::RrRaw => Some("off"),
             Target::NeuralRendering => Some("off"),
-            Target::NeuralRenderingScale => Some("100%"),
+            Target::NeuralStrength(of) => title::Target::NeuralStrength(of).layer_default(),
+            Target::NeuralStyle => title::Target::NeuralStyle.layer_default(),
+            Target::NeuralLevel => title::Target::NeuralLevel.layer_default(),
+            Target::NeuralScale => title::Target::NeuralScale.layer_default(),
+            Target::NeuralLocalTone => title::Target::NeuralLocalTone.layer_default(),
+            Target::NeuralAutoMask => title::Target::NeuralAutoMask.layer_default(),
             Target::Sharpener => Some("rcas"),
             Target::Reflex => Some("on"),
             Target::FrameWarp => Some("off"),
@@ -205,15 +226,17 @@ impl Target {
             Target::FirstPersonFov => Some("game"),
             Target::ScreenEffect(_) => Some("on"),
             Target::Darkening => Some("custom"),
+            Target::EffectVignettes => Some("on"),
+            Target::FullReflections | Target::ReflectionSparkles => Some("off"),
             Target::Light(of) => Some(of.usual()),
             Target::MipBias => Some("off"),
             Target::WeatherLook => Some("game"),
             Target::DisplayMode => Some("borderless"),
             Target::Hdr => Some("off"),
             Target::HdrPaperWhite => Some("150"),
-            // (On with the usual engine; here nobody has measured it.)
-            Target::FramePacer => Some("off"),
+            Target::FramePacer => Some("on"),
             Target::Anisotropic16 => Some("on"),
+            Target::PerfAlerts => Some("off"),
             Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity | Target::PanelScale => Some("100%"),
             Target::PanelSide => Some("left"),
             Target::Ours(ours) => Some(ours.usual()),
@@ -244,7 +267,12 @@ impl Target {
             | Target::RrRaw
             | Target::Fsr4Int8
             | Target::NeuralRendering
-            | Target::NeuralRenderingScale
+            | Target::NeuralStrength(_)
+            | Target::NeuralStyle
+            | Target::NeuralLevel
+            | Target::NeuralScale
+            | Target::NeuralLocalTone
+            | Target::NeuralAutoMask
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::UnderScreen
@@ -254,6 +282,9 @@ impl Target {
             | Target::FirstPersonFov
             | Target::ScreenEffect(_)
             | Target::Darkening
+            | Target::EffectVignettes
+            | Target::FullReflections
+            | Target::ReflectionSparkles
             | Target::Light(_)
             | Target::MipBias
             | Target::WeatherLook
@@ -262,6 +293,7 @@ impl Target {
             | Target::HdrPaperWhite
             | Target::FramePacer
             | Target::Anisotropic16
+            | Target::PerfAlerts
             | Target::CrowdDensity
             | Target::TrafficDensity
             | Target::PanelScale
@@ -453,9 +485,11 @@ pub enum Page {
 
 /// One value offered, as the usual engine has it: its text in the file and the menu, and the number stored (as the field's kind; for one of the layer's
 /// own options, as its [`Target`] says).
-pub use leonida_game::settings::Choice;
+pub use super::title::Choice;
 /// A filter of the finished picture: the usual engine's.
-pub use leonida_game::settings::Color;
+pub use super::title::Color;
+/// What a strength of neural rendering is of: the usual engine's.
+pub use super::title::Neural;
 
 /// One option of the file and the menu.
 #[derive(Debug, Clone, Copy)]
@@ -604,7 +638,7 @@ const fn ours(key: &'static str, label: &'static str, about: &'static str, what:
 
 /// An option that is the usual engine's in every word and value (`leonida_game::settings`), and its variable; what becomes of it here is `target`'s.
 const fn usual(key: &'static str, target: Target, when: When) -> Setting {
-    let all = leonida_game::settings::SETTINGS;
+    let all = title::SETTINGS;
     let mut i = 0;
     while !same(all[i].key, key) {
         i += 1;
@@ -631,6 +665,7 @@ const fn filter(key: &'static str, of: Color) -> Setting {
 /// line is read, and saved again, under the current key.
 pub const RENAMED_KEYS: &[(&str, &str)] = &[
     ("draw_scale", "draw_distance"),
+    ("neural_rendering_scale", "neural_scale"),
     ("lod_scale", "object_detail_distance"),
     ("tex_lod_scale_global", "texture_distance_all"),
     ("tex_lod_scale_mat_high", "texture_distance_high_mat"),
@@ -668,31 +703,17 @@ pub fn anothers_key(key: &str) -> bool {
         || key.starts_with("macro_")
 }
 
-/// Values of options that only such a program has something for: here it is as if the option were at its default.
-pub fn anothers_value(key: &str, value: &str) -> bool {
-    let of: &[&str] = match key {
-        "upscaler" => &["dittosr"],
-        "frame_generator" => &["mvfg", "ditto"],
-        _ => &[],
-    };
-    of.iter().any(|v| v.eq_ignore_ascii_case(value))
-}
-
-/// Options of the usual engine's file under another name than here, and values of theirs.
+/// Options of the usual engine's file under another name than here.
 const THEIR_KEYS: &[(&str, &str)] = &[("dlss_rr", "ray_reconstruction")];
-const THEIR_VALUES: &[(&str, &str, &str)] = &[("frame_generator", "xefg", "xess")];
-/// Options that are in the table, and that nothing here does yet.
-const NOT_YET: &[&str] = &["neural_rendering", "neural_rendering_scale"];
 
 /// What `key = value` of the usual engine's file is here: the option, and its value as this side writes it. None: this engine has nothing for it, or
 /// not that value. (The launcher says of its rows which do nothing here by this: it reads this file.)
 pub fn taken_as<'a>(key: &str, value: &'a str) -> Option<(&'static Setting, &'a str)> {
     let key = THEIR_KEYS.iter().find(|(theirs, _)| *theirs == key).map_or(key, |&(_, ours)| ours);
-    let of = SETTINGS.iter().find(|of| of.key == key && !NOT_YET.contains(&key))?;
+    let of = SETTINGS.iter().find(|of| of.key == key)?;
     if value.eq_ignore_ascii_case("default") {
         return Some((of, "default"));
     }
-    let value = THEIR_VALUES.iter().find(|(k, theirs, _)| *k == key && theirs.eq_ignore_ascii_case(value)).map_or(value, |&(_, _, ours)| ours);
     let same = |c: &Choice| c.text.eq_ignore_ascii_case(value) || value.parse::<f64>().is_ok_and(|n| (c.value - n).abs() < 1e-4);
     of.choices.iter().find(|c| same(c)).map(|c| (of, c.text))
 }
@@ -783,9 +804,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler",
         page: Page::Picture,
         label: "Upscaler",
-        about: "Game Default (TAAU) uses the game's upscaler. At 1920x1080 it renders at 1280x720. Select DLSS or FSR to change the render scale (XeSS is not in this program: it leaves the game's own).",
+        about: "Game Default (TAAU) uses the game's upscaler. At 1920x1080 it renders at 1280x720. Select DLSS, FSR, XeSS (its libxess.dll in a folder xess beside leonida.exe) or DittoSR (its folder dittosr there) to change the render scale.",
         target: Target::Upscaler,
-        choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0), c("xess", 3.0)],
+        choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0), c("dittosr", 3.0), c("xess", 4.0)],
         when: When::Reset,
         env: Some("LEONIDA_NATIVE_UPSCALER"),
     },
@@ -814,6 +835,7 @@ pub const SETTINGS: &[Setting] = &[
         target: Target::Sharpening,
         choices: &[
             c("off", 0.0),
+            c("0.05", 0.05),
             c("0.1", 0.1),
             c("0.2", 0.2),
             c("0.3", 0.3),
@@ -854,7 +876,7 @@ pub const SETTINGS: &[Setting] = &[
         label: "Ray Reconstruction preset",
         about: "The model Ray Reconstruction works with. Default: the one NVIDIA's library picks for this driver.",
         target: Target::RrPreset,
-        choices: &[c("d", 4.0), c("e", 5.0)],
+        choices: &[c("d", 4.0), c("e", 5.0), c("f", 6.0)],
         when: When::Now,
         env: Some("LEONIDA_NATIVE_RR_PRESET"),
     },
@@ -888,26 +910,16 @@ pub const SETTINGS: &[Setting] = &[
         when: When::Start("AMD's library is loaded once, before the game begins"),
         env: Some("LEONIDA_NATIVE_FSR4_INT8"),
     },
-    Setting {
-        key: "neural_rendering",
-        page: Page::Picture,
-        label: "Neural Rendering (DLSS 5)",
-        about: "Off by default. Needs DLSS or FSR as the upscaler, a card and driver that have it, and NVIDIA's own nvngx_dlssnr.dll, which you put into the dlss folder.",
-        target: Target::NeuralRendering,
-        choices: &[c("off", 0.0), c("on", 1.0)],
-        when: When::Now,
-        env: None,
-    },
-    Setting {
-        key: "neural_rendering_scale",
-        page: Page::Picture,
-        label: "Neural Rendering resolution",
-        about: "Sets the model resolution. Lower settings reduce GPU work and fine detail. The display resolution stays the same.",
-        target: Target::NeuralRenderingScale,
-        choices: &[c("100%", 1.0), c("75%", 0.75), c("50%", 0.5)],
-        when: When::Now,
-        env: None,
-    },
+    usual("neural_rendering", Target::NeuralRendering, When::Now),
+    usual("neural_intensity", Target::NeuralStrength(Neural::Intensity), When::Now),
+    usual("neural_tone", Target::NeuralStrength(Neural::Tone), When::Now),
+    usual("neural_local_tone", Target::NeuralLocalTone, When::Now),
+    usual("neural_structure", Target::NeuralStrength(Neural::Structure), When::Now),
+    usual("neural_skin", Target::NeuralStrength(Neural::Skin), When::Now),
+    usual("neural_style", Target::NeuralStyle, When::Now),
+    usual("neural_level", Target::NeuralLevel, When::Now),
+    usual("neural_scale", Target::NeuralScale, When::Now),
+    usual("neural_auto_mask", Target::NeuralAutoMask, When::Now),
     Setting {
         key: "hud_placement",
         page: Page::Picture,
@@ -1009,9 +1021,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generator",
         page: Page::Picture,
         label: "Frame generator",
-        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation (Streamline; RTX 40/50) or AMD FSR (2x on any card). XeSS is not in this program: it makes none.",
+        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation (Streamline; RTX 40/50), AMD FSR (2x on any card) or MVFG, Mandy's own (any card, up to 6x), DittoSR (its ini's frame_gen=1), or XeFG, Intel's (its libraries in a folder xess beside leonida.exe; chosen at the start).",
         target: Target::FrameGenerator,
-        choices: &[c("dlss", 1.0), c("fsr", 2.0), c("xess", 3.0)],
+        choices: &[c("dlss", 1.0), c("fsr", 2.0), c("mvfg", 3.0), c("ditto", 4.0), c("xefg", 5.0)],
         when: When::Now,
         env: Some("LEONIDA_NATIVE_FRAME_GENERATOR"),
     },
@@ -1069,9 +1081,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "sharper_textures",
         page: Page::Picture,
         label: "Sharper textures",
-        about: "Loads textures for the size of the screen, not of the smaller picture an upscaler starts from, and no longer holds them back at high speed. Takes more memory on the card.",
+        about: "Loads textures for the size of the screen, not of the smaller picture an upscaler starts from, and no longer holds them back at high speed. At speed: only the latter, always or while the card has room. Takes more memory on the card.",
         target: Target::SharperTextures,
-        choices: &[c("off", 0.0), c("on", 1.0)],
+        choices: &[c("off", 0.0), c("on", 1.0), c("at speed", 2.0), c("at speed, with room", 3.0)],
         when: When::Now,
         env: None,
     },
@@ -1161,6 +1173,9 @@ pub const SETTINGS: &[Setting] = &[
         when: When::Now,
         env: Some("LEONIDA_NATIVE_HEAT_HAZE"),
     },
+    usual("effect_vignettes", Target::EffectVignettes, When::Now),
+    usual("full_reflections", Target::FullReflections, When::Reset),
+    usual("reflection_sparkles", Target::ReflectionSparkles, When::Now),
     Setting {
         key: "ray_tracing",
         page: Page::Picture,
@@ -1481,6 +1496,7 @@ pub const SETTINGS: &[Setting] = &[
         when: When::Reset,
         env: None,
     },
+    usual("perf_alerts", Target::PerfAlerts, When::Now),
     Setting {
         key: "panel_scale",
         page: Page::Picture,

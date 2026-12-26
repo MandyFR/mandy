@@ -99,7 +99,7 @@ pub(crate) fn ask_model(model: u32) {
     MODEL.store(model, Relaxed);
 }
 
-pub(super) fn model() -> u32 {
+pub(crate) fn model() -> u32 {
     MODEL.load(Relaxed)
 }
 

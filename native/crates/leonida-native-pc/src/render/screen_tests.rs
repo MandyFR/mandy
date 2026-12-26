@@ -574,13 +574,13 @@ fn an_interface_for_an_ordinary_screen_is_brought_to_a_bright_one() {
 
 /// The driver's own library makes pictures between ours and the window shows them all, in turn. Only with `LEONIDA_NATIVE_DLSSG=1` (the library stays for the
 /// whole process), on a card that has it; `LEONIDA_NATIVE_DLSSG=fsr`: by AMD's library, from
-/// the folder `LEONIDA_NATIVE_FSR_PATH` names.
+/// the folder `LEONIDA_NATIVE_FSR_PATH` names; `=mvfg`: by our own, which needs nothing.
 #[test]
 fn a_library_makes_pictures_between_those_of_a_window() {
-    use super::super::{dlss, fsr, generate, nvidia_files};
+    use super::super::{dlss, fsr, generate, nvidia_files, xess};
     let how = std::env::var("LEONIDA_NATIVE_DLSSG").unwrap_or_default();
     let amds = how == "fsr";
-    if how != "1" && !amds {
+    if !["1", "fsr", "mvfg"].contains(&how.as_str()) {
         return;
     }
     const SIZE: [u32; 2] = [1280, 720];
@@ -588,6 +588,9 @@ fn a_library_makes_pictures_between_those_of_a_window() {
     if amds {
         fsr::install(&gpu.device);
         generate::ask_generator(Some(2));
+    } else if how == "mvfg" {
+        xess::install(&gpu.device, false);
+        generate::ask_generator(Some(3));
     } else {
         println!("{:?}", dlss::prepare(&gpu.device, &nvidia_files::folders()));
     }

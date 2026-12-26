@@ -185,16 +185,62 @@ struct Library {
 }
 
 static FSR: OnceLock<Library> = OnceLock::new();
+/// DittoSR's: one file, with the same calls.
+static DITTO: OnceLock<Library> = OnceLock::new();
+const DITTOS: &str = "amd_fidelityfx_dx12.dll";
+
+/// Whether DittoSR is to be had.
+pub(super) fn ditto_there() -> bool {
+    DITTO.get().is_some()
+}
+
+/// The player asks for DittoSR: its library is loaded if there is a card, once. (`LEONIDA_DITTOSR_PATH` names its folder, else it is `dittosr` beside
+/// `leonida.exe`, as for the usual engine.)
+pub(super) fn ditto_asked() {
+    static TRIED: std::sync::Once = std::sync::Once::new();
+    let Some(card) = super::card::get() else { return };
+    TRIED.call_once(|| {
+        let named = std::env::var_os("LEONIDA_DITTOSR_PATH").filter(|v| !v.is_empty()).map(PathBuf::from);
+        let folder = named.or_else(|| Some(crate::classic::folder_with("dittosr", DITTOS)?.join("dittosr"))).unwrap_or_default();
+        match load(&folder, DITTOS) {
+            Ok((library, path)) => {
+                let names = versions(&library, &card.device, CREATE);
+                let _ = DITTO.set(library);
+                // (It lists no frame generation of its own: whether there is one its settings file says, `frame_gen=1`, and shows when it is made.)
+                generate::offered(Generator::Ditto, Ok(generated::MOST));
+                tracing::info!("DittoSR: ready ({}; versions: {})", path.display(), if names.is_empty() { "none".into() } else { names.join(", ") });
+            }
+            Err(why) => tracing::warn!("DittoSR: not to be had: {why}"),
+        }
+    });
+}
 
 /// Whether FSR is to be had.
 pub(super) fn there() -> bool {
     FSR.get().is_some()
 }
 
-/// Loads the library of `folder`: what it can be called by, and its file.
-fn load(folder: &Path) -> Result<(Library, PathBuf), String> {
+/// AMD's loader asks Windows for its parts by their names alone, and those are looked for beside the program and not beside the loader: what is loaded
+/// already it finds.
+fn parts_of(folder: &Path) {
+    use windows_sys::Win32::System::LibraryLoader::{LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
+    for part in [UPSCALER, generated::PART] {
+        let Ok(path) = std::path::absolute(folder.join(part)) else { continue };
+        if !path.is_file() {
+            continue;
+        }
+        let name: Vec<u16> = std::os::windows::ffi::OsStrExt::encode_wide(path.as_os_str()).chain([0]).collect();
+        // SAFETY: a text with an end; the library stays.
+        if unsafe { LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) }.is_null() {
+            tracing::warn!("FSR: {} cannot be loaded: {}", path.display(), std::io::Error::last_os_error());
+        }
+    }
+}
+
+/// Loads the library `file` of `folder`: what it can be called by, and where it is.
+fn load(folder: &Path, file: &str) -> Result<(Library, PathBuf), String> {
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
-    let path = std::path::absolute(folder.join(LIBRARY)).map_err(|e| e.to_string())?;
+    let path = std::path::absolute(folder.join(file)).map_err(|e| e.to_string())?;
     let name: Vec<u16> = std::os::windows::ffi::OsStrExt::encode_wide(path.as_os_str()).chain([0]).collect();
     // SAFETY: a text with an end. (The libraries it needs are looked for beside it.)
     let library = unsafe { LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
@@ -203,7 +249,7 @@ fn load(folder: &Path) -> Result<(Library, PathBuf), String> {
     }
     let export = |name: &CStr| {
         // SAFETY: a library that stays, a text with an end.
-        unsafe { GetProcAddress(library, name.as_ptr().cast()) }.map(|f| f as usize).ok_or_else(|| format!("{LIBRARY} has no {}", name.to_string_lossy()))
+        unsafe { GetProcAddress(library, name.as_ptr().cast()) }.map(|f| f as usize).ok_or_else(|| format!("{file} has no {}", name.to_string_lossy()))
     };
     // SAFETY: the exports by their header.
     let fsr = unsafe {
@@ -220,7 +266,8 @@ fn load(folder: &Path) -> Result<(Library, PathBuf), String> {
 
 /// Loads the library of `folder` and asks it what it has for this card.
 fn prepare(device: &ID3D12Device, folder: &Path) -> Result<String, String> {
-    let (fsr, path) = load(folder)?;
+    parts_of(folder);
+    let (fsr, path) = load(folder, LIBRARY)?;
     let versions = versions(&fsr, device, CREATE);
     if versions.is_empty() {
         return Err(format!("{} has no upscaler for this card (is {UPSCALER} beside it?)", path.display()));
@@ -316,13 +363,13 @@ impl Drop for Context {
 }
 
 impl Context {
-    /// What the engine describes, made for our device.
+    /// What the engine describes, made for our device. `ditto`: by DittoSR's library and not AMD's.
     ///
     /// # Safety
     /// `desc` is the engine's description of an upscaler, with its chain.
-    pub(super) unsafe fn new(device: &ID3D12Device, desc: *const u8) -> Result<Context, String> {
+    pub(super) unsafe fn new(device: &ID3D12Device, desc: *const u8, ditto: bool) -> Result<Context, String> {
         // SAFETY: by contract.
-        unsafe { Context::of(FSR.get().ok_or("it is not there")?, device, desc) }
+        unsafe { Context::of(if ditto { &DITTO } else { &FSR }.get().ok_or("it is not there")?, device, desc) }
     }
 
     /// # Safety
@@ -482,4 +529,4 @@ fn describe(texture: &ID3D12Resource, state: u32) -> Named {
 
 #[cfg(test)]
 #[path = "fsr_tests.rs"]
-mod tests;
+pub(super) mod tests;

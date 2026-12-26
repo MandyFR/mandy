@@ -28,7 +28,35 @@ pub mod i18n {
 }
 
 /// Files of the usual engine that are parts of this one too, without their tests, which are of that engine. `src/classic.rs` has them in by their names.
-const CLASSIC: &[&str] = &["color.rs", "finish.rs", "frame/pacer.rs", "frame/steady/control.rs"];
+/// Of some only what stands before a line is taken: what comes after is about how that engine records, and `src/classic/` has the end this one needs.
+const CLASSIC: &[(&str, Option<&str>)] = &[
+    ("color.rs", None),
+    ("finish.rs", None),
+    ("frame/pacer.rs", None),
+    ("frame/steady/control.rs", None),
+    ("mvfg.rs", None),
+    ("mvfg.hlsl", None),
+    ("xess.rs", Some("/// The XeSS side of a context the title made.")),
+    ("overlay/advisor.rs", Some("/// `notice` as the overlay draws it")),
+    ("xefg.rs", None),
+    ("dlssnr.rs", None),
+    ("dlssnr/backoff.rs", None),
+    ("firefly/temporal.rs", Some("static GIVEN_UP: OnceLock<String>")),
+];
+/// What is another thing here: where the program is, beside which some libraries lie.
+const INSTEAD: &[(&str, &str, &str)] = &[
+    // (Only the library NVIDIA signed, by way of the driver: nothing that loads another one is here.)
+    ("dlssnr.rs", "mod backoff;\nmod caller;\nmod digest;\nmod direct;\n", "#[path = \"dlssnr/backoff.rs\"]\nmod backoff;\nuse crate::neural::{caller, direct};\n"),
+    ("dlssnr.rs", "Card::Earlier => Err(Lacks::Compat),", "Card::Earlier => Err(Lacks::Card),"),
+    ("dlssnr.rs", "    let _direct = list.list.section();\n", ""),
+    ("xess.rs", "std::env::current_exe().ok().and_then(|exe| exe.parent().map(Path::to_path_buf))", "crate::folder_with(\"xess\", LIBRARY)"),
+    (
+        "xefg.rs",
+        "    let exe = std::env::current_exe().map_err(|e| format!(\"the exe's folder is not known ({e})\"))?;\n    let parent = exe.parent().ok_or(\"the exe has no folder\")?;\n",
+        "    let parent = crate::folder_with(\"xess\", FG_DLL).ok_or(\"the exe has no folder\")?;\n",
+    ),
+    ("overlay/advisor.rs", "leonida_menu::input::function_name(MENU_KEY.load(Ordering::Relaxed))", "Some(format!(\"F{}\", MENU_KEY.load(Ordering::Relaxed).wrapping_sub(0x6F)))"),
+];
 
 /// Their modules, which are those of the usual engine; `<...>` is where the files are, `[...]` this crate's own `src/classic`. (A path of a module may be
 /// made of nothing.)
@@ -38,6 +66,9 @@ pub mod color;
 #[path = "<finish.rs>"]
 pub mod finish;
 pub mod frame {
+    pub fn current() -> u64 {
+        crate::render::frames::now()
+    }
     #[path = "<frame/pacer.rs>"]
     pub mod pacer;
     pub mod steady {
@@ -46,23 +77,47 @@ pub mod frame {
         include!("[steady.rs]");
     }
 }
+#[path = "<mvfg.rs>"]
+pub mod mvfg;
+#[path = "<xess.rs>"]
+pub mod xess;
+#[path = "<xefg.rs>"]
+pub mod xefg;
+#[path = "<dlssnr.rs>"]
+pub mod dlssnr;
+#[path = "<overlay/advisor.rs>"]
+pub mod advisor;
+pub mod firefly {
+    #[path = "<firefly/temporal.rs>"]
+    pub mod temporal;
+}
 "##;
 
 /// Puts them beside what else is made here. What they say of their own crate is of [`src/classic.rs`] here.
 fn classic(out: &Path) {
     let from = Path::new("../../../crates/leonida-gpu/src");
     let to = out.join("classic");
-    for file in CLASSIC {
+    let slashes = |path: &Path| path.display().to_string().replace('\\', "/");
+    let own = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets it")).join("src/classic");
+    for &(file, before) in CLASSIC {
         let path = from.join(file);
         println!("cargo:rerun-if-changed={}", path.display());
-        let source = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display())).replace('\r', "");
+        let mut source = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display())).replace('\r', "");
+        for (_, there, here) in INSTEAD.iter().filter(|(of, ..)| *of == file) {
+            assert!(source.contains(there), "{} has no `{there}` any more", path.display());
+            source = source.replace(there, here);
+        }
+        if let Some(line) = before {
+            let end = source.find(line).unwrap_or_else(|| panic!("{} has no `{line}` any more", path.display()));
+            source.truncate(end);
+            let name = Path::new(file).file_name().expect("a file").to_string_lossy();
+            source += &format!("include!(\"{}/{name}\");\n", slashes(&own));
+        }
         let tests = source.rfind("\n#[cfg(test)]\nmod tests").unwrap_or(source.len());
         let to = to.join(file);
         std::fs::create_dir_all(to.parent().expect("a folder")).expect("a folder for the usual engine's files");
         std::fs::write(to, source[..tests].replace("crate::", "crate::classic::")).expect("a file of the usual engine's");
     }
-    let slashes = |path: &Path| path.display().to_string().replace('\\', "/");
-    let own = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets it")).join("src/classic");
     let modules = CLASSIC_MODULES.replace("\"<", &format!("\"{}/", slashes(&to))).replace("\"[", &format!("\"{}/", slashes(&own))).replace(">\"", "\"").replace("]\")", "\")");
     std::fs::write(to.join("modules.rs"), modules).expect("writing modules.rs");
 }

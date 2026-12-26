@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use leonida_native_core::patience::Patience;
 use leonida_native_game::hooks::SettingsManager;
-use leonida_native_game::settings::{BLOCK_SIZE, Kind, Light, Ours, SETTINGS, ScreenEffect, Setting, Target, When, anothers_key, anothers_value, size, size_of};
+use leonida_native_game::settings::{BLOCK_SIZE, Kind, Light, Ours, SETTINGS, ScreenEffect, Setting, Target, When, anothers_key, size, size_of};
 
 use crate::engine;
 
@@ -132,6 +132,7 @@ fn meant(of: &Setting, text: &str) -> Option<f64> {
             (_, [letter @ b'a'..=b'o']) => Some(f64::from(letter - b'a' + 1)),
             _ => None,
         },
+        Target::NeuralStrength(_) | Target::NeuralLocalTone if text.parse::<f64>().is_ok() => text.parse().ok().filter(|v| (0.0..=1.0).contains(v)),
         Target::HdrPaperWhite => text.parse().ok().filter(|v| (80.0..=500.0).contains(v)),
         // (The usual engine's variable names the rules of its pacer; one of them is here.)
         Target::FramePacer if word == "steady" => Some(1.0),
@@ -177,10 +178,6 @@ fn options(path: &Path, file: &file::File) -> Vec<Opt> {
         };
         match choice(o.def, e.value) {
             Some(pick) => o.pick = pick,
-            None if anothers_value(e.key, e.value) => {
-                o.pick = None;
-                tracing::info!("settings: {at}: {} = {} is another program's; here it is the default", e.key, e.value);
-            }
             None => tracing::warn!("settings: {at}: {} is one of {}, not `{}`", e.key, file::values(o.def), e.value),
         }
     }
@@ -374,26 +371,35 @@ fn tell(o: &Opt) {
         Target::Exposure => crate::render::laid::set_exposure(value.unwrap_or(0.0) as f32),
         Target::Warmth => crate::render::laid::set_warmth(value.unwrap_or(0.0) as f32),
         Target::Filter(of) => crate::render::set_filter(of, value),
-        // (Not here: the picture goes to the screen as the engine and the upscaler made it.)
-        Target::NeuralRendering | Target::NeuralRenderingScale => {}
+        Target::NeuralRendering => crate::render::neural::ask(value == Some(1.0)),
+        Target::NeuralStrength(of) => crate::render::neural::ask_strength(of, value),
+        Target::NeuralStyle => crate::render::neural::ask_style(value.map(|v| v as u32)),
+        Target::NeuralLevel => crate::render::neural::ask_level(value.map(|v| v as u32)),
+        Target::NeuralScale => crate::render::neural::ask_scale(value.map(|v| v as f32)),
+        Target::NeuralLocalTone => crate::render::neural::ask_local_tone(value.map(|v| v as f32)),
+        Target::NeuralAutoMask => crate::render::neural::ask_auto_mask(value == Some(1.0)),
         Target::FrameGeneration => crate::render::generate::ask(value.unwrap_or(0.0) as u32),
         Target::FrameGenerator => crate::render::generate::ask_generator(value.map(|v| v as u32)),
         Target::UnderScreen => crate::render::frames::keep_under_screen(value == Some(1.0)),
-        Target::SharperTextures => engine::finer::want(value == Some(1.0)),
+        Target::SharperTextures => engine::finer::want(engine::finer::Want::of(value)),
         Target::TextureDetail => engine::leave_out_levels(value.unwrap_or(0.0) as u32),
         Target::FirstPerson => engine::first_person::set(value == Some(1.0)),
         Target::FirstPersonFov => engine::view_angle::set(value.map(|v| v as f32).filter(|&v| v > 0.0)),
         Target::CrowdDensity => engine::crowds::set_people(value.map(|v| v as f32)),
         Target::TrafficDensity => engine::crowds::set_cars(value.map(|v| v as f32)),
         Target::Hdr => crate::render::hdr::set(value == Some(1.0)),
+        Target::PerfAlerts => crate::render::advisor::set(value),
         Target::HdrPaperWhite => crate::render::hdr::set_white(value),
-        Target::FramePacer => crate::render::keep_even(value == Some(1.0)),
+        Target::FramePacer => crate::render::keep_even(value != Some(0.0)),
         Target::Anisotropic16 => crate::render::samplers::set_finer(value != Some(0.0)),
         Target::Reflex => crate::render::reflex::set(value),
         Target::FrameWarp => crate::render::warp::ask(value == Some(1.0)),
         Target::FrameWarpReach => crate::render::warp::ask_reach(value),
         Target::NvapiCvv => crate::render::cvv::ask(value == Some(1.0)),
         Target::ScreenEffect(effect) => engine::effects::keep(effect, value != Some(0.0)),
+        Target::EffectVignettes => engine::effects::keep_effects_corners(value != Some(0.0)),
+        Target::ReflectionSparkles => crate::render::sparkles::ask(value.map(|v| v != 0.0)),
+        Target::FullReflections => engine::full_reflections::set(value == Some(1.0)),
         Target::Darkening => engine::effects::darken(value.map(|v| v as f32)),
         Target::Light(of) => crate::render::light::set(of, value),
         Target::MipBias => crate::render::samplers::set_bias(value),
@@ -1085,11 +1091,11 @@ mod tests {
         let mut value = |key: &str| opt(&mut all, key).value();
         assert_eq!((value("resolution"), value("draw_distance"), value("texture_distance_all")), (Some(size(2560, 1440)), Some(0.7), Some(2.0)));
         assert_eq!((value("nvapi_cvv"), value("frame_warp"), value("frame_warp_reach")), (Some(1.0), Some(1.0), Some(2.5)));
-        assert_eq!((value("upscaler"), value("frame_generator"), value("frame_generation")), (None, None, Some(5.0)));
+        assert_eq!((value("upscaler"), value("frame_generator"), value("frame_generation")), (Some(3.0), Some(3.0), Some(5.0)));
         let mut file = file::File::parse(theirs);
         // (Nobody is warned: each key and value is known here, or known to be another's.)
         for e in file.entries() {
-            let known = SETTINGS.iter().find(|s| s.key == e.key).map_or(anothers_key(e.key), |s| choice(s, e.value).is_some() || anothers_value(e.key, e.value));
+            let known = SETTINGS.iter().find(|s| s.key == e.key).map_or(anothers_key(e.key), |s| choice(s, e.value).is_some());
             assert!(known, "{} = {}", e.key, e.value);
         }
         assert_eq!(file.strays().count(), 0);
@@ -1263,6 +1269,31 @@ mod tests {
         assert!(["dlss_preset", "rr_preset"].iter().flat_map(|k| of(k).choices.iter().map(move |c| (k, c))).all(|(k, c)| meant(of(k), c.text) == Some(c.value)));
     }
 
+    /// Chosen in play, written down, and there again at the next start: each model of both, and its default.
+    #[test]
+    fn a_model_is_kept_and_read_at_the_next_start() {
+        let at = std::env::temp_dir().join(format!("leonida-native-model-{}", std::process::id()));
+        std::fs::create_dir_all(&at).unwrap();
+        let path = at.join("native-settings.ini");
+        for key in ["rr_preset", "dlss_preset"] {
+            let of = setting(key);
+            for c in of.choices {
+                keep(&path, of, c.text).unwrap();
+                let mut again = opts(&std::fs::read_to_string(&path).unwrap());
+                assert_eq!(opt(&mut again, key).value(), Some(c.value), "{key} = {}", c.text);
+                // (What the renderer is told of it then.)
+                if key == "rr_preset" {
+                    tell(opt(&mut again, key));
+                    assert_eq!(crate::render::rr::model(), c.value as u32);
+                }
+            }
+            keep(&path, of, "default").unwrap();
+            assert_eq!(opt(&mut opts(&std::fs::read_to_string(&path).unwrap()), key).value(), None, "{key}");
+        }
+        crate::render::rr::ask_model(0);
+        std::fs::remove_dir_all(&at).unwrap();
+    }
+
     #[test]
     fn the_starts_after_a_lost_card_are_watched_and_then_no_more() {
         let at = std::env::temp_dir().join(format!("leonida-native-watch-{}", std::process::id()));
@@ -1316,7 +1347,7 @@ mod tests {
     #[test]
     fn a_menu_has_only_what_does_something() {
         let hidden: Vec<_> = SETTINGS.iter().filter(|d| idle(d)).map(|d| d.key).collect();
-        let something = ["dark_edges", "reflex", "hdr", "ray_reconstruction", "neural_rendering", "neural_rendering_scale", "frame_generation", "frame_generator", "sync_interval", "scaling_mode", "pace"];
+        let something = ["dark_edges", "reflex", "hdr", "ray_reconstruction", "neural_rendering", "neural_scale", "frame_generation", "frame_generator", "sync_interval", "scaling_mode", "pace"];
         assert!(something.iter().all(|key| !hidden.contains(key)), "{hidden:?}");
         assert!(choose("no such thing", None).is_err());
         assert!(in_vain(Target::HudPlacement, (2560, 1440)) && !in_vain(Target::HudPlacement, (3440, 1440)));

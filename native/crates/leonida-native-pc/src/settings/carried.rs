@@ -100,7 +100,7 @@ mod tests {
         std::fs::write(&theirs, "resolution = 2560x1440\nupscaler = dlss\ndlss_rr = on\nframe_generator = xefg\ntrainer = on\nhdr = default\n").unwrap();
         let came = carry(&theirs, &ours).unwrap();
         assert_eq!(came.lacking, ["trainer = on"]);
-        assert_eq!(came.taken, ["ray_reconstruction = on", "frame_generator = xess", "resolution = 2560x1440", "upscaler = dlss"]);
+        assert_eq!(came.taken, ["ray_reconstruction = on", "frame_generator = xefg", "resolution = 2560x1440", "upscaler = dlss"]);
         assert_eq!(["resolution", "upscaler", "ray_reconstruction"].map(of), ["2560x1440", "dlss", "on"]);
         // This engine's menu changes one, and the launcher another: both stay.
         let text = std::fs::read_to_string(&ours).unwrap();
@@ -110,10 +110,10 @@ mod tests {
         assert_eq!(came.taken, ["resolution = 1920x1080", "frame_generator = default"]);
         assert_eq!(["resolution", "upscaler", "frame_generator"].map(of), ["1920x1080", "fsr", "default"]);
         // One the other engine alone can do: the default, and it is said, at every start.
-        std::fs::write(&theirs, "upscaler = dittosr\nresolution = 1920x1080\n").unwrap();
-        assert_eq!(carry(&theirs, &ours).unwrap().lacking, ["upscaler = dittosr"]);
-        assert_eq!(of("upscaler"), "default");
-        assert_eq!(carry(&theirs, &ours).unwrap(), Carried { taken: Vec::new(), lacking: vec!["upscaler = dittosr".into()] });
+        std::fs::write(&theirs, "frame_generator = dream\nupscaler = dittosr\nresolution = 1920x1080\n").unwrap();
+        assert_eq!(carry(&theirs, &ours).unwrap().lacking, ["frame_generator = dream"]);
+        assert_eq!((of("frame_generator"), of("upscaler")), ("default".into(), "dittosr".into()));
+        assert_eq!(carry(&theirs, &ours).unwrap(), Carried { taken: Vec::new(), lacking: vec!["frame_generator = dream".into()] });
         std::fs::remove_dir_all(&at).unwrap();
     }
 }

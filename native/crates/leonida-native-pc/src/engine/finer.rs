@@ -23,15 +23,61 @@ const NOBODY_S: f32 = 1.0e9;
 /// One level finer has twice the texels in each direction. (More would ask four times and more of the memory of cards that draw little for want of it.)
 const MOST: f32 = 2.0;
 
-static WANTED: AtomicBool = AtomicBool::new(false);
+/// What the player wants, as [`Want`]'s number.
+static WANTED: AtomicU32 = AtomicU32::new(Want::Neither as u32);
+/// The card had room when that was last looked at, and frames until it is again.
+static ROOM: AtomicBool = AtomicBool::new(false);
+static LOOKS: AtomicU32 = AtomicU32::new(0);
+const LOOKS_EVERY: u32 = 30;
 /// The number in the 1's place, the one in the speed's, and the engine's speed, as addresses (0: the code is another).
 static OURS: AtomicUsize = AtomicUsize::new(0);
 static FROM: AtomicUsize = AtomicUsize::new(0);
 static ITS: AtomicUsize = AtomicUsize::new(0);
 
+/// What of the two is wanted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Want {
+    Neither = 0,
+    /// Textures for the screen's size, and none held back at speed.
+    Both = 1,
+    /// Only that none is held back at speed: always, or while the card has room.
+    AtSpeed = 2,
+    WithRoom = 3,
+}
+
+impl Want {
+    /// By the number of its choice in the settings.
+    pub fn of(number: Option<f64>) -> Want {
+        match number {
+            Some(1.0) => Want::Both,
+            Some(2.0) => Want::AtSpeed,
+            Some(3.0) => Want::WithRoom,
+            _ => Want::Neither,
+        }
+    }
+
+    /// Whether textures are for the screen's size, and whether none is held back at speed.
+    fn means(self, room: impl FnOnce() -> bool) -> (bool, bool) {
+        match self {
+            Want::Neither => (false, false),
+            Want::Both => (true, true),
+            Want::AtSpeed => (false, true),
+            Want::WithRoom => (false, room()),
+        }
+    }
+}
+
 /// From the next frame on.
-pub fn want(on: bool) {
-    WANTED.store(on, Relaxed);
+pub fn want(what: Want) {
+    WANTED.store(what as u32, Relaxed);
+}
+
+/// Whether the card has room for more, looked at twice a second or so.
+fn room() -> bool {
+    if LOOKS.fetch_add(1, Relaxed).is_multiple_of(LOOKS_EVERY) {
+        ROOM.store(crate::render::card_memory_left().is_some_and(|(left, _)| left > 0), Relaxed);
+    }
+    ROOM.load(Relaxed)
 }
 
 /// The number for so large a part of the screen's width that is drawn.
@@ -41,7 +87,7 @@ fn scale(on: bool, part: f32) -> f32 {
 
 /// Once a frame, on the thread that looks after the engine's settings.
 pub(crate) fn frame() {
-    let on = WANTED.load(Relaxed);
+    let (on, at_speed) = Want::of(Some(WANTED.load(Relaxed).into())).means(room);
     let [ours, from, its] = [&OURS, &FROM, &ITS].map(|a| a.load(Acquire));
     if ours == 0 || from == 0 || its == 0 {
         return;
@@ -50,12 +96,14 @@ pub(crate) fn frame() {
     let [ours, from, its] = [ours, from, its].map(|at| unsafe { &*(at as *const AtomicU32) });
     let new = scale(on, crate::render::upscaler::drawn_part());
     let was = f32::from_bits(ours.swap(new.to_bits(), Relaxed));
-    from.store(if on { NOBODY_S.to_bits() } else { its.load(Relaxed) }, Relaxed);
-    static WAS: AtomicBool = AtomicBool::new(false);
-    if WAS.swap(on, Relaxed) != on || was != new {
+    from.store(if at_speed { NOBODY_S.to_bits() } else { its.load(Relaxed) }, Relaxed);
+    // (Room comes and goes: that is not said each time.)
+    let wanted = WANTED.load(Relaxed);
+    static WAS: AtomicU32 = AtomicU32::new(Want::Neither as u32);
+    if WAS.swap(wanted, Relaxed) != wanted || was != new {
         tracing::info!(
             "the engine: textures are loaded for a picture {new:.2} times as wide as the one it draws, and {} at speed",
-            if on { "not held back" } else { "held back" }
+            if wanted == Want::WithRoom as u32 { "not held back while the card has room" } else if at_speed { "not held back" } else { "held back" }
         );
     }
 }
@@ -112,6 +160,13 @@ mod tests {
             assert_eq!(scale(true, part), 1.0, "{part}");
         }
         assert_eq!(scale(false, 0.5), 1.0);
+    }
+
+    #[test]
+    fn at_speed_alone_leaves_the_screens_size_out() {
+        let of = |n: f64| [true, false].map(|room| Want::of(Some(n)).means(|| room));
+        assert_eq!([0.0, 1.0, 2.0, 3.0].map(of), [[(false, false); 2], [(true, true); 2], [(false, true); 2], [(false, true), (false, false)]]);
+        assert_eq!(Want::of(None), Want::Neither);
     }
 
     /// The two instructions as they are in the program, somewhere of our own.
