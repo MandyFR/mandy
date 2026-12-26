@@ -99,6 +99,25 @@ pub fn goodbye(most: Duration) {
     online::leave_within(most);
 }
 
+/// Why no name stands over the other players now, for the log; none: they are shown, or there is nobody.
+pub fn names_hidden_by() -> Option<String> {
+    let view = leonida_coop::coop::hud_view()?;
+    if view.players.is_empty() {
+        return None;
+    }
+    let old = view.at.elapsed();
+    if old > Duration::from_millis(300) {
+        return Some(format!("the game's last update was {} ms ago", old.as_millis()));
+    }
+    if view.camera.is_none() {
+        return Some("the game's camera is not known".into());
+    }
+    if view.players.iter().all(|p| p.head.is_none()) {
+        return Some("nobody has said where they are".into());
+    }
+    mousehook::covered_by().map(|what| format!("the game shows {what}"))
+}
+
 /// See the usual engine's of that name: its renderer takes some of the game's memory away for a moment to map it anew. This one never does.
 pub(crate) fn title_memory_comes_back(_at: usize, _over_before: u64, _until: std::time::Instant) -> Option<bool> {
     Some(false)
