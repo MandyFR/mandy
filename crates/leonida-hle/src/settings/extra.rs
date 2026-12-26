@@ -746,7 +746,8 @@ pub(super) const STARTS: &[Start] = &[
         values: &[("E", "E"), ("D", "D"), ("F", "F")],
         first: Some("LEONIDA_DLSS_RR_PRESET"),
     },
-    // On unless the player says otherwise, whatever the card: no advice and no preset turns it off.
+    // On unless the player says otherwise, whatever the card: a card of 4 GB is offered it off (`recommend`), and nothing
+    // turns it off by itself.
     Start { key: "ray_tracing", store: Store::Menu, values: ON_OFF, first: Some("LEONIDA_RT") },
     Start { key: "advisor", store: Store::Menu, values: ON_OFF, first: Some("LEONIDA_NO_ADVISOR") },
     Start {

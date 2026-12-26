@@ -132,6 +132,19 @@ impl ReflectionLists {
     pub const KINDS: usize = 3;
 }
 
+/// Where the title asks itself whether it traces rays, for what is of no use where they find nothing (`apps/leonida`
+/// `no_rays.rs`). It has a way of its own for "no" at each of them: it takes it while there is nothing to trace, in its
+/// menus and as a world loads.
+#[derive(Debug, Clone, Copy)]
+pub struct NoRays {
+    /// The question: `(scene)`, whether that scene has a structure to trace in `al`.
+    pub asked: Function,
+    /// Its calls that get "no", five bytes each, by what is saved there.
+    pub calls: &'static [(&'static str, &'static [usize])],
+    /// The branches that go around a dispatch for every material the title has: the way they take where it has none.
+    pub around: &'static [Load],
+}
+
 /// The light that bounces in the world, which the title keeps in grids of probes around the camera, one
 /// around the other (`apps/leonida` `world_light.rs`).
 #[derive(Debug, Clone, Copy)]
@@ -2193,6 +2206,8 @@ pub struct Hooks {
     pub reflection_lists: Option<ReflectionLists>,
     /// The grids of the world's indirect light, which a frame reset makes again and empty.
     pub world_light: Option<WorldLight>,
+    /// Where the title asks whether it traces rays.
+    pub no_rays: Option<NoRays>,
     /// Where the set-up of the title's glass passes tells glass from the others by the kind of pass alone
     /// (`apps/leonida` `glass_under_water.rs`): `mov eax, esi; or eax, 20h; cmp eax, 2Bh` and the `je` to where glass
     /// gets the default picture behind it. The first three become ones that read the low byte of `edi` as well, which
@@ -3320,6 +3335,41 @@ const HOOKS: &[Hooks] = &[Hooks {
         grids: 0x6B4_DD78,
         slots: [0x876_C7B0, 0x876_C6C0],
     }),
+    no_rays: Some(NoRays {
+        // mov edx, ecx; mov rcx, [the scenes]: up to that place.
+        asked: Function { rva: 0x4FD_8550, entry: Code::new(7, 0x3099_e630_ecc5_f211), rip_relative: &[] },
+        calls: &[
+            (
+                "the light kept in the world's probes",
+                &[
+                    0x0AD_5717, 0x202_FA3F, 0x27F_D0C, 0x357_4686, 0x357_502F, 0x357_5D36, 0x357_995D, 0x357_9CCD,
+                    0x357_A9A8, 0x357_AF80, 0x357_B9B2, 0x358_0E33, 0x358_192E, 0x358_20E7, 0x358_2BD0, 0x358_320F,
+                    0x358_4193,
+                ],
+            ),
+            ("the probes of the picture", &[0x356_7DD6, 0x356_8393, 0x356_B770, 0x356_B8D3, 0x356_C0C4, 0x356_F381]),
+            ("the lamps by tile", &[0x16C_9518]),
+            ("the traced shadows", &[0x06B_6EC3, 0x06B_6ED0, 0x537_5000]),
+        ],
+        around: &[
+            // jne [each material] at the probes of the picture: never taken.
+            Load {
+                rva: 0x356_C296,
+                old: Code::new(6, 0x4028_dddb_cd5e_092f),
+                at: 0,
+                to: &[0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00],
+                new: Code::new(6, 0x72a1_0a54_d20f_0021),
+            },
+            // je [past them] at the reflections: always taken.
+            Load {
+                rva: 0x359_4F13,
+                old: Code::new(6, 0xbb77_b299_4365_a8fc),
+                at: 0,
+                to: &[0x90, 0xE9],
+                new: Code::new(6, 0x5492_4f9a_ffce_d398),
+            },
+        ],
+    }),
     glass_under_water: Some(Load {
         rva: 0x20_5046,
         old: Code::new(14, 0xdba7_ada7_27c1_f448),
@@ -3731,7 +3781,7 @@ mod tests {
         for &(rva, code) in &all {
             assert!(there(rva, code.length()).is_some_and(|found| code.is(found)), "title+{rva:#x}");
         }
-        assert_eq!(all.len(), 277);
+        assert_eq!(all.len(), 280);
         let p = h.audio_mix_unlock.unwrap();
         assert_eq!(there(p.rva, 6), p.stock().as_ref().map(|je| &je[..]), "the early return");
         for &rva in h.constant_alignments {
