@@ -4744,6 +4744,9 @@ fn create() -> windows::core::Result<Host> {
         leonida_shader::emit::set_host_rdna3(
             amd && desc.as_ref().is_some_and(|d| leonida_shader::emit::rdna3_device(d.DeviceId)),
         );
+        leonida_shader::emit::set_host_rx_9000(
+            amd && desc.as_ref().is_some_and(|d| leonida_shader::emit::rx_9000_device(d.DeviceId)),
+        );
         crate::arc::device_made(&device, vendor.unwrap_or(0), desc.as_ref().map_or(0, |d| d.DeviceId));
         if amd {
             let forms = leonida_shader::emit::amd::forms().iter().map(|f| (f.name(), f.on()));

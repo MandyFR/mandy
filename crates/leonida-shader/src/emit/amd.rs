@@ -575,6 +575,47 @@ pub(super) fn nests_joins(hash: u64) -> bool {
     NEST_JOINS.on() && hash == NESTED_PROGRAM
 }
 
+/// `LEONIDA_WHOLE_WAVES`: on an RX 9000 card under Windows, the compute programs [`WHOLE_WAVE_PROGRAMS`], whose lanes never
+/// meet, ask for waves of 64 lanes instead of leaving the width to the driver. The same threads run the same code. `1` asks
+/// it on any Radeon, where nobody measured it.
+// Adapted: see docs/credits.md.
+pub static WHOLE_WAVES: AmdForm = AmdForm::on_windows("LEONIDA_WHOLE_WAVES");
+
+/// The programs [`WHOLE_WAVES`] is for: those a player of another port found faster in waves of 64 lanes than of 32 on an
+/// RX 9070 at 2560 x 1440, with the milliseconds of a frame each took so and so.
+const WHOLE_WAVE_PROGRAMS: [u64; 24] = [
+    0xb58e_b3ca_6ee4_6427, // 0.099, 0.044
+    0x8cb2_7ccf_2d50_c606, // 0.181, 0.146
+    0xc381_deae_d1ad_b29e, // 0.049, 0.025
+    0x6802_9c67_dca0_1425, // 0.047, 0.033
+    0x4fb4_1636_9fc5_0b6e, // 0.037, 0.025
+    0x0016_7d58_cc5a_78d7, // 0.034, 0.023
+    0x53bf_43a0_abcc_da0e, // 0.027, 0.017
+    0x6bb4_93a3_9685_ddcc, // 0.071, 0.061
+    0x09a7_3f5b_cb3e_e2e8, // 0.033, 0.024
+    0x1171_43a2_78e9_a631, // 0.056, 0.048
+    0xe10b_afd8_8a74_67ad, // 0.012, 0.004
+    0x565c_c0b3_8920_b229, // 0.017, 0.010
+    0xef05_293f_6107_fc99, // 0.023, 0.016
+    0x9f01_7d90_1137_7efa, // 0.017, 0.011
+    0x7ddd_1b51_1732_d145, // 0.028, 0.023
+    0x11bb_ed94_ee7a_3243, // 0.023, 0.018
+    0x87bf_9e3f_2bf2_f052, // 0.010, 0.005
+    0xdce0_85c0_7b94_14b6, // 0.025, 0.021
+    0x5ee3_4f7a_7bda_e85b, // 0.005, 0.001
+    0x914e_8614_1fa3_b37f, // 0.020, 0.016
+    0x0908_c3a8_5098_c08c, // 0.032, 0.029
+    0x5d11_3aa6_8307_60b6, // 0.018, 0.015
+    0x0452_fc2d_2e2f_c4c3, // 0.005, 0.001
+    0xd46d_fa0a_9022_64ca, // 0.017, 0.014
+];
+
+/// Whether the program `hash` asks for waves of 64 lanes where its own code does not mind the width ([`WHOLE_WAVES`]).
+pub(super) fn whole_waves(hash: u64) -> bool {
+    let on = form_on(WHOLE_WAVES.asked(), WHOLE_WAVES.on() && host_rx_9000());
+    on && host_amd() && !super::host_uses_wave32() && WHOLE_WAVE_PROGRAMS.contains(&hash)
+}
+
 /// `LEONIDA_UPPER_LANES`: a pixel or vertex program of 32-lane console waves that goes through the lanes of a mask (its first
 /// set bit, then that lane's value) finds those of the host wave's upper half too (`lower.rs`
 /// `Lower::first_of_both_halves`). AMD's driver runs pixel programs in waves of 64 lanes, whose width they cannot ask for:
@@ -597,10 +638,11 @@ fn goes_through_lanes(program: &crate::native::NativeProgram) -> bool {
 }
 
 /// The forms of a Radeon's that take some programs only, for the log.
-pub fn forms_by_program() -> [(&'static str, bool); 2] {
+pub fn forms_by_program() -> [(&'static str, bool); 3] {
     [
         (UPPER_LANES.name(), upper_lanes()),
         (NEST_JOINS.name(), NEST_JOINS.on()),
+        (WHOLE_WAVES.name(), form_on(WHOLE_WAVES.asked(), WHOLE_WAVES.on() && host_rx_9000()) && host_amd()),
     ]
 }
 
@@ -611,6 +653,7 @@ pub(super) fn keyed(digest: [u8; 32], hash: u64, program: Option<&crate::native:
         (UPPER_LANES.name(), upper_lanes() && program.is_none_or(goes_through_lanes)),
         // (with the pass itself, which no other program's key takes)
         (NESTS, nests_joins(hash)),
+        (WHOLE_WAVES.name(), whole_waves(hash)),
     ];
     keyed_with(digest, &made)
 }
@@ -1086,24 +1129,24 @@ mod tests {
 
     // option-only: end
     // option-only: begin
-    /// The forms that take some programs only: on on a Radeon, and off on another maker's card, where no program's key says
-    /// anything of them.
+    /// The forms that take some programs only: on on a Radeon, the wide waves on an RX 9000 alone, and off on another
+    /// maker's card, where no program's key says anything of them.
     #[test]
     fn the_forms_by_program_are_a_radeons_and_change_no_other_cards_keys() {
-        if [&UPPER_LANES, &NEST_JOINS].iter().any(|form| form.asked().is_some()) {
+        if [&UPPER_LANES, &NEST_JOINS, &WHOLE_WAVES].iter().any(|form| form.asked().is_some()) {
             return; // (a form's switch set where the tests run)
         }
         let on = |amd: bool, rx_9000: bool| {
             let was = (TEST_HOST_AMD.replace(Some(amd)), TEST_HOST_RX_9000.replace(Some(rx_9000)));
-            let got = (forms_by_program().map(|f| f.1), keyed([7; 32], 1, None));
+            let got = (forms_by_program().map(|f| f.1), keyed([7; 32], WHOLE_WAVE_PROGRAMS[0], None));
             (TEST_HOST_AMD.set(was.0), TEST_HOST_RX_9000.set(was.1));
             got
         };
         for rx_9000 in [false, true] {
-            assert_eq!(on(false, rx_9000), ([false; 2], [7; 32]), "NVIDIA's, Intel's");
+            assert_eq!(on(false, rx_9000), ([false; 3], [7; 32]), "NVIDIA's, Intel's");
         }
-        assert_eq!(on(true, false).0, [true, true]);
-        assert_eq!(on(true, true).0, [true, true]);
+        assert_eq!(on(true, false).0, [true, true, false]);
+        assert_eq!(on(true, true).0, [true, true, true]);
         assert_ne!(on(true, false).1, [7; 32], "code that does not decode goes through lanes, as far as the key goes");
         assert!(!nests_joins(NESTED_PROGRAM), "not on this thread's own host, no Radeon");
         // Which are on, not which there are, makes the key.
@@ -1111,6 +1154,15 @@ mod tests {
         assert_eq!(of(false, false), [7; 32]);
         let keys = [of(false, false), of(true, false), of(false, true), of(true, true)];
         assert!((0..4).all(|i| (0..i).all(|j| keys[i] != keys[j])));
+    }
+
+    #[test]
+    fn the_lists_by_program_name_each_once() {
+        for list in [&WHOLE_WAVE_PROGRAMS[..]] {
+            let mut once = list.to_vec();
+            once.sort_unstable();
+            assert!(once.windows(2).all(|w| w[0] != w[1]));
+        }
     }
 
     // option-only: end

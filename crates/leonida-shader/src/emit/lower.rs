@@ -4872,6 +4872,12 @@ impl<'a> Lower<'a> {
             if sized {
                 s.wave_size = Some(wave);
             }
+            // option-only: begin
+            // (a program that does not mind the width, on a Radeon it was faster on in the console's: `amd::WHOLE_WAVES`)
+            if !sized && group.is_multiple_of(64) && super::amd::whole_waves(super::by_hash::current_hash()) {
+                s.wave_size = Some(64);
+            }
+            // option-only: end
         }
         let mut no_barrier = HashSet::new();
         let (mut mesh_mode, mut mesh_plan, mut mesh_class) = (MeshExact::Off, None, None);

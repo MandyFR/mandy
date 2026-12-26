@@ -2215,6 +2215,32 @@ mod gpu {
         assert_eq!(on(true, false, true), on(false, false, true), "a program of 64-lane waves");
     }
 
+    /// `LEONIDA_WHOLE_WAVES`: on an RX 9000 card the programs of its list that do not mind the width of a wave ask for 64
+    /// lanes, in groups that fill such waves; no other program does, nor any on another card.
+    #[test]
+    fn some_programs_ask_for_whole_waves_on_an_rx_9000_alone() {
+        use crate::emit::amd::{TEST_HOST_RX_9000, WHOLE_WAVES};
+        if WHOLE_WAVES.asked().is_some() {
+            return; // (the switch set where the tests run)
+        }
+        const LISTED: u64 = 0x0016_7d58_cc5a_78d7;
+        let width = |amd: bool, rx_9000: bool, host_wave32: bool, hash: u64, threads: [u32; 3]| {
+            let was = (TEST_HOST_RX_9000.replace(Some(rx_9000)), lower::TEST_HOST_WAVE32.replace(Some(host_wave32)));
+            let _program = crate::emit::by_hash::enter_hash(hash);
+            let mut asked = None;
+            on_amd(amd, || build_cs_full(&[], false, threads, true, false, None, |l| asked = l.wave_size));
+            (TEST_HOST_RX_9000.set(was.0), lower::TEST_HOST_WAVE32.set(was.1));
+            asked
+        };
+        assert_eq!(width(true, true, false, LISTED, [8, 8, 1]), Some(64));
+        assert_eq!(width(true, true, false, LISTED, [128, 1, 1]), Some(64));
+        assert_eq!(width(true, true, false, LISTED, [8, 4, 1]), None, "a group of half a wave");
+        assert_eq!(width(true, true, false, LISTED + 1, [8, 8, 1]), None, "another program");
+        assert_eq!(width(true, false, false, LISTED, [8, 8, 1]), None, "a Radeon before the RX 9000");
+        assert_eq!(width(false, true, false, LISTED, [8, 8, 1]), None, "a card of another maker");
+        assert_eq!(width(true, true, true, LISTED, [8, 8, 1]), None, "a host of 32 lanes at most");
+    }
+
     // amd-only: end
     const VCC_LO: u32 = 106;
     const EXEC_LO: u32 = 126;
