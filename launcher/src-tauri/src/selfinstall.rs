@@ -261,6 +261,22 @@ pub fn default_dir() -> Option<PathBuf> {
     std::env::var_os("HOME").filter(|home| !home.is_empty()).map(|home| PathBuf::from(home).join(FOLDER_NAME))
 }
 
+/// The version of the program in `folder`, when it is a newer one than `version`: a package's files are not put over it.
+/// (One whose version was never noted is from before every install noted it, so from an older launcher.)
+pub fn newer_there(folder: &Path, version: &str) -> Option<String> {
+    let there = updater::runtime_version(folder).filter(|_| folder.join(GAME_RUNTIME).is_file())?;
+    updater::is_newer(version, &there).then_some(there)
+}
+
+/// The folder of the program in use before a package's was installed in `target`, which PLAY leaves for that one: `in_use`
+/// is the leonida.exe of the settings. None when there is no such folder, or when its program is newer than what
+/// `target` has now (it stays in use then).
+pub fn left_for_the_package(in_use: &Path, target: &Path) -> Option<PathBuf> {
+    let folder = in_use.parent().filter(|folder| !folder.as_os_str().is_empty() && !same_dir(folder, target))?;
+    let installed = updater::runtime_version(target).unwrap_or_else(|| updater::CURRENT_VERSION.to_owned());
+    newer_there(folder, &installed).is_none().then(|| folder.to_owned())
+}
+
 /// Whether two files hold the same bytes; read only when their sizes are the same.
 fn same_file(a: &Path, b: &Path) -> bool {
     let size = |file: &Path| fs::metadata(file).ok().map(|meta| meta.len());
@@ -674,9 +690,11 @@ pub fn remove_old_folder(old: &Path, installed: &Path, wait: Duration) -> Result
     let mut kept = Vec::new();
     #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut files = release_files_in(old)?;
-    // Linux's launcher has no name of the Windows release, which is what the updater takes.
+    // Linux's launcher and the noted version have no name of the Windows release, which is what the updater takes.
     #[cfg(target_os = "linux")]
-    files.extend(Some(PathBuf::from(NATIVE_LAUNCHER)).filter(|name| old.join(name).is_file()));
+    let linuxs = [NATIVE_LAUNCHER, updater::RUNTIME_VERSION_FILE].map(PathBuf::from);
+    #[cfg(target_os = "linux")]
+    files.extend(linuxs.into_iter().filter(|name| old.join(name).is_file()));
     for rel in files {
         let (file, copy) = (old.join(&rel), installed.join(&rel));
         let same = copy.is_file() && matches!((file_digest(&file), file_digest(&copy)), (Ok(a), Ok(b)) if a == b);
@@ -858,6 +876,40 @@ mod tests {
         // The launcher's own update was faster than the package.
         here.installed = Some("999.0.0".into());
         assert_eq!(status(&here).state, State::Installed);
+    }
+
+    /// An older package never goes over a newer program, wherever the player has it.
+    #[test]
+    fn a_newer_program_in_the_chosen_folder_is_seen() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("Mandy");
+        assert_eq!(newer_there(&home, "2.2.2"), None, "no folder");
+        write(&home.join(GAME_RUNTIME), b"the game");
+        assert_eq!(newer_there(&home, "2.2.2"), None, "a version never noted");
+        for (there, newer) in [("2.2.1", false), ("2.2.2", false), ("2.2.3", true), ("2.10.0", true)] {
+            updater::note_runtime_version(&home, there).unwrap();
+            assert_eq!(newer_there(&home, "2.2.2").as_deref(), newer.then_some(there), "{there}");
+        }
+        fs::remove_file(home.join(GAME_RUNTIME)).unwrap();
+        assert_eq!(newer_there(&home, "2.2.2"), None, "a note without its program");
+    }
+
+    /// PLAY starts what the package just installed, not the program used before it, unless that one is newer.
+    #[test]
+    fn play_leaves_the_older_program_for_the_packages() {
+        let root = tempfile::tempdir().unwrap();
+        let (old, home) = (root.path().join("unpacked"), root.path().join("Mandy"));
+        write(&old.join(GAME_RUNTIME), b"the old game");
+        write(&home.join(GAME_RUNTIME), b"the game");
+        updater::note_runtime_version(&home, "2.2.2").unwrap();
+        let in_use = old.join(GAME_RUNTIME);
+        assert_eq!(left_for_the_package(&in_use, &home), Some(old.clone()), "a version never noted");
+        updater::note_runtime_version(&old, "2.2.1").unwrap();
+        assert_eq!(left_for_the_package(&in_use, &home), Some(old.clone()));
+        updater::note_runtime_version(&old, "2.2.3").unwrap();
+        assert_eq!(left_for_the_package(&in_use, &home), None, "newer than the package's: it stays in use");
+        assert_eq!(left_for_the_package(&home.join(GAME_RUNTIME), &home), None, "the same one");
+        assert_eq!(left_for_the_package(Path::new(""), &home), None, "none in use");
     }
 
     #[cfg(target_os = "linux")]
@@ -1102,8 +1154,10 @@ mod tests {
         for (installed, gone) in [(b"launcher", true), (b"another!", false)] {
             unpacked(&old);
             write(&old.join(NATIVE_LAUNCHER), b"launcher");
+            write(&old.join(updater::RUNTIME_VERSION_FILE), b"2.2.2");
             copy_release(&old, &to, &no_progress()).unwrap();
             write(&to.join(NATIVE_LAUNCHER), installed);
+            updater::note_runtime_version(&to, "2.2.2").unwrap();
             assert_eq!(remove_old_folder(&old, &to, Duration::ZERO).is_ok(), gone);
             assert_eq!(!old.exists(), gone);
             assert!(to.join(NATIVE_LAUNCHER).is_file());

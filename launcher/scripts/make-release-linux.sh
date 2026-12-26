@@ -40,6 +40,9 @@ for dll in vcruntime140.dll vcruntime140_1.dll msvcp140.dll; do put "${in[runtim
 put "$repo/LICENSE" LICENSE
 put "$repo/THIRD-PARTY-NOTICES.txt" licenses/THIRD-PARTY-NOTICES.txt
 cp -r --no-preserve=mode "${in[shader-replace]}" "$files/shader-replace"
+# Which version this is, as the launcher notes it (updater.rs): the archive unpacked straight into ~/Mandy installs nothing,
+# and an older package that comes later must see it. No end of line, as in the launcher's own.
+printf %s "${version%%+*}" > "$files/runtime-version.txt"
 find "$files" -name '*.part' -delete
 [ -z "$(find "$files" -type f -size +128M)" ] || die "a file is over the updater's 128 MiB limit"
 

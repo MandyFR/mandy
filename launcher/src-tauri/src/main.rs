@@ -1120,9 +1120,16 @@ fn run_self_install(app: &AppHandle, state: &Launcher, chosen: &Path) -> Result<
         // The package manager's files stay where they are, and so does the launcher it installed.
         selfinstall::Mode::Copy if places.package.is_some() => {
             let package = places.package.as_deref().unwrap_or(Path::new(""));
-            selfinstall::copy_release(package, &target, &progress)?;
-            #[cfg(target_os = "linux")]
-            updater::note_runtime_version(&target, updater::CURRENT_VERSION)?;
+            // The folder may be another one than the settings know, with a program newer than the package's: it stays, and
+            // is the one installed from here on.
+            if let Some(there) = selfinstall::newer_there(&target, updater::CURRENT_VERSION) {
+                let line = format!("{} has a newer version, {there}: it stays", target.display());
+                updater::log_line(&state.base, &line);
+            } else {
+                selfinstall::copy_release(package, &target, &progress)?;
+                #[cfg(not(windows))]
+                updater::note_runtime_version(&target, updater::CURRENT_VERSION)?;
+            }
             None
         }
         // The zip was unpacked in the install folder itself (a folder called Mandy): installed where it is.
@@ -1133,6 +1140,8 @@ fn run_self_install(app: &AppHandle, state: &Launcher, chosen: &Path) -> Result<
             {
                 install_native_binary(&places.exe, &target)?;
                 let _ = fs::remove_file(target.join(selfinstall::LAUNCHER_EXE));
+                // (Its version, for a package that comes later: the program does not say it itself.)
+                updater::note_runtime_version(&target, updater::CURRENT_VERSION)?;
             }
             Some(selfinstall::Leftover::Folder(status.current_dir.clone()))
         }
@@ -1176,7 +1185,10 @@ fn run_self_install(app: &AppHandle, state: &Launcher, chosen: &Path) -> Result<
                         },
                     );
                 }
-                selfinstall::install_release(&fetch, &release, &target, &progress)
+                selfinstall::install_release(&fetch, &release, &target, &progress)?;
+                #[cfg(not(windows))]
+                updater::note_runtime_version(&target, &release.offer.version)?;
+                Ok(())
             });
             #[cfg(windows)]
             if let Err(error) = download {
@@ -1201,9 +1213,14 @@ fn run_self_install(app: &AppHandle, state: &Launcher, chosen: &Path) -> Result<
             }
         }
     };
-    let old_dir =
-        (mode == selfinstall::Mode::Copy && places.package.is_none()).then_some(status.current_dir.as_path());
-    remember_install(&state.base, &target, old_dir);
+    // What was used before gives way to what is installed now: the folder it was copied from, or, for a package, the one
+    // of the leonida.exe PLAY started until now.
+    let old_dir = match mode {
+        _ if places.package.is_some() => selfinstall::left_for_the_package(&config.paths.leonida_exe, &target),
+        selfinstall::Mode::Copy => Some(status.current_dir.clone()),
+        selfinstall::Mode::Download => None,
+    };
+    remember_install(&state.base, &target, old_dir.as_deref());
     #[cfg(windows)]
     let launcher = target.join(selfinstall::LAUNCHER_EXE);
     #[cfg(not(windows))]
@@ -1234,7 +1251,7 @@ fn install_native_binary(current_exe: &Path, target: &Path) -> Result<()> {
 }
 
 /// Saves the install folder in launcher-config.json (so the installed launcher knows it is installed), and points a
-/// leonida.exe or shader folder the config had in the old folder (`old`, after a copy) at the installed copy. Nothing
+/// leonida.exe or shader folder the config had in the old folder (`old`, the one used until now) at the installed copy. Nothing
 /// else changes: the saves, the cache, the launch options and the game's settings stay as they are. Best effort.
 fn remember_install(base: &Path, target: &Path, old: Option<&Path>) {
     let Ok(mut config) = Config::load(base) else { return };
@@ -2004,6 +2021,29 @@ mod tests {
         none.paths.cache_dir = PathBuf::new();
         let error = folder_to_clear(&none, &layout.at("Launcher"), Some(&layout.at("Profile"))).unwrap_err();
         assert_eq!(error.to_string(), "The cache folder is not set: nothing was deleted.");
+    }
+
+    /// After a package's install PLAY starts its program, not the one used before, with that one's shader folder left too.
+    #[test]
+    fn play_starts_what_the_package_installed() {
+        let root = tempfile::tempdir().unwrap();
+        let (base, old, home) = (root.path().join("base"), root.path().join("unpacked"), root.path().join("Mandy"));
+        for dir in [&base, &old.join("shader-replace"), &home] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        for dir in [&old, &home] {
+            fs::write(dir.join("leonida.exe"), b"a game").unwrap();
+        }
+        let mut config = Config::initial(&base);
+        config.paths.leonida_exe = old.join("leonida.exe");
+        config.paths.shader_replace = old.join("shader-replace");
+        config.save(&base).unwrap();
+        let left = selfinstall::left_for_the_package(&config.paths.leonida_exe, &home);
+        remember_install(&base, &home, left.as_deref());
+        let now = Config::load(&base).unwrap();
+        assert_eq!(now.install_dir, home);
+        assert_eq!(now.paths.leonida_exe, home.join("leonida.exe"));
+        assert_eq!(now.paths.shader_replace, home.join("shader-replace"));
     }
 
     /// The configured cache folder and one typed in Advanced (in other letters) are cleared, resolved; the package's

@@ -1621,7 +1621,7 @@ fn install_folder(core_exe: &Path, launcher: &Path, own: Option<PathBuf>) -> Opt
 /// Linux: an update replaces leonida.exe and its files and leaves the launcher as it is (the releases hold none for
 /// Linux), so the launcher's own version no longer says what is installed. This file beside leonida.exe does: the player
 /// may choose another folder, with another version in it.
-const RUNTIME_VERSION_FILE: &str = "runtime-version.txt";
+pub(crate) const RUNTIME_VERSION_FILE: &str = "runtime-version.txt";
 
 /// The version of the leonida.exe in `folder`, as far as an update or an install noted it: the file itself does not say.
 pub fn runtime_version(folder: &Path) -> Option<String> {
@@ -1632,7 +1632,7 @@ pub fn runtime_version(folder: &Path) -> Option<String> {
     Some(text.trim().to_owned()).filter(|version| is_version(version))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(not(windows), test))]
 pub fn note_runtime_version(folder: &Path, version: &str) -> Result<()> {
     fs::write(folder.join(RUNTIME_VERSION_FILE), version).context("Noting the installed version")
 }
