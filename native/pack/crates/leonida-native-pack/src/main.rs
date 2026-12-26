@@ -43,6 +43,11 @@ fn validator() -> Option<PathBuf> {
     })
 }
 
+/// How long the rest takes, going by what is done; 0: that is not known yet, or nothing is left.
+fn seconds_left(gone: f64, done: u64, all: u64) -> u64 {
+    if done == 0 || gone < 5.0 { 0 } else { (gone * all.saturating_sub(done) as f64 / done as f64).ceil() as u64 }
+}
+
 fn run() -> Result<(), String> {
     let (mut files, mut check, mut against, mut threads) = (Vec::new(), false, None, std::thread::available_parallelism().map_or(4, |n| n.get()));
     let (mut raw, mut before) = (false, None);
@@ -91,7 +96,14 @@ fn run() -> Result<(), String> {
         }
         Ok(())
     };
+    // (For the launcher that shows it: `apps/game/src/play.rs`.)
+    let shows = std::env::var("MANDY_LAUNCHER").is_ok_and(|v| v.trim() == "1");
+    let shown = std::cell::Cell::new(None::<Instant>);
     let tell = |done: u64, all: u64| {
+        if shows && all > 0 && (done >= all || shown.get().is_none_or(|at| at.elapsed().as_millis() >= 250)) {
+            shown.set(Some(Instant::now()));
+            println!("@progress shaders {done} {all} {}", seconds_left(began.elapsed().as_secs_f64(), done, all));
+        }
         if 10 * done / all.max(1) > said.replace(10 * done / all.max(1)) {
             eprintln!("{done} of {all}, {:.0} s", began.elapsed().as_secs_f64());
         }
@@ -128,6 +140,14 @@ fn run() -> Result<(), String> {
         lacks.iter().filter(|l| l.2 == 0).take(40).for_each(|l| println!("  {:016x} stage {}", l.0, l.1));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_rest_goes_by_what_is_done() {
+        assert_eq!([super::seconds_left(60.0, 100, 400), super::seconds_left(60.0, 400, 400), super::seconds_left(60.0, 0, 400), super::seconds_left(1.0, 10, 400)], [180, 0, 0, 0]);
+    }
 }
 
 fn main() -> ExitCode {

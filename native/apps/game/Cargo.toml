@@ -24,7 +24,7 @@ leonida-native-core.workspace = true
 leonida-native-pc.workspace = true
 leonida-native-recipes.workspace = true
 mimalloc.workspace = true
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_SystemInformation"] }
 
 [lints]
 workspace = true

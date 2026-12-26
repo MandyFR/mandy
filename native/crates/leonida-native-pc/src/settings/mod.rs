@@ -7,10 +7,12 @@
 //!
 //! The file is the player's: a key is only ever replaced in its line, when the player changes it here. An environment variable that says the same
 //! wins over it.
+mod carried;
 mod controller;
 mod file;
 mod shape;
 
+pub use carried::{Carried, carry};
 pub use controller::{bind_pad, keep_macro};
 
 use std::path::{Path, PathBuf};
