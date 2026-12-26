@@ -100,6 +100,16 @@ mod tests {
     }
 
     #[test]
+    fn the_peak_is_the_one_the_title_was_told() {
+        use super::{NoHdr10, peak_told};
+        let display = Some(Ok([0.05, 603.0, 350.0]));
+        assert_eq!((peak_told(display, HDR10), peak_told(display, SDR)), (Some(603.0), Some(603.0)));
+        assert_eq!(peak_told(display, REFUSED), None, "the title draws SDR");
+        assert_eq!(peak_told(None, HDR10), None, "not asked yet");
+        assert_eq!(peak_told(Some(Err(NoHdr10::WindowsHdrOff)), SDR), None);
+    }
+
+    #[test]
     fn hdr10_is_asked_for_twice_and_sdr_once() {
         let asked = |hdr10: bool, answers: &[bool]| {
             let mut left = answers.iter();
@@ -356,9 +366,22 @@ pub fn display_info() -> Option<[f32; 3]> {
     display_query().ok()
 }
 
+/// The peak the title was told, in nits, while it is not told to draw SDR; none before it has asked. Unlike
+/// [`title_display_info`] this never asks the display itself: the first to ask settles which display it is, by the
+/// game's window, and the title's settings are applied before there is one.
+pub fn told_peak() -> Option<f32> {
+    peak_told(INFO.get().copied(), SWAP_CHAIN.load(Ordering::Relaxed))
+}
+
+fn peak_told(display: Option<Result<[f32; 3], NoHdr10>>, chain: u8) -> Option<f32> {
+    title_info(display?.ok(), chain).map(|[_, peak, _]| peak)
+}
+
+/// What the display said, once it has been asked.
+static INFO: OnceLock<Result<[f32; 3], NoHdr10>> = OnceLock::new();
+
 /// [`display_info`], or why there is none.
 fn display_query() -> Result<[f32; 3], NoHdr10> {
-    static INFO: OnceLock<Result<[f32; 3], NoHdr10>> = OnceLock::new();
     *INFO.get_or_init(|| {
         if !hdr_enabled() {
             return Err(NoHdr10::NotAsked);

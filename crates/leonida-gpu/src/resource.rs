@@ -255,6 +255,26 @@ fn footprint(desc: &ResourceDesc) -> Option<AllocationInfo> {
     })
 }
 
+/// The title makes an object of `desc` at `at` of its memory, or (0) with
+/// memory of its own: what it let go of there and has still to end does so
+/// first (`crate::list`'s notes). No lock of the layer's is held.
+fn room_for(at: u64, desc: &ResourceDesc) {
+    crate::list::notes::make_room(|| place_of(at, desc));
+}
+
+/// Where an object of `desc` is, at `at` of the title's memory or a handle
+/// (0: in memory of its own).
+fn place_of(at: u64, desc: &ResourceDesc) -> crate::list::notes::Place {
+    let bytes = match () {
+        () if at == 0 => 0,
+        () if crate::mips::is_handle(at) => 1,
+        () if desc.dimension == BUFFER => desc.width.max(1),
+        () => footprint(desc).map_or(1, |info| info.size.max(1)),
+    };
+    let target = desc.dimension != BUFFER && crate::residency::for_texture_flags(desc.flags).is_some();
+    crate::list::notes::Place { from: at, to: at.saturating_add(bytes), target }
+}
+
 #[cfg(test)]
 thread_local! {
     /// How many times [`target_format`], on this thread, was given a format
@@ -581,7 +601,7 @@ fn twin_texture(
         )
     };
     #[cfg(test)]
-    let made = if askagain::NO_TWINS.get() { Err(windows::Win32::Foundation::E_OUTOFMEMORY.into()) } else { made };
+    let made = if askagain::NO_ROOM_FOR.get() == askagain::TWIN { Err(windows::Win32::Foundation::E_OUTOFMEMORY.into()) } else { made };
     if let Err(e) = made {
         tracing::warn!(error = %e, desc = ?d, "no colour twin for a depth texture");
         TWINS[1].fetch_add(1, Relaxed);
@@ -619,9 +639,14 @@ fn twin_texture(
                 Some(&mut bytes),
             );
         }
-        let Some(buffer) = host.uav_buffer(crate::hostmem::Pool::Textures, bytes) else {
+        let buffer = host.uav_buffer(crate::hostmem::Pool::Textures, bytes);
+        #[cfg(test)]
+        let buffer = buffer.filter(|_| askagain::NO_ROOM_FOR.get() != askagain::THROUGH);
+        // Without it the twin would hold what no copy brings back: the two are asked for
+        // again together (a committed buffer is refused for want of room alone).
+        let Some(buffer) = buffer else {
             TWINS[1].fetch_add(1, Relaxed);
-            return Ok(None);
+            return Err(NotMade::ForRoom);
         };
         (Some(buffer), rows.into_boxed_slice())
     } else {
@@ -648,8 +673,14 @@ fn twin_texture(
                 &mut texture,
             )
         };
+        #[cfg(test)]
+        let made = if askagain::NO_ROOM_FOR.get() == askagain::PLANE { Err(windows::Win32::Foundation::E_OUTOFMEMORY.into()) } else { made };
         if let Err(e) = made {
             tracing::warn!(error = %e, desc = ?d, "no twin for a depth plane");
+            if NotMade::of(Some(&e)) == NotMade::ForRoom {
+                TWINS[1].fetch_add(1, Relaxed);
+                return Err(NotMade::ForRoom);
+            }
         }
         texture.map(|texture| {
             crate::hostmem::twin(&heap, &texture);
@@ -1352,7 +1383,7 @@ extern "system" fn heap_query(this: This, iid: *const Iid, out: *mut This) -> HR
     object::answer(HEAP, iid, object::is(iid, &HEAP_IIDS).then_some(this), out)
 }
 extern "system" fn heap_release(this: This) -> u32 {
-    object::release_boxed::<Heap>(this)
+    object::release_boxed_later::<Heap>(this, HEAP, |_| Some(Default::default()))
 }
 extern "system" fn heap_desc(this: This, out: *mut HeapDesc) {
     if !out.is_null() {
@@ -2610,7 +2641,7 @@ fn a_depth_texture_whose_twin_never_finds_room_is_there_without_it() {
     let title = new_resource(desc, on_card, 0, Backing::Address(memory.as_ptr().cast_mut()), UNORDERED_ACCESS, std::ptr::null(), &[]);
     let this: This = std::ptr::from_ref::<Resource>(&title).cast();
     textures().insert(this as usize);
-    askagain::NO_TWINS.set(true);
+    askagain::NO_ROOM_FOR.set(askagain::TWIN);
     let began = std::time::Instant::now();
     assert!(host_resource(this).is_none(), "it waits for its twin");
     while host_resource(this).is_none() {
@@ -3136,6 +3167,17 @@ pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
 }
 
 impl Resource {
+    /// Where it is, for what the title makes there next. None: it ends on the
+    /// title's own thread (its memory goes back by a function of the title's).
+    fn place(&self) -> Option<crate::list::notes::Place> {
+        let at = match self.backing {
+            Backing::Committed(ref memory) if memory.attributes.is_some() => return None,
+            Backing::Committed(_) => 0,
+            _ => self.data() as u64,
+        };
+        Some(place_of(at, &self.desc))
+    }
+
     fn data(&self) -> *mut u8 {
         match self.backing {
             Backing::Committed(ref memory) => memory.ptr.as_ptr(),
@@ -3238,6 +3280,7 @@ impl Drop for Resource {
         // it does so under its lock.
         if self.desc.dimension != BUFFER {
             textures().remove(&(std::ptr::from_ref::<Resource>(self) as usize));
+            askagain::given_back(std::ptr::from_ref::<Resource>(self) as usize, &self.host.refused);
             crate::texevents::object_released(std::ptr::from_ref::<Resource>(self).cast());
             if !fills(&self.desc) {
                 let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
@@ -3376,6 +3419,7 @@ fn committed(
         heap = heap.kind,
         "committed resource"
     );
+    room_for(0, &desc);
     let memory = match Memory::for_resource(info, heap.kind) {
         Ok(memory) => memory,
         Err(hr) => return hr,
@@ -3494,6 +3538,10 @@ pub(crate) extern "system" fn create_at_address(
     let (words, desc) = (unsafe { desc1_words(desc) }, desc1.as_desc());
     if address == 0 {
         return E_INVALIDARG;
+    }
+    // (Not for [`texture_at`], which passes no device and holds its table.)
+    if !this.is_null() {
+        room_for(address, &desc);
     }
     if crate::mips::is_handle(address) {
         return at_handle(address, desc, &words, layout, clear, iid, out);
@@ -4109,6 +4157,7 @@ pub(crate) extern "system" fn create_placed(
         );
         return E_INVALIDARG;
     }
+    room_for(h.memory.address() + offset, &desc);
     object::add_ref(heap);
     let backing = Backing::Placed { heap, offset };
     let made = hand_out_resource(
@@ -4138,7 +4187,7 @@ extern "system" fn resource_query(this: This, iid: *const Iid, out: *mut This) -
     )
 }
 extern "system" fn resource_release(this: This) -> u32 {
-    object::release_boxed::<Resource>(this)
+    object::release_boxed_later::<Resource>(this, RESOURCE, Resource::place)
 }
 /// Memory is always mapped (subresources are not told apart yet); a null
 /// `out` only asks for residency.

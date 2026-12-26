@@ -136,14 +136,18 @@ fn few(text: Option<&str>) -> usize {
     }
 }
 
-/// The largest card, in MiB of its own memory, the long phases go first on by default.
+/// The largest card, in MiB of its own memory, the long phases go first on by default whatever paces the frames. On a
+/// larger one they do while the steady pacer is on ([`leonida_gpu::frame::steady_now`]).
 ///
 /// Measured on 16 December 2026: an RTX 4060, an RTX 4070 Laptop (8 GB) and an RTX 5070 Ti (16 GB) gain 4 to 9 % in
 /// 1080p, where the recording is the limit, and lose no frame rate in 1440p. An RTX 5090 (32 GB) in 4K gains nothing
 /// and its frames come less evenly: the change from one to the next has a 95th percentile of 7 to 8 ms for 4 ms.
+///
+/// Measured again on 25 December 2026, RTX 5090 (32 GB) in 4K, with that pacer: 2 to 3 % more frames, and that change
+/// from 0.25 ms less to 0.5 ms more, 2.4 ms at most. Without the pacer it is 4.7 ms for 3.2.
 const LARGEST_CARD_MB: u64 = 17_000;
 
-/// Whether the default stands on a card with `mb` MiB of its own memory.
+/// Whether the default stands on a card with `mb` MiB of its own memory without the steady pacer.
 fn stands_on(mb: u64) -> bool {
     mb <= LARGEST_CARD_MB
 }
@@ -897,10 +901,13 @@ struct Live {
     /// [`Room::all`]: with the longest phase's own place (0: it has none).
     all: u32,
     /// [`Live::most`], or 0 until the card says the default stands on it
-    /// ([`Live::ask_card`]) and where it does not.
+    /// ([`Live::ask_card`]), and where it does not or not without the steady
+    /// pacer ([`Live::follow_the_pacer`]).
     now: AtomicU32,
     /// The card is still to be asked.
     asks_card: AtomicBool,
+    /// The default stands on this card only with the steady pacer ([`stands_on`]).
+    with_the_pacer: AtomicBool,
     /// Tasks ahead of their turn in a frame that has a phase in pieces, on every
     /// card: all threads but two (0: the order is the title's); and whether this
     /// frame is one.
@@ -986,6 +993,8 @@ extern "system" fn exec(task: usize, context: usize, compute: usize) -> u64 {
     // SAFETY: the title's task, which it is about to read.
     let (number, phase, at) = unsafe { (order.places.number(task), order.places.phase(task), order.places.phase_of(task)) };
     let part = phase.as_ref().and_then(|p| super::split::begin(at, p.function.wrapping_sub(order.base), context, compute));
+    // (The lists of this phase may be recorded by a thread of the layer's: `LEONIDA_LISTS_NOTED`.)
+    let id = phase.as_ref().map(|p| p.id);
     let key = phase.map(|p| order.key_of(&p));
     // Told only where the order changes: else the layer's once a frame work
     // stays as it was.
@@ -1004,15 +1013,24 @@ extern "system" fn exec(task: usize, context: usize, compute: usize) -> u64 {
     if raised.is_some() {
         live.raised.fetch_add(1, Ordering::Relaxed);
     }
+    let noted_lists = id.and_then(leonida_gpu::notes::phase);
     let began = Instant::now();
     let result = original(task, context, compute);
     let blocked = part.as_ref().map_or(0, super::split::Part::blocked_us);
     let us = began.elapsed().as_micros().min(u128::from(MOST_US)) as u32;
     let us = us.saturating_sub(blocked);
+    leonida_gpu::turns::recorded(u64::from(us));
     drop(part);
     drop(raised);
+    // A phase whose lists others record is still the one the frame waits for, and asks for the pass where they do.
+    let (us, asks) = match &noted_lists {
+        Some(lists) => (us.max(leonida_gpu::notes::COUNTS_AS_US), lists.asks()),
+        None => (us, false),
+    };
+    drop(noted_lists);
     if let Some(key) = key {
-        let noted = recording.as_ref().map_or_else(Noted::default, |r| r.noted());
+        let mut noted = recording.as_ref().map_or_else(Noted::default, |r| r.noted());
+        noted.asked |= asks;
         if order.times.add(key, us, noted, order.frame.load(Ordering::Relaxed)) {
             tracing::info!(
                 "long phases first: phase {} builds ray-tracing structures; from now on it starts after earlier ones that do",
@@ -1031,6 +1049,7 @@ pub(super) fn run_started() {
     let Some(live) = LIVE.get() else { return };
     let frame = live.order.frame.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
     live.ask_card(leonida_gpu::cardmem::card_mb);
+    live.follow_the_pacer(leonida_gpu::frame::steady_now);
     live.in_pieces.store(super::split::splits_now(), Ordering::Relaxed);
     if live.ahead() > 0 {
         leonida_gpu::phaseorder::run_started();
@@ -1057,6 +1076,7 @@ impl Live {
             all: 0,
             now: AtomicU32::new(most_ahead(few, threads) as u32),
             asks_card: AtomicBool::new(false),
+            with_the_pacer: AtomicBool::new(false),
             with_pieces: if most_ahead(few, threads) > 0 { threads.saturating_sub(2) as u32 } else { 0 },
             in_pieces: AtomicBool::new(false),
             priority,
@@ -1113,11 +1133,21 @@ impl Live {
         self.asks_card.store(false, Ordering::Relaxed);
         let on = stands_on(mb);
         self.now.store(if on { self.most } else { 0 }, Ordering::Relaxed);
+        self.with_the_pacer.store(!on, Ordering::Relaxed);
         tracing::info!(
             card_mb = mb,
-            "long phases first: {} by default on this card (on up to {LARGEST_CARD_MB} MB; LEONIDA_PHASES_LONG_FIRST=1 or 0 chooses)",
-            if on { "on" } else { "off" },
+            "long phases first: on by default on this card{} (LEONIDA_PHASES_LONG_FIRST=1 or 0 chooses)",
+            if on { "" } else { " while the steady frame pacer is on" },
         );
+    }
+
+    /// Between two runs of the render phases, after [`Live::ask_card`]: on a
+    /// card where the default stands only with the steady pacer, whether it is
+    /// on (`steady`) says it anew for each frame.
+    fn follow_the_pacer(&self, steady: impl FnOnce() -> bool) {
+        if self.with_the_pacer.load(Ordering::Relaxed) {
+            self.now.store(if steady() { self.most } else { 0 }, Ordering::Relaxed);
+        }
     }
 
     /// Whether too few transient pages are left for all to move a task.
@@ -1180,7 +1210,7 @@ pub(super) fn install(s: &Subrender, base: usize, threads: usize, splits: bool) 
     let few = few(text.as_deref());
     let priority = leonida_core::switch::on("LEONIDA_PHASE_PRIORITY");
     let cores = leonida_core::switch::on("LEONIDA_PHASE_CORES") && leonida_hle::modules::placement::spreads();
-    if few == 0 && !priority && !cores && !splits {
+    if few == 0 && !priority && !cores && !splits && !leonida_gpu::notes::on() {
         return false;
     }
     let q = &s.phase_queue;

@@ -107,6 +107,13 @@ pub(crate) fn noted(table: u64) -> Option<u64> {
     })
 }
 
+/// The calling thread's last fill is `fill` (a table's address and its layout;
+/// 0, 0: none) from here on: what it was. For a bind made by one thread and
+/// carried out by another (`crate::list`'s notes).
+pub(crate) fn recall(fill: (u64, u64)) -> (u64, u64) {
+    NOTE.replace(fill)
+}
+
 /// What describes `table`, bound with no fill of the calling thread's
 /// before it: the persistent table at that address, else nothing.
 pub(crate) fn unfilled(table: u64) -> Described {

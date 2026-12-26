@@ -133,6 +133,7 @@ pub mod reflect;
 pub mod vignette;
 // option-only: begin
 pub mod postfx;
+pub mod raw_reflections;
 // option-only: end
 mod wave;
 
@@ -745,6 +746,19 @@ fn choose_form(
             return local.map(|(shader, _)| shader);
         }
     }
+    // A program named in [`by_hash`]: as the console runs it, two console lanes to a host thread
+    // ([`lane_pairs`]), though its first form may be a 32-lane program.
+    if by_hash::rule(c) == Some(by_hash::Rule::LanePairsFirst)
+        && native.stage == HwStage::Cs
+        && native.wave64
+        && host_uses_wave32()
+    {
+        let paired = lane_pairs(c, native, p);
+        if matches!(&paired, Ok((_, wave)) if *wave != Some(64)) {
+            return paired.map(|(shader, _)| shader);
+        }
+        lower::take_live_quads();
+    }
     let original = emit_program(c, native, p, st, io, res);
     // A console wave64 compute program on a host of 32-lane waves that
     // still needs 64 lanes, or whose cross-lane code sits where not every
@@ -1244,6 +1258,10 @@ fn emit_program(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
+    // option-only: begin
+    // (the buffers the title declares with a format, whose atomics are typed on an Intel card)
+    let _declared = amd::enter_declared(c);
+    // option-only: end
     let sig = |fourcc| -> Result<Vec<container::SigElement>, ShaderError> {
         match c.part(fourcc) {
             Some(part) => signature(part.data),

@@ -275,6 +275,16 @@ describe('the crash notice text', () => {
     )
   })
 
+  test('a lost card has the advice of its maker, and no other', () => {
+    const lost = (vendor?: number) => crashBody(failed(), false, vendor)
+    expect(lost(0x10de)).toMatch(/PC Setup checks the shader memory/)
+    expect(lost(0x1002)).toMatch(/Radeon driver/)
+    expect(lost(0x8086)).toMatch(/Intel Arc driver/)
+    for (const other of [undefined, 0x1414]) expect(lost(other)).toBe('The graphics driver reset (0x887A0005).')
+    expect(lost(0x8086)).not.toMatch(/NVIDIA|Series S|AMD/)
+    expect(crashBody(failed({ reason: 'fail_fast' }), false, 0x8086)).not.toMatch(/Arc/)
+  })
+
   test('the mods the game had loaded are named, after any reason', () => {
     const mods = ['one', 'two']
     const advice = 'Mods were loaded (one, two): try once without them first, a mod can cause this.'

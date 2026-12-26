@@ -1,10 +1,14 @@
-//! Says on the screen that the card has stopped answering, while the picture is frozen.
+//! Says on the screen why the picture is frozen: the card has stopped answering, or the frame stands for shaders.
 //!
 //! A card that stands at a wait nobody ends is not reset by Windows: the last picture stays, the sound goes on, and the
 //! title ends itself half a minute later (`+0x23cf683` in 1.0.2.1; up to two minutes and a half where its watchdog is
 //! fed, [`super::feed`]), which reads as a crash. Nothing of ours ends the run: a wait may end after all, and no time
 //! says for sure that it will not. The player is told what happens, from ten seconds on, and it goes with the first new
 //! frame. So with a call of ours that stands in the card's driver.
+//!
+//! A frame that stands for pipelines being made ends for sure, and may take half a minute where many are missing (a new
+//! version, a player who did not have them prepared): told after five seconds, with what prepares them before the game.
+//! Windows' own "not responding" is off for the game ([`no_ghost`]), so nothing else says anything then.
 //!
 //! The layer's overlay is drawn by the card that stands, so this is a small window of Windows' own, on a thread of its
 //! own: over the game only while the game is in front, never active, and clicks go through it. `LEONIDA_CARD_NOTICE=0`:
@@ -33,26 +37,74 @@ use windows::core::w;
 /// PC that slept comes back to a wait of hours.
 const LOOKS: u32 = 50;
 
+/// What the frozen picture stands for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Why {
+    Card,
+    Shaders,
+}
+
+impl Why {
+    /// Of a frame that does not end: the card (or its driver) holds a thread, or pipelines being made have held the
+    /// frame for five seconds.
+    pub(super) fn of(card: bool, shaders: bool) -> Option<Why> {
+        if card { Some(Why::Card) } else { shaders.then_some(Why::Shaders) }
+    }
+
+    /// The looks in a row it is said after: the shaders at once, as nothing is wrong.
+    fn looks(self) -> u32 {
+        match self {
+            Why::Card => LOOKS,
+            Why::Shaders => 1,
+        }
+    }
+
+    /// The keys of its lines (`locales/*.json`).
+    fn lines(self) -> [&'static str; 2] {
+        match self {
+            Why::Card => ["notice.card.stopped", "notice.card.what_to_do"],
+            Why::Shaders => ["notice.shaders.being_made", "notice.shaders.what_to_do"],
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Frozen {
     looks: u32,
+    last: Option<Why>,
 }
 
 impl Frozen {
-    /// A look of the stall thread: whether no frame begins and the card is waited for.
-    pub(super) fn look(&mut self, stands: bool) {
-        show(self.due(stands, wanted) && game_in_front().is_some());
+    /// A look of the stall thread: why no frame begins, if it is known.
+    pub(super) fn look(&mut self, why: Option<Why>) {
+        show(why.filter(|_| self.due(why, wanted) && game_in_front().is_some()));
     }
 
-    fn due(&mut self, stands: bool, wanted: impl FnOnce() -> bool) -> bool {
-        self.looks = if stands { self.looks.saturating_add(1) } else { 0 };
-        self.looks >= LOOKS && wanted()
+    fn due(&mut self, why: Option<Why>, wanted: impl FnOnce() -> bool) -> bool {
+        self.looks = if why.is_some() && why == self.last { self.looks.saturating_add(1) } else { u32::from(why.is_some()) };
+        self.last = why;
+        why.is_some_and(|why| self.looks >= why.looks()) && wanted()
     }
 }
 
 fn wanted() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| leonida_core::switch::on_by_default("LEONIDA_CARD_NOTICE"))
+}
+
+/// Keeps Windows from putting its own window ("not responding") in the place of the game's when the thread that has it
+/// takes no message for five seconds. For the whole process, called before the title makes its window.
+///
+/// The title takes its messages between frames, so a frame that stands is enough: a load, a shader. Windows then
+/// covers the game with a copy of its last picture whose cross ends the process at once, and players took that for the
+/// game's end (`0xcfffffff`, an RTX 3060 Ti 25 s into the first frame of the world). Without it the last picture
+/// stays the game's own window, for a recorder too, and the cross and Alt+F4 wait in its queue until the frame has
+/// ended. One that never ends is the title's watchdog's (30 s, or up to 2 min 30 s where it is fed); the launcher's
+/// STOP and the Task Manager end it at any time.
+pub fn no_ghost() {
+    // SAFETY: a plain call.
+    unsafe { windows::Win32::UI::WindowsAndMessaging::DisableProcessWindowsGhosting() };
+    tracing::info!("window: Windows does not take the game for hung while a frame stands (no \"not responding\" window)");
 }
 
 /// The game's window, if it is the one in front.
@@ -70,18 +122,19 @@ fn game_in_front() -> Option<HWND> {
 /// Odd while the window is to be there; a window goes once this is no longer its own number.
 static TURN: AtomicU32 = AtomicU32::new(0);
 
-/// Puts the window on the screen or takes it away.
-fn show(on: bool) {
+/// Puts the window on the screen, with the lines for `why`, or takes it away.
+fn show(why: Option<Why>) {
     let turn = TURN.load(Ordering::Acquire);
-    if (turn % 2 == 1) == on {
+    if (turn % 2 == 1) == why.is_some() {
         return;
     }
     TURN.store(turn.wrapping_add(1), Ordering::Release);
-    if !on {
-        return;
+    let Some(why) = why else { return };
+    match why {
+        Why::Card => tracing::warn!("card wait: the player is told on the screen that the card has stopped answering (LEONIDA_CARD_NOTICE=0: never)"),
+        Why::Shaders => tracing::info!("pipelines: the player is told on the screen that a frame stands for shaders being made (LEONIDA_CARD_NOTICE=0: never)"),
     }
-    tracing::warn!("card wait: the player is told on the screen that the card has stopped answering (LEONIDA_CARD_NOTICE=0: never)");
-    let lines = ["notice.card.stopped", "notice.card.what_to_do"].map(leonida_core::i18n::text);
+    let lines = why.lines().map(leonida_core::i18n::text);
     let game = game_in_front().map_or(0, |game| game.0 as usize);
     let made = std::thread::Builder::new().name("leonida-card-notice".into()).spawn(move || {
         // SAFETY: a window of this thread's own, whose messages it takes until it is gone.
@@ -204,7 +257,7 @@ mod tests {
     #[test]
     fn it_is_said_after_a_long_wait_only_and_goes_with_the_first_frame() {
         let mut frozen = Frozen::default();
-        let mut run = |stands, looks: u32| (0..looks).filter(|_| frozen.due(stands, || true)).count();
+        let mut run = |stands: bool, looks: u32| (0..looks).filter(|_| frozen.due(Why::of(stands, false), || true)).count();
         // A run that goes on, and the long frames of a load or of a PC that slept: one look at a wait of hours.
         assert_eq!(run(false, 3600), 0);
         assert_eq!(run(true, LOOKS - 1), 0);
@@ -214,12 +267,26 @@ mod tests {
         assert_eq!(run(false, 1), 0, "a new frame");
         assert_eq!(run(true, 1), 0);
         let mut off = Frozen::default();
-        assert!((0..3600).all(|_| !off.due(true, || false)), "LEONIDA_CARD_NOTICE=0");
+        assert!((0..3600).all(|_| !off.due(Some(Why::Card), || false)), "LEONIDA_CARD_NOTICE=0");
+    }
+
+    /// Shaders are told of at the first look, the card after its fifty also where the frame stood for shaders before.
+    #[test]
+    fn a_frame_that_stands_for_shaders_is_told_at_once_and_apart_from_the_card() {
+        assert_eq!([Why::of(false, false), Why::of(false, true), Why::of(true, true)], [None, Some(Why::Shaders), Some(Why::Card)]);
+        let mut frozen = Frozen::default();
+        assert!(frozen.due(Some(Why::Shaders), || true));
+        let card = (0..LOOKS).filter(|_| frozen.due(Some(Why::Card), || true)).count();
+        assert_eq!(card, 1, "its own fifty looks");
+        assert!(!frozen.due(None, || true));
+        assert_ne!(Why::Card.lines(), Why::Shaders.lines());
     }
 
     #[test]
     fn its_lines_are_there_in_every_language_and_fit() {
-        crate::rt_notice::tests::fit(&["notice.card.stopped", "notice.card.what_to_do"]);
+        for why in [Why::Card, Why::Shaders] {
+            crate::rt_notice::tests::fit(&why.lines());
+        }
     }
 
     /// The window itself, for two seconds: seen, on top, and what was in front stays in front.
@@ -230,14 +297,14 @@ mod tests {
         // SAFETY: plain queries.
         unsafe {
             let front = GetForegroundWindow();
-            show(true);
+            show(Some(Why::Card));
             std::thread::sleep(std::time::Duration::from_secs(2));
             let ours = FindWindowW(w!("LeonidaCardNotice"), None).expect("the window");
             assert!(IsWindowVisible(ours).as_bool());
             assert_ne!(GetWindowLongW(ours, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0, 0);
             assert_ne!(GetForegroundWindow(), ours);
             assert_eq!(GetForegroundWindow(), front);
-            show(false);
+            show(None);
             std::thread::sleep(std::time::Duration::from_millis(500));
             assert!(FindWindowW(w!("LeonidaCardNotice"), None).is_err(), "gone");
         }

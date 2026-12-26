@@ -46,6 +46,15 @@ pub(super) struct Place {
     pub(super) folded: Option<std::time::Instant>,
     /// When a size of the shader heap was last lit ([`light_heap`]).
     pub(super) lit: Option<std::time::Instant>,
+    /// The keys of another port as they were last found, and whether they were taken.
+    pub(super) other_keys: Option<OtherKeys>,
+}
+
+/// A file of another port's keys that was found.
+pub(super) struct OtherKeys {
+    pub(super) file: std::path::PathBuf,
+    pub(super) plan: mouse::other_keys::Plan,
+    pub(super) taken: bool,
 }
 
 /// A slider held by the mouse: its row, and the value the mouse is at.
@@ -98,6 +107,8 @@ pub(super) enum Item {
     Layout,
     /// Every key and mouse setting back to its default (two presses).
     KeyReset,
+    /// The keys of another port's file ([`mouse::other_keys`]).
+    OtherKeys,
     /// The key of a control, an index of `mouse::CONTROLS`.
     Bind(usize),
     /// Shows the rows it keeps, or puts them away: one of [`FOLDS`].
@@ -132,7 +143,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.smooth", &["frame_generation", "frame_generator", "frame_rate", "frame_pacer", "reflex"]),
             (
                 "look.section.dlss",
-                &["+dlss_preset", "dlss_rr", "+rr_preset", "neural_rendering", ">look.fold.neural.label"],
+                &["+dlss_preset", "dlss_rr", "raw_reflections", "+rr_preset", "neural_rendering", ">look.fold.neural.label"],
             ),
         ],
     ),
@@ -147,13 +158,13 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                 "look.section.light",
                 &[
                     "directional_shadow_quality", "local_shadow_quality", "lighting_quality", "global_illumination_quality",
-                    "reflection_quality", "full_reflections",
+                    "reflection_quality", "full_reflections", "reflection_sparkles",
                 ],
             ),
             ("look.section.water", &["water_quality", "volumetrics_quality"]),
             (
                 "look.section.effects",
-                &["motion_blur", "motion_blur_scale", "motion_blur_limit", "depth_of_field", "heat_haze", "no_vignette", "no_letterbox"],
+                &["motion_blur", "motion_blur_scale", "motion_blur_limit", "depth_of_field", "heat_haze", "no_vignette", "effect_vignettes", "no_letterbox"],
             ),
             ("look.section.streets", &["crowd_density", "traffic_density"]),
         ],
@@ -213,7 +224,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.keys",
         &[
-            ("look.section.layout", &["*layout", "*key_reset"]),
+            ("look.section.layout", &["*layout", "*other_keys", "*key_reset"]),
             (
                 "look.section.pad_buttons",
                 &[
@@ -348,7 +359,7 @@ const UNTESTED: [&str; 4] =
 /// Whether the title does not look at option `o` as the others stand, so that it has no row: the screen refreshes a frame
 /// lasts count only while the frame-rate cap is 0, which the menu itself does not offer. Nor has the one that is not for
 /// this PC's card: finer textures at speed, on one of 8 GB or less.
-fn without_row(s: &State, o: usize) -> bool {
+pub(super) fn without_row(s: &State, o: usize) -> bool {
     match s.opts[o].def.key {
         "sync_interval" => opt_of(s, "frame_rate").and_then(value_of) != Some(0.0),
         "sharp_at_speed" => !super::large_card(),
@@ -396,6 +407,7 @@ fn item_of(s: &State, key: &str) -> Option<Item> {
         "*menu_opacity" => Item::MenuOpacity,
         "*layout" => Item::Layout,
         "*key_reset" => Item::KeyReset,
+        "*other_keys" => Item::OtherKeys,
         "*heap" => Item::Heap,
         "*restart" => Item::Restart,
         "*export" => Item::Export,
@@ -618,6 +630,7 @@ fn set_raw(s: &mut State, item: Item, raw: usize) {
         | Item::Import
         | Item::Recommend
         | Item::KeyReset
+        | Item::OtherKeys
         | Item::Compare
         | Item::LookReset
         | Item::Bind(_)
@@ -850,6 +863,61 @@ fn reset_keys(s: &mut State) {
     });
 }
 
+/// Keys as they are found, for the tests: more actions unknown here than are named, and a line that says nothing.
+#[cfg(test)]
+pub(super) fn found_keys() -> OtherKeys {
+    let text = "MoveUp = W\nMoveDown = S\nMoveLeft = A\nMoveRight = D\nSprint = Z\nQuickThrow = G\nSwitchShoulder = B\nDive = Ctrl\n\
+                VehicleAim = Mouse2\nLookUp = 1\nLookDown = 2\nLookLeft = 3\nLookRight = 4\nLB = WheelUp\nnothing\n";
+    let plan = mouse::other_keys::read(text, None, [0; 4]).expect("keys");
+    OtherKeys { file: r"C:\Games\Another port of the game\bindings.ini".into(), plan, taken: false }
+}
+
+/// What the foot of the menu says of keys that were found: another press takes them.
+fn take_again(s: &State) -> Option<String> {
+    let found = s.menu.look.other_keys.as_ref().filter(|found| !found.taken)?;
+    Some(leonida_core::i18n::format("look.other_keys.again", &[&found.plan.keys, &confirm_key(s)]))
+}
+
+/// Looks for another port's keys and says what there is; `take`: takes those that were just found.
+fn other_keys(s: &mut State, take: bool) {
+    if take && let Some(found) = &mut s.menu.look.other_keys {
+        s.menu.note = Some(match mouse::other_keys::take(&found.plan) {
+            Ok(_) => {
+                found.taken = true;
+                leonida_core::i18n::format("look.other_keys.done", &[&found.plan.keys, &mouse::other_keys::COPY])
+            }
+            Err(e) => leonida_core::i18n::format("share.import_failed", &[&e]),
+        });
+        return;
+    }
+    s.menu.look.other_keys = mouse::other_keys::find().map(|(file, plan)| OtherKeys { file, plan, taken: false });
+    s.menu.note = take_again(s).or_else(|| Some(leonida_core::i18n::format("look.other_keys.none", &[&mouse::other_keys::FILE])));
+}
+
+/// The most names of actions listed at once.
+const NAMES: usize = 8;
+
+/// What was found of another port's keys: the file, what is taken and what this side has none of.
+fn other_keys_status(found: &OtherKeys) -> Vec<(String, Tone)> {
+    let plan = &found.plan;
+    let file = super::share::absolute_clean(&found.file);
+    let mut out = vec![
+        (leonida_core::i18n::format("look.other_keys.found", &[&file.display()]), Tone::Info),
+        (leonida_core::i18n::format("look.other_keys.keys", &[&plan.keys]), Tone::Info),
+    ];
+    if !plan.left.is_empty() {
+        let mut names = plan.left[..plan.left.len().min(NAMES)].join(", ");
+        if plan.left.len() > NAMES {
+            names += &format!(" (+{})", plan.left.len() - NAMES);
+        }
+        out.push((leonida_core::i18n::format("look.other_keys.left", &[&names]), Tone::Warn));
+    }
+    if plan.unread > 0 {
+        out.push((leonida_core::i18n::format("look.other_keys.unread", &[&plan.unread]), Tone::Warn));
+    }
+    out
+}
+
 /// The row back to its default, where it has one and is not at it.
 fn reset_row(s: &mut State, item: Item) {
     if fixed(s, item) {
@@ -968,6 +1036,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     let key_reset_again = leonida_core::i18n::format("look.key_reset.again", &[&confirm_key(s)]);
     let key_reset_armed = s.menu.note.as_deref() == Some(key_reset_again.as_str());
     let look_reset_armed = s.menu.note.as_deref() == Some(t("look.style_reset.again"));
+    let take_armed = s.menu.note.is_some() && s.menu.note == take_again(s);
     s.menu.note = None;
     // Reset the tab? Yes or no, nothing else.
     if s.menu.look.ask_reset {
@@ -1077,6 +1146,11 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     }
                 }
             }
+            Some(Item::OtherKeys) => {
+                if act & CONFIRM != 0 {
+                    other_keys(s, take_armed);
+                }
+            }
             // (Held: [`held_to_compare`].)
             Some(Item::Compare) => {}
             Some(Item::Fold(fold)) => {
@@ -1147,6 +1221,7 @@ pub(super) fn start_is_live(s: &State, key: &str) -> bool {
         "display_mode" | "ds_trigger_strength" | "ds_lightbar" | "sensitivity" | "invert_y" | "wheel_invert" | "gas_rise_ms"
     )
         || super::extra::pad_option(key).is_some()
+        || super::live::now(key)
         || (key == "ds_haptics" && crate::modules::gameinput::dualsense_haptics_live())
         || (key == "vehicle_auto_center" && crate::vehicle::auto_center_hook_active())
 }
@@ -1177,6 +1252,7 @@ pub(super) fn label(s: &State, item: Item) -> String {
         Item::KeyboardDriving => "controls.keyboard_driving.label",
         Item::Layout => "look.layout.label",
         Item::KeyReset => "look.key_reset.label",
+        Item::OtherKeys => "look.other_keys.label",
     };
     t(key).to_owned()
 }
@@ -1188,6 +1264,7 @@ pub(super) fn action(s: &State, item: Item) -> Option<String> {
         Item::Import => t("look.share.import.value").to_owned(),
         Item::Recommend => t("recommend.row.value").to_owned(),
         Item::Restart => t("look.restart.value").to_owned(),
+        Item::OtherKeys => t("look.other_keys.value").to_owned(),
         Item::KeyReset | Item::LookReset => t("look.key_reset.value").to_owned(),
         Item::Compare if leonida_gpu::color::before_shown() => t("look.compare.now").to_owned(),
         Item::Compare => {
@@ -1232,6 +1309,7 @@ fn about(s: &State, item: Item) -> String {
         Item::KeyboardDriving => "controls.about.keyboard_driving",
         Item::Layout => "look.layout.about",
         Item::KeyReset => "look.key_reset.about",
+        Item::OtherKeys => return leonida_core::i18n::format("look.other_keys.about", &[&mouse::other_keys::FILE]),
         Item::Bind(c) if mouse::always_has_a_key(mouse::CONTROLS[c].key) => "look.key.menu_key_about",
         Item::Bind(c) if mouse::is_function_key(mouse::CONTROLS[c].key) => "look.key.function_about",
         Item::Bind(_) => return leonida_core::i18n::format("look.key.about", &[&confirm_key(s)]),
@@ -1241,13 +1319,15 @@ fn about(s: &State, item: Item) -> String {
 
 /// Whether a change of the row's value waits for the next start; none for a
 /// row that has no value.
-fn at_next_start(s: &State, item: Item) -> Option<bool> {
+pub(super) fn at_next_start(s: &State, item: Item) -> Option<bool> {
     Some(match item {
         Item::Opt(o) => matches!(s.opts[o].when(s.live), When::Start(_)) || given_and_waits(&s.opts[o]),
         Item::Start(i) => !start_is_live(s, super::extra::STARTS[i].key),
-        Item::Console | Item::Heap | Item::KeyboardDriving => true,
+        Item::KeyboardDriving => !crate::vehicle::keyboard_driving_follows(),
+        Item::Console | Item::Heap => true,
         Item::Look | Item::See | Item::MenuSize | Item::MenuOpacity | Item::Layout | Item::Bind(_) => false,
         Item::Export | Item::Import | Item::Recommend | Item::Restart | Item::KeyReset | Item::Online(_) => return None,
+        Item::OtherKeys => return None,
         Item::Compare | Item::LookReset | Item::Fold(_) => return None,
     })
 }
@@ -1265,7 +1345,7 @@ fn waits_for_room(target: Target) -> bool {
 /// next start all the same: the card has no room for it, Intel's frame generation or another in its place (its swap chain
 /// is made at the start), more frames than Streamline makes on this card, or traced lamp shadows on the other side of
 /// what the title made their scene for (`super::LocalPool`).
-fn given_and_waits(opt: &super::Opt) -> bool {
+pub(super) fn given_and_waits(opt: &super::Opt) -> bool {
     match opt.def.target {
         Target::Upscaler | Target::UpscalerScale => waits_for_room(opt.def.target),
         Target::FrameGenerator => leonida_gpu::xefg::waits_for_start(),
@@ -1357,6 +1437,7 @@ const NEEDS: &[(&str, &str)] = &[
     ("frame_warp_reach", "frame_warp"),
     ("motion_blur_scale", "motion_blur"),
     ("motion_blur_limit", "motion_blur"),
+    ("effect_vignettes", "no_vignette"),
     ("color_tint", "color_tint_strength"),
     ("color_shadow_tint", "color_split"),
     ("color_light_tint", "color_split"),
@@ -1370,6 +1451,7 @@ const NEEDS: &[(&str, &str)] = &[
     ("neural_skin", "neural_rendering"),
     ("neural_auto_mask", "neural_rendering"),
     ("+rr_preset", "dlss_rr"),
+    ("raw_reflections", "dlss_rr"),
     ("+gas_rise_ms", "*keyboard_driving"),
     ("+ds_trigger_strength", "+ds_triggers"),
     ("+ds_trigger_aim", "+ds_triggers"),
@@ -1393,7 +1475,7 @@ const NEEDS: &[(&str, &str)] = &[
 ];
 
 /// The rows that count with DLSS alone.
-const OF_DLSS: [&str; 3] = ["+dlss_preset", "dlss_rr", "neural_rendering"];
+const OF_DLSS: [&str; 4] = ["+dlss_preset", "dlss_rr", "neural_rendering", "reflection_sparkles"];
 
 /// Whether a row is off; false where what it has is not known.
 fn is_off(s: &State, item: Item) -> bool {
@@ -1533,6 +1615,29 @@ fn facts(s: &State, item: Item, c: Option<&Choices>) -> Vec<(String, String)> {
     out
 }
 
+/// Why a change of the row has to wait for the next start, in a sentence; none for one that is taken in play, and for one
+/// that is not to be changed here.
+fn why_later(s: &State, item: Item) -> Option<&'static str> {
+    at_next_start(s, item).filter(|&later| later && !fixed(s, item))?;
+    let key = match item {
+        Item::Opt(o) => s.opts[o].def.key,
+        Item::Start(i) => super::extra::STARTS[i].key,
+        Item::Console => return Some("look.why.console"),
+        _ => return None,
+    };
+    WHY_LATER.iter().find(|(keys, _)| keys.contains(&key)).map(|(_, why)| *why)
+}
+
+/// The rows that cannot be changed in play, by what stands in the way.
+const WHY_LATER: &[(&[&str], &str)] = &[
+    (&["resolution"], "look.why.size"),
+    (&["hdr"], "look.why.hdr"),
+    (&["depth_of_field", "heat_haze"], "look.why.shaders"),
+    (&["nvapi_cvv", "card_budget"], "look.why.memory"),
+    (&["mfg_unlocker", "fg_backend"], "look.why.nvidia"),
+    (&["skip_intro"], "look.why.film"),
+];
+
 /// How a row stands: what waits, what does not work here, what it needs.
 fn status(s: &State, item: Item) -> Vec<(String, Tone)> {
     let mut out: Vec<(String, Tone)> = Vec::new();
@@ -1547,12 +1652,22 @@ fn status(s: &State, item: Item) -> Vec<(String, Tone)> {
     if let Some(why) = idle(s, item) {
         say(why, Tone::Warn);
     }
+    if let Some(why) = why_later(s, item) {
+        say(t(why).to_owned(), Tone::Info);
+    }
     if let Item::Start(i) = item
         && super::extra::STARTS[i].key == "stream_budget"
     {
         let card = super::extra::stream_budget_by_itself();
         for text in budget_words(super::extra::asked_mb(s, i), card, leonida_gpu::pager::starving_budget().is_some()) {
             say(text, Tone::Warn);
+        }
+    }
+    if item == Item::OtherKeys
+        && let Some(found) = &s.menu.look.other_keys
+    {
+        for (text, tone) in other_keys_status(found) {
+            say(text, tone);
         }
     }
     match item {
@@ -1702,6 +1817,7 @@ fn says_how_it_runs(target: Target) -> bool {
             | Target::Reflex
             | Target::FrameWarp
             | Target::RayReconstruction
+            | Target::RawReflections
             | Target::NeuralRendering
             | Target::NeuralLevel
             | Target::TextureDetail
@@ -1885,7 +2001,7 @@ mod tests {
         "+ds_touchpad", "+ds_touch_speed", "+ds_touch_invert", "+ds_swipe_up", "+ds_swipe_down",
         "+ds_swipe_left", "+ds_swipe_right", "+ds_swipe_up_hold", "+ds_swipe_down_hold", "+ds_swipe_left_hold",
         "+ds_swipe_right_hold",
-        "*key_reset", "+advisor", "*menu_size", "*menu_opacity", "*see", "trainer", "+stream_budget", "+card_budget",
+        "*other_keys", "*key_reset", "+advisor", "*menu_size", "*menu_opacity", "*see", "trainer", "+stream_budget", "+card_budget",
         "*heap", "nvapi_cvv", "upscaler", "scaling_mode", "upscaler_mode", "upscaler_sharpening", "dlss_rr",
         "neural_rendering", "neural_intensity", "neural_tone", "neural_structure", "neural_skin", "neural_style",
         "neural_level", "taa", "texture_detail", "+graphics_preset", "frame_generation", "frame_generator",
@@ -1893,7 +2009,7 @@ mod tests {
         "motion_blur_scale", "hud_placement", "hud_scale", "depth_of_field", "heat_haze", "crowd_density", "traffic_density", "perf_alerts", "+steadier_sound", "+skip_intro", "+dlss_preset", "+rr_preset",
         "hdr", "hdr_brightness", "hdr_peak_brightness", "hdr_black_level", "hdr_paper_white",
         "neural_scale", "neural_local_tone", "neural_auto_mask", "frame_warp_reach",
-        "full_reflections",
+        "full_reflections", "raw_reflections", "reflection_sparkles", "effect_vignettes",
     ];
 
     /// The key a row had in the layout's notation.
@@ -1917,6 +2033,7 @@ mod tests {
             Item::KeyboardDriving => "*keyboard_driving".to_owned(),
             Item::Layout => "*layout".to_owned(),
             Item::KeyReset => "*key_reset".to_owned(),
+            Item::OtherKeys => "*other_keys".to_owned(),
             Item::Fold(fold) => format!(">{}", FOLDS[fold].0),
             Item::Online(row) => format!("*online_{row:?}"),
         }

@@ -33,6 +33,11 @@
 //! instances, 65,535 groups per dimension and 2^20 per dispatch,
 //! one-dimensional mesh dispatches, the budget) cut legitimate work beyond them; raise them if
 //! the title needs more.
+//!
+//! A dispatch of the title's may ask for more groups in x than Direct3D 12 allows (65,535). A card
+//! may run them all the same, and is asked at the start ([`whole`]); where it does not, the programs
+//! whose record can pass the limit ([`LONG`]) run in parts ([`bound_split`]). What a record asks in
+//! play is looked at now and then ([`watch`]).
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -41,6 +46,9 @@ use windows::core::s;
 
 use crate::barriers::ComputePass;
 use crate::host::{HostList, host};
+
+pub(crate) mod watch;
+mod whole;
 
 // Written for both compilers `D3DCompile` may be: Microsoft's and, under
 // Wine, vkd3d-shader's, which lacks `ByteAddressBuffer`/`RWByteAddressBuffer`
@@ -70,7 +78,7 @@ static const uint BUDGET = 1u << 27;
 static const uint MOST_DRAW = 1u << 23;
 // Groups of one dispatch; more run empty.
 static const uint GROUPS = 1u << 20;
-static const uint SPLIT = 6;
+static const uint SPLIT = 8;
 // Each group charges the budget once: the costs of its records go here,
 // one thread charges their sum, saturating as each record would in lane
 // order, and every thread then reads whether its own record fitted. A
@@ -147,14 +155,18 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         uint3 g = min(given, uint3(65535u, 65535u, 65535u));
         // In parts: one dimension, and not the garbage of an argument
         // nothing wrote.
-        if (split && g.y <= 1u && g.z <= 1u && given.x <= SPLIT * 65535u) {
-            g.x = given.x;
+        if (split && g.y <= 1u && g.z <= 1u && given.x <= GROUPS) {
+            g.x = min(given.x, SPLIT * 65535u);
         }
         // x * y fits 32 bits; the whole count may not.
         if (g.z != 0 && g.x * g.y > GROUPS / g.z) {
             g = uint3(0, 0, 0);
         }
-        cost = g.x * g.y * g.z * 64u;
+        // A dispatch in parts is bounded above, by what the parts hold, and
+        // charges nothing: a list with every program of a picture of
+        // 3840x2160 that runs in parts would have spent the budget before
+        // its last ones, which then ran empty.
+        cost = split ? 0u : g.x * g.y * g.z * 64u;
         groups = g;
     } else if (active) {
         // Mesh dispatches: the console's are one-dimensional.
@@ -343,6 +355,10 @@ pub(crate) fn warm() {
     if clamp().is_some() {
         tracing::info!(ms = made.elapsed().as_millis() as u64, "indirect execution: argument clamp made ahead");
     }
+    if let Some(host) = host() {
+        whole::ask(&host.device);
+        watch::warm(host);
+    }
 }
 
 fn make() -> windows::core::Result<Clamp> {
@@ -460,23 +476,24 @@ fn validate_layout(
 }
 
 /// The parts [`bound_split`] makes of a dispatch, the most groups of each,
-/// and the bytes between them. Six parts hold the final gather at every
-/// render size the layer gives: 8 groups for each 16x16 tile are 153,920 at
-/// 2960x1664, 259,200 at 3840x2160 and 345,600 at 5120x2160, and a record
-/// over what the parts hold runs its first 65,535 groups alone (the clamp),
-/// so the tiles after them keep what they showed before. (Six, for the wide
-/// render: from another port, docs/credits.md.)
-pub(crate) const SPLIT: u32 = 6;
+/// and the bytes between them. Six parts hold 8 groups for each 16x16 tile at
+/// every render size the layer gives (153,920 at 2960x1664, 259,200 at
+/// 3840x2160 and 345,600 at 5120x2160: from another port, docs/credits.md);
+/// eight, the 520,092 the rays of the screen's probes were seen to ask at
+/// 3840x2160 with the lighting above the console's (`LEONIDA_RT_GI_ULTRA`).
+/// A record over what the parts hold runs that much, and one of more than
+/// 2^20 groups, which nothing wrote, its first 65,535 (the clamp).
+pub(crate) const SPLIT: u32 = 8;
 /// The parts executed in a picture of at most 3840x2160: its 240x136 tiles
 /// (rows rounded up) are 261,120 groups, 1,020 under the 262,140 these hold.
-/// The two others would run empty ([`parts_in`]).
+/// The others would run empty ([`parts_in`]).
 const PARTS_IN_4K: u32 = 4;
 pub(crate) const PART: u32 = 65_535;
 pub(crate) const PART_BYTES: u64 = 12;
 
 /// Records, in `list`, the non-destructive clamp of the record at `src` of
 /// one dispatch that a program with a group base runs
-/// (`leonida_shader::emit::USER_GROUP_BASE`), one of [`OVER`], into a
+/// (`leonida_shader::emit::USER_GROUP_BASE`), one of [`LONG`], into a
 /// device-local scratch buffer ([`record_clamp_at`]): [`SPLIT`]
 /// records follow each
 /// other in the scratch buffer, of which the first has the first [`PART`]
@@ -501,7 +518,7 @@ const IN_PARTS: u32 = 4;
 const CHECK: u32 = 8;
 
 /// Why an indirect dispatch of a program with a group base is executed as
-/// the title made it, not in parts ([`bounded`]): what keeps its record at
+/// the title made it on every card ([`bounded`]): what keeps its record at
 /// or below [`PART`] groups in x at every render size the layer gives (at
 /// most 3840x2160, 240 x 136 tiles of 16 pixels, and 5120x2160, 320 x 135
 /// of them), or that nothing read says it can pass them.
@@ -518,24 +535,41 @@ pub(crate) enum Bound {
     /// 3840x2160, 43,520 at 5120x2160).
     Screen = 2,
     /// No bound is read for it, and nothing read says its record can pass
-    /// the limit (it is not one of [`OVER`]); a diagnostics build checks
-    /// every such record ([`record_check`]).
+    /// the limit (it is not one of [`LONG`]); a diagnostics build checks
+    /// every such record ([`record_check`]), and every build some ([`watch`]).
     Unread = 3,
 }
 
-/// How many groups in x the record of a program of [`OVER`] asks at most, by
-/// the size of the picture the title renders.
+/// How many groups in x the record of a program of [`LONG`] asks at most, by
+/// the size of the picture the title renders. Read from the program itself
+/// (which bits of its group's number name the tile, which the place in it)
+/// and from what writes its list.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Groups {
     /// One for each 8x8 tile: 32,400 at 1080p, 57,600 at 1440p, 129,600 at
     /// 2160p.
     Tile8,
-    /// Four for each 16x16 tile (the work lists name a tile's quarters):
-    /// 32,640 at 1080p, 57,600 at 1440p, 129,600 at 2160p.
-    Quarters,
-    /// Eight for each 16x16 tile: 65,280 at 1080p, 115,200 at 1440p, 259,200
-    /// at 2160p.
-    Gather,
+    /// So many for each 16x16 tile. 4 (the work lists name a tile's
+    /// quarters): 32,640 at 1080p, 57,600 at 1440p, 129,600 at 2160p. 8: 65,280,
+    /// 115,200 and 259,200.
+    Tiles(u32),
+    /// So many for each 16x16 tile with the reflections traced on half the
+    /// grid, as the title does below its highest quality, and four times that on
+    /// the full grid ([`lighting`]): the program takes its group's number apart by
+    /// the reflections' width against the screen's. (The rays sorted by
+    /// direction leave a few groups not full: more than this only where nearly
+    /// every pixel of the picture reflects.)
+    Reflected(u32),
+    /// So many for each probe of the screen's: four of them for a 32x32 tile, or
+    /// one for an 8x8 one with the lighting above the console's (the first two
+    /// words of the title's table of levels, `apps/leonida` `gi_levels.rs`). And
+    /// for 4, the rays sorted by direction, one not full for each of the 8
+    /// directions in each 16 x 16 tiles.
+    Probes(u32),
+    /// Four for each 16x16 tile of a picture a tile wider on each side.
+    Scattered,
+    /// That many at any size.
+    Fixed(u32),
     /// By what the picture shows: no bound by its size.
     Content,
 }
@@ -544,93 +578,294 @@ impl Groups {
     /// The parts of [`PART`] groups such a record can fill in a picture of
     /// `width` x `height`, at most [`SPLIT`]; as many as such a picture has
     /// ([`parts_in`]) by content, or where the size is not known.
-    fn parts(self, [width, height]: [u32; 2]) -> u32 {
-        if width == 0 || height == 0 {
-            return parts_in([width, height]);
-        }
-        let tiles = |side: u32| u128::from(width.div_ceil(side)) * u128::from(height.div_ceil(side));
+    fn parts(self, [width, height]: [u32; 2], lit: Lighting) -> u32 {
         let most = match self {
-            Groups::Tile8 => tiles(8),
-            Groups::Quarters => tiles(16) * 4,
-            Groups::Gather => tiles(16) * 8,
+            Groups::Fixed(groups) => u128::from(groups),
             Groups::Content => return parts_in([width, height]),
+            _ if width == 0 || height == 0 => return parts_in([width, height]),
+            _ => {
+                let tiles = |side: u32| u128::from(width.div_ceil(side)) * u128::from(height.div_ceil(side));
+                match self {
+                    Groups::Tile8 => tiles(8),
+                    Groups::Tiles(each) => tiles(16) * u128::from(each),
+                    Groups::Reflected(each) => tiles(16) * u128::from(each) * if lit.full_grid { 4 } else { 1 },
+                    Groups::Probes(each) => {
+                        let (side, probes) = if lit.above_console { (8, 1) } else { (32, 4) };
+                        let partly = if each > 1 { tiles(side * 16) * 8 } else { 0 };
+                        tiles(side) * probes * u128::from(each) + partly
+                    }
+                    _ => u128::from(width.div_ceil(16) + 2) * u128::from(height.div_ceil(16) + 2) * 4,
+                }
+            }
         };
         most.div_ceil(u128::from(PART)).clamp(1, u128::from(SPLIT)) as u32
     }
 }
 
 /// The parts a record is executed in where nothing smaller is known of it,
-/// in a picture of `width` x `height` (0: not known): [`SPLIT`] where the
-/// picture has more tiles than 3840x2160, else [`PARTS_IN_4K`].
+/// in a picture of `width` x `height` (0: not known): what 8 groups for each
+/// 16x16 tile fill, [`PARTS_IN_4K`] at least.
 fn parts_in([width, height]: [u32; 2]) -> u32 {
     let tiles = u128::from(width.div_ceil(16)) * u128::from(height.div_ceil(16));
-    if tiles * 8 > u128::from(PARTS_IN_4K * PART) { SPLIT } else { PARTS_IN_4K }
+    (tiles * 8).div_ceil(u128::from(PART)).clamp(u128::from(PARTS_IN_4K), u128::from(SPLIT)) as u32
+}
+
+/// What the title's lighting may ask beyond the console's.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+struct Lighting {
+    /// Reflections traced on the full grid.
+    full_grid: bool,
+    /// The quality above the console's: a probe for every 8x8 pixels, four times the rays.
+    above_console: bool,
+}
+
+/// [`Lighting`], a bit each.
+static LIGHTING: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// The raw reflections hold the title on the full grid, whatever [`LIGHTING`] says of it.
+static GRID_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Before the title runs: its reflections may be traced on the full grid (`full_grid`), or its global illumination be
+/// at the level above the console's (`above_console`, which has the full grid too).
+pub fn lighting(full_grid: bool, above_console: bool) {
+    let bits = u32::from(full_grid || above_console) | u32::from(above_console) << 1;
+    LIGHTING.store(bits, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// At the title's frame reset: the raw reflections hold its reflections on the full grid from here on, or no more.
+pub fn grid_held(full: bool) {
+    GRID_HELD.store(full, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn lit() -> Lighting {
+    lighting_of(LIGHTING.load(std::sync::atomic::Ordering::Relaxed), GRID_HELD.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+fn lighting_of(bits: u32, held: bool) -> Lighting {
+    Lighting { full_grid: bits & 1 != 0 || held, above_console: bits & 2 != 0 }
 }
 
 /// The largest picture the title told its upscaler it renders or asks for,
 /// along each axis, since the start.
 static RENDERED: [std::sync::atomic::AtomicU32; 2] = [const { std::sync::atomic::AtomicU32::new(0) }; 2];
+/// The largest picture each upscaler context of the title's renders at, those it has now.
+static CONTEXTS: std::sync::Mutex<Vec<[u32; 2]>> = std::sync::Mutex::new(Vec::new());
+/// The largest of [`CONTEXTS`] along each axis, `w << 32 | h`; 0 for none.
+static RENDERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// The title makes an upscaler for pictures of up to `sizes`.
-pub(crate) fn renders(sizes: [[u32; 2]; 2]) {
-    for size in sizes {
+/// The title makes an upscaler for pictures of up to `render` in and `upscale` out.
+pub(crate) fn upscaler_made(render: [u32; 2], upscale: [u32; 2]) {
+    for size in [render, upscale] {
         for (most, side) in RENDERED.iter().zip(size) {
             most.fetch_max(side, std::sync::atomic::Ordering::Relaxed);
         }
     }
+    let mut contexts = CONTEXTS.lock().unwrap_or_else(|e| e.into_inner());
+    contexts.push(render);
+    RENDERS.store(widest(&contexts), std::sync::atomic::Ordering::Relaxed);
 }
 
-/// The parts an indirect dispatch of program `hash`, one of [`OVER`], runs in:
-/// [`parts_in`]; with `LEONIDA_SMART_SPLIT` the parts the largest picture the
-/// title may render can fill, 1 for a record executed as the title made it,
-/// with no clamp ahead of it and no wait for one. The largest picture is, along
-/// each axis, the larger of the swap chain's ([`crate::host::output_size`]) and
-/// the upscaler's ([`renders`]): the title renders at their size or below. From
-/// another port (docs/credits.md), which takes the swap chain's.
-pub(crate) fn parts_of(hash: &str) -> u32 {
-    let groups = OVER.binary_search_by(|(h, _)| (*h).cmp(hash)).map_or(Groups::Content, |i| OVER[i].1);
+/// The title lets go an upscaler made for pictures of up to `render`.
+pub(crate) fn upscaler_gone(render: [u32; 2]) {
+    let mut contexts = CONTEXTS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(at) = contexts.iter().position(|size| *size == render) {
+        contexts.swap_remove(at);
+    }
+    RENDERS.store(widest(&contexts), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The larger side of `sizes` along each axis, `w << 32 | h`; 0 for none.
+fn widest(sizes: &[[u32; 2]]) -> u64 {
+    let [w, h] = sizes.iter().fold([0, 0], |most: [u32; 2], size| [most[0].max(size[0]), most[1].max(size[1])]);
+    u64::from(w) << 32 | u64::from(h)
+}
+
+/// The size the title renders at, or more: what its upscaler contexts are made for while DLSS or FSR answers, else the
+/// larger, along each axis, of the swap chain's ([`crate::host::output_size`]) and any an upscaler was made for (from
+/// another port, docs/credits.md, which takes the swap chain's); none while there is neither.
+pub(crate) fn picture() -> [u32; 2] {
     let rendered = RENDERED.each_ref().map(|side| side.load(std::sync::atomic::Ordering::Relaxed));
-    let picture = largest(crate::host::output_size(), rendered);
-    if !crate::perf_flags::smart_split() {
-        return parts_in(picture);
-    }
-    groups.parts(picture)
+    let renders = RENDERS.load(std::sync::atomic::Ordering::Relaxed);
+    picture_of(if crate::dlss::answers() { renders } else { 0 }, crate::host::output_size(), rendered)
 }
 
-/// The larger side along each axis of the swap chain's picture (`w << 32 | h`)
-/// and of `rendered`; none while there is no swap chain.
-fn largest(output: u64, rendered: [u32; 2]) -> [u32; 2] {
-    if output == 0 {
-        return [0, 0];
+/// [`picture`] where an upscaler's contexts are for `renders`, the swap chain's picture is `output` (both `w << 32 | h`,
+/// 0 for none) and the largest an upscaler was made for `rendered`.
+fn picture_of(renders: u64, output: u64, rendered: [u32; 2]) -> [u32; 2] {
+    match (renders, output) {
+        (0, 0) => [0, 0],
+        (0, _) => [((output >> 32) as u32).max(rendered[0]), (output as u32).max(rendered[1])],
+        _ => [(renders >> 32) as u32, renders as u32],
     }
-    [((output >> 32) as u32).max(rendered[0]), (output as u32).max(rendered[1])]
+}
+
+/// The parts an indirect dispatch of program `hash`, which takes the number of its first group, runs in. 1: the record
+/// is executed as the title made it, with no clamp ahead of it and no wait for one. So it is for every program whose
+/// record does not pass [`PART`] groups (not one of [`LONG`]), and for the others where the card runs a longer
+/// dispatch whole ([`whole`]; `LEONIDA_WHOLE_DISPATCHES`) or the picture is too small to fill a second part
+/// (`LEONIDA_SMART_SPLIT`; without it, [`parts_in`] on every card).
+pub(crate) fn parts_of(hash: &str) -> u32 {
+    let Some(groups) = long(hash) else { return 1 };
+    if !crate::perf_flags::smart_split() {
+        return parts_in(picture());
+    }
+    if whole::runs() && crate::perf_flags::whole_dispatches() {
+        return 1;
+    }
+    groups.parts(picture(), lit())
+}
+
+fn long(hash: &str) -> Option<Groups> {
+    LONG.binary_search_by(|(h, _)| (*h).cmp(hash)).ok().map(|i| LONG[i].1)
 }
 
 /// The programs whose indirect dispatches are executed in parts
-/// ([`bound_split`]): by their writer's arithmetic the record can pass
-/// [`PART`] groups in x at a render size the layer gives.
-/// By hash, in order, with that arithmetic.
-const OVER: &[(&str, Groups)] = &[
-    ("0ea6fac38d096770", Groups::Content), // DenoiseShadowMaskLDSPacked: by content
-    ("1f1fbd86759b3da2", Groups::Tile8), // ProjDecalReduceClassification_Scalarized: 129,600 at 2160p
-    ("2dc364df5d3278b8", Groups::Gather), // FinalGather_0_1_1_0: 115,200 at 1440p
-    ("34992f2b65a789a5", Groups::Quarters), // TemporalResolve1_Alpha: 129,600 at 2160p
-    ("559d9f0184e15fe3", Groups::Content), // TraceShadowRays_Checkerboard: by content
-    ("71883e40620a567a", Groups::Quarters), // TemporalResolve2_Opaque_FrameStatistics: 129,600 at 2160p
-    ("940c2635dc1312f4", Groups::Gather), // FinalGather_1_1_1_0: 115,200 at 1440p
+/// ([`bound_split`]) on a card that cuts a long one: by the program's own
+/// arithmetic the record can pass [`PART`] groups in x at a render size the
+/// layer gives. By hash, in order, with that arithmetic; read from every
+/// compute program of the title's that takes its first group's number (893
+/// of 2,682), the ones the console never runs among them. Eleven were in the
+/// base; the others were found by other ports too (docs/credits.md), or are the
+/// same arithmetic in another build of a program found.
+///
+/// Two of the bounds are not read but seen. The light probes' (`Primary_*`):
+/// 8 groups for each probe updated, by content; 5 a tile at most in play at
+/// 1712x960, 4 at 3840x2160. The scattering's list is of a picture a little
+/// larger than the render: another port counted 58,320 groups at 2560x1440.
+const LONG: &[(&str, Groups)] = &[
+    ("03e3e26783a5799b", Groups::Reflected(1)), // RayBudgeting_Cull_RayBinning
+    ("049459e0c78e0d50", Groups::Reflected(1)), // RayPrePass_Water
+    ("05767b5d544b0c7a", Groups::Probes(1)), // ScreenProbes_TraceRays_Voxels
+    ("068786c4b7e04851", Groups::Tiles(4)), // TemporalResolveAlpha
+    ("0873f80dd84a3c5c", Groups::Reflected(2)), // RaytraceShadows_Mixed
+    ("08e50a381bf0a55d", Groups::Reflected(2)), // RaytraceVBuffer_RayBinning_ShaderBinning_Shared
+    ("09a73f5bcb3ee2e8", Groups::Reflected(1)), // RayBudgeting_Fill
+    ("0b66319d2ec8ee68", Groups::Tiles(8)), // Primary_GenerateShaderBins
+    ("0ea6fac38d096770", Groups::Content), // DenoiseShadowMaskLDSPacked
+    ("0f303afc7d91c03a", Groups::Fixed(65_536)), // TrailMapBlitBlurCombineFade_indirect
+    ("0f9382de73901605", Groups::Probes(1)), // ScreenProbes_TraceRays_BVH_Shared_ShaderBinning
+    ("0fa0a1fcb90a8d21", Groups::Reflected(2)), // RaytraceVBuffer_ShaderBinning
+    ("0ffd3b911e35e7d0", Groups::Tiles(4)), // TemporalResolve1_Opaque_FrameStatistics
+    ("1069ceb574bc92ca", Groups::Tiles(4)), // TemporalResolveAlpha
+    ("11276d0c8bbe180a", Groups::Reflected(1)), // RayPrePass_Water_SSR
+    ("1250dc0656b3c091", Groups::Tiles(8)), // RTShadowTrace32TemporalHQ_Tiled
+    ("1990de5f0da40d2e", Groups::Tiles(8)), // FinalGather_1_1_0_0
+    ("1a1c5c02e73751b6", Groups::Tiles(8)), // Primary_Gather_Voxels
+    ("1a90e86251be0059", Groups::Scattered), // IndirectApplyDiffusionInScattering
+    ("1f1fbd86759b3da2", Groups::Tile8), // ProjDecalReduceClassification_Scalarized
+    ("20b29129b7ef19a1", Groups::Tiles(8)), // FinalGather_1_1_1_1
+    ("22f3f0f74693bff9", Groups::Tiles(2)), // RTShadowTrace32TemporalHQ_OneOver4RPP_TiledFarOnly
+    ("27eda70a9b51b1b7", Groups::Tiles(8)), // Primary_SpatialFilter
+    ("280ca1bc1c661b09", Groups::Tiles(8)), // FinalGather_0_0_0_0
+    ("2d16a9b30ad8b6bb", Groups::Tile8), // BilateralBlurAndUpdateHistory
+    ("2dc364df5d3278b8", Groups::Tiles(8)), // FinalGather_0_1_1_0
+    ("2e92491c2ae5472b", Groups::Tile8), // EntityFireResolve_Scalarized
+    ("2fe078146e7045ff", Groups::Tiles(8)), // Primary_Shade
+    ("306e8053bb5c7b83", Groups::Probes(4)), // ScreenProbes_TraceRays_RayBinning_BVH_Shared_ShaderBinning_WithFar
+    ("3257f01e42c55983", Groups::Reflected(2)), // ResolveVBuffer_Voxels
+    ("34992f2b65a789a5", Groups::Tiles(4)), // TemporalResolve1_Alpha
+    ("3592426e3e9142d8", Groups::Tiles(8)), // Primary_GatherVBuffer_WithFar
+    ("381b0f5373ee35d4", Groups::Reflected(2)), // ResolveVBuffer
+    ("381ef16494cc782d", Groups::Reflected(2)), // RaytraceVBuffer_ShaderBinning_WithFar
+    ("3adb6fc86da11a5b", Groups::Probes(4)), // ScreenProbes_TraceRays_RayBinning_BVH_Shared_ShaderBinning
+    ("3b91b8b7fbd36f87", Groups::Reflected(2)), // ResolveGBuffer_Water
+    ("3c9d23fa83d63d43", Groups::Tiles(4)), // TemporalResolveOpaque2
+    ("4031c6c05fa7ec48", Groups::Tiles(4)), // TemporalResolveOpaque_FrameStatistics
+    ("41d9434155880e8a", Groups::Reflected(2)), // RaytraceVBuffer_RayBinning_ShaderBinning_Mixed
+    ("441c0b3940ddfa2d", Groups::Tiles(4)), // TemporalResolveWater
+    ("4a1a6cda9de2974b", Groups::Tiles(8)), // Primary_ShadeCopy
+    ("4ffbe3ba14ce55f2", Groups::Tiles(8)), // FinalGather_0_0_0_1
+    ("50d8d611c254e5ed", Groups::Tiles(8)), // FinalGather_0_1_0_0
+    ("51ada146938b49a2", Groups::Reflected(2)), // RaytraceShadows_Shared
+    ("526c84818961beb6", Groups::Reflected(2)), // RaytraceVBuffer_Voxels
+    ("534b3645dd344ab2", Groups::Tiles(8)), // RTShadowTrace32HQ_TiledFarOnly
+    ("559d9f0184e15fe3", Groups::Content), // TraceShadowRays_Checkerboard
+    ("5bd8c98d531f1ffb", Groups::Tiles(4)), // UpscaleOpaque_Standard
+    ("5dc3b25986622949", Groups::Tile8), // TransmissionVolumetrics_Tiled
+    ("6547aeeef562cc81", Groups::Tiles(4)), // TemporalResolve1_Opaque
+    ("66d8f8f6a74feddb", Groups::Probes(4)), // ScreenProbes_GenerateRayBins
+    ("693d1d787d4a22eb", Groups::Tiles(2)), // RTShadowTrace32TemporalHQ_OneOver4RPP_Tiled
+    ("697f2629f7dc5be0", Groups::Reflected(2)), // RaytraceVBuffer_Voxels_RayBinning
+    ("6a6ba6d64dfab671", Groups::Tiles(8)), // FinalGather_0_0_1_1
+    ("6d7fe7745ab9c6d8", Groups::Reflected(2)), // RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar
+    ("6f2179fb967ad15a", Groups::Tiles(8)), // FinalGather_0_0_1_0
+    ("6f225b641c5b0708", Groups::Tile8), // TransmissionVolumetrics_Tiled_LocalLights
+    ("6f6258015564a908", Groups::Tiles(8)), // FinalGather_1_0_1_0
+    ("6fad2980c2774c90", Groups::Tile8), // UpdateHistory
+    ("70b205a9bd63b9f0", Groups::Tiles(4)), // UpscaleAlpha
+    ("7168dd781ca7efb9", Groups::Reflected(1)), // RayPrePass_Opaque_SSR
+    ("71883e40620a567a", Groups::Tiles(4)), // TemporalResolve2_Opaque_FrameStatistics
+    ("731a39171b568298", Groups::Scattered), // IndirectApplyDiffusionInScattering_HeatHaze
+    ("743d27046a4314fb", Groups::Tiles(8)), // FinalGather_1_0_1_1
+    ("780546beec578f2c", Groups::Tiles(4)), // TemporalResolveWater
+    ("813783478ebb80e6", Groups::Tiles(8)), // RTShadowTrace32TemporalHQ_TiledFarOnly
+    ("81560230fcde2b0a", Groups::Tiles(8)), // Primary_Gather_Fallback
+    ("81c535cf85fd9fd5", Groups::Tiles(4)), // TemporalResolveOpaque
+    ("8673201660135e58", Groups::Reflected(1)), // DeferredFallbacksWater_SkyProbe
+    ("88def822f75bd744", Groups::Reflected(1)), // RayBudgeting_Cull
+    ("89ed0b981f99573c", Groups::Reflected(1)), // ResolveVolumetrics
+    ("8e5d070d8d4793ea", Groups::Reflected(2)), // RaytraceVBuffer_RayBinning_ShaderBinning_Shared_WithFar
+    ("940c2635dc1312f4", Groups::Tiles(8)), // FinalGather_1_1_1_0
+    ("9a33a94e28209a2f", Groups::Reflected(1)), // TemporalResolve2_Water
+    ("9ac4b1d124bf5473", Groups::Probes(4)), // ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning
+    ("a1b20bc47e3c9597", Groups::Tiles(2)), // RTDistantShadowTrace32_Tiled
+    ("a1e398046e064c21", Groups::Tiles(4)), // UpscaleWater_Blur
+    ("a41f0b553a07e79d", Groups::Tiles(4)), // RTShadowTrace32TemporalHQ_OneOver2RPP_TiledFarOnly
+    ("a6478bc7f3711c07", Groups::Reflected(2)), // ResolveGBuffer_Opaque
+    ("a953d5b93efe8424", Groups::Probes(1)), // ScreenProbes_TraceRays_Fallback
+    ("aeb93e0888250bd3", Groups::Tiles(8)), // Primary_GatherVBuffer
+    ("aff1236477734c5c", Groups::Probes(4)), // ScreenProbes_EvaluateRayRequests
+    ("b1ef93ea4cf24e66", Groups::Tiles(4)), // UpscaleOpaque_FrameStatistics_Standard
+    ("b7953a05b189dfc1", Groups::Reflected(1)), // DeferredFallbacksAlpha_SkyProbe
     ("b96880482a17f632", Groups::Tile8), // ProjDecalReduceClassification_Vectorized
+    ("bb85ae39b74872a7", Groups::Reflected(2)), // ResolveGBuffer_Alpha
+    ("c2e79432ea3aa5fe", Groups::Tiles(4)), // UpscaleOpaque
     ("c4183d3cbee28e8e", Groups::Tile8), // ProjDecalResolve_Vectorized
-    ("cad2edef5ecea3ba", Groups::Tile8), // Transmission: 129,600 at 2160p
+    ("c6e25bcbf786246b", Groups::Tiles(4)), // UpscaleOpaque_FrameStatistics
+    ("c7fd991b910dc7fe", Groups::Tiles(4)), // TransmissionVolumetricsTemporal_Tiled
+    ("c940b98b5601d7a8", Groups::Tiles(8)), // FinalGather_1_1_0_1
+    ("ca91c1392fd098a4", Groups::Probes(1)), // ScreenProbes_TraceRays_BVH_Shared_ShaderBinning_WithFar
+    ("cad2edef5ecea3ba", Groups::Tiles(4)), // Transmission
+    ("cb6adcc6da2613ff", Groups::Probes(4)), // ScreenProbes_EvaluateRayRequests_RayBinning
+    ("cdaa46da629ca631", Groups::Tiles(4)), // TemporalResolve1_Water
+    ("ce33eeaaf36bce05", Groups::Tiles(8)), // Primary_GatherCopy_WithDepthMoment
+    ("cfd83392ec9ae408", Groups::Tiles(8)), // Primary_GatherCopy
+    ("d0e2a82c01b3fdf1", Groups::Tiles(8)), // FinalGather_0_1_0_1
+    ("d19c3febe49c9d35", Groups::Tiles(8)), // FinalGather_0_1_1_1
+    ("d2b169b82f67ec5b", Groups::Reflected(1)), // RayPrePass_Alpha
+    ("d5f6125b52723fc9", Groups::Probes(1)), // ScreenProbes_TraceRays_BVH_Mixed_ShaderBinning_WithFar
+    ("da903250b26c2b55", Groups::Tile8), // EntityFireResolve_Scalarized
+    ("dce085c07b9414b6", Groups::Tile8), // BilateralBlur
+    ("dcfecfae48dceed5", Groups::Tiles(8)), // FinalGather_1_0_0_1
+    ("dd411d22d78b3625", Groups::Reflected(1)), // GenerateRayBins
     ("e4a9f58e3acfcf7b", Groups::Tile8), // ProjDecalResolve_Scalarized
+    ("e5ac0f572b96838e", Groups::Tile8), // EntityFireReduceClassification_Vectorized
+    ("e8c962358d862e3f", Groups::Tiles(2)), // RTDistantShadowTraceLeakPlug32_Tiled
+    ("e9067a02d77c7de4", Groups::Tile8), // EntityFireResolve_Vectorized
+    ("edb8e66237fc38e6", Groups::Reflected(1)), // RayPrePass_Alpha_SSR
+    ("efa08e9c39dd660b", Groups::Tiles(4)), // UpscaleWater
+    ("f22a76fcb967ee59", Groups::Probes(4)), // ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning_WithFar
+    ("f41afb810c1e29c6", Groups::Reflected(2)), // GenerateShaderBins_Tiled
+    ("f76abe011ea678b3", Groups::Probes(1)), // ScreenProbes_TraceRays_BVH_Mixed_ShaderBinning
+    ("f8b9b39e20d59780", Groups::Tile8), // EntityFireResolve_Vectorized
+    ("fb515ca95d694c18", Groups::Tiles(8)), // RTShadowTrace32HQ_Tiled
+    ("fbfcd5cf080a1ed0", Groups::Tiles(8)), // FinalGather_1_0_0_0
+    ("fd8393c7f4e0e3da", Groups::Reflected(1)), // RayPrePass_Opaque
+    ("ff8fe948b132510f", Groups::Tile8), // EntityFireReduceClassification_Scalarized
+    ("ffd9788ba9fec033", Groups::Tiles(4)), // RTShadowTrace32TemporalHQ_OneOver2RPP_Tiled
+    ("ffdb43445541c981", Groups::Probes(4)), // ScreenProbes_GenerateShaderBins
 ];
 
 #[cfg(test)]
 mod parts_tests {
-    use super::{Groups, OVER, SPLIT, bounded, largest, parts_in};
+    use super::{Groups, LONG, Lighting, PART, SPLIT, bounded, lighting_of, long, parts_in, picture_of, widest};
+
+    const CONSOLE: Lighting = Lighting { full_grid: false, above_console: false };
+    const FULL_GRID: Lighting = Lighting { full_grid: true, above_console: false };
+    const ABOVE: Lighting = Lighting { full_grid: true, above_console: true };
 
     #[test]
     fn a_picture_s_size_bounds_the_parts() {
-        use Groups::{Content, Gather, Quarters, Tile8};
+        use Groups::{Content, Tile8, Tiles};
         for (size, parts) in [
             ([1280, 720], [1, 1, 1]),
             ([1920, 1080], [1, 1, 1]),
@@ -644,35 +879,127 @@ mod parts_tests {
             ([5120, 1440], [2, 2, 4]),
             ([5120, 2160], [3, 3, 6]),
             ([5120, 2176], [3, 3, 6]),
-            ([u32::MAX, u32::MAX], [6, 6, 6]),
+            ([u32::MAX, u32::MAX], [SPLIT, SPLIT, SPLIT]),
             // Not known: as many as ever.
             ([0, 1080], [4, 4, 4]),
             ([0, 0], [4, 4, 4]),
         ] {
-            assert_eq!([Tile8, Quarters, Gather].map(|g| g.parts(size)), parts, "{size:?}");
-            assert_eq!(Content.parts(size), parts_in(size));
+            assert_eq!([Tile8, Tiles(4), Tiles(8)].map(|g| g.parts(size, CONSOLE)), parts, "{size:?}");
+            assert_eq!(Content.parts(size, CONSOLE), parts_in(size));
         }
-        // A picture of 4K and below is executed in as many parts as ever; a wider one in all there is room for.
+        // A picture of 4K and below is executed in as many parts as ever; a wider one in what 8 groups a tile fill.
         assert_eq!([[0, 0], [1920, 1080], [3840, 2176], [5120, 1440]].map(parts_in), [4; 4]);
-        assert_eq!([[3840, 2400], [5120, 2160], [u32::MAX, u32::MAX]].map(parts_in), [SPLIT; 3]);
+        assert_eq!([[3840, 2400], [5120, 2160], [u32::MAX, u32::MAX]].map(parts_in), [5, 6, SPLIT]);
         // The last group of a part, and the first of the next.
-        assert_eq!([65_535, 65_536].map(|n| Tile8.parts([8 * n, 8])), [1, 2]);
-        assert_eq!([16_383, 16_384].map(|n| Quarters.parts([16 * n, 16])), [1, 2]);
+        assert_eq!([65_535, 65_536].map(|n| Tile8.parts([8 * n, 8], CONSOLE)), [1, 2]);
+        assert_eq!([16_383, 16_384].map(|n| Tiles(4).parts([16 * n, 16], CONSOLE)), [1, 2]);
     }
 
     #[test]
-    fn the_largest_picture_is_taken_along_each_axis() {
-        let output = |w: u64, h: u64| w << 32 | h;
-        assert_eq!(largest(output(2560, 1440), [0, 0]), [2560, 1440]);
-        assert_eq!(largest(output(2560, 1440), [1707, 960]), [2560, 1440]);
-        assert_eq!(largest(output(1920, 1080), [3840, 2160]), [3840, 2160], "a picture larger than the window's");
-        assert_eq!(largest(0, [1920, 1080]), [0, 0], "no swap chain yet");
+    fn a_grid_the_raw_reflections_hold_counts_as_the_full_one() {
+        assert!(lighting_of(0, false) == CONSOLE && lighting_of(0, true) == FULL_GRID);
+        assert!(lighting_of(1, false) == FULL_GRID && lighting_of(1, true) == FULL_GRID);
+        assert!(lighting_of(3, false) == ABOVE && lighting_of(3, true) == ABOVE);
+    }
+
+    /// `full_reflections` in F1: four times the groups. At 1920x1080 and below nothing passes a part; at 2560x1440 the
+    /// programs of 32 threads do (115,200 groups), at 3840x2160 those of 64 too (129,600).
+    #[test]
+    fn reflections_on_the_full_grid_pass_a_part_above_1080p_only() {
+        use Groups::Reflected;
+        for (size, half, full) in [
+            ([1712, 960], [1, 1], [1, 1]),
+            ([1920, 1080], [1, 1], [1, 1]),
+            ([1920, 1088], [1, 1], [1, 1]),
+            ([2224, 1248], [1, 1], [1, 2]),
+            ([2560, 1440], [1, 1], [1, 2]),
+            ([3840, 2160], [1, 1], [2, 4]),
+            ([5120, 2160], [1, 2], [3, 6]),
+        ] {
+            assert_eq!([Reflected(1), Reflected(2)].map(|g| g.parts(size, CONSOLE)), half, "{size:?}, half the grid");
+            assert_eq!([Reflected(1), Reflected(2)].map(|g| g.parts(size, FULL_GRID)), full, "{size:?}, the full grid");
+        }
+        // Every pass of the chain, by the threads of its group.
+        for hash in ["7168dd781ca7efb9", "fd8393c7f4e0e3da", "88def822f75bd744", "03e3e26783a5799b", "dd411d22d78b3625"] {
+            assert_eq!(long(hash), Some(Reflected(1)), "{hash}");
+        }
+        for hash in ["f41afb810c1e29c6", "6d7fe7745ab9c6d8", "0fa0a1fcb90a8d21", "a6478bc7f3711c07", "381b0f5373ee35d4"] {
+            assert_eq!(long(hash), Some(Reflected(2)), "{hash}");
+        }
+        // The spatial filters are given one group a tile on either grid (`by_hash/code.rs`).
+        for hash in ["63381c3250b287fa", "ff6fdf23ce0b9048"] {
+            assert_eq!(long(hash), None, "{hash}");
+        }
+    }
+
+    /// The trail map's last pass: its writer adds the groups of each of its tiles, 65,536 for all of them, one over.
+    #[test]
+    fn the_trail_map_s_group_over_has_a_part_at_every_size() {
+        let trail = long("0f303afc7d91c03a").expect("in the table");
+        for size in [[0, 0], [1280, 720], [1920, 1080], [3840, 2160]] {
+            assert_eq!(trail.parts(size, CONSOLE), 2, "{size:?}");
+        }
+        assert_eq!([65_535, 65_536].map(|n| Groups::Fixed(n).parts([1920, 1080], CONSOLE)), [1, 2]);
+    }
+
+    #[test]
+    fn the_screen_probes_rays_fill_the_parts_of_the_lighting_in_use() {
+        use Groups::Probes;
+        for (size, console, above) in [
+            ([1920, 1080], [1, 1], [1, 2]),
+            ([2560, 1440], [1, 1], [1, 4]),
+            ([3840, 2160], [1, 2], [2, SPLIT]),
+        ] {
+            assert_eq!([Probes(1), Probes(4)].map(|g| g.parts(size, CONSOLE)), console, "{size:?}");
+            assert_eq!([Probes(1), Probes(4)].map(|g| g.parts(size, ABOVE)), above, "{size:?}");
+        }
+        // What was seen asked: 25,920 at 1712x960, 520,092 at 3840x2160 above the console's quality.
+        assert_eq!(1712u32.div_ceil(32) * 960u32.div_ceil(32) * 4 * 4, 25_920);
+        assert!((3840 / 8 * 2160 / 8 * 4..=SPLIT * PART).contains(&520_092));
+    }
+
+    #[test]
+    fn the_picture_is_what_the_upscaler_renders_at_or_the_largest_known() {
+        let size = |w: u64, h: u64| w << 32 | h;
+        // An upscaler answers: 3840x2160 asked of a render of 2560x1440.
+        assert_eq!(picture_of(size(2560, 1440), size(3840, 2160), [3840, 2160]), [2560, 1440]);
+        // None: the larger along each axis.
+        assert_eq!(picture_of(0, size(2560, 1440), [0, 0]), [2560, 1440]);
+        assert_eq!(picture_of(0, size(2560, 1440), [1707, 960]), [2560, 1440]);
+        assert_eq!(picture_of(0, size(1920, 1080), [3840, 2160]), [3840, 2160], "a picture larger than the window's");
+        assert_eq!(picture_of(0, 0, [1920, 1080]), [0, 0], "no swap chain yet");
+        // While a new context stands beside the one before, the larger counts; then the one left.
+        assert_eq!(widest(&[[2560, 1440], [1920, 1088]]), size(2560, 1440));
+        assert_eq!(widest(&[[1920, 1088]]), size(1920, 1088));
+        assert_eq!(widest(&[]), 0);
     }
 
     #[test]
     fn the_programs_run_in_parts_are_in_order_and_not_bounded() {
-        assert!(OVER.windows(2).all(|w| w[0].0 < w[1].0));
-        assert!(OVER.iter().all(|(hash, _)| bounded(hash).is_none()));
+        assert!(LONG.windows(2).all(|w| w[0].0 < w[1].0));
+        assert!(LONG.iter().all(|(hash, _)| bounded(hash).is_none()));
+        assert!(LONG.iter().all(|(hash, _)| hash.len() == 16 && hash.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))));
+        assert_eq!(super::parts_of("0000000000000000"), 1, "a program not in the table runs as the title made it");
+    }
+
+    /// Each part of a dispatch tells its program the number of its first group; a program written by hand that does not
+    /// add it does the first part's work again in every other.
+    #[test]
+    fn every_hand_written_program_run_in_parts_adds_its_first_group() {
+        let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        let mut found = 0;
+        for (hash, _) in LONG {
+            let Ok(text) = std::fs::read_to_string(folder.join(format!("{hash}.compute.hlsl"))) else { continue };
+            found += 1;
+            let code: String = text.lines().map(|l| l.split("//").next().unwrap_or_default()).collect::<Vec<_>>().join("\n");
+            assert!(code.contains("SV_GroupID"), "{hash}: does not read its group's number");
+            let name = ["gl_WorkGroupID.x", "group_id.x", "gid.x", "group.x"].into_iter().find(|n| code.contains(n));
+            let name = name.unwrap_or_else(|| panic!("{hash}: its group's number under another name"));
+            let uses: Vec<&str> = code.match_indices(name).map(|(at, _)| code[at + name.len()..].trim_start()).collect();
+            // (`gl_WorkGroupID.x + <the dword>`: every use of the bare number is that sum.)
+            assert!(uses.iter().all(|after| after.starts_with('+')), "{hash}: {name} used without the first group's");
+        }
+        assert!(found >= 30, "{found} found in {}", folder.display());
     }
 }
 
@@ -765,16 +1092,23 @@ const BOUNDED: &[(&str, Bound)] = &[
 ];
 
 /// Whether an indirect dispatch of program `hash` is executed as the title
-/// made it, and why: every program but those of [`OVER`].
+/// made it on every card, and why: every program but those of [`LONG`].
 pub(crate) fn bounded(hash: &str) -> Option<Bound> {
-    if OVER.binary_search_by(|(h, _)| (*h).cmp(hash)).is_ok() {
+    if long(hash).is_some() {
         return None;
     }
     Some(BOUNDED.binary_search_by(|(h, _)| (*h).cmp(hash)).map_or(Bound::Unread, |i| BOUNDED[i].1))
 }
 
+/// Diagnostics: the bound of a program whose record is executed as made; [`Bound::Unread`] for one of [`LONG`], which
+/// the card runs whole or the picture keeps to one part.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn bound_of(hash: &str) -> Bound {
+    bounded(hash).unwrap_or(Bound::Unread)
+}
+
 /// Diagnostics: in `list`, before the execution of the record at `src` of a
-/// program [`bounded`] exempts, one group of the clamp's pipeline that reads
+/// program executed as made, one group of the clamp's pipeline that reads
 /// the record and notes in the list's budget words whether a dimension
 /// passes [`PART`] (word 7) and the largest x (word 8). It writes no record
 /// and charges no budget: no barrier after it. The title's barrier that
@@ -954,7 +1288,7 @@ mod clamp_shader_tests {
     use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
     use windows::core::{Interface, PCSTR, s};
 
-    use super::{IN_PARTS, SOURCE, SPLIT, make_for, record_clamp_at};
+    use super::{IN_PARTS, PART, SOURCE, SPLIT, make_for, record_clamp_at};
 
     #[test]
     fn clamp_shader_compiles_and_uses_group_aggregated_atomics() {
@@ -1089,15 +1423,29 @@ mod clamp_shader_tests {
             *split_src_p.add(1) = 1;
             *split_src_p.add(2) = 1;
         }
-        // 2b. One group more than the parts hold (393,211): the clamp.
+        // 2b. One group more than the parts hold (524,281): all they hold.
         let (over_src, over_src_p) = make_shared(256);
         let (over_dst, over_dst_p) = make_shared(256);
         let (over_budget, over_budget_p) = make_shared(256);
         // SAFETY: writing 3 dwords into 256-byte buffer.
         unsafe {
-            *over_src_p.add(0) = 393_211;
+            *over_src_p.add(0) = SPLIT * PART + 1;
             *over_src_p.add(1) = 1;
             *over_src_p.add(2) = 1;
+        }
+
+        // 2c. A record nothing wrote. 2d. A list whose budget is spent.
+        let (unwritten_src, unwritten_src_p) = make_shared(256);
+        let (unwritten_dst, unwritten_dst_p) = make_shared(256);
+        let (unwritten_budget, _) = make_shared(256);
+        let (spent_src, spent_src_p) = make_shared(256);
+        let (spent_dst, spent_dst_p) = make_shared(256);
+        let (spent_budget, spent_budget_p) = make_shared(256);
+        // SAFETY: writing 3 dwords into each 256-byte buffer.
+        unsafe {
+            unwritten_src_p.cast::<[u32; 3]>().write([u32::MAX, 1, 1]);
+            spent_src_p.cast::<[u32; 3]>().write([129_600, 1, 1]);
+            *spent_budget_p.add(0) = 1 << 27;
         }
 
         // 3. Test mesh indirect (rkind = 10) with 3 records: 2 valid (10, 50) + 1 invalid (0xFFFF_FFFF).
@@ -1190,6 +1538,12 @@ mod clamp_shader_tests {
                 (2, 12, 1),
                 IN_PARTS,
             ));
+            for (src, dst, budget) in
+                [(&unwritten_src, &unwritten_dst, &unwritten_budget), (&spent_src, &spent_dst, &spent_budget)]
+            {
+                let budget = budget.GetGPUVirtualAddress();
+                assert!(record_clamp_at(&clamp, &list, (dst, 0), budget, (src, 0), None, (2, 12, 1), IN_PARTS));
+            }
             assert!(record_clamp_at(
                 &clamp,
                 &list,
@@ -1239,24 +1593,31 @@ mod clamp_shader_tests {
             assert_eq!(*ov_budget_p.add(5), 1, "only record 2 overflowed");
             assert_eq!(*ov_budget_p.add(6), 4, "all 4 records counted");
 
-            // Verify Case 2 (compute split: 3 x 65535 + 62595 = 259200, four parts and two empty).
+            // Verify Case 2 (compute split: 3 x 65535 + 62595 = 259200, four parts and the others empty).
             assert_eq!((*split_dst_p.add(0), *split_dst_p.add(1), *split_dst_p.add(2)), (65_535, 1, 1));
             assert_eq!((*split_dst_p.add(3), *split_dst_p.add(4), *split_dst_p.add(5)), (65_535, 1, 1));
             assert_eq!((*split_dst_p.add(6), *split_dst_p.add(7), *split_dst_p.add(8)), (65_535, 1, 1));
             assert_eq!((*split_dst_p.add(9), *split_dst_p.add(10), *split_dst_p.add(11)), (62_595, 1, 1));
             assert_eq!((*split_dst_p.add(12), *split_dst_p.add(15)), (0, 0));
-            assert_eq!(*split_budget_p.add(0), 259_200 * 64);
+            assert_eq!(*split_dst_p.add(21), 0, "the eighth");
+            assert_eq!(*split_budget_p.add(0), 0, "a dispatch in parts charges nothing");
             assert_eq!(*split_budget_p.add(5), 0);
             assert_eq!(*split_budget_p.add(6), 1);
 
-            // Verify Case 2b (over the parts: the first 65,535 groups alone, the others empty, counted as changed).
-            assert_eq!((*over_dst_p.add(0), *over_dst_p.add(1), *over_dst_p.add(2)), (65_535, 1, 1));
-            for part in 1..SPLIT as usize {
-                assert_eq!(*over_dst_p.add(part * 3), 0, "part {part} of a clamped record is empty");
+            // Verify Case 2b (over the parts: every part full, the group over lost, counted as changed).
+            for part in 0..SPLIT as usize {
+                let at = over_dst_p.add(part * 3);
+                assert_eq!((*at, *at.add(1), *at.add(2)), (PART, 1, 1), "part {part}");
             }
-            assert_eq!(*over_budget_p.add(0), 65_535 * 64);
+            assert_eq!(*over_budget_p.add(0), 0);
             assert_eq!(*over_budget_p.add(5), 1, "the clamped record is counted as changed");
             assert_eq!(*over_budget_p.add(6), 1);
+
+            // Verify Case 2c (all ones, a record nothing wrote: its first 65,535 groups alone).
+            assert_eq!((*unwritten_dst_p.add(0), *unwritten_dst_p.add(3)), (PART, 0));
+
+            // Verify Case 2d (the budget spent: a dispatch in parts still runs whole).
+            assert_eq!((*spent_dst_p.add(0), *spent_dst_p.add(3)), (PART, 129_600 - PART));
 
             // Verify Case 3 (mesh: 10 + 50 valid, u32::MAX clamped to 0).
             assert_eq!((*mesh_dst_p.add(0), *mesh_dst_p.add(1), *mesh_dst_p.add(2)), (10, 1, 1));

@@ -10,7 +10,7 @@ use leonida_menu::hud::Tech;
 
 /// The file version of the module `name` loaded in this process, or `None`
 /// (not loaded, or no version resource).
-pub(super) fn dll_version(name: &str) -> Option<[u16; 4]> {
+pub(crate) fn dll_version(name: &str) -> Option<[u16; 4]> {
     use windows_sys::Win32::Storage::FileSystem::{
         GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FIXEDFILEINFO, VerQueryValueW,
     };

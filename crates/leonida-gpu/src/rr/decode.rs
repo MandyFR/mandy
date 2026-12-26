@@ -120,6 +120,18 @@ void decode_guides(uint3 id : SV_DispatchThreadID)
 }
 "#;
 
+/// The constants and the functions of [`SOURCE`], for a pass over the guides; none if it has no such
+/// parts any more.
+pub(super) fn shared() -> Option<String> {
+    let part = |from: &str, to: &str| {
+        let start = SOURCE.find(from)?;
+        Some(&SOURCE[start..start + SOURCE[start..].find(to)?])
+    };
+    let constants = part("cbuffer Frame", "Texture2D<float4> g_albedo")?;
+    let functions = part("// 24-bit octahedral normal", "[RootSignature(ROOT)]")?;
+    Some(format!("{constants}{functions}"))
+}
+
 /// Views in a heap of the variant: four inputs, then four outputs.
 const HIT_VIEWS: u32 = 8;
 

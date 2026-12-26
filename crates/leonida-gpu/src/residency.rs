@@ -1,7 +1,9 @@
 //! WDDM video-memory residency priorities (`ID3D12Device1::SetResidencyPriority`).
 //!
-//! By default every D3D12 heap and committed resource receives
-//! `D3D12_RESIDENCY_PRIORITY_NORMAL`. On 6–12 GiB GPUs under memory pressure,
+//! What Windows ranks by itself (Microsoft's "Residency" page, "Default priority
+//! algorithm"): what is created with the flag of a render target, a depth buffer or
+//! unordered access gets `HIGH`, plus its size in steps of 10 MB in the low 16 bits;
+//! everything else, a heap of buffers too, `NORMAL`. On 6–12 GiB GPUs under memory pressure,
 //! WDDM's video memory manager (`VidMm`) treats render targets, depth-stencil
 //! buffers, frame-generation surfaces, and GPU work heaps the same as cold
 //! streamed textures or system-memory staging buffers, causing eviction stalls
@@ -27,8 +29,19 @@
 //! Note: D3D12 requires `SetResidencyPriority` to be called on committed
 //! resources or on the owning `ID3D12Heap` (never on placed resources).
 //!
+//! So the tiers above put a committed texture or buffer for unordered access lower than
+//! Windows would (`0x9000_0000` under `0xA001_0000`), take the size off the targets, and
+//! leave the heaps of small copies of memory the GPU owns with the streamed textures.
+//! `LEONIDA_RESIDENCY_PRIORITY=windows` ([`Ranks::Windows`]) mends the three: a committed
+//! resource with one of those flags keeps what Windows gave it, and a heap that stands for
+//! some (every heap set to [`Priority::Critical`] or [`Priority::Elevated`], and those
+//! copies') gets what Windows would have given it with such a flag. It matters only once
+//! what is ranked `NORMAL` is off the card. The rule was read in another port
+//! (GPL-3.0-or-later, `docs/credits.md`); not measured yet, so not the default.
+//!
 //! Enabled by default; set `LEONIDA_RESIDENCY_PRIORITY=0` (or `off`/`false`/`no`)
-//! to disable for A/B testing.
+//! to disable for A/B testing: the heaps then rank with the streamed textures too, which
+//! is no test of the rule above.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -96,15 +109,64 @@ fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
         })
 }
 
+/// How the memory is ranked (`LEONIDA_RESIDENCY_PRIORITY`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ranks {
+    /// Nothing is set.
+    Off,
+    /// By the module's tiers.
+    Tiers,
+    /// The tiers, never under what Windows gives by itself.
+    Windows,
+}
+
+fn ranks_of(value: Option<&std::ffi::OsStr>) -> Ranks {
+    match value.and_then(|v| v.to_str()).map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("windows") => Ranks::Windows,
+        _ if flag_on(value) => Ranks::Tiers,
+        _ => Ranks::Off,
+    }
+}
+
+fn ranks() -> Ranks {
+    static RANKS: OnceLock<Ranks> = OnceLock::new();
+    *RANKS.get_or_init(|| {
+        let ranks = ranks_of(std::env::var_os("LEONIDA_RESIDENCY_PRIORITY").as_deref());
+        tracing::info!(on = ranks != Ranks::Off, ?ranks, "residency: WDDM tiered residency priorities (LEONIDA_RESIDENCY_PRIORITY)");
+        ranks
+    })
+}
+
 /// Whether WDDM residency priority tagging is active (`LEONIDA_RESIDENCY_PRIORITY`, default on).
 #[inline]
 pub(crate) fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = flag_on(std::env::var_os("LEONIDA_RESIDENCY_PRIORITY").as_deref());
-        tracing::info!(on, "residency: WDDM tiered residency priorities (LEONIDA_RESIDENCY_PRIORITY)");
-        on
-    })
+    ranks() != Ranks::Off
+}
+
+/// Whether the ranks go by [`Ranks::Windows`].
+pub(crate) fn as_windows() -> bool {
+    ranks() == Ranks::Windows
+}
+
+/// Windows' own rank of what the card writes, of `bytes`: `HIGH`, and the size in steps
+/// of 10 MB in the 16 bits below it.
+const fn windows_high(bytes: u64) -> D3D12_RESIDENCY_PRIORITY {
+    let steps = bytes / 10_000_000;
+    D3D12_RESIDENCY_PRIORITY(D3D12_RESIDENCY_PRIORITY_HIGH.0 | if steps > 0xFFFF { 0xFFFF } else { steps as i32 })
+}
+
+/// The rank of a heap of `bytes` set to `priority`.
+const fn rank_of_heap(priority: Priority, bytes: u64, windows: bool) -> D3D12_RESIDENCY_PRIORITY {
+    match priority {
+        Priority::Critical | Priority::Elevated if windows => windows_high(bytes),
+        _ => priority.raw(),
+    }
+}
+
+/// Whether a committed resource of `flags` (as [`for_texture_flags`]') set to `priority`
+/// keeps the rank Windows gave it.
+const fn left_alone(priority: Priority, flags: u32, windows: bool) -> bool {
+    windows && !matches!(priority, Priority::Low) && for_texture_flags(flags).is_some()
 }
 
 /// Whether the shared alias pool's heaps are tagged, from whether priorities
@@ -167,8 +229,12 @@ pub(crate) fn set_resource(device: &ID3D12Device, resource: &ID3D12Resource, pri
     if !enabled() || !SUPPORTED.load(Ordering::Relaxed) {
         return;
     }
+    // SAFETY: a plain query of a live resource.
+    if as_windows() && left_alone(priority, unsafe { resource.GetDesc() }.Flags.0 as u32, true) {
+        return;
+    }
     if let Ok(pageable) = resource.cast::<ID3D12Pageable>() {
-        set_pageable(device, &pageable, priority);
+        set_pageable(device, &pageable, priority, priority.raw());
     }
 }
 
@@ -179,11 +245,13 @@ pub(crate) fn set_heap(device: &ID3D12Device, heap: &ID3D12Heap, priority: Prior
     if !enabled() || !SUPPORTED.load(Ordering::Relaxed) {
         return false;
     }
-    heap.cast::<ID3D12Pageable>().is_ok_and(|pageable| set_pageable(device, &pageable, priority))
+    // SAFETY: a plain query of a live heap.
+    let rank = rank_of_heap(priority, if as_windows() { unsafe { heap.GetDesc() }.SizeInBytes } else { 0 }, as_windows());
+    heap.cast::<ID3D12Pageable>().is_ok_and(|pageable| set_pageable(device, &pageable, priority, rank))
 }
 
-/// Whether the priority was set.
-fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Priority) -> bool {
+/// Whether `rank`, of `priority`, was set.
+fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Priority, rank: D3D12_RESIDENCY_PRIORITY) -> bool {
     let Ok(device1) = device.cast::<ID3D12Device1>() else {
         if SUPPORTED.swap(false, Ordering::Relaxed) {
             tracing::info!("residency: ID3D12Device1 unavailable; leaving default residency priorities");
@@ -191,7 +259,7 @@ fn set_pageable(device: &ID3D12Device, pageable: &ID3D12Pageable, priority: Prio
         return false;
     };
     let objects = [Some(pageable.clone())];
-    let priorities = [priority.raw()];
+    let priorities = [rank];
     // SAFETY: `objects` and `priorities` are valid 1-element arrays backed by a live pageable.
     let result = unsafe { device1.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) };
     match result {
@@ -242,7 +310,35 @@ mod tests {
     };
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
-    use super::{Priority, alias_pool_wanted, counts, flag_on, for_texture_flags, set_heap, set_resource};
+    use super::{
+        Priority, Ranks, alias_pool_wanted, counts, flag_on, for_texture_flags, left_alone, rank_of_heap, ranks_of, set_heap,
+        set_resource,
+    };
+
+    #[test]
+    fn as_windows_ranks_nothing_the_card_writes_goes_under_windows_own() {
+        const HIGH: u32 = 0xA001_0000;
+        let ranks = |v: Option<&str>| ranks_of(v.map(OsStr::new));
+        assert_eq!([None, Some(""), Some("1"), Some(" Windows "), Some("0")].map(ranks), [
+            Ranks::Tiers,
+            Ranks::Tiers,
+            Ranks::Tiers,
+            Ranks::Windows,
+            Ranks::Off
+        ]);
+        let heap = |p, bytes, windows| rank_of_heap(p, bytes, windows).0 as u32;
+        for p in [Priority::Critical, Priority::Elevated] {
+            assert_eq!(heap(p, 1_236 << 20, true), HIGH + 129, "its size in steps of 10 MB, as Windows counts it");
+            assert_eq!(heap(p, u64::MAX, true), HIGH + 0xFFFF);
+            assert_eq!(heap(p, 1_236 << 20, false), p.raw().0 as u32, "the tiers as they were");
+        }
+        assert_eq!(heap(Priority::Low, 1 << 30, true), Priority::Low.raw().0 as u32);
+        for flags in [1, 2, 4, 5, 6] {
+            assert!(left_alone(Priority::Elevated, flags, true) && !left_alone(Priority::Elevated, flags, false));
+            assert!(!left_alone(Priority::Low, flags, true), "what is in the PC's memory");
+        }
+        assert!(!left_alone(Priority::Elevated, 0, true), "Windows ranks it with the cold textures");
+    }
 
     #[test]
     fn env_flag_defaults_on_and_respects_disable_values() {
@@ -380,7 +476,7 @@ mod tests {
 
         let after = counts();
         assert_eq!(after[0] - before[0], 1, "Critical heap priority should succeed");
-        assert_eq!(after[1] - before[1], 1, "Elevated resource priority should succeed");
+        assert_eq!(after[1] - before[1], u64::from(!super::as_windows()), "Elevated resource priority should succeed");
         assert_eq!(after[2] - before[2], 1, "Low resource priority should succeed");
         assert_eq!(after[3] - before[3], 0, "no SetResidencyPriority errors expected");
     }

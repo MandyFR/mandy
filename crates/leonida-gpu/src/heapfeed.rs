@@ -158,6 +158,31 @@ pub fn hooked() {
     HOOKED.store(true, Ordering::Relaxed);
 }
 
+/// What tells of the frame's heaps in place of the title's job that writes them back
+/// ([`write_back_late`]).
+static LATE: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Sets what [`write_back_late`] calls: the hooks' side knows where the frame's heaps are.
+pub fn set_late_write_back(tell: fn()) {
+    let _ = LATE.set(tell);
+}
+
+/// `LEONIDA_LATE_WRITE_BACK` (on; `0` turns it off): a present that comes before the title's job has
+/// written the frame's heaps back tells of them itself (`crate::queue`). Whether it did.
+/// Adapted from a GPL-3.0-or-later port (docs/credits.md).
+pub(crate) fn write_back_late() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let Some(tell) = LATE.get().filter(|_| on()) else {
+        return false;
+    };
+    let does = crate::flicker::turn("LEONIDA_LATE_WRITE_BACK")
+        .unwrap_or_else(|| *ON.get_or_init(|| leonida_core::switch::on_by_default("LEONIDA_LATE_WRITE_BACK")));
+    if does {
+        tell();
+    }
+    does
+}
+
 /// Whether the heap is fed here (or is to be, once its title buffer is
 /// asked for): otherwise a hook has nothing to tell.
 pub fn on() -> bool {
@@ -2244,8 +2269,61 @@ impl Feed {
     }
 }
 
+/// Ranges the title announced, `[from, to)`, whose bytes did not go up for want of upload memory ([`missed`]).
+static MISSED: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+/// Whether [`MISSED`] has any.
+static ANY_MISSED: AtomicBool = AtomicBool::new(false);
+
+/// `LEONIDA_FED_MISSED_AGAIN` (on; read once): what did not go up is announced again at the frame heaps' next flip.
+fn missed_again() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| leonida_core::switch::on_by_default("LEONIDA_FED_MISSED_AGAIN"))
+}
+
+/// The announced `[from, to)` did not go up: Windows had no upload memory for it. The title announces much of the heap
+/// once, a material's constants and an object's record as it writes them, so the card would keep the bytes from before
+/// until the title loads the object again. Counted, and said at 1, 2, 4, 8 ... Called with no lock held.
+#[cold]
+fn missed(from: usize, to: usize) {
+    static TIMES: AtomicU64 = AtomicU64::new(0);
+    let n = TIMES.fetch_add(1, Ordering::Relaxed) + 1;
+    let again = missed_again();
+    if n.is_power_of_two() {
+        tracing::warn!(
+            n,
+            bytes = to - from,
+            again,
+            "the fed graphics heap: no upload memory, a range did not go up (said at 1, 2, 4, 8 ...; again: it is \
+             tried at every frame until it does, LEONIDA_FED_MISSED_AGAIN)"
+        );
+    }
+    if again {
+        MISSED.lock().unwrap_or_else(|e| e.into_inner()).push((from, to));
+        ANY_MISSED.store(true, Ordering::Release);
+    }
+}
+
+/// The ranges of [`MISSED`] announced once more, each with the bytes title memory holds now: what a console's card would
+/// read there. While there is still no memory for one, it and those behind it wait for the next frame.
+fn announce_missed(missed: &Mutex<Vec<(usize, usize)>>, any: &AtomicBool, mut announce: impl FnMut(usize, usize)) {
+    if !any.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let ranges = std::mem::take(&mut *missed.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut ranges = crate::shadow::joined(ranges).into_iter();
+    for (from, to) in ranges.by_ref() {
+        announce(from, to);
+        // (Noted again by its own announcement.)
+        if any.load(Ordering::Acquire) {
+            break;
+        }
+    }
+    missed.lock().unwrap_or_else(|e| e.into_inner()).extend(ranges);
+}
+
 /// No upload memory could be made for a range of the heap: it did not go
-/// up (said once).
+/// up (said once). Its bytes stay gathered for the next send, or the heap is not fed.
 fn no_upload_memory() {
     static SAID: std::sync::Once = std::sync::Once::new();
     SAID.call_once(|| tracing::warn!("the fed graphics heap: no upload memory; a range did not go up (said once)"));
@@ -2595,7 +2673,11 @@ pub fn written(address: usize, len: usize, event: Event) {
         noted: (unlocked && crate::cardzones::times()).then_some(NOTES),
         staged: &STAGED,
     };
-    written_into(&into, |feed| feed.heap.as_ref().map(|heap| (heap.start, heap.end)), Want::make, address, len, event);
+    if let Some((from, to)) =
+        written_into(&into, |feed| feed.heap.as_ref().map(|heap| (heap.start, heap.end)), Want::make, address, len, event)
+    {
+        missed(from, to);
+    }
 }
 
 /// Where an announcement goes: the process's feed and its count of writes
@@ -2621,7 +2703,7 @@ thread_local! {
 
 /// [`written`] into `into`'s feed: `span` answers the heap's title range
 /// once its card buffer is made, `make` makes upload memory wanted, with
-/// no lock held.
+/// no lock held. What did not go up, `[from, to)`: it made none.
 fn written_into(
     into: &Into,
     span: impl Fn(&Feed) -> Option<(usize, usize)>,
@@ -2629,7 +2711,7 @@ fn written_into(
     address: usize,
     len: usize,
     event: Event,
-) {
+) -> Option<(usize, usize)> {
     let end = address.saturating_add(len);
     // Where the bytes not yet queued begin, and upload memory made for the
     // range there.
@@ -2648,7 +2730,7 @@ fn written_into(
             drop(made);
             count(DROPPED, 1);
             count(DROPPED + 1, len as u64);
-            return;
+            return None;
         };
         let (from, to) = (at.max(start), end.min(stop));
         // The range that wants upload memory, and where it begins.
@@ -2738,13 +2820,10 @@ fn written_into(
         drop(guard);
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
-        let Some((want, a)) = wanted else { return };
+        let (want, a) = wanted?;
         match make(want) {
             Some(m) => made = Some(m),
-            None => {
-                no_upload_memory();
-                return;
-            }
+            None => return Some((a, to)),
         }
         at = a;
     }
@@ -2848,10 +2927,12 @@ pub fn regions(named: &[Region]) {
 }
 
 /// The title's frame heaps flipped (after the flip's own [`written`]
-/// calls): with the check, title memory is compared with what went up, the
+/// calls): what did not go up is announced again ([`announce_missed`]).
+/// With the check, title memory is compared with what went up, the
 /// flip is counted ([`FLIPS`]), and the differing ranges of lists' reads
 /// that are followed far enough are settled ([`Follow::flipped`]).
 pub fn flipped() {
+    announce_missed(&MISSED, &ANY_MISSED, |from, to| written(from, to - from, Event::Flip));
     #[cfg(feature = "diagnostics")]
     crate::passrec::flip();
     #[cfg(feature = "diagnostics")]
@@ -5337,6 +5418,59 @@ mod tests {
         assert!(own == &title[8192..8192 + own.len()]);
         assert_eq!(as_queued(&LOCK.lock().unwrap().queued), [(0, 4096, Some(0), 16, 1), (8192, own.len() as u64, None, 0, 1)]);
         assert!(!FLIGHT.any(0) && !FLIGHT.any(1));
+    }
+
+    /// Where Windows has no upload memory, what went up before the range that wanted some stays queued, and the rest of
+    /// the announcement is named, to be announced again: before, the card kept the old bytes for good.
+    #[test]
+    fn what_finds_no_upload_memory_is_named_and_not_lost() {
+        static LOCKS: [Mutex<Feed>; 2] = [const { Mutex::new(Feed::empty()) }; 2];
+        static FLIGHT: WritesInFlight = WritesInFlight::new();
+        let _counted = counted();
+        let title: &'static [u8] = leaked(6 << 20, |i| (i * 3 + i / 4096 + 9) as u8);
+        let own: &'static [u8] = leaked((4 << 20) + 16, |_| UNWRITTEN);
+        let start = title.as_ptr() as usize;
+        for (lock, unlocked) in LOCKS.iter().zip([false, true]) {
+            an_arena(lock);
+            lock.lock().unwrap().cards_own = vec![(start + 4096, start + 8192)];
+            let into = Into { lock, flight: &FLIGHT, unlocked, noted: None, staged: &STAGED };
+            let span = |_: &Feed| Some((start, start + title.len()));
+            let whole = 8192 + own.len();
+            // The second piece wants a buffer of its own, and there is none.
+            let left = written_into(&into, span, |_| None, start, whole, Event::Material);
+            assert_eq!(left, Some((start + 8192, start + whole)), "unlocked: {unlocked}");
+            assert_eq!(as_queued(&lock.lock().unwrap().queued), [(0, 4096, Some(0), 16, 1)]);
+            // Said again with memory there, it goes up whole.
+            let (from, to) = left.unwrap();
+            let make = |_: Want| Some(Made::of_test(a_buffer(1), own.as_ptr().cast_mut(), true, own.len() as u64));
+            assert_eq!(written_into(&into, span, make, from, to - from, Event::Flip), None);
+            assert!(own == &title[8192..whole]);
+            // SAFETY: written by `written_into` alone, which is over.
+            unsafe { std::ptr::write_bytes(own.as_ptr().cast_mut(), UNWRITTEN, own.len()) };
+        }
+    }
+
+    /// The ranges missed are announced once a flip, those that touch as one, until one finds no memory again: it notes
+    /// itself, and those behind it are kept for the next.
+    #[test]
+    fn missed_ranges_wait_for_the_next_flip_until_there_is_memory() {
+        let missed = Mutex::new(vec![(500, 600), (100, 200), (150, 300), (800, 900)]);
+        let any = AtomicBool::new(true);
+        let mut said = Vec::new();
+        announce_missed(&missed, &any, |from, to| {
+            said.push((from, to));
+            if from == 500 {
+                missed.lock().unwrap().push((from + 50, to));
+                any.store(true, Ordering::Release);
+            }
+        });
+        assert_eq!(said, [(100, 300), (500, 600)]);
+        assert_eq!(*missed.lock().unwrap(), [(550, 600), (800, 900)]);
+        said.clear();
+        announce_missed(&missed, &any, |from, to| said.push((from, to)));
+        assert_eq!(said, [(550, 600), (800, 900)]);
+        assert!(missed.lock().unwrap().is_empty());
+        announce_missed(&missed, &any, |_, _| unreachable!("nothing is missed any more"));
     }
 
     /// Writes into upload memory go outside the lock only where the heap

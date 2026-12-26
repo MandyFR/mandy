@@ -132,6 +132,93 @@ impl ReflectionLists {
     pub const KINDS: usize = 3;
 }
 
+/// The light that bounces in the world, which the title keeps in grids of probes around the camera, one
+/// around the other (`apps/leonida` `world_light.rs`).
+#[derive(Debug, Clone, Copy)]
+pub struct WorldLight {
+    /// Makes the grids' textures and buffers for a quality level of the global illumination
+    /// `(level)`: once at the renderer's start and again at every frame reset, each from the object
+    /// its slot holds, and empty. No size of the picture is among what it reads.
+    pub make: Function,
+    /// In it, the three reads of the level's row ([`GiLevels::table`], [`WorldLight::ROW_READS`]):
+    /// `mov edx, [rax+..]; mov cl, [rax+..]; mov eax, [rax+..]`. Compared, not changed.
+    pub reads: Function,
+    /// How many entries are in a list the title makes once, at its start: one buffer is as long.
+    pub listed: usize,
+    /// How many grids there are. Read while they are made, and only then set to the level's: a
+    /// change of their number sizes them by the one before.
+    pub grids: usize,
+    /// The first and the last of the slots it fills (a pointer each, 0 where nothing is).
+    pub slots: [usize; 2],
+}
+
+impl WorldLight {
+    /// What it reads of a level's row: the texels of a probe, whether there is a volume (a byte)
+    /// and the number of grids.
+    pub const ROW_READS: [usize; 3] = [0xF0, 0xF4, 0xF8];
+}
+
+/// The modifier of the picture a script sets, and the request to the automatic exposure that comes with it
+/// (`apps/leonida` `phone_exposure.rs`).
+#[derive(Debug, Clone, Copy)]
+pub struct PhoneExposure {
+    /// Sets the modifier with this name's hash `(hash)`, and clears it `()`: the entry a detour moves of
+    /// each, then the whole of it, whose last instruction is a jump to the request.
+    pub set: Function,
+    pub set_code: Function,
+    pub clear: Function,
+    pub clear_code: Function,
+    /// Stores its argument in the counter.
+    pub request: Function,
+    /// Where the exposure reads the counter, and where it takes one from it. Compared, not changed.
+    pub reads: Function,
+    pub counts_down: Function,
+    /// For how many frames yet the exposure takes its target at once (a dword).
+    pub counter: usize,
+    /// The modifier a script has set, by its place among the title's (an `i32`, -1 for none).
+    pub modifier: usize,
+}
+
+impl PhoneExposure {
+    /// The hash of the phone's modifier, `spotmeter_phone`.
+    pub const PHONE: u32 = 0x89FC_4A95;
+    /// What both functions ask for.
+    pub const REQUEST: u32 = 3;
+
+    /// All the code relied on, the two entries within.
+    pub fn code(&self) -> [Function; 5] {
+        [self.set_code, self.clear_code, self.request, self.reads, self.counts_down]
+    }
+}
+
+/// The object the title's state machine calls [`Hooks::ingame_tick`] with: the state it is in and the one it goes to,
+/// an `i16` each. The machine compares the two after every call, and a call that ends the session has written the second.
+pub struct GameState;
+
+impl GameState {
+    pub const NOW: usize = 0x10;
+    pub const NEXT: usize = 0x12;
+}
+
+/// The far corners of the view from which the title finds the area it keeps objects in full detail in
+/// (`apps/leonida` `near_detail.rs`).
+#[derive(Debug, Clone, Copy)]
+pub struct ViewCorners {
+    /// `(view, x, y, near, far)`: where a point of the screen, in pixels, lies in the world on the view's near
+    /// and far planes, a point of four `f32` each. The whole function, a leaf; compared, not changed.
+    pub corner: Function,
+    /// The calls for that area: four of a view with a lens, then four of one without.
+    pub calls: [CallSite; 8],
+}
+
+impl ViewCorners {
+    /// In a view, three matrices of 16 `f32`, for points written as rows: the world as the camera sees it, the lens,
+    /// and the picture's place in pixels.
+    pub const CAMERA: usize = 0x40;
+    pub const LENS: usize = 0x80;
+    pub const SCREEN: usize = 0x200;
+}
+
 /// Title functions the pieces' replacements call, by offset in the image.
 #[derive(Debug, Clone, Copy)]
 pub struct PiecesCalls {
@@ -533,10 +620,21 @@ pub struct InstanceList {
     /// `append(instance) -> u64`: writes one record at the next-record
     /// pointer and moves it on. The two known callers ignore what it returns.
     pub append: Function,
+    /// `add(job, batch)`: writes what one visibility job found, up to 320
+    /// records that lie at `batch + 0x10`, their number (u32) at `batch + 4`,
+    /// and notes the batch. The job's first word is its settings.
+    pub batch: Function,
+    /// In a job's settings: the address of the next-record pointer of the list
+    /// the job adds to.
+    pub settings_next_at: usize,
     /// The first record, in the image.
     pub first: usize,
     /// The next-record pointer, in the image, right after the last record.
     pub next_at: usize,
+    /// The batches (16 bytes each: address, number), in the image, and their
+    /// count (u32), right after the last.
+    pub batches: usize,
+    pub batches_used: usize,
 }
 
 /// The title's pool of 48-byte draw records (the records
@@ -571,6 +669,60 @@ pub struct DrawRecordRoom {
     /// Offset in the image of the index (u32) of the record that stands for
     /// none: made first, what a set starts with, never given back.
     pub none: usize,
+}
+
+/// The title's heap of its materials' constants (`apps/leonida` `constant_room.rs`): the blocks each material of what is
+/// loaded keeps its numbers and its list of textures in, for the card to read, cut by the 16 bytes from one stretch of the
+/// graphics regions. A block changed while the card may read it is cut anew, the old one put on a list and given back
+/// some frames later.
+///
+/// The allocator (`allocator`) looks through a bitmap, a set bit for each free unit, twice around. It has no way to say
+/// that it found nothing: the block then handed out is the 16 bytes before the heap, or it reads on far past the bitmap.
+#[derive(Debug, Clone, Copy)]
+pub struct ConstantRoom {
+    /// `(out, bytes)`: cuts a block. Compared whole: the places below are in it.
+    pub allocator: (usize, Code),
+    /// `(block, bytes, 16)`: gives one back, its bits set again with nothing checked.
+    pub free: (usize, Code),
+    /// Offsets in the image: the heap's address and its bytes (u64 each), its bitmap (a pointer), the bitmap's words of 32
+    /// units and the units (u32 each), and the byte set once the heap is made.
+    pub heap: usize,
+    pub bytes: usize,
+    pub bitmap: usize,
+    pub words: usize,
+    pub units: usize,
+    pub made: usize,
+    /// How many blocks each of the lists of those to give back later holds (u32).
+    pub waiting: [usize; 3],
+    pub growth: ConstantGrowth,
+}
+
+impl ConstantRoom {
+    /// The bytes of a unit.
+    pub const UNIT: usize = 16;
+}
+
+/// Where that heap is made, and where its allocator finds no room.
+///
+/// The heap is laid out with the title's frame heaps ([`DrawRecordRoom`]), the last thing but the draw records in a region
+/// the title reserves and commits whole and does not fill: what it asks for is kept in a global before the heap is made,
+/// and the records are laid behind it by that same global, read again after.
+#[derive(Debug, Clone, Copy)]
+pub struct ConstantGrowth {
+    /// The call `(heap, bytes)` that makes the heap, and the code around it: what it asks for stored, the call, the global
+    /// read again.
+    pub make: CallSite,
+    pub around: (usize, Code),
+    /// What makes it, compared whole: the function called and the one it calls, which sets the globals.
+    pub maker: [(usize, Code); 2],
+    /// The heap's bytes as the layout keeps them (u64).
+    pub laid_bytes: usize,
+    /// In the allocator, where it finds no run after its second time around: two moves, entered at the first alone.
+    /// `rcx` is where the block goes and `rdx` the units asked for. (Where it finds every word of the bitmap empty it
+    /// goes on elsewhere, but with units past those it counts always free it finds none empty.)
+    pub no_run: (usize, Code),
+    /// Its end, which hands out the block in `rax`.
+    pub given: usize,
 }
 
 /// The rain collision volume's height range, read by the height map's
@@ -1510,6 +1662,63 @@ pub struct ChildGuard {
     pub ask_next: usize,
 }
 
+/// One of the title's two unsubscribes (`apps/leonida` `late_unsubscribe.rs`): `(registry, entry)`, no result. A
+/// registry of subscribers has two lists, each with a lock word and two arrays of records that name an entry by its
+/// key; each list has an unsubscribe of its own, which takes the entry out of the list and its key out of the arrays.
+#[derive(Debug, Clone, Copy)]
+pub struct Unsubscribe {
+    /// The function; the entry is what a replacement writes over.
+    pub function: Function,
+    /// The whole of it.
+    pub whole: Code,
+    /// Offsets in the registry: the list's lock word (1 while taken) and its first entry.
+    pub lock_at: usize,
+    pub first_at: usize,
+    /// The first array's count and its records (48 bytes each, the key at `KEY_AT`): one of the entry's is taken out,
+    /// the last put in its place.
+    pub records_count_at: usize,
+    pub records_at: usize,
+    /// The second array's: one of the entry's stays, its key made -1.
+    pub marked_count_at: usize,
+    pub marked_at: usize,
+    pub marked_size: usize,
+    pub marked_key_at: usize,
+}
+
+impl Unsubscribe {
+    pub const RECORD: usize = 0x30;
+    pub const KEY_AT: usize = 0x24;
+}
+
+/// The two of the build in [`hooks`] (a constant: a replacement has no other way to know which list it stands for).
+pub const UNSUBSCRIBES: [Unsubscribe; 2] = [
+    Unsubscribe {
+        // push rax; mov r8d, 1.
+        function: Function { rva: 0x507_F850, entry: Code::new(7, 0x11e2_044a_70a9_8827), rip_relative: &[] },
+        whole: Code::new(0x131, 0x83fc_01b3_d105_a9a5),
+        lock_at: 0x4C,
+        first_at: 0x40,
+        records_count_at: 0x24,
+        records_at: 0x28,
+        marked_count_at: 0x34,
+        marked_at: 0x38,
+        marked_size: 0x28,
+        marked_key_at: 0x24,
+    },
+    Unsubscribe {
+        function: Function { rva: 0x540_25C0, entry: Code::new(7, 0x11e2_044a_70a9_8827), rip_relative: &[] },
+        whole: Code::new(0x135, 0xc582_2182_1305_bc73),
+        lock_at: 0x7C,
+        first_at: 0x70,
+        records_count_at: 0x54,
+        records_at: 0x58,
+        marked_count_at: 0x64,
+        marked_at: 0x68,
+        marked_size: 0x50,
+        marked_key_at: 0x48,
+    },
+];
+
 /// The title's sets of state records, whose sizes are 16-bit
 /// (`apps/leonida` `record_sets.rs`).
 #[derive(Debug, Clone, Copy)]
@@ -1540,8 +1749,9 @@ impl RecordSets {
 /// (`apps/leonida` `water_order.rs`).
 #[derive(Debug, Clone, Copy)]
 pub struct WaterOrder {
-    /// The one call of the water pass.
+    /// The one call of the water pass, and the call right after it.
     pub pass: CallSite,
+    pub after_pass: CallSite,
     /// Turns the lists of what stirs the water over, once a frame, on a job
     /// worker: a function of the lists' address.
     pub turn: Function,
@@ -1568,6 +1778,7 @@ pub struct Weather {
     pub update: Function,
     pub state: WeatherState,
     pub rain: RainPlaces,
+    pub ground: GroundPlaces,
     pub schedule: WeatherSchedule,
 }
 
@@ -1702,6 +1913,30 @@ impl RainPlaces {
     pub const CELL_RAIN: usize = 2;
 }
 
+/// The wet ground (`apps/leonida` `weather/ground.rs`): offsets in the image, all of f32.
+///
+/// The ground's wetness on screen is a map of 32 km around the camera the card keeps, wetter each
+/// frame where the clouds rain and drier everywhere, held between two limits of the time cycle's.
+/// The title has one amount more, for the whole place, worked out by the processor once a frame
+/// from the drops (title+0xD74BF0, title+0xD74D60) between the same limits: people, sounds and
+/// the passes that draw puddles' ripples go by that one.
+#[derive(Debug, Clone, Copy)]
+pub struct GroundPlaces {
+    /// Once a frame, with nothing being recorded: copies the time cycle's values to those the
+    /// frame is drawn with. No argument and no result.
+    pub handed_over: Function,
+    /// In the time cycle's values of the moment: the least and the most the ground is wet, the
+    /// least and the most the puddles are full.
+    pub limits: [usize; 4],
+    /// The processor's amounts before the limits: wet, puddles.
+    pub kept: [usize; 2],
+    /// The same two as the title's scripts ask for them; negative for none.
+    pub asked: [usize; 2],
+    /// In the time cycle's values too, what the map goes by: how much of the clouds rains, then
+    /// its paces a second, wet, dry again, puddles full, empty again.
+    pub map: [usize; 5],
+}
+
 /// The hooks of one build.
 #[derive(Debug, Clone, Copy)]
 pub struct Hooks {
@@ -1746,6 +1981,7 @@ pub struct Hooks {
     pub job_pool: Option<JobPool>,
     pub pool_take: Option<PoolTake>,
     pub child_guard: Option<ChildGuard>,
+    pub unsubscribes: Option<[Unsubscribe; 2]>,
     pub record_sets: Option<RecordSets>,
     pub water_order: Option<WaterOrder>,
     pub occlusion: Option<Occlusion>,
@@ -1801,6 +2037,8 @@ pub struct Hooks {
     pub rain_height_range: Option<RainHeightRange>,
     pub instance_list: Option<InstanceList>,
     pub draw_record_room: Option<DrawRecordRoom>,
+    /// The heap of the materials' constants (`apps/leonida` `constant_room.rs`).
+    pub constant_room: Option<ConstantRoom>,
     pub speech: Option<Speech>,
     pub audio_mix_unlock: Option<AudioMixUnlock>,
     pub spatial_audio_init: Option<SpatialAudioInit>,
@@ -1842,6 +2080,20 @@ pub struct Hooks {
     pub gi_levels: Option<GiLevels>,
     /// The reflections' tile lists, which stay one after a level that traces on the full grid.
     pub reflection_lists: Option<ReflectionLists>,
+    /// The grids of the world's indirect light, which a frame reset makes again and empty.
+    pub world_light: Option<WorldLight>,
+    /// Where the set-up of the title's glass passes tells glass from the others by the kind of pass alone
+    /// (`apps/leonida` `glass_under_water.rs`): `mov eax, esi; or eax, 20h; cmp eax, 2Bh` and the `je` to where glass
+    /// gets the default picture behind it. The first three become ones that read the low byte of `edi` as well, which
+    /// is not 0 for the pass that was given a copy of the scene; the `je` stays.
+    pub glass_under_water: Option<Load>,
+    /// The exposure's jump as the player's phone comes out.
+    pub phone_exposure: Option<PhoneExposure>,
+    /// The far corners of the view, which swing in single precision.
+    pub view_corners: Option<ViewCorners>,
+    /// Takes the HDR settings: a listener of the settings manager `(the block before, the block now)`, no result
+    /// (`apps/leonida` `hdr_peak.rs`).
+    pub hdr_settings: Option<Function>,
     /// Offsets in the image of `mov r8d, 10h` (with a 32-bit immediate), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -2264,6 +2516,7 @@ const HOOKS: &[Hooks] = &[Hooks {
         ask: Function { rva: 0xDA_B157, entry: Code::new(5, 0x2f95_67cb_c4a6_d4a9), rip_relative: &[] },
         ask_next: 0xDA_B196,
     }),
+    unsubscribes: Some(UNSUBSCRIBES),
     record_sets: Some(RecordSets {
         // push r14, rsi, rdi, rbx; sub rsp, 28h.
         push: Function { rva: 0x4E4_E010, entry: Code::new(9, 0x1c97_65a5_486c_d103), rip_relative: &[] },
@@ -2274,6 +2527,7 @@ const HOOKS: &[Hooks] = &[Hooks {
     }),
     water_order: Some(WaterOrder {
         pass: CallSite { rva: 0xA8_DE37, target: 0x262_3BD0 },
+        after_pass: CallSite { rva: 0xA8_DE3C, target: 0xA7_4F40 },
         // push rsi, rdi; sub rsp, 28h.
         turn: Function { rva: 0x39_5990, entry: Code::new(6, 0x8f01_0f00_e3b4_ee83), rip_relative: &[] },
     }),
@@ -2309,6 +2563,14 @@ const HOOKS: &[Hooks] = &[Hooks {
             level: 0xAB4_6204,
             camera: 0xA02_D000,
             camera_dry: 2,
+        },
+        ground: GroundPlaces {
+            // sub rsp, 28h; lea rcx, [the values the frame is drawn with].
+            handed_over: Function { rva: 0x22_9B00, entry: Code::new(11, 0xeb14_8653_a862_f703), rip_relative: &[7] },
+            limits: [0xAB4_9F7C, 0xAB4_9F80, 0xAB4_9F84, 0xAB4_9F88],
+            kept: [0xAB4_6220, 0xAB4_622C],
+            asked: [0xAB4_6410, 0xAB4_6414],
+            map: [0xAB4_9510, 0xAB4_9514, 0xAB4_9518, 0xAB4_9520, 0xAB4_9524],
         },
         schedule: WeatherSchedule {
             // push r14; push rsi; push rdi; push rbx.
@@ -2738,8 +3000,13 @@ const HOOKS: &[Hooks] = &[Hooks {
     // array of 47,500 records of 32 bytes, followed by the next-record pointer.
     instance_list: Some(InstanceList {
         append: Function { rva: 0x25E_6310, entry: Code::new(8, 0x7c2f_bb71_ea54_ebd9), rip_relative: &[] },
+        // push rsi; push rdi; push rbx; sub rsp, 20h.
+        batch: Function { rva: 0x4F2_AAD0, entry: Code::new(7, 0xe38b_79e4_3fe6_f432), rip_relative: &[] },
+        settings_next_at: 0x2_8578,
         first: 0x940_BFF0,
         next_at: 0x957_F170,
+        batches: 0x93F_6820,
+        batches_used: 0x940_BFE0,
     }),
     // The frame heaps' layout, called at title+0xCBA720, and the draw-record
     // pool's allocator: 20,000 records of 48 bytes at start. From VODKA's
@@ -2755,6 +3022,28 @@ const HOOKS: &[Hooks] = &[Hooks {
         // mov [rsi],eax; mov rax,rdi.
         taken: Function { rva: 0x4F3_FC06, entry: Code::new(5, 0xc2e1_1931_ed5c_46f3), rip_relative: &[] },
         none: 0x6BA_7C30,
+    }),
+    constant_room: Some(ConstantRoom {
+        allocator: (0xF_9F00, Code::new(0x1B0, 0xbac6_e52e_40ef_44cb)),
+        free: (0x4FB_0330, Code::new(0x50, 0x1819_86e7_8645_f48e)),
+        heap: 0x760_E158,
+        bytes: 0x760_E160,
+        bitmap: 0x760_E170,
+        words: 0x760_E178,
+        units: 0x760_E17C,
+        made: 0x760_E1E0,
+        waiting: [0x760_E1A4, 0x760_E1B4, 0x760_E1C4],
+        growth: ConstantGrowth {
+            make: CallSite { rva: 0xCC_8863, target: 0x5AC_F0E0 },
+            around: (0xCC_883F, Code::new(0x30, 0x73e3_d4cf_2a50_bf65)),
+            maker: [
+                (0x5AC_F0E0, Code::new(0x15, 0xef9b_c41f_1a07_68a9)),
+                (0x5AC_F100, Code::new(0x58, 0x4360_25b7_b9bb_f67f)),
+            ],
+            laid_bytes: 0x77A_E388,
+            no_run: (0xF_A018, Code::new(9, 0x0e2e_d979_c092_aa1c)),
+            given: 0xF_A09A,
+        },
     }),
     rain_height_range: Some(RainHeightRange {
         // push rsi, rdi; sub rsp, 38h.
@@ -2836,11 +3125,12 @@ const HOOKS: &[Hooks] = &[Hooks {
     no_vignette: Some(NoVignette {
         skips: [
             // cmp byte [rip+...], 1; jne +27h; lea rcx, [profiles]; mov edx, joaat("spotmeter_aiming").
-            ProfileSkip { jne: 0x49_6AB6, rel8: 0x27, hash_at: 0x49_6AC0, hash: 0x1791_BD90 },
+            ProfileSkip { jne: 0x49_6AB6, rel8: 0x27, hash_at: 0x49_6AC0, hash: 0x1791_BD90, blend: 0x49_6ADA },
             // test cl, 1; jne +43h; mov ecx, ...; xor edx, edx; call ...; test al, al; mov eax, ...;
             // mov edx, joaat("spotmeter_fast").
-            ProfileSkip { jne: 0x49_6B51, rel8: 0x43, hash_at: 0x49_6B67, hash: 0xF2B6_FE6C },
+            ProfileSkip { jne: 0x49_6B51, rel8: 0x43, hash_at: 0x49_6B67, hash: 0xF2B6_FE6C, blend: 0x49_6B8B },
         ],
+        blend: 0x52A_9890,
     }),
     picture_values: Some(PictureValues {
         build_call: 0x162_DDA4,
@@ -2883,6 +3173,50 @@ const HOOKS: &[Hooks] = &[Hooks {
         setup: Function { rva: 0x1EE_A9E0, entry: Code::new(7, 0x7649_8d36_de9c_bcc9), rip_relative: &[] },
         slots: [(0x876_E680, 0x876_E640), (0x876_E6A0, 0x876_E660)],
     }),
+    world_light: Some(WorldLight {
+        // push rbp, r15, r14, r13.
+        make: Function { rva: 0xCD_3B40, entry: Code::new(7, 0x7649_8d36_de9c_bcc9), rip_relative: &[] },
+        reads: Function { rva: 0xCD_3B72, entry: Code::new(18, 0xa258_3f30_ae32_3493), rip_relative: &[] },
+        listed: 0x842_0A54,
+        grids: 0x6B4_DD78,
+        slots: [0x876_C7B0, 0x876_C6C0],
+    }),
+    glass_under_water: Some(Load {
+        rva: 0x20_5046,
+        old: Code::new(14, 0xdba7_ada7_27c1_f448),
+        at: 0,
+        // lea eax, [rsi-0Bh]; and al, 0DFh; or al, dil: 0 for kinds 0Bh and 2Bh with dil 0.
+        to: &[0x8D, 0x46, 0xF5, 0x24, 0xDF, 0x40, 0x08, 0xF8],
+        new: Code::new(14, 0xa8d8_12dd_d2f0_c78f),
+    }),
+    phone_exposure: Some(PhoneExposure {
+        // sub rsp, 28h; mov edx, ecx.
+        set: Function { rva: 0x3C2_3680, entry: Code::new(6, 0xefdb_b573_1c04_c2bb), rip_relative: &[] },
+        set_code: Function { rva: 0x3C2_3680, entry: Code::new(48, 0x2ed4_31b6_379c_cea2), rip_relative: &[] },
+        // movabs rax, [no modifier, at full strength].
+        clear: Function { rva: 0x3C3_5F40, entry: Code::new(10, 0x8c71_a71c_420f_3054), rip_relative: &[] },
+        clear_code: Function { rva: 0x3C3_5F40, entry: Code::new(44, 0xac2b_57c5_5cde_c7c1), rip_relative: &[] },
+        request: Function { rva: 0x5B7_D8F0, entry: Code::new(7, 0x6479_7bed_5051_5227), rip_relative: &[] },
+        reads: Function { rva: 0x555_30D8, entry: Code::new(7, 0x5df9_e1dd_e59b_798d), rip_relative: &[] },
+        counts_down: Function { rva: 0x555_322F, entry: Code::new(10, 0xa51e_16b5_647b_2f19), rip_relative: &[] },
+        counter: 0x765_9800,
+        modifier: 0xAB4_BB04,
+    }),
+    view_corners: Some(ViewCorners {
+        corner: Function { rva: 0x55C_A220, entry: Code::new(964, 0x50f0_f85c_1e64_7a6c), rip_relative: &[] },
+        calls: [
+            CallSite { rva: 0xA1_C6C9, target: 0x55C_A220 },
+            CallSite { rva: 0xA1_C6E6, target: 0x55C_A220 },
+            CallSite { rva: 0xA1_C703, target: 0x55C_A220 },
+            CallSite { rva: 0xA1_C720, target: 0x55C_A220 },
+            CallSite { rva: 0xA1_C8AB, target: 0x55C_A220 },
+            CallSite { rva: 0xA1_C8CD, target: 0x55C_A220 },
+            CallSite { rva: 0xA1_C8EF, target: 0x55C_A220 },
+            CallSite { rva: 0xA1_C914, target: 0x55C_A220 },
+        ],
+    }),
+    // push rsi; sub rsp, 20h; mov eax, [rdx+490h].
+    hdr_settings: Some(Function { rva: 0x25F_3140, entry: Code::new(11, 0xc6b5_dbb1_ad86_1ca9), rip_relative: &[] }),
     // cmp cl, dl; ja +3; mov eax, ecx; ret; cmp byte [rip+...], 1: `mip_counts.motion` + 1Dh. (Replaced only: its
     // short branch lands inside.)
     stream_speed: Some(Function { rva: 0x4FC_AB50, entry: Code::new(14, 0xa2d5_9ae5_cd6b_ea7d), rip_relative: &[] }),
@@ -2903,17 +3237,21 @@ const HOOKS: &[Hooks] = &[Hooks {
 /// `joaat` of its lower-case name: one for each camera state that is on,
 /// the default last. `spotmeter_aiming` and `spotmeter_fast` bring the
 /// vignette and move the spot the exposure is metered on. Each one's lookup
-/// and blend sits behind a short `jne` that is taken when its state is off;
-/// made a `jmp` with the same displacement, the block is never entered and
-/// the other profiles stay as they are. The composite's own vignette, drawn
+/// and blend sits behind a short `jne` that is taken when its state is off, and
+/// ends with the blend: the profile looked up, its weight and a -1. With that one
+/// call left out nothing of the profile reaches the picture, and the other
+/// profiles stay as they are. The composite's own vignette, drawn
 /// by a shader, is not this and is not changed.
 #[derive(Debug, Clone, Copy)]
 pub struct NoVignette {
     /// The aiming profile's block, then the fast one's.
     pub skips: [ProfileSkip; 2],
+    /// Offset in the image of the function that blends a profile in:
+    /// `fn(profile, weight: f32, -1)`, whose result is not read.
+    pub blend: usize,
 }
 
-/// One exposure profile's block skipped by [`NoVignette`].
+/// One exposure profile's block, left out by [`NoVignette`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProfileSkip {
     /// Offset in the image of the `jne rel8` over the block.
@@ -2925,6 +3263,8 @@ pub struct ProfileSkip {
     pub hash_at: usize,
     /// `joaat` of the profile's lower-case name.
     pub hash: u32,
+    /// Offset in the image of the block's call of [`NoVignette::blend`].
+    pub blend: usize,
 }
 
 impl ProfileSkip {
@@ -2933,9 +3273,10 @@ impl ProfileSkip {
         [0x75, self.rel8]
     }
 
-    /// The two bytes that skip the block: `jmp rel8`.
-    pub const fn skipped(&self) -> [u8; 2] {
-        [0xEB, self.rel8]
+    /// The block's call of the blend at `blend`.
+    pub const fn call(&self, blend: usize) -> [u8; 5] {
+        let [a, b, c, d] = ((blend as i64 - self.blend as i64 - 5) as i32).to_le_bytes();
+        [0xE8, a, b, c, d]
     }
 }
 
@@ -2953,6 +3294,10 @@ impl NoVignette {
             let hash = read(s.hash_at, 4);
             if hash != s.hash.to_le_bytes() {
                 return Some(format!("title+{:#x} is {hash:02x?}, not the profile hash {:#010x}", s.hash_at, s.hash));
+            }
+            let call = read(s.blend, 5);
+            if call != s.call(self.blend) {
+                return Some(format!("title+{:#x} is {call:02x?}, not the call of title+{:#x}", s.blend, self.blend));
             }
         }
         None
@@ -2977,9 +3322,10 @@ pub struct PictureValues {
     /// The gradient's, as (first index, how many): the colours from top to bottom, their factors, the
     /// colours from left to right, their factors. All are 1 by default, which is no shade.
     pub gradient: [(usize, usize); 4],
-    /// Offsets of the two tables of the vignettes the title is asked for (by its missions and scripts),
-    /// which the settings are made from too: [`PictureValues::ASKED`] entries each, of 0x40 bytes, from
-    /// +0x10.
+    /// Offsets of the two tables of the vignettes the title is asked for, by its screen effects (which its
+    /// scripts play too), and which the settings are made from: [`PictureValues::ASKED`] entries each, of
+    /// 0x40 bytes, from +0x10. The strongest asked for has the place; the settings' function empties each
+    /// as it takes it.
     pub asked: [usize; 2],
 }
 
@@ -2989,8 +3335,8 @@ impl PictureValues {
     /// How many vignettes a table of those asked for holds.
     pub const ASKED: usize = 4;
 
-    /// Where each vignette asked for says whether it is on (a u64, not 0) and its strength (an f32), as
-    /// offsets in the image.
+    /// Where each vignette asked for has its picture (a u64; 0: none) and its strength (an f32; 0: not asked
+    /// for), as offsets in the image.
     pub fn asked_for(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
         let entries = |table: usize| (0..Self::ASKED).map(move |n| table + 0x10 + n * 0x40);
         self.asked.iter().flat_map(move |&table| entries(table)).map(|entry| (entry + 0x18, entry + 0x30))
@@ -3246,7 +3592,7 @@ mod tests {
         for &(rva, code) in &all {
             assert!(there(rva, code.length()).is_some_and(|found| code.is(found)), "title+{rva:#x}");
         }
-        assert_eq!(all.len(), 228);
+        assert_eq!(all.len(), 264);
         let p = h.audio_mix_unlock.unwrap();
         assert_eq!(there(p.rva, 6), p.stock().as_ref().map(|je| &je[..]), "the early return");
         for &rva in h.constant_alignments {
@@ -3278,6 +3624,21 @@ mod tests {
         assert!(p.new.is(&block));
     }
 
+    /// The glass's test gives way to one of its length, and the jump after it stays; with the player's own copy (skipped
+    /// without), what it makes is what the table says.
+    #[test]
+    fn the_glass_s_test_alone_changes() {
+        let l = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.glass_under_water)
+            .expect("the build's entry");
+        assert_eq!((l.old.length(), l.new.length(), l.at, l.to.len()), (14, 14, 0, 8));
+        let Some(file) = leonida_core::title_code::player_copy() else { return };
+        let mut code = leonida_core::title_code::in_file(&file, l.rva, l.old.length()).expect("in the file").to_vec();
+        assert_eq!(code[8..10], [0x0F, 0x84], "the jump");
+        code[..l.to.len()].copy_from_slice(l.to);
+        assert!(l.new.is(&code));
+    }
+
     /// Jenkins' one-at-a-time hash, as the title names its profiles.
     fn joaat(name: &str) -> u32 {
         let mut h = 0u32;
@@ -3291,11 +3652,11 @@ mod tests {
         h.wrapping_add(h << 15)
     }
 
-    /// The two skipped blocks are the aiming and the fast profiles, by
-    /// their names' hashes; each jump goes forward past the hash it skips;
-    /// the patch only turns `jne` into `jmp`.
+    /// The two blocks are the aiming and the fast profiles, by their names'
+    /// hashes; each jump goes forward past the hash, and past the call of the
+    /// blend that ends the block.
     #[test]
-    fn the_vignette_skips_jump_over_the_two_named_profiles() {
+    fn the_vignette_s_blocks_are_the_two_named_profiles_and_end_with_the_blend() {
         assert_eq!(joaat("a"), 0xCA2E_9442);
         let p = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
             .and_then(|h| h.no_vignette)
@@ -3305,8 +3666,13 @@ mod tests {
             assert!(s.rel8 < 0x80, "{name}: a jump forward");
             assert!(s.jne + 2 + usize::from(s.rel8) >= s.hash_at + 4, "{name}: past the profile's lookup");
             assert!(s.hash_at > s.jne, "{name}");
-            assert_eq!((s.stock()[0], s.skipped()[0], s.stock()[1]), (0x75, 0xEB, s.skipped()[1]));
+            assert!(s.blend >= s.hash_at + 4, "{name}: once it is looked up");
+            // (Behind it the block may read again what it kept, before the jump's end.)
+            assert!(s.blend + 5 <= s.jne + 2 + usize::from(s.rel8), "{name}: inside the block");
         }
+        let there = p.skips[0].call(p.blend);
+        let to = i32::from_le_bytes([there[1], there[2], there[3], there[4]]);
+        assert_eq!((there[0], p.skips[0].blend as i64 + 5 + i64::from(to)), (0xE8, p.blend as i64));
     }
 
     /// A made-up code image with both places as the table says is
@@ -3320,6 +3686,7 @@ mod tests {
         for s in &p.skips {
             code[s.jne..s.jne + 2].copy_from_slice(&s.stock());
             code[s.hash_at..s.hash_at + 4].copy_from_slice(&s.hash.to_le_bytes());
+            code[s.blend..s.blend + 5].copy_from_slice(&s.call(p.blend));
         }
         let read = |code: &[u8]| {
             let code = code.to_vec();
@@ -3327,14 +3694,14 @@ mod tests {
         };
         assert_eq!(p.mismatch(read(&code)), None);
         for s in &p.skips {
-            for at in [s.jne, s.jne + 1, s.hash_at, s.hash_at + 3] {
+            for at in [s.jne, s.jne + 1, s.hash_at, s.hash_at + 3, s.blend, s.blend + 1, s.blend + 4] {
                 let mut other = code.clone();
                 other[at] ^= 0x01;
                 assert!(p.mismatch(read(&other)).is_some(), "title+{at:#x}");
             }
-            // Already skipped (a second run in the same process) is not the stock code either.
+            // Already another's (a second run in the same process) is not the stock code either.
             let mut done = code.clone();
-            done[s.jne] = 0xEB;
+            done[s.blend..s.blend + 5].copy_from_slice(&s.call(0x1000));
             assert!(p.mismatch(read(&done)).is_some());
         }
     }

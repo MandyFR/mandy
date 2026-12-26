@@ -118,6 +118,7 @@ pub(super) fn default_value(opt: &Opt) -> Option<f64> {
     match opt.def.target {
         // (No card is there in a test.)
         Target::Upscaler => Some(if cfg!(test) { 1.0 } else { f64::from(leonida_gpu::dlss::by_default()) }),
+        Target::ReflectionSparkles => Some(f64::from(u8::from(!cfg!(test) && leonida_gpu::reflection_sparkles_by_default()))),
         Target::FrameGenerator => Some(if cfg!(test) { 1.0 } else { f64::from(leonida_gpu::dlssfg::by_default()) }),
         target => match target.layer_default() {
             Some(text) => {
@@ -311,6 +312,7 @@ pub(super) fn of(s: &State, item: Item) -> Option<Choices> {
         | Item::Recommend
         | Item::Restart
         | Item::KeyReset
+        | Item::OtherKeys
         | Item::Compare
         | Item::LookReset
         | Item::Bind(_)

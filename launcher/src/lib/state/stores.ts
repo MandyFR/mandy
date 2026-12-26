@@ -1,11 +1,13 @@
 import type { Backend, Commands, Dialogs } from '../backend'
 import type { Bootstrap, GameDisplay, Hardware, LauncherStats } from '../backend/types'
 import type { WindowControls } from '../backend/window'
-import { t } from '../i18n/index.svelte'
+import { t, tBackend } from '../i18n/index.svelte'
 import { runtimeNeeded } from '../settings/rules'
 import { ConsoleStore } from './console.svelte'
+import type { Navigate } from './context'
 import { FgToolsStore } from './fgtools.svelte'
 import { MessageStore } from './message.svelte'
+import { FirstSteps } from './firstSteps.svelte'
 import { GameFilesStore } from './gamefiles.svelte'
 import { GivenZipStore } from './givenZip.svelte'
 import { Flag, Loaded } from './loaded.svelte'
@@ -16,6 +18,7 @@ import type { Notify } from './notify'
 import { playScreen, type PlayScreen } from './playScreen'
 import { shownRun } from './playView'
 import { PlayWindow } from './playWindow.svelte'
+import { PlayersStore } from './players.svelte'
 import { PrepareStore } from './prepare.svelte'
 import { RecommendStore } from './recommend.svelte'
 import { ReportStore } from './report.svelte'
@@ -28,11 +31,14 @@ import { SettingsStore } from './settings.svelte'
 import { SetupStore } from './setup.svelte'
 import { UiScale } from './uiscale.svelte'
 import { UpdateStore } from './update.svelte'
+import { messageOf } from '../util'
 
 export interface Stores {
   run: RunStore
   settings: SettingsStore
   setup: SetupStore
+  /** The first steps, on PLAY. */
+  firstSteps: FirstSteps
   gamefiles: GameFilesStore
   runtimes: RuntimesStore
   /** The Mods page: the catalogue and the mods folder. */
@@ -59,6 +65,8 @@ export interface Stores {
   ditto: Loaded<boolean>
   /** The connected displays; null until they were looked for. */
   displays: Loaded<GameDisplay[]>
+  /** How many people are in game now. */
+  players: PlayersStore
   /** Seconds played in the games started from here; null until read, or when they cannot be. */
   playtime: Loaded<number | null>
   /** A game, a shader preparation or a profile run is on. */
@@ -85,6 +93,8 @@ export interface Stores {
   window: WindowControls
   /** The launcher's version, as the backend gave it at start. */
   version: string
+  /** The shell hands over its navigation, for the notices the stores raise. */
+  goThrough: (navigate: Navigate) => void
   /** The PLAY screen: what the run, the setup, the pipelines and the update say together. */
   readonly screen: PlayScreen
   /** Stops the clocks, the notices' time outs and the motion budget's listeners. */
@@ -107,6 +117,7 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
   const hardware = new Loaded(() => commands.hardwareInfo())
   const stats = new Loaded(() => commands.launcherStats())
   const profileActive = new Flag()
+  let navigate: Navigate = () => {}
 
   const settings: SettingsStore = new SettingsStore({ commands }, boot)
   const config = () => settings.config
@@ -127,6 +138,20 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
     settings,
     runActive: () => run.active || profileActive.current,
   })
+  /** The player picks the game's folder. A folder without the game's exe is refused, and the one there was stays. */
+  async function chooseGame(): Promise<boolean> {
+    const title = t('firstrun.folder.title')
+    try {
+      const picked = await dialogs.pickFolder(config().paths.gameDir || undefined, title)
+      if (!picked) return false
+      const refused = await settings.setPath('gameDir', picked)
+      if (refused !== null) notify({ tone: 'error', title, body: tBackend(refused), key: 'run.game_folder' })
+      return refused === null
+    } catch (error) {
+      notify({ tone: 'error', title, body: messageOf(error), key: 'run.game_folder' })
+      return false
+    }
+  }
   const playWindow = new PlayWindow(backend.window)
   const run: RunStore = new RunStore({
     commands,
@@ -141,6 +166,10 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
     beforeStart: () => settings.flush(),
     startCheck: () => commands.startCheck(config(), prepare.state),
     withdraw: (key) => notices.withdraw(key),
+    openSetup: () => navigate('setup'),
+    turnGenerationOff: () => settings.setValue('frame_generation', 'off'),
+    openGeneration: () => navigate('settings', 'image'),
+    chooseGame,
     usesPackage: (id) => runtimeNeeded(id, hardware.current),
     onPlaying: () => playWindow.playing(),
     onEnded: () => {
@@ -148,6 +177,7 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
       void prepare.refresh()
       void stats.refresh()
       void setup.refresh()
+      void saves.readCurrent()
       // The game's own menu can change settings.ini while it runs.
       void settings.loadValues()
       // The packages that could not install themselves while the run was on.
@@ -190,21 +220,29 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
     () => motion.seen,
   )
 
+  const saves: SavesStore = new SavesStore({
+    commands,
+    dataDir: () => settings.config.paths.dataDir,
+    gameDir: () => settings.config.paths.gameDir,
+    // Changed only once it is written.
+    setDataDir: async (folder) => (await settings.setPath('dataDir', folder)) ?? settings.error,
+    processActive,
+  })
+  const firstSteps = new FirstSteps({
+    due: () => settings.config.firstSteps === true,
+    needsSetup: () => setup.needsSetup,
+    markDone: () => settings.markFirstSteps(),
+  })
+
   return {
     run,
     settings,
     setup,
+    firstSteps,
     gamefiles: new GameFilesStore({ commands, events, config }),
     runtimes,
     mods,
-    saves: new SavesStore({
-      commands,
-      dataDir: () => settings.config.paths.dataDir,
-      gameDir: () => settings.config.paths.gameDir,
-      // Changed only once it is written.
-      setDataDir: async (folder) => (await settings.setPath('dataDir', folder)) ?? settings.error,
-      processActive,
-    }),
+    saves,
     selfInstall: new SelfInstallStore(
       {
         commands,
@@ -236,6 +274,10 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
     fgTools: new FgToolsStore({ commands, config }),
     ditto: new Loaded(() => commands.dittoFound(config())),
     displays: new Loaded(() => commands.gameDisplays()),
+    players: new PlayersStore({
+      commands,
+      wanted: () => boot.liveCount === true && settings.config.countPlays !== false,
+    }),
     playtime: new Loaded(() => commands.playtimeSeconds()),
     processActive,
     recommend,
@@ -252,9 +294,10 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
     profileActive,
     window: backend.window,
     version: boot.appVersion,
+    goThrough: (shell) => (navigate = shell),
     get screen() {
       return playScreen({
-        setupDone: !setup.needsSetup,
+        setupDone: !firstSteps.open,
         run: shownRun(run.state, prepare.state),
         prepare: prepare.state,
         update: update.state.kind,

@@ -12,6 +12,7 @@ const SOURCE: SaveSource = {
   slots: 3,
   newest: 1000,
   copied: 0,
+  bytes: 0,
   title: null,
   auto: false,
   current: false,
@@ -93,6 +94,38 @@ describe('SavesStore.find', () => {
     fail = false
     await store.find()
     expect(store.error).toBeNull()
+  })
+})
+
+describe('SavesStore.look: what PLAY says of the saves', () => {
+  function looking(slots: number | null) {
+    const save = { slots: slots ?? 0, newest: 1000, title: null, auto: false }
+    const currentSave = vi.fn(() => (slots === null ? Promise.reject(new Error('denied')) : Promise.resolve(save)))
+    const findSaves = vi.fn(() => Promise.resolve([SOURCE]))
+    const commands = { findSaves, importSaves: () => Promise.resolve(answer('imported')), currentSave }
+    return { store: new SavesStore({ commands, dataDir: () => 'C:/data' }), currentSave, findSaves }
+  }
+
+  test('with saves of its own the disks are left alone', async () => {
+    const { store, findSaves } = looking(2)
+    await store.look()
+    expect(store.current?.slots).toBe(2)
+    expect(findSaves).not.toHaveBeenCalled()
+  })
+
+  test('without any, the others are looked for, once', async () => {
+    const { store, findSaves } = looking(0)
+    await store.look()
+    await store.look()
+    expect(store.sources).toEqual([SOURCE])
+    expect(findSaves).toHaveBeenCalledTimes(1)
+  })
+
+  test('a save that cannot be read is not said to be missing', async () => {
+    const { store, findSaves } = looking(null)
+    await store.look()
+    expect(store.current).toBeNull()
+    expect(findSaves).not.toHaveBeenCalled()
   })
 })
 

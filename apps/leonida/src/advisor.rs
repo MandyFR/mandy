@@ -7,6 +7,11 @@
 //!
 //! Set `LEONIDA_NO_ADVISOR=1` to silence.
 
+/// F1's row that turns the advice on in play has it said then ([`check`] with the shader heap of the start).
+pub fn again_from_the_menu() {
+    leonida_hle::settings::advice_by(|| check(leonida_hle::settings::shader_heap()));
+}
+
 #[cfg(windows)]
 pub fn check(heap: Option<Option<u32>>) {
     if std::env::var("LEONIDA_NO_ADVISOR").is_ok_and(|v| v.trim() == "1") {

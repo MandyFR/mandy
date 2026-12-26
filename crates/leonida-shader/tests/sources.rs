@@ -51,12 +51,15 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
 
 const SCOPED: &[&str] = &[
     "emit/alike.rs",
+    "emit/bitcode/opt/pixel_places.rs",
     "emit/bitcode/pairs.rs",
     "emit/counted.rs",
     "emit/intersect.rs",
     "emit/lower/perm.rs",
+    "emit/lower/raw_reflections.rs",
     "emit/own_bits.rs",
     "emit/postfx.rs",
+    "emit/raw_reflections.rs",
     "emit/rayquery.rs",
     "emit/sites/derive.rs",
 ];

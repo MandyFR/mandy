@@ -1105,18 +1105,15 @@ impl HostPipeline {
         };
         // Only names the cached blobs from here on.
         root_blob.extend(places);
-        let code = |i: usize| {
-            stages.get(i).and_then(|&(s, _, form)| translation(s, form)).map_or(
-                D3D12_SHADER_BYTECODE::default(),
-                |t| D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: t.host.dxil.as_ptr().cast(),
-                    BytecodeLength: t.host.dxil.len(),
-                },
-            )
+        // Each stage's code, held until the pipeline is made (`super::code`).
+        let codes: Vec<Arc<Vec<u8>>> = stages.iter().map(|&(s, _, form)| s.code(form)).collect::<Option<_>>()?;
+        // As bytes for the pipeline's name on disk, borrowed (a stage's DXIL
+        // runs to hundreds of kilobytes); none for an absent stage.
+        let dxil = |i: usize| codes.get(i).map_or(&[][..], |code| &code[..]);
+        let code = |i: usize| match dxil(i) {
+            [] => D3D12_SHADER_BYTECODE::default(),
+            code => D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
         };
-        // The same code as bytes for the pipeline's name on disk, borrowed
-        // (a stage's DXIL runs to hundreds of kilobytes).
-        let dxil = |i: usize| code_slice(stages.get(i).and_then(|&(s, _, form)| translation(s, form)));
         if compute.is_some() {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
@@ -1240,9 +1237,7 @@ impl HostPipeline {
         // fall back on what `draw` does for rectangles.
         let mut rect_gs = None;
         if g.topology.0 == RECTANGLES {
-            let ps = stages.get(1).and_then(|&(s, _, form)| translation(s, form));
-            let vs = &translation(stages[0].0, stages[0].2)?.host.dxil;
-            match leonida_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
+            match leonida_shader::emit::rect_list_gs(dxil(0), codes.get(1).map(|ps| &ps[..])) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
             }
@@ -1639,13 +1634,6 @@ fn mesh_pipeline(
     }
 }
 
-/// The bytes of a stage's shader code, borrowed from its translation (none
-/// for an absent stage): what [`HostPipeline::new`]'s `code` points the
-/// description at.
-fn code_slice(t: Option<&Translated>) -> &[u8] {
-    t.map_or(&[], |t| &t.host.dxil[..])
-}
-
 /// Whether a pipeline's root signature is laid out for AMD's hardware, on an AMD card by
 /// default (`LEONIDA_AMD_ROOT` `0` or `1` says otherwise on any card): every stage's user
 /// data, root constants that change per draw, before any root view, and root access denied to
@@ -1920,7 +1908,6 @@ mod cache_tests {
                 super::super::library::name(kind, &root, &copies_gs, state),
             );
         }
-        assert!(code_slice(None).is_empty());
     }
 
     /// A serialized root signature with `constants` root constants.

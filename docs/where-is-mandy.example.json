@@ -10,5 +10,8 @@
   "books": [
     "https://files.example.org/mandy/"
   ],
+  "files": [
+    "https://quiet.example.net/notes/tide.dat"
+  ],
   "gone": []
 }

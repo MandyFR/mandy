@@ -143,6 +143,13 @@ export function mmss(secs: number): string {
 
 type Failed = Extract<RunState, { kind: 'failed' }>
 
+/** What to try after the card was lost, by its maker. */
+const LOST_CARD: Partial<Record<number, MessageId>> = {
+  0x10de: 'play.notice.lost_nvidia',
+  0x1002: 'play.notice.lost_amd',
+  0x8086: 'play.notice.lost_intel',
+}
+
 /**
  * The whole minutes a crashed run was played, to say "after N min of play"; null when that is not known or not worth
  * saying: less than a minute, no time given, or a run that never reached playing (its `playedSecs` then counts the
@@ -157,9 +164,10 @@ export function crashMinutes(run: Failed, reachedPlaying: boolean): number | nul
  * The body of the crash notice: the reason in the language (by its id), then the minutes played, then the mods to try without. What the game itself
  * gave up with comes before any reason. The reason "other" is what the backend said in its own words (an assertion's advice, a refused start), so that text wins over the id's
  * general one; it is in the language when the backend's table has it (`tBackend`). A refused start the backend gave no
- * words for says so: the game never ran, so no crash sentence fits it.
+ * words for says so: the game never ran, so no crash sentence fits it. A card that was lost has the advice of its maker
+ * (`vendor`, its PCI number): what helps one is wrong for another.
  */
-export function crashBody(run: Failed, reachedPlaying: boolean): string {
+export function crashBody(run: Failed, reachedPlaying: boolean, vendor?: number | null): string {
   const said = run.message.trim() !== ''
   if (run.refused && !said) return t('play.notice.start_refused_unknown')
   if (run.refused && run.message.startsWith('[installing] ')) return t('play.notice.installing')
@@ -177,6 +185,8 @@ export function crashBody(run: Failed, reachedPlaying: boolean): string {
   const parts = [reason]
   if (run.removed) parts.push(t('play.notice.removed_why', { why: run.removed }))
   if (minutes !== null) parts.push(tn('play.notice.after_minutes', minutes))
+  const advice = run.reason === 'device_lost' && !run.said ? LOST_CARD[vendor ?? 0] : undefined
+  if (advice) parts.push(t(advice))
   if (run.mods?.length) parts.push(t('play.notice.mods_loaded', { mods: run.mods.join(', ') }))
   return parts.join(' ')
 }

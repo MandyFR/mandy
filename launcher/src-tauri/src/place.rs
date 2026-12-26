@@ -11,6 +11,9 @@ const OF_GITHUB: &[&str] = &["githubusercontent.com", "github.io", "jsdelivr.net
 pub struct Place {
     /// The folder the book and the team's message are read from.
     pub folder: &'static str,
+    /// The name each has there, when it is not the one every place had until 2.2.1: that one is found by a search.
+    pub book: Option<&'static str>,
+    pub message: Option<&'static str>,
     /// Who speaks there, when it is somebody who speaks at another place too. The first place of a voice is the one that
     /// writes to the others.
     pub voice: Option<&'static str>,
@@ -79,6 +82,8 @@ pub fn is_gone(address: &str, gone: &[String]) -> bool {
 #[derive(Debug, PartialEq)]
 pub struct Listed {
     pub folder: String,
+    pub book: Option<String>,
+    pub message: Option<String>,
     pub voice: Option<String>,
     pub releases: Option<String>,
 }
@@ -93,9 +98,9 @@ pub struct List {
 
 #[allow(dead_code)] // `build.rs` calls these, the launcher's tests check them.
 impl List {
-    /// Reads the list: one place a line, a folder over https that ends with `/`, then, if need be, `voice=<name>` and
-    /// `releases=<repository>`; or `link` and a page of Mandy; or, once, `relay` and its address. An empty line and what
-    /// follows a `#` are nothing. An error names the line and not what is in it: a build's output is read by others.
+    /// Reads the list: one place a line, a folder over https that ends with `/`, then, if need be, `voice=<name>`,
+    /// `releases=<repository>`, and `book=<file>` and `message=<file>`, the names the two files have there; or `link` and a
+    /// page of Mandy; or, once, `relay` and its address. An empty line and what follows a `#` are nothing. An error names the line and not what is in it: a build's output is read by others.
     pub fn read(text: &str) -> Result<Self, String> {
         let mut list = Self::default();
         for (at, line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
@@ -120,7 +125,7 @@ impl List {
             if !folder(first) {
                 return wrong("it does not start with the address of a folder: https://, a host name, and a / at the end");
             }
-            let mut place = Listed { folder: first.to_owned(), voice: None, releases: None };
+            let mut place = Listed { folder: first.to_owned(), book: None, message: None, voice: None, releases: None };
             for word in words {
                 match word.split_once('=') {
                     Some(("voice", name)) if place.voice.is_none() => {
@@ -137,13 +142,31 @@ impl List {
                         }
                         place.releases = Some(repository.to_owned());
                     }
-                    _ => return wrong("after the folder there is only voice=, then releases=, once each"),
+                    Some((which @ ("book" | "message"), name)) => {
+                        let file = if which == "book" { &mut place.book } else { &mut place.message };
+                        if file.is_some() || !plain_name(name) || name.starts_with('.') {
+                            return wrong("book= and message= are the name of a file, once each");
+                        }
+                        if name.to_ascii_lowercase().contains("mandy") {
+                            return wrong("the name of a file has the word that is searched for");
+                        }
+                        *file = Some(name.to_owned());
+                    }
+                    _ => return wrong("after the folder there is only voice=, releases=, book= and message=, once each"),
                 }
+            }
+            if place.book.is_some() && place.book == place.message {
+                return wrong("the book and the message have the same name");
             }
             for other in &list.places {
                 let one_voice = place.voice.is_some() && place.voice == other.voice;
                 if site(&place.folder) == site(&other.folder) && !one_voice {
                     return wrong("it is on the same site as another line: they are one voice, give both the same voice=");
+                }
+                // (What one place writes to another has the same names there.)
+                let has = |of: &Listed, name: &String| [&of.book, &of.message].into_iter().flatten().any(|other| other == name);
+                if !one_voice && [&place.book, &place.message].into_iter().flatten().any(|name| has(other, name)) {
+                    return wrong("a file has the same name as at another place: one that is found gives the other away");
                 }
                 if let (Some(here), Some(there)) = (&place.releases, &other.releases)
                     && on_github(here) == on_github(there)
@@ -168,7 +191,10 @@ impl List {
     /// The list as `address_book.rs` includes it.
     pub fn code(&self) -> String {
         let places = self.places.iter().map(|place| {
-            format!("crate::place::Place {{ folder: {:?}, voice: {:?}, releases: {:?} }}", place.folder, place.voice, place.releases)
+            format!(
+                "crate::place::Place {{ folder: {:?}, book: {:?}, message: {:?}, voice: {:?}, releases: {:?} }}",
+                place.folder, place.book, place.message, place.voice, place.releases
+            )
         });
         let places = places.collect::<Vec<_>>().join(", ");
         format!("crate::place::Program {{ places: &[{places}], links: &{:?}, relay: {:?} }}", self.links, self.relay)

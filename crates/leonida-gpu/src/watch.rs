@@ -1566,8 +1566,8 @@ pub fn kernel_wrote(at: usize, len: usize) {
 struct Spans {
     /// To tell them apart.
     next: u64,
-    /// Reads under way: number, start and end.
-    reads: Vec<(u64, usize, usize)>,
+    /// Reads under way: number, start, end, and the thread that reads.
+    reads: Vec<(u64, usize, usize, u32)>,
     /// Changes: number, start, end, and whether under way (else waiting for
     /// the reads over its bytes to end; no read begins over them meanwhile,
     /// so that one read after another cannot keep a change waiting).
@@ -1626,7 +1626,7 @@ fn meet(a: usize, b: usize, c: usize, d: usize) -> bool {
 impl Spans {
     fn read(&mut self, at: usize, end: usize) -> Span {
         self.next += 1;
-        self.reads.push((self.next, at, end));
+        self.reads.push((self.next, at, end, this_thread()));
         Span(self.next, false)
     }
 }
@@ -1774,6 +1774,39 @@ impl Spans {
     fn is_changing(&self, at: usize) -> bool {
         self.changes.iter().any(|c| c.1 <= at && at < c.2)
     }
+
+    /// What the thread of number `thread` does whose access of `at` faulted ([`gap_is_over`]). A change under way waits
+    /// for no read, so it ends. One that still waits for the reads over its bytes would never end for a thread that is
+    /// one of those reads: each would wait for the other. It has taken nothing away yet, so such a thread runs its
+    /// access again where the byte is `there` (asked of Windows then only: that can take long).
+    fn in_the_gap(&self, at: usize, thread: u32, there: impl FnOnce() -> bool) -> Gap {
+        if !self.is_changing(at) {
+            Gap::Over
+        } else if self.changes.iter().any(|c| c.3 && c.1 <= at && at < c.2) || self.reads.iter().all(|r| r.3 != thread) {
+            Gap::Wait
+        } else if there() {
+            Gap::Over
+        } else {
+            Gap::NotOne
+        }
+    }
+}
+
+/// [`Spans::in_the_gap`]'s answer.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Gap {
+    /// Wait until a read or a change has ended, and ask again.
+    Wait,
+    /// The access is run again.
+    Over,
+    /// No gap: the byte is not there, and it is this thread's own read that keeps the change from being made. The
+    /// fault is another handler's.
+    NotOne,
+}
+
+fn this_thread() -> u32 {
+    // SAFETY: a plain query.
+    unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }
 }
 
 /// An access (`write`, or a read) of `at` faulted: whether that was in the gap of a change of mapping, so that the
@@ -1785,8 +1818,13 @@ fn gap_is_over(at: usize, write: bool) -> bool {
     }
     let mut s = spans();
     if s.is_changing(at) {
-        while s.is_changing(at) {
-            s = spans_wait(s, crate::stall::Doing::Handler, at);
+        let thread = this_thread();
+        loop {
+            match s.in_the_gap(at, thread, || accessible(at, write)) {
+                Gap::Wait => s = spans_wait(s, crate::stall::Doing::Handler, at),
+                Gap::Over => break,
+                Gap::NotOne => return false,
+            }
         }
         drop(s);
         VIEW_CALLS[6].fetch_add(1, Relaxed);
@@ -2404,6 +2442,59 @@ mod tests {
         assert_eq!(writes(from, to), None);
         assert_eq!(writes_into(from, to, None, &mut list), None);
         assert!(list.is_empty());
+    }
+
+    /// A thread that faults inside its own read of title memory does not wait for a change of mapping that waits for
+    /// that read: before, neither ever ended. Every other thread waits for the change, as ever.
+    #[cfg(windows)]
+    #[test]
+    fn a_fault_in_ones_own_read_waits_for_no_change_that_waits_for_the_read() {
+        use std::time::Duration;
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree};
+        // Addresses of this test's own, with nothing there.
+        // SAFETY: reserved, never touched.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+        assert_ne!(base, 0);
+        let (said, heard) = std::sync::mpsc::channel();
+        let (go, gone) = std::sync::mpsc::channel::<()>();
+        let reader = std::thread::spawn(move || {
+            let read = title_memory_reading(base, 1 << 16);
+            let changer = std::thread::spawn(move || drop(title_memory_remapping(base, 1 << 16)));
+            while !spans().changes.iter().any(|c| c.1 == base && !c.3) {
+                std::thread::yield_now();
+            }
+            // Another thread's fault there waits.
+            let other = std::thread::spawn(move || gap_is_over(base + 64, false));
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!other.is_finished(), "the change is not made yet");
+            // This one's does not.
+            let _ = said.send(gap_is_over(base + 64, false));
+            let _ = gone.recv();
+            drop(read);
+            changer.join().unwrap();
+            assert!(other.join().unwrap(), "the change is over: the access is run again");
+        });
+        // (Without the rule the reader stands here for ever, and the test with a word.)
+        assert_eq!(heard.recv_timeout(Duration::from_secs(20)), Ok(false), "it waited for itself");
+        go.send(()).unwrap();
+        reader.join().unwrap();
+        // SAFETY: the addresses reserved above.
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// The rule by itself: with the byte there, with a change under way, and with none.
+    #[test]
+    fn who_waits_in_a_gap() {
+        let mut s = Spans { next: 0, reads: vec![(1, 100, 200, 7)], changes: vec![(2, 100, 200, false)], waiting: 0 };
+        let nothing = || false;
+        assert_eq!(s.in_the_gap(150, 7, nothing), Gap::NotOne);
+        assert_eq!(s.in_the_gap(150, 8, nothing), Gap::Wait);
+        assert_eq!(s.in_the_gap(150, 7, || true), Gap::Over);
+        assert_eq!(s.in_the_gap(150, 8, || unreachable!()), Gap::Wait, "Windows is not asked for it");
+        assert_eq!(s.in_the_gap(250, 7, nothing), Gap::Over, "no change there");
+        s.changes[0].3 = true;
+        assert_eq!(s.in_the_gap(150, 7, || true), Gap::Wait, "one under way ends by itself");
+        assert_eq!(s.in_the_gap(150, 8, nothing), Gap::Wait);
     }
 
     #[test]

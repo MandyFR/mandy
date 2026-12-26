@@ -397,6 +397,14 @@ struct State {
 unsafe impl Send for State {}
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+/// The bytes of the pieces alive (below zero in the tests, which make some by hand).
+static ALIVE: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+/// For the line of the card's memory (`crate::cardsave::account`): the bytes of the pieces
+/// alive, of the chunks they lie on.
+pub(crate) fn alive() -> u64 {
+    ALIVE.load(Relaxed).max(0) as u64
+}
 /// Lock-free mirrors of `State::copies` non-empty and the earliest
 /// `State::resting` submission number so [`take`] skips `STATE` when idle.
 static HAS_COPIES: AtomicBool = AtomicBool::new(false);
@@ -626,6 +634,7 @@ impl State {
     /// (`crate::descriptor::stage::left`).
     fn release(&mut self, address: u64) {
         let Some(p) = self.pieces.remove(&address) else { return };
+        ALIVE.fetch_sub(p.len as i64, Relaxed);
         crate::descriptor::stage::left(address, address + p.len.max(1));
         for part in p.system / REACH..=(p.system + p.used.max(1) - 1) / REACH {
             if let Some(there) = self.by_system.get_mut(&part) {
@@ -836,6 +845,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
         let address = slot_address(slot) + offset;
         s.next_id += 1;
         let id = s.next_id;
+        ALIVE.fetch_add(plen as i64, Relaxed);
         s.pieces.insert(
             address,
             Piece {

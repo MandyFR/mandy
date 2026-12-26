@@ -127,10 +127,10 @@ pub struct Config {
     /// so that the saves left there are found again.
     #[serde(rename = "dataDirsUsed", skip_serializing_if = "Vec::is_empty")]
     pub data_dirs_used: Vec<PathBuf>,
-    /// The start's notice "Saves found on this PC: import them?" was closed or used: it is not shown again. A config
-    /// saved before the notice existed reads false.
-    #[serde(rename = "savesOffered")]
-    pub saves_offered: bool,
+    /// The window's first steps (the game's folder, Mandy's files, the player's saves) are still to be shown: until their
+    /// Continue, and in a first config alone. One saved by an older launcher reads false: its player has been here before.
+    #[serde(rename = "firstSteps", skip_serializing_if = "std::ops::Not::not")]
+    pub first_steps: bool,
     /// HDR was on in the launcher and off in F1 when the two became one setting ([`move_hdr`]): the window says that it is
     /// off now, until that notice is closed.
     #[serde(rename = "hdrLeftOff", skip_serializing_if = "std::ops::Not::not")]
@@ -153,6 +153,10 @@ pub struct Config {
     /// Count this player's games by version (live_count.rs). On unless turned off, also in a config saved before.
     #[serde(rename = "countPlays")]
     pub count_plays: bool,
+    /// The notice that says so, with a button to say no, was closed or used: it is not shown again. A config saved before
+    /// the notice existed reads false, so that it is said once.
+    #[serde(rename = "countSaid")]
+    pub count_said: bool,
 }
 
 impl Default for Config {
@@ -165,13 +169,14 @@ impl Default for Config {
             shortcuts_asked: false,
             install_dir: PathBuf::new(),
             data_dirs_used: Vec::new(),
-            saves_offered: false,
+            first_steps: false,
             hdr_left_off: false,
             ps5_pro_replaced: None,
             own_settings: None,
             news_seen: String::new(),
             messages_seen: Vec::new(),
             count_plays: true,
+            count_said: false,
         }
     }
 }
@@ -218,6 +223,7 @@ impl Config {
                 ..LaunchOptions::default()
             },
             news_seen: crate::updater::CURRENT_VERSION.into(),
+            first_steps: true,
             ..Self::default()
         }
     }
@@ -425,7 +431,7 @@ impl Config {
 }
 
 pub fn absolute(path: &Path) -> Result<PathBuf> {
-    ensure!(path.is_absolute(), "Choose an absolute path");
+    ensure!(path.is_absolute(), refused("relative"));
     // Keep the user-facing Windows path syntax for arguments and environment variables.
     Ok(path.to_owned())
 }
@@ -439,9 +445,9 @@ pub fn writable_dir(path: &Path) -> Result<PathBuf> {
     let parent = path
         .ancestors()
         .find(|dir| dir.exists())
-        .context("This drive does not exist")?;
+        .with_context(|| refused("drive"))?;
     let resolved = parent.canonicalize()?;
-    ensure!(resolved.is_dir(), "{} is a file", parent.display());
+    ensure!(resolved.is_dir(), refused("file"));
     ensure!(
         !is_in_source_tree(&resolved),
         "Choose a folder outside the LEONIDA source tree"
@@ -501,6 +507,22 @@ const NOT_SET: &[(&str, &str)] = &[
     ("cacheDir", "The shader cache folder is not set. Choose it in Settings → Game & Paths."),
 ];
 
+/// Why a path was not taken, by its name or by what is wrong with it. Translated like [`NOT_SET`].
+const REFUSED: &[(&str, &str)] = &[
+    ("gameDir", "The game is not in this folder: it has no {exe}."),
+    ("leonidaExe", "This is not Mandy's core: choose leonida.exe."),
+    ("shaderReplace", "This folder does not exist."),
+    ("mfgUnlocker", "Choose a .dll file."),
+    ("relative", "Write the whole path, with its drive."),
+    ("drive", "This drive does not exist."),
+    ("file", "This is a file, not a folder."),
+];
+
+fn refused(why: &str) -> String {
+    let text = REFUSED.iter().find(|(name, _)| *name == why).map_or(why, |(_, text)| text);
+    text.replace("{exe}", GAME_EXE)
+}
+
 /// Refuses an empty path the launcher needs, by name (`NOT_SET`).
 pub fn ensure_set(key: &str, path: &Path) -> Result<()> {
     if path.as_os_str().is_empty()
@@ -515,10 +537,7 @@ pub fn validate_path(key: &str, path: &Path) -> Result<()> {
     ensure_set(key, path)?;
     match key {
         "gameDir" => {
-            ensure!(
-                absolute(path)?.join(GAME_EXE).is_file(),
-                "Select the folder containing {GAME_EXE}"
-            );
+            ensure!(absolute(path)?.join(GAME_EXE).is_file(), refused(key));
         }
         "leonidaExe" => {
             ensure!(
@@ -526,7 +545,7 @@ pub fn validate_path(key: &str, path: &Path) -> Result<()> {
                     && path
                         .extension()
                         .is_some_and(|ext| ext.eq_ignore_ascii_case("exe")),
-                "Select the game's runtime (leonida.exe)"
+                refused(key)
             );
         }
         "dataDir" => {
@@ -538,7 +557,7 @@ pub fn validate_path(key: &str, path: &Path) -> Result<()> {
         "shaderReplace" => {
             ensure!(
                 path.as_os_str().is_empty() || absolute(path)?.is_dir(),
-                "Select a shader replacement folder"
+                refused(key)
             );
         }
         "mfgUnlocker" => {
@@ -549,7 +568,7 @@ pub fn validate_path(key: &str, path: &Path) -> Result<()> {
                         && path
                             .extension()
                             .is_some_and(|given| given.eq_ignore_ascii_case(ext))),
-                "Select an existing .{ext} file"
+                refused(key)
             );
         }
         _ => anyhow::bail!("Unknown path field"),
@@ -808,14 +827,16 @@ mod tests {
         let older = Config::load(dir.path()).unwrap();
         assert_eq!(older.news_seen, "");
         assert!(older.count_plays && older.messages_seen.is_empty() && older.own_settings.is_none());
+        assert!(!older.count_said, "told once that they are counted");
         let files: Vec<crate::diagnostics::ManifestFile> = Vec::new();
         let search = GameSearch { files: &files, env_dir: None, skip_check: false, nearby: Vec::new(), roots: Vec::new(), until: None };
         let first = Config::initial_with(dir.path(), &search, None);
         assert_eq!(first.news_seen, crate::updater::CURRENT_VERSION);
-        assert!(first.count_plays);
+        assert!(first.count_plays && !first.count_said);
         // Kept as they are.
         let mut changed = older;
         changed.count_plays = false;
+        changed.count_said = true;
         changed.news_seen = "2.2.0".into();
         changed.messages_seen = vec!["a".into(), "b".into()];
         changed.own_settings = Some(settings::Values::from([("upscaler".to_owned(), "fsr".to_owned())]));
@@ -1084,7 +1105,7 @@ mod tests {
         }
         // A relative one keeps its own words, and an optional one may stay empty.
         for key in ["gameDir", "leonidaExe", "dataDir", "cacheDir"] {
-            assert_eq!(said(key, "game"), "Choose an absolute path", "{key}");
+            assert_eq!(said(key, "game"), "Write the whole path, with its drive.", "{key}");
         }
         validate_path("shaderReplace", Path::new("")).unwrap();
         validate_path("mfgUnlocker", Path::new("")).unwrap();
@@ -1228,18 +1249,23 @@ mod tests {
         assert_eq!(read, config);
     }
 
+    /// The first steps are for a first config alone, until their Continue: a player who updates does not see them, whatever
+    /// the older launcher asked or not.
     #[test]
-    fn saves_offered_is_false_by_default_and_in_an_older_config_and_is_kept() {
+    fn the_first_steps_are_shown_once_and_to_a_new_player_only() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config::initial(dir.path());
-        assert!(!config.saves_offered);
-        let older: Config = serde_json::from_str(r#"{"shortcutsAsked": true}"#).unwrap();
-        assert!(!older.saves_offered);
-        config.saves_offered = true;
+        assert!(config.first_steps);
+        for older in [r#"{"launch": {"console": "series-x"}}"#, r#"{"shortcutsAsked": true, "savesOffered": true}"#] {
+            assert!(!serde_json::from_str::<Config>(older).unwrap().first_steps, "{older}");
+        }
+        // Kept while they are not gone through: the install box starts Mandy again before them.
         config.save(dir.path()).unwrap();
-        let text = fs::read_to_string(dir.path().join("launcher-config.json")).unwrap();
-        assert!(text.contains("\"savesOffered\": true"), "{text}");
-        assert!(Config::load(dir.path()).unwrap().saves_offered);
+        assert!(Config::load(dir.path()).unwrap().first_steps);
+        config.first_steps = false;
+        config.save(dir.path()).unwrap();
+        assert!(!fs::read_to_string(dir.path().join("launcher-config.json")).unwrap().contains("firstSteps"));
+        assert!(!Config::load(dir.path()).unwrap().first_steps);
     }
 
     /// The install folder: empty in a new config and in one saved before the field existed; a saved one is kept.

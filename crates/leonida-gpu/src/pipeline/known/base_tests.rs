@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 
 use super::super::make::{Pending, key_of, key_of_described, quad_key};
-use super::super::{Shader, shader, tags};
+use super::super::{Form, Shader, shader, tags};
 use super::*;
 
 /// Runs `body` as the test `test` of this module, in a process of its own (this test binary again, that test alone):
@@ -581,7 +581,8 @@ fn title_form() {
     let taken = crate::host::host().map(|_| {
         let translated = compute.translated().expect("translates");
         assert!(translated.replaced, "the replacement is in use");
-        [("ours", &ours), ("title", &title)].iter().find(|(_, b)| b.len() == translated.host.dxil.len()).expect("one of the two").0
+        let code = compute.code(Form::Plain).expect("its code");
+        [("ours", &ours), ("title", &title)].iter().find(|(_, b)| b.len() == code.len()).expect("one of the two").0
     });
     println!("title form: {} {}", blake3::Hash::from(crate::shader_replace::identity()), taken.unwrap_or("unseen"));
 }
@@ -593,6 +594,52 @@ fn title_form() {
 #[ignore = "needs a D3D12 device"]
 fn a_replacement_the_driver_refuses_gives_the_pipeline_its_translation() {
     alone("a_replacement_the_driver_refuses_gives_the_pipeline_its_translation", refused_replacement);
+}
+
+/// A program's translations, let go and read back through the shader cache of a folder in each form; and what stays: a
+/// replacement's code, and that of a stage we made, which the cache does not have.
+#[test]
+#[ignore = "needs a D3D12 device"]
+fn a_program_s_code_comes_back_from_the_cache_in_each_form() {
+    alone("a_program_s_code_comes_back_from_the_cache_in_each_form", code_let_go);
+}
+
+fn code_let_go() {
+    let bad = no_bitcode(0);
+    let compute = shader("compute", &compute_container(&[0xBF81_0000], 4, 4 << 1, [1, 1, 1])); // s_endpgm
+    let pixel = shader("pixel", &super::super::half_pairs_containers::packing_pixel_container());
+    let temp = tempfile::tempdir().unwrap();
+    let (folder, cache) = (temp.path().join("replace"), temp.path().join("shaders"));
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join(format!("{}.compute.dxil", compute.hash)), &bad).unwrap();
+    // SAFETY: on Windows the standard library sets the variable under its own lock.
+    unsafe { std::env::set_var("LEONIDA_SHADER_REPLACE", &folder) };
+    use_translations(cache.clone());
+    crate::shader_replace::open().expect("the folder reads");
+    let host = crate::host::host().expect("a D3D12 device");
+    eprintln!("GPU: {:?}", host.adapter_name().map(|(name, _)| name));
+
+    let forms = [Form::Plain, Form::QuadMasked, Form::Unpacked, Form::QuadMaskedUnpacked];
+    let before = forms.map(|form| pixel.code(form).expect("translates"));
+    assert!(before[0] != before[1] && before.iter().all(|code| code.len() > 100));
+    assert_eq!(pixel.let_code_go(), (4, before.iter().map(|code| code.len() as u64).sum()));
+    assert_eq!(pixel.let_code_go(), (0, 0));
+    for (form, before) in forms.into_iter().zip(&before) {
+        assert_eq!(pixel.code(form).as_ref(), Some(before), "{form:?}");
+    }
+    // The cache's files gone behind our back: translated again, to the same.
+    for dir in std::fs::read_dir(&cache).unwrap().map(|e| e.unwrap().path()).filter(|d| d.is_dir()) {
+        for file in std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).filter(|d| d.is_dir()) {
+            std::fs::remove_dir_all(file).unwrap();
+        }
+    }
+    assert_eq!(pixel.code(Form::Plain).as_ref(), Some(&before[0]));
+
+    assert!(compute.translated().expect("translates").replaced, "the replacement is in use");
+    // (As long as the file, which was signed as it was read.)
+    assert_eq!((compute.let_code_go(), compute.code(Form::Plain).map(|code| code.len())), ((0, 0), Some(bad.len())));
+    let made = super::super::quad_mask_stage(&pixel).map(|stage| stage.let_code_go());
+    assert!(made.is_none_or(|gone| gone == (0, 0)));
 }
 
 /// A compute container that reads, with a DXIL part that has no bitcode but its first word and `more` of zeros.
@@ -634,7 +681,7 @@ fn refused_replacement() {
     eprintln!("GPU: {:?}", host.adapter_name().map(|(name, _)| name));
 
     let translated = compute.translated().expect("translates");
-    assert!(translated.replaced && translated.host.dxil.len() == bad.len(), "the replacement is in use");
+    assert!(translated.replaced && compute.code(Form::Plain).expect("its code").len() == bad.len(), "the replacement is in use");
     let programs = [compute.clone()];
     let replacements = HostPipeline::name_of(&programs, None, false).expect("named");
     let translations = HostPipeline::name_of(&[compute.own().expect("translates")], None, false).expect("named");
@@ -650,7 +697,7 @@ fn refused_replacement() {
     flush_blobs();
     let mut kept = Vec::new();
     store(&book, &[0], 1, |n, c| kept.extend(c.map(|(_, there)| (n, there))));
-    assert_eq!(kept, [(0, true)], "the translation's blob is there: passed over");
+    assert_eq!(kept, [(0, 1)], "the translation's blob is there: passed over");
 
     let made = HostPipeline::new(&programs, None, false).expect("made as translated");
     let stage = &made.stages[0];

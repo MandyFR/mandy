@@ -165,6 +165,9 @@ pub(crate) struct Shadow {
     held: crate::finals::Held,
     /// Its place in a heap shared with other copies (`crate::ownedslab`).
     slab: Option<crate::ownedslab::Placed>,
+    /// Its first byte in `buffer`: 0, but for one placed there with a lead
+    /// (`crate::ownedslab::Placed::lead`). `gpu`, `offset` and `offset_in` have it in.
+    lead: u64,
     /// Whether it is in the PC's memory for want of room on the card, and
     /// may go there later (`crate::cardmem::placeline`).
     pub(crate) place: crate::cardmem::placeline::Mark,
@@ -541,7 +544,7 @@ fn taken_in_place(taken: bool, readback: bool) -> bool {
 }
 
 /// With `asked` (`LEONIDA_HOSTCOPY_INPLACE`): a host copy's buffer of
-/// `size` bytes (on 64 KiB) in card memory the CPU maps, its mapping
+/// `size` bytes (`crate::ownedslab::width`) in card memory the CPU maps, its mapping
 /// (written, never read: `crate::cardwrite`), and its place in a shared
 /// heap if it has one. Zeroed, but for the bytes a buffer object's copy
 /// says its first upload writes, in a range placed before
@@ -1723,7 +1726,10 @@ impl Drop for Shadow {
         // A host copy in card memory the CPU maps (not the fed heap, which
         // is not counted there): its bytes are no longer alive.
         if self.host_copy_in_place() {
-            HOSTCOPY_LIVE.release(self.len.next_multiple_of(1 << 16));
+            HOSTCOPY_LIVE.release(crate::ownedslab::width(self.len));
+        }
+        if self.owned && self.slab.is_some() {
+            crate::ownedslab::holds(self.len, false);
         }
         let window = self.window;
         if self.mapped {
@@ -1731,18 +1737,18 @@ impl Drop for Shadow {
         }
         if self.uploaded.is_some() {
             UPLOADED_LIVE[0].fetch_sub(1, Ordering::Relaxed);
-            UPLOADED_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
+            UPLOADED_LIVE[1].fetch_sub(crate::ownedslab::width(self.len), Ordering::Relaxed);
         } else if self.fed {
             // Not among the copies of memory the GPU owns.
         } else if self.owned {
             OWNED_LIVE[0].fetch_sub(1, Ordering::Relaxed);
-            OWNED_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
+            OWNED_LIVE[1].fetch_sub(crate::ownedslab::width(self.len), Ordering::Relaxed);
             if window {
                 OWNED_LIVE[2].fetch_sub(1, Ordering::Relaxed);
             }
             if self.taken {
                 TAKEN_LIVE[0].fetch_sub(1, Ordering::Relaxed);
-                TAKEN_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
+                TAKEN_LIVE[1].fetch_sub(crate::ownedslab::width(self.len), Ordering::Relaxed);
             }
         } else if self.card.is_none() && !window && !self.mapped && self.len.next_multiple_of(1 << 16) < CARD_LEAST {
             SMALL[0].fetch_sub(1, Ordering::Relaxed);
@@ -1983,6 +1989,7 @@ pub(crate) fn memory_line() {
         numbered[4],
         numbered[5] >> 20,
     );
+    crate::ownedslab::line();
 }
 
 /// For the memory line: host copies alive and their bytes, of them the
@@ -2042,9 +2049,9 @@ impl Shadow {
         (self.start, self.len)
     }
 
-    /// The offset of a title address in the copy, if it lies in it.
+    /// The offset of a title address in the host buffer, if it lies in the copy.
     pub(crate) fn offset_in(&self, address: u64) -> Option<u64> {
-        address.checked_sub(self.start).filter(|&at| at < self.len)
+        address.checked_sub(self.start).filter(|&at| at < self.len).map(|at| self.lead + at)
     }
 
     /// Bytes from a title address to the buffer's end.
@@ -2053,11 +2060,11 @@ impl Shadow {
     }
 
     /// Bytes from a title address to the end of the host buffer: a copy in
-    /// the card's memory is made on 64 KiB ([`Shadow::owned_copy`],
-    /// [`Shadow::uploaded_copy`]), so a view the host wants on 256 bytes
-    /// has room past the title's last byte.
+    /// the card's memory is longer than its title buffer ([`Shadow::owned_copy`],
+    /// [`Shadow::uploaded_copy`], `crate::ownedslab::width`), so a view the host
+    /// wants on 256 bytes has room past the title's last byte.
     pub(crate) fn room(&self, address: u64) -> u64 {
-        let width = if self.owned { self.len.next_multiple_of(1 << 16) } else { self.len };
+        let width = if self.owned { crate::ownedslab::width(self.len) } else { self.len };
         (self.start + width).saturating_sub(address)
     }
 
@@ -2120,9 +2127,14 @@ impl Shadow {
         self.window
     }
 
-    /// Offset of a title address from the buffer's start.
+    /// Offset of a title address from the host buffer's start.
     pub(crate) fn offset(&self, address: u64) -> u64 {
-        address - self.start
+        self.lead + (address - self.start)
+    }
+
+    /// The copy's first byte in its buffer.
+    pub(crate) fn lead(&self) -> u64 {
+        self.lead
     }
 
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
@@ -2294,6 +2306,7 @@ impl Shadow {
             fed: false,
             lines: None,
             inplace: None,
+            lead: 0,
             uploaded: None,
             pages: Pages::default(),
             readback: None,
@@ -2329,7 +2342,7 @@ impl Shadow {
 
     /// The host copy of `[start, start + len)`, memory the GPU owns
     /// (`crate::regions::owned`): a buffer in the card's memory of the
-    /// copy's size on 64 KiB, made zeroed, that no CPU maps. Shaped as a
+    /// copy's size on 64 KiB (`crate::ownedslab::width`), made zeroed, that no CPU maps. Shaped as a
     /// copy so that everything that binds, views or keeps one works on it
     /// unchanged; what copies does nothing ([`Shadow::refresh`],
     /// [`Shadow::gpu_writes`], [`Shadow::update`]).
@@ -2366,6 +2379,7 @@ impl Shadow {
             }
             buffer
         });
+        let size = crate::ownedslab::width(len);
         let mut slab = None;
         let taken = !window && crate::regions::in_taken(start as usize, len as usize);
         let readback = if taken { crate::copyback::readbacks::of(start as usize, len as usize) } else { None };
@@ -2391,7 +2405,7 @@ impl Shadow {
         let pooled = pooled.or_else(|| crate::copyslab::owned_buffer(size)).or_else(|| {
             let (heap, offset, placed) = crate::ownedslab::place(size)?;
             let buffer = host()?
-                .owned_title_buffer(size, Some((&heap, offset)))
+                .owned_title_buffer(placed.lead() + size, Some((&heap, offset)))
                 .filter(|buffer| crate::poolheap::hold(buffer, &heap))?;
             slab = Some(placed);
             Some(buffer)
@@ -2401,12 +2415,17 @@ impl Shadow {
             None => host()?.owned_title_buffer(size, None)?,
         };
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}, the GPU's"));
+        let lead = slab.as_ref().map_or(0, crate::ownedslab::Placed::lead);
         // SAFETY: a live buffer.
-        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() } + lead;
         let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
+        shadow.lead = lead;
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
         shadow.owned = true;
+        if slab.is_some() {
+            crate::ownedslab::holds(len, true);
+        }
         shadow.slab = slab;
         shadow.inplace = card;
         shadow.taken = taken;
@@ -2629,7 +2648,7 @@ impl Shadow {
     /// for in card memory the CPU maps (a test asks without the switch).
     fn uploaded_copy_asked(object: Arc<crate::bufobj::Object>, reuse: bool, inplace: bool) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
-        let size = len.next_multiple_of(1 << 16);
+        let size = crate::ownedslab::width(len);
         // Timed and counted once a copy (`crate::stallcost`), wherever it
         // is made.
         let (buffer, slab, card) = crate::stallcost::timed(crate::stallcost::Kind::CopyBuffer, || {
@@ -2663,12 +2682,17 @@ impl Shadow {
             }
         })?;
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
+        let lead = slab.as_ref().map_or(0, crate::ownedslab::Placed::lead);
         // SAFETY: a live buffer.
-        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() } + lead;
         let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
+        shadow.lead = lead;
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.uploaded = Some(object);
+        if slab.is_some() {
+            crate::ownedslab::holds(len, true);
+        }
         shadow.slab = slab;
         shadow.inplace = card;
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
@@ -4587,7 +4611,7 @@ fn spans_up(shadow: &Arc<Shadow>, spans: &[(usize, usize)], bytes: u64) {
                         dst.fill(0);
                     }
                     let len = dst.len() as u64;
-                    sends.sends.push(OwnedSend { copy: shadow.clone(), upload: upload.clone(), offset, at: a as u64, len, arena });
+                    sends.sends.push(OwnedSend { copy: shadow.clone(), upload: upload.clone(), offset, at: shadow.lead + a as u64, len, arena });
                     offset += len;
                 }
                 OWNED_WAITING.store(true, Ordering::Release);
@@ -5172,7 +5196,7 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
 
 /// The bytes the first upload of `shadow` sends ([`Upload::First`]): its
 /// length, or for a buffer object's copy whose range was placed before
-/// (`crate::ownedslab::Placed::again`) its whole buffer on 64 KiB, the
+/// (`crate::ownedslab::Placed::again`) its whole buffer (`crate::ownedslab::width`), the
 /// bytes past the object zeroed: views reach them ([`Shadow::room`]), and
 /// a committed or fresh range read zeros there.
 fn first_len(shadow: &Shadow) -> u64 {
@@ -5183,7 +5207,7 @@ fn first_len(shadow: &Shadow) -> u64 {
 /// or none, in the place `slab` or committed: the copy's own fields, so
 /// that the caller has nothing to mix up.
 fn whole_first_len<O, H>(len: u64, uploaded: Option<&O>, slab: Option<&crate::ownedslab::Placed<H>>) -> u64 {
-    if uploaded.is_some() && slab.is_some_and(|p| p.again()) { len.next_multiple_of(1 << 16) } else { len }
+    if uploaded.is_some() && slab.is_some_and(|p| p.again()) { crate::ownedslab::width(len) } else { len }
 }
 
 /// Whether a copy [`lookup`] made, of the buffer object `uploaded`, in the
@@ -5297,7 +5321,7 @@ fn owned_upload_held(mut sends: std::sync::MutexGuard<'static, Sends>, cut: Cut,
             }
         }
     }
-    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, at: 0, len: sent, arena });
+    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, at: shadow.lead, len: sent, arena });
     OWNED_WAITING.store(true, Ordering::Release);
 }
 
@@ -7300,7 +7324,7 @@ mod tests {
         };
         let holds = |copy: &Shadow, from: u64, len: u64| {
             // SAFETY: live objects of the host's device; the list is waited for.
-            unsafe { crate::cardwrite::tests::card_holds(&host.device, &copy.buffer, from, len) }
+            unsafe { crate::cardwrite::tests::card_holds(&host.device, &copy.buffer, copy.lead + from, len) }
         };
         fn place(copy: &Shadow) -> &crate::ownedslab::Placed {
             copy.slab.as_ref().expect("placed")
@@ -7401,7 +7425,7 @@ mod tests {
         let object = || crate::bufobj::Object::new(start as usize, len as usize, 0, 0, crate::bufobj::Heap::WcHeap, false, false);
         let holds = |copy: &Shadow, from: u64, len: u64| {
             // SAFETY: live objects of the host's device; the list is waited for.
-            unsafe { crate::cardwrite::tests::card_holds(&host.device, &copy.buffer, from, len) }
+            unsafe { crate::cardwrite::tests::card_holds(&host.device, &copy.buffer, copy.lead + from, len) }
         };
         let refusals = || {
             let words = HOSTCOPY_INPLACE.words();
@@ -8426,7 +8450,7 @@ mod tests {
         assert!(taken.host_copy_in_place());
         let holds = |copy: &Shadow, from: u64, len: u64| {
             // SAFETY: live objects of the host's device; the list is waited for.
-            unsafe { crate::cardwrite::tests::card_holds(&host.device, &copy.buffer, from, len) }
+            unsafe { crate::cardwrite::tests::card_holds(&host.device, &copy.buffer, copy.lead + from, len) }
         };
         // With the bus writer (as its switch and the card decide, never in diagnostics
         // builds) the uploads below are its jobs: its thread writes them and

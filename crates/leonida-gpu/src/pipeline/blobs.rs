@@ -58,6 +58,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use leonida_pipeline::generations;
+use windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_DESC1;
 
 /// The card and driver a blob was made by: blobs of each are kept in a folder
 /// of their own ([`crate::host::Host::pipeline_identity`]).
@@ -70,13 +71,35 @@ pub(crate) struct BlobScope {
     pub(crate) revision: u32,
     /// The driver's version as the system counts it (`CheckInterfaceSupport`).
     pub(crate) driver: u64,
+    /// The Direct3D 12 runtime, where it is not the one Mandy ships ([`crate::d3d12_runtime::other`]): a blob made by
+    /// one is refused by another.
+    pub(crate) runtime: Option<[u16; 4]>,
 }
 
 impl BlobScope {
+    /// The card `desc` describes with the driver `driver`, on the Direct3D 12 runtime this process runs on. `None`
+    /// where the driver's version is not known (0). To be asked with a device made.
+    pub(crate) fn of(desc: &DXGI_ADAPTER_DESC1, driver: i64) -> Option<BlobScope> {
+        if driver == 0 {
+            return None;
+        }
+        let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+        Some(BlobScope {
+            description: String::from_utf16_lossy(&desc.Description[..len]),
+            vendor: desc.VendorId,
+            device: desc.DeviceId,
+            subsystem: desc.SubSysId,
+            revision: desc.Revision,
+            driver: driver as u64,
+            runtime: crate::d3d12_runtime::other(),
+        })
+    }
+
     /// `blobs-<vendor>-<device>-<driver>-<hash>`: the ids and the driver's
     /// version to be read by a person, and a hash of all of it (the
     /// description, subsystem and revision included) to tell apart two cards
-    /// of one model and make.
+    /// of one model and make, and two Direct3D 12 runtimes: with the one
+    /// Mandy ships the name is what it was before the runtime was in it.
     pub(crate) fn folder(&self) -> String {
         let mut h = blake3::Hasher::new();
         h.update(self.description.as_bytes());
@@ -84,6 +107,9 @@ impl BlobScope {
             h.update(&word.to_le_bytes());
         }
         h.update(&self.driver.to_le_bytes());
+        if let Some(runtime) = self.runtime {
+            h.update(&crate::d3d12_runtime::bytes(runtime));
+        }
         let hash = &h.finalize().to_hex()[..12];
         format!("blobs-{:04x}-{:04x}-{:016x}-{hash}", self.vendor, self.device, self.driver)
     }
@@ -508,6 +534,13 @@ pub(super) fn store() -> Option<&'static Store> {
                     tracing::warn!("pipeline blobs: the card or its driver's version is not known: blobs are kept in this run only");
                     return None;
                 };
+                if let Some([a, b, c, d]) = scope.runtime {
+                    tracing::warn!(
+                        "pipeline blobs: this is not the Direct3D 12 runtime Mandy ships (D3D12\\D3D12Core.dll beside \
+                         leonida.exe) but {a}.{b}.{c}.{d}: its blobs are kept in a folder of their own, and the pipelines \
+                         are to be prepared again for it"
+                    );
+                }
                 Some(cache.join(scope.folder()))
             });
             match &dir {
@@ -1331,12 +1364,29 @@ mod tests {
             subsystem: 0x1234,
             revision: 0xa1,
             driver: 0x0020_0010_0016_3b52,
+            runtime: None,
         };
         assert_eq!(a.folder(), a.clone().folder());
         assert!(a.folder().starts_with("blobs-10de-2786-0020001000163b52-"));
         assert_ne!(a.folder(), BlobScope { driver: a.driver + 1, ..a.clone() }.folder());
         assert_ne!(a.folder(), BlobScope { subsystem: 1, ..a.clone() }.folder());
         assert_ne!(a.folder(), BlobScope { description: "another".into(), ..a.clone() }.folder());
+        // Another Direct3D 12 runtime than Mandy's: a folder of its own, of a name the tidy knows; with Mandy's the
+        // name 2.2.0 gave (no precompile is made again).
+        let windows = BlobScope { runtime: Some([10, 0, 26100, 10068]), ..a.clone() };
+        let next = BlobScope { runtime: Some([1, 621, 0, 0]), ..a.clone() };
+        assert_ne!(a.folder(), windows.folder());
+        assert_ne!(windows.folder(), next.folder());
+        assert!(is_blob_folder(&windows.folder()));
+        assert_eq!(a.folder(), "blobs-10de-2786-0020001000163b52-3941a90b4054");
+        // The scope of a card has the runtime of this process in it.
+        let card = DXGI_ADAPTER_DESC1 { VendorId: 0x10de, DeviceId: 0x2786, ..Default::default() };
+        let next = Some([1, 621, 0, 0]);
+        for runtime in [None, next] {
+            let scope = crate::d3d12_runtime::with_other(runtime, || BlobScope::of(&card, 5)).unwrap();
+            assert_eq!((scope.vendor, scope.device, scope.driver, scope.runtime), (0x10de, 0x2786, 5, runtime));
+        }
+        assert!(BlobScope::of(&card, 0).is_none());
         assert_eq!(file_of(Path::new("x"), NAME), Path::new("x").join("0f").join(format!("{NAME}.pso")));
     }
 

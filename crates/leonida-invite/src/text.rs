@@ -46,27 +46,52 @@ fn code_and_secret(all: &[u8]) -> Option<(String, Secret)> {
 pub fn split(text: &str) -> (String, Found) {
     let text = text.trim();
     let not_ours = |c: char| !c.is_ascii_alphanumeric();
-    // An address: the secret is behind a `#`.
-    if let Some((to, after)) = text.rsplit_once('#') {
-        let word = after
-            .split_whitespace()
-            .next()
-            .unwrap_or_default()
-            .trim_matches(not_ours);
-        let secret = Secret::parse(word).or_else(|| Secret::parse(after));
-        return (
-            to.trim().to_owned(),
-            secret.map_or(Found::Cut, Found::Whole),
-        );
+    // An address: the secret is behind its `#`. Others may have been copied along with it, and a channel's name may have
+    // the letters of a secret ("#gameplay"): only a `#` right behind a place counts, looked for from the right.
+    let had_hash = text.contains('#');
+    let behind = |is_place: &dyn Fn(&str) -> bool| {
+        text.match_indices('#').rev().find_map(|(at, _)| {
+            let (to, after) = (&text[..at], &text[at + 1..]);
+            if !is_place(to) {
+                return None;
+            }
+            let word = after.split(|c: char| c.is_whitespace() || c == '#').next().unwrap_or_default().trim_matches(not_ours);
+            let secret = Secret::parse(word).or_else(|| Secret::parse(after))?;
+            // (Copied twice, it is in what stands before as well.)
+            let to = if word.is_empty() { to.to_owned() } else { to.replace(&format!("#{word}"), "") };
+            Some((to.trim().to_owned(), Found::Whole(secret)))
+        })
+    };
+    let last = |to: &str| to.trim_end().rsplit(char::is_whitespace).next().unwrap_or_default().to_owned();
+    if let Some(found) = behind(&|to| last(to).contains(['.', ':']) && !last(to).contains('#')) {
+        return found;
     }
     // A room: one word of a longer text, with its dashes; alone they may be missing.
     let alone = !text.contains(char::is_whitespace);
-    for word in text.split_whitespace().map(|w| w.trim_matches(not_ours)) {
-        if (alone || word.contains(between))
-            && let Some((code, secret)) = letters(word).as_deref().and_then(code_and_secret)
-        {
-            return (text.replacen(word, &code, 1), Found::Whole(secret));
+    let whole = |text: &str| {
+        text.split_whitespace()
+            .map(|w| w.trim_matches(not_ours))
+            .filter(|word| alone || word.contains(between))
+            .find_map(|word| {
+                let (code, secret) = letters(word).as_deref().and_then(code_and_secret)?;
+                Some((word.to_owned(), code, secret))
+            })
+    };
+    if let Some((mut word, mut code, secret)) = whole(text) {
+        // Wherever it stands, inside a longer word too, then each other word that is an invitation (the same one, written
+        // another way). The text gets shorter each round.
+        let mut to = text.to_owned();
+        loop {
+            to = to.replace(&word, &code);
+            match whole(&to) {
+                Some(next) => (word, code, _) = next,
+                None => return (to, Found::Whole(secret)),
+            }
         }
+    }
+    // A host's name has neither a dot nor a port: its `#` is right behind it.
+    if let Some(found) = behind(&|to| !to.is_empty() && !to.ends_with(char::is_whitespace) && !last(to).contains('#')) {
+        return found;
     }
     // The same in several words, as it was read out; behind the address of a relay or not.
     let (relay, rest) = match text.split_once(char::is_whitespace) {
@@ -79,7 +104,10 @@ pub fn split(text: &str) -> (String, Found) {
         .filter(|n| *n != 0)
         .collect();
     let Some(all) = letters(rest) else {
-        return (text.to_owned(), Found::None);
+        return (
+            text.to_owned(),
+            if had_hash { Found::Cut } else { Found::None },
+        );
     };
     if matches!(groups[..], [3, 3, 4, 4] | [3, 3, 8] | [6, 4, 4] | [6, 8])
         && let Some((code, secret)) = code_and_secret(&all)
@@ -91,12 +119,21 @@ pub fn split(text: &str) -> (String, Found) {
     let cut = (CODE_LEN + 1..=CODE_LEN + 2 * SECRET_LEN).contains(&all.len())
         && (alone || groups[0] == CODE_LEN / 2 || groups[0] == CODE_LEN)
         && rest.contains(|c: char| c.is_ascii_digit() || c == '-');
-    (text.to_owned(), if cut { Found::Cut } else { Found::None })
+    (
+        text.to_owned(),
+        if had_hash || cut {
+            Found::Cut
+        } else {
+            Found::None
+        },
+    )
 }
 
 /// The invitation: where to go (a room's code, alone or behind its relay's address, or a host's
 /// address) with `secret` behind it.
 pub fn whole(to: &str, secret: &Secret) -> String {
+    // (A space copied with it is no part of it: a code would be taken for an address.)
+    let to = to.trim();
     let last = to.rsplit(char::is_whitespace).next().unwrap_or_default();
     let is_code = last.len() == CODE_LEN + 1
         && last.as_bytes()[CODE_LEN / 2] == b'-'
@@ -146,6 +183,28 @@ mod tests {
         is("192.168.1.20 # 4htq xb7p", "192.168.1.20");
         is("`192.168.1.20:7788#4htqxb7p` viens", "`192.168.1.20:7788");
         is("[2001:db8::1]:7788#4HTQ-XB7P", "[2001:db8::1]:7788");
+    }
+
+    #[test]
+    fn extra_hashes_do_not_hide_the_invitation() {
+        let is = |text: &str, to: &str| {
+            assert_eq!(
+                split(text),
+                (to.to_owned(), Found::Whole(secret())),
+                "{text}"
+            );
+        };
+        is("#general K7M-9P2-4HTQ-XB7P", "#general K7M-9P2");
+        is("192.168.1.20:7788#4HTQ-XB7P #note", "192.168.1.20:7788");
+        is("192.168.1.20:7788#4HTQ-XB7P#note", "192.168.1.20:7788");
+        // Extra `#` without a whole secret behind any of them still cuts.
+        for cut in [
+            "#general K7M-9P2-4HTQ",
+            "192.168.1.20:7788#4HTQ #note",
+            "192.168.1.20:7788#4HTQ-XB7 #note",
+        ] {
+            assert_eq!(split(cut).1, Found::Cut, "{cut}");
+        }
     }
 
     #[test]
@@ -202,5 +261,60 @@ mod tests {
                 ("K7M-9P2".to_owned(), Found::Whole(s))
             );
         }
+    }
+
+    /// The first place that has the letters may be inside a longer word: what is left must have the secret nowhere.
+    #[test]
+    fn the_secret_stays_in_no_word_around_the_invitation() {
+        for (text, to) in [
+            ("re:K7M-9P2-4HTQ-XB7P_tail K7M-9P2-4HTQ-XB7P", "re:K7M-9P2_tail K7M-9P2"),
+            ("K7M-9P2-4HTQ-XB7P, re:K7M-9P2-4HTQ-XB7P", "K7M-9P2, re:K7M-9P2"),
+            ("Viens !\t **K7M-9P2-4HTQ-XB7P**.", "Viens !\t **K7M-9P2**."),
+            ("K7M-9P2-4HTQ-XB7P k7m-9p2-4htq-xb7p", "K7M-9P2 K7M-9P2"),
+            ("k7m-9p2-4htq-xb7p, K7M-9P2-4HTQXB7P !", "K7M-9P2, K7M-9P2 !"),
+        ] {
+            assert_eq!(split(text), (to.to_owned(), Found::Whole(secret())), "{text}");
+            assert!(!to.contains("4HTQ"));
+        }
+    }
+
+    #[test]
+    fn a_space_around_a_code_or_an_address_changes_nothing_of_the_invitation() {
+        for (to, expected) in [
+            ("K7M-9P2 ", "K7M-9P2-4HTQ-XB7P"),
+            (" \tK7M-9P2  \n", "K7M-9P2-4HTQ-XB7P"),
+            (" 192.168.1.40:27019 K7M-9P2 ", "192.168.1.40:27019 K7M-9P2-4HTQ-XB7P"),
+            ("1.2.3.4:7788 ", "1.2.3.4:7788#4HTQ-XB7P"),
+        ] {
+            assert_eq!(whole(to, &secret()), expected, "{to:?}");
+            assert_eq!(split(expected), (to.trim().to_owned(), Found::Whole(secret())));
+        }
+    }
+
+    /// "gameplay" has eight letters a secret may have, and is a channel's name.
+    #[test]
+    fn a_channel_whose_name_could_be_a_secret_does_not_hide_the_invitation() {
+        for (text, to) in [
+            ("#gameplay K7M-9P2-4HTQ-XB7P", "#gameplay K7M-9P2"),
+            ("#game-chat K7M-9P2-4HTQ-XB7P", "#game-chat K7M-9P2"),
+            ("K7M-9P2-4HTQ-XB7P #gameplay", "K7M-9P2 #gameplay"),
+            ("192.168.1.40:27019 K7M-9P2-4HTQ-XB7P #gameplay", "192.168.1.40:27019 K7M-9P2 #gameplay"),
+            ("192.168.1.20:7788#4HTQ-XB7P #gameplay", "192.168.1.20:7788"),
+            ("192.168.1.20:7788#4HTQ-XB7P#gameplay", "192.168.1.20:7788"),
+            ("#gameplay 192.168.1.20:7788#4HTQ-XB7P", "#gameplay 192.168.1.20:7788"),
+            ("mypc#4HTQ-XB7P", "mypc"),
+        ] {
+            assert_eq!(split(text), (to.to_owned(), Found::Whole(secret())), "{text}");
+        }
+        for none in ["#gameplay", "#fr K7M-9P2", "#gameplay K7M-9P2"] {
+            assert_eq!(split(none).1, Found::Cut, "{none}");
+        }
+    }
+
+    #[test]
+    fn an_address_copied_twice_leaves_its_secret_nowhere() {
+        let (to, found) = split("192.168.1.20:7788#4HTQ-XB7P 192.168.1.20:7788#4HTQ-XB7P");
+        assert_eq!(found, Found::Whole(secret()));
+        assert!(!to.contains("4HTQ"), "{to}");
     }
 }

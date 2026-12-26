@@ -41,6 +41,29 @@
     (0xab5455fc6abb804f, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlpha
     (0xd7db57731ada919b, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlphaPPPC
 
+    // The six tiled programs of the sun's cascades (and of one kind of see-through casters) that also move values
+    // between lanes: two console waves to a group, no group memory, no barrier. A wave picks the filter of its pixels by
+    // what its 64 lanes hold together: whether every lane's weights are 1.0, whether every lane holds the first lane's
+    // value, its least and its greatest depth ratio, whether some lane's sample is below 0. Without a rule they run as
+    // approximate local waves: each half decides for its 32 lanes. Under one clean shadow the halves agree; where shadows
+    // lie over each other they do not, and the two halves of a block are filtered in two ways, another way at each step of
+    // the sun.
+    //
+    // They had this rule until 10 December and lost it for dark squares in the sun's shadows on foliage, fences and
+    // clothes (#432). The last two were since run beside their replacements (`tests/same_data.rs`: made-up data, an
+    // RTX 4070, exact floats on both sides): of the pixels the halves and the pairs write apart, the pairs have 106 as the
+    // replacement does and the halves none, and the pairs of the day before #432 write what today's do. So those squares
+    // did not come from the pairs there; the packer of the tiles' flags drew such squares by itself until 21 December
+    // (`by_hash::SUN_TILE_PACK`). The first four have no replacement to stand beside: not compared.
+    //
+    // The pairs cost more: 1.7 to 1.9 times the card's time of the halves in that test.
+    (0xf133e35efed2a48a, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlphaCBPPPC
+    (0x20b78ee12ecdb57d, Rule::LanePairs), // CS_ShadowRenderTiledCascadesCBPPPC
+    (0xce79e9eba7ae0348, Rule::LanePairs), // CS_ShadowRenderTiledCascadesPPPC
+    (0xfa0bd10a35bfef3c, Rule::LanePairs), // CS_ShadowRenderTiledMiscAlphaPPPC
+    (0x922e1d0ee1e19a85, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlphaCB
+    (0xbe6ce5d849d51127, Rule::LanePairs), // CS_ShadowRenderTiledCascadesCB
+
     // CS_GenerateShadowMasks_HairOnly (8 x 8 threads: one 8 x 8-pixel tile per console wave).
     // The wave is the tile, and its 64 lanes are also 64 workers on a list:
     // - 0x7128-0x7364: six reductions over all 64 lanes (`s_or_saveexec_b64 s16, -1`, DPP
@@ -258,6 +281,17 @@
     // this program's group grid, one host wave's tiles of one list, differing from frame to
     // frame. Under vkd3d-proton the same form lost none.
     (0x1aa2_47ed_3653_b616, Rule::LocalWaves),
+    // Two classifiers of the screen's 8 x 8 tiles, one console wave each: a tile whose marked pixels all name the
+    // same record goes to a list whose program reads that one record for the whole tile, any other to the list whose
+    // program reads one a pixel. "The same" is each pixel's record compared with the first marked lane's (the reads at
+    // 0x188 of the first, 0x900 and 0x918 of the second), behind a skip where no pixel is marked, and the lanes that
+    // agree counted against the marked ones after it. On a host of 32-lane waves the first form counts over the
+    // console's wave but compares each half with its own first lane: a tile whose upper 8 x 4 pixels all name one
+    // record and whose lower all name another counts as one record, and half of it is drawn with the other's (where
+    // two objects meet: a bullet's mark, the flames of a burning car). That form is a 32-lane program, so
+    // `LanePairs` would not be tried.
+    (0x0e90505eff274aa4, Rule::LanePairsFirst), // CS_ProjDecalClassify
+    (0x41aa4d3d51094531, Rule::LanePairsFirst), // CS_EntityFireClassify
     // Programs the two host waves ran with a group barrier for each wave-wide value; as the
     // console runs them, each thread carrying two console lanes, the host wave gives those
     // values itself.

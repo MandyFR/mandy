@@ -234,6 +234,7 @@ describe('dependencies', () => {
       'upscaler_mode',
       'upscaler_sharpening',
       'dlss_rr',
+      'raw_reflections',
       'dlssPreset',
       'frame_generator',
       'motion_blur_limit',

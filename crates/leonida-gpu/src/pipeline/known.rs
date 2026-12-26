@@ -631,30 +631,50 @@ pub fn interrupted(why: &str) -> bool {
 }
 
 /// What a driver's cached pipelines depend on besides the title's: the
-/// translator with its settings, and the driver.
+/// translator with its settings, the driver, and the Direct3D 12 runtime
+/// where it is not the one Mandy ships ([`crate::d3d12_runtime::other`]).
 pub fn fingerprint() -> String {
     // The host first: whether it is an AMD card is part of the translation's key
     // (`leonida_shader::emit::amd::key_sources`), known once the host is made.
-    let host = crate::host::host();
+    let driver = crate::host::host().map(|host| host.driver());
+    fingerprint_on(driver)
+}
+
+/// [`fingerprint`] with the driver `driver`, `None` with no host.
+fn fingerprint_on(driver: Option<i64>) -> String {
     let mut h = blake3::Hasher::new();
     h.update(&crate::shader_cache::translation());
-    if let Some(host) = host {
-        h.update(&host.driver().to_le_bytes());
+    if let Some(driver) = driver {
+        h.update(&driver.to_le_bytes());
+        runtime_into(&mut h);
     }
     h.finalize().to_hex()[..16].to_owned()
 }
 
+/// The Direct3D 12 runtime into `h`, where it is not the one Mandy ships: nothing with that one.
+fn runtime_into(h: &mut blake3::Hasher) {
+    if let Some(runtime) = crate::d3d12_runtime::other() {
+        h.update(&crate::d3d12_runtime::bytes(runtime));
+    }
+}
+
 /// Leonida: what a driver's cached pipelines depend on besides what is in each of them (its name, [`names`]):
-/// the driver, and the list of static samplers in `dir` (`static-samplers.txt`), made in its order at the start
+/// the driver, the Direct3D 12 runtime as in [`fingerprint`], and the list of static samplers in `dir` (`static-samplers.txt`), made in its order at the start
 /// so that the driver finds a pipeline with static samplers again (NVIDIA keeps their places). Not the
 /// translator: a pipeline whose translated code, root signature and state a change of the translator or of its
 /// settings left as they were keeps its name, and the driver keeps it by what is in it.
 pub fn made_for(dir: &Path) -> String {
+    made_on(dir, crate::host::host().map(|host| host.driver()))
+}
+
+/// [`made_for`] with the driver `driver`, `None` with no host.
+fn made_on(dir: &Path, driver: Option<i64>) -> String {
     let mut h = blake3::Hasher::new();
     h.update(b"by content
 ");
-    if let Some(host) = crate::host::host() {
-        h.update(&host.driver().to_le_bytes());
+    if let Some(driver) = driver {
+        h.update(&driver.to_le_bytes());
+        runtime_into(&mut h);
     }
     h.update(&std::fs::read(dir.join("static-samplers.txt")).unwrap_or_default());
     h.finalize().to_hex()[..16].to_owned()
@@ -761,14 +781,15 @@ pub fn save_library() {
 /// cache in use ([`use_library`]), as the game makes pipelines: each whose blob is kept under the name the game
 /// looks it up by is passed over, the others are made (from the driver's cache, which [`make`]'s processes
 /// filled, where it still has it) and their blob kept. `each` is told the number before, and after it the
-/// milliseconds and whether the pipeline's blob is kept now.
+/// milliseconds and how it came: 1 its blob is kept now, 4 the host refuses the pipeline as it is described
+/// (`super::refused::take_described`: no blob of it can be kept here, and asking again changes nothing), 0 not kept.
 ///
 /// The driver's own cache on disk does not keep all that the precompile's processes compile: of 400
 /// pipelines a precompile had just made, 116 were compiled again by the next process to ask for them
 /// (138 s; the other 284 in about 2 ms each), and a run of the game compiled some 1,700 in the world
 /// right after a precompile (run d287, 2026-12-01). The blobs are ours: what is kept stays.
-pub fn store(dir: &Path, which: &[usize], threads: usize, mut each: impl FnMut(usize, Option<(f64, bool)>) + Send) {
-    go_through(dir, which, threads, Through::Store, None, |n, came| each(n, came.map(|(ms, how)| (ms, how == 1))));
+pub fn store(dir: &Path, which: &[usize], threads: usize, each: impl FnMut(usize, Option<(f64, u8)>) + Send) {
+    go_through(dir, which, threads, Through::Store, None, each);
 }
 
 /// Leonida: the pipelines of `which` (numbers in the file) whose blob is kept, each made once from its blob and let go
@@ -812,7 +833,7 @@ enum Through {
 /// [`store`] and [`present`]: the pipelines of `which` on `threads` threads, as `how` says, none begun past `until`.
 /// `each` is told 1 for a pipeline kept ([`store`]) or made from its blob ([`present`]), 2 for one [`present`] made
 /// again without its blob, 3 for one [`present`] did not make though its blob is kept (none begun after it: false),
-/// 0 otherwise.
+/// 4 for one the host refuses as it is described ([`store`]), 0 otherwise.
 fn go_through(
     dir: &Path,
     which: &[usize],
@@ -885,7 +906,12 @@ fn go_through(
                             let _ = super::library::take_last_kept();
                             // A pipeline whose blob is kept is passed over: not made again.
                             let (made, passed) = super::library::unless_kept(&mut make);
-                            u8::from((made || passed) && super::library::take_last_kept())
+                            let kept = super::library::take_last_kept();
+                            match (made || passed, kept) {
+                                (true, true) => 1,
+                                (false, _) if super::refused::take_described() => 4,
+                                _ => 0,
+                            }
                         }
                         Through::Present => {
                             let _ = super::library::take_last_came();
@@ -1024,6 +1050,8 @@ pub(super) fn recipe_batches(
 /// Leonida (this base): the shaders, the graphics state, and whether the record is a quad mask variant (a stage
 /// with [`MASKED`]: Mandy's masked twin, beta's `Pending::quad_of` of the pipeline of these shaders and state). A
 /// shader has no mask here (`Shader::masked`): the twin's form, its row, is read and left.
+///
+/// The colour targets are in the formats this host has for them ([`GraphicsState::stand_in_targets`]).
 #[allow(clippy::type_complexity)]
 fn parse(
     entry: &[u8],
@@ -1054,7 +1082,11 @@ fn parse(
     let (&graphics, rest) = rest.split_first()?;
     let g = match graphics {
         0 => None,
-        _ => Some(Box::new(GraphicsState::get(rest)?)),
+        _ => {
+            let mut g = GraphicsState::get(rest)?;
+            g.stand_in_targets(crate::resource::target_format);
+            Some(Box::new(g))
+        }
     };
     Some((shaders, g, quad))
 }
@@ -1112,6 +1144,16 @@ macro_rules! numbers {
 }
 
 impl GraphicsState {
+    /// The colour targets' formats as `format` gives them (`crate::resource::target_format`, as the game's own creations
+    /// have them, [`GraphicsState::read`]). A record made on a card that renders to R9G9B9E5 names it, and a card that
+    /// does not (NVIDIA) refused the 8 such pipelines of the shipped list (issue 4010); the game asks there for the ones
+    /// with the stand-in, which these then are.
+    fn stand_in_targets(&mut self, format: impl Fn(u32) -> u32) {
+        for f in &mut self.targets.RTFormats {
+            f.0 = format(f.0 as u32) as i32;
+        }
+    }
+
     /// The state as bytes.
     fn put(&self, out: &mut Vec<u8>) {
         out.push(u8::from(self.depth_bounds));
@@ -1207,6 +1249,24 @@ impl GraphicsState {
 mod tests {
     use super::*;
 
+    /// What the precompile notes it made is for one Direct3D 12 runtime, in both notes: another runtime than Mandy's
+    /// refuses the pipelines, so they are to be made again for it. Without a host nothing is kept for a driver.
+    #[test]
+    fn both_notes_of_the_precompile_are_of_one_runtime() {
+        use crate::d3d12_runtime::with_other;
+        // A folder that is not there: the notes are of the driver and the runtime alone.
+        let made = |driver| made_on(Path::new("no-such-folder"), driver);
+        let next = Some([1, 621, 0, 0]);
+        let windows = Some([10, 0, 26100, 10068]);
+        for note in [&fingerprint_on as &dyn Fn(Option<i64>) -> String, &made] {
+            let mandy = with_other(None, || note(Some(7)));
+            assert_eq!(mandy, with_other(None, || note(Some(7))));
+            assert_ne!(mandy, with_other(next, || note(Some(7))));
+            assert_ne!(with_other(windows, || note(Some(7))), with_other(next, || note(Some(7))));
+            assert_eq!(with_other(None, || note(None)), with_other(next, || note(None)));
+        }
+    }
+
     /// Leonida (this base): beta's `GraphicsState` is not `Clone` (Mandy's was, through `with_formats`, which this
     /// base lacks); the tests' copy, its input elements naming its own copies of the names.
     impl Clone for GraphicsState {
@@ -1234,6 +1294,29 @@ mod tests {
                 ..Default::default()
             }
         }
+    }
+
+    /// A record that names a target format this host does not render to is the pipeline with its stand-in, byte for byte
+    /// (the one the game asks for there); nothing else of the state changes.
+    #[test]
+    fn a_records_targets_are_in_the_hosts_formats() {
+        let state = |first: i32| {
+            let mut g = GraphicsState::default();
+            g.targets.NumRenderTargets = 2;
+            g.targets.RTFormats[0] = DXGI_FORMAT(first);
+            g.targets.RTFormats[1] = DXGI_FORMAT(28);
+            g
+        };
+        let bytes = |g: &GraphicsState| {
+            let mut out = Vec::new();
+            g.put(&mut out);
+            out
+        };
+        let mut g = state(67);
+        g.stand_in_targets(|f| f);
+        assert_eq!(bytes(&g), bytes(&state(67)), "a host that renders to it");
+        g.stand_in_targets(|f| if f == 67 { 10 } else { f });
+        assert_eq!(bytes(&g), bytes(&state(10)));
     }
 
     /// A process that was interrupted (Ctrl+C, its console closed) ends with

@@ -4356,9 +4356,12 @@ fn fed_check(resource: crate::object::This) {
 /// The uploads into title texture objects' host copies that wait (`Host::
 /// object_send`, ahead of the submission's lists: their copy takes each
 /// texture from the layouts the lists submitted so far left it in and
-/// back).
+/// back). Their bytes may be on their way into the card's memory from here
+/// ([`crate::bringover`]).
 pub(crate) fn take_objects() -> Vec<ObjectUpload> {
-    with_queue(|q| std::mem::take(&mut q.objects))
+    let mut objects = with_queue(|q| std::mem::take(&mut q.objects));
+    crate::bringover::over(objects.iter_mut().map(|o| (&mut o.buffer, o.copies.as_mut_slice())));
+    objects
 }
 
 #[cfg(all(test, feature = "diagnostics"))]

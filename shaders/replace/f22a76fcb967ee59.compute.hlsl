@@ -178,6 +178,11 @@
 
 // Two-query facing walk: Adapted from another port (GPL-3.0-or-later; docs/credits.md).
 #include "view_heap_layout.hlsli"
+// The atomics of the title's typed buffers, typed ones on an Intel card.
+#ifndef LEONIDA_RAW_ATOMICS
+#define LEONIDA_RAW_ATOMICS 1
+#endif
+#include "heap_atomics.hlsli"
 
 #include "facing_walk.hlsli"
 
@@ -3972,7 +3977,7 @@ void comp_main()
                 uint offset = bin * 4u;
                 uint shifted = offset + shift_T5_100;
                 uint address = min(shifted < shift_T5_100 ? offset : shifted, 2147483584u);
-                heap_RWByteAddressBuffer(view_T5_100).InterlockedAdd(address & ~3u, lanes);
+                HEAP_ATOMICS(heap_RWByteAddressBuffer, view_T5_100).InterlockedAdd(address & ~3u, lanes);
             }
             pending = !matches;
         }

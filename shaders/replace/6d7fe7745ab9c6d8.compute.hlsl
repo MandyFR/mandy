@@ -118,7 +118,19 @@
 //   dword at +12 of the buffer that descriptor names (0x1794, no per-lane address; 0x17A0-0x17B4), are
 //   the same in every lane once that descriptor is.
 
+// The build compiles this source twice: with 0 into whole-places/, which the layer takes where the reflections are
+// traced on every pixel (LEONIDA_RR_RAW_REFLECTIONS). A float holds every whole number up to 2^24 alone, and the
+// title counts the place of a pixel's words in one: past 5,592,405 pixels every other one is a word off.
+#ifndef LEONIDA_COUNT_IN_FLOATS
+#define LEONIDA_COUNT_IN_FLOATS 1
+#endif
+
 #include "view_heap_layout.hlsli"
+// The atomics of the title's typed buffers, typed ones on an Intel card.
+#ifndef LEONIDA_RAW_ATOMICS
+#define LEONIDA_RAW_ATOMICS 1
+#endif
+#include "heap_atomics.hlsli"
 
 static uint _31330;
 
@@ -11675,8 +11687,12 @@ void comp_main()
                             h_rwtex2d_171_576[uint2(_244, _245)] = float4(asfloat(_24994), h_rwtex2d_171_576[uint2(_244, _245)].yzw);
                             uint _29035 = asuint(cbv_row(cb_204_4128, cbo_204_4128, min(_191, 2u))).x;
                             float _29043 = mad(asfloat(_29035), float(_245), float(_244));
+#if LEONIDA_COUNT_IN_FLOATS
                             float _29044 = 3.0f * _29043;
                             uint _29048 = uint((_29043 == 0.0f) ? 0.0f : _29044);
+#else
+                            uint _29048 = 3u * uint(_29043);
+#endif
                             bool _29049 = 0u == _28980;
                             uint _29182;
                             uint _29183;
@@ -11956,7 +11972,7 @@ void comp_main()
                     uint _29492;
                     uint tl_171_352 = _50.Load<uint>(((_171 + 352u) >> 5u) << 2u);
                     uint s_171_352 = min(tl_171_352, NULL_SLOT);
-                    RWByteAddressBuffer h_uav_raw_171_352 = heap_uav_raw(s_171_352);
+                    HEAP_ATOMICS_VIEW h_uav_raw_171_352 = HEAP_ATOMICS(heap_uav_raw, s_171_352);
                     uint sh_171_352 = view_shifts.Load<uint>(s_171_352 << 2u);
                     h_uav_raw_171_352.InterlockedAdd(shifted_by(sh_171_352, (min((first_bin * 4u), 2147483584u) >> 2u) * 4 + 0), countbits(matching_lanes), _29492);
                 }
@@ -11981,7 +11997,7 @@ void comp_main()
                     uint _29542;
                     uint tl_171_480 = _50.Load<uint>(((_171 + 480u) >> 5u) << 2u);
                     uint s_171_480 = min(tl_171_480, NULL_SLOT);
-                    RWByteAddressBuffer h_uav_raw_171_480 = heap_uav_raw(s_171_480);
+                    HEAP_ATOMICS_VIEW h_uav_raw_171_480 = HEAP_ATOMICS(heap_uav_raw, s_171_480);
                     uint sh_171_480 = view_shifts.Load<uint>(s_171_480 << 2u);
                     h_uav_raw_171_480.InterlockedAdd(shifted_by(sh_171_480, (min((first_bin * 4u), 2147483584u) >> 2u) * 4 + 0), countbits(matching_lanes), _29542);
                 }

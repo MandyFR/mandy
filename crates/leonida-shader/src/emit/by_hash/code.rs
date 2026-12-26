@@ -458,6 +458,384 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             0x1B00_001B,
         ],
     },
+    // The other temporal resolves with this cache, CS_TemporalResolve1_Opaque_FrameStatistics
+    // (0ffd3b911e35e7d0), CS_TemporalResolve1_Opaque (6547aeeef562cc81) and CS_TemporalResolve1_Water
+    // (cdaa46da629ca631): the same cache, of 8 entries a column, with the same dark lines every 8
+    // pixels where the reflections are traced on the full grid (`full_reflections` in F1, or the
+    // level above the console's), and the same rule. Checked against each program's code: every
+    // `ds_*` instruction of the cache is one of those below or an access to a colour (`offset0:64/65`
+    // and `264`, or `65/66` and `268`), whose place stays; the entries are made of a column (`<< 3`,
+    // each below) and of a row that no shift scales; and the index of the fill is written again right
+    // after its loop, before anything reads it.
+    // 0ffd3b911e35e7d0: LDS[0] is the group's flags, so the colours start at 260 and the positions
+    // were at 4. The cache starts at `v8, v0` (0x1dc, 0x1e8), the fill is 0x230-0x414 (`v1`, the
+    // index, is next written at 0x424), a pixel's entry is at `x, y = v12, v13` (0x550, 0x560), and
+    // a pass of `s7` = -2..2 (0x608, 0xb24) reads five rows of the column `x + s7`.
+    Code {
+        len: 8512,
+        fnv: 0x7e3c_ed6b_269c_dc97,
+        from: 0x230,
+        to: 0x238,
+        every_host: true,
+        words: &[
+            0x3616_028F, // 230 v_and_b32 v11, 15, v1 (7): x
+            0x2C18_0284, // 234 v_lshrrev_b32 v12, 4, v1 (3): y
+        ],
+    },
+    Code {
+        len: 8512,
+        fnv: 0x7e3c_ed6b_269c_dc97,
+        from: 0x330,
+        to: 0x338,
+        every_host: true,
+        words: &[
+            0xD746_000B, // 330 v_lshl_add_u32 v11, v11, 4, v12 (3): the entry written
+            0x0431_090B,
+        ],
+    },
+    Code {
+        len: 8512,
+        fnv: 0x7e3c_ed6b_269c_dc97,
+        from: 0x400,
+        to: 0x410,
+        every_host: true,
+        words: &[
+            0xD834_0D04, // 400 ds_write_b32 v19, v12 offset:3332 (offset:4): the position
+            0x0000_0C13,
+            0x7DA6_02FF, // 408 v_cmpx_le_u32 exec, 128, v1 (v_cmpx_gt_u32 exec, 0xffffffc0, v1): three passes
+            0x0000_0080,
+        ],
+    },
+    Code {
+        len: 8512,
+        fnv: 0x7e3c_ed6b_269c_dc97,
+        from: 0x5a0,
+        to: 0x5a8,
+        every_host: true,
+        words: &[
+            0xD746_0001, // 5a0 v_lshl_add_u32 v1, v12, 4, v13 (3): the pixel's own entry
+            0x0435_090C,
+        ],
+    },
+    Code {
+        len: 8512,
+        fnv: 0x7e3c_ed6b_269c_dc97,
+        from: 0x710,
+        to: 0x718,
+        every_host: true,
+        words: &[
+            0xD747_0019, // 710 v_add_lshl_u32 v25, s7, v12, 4 (3): the entries of column x + s7
+            0x0212_1807,
+        ],
+    },
+    Code {
+        len: 8512,
+        fnv: 0x7e3c_ed6b_269c_dc97,
+        from: 0x770,
+        to: 0x778,
+        every_host: true,
+        words: &[
+            0xD8D8_0D04, // 770 ds_read_b32 v30, v30 offset:3332 (offset:4)
+            0x1E00_001E,
+        ],
+    },
+    Code {
+        len: 8512,
+        fnv: 0x7e3c_ed6b_269c_dc97,
+        from: 0x840,
+        to: 0x848,
+        every_host: true,
+        words: &[
+            0xD8D8_0D04, // 840 ds_read_b32 v30, v30 offset:3332 (offset:4)
+            0x1E00_001E,
+        ],
+    },
+    Code {
+        len: 8512,
+        fnv: 0x7e3c_ed6b_269c_dc97,
+        from: 0x910,
+        to: 0x918,
+        every_host: true,
+        words: &[
+            0xD8D8_0D04, // 910 ds_read_b32 v30, v30 offset:3332 (offset:4)
+            0x1E00_001E,
+        ],
+    },
+    Code {
+        len: 8512,
+        fnv: 0x7e3c_ed6b_269c_dc97,
+        from: 0x9e0,
+        to: 0x9e8,
+        every_host: true,
+        words: &[
+            0xD8D8_0D04, // 9e0 ds_read_b32 v30, v30 offset:3332 (offset:4)
+            0x1E00_001E,
+        ],
+    },
+    Code {
+        len: 8512,
+        fnv: 0x7e3c_ed6b_269c_dc97,
+        from: 0xab0,
+        to: 0xab8,
+        every_host: true,
+        words: &[
+            0xD8D8_0D04, // ab0 ds_read_b32 v32, v32 offset:3332 (offset:4)
+            0x2000_0020,
+        ],
+    },
+    // 6547aeeef562cc81: no word of flags, so the colours start at 256 and the positions were at 0.
+    // The fill is 0x220-0x404 (`v8` is next written at 0x414), a pixel's entry at `x, y = v6, v7`
+    // (0x4b4, 0x4b8), and the pass of `s7` = -2..2 as above.
+    Code {
+        len: 7168,
+        fnv: 0x1b47_fc62_14f0_1eab,
+        from: 0x220,
+        to: 0x228,
+        every_host: true,
+        words: &[
+            0x3616_108F, // 220 v_and_b32 v11, 15, v8 (7): x
+            0x2C18_1084, // 224 v_lshrrev_b32 v12, 4, v8 (3): y
+        ],
+    },
+    Code {
+        len: 7168,
+        fnv: 0x1b47_fc62_14f0_1eab,
+        from: 0x320,
+        to: 0x328,
+        every_host: true,
+        words: &[
+            0xD746_000B, // 320 v_lshl_add_u32 v11, v11, 4, v12 (3): the entry written
+            0x0431_090B,
+        ],
+    },
+    Code {
+        len: 7168,
+        fnv: 0x1b47_fc62_14f0_1eab,
+        from: 0x3f0,
+        to: 0x400,
+        every_host: true,
+        words: &[
+            0xD834_0D04, // 3f0 ds_write_b32 v19, v12 offset:3332 (offset:0): the position
+            0x0000_0C13,
+            0x7DA6_10FF, // 3f8 v_cmpx_le_u32 exec, 128, v8 (v_cmpx_gt_u32 exec, 0xffffffc0, v8): three passes
+            0x0000_0080,
+        ],
+    },
+    Code {
+        len: 7168,
+        fnv: 0x1b47_fc62_14f0_1eab,
+        from: 0x594,
+        to: 0x59c,
+        every_host: true,
+        words: &[
+            0xD746_0008, // 594 v_lshl_add_u32 v8, v6, 4, v7 (3): the pixel's own entry
+            0x041D_0906,
+        ],
+    },
+    Code {
+        len: 7168,
+        fnv: 0x1b47_fc62_14f0_1eab,
+        from: 0x700,
+        to: 0x708,
+        every_host: true,
+        words: &[
+            0xD747_001D, // 700 v_add_lshl_u32 v29, s7, v6, 4 (3): the entries of column x + s7
+            0x0212_0C07,
+        ],
+    },
+    Code {
+        len: 7168,
+        fnv: 0x1b47_fc62_14f0_1eab,
+        from: 0x760,
+        to: 0x768,
+        every_host: true,
+        words: &[
+            0xD8D8_0D04, // 760 ds_read_b32 v33, v33 offset:3332 (offset:0)
+            0x2100_0021,
+        ],
+    },
+    Code {
+        len: 7168,
+        fnv: 0x1b47_fc62_14f0_1eab,
+        from: 0x830,
+        to: 0x838,
+        every_host: true,
+        words: &[
+            0xD8D8_0D04, // 830 ds_read_b32 v33, v33 offset:3332 (offset:0)
+            0x2100_0021,
+        ],
+    },
+    Code {
+        len: 7168,
+        fnv: 0x1b47_fc62_14f0_1eab,
+        from: 0x900,
+        to: 0x908,
+        every_host: true,
+        words: &[
+            0xD8D8_0D04, // 900 ds_read_b32 v33, v33 offset:3332 (offset:0)
+            0x2100_0021,
+        ],
+    },
+    Code {
+        len: 7168,
+        fnv: 0x1b47_fc62_14f0_1eab,
+        from: 0x9d0,
+        to: 0x9d8,
+        every_host: true,
+        words: &[
+            0xD8D8_0D04, // 9d0 ds_read_b32 v33, v33 offset:3332 (offset:0)
+            0x2100_0021,
+        ],
+    },
+    Code {
+        len: 7168,
+        fnv: 0x1b47_fc62_14f0_1eab,
+        from: 0xaa0,
+        to: 0xaa8,
+        every_host: true,
+        words: &[
+            0xD8D8_0D04, // aa0 ds_read_b32 v32, v32 offset:3332 (offset:0)
+            0x2000_0020,
+        ],
+    },
+    // cdaa46da629ca631: the colours at 256 and the positions at 0 as well. The fill is 0x210-0x39c
+    // (`v9` is next written at 0x3a4), a pixel's entry at `x, y = v8, v9` (0x4f4, 0x668), and a pass
+    // of `s7` = -1..1 reads three rows of the column `x + s7`: the loop's body is there twice (0x838
+    // and 0xad0).
+    Code {
+        len: 6272,
+        fnv: 0x9182_a516_b505_e2ab,
+        from: 0x210,
+        to: 0x218,
+        every_host: true,
+        words: &[
+            0x3618_128F, // 210 v_and_b32 v12, 15, v9 (7): x
+            0x2C1A_1284, // 214 v_lshrrev_b32 v13, 4, v9 (3): y
+        ],
+    },
+    Code {
+        len: 6272,
+        fnv: 0x9182_a516_b505_e2ab,
+        from: 0x2b4,
+        to: 0x2bc,
+        every_host: true,
+        words: &[
+            0xD746_000C, // 2b4 v_lshl_add_u32 v12, v12, 4, v13 (3): the entry written
+            0x0435_090C,
+        ],
+    },
+    Code {
+        len: 6272,
+        fnv: 0x9182_a516_b505_e2ab,
+        from: 0x388,
+        to: 0x398,
+        every_host: true,
+        words: &[
+            0xD834_0D04, // 388 ds_write_b32 v19, v13 offset:3332 (offset:0): the position
+            0x0000_0D13,
+            0x7DA6_12FF, // 390 v_cmpx_le_u32 exec, 128, v9 (v_cmpx_gt_u32 exec, 0xffffffc0, v9): three passes
+            0x0000_0080,
+        ],
+    },
+    Code {
+        len: 6272,
+        fnv: 0x9182_a516_b505_e2ab,
+        from: 0x688,
+        to: 0x690,
+        every_host: true,
+        words: &[
+            0xD746_0006, // 688 v_lshl_add_u32 v6, v8, 4, v9 (3): the pixel's own entry
+            0x0425_0908,
+        ],
+    },
+    Code {
+        len: 6272,
+        fnv: 0x9182_a516_b505_e2ab,
+        from: 0x838,
+        to: 0x840,
+        every_host: true,
+        words: &[
+            0xD747_001D, // 838 v_add_lshl_u32 v29, s7, v8, 4 (3): the entries of column x + s7
+            0x0212_1007,
+        ],
+    },
+    Code {
+        len: 6272,
+        fnv: 0x9182_a516_b505_e2ab,
+        from: 0x8a0,
+        to: 0x8a8,
+        every_host: true,
+        words: &[
+            0xD8D8_0D04, // 8a0 ds_read_b32 v33, v33 offset:3332 (offset:0)
+            0x2100_0021,
+        ],
+    },
+    Code {
+        len: 6272,
+        fnv: 0x9182_a516_b505_e2ab,
+        from: 0x978,
+        to: 0x980,
+        every_host: true,
+        words: &[
+            0xD8D8_0D04, // 978 ds_read_b32 v33, v33 offset:3332 (offset:0)
+            0x2100_0021,
+        ],
+    },
+    Code {
+        len: 6272,
+        fnv: 0x9182_a516_b505_e2ab,
+        from: 0xa50,
+        to: 0xa58,
+        every_host: true,
+        words: &[
+            0xD8D8_0D04, // a50 ds_read_b32 v32, v32 offset:3332 (offset:0)
+            0x2000_0020,
+        ],
+    },
+    Code {
+        len: 6272,
+        fnv: 0x9182_a516_b505_e2ab,
+        from: 0xad0,
+        to: 0xad8,
+        every_host: true,
+        words: &[
+            0xD747_001D, // ad0 v_add_lshl_u32 v29, s7, v8, 4 (3): the entries of column x + s7
+            0x0212_1007,
+        ],
+    },
+    Code {
+        len: 6272,
+        fnv: 0x9182_a516_b505_e2ab,
+        from: 0xb38,
+        to: 0xb40,
+        every_host: true,
+        words: &[
+            0xD8D8_0D04, // b38 ds_read_b32 v33, v33 offset:3332 (offset:0)
+            0x2100_0021,
+        ],
+    },
+    Code {
+        len: 6272,
+        fnv: 0x9182_a516_b505_e2ab,
+        from: 0xc10,
+        to: 0xc18,
+        every_host: true,
+        words: &[
+            0xD8D8_0D04, // c10 ds_read_b32 v33, v33 offset:3332 (offset:0)
+            0x2100_0021,
+        ],
+    },
+    Code {
+        len: 6272,
+        fnv: 0x9182_a516_b505_e2ab,
+        from: 0xce8,
+        to: 0xcf0,
+        every_host: true,
+        words: &[
+            0xD8D8_0D04, // ce8 ds_read_b32 v32, v32 offset:3332 (offset:0)
+            0x2000_0020,
+        ],
+    },
     // The reflections' spatial filters, SpatialFilter_Std (63381c3250b287fa) and SpatialFilter
     // (ff6fdf23ce0b9048): where they store a texel's filtered colour when the reflections are
     // traced at the screen's resolution (`global_illumination_quality` ultra), which the console
@@ -1889,5 +2267,183 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             0x7D88_3B1C,
         ],
     },
+    // f0c91b4d2578f5bf, which marks what the reflections are traced for. It fades them out with roughness by a noise that
+    // moves with the frame's number modulo 8. The upscalers' jitter comes round after 8 frames or a multiple of them at
+    // every ratio but Quality's, so each of its places met one noise for good, and the fade stood on half-rough floors as
+    // grain. The nine reads take the whole number; the code adds 4 to it and uses the low byte, so the noise comes round
+    // after 256 frames. Nothing reads the condition bit the title's instructions set before it is set again.
+    // (Adapted: see docs/credits.md.)
+    Code {
+        len: 16512,
+        fnv: 0xdba2_8495_e5b3_36c0,
+        from: 0x32ac,
+        to: 0x32b0,
+        every_host: true,
+        words: &[
+            0xBE97_0330, // 32ac s_mov_b32 s23, s48
+        ],
+    },
+    Code {
+        len: 16512,
+        fnv: 0xdba2_8495_e5b3_36c0,
+        from: 0x3368,
+        to: 0x336c,
+        every_host: true,
+        words: &[
+            0xBE97_0330, // 3368 s_mov_b32 s23, s48
+        ],
+    },
+    Code {
+        len: 16512,
+        fnv: 0xdba2_8495_e5b3_36c0,
+        from: 0x3428,
+        to: 0x342c,
+        every_host: true,
+        words: &[
+            0xBE97_0330, // 3428 s_mov_b32 s23, s48
+        ],
+    },
+    Code {
+        len: 16512,
+        fnv: 0xdba2_8495_e5b3_36c0,
+        from: 0x3690,
+        to: 0x3694,
+        every_host: true,
+        words: &[
+            0xBE97_0330, // 3690 s_mov_b32 s23, s48
+        ],
+    },
+    Code {
+        len: 16512,
+        fnv: 0xdba2_8495_e5b3_36c0,
+        from: 0x374c,
+        to: 0x3750,
+        every_host: true,
+        words: &[
+            0xBE97_0330, // 374c s_mov_b32 s23, s48
+        ],
+    },
+    Code {
+        len: 16512,
+        fnv: 0xdba2_8495_e5b3_36c0,
+        from: 0x37fc,
+        to: 0x3800,
+        every_host: true,
+        words: &[
+            0xBE97_0330, // 37fc s_mov_b32 s23, s48
+        ],
+    },
+    Code {
+        len: 16512,
+        fnv: 0xdba2_8495_e5b3_36c0,
+        from: 0x39c8,
+        to: 0x39cc,
+        every_host: true,
+        words: &[
+            0xBE94_0330, // 39c8 s_mov_b32 s20, s48
+        ],
+    },
+    Code {
+        len: 16512,
+        fnv: 0xdba2_8495_e5b3_36c0,
+        from: 0x3a84,
+        to: 0x3a88,
+        every_host: true,
+        words: &[
+            0xBE94_0330, // 3a84 s_mov_b32 s20, s48
+        ],
+    },
+    Code {
+        len: 16512,
+        fnv: 0xdba2_8495_e5b3_36c0,
+        from: 0x3b34,
+        to: 0x3b38,
+        every_host: true,
+        words: &[
+            0xBE84_0330, // 3b34 s_mov_b32 s4, s48
+        ],
+    },
+    // The lighting tiles' lists (34 programs: the two that write a list, and their 32 readers). A tile of
+    // 16 x 16 pixels is one word, its column in bits 0-7, its row in 8-15 and its flags in 16-31, so that the
+    // columns past 255, the pixels past 4096, came back as others and the sun and its shadows were missing in a
+    // band at the right of a picture rendered wider than that (5120 pixels). The word is made with the column
+    // in bits 0-8, the row in 9-16 and the flags' bits 1-15 in 17-31; only tiles whose flags have bit 0 are
+    // listed, so each reader puts it back. What a reader works out is the same below column 256. All of them
+    // change together, with the replacements of 18 of them (`shaders/replace`): a reader left out reads
+    // other tiles. The rows of `tests/wide_tiles.rs` say what each layout holds.
+    // (Adapted: see docs/credits.md.)
+    Code { len: 4544, fnv: 0x4fdb_e2f0_c8d3_ea21, every_host: true, from: 0x1058, to: 0x1070, // makes the list
+        words: &[0x4A06_06C1, 0xD76F_0002, 0x0405_1302, 0xBE87_0380, 0xD746_0025, 0x0409_2103] },
+    Code { len: 4544, fnv: 0xd906_e19b_df67_973c, every_host: true, from: 0x1068, to: 0x1080, // makes the list
+        words: &[0x4A06_06C1, 0xD76F_0002, 0x0405_1302, 0xBE87_0380, 0xD746_0025, 0x0409_2103] },
+    Code { len: 32512, fnv: 0x9100_dd4c_7737_4d21, every_host: true, from: 0xc8, to: 0xe0,
+        words: &[0x9388_FF07, 0x0009_0000, 0x938A_FF07, 0x0008_0009, 0x9009_9007, 0x8809_8109] },
+    Code { len: 71424, fnv: 0xd4ad_cd05_ee09_9342, every_host: true, from: 0xd0, to: 0xe8,
+        words: &[0x9388_FF07, 0x0009_0000, 0x938A_FF07, 0x0008_0009, 0x9009_9007, 0x8809_8109] },
+    Code { len: 21952, fnv: 0x0917_a771_dab2_234e, every_host: true, from: 0xc8, to: 0xe0,
+        words: &[0x9388_FF07, 0x0009_0000, 0x938A_FF07, 0x0008_0009, 0x9009_9007, 0x8809_8109] },
+    Code { len: 33152, fnv: 0x63a5_6f99_2e2f_3a19, every_host: true, from: 0xc8, to: 0xe0,
+        words: &[0x9388_FF07, 0x0009_0000, 0x938A_FF07, 0x0008_0009, 0x9009_9007, 0x8809_8109] },
+    Code { len: 22080, fnv: 0xcd1e_f550_5958_122c, every_host: true, from: 0xd0, to: 0xe8,
+        words: &[0x938C_FF07, 0x0009_0000, 0x938E_FF07, 0x0008_0009, 0x900D_9007, 0x880D_810D] },
+    Code { len: 42304, fnv: 0x17f9_2403_63e2_6df1, every_host: true, from: 0xcc, to: 0xec,
+        words: &[0x9380_FF01, 0x0009_0000, 0x9382_FF01, 0x0008_0009, 0x8F00_8400, 0x8F02_8402, 0x9001_9001, 0x8801_8101] },
+    Code { len: 40320, fnv: 0x035e_e427_2b05_0f33, every_host: true, from: 0xc8, to: 0xe0,
+        words: &[0x9388_FF07, 0x0009_0000, 0x938A_FF07, 0x0008_0009, 0x9009_9007, 0x8809_8109] },
+    Code { len: 85120, fnv: 0xdf3a_5dc8_4c08_1844, every_host: true, from: 0xd0, to: 0xe8,
+        words: &[0x9388_FF07, 0x0009_0000, 0x938A_FF07, 0x0008_0009, 0x9009_9007, 0x8809_8109] },
+    Code { len: 37056, fnv: 0xbc6b_84f7_f5d6_c802, every_host: true, from: 0xc8, to: 0xe0,
+        words: &[0x9388_FF07, 0x0009_0000, 0x938A_FF07, 0x0008_0009, 0x9009_9007, 0x8809_8109] },
+    Code { len: 63808, fnv: 0x9b9e_3450_dbb6_e9d8, every_host: true, from: 0xcc, to: 0xec,
+        words: &[0x9380_FF01, 0x0009_0000, 0x9382_FF01, 0x0008_0009, 0x8F00_8400, 0x8F02_8402, 0x9001_9001, 0x8801_8101] },
+    Code { len: 33472, fnv: 0xcc44_6873_c997_67c6, every_host: true, from: 0xc8, to: 0xe0,
+        words: &[0x9388_FF07, 0x0009_0000, 0x938A_FF07, 0x0008_0009, 0x9009_9007, 0x8809_8109] },
+    Code { len: 65280, fnv: 0x8224_245b_d4cb_fcf6, every_host: true, from: 0xcc, to: 0xec,
+        words: &[0x9380_FF01, 0x0009_0000, 0x9382_FF01, 0x0008_0009, 0x8F00_8400, 0x8F02_8402, 0x9001_9001, 0x8801_8101] },
+    Code { len: 43136, fnv: 0x5139_d6e7_cb9a_2f18, every_host: true, from: 0xd0, to: 0xf0,
+        words: &[0x9387_FF08, 0x0009_0000, 0x9389_FF08, 0x0008_0009, 0x8F07_8407, 0x8F09_8409, 0x9008_9008, 0x8808_8108] },
+    Code { len: 65280, fnv: 0x9bfb_6abd_44b2_9e99, every_host: true, from: 0xcc, to: 0xec,
+        words: &[0x9380_FF01, 0x0009_0000, 0x9382_FF01, 0x0008_0009, 0x8F00_8400, 0x8F02_8402, 0x9001_9001, 0x8801_8101] },
+    Code { len: 141120, fnv: 0x090b_81b6_1726_b685, every_host: true, from: 0xd4, to: 0xf4,
+        words: &[0x9380_FF01, 0x0009_0000, 0x9382_FF01, 0x0008_0009, 0x8F00_8400, 0x8F02_8402, 0x9001_9001, 0x8801_8101] },
+    Code { len: 78976, fnv: 0x9f3e_cbb0_9d36_2bb3, every_host: true, from: 0xcc, to: 0xec,
+        words: &[0x9380_FF01, 0x0009_0000, 0x9382_FF01, 0x0008_0009, 0x8F00_8400, 0x8F02_8402, 0x9001_9001, 0x8801_8101] },
+    Code { len: 169536, fnv: 0x4b83_83b7_f3bb_a33c, every_host: true, from: 0xd4, to: 0xf4,
+        words: &[0x9380_FF01, 0x0009_0000, 0x9382_FF01, 0x0008_0009, 0x8F00_8400, 0x8F02_8402, 0x9001_9001, 0x8801_8101] },
+    Code { len: 72448, fnv: 0x9f01_b41d_7161_9e8d, every_host: true, from: 0xcc, to: 0xec,
+        words: &[0x9380_FF01, 0x0009_0000, 0x9382_FF01, 0x0008_0009, 0x8F00_8400, 0x8F02_8402, 0x9001_9001, 0x8801_8101] },
+    Code { len: 21952, fnv: 0x3e83_9da5_b0de_010d, every_host: true, from: 0xcc, to: 0xe4,
+        words: &[0x9382_FF01, 0x0009_0000, 0x9388_FF01, 0x0008_0009, 0x9003_9001, 0x8803_8103] },
+    Code { len: 19840, fnv: 0x3c62_bdb9_5644_e81d, every_host: true, from: 0xf0, to: 0x100,
+        words: &[0xD548_0003, 0x0225_0100, 0xD548_0007, 0x0221_1300] },
+    Code { len: 19840, fnv: 0x3c62_bdb9_5644_e81d, every_host: true, from: 0x200, to: 0x208,
+        words: &[0x2C2E_0090, 0x382E_2E81] },
+    Code { len: 25408, fnv: 0x137b_85e3_b21e_102d, every_host: true, from: 0xcc, to: 0xe4,
+        words: &[0x9382_FF01, 0x0009_0000, 0x9388_FF01, 0x0008_0009, 0x9003_9001, 0x8803_8103] },
+    Code { len: 23488, fnv: 0x9a0d_6767_f598_525d, every_host: true, from: 0xf0, to: 0x100,
+        words: &[0xD548_0003, 0x0225_0100, 0xD548_0007, 0x0221_1300] },
+    Code { len: 23488, fnv: 0x9a0d_6767_f598_525d, every_host: true, from: 0x220, to: 0x228,
+        words: &[0x2C10_0090, 0x3810_1081] },
+    Code { len: 226048, fnv: 0xe26a_19ee_8835_64ca, every_host: true, from: 0xec, to: 0x104,
+        words: &[0x9382_FF01, 0x0009_0000, 0x9388_FF01, 0x0008_0009, 0x9003_9001, 0x8803_8103] },
+    Code { len: 231488, fnv: 0x22d2_7b65_4740_98e6, every_host: true, from: 0xec, to: 0x104,
+        words: &[0x9382_FF01, 0x0009_0000, 0x9388_FF01, 0x0008_0009, 0x9003_9001, 0x8803_8103] },
+    Code { len: 138304, fnv: 0x205c_d93f_8d14_4bff, every_host: true, from: 0xf0, to: 0x108,
+        words: &[0x9382_FF01, 0x0009_0000, 0x9388_FF01, 0x0008_0009, 0x9003_9001, 0x8803_8103] },
+    Code { len: 239424, fnv: 0xb1ff_265b_9d06_0f84, every_host: true, from: 0xf8, to: 0x110,
+        words: &[0x9382_FF01, 0x0009_0000, 0x9388_FF01, 0x0008_0009, 0x9003_9001, 0x8803_8103] },
+    Code { len: 126336, fnv: 0x5ecc_7214_21c2_d89e, every_host: true, from: 0xec, to: 0x104,
+        words: &[0x9382_FF01, 0x0009_0000, 0x9388_FF01, 0x0008_0009, 0x9003_9001, 0x8803_8103] },
+    Code { len: 165568, fnv: 0x3b34_7149_9ed3_667b, every_host: true, from: 0xe0, to: 0x100,
+        words: &[0x9380_FF01, 0x0009_0000, 0x9382_FF01, 0x0008_0009, 0x8F00_8400, 0x8F02_8402, 0x9001_9001, 0x8801_8101] },
+    Code { len: 131712, fnv: 0x03a3_ecab_2522_45a6, every_host: true, from: 0xec, to: 0x104,
+        words: &[0x9382_FF01, 0x0009_0000, 0x9388_FF01, 0x0008_0009, 0x9003_9001, 0x8803_8103] },
+    Code { len: 88960, fnv: 0x1f30_8a3e_a724_5a42, every_host: true, from: 0xf0, to: 0x108,
+        words: &[0x9382_FF01, 0x0009_0000, 0x9388_FF01, 0x0008_0009, 0x9003_9001, 0x8803_8103] },
+    Code { len: 139328, fnv: 0x004d_0df5_1673_6998, every_host: true, from: 0xf8, to: 0x110,
+        words: &[0x9382_FF01, 0x0009_0000, 0x9388_FF01, 0x0008_0009, 0x9003_9001, 0x8803_8103] },
+    Code { len: 115072, fnv: 0xeea0_1d78_0b42_dd7c, every_host: true, from: 0xe0, to: 0x100,
+        words: &[0x9380_FF01, 0x0009_0000, 0x9382_FF01, 0x0008_0009, 0x8F00_8400, 0x8F02_8402, 0x9001_9001, 0x8801_8101] },
+    // (The lighting tiles' lists end here.)
 ]
 }

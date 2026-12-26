@@ -132,37 +132,81 @@ pub(crate) fn hand_out<T>(
     answer(kind, iid, Some(Box::into_raw(object).cast()), out)
 }
 
-/// Release for objects made by [`hand_out`]: the last reference frees it.
+/// Release for objects made by [`hand_out`]: the last reference frees it, once
+/// the calls noted on lists are carried out that may name it (`crate::list`'s
+/// notes).
 pub(crate) fn release_boxed<T>(this: This) -> u32 {
-    release_boxed_held::<T, ()>(this, || ())
+    one_less(this, || {
+        crate::list::notes::before_an_end();
+        // SAFETY: that was the last reference to a `Box<T>`.
+        unsafe { end::<T>(this) };
+    })
+}
+
+/// [`release_boxed`] for an object no call on a list names.
+pub(crate) fn release_boxed_unnamed<T>(this: This) -> u32 {
+    // SAFETY: that was the last reference to a `Box<T>`.
+    one_less(this, || unsafe { end::<T>(this) })
+}
+
+/// [`release_boxed`] for an object of `kind` that may end later, on another
+/// thread, behind the calls noted by now: nobody waits. `place` says where it
+/// is, for what the title makes there next (`crate::list::notes::make_room`);
+/// None: this one waits, as [`release_boxed`].
+pub(crate) fn release_boxed_later<T>(this: This, kind: usize, place: impl FnOnce(&T) -> Option<crate::list::notes::Place>) -> u32 {
+    one_less(this, || {
+        // SAFETY: that was the last reference to a `Box<T>`: it is alive, and
+        // ended here or there, once.
+        unsafe {
+            if !crate::list::notes::puts_off(this, kind, end::<T>, || place(&*this.cast::<T>())) {
+                end::<T>(this);
+            }
+        }
+    })
 }
 
 /// [`release_boxed`] for an object that others find by its address in a
 /// list of their own: at the last reference, and only then, `hold` is
 /// called before the object is freed and what it returns is dropped after
 /// (the locks under which those others read the object, the object taken
-/// off their list under them).
+/// off their list under them). For an object no call on a list names.
 pub(crate) fn release_boxed_held<T, G>(this: This, hold: impl FnOnce() -> G) -> u32 {
-    // SAFETY: `this` is the header of a boxed `T`.
+    one_less(this, || {
+        let held = hold();
+        // SAFETY: that was the last reference to a `Box<T>`.
+        unsafe { end::<T>(this) };
+        drop(held);
+    })
+}
+
+/// Takes a reference off `this`; `last` is called for the last one.
+fn one_less(this: This, last: impl FnOnce()) -> u32 {
+    // SAFETY: `this` is the header of one of our objects.
     let refs = &unsafe { &*this }.refs;
     match refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)) {
         Ok(1) => {
-            let held = hold();
-            let addr = this as usize;
-            if PRIVATE_LEN.load(Ordering::Acquire) != 0 {
-                remove_private_data(addr);
-            }
-            if NAMED_LEN.load(Ordering::Acquire) != 0 {
-                remove_title_name(addr);
-            }
-            // SAFETY: that was the last reference to a `Box<T>`.
-            drop(unsafe { Box::from_raw(this.cast_mut().cast::<T>()) });
-            drop(held);
+            last();
             0
         }
         Ok(n) => n - 1,
         Err(_) => 0,
     }
+}
+
+/// Frees `this` with what is kept beside it by its address.
+///
+/// # Safety
+/// `this` is a `Box<T>` handed out ([`hand_out`]), with no reference left.
+unsafe fn end<T>(this: This) {
+    let addr = this as usize;
+    if PRIVATE_LEN.load(Ordering::Acquire) != 0 {
+        remove_private_data(addr);
+    }
+    if NAMED_LEN.load(Ordering::Acquire) != 0 {
+        remove_title_name(addr);
+    }
+    // SAFETY: as this function's contract.
+    drop(unsafe { Box::from_raw(this.cast_mut().cast::<T>()) });
 }
 
 /// Private data of every object, by object address and id.
@@ -340,7 +384,7 @@ pub(crate) const ROOT_SIGNATURE: usize = 12;
 pub(crate) const QUERY_HEAP: usize = 13;
 pub(crate) const COMMAND_SIGNATURE: usize = 14;
 pub(crate) const PIPELINE: usize = 15;
-const KINDS: [&str; 16] = [
+pub(crate) const KINDS: [&str; 16] = [
     "device",
     "DXGI device",
     "adapter",

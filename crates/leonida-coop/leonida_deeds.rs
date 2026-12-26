@@ -794,6 +794,44 @@ mod leonida_deeds_tests {
         assert_eq!(looks(&its, 30_000, 40_000), None);
     }
 
+    /// The host told of its explosion, and has it whole since: the one that is made in its place counts as no wreck by what was
+    /// said of the last. The whole update of the engine at a guest's.
+    #[test]
+    fn one_made_in_the_place_of_a_wreck_has_none_of_its_marks() {
+        let mut t = title();
+        t.has_bodies();
+        crate::coop::leonida_a_guests_session_for_tests(true);
+        *deeds() = Deeds::NONE;
+        OTHERWISE.lock().unwrap().clear();
+        REMADE_LAST_MS.store(0, Ordering::Relaxed);
+        t.player(HERE);
+        let car = t.make(Kind::Vehicle, at(20.0));
+        fake_title::set_wreck(car, true);
+        let mut its = slot(car, true);
+        (its.spawned_at_tick, its.applied_veh_flags) = (1, crate::coop::WORLD_ENT_FLAG_VEH_WRECKED);
+        assert!(is_a_wreck_there(&its));
+        *COOP_WORLD_SYNC_ENTS.lock().unwrap() = vec![its];
+        COOP_DIAG_WORLD_SYNC_ENTS.store(1, Ordering::SeqCst);
+        let began = Instant::now();
+        let mut tick = 100;
+        let marks = loop {
+            tick += 1;
+            COOP_WORLD_SYNC_ENTS.lock().unwrap().iter_mut().for_each(|s| s.last_rx_instant = Instant::now());
+            step_coop_main_tick(BASE, &t.table, tick);
+            let is = COOP_WORLD_SYNC_ENTS.lock().unwrap().iter().map(|s| (s.ent_ptr, s.applied_veh_flags)).next();
+            match is {
+                Some((one, marks)) if one != car => break Some(marks),
+                Some(_) if began.elapsed() < Duration::from_millis(3 * WRECK_WAITS_MS) => {}
+                _ => break None,
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        COOP_WORLD_SYNC_ENTS.lock().unwrap().clear();
+        COOP_DIAG_WORLD_SYNC_ENTS.store(0, Ordering::SeqCst);
+        crate::coop::leonida_a_guests_session_for_tests(false);
+        assert_eq!(marks, Some(0));
+    }
+
     /// The wreck is a car of the guest's own world, left by a player and the host's since: it is out of sight, and the
     /// host's is made in its place.
     #[test]

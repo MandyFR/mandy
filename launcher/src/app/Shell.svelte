@@ -2,9 +2,8 @@
   import { untrack } from 'svelte'
   import type { SettingsTabId } from '../lib/settings/layout'
   import { provideNavigate, provideStores } from '../lib/state/context'
+  import { sayCounted } from '../lib/state/countSaid'
   import { sayHdrLeftOff } from '../lib/state/hdrLeftOff'
-  import { offerSaves } from '../lib/state/savesOffer'
-  import { takeFirstSetupVisit } from '../lib/state/setupSeen'
   import type { Stores } from '../lib/state/stores'
   import { zoomFor } from '../lib/state/zoom'
   import { dueNews, latestNews, type News } from '../lib/news'
@@ -49,15 +48,16 @@
   }
 
   // What the launcher has to say by itself comes one thing at a time, and never over a start, a game or an update: the
-  // team's message, then once after an update the version's news (`newsSeen`), which wait for the message to be known.
+  // team's message, then once after an update the version's news (`newsSeen`), which wait for the message to be known. The
+  // first steps are gone through before any of it.
   const latest = $derived(latestNews(stores.version))
   let reopened = $state.raw<News | null>(null)
-  const quiet = $derived(!stores.run.active && stores.update.state.kind !== 'installing')
+  const quiet = $derived(
+    !stores.run.active && stores.update.state.kind !== 'installing' && stores.screen !== 'first-run',
+  )
   const message = $derived(quiet ? stores.message.current : null)
   const due = $derived(
-    quiet && stores.message.settled && stores.screen !== 'first-run'
-      ? dueNews(stores.version, stores.settings.config.newsSeen ?? '')
-      : null,
+    quiet && stores.message.settled ? dueNews(stores.version, stores.settings.config.newsSeen ?? '') : null,
   )
   const news = $derived(reopened ?? due)
 
@@ -68,35 +68,16 @@
 
   // Pages go to another page through the same function as the tabs.
   provideNavigate(navigate)
-
-  // The very first opening on this PC shows PC SETUP once, as the previous launcher did (`takeFirstSetupVisit`). With
-  // the welcome on screen, its Continue does it (PlayPage): nothing opens behind it. Without the welcome (both paths
-  // found by themselves) it opens at once, as soon as a page may change (after the intro).
   // svelte-ignore state_referenced_locally
-  const welcome = stores.screen === 'first-run'
-  $effect(() => {
-    if (introing || welcome) return
-    untrack(() => {
-      if (takeFirstSetupVisit()) navigate('setup')
-    })
-  })
+  stores.goThrough(navigate)
 
-  // Saves found on this PC while Mandy has none: a notice offers the import once (`savesOffered`), never over the
-  // install box, the shortcuts question or the welcome, nor during the intro.
-  let savesOffer = false
+  // Mandy's own save is read for PLAY's line under the button; with none, those of other programs are looked for. The first
+  // steps do it themselves.
+  let looked = false
   $effect(() => {
-    if (savesOffer || introing || stores.selfInstall.shown || !stores.settings.config.shortcutsAsked) return
-    if (stores.screen === 'first-run') return
-    savesOffer = true
-    untrack(() => {
-      void offerSaves({
-        commands: stores.commands,
-        saves: stores.saves,
-        settings: stores.settings,
-        notices: stores.notices,
-        open: () => navigate('setup'),
-      })
-    })
+    if (looked || introing || stores.selfInstall.shown || stores.screen === 'first-run') return
+    looked = true
+    untrack(() => void stores.saves.look())
   })
 
   // HDR that the change of 2.2.0 left off is said once the intro is over.
@@ -111,6 +92,15 @@
         open: () => navigate('settings', 'display'),
       }),
     )
+  })
+
+  // That the player is counted is said once, never over a question or the first steps.
+  let countSaid = false
+  $effect(() => {
+    if (countSaid || introing || stores.selfInstall.shown || !stores.settings.config.shortcutsAsked) return
+    if (stores.screen === 'first-run') return
+    countSaid = true
+    untrack(() => sayCounted(stores))
   })
 
   // The start after an install removes the old copy (or says what to delete by hand).
@@ -179,8 +169,8 @@
   <!-- A launcher run from where the release was unpacked installs itself first, before anything else is asked. -->
   {#if !introing && stores.selfInstall.shown}
     <SelfInstallPrompt />
-  {:else if !introing && !stores.settings.config.shortcutsAsked}
-    <!-- The first start asks once whether to make the shortcuts, after the intro (`shortcutsAsked` in config.json). -->
+  {:else if !introing && !stores.settings.config.shortcutsAsked && stores.screen !== 'first-run'}
+    <!-- Asked once (`shortcutsAsked` in config.json): the first steps ask it themselves, this is for an older config. -->
     <ShortcutsPrompt />
   {:else if !introing && stores.report.open}
     <!-- The player asked for it: before what the launcher says by itself. -->

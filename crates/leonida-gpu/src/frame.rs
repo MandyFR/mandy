@@ -141,6 +141,16 @@ pub fn comes_with_steady(variable: &str) -> bool {
     pacer::comes_along(variable)
 }
 
+/// Whether the steady pacer is the one that paces now: `frame_pacer` in F1 turns it off and on while the title runs, and
+/// it holds nothing while frames are generated.
+pub fn steady_now() -> bool {
+    paces_steady(pacer::mode(), steady::generating())
+}
+
+fn paces_steady(mode: pacer::Mode, generating: bool) -> bool {
+    mode == pacer::Mode::Steady && !generating
+}
+
 /// The interval to pace by; the caller holds the clock's lock.
 fn current_interval() -> Duration {
     if pacer::mode() == pacer::Mode::Steady
@@ -612,6 +622,26 @@ pub(crate) extern "system" fn statistics(
 mod tests {
     use super::*;
 
+    /// Held by a test that turns the pacer off or goes by it.
+    static PACER: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn the_steady_pacer_paces_nothing_while_frames_are_generated() {
+        let _held = PACER.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(paces_steady(pacer::Mode::Steady, false));
+        assert!(!paces_steady(pacer::Mode::Steady, true));
+        for mode in [pacer::Mode::Even, pacer::Mode::Off] {
+            assert!(!paces_steady(mode, false) && !paces_steady(mode, true));
+        }
+        // And what the switches ask is that: the pacer runs in a test as by default.
+        assert_eq!(pacer::mode(), pacer::Mode::Steady);
+        for generating in [false, true, false] {
+            steady::GENERATING.set(Some(generating));
+            assert_eq!(steady_now(), !generating);
+        }
+        steady::GENERATING.set(None);
+    }
+
     #[test]
     fn the_cap_paces_in_place_of_a_stale_interval() {
         let sixtieth = SIXTIETH;
@@ -778,6 +808,7 @@ mod tests {
     #[test]
     fn the_clock_keeps_to_the_cap_and_to_the_title_without_one() {
         let interval = || clock().as_ref().map(|c| c.interval);
+        let _held = PACER.lock().unwrap_or_else(|e| e.into_inner());
         // Without the steady pacer, whose clock follows what the title asks for ([`asked`]).
         pacer::ask(false);
         // A cap seen before the clock is made by a wait.

@@ -196,6 +196,7 @@ fn translated_as(
             slot_views: Vec::new(),
             packed_outputs,
         },
+        code: Default::default(),
         used: Vec::new(),
         stores: false,
         stores_by_address: false,

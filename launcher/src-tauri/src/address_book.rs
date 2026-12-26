@@ -11,6 +11,10 @@
 //! The book decides which version is offered (`updater.rs`). The places that publish releases are asked too, for the day
 //! no book is agreed on or one was forgotten.
 //!
+//! Under one name everywhere, a search would find every place at once, the spare ones first of all. So the list may give
+//! the file a name of its own at each place, and what is there may be scrambled (`scramble.rs`). The plain file under its
+//! old name ([`FILE`]) is still read, everywhere: the launchers up to 2.2.0 know no other.
+//!
 //! A place taken over does more harm than a dead one: `gone` names the hosts that are no longer Mandy's. From then on they
 //! are not read, not counted, not asked for a release, not downloaded from and not linked to, those of the program's list
 //! included ([`Known::is_gone`]), from the first moment of the next start. A later book can take one back.
@@ -31,8 +35,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     message,
-    place::{self, Program, host},
-    settings, stats,
+    place::{self, Place, Program, host},
+    scramble, settings, stats,
     updater::{self, Log},
 };
 
@@ -45,7 +49,7 @@ const PROGRAM: Program = include!(concat!(env!("OUT_DIR"), "/book_places.rs"));
 #[cfg(all(test, not(feature = "real-places")))]
 const PROGRAM: Program = tests::PROGRAM;
 
-/// The book's name at every place, and that of the last one agreed on, in the launcher's own folder.
+/// The book's name at a place that has no other for it, and that of the last one agreed on, in the launcher's own folder.
 pub(crate) const FILE: &str = "where-is-mandy.json";
 
 /// Who speaks at an address: the voice the list gives to its site, else the site itself.
@@ -82,6 +86,10 @@ pub(crate) struct Book {
     /// The folders this file is read from, besides the program's.
     #[serde(default)]
     books: Vec<String>,
+    /// The same, each the whole address of the file, whatever its name. In a field of its own: a launcher up to 2.2.0
+    /// refuses a book whose `books` has anything but folders.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    files: Vec<String>,
     /// The hosts that are no longer Mandy's: a name takes all that is under it, `github.com` Mandy's page there.
     #[serde(default)]
     gone: Vec<String>,
@@ -90,16 +98,18 @@ pub(crate) struct Book {
 impl Book {
     /// The file in `bytes`, whole, or why not.
     fn read(bytes: &[u8]) -> Result<Self> {
-        let mut book: Self = serde_json::from_slice(settings::without_bom(bytes))?;
+        let mut book: Self = serde_json::from_slice(settings::without_bom(&scramble::plain(bytes)))?;
         ensure!(updater::is_version(&book.version), "its version is not one");
         ensure!((1..=updater::MAX_RELEASE_ZIP).contains(&book.size), "{} bytes is no size for {}", book.size, updater::ASSET_NAME);
         book.sha256 = updater::sha256_of(&book.sha256).context("its SHA-256 is not one")?;
         ensure!((1..=MAX_ADDRESSES).contains(&book.hosts.len()), "it has {} hosts", book.hosts.len());
-        ensure!(book.books.len() <= MAX_ADDRESSES, "it has {} books", book.books.len());
+        ensure!(book.books.len() <= MAX_ADDRESSES && book.files.len() <= MAX_ADDRESSES, "it has too many books");
         let zip = |address: &String| host(address).is_some() && address.ends_with(".zip");
         ensure!(book.hosts.iter().all(zip), "one of its hosts is not the address of a zip");
         let folder = |address: &String| host(address).is_some() && address.ends_with('/');
         ensure!(book.books.iter().all(folder), "one of its books is not the address of a folder");
+        let file = |address: &String| host(address).is_some() && !address.ends_with('/');
+        ensure!(book.files.iter().all(file), "one of its files is not the address of a file");
         ensure!(book.gone.len() <= MAX_GONE, "it has {} hosts gone", book.gone.len());
         let name = |name: &String| host(&format!("https://{name}/")) == Some(name);
         ensure!(book.gone.iter().all(name), "one of its hosts gone is not the name of a host");
@@ -140,14 +150,17 @@ fn agreed(said: &[(String, Book)], gone: &[String]) -> Option<Book> {
         }
         let in_group = || said.iter().map(|(_, other)| other).filter(|other| other.says_the_same(book));
         let seq = in_group().map(|one| one.seq).filter(|seq| group(&|other| other.seq >= *seq)).max()?;
-        let mut books: Vec<String> = Vec::new();
-        for folder in in_group().flat_map(|one| &one.books) {
-            if !books.contains(folder) && group(&|other| other.books.contains(folder)) {
-                books.push(folder.clone());
+        let named = |of: fn(&Book) -> &Vec<String>| {
+            let mut named: Vec<String> = Vec::new();
+            for address in in_group().flat_map(of) {
+                if !named.contains(address) && group(&|other| of(other).contains(address)) {
+                    named.push(address.clone());
+                }
             }
-        }
-        books.truncate(MAX_ADDRESSES);
-        found.push(Book { seq, books, ..book.clone() });
+            named.truncate(MAX_ADDRESSES);
+            named
+        };
+        found.push(Book { seq, books: named(|book| &book.books), files: named(|book| &book.files), ..book.clone() });
     }
     let last = found.iter().map(|book| book.seq).max()?;
     let mut newest = found.into_iter().filter(|book| book.seq == last);
@@ -273,29 +286,58 @@ fn keep(base: &Path, known: &Known) -> Result<()> {
     Ok(())
 }
 
-/// The folders to read: the program's (and `more`), then those of the last book, without those on a host that is gone.
-fn folders(more: &[&str], kept: &Known) -> Vec<String> {
-    let listed = PROGRAM.places.iter().map(|place| place.folder);
-    let mut all: Vec<String> = listed.chain(more.iter().copied()).map(str::to_owned).collect();
-    for folder in kept.book.iter().flat_map(|book| &book.books) {
-        if !all.contains(folder) {
-            all.push(folder.clone());
+/// A place to read: its address, and the files to ask there, in turn until one is there.
+#[derive(Clone, Debug, PartialEq)]
+struct Spot {
+    at: String,
+    files: Vec<String>,
+}
+
+impl Spot {
+    /// A folder where the file `old` may have a name of its own, `new`. The old one is asked for after it.
+    fn folder(folder: &str, new: Option<&str>, old: &str) -> Self {
+        Self { at: folder.to_owned(), files: new.into_iter().chain([old]).map(|name| format!("{folder}{name}")).collect() }
+    }
+
+    fn listed(place: &Place) -> Self {
+        Self::folder(place.folder, place.book, FILE)
+    }
+}
+
+/// The places to read: the program's (and `more`), then those of the last book, without those on a host that is gone.
+fn spots(more: &[Spot], kept: &Known) -> Vec<Spot> {
+    let mut all: Vec<Spot> = PROGRAM.places.iter().map(Spot::listed).chain(more.iter().cloned()).collect();
+    if let Some(book) = &kept.book {
+        let folders = book.books.iter().map(|folder| Spot::folder(folder, None, FILE));
+        for spot in folders.chain(book.files.iter().map(|file| Spot { at: file.clone(), files: vec![file.clone()] })) {
+            // (A file of a place that is there already is asked for already.)
+            if !all.iter().any(|known| known.at == spot.at || known.files.contains(&spot.at)) {
+                all.push(spot);
+            }
         }
     }
-    all.retain(|folder| !kept.is_gone(folder));
+    all.retain(|spot| !kept.is_gone(&spot.at));
     all
 }
 
 /// Whether enough voices are left to agree on a book after this one. Without them nothing could ever be said again, not
 /// even that a host is back.
-fn leaves_enough(more: &[&str], book: &Book) -> bool {
-    let after = folders(more, &Known { book: Some(book.clone()), ..Known::default() });
-    after.iter().filter_map(|folder| voice(folder)).collect::<BTreeSet<_>>().len() >= VOICES
+fn leaves_enough(more: &[Spot], book: &Book) -> bool {
+    let after = spots(more, &Known { book: Some(book.clone()), ..Known::default() });
+    after.iter().filter_map(|spot| voice(&spot.at)).collect::<BTreeSet<_>>().len() >= VOICES
 }
 
-/// The addresses of `file` at every place: the team's message is read from the same ones.
+/// The addresses of the team's message, `file` where it has no other name: at the program's places, then in the folders of
+/// the last book.
 pub(crate) fn addresses(base: &Path, file: &str) -> Vec<String> {
-    folders(&[], &last(base)).into_iter().map(|folder| folder + file).collect()
+    let kept = last(base);
+    let mut all: Vec<Spot> = PROGRAM.places.iter().map(|place| Spot::folder(place.folder, place.message, file)).collect();
+    for folder in kept.book.iter().flat_map(|book| &book.books) {
+        if !all.iter().any(|spot| spot.at == *folder) {
+            all.push(Spot::folder(folder, None, file));
+        }
+    }
+    all.into_iter().filter(|spot| !kept.is_gone(&spot.at)).flat_map(|spot| spot.files).collect()
 }
 
 /// The address of `path` at the relay, which counts the games (`live_count.rs`) and takes the bug reports (`report.rs`);
@@ -326,22 +368,24 @@ pub(crate) fn current(base: &Path, log: Log<'_>) -> Known {
     current_with(base, &[], log, &|url| message::fetch(url, TIMEOUT))
 }
 
-fn current_with(base: &Path, more: &[&str], log: Log<'_>, fetch: &(dyn Fn(&str) -> Result<Option<Vec<u8>>> + Sync)) -> Known {
+fn current_with(base: &Path, more: &[Spot], log: Log<'_>, fetch: &(dyn Fn(&str) -> Result<Option<Vec<u8>>> + Sync)) -> Known {
     let kept = last(base);
-    let folders = folders(more, &kept);
+    let spots = spots(more, &kept);
+    // The first file that is there: when it is no good, the old name does not stand in for it.
+    let ask = |spot: &Spot| spot.files.iter().map(|file| fetch(file)).find(|answer| !matches!(answer, Ok(None))).unwrap_or(Ok(None));
     let answers: Vec<_> = std::thread::scope(|scope| {
-        let asked: Vec<_> = folders.iter().map(|folder| scope.spawn(move || fetch(&format!("{folder}{FILE}")))).collect();
+        let asked: Vec<_> = spots.iter().map(|spot| scope.spawn(move || ask(spot))).collect();
         asked.into_iter().map(|one| one.join().unwrap_or(Ok(None))).collect()
     });
     let mut said = Vec::new();
-    for (folder, answer) in folders.into_iter().zip(answers) {
-        let public = is_public(&folder);
-        let place = if public { host(&folder).unwrap_or_default().to_owned() } else { "another place".to_owned() };
+    for (Spot { at, .. }, answer) in spots.into_iter().zip(answers) {
+        let public = is_public(&at);
+        let place = if public { host(&at).unwrap_or_default().to_owned() } else { "another place".to_owned() };
         // No file there: there is no book yet, or that place is no longer Mandy's.
         match answer.and_then(|bytes| bytes.map(|bytes| Book::read(&bytes)).transpose()) {
             Ok(Some(book)) => {
                 log(&format!("Where Mandy is, {place}: book {}, v{} ({})", book.seq, book.version, book.sha256));
-                said.push((folder, book));
+                said.push((at, book));
             }
             Ok(None) => {}
             Err(error) if public => log(&format!("Where Mandy is, {place}: {error:#}")),
@@ -371,14 +415,29 @@ fn current_with(base: &Path, more: &[&str], log: Log<'_>, fetch: &(dyn Fn(&str) 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::place::{List, Listed, Place};
+    use crate::{
+        place::{List, Listed},
+        scramble::tests::scrambled,
+    };
 
     /// The program's list in the tests: a forge that writes to GitHub, both with releases, and a page.
     #[cfg_attr(feature = "real-places", allow(dead_code))]
     pub(super) const PROGRAM: Program = Program {
         places: &[
-            Place { folder: FORGE, voice: Some("forge"), releases: Some("https://git.forge.example/Mandy/Mandy") },
-            Place { folder: GITHUB, voice: Some("forge"), releases: Some("https://github.com/sample-team/mandy") },
+            Place {
+                folder: FORGE,
+                book: None,
+                message: None,
+                voice: Some("forge"),
+                releases: Some("https://git.forge.example/Mandy/Mandy"),
+            },
+            Place {
+                folder: GITHUB,
+                book: None,
+                message: None,
+                voice: Some("forge"),
+                releases: Some("https://github.com/sample-team/mandy"),
+            },
         ],
         links: &["https://forge.example/"],
         relay: Some("https://relay.example/"),
@@ -390,6 +449,11 @@ pub(crate) mod tests {
     const TWO: &str = "https://two.example/";
     const THREE: &str = "https://three.example/";
 
+    /// Places that are not in this list, their file under its old name.
+    fn also(folders: &[&str]) -> Vec<Spot> {
+        folders.iter().map(|folder| Spot::folder(folder, None, FILE)).collect()
+    }
+
     fn sha(of: &str) -> String {
         use sha2::{Digest, Sha256};
         format!("{:x}", Sha256::digest(of))
@@ -398,7 +462,7 @@ pub(crate) mod tests {
     /// The book `seq` of `version`, its zip being `zip`, to download from `hosts`.
     fn book(seq: u64, version: &str, zip: &str, hosts: &[&str]) -> Book {
         let hosts = hosts.iter().map(|address| (*address).to_owned()).collect();
-        Book { seq, version: version.into(), size: 100, sha256: sha(zip), hosts, books: vec![], gone: vec![] }
+        Book { seq, version: version.into(), size: 100, sha256: sha(zip), hosts, books: vec![], files: vec![], gone: vec![] }
     }
 
     /// What the tests of `updater.rs` go by.
@@ -424,7 +488,7 @@ pub(crate) mod tests {
 
     fn answered_by(places: &[&str], base: &Path, version: &str, sha256: &str, zip: &str) -> Known {
         let said = serde_json::to_vec(known(version, sha256, &[zip], true).book().unwrap()).unwrap();
-        current_with(base, &[ONE, TWO, THREE], &|_| {}, &|url| {
+        current_with(base, &also(&[ONE, TWO, THREE]), &|_| {}, &|url| {
             if places.iter().any(|place| url.starts_with(place)) { Ok(Some(said.clone())) } else { Err(anyhow::anyhow!("no answer")) }
         })
     }
@@ -600,7 +664,7 @@ pub(crate) mod tests {
             answers.lock().unwrap().insert(format!("{at}{FILE}"), serde_json::to_vec(book).unwrap());
         };
         let fetch = |url: &str| Ok(answers.lock().unwrap().get(url).cloned());
-        let read = |hidden: &[&str]| current_with(base.path(), hidden, &|_| {}, &fetch);
+        let read = |hidden: &[&str]| current_with(base.path(), &also(hidden), &|_| {}, &fetch);
         // No book anywhere, as on the day of the release.
         assert!(read(&[]).book().is_none());
         assert_eq!(read(&[]).shown(), ["git.forge.example/Mandy/Mandy", "github.com/sample-team/mandy"]);
@@ -614,7 +678,7 @@ pub(crate) mod tests {
         assert!(read(&[]).book().is_none());
         assert_eq!(read(&[ONE]).book(), Some(&first));
         // The places it adds count from the next launch on, even for a launcher built without the other list.
-        assert_eq!(folders(&[], &last(base.path())), [FORGE, GITHUB, TWO, THREE]);
+        assert_eq!(spots(&[], &last(base.path())), also(&[FORGE, GITHUB, TWO, THREE]));
         let next = Book { books: first.books.clone(), ..book(8, "2.4.0", "next", &[NEW]) };
         put(TWO, &next);
         assert_eq!(read(&[]).book().unwrap().version, "2.3.0");
@@ -627,6 +691,53 @@ pub(crate) mod tests {
         let known = read(&[]);
         assert_eq!((known.book(), known.fresh), (Some(&next), false));
         assert_eq!(last(base.path()).book(), Some(&next));
+    }
+
+    /// Each place has a name of its own for the file, and what is there is scrambled. The old file still counts where the
+    /// new one is not, and they agree with each other; a new place comes with the whole address of its file.
+    #[test]
+    fn a_book_is_read_under_the_name_it_has_at_each_place() {
+        const FURTHER: &str = "https://further.example/notes/a81.dat";
+        let base = tempfile::tempdir().unwrap();
+        let answers = std::sync::Mutex::new(std::collections::HashMap::<String, Vec<u8>>::new());
+        let asked = std::sync::Mutex::new(Vec::<String>::new());
+        let put = |at: String, file: Vec<u8>| drop(answers.lock().unwrap().insert(at, file));
+        let fetch = |url: &str| {
+            asked.lock().unwrap().push(url.to_owned());
+            Ok(answers.lock().unwrap().get(url).cloned())
+        };
+        let list = [Spot::folder(ONE, Some("palms.txt"), FILE), Spot::folder(TWO, Some("tide-4.bin"), FILE)];
+        let read = || {
+            asked.lock().unwrap().clear();
+            current_with(base.path(), &list, &|_| {}, &fetch)
+        };
+        let hidden = |book: &Book, drawn: u8| scrambled(&serde_json::to_vec(book).unwrap(), [drawn; 8]);
+
+        let first = Book { files: vec![FURTHER.into()], ..book(7, "2.3.0", "zip", &[NEW]) };
+        put(format!("{ONE}palms.txt"), hidden(&first, 1));
+        assert!(read().book().is_none(), "one place alone");
+        // The other one still has the old file, for the older launchers.
+        put(format!("{TWO}{FILE}"), serde_json::to_vec(&first).unwrap());
+        let known = read();
+        assert_eq!((known.book(), known.fresh), (Some(&first), true));
+        let of_one: Vec<String> = asked.lock().unwrap().iter().filter(|url| url.starts_with(ONE)).cloned().collect();
+        assert_eq!(of_one, [format!("{ONE}palms.txt")], "its old name is not asked for: the new file is there");
+        // The new place counts from the next launch on, under its own name alone.
+        let next = Book { files: first.files.clone(), ..book(8, "2.4.0", "next", &[NEW]) };
+        put(FURTHER.into(), hidden(&next, 2));
+        put(format!("{TWO}tide-4.bin"), hidden(&next, 3));
+        assert_eq!(read().book(), Some(&next));
+        let of_further: Vec<String> = asked.lock().unwrap().iter().filter(|url| url.contains("further")).cloned().collect();
+        assert_eq!(of_further, [FURTHER]);
+        // A file that is there and says nothing good is that place's answer: the old name does not stand in for it.
+        put(format!("{TWO}tide-4.bin"), b"00".to_vec());
+        put(format!("{TWO}{FILE}"), serde_json::to_vec(&book(9, "2.5.0", "last", &[NEW])).unwrap());
+        assert_eq!(read().book(), Some(&next));
+        assert!(!asked.lock().unwrap().contains(&format!("{TWO}{FILE}")));
+        // The launchers up to 2.2.0 take folders alone in `books`, and leave a field they do not know aside.
+        let as_folder = Book { books: vec![FURTHER.into()], ..first.clone() };
+        assert!(Book::read(&serde_json::to_vec(&as_folder).unwrap()).is_err());
+        assert!(Book::read(&serde_json::to_vec(&Book { files: vec![ONE.into()], ..first }).unwrap()).is_err());
     }
 
     /// Two others say that the forge is gone: its own voice does not count for it, nor that of what it writes to.
@@ -680,7 +791,7 @@ pub(crate) mod tests {
         let lines = std::cell::RefCell::new(Vec::new());
         let read = || {
             asked.lock().unwrap().clear();
-            current_with(base.path(), &[ONE, TWO], &|line| lines.borrow_mut().push(line.to_owned()), &fetch)
+            current_with(base.path(), &also(&[ONE, TWO]), &|line| lines.borrow_mut().push(line.to_owned()), &fetch)
         };
         let forge_asked = || asked.lock().unwrap().iter().any(|url| url.starts_with(FORGE));
 
@@ -728,7 +839,7 @@ pub(crate) mod tests {
             let lines = std::cell::RefCell::new(Vec::new());
             let said = serde_json::to_vec(book).unwrap();
             let fetch = |url: &str| Ok((url.starts_with(ONE) || url.starts_with(THREE)).then(|| said.clone()));
-            let known = current_with(base.path(), &[ONE], &|line| lines.borrow_mut().push(line.to_owned()), &fetch);
+            let known = current_with(base.path(), &also(&[ONE]), &|line| lines.borrow_mut().push(line.to_owned()), &fetch);
             assert_eq!((known.is_gone(FORGE), known.fresh, last(base.path()).is_gone(FORGE)), (taken, taken, taken));
             let refused = lines.borrow().iter().any(|line| line.contains("leaves fewer than 2 places able to agree is refused"));
             assert_eq!(refused, !taken);
@@ -742,7 +853,7 @@ pub(crate) mod tests {
         let lines = std::cell::RefCell::new(Vec::new());
         let good = serde_json::to_vec(&book(7, "2.3.0", "zip", &[NEW])).unwrap();
         for answer in [Ok(Some(good)), Ok(Some(b"{}".to_vec())), Err(())] {
-            current_with(base.path(), &[ONE], &|line| lines.borrow_mut().push(line.to_owned()), &|url| match &answer {
+            current_with(base.path(), &also(&[ONE]), &|line| lines.borrow_mut().push(line.to_owned()), &|url| match &answer {
                 Ok(bytes) => Ok(bytes.clone()),
                 Err(()) => Err(anyhow::anyhow!("cannot reach {url}")),
             });
@@ -757,6 +868,8 @@ pub(crate) mod tests {
     fn the_list_of_places_is_checked() {
         let listed = |folder: &str, voice: Option<&str>, releases: Option<&str>| Listed {
             folder: folder.to_owned(),
+            book: None,
+            message: None,
             voice: voice.map(str::to_owned),
             releases: releases.map(str::to_owned),
         };
@@ -771,7 +884,14 @@ pub(crate) mod tests {
         assert_eq!(list.voices(), 2);
         assert_eq!(list.relay.as_deref(), Some("https://relay.example/"));
         assert!(list.code().ends_with(r#", relay: Some("https://relay.example/") }"#), "{}", list.code());
-        assert!(list.code().contains(&format!("folder: \"{ONE}\", voice: None, releases: None")));
+        assert!(list.code().contains(&format!("folder: \"{ONE}\", book: None, message: None, voice: None, releases: None")));
+        // The names of the two files, the same at the places of one voice.
+        let named = format!("{FORGE} voice=forge book=a.dat message=b.dat\n{GITHUB} voice=forge book=a.dat\n{ONE} book=c.dat\n");
+        let named = List::read(&named).unwrap();
+        assert_eq!((named.places[0].book.as_deref(), named.places[0].message.as_deref()), (Some("a.dat"), Some("b.dat")));
+        assert!(named.code().contains(&format!("folder: \"{ONE}\", book: Some(\"c.dat\"), message: None")));
+        let twice = List::read(&format!("{ONE} book=a.dat\n{TWO} message=a.dat\n")).unwrap_err();
+        assert!(twice.starts_with("line 2: ") && twice.contains("gives the other away"), "{twice}");
         assert_eq!(List::read("# none\n").unwrap(), List::default());
         assert_eq!(List::default().code(), "crate::place::Program { places: &[], links: &[], relay: None }");
 
@@ -782,6 +902,11 @@ pub(crate) mod tests {
             ("https://three.example/ https://two.example/", "only voice="),
             ("https://three.example/ voice=a voice=b", "only voice="),
             ("https://three.example/ voice=La.Forge", "small letters"),
+            ("https://three.example/ book=where-is-Mandy.json", "searched for"),
+            ("https://three.example/ book=a/b.dat", "name of a file"),
+            ("https://three.example/ book=a.dat book=b.dat", "name of a file"),
+            ("https://three.example/ message=", "name of a file"),
+            ("https://three.example/ book=a.dat message=a.dat", "the same name"),
             ("https://three.example/ releases=https://three.example/mandy", "repository"),
             ("https://three.example/ releases=https://three.example/team/mandy/", "repository"),
             ("https://three.example/ releases=https://three.example/team/mandy", "of the same kind"),

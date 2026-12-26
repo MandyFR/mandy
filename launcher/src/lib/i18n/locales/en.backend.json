@@ -67,5 +67,17 @@
   "leonida.exe (Mandy core) is not set. Choose it in Settings → Game & Paths.": "leonida.exe (Mandy core) is not set. Choose it in Settings → Game & Paths.",
   "The file DLSS Ray Reconstruction needs on NVIDIA RTX cards (nvngx_dlssd.dll, 48 MB download). The option itself is off by default.": "The file DLSS Ray Reconstruction needs on NVIDIA RTX cards (nvngx_dlssd.dll, 48 MB download). The option itself is off by default.",
   "The data folder (saves and settings) is not set. Choose it in Settings → Game & Paths.": "The data folder (saves and settings) is not set. Choose it in Settings → Game & Paths.",
-  "The shader cache folder is not set. Choose it in Settings → Game & Paths.": "The shader cache folder is not set. Choose it in Settings → Game & Paths."
+  "The shader cache folder is not set. Choose it in Settings → Game & Paths.": "The shader cache folder is not set. Choose it in Settings → Game & Paths.",
+  "Limited by drive {drive}: {gb} GB at most with the RAM": "Limited by drive {drive}: {gb} GB at most with the RAM",
+  "Changed: Windows uses it once it is restarted.": "Changed: Windows uses it once it is restarted.",
+  "The game is not in this folder: it has no game_scarlett_master.exe.": "The game is not in this folder: it has no game_scarlett_master.exe.",
+  "This is not Mandy's core: choose leonida.exe.": "This is not Mandy's core: choose leonida.exe.",
+  "This folder does not exist.": "This folder does not exist.",
+  "Choose a .dll file.": "Choose a .dll file.",
+  "Write the whole path, with its drive.": "Write the whole path, with its drive.",
+  "This drive does not exist.": "This drive does not exist.",
+  "This is a file, not a folder.": "This is a file, not a folder.",
+  "Off. It is turned on in the PC's BIOS, often with “Above 4G Decoding”: the game then reaches all of the card's memory at once, which is faster.": "Off. It is turned on in the PC's BIOS, often with “Above 4G Decoding”: the game then reaches all of the card's memory at once, which is faster.",
+  "On, but this Windows is too old for the game to use it: it takes Windows 11 24H2 or later.": "On, but this Windows is too old for the game to use it: it takes Windows 11 24H2 or later.",
+  "{gpu} · {gb} GB · Intel Arc support is experimental: the game can start, and your logs help us": "{gpu} · {gb} GB · Intel Arc support is experimental: the game can start, and your logs help us"
 }

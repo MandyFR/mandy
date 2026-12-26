@@ -1,6 +1,13 @@
 export type ProcessKind = 'play' | 'shaders' | 'profile'
 export type CrashReason =
-  'access_violation' | 'device_lost' | 'cpp_exception' | 'fail_fast' | 'internal_error' | 'unsupported_gpu' | 'other'
+  | 'access_violation'
+  | 'device_lost'
+  | 'cpp_exception'
+  | 'fail_fast'
+  | 'internal_error'
+  | 'unsupported_gpu'
+  | 'not_responding'
+  | 'other'
 export type PrepareState = 'prepared' | 'not_prepared' | 'new_driver' | 'unknown'
 
 export type Values = Record<string, string>
@@ -105,11 +112,8 @@ export interface Config {
    * folder, or not installed yet.
    */
   installDir?: string
-  /**
-   * The start's notice "Saves found on this PC: import them?" was closed or used: not shown again. An older config
-   * without it reads false.
-   */
-  savesOffered?: boolean
+  /** The first steps are still to be shown: in a first config alone, until their Continue. */
+  firstSteps?: boolean
   /** HDR was on in the launcher and off in F1 when the two became one setting: said until the notice is closed. */
   hdrLeftOff?: boolean
   /**
@@ -128,6 +132,8 @@ export interface Config {
   messagesSeen?: string[]
   /** Count this player's games by version (live_count.rs); absent reads as on. */
   countPlays?: boolean
+  /** The notice that says so was closed or used. */
+  countSaid?: boolean
 }
 
 /**
@@ -458,6 +464,7 @@ export interface SetupCheck {
 export interface SavesAnswer {
   code:
     | 'imported'
+    | 'putBack'
     | 'usable'
     | 'gameRuns'
     | 'noSaves'
@@ -469,7 +476,7 @@ export interface SavesAnswer {
     | 'inUse'
     | 'readOnly'
     | 'noDataFolder'
-  /** `imported`: where Mandy's saves of before are now, null when there was none; else the folder it is about. */
+  /** `imported`, `putBack`: where what was there before is now, null when there was none; else the folder it is about. */
   folder: string | null
   /** `imported`: that folder is in the list of the saves found, for it holds a save of the story. */
   listed: boolean
@@ -478,10 +485,12 @@ export interface SavesAnswer {
 }
 
 /** Where a source of saves was found (pcsetup.rs, SaveKind): the card names it from this. */
-export type SaveKind = 'mandy15' | 'mandy2' | 'before' | 'mandyCopy' | 'beforeOnline' | 'vodka' | 'folder' | 'chosen'
+export type SaveKind =
+  'mandy15' | 'mandy2' | 'before' | 'mandyCopy' | 'beforeOnline' | 'setAside' | 'vodka' | 'folder' | 'chosen'
 
 export interface SaveSource {
-  /** The saves folder Import copies (a `7952987A\saves`, a `saves-backup-*` or an `online\saves-*`). */
+  /** The saves folder Import copies (a `7952987A\saves`, a `saves-backup-*`, an `online\saves-*`, or one save of
+   * `saves-set-aside`, which goes back alone). */
   savesDir: string
   kind: SaveKind
   /** The folder's name, for a `folder`, a `chosen` or a `before` (used by Mandy before) source; the date a `beforeOnline`
@@ -492,6 +501,8 @@ export interface SaveSource {
   newest: number
   /** When a `mandyCopy` or a `beforeOnline` was made, seconds since 1970; 0 otherwise. */
   copied: number
+  /** The size of a `setAside` save, in bytes; 0 otherwise. */
+  bytes: number
   /** The title the game shows for the newest story save (read from its header), without its "(Auto)", or null when it
    * does not read. */
   title: string | null
@@ -563,13 +574,15 @@ export interface SavedLogs {
   warning: string | null
 }
 
-/** The pipelines on record were made for this exe, card and driver, in this cache folder (stats.rs `PreparedFor`). */
+/** The pipelines on record were made for this exe, card, driver and Direct3D, in this cache folder (stats.rs `PreparedFor`). */
 export interface PreparedFor {
   exeSha256: string
   gpu: string
   driver: string
   /** The cache folder as configured; "" in records from before it was kept (and when none was configured). */
   cacheDir: string
+  /** The Direct3D 12 the game ran on; "" in records from before it was kept. */
+  direct3d: string
 }
 
 /** How much of the card's memory the last game took at its tightest moment (video_memory.rs). */
@@ -630,6 +643,8 @@ export interface ProcessStatus {
   removed?: string | null
   /** It crashed in the shader compiler of NVIDIA's driver. */
   nvidiaCompiler?: boolean
+  /** PLAY only: DLSS's frame generation was on and made no picture in all this game. */
+  generatedNone?: boolean
 }
 
 /** `start_check`: what the player is asked before a start. */
@@ -637,8 +652,17 @@ export interface StartCheck {
   /** The game's archives that are not in its folder: the first names, and how many there are. */
   missing: string[]
   missingCount: number
+  /** How many archives the whole game has. */
+  archives: number
+  /** So many are missing that there is no game to start: a refusal, not a question. */
+  notTheGame: boolean
   /** The drive without the room for the preparation this start begins with (bytes). */
   room: { drive: string; free: number; needed: number } | null
+  /**
+   * What Windows lacks to give the game its memory (page_file.rs): RAM and page file together, in bytes. `setting` is a
+   * page file PC SETUP puts right, `restart` one put right that Windows does not use yet, `drive` a drive with no room.
+   */
+  memory: { why: 'setting' | 'restart' | 'drive'; has: number; needed: number; drive: string } | null
   /** The runtime packages' DLLs that are not there: one for each package, under leonida.exe's folder. */
   gone: { package: string; file: string }[]
 }
