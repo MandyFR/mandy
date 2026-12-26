@@ -88,6 +88,31 @@ pub fn settle(at_most: Duration) -> bool {
     turns.1 >= last
 }
 
+/// Copies all of the player's saves to the folder `to`, which is made if there is one, while none is written: how many files.
+pub fn copy_to(to: &Path) -> Io<usize> {
+    let _turn = turn();
+    copied(&game().saves, to)
+}
+
+fn copied(from: &Path, to: &Path) -> Io<usize> {
+    if !from.is_dir() {
+        return Ok(0);
+    }
+    std::fs::create_dir_all(to)?;
+    let mut files = 0;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let (at, to) = (entry.path(), to.join(entry.file_name()));
+        if entry.file_type()?.is_dir() {
+            files += copied(&at, &to)?;
+        } else {
+            std::fs::copy(&at, &to)?;
+            files += 1;
+        }
+    }
+    Ok(files)
+}
+
 // ---- On disk -----------------------------------------------------------------------------------------------------------------------------
 
 /// Letters, digits, `-` and `_` stay; every other byte becomes `%XX`. (Never a dot, never a separator.)

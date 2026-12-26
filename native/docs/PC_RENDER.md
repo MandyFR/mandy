@@ -775,6 +775,8 @@ the program has in it and writes beside itself. `LEONIDA_NATIVE_DLSS5_DIRECT=0` 
 the usual engine's own, painted by the same code with the same words (`leonida-native-menu`, over `crates/leonida-menu` and `locales/` of the repository).
 Nothing of a panel is drawn by the card but the panel itself: a thread of ours makes a picture of it in ordinary memory, and the present lays that over the
 frame, texel for texel, from memory the card reads directly. A panel is painted anew when something on it changes, the figures twice a second at most.
+What a session with other players shows (the names over them, who is there, the messages: `panels/session.rs`) moves with every picture: the same texels lie elsewhere, more
+or less solid, and go to the card once (`Sheet`, which knows them by their place in memory).
 While none is open, that is a look at one number a frame, and the thread sleeps.
 
 **What a row of F1 does here** stands in one place, `leonida-native-menu/src/does.rs`: which of this engine's settings it is, with what a value is called

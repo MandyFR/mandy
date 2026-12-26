@@ -1,6 +1,7 @@
 //! How many people and cars there are: five functions of the engine's say how full its streets are to be, and each answers with its number times the
 //! player's now.
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Release};
+use std::sync::{Mutex, PoisonError};
 
 use leonida_native_game::hooks::Hooks;
 
@@ -12,6 +13,8 @@ const AS_IT_IS: u32 = 1f32.to_bits();
 static PEOPLE: AtomicU32 = AtomicU32::new(AS_IT_IS);
 static ROOM: AtomicU32 = AtomicU32::new(AS_IT_IS);
 static CARS: AtomicU32 = AtomicU32::new(AS_IT_IS);
+/// What the player asked for last, people and cars, and whether the streets are another player's: these are theirs then, as many as they want.
+static ASKED: Mutex<([Option<f32>; 2], bool)> = Mutex::new(([None; 2], false));
 
 fn share(asked: Option<f32>) -> f32 {
     asked.filter(|s| s.is_finite()).map_or(1.0, |s| s.clamp(0.0, MOST))
@@ -19,14 +22,26 @@ fn share(asked: Option<f32>) -> f32 {
 
 /// People, as a share of what the engine would have.
 pub fn set_people(asked: Option<f32>) {
-    let share = share(asked);
-    PEOPLE.store(share.to_bits(), Release);
-    ROOM.store(share.min(1.0).to_bits(), Release);
+    settle(|now| now.0[0] = asked);
 }
 
 /// Cars, on the road and parked.
 pub fn set_cars(asked: Option<f32>) {
-    CARS.store(share(asked).to_bits(), Release);
+    settle(|now| now.0[1] = asked);
+}
+
+/// Whether the streets are another player's, in a session: what this player asks for counts again when they are theirs.
+pub fn are_anothers(yes: bool) {
+    settle(|now| now.1 = yes);
+}
+
+fn settle(change: impl FnOnce(&mut ([Option<f32>; 2], bool))) {
+    let mut now = ASKED.lock().unwrap_or_else(PoisonError::into_inner);
+    change(&mut now);
+    let [people, cars] = now.0.map(|asked| share(asked.filter(|_| !now.1)));
+    PEOPLE.store(people.to_bits(), Release);
+    ROOM.store(people.min(1.0).to_bits(), Release);
+    CARS.store(cars.to_bits(), Release);
 }
 
 /// `$ours`: the engine's function (what it is given goes through untouched), and its number times `$by`.
@@ -105,5 +120,14 @@ mod tests {
         assert_eq!(all(), [0.0, 0.0, 0.0, 2.0, 2.0]);
         set_people(None);
         assert_eq!(all(), [2.0; 5]);
+        // The host's streets have as many as the host wants, whatever is asked for meanwhile.
+        set_people(Some(0.5));
+        are_anothers(true);
+        set_cars(Some(0.5));
+        assert_eq!(all(), [2.0; 5]);
+        are_anothers(false);
+        assert_eq!(all(), [1.0; 5]);
+        set_people(None);
+        set_cars(None);
     }
 }

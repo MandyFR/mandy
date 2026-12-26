@@ -345,8 +345,28 @@ engine's threads that record and send the drawing are as important as those of i
 
 ## The network
 
-`system/network.rs`. None. What the game would send are reports about crashes and about how it is played. Sockets, connections and requests answer with an
+`system/network.rs`. None for the game. What the game would send are reports about crashes and about how it is played. Sockets, connections and requests answer with an
 error; names are answered only as far as this computer knows them by itself.
+
+## Playing together
+
+`crates/leonida-native-online`. The session is the usual engine's, not one like it: its `build.rs` takes `crates/leonida-hle/src/online*`, `settings/online.rs` and
+`apps/leonida/src/game_actions*` as they stand, over the same engine (`crates/leonida-coop`). So a player with this engine and one with the usual one are in the
+same game, by the same invitation. What these files ask of the engine around them is in the crate's `src/`, and what the crate asks of this program is `Host`,
+given once at the start (`panels/session.rs`): whether F1 is open, the pad as the game has it, a copy of the saves with none being written
+(`saves::copy_to`), and that the streets are the host's (`engine/crowds.rs`: how many people and cars the player wants counts for their own alone).
+
+- **Alone nothing is there**: no thread, no socket, no byte of the game changed. The first Host or Join looks for the place in the game's update, gives the session
+  engine the game's address, copies the saves to `<data>/7952987A/online` and connects.
+- **Its turn** is where the game runs its cheats, on the game's own thread. With the trainer on (`trainer = on` at the start) that place is the trainer's, whose
+  actions are the same files, and it passes the turn on; without it the game's call is changed when the first session begins (`install_live`).
+- **None of its 1 509 addresses is in a function this engine has taken the place of.** Three are at one this engine can hook: `0x2370F50` (the weather's fix, off;
+  only the call to it is looked at, to know the build), `0x67E110` (the darker corners: ours calls the game's own), `0x18EDFA0` (a test's camera).
+- **Over the picture**: small pictures painted once, which the present places anew every time (`docs/PC_RENDER.md`, "Panels").
+- **Keys**: `online_chat` and `online_accept` of `controls.ini`. While a line is typed the game gets no key, pad or mouse (`panels::takes_all`).
+- **The end** tells the others first (at most 0.7 s, `ending::last_things`), after a crash too.
+- `LEONIDA_ONLINE=0` takes it away; the other variables are the usual engine's (`docs/online.md` of the repository).
+- `cargo test -p leonida-native-online`: two programs without the game meet, talk and part on this PC.
 
 ## Layouts of textures
 

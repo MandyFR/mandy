@@ -25,7 +25,8 @@ pub(super) fn rests() -> bool {
     if after == 0 && !RESTS.load(Relaxed) {
         return false;
     }
-    let paused = || super::frames::world_drawn() && (crate::panels::open() || leonida_native_input::paused());
+    // (A pause stops nothing while others play in the same world.)
+    let paused = || super::frames::world_drawn() && !leonida_native_online::active() && (crate::panels::open() || leonida_native_input::paused());
     let now = would_rest(crate::scene::bench::runs(), after, leonida_native_input::untouched_for(), paused);
     if RESTS.swap(now, Relaxed) != now {
         tracing::info!("the game {}", if now { "is paused and nobody touches it: 5 frames a second" } else { "goes on at its own pace" });

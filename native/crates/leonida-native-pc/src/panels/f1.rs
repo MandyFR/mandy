@@ -12,6 +12,7 @@ use leonida_native_input::{dualsense, mnk, vibration};
 use leonida_native_menu::does::Pad;
 use leonida_native_menu::shown::{Layout, Live};
 use leonida_native_menu::{Act, Engine, Functions, Menu, Mouse, Painter, hud::Limit, trainer};
+use leonida_native_online::page::{self, Answer, Moved, Press};
 use windows_sys::Win32::Foundation::{HWND, RECT};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -192,12 +193,64 @@ pub(super) struct Side {
     pads: Pads,
     /// It is to be painted anew.
     changed: bool,
+    /// When the page of a session was last looked at ([`Side::follows`]).
+    looked: Option<Instant>,
+}
+
+/// A press as the page of a session has it; none for one that turns the menu's pages.
+fn press(act: Act) -> Option<Press> {
+    Some(match act {
+        Act::Up => Press::Up,
+        Act::Down => Press::Down,
+        Act::Left => Press::Left,
+        Act::Right => Press::Right,
+        Act::Confirm => Press::Confirm,
+        Act::Back => Press::Back,
+        Act::Reset => Press::Reset,
+        Act::ResetPage => Press::ResetPage,
+        Act::PrevPage | Act::NextPage => return None,
+    })
 }
 
 impl Side {
     pub(super) fn new(folder: &Path) -> Side {
         let controls = leonida_native_input::controls_path().unwrap_or_else(|| folder.join("controls.ini"));
-        Side { menu: Menu::new(folder, controls, Box::new(Native)), painter: Painter::default(), laid: None, pads: Pads::default(), changed: false }
+        Side { menu: Menu::new(folder, controls, Box::new(Native)), painter: Painter::default(), laid: None, pads: Pads::default(), changed: false, looked: None }
+    }
+
+    /// Whether the page of a session is the one shown.
+    fn on_a_session(&self) -> bool {
+        page::is_in(&self.menu.view(Live::default(), None))
+    }
+
+    /// A press, which is the page's of a session while that is shown.
+    fn act(&mut self, act: Act) {
+        let own = press(act).filter(|_| self.on_a_session());
+        match own {
+            _ if leonida_native_online::typing() => {}
+            Some(own) => {
+                if page::press(own) == Answer::Out {
+                    self.close();
+                }
+            }
+            None => self.menu.act(act),
+        }
+    }
+
+    fn close(&mut self) {
+        self.menu.close();
+        page::closed();
+    }
+
+    /// The page of a session changes by itself: who comes and goes, what is typed, how far the others are. Whether it is to be painted anew.
+    fn follows(&mut self, now: Instant) -> bool {
+        const EVERY: Duration = Duration::from_millis(500);
+        let due = self.looked.is_none_or(|at| now >= at + EVERY);
+        if !self.menu.is_open() || !due && !page::has_news() {
+            return false;
+        }
+        self.looked = Some(now);
+        self.on_a_session() && (page::changed() || due)
     }
 
     pub(super) fn is_open(&self) -> bool {
@@ -219,9 +272,10 @@ impl Side {
 
     pub(super) fn hears(&mut self, what: Heard) {
         match what {
-            Heard::Turn if self.menu.is_open() => self.menu.close(),
+            Heard::Turn if self.menu.is_open() => self.close(),
             Heard::Turn => {
                 self.menu.open();
+                page::opened();
                 // (What is held now, for the combination that opened it, is no press.)
                 self.pads = Pads { before: held(&leonida_native_input::pads_now()), again: None };
             }
@@ -229,12 +283,29 @@ impl Side {
             _ if !self.menu.is_open() => return,
             Heard::Press(act) => {
                 self.menu.from_pad(false);
-                self.menu.act(act);
+                self.act(act);
             }
             Heard::Key(vk) => self.menu.key(vk),
             Heard::Mouse(what, at) => {
+                let on_a_session = self.on_a_session();
                 let Some(([x, y], laid)) = &self.laid else { return };
-                let again = self.menu.mouse(what, laid, at[0] - *x as f32, at[1] - *y as f32);
+                let (x, y) = (at[0] - *x as f32, at[1] - *y as f32);
+                let mut again = true;
+                if on_a_session {
+                    let moved = match what {
+                        Mouse::Move(down) => Moved::To(down),
+                        Mouse::Click => Moved::Click,
+                        Mouse::Wheel(notches) => Moved::Wheel(notches),
+                    };
+                    match page::mouse(moved, laid, x, y) {
+                        Answer::Taken => {}
+                        Answer::Nothing => again = false,
+                        Answer::Menus => _ = self.menu.mouse(what, laid, x, y),
+                        Answer::Out => self.close(),
+                    }
+                } else {
+                    again = self.menu.mouse(what, laid, x, y);
+                }
                 if !again {
                     return;
                 }
@@ -256,7 +327,7 @@ impl Side {
                     self.menu.no_key();
                 }
             } else {
-                self.menu.act(act);
+                self.act(act);
             }
             self.settled();
         }
@@ -275,6 +346,7 @@ impl Side {
     /// The menu for a picture so large, if it is to be painted anew (`again`: it is in any case), with how much of the game shows around it, in percent;
     /// `Some(None)`: it is closed.
     pub(super) fn paint(&mut self, picture: [u32; 2], again: bool, (live, limit): (Live, Option<Limit>)) -> Option<Option<(Pane, u8)>> {
+        let again = again | self.follows(Instant::now());
         if !std::mem::take(&mut self.changed) && !(again && self.menu.is_open()) {
             return None;
         }
@@ -284,7 +356,11 @@ impl Side {
             return Some(None);
         }
         let times = f32::from_bits(SIZE.load(Relaxed));
-        let painted = self.painter.menu(&self.menu.view(live, limit), picture, times);
+        let mut view = self.menu.view(live, limit);
+        if page::is_in(&view) {
+            page::shown(&mut view);
+        }
+        let painted = self.painter.menu(&view, picture, times);
         self.laid = painted.as_ref().map(|p| (p.at, p.laid.clone()));
         Some(painted.map(|p| (p.into(), self.menu.seen_through())))
     }
@@ -329,6 +405,10 @@ impl Engine for Native {
     }
 
     fn controls(&self, whole: &str) -> Result<(), String> {
+        // (What the file says by itself counts for the two keys of a session: one the player asked for stays, whatever else it does.)
+        let file = leonida_native_input::controls_path().unwrap_or_else(|| leonida_native_online::beside_settings("controls.ini"));
+        let file = leonida_native_core::text::read(&file).unwrap_or_default();
+        leonida_native_online::settings::keys(whole, &file);
         leonida_native_input::follow_controls(whole)
     }
 
@@ -342,6 +422,7 @@ impl Engine for Native {
         KEYS.store(u32::from_le_bytes(keys), Relaxed);
         leonida_native_input::set_own_keys(&keys);
         trainer::input::set_toggle_key(keys[1]);
+        leonida_native_online::settings::menu_key(keys[2]);
     }
 
     fn trainer(&self, on: bool) {

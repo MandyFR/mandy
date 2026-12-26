@@ -1,16 +1,26 @@
 [package]
 name = "leonida-native-online"
-description = "Playing together with this engine: so far the place in the game's update where a session has its turn, and nothing that asks for one."
+description = "Playing together with this engine: the usual engine's session, its names and messages over the game, its page of F1 and what it has the game do."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[lib]
+# (Its source's own tests run where it is at home, in `crates/leonida-hle` and `apps/leonida`: they are of that engine as well. Ours are in `tests/`.)
+test = false
+doctest = false
+
 [dependencies]
+leonida-coop = { path = "../../../crates/leonida-coop" }
+leonida-core = { path = "../../../crates/leonida-core" }
 leonida-loader = { path = "../../../crates/leonida-loader" }
+leonida-menu = { path = "../../../crates/leonida-menu" }
+leonida-mp = { path = "../../../crates/leonida-mp" }
 leonida-pe = { path = "../../../crates/leonida-pe" }
 tracing.workspace = true
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Memory", "Win32_System_SystemInformation", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 
 [lints]
 workspace = true

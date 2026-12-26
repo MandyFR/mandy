@@ -10,6 +10,7 @@ mod figures;
 mod load;
 mod notice;
 mod page;
+pub(crate) mod session;
 mod paint;
 mod pc;
 mod specs;
@@ -40,12 +41,21 @@ pub(crate) struct Pane {
     pub(crate) at: [u32; 2],
     pub(crate) size: [u32; 2],
     /// Row by row: blue in the lowest byte, green, red, and how much it covers. The colours are multiplied by that. One alone is all of the panel.
-    pub(crate) texels: Vec<u32>,
+    /// Shared by the panels that show the same picture elsewhere: the renderer sends it to the card once.
+    pub(crate) texels: Arc<Vec<u32>>,
+    /// How solid all of it is, 1: as it was painted.
+    pub(crate) solid: f32,
+}
+
+impl Pane {
+    fn new(at: [u32; 2], size: [u32; 2], texels: Vec<u32>) -> Pane {
+        Pane { at, size, texels: Arc::new(texels), solid: 1.0 }
+    }
 }
 
 impl From<leonida_native_menu::Painted> for Pane {
     fn from(of: leonida_native_menu::Painted) -> Pane {
-        Pane { at: of.at, size: of.size, texels: of.texels }
+        Pane::new(of.at, of.size, of.texels)
     }
 }
 
@@ -112,6 +122,11 @@ pub fn open() -> bool {
     f1::is_open()
 }
 
+/// Whether the game gets none of them: that, or a line of a session's chat is typed over the game.
+pub fn takes_all() -> bool {
+    open() || leonida_native_online::typing_over_game()
+}
+
 /// Does what the player asked with a pad.
 pub(crate) fn asked(what: Asked) {
     match what {
@@ -135,7 +150,13 @@ pub(crate) fn over(size: [u32; 2]) -> Vec<Arc<Pane>> {
         PICTURE.store(picture, Relaxed);
         tell();
     }
-    if ANY.load(Acquire) { lock(&PANES).clone() } else { Vec::new() }
+    let own = if ANY.load(Acquire) { lock(&PANES).clone() } else { Vec::new() };
+    // What a session shows of its players moves with every picture. It lies under the panels, but for the shade of the settings menu.
+    let of_a_session = session::over(size);
+    if of_a_session.is_empty() {
+        return own;
+    }
+    if open() { own.into_iter().chain(of_a_session).collect() } else { of_a_session.into_iter().chain(own).collect() }
 }
 
 fn picture() -> [u32; 2] {
@@ -157,12 +178,17 @@ pub(crate) fn message(message: u32, wparam: usize, lparam: isize) -> bool {
         return false;
     }
     let first = lparam & STILL_DOWN == 0;
+    // (A session's keys: the chat's begins a line, what follows is typed. Looked at right now, so that the game never gets the first.)
+    let sessions = first && session::hears_key() || leonida_native_online::typing_over_game() || leonida_native_online::typing();
     // (While a key is waited for, any may be it.)
     if f1::waits_for_key() {
         f1::key_to_bind(wparam as u8, down, first);
         return down;
     }
-    let own = f1::own_key(wparam);
+    let own = f1::own_key(wparam).filter(|own| !sessions || *own == f1::OwnKey::Menu);
+    if own.is_none() && sessions {
+        return down;
+    }
     if own.is_none() && screenshot::is_key(wparam) {
         if down && first {
             screenshot::take();
@@ -227,7 +253,7 @@ impl Panels {
     fn run(mut self, heard: &Receiver<Changed>) {
         loop {
             let next = self.figures.due().into_iter().chain(self.notices.until()).min();
-            let rest = if self.menu.is_open() || self.trainer.is_open() { Self::PADS } else { Self::REST };
+            let rest = if self.menu.is_open() || self.trainer.is_open() || session::polls() { Self::PADS } else { Self::REST };
             let wait = next.map_or(rest, |next| next.saturating_duration_since(Instant::now()).min(rest));
             match heard.recv_timeout(wait) {
                 Err(RecvTimeoutError::Disconnected) => return,
@@ -261,6 +287,7 @@ impl Panels {
     }
 
     fn turn(&mut self, now: Instant) {
+        session::look();
         self.menu.pads(now);
         let picture = picture();
         let another = std::mem::replace(&mut self.picture, picture) != picture;
@@ -286,7 +313,7 @@ impl Panels {
         }
         if let Some(menu) = self.menu.paint(picture, another || numbers, self.figures.live()) {
             let (pane, see) = menu.unzip();
-            self.put(Over::Shade, see.map(|see| Pane { at: [0; 2], size: picture, texels: vec![shade(see)] }));
+            self.put(Over::Shade, see.map(|see| Pane::new([0; 2], picture, vec![shade(see)])));
             self.put(Over::Menu, pane);
             any = true;
         }
@@ -306,7 +333,7 @@ impl Panels {
         match paint::paint(page, em) {
             Ok((size, texels)) => {
                 let free = [0, 1].map(|i| self.picture[i].saturating_sub(size[i]));
-                Some(Pane { at: [free[0] / 2, free[1].saturating_sub(4 * em.round() as u32)], size, texels })
+                Some(Pane::new([free[0] / 2, free[1].saturating_sub(4 * em.round() as u32)], size, texels))
             }
             Err(why) => {
                 if !std::mem::replace(&mut self.failed, true) {

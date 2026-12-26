@@ -99,6 +99,7 @@ F3 shows how the game runs, as with the usual engine. `LEONIDA_NATIVE_SCENE=<fil
 
 ## What it does not have
 
-Multiplayer, mods, Lua, achievements, the usual engine's picture fixes, and any version of the game but 1.0.2.1. The F1 menu is Mandy's; what this engine cannot do
+Mods, Lua, achievements, the usual engine's picture fixes, and any version of the game but 1.0.2.1. Playing with friends is there (F1 > Online, [online.md](online.md)), with players of either engine; it has
+not been played with this engine yet. The F1 menu is Mandy's; what this engine cannot do
 yet is grey there and says so (`native/crates/leonida-native-menu/src/does.rs` has the list, with what is missing).
 Add-ons the player owns on a console are not recognised: the game is told there are none.
