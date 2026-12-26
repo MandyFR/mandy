@@ -631,7 +631,7 @@
   "setting.frame_generation.choice.5x": "5×",
   "setting.frame_generation.choice.6x": "6×",
   "setting.frame_generation.choice.off": "Aus",
-  "setting.frame_generation.hint": "Zusätzliche Frames zwischen den berechneten",
+  "setting.frame_generation.hint": "Zusätzliche Frames zwischen den berechneten. Für ein sauberes Bild braucht es etwa 40 echte Frames pro Sekunde oder mehr",
   "setting.frame_generation.label": "Frame-Generierung",
   "setting.frame_generator.choice.ditto": "DittoSR",
   "setting.frame_generator.choice.dlss": "DLSS",

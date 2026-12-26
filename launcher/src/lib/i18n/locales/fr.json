@@ -631,7 +631,7 @@
   "setting.frame_generation.choice.5x": "5×",
   "setting.frame_generation.choice.6x": "6×",
   "setting.frame_generation.choice.off": "Non",
-  "setting.frame_generation.hint": "Images générées entre les images rendues",
+  "setting.frame_generation.hint": "Images générées entre les images rendues. Pour une image propre, il faut environ 40 vraies images par seconde ou plus",
   "setting.frame_generation.label": "Génération d’images",
   "setting.frame_generator.choice.ditto": "DittoSR",
   "setting.frame_generator.choice.dlss": "DLSS",

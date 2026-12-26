@@ -631,7 +631,7 @@
   "setting.frame_generation.choice.5x": "5×",
   "setting.frame_generation.choice.6x": "6×",
   "setting.frame_generation.choice.off": "Off",
-  "setting.frame_generation.hint": "Extra frames between rendered ones",
+  "setting.frame_generation.hint": "Extra frames between rendered ones. For a clean picture, have about 40 real frames a second or more",
   "setting.frame_generation.label": "Frame generation",
   "setting.frame_generator.choice.ditto": "DittoSR",
   "setting.frame_generator.choice.dlss": "DLSS",
