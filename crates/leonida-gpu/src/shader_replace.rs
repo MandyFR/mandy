@@ -652,6 +652,15 @@ fn entry(hash: &str, stage: &str) -> Option<&'static File> {
         .then_some(file)
 }
 
+/// Whether the folder has a file for program `hash` of `stage`, used on this host or left to the translation
+/// (`LEONIDA_SHADER_REPLACE_SKIP`, [`host_allows`]): a pipeline of it that `warm-bad.txt` lists may have ended its process
+/// with that file, now or in a version that used it here (`crate::pipeline::fallback`).
+pub(crate) fn in_folder(hash: &str, stage: &str) -> bool {
+    let (Some(Ok(files)), Some(hash)) = (FOLDER.get(), ReplacementHash::parse(hash)) else { return false };
+    let left_out = LEFT_OUT.get().into_iter().flatten().any(|k| k.0 == hash && k.1 == stage);
+    left_out || files.keys().any(|k| k.0 == hash && k.1 == stage)
+}
+
 /// Whether program `hash` runs as its translation because the player asked, at the start, for the reflections as their
 /// rays gave them: its second translation (`leonida_shader::emit::raw_reflections::PROGRAMS`) stands beside that, and
 /// the hand-written one has none.

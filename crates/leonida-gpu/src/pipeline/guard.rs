@@ -1,4 +1,5 @@
-//! The game keeps the pipelines `warm-bad.txt` lists out: it never makes one (`super::make`, `Pending::make`).
+//! The game keeps the pipelines `warm-bad.txt` lists out: it never makes one (`super::make`, `Pending::make`), but those
+//! that run their programs' translations in place of replacements the precompile gave up (`super::fallback`).
 //!
 //! Leonida: the reading of `warm-bad.txt` from Mandy's `pipeline/guard.rs` (avant-fork-0912), as it was. Not
 //! ported: that file's guard against the driver's compiler crashing on a worker (its vectored exception handler,
@@ -7,7 +8,10 @@
 //! (`super::library::folder`), and the book is `super::known`, as Mandy's.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+
+use super::Shader;
+use super::fallback::{self, Ends, Standing};
 
 /// The pipelines the compiler crashed on, beside the pipeline library
 /// (`leonida warm` reads and writes it too: one key to a line, then
@@ -17,13 +21,38 @@ const BAD_FILE: &str = "warm-bad.txt";
 /// The keys of the pipelines `warm-bad.txt` beside the pipeline library
 /// lists (the compiler crashed on them, or they ended a precompile's
 /// process), loaded on first use, each with the reason its line gives.
-static BAD_KEYS: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
+static BAD_KEYS: Mutex<Option<Bad>> = Mutex::new(None);
+
+/// [`BAD_KEYS`]: the keys with their reasons, and what their lines say together (`super::fallback`).
+type Bad = (HashMap<String, String>, HashMap<String, Ends>);
+
+/// Calls `f` with them, read on first use.
+fn bad<R>(f: impl FnOnce(&mut Bad) -> R) -> R {
+    let mut bad = BAD_KEYS.lock().unwrap_or_else(|e| e.into_inner());
+    f(bad.get_or_insert_with(|| {
+        let dir = super::library::folder();
+        (read_bad(dir.as_deref()), read_ends(dir.as_deref()))
+    }))
+}
 
 pub(super) fn bad_keys<R>(f: impl FnOnce(&mut HashMap<String, String>) -> R) -> R {
-    let mut keys = BAD_KEYS.lock().unwrap_or_else(|e| e.into_inner());
-    let keys =
-        keys.get_or_insert_with(|| read_bad(super::library::folder().as_deref()));
-    f(keys)
+    bad(|bad| f(&mut bad.0))
+}
+
+/// What the lines of `warm-bad.txt` in `dir` say of each pipeline, under this run's fingerprint as [`read_bad`].
+fn read_ends(dir: Option<&std::path::Path>) -> HashMap<String, Ends> {
+    let Some(text) = dir.and_then(|dir| std::fs::read_to_string(dir.join(BAD_FILE)).ok()) else { return HashMap::new() };
+    let ends = fallback::read(&text, current_fingerprint().as_deref());
+    ends.into_iter().map(|(key, ends)| (key.to_owned(), ends)).collect()
+}
+
+/// How the pipeline `key` of `shaders` stands and why, if `warm-bad.txt` lists it: the same in the game and in the
+/// precompile's processes ([`Ends::standing`]).
+pub(super) fn standing(key: &str, shaders: &[Arc<Shader>]) -> Option<(Standing, String)> {
+    let (why, ends) = bad(|(keys, ends)| Some((keys.get(key)?.clone(), ends.get(key).cloned().unwrap_or_default())))?;
+    let replaced = shaders.iter().any(|s| crate::shader_replace::in_folder(&s.hash, s.stage));
+    let standing = ends.standing(replaced, fallback::on());
+    Some((standing, if matches!(standing, Standing::Translated { proven: true }) { ends.why } else { why }))
 }
 
 /// The keys `warm-bad.txt` in `dir` lists, as [`bad_keys`] loads them. (Leonida: in a function of its own for its
@@ -33,12 +62,6 @@ fn read_bad(dir: Option<&std::path::Path>) -> HashMap<String, String> {
         .map_or_else(HashMap::new, |listed| {
             parse_bad_for(&listed, current_fingerprint().as_deref())
         })
-}
-
-/// The reason `warm-bad.txt` gives for `key` ("" for a line that gives
-/// none), if it lists it: such a pipeline is not made.
-pub(super) fn bad_reason(key: &str) -> Option<String> {
-    bad_keys(|keys| keys.get(key).cloned())
 }
 
 /// The pipeline `key`, on which the driver's compiler faulted in the game
@@ -138,7 +161,7 @@ mod tests {
     }
 
     /// Leonida (this base): the game reads `warm-bad.txt` from its own pipelines folder (`super::library::folder`) the
-    /// first time it asks ([`bad_reason`]), so a listed pipeline is kept out of the run. In a process of its own: the
+    /// first time it asks ([`standing`]), so a listed pipeline is kept out of the run. In a process of its own: the
     /// list and the folder are read once a run.
     #[test]
     fn the_game_keeps_out_what_warm_bad_in_its_folder_lists() {
@@ -148,7 +171,7 @@ mod tests {
             super::super::library::use_pipeline_cache(std::path::PathBuf::from(dir));
             println!(
                 "bad {}",
-                bad_reason(key).unwrap_or_else(|| "none".to_owned())
+                standing(key, &[]).map_or_else(|| "none".to_owned(), |(_, why)| why)
             );
             return;
         }

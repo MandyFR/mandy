@@ -421,7 +421,8 @@ impl Shader {
                     stage = self.stage,
                     hash = %self.hash,
                     error = %e,
-                    "shader replacement refused by the driver, and the program has no translation to run in its place"
+                    "shader replacement: the driver does not make its pipeline, and the program has no translation to run in its \
+                     place"
                 );
                 None
             }
@@ -1224,6 +1225,7 @@ mod blobs;
 mod code;
 mod compiler_guard;
 mod entry;
+pub mod fallback;
 pub(crate) use blobs::BlobScope;
 pub(crate) mod first_bind;
 mod guard;

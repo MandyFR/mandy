@@ -711,6 +711,82 @@ fn no_bitcode(more: u32) -> Vec<u8> {
     bad
 }
 
+/// A pipeline `warm-bad.txt` lists for its replacement (`super::super::fallback`) is named, made and kept as
+/// translated here, and made so by the game once the precompile made it; another pipeline of the same program, not
+/// listed, keeps its replacement, and nothing of it enters the first start's id. Switched off, or before that, the game
+/// leaves it out.
+#[test]
+#[ignore = "needs a D3D12 device"]
+fn a_replacement_given_up_is_left_for_its_pipeline_alone() {
+    const TEST: &str = "a_replacement_given_up_is_left_for_its_pipeline_alone";
+    let start = |lines: &str, on: &str| -> Option<Vec<String>> {
+        let set = [(GIVEN_UP, lines), ("LEONIDA_SHADER_REPLACE_FALLBACK", on)];
+        let said = alone_with(TEST, &set, given_up_replacement)?;
+        let line = said.lines().find_map(|l| l.split_once("given up: ")).expect("it says what it found").1;
+        Some(line.split_whitespace().map(str::to_owned).collect())
+    };
+    // (`None`: this is that process.) The first start's id, the names of the two, and the listed one in the game.
+    let Some(none) = start("", "1") else { return };
+    let start = |lines, on| start(lines, on).expect("a process of its own");
+    let [id, replacement, other, game] = &none[..] else { panic!("{none:?}") };
+    assert_eq!((replacement, &game[..]), (other, "refused"), "nothing listed: the replacement, which this driver refuses");
+    let tried = start("hung for 180 s", "1");
+    assert_ne!(tried[1], *replacement, "its translation's name");
+    assert_eq!(tried, [id.clone(), tried[1].clone(), other.clone(), "out".to_owned()], "not in the game yet");
+    let made = start("hung for 180 s (made as translated)", "1");
+    assert_eq!(made, [id.clone(), tried[1].clone(), other.clone(), "translated".to_owned()]);
+    let off = start("hung for 180 s (twice)", "0");
+    assert_eq!(off, [id.clone(), replacement.clone(), other.clone(), "out".to_owned()], "as before the switch");
+}
+
+const GIVEN_UP: &str = "BOOK_TEST_GIVEN_UP";
+
+fn given_up_replacement() {
+    let compute = shader("compute", &compute_container(&[0xBF81_0000], 4, 4 << 1, [1, 1, 1])); // s_endpgm
+    let temp = tempfile::tempdir().unwrap();
+    let (folder, book) = (temp.path().join("replace"), temp.path().join("pipelines"));
+    std::fs::create_dir_all(folder.join("heap-2097152")).unwrap();
+    std::fs::create_dir_all(&book).unwrap();
+    for at in [folder.clone(), folder.join("heap-2097152")] {
+        std::fs::write(at.join(format!("{}.compute.dxil", compute.hash)), no_bitcode(0)).unwrap();
+    }
+    // SAFETY: on Windows the standard library sets the variable under its own lock.
+    unsafe { std::env::set_var("LEONIDA_SHADER_REPLACE", &folder) };
+    use_library(book.clone());
+    use_translations(temp.path().join("shaders"));
+    let host = crate::host::host().expect("a D3D12 device");
+    eprintln!("GPU: {:?}", host.adapter_name().map(|(name, _)| name));
+
+    // The title's own pipeline of the program, listed, and another record of it.
+    let pending = Pending::new(vec![compute.clone()], None);
+    let key: Vec<u8> = (0..16).map(|i| u8::from_str_radix(&pending.key()[2 * i..2 * i + 2], 16).unwrap()).collect();
+    let (mut known, mut new) = (HashSet::new(), [Vec::new(), Vec::new()]);
+    encode(key.try_into().unwrap(), std::slice::from_ref(&compute), None, &mut known, &mut new, false);
+    encode([2; 16], std::slice::from_ref(&compute), None, &mut known, &mut new, false);
+    std::fs::write(book.join(SHADERS), &new[0]).unwrap();
+    std::fs::write(book.join(PIPELINES), &new[1]).unwrap();
+    let why = std::env::var(GIVEN_UP).unwrap();
+    if !why.is_empty() {
+        std::fs::write(book.join(BAD_FILE), format!("{} fp={} {why}\n", pending.key(), fingerprint())).unwrap();
+    }
+    let listed = replaced_of(&book, &HashSet::from([pending.key()]));
+    assert_eq!(listed[pending.key()], format!("compute {}", compute.hash), "the precompile knows it is replaced");
+
+    let named = names(&book, &[0, 1], 1);
+    let [Some(first), Some(other)] = &named[..] else { panic!("{named:?}") };
+    pending.make();
+    let game = match pending.made_now() {
+        _ if super::super::make::listed_out(&pending) => "out",
+        Some(made) if made.stages[0].translated().replaced => "replaced",
+        // (Refused by the driver in this run, and made again as translated.)
+        Some(_) if super::super::refused::take_own() => "refused",
+        Some(_) => "translated",
+        None => "none",
+    };
+    let id = blake3::Hash::from(crate::shader_replace::identity()).to_hex();
+    println!("given up: {} {} {} {game}", &id[..16], first.replace(' ', "_"), other.replace(' ', "_"));
+}
+
 fn refused_replacement() {
     let bad = no_bitcode(0);
     let compute = shader("compute", &compute_container(&[0xBF81_0000], 4, 4 << 1, [1, 1, 1])); // s_endpgm

@@ -224,6 +224,7 @@ Match the **`+0x...`** offset after `dll` to the table below:
 - **Black or Odd Patches in the Shade on a Radeon:** since 2.2.2 our replacement shaders are compiled for these cards without the `fast` flag, which let AMD's compiler take guards out. If an effect still looks wrong, look at the same place with `LEONIDA_EXACT_REPLACEMENTS=0`, then with `LEONIDA_SHADER_REPLACE=0`, and say which of the two changes it.
 - **Characters' Faces or Whole Effects Missing in Every Run, `not made: listed in warm-bad.txt` in `play.log`:**
   - The driver's compiler ended while the first start made those pipelines, twice, and they were left out for good, even with a new driver. Since 2.2.0 a new driver, a new version, or the update to 2.2.0 itself has them tried again. Before: close leonida and delete `cache\pipelines\warm-bad.txt`.
+  - Since 2.2.2 a pipeline left out for one of our replacement shaders gets the game's own shader back (`LEONIDA_SHADER_REPLACE_FALLBACK`). `shader replacement given up on this PC` in `play.log` names it: send that line, the replacement needs a fix for your driver.
 - **XeSS Frame Generation Goes Back and Forth Between "FG idle" and 2x:**
   - 2.1.2 to 2.1.4, fixed in 2.2.0. Before: `LEONIDA_XEFG_KEEP_INPUTS=0` in the launcher's **Options passed to the game**.
 - **Pixelated / Blocky Shadows (Worse Above 1080p):**
