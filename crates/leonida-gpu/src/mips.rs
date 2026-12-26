@@ -237,6 +237,7 @@ use crate::stall::held::Lock;
 use crate::texevents::{Hosted, Shape};
 
 mod holes;
+mod pace;
 
 /// The bit every handle has set and no address has.
 pub const HANDLE: u64 = 1 << 62;
@@ -909,7 +910,7 @@ pub(crate) enum Op {
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Op {}
 
-static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
+static OPS: Mutex<pace::Waiting> = Mutex::new(pace::Waiting::new());
 
 fn queue(ops: impl IntoIterator<Item = Op>) {
     OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
@@ -924,10 +925,11 @@ pub(crate) fn held() -> [usize; 2] {
     })
 }
 
-/// What waits for the submission about to start, in order. The uploads' bytes
+/// What waits for the submission about to start, in order (`LEONIDA_MIPS_PACED`:
+/// less a part of a burst, [`pace`]). The uploads' bytes
 /// may be on their way into the card's memory from here ([`crate::bringover`]).
 pub(crate) fn take() -> Vec<Op> {
-    let mut ops = std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut ops = OPS.lock().unwrap_or_else(|e| e.into_inner()).take();
     crate::bringover::over(ops.iter_mut().filter_map(|op| match op {
         Op::Upload { buffer, copies, .. } => Some((buffer, copies.as_mut_slice())),
         _ => None,
@@ -2572,6 +2574,7 @@ fn advance(store: &mut Store, handle: u64, r: &mut Record) {
 /// no copy (module comment, "Kept textures": the order).
 fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
     let (Some(shape), Some(hosted)) = (c.shape, c.hosted) else { return };
+    let finer = r.shown.as_ref().is_some_and(|(shown, ..)| c.first < *shown);
     if c.found {
         let Some(name) = c.name else { return };
         // The texture it shows already: the change's hold is let go.
@@ -2579,7 +2582,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
             store.release(name, &hosted);
             return;
         }
-        exchange(handle, r, c.first, shape.clone(), hosted.clone(), Vec::new());
+        exchange(handle, r, c.first, shape.clone(), hosted.clone(), Vec::new(), finer);
         if let (Some(old_name), Some((_, _, old))) = (r.shown_name, &r.shown) {
             store.release(old_name, old);
         }
@@ -2671,7 +2674,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
         }
         return;
     }
-    exchange(handle, r, c.first, shape.clone(), hosted.clone(), ops);
+    exchange(handle, r, c.first, shape.clone(), hosted.clone(), ops, finer);
     let hashes = kept_check().then(|| Arc::new(hashes));
     let indexed = match c.name {
         Some(name) if whole => store.enter(name, r.key, &hosted, hashes.clone()).then_some(name),
@@ -2738,12 +2741,17 @@ fn without_the_rule_a_change_is_shown_as_before_2_0_5() {
 /// behind the handle's entry until the drain that takes these ops has
 /// sent them (`crate::texevents::handle_shows`, `handle_sent`): that drain
 /// finds it waiting, as the registry has it before the ops are queued.
-fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<Hosted>, mut ops: Vec<Op>) {
+/// `finer`: the change only brings finer levels, and may be left for a later
+/// drain ([`pace`]) if its texture waits so.
+fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<Hosted>, mut ops: Vec<Op>, finer: bool) {
     ops.push(Op::Shows { handle, hosted: hosted.clone() });
     add(EXCHANGED, 1);
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
-    crate::texevents::handle_shows(handle, r.key, first, shape, hosted);
+    let waits = crate::texevents::handle_shows(handle, r.key, first, shape, hosted);
     queued.extend(ops);
+    if !(waits && finer) {
+        queued.last_goes_now();
+    }
 }
 
 /// A plain image of a texture's level ([`cpu_image`]: level 0;
@@ -4207,7 +4215,7 @@ fn publish(m: &mut Mips, p: Placement) {
     for member in &g.members {
         let Ok(r) = record_in(&mut m.slots, member.handle) else { continue };
         let Some((first, shape, _)) = r.shown.clone() else { continue };
-        exchange(member.handle, r, first, shape.clone(), into.clone(), std::mem::take(&mut ops));
+        exchange(member.handle, r, first, shape.clone(), into.clone(), std::mem::take(&mut ops), false);
         r.shown = Some((first, shape, into.clone()));
     }
     if let Some(s) = g.name.and_then(|name| m.store.by_name.get_mut(&name))
@@ -5220,6 +5228,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
             crate::texevents::handle_shows(handle, key, 0, shape.clone(), hosted.clone());
             queued.extend(ops);
+            queued.last_goes_now();
         }
         handle
     });
