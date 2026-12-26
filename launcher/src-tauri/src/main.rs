@@ -46,6 +46,8 @@ mod start_error;
 mod stats;
 mod updater;
 mod video_memory;
+#[cfg(windows)]
+mod windows_log;
 
 use std::{
     fs,
