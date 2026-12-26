@@ -119,10 +119,12 @@ export default {
     if (url.pathname === READ || url.pathname === COUNTED) {
       if (!(await holdsKey(request, env.READ_KEY))) return answer(404)
       if (url.pathname === READ && request.method === 'POST') {
-        const { done, say = '', state, copy = false } = (await request.json().catch(() => null)) ?? {}
+        const { done, say = '', state, version, copy = false } = (await request.json().catch(() => null)) ?? {}
         if (typeof done !== 'string' || done.length > 80 || typeof say !== 'string' || say.length > MAX_ANSWER || !(state === undefined || Object.hasOwn(STATES, state))) return answer(400)
+        // What is fixed is so in a version, and the player is told in which.
+        if ((state === 'Fixed') !== (typeof version === 'string' && VERSION.test(version))) return answer(400)
         // `copy`: into the channel the players read, for a bug from before it was there; nothing else is done to it.
-        const body = JSON.stringify({ bug: done, say: say.trim(), ...(state && { state }), ...(copy === true && { copy }) })
+        const body = JSON.stringify({ bug: done, say: say.trim(), ...(state && { state }), ...(version && { version }), ...(copy === true && { copy }) })
         return env.COUNTS.get(env.COUNTS.idFromName('all')).fetch('https://counts/done', { method: 'POST', body })
       }
       if (request.method !== 'GET') return answer(405)
@@ -286,8 +288,8 @@ export class Counts {
     if (url.pathname === '/followed') return answer(200, { reports: this.reports.followed(url.searchParams.get('n').split(',').map(Number)) })
     if (url.pathname === '/done') {
       try {
-        const { bug, say, state, copy } = await request.json()
-        return answer((await (copy ? this.reports.copy(bug) : this.reports.done(bug, say, state))).status)
+        const { bug, say, state, version, copy } = await request.json()
+        return answer((await (copy ? this.reports.copy(bug) : this.reports.done(bug, say, state, version))).status)
       } catch (error) {
         console.error(`done: ${error?.name ?? 'error'}`)
         return answer(503)

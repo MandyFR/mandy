@@ -392,14 +392,16 @@ test('an answer goes through the same door as the mark: with the key alone, word
   const ask = (body, authorization = `Bearer ${key}`) =>
     worker.fetch(new Request('https://relay/v1/reports', { method: 'POST', headers: { authorization }, body: JSON.stringify(body) }), env)
   assert.equal((await ask({ done: 'manual-13', say: 'Fixed.' }, 'Bearer wrong')).status, 404)
-  for (const body of [null, {}, { say: 'x' }, { done: 13 }, { done: 'x'.repeat(81) }, { done: 'manual-13', say: 5 }, { done: 'manual-13', say: 'x'.repeat(1501) }])
+  for (const body of [null, {}, { say: 'x' }, { done: 13 }, { done: 'x'.repeat(81) }, { done: 'manual-13', say: 5 }, { done: 'manual-13', say: 'x'.repeat(1501) }, { done: 'manual-13', state: 'Solved' }, { done: 'manual-13', state: 'Fixed' }, { done: 'manual-13', state: 'Fixed', version: 'soon' }, { done: 'manual-13', version: '2.2.2' }])
     assert.equal((await ask(body)).status, 400, JSON.stringify(body))
   assert.deepEqual(passed, [])
   assert.equal((await ask({ done: 'manual-13', say: '  Fixed. ' })).status, 200)
   assert.equal((await ask({ done: 'manual-13' })).status, 200)
+  assert.equal((await ask({ done: 'manual-13', state: 'Fixed', version: '2.2.2' })).status, 200)
   assert.deepEqual(passed, [
     ['https://counts/done', 'POST', { bug: 'manual-13', say: 'Fixed.' }],
     ['https://counts/done', 'POST', { bug: 'manual-13', say: '' }],
+    ['https://counts/done', 'POST', { bug: 'manual-13', say: '', state: 'Fixed', version: '2.2.2' }],
   ])
 })
 
@@ -496,9 +498,9 @@ test('a report is a post of the forum: its title, the words, the PC, the log, th
   assert.deepEqual([post.name, post.tags], ['#1 the road is blurred', ['Looking into it']])
   assert.equal(post.posts[0].content, `the road is blurred\n-# Mandy 2.2.1 · sent by someone\n\`\`\`\n${PC}\n\`\`\``)
   assert.equal(post.posts[0].log, REPORT.log)
-  assert.deepEqual(await box.reports.done('manual-1', 'Fixed in 2.2.2.', 'Fixed'), { status: 200 })
+  assert.deepEqual(await box.reports.done('manual-1', 'Fixed in 2.2.2.', 'Fixed', '2.2.2'), { status: 200 })
   assert.deepEqual([post.name, post.tags, post.posts[1].content], ['#1 the road is blurred', ['Fixed'], `${ANSWER}\nFixed in 2.2.2.`])
-  assert.deepEqual(box.reports.followed([1, 2]), [{ number: 1, state: 'fixed', answer: 'Fixed in 2.2.2.' }])
+  assert.deepEqual(box.reports.followed([1, 2]), [{ number: 1, state: 'fixed', version: '2.2.2', answer: 'Fixed in 2.2.2.' }])
   // Answered again: the title never moves.
   await box.reports.done('manual-1', 'More.')
   assert.equal(post.name, '#1 the road is blurred')
@@ -514,9 +516,13 @@ test('a report is a post of the forum: its title, the words, the PC, the log, th
   // Answered one by one, or all that wait at once.
   assert.deepEqual(await box.reports.done(`${REPORT.bug}#3`, 'Turn the overclock off.'), { status: 200 })
   assert.deepEqual([one.posts.length, two.posts.length, two.name, two.tags], [1, 2, '#3 driving at night', ['Answered']])
-  assert.deepEqual(await box.reports.done(REPORT.bug, 'Fixed in 2.2.2.', 'Fixed'), { status: 200 })
+  assert.deepEqual(await box.reports.done(REPORT.bug, 'Fixed in 2.2.2.', 'Fixed', '2.2.2'), { status: 200 })
   assert.deepEqual([one.posts.length, two.posts.length, one.tags], [2, 2, ['Fixed']])
-  assert.deepEqual(box.reports.followed([3, 2, 99]), [{ number: 2, state: 'fixed', answer: 'Fixed in 2.2.2.' }, { number: 3, state: 'answered', answer: 'Turn the overclock off.' }])
+  assert.deepEqual(box.reports.followed([3, 2, 99]), [{ number: 2, state: 'fixed', version: '2.2.2', answer: 'Fixed in 2.2.2.' }, { number: 3, state: 'answered', answer: 'Turn the overclock off.' }])
+  // Fixed, and nothing more to say: in which version all the same.
+  await box.take()
+  await box.reports.done(`${REPORT.bug}#4`, '', 'Fixed', '2.2.3')
+  assert.equal(posts().at(-1).posts.at(-1).content, `${ANSWER}\nFixed in 2.2.3.`)
   // One deleted by hand is not in the way of the others.
   forum.delete([...forum.keys()][0])
   assert.deepEqual(await box.reports.done('manual-1', 'Still here?'), { status: 200 })

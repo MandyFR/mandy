@@ -90,7 +90,7 @@ export class Reports {
     // Each report's post in the forum every player reads (`show`), by its bug and, for a crash, its number.
     sql.exec('CREATE TABLE IF NOT EXISTS posts (bug TEXT PRIMARY KEY, post TEXT NOT NULL) WITHOUT ROWID')
     // Where we are with each report, for the launcher it came from: it asks by the number.
-    sql.exec('CREATE TABLE IF NOT EXISTS followed (bug TEXT PRIMARY KEY, number INTEGER NOT NULL, state TEXT NOT NULL, said TEXT NOT NULL) WITHOUT ROWID')
+    sql.exec('CREATE TABLE IF NOT EXISTS followed (bug TEXT PRIMARY KEY, number INTEGER NOT NULL, state TEXT NOT NULL, said TEXT NOT NULL, version TEXT NOT NULL DEFAULT \'\') WITHOUT ROWID')
     // The number of the last report: kept by itself, so that it only goes up. It begins above those written by hand there are.
     sql.exec('CREATE TABLE IF NOT EXISTS numbers (name TEXT PRIMARY KEY, last INTEGER NOT NULL) WITHOUT ROWID')
     sql.exec(
@@ -306,10 +306,10 @@ export class Reports {
 
   /** Where we are with a report, with our answer if there is one: for its launcher, and in its post, by the tag alone (a new
    *  title would write a line in the post each time). Of a bug, in all its reports that are not done with. */
-  async moveOn(key, say, state) {
+  async moveOn(key, say, state, version = '') {
     this.sql.exec(
-      `UPDATE followed SET state = ?, said = CASE ? WHEN '' THEN said ELSE ? END WHERE bug = ? OR (SUBSTR(bug, 1, ?) = ? AND state NOT IN (${DONE_WITH.map(() => '?').join()}))`,
-      state, say, say, key, key.length + 1, `${key}#`, ...DONE_WITH,
+      `UPDATE followed SET state = ?, version = ?, said = CASE ? WHEN '' THEN said ELSE ? END WHERE bug = ? OR (SUBSTR(bug, 1, ?) = ? AND state NOT IN (${DONE_WITH.map(() => '?').join()}))`,
+      state, version, say, say, key, key.length + 1, `${key}#`, ...DONE_WITH,
     )
     const forum = this.env.CHANNEL_ANSWERS
     try {
@@ -331,13 +331,13 @@ export class Reports {
 
   /** From now on its launcher can ask where we are with it (`followed`). */
   follow(key, number) {
-    this.sql.exec("INSERT OR IGNORE INTO followed VALUES (?, ?, 'Looking into it', '')", key, number)
+    this.sql.exec("INSERT OR IGNORE INTO followed VALUES (?, ?, 'Looking into it', '', '')", key, number)
   }
 
   /** Where we are with the reports of these numbers: as the forum says it, to anybody. */
   followed(numbers) {
-    const rows = this.sql.exec(`SELECT number, state, said FROM followed WHERE number IN (${numbers.map(() => '?').join()}) ORDER BY number`, ...numbers).toArray()
-    return rows.map(({ number, state, said }) => ({ number, state: STATES[state], answer: said }))
+    const rows = this.sql.exec(`SELECT number, state, said, version FROM followed WHERE number IN (${numbers.map(() => '?').join()}) ORDER BY number`, ...numbers).toArray()
+    return rows.map(({ number, state, said, version }) => ({ number, state: STATES[state], ...(version && { version }), answer: said }))
   }
 
   /** A bug from before there was the forum: its reports are put there, with their logs and our answer. */
@@ -372,7 +372,9 @@ export class Reports {
 
   /** Marks a bug as looked into, with `say` in its thread first when there is something to say: a mark without the words
    *  that go with it would tell the player nothing. */
-  async done(bug, say = '', state = 'Answered') {
+  async done(bug, said = '', state = 'Answered', version = '') {
+    // (In which version is what the player wants to know.)
+    const say = said || (state === 'Fixed' ? `Fixed in ${version}.` : '')
     const channel = this.env.CHANNEL_REPORTS ?? ''
     if (!CHANNEL.test(channel) || !this.env.DISCORD_BOT_TOKEN) return { status: 503 }
     const [name] = bug.split('#')
@@ -383,7 +385,7 @@ export class Reports {
       if (!said.ok) return { status: said.status === 404 ? 404 : 503 }
     }
     const marked = await this.discord(`${channel}/messages/${known.message}/${DONE}`, 'PUT')
-    await this.moveOn(bug, say, state)
+    await this.moveOn(bug, say, state, version)
     return { status: marked.ok ? 200 : 503 }
   }
 
@@ -431,7 +433,7 @@ function reportIn(content) {
 }
 
 /** Where we are with a report: the forum's tags, and what the launcher is told. `Looking into it`: the
- *  cause is searched; `In dev`: it is being corrected; `Fixed`: a correction was made, and comes with the next update; `Answered`: there was
+ *  cause is searched; `In dev`: it is being corrected; `Fixed`: a correction was made, and the version it comes with is said; `Answered`: there was
  *  nothing to correct. */
 export const STATES = { 'Looking into it': 'looking', 'In dev': 'dev', Fixed: 'fixed', Answered: 'answered' }
 const DONE_WITH = ['Fixed', 'Answered']
