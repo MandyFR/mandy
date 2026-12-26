@@ -2201,6 +2201,10 @@ pub struct Hooks {
     pub late_mark: Option<LateMark>,
     pub texture_pool: Option<TexturePool>,
     pub reset_pass: Option<ResetPass>,
+    /// Where the title stores how far a drawable came since its last frame, for what its rays hit (`apps/leonida`
+    /// `first_move.rs`): `eax` the way packed, `rdi` the drawable, `rsi` its old matrix. (Not a function: the one
+    /// instruction a stub stands in for.)
+    pub way_stored: Option<Function>,
     pub broken_halves: Option<BrokenHalves>,
     pub script_end: Option<ScriptEnd>,
     pub record_sets: Option<RecordSets>,
@@ -2770,6 +2774,7 @@ const HOOKS: &[Hooks] = &[Hooks {
         target: Loaded { at: 0x7B9_7610, by: 0x577_D590 },
         effect: Loaded { at: 0x861_5FE8, by: 0x577_D44D },
     }),
+    way_stored: Some(Function { rva: 0x8_FBD8, entry: Code::new(6, 0xf436_f8a6_1824_9ffd), rip_relative: &[] }),
     broken_halves: Some(BrokenHalves {
         bone: CallSite { rva: 0x131_A8FA, target: 0x4DA_1090 },
         bone_code: Function { rva: 0x4DA_1090, entry: Code::new(81, 0xee8f_c7b7_89ac_dbc1), rip_relative: &[] },
@@ -3884,7 +3889,7 @@ mod tests {
         for &(rva, code) in &all {
             assert!(there(rva, code.length()).is_some_and(|found| code.is(found)), "title+{rva:#x}");
         }
-        assert_eq!(all.len(), 293);
+        assert_eq!(all.len(), 294);
         let menu = h.pause_menu.unwrap();
         for at in [menu.row, menu.texts[0], menu.texts[1], menu.picture, menu.focusable, menu.confirm] {
             let first = u64::from_le_bytes(there(at, 8).unwrap().try_into().unwrap());

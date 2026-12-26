@@ -35,6 +35,7 @@ mod job_look;
 mod jobpool;
 mod join_wake;
 mod known_build;
+mod first_move;
 mod late_mark;
 mod late_unsubscribe;
 #[cfg(test)]
