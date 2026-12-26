@@ -304,7 +304,7 @@ pub(crate) fn window_message(message: u32, wparam: usize, lparam: isize) {
             if games().has(vk) {
                 asked().known.insert(vk);
                 // Only a key that was up before: one held down repeats itself.
-                if lparam & 1 << 30 == 0 && !crate::held_out() {
+                if lparam & 1 << 30 == 0 && !crate::held_out() && !crate::ways::pads_alone() {
                     press(vk);
                 }
             }

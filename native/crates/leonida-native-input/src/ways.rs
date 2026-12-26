@@ -1,6 +1,6 @@
 //! What an earlier port's rows about the mouse and the keys say, as switches the other parts here ask. (Its `gameinput/mouse.rs`, `gameinput/mouse/an earlier port.rs`,
 //! `mapmouse.rs` and `modules/ime.rs`, GPL-3.0-or-later.) Who changes one writes it down; every one counts at once.
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering::Relaxed};
 
 use windows_sys::Win32::UI::Input::KeyboardAndMouse as kb;
 use windows_sys::Win32::UI::WindowsAndMessaging::{WM_ACTIVATE, WM_SETFOCUS};
@@ -20,6 +20,8 @@ const SWITCHES: [(&str, bool); 8] = [
 const IN_CONTROLS: [&str; 3] = ["wheel_invert", "mouse_linear_look", "lmb_melee"];
 
 static ON: AtomicU32 = AtomicU32::new(0b0000_1110);
+/// « What you play with » is the gamepad only.
+static PADS_ALONE: AtomicBool = AtomicBool::new(false);
 /// Of a wheel's selection, for each count of the mouse; 0: as the right stick's own sensitivity has it.
 static WHEEL: AtomicU32 = AtomicU32::new(0);
 /// 2.5 is what is usual.
@@ -51,6 +53,20 @@ impl Melee {
 
 pub fn melee() -> Melee {
     [Melee::Off, Melee::B, Melee::X, Melee::XAndTrigger][usize::from(MELEE.load(Relaxed)) % 4]
+}
+
+/// The player chose the gamepad only, or not: the game then gets no key and no mouse, with a pad connected or none, they change neither the pictures of
+/// the prompts nor who shakes, and the pointer is never held in the window. The keys of the program itself, and a panel of ours, have theirs all the same.
+pub fn play_with_pads_alone(yes: bool) {
+    if PADS_ALONE.swap(yes, Relaxed) != yes && yes {
+        // (What was pressed until now goes nowhere.)
+        crate::keys::forget_all();
+    }
+}
+
+/// Whether nothing of the keyboard and the mouse is the game's.
+pub(crate) fn pads_alone() -> bool {
+    PADS_ALONE.load(Relaxed)
 }
 
 /// Whether the row of that name is on.
@@ -163,5 +179,22 @@ mod tests {
             assert_eq!(on(row), usual, "{row}");
         }
         assert!(is("lmb_melee") && !is("sensitivity") && !say("sensitivity", "1") && !say("lmb_melee", "y"));
+    }
+
+    #[test]
+    fn with_the_gamepad_only_no_key_is_the_games() {
+        if !crate::alone(concat!(module_path!(), "::with_the_gamepad_only_no_key_is_the_games"), &[]) {
+            return;
+        }
+        let w = || {
+            crate::keys::window_message(windows_sys::Win32::UI::WindowsAndMessaging::WM_KEYDOWN, usize::from(b'W'), 1);
+            crate::keys::pressed().has(b'W')
+        };
+        assert!(w() && !pads_alone());
+        play_with_pads_alone(true);
+        assert!(!crate::keys::pressed().has(b'W'), "a press from before is nobody's");
+        assert!(!w() && crate::mouselook::ui_mode() == crate::menumouse::UiMode::None);
+        play_with_pads_alone(false);
+        assert!(w(), "and back again, with nothing to start anew");
     }
 }

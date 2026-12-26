@@ -44,6 +44,7 @@ pub static ROWS: &[Row] = &[
     now("pipeline_release", "LEONIDA_NATIVE_PIPELINE_RELEASE", &["1", "0"]),
     now("audio_heap_lock", "LEONIDA_NATIVE_AUDIO_HEAP_LOCK", &["0", "1"]),
     now("skip_title_asserts", "LEONIDA_NATIVE_SKIP_TITLE_ASSERTS", &["0", "1"]),
+    now("controls", "LEONIDA_CONTROLS", &["auto", "mnk", "pad"]),
     now("advisor", "LEONIDA_NATIVE_ADVISOR", &["1", "0"]),
     always("rebar", "The game writes straight into the card's memory. The renderer needs that and has no other way."),
     always("wc_no_back", "Only the few pictures the game itself reads are copied back."),
@@ -115,6 +116,8 @@ pub fn set(key: &str, value: &str) -> bool {
             let Some(&(base, bytes)) = TITLE.get() else { return false };
             leonida_native_loader::step_over_checks(base, bytes, on);
         }
+        // (Keys, mouse and pads play beside one another here, the last one used first: that is what both others ask for.)
+        "controls" => leonida_native_input::ways::play_with_pads_alone(value == "pad"),
         "advisor" => ADVICE.store(on, Relaxed),
         _ => return false,
     }

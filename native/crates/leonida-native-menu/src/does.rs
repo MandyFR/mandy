@@ -94,6 +94,7 @@ const OF_STARTS: &[(&str, Does, As)] = &[
     ("ds_triggers", Does::Variable("LEONIDA_NATIVE_DS_TRIGGERS", As::Words(&[("auto", ""), ("1", "1"), ("0", "0")])), As::Same),
     // (A few options at once, and back again.)
     ("graphics_preset", Does::Kept, As::Same),
+    ("controls", Does::Row("controls"), As::Same),
     ("sensitivity", Does::Keys, As::Same),
     ("invert_y", Does::Keys, As::Same),
     ("wheel_invert", Does::Keys, As::Same),
@@ -144,7 +145,7 @@ const OF_STARTS: &[(&str, Does, As)] = &[
 
 /// The start options this engine has nothing for.
 #[cfg(test)]
-pub(crate) const NOTHING_AT_THE_START: &[&str] = &["controls", "steadier_sound", "fg_backend", "mfg_unlocker", "advisor"];
+pub(crate) const NOTHING_AT_THE_START: &[&str] = &["steadier_sound", "fg_backend", "mfg_unlocker", "advisor"];
 
 /// What comes of an option (by its key).
 pub fn of_option(key: &str) -> Does {

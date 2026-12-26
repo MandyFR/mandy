@@ -3018,6 +3018,10 @@ pub(crate) fn window_message(hwnd: HWND, message: u32, wparam: usize, lparam: is
     if !enabled() {
         return None;
     }
+    // (The gamepad only: no click and no turn of the wheel is the game's, and the pointer is Windows' own. A key waited for may be a button all the same.)
+    if crate::ways::pads_alone() && !REBIND_CAPTURING.load(Acquire) {
+        return None;
+    }
     if focus_click(message, wparam, lparam) {
         return None;
     }

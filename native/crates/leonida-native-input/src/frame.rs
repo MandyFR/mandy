@@ -280,13 +280,15 @@ pub(crate) fn next() -> Keys {
     }
 
     let down = if focused { crate::beside::keys(keys::down()) } else { Keys::default() };
+    let alone = crate::ways::pads_alone();
     // (Fingers only: the script's presses are not in `used`, and those a scene makes come as messages of the window's.)
     if used.is_some() || !down.is_empty() {
         touched_a_pad();
     }
     let down = down.or(crate::beside::held_for_it());
     pointer::frame(window, out, reader.out, used.is_some());
-    let passed = reader.keys.pass(out, flight::keys(out, down));
+    // (With the gamepad only they are nobody's; what is held as the player chooses otherwise is no press.)
+    let passed = reader.keys.pass(out || alone, flight::keys(out, down));
     if out || reader.out {
         // What was pressed for something of ours, the key that closed it among them.
         keys::forget_all();
@@ -296,7 +298,7 @@ pub(crate) fn next() -> Keys {
         strength::frame();
     }
     let held = keys::frame(passed, if reader.every_press { keys::ALL } else { keys::LAST });
-    let typed = mnk::sample(window.filter(|_| !out), keys::was_unfocused(), held, passed.buttons());
+    let typed = mnk::sample(window.filter(|_| !out && !alone), keys::was_unfocused(), held, passed.buttons());
     reader.every_press = typed.as_ref().is_some_and(|typed| typed.retain_taps);
     let mut keyboard = held.without(keys::MOUSE);
     let mut typed = match typed {
