@@ -1865,6 +1865,21 @@ pub struct LateMark {
     pub pool: usize,
 }
 
+/// The pool of what the title's streaming knows of each texture, made once, of a fixed count (`apps/leonida`
+/// `texture_room.rs`). The title stops itself where a take finds it empty (`+0x3E425DA`).
+#[derive(Debug, Clone, Copy)]
+pub struct TexturePool {
+    /// The one call of what makes it: `(pool, count, bytes of a record)`.
+    pub made: CallSite,
+    /// The records the title asks for, and the most there can be: an index is 16 bits, the highest few are marks, and the
+    /// table made after it from the same count is `table_more` longer.
+    pub stock: u32,
+    pub most: u32,
+    pub table_more: u32,
+    /// Where that table's length is worked out: `table_more`, then the pool's own count added to it.
+    pub table_made: usize,
+}
+
 /// Two questions of the title as what was fixed to an object that broke goes over to its other half (`apps/leonida`
 /// `broken_halves.rs`).
 #[derive(Debug, Clone, Copy)]
@@ -2158,6 +2173,7 @@ pub struct Hooks {
     pub slot_pools: Option<[SlotPool; 2]>,
     pub list_search: Option<ListSearch>,
     pub late_mark: Option<LateMark>,
+    pub texture_pool: Option<TexturePool>,
     pub broken_halves: Option<BrokenHalves>,
     pub script_end: Option<ScriptEnd>,
     pub record_sets: Option<RecordSets>,
@@ -2713,6 +2729,13 @@ const HOOKS: &[Hooks] = &[Hooks {
         mark: Function { rva: 0xE5_0F92, entry: Code::new(11, 0xecac_06d4_b997_eadf), rip_relative: &[] },
         last: CallSite { rva: 0xE5_1040, target: 0x4EA_3F00 },
         pool: 0xA04_EC10,
+    }),
+    texture_pool: Some(TexturePool {
+        made: CallSite { rva: 0x5DC_1061, target: 0x5B5_5A90 },
+        stock: 40_000,
+        most: 60_000,
+        table_more: 4_096,
+        table_made: 0x1D4_B850,
     }),
     broken_halves: Some(BrokenHalves {
         bone: CallSite { rva: 0x131_A8FA, target: 0x4DA_1090 },
@@ -3828,7 +3851,7 @@ mod tests {
         for &(rva, code) in &all {
             assert!(there(rva, code.length()).is_some_and(|found| code.is(found)), "title+{rva:#x}");
         }
-        assert_eq!(all.len(), 290);
+        assert_eq!(all.len(), 291);
         let menu = h.pause_menu.unwrap();
         for at in [menu.row, menu.texts[0], menu.texts[1], menu.picture, menu.focusable, menu.confirm] {
             let first = u64::from_le_bytes(there(at, 8).unwrap().try_into().unwrap());
