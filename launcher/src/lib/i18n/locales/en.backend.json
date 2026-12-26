@@ -93,6 +93,8 @@
   "Limited by drive {drive}: {gb} GB at most with the RAM": "Limited by drive {drive}: {gb} GB at most with the RAM",
   "Changed: Windows uses it once it is restarted.": "Changed: Windows uses it once it is restarted.",
   "The game is not in this folder: it has no game_scarlett_master.exe.": "The game is not in this folder: it has no game_scarlett_master.exe.",
+  "This folder is not there. If it is on another drive, connect that drive first.": "This folder is not there. If it is on another drive, connect that drive first.",
+  "This folder cannot be read: this account is not allowed to.": "This folder cannot be read: this account is not allowed to.",
   "This is not Mandy's core: choose leonida.exe.": "This is not Mandy's core: choose leonida.exe.",
   "This folder does not exist.": "This folder does not exist.",
   "Choose a .dll file.": "Choose a .dll file.",

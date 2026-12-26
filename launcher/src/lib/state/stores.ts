@@ -123,7 +123,19 @@ export function createStores(backend: Backend, boot: Bootstrap, options: StoresO
   const profileActive = new Flag()
   let navigate: Navigate = () => {}
 
-  const settings: SettingsStore = new SettingsStore({ commands }, boot)
+  const settings: SettingsStore = new SettingsStore(
+    {
+      commands,
+      onGameNear: (folder) =>
+        notify({
+          tone: 'info',
+          title: t('game.near.title'),
+          body: t('game.near.body', { folder }),
+          key: 'run.game_folder',
+        }),
+    },
+    boot,
+  )
   const config = () => settings.config
 
   const prepare = new PrepareStore({ commands, config })

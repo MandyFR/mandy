@@ -134,6 +134,22 @@ $entries['LICENSE'] = Get-InputFile $License '-License'
 # under licenses/ where the updater takes any file.
 $entries['licenses/THIRD-PARTY-NOTICES.txt'] = Get-InputFile (Join-Path $PSScriptRoot '..\..\THIRD-PARTY-NOTICES.txt') 'THIRD-PARTY-NOTICES.txt'
 
+# A program says where its source lay when nothing takes that out (--remap-path-prefix), and with it the name of the
+# Windows account of whoever built it: in letters of one byte or of two, with either slash.
+function Assert-NoBuilder([string] $Name, [string] $Path) {
+  $latin = [System.Text.Encoding]::GetEncoding(28591)
+  $held = $latin.GetString([System.IO.File]::ReadAllBytes($Path))
+  $folder = $env:USERPROFILE.TrimEnd('\')
+  foreach ($form in @($folder, $folder.Replace('\', '/'), $folder.Replace('\', '\\'))) {
+    foreach ($encoding in @([System.Text.Encoding]::UTF8, [System.Text.Encoding]::Unicode)) {
+      if ($held.IndexOf($latin.GetString($encoding.GetBytes($form)), [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+        throw "$Name holds the path of the builder's own folder: build it again with --remap-path-prefix (scripts\build_dist_pgo.ps1 has them)"
+      }
+    }
+  }
+}
+foreach ($name in @($entries.Keys | Where-Object { $_ -match '\.(exe|dll)$' })) { Assert-NoBuilder $name $entries[$name] }
+
 # Two different inputs, never one file under two names (a launcher given as -Leonida, say).
 $sources = @($entries.Values | ForEach-Object { $_.ToLowerInvariant() })
 if (($sources | Select-Object -Unique).Count -ne $sources.Count) { throw 'The same file was given for two entries' }

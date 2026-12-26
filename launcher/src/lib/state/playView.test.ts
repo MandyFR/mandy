@@ -275,6 +275,15 @@ describe('the crash notice text', () => {
     )
   })
 
+  test('a crash inside the card’s driver names that part of it, and the fault known there comes first', () => {
+    const inDriver = { reason: 'access_violation', driver: 'nvgpucomp64.dll' } as const
+    expect(crashBody(failed(inDriver), false)).toMatch(
+      /^The game crashed inside the graphics card’s driver \(nvgpucomp64\.dll, 0xC0000005\)\. /,
+    )
+    expect(crashBody(failed({ ...inDriver, nvidiaCompiler: true }), false)).toMatch(/621\.47/)
+    expect(crashBody(failed({ reason: 'access_violation' }), false)).not.toMatch(/driver/)
+  })
+
   test('a lost card has the advice of its maker, and no other', () => {
     const lost = (vendor?: number) => crashBody(failed(), false, vendor)
     expect(lost(0x10de)).toMatch(/PC Setup checks the shader memory/)

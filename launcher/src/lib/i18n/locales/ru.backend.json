@@ -93,6 +93,8 @@
   "Limited by drive {drive}: {gb} GB at most with the RAM": "Ограничен диском {drive}: не больше {gb} ГБ вместе с ОЗУ",
   "Changed: Windows uses it once it is restarted.": "Изменён: Windows начнёт его использовать после перезагрузки.",
   "The game is not in this folder: it has no game_scarlett_master.exe.": "В этой папке нет игры: не найден game_scarlett_master.exe.",
+  "This folder is not there. If it is on another drive, connect that drive first.": "Этой папки нет. Если она на другом диске, сначала подключите его.",
+  "This folder cannot be read: this account is not allowed to.": "Эту папку нельзя прочитать: у этой учётной записи нет прав.",
   "This is not Mandy's core: choose leonida.exe.": "Это не ядро Mandy: выберите leonida.exe.",
   "This folder does not exist.": "Такой папки нет.",
   "Choose a .dll file.": "Выберите файл .dll.",

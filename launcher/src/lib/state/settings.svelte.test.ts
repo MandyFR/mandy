@@ -91,6 +91,7 @@ function setup(
   commandOverrides: Record<string, unknown> = {},
   bootOverrides: Partial<Bootstrap> = {},
   file: Values = {},
+  onGameNear?: (folder: string) => void,
 ) {
   let inFlight = 0
   let maxInFlight = 0
@@ -113,7 +114,7 @@ function setup(
     checkPath: vi.fn(async () => undefined),
     ...commandOverrides,
   }
-  const store = new SettingsStore({ commands: commands as never }, boot(bootOverrides))
+  const store = new SettingsStore({ commands: commands as never, onGameNear }, boot(bootOverrides))
   return { store, commands, maxInFlight: () => maxInFlight }
 }
 
@@ -535,6 +536,28 @@ describe('setPath', () => {
     expect(checkPath).toHaveBeenCalledWith('gameDir', 'C:/nowhere')
     expect(store.config.paths.gameDir).toBe('C:/game')
     expect(commands.saveConfig).not.toHaveBeenCalled()
+  })
+  test('the whole game near the folder chosen is taken in its place, and said', async () => {
+    const gameNear = vi.fn(async () => 'D:/Games/GTA VI' as string | null)
+    const onGameNear = vi.fn()
+    const { store, commands } = setup({ gameNear }, {}, {}, onGameNear)
+    expect(await store.setPath('gameDir', 'D:/Games')).toBeNull()
+    expect(gameNear).toHaveBeenCalledWith(expect.anything(), 'D:/Games')
+    expect(commands.checkPath).toHaveBeenCalledWith('gameDir', 'D:/Games/GTA VI')
+    expect(store.config.paths.gameDir).toBe('D:/Games/GTA VI')
+    expect(onGameNear).toHaveBeenCalledExactlyOnceWith('D:/Games/GTA VI')
+    // Only the game's folder is looked around.
+    await store.setPath('cacheDir', 'D:/cache')
+    expect(gameNear).toHaveBeenCalledTimes(1)
+  })
+  test('with no game near, or a search that fails, the folder is judged for what it is', async () => {
+    for (const gameNear of [async () => null, () => Promise.reject(new Error('no'))]) {
+      const onGameNear = vi.fn()
+      const { store, commands } = setup({ gameNear }, {}, {}, onGameNear)
+      expect(await store.setPath('gameDir', 'D:/game')).toBeNull()
+      expect(commands.checkPath).toHaveBeenCalledWith('gameDir', 'D:/game')
+      expect(onGameNear).not.toHaveBeenCalled()
+    }
   })
   test('a good path is checked first, then kept and saved', async () => {
     const order: string[] = []

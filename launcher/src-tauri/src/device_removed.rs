@@ -85,6 +85,17 @@ pub fn in_nvidia_compiler(module: &str, offset: u64) -> bool {
     module.eq_ignore_ascii_case("nvwgf2umx.dll") && NVIDIA_COMPILER.contains(&offset)
 }
 
+/// Whether `module` is a part of a graphics card's driver under Windows: what draws, and what makes its programs.
+pub fn is_driver(module: &str) -> bool {
+    const PARTS: &[&str] = &[
+        "nvwgf2um", "nvgpucomp", "nvldumd", "nvrtum", // NVIDIA
+        "amdxc", "amdxx", "atidxx", "amdihk", // AMD
+        "igd12", "igdgmm", "igdusc", "igc64", // Intel
+    ];
+    let module = module.to_ascii_lowercase();
+    module.ends_with(".dll") && PARTS.iter().any(|part| module.starts_with(part))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

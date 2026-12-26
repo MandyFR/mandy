@@ -756,6 +756,8 @@ export interface ProcessStatus {
   raisedClocks?: string | null
   /** It crashed in the shader compiler of NVIDIA's driver. */
   nvidiaCompiler?: boolean
+  /** The part of the graphics card's driver it crashed in: `nvgpucomp64.dll`. */
+  driver?: string | null
   /** PLAY only: DLSS's frame generation was on and made no picture in all this game. */
   generatedNone?: boolean
 }
