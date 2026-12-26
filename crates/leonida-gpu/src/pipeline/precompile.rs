@@ -139,8 +139,23 @@ fn naming_of<'a>(parts: impl Iterator<Item = &'a [u8]>) -> String {
 /// is), 12 hex digits. The first start's note follows it after [`naming`]: a package update that changes only them
 /// names the replaced programs' blobs otherwise and makes the first start go over the list again before the title.
 /// Asked after the replacements are opened (`super::known::use_translations`).
+///
+/// And the translation's forms that take some programs only (`leonida_shader::emit::amd::forms_by_program`), a Radeon's
+/// alone: a version that has another of them changes no program's key but those, and the first start looks at the list
+/// again for these.
 pub fn replacements() -> String {
-    blake3::hash(&crate::shader_replace::identity()).to_hex()[..12].to_owned()
+    id_of(&crate::shader_replace::identity(), &leonida_shader::emit::amd::forms_by_program())
+}
+
+/// [`replacements`] of the replacements `in_use` and the forms `by_program`, of which those that are on count: with none,
+/// the replacements' own id.
+fn id_of(in_use: &[u8; 32], by_program: &[(&str, bool)]) -> String {
+    let mut id = blake3::Hasher::new();
+    id.update(in_use);
+    for (name, _) in by_program.iter().filter(|form| form.1) {
+        id.update(name.as_bytes());
+    }
+    id.finalize().to_hex()[..12].to_owned()
 }
 
 /// The most compiles this PC's memory lets run at once, as the game caps its own workers: the precompile caps its
@@ -233,6 +248,18 @@ impl Worker<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The id says something of the forms by program only where one is on, which is on a Radeon alone: every other card's
+    /// is that of the replacements, as before there were such forms.
+    #[test]
+    fn the_forms_by_program_are_in_the_id_only_where_one_is_on() {
+        let in_use = [7; 32];
+        let plain = blake3::hash(&in_use).to_hex()[..12].to_owned();
+        assert_eq!(id_of(&in_use, &[]), plain);
+        assert_eq!(id_of(&in_use, &[("A", false), ("B", false)]), plain);
+        let ids = [(true, false), (false, true), (true, true)].map(|(a, b)| id_of(&in_use, &[("A", a), ("B", b)]));
+        assert!(ids.iter().all(|id| *id != plain) && ids[0] != ids[1] && ids[1] != ids[2] && ids[0] != ids[2], "{ids:?}");
+    }
 
     /// The first worker goes on whatever the memory; one held back stops waiting once nothing is left to do.
     #[test]

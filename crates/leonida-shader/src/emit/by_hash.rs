@@ -1021,6 +1021,8 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     // option-only: begin
     // And `LEONIDA_CLASS_BITS` for the programs with a float class test against a constant.
     let digest = super::class_bits::keyed(digest, program.as_ref());
+    // And the forms of a Radeon's that take some programs only (`amd::keyed`): every other program keeps its key.
+    let digest = super::amd::keyed(digest, h, program.as_ref());
     // option-only: end
     // And the ray-tracing diagnostics switched on, for those programs too.
     rt_diagnostics_keyed(digest, rt_diagnostics_of(h, super::sites::rt_diagnostics()))
@@ -1513,7 +1515,8 @@ mod tests {
         // option-only: begin
         // (and the options' own file, `emit::postfx`, in the key of what it changes alone)
         // (and the reflections' second translation, `emit::raw_reflections`, and `emit::class_bits`, likewise)
-        assert_eq!(scoped.len(), 13);
+        // (and the nested joins of a Radeon's one program, `emit::amd::NESTS`)
+        assert_eq!(scoped.len(), 14);
         assert!(scoped[8..].iter().all(|s| !core.contains(s) && !aux.contains(s)));
         let scoped = &scoped[..8];
         // option-only: end

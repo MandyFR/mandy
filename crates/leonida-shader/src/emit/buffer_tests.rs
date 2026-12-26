@@ -2118,6 +2118,129 @@ mod gpu {
         }
     }
 
+    /// `build` with the host an AMD card (`amd`) or not.
+    fn on_amd<R>(amd: bool, build: impl FnOnce() -> R) -> R {
+        let was = crate::emit::amd::TEST_HOST_AMD.replace(Some(amd));
+        let built = build();
+        crate::emit::amd::TEST_HOST_AMD.set(was);
+        built
+    }
+
+    /// A pixel program that gives its target the value the first lane below a mask holds, as the console compiler writes a turn
+    /// of a loop over the lanes' values: a compare's mask, its first set bit, that lane's value. In console waves of 64 lanes
+    /// (`wave64`) the bit is of both dwords.
+    fn first_lanes_value_ps(wave64: bool) -> Vec<u8> {
+        // v_mbcnt_lo_u32_b32 v1, -1, 0 (a value of each lane's own); v_cmp_gt_u32 vcc, 3, v1;
+        // s_ff1_i32_b32 s0, vcc_lo (or _b64 s0, vcc); v_readlane_b32 s1, v1, s0; v_mov_b32 v4, s1;
+        // exp mrt0 v4, v4, v4, v4 done vm
+        let first = 0xBE80_0000 | if wave64 { 0x14 } else { 0x13 } << 8 | VCC_LO;
+        let words = [
+            0x35 << 26 | 0x365 << 16 | 1,
+            128 << 9 | 193,
+            0x7C00_0000 | 0xC4 << 17 | 1 << 9 | 131,
+            first,
+            0x35 << 26 | 0x360 << 16 | 1,
+            vgpr(1) as u32,
+            vop1(0x001, 4, sgpr(1)),
+            0xF800_180F,
+            0x0404_0404,
+            S_ENDPGM,
+        ];
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64,
+            vgprs: 8,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Ps {
+                inputs: Vec::new(),
+                input_addr: 0,
+                db_shader_control: 0,
+                cb_shader_mask: 0xF,
+                patches: Vec::new(),
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let target = crate::emit::container::SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 15,
+            half: false,
+        };
+        let parts = lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: vec![target],
+            prims: Vec::new(),
+            mesh_stride: 0,
+        };
+        let mut dxil = lower::lower(&parts).expect("lower").dxil;
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            v.validate(&mut dxil.clone()).expect("DXIL validation failed");
+        }
+        dxil
+    }
+
+    /// `LEONIDA_UPPER_LANES`: on an AMD host, whose pixel waves may have 64 lanes, a program of 32-lane console waves looks for
+    /// a mask's first lane in both dwords of the ballot. On a host of 32 lanes, on another maker's, and in a program of
+    /// 64-lane waves, whose own code does so, nothing changes.
+    #[test]
+    fn a_masks_first_lane_is_found_in_the_upper_half_of_a_radeons_wave() {
+        if crate::emit::amd::UPPER_LANES.asked().is_some() {
+            return; // (the switch set where the tests run)
+        }
+        let on = |amd: bool, host_wave32: bool, wave64: bool| {
+            let was = lower::TEST_HOST_WAVE32.replace(Some(host_wave32));
+            let dxil = on_amd(amd, || first_lanes_value_ps(wave64));
+            lower::TEST_HOST_WAVE32.set(was);
+            dxil
+        };
+        let (radeon, other) = (on(true, false, false), on(false, false, false));
+        assert!(radeon.len() > other.len(), "the second look and the choice: {} and {}", radeon.len(), other.len());
+        assert_eq!(on(true, true, false), on(false, true, false), "a host of 32 lanes at most");
+        assert_eq!(on(true, false, true), on(false, false, true), "a program of 64-lane waves");
+    }
+
+    /// `LEONIDA_WHOLE_WAVES`: on an RX 9000 card the programs of its list that do not mind the width of a wave ask for 64
+    /// lanes, in groups that fill such waves; no other program does, nor any on another card.
+    #[test]
+    fn some_programs_ask_for_whole_waves_on_an_rx_9000_alone() {
+        use crate::emit::amd::{TEST_HOST_RX_9000, WHOLE_WAVES};
+        if WHOLE_WAVES.asked().is_some() {
+            return; // (the switch set where the tests run)
+        }
+        const LISTED: u64 = 0x0016_7d58_cc5a_78d7;
+        let width = |amd: bool, rx_9000: bool, host_wave32: bool, hash: u64, threads: [u32; 3]| {
+            let was = (TEST_HOST_RX_9000.replace(Some(rx_9000)), lower::TEST_HOST_WAVE32.replace(Some(host_wave32)));
+            let _program = crate::emit::by_hash::enter_hash(hash);
+            let mut asked = None;
+            on_amd(amd, || build_cs_full(&[], false, threads, true, false, None, |l| asked = l.wave_size));
+            (TEST_HOST_RX_9000.set(was.0), lower::TEST_HOST_WAVE32.set(was.1));
+            asked
+        };
+        assert_eq!(width(true, true, false, LISTED, [8, 8, 1]), Some(64));
+        assert_eq!(width(true, true, false, LISTED, [128, 1, 1]), Some(64));
+        assert_eq!(width(true, true, false, LISTED, [8, 4, 1]), None, "a group of half a wave");
+        assert_eq!(width(true, true, false, LISTED + 1, [8, 8, 1]), None, "another program");
+        assert_eq!(width(true, false, false, LISTED, [8, 8, 1]), None, "a Radeon before the RX 9000");
+        assert_eq!(width(false, true, false, LISTED, [8, 8, 1]), None, "a card of another maker");
+        assert_eq!(width(true, true, true, LISTED, [8, 8, 1]), None, "a host of 32 lanes at most");
+    }
+
     // amd-only: end
     const VCC_LO: u32 = 106;
     const EXEC_LO: u32 = 126;

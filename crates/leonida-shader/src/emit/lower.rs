@@ -4872,6 +4872,12 @@ impl<'a> Lower<'a> {
             if sized {
                 s.wave_size = Some(wave);
             }
+            // option-only: begin
+            // (a program that does not mind the width, on a Radeon it was faster on in the console's: `amd::WHOLE_WAVES`)
+            if !sized && group.is_multiple_of(64) && super::amd::whole_waves(super::by_hash::current_hash()) {
+                s.wave_size = Some(64);
+            }
+            // option-only: end
         }
         let mut no_barrier = HashSet::new();
         let (mut mesh_mode, mut mesh_plan, mut mesh_class) = (MeshExact::Off, None, None);
@@ -7127,6 +7133,28 @@ impl<'a> Lower<'a> {
         Ok(if high { y } else { x })
     }
 
+    // option-only: begin
+    /// `first`, the first set bit of the dword `low` that `of` (operand of `inst`) reads, where `of` is a lane mask of a
+    /// console wave of 32 lanes and the host may run the program in waves of 64 ([`MaskData::Host`], a Radeon's pixel
+    /// programs): the first lane of the whole host wave, looked for in the ballot's upper dword once the lower has none
+    /// ([`super::amd::UPPER_LANES`]).
+    fn first_of_both_halves(&mut self, inst: &Inst, of: Option<&Operand>, low: V, first: V) -> V {
+        if self.mask_data != MaskData::Host || self.x.native.wave64 || !super::amd::upper_lanes() {
+            return first;
+        }
+        let Some(&Operand::Scalar { code, .. }) = of else { return first };
+        let Some(high) = inst.read(Reg::S(code)).and_then(|mask| self.ballots.get(&mask)).map(|of| of.1) else {
+            return first;
+        };
+        let c = self.cur;
+        let (zero, k32) = (self.s.m.i32(0), self.s.m.i32(32));
+        let above = self.s.op(c, "unaryBits.i32", Attr::ReadNone, self.s.t.i32, 32, &[high]);
+        let above = self.s.m.bin(c, Bin::Add, above, k32);
+        let some = self.s.m.cmp(c, pred::NE, low, zero);
+        self.s.m.select(c, some, first, above)
+    }
+
+    // option-only: end
     // ---- operands ----
 
     fn operand(&mut self, inst: &Inst, op: &Operand) -> Result<V, Why> {
@@ -10941,6 +10969,9 @@ impl<'a> Lower<'a> {
                 let r = self
                     .s
                     .op(c, "unaryBits.i32", Attr::ReadNone, self.s.t.i32, op, &[a]);
+                // option-only: begin
+                let r = if op == 32 { self.first_of_both_halves(inst, src.first(), a, r) } else { r };
+                // option-only: end
                 (r, None)
             }
             "s_bfe_u32" | "s_bfe_i32" => {

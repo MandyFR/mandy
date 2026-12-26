@@ -1353,6 +1353,11 @@ fn emit_program(
             })
         })
     };
+    // option-only: begin
+    // (the programs that draw in the card's own arithmetic, where a Radeon is asked for that)
+    let fast = amd::fast_graphics(native.stage, by_hash::hash(c));
+    let lowered = || if fast { passes::with_fast_math(FastMath::Full, &lowered) } else { lowered() };
+    // option-only: end
     let mut l = lowered()?;
     // A stage of a draw past its share of the root: its lists read as before.
     if past_share(native.stage, &l) {

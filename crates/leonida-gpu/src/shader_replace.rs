@@ -283,6 +283,16 @@ pub(crate) fn identity() -> [u8; 32] {
             if !steady(RAW_ATOMICS) {
                 hash.update(TYPED_IDENTITY.get().map_or(&[0u8; 32][..], |id| &id[..]));
             }
+            // And those other makers' cards leave to their translation, on these alone: the bent cones were theirs too
+            // before ([`NVIDIA_ONLY`]; the first of it never was), the sun's shadows a Radeon's.
+            let host = Host::now();
+            // (No widest wave: no device yet, and no maker known.)
+            if host.max_wave != 0 && !host.nvidia {
+                hash.update(&NVIDIA_ONLY[1].to_le_bytes());
+            }
+            if !sun_shadows_replaced(&host) {
+                hash.update(&SUN_SHADOWS.to_le_bytes());
+            }
         }
     }
     *hash.finalize().as_bytes()
@@ -784,6 +794,25 @@ const FACE_RIG: u64 = 0x0aa7_9340_9479_4dbf;
 ///   this one replacement of 141 brought it back. What in it a Radeon does otherwise is not known yet.
 const NVIDIA_ONLY: [u64; 2] = [0x5772_4872_8544_d74b, 0x1171_43a2_78e9_a631];
 
+/// The sun's shadows, tile by tile (`CS_ShadowRenderTiledCascades`). Its replacement was written for NVIDIA's compiler,
+/// which takes gigabytes over the translation. AMD's makes half as many instructions of the translation as of the
+/// replacement, with half the registers (RX 5000 to RX 9000), and the translation was the faster one wherever other ports
+/// timed the two on a Radeon: 0.20 ms against 0.52 on a Ryzen's graphics, some 2 frames a second on an RX 9070, and
+/// chosen by the clock on an RX 7900 XT. So on a Radeon under Windows it runs, unless `LEONIDA_NVIDIA_SHADOW_REPLACE` asks
+/// for the replacement by name.
+// Adapted: see docs/credits.md.
+const SUN_SHADOWS: u64 = 0x191e_caed_66ee_a3b1;
+
+/// Whether `value` (`LEONIDA_NVIDIA_SHADOW_REPLACE`) names a build of the replacement of [`SUN_SHADOWS`].
+fn sun_shadows_asked(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "o3" | "on" | "od"))
+}
+
+/// Whether [`SUN_SHADOWS`] runs its replacement on `host`, as far as the card goes.
+fn sun_shadows_replaced(host: &Host) -> bool {
+    !host.amd || host.wine || host.shadows_asked
+}
+
 /// What [`host_allows`] reads of the host.
 #[derive(Debug, Clone, Copy)]
 struct Host {
@@ -794,11 +823,16 @@ struct Host {
     max_wave: u32,
     /// The view heap's null slot (`leonida_shader::emit::view_heap_limit`).
     null_slot: u32,
+    /// [`sun_shadows_asked`].
+    shadows_asked: bool,
 }
 
 impl Host {
     fn now() -> Self {
+        static SHADOWS_ASKED: OnceLock<bool> = OnceLock::new();
+        let asked = || sun_shadows_asked(std::env::var("LEONIDA_NVIDIA_SHADOW_REPLACE").ok().as_deref());
         Self {
+            shadows_asked: *SHADOWS_ASKED.get_or_init(asked),
             amd: leonida_shader::emit::host_amd(),
             nvidia: leonida_shader::emit::host_nvidia(),
             wine: crate::host::on_wine(),
@@ -811,7 +845,8 @@ impl Host {
 /// Whether `host` can run the replacement of program `hash` of `stage`:
 /// [`WAVE32_ONLY`] needs waves of 32 lanes or more (an unknown width, 0, is
 /// let through: the pipeline's creation is then the test), [`FACE_RIG`] an AMD
-/// card under Wine with waves of 64 and the 1,000,000-slot heap.
+/// card under Wine with waves of 64 and the 1,000,000-slot heap, [`SUN_SHADOWS`]
+/// a card that is not AMD's under Windows.
 fn host_allows(hash: u64, stage: &str, host: &Host) -> bool {
     if stage != "compute" {
         return true;
@@ -819,7 +854,7 @@ fn host_allows(hash: u64, stage: &str, host: &Host) -> bool {
     if hash == FACE_RIG {
         return host.amd && host.wine && host.max_wave == 64 && host.null_slot == 999_999;
     }
-    if NVIDIA_ONLY.contains(&hash) && !host.nvidia {
+    if NVIDIA_ONLY.contains(&hash) && !host.nvidia || hash == SUN_SHADOWS && !sun_shadows_replaced(host) {
         return false;
     }
     !(WAVE32_ONLY.contains(&hash) && host.max_wave != 0 && host.max_wave < 32)
@@ -2600,7 +2635,7 @@ mod tests {
     #[test]
     fn the_host_gates_keep_the_translation_where_a_replacement_cannot_run() {
         use super::{FACE_RIG, Host, WAVE32_ONLY, host_allows};
-        let host = |amd, wine, max_wave, null_slot| Host { amd, nvidia: !amd, wine, max_wave, null_slot };
+        let host = |amd, wine, max_wave, null_slot| Host { amd, nvidia: !amd, wine, max_wave, null_slot, shadows_asked: false };
         let nvidia = host(false, false, 32, 999_999);
         let arc = host(false, false, 16, 999_999);
         let radv = host(true, true, 64, 999_999);
@@ -2615,12 +2650,31 @@ mod tests {
         for other in [nvidia, arc, host(true, false, 64, 999_999), host(true, true, 32, 999_999), host(true, true, 64, 2_097_151)] {
             assert!(!host_allows(FACE_RIG, "compute", &other), "{other:?}");
         }
-        let intel = Host { amd: false, nvidia: false, wine: false, max_wave: 32, null_slot: 999_999 };
+        let intel = Host { amd: false, nvidia: false, wine: false, max_wave: 32, null_slot: 999_999, shadows_asked: false };
         for hash in super::NVIDIA_ONLY {
             assert!(host_allows(hash, "compute", &nvidia), "{hash:016x}");
             for other in [&radv, &host(true, false, 64, 999_999), &intel] {
                 assert!(!host_allows(hash, "compute", other), "{hash:016x} on {other:?}");
             }
+        }
+        // The sun's shadows: their translation on a Radeon under Windows, unless the replacement is asked for.
+        let radeon = host(true, false, 64, 999_999);
+        assert!(!host_allows(super::SUN_SHADOWS, "compute", &radeon));
+        assert!(host_allows(super::SUN_SHADOWS, "compute", &Host { shadows_asked: true, ..radeon }));
+        for other in [nvidia, arc, radv, intel] {
+            assert!(host_allows(super::SUN_SHADOWS, "compute", &other), "{other:?}");
+        }
+        assert!(host_allows(super::SUN_SHADOWS + 1, "compute", &radeon));
+    }
+
+    /// Only a build of the replacement by its name asks for it: neither its own switch at `auto` nor at `0`.
+    #[test]
+    fn the_suns_shadows_replacement_is_asked_for_by_name() {
+        for named in ["1", "o3", " ON ", "od"] {
+            assert!(super::sun_shadows_asked(Some(named)), "{named:?}");
+        }
+        for other in [None, Some(""), Some("auto"), Some("0"), Some("off"), Some("skip")] {
+            assert!(!super::sun_shadows_asked(other), "{other:?}");
         }
     }
 

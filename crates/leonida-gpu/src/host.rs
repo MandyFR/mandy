@@ -4746,11 +4746,15 @@ fn create() -> windows::core::Result<Host> {
         leonida_shader::emit::set_host_rdna3(
             amd && desc.as_ref().is_some_and(|d| leonida_shader::emit::rdna3_device(d.DeviceId)),
         );
+        leonida_shader::emit::set_host_rx_9000(
+            amd && desc.as_ref().is_some_and(|d| leonida_shader::emit::rx_9000_device(d.DeviceId)),
+        );
         crate::arc::device_made(&device, vendor.unwrap_or(0), desc.as_ref().map_or(0, |d| d.DeviceId));
         if amd {
-            let forms: Vec<String> = leonida_shader::emit::amd::forms()
-                .iter()
-                .map(|f| format!("{}={}", f.name(), if f.on() { "on" } else { "off" }))
+            let forms = leonida_shader::emit::amd::forms().iter().map(|f| (f.name(), f.on()));
+            let forms: Vec<String> = forms
+                .chain(leonida_shader::emit::amd::forms_by_program())
+                .map(|(name, on)| format!("{name}={}", if on { "on" } else { "off" }))
                 .collect();
             tracing::info!(
                 rdna2,
