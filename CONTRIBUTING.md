@@ -31,18 +31,19 @@ All contributions are licensed under **GPL-3.0-or-later** ([LICENSE](LICENSE)).
 
 ## Before you start
 
-Claim the work in [the coordination issue][claims] first: the open issue titled "Coordinating who works on what" (it
-moves to a new issue when the thread gets long, so the link searches for it). Check its tables and the open pull
-requests, post `claiming: <ID>` there (or a one-line description for something not listed yet), and put the ID in
-your pull request. When the pull request is open, post `done: <ID> -> #<PR>` there. Found something that needs doing
-but won't do it yourself? Post `finding: <one line>` there, with where it is (file and line), why it matters and
-whether it needs game files or particular hardware. When two pull requests overlap anyway, the one that lands first
-is merged and the other is asked to rebase or close.
+**One place:** Mandy is worked on at [git.getmandy.ch/Mandy/Mandy](https://git.getmandy.ch/Mandy/Mandy), a Forgejo
+forge. Anyone can register there, fork it and open a pull request. The repositories on GitHub
+([MandyFR/mandy](https://github.com/MandyFR/mandy)) and git.gtahub.st are copies: what is merged there is wiped by
+the next copy, so pull requests are not taken there.
 
-The repository lives at [git.getmandy.ch/Mandy/Mandy](https://git.getmandy.ch/Mandy/Mandy), a
-Forgejo forge. **Pull requests for version 2 target the `beta` branch**; `main` holds the earlier runtime.
+**Pull requests target `main`.** Mandy 2 is on it; the `beta` branch is gone.
 
-[claims]: https://git.getmandy.ch/Mandy/Mandy/issues?state=open&q=Coordinating+who+works+on+what
+Search the open [issues](https://git.getmandy.ch/Mandy/Mandy/issues) and
+[pull requests](https://git.getmandy.ch/Mandy/Mandy/pulls) first. For something large, open an issue that says you
+are on it, or a draft pull request: that is the claim. For something small the pull request itself is enough. Found
+something that needs doing but won't do it yourself? Open an issue with where it is (file and line), why it matters
+and whether it needs game files or particular hardware. When two pull requests overlap anyway, the one that lands
+first is merged and the other is asked to rebase or close.
 
 ## Where things are
 
@@ -130,9 +131,9 @@ with what you tested and on which GPU and driver.
 
 ## Pull requests
 
-- **Never push directly to `beta` or `main`.** Every change goes through a branch and a pull request.
-- One topic per pull request, based on current `beta`. Follow-up work goes in a new pull request.
-- Fill in the [template](.github/PULL_REQUEST_TEMPLATE.md): the claim, `Depends on:`, what you tested and on which
+- **Never push directly to `main`.** Every change goes through a branch and a pull request.
+- One topic per pull request, based on current `main`. Follow-up work goes in a new pull request.
+- Fill in the [template](.github/PULL_REQUEST_TEMPLATE.md): `Depends on:`, what you tested and on which
   GPU, the shader cache impact, and whether it was AI-assisted.
 - Add a test that fails without the change and passes with it (not needed for documentation or translations).
 - Changes to the launcher (`launcher/`) need OreoFR's review or written OK before they are merged.

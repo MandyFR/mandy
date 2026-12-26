@@ -1,5 +1,4 @@
-Claimed in the coordination issue as: <!-- the item ID from the open "Coordinating who works on what" issue, or a
-     link to your claim (CONTRIBUTING.md) -->
+<!-- Pull requests are taken at https://git.getmandy.ch/Mandy/Mandy only: GitHub and git.gtahub.st hold copies. -->
 
 Depends on: <!-- #N for every pull request this one builds on or conflicts with; delete the line if none -->
 
@@ -8,7 +7,7 @@ Fixes: <!-- #N for each issue this closes; delete the line if none -->
 ### What and why
 
 <!-- What this changes and the problem it solves. For a bug: the code path, D3D12 rule or driver behaviour that
-     caused it, and how you reproduced it on current `beta`. Why this is the simplest fix. -->
+     caused it, and how you reproduced it on current `main`. Why this is the simplest fix. -->
 
 ### New switches
 
@@ -34,7 +33,7 @@ AI-assisted: <!-- no, or yes and which models (the reviewer included) -->
 
 ### Checklist
 
-- [ ] Based on current `beta` and merges cleanly; one topic, follow-up work goes in a new pull request.
+- [ ] Based on current `main` and merges cleanly; one topic, follow-up work goes in a new pull request.
 - [ ] No game data, keys or decryption, including in logs, screenshots or reports quoted here
       (`python -I tools/no-game-data/check_no_game_data.py` passes).
 - [ ] No binaries (`.exe`, `.dll`, `.pdb`, archives) and no proprietary SDK files.
