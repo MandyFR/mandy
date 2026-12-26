@@ -479,7 +479,7 @@ its street with it (`crates/leonida-mp/examples/test_player/leaves.rs`).
   more; what stands of the guest's own in the place of one goes before it is made (`crates/leonida-coop/leonida_side_by_side.rs`,
   `leonida_parked.rs`; `LEONIDA_ONLINE_SIDE_BY_SIDE=0`: as before).
 - The host's, which takes away what is far from its own player, whoever else looks at it. What is near a guest is of the sort
-  that stays for as long as it is near one: 70 vehicles within 200 m of them and 40 people within 70, with who sits in the
+  that stays for as long as it is near one: 70 vehicles within 200 m of them and 60 people within 100, with who sits in the
   vehicles, and no farther from the host than 250 m and 120 m, for past that a car may have no ground there. One that falls is
   let go (`crates/leonida-coop/leonida_seen_by.rs`; `LEONIDA_ONLINE_HOLD_SEEN=0`: as before). To see it end where a guest has
   gone: `test_player --invite INVITATION --scenario s-eloigne` drives 2 km away from a real host and back.
