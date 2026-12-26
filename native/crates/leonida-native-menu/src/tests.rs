@@ -361,3 +361,23 @@ fn every_row_has_its_words_in_every_language() {
     }
     i18n::set_language(Some("en"));
 }
+
+#[test]
+fn the_performance_mode_gives_back_what_was_there() {
+    let _one = one();
+    let at = Folder::new("fast");
+    let (mut menu, heard) = menu(&at, "upscaler_mode = quality\n");
+    let item = Item::Start(STARTS.iter().position(|s| s.key == "graphics_preset").unwrap());
+    menu.set_to(item, 1);
+    assert_eq!(heard.take(), ["upscaler_mode = ultra performance", "texture_detail = 2 levels down"]);
+    // The next start knows it is on, and what was there.
+    let mut menu = Menu::new(&at.0, at.0.join("controls.ini"), Box::new(heard.clone()));
+    menu.open();
+    assert_eq!(menu.choices(item).unwrap().at, 1);
+    heard.take();
+    menu.set_to(item, 0);
+    assert_eq!(heard.take(), ["upscaler_mode = quality", "texture_detail = full"]);
+    let [settings, style, _] = files(&at);
+    assert!(settings.contains("upscaler_mode = quality") && settings.contains("texture_detail = default"), "{settings}");
+    assert!(!style.contains("performance"), "{style}");
+}

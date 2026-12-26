@@ -173,8 +173,6 @@ fn setting(menu: &Menu, item: Item, choosing: Option<usize>, said: Option<&'stat
     let (label, under) = (label(menu, item), under(menu, item, said));
     let c = menu.choices(item);
     if !item.is_there() && !matches!(item, Item::Fold(_)) {
-        // (The performance mode's two values are a press and its undoing, which say nothing of how it stands.)
-        let c = c.filter(|_| !matches!(item, Item::Start(i) if STARTS[i].key == "graphics_preset"));
         let shown = c.map_or_else(|| if matches!(item, Item::Bind(_)) { action(menu, item) } else { String::new() }, |c| c.shown().to_owned());
         return Setting { label, shown, under, idle: true, ..Default::default() };
     }

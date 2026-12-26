@@ -13,7 +13,7 @@ use crate::controls::{Controls, LAYOUTS};
 use crate::does::{self, Does, Pad};
 use crate::files::{Options, Style};
 use crate::rows::{self, Item, Own, Tab};
-use crate::usual::{CONTROLS, IN_CONSOLE_ROW, OPACITIES, OPACITY_DEFAULT, SEE_DEFAULT, SEES, SIZE_DEFAULT, SIZES, STARTS, Store, in_mb, parse_vk, vk_name};
+use crate::usual::{CONTROLS, IN_CONSOLE_ROW, OPACITIES, OPACITY_DEFAULT, SEE_DEFAULT, SEES, SIZE_DEFAULT, SIZES, PERFORMANCE_BACKUP_MARKER, PERFORMANCE_SETTINGS, STARTS, Store, in_mb, parse_vk, performance_backup_key, vk_name};
 use crate::{Engine, Functions};
 
 /// What a key or a button asks.
@@ -241,6 +241,9 @@ impl Menu {
     /// The place of the value a start option has, and the value itself where it is the player's own.
     pub(crate) fn start_value(&self, i: usize) -> (usize, Option<String>) {
         let o = &STARTS[i];
+        if o.key == "graphics_preset" {
+            return (usize::from(self.is_fast()), None);
+        }
         let place = |kept: &str| o.values.iter().position(|(v, _)| *v == kept);
         if o.store == Store::Controls {
             let kept = match o.key {
@@ -264,6 +267,7 @@ impl Menu {
         let steps = |key, values: &[u8], usual| Choices::percents(values, self.style_of(key, values, usual), usual);
         Some(match item {
             Item::Opt(o) => choices::of_option(&SETTINGS[o], self.picks[o], self.default_of(o)),
+            Item::Start(i) if STARTS[i].key == "graphics_preset" => Choices::switch(self.is_fast(), Some(false)),
             Item::Start(i) => {
                 let (at, own) = self.start_value(i);
                 choices::of_start(i, at, own)
@@ -471,6 +475,7 @@ impl Menu {
         let percent = |v: u8, usual: u8| (v != usual).then(|| v.to_string());
         match item {
             Item::Opt(o) => self.change(&[(o, raw.checked_sub(1))]),
+            Item::Start(i) if STARTS[i].key == "graphics_preset" => self.goes_fast(raw != 0),
             Item::Start(i) => {
                 self.remember(item);
                 let (key, value) = (STARTS[i].key, STARTS[i].values[raw].0);
@@ -514,6 +519,41 @@ impl Menu {
             }
             _ => {}
         }
+    }
+
+    /// Whether the performance mode is on: what it put aside is there.
+    fn is_fast(&self) -> bool {
+        self.style.get(PERFORMANCE_BACKUP_MARKER) == Some("1")
+    }
+
+    /// The performance mode sets a few options, and has those that were there come back.
+    fn goes_fast(&mut self, on: bool) {
+        if on == self.is_fast() {
+            return;
+        }
+        let these = PERFORMANCE_SETTINGS.iter().filter_map(|&(key, value)| Some((Self::option(key)?, key, value)));
+        let these: Vec<_> = these.filter(|(o, ..)| self.fixed(Item::Opt(*o)).is_none()).collect();
+        if these.is_empty() {
+            self.place.note = Some(t("look.preset.performance.fixed").to_owned());
+            return;
+        }
+        let mut picks = Vec::new();
+        for (o, key, value) in these {
+            let aside = performance_backup_key(key);
+            let to = if on {
+                let was = self.picks[o].map_or("default", |i| SETTINGS[o].choices[i].text);
+                self.set_style(&aside, Some(was));
+                crate::files::choice(&SETTINGS[o], value)
+            } else {
+                let was = self.style.get(&aside).and_then(|was| crate::files::choice(&SETTINGS[o], was));
+                self.set_style(&aside, None);
+                was
+            };
+            picks.extend(to.map(|to| (o, to)));
+        }
+        self.set_style(PERFORMANCE_BACKUP_MARKER, on.then_some("1"));
+        self.change(&picks);
+        self.place.note = Some(t(if on { "look.preset.performance.applied" } else { "look.preset.performance.restored" }).to_owned());
     }
 
     /// The row given its value `to`, by its place in the list.

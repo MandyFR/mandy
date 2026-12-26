@@ -92,6 +92,8 @@ const OF_STARTS: &[(&str, Does, As)] = &[
     ("card_budget", Does::Row("card_budget"), As::Same),
     ("stream_budget", Does::Variable("LEONIDA_NATIVE_STREAM_BUDGET_MB", As::Same), As::Same),
     ("ds_triggers", Does::Variable("LEONIDA_NATIVE_DS_TRIGGERS", As::Words(&[("auto", ""), ("1", "1"), ("0", "0")])), As::Same),
+    // (A few options at once, and back again.)
+    ("graphics_preset", Does::Kept, As::Same),
     ("sensitivity", Does::Keys, As::Same),
     ("invert_y", Does::Keys, As::Same),
     ("wheel_invert", Does::Keys, As::Same),
@@ -141,7 +143,7 @@ const OF_STARTS: &[(&str, Does, As)] = &[
 
 /// The start options this engine has nothing for.
 #[cfg(test)]
-pub(crate) const NOTHING_AT_THE_START: &[&str] = &["controls", "gas_rise_ms", "steadier_sound", "fg_backend", "mfg_unlocker", "advisor", "graphics_preset"];
+pub(crate) const NOTHING_AT_THE_START: &[&str] = &["controls", "gas_rise_ms", "steadier_sound", "fg_backend", "mfg_unlocker", "advisor"];
 
 /// The controls whose keys nothing here listens to: an online session's.
 pub(crate) const NO_KEYS: &[&str] = &["online_chat", "online_accept"];
