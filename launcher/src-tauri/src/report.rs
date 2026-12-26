@@ -533,7 +533,7 @@ mod tests {
             let units = report.log.encode_utf16().count();
             assert!(units <= MAX_LOG, "{units}");
             let worst = "\\".repeat(MAX_SAID);
-            let body = serde_json::to_string(&Body { report: &report, said: &worst, reply: &worst[..MAX_REPLY] }).unwrap();
+            let body = serde_json::to_string(&Body { report: &report, said: &worst }).unwrap();
             let whole = escaped(&body);
             assert!(whole <= MAX_REPORT, "{whole}");
             // And as much as there is room for: one of the two limits is near.
