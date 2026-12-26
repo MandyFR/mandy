@@ -51,6 +51,8 @@ A release for Linux has what `mandy-win64.zip` has, with the Linux launcher in i
 | `mandy-<version>-1-x86_64.pkg.tar.zst` | Arch, CachyOS, Manjaro | `sudo pacman -U mandy-<version>-1-x86_64.pkg.tar.zst`                     |
 | `mandy-linux64.tar.gz`                 | any other              | unpack it in a folder of its own and run `Mandy`                          |
 
+**Updates.** The launcher of `mandy-linux64.tar.gz` updates itself with the game, as on Windows: `mandy-win64.zip`, whose SHA-256 the address book and the places of releases agree on, says what `mandy-linux64.tar.gz` must be. The new launcher is started once before it takes the place of the old one; if it cannot run on this system, or cannot be downloaded, the game is updated all the same and `launcher.log` says why. The one of a package in `/usr` is left to the package manager, and a zip given by hand holds no launcher for Linux.
+
 `SHA256SUMS.txt` lists their SHA-256: `sha256sum -c --ignore-missing SHA256SUMS.txt`.
 
 Then start **Mandy** from the menu. As with the zip on Windows, the first start offers to install Mandy in a folder of yours (`~/Mandy`, or another): the game's program needs one it can write in. A package keeps its own copy in `/usr/share/mandy`, and once the package manager brought a newer one, the next start offers to replace yours. PLAY then starts that one, also when you used a `leonida.exe` of another folder before. A package older than the version you have never replaces it. The menu entry an unpacked Mandy made for itself goes then, as the package has its own, and its icon on the desktop opens the package's. Removing the package leaves that folder, your saves and settings.

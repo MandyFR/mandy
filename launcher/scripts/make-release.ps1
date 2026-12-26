@@ -14,6 +14,8 @@
     native/...           the native engine's programs, only with -Native: leonida-native.exe, leonida_native.dll,
                          make-pack.exe and D3D12/D3D12Core.dll, as scripts\build_native.ps1 leaves them. Without them the
                          launcher does not offer that engine
+    linux/SHA256SUMS.txt what mandy-linux64.tar.gz must be, only with -LinuxFile: Linux's launcher updates itself from
+                         that file, and trusts it because this zip says so. Windows' launcher passes over it
     LICENSE              the project's licence (-License, the repository's LICENSE by default)
   Nothing else goes in: no game data, no config, no other file.
 
@@ -21,7 +23,8 @@
   Mandy.exe runs, the same file on Windows), and once it has written mandy.exe it deletes leonida.exe there (its
   legacy migration). mandy-launcher.exe is the name it takes for the launcher itself.
 
-  SHA256SUMS.txt is one line "<sha256 in lower case>  mandy-win64.zip" (updater.rs, parse_checksum), LF, no BOM.
+  SHA256SUMS.txt is one line "<sha256 in lower case>  mandy-win64.zip" (updater.rs, parse_checksum), LF, no BOM, and one
+  for mandy-linux64.tar.gz with -LinuxFile.
 
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File launcher\scripts\make-release.ps1 `
@@ -50,6 +53,8 @@ param(
   [string] $Runtime,
   # The folder scripts\build_native.ps1 filled: the native engine's programs.
   [string] $Native,
+  # The mandy-linux64.tar.gz of the same release, made before (make-release-linux.sh).
+  [string] $LinuxFile,
   [string] $Version = '2.1.0'
 )
 
@@ -151,6 +156,19 @@ foreach ($file in $shaderFiles) {
   $entries["shader-replace/$relative"] = Get-InputFile $file.FullName "-ShaderReplace $relative"
 }
 
+$linuxLine = ''
+$linuxSums = $null
+if ($LinuxFile) {
+  $linuxPath = Get-InputFile $LinuxFile '-LinuxFile (mandy-linux64.tar.gz)'
+  if ((Split-Path -Leaf $linuxPath) -cne 'mandy-linux64.tar.gz') { throw "-LinuxFile is not mandy-linux64.tar.gz: $linuxPath" }
+  $linuxLine = "$((Get-FileHash -LiteralPath $linuxPath -Algorithm SHA256).Hash.ToLowerInvariant())  mandy-linux64.tar.gz`n"
+  $linuxSums = [System.IO.Path]::GetTempFileName()
+  [System.IO.File]::WriteAllText($linuxSums, $linuxLine, (New-Object System.Text.UTF8Encoding($false)))
+  $entries['linux/SHA256SUMS.txt'] = $linuxSums
+} else {
+  Write-Warning "No -LinuxFile: Linux's launcher will update the game and not itself"
+}
+
 $entries['LICENSE'] = Get-InputFile $License '-License'
 # The notices of the third-party code built into leonida.exe (libraries under MIT, Apache-2.0, BSD and the like),
 # under licenses/ where the updater takes any file.
@@ -196,6 +214,7 @@ try {
 }
 finally {
   $zip.Dispose()
+  if ($linuxSums) { Remove-Item -LiteralPath $linuxSums -Force }
 }
 
 $zipItem = Get-Item -LiteralPath $zipPath
@@ -215,7 +234,7 @@ if ((Compare-Object -CaseSensitive $names $expected) -or $names.Count -ne $expec
 }
 
 $hash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-[System.IO.File]::WriteAllText($sumsPath, "$hash  $AssetName`n", (New-Object System.Text.UTF8Encoding($false)))
+[System.IO.File]::WriteAllText($sumsPath, "$hash  $AssetName`n" + $linuxLine, (New-Object System.Text.UTF8Encoding($false)))
 
 $mib = [math]::Round($zipItem.Length / 1MB, 1)
 Write-Host ''
