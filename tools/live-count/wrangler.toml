@@ -19,7 +19,7 @@ CHANNEL_OTHERS = ""
 # The text channel bug reports go to, one message a bug; empty: none are taken.
 CHANNEL_REPORTS = "1584799428567502950"
 # The forum every player can read: the same reports, with our answers. Empty: none.
-CHANNEL_ANSWERS = "1586267064413192356"
+CHANNEL_ANSWERS = "1586270740926173304"
 
 # The pages looked at every two minutes; what is lost and what is back goes to CHANNEL_ALERTS, else to CHANNEL_REPORTS.
 WATCH = "Le site|https://getmandy.ch/;La forge|https://git.getmandy.ch/api/healthz"
