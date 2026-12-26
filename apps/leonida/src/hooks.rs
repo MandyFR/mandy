@@ -37,6 +37,56 @@ pub fn fence_wait(blake3_hex: &str, base: usize) {
     }
 }
 
+/// `monitorx` and `mwaitx`, and what a processor that lacks them runs in their place: a `nop` as long, which changes no
+/// register and no flag either, and a `pause` with a `nop` behind it, a wait that ends at once, as an `mwaitx` may at any
+/// time: the title looks at the memory again after each.
+const MONITORX: ([u8; 3], [u8; 3]) = ([0x0F, 0x01, 0xFA], [0x0F, 0x1F, 0x00]);
+const MWAITX: ([u8; 3], [u8; 3]) = ([0x0F, 0x01, 0xFB], [0xF3, 0x90, 0x90]);
+
+/// Puts plain instructions where the title waits for a value of the card's fence with the console's own
+/// (`leonida_game::hooks::Hooks::wait_pairs`), on a processor that has not got them (Intel's), with
+/// `LEONIDA_PATCH_WAIT_PAIR=1`. There each is an exception that `leonida_loader`'s `console_insn` answers, by doing
+/// nothing and by a `pause`: two entries into the kernel for each turn of the loop, for as long as the card takes. Off by
+/// default until measured; the loader says how many there are. Call before the title runs.
+///
+/// Adapted from a GPL-3.0-or-later port (`docs/credits.md`).
+pub fn wait_pairs(blake3_hex: &str, base: usize) {
+    if !leonida_core::switch::on("LEONIDA_PATCH_WAIT_PAIR") {
+        return;
+    }
+    // CPUID 0x80000001, ECX bit 29; a processor without that leaf has not got them.
+    let leaf = |n| std::arch::x86_64::__cpuid(n);
+    if leaf(0x8000_0000).eax >= 0x8000_0001 && leaf(0x8000_0001).ecx & 1 << 29 != 0 {
+        tracing::info!("hook: this processor has monitorx and mwaitx: the title's own wait stays (LEONIDA_PATCH_WAIT_PAIR)");
+        return;
+    }
+    let Some(hooks) = leonida_game::hooks::hooks(blake3_hex).filter(|h| !h.wait_pairs.is_empty()) else {
+        tracing::info!("hook: the title's waits for the card are not known in this build (LEONIDA_PATCH_WAIT_PAIR)");
+        return;
+    };
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title code runs yet.
+    let done = unsafe { plain_waits(hooks.wait_pairs, base) };
+    tracing::info!(
+        "hook: {done} of {} loops in which the title waits for the card run plain instructions (LEONIDA_PATCH_WAIT_PAIR)",
+        hooks.wait_pairs.len()
+    );
+}
+
+/// Replaces the instructions of `pairs` where they stand; how many pairs were.
+///
+/// # Safety
+/// `base` is an image that has code at the places of `pairs`, and no thread runs there.
+unsafe fn plain_waits(pairs: &[leonida_game::hooks::WaitPair], base: usize) -> usize {
+    let place = |rva: usize, (old, new): ([u8; 3], [u8; 3])| {
+        // SAFETY: by contract; the bytes are looked at first, and the new ones do what the old ones do here.
+        unsafe { leonida_loader::patch(base + rva, &old, &new) }
+            .inspect_err(|e| tracing::warn!("hook: the title's wait at title+{rva:#x} stays: {e}"))
+            .is_ok()
+    };
+    // (One without the other is right, too.)
+    pairs.iter().filter(|p| place(p.monitorx, MONITORX) & place(p.mwaitx, MWAITX)).count()
+}
+
 #[repr(C)]
 struct FenceDesc {
     context: usize,
@@ -4098,6 +4148,35 @@ mod tests {
     }
 
     use std::sync::atomic::AtomicBool;
+
+    /// A wait as the title's, `monitorx; mwaitx; look`, runs with the pair replaced where it stands, on any processor:
+    /// what it hands back is right and no other byte changed. Code that is not the pair's stays.
+    #[test]
+    fn the_wait_pair_becomes_plain_instructions_where_it_stands() {
+        use super::{MONITORX, MWAITX, plain_waits};
+        use leonida_game::hooks::WaitPair;
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        // fn(at): mov rax, rcx; monitorx; mov ecx, 2; mwaitx; mov rax, [rax]; ret
+        let code: &[u8] = &[0x48, 0x89, 0xC8, 0x0F, 0x01, 0xFA, 0xB9, 2, 0, 0, 0, 0x0F, 0x01, 0xFB, 0x48, 0x8B, 0x00, 0xC3];
+        // SAFETY: the test's own page, run only once the pair is replaced.
+        unsafe {
+            let page = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+            assert!(!page.is_null());
+            std::ptr::copy_nonoverlapping(code.as_ptr(), page.cast(), code.len());
+            assert_eq!(plain_waits(&[WaitPair { monitorx: 0, mwaitx: 6 }], page as usize), 0);
+            assert_eq!(std::slice::from_raw_parts(page.cast::<u8>(), code.len()), code, "not theirs: not one byte");
+            assert_eq!(plain_waits(&[WaitPair { monitorx: 3, mwaitx: 11 }], page as usize), 1);
+            let mut want = code.to_vec();
+            want[3..6].copy_from_slice(&MONITORX.1);
+            want[11..14].copy_from_slice(&MWAITX.1);
+            assert_eq!(std::slice::from_raw_parts(page.cast::<u8>(), code.len()), want);
+            let wait: extern "system" fn(*const u64) -> u64 = std::mem::transmute(page);
+            assert_eq!(wait(&0x1234_5678_9ABC), 0x1234_5678_9ABC);
+            VirtualFree(page, 0, MEM_RELEASE);
+        }
+    }
 
     #[test]
     fn fence_wait_uses_the_titles_wrapping_comparison() {
