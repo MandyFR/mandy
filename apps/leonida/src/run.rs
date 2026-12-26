@@ -229,6 +229,7 @@ pub fn run(
     crate::child_guard::install(&hash, image.base());
     crate::late_unsubscribe::install(&hash, image.base());
     crate::slot_pools::install(&hash, image.base());
+    crate::list_search::install(&hash, image.base());
     crate::record_sets::install(&hash, image.base());
     crate::water_order::install(&hash, image.base());
     crate::occlusion_stats::install(&hash, image.base());
@@ -372,12 +373,11 @@ fn fault_guard(hash: &str, base: usize) {
     }
 }
 
-/// What both guards have to say; their handlers only count.
+/// What the guards have to say; where they act they only count.
 fn guards_notice() -> Option<String> {
-    match (leonida_loader::script_guard_notice(), leonida_loader::title_fault_notice()) {
-        (Some(script), Some(fault)) => Some(format!("{script}; {fault}")),
-        (script, fault) => script.or(fault),
-    }
+    let said = [leonida_loader::script_guard_notice(), leonida_loader::title_fault_notice(), crate::list_search::notice()];
+    let said: Vec<String> = said.into_iter().flatten().collect();
+    (!said.is_empty()).then(|| said.join("; "))
 }
 
 /// The title's caches as the game uses them, set before the title starts:

@@ -37,6 +37,7 @@ mod known_build;
 mod late_unsubscribe;
 #[cfg(test)]
 mod launcher_contract;
+mod list_search;
 mod mips;
 mod mods;
 mod near_detail;

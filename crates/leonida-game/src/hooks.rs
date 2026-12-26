@@ -1764,6 +1764,26 @@ pub const SLOT_POOLS: [SlotPool; 2] = [
     },
 ];
 
+/// A search in the title's table of what a frame draws that has no end where there is nothing to find (`apps/leonida`
+/// `list_search.rs`). Every other search of the table ends at a group with a place never used.
+#[derive(Debug, Clone, Copy)]
+pub struct ListSearch {
+    /// The function, whole.
+    pub whole: Function,
+    /// The jump with which it goes on to the next group (`eax`, counted up right before), and the look it goes back to.
+    pub next: usize,
+    pub look: usize,
+    /// Its own way out, with nothing done.
+    pub leave: usize,
+}
+
+impl ListSearch {
+    /// The jump's five bytes.
+    pub const fn jump(&self) -> [u8; 5] {
+        CallSite { rva: self.next, target: self.look }.jump_bytes()
+    }
+}
+
 /// The title's sets of state records, whose sizes are 16-bit
 /// (`apps/leonida` `record_sets.rs`).
 #[derive(Debug, Clone, Copy)]
@@ -2030,6 +2050,7 @@ pub struct Hooks {
     pub child_guard: Option<ChildGuard>,
     pub unsubscribes: Option<[Unsubscribe; 2]>,
     pub slot_pools: Option<[SlotPool; 2]>,
+    pub list_search: Option<ListSearch>,
     pub record_sets: Option<RecordSets>,
     pub water_order: Option<WaterOrder>,
     pub occlusion: Option<Occlusion>,
@@ -2570,6 +2591,12 @@ const HOOKS: &[Hooks] = &[Hooks {
     }),
     unsubscribes: Some(UNSUBSCRIBES),
     slot_pools: Some(SLOT_POOLS),
+    list_search: Some(ListSearch {
+        whole: Function { rva: 0x50E_B750, entry: Code::new(881, 0x857e_ebfd_91af_0300), rip_relative: &[] },
+        next: 0x50E_B9D3,
+        look: 0x50E_B80F,
+        leave: 0x50E_B910,
+    }),
     record_sets: Some(RecordSets {
         // push r14, rsi, rdi, rbx; sub rsp, 28h.
         push: Function { rva: 0x4E4_E010, entry: Code::new(9, 0x1c97_65a5_486c_d103), rip_relative: &[] },
@@ -3645,7 +3672,7 @@ mod tests {
         for &(rva, code) in &all {
             assert!(there(rva, code.length()).is_some_and(|found| code.is(found)), "title+{rva:#x}");
         }
-        assert_eq!(all.len(), 266);
+        assert_eq!(all.len(), 267);
         let p = h.audio_mix_unlock.unwrap();
         assert_eq!(there(p.rva, 6), p.stock().as_ref().map(|je| &je[..]), "the early return");
         for &rva in h.constant_alignments {
