@@ -305,6 +305,7 @@ impl Panels {
 
     fn turn(&mut self, now: Instant) {
         session::look();
+        self.menu.turn();
         self.menu.pads(now);
         if !self.menu.is_open() {
             leave::poll(now);

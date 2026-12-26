@@ -789,7 +789,7 @@ what this engine begins with (`given`), Mandy's defaults with them, which are ot
 
 The keys come from the window (`panels::message`, before the input side sees them) and are the player's (`menu_key`, `panel_key`, `first_person_key` and
 `trainer_key` of `controls.ini`); pads are read by the thread while the menu is open, and the game hears of neither then. The trainer goes on beside the game: only
-the keys and buttons it reads are kept from that (`leonida-native-input/src/beside.rs`). Its actions are the usual engine's too (`leonida-native-trainer`): they call the
+the keys and buttons it reads are kept from that (`leonida-native-input/src/beside.rs`). Its actions are the usual engine's too (`leonida-native-online`): they call the
 game's own functions from the place where it runs its cheats, and none of those is one this engine has taken the place of.
 
 Pixels are drawn four at a time, and at a panel's edge some of the four lie outside of it. Nobody sees what comes of those, but they read too, and

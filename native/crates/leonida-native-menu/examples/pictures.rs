@@ -41,6 +41,10 @@ impl Engine for Card {
     }
     fn functions(&self, _: Functions) {}
     fn trainer(&self, _: bool) {}
+    fn runs(&self, _: &str) -> Option<String> {
+        None
+    }
+    fn before(&self, _: bool) {}
     fn size(&self, _: f32) {}
     fn large_card(&self) -> bool {
         false
@@ -161,6 +165,14 @@ fn main() {
         picture.save(&out, &format!("f1-{}", page + 1));
         menu.act(Act::NextPage);
     }
+
+    // What suits this PC: the first row of the first page, over the one the cursor is on.
+    menu.act(Act::Up);
+    menu.act(Act::Confirm);
+    let mut picture = Picture::new(size);
+    picture.shade(shade(menu.seen_through()));
+    picture.lay(&painter.menu(&menu.view(live, None), size, 1.0).expect("room for it"));
+    picture.save(&out, "f1-recommande");
 
     use trainer::model::Input;
     let layers = trainer::preview(&[Input::Down, Input::Down], trainer::scale_for(size[1]));

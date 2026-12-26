@@ -404,6 +404,29 @@ fn only_the_far_windows_wait_unasked() {
     assert!(!waits_for_windows(Some(0xa09d_cf11_2c93_45a6), indirect) && !waits_for_windows(None, indirect));
 }
 
+/// The exposure's sums wait for the dispatch that cleared them, though the engine does not say so; nothing else waits for what it did not.
+#[test]
+fn the_exposures_sums_wait_for_what_was_cleared() {
+    let Some(code) = compiled("cs_6_6", "[numthreads(1, 1, 1)] void main() {}") else { return };
+    let programs = [0xc0de, 0x214c_ae4f_6e1e_f745u64].map(|hash| (hash, 3, 0, Data { stage: COMPUTE, ..Data::default() }.written(), code.clone()));
+    let objects = [0xc0de, 0x214c_ae4f_6e1e_f745].map(|hash| Object { programs: vec![(5, hash)], parts: vec![] });
+    let Some(mut d) = Desk::new("sums", &programs, &objects) else { return };
+    let mut waits = |object: usize| {
+        let program = d.m.take(0x130);
+        put(program + 0x120, object);
+        d.set(at::PROGRAM, program);
+        // SAFETY: the context is as the engine leaves it before a dispatch, and this is its thread.
+        unsafe { d.rec.dispatch([1, 1, 1], None) };
+        let before = d.rec.tracker.counts.emitted;
+        // SAFETY: as above.
+        unsafe { d.rec.dispatch([1, 1, 1], None) };
+        d.rec.tracker.counts.emitted - before
+    };
+    assert_eq!((waits(1), waits(2), waits(1)), (0, 1, 0));
+    d.rec.segment();
+    d.quiet();
+}
+
 #[test]
 fn a_dispatch_reads_everything_the_engine_bound() {
     for (flags, raw) in [(0, "plain_raw"), (1, "packed_raw")] {

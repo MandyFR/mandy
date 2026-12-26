@@ -2220,7 +2220,7 @@
   "settings.paths.engine.option.usual": "Clásico",
   "native.cost": "El primer inicio prepara el juego para tu tarjeta: 23 minutos en nuestra RTX 4070 de portátil. Guarda unos 4 GB en la unidad y pide 11 GB libres. Un controlador gráfico nuevo hace repetir una parte.",
   "native.crashed": "El motor nativo se cerró de forma inesperada",
-  "native.lacks": "Todavía sin multijugador ni mods. Los menús F1 y F4 deberían funcionar, pero aún no se han visto en el juego con este motor; algunos ajustes de F1 aparecen en gris.",
+  "native.lacks": "Todavía sin multijugador, y algunos ajustes del menú F1 siguen en gris.",
   "native.off": "Volver al motor clásico",
   "native.row.choice": "El motor nativo no tiene esta opción: usa su valor predeterminado.",
   "native.row.none": "Todavía no hace nada con el motor nativo.",

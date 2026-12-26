@@ -44,7 +44,7 @@ fn button_name(i: usize) -> Option<&'static str> {
     STARTS[i].key.starts_with("pad_").then(|| i18n::lookup(text).unwrap_or(text))
 }
 
-fn label(menu: &Menu, item: Item) -> String {
+pub(crate) fn label(menu: &Menu, item: Item) -> String {
     match item {
         Item::Opt(o) => {
             let def = &SETTINGS[o];
@@ -76,7 +76,7 @@ fn about(menu: &Menu, item: Item) -> String {
         Item::Own(Own::Console) => t(["look.console.about_s", "look.console.about_x", "look.console.about_pro"][menu.console()]).to_owned(),
         Item::Own(Own::MenuSize) => naming(menu, t("look.menu_size.about")),
         // (The names of the files they are about.)
-        Item::Own(own @ (Own::Export | Own::OtherKeys)) => t(own.texts().1).replace("{0}", if own == Own::Export { "leonida-settings-export.ini" } else { "bindings.ini" }),
+        Item::Own(own @ (Own::Export | Own::OtherKeys)) => t(own.texts().1).replace("{0}", if own == Own::Export { crate::share::FILE_NAME } else { "bindings.ini" }),
         Item::Own(own) => t(own.texts().1).to_owned(),
     }
 }
@@ -84,9 +84,14 @@ fn about(menu: &Menu, item: Item) -> String {
 /// What the button of a row says, or the key bound.
 fn action(menu: &Menu, item: Item) -> String {
     let key = match item {
+        Item::Own(Own::Compare) if menu.place.before => "look.compare.now",
+        Item::Own(Own::Compare) => return i18n::format("look.compare.value", &[&if menu.place.pad { "LT" } else { "C" }]),
         Item::Bind(control) if menu.place.rebind == Some(control) => "look.key.waiting",
         Item::Bind(control) => return menu.key_text(control),
         Item::Own(Own::KeyReset | Own::LookReset) => "look.key_reset.value",
+        Item::Own(Own::Recommend) => "recommend.row.value",
+        Item::Own(Own::Export) => "look.share.export.value",
+        Item::Own(Own::Import) => "look.share.import.value",
         _ => return String::new(),
     };
     t(key).to_owned()
@@ -168,8 +173,6 @@ fn setting(menu: &Menu, item: Item, choosing: Option<usize>, said: Option<&'stat
     let (label, under) = (label(menu, item), under(menu, item, said));
     let c = menu.choices(item);
     if !item.is_there() && !matches!(item, Item::Fold(_)) {
-        // (The performance mode's two values are a press and its undoing, which say nothing of how it stands.)
-        let c = c.filter(|_| !matches!(item, Item::Start(i) if STARTS[i].key == "graphics_preset"));
         let shown = c.map_or_else(|| if matches!(item, Item::Bind(_)) { action(menu, item) } else { String::new() }, |c| c.shown().to_owned());
         return Setting { label, shown, under, idle: true, ..Default::default() };
     }
@@ -248,6 +251,12 @@ fn detail(menu: &Menu, item: Item) -> Detail {
             Item::Start(i) => STARTS[i].key,
             _ => "",
         };
+        if matches!(item, Item::Opt(_)) {
+            status.extend(menu.engine.runs(key).filter(|says| !says.is_empty()).map(|says| (says, Tone::Info)));
+        }
+        if item == Item::Own(Own::Look) {
+            status.extend(menu.about_look().map(|about| (about.to_owned(), Tone::Info)));
+        }
         if applies(menu, item) == Some("look.fact.next_start") {
             let why = if item == Item::Own(Own::Console) { Some("look.why.console") } else { WHY_LATER.iter().find(|(keys, _)| keys.contains(&key)).map(|(_, why)| *why) };
             status.extend(why.map(|why| (t(why).to_owned(), Tone::Info)));
@@ -292,6 +301,9 @@ fn heading(menu: &Menu, limit: Limit) -> (String, String) {
 impl Menu {
     /// The menu to be painted, with what the game runs at now and what holds its frame rate.
     pub fn view(&self, live: Live, limit: Option<Limit>) -> MenuView {
+        if let Some(view) = self.review_view() {
+            return view;
+        }
         let tabs = self.tabs();
         let tab = self.place.tab.min(tabs.len() - 1);
         let picked = self.picked();

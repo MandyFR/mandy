@@ -14,9 +14,26 @@ pub mod does;
 #[allow(dead_code, reason = "another crate's source")]
 mod file;
 mod files;
+mod looks;
 mod menu;
 mod picture;
+/// What the source below asks of its crate.
+mod host {
+    pub(crate) fn on_wine() -> bool {
+        // SAFETY: a plain question about a library every program has; the name ends with a nought.
+        unsafe {
+            let module = windows_sys::Win32::System::LibraryLoader::GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+            !module.is_null() && windows_sys::Win32::System::LibraryLoader::GetProcAddress(module, c"wine_get_version".as_ptr().cast()).is_some()
+        }
+    }
+}
+/// What this PC is: the usual engine's own look at it.
+#[allow(dead_code, clippy::all, reason = "another crate's source")]
+#[path = "../../../../crates/leonida-gpu/src/hwinfo.rs"]
+mod hwinfo;
+mod recommend;
 mod rows;
+mod share;
 #[cfg(test)]
 mod tests;
 mod usual;
@@ -58,6 +75,10 @@ pub trait Engine: Send {
     fn functions(&self, keys: Functions);
     /// The trainer (F4) is there, or not.
     fn trainer(&self, on: bool);
+    /// How an option of the usual engine's stands here right now, for the player to read; none: there is nothing to say.
+    fn runs(&self, key: &str) -> Option<String>;
+    /// The picture is shown without the filters of the player, to compare, or with them again.
+    fn before(&self, on: bool);
     /// How large the menu and the trainer are (1: as they are by themselves).
     fn size(&self, of: f32);
     /// The card has more than 8 GB.

@@ -15,7 +15,7 @@ use crate::{Act, Engine, Functions, Menu, Mouse, Painter};
 /// The language is the program's: one test at a time has it.
 static ONE: Mutex<()> = Mutex::new(());
 
-fn one() -> MutexGuard<'static, ()> {
+pub(crate) fn one() -> MutexGuard<'static, ()> {
     ONE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -71,6 +71,14 @@ impl Engine for Heard {
 
     fn trainer(&self, on: bool) {
         self.write(format!("trainer {on}"));
+    }
+
+    fn runs(&self, key: &str) -> Option<String> {
+        (key == "upscaler").then(|| "it runs".to_owned())
+    }
+
+    fn before(&self, on: bool) {
+        self.write(format!("before {on}"));
     }
 
     fn size(&self, of: f32) {
@@ -200,7 +208,7 @@ fn a_grey_row_takes_nothing() {
         assert_eq!((files(&at), heard.take()), (before, Vec::new()), "{item:?}");
         assert_eq!(menu.place.note, Some(not_yet()), "{item:?}");
     }
-    assert!((30..70).contains(&grey), "{grey}");
+    assert!((10..30).contains(&grey), "{grey}");
     i18n::set_language(Some("en"));
 }
 
@@ -352,4 +360,24 @@ fn every_row_has_its_words_in_every_language() {
         }
     }
     i18n::set_language(Some("en"));
+}
+
+#[test]
+fn the_performance_mode_gives_back_what_was_there() {
+    let _one = one();
+    let at = Folder::new("fast");
+    let (mut menu, heard) = menu(&at, "upscaler_mode = quality\n");
+    let item = Item::Start(STARTS.iter().position(|s| s.key == "graphics_preset").unwrap());
+    menu.set_to(item, 1);
+    assert_eq!(heard.take(), ["upscaler_mode = ultra performance", "texture_detail = 2 levels down"]);
+    // The next start knows it is on, and what was there.
+    let mut menu = Menu::new(&at.0, at.0.join("controls.ini"), Box::new(heard.clone()));
+    menu.open();
+    assert_eq!(menu.choices(item).unwrap().at, 1);
+    heard.take();
+    menu.set_to(item, 0);
+    assert_eq!(heard.take(), ["upscaler_mode = quality", "texture_detail = full"]);
+    let [settings, style, _] = files(&at);
+    assert!(settings.contains("upscaler_mode = quality") && settings.contains("texture_detail = default"), "{settings}");
+    assert!(!style.contains("performance"), "{style}");
 }

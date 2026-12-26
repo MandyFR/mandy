@@ -106,32 +106,47 @@ float3 mean(Texture2D<float4> picture, float2 p, bool bright) {
     return bright ? pq(sum) : pow(sum, 1.0 / 2.2);
 }
 
-float4 texel(float4 pixel : SV_Position) : SV_Target {
-    float2 at = pixel.xy - origin;
-    if (any(at < 0.0) || any(at >= size))
-        return float4(0.0, 0.0, 0.0, 1.0);
+// The engine's picture under a pixel of the part of the buffer it lies on, as the screen takes its colours.
+float4 picture_at(float2 at) {
     Texture2D<float4> picture = ResourceDescriptorHeap[under];
     float4 c = float4(by == 1.0 ? picture.Load(int3(at, 0)).rgb : mean(picture, at, white > 0.0 && !(what & UNDER_IS_PLAIN)), 1.0);
     if (what & UNDER_IS_PLAIN)
         c = brought(c, white);
-    float3 more = times * tint;
-    if (any(more != 1.0))
-        c.rgb = white > 0.0 ? pq(nits_of(c.rgb) * more) : pow(saturate(pow(max(c.rgb, 0.0), 2.2) * more), 1.0 / 2.2);
+    return c;
+}
+
+float3 lifted(float3 c) {
     if (lift > 0.0 && !(white > 0.0)) {
         float dark = saturate(1.0 - 2.0 * max(c.r, max(c.g, c.b)));
-        c.rgb += lift * dark * dark;
+        c += lift * dark * dark;
     }
+    return c;
+}
+
+// The interface over the picture's colour there, if there is one.
+float4 with_interface(float3 c, float2 at) {
     if (what & COVERED) {
         Texture2D<float4> laid = ResourceDescriptorHeap[over];
         // (Two pixels of the black are under the interface's edge.)
         if (abs(at.x / size.x - 0.5) * 2.0 > fit - 4.0 / size.x && min(at.y, size.y - at.y) < beside * size.y)
-            c.rgb = 0.0;
+            c = 0.0;
         float4 i = interface_at(laid, at / size);
         if (what & OVER_IS_PLAIN)
             i = brought(i, white);
-        c.rgb = c.rgb * (1.0 - i.a) + i.rgb;
+        c = c * (1.0 - i.a) + i.rgb;
     }
-    return float4(c.rgb, 1.0);
+    return float4(c, 1.0);
+}
+
+float4 texel(float4 pixel : SV_Position) : SV_Target {
+    float2 at = pixel.xy - origin;
+    if (any(at < 0.0) || any(at >= size))
+        return float4(0.0, 0.0, 0.0, 1.0);
+    float4 c = picture_at(at);
+    float3 more = times * tint;
+    if (any(more != 1.0))
+        c.rgb = white > 0.0 ? pq(nits_of(c.rgb) * more) : pow(saturate(pow(max(c.rgb, 0.0), 2.2) * more), 1.0 / 2.2);
+    return with_interface(lifted(c.rgb), at);
 }
 
 // A panel of ours over it, texel for texel: from where it begins on, row by row, blue in the lowest byte.

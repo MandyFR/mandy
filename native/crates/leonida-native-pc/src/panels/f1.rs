@@ -324,6 +324,20 @@ impl Side {
         self.settled();
     }
 
+    /// What came of a file the player was asked for.
+    pub(super) fn turn(&mut self) {
+        let mut anew = self.menu.turn();
+        if self.menu.is_open() {
+            // (C, Enter, the mouse's first button. What is held is looked at, as nobody tells of it.)
+            let down = |vk: u8| trainer::poll::focused() && trainer::poll::down(vk);
+            let pad = leonida_native_input::pads_now();
+            anew |= self.menu.held(down(b'C') || pad.left_trigger > 0.5, down(0x0D) || pad.buttons & A != 0, down(0x01));
+        }
+        if anew {
+            self.settled();
+        }
+    }
+
     /// The presses of the pads, which nobody else reads while the menu is open.
     pub(super) fn pads(&mut self, now: Instant) {
         if !self.menu.is_open() {
@@ -437,6 +451,22 @@ impl Engine for Native {
 
     fn trainer(&self, on: bool) {
         trainer::set_trainer(on);
+    }
+
+    fn runs(&self, key: &str) -> Option<String> {
+        match key {
+            "upscaler" => render::xess::status(),
+            // (Off it says so itself, which the row does already.)
+            "frame_generation" | "frame_generator" => Some(render::generate::status()).filter(|_| settings::wanted(leonida_native_game::settings::Target::FrameGeneration).is_some_and(|n| n > 0.0)),
+            "neural_rendering" => Some(render::neural::status()),
+            "neural_level" => Some(render::neural::level_status()),
+            key if key.starts_with("color_") => Some(render::filters_line()),
+            _ => None,
+        }
+    }
+
+    fn before(&self, on: bool) {
+        render::show_before_filters(on);
     }
 
     fn size(&self, of: f32) {

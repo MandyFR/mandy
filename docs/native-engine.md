@@ -3,7 +3,8 @@
 `native/` is a second engine beside the usual one. The usual engine answers the game as the console's Direct3D would, call by call.
 This one takes the place of the game's own drawing functions and records Direct3D 12 itself, from the state the game keeps in
 memory. It is a workspace of its own: nothing in `crates/` or `apps/` depends on it, and `cargo` at the top does not build it. It takes Mandy's menus from there
-(`crates/leonida-menu`, `leonida-core`, `leonida-game`) and the trainer's actions (`apps/leonida/src/game_actions`).
+(`crates/leonida-menu`, `leonida-core`, `leonida-game`) the trainer's actions (`apps/leonida/src/game_actions`) and the session with friends
+(`crates/leonida-hle/src/online.rs`).
 
 `LEONIDA_NATIVE=1` asks for it. Whenever something is missing, `leonida.exe` says why in one line and the usual engine starts.
 
@@ -109,8 +110,7 @@ F3 shows how the game runs, as with the usual engine. `LEONIDA_NATIVE_SCENE=<fil
 
 ## What it does not have
 
-Achievements, the usual engine's picture fixes, and any version of the game but 1.0.2.1. Playing with friends is there
-(F1 > Online, [online.md](online.md)), with players of either engine; nobody has played so yet. The F1 menu, F3 and the
-trainer (F4) are Mandy's; nobody has seen them in the game with this engine yet. What it cannot do is grey in F1 and says so, and the launcher's rows say the same
+Achievements, and any version of the game but 1.0.2.1. Playing with friends is there (F1 > Online, [online.md](online.md)), with
+players of either engine; nobody has played so yet. What the F1 menu cannot do here yet is grey and says so, and the launcher's rows say the same
 (`native/crates/leonida-native-menu/src/does.rs` has the list, with what is missing).
 Add-ons the player owns on a console are not recognised: the game is told there are none.

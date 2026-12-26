@@ -508,10 +508,13 @@ mod tests {
         let all = definitions();
         let native = |key: &str| all.iter().find(|def| def.key == key).unwrap().native.clone();
         assert_eq!(native("trainer").as_deref(), Some(&["off", "on"][..]));
-        assert_eq!([native(NEURAL_RENDERING), native("color_cine"), native("frame_pacer")], [None, None, None]);
+        assert_eq!(native("ultimate_edition"), None);
         assert_eq!(native("dlss_rr").as_deref(), Some(&["off", "on"][..]), "under another name there");
-        assert_eq!(native("upscaler").as_deref(), Some(&["off", "dlss", "fsr"][..]), "XeSS is a name there, and nothing behind it");
-        assert_eq!(native("frame_generator").as_deref(), Some(&["dlss", "fsr"][..]));
+        assert!(native("resolution").is_some_and(|sizes| sizes.contains(&"2560x1440") && !sizes.contains(&"5120x2160")));
+        for key in ["upscaler", "frame_generator", NEURAL_RENDERING, "color_cine", "frame_pacer"] {
+            let all: Vec<_> = SETTINGS.iter().find(|def| def.key == key).unwrap().choices.iter().map(|choice| choice.text).collect();
+            assert_eq!(native(key), Some(all), "{key}");
+        }
         for key in ["resolution", "frame_rate", "frame_generation", "upscaler_mode", "reflex", "hdr", "texture_detail"] {
             assert!(native(key).is_some_and(|choices| choices.len() > 1), "{key}");
         }

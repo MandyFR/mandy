@@ -137,7 +137,7 @@ pub(in super::super) fn marks(said: &Said, format: DXGI_FORMAT, bright: bool) ->
 ///
 /// # Safety
 /// An open list; the textures are in `from`, and live until it has run.
-pub(super) unsafe fn old(list: &ID3D12GraphicsCommandList7, textures: &[&ID3D12Resource], from: D3D12_RESOURCE_STATES, to: D3D12_RESOURCE_STATES) {
+pub(in super::super) unsafe fn old(list: &ID3D12GraphicsCommandList7, textures: &[&ID3D12Resource], from: D3D12_RESOURCE_STATES, to: D3D12_RESOURCE_STATES) {
     let one = |texture: &&ID3D12Resource| D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -234,8 +234,9 @@ pub(in super::super) struct Work<'a> {
 }
 
 impl Generation {
-    pub(in super::super) fn new(device: &ID3D12Device, of: For, marks: u32) -> Result<Generation, String> {
-        Generation::of(FSR.get().ok_or("AMD's library is not there")?, device, of, marks)
+    /// `ditto`: by DittoSR's library and not AMD's.
+    pub(in super::super) fn new(device: &ID3D12Device, of: For, marks: u32, ditto: bool) -> Result<Generation, String> {
+        Generation::of(if ditto { &DITTO } else { &FSR }.get().ok_or("its library is not there")?, device, of, marks)
     }
 
     pub(super) fn of(library: &'static Library, device: &ID3D12Device, of: For, marks: u32) -> Result<Generation, String> {

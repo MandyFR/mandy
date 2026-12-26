@@ -10,6 +10,7 @@ use super::super::dlssg::{self, For};
 use super::super::even::Even;
 use super::super::fsr::generated as fsrg;
 use super::super::generate::{self, Generator, Lie, Next, One, View};
+use super::super::mvfg;
 use super::super::warp;
 use super::*;
 use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
@@ -38,6 +39,7 @@ struct Made {
 enum Library {
     Dlss(dlssg::Feature),
     Fsr(fsrg::Generation),
+    Mvfg(mvfg::Context),
 }
 
 /// A generator. It goes when the last list that used it has run: each keeps it until then.
@@ -51,8 +53,9 @@ impl Feature {
     fn new(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, of: Made) -> Result<Feature, String> {
         let library = match of.by {
             Generator::Dlss => Library::Dlss(dlssg::Feature::new(list, of.of)?),
-            Generator::Fsr => Library::Fsr(fsrg::Generation::new(device, of.of, of.marks)?),
-            Generator::Later(name) => return Err(format!("{name}'s is not here")),
+            by @ (Generator::Fsr | Generator::Ditto) => Library::Fsr(fsrg::Generation::new(device, of.of, of.marks, by == Generator::Ditto)?),
+            Generator::Mvfg => Library::Mvfg(mvfg::Context::make(of.of.size, of.of.format, of.of.render)?),
+            Generator::Xefg => return Err("Intel's makes them at the present".into()),
         };
         Ok(Feature { library, of })
     }
@@ -250,8 +253,9 @@ impl State {
         let bright = of.format == DXGI_FORMAT_R16G16B16A16_FLOAT || of.bright && self.chain.as_ref().is_some_and(|c| c.white > 0.0);
         let made_for = Made {
             by,
-            of: For { size: of.size, format: of.format, render: inputs.said.render },
-            marks: if by == Generator::Fsr { fsrg::marks(&inputs.said, of.format, bright) } else { 0 },
+            // (MVFG goes by the texels of the movements.)
+            of: For { size: of.size, format: of.format, render: if by == Generator::Mvfg { inputs.said.vectors_size } else { inputs.said.render } },
+            marks: if let Generator::Fsr | Generator::Ditto = by { fsrg::marks(&inputs.said, of.format, bright) } else { 0 },
         };
         if self.generated.refused == Some(made_for) {
             generate::refused(true);
@@ -308,6 +312,7 @@ impl State {
                         let swap_chain = self.chain.as_ref().map_or(std::ptr::null_mut(), |c| c.swap.as_raw());
                         feature.record(&list, &fsrg::Work { swap_chain, picture, into, inputs, view, milliseconds, reset, bright })
                     }
+                    Library::Mvfg(context) => mvfg::record(&list, context, (picture, of.size, of.format), into, inputs, reset),
                 }
             }
         });

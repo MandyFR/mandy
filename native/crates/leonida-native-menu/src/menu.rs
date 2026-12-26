@@ -13,7 +13,7 @@ use crate::controls::{Controls, LAYOUTS};
 use crate::does::{self, Does, Pad};
 use crate::files::{Options, Style};
 use crate::rows::{self, Item, Own, Tab};
-use crate::usual::{CONTROLS, IN_CONSOLE_ROW, OPACITIES, OPACITY_DEFAULT, SEE_DEFAULT, SEES, SIZE_DEFAULT, SIZES, STARTS, Store, in_mb, parse_vk, vk_name};
+use crate::usual::{CONTROLS, IN_CONSOLE_ROW, OPACITIES, OPACITY_DEFAULT, SEE_DEFAULT, SEES, SIZE_DEFAULT, SIZES, PERFORMANCE_BACKUP_MARKER, PERFORMANCE_SETTINGS, STARTS, Store, in_mb, parse_vk, performance_backup_key, vk_name};
 use crate::{Engine, Functions};
 
 /// What a key or a button asks.
@@ -71,11 +71,17 @@ pub(crate) struct Place {
     /// The control a key is waited for.
     pub(crate) rebind: Option<usize>,
     pub(crate) note: Option<String>,
-    /// All keys back to their defaults: the next press does it.
+    /// What suits this PC is shown over the menu.
+    pub(crate) review: Option<crate::recommend::Review>,
+    /// The mouse holds the row for the picture without its look, and that picture is shown.
+    pub(crate) comparing: bool,
+    pub(crate) before: bool,
+    /// All keys back to their defaults, or the picture: the next press does it.
     armed: bool,
 }
 
 pub struct Menu {
+    folder: PathBuf,
     pub(crate) engine: Box<dyn Engine>,
     options: Options,
     pub(crate) style: Style,
@@ -94,7 +100,7 @@ impl Menu {
     pub fn new(folder: &Path, controls: PathBuf, engine: Box<dyn Engine>) -> Menu {
         let (options, picks) = Options::open(folder.join("settings.ini"));
         let style = Style::open(folder.join("menu_style.ini"));
-        let mut menu = Menu { engine, options, style, controls: Controls::open(controls), picks, started: BTreeMap::new(), place: Place::default(), is_open: false };
+        let mut menu = Menu { folder: folder.to_owned(), engine, options, style, controls: Controls::open(controls), picks, started: BTreeMap::new(), place: Place::default(), is_open: false };
         menu.speak();
         menu.engine.trainer(menu.on("trainer"));
         menu.engine.size(f32::from(menu.style_of("menu_size", &SIZES, SIZE_DEFAULT)) / 100.0);
@@ -124,7 +130,9 @@ impl Menu {
 
     pub fn close(&mut self) {
         self.is_open = false;
+        self.shows_before(false);
         let place = &mut self.place;
+        place.review = None;
         (place.choosing, place.ask_reset, place.drag, place.rebind, place.note, place.armed) = (None, false, None, None, None, false);
     }
 
@@ -154,10 +162,20 @@ impl Menu {
         }
     }
 
+    pub(crate) fn folder(&self) -> &Path {
+        &self.folder
+    }
+
+    /// How much of the game shows around the menu, as it is set.
+    pub(crate) fn sees(&self) -> u8 {
+        self.style_of("see", &SEES, SEE_DEFAULT)
+    }
+
     /// How much of the game shows around the menu, in percent: all of it on the rows whose colours are chosen on it.
     pub fn seen_through(&self) -> u8 {
-        let colours = matches!(self.picked(), Some(Item::Opt(o)) if matches!(SETTINGS[o].target, Target::Color(_) | Target::Exposure) || SETTINGS[o].key == "gamma");
-        if colours { 100 } else { self.style_of("see", &SEES, SEE_DEFAULT) }
+        let colours = matches!(self.picked(), Some(Item::Own(Own::Look | Own::Compare | Own::LookReset)));
+        let colours = colours || matches!(self.picked(), Some(Item::Opt(o)) if matches!(SETTINGS[o].target, Target::Color(_) | Target::Exposure) || SETTINGS[o].key == "gamma");
+        if colours { 100 } else { self.sees() }
     }
 
     pub(crate) fn opacity(&self) -> u8 {
@@ -223,6 +241,9 @@ impl Menu {
     /// The place of the value a start option has, and the value itself where it is the player's own.
     pub(crate) fn start_value(&self, i: usize) -> (usize, Option<String>) {
         let o = &STARTS[i];
+        if o.key == "graphics_preset" {
+            return (usize::from(self.is_fast()), None);
+        }
         let place = |kept: &str| o.values.iter().position(|(v, _)| *v == kept);
         if o.store == Store::Controls {
             let kept = match o.key {
@@ -246,11 +267,16 @@ impl Menu {
         let steps = |key, values: &[u8], usual| Choices::percents(values, self.style_of(key, values, usual), usual);
         Some(match item {
             Item::Opt(o) => choices::of_option(&SETTINGS[o], self.picks[o], self.default_of(o)),
+            Item::Start(i) if STARTS[i].key == "graphics_preset" => Choices::switch(self.is_fast(), Some(false)),
             Item::Start(i) => {
                 let (at, own) = self.start_value(i);
                 choices::of_start(i, at, own)
             }
             Item::Own(Own::Console) => Choices::plain(["Series S", "Series X", "PS5 Pro"].map(str::to_owned), self.console(), None, Control::Choice),
+            Item::Own(Own::Look) => {
+                let (names, at) = self.looks();
+                Choices::plain(names, at, Some(0), Control::Choice)
+            }
             Item::Own(Own::See) => steps("see", &SEES, SEE_DEFAULT),
             Item::Own(Own::MenuSize) => steps("menu_size", &SIZES, SIZE_DEFAULT),
             Item::Own(Own::MenuOpacity) => steps("menu_opacity", &OPACITIES, OPACITY_DEFAULT),
@@ -307,7 +333,7 @@ impl Menu {
             Item::Opt(_) => later(),
             Item::Start(i) => later() || matches!(item.does(), Does::Variable(..)) || STARTS[i].key == "prompts",
             Item::Own(Own::Console) => true,
-            Item::Own(Own::See | Own::MenuSize | Own::MenuOpacity | Own::KeyboardDriving | Own::Layout) | Item::Bind(_) => false,
+            Item::Own(Own::Look | Own::See | Own::MenuSize | Own::MenuOpacity | Own::KeyboardDriving | Own::Layout) | Item::Bind(_) => false,
             _ => return None,
         })
     }
@@ -376,7 +402,7 @@ impl Menu {
     }
 
     /// Options get other values: they count at once where that can be, and the file keeps them.
-    fn change(&mut self, these: &[(usize, Option<usize>)]) {
+    pub(crate) fn change(&mut self, these: &[(usize, Option<usize>)]) {
         let changed: Vec<_> = these.iter().copied().filter(|&(o, to)| self.picks[o] != to).collect();
         if changed.is_empty() {
             return;
@@ -421,7 +447,7 @@ impl Menu {
     }
 
     /// `controls.ini` was changed (`done`): the engine has the keys of it from now on.
-    fn keys_changed(&mut self, done: Result<(), String>) -> Result<(), String> {
+    pub(crate) fn keys_changed(&mut self, done: Result<(), String>) -> Result<(), String> {
         self.engine.functions(self.controls.functions());
         self.engine.controls(&self.controls.whole()).and(done)
     }
@@ -436,14 +462,20 @@ impl Menu {
     }
 
     /// The row given the value its own setter counts as `raw`.
-    fn set_raw(&mut self, item: Item, raw: usize) {
+    pub(crate) fn set_raw(&mut self, item: Item, raw: usize) {
         if !item.is_there() || self.fixed(item).is_some() || !self.has(item, raw) {
             self.say_why_not(item);
             return;
         }
+        self.take_raw(item, raw);
+    }
+
+    /// The same whether this engine has it or not: the files are the usual engine's as well.
+    pub(crate) fn take_raw(&mut self, item: Item, raw: usize) {
         let percent = |v: u8, usual: u8| (v != usual).then(|| v.to_string());
         match item {
             Item::Opt(o) => self.change(&[(o, raw.checked_sub(1))]),
+            Item::Start(i) if STARTS[i].key == "graphics_preset" => self.goes_fast(raw != 0),
             Item::Start(i) => {
                 self.remember(item);
                 let (key, value) = (STARTS[i].key, STARTS[i].values[raw].0);
@@ -468,6 +500,7 @@ impl Menu {
                     self.change(&[(o, pro.filter(|_| raw == PRO))]);
                 }
             }
+            Item::Own(Own::Look) => self.take_look(raw),
             Item::Own(Own::See) => self.set_style("see", Some(&SEES[raw].to_string())),
             Item::Own(Own::MenuSize) => {
                 self.set_style("menu_size", percent(SIZES[raw], SIZE_DEFAULT).as_deref());
@@ -486,6 +519,41 @@ impl Menu {
             }
             _ => {}
         }
+    }
+
+    /// Whether the performance mode is on: what it put aside is there.
+    fn is_fast(&self) -> bool {
+        self.style.get(PERFORMANCE_BACKUP_MARKER) == Some("1")
+    }
+
+    /// The performance mode sets a few options, and has those that were there come back.
+    fn goes_fast(&mut self, on: bool) {
+        if on == self.is_fast() {
+            return;
+        }
+        let these = PERFORMANCE_SETTINGS.iter().filter_map(|&(key, value)| Some((Self::option(key)?, key, value)));
+        let these: Vec<_> = these.filter(|(o, ..)| self.fixed(Item::Opt(*o)).is_none()).collect();
+        if these.is_empty() {
+            self.place.note = Some(t("look.preset.performance.fixed").to_owned());
+            return;
+        }
+        let mut picks = Vec::new();
+        for (o, key, value) in these {
+            let aside = performance_backup_key(key);
+            let to = if on {
+                let was = self.picks[o].map_or("default", |i| SETTINGS[o].choices[i].text);
+                self.set_style(&aside, Some(was));
+                crate::files::choice(&SETTINGS[o], value)
+            } else {
+                let was = self.style.get(&aside).and_then(|was| crate::files::choice(&SETTINGS[o], was));
+                self.set_style(&aside, None);
+                was
+            };
+            picks.extend(to.map(|to| (o, to)));
+        }
+        self.set_style(PERFORMANCE_BACKUP_MARKER, on.then_some("1"));
+        self.change(&picks);
+        self.place.note = Some(t(if on { "look.preset.performance.applied" } else { "look.preset.performance.restored" }).to_owned());
     }
 
     /// The row given its value `to`, by its place in the list.
@@ -565,6 +633,13 @@ impl Menu {
 
     pub fn act(&mut self, act: Act) {
         use Act::*;
+        // (Windows asks for a file: the keys are that window's.)
+        if crate::share::picking() {
+            return;
+        }
+        if self.review_act(act) {
+            return;
+        }
         let tabs = self.tabs();
         let n = tabs.len();
         self.place.row.resize(n, 0);
@@ -642,6 +717,16 @@ impl Menu {
                 };
                 self.place.note = Some(note);
             }
+            Item::Own(Own::LookReset) if enter => {
+                self.place.armed = !armed;
+                self.place.note = Some(t(if armed { "look.style_reset.done" } else { "look.style_reset.again" }).to_owned());
+                if armed {
+                    self.reset_look();
+                }
+            }
+            Item::Own(Own::Export) if enter => self.export(),
+            Item::Own(Own::Import) if enter => self.ask_for_file(),
+            Item::Own(Own::Recommend) if enter => self.recommend(),
             Item::Own(Own::KeyReset) if enter => {
                 if armed {
                     self.reset_keys();
@@ -733,6 +818,12 @@ impl Menu {
 
     /// The mouse at a point of the menu as it was painted last, `laid`. Whether something is to be painted anew.
     pub fn mouse(&mut self, what: Mouse, laid: &Laid, x: f32, y: f32) -> bool {
+        if crate::share::picking() {
+            return false;
+        }
+        if let Some(anew) = self.review_mouse(what, hit(laid, x, y)) {
+            return anew;
+        }
         if let Mouse::Move(true) = what
             && let Some((item, slide)) = self.place.drag
         {
@@ -831,7 +922,9 @@ impl Menu {
             }
             _ if !item.is_there() || self.fixed(item).is_some() => self.say_why_not(item),
             (Item::Bind(_), _) => self.act_on(item, Act::Confirm, false),
-            (Item::Own(Own::KeyReset), Hit::Choice { .. }) => self.act_on(item, Act::Confirm, armed),
+            (Item::Own(Own::Export | Own::Import | Own::Recommend), Hit::Choice { .. }) => self.act_on(item, Act::Confirm, false),
+            (Item::Own(Own::Compare), Hit::Choice { .. }) => self.place.comparing = true,
+            (Item::Own(Own::KeyReset | Own::LookReset), Hit::Choice { .. }) => self.act_on(item, Act::Confirm, armed),
             // (A set of keys replaces every key: a click lights it, the next one takes it.)
             (Item::Own(Own::Layout), Hit::Choice { value, .. }) => {
                 if was_on && was_choosing == Some(value) {

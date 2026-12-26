@@ -18,6 +18,7 @@
 //! * [`hooks`]: the engine's functions that all this takes the place of, [`on256`]: numbers changed in others; [`start`]: how it gets there. [`sheet`]: what is in our textures,
 //!   [`listing`]: what was drawn, [`figures`]: what the player's panel shows of it, [`crash`]: what the card was at when it stopped, [`driver`]: what the driver does about pipelines,
 //!   [`broken`]: those its compiler crashes on.
+pub(crate) mod advisor;
 mod ahead;
 mod arch;
 pub mod bindings;
@@ -38,7 +39,9 @@ pub(crate) mod created;
 pub mod desc;
 pub(crate) mod dlss;
 mod dlssg;
+pub(crate) mod neural;
 mod nvidia_files;
+pub(crate) use nvidia_files::signed as is_signed;
 mod device;
 pub mod formats;
 pub mod joined;
@@ -80,10 +83,13 @@ pub(crate) mod limit;
 pub(crate) mod mapper;
 mod meanwhile;
 mod met;
+mod mvfg;
 mod objects;
 mod on256;
 pub(crate) mod idle;
 mod pace;
+#[allow(unused_imports, reason = "the line is for the menu")]
+pub(crate) use pace::{even_line, keep_even};
 mod passes;
 pub mod pictures;
 mod present;
@@ -92,6 +98,7 @@ mod looks;
 mod screen;
 pub(crate) mod sharpen;
 mod sheet;
+pub(crate) mod sparkles;
 pub(crate) mod places;
 mod prepare;
 pub(crate) mod refresh;
@@ -126,6 +133,7 @@ mod tick;
 mod turns;
 pub(crate) mod views;
 pub(crate) mod warp;
+pub(crate) mod xess;
 mod work;
 #[cfg(test)]
 pub(crate) mod testgpu;
@@ -150,6 +158,8 @@ pub(crate) fn choose_card(which: Option<usize>) {
 }
 
 pub(crate) use canvas::{meant_for, stretches};
+#[allow(unused_imports, reason = "the line and the picture before them are for the menu")]
+pub(crate) use screen::{filter_value, filters_line, set_filter, show_before_filters};
 pub(crate) use prepare::{ANEW, begins_again, set_threads as set_compile_threads};
 
 /// How far the engine's bars above and below its scenes are in is known from here on.

@@ -2220,7 +2220,7 @@
   "settings.paths.engine.option.usual": "Classique",
   "native.cost": "Le premier lancement prépare le jeu pour ta carte : 23 minutes sur notre RTX 4070 portable. Il faut 11 Go libres, et environ 4 Go restent utilisés. Après une mise à jour du pilote graphique, une partie est à refaire.",
   "native.crashed": "Le moteur natif a planté",
-  "native.lacks": "Pas encore de multijoueur ni de mods. Les menus F1 et F4 devraient marcher, mais on ne les a pas encore vus en jeu avec ce moteur ; certains réglages de F1 sont grisés.",
+  "native.lacks": "Pas encore de multijoueur, et quelques réglages du menu F1 sont encore grisés.",
   "native.off": "Revenir au classique",
   "native.row.choice": "Ce réglage n’existe pas en natif : il garde le sien.",
   "native.row.none": "Sans effet en natif pour l’instant.",

@@ -27,15 +27,20 @@ use super::slow::{self, On};
 use super::submit::lock;
 use super::textures::{Tex, Textures};
 use super::{frames, generate, hdr, pictures, reflex, refresh, streamline, warp};
+use crate::classic::xefg;
 use crate::d3d::err;
 use crate::panels::Pane;
 use crate::system::{self, window};
 use crate::title::get;
 
+#[path = "screen_filters.rs"]
+mod filters;
 #[path = "screen_generated.rs"]
 mod generated;
 #[path = "screen_over.rs"]
 mod over;
+pub(crate) use filters::{filter_value, filters_line, set_filter, show_before_filters};
+pub(super) use filters::Filters;
 use generated::{Engines, Generated};
 
 /// Buffers of the window: one is on the screen, one waits for it, one is drawn into.
@@ -44,6 +49,8 @@ const BUFFERS: u32 = 3;
 const IN_THE_AIR: usize = 8;
 const CORNER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/screen_corner.dxil"));
 const TEXEL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/screen_texel.dxil"));
+/// As [`TEXEL`], with the player's filters ([`filters`]).
+const FINISHED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/screen_finished.dxil"));
 const PANE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/screen_pane.dxil"));
 
 /// One of the pictures of a present, as the engine describes it. (Each covers the whole screen: it asks for nothing else.)
@@ -278,11 +285,16 @@ impl State {
                 return Err(why);
             }
         }
+        if let Some(chain) = self.chain.as_mut().filter(|c| c.white > 0.0) {
+            // (The player may have changed it.)
+            chain.white = hdr::white();
+        }
         // (Streamline makes them at the present, or we do, never both.)
         let through = self.chain.as_ref().is_some_and(|c| c.through);
         let panes = (self.over)(size);
         let engines = Engines { picture: &picture, bright: planes[under].colours == BRIGHT, over: over.as_ref(), size: picture_is, canvas, format, panes: &panes };
-        if !through && self.generates(&engines, self.shots.wants(frame))? {
+        let intels = self.chain.as_ref().is_some_and(|c| c.intels);
+        if !through && !intels && self.generates(&engines, self.shots.wants(frame))? {
             self.shown += 1;
             self.covered += u64::from(over.is_some());
             frames::shown();
@@ -292,7 +304,8 @@ impl State {
         let gathers = through && self.gathers();
         let inputs = if gathers { generate::take() } else { None };
         // (Apart from it, if there is something apart.)
-        let apart = inputs.is_some() && (over.is_some() || !panes.is_empty());
+        // (Intel's take a picture without the interface in any case.)
+        let apart = intels || inputs.is_some() && (over.is_some() || !panes.is_empty());
         // (A frame is not to be lost for it.)
         let plain = apart.then(|| self.plain(size, shown).map_err(streamline::retire).ok()).flatten();
         let chain = self.chain.as_ref().ok_or("there is no window")?;
@@ -352,6 +365,11 @@ impl State {
                     note(&mut self.whys, format!("a panel: {why}"));
                 }
             }
+            if intels {
+                // (What it names stays until the card is through with it.)
+                let without = plain.as_ref().map(|(texture, _)| xefg::Hudless { texture, state: D3D12_RESOURCE_STATE_COMMON, copied: false, ours: true });
+                flight.keeps.extend(xefg::tag(&list, without, size));
+            }
             let mut now = Use::Target;
             let read = if self.shots.wants(frame) {
                 barrier(&list, buffer, now, Use::CopiedFrom);
@@ -382,14 +400,20 @@ impl State {
             streamline::before_present(&streamline::Shows { frame: marked, size, inputs: inputs.as_ref(), plain, field: field.as_ref(), canvas });
         }
         // (Who sees to the times of generated pictures wants no wait here.)
-        let done = chain.present(if through { streamline::on() } else { self.generated.on() });
+        if intels {
+            xefg::before_present();
+        }
+        let done = chain.present(if through { streamline::on() } else { intels || self.generated.on() });
+        if intels {
+            xefg::after_present();
+        }
         reflex::present_end(marked);
         if through && let Err(why) = &done {
             streamline::retire(why.clone());
         }
         super::lead::whole(marked);
         done?;
-        let between = if through { streamline::after_present() } else { 0 };
+        let between = if through { streamline::after_present() } else if intels { generate::to_a_frame() } else { 0 };
         (0..between).for_each(|_| frames::given(true));
         frames::given(false);
         self.shown += 1;
@@ -822,6 +846,8 @@ struct Chain {
     buffers: u32,
     /// They are Streamline's, which generates at their present ([`streamline`]).
     through: bool,
+    /// They are Intel's, which do so too ([`xefg`]).
+    intels: bool,
     /// They lie on the window and are not its own: it still has others that somebody holds.
     _lies: Option<over::Over>,
     /// Presents so far; what the last answered; how Windows brought them to the screen.
@@ -843,6 +869,9 @@ impl Chain {
             Some(Err(why)) => streamline::retire(why),
             None => {}
         }
+        if let Some(chain) = Chain::of_intels(device, &factory, queue, window, size, format) {
+            return Ok(chain);
+        }
         let own = factory.cast().map_err(err("a window's buffers"))?;
         let plain = Chain::made(device, &factory, (&own, queue, BUFFERS), window, size, format);
         let Err(why) = &plain else { return plain };
@@ -861,6 +890,22 @@ impl Chain {
                 static ONCE: std::sync::Once = std::sync::Once::new();
                 ONCE.call_once(|| tracing::warn!("PC renderer: buffers on the window: {also}"));
                 plain
+            }
+        }
+    }
+
+    /// Intel's, if the player chose its frame generation before the start and it is to be had: else none, and why is said once.
+    fn of_intels(device: &ID3D12Device, factory: &IDXGIFactory5, queue: &ID3D12CommandQueue, window: usize, size: [u32; 2], format: DXGI_FORMAT) -> Option<Chain> {
+        if !xefg::on() {
+            return None;
+        }
+        let desc = described(size, format, BUFFERS, true);
+        let swap = xefg::swap_chain(factory, device, queue, HWND(window as *mut _), &desc, xefg::host_vendor())?;
+        match swap.cast().map_err(err("a window's buffers")).and_then(|swap| Chain::with(device, factory, swap, window, (size, format, BUFFERS, true), None)) {
+            Ok(chain) => Some(Chain { intels: true, ..chain }),
+            Err(why) => {
+                tracing::warn!("PC renderer: Intel's buffers for the window: {why}");
+                None
             }
         }
     }
@@ -899,7 +944,7 @@ impl Chain {
             let desc = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: buffers, ..Default::default() };
             let views = device.CreateDescriptorHeap(&desc).map_err(err("views of a window's buffers"))?;
             let swap = swap.cast::<IDXGISwapChain3>().map_err(err("a window's buffers"))?;
-            Chain { swap, window, size, format, tears, views, targets: Vec::new(), white: 0.0, buffers, through: false, _lies: lies, presents: Cell::new(0), answered: Cell::new(0), brought: Cell::new(-1) }
+            Chain { swap, window, size, format, tears, views, targets: Vec::new(), white: 0.0, buffers, through: false, intels: false, _lies: lies, presents: Cell::new(0), answered: Cell::new(0), brought: Cell::new(-1) }
         };
         chain.take(device)?;
         tracing::info!(
@@ -1035,82 +1080,124 @@ struct Laid<'a> {
     white: f32,
 }
 
+/// What a pipeline of the present draws.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Draws {
+    Picture,
+    /// The same, with the player's filters.
+    Filtered,
+    Panel,
+}
+
 struct Pass {
     signature: ID3D12RootSignature,
+    /// [`Self::signature`] with room for what the filters are given, once one was on.
+    filters: Option<ID3D12RootSignature>,
+    /// The format of a window for which they are not to be had.
+    no_filters: Option<DXGI_FORMAT>,
     /// Two views for each list.
     views: ID3D12DescriptorHeap,
-    /// The pipelines for each format of a window: for the pictures, for a panel (true).
-    made: Vec<((DXGI_FORMAT, bool), ID3D12PipelineState)>,
+    /// The pipelines for each format of a window.
+    made: Vec<((DXGI_FORMAT, Draws), ID3D12PipelineState)>,
     /// What the player wants of the picture.
     wanted: fn() -> Wanted,
 }
 
+/// A root signature of the present's; `filters`: its program is given what the filters are, too.
+fn signature(device: &ID3D12Device, filters: bool) -> Result<ID3D12RootSignature, String> {
+    let numbers = |register, count| D3D12_ROOT_PARAMETER1 {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 { Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: register, Num32BitValues: count, ..Default::default() } },
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+    };
+    let mut parameters = vec![
+        numbers(0, 19),
+        // A panel's texels.
+        D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 { Descriptor: D3D12_ROOT_DESCRIPTOR1::default() },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+        },
+    ];
+    if filters {
+        // (All the room there is: 64 words.)
+        parameters.extend([numbers(1, filters::FINISH as u32), numbers(2, filters::GRADE as u32)]);
+    }
+    let stretch = [D3D12_STATIC_SAMPLER_DESC {
+        Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+        AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        MaxLOD: D3D12_FLOAT32_MAX,
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+        ..Default::default()
+    }];
+    let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+        Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+        Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+            Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                NumParameters: parameters.len() as u32,
+                pParameters: parameters.as_ptr(),
+                NumStaticSamplers: 1,
+                pStaticSamplers: stretch.as_ptr(),
+                Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED,
+            },
+        },
+    };
+    // SAFETY: descriptions that live for the calls.
+    unsafe {
+        let mut blob = None;
+        D3D12SerializeVersionedRootSignature(&desc, &mut blob, None).map_err(err("the present's root signature"))?;
+        let blob = blob.ok_or("no root signature for the present")?;
+        let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+        device.CreateRootSignature(0, bytes).map_err(err("the present's root signature"))
+    }
+}
+
 impl Pass {
     fn new(device: &ID3D12Device) -> Result<Pass, String> {
-        let parameters = [
-            D3D12_ROOT_PARAMETER1 {
-                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
-                Anonymous: D3D12_ROOT_PARAMETER1_0 { Constants: D3D12_ROOT_CONSTANTS { Num32BitValues: 19, ..Default::default() } },
-                ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
-            },
-            // A panel's texels.
-            D3D12_ROOT_PARAMETER1 {
-                ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
-                Anonymous: D3D12_ROOT_PARAMETER1_0 { Descriptor: D3D12_ROOT_DESCRIPTOR1::default() },
-                ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
-            },
-        ];
-        let stretch = [D3D12_STATIC_SAMPLER_DESC {
-            Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
-            AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-            AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-            AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-            MaxLOD: D3D12_FLOAT32_MAX,
-            ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+        let heap = D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: 2 * IN_THE_AIR as u32,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
             ..Default::default()
-        }];
-        let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
-            Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
-            Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
-                Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
-                    NumParameters: parameters.len() as u32,
-                    pParameters: parameters.as_ptr(),
-                    NumStaticSamplers: 1,
-                    pStaticSamplers: stretch.as_ptr(),
-                    Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED,
-                },
-            },
         };
-        // SAFETY: descriptions that live for the calls.
-        unsafe {
-            let mut blob = None;
-            D3D12SerializeVersionedRootSignature(&desc, &mut blob, None).map_err(err("the present's root signature"))?;
-            let blob = blob.ok_or("no root signature for the present")?;
-            let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-            let heap = D3D12_DESCRIPTOR_HEAP_DESC {
-                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                NumDescriptors: 2 * IN_THE_AIR as u32,
-                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-                ..Default::default()
-            };
-            Ok(Pass {
-                signature: device.CreateRootSignature(0, bytes).map_err(err("the present's root signature"))?,
-                views: device.CreateDescriptorHeap(&heap).map_err(err("views for the present"))?,
-                made: Vec::new(),
-                wanted: Wanted::now,
-            })
-        }
+        Ok(Pass {
+            signature: signature(device, false)?,
+            filters: None,
+            no_filters: None,
+            // SAFETY: a plain creation.
+            views: unsafe { device.CreateDescriptorHeap(&heap) }.map_err(err("views for the present"))?,
+            made: Vec::new(),
+            wanted: Wanted::now,
+        })
     }
 
-    fn pipeline(&mut self, device: &ID3D12Device, format: DXGI_FORMAT, pane: bool) -> Result<ID3D12PipelineState, String> {
-        if let Some((_, p)) = self.made.iter().find(|(of, _)| *of == (format, pane)) {
+    /// The root signature for what a pipeline draws.
+    fn signed(&mut self, device: &ID3D12Device, draws: Draws) -> Result<ID3D12RootSignature, String> {
+        if draws != Draws::Filtered {
+            return Ok(self.signature.clone());
+        }
+        if self.filters.is_none() {
+            self.filters = Some(signature(device, true)?);
+        }
+        self.filters.clone().ok_or_else(|| "no root signature for the filters".into())
+    }
+
+    fn pipeline(&mut self, device: &ID3D12Device, format: DXGI_FORMAT, draws: Draws) -> Result<ID3D12PipelineState, String> {
+        if let Some((_, p)) = self.made.iter().find(|(of, _)| *of == (format, draws)) {
             return Ok(p.clone());
         }
+        let signature = self.signed(device, draws)?;
         let code = |c: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: c.as_ptr().cast(), BytecodeLength: c.len() };
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
-            pRootSignature: ManuallyDrop::new(Some(self.signature.clone())),
+            pRootSignature: ManuallyDrop::new(Some(signature)),
             VS: code(CORNER),
-            PS: code(if pane { PANE } else { TEXEL }),
+            PS: code(match draws {
+                Draws::Picture => TEXEL,
+                Draws::Filtered => FINISHED,
+                Draws::Panel => PANE,
+            }),
             SampleMask: u32::MAX,
             RasterizerState: D3D12_RASTERIZER_DESC { FillMode: D3D12_FILL_MODE_SOLID, CullMode: D3D12_CULL_MODE_NONE, ..Default::default() },
             PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
@@ -1121,7 +1208,7 @@ impl Pass {
         desc.RTVFormats[0] = format;
         let blend = &mut desc.BlendState.RenderTarget[0];
         blend.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
-        if pane {
+        if draws == Draws::Panel {
             // (Its colours are multiplied by how much it covers.)
             blend.BlendEnable = true.into();
             (blend.SrcBlend, blend.DestBlend, blend.BlendOp) = (D3D12_BLEND_ONE, D3D12_BLEND_INV_SRC_ALPHA, D3D12_BLEND_OP_ADD);
@@ -1132,7 +1219,7 @@ impl Pass {
         // SAFETY: the reference it took above, once.
         unsafe { ManuallyDrop::drop(&mut desc.pRootSignature) };
         let made = made.map_err(err("the present's pipeline"))?;
-        self.made.push(((format, pane), made.clone()));
+        self.made.push(((format, draws), made.clone()));
         Ok(made)
     }
 
@@ -1149,13 +1236,14 @@ impl Pass {
         sheet: u64,
         white: f32,
     ) -> Result<(), String> {
-        let pipeline = self.pipeline(device, format, true)?;
+        let pipeline = self.pipeline(device, format, Draws::Panel)?;
         let ([x, y], [width, height]) = (pane.at, pane.size);
         // (One texel is the colour of all of it.)
         let constants = [x, y, width, height, white.to_bits(), u32::from(pane.texels.len() == 1), pane.solid.to_bits()];
         let room = RECT { left: x as i32, top: y as i32, right: (x + width) as i32, bottom: (y + height) as i32 };
         // SAFETY: the caller's.
         unsafe {
+            list.SetGraphicsRootSignature(&self.signature);
             list.SetPipelineState(&pipeline);
             list.SetGraphicsRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
             list.SetGraphicsRootShaderResourceView(1, sheet);
@@ -1186,7 +1274,13 @@ impl Pass {
         const COVERED: u32 = 1;
         const UNDER_IS_PLAIN: u32 = 2;
         const OVER_IS_PLAIN: u32 = 4;
-        let pipeline = self.pipeline(device, format, false)?;
+        let wanted = (self.wanted)();
+        let bright = laid.white > 0.0;
+        let filters = wanted.filters.as_ref().map(|f| f.of(picture, canvas.picture, laid.white, wanted.tint(bright)));
+        // (Without what draws them the picture is shown as it is.)
+        let filters = filters.filter(|_| self.has_filters(device, format));
+        let draws = if filters.is_some() { Draws::Filtered } else { Draws::Picture };
+        let (pipeline, signature) = (self.pipeline(device, format, draws)?, self.signed(device, draws)?);
         let slot = 2 * (n % IN_THE_AIR as u32);
         // SAFETY: the caller's; the slots are this list's alone.
         unsafe {
@@ -1203,7 +1297,6 @@ impl Pass {
                 let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: first + step * (slot as usize + i) };
                 device.CreateShaderResourceView(part.texture, Some(&desc), at);
             }
-            let bright = laid.white > 0.0;
             let mut what = 0;
             if bright && !laid.under.bright {
                 what |= UNDER_IS_PLAIN;
@@ -1211,7 +1304,6 @@ impl Pass {
             if let Some(over) = &laid.over {
                 what |= COVERED | if bright && !over.bright { OVER_IS_PLAIN } else { 0 };
             }
-            let wanted = (self.wanted)();
             let size = canvas.picture;
             let own = laid.over.as_ref().map_or(size, |over| {
                 let desc = over.texture.GetDesc();
@@ -1238,9 +1330,13 @@ impl Pass {
                 red, green, blue,
             ];
             list.SetDescriptorHeaps(&[Some(self.views.clone())]);
-            list.SetGraphicsRootSignature(&self.signature);
+            list.SetGraphicsRootSignature(&signature);
             list.SetPipelineState(&pipeline);
             list.SetGraphicsRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
+            if let Some(given) = &filters {
+                list.SetGraphicsRoot32BitConstants(2, given.finish.len() as u32, given.finish.as_ptr().cast(), 0);
+                list.SetGraphicsRoot32BitConstants(3, given.grade.len() as u32, given.grade.as_ptr().cast(), 0);
+            }
             list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             list.RSSetViewports(&[D3D12_VIEWPORT { Width: canvas.size[0] as f32, Height: canvas.size[1] as f32, MaxDepth: 1.0, ..Default::default() }]);
             list.RSSetScissorRects(&[RECT { right: canvas.size[0] as i32, bottom: canvas.size[1] as i32, ..Default::default() }]);

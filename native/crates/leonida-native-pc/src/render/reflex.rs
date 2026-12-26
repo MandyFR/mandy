@@ -148,7 +148,11 @@ fn waited(mode: u8, generates: bool) -> u8 {
 }
 
 fn api() -> Option<Way> {
-    let wanted = waited(meant(WANTED.load(Relaxed), streamline::needs_reflex()), GENERATES.load(Relaxed));
+    // (Intel's buffers bring a latency mode of their own, and two that make threads sleep are at each other's throats. `LEONIDA_REFLEX_WITH_XEFG=1`: both.)
+    static BOTH: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("LEONIDA_REFLEX_WITH_XEFG").is_ok_and(|v| v.trim() == "1"));
+    let intels = crate::classic::xefg::presents() && !*BOTH;
+    let wanted = if intels { OFF } else { WANTED.load(Relaxed) };
+    let wanted = waited(meant(wanted, streamline::needs_reflex()), GENERATES.load(Relaxed));
     if GIVEN.load(Acquire) != wanted {
         give(wanted);
     }
@@ -387,13 +391,27 @@ pub(super) fn submit_begin() {
     mark(api, frame, Kind::SubmitStart);
 }
 
+/// The frame whose lists the driver was told are all handed over.
+static HANDED: AtomicU64 = AtomicU64::new(0);
+
+/// The frame's lists are all handed over, and its present waits for its turn: the driver is not to take that wait for work.
+pub(super) fn submit_ends() {
+    let Some(api) = api() else { return };
+    let current = submitting().current;
+    if let Some((frame, _)) = current.filter(|&(frame, _)| HANDED.swap(frame, Relaxed) != frame) {
+        mark(api, frame, Kind::SubmitEnd);
+    }
+}
+
 /// Right before the window's present: the frame's number for [`present_end`] (0: the mode is off).
 pub(super) fn present_begin() -> u64 {
     let Some(api) = api() else { return 0 };
     let (frame, ticked) = submitting().present();
     FRAME.store(frame, Relaxed);
     COUNTS[if ticked { 3 } else { 4 }].fetch_add(1, Relaxed);
-    mark(api, frame, Kind::SubmitEnd);
+    if HANDED.swap(frame, Relaxed) != frame {
+        mark(api, frame, Kind::SubmitEnd);
+    }
     mark(api, frame, Kind::PresentStart);
     frame
 }

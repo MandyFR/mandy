@@ -60,15 +60,23 @@ pub(super) fn ordinary() -> D3D12_HEAP_PROPERTIES {
     }
 }
 
-/// Whether the PC has so many bytes of its memory for the card, with enough left for everybody else.
-pub(super) fn ordinary_has(bytes: u64) -> bool {
+fn of_the_pc() -> Option<MEMORYSTATUSEX> {
     // SAFETY: a plain question with a structure that says how large it is.
-    let said = unsafe {
+    unsafe {
         let mut all: MEMORYSTATUSEX = std::mem::zeroed();
         all.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
         (GlobalMemoryStatusEx(&mut all) != 0).then_some(all)
-    };
-    said.is_some_and(|all| all.ullAvailPhys.min(all.ullAvailPageFile) >= bytes + OTHERS)
+    }
+}
+
+/// How many bytes Windows can still promise anybody.
+pub(super) fn commit_left() -> Option<u64> {
+    of_the_pc().map(|all| all.ullAvailPageFile)
+}
+
+/// Whether the PC has so many bytes of its memory for the card, with enough left for everybody else.
+pub(super) fn ordinary_has(bytes: u64) -> bool {
+    of_the_pc().is_some_and(|all| all.ullAvailPhys.min(all.ullAvailPageFile) >= bytes + OTHERS)
 }
 
 #[cfg(test)]

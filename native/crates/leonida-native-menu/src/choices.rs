@@ -73,7 +73,7 @@ fn number(text: &str) -> Option<f64> {
 }
 
 /// The name of value `i` of an option.
-fn name_of(def: &Setting, i: usize) -> String {
+pub(crate) fn name_of(def: &Setting, i: usize) -> String {
     let c = &def.choices[i];
     match def.target {
         Target::OutputSize { .. } => c.text.replacen('x', " \u{d7} ", 1),
