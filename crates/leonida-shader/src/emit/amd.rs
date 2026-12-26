@@ -558,6 +558,23 @@ fn typed_buffers(psv: &[u8]) -> u128 {
 // (What follows is a Radeon's alone, and each program it changes has a key of its own ([`keyed`]): marked so that no host's
 // key takes it whole, and neither another maker's card nor a program it leaves as it is is translated again.)
 
+/// `LEONIDA_NEST_JOINS`: on a Radeon under Windows, the compute program [`NESTED_PROGRAM`] has its joins inside one another
+/// (`bitcode/opt/nests.rs`), the only form AMD's compiler takes branches in: it copied what follows a join of 222 ways for
+/// each of them. Nothing runs twice and no value changes.
+// Adapted: see docs/credits.md.
+pub static NEST_JOINS: AmdForm = AmdForm::on_windows("LEONIDA_NEST_JOINS");
+
+/// The program [`NEST_JOINS`] is for: `CS_ScreenProbes_ActivateRays`, as [`PLACE_VALUES`] is.
+const NESTED_PROGRAM: u64 = 0x39f0_e9ae_b156_a61c;
+
+/// The least ways into a join aside for the pass to take the program.
+pub(super) const WIDE_JOIN: usize = 16;
+
+/// Whether the program `hash` has its joins nested ([`NEST_JOINS`]).
+pub(super) fn nests_joins(hash: u64) -> bool {
+    NEST_JOINS.on() && hash == NESTED_PROGRAM
+}
+
 /// `LEONIDA_UPPER_LANES`: a pixel or vertex program of 32-lane console waves that goes through the lanes of a mask (its first
 /// set bit, then that lane's value) finds those of the host wave's upper half too (`lower.rs`
 /// `Lower::first_of_both_halves`). AMD's driver runs pixel programs in waves of 64 lanes, whose width they cannot ask for:
@@ -580,9 +597,10 @@ fn goes_through_lanes(program: &crate::native::NativeProgram) -> bool {
 }
 
 /// The forms of a Radeon's that take some programs only, for the log.
-pub fn forms_by_program() -> [(&'static str, bool); 1] {
+pub fn forms_by_program() -> [(&'static str, bool); 2] {
     [
         (UPPER_LANES.name(), upper_lanes()),
+        (NEST_JOINS.name(), NEST_JOINS.on()),
     ]
 }
 
@@ -591,9 +609,14 @@ pub fn forms_by_program() -> [(&'static str, bool); 1] {
 pub(super) fn keyed(digest: [u8; 32], hash: u64, program: Option<&crate::native::NativeProgram>) -> [u8; 32] {
     let made = [
         (UPPER_LANES.name(), upper_lanes() && program.is_none_or(goes_through_lanes)),
+        // (with the pass itself, which no other program's key takes)
+        (NESTS, nests_joins(hash)),
     ];
     keyed_with(digest, &made)
 }
+
+/// The source of [`NEST_JOINS`]' pass.
+pub(crate) const NESTS: &str = include_str!("bitcode/opt/nests.rs");
 
 /// [`keyed`] with the forms in `made` that are on.
 fn keyed_with(digest: [u8; 32], made: &[(&str, bool)]) -> [u8; 32] {
@@ -1067,7 +1090,7 @@ mod tests {
     /// anything of them.
     #[test]
     fn the_forms_by_program_are_a_radeons_and_change_no_other_cards_keys() {
-        if [&UPPER_LANES].iter().any(|form| form.asked().is_some()) {
+        if [&UPPER_LANES, &NEST_JOINS].iter().any(|form| form.asked().is_some()) {
             return; // (a form's switch set where the tests run)
         }
         let on = |amd: bool, rx_9000: bool| {
@@ -1077,11 +1100,12 @@ mod tests {
             got
         };
         for rx_9000 in [false, true] {
-            assert_eq!(on(false, rx_9000), ([false; 1], [7; 32]), "NVIDIA's, Intel's");
+            assert_eq!(on(false, rx_9000), ([false; 2], [7; 32]), "NVIDIA's, Intel's");
         }
-        assert_eq!(on(true, false).0, [true]);
-        assert_eq!(on(true, true).0, [true]);
+        assert_eq!(on(true, false).0, [true, true]);
+        assert_eq!(on(true, true).0, [true, true]);
         assert_ne!(on(true, false).1, [7; 32], "code that does not decode goes through lanes, as far as the key goes");
+        assert!(!nests_joins(NESTED_PROGRAM), "not on this thread's own host, no Radeon");
         // Which are on, not which there are, makes the key.
         let of = |a, b| keyed_with([7; 32], &[("A", a), ("B", b)]);
         assert_eq!(of(false, false), [7; 32]);

@@ -54,6 +54,7 @@ mod trial;
 mod guarded_facts;
 mod bitcode_passes;
 // option-only: begin
+mod nests;
 mod pixel_places;
 // option-only: end
 // amd-only: begin

@@ -1513,7 +1513,8 @@ mod tests {
         // option-only: begin
         // (and the options' own file, `emit::postfx`, in the key of what it changes alone)
         // (and the reflections' second translation, `emit::raw_reflections`, likewise)
-        assert_eq!(scoped.len(), 12);
+        // (and the nested joins of a Radeon's one program, `emit::amd::NESTS`)
+        assert_eq!(scoped.len(), 13);
         assert!(scoped[8..].iter().all(|s| !core.contains(s) && !aux.contains(s)));
         let scoped = &scoped[..8];
         // option-only: end

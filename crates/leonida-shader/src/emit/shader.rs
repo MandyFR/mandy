@@ -1970,6 +1970,12 @@ impl Shader {
             self.m.skip_empty_edges();
         }
         // amd-only: end
+        // option-only: begin
+        // (one program's joins inside one another, on a Radeon: `amd::NEST_JOINS`)
+        if super::amd::nests_joins(super::by_hash::current_hash()) && self.m.nest_joins(super::amd::WIDE_JOIN) > 0 {
+            self.m.verify_after("nest_joins");
+        }
+        // option-only: end
         if let Some(rounds) = super::by_hash::current_lowering().rounds {
             self.m.tighten_loop_limits(super::lower::COMPUTE_LOOP_LIMIT, rounds);
         }

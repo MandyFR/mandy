@@ -167,6 +167,7 @@ pub fn scoped_sources() -> &'static [&'static str] {
         RAW_REFLECTIONS[0],
         RAW_REFLECTIONS[1],
         RAW_REFLECTIONS[2],
+        emit::amd::NESTS,
         // option-only: end
     ]
 }
