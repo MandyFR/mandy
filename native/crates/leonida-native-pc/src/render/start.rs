@@ -31,7 +31,6 @@ use super::space::Space;
 use super::submit::Submission;
 use super::textures::Textures;
 use super::views::{Views, Writer};
-use crate::panels::building;
 use crate::system::window;
 
 /// The buffer of the tables' words: one for every persistent view, twice, and what draws of [`super::space`]'s frames in flight need besides.
@@ -203,10 +202,10 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         let beats = build.and_then(|build| leonida_native_loader::watchdog_heartbeat(base, &build)).map(|at| unsafe { &*(at as *const AtomicU64) });
         let turns = move || {
             let mut since = None;
-            building::turns(&mut || {
+            loop {
+                std::thread::sleep(Duration::from_millis(250));
                 since = beats.and_then(|beats| alive(beats, r.programs.waiting(), since));
-                r.programs.waits()
-            })
+            }
         };
         thread("pc-alive".into(), Box::new(turns))?;
     }

@@ -366,9 +366,26 @@ extern "system" fn show(window: HWND, _how: i32) -> i32 {
     // SAFETY: the engine's window.
     unsafe {
         let was = ShowWindow(window, SW_SHOW);
-        SetForegroundWindow(window);
+        to_front(window);
         crate::panels::waiting::over();
         was
+    }
+}
+
+/// Brings the game's window to the front. Windows gives the front only to the program that has it or that the player last did something in, and after
+/// a preparation of minutes that is the launcher: a press of Alt makes this one the last, as the usual engine's window library does.
+fn to_front(window: HWND) {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, SendInput, VK_MENU};
+    // SAFETY: the engine's window, and two whole inputs of the size that is named.
+    unsafe {
+        SetForegroundWindow(window);
+        if GetForegroundWindow() == window {
+            return;
+        }
+        let key = |flags| INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VK_MENU, wScan: 0, dwFlags: KEYEVENTF_EXTENDEDKEY | flags, time: 0, dwExtraInfo: 0 } } };
+        let keys = [key(0), key(KEYEVENTF_KEYUP)];
+        SendInput(keys.len() as u32, keys.as_ptr(), size_of::<INPUT>() as i32);
+        SetForegroundWindow(window);
     }
 }
 

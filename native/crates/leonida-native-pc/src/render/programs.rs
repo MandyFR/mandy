@@ -91,8 +91,6 @@ pub(crate) struct Counts {
     pub(crate) late: AtomicU64,
     pub(crate) without: AtomicU64,
     waited_us: AtomicU64,
-    /// Threads whose draw waits now.
-    standing: AtomicU64,
 }
 
 impl Program {
@@ -237,9 +235,7 @@ impl Programs {
             return None;
         }
         let began = Instant::now();
-        self.counts.standing.fetch_add(1, Relaxed);
         let there = !self.wait.is_zero() && made.wait(self.wait).is_some();
-        self.counts.standing.fetch_sub(1, Relaxed);
         self.counts.waited_us.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
         slow::spent(On::Programs, began.elapsed());
         if !there {
@@ -260,13 +256,6 @@ impl Programs {
 
     pub(crate) fn waiting(&self) -> u64 {
         self.pipelines.stats().waiting
-    }
-
-    /// How draws wait, for the player ([`crate::panels::building`]).
-    pub(super) fn waits(&self) -> crate::panels::building::Counts {
-        let s = self.pipelines.stats();
-        let [standing, waited] = [&self.counts.standing, &self.counts.waited_us].map(|n| n.load(Relaxed));
-        crate::panels::building::Counts { standing, waited, compiled: s.made.saturating_sub(s.from_disk), loaded: s.from_disk }
     }
 
     /// Draws left out until their pipeline was there, and pipelines made.

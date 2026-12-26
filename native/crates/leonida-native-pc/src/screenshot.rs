@@ -10,7 +10,6 @@ use windows::Win32::Foundation::{E_FAIL, S_OK};
 use windows::core::HRESULT;
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 
-use crate::panels;
 use crate::render::pictures;
 
 /// One is under way: until it is written there is no other.
@@ -54,7 +53,7 @@ pub(crate) fn is_key(vk: usize) -> bool {
     leonida_native_input::screenshot_keys().iter().any(|&key| usize::from(key) == vk)
 }
 
-/// Takes one of what is shown now, and says so when it is there. Nobody waits for it.
+/// Takes one of what is shown now, and the log says when it is there. Nobody waits for it.
 pub(crate) fn take() {
     begin(folder(), pictures::want_next);
 }
@@ -66,7 +65,6 @@ fn begin(folder: Option<PathBuf>, want: fn(&Path) -> u64) -> Option<PathBuf> {
     }
     let failed = |why: String| {
         tracing::warn!("screenshot: {why}");
-        panels::notice("Screenshot", format!("not taken: {why}"));
         UNDER_WAY.store(false, Relaxed);
     };
     let path = place(folder).map_err(failed).ok()?;
@@ -76,7 +74,7 @@ fn begin(folder: Option<PathBuf>, want: fn(&Path) -> u64) -> Option<PathBuf> {
         let path = path.clone();
         move || match taken(&path) {
             Ok(()) => {
-                panels::notice("Screenshot", path.file_name().unwrap_or_default().to_string_lossy());
+                tracing::info!("screenshot: {}", path.display());
                 UNDER_WAY.store(false, Relaxed);
             }
             Err(why) => failed(why),

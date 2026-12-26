@@ -213,7 +213,7 @@ fn spot(at: [f32; 2], em: f32, begins: bool) -> Spot {
 
 // ---- The window --------------------------------------------------------------------------------------------------------------------------
 
-pub(super) fn em(window: HWND) -> f32 {
+fn em(window: HWND) -> f32 {
     // SAFETY: a plain question.
     EM * unsafe { GetDpiForWindow(window) }.max(96) as f32 / 96.0
 }
@@ -266,7 +266,7 @@ fn show(window: HWND) {
 }
 
 /// Paints a page into a layered window of this thread.
-pub(super) fn put(window: HWND, page: &Page, em: f32) {
+fn put(window: HWND, page: &Page, em: f32) {
     let painted = paint(page, em);
     let there = painted.and_then(|(size, texels)| {
         let mut canvas = Canvas::new(size.map(|n| n as usize))?;

@@ -557,7 +557,7 @@ fn said(read: &Read, why: &str) {
 }
 
 /// A file of the game's is damaged on the player's drive. The engine may wait for what was in it for good, with a black picture and no word: so the
-/// player is told which one it is, once for each. (Only of the game's archives: what else it reads it can do without, or makes itself.) Whether it was
+/// log says which one it is, once for each. (Only of the game's archives: what else it reads it can do without, or makes itself.) Whether it was
 /// told now.
 fn tell_of(name: &str) -> bool {
     static TOLD: Mutex<Vec<Box<str>>> = Mutex::new(Vec::new());
@@ -568,7 +568,7 @@ fn tell_of(name: &str) -> bool {
     }
     told.push(name.into());
     drop(told);
-    crate::panels::lasting_notice(format!("Damaged game file: {name}"), "The game may hang until an undamaged copy is in its place.");
+    tracing::error!("damaged game file: {name}; the game may hang until an undamaged copy is in its place");
     true
 }
 

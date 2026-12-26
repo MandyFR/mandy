@@ -352,7 +352,8 @@ pub(super) fn before_play(device: &ID3D12Device, places: &Places) {
         last = far;
         if !tried && (far.work >= SEEN || began.elapsed() >= LONG) {
             tried = true;
-            shown = waiting::open();
+            // (Where the launcher shows it, a second window would only say it again.)
+            shown = !shows && waiting::open();
         }
         if !said && far.missing > 0 {
             said = true;
