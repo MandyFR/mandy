@@ -1226,6 +1226,7 @@ pub struct RvaTable {
     pub fn_get_veh_mod_by_cat: u64,
     pub fn_get_veh_tracker_comp: u64,
     pub fn_set_entity_collision: u64,
+    pub fn_set_entity_no_collision_entity: u64, // Leonida: (`leonida_apart.rs`).
     // Schema v21 (Wave 9 Phase 2: TimeScale MaxMode, LSC Wash/Lights, WorldProbe Raycast,
     // Script Fire/Explosion, Weapon Rapid-Fire Offsets, MetaPed Variations/HairColor, Entity Attach)
     pub time_scale_max_mode: u64,
@@ -3432,6 +3433,7 @@ impl RvaTable {
         t.fn_get_veh_mod_by_cat = rva_hex!("get_veh_mod_by_cat").unwrap_or(0);
         t.fn_get_veh_tracker_comp = rva_hex!("get_veh_tracker_comp").unwrap_or(0);
         t.fn_set_entity_collision = rva_hex!("set_entity_collision").unwrap_or(0);
+        t.fn_set_entity_no_collision_entity = rva_hex!("set_entity_no_collision_entity").unwrap_or(0);
         // Schema v21 (Wave 9 Phase 2 + W10 Entity Attach)
         t.time_scale_max_mode = rva_hex!("time_scale_max_mode").unwrap_or(0);
         t.fw_timer_time_scale = rva_hex!("fw_timer_time_scale").unwrap_or(0);
@@ -6154,6 +6156,7 @@ impl RvaTable {
             self.fn_get_veh_mod_by_cat,
             self.fn_get_veh_tracker_comp,
             self.fn_set_entity_collision,
+            self.fn_set_entity_no_collision_entity,
             self.time_scale_max_mode,
             self.fw_timer_time_scale,
             u64::from(self.metaped_cat_haircolor),

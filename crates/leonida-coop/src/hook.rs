@@ -37641,6 +37641,7 @@ fn makes_the_hosts(base: u64, rvas: &RvaTable, ws: &mut [CoopWorldSyncSlot], now
     let theirs = |veh: u64| veh == now.vehicle || veh == last_veh || now.peer_vehicles.iter().any(|p| p.0 == veh);
     let their_ptrs: Vec<u64> = others.iter().map(|o| o.0).filter(|veh| theirs(*veh)).collect();
     let players = players_take(rvas, pos, &their_ptrs);
+    let drives = players_take(rvas, pos, &[now.vehicle]).get(1).copied().zip(read_entity_velocity_direct(base, rvas, now.vehicle));
     let others: Vec<_> = others.into_iter().filter(|o| !beside_is_no_players() || !theirs(o.0)).collect();
     for (idx, _, _) in unspawned_order {
         if ped_spawns >= 2 && veh_reqs >= 2 {
@@ -37671,7 +37672,8 @@ fn makes_the_hosts(base: u64, rvas: &RvaTable, ws: &mut [CoopWorldSyncSlot], now
             if !is_a_players_own(slot.target_pos, now.their_vehicles, now.protected_zones, 0, None)
                 && !(beside_is_no_players()
                     && (is_the_same_car(slot.target_pos, slot.model_hash, &their_ptrs, rvas)
-                        || would_stand_in_somebody(base, rvas, slot, &players)))
+                        || would_stand_in_somebody(base, rvas, slot, &players)
+                        || drives.is_some_and(|(drives, goes)| would_be_run_into(base, rvas, slot, &drives, goes))))
                 && request_coop_peer_vehicle_spawn(
                     base,
                     rvas,
@@ -48880,6 +48882,16 @@ fn step_coop_main_tick(base: u64, rvas: &RvaTable, tick: u64) {
         let lost: Vec<u64> = lost.into_iter().filter(|&p| p > 0x10000).collect();
         despawn_coop_entities(base, rvas, &lost, ped, local_veh, &peer_exclusions);
     }
+    // Leonida: one of the host's cars that came to stand in this player passes through them (`leonida_apart.rs`).
+    if !cutscene_paused && !crate::coop::is_world_sync_authority() {
+        let cars: Vec<(u64, [f32; 3])> = COOP_WORLD_SYNC_ENTS.try_lock().map_or_else(
+            |_| Vec::new(),
+            |ws| ws.iter().filter(|s| s.is_veh && s.ent_ptr > 0x10000).map(|s| (s.ent_ptr, s.last_vel)).collect(),
+        );
+        if !cars.is_empty() {
+            keep_new_ones_apart(base, rvas, &cars, (ped, local_veh), now_mono_ms);
+        }
+    }
     // `v4.2.6` Guest Synced Vehicle Driver Damage Forwarding & Claim Keepalive:
     if !cutscene_paused && !crate::coop::is_world_sync_authority() {
         // Leonida: and of who sits beside a driver (`leonida_riders_harm.rs`).
@@ -57226,6 +57238,7 @@ include!("../leonida_made.rs");
 include!("../leonida_removal.rs");
 include!("../leonida_streets.rs");
 include!("../leonida_beside.rs");
+include!("../leonida_apart.rs");
 include!("../leonida_follow.rs");
 include!("../leonida_money.rs");
 include!("../leonida_shots.rs");

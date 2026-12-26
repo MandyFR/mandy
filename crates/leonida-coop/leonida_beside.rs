@@ -135,6 +135,40 @@ fn would_stand_in_somebody(base: u64, rvas: &RvaTable, slot: &CoopWorldSyncSlot,
     players.iter().filter(near_by).any(|p| car.touches(p))
 }
 
+/// How long one of the host's cars may take to be made after it was asked for. Taken, not measured.
+const MADE_WITHIN_S: f32 = 0.7;
+/// Slower than this, in metres a second, one comes up to nothing meanwhile.
+const COMES_UP_M_S: f32 = 3.0;
+
+/// `LEONIDA_ONLINE_AHEAD=0`: only where the player is at that moment is looked at, as before.
+fn looks_ahead() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    stays_on(&ON, "LEONIDA_ONLINE_AHEAD")
+}
+
+/// Whether one of the host's cars, that is not here yet, would be made in the way of this player, who drives `drives` and
+/// goes `goes` metres a second: it is made where it was asked for, a moment later, and a motorbike was in it by then. Both
+/// are followed for that moment, the car where it was asked for and on its way.
+fn would_be_run_into(base: u64, rvas: &RvaTable, slot: &CoopWorldSyncSlot, drives: &Takes, goes: [f32; 3]) -> bool {
+    let length = |v: [f32; 3]| v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    let speed = length(goes);
+    if !looks_ahead() || !speed.is_finite() || speed < COMES_UP_M_S {
+        return false;
+    }
+    let its_way = if length(slot.last_vel).is_finite() { slot.last_vel } else { [0.0; 3] };
+    if !near(drives.middle, slot.target_pos, 30.0 + (speed + length(its_way)) * MADE_WITHIN_S) {
+        return false;
+    }
+    let car = Takes::of(size_of_model(base, rvas, slot.model_hash), slot.target_pos, slot.last_hdg);
+    // (A step of a metre at the most: nothing is stepped over.)
+    let steps = ((speed + length(its_way)) * MADE_WITHIN_S).ceil().clamp(1.0, 120.0) as u32;
+    let after = |of: &Takes, goes: [f32; 3], s: f32| Takes { middle: std::array::from_fn(|i| of.middle[i] + goes[i] * s), ..*of };
+    (0..=steps).map(|i| MADE_WITHIN_S * i as f32 / steps as f32).any(|s| {
+        let me = after(drives, goes, s);
+        car.touches(&me) || after(&car, its_way, s).touches(&me)
+    })
+}
+
 #[cfg(test)]
 mod leonida_beside_tests {
     use super::fake_title::{self, Kind, title};
@@ -180,6 +214,31 @@ mod leonida_beside_tests {
         assert!(waits(beside(1.45, 0.0), 90.0), "the same across their way");
         assert!(waits(beside(0.5, 2.0), 0.0) && !waits(beside(0.5, 3.1), 0.0));
         assert!(!waits([HERE[0], HERE[1], HERE[2] - 4.0], 0.0), "on the level below");
+    }
+
+    #[test]
+    fn a_car_is_not_made_in_the_way_of_somebody_who_drives() {
+        let t = title();
+        let bike = Takes { middle: HERE, heading: 0.0, half: [0.4, 1.1, 0.7] };
+        let at = |place, goes| {
+            let mut slot = leonida_streets_tests::slot(1, place);
+            (slot.last_hdg, slot.last_vel) = (0.0, goes);
+            slot
+        };
+        let in_the_way = |slot: &CoopWorldSyncSlot, speed| would_be_run_into(fake_title::BASE, &t.table, slot, &bike, [0.0, speed, 0.0]);
+        // One that stands 20 m ahead: a motorbike at 30 m/s is there before it is made.
+        let ahead = at(beside(0.0, 20.0), [0.0; 3]);
+        assert!(in_the_way(&ahead, 30.0));
+        assert!(!in_the_way(&ahead, 10.0), "there is time");
+        assert!(!in_the_way(&ahead, 1.0) && !in_the_way(&ahead, f32::NAN));
+        // In the next lane, behind, or on the bridge above: made as ever.
+        assert!(!in_the_way(&at(beside(3.5, 20.0), [0.0; 3]), 30.0));
+        assert!(!in_the_way(&at(beside(0.0, -20.0), [0.0; 3]), 30.0));
+        assert!(!in_the_way(&at([HERE[0], HERE[1] + 20.0, HERE[2] + 6.0], [0.0; 3]), 30.0));
+        // One that comes from the other way, and one that crosses: further off, and beside the way.
+        assert!(in_the_way(&at(beside(0.0, 35.0), [0.0, -25.0, 0.0]), 30.0));
+        assert!(!in_the_way(&at(beside(0.0, 35.0), [0.0; 3]), 30.0));
+        assert!(in_the_way(&at(beside(8.0, 12.0), [-20.0, 0.0, 0.0]), 30.0));
     }
 
     #[test]

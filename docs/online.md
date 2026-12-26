@@ -267,7 +267,10 @@ and one that brushed somebody stood still and was then put further on. The host 
 streets; only a car whose middle is within 0.8 m of one is taken for it, or one of the same model within 2.6 m: that is how
 the car a player has just got into looks by a word of a moment ago. One that is not here yet is made as soon as its box, three
 metres wide at the most so that wings and decks are none of it, stands neither in this player nor in what one drives
-(`LEONIDA_ONLINE_BESIDE=0`: as before). So of two of the same model side by side, two police
+(`LEONIDA_ONLINE_BESIDE=0`: as before), nor in the way of this one within the 0.7 s it may take to be made: a motorbike at
+30 m/s was in it by then (`LEONIDA_ONLINE_AHEAD=0`: only where they are at that moment). One that comes to stand in them all
+the same, made late or put metres on, passes through them until it is out of them, and is solid for all else
+(`leonida_apart.rs`; `LEONIDA_ONLINE_APART=0`: they run into each other). So of two of the same model side by side, two police
 cars or two taxis, the host's is not made at a guest's while a player's stands within 2.6 m of it; once it is there it stays
 and goes like any other.
 

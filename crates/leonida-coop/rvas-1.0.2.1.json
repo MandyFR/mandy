@@ -99,6 +99,7 @@
   "is_ped_shooting": "0x2144960",
   "get_veh_damage_comp": "0x50572a0",
   "set_entity_collision": "0x20833e0",
+  "set_entity_no_collision_entity": "0x3c262e0",
   "get_fitness_current_level": "0x2acabb0",
   "subtitle_post_plain": "0x27f76f0",
   "find_protag_handle_entry": "0xc18350",
