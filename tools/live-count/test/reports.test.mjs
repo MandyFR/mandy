@@ -488,6 +488,8 @@ test('a report of before is shown as it was, answered or not, and one nobody kno
   assert.deepEqual(await box.reports.showBefore('manual-9', '', {}), { status: 404 })
   assert.deepEqual(await box.reports.showBefore('manual-1', '', { version: '2.2.1', card: 'Intel(R) Arc(TM) B580 Graphics, driver 32.0.101.9261' }), { status: 200 })
   assert.deepEqual([...shown.values()], ['**Report 1** · 2.2.1 · Intel Arc B580 Graphics, driver 32.0.101.9261\n🔎 **Received**, we are looking into it.'])
+  box.away = true
+  assert.deepEqual(await box.reports.showBefore('manual-1', '', {}), { status: 503 })
 })
 
 test('nothing somebody made up gets among what players read', () => {

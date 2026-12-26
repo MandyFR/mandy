@@ -256,7 +256,7 @@ export class Reports {
    *  them. Never a failure of the report's: it is in the team's channel by now. */
   async show(bug, { title, version, card, reports, say }) {
     const open = this.env.CHANNEL_ANSWERS ?? ''
-    if (!CHANNEL.test(open)) return
+    if (!CHANNEL.test(open)) return false
     try {
       const before = this.sql.exec('SELECT * FROM shown WHERE bug = ?', bug).toArray()[0]
       // Reported again after an answer: the answer stays to be read.
@@ -271,15 +271,18 @@ export class Reports {
       if (message) {
         const edited = await this.discord(`${open}/messages/${message}`, 'PATCH', body)
         if (edited.status === 404) message = undefined
+        else if (!edited.ok) return false
       }
       if (!message) {
         const posted = await this.discord(`${open}/messages`, 'POST', body)
-        if (!posted.ok) return
+        if (!posted.ok) return false
         message = (await posted.json()).id
       }
       this.sql.exec('INSERT OR REPLACE INTO shown VALUES (?, ?, ?, ?, ?, ?)', bug, message, now.version, now.card, now.reports, now.said)
+      return true
     } catch (error) {
       console.error(`shown: ${error?.name ?? 'error'}`)
+      return false
     }
   }
 
@@ -287,8 +290,8 @@ export class Reports {
   async showBefore(bug, say, { version, card }) {
     const known = this.sql.exec('SELECT title, last, reports FROM bugs WHERE bug = ?', bug).toArray()[0]
     if (!known) return { status: 404 }
-    await this.show(bug, { title: known.title, version: version ?? known.last, card: cardOf(`GPU: ${card ?? ''}`), reports: known.reports, say: say || undefined })
-    return { status: 200 }
+    const shown = await this.show(bug, { title: known.title, version: version ?? known.last, card: cardOf(`GPU: ${card ?? ''}`), reports: known.reports, say: say || undefined })
+    return { status: shown ? 200 : 503 }
   }
 
   /** Marks a bug as looked into, with `say` in its thread first when there is something to say: a mark without the words
