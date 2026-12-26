@@ -1811,6 +1811,18 @@ pub struct BrokenHalves {
     pub named_code: Function,
 }
 
+/// The collection of the scripts' objects as a session ends (`apps/leonida` `script_end.rs`), between the scripts' end
+/// and that of the pools the objects are in.
+#[derive(Debug, Clone, Copy)]
+pub struct ScriptEnd {
+    /// The calls around it, one after the other.
+    pub around: Function,
+    /// The one call of it there.
+    pub once: CallSite,
+    /// The collection, whole: no arguments, `al` whether any object had something to do at its end.
+    pub collect: Function,
+}
+
 /// The title's sets of state records, whose sizes are 16-bit
 /// (`apps/leonida` `record_sets.rs`).
 #[derive(Debug, Clone, Copy)]
@@ -2080,6 +2092,7 @@ pub struct Hooks {
     pub list_search: Option<ListSearch>,
     pub late_mark: Option<LateMark>,
     pub broken_halves: Option<BrokenHalves>,
+    pub script_end: Option<ScriptEnd>,
     pub record_sets: Option<RecordSets>,
     pub water_order: Option<WaterOrder>,
     pub occlusion: Option<Occlusion>,
@@ -2637,6 +2650,11 @@ const HOOKS: &[Hooks] = &[Hooks {
         bone_code: Function { rva: 0x4DA_1090, entry: Code::new(81, 0xee8f_c7b7_89ac_dbc1), rip_relative: &[] },
         named: CallSite { rva: 0x131_A940, target: 0x6_E840 },
         named_code: Function { rva: 0x6_E840, entry: Code::new(52, 0xb33b_ace0_9aa2_bb8f), rip_relative: &[] },
+    }),
+    script_end: Some(ScriptEnd {
+        around: Function { rva: 0x29D_FB5A, entry: Code::new(36, 0x6640_fa8f_53d3_b460), rip_relative: &[] },
+        once: CallSite { rva: 0x29D_FB69, target: 0x404_6C20 },
+        collect: Function { rva: 0x404_6C20, entry: Code::new(31, 0x4a2b_6165_6a37_3ebe), rip_relative: &[] },
     }),
     record_sets: Some(RecordSets {
         // push r14, rsi, rdi, rbx; sub rsp, 28h.
@@ -3713,7 +3731,7 @@ mod tests {
         for &(rva, code) in &all {
             assert!(there(rva, code.length()).is_some_and(|found| code.is(found)), "title+{rva:#x}");
         }
-        assert_eq!(all.len(), 274);
+        assert_eq!(all.len(), 277);
         let p = h.audio_mix_unlock.unwrap();
         assert_eq!(there(p.rva, 6), p.stock().as_ref().map(|je| &je[..]), "the early return");
         for &rva in h.constant_alignments {
