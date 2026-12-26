@@ -1500,6 +1500,8 @@ struct Output {
     status: Status,
     /// What the run's lines change besides its status.
     taken: Taken,
+    /// When a game of the native engine was last told of ([`Output::still_plays`]).
+    beat: Option<Instant>,
 }
 
 /// What a run keeps from its lines besides its status: the record, when play began, where the precompile ends.
@@ -1686,6 +1688,21 @@ impl Taken {
 }
 
 impl Output {
+    /// The native engine says when its game begins, and nothing while it goes on: once a minute the count of who plays hears of it from here. (It sends
+    /// every ten minutes, and nothing for a player who does not want to be counted.)
+    fn still_plays(&mut self, now: Instant) {
+        const EVERY: Duration = Duration::from_secs(60);
+        let due = self.beat.is_none_or(|at| now.duration_since(at) >= EVERY);
+        if due
+            && self.status.kind == Kind::Play
+            && self.status.native
+            && let Some((base, _)) = &self.taken.record
+        {
+            self.beat = Some(now);
+            live_count::playing(base);
+        }
+    }
+
     fn message(&mut self, message: impl Into<String>) {
         self.status.message = message.into();
         let _ = self.app.emit("process-status", &self.status);
@@ -1857,6 +1874,7 @@ impl Runner {
                 native_unused: None,
             },
             taken: Taken::new(kind, base, Instant::now()),
+            beat: None,
         };
         *active = Active { kind: Some(kind), ..Active::default() };
         drop(active);
@@ -2046,6 +2064,7 @@ impl Runner {
         let mut causes: Option<Vec<String>> = None;
         let mut mods: Vec<String> = Vec::new();
         let mut native: Option<Option<i32>> = None;
+        let began = stats::now();
         let mut exit = None;
         let mut disconnected = false;
         let mut exited_at = None;
@@ -2067,6 +2086,9 @@ impl Runner {
                     }
                     Err(mpsc::TryRecvError::Empty) => break,
                 }
+            }
+            if exit.is_none() {
+                output.still_plays(Instant::now());
             }
             let mut update = None;
             for line in &lines {
@@ -2181,6 +2203,19 @@ impl Runner {
             fault.push(said);
         }
         drop(ended);
+        if output.status.native {
+            for name in native_engine::last_mods(config).into_iter().take(5) {
+                if !mods.contains(&name) {
+                    mods.push(name.chars().take(40).collect());
+                }
+            }
+            // (Where Windows' own code, or a driver, was called from: the game's place is in the calls.)
+            if native.is_some()
+                && let Some(crash) = native_engine::last_crash(config, began)
+            {
+                (fault, frames) = (crash.fault, crash.frames);
+            }
+        }
         Ok(RunReport {
             exit: exit.unwrap(),
             unknown_prepare,
