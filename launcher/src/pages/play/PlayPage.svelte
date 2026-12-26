@@ -8,6 +8,7 @@
   import { compileSteps, headlineId, isSummaryScreen, notOpacity } from '../../lib/state/playView'
   import { setupIssues } from '../../lib/state/setupView'
   import PlayButton from '../../lib/ui/PlayButton.svelte'
+  import NativeBadge from '../../app/NativeBadge.svelte'
   import EngineChoice from './EngineChoice.svelte'
   import FirstRun from './FirstRun.svelte'
   import Headline from './Headline.svelte'
@@ -107,6 +108,7 @@
   </div>
 
   <div class="copy" class:first-run={screen === 'first-run'}>
+    <div class="engine-badge"><NativeBadge /></div>
     <Headline text={t(headlineId(screen))} notOpacity={notOpacity(shown, steps)} animate={motion.animate} {phase} />
     {#if isSummaryScreen(screen)}
       <PlayersNow />
@@ -140,6 +142,7 @@
       />
       <PlayButton
         {screen}
+        native={stores.engine.native}
         progress={control.progress}
         disabled={control.disabled}
         onplay={control.play}
@@ -169,6 +172,10 @@
 </div>
 
 <style>
+  /* Clear of the accents of the large letters under it. */
+  .engine-badge:not(:empty) {
+    margin-bottom: 18px;
+  }
   .page-play {
     position: absolute;
     inset: 0;

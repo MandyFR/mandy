@@ -16,6 +16,7 @@
   import GivenZipPrompt from './GivenZipPrompt.svelte'
   import MessagePrompt from './MessagePrompt.svelte'
   import ModImportPrompt from './ModImportPrompt.svelte'
+  import NativeAura from './NativeAura.svelte'
   import NativePrompt from './NativePrompt.svelte'
   import NewsDialog from './NewsDialog.svelte'
   import NoticeHost from './NoticeHost.svelte'
@@ -228,6 +229,7 @@
   onpointerdown={() => introing && endIntro()}
 >
   <Scene {page} animate={stores.motion.animate} dim={playing} {introing} />
+  {#if !introing}<NativeAura />{/if}
   <PagePanel {page} {settingsTab} {introing} {uiin} />
   {#if page !== 'play'}<PlayBar />{/if}
   <TopBar {page} onnavigate={navigate} onnews={latest ? () => (reopened = latest) : undefined} {introing} {uiin} />
