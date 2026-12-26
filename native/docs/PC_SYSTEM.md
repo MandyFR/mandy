@@ -170,15 +170,21 @@ would want one. **Their number must stay 0009000000000001: the saves are filed u
     <data>/7952987A/saves/0009000000000001/<configuration>/<slot>~<hash of its name>/v<n>/
         manifest   the slot's name, the name to show, the parts' names, each behind its length
         blobs      how many parts
+        hash       FNV-1a of `manifest`: one that was written over keeps its length
         0, 1, …    the parts, by name
 
-- A change is written into `v<n+1>.new`, flushed, and renamed: a version is there whole or not at all. What the change leaves alone is linked.
+- A change is written into `v<n+1>.new`, flushed, and renamed: a version is there whole or not at all. No two versions share a file.
+- `scripts/saves_between_engines.py` has each engine write, and the other find it byte by byte, in turns.
 - Reading takes the newest version that is whole and removes nothing. If there are versions and none is whole, that is an error, not an empty slot. The
   next save into it puts them out of the way (`v<n>.broken`; nobody deletes them, and no version of the game looks at them) and begins anew.
-- Once the new version is in its place and has been looked at, the ones before it go, but for two: the last one, and the one there was when the game
-  started. If a whole evening's saves turn out to be of no use, those of the evening before are still there.
-- **What somebody else has open** just then is waited for, up to five seconds for one thing the game asks (`system/patience.rs`): a virus scanner or a
-  backup looks into every file that is a moment old, and Windows renames no folder as long as anybody has a file of it open.
+- Once the new version is in its place and has been looked at, the last one is called `v<n>.old-<which took its place>` until the next save, as the usual
+  engine has it (`xgamesave.rs`), and the one before that goes. Anything else (a damaged one, another PC's in a folder that is synchronised) is moved as it is
+  to `saves-set-aside` beside `saves`. The saves of the evenings before are in `saves-before-native`.
+- **What somebody else has open** just then is waited for, up to five seconds for one thing the game asks (`system/patience.rs`). A new version does not wait
+  for that: a virus scanner or a backup looks into every file that is a moment old, and Windows renames no folder as long as anybody has a file of it open, so
+  the files get a second name in the version's folder instead, the manifest last.
+- A version of a later release, which this one cannot read, is nobody's to write over: the game is told that it cannot save there.
+- The game gives its list of saves up at the first without a `Save Game Header`: such a one is left out of it, and said in the log. No answer is told on the thread that asked.
 - **A slot Windows keeps from being read**, all of it or a part, is an error at first and not an empty slot, or the next automatic save would go over it.
   But the game asks for the list of slots before all it does with saves, and reads a part of each; so only the first time: from then on the slot is left
   out until all of it can be read, the others can be played, and nothing is written to one whose names cannot be read.
