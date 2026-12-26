@@ -12,6 +12,7 @@
 #![allow(dead_code, private_interfaces, unused_imports, unexpected_cfgs, clippy::all, reason = "another program's source, some of which only that program calls")]
 
 // (That source names the usual engine's parts by that crate's name: here they are the few below.)
+extern crate self as leonida_gpu;
 extern crate self as leonida_hle;
 
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -19,8 +20,10 @@ use std::time::Duration;
 
 use leonida_native_online::game_actions;
 
+pub mod light;
 pub mod mods;
 mod quit;
+pub use light::{hdr, rays_off};
 pub use quit::{hooks, modules, mousehook, settings};
 
 // (What that source says goes to this engine's log, as the trainer's does.)
@@ -74,6 +77,13 @@ pub struct Host {
     /// [`updated`] is called at the end of each of the game's updates.
     pub updates: bool,
     pub weather: Weather,
+    /// Whether rays find anything in this run, and what is done with the settings where they do not.
+    pub rays: bool,
+    pub without_rays: fn(),
+    /// The most the screen shows, in nits, where the picture is in HDR.
+    pub screen_peak: fn() -> Option<f32>,
+    /// Whether the player chose how bright the lights of an HDR picture get; none: somebody is at the settings this moment.
+    pub peak_is_chosen: fn() -> Option<bool>,
 }
 
 static HOST: std::sync::OnceLock<Host> = std::sync::OnceLock::new();
@@ -140,7 +150,7 @@ pub unsafe fn install(base: usize, host: Host) {
         place(BUILD, base);
     }
     // And from going wrong.
-    for place in [first_move::install, water_order::install, world_light::install, glass_under_water::install, phone_exposure::install, near_detail::install] {
+    for place in [first_move::install, water_order::install, world_light::install, glass_under_water::install, phone_exposure::install, near_detail::install, no_rays::install, hdr_peak::install, light::hair_sun_shadows] {
         place(BUILD, base);
     }
     if weather == Weather::Ours {

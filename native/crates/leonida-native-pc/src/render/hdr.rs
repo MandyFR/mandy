@@ -49,6 +49,11 @@ fn told() -> Option<[f32; 3]> {
     TOLD.get().copied().flatten()
 }
 
+/// The most the engine was told the screen shows, in nits.
+pub(crate) fn peak() -> Option<f32> {
+    told().map(|[_, most, _]| most)
+}
+
 /// Whether the window shows it.
 pub(crate) fn on() -> bool {
     told().is_some()

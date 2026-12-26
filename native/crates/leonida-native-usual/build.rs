@@ -5,11 +5,12 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 /// Of `apps/leonida/src`. `src/lib.rs` says of each what it does, and why others are not here.
-const TAKEN: [&str; 24] = [
+const TAKEN: [&str; 26] = [
     "broken_halves",
     "child_guard",
     "first_move",
     "glass_under_water",
+    "hdr_peak",
     "host_name",
     "jobpool",
     "late_mark",
@@ -17,6 +18,7 @@ const TAKEN: [&str; 24] = [
     "list_search",
     "mod_files",
     "near_detail",
+    "no_rays",
     "pause_entry",
     "phone_exposure",
     "player",
@@ -35,10 +37,13 @@ const TAKEN: [&str; 24] = [
 const OF_THE_LIGHT: [&str; 1] = ["world_light"];
 
 /// Of `crates/leonida-hle/src`: a file, the module it is here (`src/quit.rs` has the places of those with a path), and whether that is one of `src/lib.rs`.
-const OF_THE_SYSTEM: [(&str, &str, bool); 4] =
-    [("mapmark", "mapmark", true), ("leaving", "leaving", true), ("modules/xgamesave/story", "story", false), ("settings/leave", "leave", false)];
+const OF_THE_SYSTEM: [(&str, &str, bool); 5] = [
+    ("mapmark", "mapmark", true), ("leaving", "leaving", true), ("modules/xgamesave/story", "story", false), ("settings/leave", "leave", false),
+    ("settings/highlights", "highlights", false),
+];
 /// Of files there of which the rest is that engine's: items by how their line begins, whoever may see them.
-const PARTS: [(&str, &str, &[&str]); 4] = [
+const PARTS: [(&str, &str, &[&str]); 5] = [
+    ("../../../apps/leonida/src/hooks", "hair", &["fn hair_sun_shadows("]),
     (
         "../../../apps/leonida/src/fgtools",
         "tools",
@@ -133,6 +138,7 @@ fn main() {
     // (A module's file is named by a literal: one for each that `src/quit.rs` has a place for.)
     let at = |name: &str| out.join(name).display().to_string().replace('\\', "/");
     std::fs::write(out.join("story_mod.rs"), format!("#[path = \"{}\"]\npub mod story;\n", at("story.rs"))).expect("writing story_mod.rs");
+    std::fs::write(out.join("highlights_mod.rs"), format!("#[path = \"{}\"]\npub mod highlights;\n", at("highlights.rs"))).expect("writing highlights_mod.rs");
     std::fs::write(out.join("leave_mod.rs"), format!("#[path = \"{}\"]\npub mod leave;\n", at("leave.rs"))).expect("writing leave_mod.rs");
     std::fs::write(out.join("modules.rs"), modules).expect("writing modules.rs");
 }

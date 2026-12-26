@@ -53,7 +53,7 @@ pub(crate) fn set(of: Light, value: Option<f64>) {
 }
 
 /// Whether rays find anything in this run: as it was wanted when somebody first asked. (The engine takes the memory for what they find as it loads it.)
-pub(super) fn rays() -> bool {
+pub(crate) fn rays() -> bool {
     static SAID: OnceLock<bool> = OnceLock::new();
     *SAID.get_or_init(|| {
         let traces = super::card::traces();

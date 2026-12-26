@@ -255,9 +255,12 @@ pub fn given(settings_ini: &str, menu_style_ini: &str, screen: Option<(u32, u32)
     let pick = |def: &Setting| file.entries().filter(|e| e.key == def.key).filter_map(|e| crate::files::choice(def, e.value)).last().flatten();
     let pro = SETTINGS.iter().any(|def| def.key == IN_CONSOLE_ROW && pick(def).is_some_and(|i| def.choices[i].value != 0.0));
     let small = menu.get("console").is_some_and(|console| console == "series-s");
+    // (What the PS5 Pro's row has for the work of the rays is not for a game without them.)
+    let rays = menu.get("ray_tracing").is_none_or(|on| on != "0");
+    let of_rays = |key: &str| matches!(key, "global_illumination_quality" | "reflection_quality");
     let mut all = Vec::new();
     for def in SETTINGS {
-        let instead = for_screen(def, screen).or_else(|| of_the_pro(def.key).filter(|_| pro && !small));
+        let instead = for_screen(def, screen).or_else(|| of_the_pro(def.key).filter(|_| pro && !small && (rays || !of_rays(def.key))));
         for (key, r#as) in settings_of(of_option(def.key), def.key) {
             all.push((key, told(def, r#as, key, pick(def), instead).unwrap_or("default")));
         }

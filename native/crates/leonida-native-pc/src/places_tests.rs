@@ -88,7 +88,7 @@ fn the_usual_engines_fixes_find_their_places_behind_this_engines() {
         render::reflex::install(base, hooks);
         engine::install(base).unwrap();
         SAID.lock().unwrap().clear();
-        let host = leonida_native_usual::Host { end: |_| {}, updates: render::reflex::sees_updates(), weather: leonida_native_usual::Weather::Ours };
+        let host = leonida_native_usual::Host { end: |_| {}, updates: render::reflex::sees_updates(), weather: leonida_native_usual::Weather::Ours, rays: false, without_rays: || {}, screen_peak: || None, peak_is_chosen: || Some(false) };
         leonida_native_usual::install(base, host);
     }
     let said = SAID.lock().unwrap();

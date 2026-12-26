@@ -63,6 +63,15 @@ pub mod settings {
 
     include!(concat!(env!("OUT_DIR"), "/leave_mod.rs"));
 
+    pub use crate::light::settings::highlights;
+
+    /// Ray tracing is off in this run: the options that size its work are at their least, where the player has not chosen.
+    pub fn without_rays() {
+        if let Some(host) = crate::HOST.get() {
+            (host.without_rays)();
+        }
+    }
+
     pub mod menu {
         use std::time::{Duration, Instant};
 

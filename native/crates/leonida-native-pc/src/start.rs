@@ -210,7 +210,7 @@ fn set_up() -> Result<Option<usize>, String> {
         leonida_native_input::install(base, host)?;
         // (Last: each looks first at whether the game's code is still as it was, and is left out where not.)
         let weather = if engine::own_weather() { leonida_native_usual::Weather::Theirs } else { leonida_native_usual::Weather::Ours };
-        leonida_native_usual::install(base, leonida_native_usual::Host { end: system::end, updates: render::reflex::sees_updates(), weather });
+        leonida_native_usual::install(base, leonida_native_usual::Host { end: system::end, updates: render::reflex::sees_updates(), weather, rays: render::light::rays(), without_rays: settings::without_rays, screen_peak: render::hdr::peak, peak_is_chosen: settings::peak_is_chosen });
     }
     let libraries = system::libraries();
     let programs: Vec<_> = std::iter::once((title::PROGRAM, &image)).chain(libraries.iter().map(|(name, library)| (&**name, library))).collect();

@@ -27,6 +27,23 @@ use leonida_native_game::settings::{BLOCK_SIZE, Kind, Light, Ours, SETTINGS, Scr
 
 use crate::engine;
 
+/// The options that size the work of the rays, whose first choice is the least of it; and whether rays find nothing in this run.
+const RAYS_WORK: [&str; 2] = ["global_illumination_quality", "reflection_quality"];
+static WITHOUT_RAYS: AtomicBool = AtomicBool::new(false);
+
+/// Ray tracing is off in this run: [`RAYS_WORK`] is the least where the player has not chosen, as with the usual engine. Before the game has its first
+/// settings; no file is written.
+pub(crate) fn without_rays() {
+    WITHOUT_RAYS.store(true, Relaxed);
+    tracing::info!("settings: ray tracing off: {} at their least, where nothing was chosen", RAYS_WORK.join(", "));
+}
+
+/// Whether the player chose how bright the lights of an HDR picture get; none: somebody is at the settings this moment.
+pub(crate) fn peak_is_chosen() -> Option<bool> {
+    let state = STATE.try_lock().ok()?;
+    Some(state.as_ref().is_some_and(|s| s.opts.iter().any(|o| o.def.key == "hdr_peak_brightness" && o.value().is_some())))
+}
+
 /// An option, and what the player wants of it.
 struct Opt {
     def: &'static Setting,
@@ -40,7 +57,8 @@ struct Opt {
 
 impl Opt {
     fn value(&self) -> Option<f64> {
-        self.env.or_else(|| self.pick.map(|i| self.def.choices[i].value))
+        let least = || (WITHOUT_RAYS.load(Relaxed) && RAYS_WORK.contains(&self.def.key)).then(|| self.def.choices.first().map(|c| c.value)).flatten();
+        self.env.or_else(|| self.pick.map(|i| self.def.choices[i].value)).or_else(least)
     }
 
     /// A value as the file would have it.
@@ -924,6 +942,8 @@ unsafe fn changing(s: &mut State, block: Block) -> String {
 extern "system" fn asked(manager: usize) -> u64 {
     engine::finer::frame();
     crate::system::frame();
+    // SAFETY: the engine's keeper of its settings, on the thread that looks after them.
+    unsafe { leonida_native_usual::light::settings::keep_up(manager) };
     if CHECK_DRAW.swap(false, AcqRel) {
         let at = WORLD_LOD.load(Acquire);
         if at != 0 {
