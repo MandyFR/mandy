@@ -42,7 +42,7 @@ pub(crate) mod look {
         pub(crate) row: Vec<usize>,
         pub(crate) hover: Option<leonida_menu::settings::Spot>,
         pub(crate) choosing: Option<usize>,
-        pub(crate) online: super::online::Place,
+        pub(in crate::settings) online: super::online::Place,
     }
 
     pub(crate) struct Tab {

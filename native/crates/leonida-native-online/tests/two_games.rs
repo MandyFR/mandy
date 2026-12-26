@@ -1,5 +1,6 @@
 //! Two programs with this engine's session, and no game: one hosts, the other joins by the invitation, on this PC alone. What stands in the place of the
-//! game is memory that is nought all over, but for the call its build is known by: nobody is in the world, and everything else of a session goes its way.
+//! game is memory that is nought all over, with functions that answer nought and the call its build is known by: nobody is in the world, and everything else
+//! of a session goes its way.
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -8,13 +9,21 @@ use leonida_menu::settings::{Entry, MenuView};
 use leonida_native_online::sprites::{Placed, Source, Sprites};
 use leonida_native_online::page::{self, Answer, Press};
 use leonida_native_online::{Host, goodbye, online, provide, settings};
-use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc};
 
 /// The other program is told by these that it is the guest, and what to join.
 const GUEST: &str = "MANDY_TEST_GUEST_FOLDER";
 const INVITATION: &str = "MANDY_TEST_GUEST_JOINS";
 
 const SIZE: usize = 0x0E00_0000;
+
+/// Where the session's table has a function of the game's, or another place in its code.
+fn functions() -> impl Iterator<Item = usize> {
+    /// The game's code ends before, its data begin behind.
+    const CODE: std::ops::Range<usize> = 0x1000..0x0640_0000;
+    let table = include_str!("../../../../crates/leonida-coop/rvas-1.0.2.1.json");
+    table.split('"').filter_map(|word| usize::from_str_radix(word.strip_prefix("0x")?, 16).ok()).filter(|at| CODE.contains(at))
+}
 
 fn a_game(folder: &Path) {
     // (Windows' firewall asks nobody: nothing is heard beyond this PC.)
@@ -23,8 +32,11 @@ fn a_game(folder: &Path) {
     let (site, target) = (table.main_tick_callsite as usize, table.main_tick_orig_target as usize);
     // SAFETY: new memory, written within its size.
     let base = unsafe {
-        let base = VirtualAlloc(std::ptr::null(), SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE).cast::<u8>();
+        let base = VirtualAlloc(std::ptr::null(), SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE).cast::<u8>();
         assert!(!base.is_null());
+        for at in functions() {
+            base.add(at).copy_from_nonoverlapping([0x31u8, 0xC0, 0xC3].as_ptr(), 3);
+        }
         base.add(site).write(0xE8);
         base.add(site + 1).cast::<i32>().write_unaligned((target as i64 - site as i64 - 5) as i32);
         base as usize
@@ -74,12 +86,31 @@ fn over() -> Vec<Placed> {
 
 static OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// This program's player walks east, two centimetres an update.
+static WALKED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// How far east the other player was, each time.
+static SEEN: Mutex<Vec<f32>> = Mutex::new(Vec::new());
+
+/// The other player is seen to walk.
+fn they_walk() -> bool {
+    let seen = SEEN.lock().unwrap();
+    let after = |x: f32| seen.iter().any(|y| *y > x + 0.5);
+    seen.iter().any(|x| *x > 19.0 && after(*x))
+}
+
 /// The game's updates, until `done` says so; `what` it was, if that takes too long.
 fn until(what: &str, mut done: impl FnMut() -> bool) {
     let since = Instant::now();
     while !done() {
         assert!(since.elapsed() < Duration::from_secs(20), "{what}: {} | {}", online::for_log(), online::note());
         online::step();
+        // (The session's own step sends and hears once this player is in the world, which nobody is here.)
+        if online::active() {
+            let walks = 1000 + WALKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let frame = leonida_coop::coop::LocalCoopFrame { pos: [walks as f32 * 0.02, 200.0, 10.0], ..Default::default() };
+            let now = leonida_coop::coop::tick_network_and_peers(&frame);
+            SEEN.lock().unwrap().extend(now.peers.iter().map(|p| p.interp_pos[0]));
+        }
         std::thread::sleep(Duration::from_millis(8));
     }
 }
@@ -134,7 +165,9 @@ fn the_guest() {
     let to = online::join_text(&std::env::var(INVITATION).unwrap()).expect("an invitation");
     online::go(&folder.join("settings.ini"), online::Ask::Join(to), "Guest", online::Rules::default()).unwrap();
     until("the host is there", || online::players().iter().any(|p| p.name == "Host"));
-    assert!(!online::hosting() && online::mode() == Some(online::Mode::Free));
+    until("the host has said what is played", || online::mode() == Some(online::Mode::Free));
+    assert!(!online::hosting());
+    until("the host is seen to walk", they_walk);
     until("the host is heard", || online::chat().iter().any(|line| line.contains("hello")));
     assert!(online::say("and to you"));
     until("the host has read it", || online::chat().iter().any(|line| line.contains("bye")));
@@ -183,15 +216,22 @@ fn two_games_meet_talk_and_part() {
     let port = place.rsplit_once(':').expect("an address").1;
     let guests = folder.join("guest");
     std::fs::create_dir_all(&guests).unwrap();
+    let says = guests.join("says.txt");
+    let file = std::fs::File::create(&says).unwrap();
     let mut guest = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "--ignored", "the_guest", "--nocapture"])
         .env(GUEST, &guests)
         .env(INVITATION, format!("127.0.0.1:{port}#{secret}"))
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
+        .stdout(file.try_clone().unwrap())
+        .stderr(file)
         .spawn()
         .unwrap();
-    until("the guest is there", || online::players().iter().any(|p| p.name == "Guest"));
+    let gone = || std::fs::read_to_string(&says).unwrap_or_default();
+    until("the guest is there", || {
+        assert!(guest.try_wait().unwrap().is_none(), "the guest ended: {}", gone());
+        online::players().iter().any(|p| p.name == "Guest")
+    });
+    until("the guest is seen to walk", they_walk);
     // What is shown of it: who came, and the card of the players.
     OPEN.store(false, std::sync::atomic::Ordering::Relaxed);
     page::closed();
@@ -214,11 +254,7 @@ fn two_games_meet_talk_and_part() {
     assert!(online::say("bye"));
     until("the guest has gone", || online::players().is_empty());
     let end = guest.wait().unwrap();
-    let mut said = String::new();
-    for pipe in [guest.stdout.take().map(|p| Box::new(p) as Box<dyn std::io::Read>), guest.stderr.take().map(|p| Box::new(p) as Box<dyn std::io::Read>)].into_iter().flatten() {
-        let _ = std::io::Read::read_to_string(&mut { pipe }, &mut said);
-    }
-    assert!(end.success(), "{said}");
+    assert!(end.success(), "{}", gone());
     online::leave();
     until("what it left is seen to", || !online::wants_step());
     assert!(!online::active());
