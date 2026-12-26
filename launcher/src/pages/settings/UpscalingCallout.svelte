@@ -3,9 +3,11 @@
   import { t } from '../../lib/i18n/index.svelte'
   import {
     RAY_RECONSTRUCTION_PACKAGE,
+    XESS_UPSCALER_PACKAGE,
     rayReconstructionWanting,
     settingValue,
     streamlineWanting,
+    xessUpscalerWanting,
   } from '../../lib/settings/rules'
   import { messageOf } from '../../lib/util'
   import { useStores } from '../../lib/state/context'
@@ -37,6 +39,17 @@
       settingValue(settings.values, 'frame_generator') === 'xefg' &&
       !['default', 'off'].includes(settingValue(settings.values, 'frame_generation')),
   )
+
+  // The upscaler XeSS: Intel's file, from the same release and with the same licence.
+  const xessUpscalerMissing = $derived(runtimes.checked && xessUpscalerWanting(settings.values, runtimes.packages))
+
+  /** What is missing of Intel's: the package to install, and its name. */
+  const intel = $derived([
+    ...(xessUpscalerMissing
+      ? [{ id: XESS_UPSCALER_PACKAGE, name: t('settings.upscaling.runtime.xess_upscaler'), test: 'xess-sr-callout' }]
+      : []),
+    ...(xessNeeded ? [{ id: 'xess', name: t('settings.upscaling.runtime.xess'), test: 'xess-callout' }] : []),
+  ])
 
   async function openLicence(name: string): Promise<void> {
     try {
@@ -80,9 +93,8 @@
   </div>
 {/if}
 
-{#if xessNeeded}
-  {@const name = t('settings.upscaling.runtime.xess')}
-  <div class="callout" role="note" data-testid="xess-callout">
+{#each intel as { id, name, test } (id)}
+  <div class="callout" role="note" data-testid={test}>
     <span>
       {t('settings.upscaling.runtime.body', { name })}
       {t('settings.upscaling.runtime.xess_source')}
@@ -95,13 +107,13 @@
         variant="primary"
         small
         disabled={runtimes.busy || !settings.config.paths.leonidaExe}
-        onclick={() => void runtimes.install('xess')}
+        onclick={() => void runtimes.install(id)}
       >
         {t('settings.upscaling.runtime.install', { name })}
       </Button>
     </span>
   </div>
-{/if}
+{/each}
 
 <style>
   .callout {

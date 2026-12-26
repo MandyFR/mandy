@@ -1243,6 +1243,36 @@ describe('XeFG (Intel XeSS frame generation)', () => {
     expect(handle.calls.installRuntimes![0]![1]).toBe('xess')
   })
 
+  test('XeSS as the upscaler: Intel’s own file is offered alone, with its licence, and only fetched when asked', async () => {
+    const xessSr = { ...xess, id: 'xess-sr', title: 'Intel XeSS Super Resolution 3.0.2' }
+    await open({
+      tab: /^Image/,
+      gpu: 'AMD Radeon RX 7900 XTX',
+      values: { upscaler: 'xess' },
+      commands: {
+        runtimeStatus: async () => [xess, xessSr],
+        installRuntimes: async () => [xess, { ...xessSr, status: 'Verified' as const }],
+      },
+      bootstrap: (boot) => ({
+        ...boot,
+        definitions: definitions.map((d) => (d.key === 'upscaler' ? { ...d, choices: [...d.choices, 'xess'] } : d)),
+      }),
+    })
+    await waitFor(() => expect(stores.runtimes.checked).toBe(true))
+    expect(within(rowOf('Upscaler')).getByRole('radio', { name: 'XeSS' })).toHaveAttribute('aria-checked', 'true')
+    expect(
+      await screen.findByText(/Install the Intel XeSS \(upscaler\) component to use this setting\./),
+    ).toBeInTheDocument()
+    // Nothing installed it by itself at start, and frame generation's files are not asked for.
+    expect(handle.calls.installRuntimes ?? []).toHaveLength(0)
+    expect(screen.queryByTestId('xess-callout')).not.toBeInTheDocument()
+    const user = userEvent.setup()
+    await user.click(screen.getByRole('button', { name: 'Install Intel XeSS (upscaler)' }))
+    await waitFor(() => expect(handle.calls.installRuntimes).toHaveLength(1))
+    expect(handle.calls.installRuntimes![0]![1]).toBe('xess-sr')
+    await waitFor(() => expect(screen.queryByTestId('xess-sr-callout')).not.toBeInTheDocument())
+  })
+
   test('no callout with another generator or frame generation off', async () => {
     await openXefg({ frame_generation: 'off', frame_generator: 'xefg' })
     await waitFor(() => expect(stores.runtimes.checked).toBe(true))

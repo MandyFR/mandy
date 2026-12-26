@@ -745,6 +745,7 @@ fn display_choice(target: Target, text: &str) -> String {
         "fsr" => return "FSR".to_owned(),
         "dittosr" | "ditto" => return "DittoSR".to_owned(),
         "mvfg" => return "MVFG".to_owned(),
+        "xess" => return "XeSS".to_owned(),
         "xefg" => return "XeFG".to_owned(),
         _ => None,
     };

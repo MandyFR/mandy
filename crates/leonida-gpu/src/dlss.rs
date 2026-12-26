@@ -15,7 +15,10 @@
 //! or [`crate::fsr::prepare`] said one of the two is ready.
 //!
 //! DittoSR ([`DITTO`]) is a third answer, on the FSR path with its own
-//! FidelityFX runtime ([`crate::ffx::Library::Ditto`]).
+//! FidelityFX runtime ([`crate::ffx::Library::Ditto`]). Intel's XeSS
+//! ([`XESS`], [`crate::xess`]) is a fourth, only ever by name; where it is not
+//! there, or fails, the upscaler there was answers on ([`asked_upscaler`],
+//! [`Context::leaves_xess`]).
 //!
 //! Which upscaler answers (the title's own, DLSS or FSR), and at what part
 //! of the output size the title renders for DLSS or FSR, is asked for at any
@@ -87,17 +90,18 @@ mod wanted_tests {
         for off in ["off", " OFF ", "0", " 0 "] {
             assert!(!wanted_for(Some(off)), "{off:?}");
         }
-        for on in ["dlss", "fsr", "dittosr", "1", "2", "3", ""] {
+        for on in ["dlss", "fsr", "dittosr", "xess", "1", "2", "3", "4", ""] {
             assert!(wanted_for(Some(on)), "{on:?}");
         }
     }
 }
 
-/// The upscalers: the title's own (TAA2), DLSS, FSR.
+/// The upscalers: the title's own (TAA2), DLSS, FSR, DittoSR, XeSS.
 pub const OWN: u32 = 0;
 pub const DLSS: u32 = 1;
 pub const FSR: u32 = 2;
 pub const DITTO: u32 = 3;
+pub const XESS: u32 = 4;
 /// Asked for: the default ([`ask_upscaler`]).
 const DEFAULT: u32 = u32::MAX;
 
@@ -138,6 +142,7 @@ fn ready(upscaler: u32) -> bool {
         DLSS => NGX.get().is_some(),
         FSR => crate::fsr::ready(crate::ffx::Library::Amd),
         DITTO => crate::fsr::ready(crate::ffx::Library::Ditto),
+        XESS => crate::xess::ready(),
         _ => true,
     }
 }
@@ -147,6 +152,7 @@ fn name(upscaler: u32) -> &'static str {
         DLSS => "DLSS",
         FSR => "FSR",
         DITTO => "DittoSR",
+        XESS => "XeSS",
         _ => "the title's own",
     }
 }
@@ -160,9 +166,23 @@ fn upscaler_of(taken: u64) -> u32 {
 /// is ready, else FSR where it is, else the title's own, and DLSS asked by
 /// name is that too: with the title's own no frame can be generated either.
 /// Another asked that is not ready leaves the title's own ([`status`] says
-/// why).
+/// why); XeSS leaves the one that answers ([`without_xess`]).
 fn asked_upscaler() -> u32 {
-    answering(ASKED_UPSCALER.load(Relaxed), ready)
+    let asked = ASKED_UPSCALER.load(Relaxed);
+    if asked == XESS && !ready(XESS) {
+        return without_xess(TAKEN.load(Relaxed), ready);
+    }
+    answering(asked, ready)
+}
+
+/// What answers while XeSS, asked for, cannot (its library is still loading,
+/// is not there, or failed): what the title was answered with (`taken`), so
+/// that nothing is made anew for it, else the default.
+fn without_xess(taken: u64, ready: impl Fn(u32) -> bool) -> u32 {
+    match upscaler_of(taken) {
+        before if taken != NOT_TAKEN && before != XESS && ready(before) => before,
+        _ => answering(DEFAULT, ready),
+    }
 }
 
 /// The rule of [`asked_upscaler`].
@@ -176,7 +196,7 @@ fn answering(asked: u32, ready: impl Fn(u32) -> bool) -> u32 {
 
 #[cfg(test)]
 mod answering_tests {
-    use super::{DEFAULT, DITTO, DLSS, FSR, OWN, answering};
+    use super::{DEFAULT, DITTO, DLSS, FSR, NOT_TAKEN, OWN, UPSCALER_SHIFT, XESS, answering, without_xess};
 
     #[test]
     fn dlss_asked_and_not_there_leaves_it_to_fsr() {
@@ -191,6 +211,44 @@ mod answering_tests {
         assert_eq!(answering(DITTO, there(&[DLSS, FSR])), OWN);
         assert_eq!(answering(OWN, there(&[DLSS, FSR])), OWN);
     }
+
+    #[test]
+    fn xess_answers_by_name_alone() {
+        let all = |_: u32| true;
+        assert_eq!(answering(XESS, all), XESS);
+        for asked in [DEFAULT, DLSS, FSR, DITTO, OWN] {
+            assert_ne!(answering(asked, all), XESS);
+        }
+        // The card it is made for has none by default either: its own upscaler stays the title's.
+        assert_eq!(answering(DEFAULT, |u| u == XESS), OWN);
+    }
+
+    #[test]
+    fn xess_is_given_no_side_under_a_third_and_the_others_what_they_had() {
+        use super::render_side;
+        let third = 1.0 / 3.0;
+        assert_eq!([render_side(2560, third, false), render_side(2560, third, true)], [848, 864]);
+        for output in [1080, 1280, 1440, 1600, 1920, 2160, 2560, 3440, 3840, 5120] {
+            for scale in [1.0, 0.77, 2.0 / 3.0, 0.58, 0.5, third, 0.33] {
+                let (theirs, ours) = (render_side(output, scale, true), render_side(output, scale, false));
+                assert!(theirs * 3 >= output && theirs <= output && theirs % 16 == 0, "{output} {scale}: {theirs}");
+                assert!(theirs == ours || scale < 0.34 && theirs == ours + 16, "{output} {scale}: {theirs}, {ours}");
+            }
+        }
+    }
+
+    #[test]
+    fn xess_asked_and_not_there_leaves_what_answered_before() {
+        let taken = |upscaler: u32| u64::from(upscaler) << UPSCALER_SHIFT | 0x3F00_0000;
+        let there = |list: &'static [u32]| move |u: u32| u == OWN || list.contains(&u);
+        for before in [DLSS, FSR, DITTO, OWN] {
+            assert_eq!(without_xess(taken(before), there(&[DLSS, FSR, DITTO])), before);
+        }
+        // At the start, or where XeSS itself had the place: the card's default.
+        assert_eq!(without_xess(NOT_TAKEN, there(&[DLSS, FSR])), DLSS);
+        assert_eq!(without_xess(taken(XESS), there(&[FSR])), FSR);
+        assert_eq!(without_xess(taken(XESS), there(&[])), OWN);
+    }
 }
 
 fn asked_for() -> u64 {
@@ -203,12 +261,29 @@ pub fn by_default() -> u32 {
     answering(DEFAULT, ready)
 }
 
-/// Asks for an upscaler: [`OWN`], [`DLSS`] or [`FSR`]; `None` (or any other
-/// number) for the default. From any thread, taken at the title's frame
-/// reset (module comment).
+/// Asks for an upscaler: [`OWN`], [`DLSS`], [`FSR`], [`DITTO`] or [`XESS`];
+/// `None` (or any other number) for the default. From any thread, taken at the
+/// title's frame reset (module comment); XeSS once its library is loaded.
 pub fn ask_upscaler(which: Option<u32>) {
-    let which = which.filter(|w| matches!(*w, OWN | DLSS | FSR | DITTO)).unwrap_or(DEFAULT);
+    let which = which.filter(|w| matches!(*w, OWN | DLSS | FSR | DITTO | XESS)).unwrap_or(DEFAULT);
     ASKED_UPSCALER.store(which, Relaxed);
+    if which == XESS {
+        crate::xess::asked();
+    }
+}
+
+/// At the title's start: XeSS made ready where it is asked for, and nothing of
+/// Intel's looked for where it is not (none). Ok: the line to print; Err: why
+/// it does not answer.
+pub fn prepare_xess() -> Option<Result<String, String>> {
+    (ASKED_UPSCALER.load(Relaxed) == XESS).then(crate::xess::prepare)
+}
+
+/// XeSS has the place and cannot upscale, and none here takes over from it
+/// ([`Context::leaves_xess`]): the title's own upscaler is to come, whatever
+/// makes other changes wait.
+fn lost(taken: u64) -> bool {
+    taken != NOT_TAKEN && upscaler_of(taken) == XESS && !ready(XESS)
 }
 
 /// `upscaler` ([`DLSS`] or [`FSR`]) cannot answer in this run: why, for
@@ -404,12 +479,16 @@ static FEATURE_COST: AtomicU64 = AtomicU64::new(0);
 
 /// What the upscaler of `to` takes that the one of `from` does not give back: a
 /// feature of another kind, 401 MB at 1440p for DLSS's preset K, in proportion to
-/// the `output` (`w << 32 | h`), or more where one was measured to (`cost`).
+/// the `output` (`w << 32 | h`), or more where one was measured to (`cost`);
+/// for XeSS, what it takes on an RTX 4070 (119 MB at 1440p, 72 at 1080p).
 fn feature_needs(from: u64, to: u64, output: u64, cost: u64) -> u64 {
-    if upscaler_of(from) == upscaler_of(to) || upscaler_of(to) == OWN {
-        return 0;
+    let pixels = (output >> 32) * (output & 0xffff_ffff);
+    match upscaler_of(to) {
+        OWN => 0,
+        kind if kind == upscaler_of(from) => 0,
+        XESS => pixels * 37,
+        _ => (pixels * 114).max(cost),
     }
-    ((output >> 32) * (output & 0xffff_ffff) * 114).max(cost)
 }
 
 /// For the settings menu: how the upscaler stands against what was asked
@@ -421,6 +500,9 @@ pub fn status() -> String {
     }
     let mut said = Vec::new();
     let asked = ASKED_UPSCALER.load(Relaxed);
+    if asked == XESS {
+        said.extend(crate::xess::status());
+    }
     if matches!(asked, DLSS | FSR | DITTO) && !ready(asked) {
         let why = MISSING[asked as usize - 1]
             .get()
@@ -448,6 +530,17 @@ pub fn status() -> String {
                 Some(v) => leonida_core::i18n::format("status.fsr_version_answers", &[&v]),
                 None => leonida_core::i18n::text("status.fsr_answers").to_owned(),
             }),
+            XESS => {
+                let version = crate::xess::version().unwrap_or("");
+                said.push(leonida_core::i18n::format("status.xess_answers", &[&version]));
+                // (What is on and waits for DLSS: not silently.)
+                if crate::rr::asked() || crate::dlssnr::asked() {
+                    said.push(leonida_core::i18n::text("status.xess_not_with").to_owned());
+                }
+                if crate::xess::driver_is_old() {
+                    said.push(leonida_core::i18n::text("status.xess_old_driver").to_owned());
+                }
+            }
             _ => {}
         },
     }
@@ -459,7 +552,10 @@ pub fn status() -> String {
 fn taken() -> u64 {
     let asked = asked_for();
     match TAKEN.compare_exchange(NOT_TAKEN, asked, Relaxed, Relaxed) {
-        Ok(_) => asked,
+        Ok(_) => {
+            SIZES_FOR_XESS.store(upscaler_of(asked) == XESS, Relaxed);
+            asked
+        }
         Err(taken) => taken,
     }
 }
@@ -472,11 +568,12 @@ fn taken() -> u64 {
 pub fn render_frame_begins() {
     crate::roomfirst::frame_begins();
     crate::rr::raw::frame_begins();
-    if reset_later() {
+    let taken = TAKEN.load(Relaxed);
+    let lost = lost(taken);
+    if reset_later() && !lost {
         return;
     }
     let request = RESET_REQUEST.load(Relaxed);
-    let taken = TAKEN.load(Relaxed);
     if request == 0 || taken == NOT_TAKEN {
         return;
     }
@@ -489,7 +586,7 @@ pub fn render_frame_begins() {
         return;
     }
     let room = |asks: bool| {
-        if never_later() {
+        if never_later() || lost {
             return Room::There;
         }
         // (The title's own upscaler picks its size: the change that takes most.)
@@ -557,6 +654,7 @@ pub fn resetting() {
     if (reset_later() || no_room(asked) || crate::roomfirst::ask::coming(asked) && !room_is_there(asked))
         && let was = TAKEN.load(Relaxed)
         && was != NOT_TAKEN
+        && !lost(was)
     {
         asked = was;
     }
@@ -567,6 +665,7 @@ pub fn resetting() {
     tell_mip_bias(asked);
     crate::rr::rebuilt();
     let was = TAKEN.swap(asked, Relaxed);
+    SIZES_FOR_XESS.store(upscaler_of(asked) == XESS, Relaxed);
     if upscaler_of(asked) != DLSS {
         // Only DLSS's dispatches let the guides of ray reconstruction go, and none comes now.
         crate::rr::idle();
@@ -596,15 +695,25 @@ pub fn answers() -> bool {
 }
 
 /// The render size on the path DLSS or FSR answers for an output of `width` x
-/// `height`: each side the scale taken of the output's, to the nearest
-/// line of the title's grid ([`GRID`]) that is not past the output's.
+/// `height`: each side the scale taken of the output's ([`render_side`]).
 pub fn render_size(width: i32, height: i32) -> (i32, i32) {
     let scale = f64::from(f32::from_bits(taken() as u32));
-    let side = |output: i32| {
-        let lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
-        lines.min(output / GRID).max(1) * GRID
-    };
-    (side(width), side(height))
+    let xess = SIZES_FOR_XESS.load(Relaxed);
+    (render_side(width, scale, xess), render_side(height, scale, xess))
+}
+
+/// The sizes the title was last told are for XeSS: they stay so where another
+/// upscaler takes over from it with no frame reset.
+static SIZES_FOR_XESS: AtomicBool = AtomicBool::new(false);
+
+/// A side of the render size for one of `output`: `scale` of it, to the
+/// nearest line of the title's grid ([`GRID`]) that is not past the output's.
+/// XeSS (`xess`) takes nothing under a third of the output, which the nearest
+/// line can be by a few: the line above, there.
+pub fn render_side(output: i32, scale: f64, xess: bool) -> i32 {
+    let lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
+    let least = if xess { (output + 3 * GRID - 1) / (3 * GRID) } else { 1 };
+    lines.max(least).min(output / GRID).max(1) * GRID
 }
 
 // FidelityFX API constants (`ffx_api.h`, `ffx_upscale.h`).
@@ -1689,7 +1798,50 @@ struct Context {
     /// The last picture ray reconstruction made ([`RrPicture`]).
     last_rr: Mutex<Option<RrPicture>>,
     /// Made for FSR: the runtime's side ([`crate::fsr`]); none, for DLSS.
-    fsr: Option<crate::fsr::Context>,
+    /// Made late where FSR takes over from XeSS.
+    fsr: OnceLock<crate::fsr::Context>,
+    /// Made for XeSS ([`crate::xess`]): it answers until it fails
+    /// ([`Context::leaves_xess`]).
+    xess: Option<crate::xess::Context>,
+}
+
+impl Context {
+    /// The XeSS side, while it answers.
+    fn xess(&self) -> Option<&crate::xess::Context> {
+        self.xess.as_ref().filter(|_| ready(XESS))
+    }
+
+    /// XeSS failed (`why`), as this context was dispatched: the upscaler the
+    /// card has by default takes over from this frame on, at the same sizes,
+    /// so with no frame reset. With none, the title's own is asked for
+    /// ([`lost`]) and the output keeps what it had until then.
+    fn leaves_xess(&self, xess: &crate::xess::Context, why: &str) {
+        crate::xess::give_up(why);
+        xess.leave();
+        let to = takes_over(ready);
+        if to == FSR {
+            let (fsr, _) = crate::fsr::create(crate::ffx::Library::Amd, &xess.title);
+            let _ = self.fsr.set(fsr);
+        }
+        now_answers(to);
+    }
+}
+
+/// The upscaler that takes over from XeSS in a context the title keeps.
+fn takes_over(ready: impl Fn(u32) -> bool) -> u32 {
+    answering(DEFAULT, ready)
+}
+
+/// The title's context is answered by `upscaler` now, at the scale the title
+/// was told: nothing of what was taken waits for a frame reset. (Its own is not
+/// one a context has: that takes the reset.)
+fn now_answers(upscaler: u32) {
+    let taken = TAKEN.load(Relaxed);
+    if upscaler != OWN && taken != NOT_TAKEN {
+        let now = u64::from(upscaler) << UPSCALER_SHIFT | u64::from(taken as u32);
+        let _ = TAKEN.compare_exchange(taken, now, Relaxed, Relaxed);
+        tracing::info!(upscaler = name(upscaler), "upscaler: takes over from XeSS");
+    }
 }
 
 /// Since the start: features made and released, the detour's answers that
@@ -1809,13 +1961,27 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         OWN => [DLSS, FSR, DITTO].into_iter().find(|&u| ready(u)).unwrap_or(DLSS),
         u => u,
     };
+    let title = crate::fsr::describe(desc);
+    let (upscaler, xess) = match upscaler {
+        XESS => match crate::xess::create(&title) {
+            Ok(xess) => (XESS, Some(xess)),
+            Err(why) => {
+                crate::xess::give_up(&why);
+                // (Its own last: with it, what the title has of this context is DLSS's, which records nothing.)
+                let to = takes_over(ready);
+                now_answers(to);
+                (to, None)
+            }
+        },
+        u => (u, None),
+    };
     let (fsr, code) = match upscaler {
         FSR | DITTO => {
             let library = if upscaler == DITTO { crate::ffx::Library::Ditto } else { crate::ffx::Library::Amd };
-            let (fsr, code) = crate::fsr::create(library, desc);
-            (Some(fsr), code)
+            let (fsr, code) = crate::fsr::create(library, &title);
+            (OnceLock::from(fsr), code)
         }
-        _ => (None, FFX_OK),
+        _ => (OnceLock::new(), FFX_OK),
     };
     let ctx = Context {
         flags: read(desc, 0x10),
@@ -1828,6 +1994,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         outgoing: model::Outgoing::default(),
         last_rr: Mutex::new(None),
         fsr,
+        xess,
     };
     crate::indirect::upscaler_made(ctx.max_render, ctx.max_upscale);
     crate::rr::gbuffer::try_again();
@@ -1890,7 +2057,7 @@ pub extern "system" fn query(context: *mut *mut c_void, desc: *mut u8) -> u32 {
         // SAFETY: made by `create_context`, alive until the title destroys
         // it.
         let ctx = unsafe { &*ctx.cast::<Context>() };
-        if let Some(fsr) = &ctx.fsr
+        if let Some(fsr) = ctx.fsr.get()
             && let Some(code) = crate::fsr::query(fsr, desc)
         {
             let i = match header_type(desc) {
@@ -2472,7 +2639,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         read(desc, 0x190),
     );
     let mut jitter = jitter;
-    if ctx.fsr.is_none() && NGX.get().is_some_and(|ngx| ngx.negate_jitter) {
+    if ctx.fsr.get().is_none() && ctx.xess().is_none() && NGX.get().is_some_and(|ngx| ngx.negate_jitter) {
         jitter = [-jitter[0], -jitter[1]];
     }
     let render: [u32; 2] = [read(desc, 0x178), read(desc, 0x17C)];
@@ -2480,10 +2647,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let pre_exposure: f32 = read(desc, 0x194);
     let reset = read::<u8>(desc, 0x198) != 0;
     let dispatch_flags: u32 = read(desc, 0x1AC);
-    if dispatch_flags != 0 && ctx.fsr.is_none() {
+    if dispatch_flags != 0 && ctx.fsr.get().is_none() {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
-            tracing::warn!(flags = format_args!("{dispatch_flags:#x}"), "DLSS: a dispatch has FidelityFX flags DLSS has no input for (said once)");
+            tracing::warn!(flags = format_args!("{dispatch_flags:#x}"), "upscaler: a dispatch has FidelityFX flags DLSS and XeSS have no input for (said once)");
         }
     }
     for (i, v) in render.iter().chain(&upscale).enumerate() {
@@ -2507,7 +2674,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 pre_exposure,
                 reset,
                 exposure_given = !exposure.is_null(),
-                upscaler = if ctx.fsr.is_some() { "FSR" } else { "DLSS" },
+                upscaler = match (ctx.fsr.get(), ctx.xess()) {
+                    (Some(_), _) => "FSR",
+                    (_, Some(_)) => "XeSS",
+                    _ => "DLSS",
+                },
                 "upscaler: the title's first upscaler dispatch"
             );
         }
@@ -2523,7 +2694,23 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         pre_exposure,
         frame_ms,
     );
-    if let Some(fsr) = &ctx.fsr {
+    if let Some(xess) = ctx.xess() {
+        let given = crate::xess::Given {
+            jitter,
+            vectors_scale: scale,
+            render,
+            upscale,
+            pre_exposure: usable_pre_exposure(pre_exposure),
+            reset,
+        };
+        match crate::xess::dispatch(xess, desc, title_list, &given) {
+            crate::xess::Outcome::Upscaled => return FFX_OK,
+            crate::xess::Outcome::Nothing(_) => return FFX_ERROR,
+            // This very frame goes to the next, behind whatever XeSS recorded.
+            crate::xess::Outcome::Failed(why) => ctx.leaves_xess(xess, &why),
+        }
+    }
+    if let Some(fsr) = ctx.fsr.get() {
         return crate::fsr::dispatch(fsr, ctx.flags, desc, title_list);
     }
     let Some(ngx) = NGX.get() else { return FFX_ERROR };
@@ -3356,7 +3543,8 @@ mod tests {
             refused: Mutex::new(None),
             outgoing: model::Outgoing::default(),
             last_rr: Mutex::new(None),
-            fsr: None,
+            fsr: OnceLock::new(),
+            xess: None,
         };
         let host = crate::host::host().expect("a device");
         for (render, output) in [([1712, 960], [2560, 1440]), ([1920, 1080], [3840, 2160])] {
@@ -3554,7 +3742,7 @@ mod tests {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report(frames: f64) {
     crate::rr::report();
-    if NGX.get().is_none() && !crate::fsr::ready(crate::ffx::Library::Amd) && !crate::fsr::ready(crate::ffx::Library::Ditto) {
+    if ![DLSS, FSR, DITTO, XESS].into_iter().any(ready) {
         return;
     }
     let per = |v: &AtomicU64| v.swap(0, Relaxed) as f64 / frames;
@@ -3563,10 +3751,10 @@ pub(crate) fn report(frames: f64) {
     let s: Vec<u32> = SIZES.iter().map(|v| v.load(Relaxed)).collect();
     let pre = PRE_EXPOSURE.lock().unwrap_or_else(|e| e.into_inner()).take();
     let pre = pre.map_or("none".to_owned(), |(p, bad)| format!("{}..{}, {bad} not finite", p[0], p[1]));
-    let fsr = crate::fsr::report(frames);
+    let (fsr, xess) = (crate::fsr::report(frames), crate::xess::report(frames));
     tracing::debug!(
         "  upscaler (LEONIDA_UPSCALER) per frame: DLSS {:.2} evaluated, {:.2} failed, {:.2} resets, {:.2} dispatches \
-         with nothing recorded (no host list or resource), {:.2} without an exposure texture; {fsr}; queries {:.2} \
+         with nothing recorded (no host list or resource), {:.2} without an exposure texture; {fsr}; {xess}; queries {:.2} \
          phase counts, {:.2} jitters, {:.2} memory, {:.2} other; jitter passed {jitter}; pre-exposure passed {pre}; \
          last render {}x{}, output {}x{}; since the start {} DLSS features made, {} released, {} mode picks answered \
          with FidelityFX",
@@ -3591,7 +3779,7 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod reset_later_tests {
-    use super::{AMD, DLSS, FSR, NOT_TAKEN, OWN, Room, STANDS, due, feature_needs, no_room, reset_later_for, scale_of, waits_in};
+    use super::{AMD, DLSS, FSR, NOT_TAKEN, OWN, XESS, Room, STANDS, due, feature_needs, no_room, reset_later_for, scale_of, waits_in};
     use std::ffi::OsStr;
 
     const NVIDIA: u32 = 0x10DE;
@@ -3611,6 +3799,8 @@ mod reset_later_tests {
         let mb = |to, output, cost| feature_needs(of(OWN), of(to), output, cost) >> 20;
         assert_eq!([mb(DLSS, size(2560, 1440), 0), mb(FSR, size(3840, 2160), 0)], [400, 901]);
         assert_eq!(mb(DLSS, size(2560, 1440), 700 << 20), 700);
+        // XeSS's own, whatever DLSS's was measured to take.
+        assert_eq!([mb(XESS, size(2560, 1440), 700 << 20), mb(XESS, size(1920, 1080), 0)], [130, 73]);
         assert_eq!([mb(OWN, size(2560, 1440), 0), feature_needs(of(DLSS), of(DLSS), size(2560, 1440), 1)], [0, 0]);
     }
 

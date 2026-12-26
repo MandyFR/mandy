@@ -290,7 +290,7 @@
         "look.section.untested_shadows": "Ombre",
         "look.section.untested_textures": "Texture",
         "look.section.untested_water": "Acqua e nebbia",
-        "look.section.upscaler": "Upscaling (DLSS, FSR)",
+        "look.section.upscaler": "Upscaling (DLSS, FSR, XeSS)",
         "look.section.vehicle": "Veicolo",
         "look.section.warp": "Visuale più reattiva (sperimentale)",
         "look.section.water": "Acqua e nebbia",
@@ -1028,7 +1028,7 @@
         "setting.tree_quality.label": "Qualità degli alberi",
         "setting.tree_tessellation_enabled.about": "Tessellazione degli alberi.",
         "setting.tree_tessellation_enabled.label": "Tessellazione degli alberi",
-        "setting.upscaler.about": "Calcola l’immagine più piccola e la ricostruisce nitida: più fotogrammi al secondo. DLSS per le schede NVIDIA RTX, FSR per tutte.",
+        "setting.upscaler.about": "Calcola l’immagine più piccola e la ricostruisce nitida: più fotogrammi al secondo. DLSS per le schede NVIDIA RTX, FSR per tutte. XeSS, di Intel: fatto per le schede Arc, funziona su tutte.",
         "setting.upscaler.label": "Upscaler",
         "setting.upscaler_mode.about": "A destra un’immagine più nitida, a sinistra meno lavoro per la tua scheda e meno memoria video.",
         "setting.upscaler_mode.label": "Modalità di upscaling",
@@ -1091,7 +1091,7 @@
         "status.fg_more_unlocker": "Per averne di più: {0} › {1}, da attivare prima di avviare il gioco.",
         "status.fg_most": "Il massimo è {0}x.",
         "status.fg_mvfg_active": "MVFG genera {0} per ogni frame ({1}x).",
-        "status.fg_needs_upscaler": "Richiede l'upscaler di Mandy (DLSS, FSR o DittoSR) attivo.",
+        "status.fg_needs_upscaler": "Richiede l'upscaler di Mandy (DLSS, FSR, DittoSR o XeSS) attivo.",
         "status.fg_next_present": "{0}: preso al prossimo present del gioco.",
         "status.fg_sl_active": "NVIDIA Streamline genera e distribuisce i frame di DLSS: {0}x a schermo.",
         "status.fg_sl_failed": "NVIDIA Streamline non è usato in questa sessione: {0}.",
@@ -1157,6 +1157,7 @@
         "status.sharpen_nis_mode": "NVIDIA Image Scaling sull'immagine di DLSS ({0}).",
         "status.sharpen_off": "Disattivata.",
         "status.sharpen_title_unsupported": "L'upscaler del gioco non viene reso nitido.",
+        "status.sharpen_xess": "{0} sull’immagine di XeSS.",
         "status.sharpened_twice": "È attiva anche la nitidezza dell’upscaler: le due si sommano.",
         "status.taken_next_start": "Preso al prossimo avvio.",
         "status.texture_drop_inactive": "non attivo: la scelta della fascia del gioco non è quella del layer in questa versione",
@@ -1169,6 +1170,12 @@
         "status.xefg_next_start": "La generazione di frame XeSS si sceglie all'avvio: riavvia il gioco per applicarla.",
         "status.xefg_not_there": "La generazione di frame XeSS non è partita: {0}. Nessun frame viene generato.",
         "status.xefg_optiscaler": "OptiScaler è accanto a leonida.exe: la generazione di frame XeSS nativa viene saltata.",
-        "status.xefg_waiting": "La generazione di frame Intel XeSS è attiva (scelta all'avvio), in attesa dei frame dall'upscaler del layer."
+        "status.xefg_waiting": "La generazione di frame Intel XeSS è attiva (scelta all'avvio), in attesa dei frame dall'upscaler del layer.",
+        "status.xess_answers": "Intel XeSS {0} risponde.",
+        "status.xess_loading": "XeSS si sta caricando: intanto resta l’upscaler di prima.",
+        "status.xess_no_file": "XeSS ha bisogno del file di Intel libxess.dll: installalo dalle impostazioni del launcher. Resta l’upscaler di prima.",
+        "status.xess_not_with": "DLSS Ray Reconstruction e il rendering neurale attendono: serve DLSS.",
+        "status.xess_old_driver": "Intel consiglia un driver grafico più recente per XeSS.",
+        "status.xess_refused": "XeSS non può funzionare ({0}): un altro upscaler prende il suo posto fino al prossimo avvio."
     }
 }

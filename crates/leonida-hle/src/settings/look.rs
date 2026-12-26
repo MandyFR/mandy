@@ -1943,7 +1943,9 @@ fn size_with(s: &State, opt: &super::Opt, value: f64) -> Option<(u32, u32)> {
             Some(((w as f64 * a / b).round() as u32, (h as f64 * a / b).round() as u32))
         }
         "upscaler_mode" => {
-            let side = |x: u32| (((x as f64 * value) / 16.0).round() as u32 * 16).max(16);
+            // (As the title is told it: XeSS has no side under a third.)
+            let xess = opt_of(s, "upscaler").and_then(value_of) == Some(f64::from(leonida_gpu::dlss::XESS));
+            let side = |x: u32| leonida_gpu::dlss::render_side(x as i32, value, xess) as u32;
             Some((side(w), side(h)))
         }
         _ => None,
