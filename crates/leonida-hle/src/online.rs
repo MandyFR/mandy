@@ -5,7 +5,8 @@
 //! engine has neither the title's address nor its table, no thread of it runs, no socket is
 //! open and no byte of the title is changed: [`provide`] only keeps where the title is and how
 //! to hook it. [`go`] is the one way in. `LEONIDA_ONLINE=0` takes the tab away and makes it
-//! refuse too.
+//! refuse too. (The F4 menu's « Money » asks the title for cash with that table where there is none to add to: it is read
+//! then, and still not handed to the engine: [`the_title`].)
 //!
 //! What the first Host or Join does, on a thread of its own: checks that the title is the build
 //! the engine's addresses are for, hands them over ([`attach`]), has the title's update step
@@ -25,7 +26,7 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use leonida_coop::invite::{self, Found, Why};
@@ -235,6 +236,28 @@ pub(crate) fn pad(buttons: u32, left_trigger: f32, right_trigger: f32) {
         .store(byte(right_trigger), Ordering::Relaxed);
 }
 
+/// The engine's table, if it is this title's.
+fn table_of(title: &Title) -> Option<RvaTable> {
+    let table = RvaTable::leonida_embedded();
+    let there = |at: u64| -> Option<[u8; 5]> {
+        let at = usize::try_from(at).ok().filter(|at| at + 5 <= title.size)?;
+        // SAFETY: five bytes inside the title's mapped image.
+        Some(unsafe { ((title.base + at) as *const [u8; 5]).read_unaligned() })
+    };
+    (title.known && table.loaded && table.leonida_matches(there)).then_some(table)
+}
+
+/// Where the title is and the engine's table of it, for what needs no session: those the engine has, or the same two read
+/// here, once, while it has none. It is not attached by that: no guard goes up, nothing is hooked and no step is taken.
+fn the_title() -> Option<(u64, Arc<RvaTable>)> {
+    static ALONE: OnceLock<Option<Arc<RvaTable>>> = OnceLock::new();
+    hook::leonida_attached().or_else(|| {
+        let title = TITLE.get()?;
+        let table = ALONE.get_or_init(|| table_of(title).map(Arc::new)).clone()?;
+        Some((title.base as u64, table))
+    })
+}
+
 /// Gives the engine the title's address and its table, once, and hooks the title's update.
 fn attach(settings: &Path) -> Result<(), String> {
     if BROKEN.load(Ordering::Relaxed) {
@@ -244,15 +267,7 @@ fn attach(settings: &Path) -> Result<(), String> {
         .get()
         .ok_or_else(|| t("online.err.no_game").to_owned())?;
     if !attached() {
-        let table = RvaTable::leonida_embedded();
-        let there = |at: u64| -> Option<[u8; 5]> {
-            let at = usize::try_from(at).ok().filter(|at| at + 5 <= title.size)?;
-            // SAFETY: five bytes inside the title's mapped image.
-            Some(unsafe { ((title.base + at) as *const [u8; 5]).read_unaligned() })
-        };
-        if !title.known || !table.loaded || !table.leonida_matches(there) {
-            return Err(t("online.err.build").to_owned());
-        }
+        let table = table_of(title).ok_or_else(|| t("online.err.build").to_owned())?;
         config::leonida_set_stuff_dir(folder(settings));
         // Whether « everybody here » of a host takes this player along, or only asks them, is
         // `leonida_coop::guard`'s to say. No room of theirs is listed publicly.
@@ -1329,6 +1344,31 @@ mod tests {
         leave();
         assert!(!attached() && !HOOKED.load(Ordering::Relaxed));
         assert!(!hook::is_installed() && hook::leonida_attached().is_none());
+    }
+
+    /// The table is this title's by its build and by the call at the place it names, and reading it attaches nothing: cash
+    /// is asked for with it by who plays alone.
+    #[test]
+    fn the_table_is_read_for_its_own_title_and_attaches_nothing() {
+        let table = RvaTable::leonida_embedded();
+        let (site, target) = (table.main_tick_callsite as usize, table.main_tick_orig_target as i64);
+        let mut image = vec![0u8; site + 5];
+        let title = |image: &[u8], known| Title {
+            base: image.as_ptr() as usize,
+            size: image.len(),
+            known,
+            gets_into: || None,
+            gets_out: || false,
+            lamps: |_| None,
+            set_lamps: |_, _| {},
+            hook: Box::new(|| panic!("hooked")),
+        };
+        assert!(table_of(&title(&image, true)).is_none(), "another build");
+        image[site] = 0xE8;
+        image[site + 1..].copy_from_slice(&((target - site as i64 - 5) as i32).to_le_bytes());
+        assert!(table_of(&title(&image, true)).is_some_and(|t| t.cash_pocket_slot != 0 && t.currency_cash_hash != 0));
+        assert!(table_of(&title(&image, false)).is_none() && table_of(&title(&image[..site], true)).is_none());
+        assert!(!attached() && !hook::is_installed() && hook::leonida_attached().is_none());
     }
 
     /// This process's sockets, as Windows lists them: UDP, and TCP in any state.
