@@ -1531,7 +1531,7 @@ fn change(make: impl FnOnce(&LiveStore, &str, &str) -> Result<String, String>) -
 
 /// A panel's edit of the latest that was saved, even if nobody has looked at that yet. What is wrong in it that was not wrong before may be half a
 /// file: an edit must not make a whole one of it.
-fn save_edit(edit: impl FnOnce(&str) -> Result<String, String>) -> Result<PathBuf, String> {
+pub(crate) fn save_edit(edit: impl FnOnce(&str) -> Result<String, String>) -> Result<PathBuf, String> {
     change(|live, raw, disk| {
         // Only expand the unchanged settings-only file that was loaded at boot.
         // An external editor may currently be writing a different, incomplete map.

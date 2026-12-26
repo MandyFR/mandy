@@ -27,9 +27,19 @@ fn lines(text: &str) -> HashMap<String, String> {
     text.trim_start_matches('\u{FEFF}').lines().filter_map(line).collect()
 }
 
-/// What an earlier port's file says, by the names of its lines in small letters; nothing without the file.
+/// What [`follow`] was told last: more than the file, which leaves out what is usual.
+static FOLLOWED: std::sync::Mutex<Option<HashMap<String, String>>> = std::sync::Mutex::new(None);
+
+/// What the player's file says, by the names of its lines in small letters; nothing without the file.
 pub(crate) fn all() -> HashMap<String, String> {
-    file().map_or_else(HashMap::new, |(_, text)| lines(&text))
+    let mut said = file().map_or_else(HashMap::new, |(_, text)| lines(&text));
+    said.extend(FOLLOWED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().flatten().map(|(line, value)| (line.clone(), value.clone())));
+    said
+}
+
+/// The player's file, or where a first one goes.
+pub fn path() -> Option<PathBuf> {
+    file().map(|(path, _)| path).or_else(|| std::env::var_os("LEONIDA_NATIVE_DATA_DIR").map(|data| PathBuf::from(data).join("7952987A").join("controls.ini")))
 }
 
 /// One line of an earlier port's file, by its name in small letters.
@@ -108,6 +118,19 @@ pub fn take_over(mandy: &str) -> Result<PathBuf, String> {
     rewrite(|now| taken_over(mandy, &with_lines(now, crate::layouts::Layout::Usual.lines())).0)
 }
 
+/// The menu's keys: `whole` says every line of a `controls.ini`, and all of it counts from now on. `bindings.ini` is only made of it, so what it said
+/// before is not kept beside it.
+pub fn follow(whole: &str) -> Result<(), String> {
+    let said = lines(whole);
+    *FOLLOWED.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(said.clone());
+    crate::actions::bind(|line| said.get(line).cloned());
+    crate::ways::sync(|line| said.get(line).cloned());
+    if !super::mnk::enabled() {
+        return Ok(());
+    }
+    super::mnk::save_edit(|now| Ok(taken_over(whole, &with_lines(now, crate::layouts::Layout::Usual.lines())).0)).map(|_| ())
+}
+
 /// The first `bindings.ini` of a player: `usual`, with the keys they have in an earlier port.
 pub(crate) fn first_bindings(usual: &str) -> String {
     let Some((path, mandy)) = file() else { return usual.to_owned() };
@@ -161,6 +184,18 @@ mod tests {
         assert_eq!(["Horn", "MoveUp", "B"].map(|n| line(&text, n)), ["N", "W", "R, Backspace"], "what it does not say, or not so that it is known");
         assert_eq!(["AimSensitivity", "InvertY", "KeyboardDriving", "VehicleAutoCenter", "AutoPadLayout", "WalkScale"].map(|n| line(&text, n)), ["0.00300", "1", "0", "off", "0", "0.3"]);
         assert_eq!(text.lines().count(), USUAL.lines().count() + 1, "WalkScale has no line in the usual file");
+    }
+
+    /// What the usual engine's Classic layout says in full: each key is on the button it presses there, whatever this side has as usual.
+    #[test]
+    fn a_file_that_says_every_line_is_followed_to_the_letter() {
+        let whole = "profile = custom\nmove_up = W\nsprint = Space\nconfirm = Enter\njump = B\nmelee = none\nreload = Ctrl\ncancel = Backspace\ncrouch = Shift\nmenu = Esc\npause = P\n\
+            map = none\ninteract = none\ndpad_right = Right\nflight_yaw_left = Q, Num7\nkeyboard_driving = 1\nvehicle_auto_center = 1\nwheel_invert = 0\n";
+        let (text, _) = taken_over(whole, USUAL);
+        assert_eq!(["A", "X", "B", "LS", "Menu", "DpadRight"].map(|n| line(&text, n)), ["Space, Enter", "B", "Ctrl, Backspace", "Shift", "Esc, P", "Right, 4"]);
+        assert_eq!(["AutoPadLayout", "VehicleAutoCenter"].map(|n| line(&text, n)), ["0", "on"]);
+        // (The same again changes nothing.)
+        assert_eq!(taken_over(whole, &text), (text.clone(), 0));
     }
 
     #[test]

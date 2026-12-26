@@ -10,6 +10,7 @@
 
 pub mod actions;
 pub mod aim;
+pub mod beside;
 mod chord_gate;
 mod controls_ini;
 pub mod dualsense;
@@ -62,7 +63,8 @@ use leonida_native_loader::LoadedImage;
 
 use feedback::{Feedback, Motors};
 // For a panel that shows and changes the settings in `bindings.ini`, as the rest of [`mnk`]'s public half is.
-pub use controls_ini::{keep as keep_in_controls_ini, kept as kept_in_controls_ini, screenshot_keys, screenshot_keys_changed, take_over};
+pub use controls_ini::{follow as follow_controls, path as controls_path, keep as keep_in_controls_ini, kept as kept_in_controls_ini, screenshot_keys, screenshot_keys_changed, take_over};
+pub use keys::set_ours as set_own_keys;
 pub use vehicle::{AutoCenterMode, auto_center_hook_active};
 
 /// The one build of the game that this is made for (BLAKE3).

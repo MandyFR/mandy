@@ -185,6 +185,12 @@ pub fn say(key: &str, word: &str) -> bool {
     true
 }
 
+/// The row has this number from now on, as [`ControllerOption`](O) counts it; none: it is as usual. `false`: there is no such row.
+pub fn number_is(key: &str, value: Option<f32>) -> bool {
+    let row = ROWS.iter().find(|row| row.key == key);
+    row.map(|row| options::set(row.option, value)).is_some()
+}
+
 /// Whether the word is one of the row's.
 pub fn knows(key: &str, word: &str) -> bool {
     ROWS.iter().any(|row| row.key == key && (row.means)(word.trim()).is_some())
