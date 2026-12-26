@@ -287,7 +287,7 @@ export class Reports {
   async post(forum, key, title, report) {
     const body = new FormData()
     const message = { content: opening(key, title, report), allowed_mentions: nobody }
-    body.set('payload_json', JSON.stringify({ name: topic(key, title, report.said), auto_archive_duration: 10080, applied_tags: await this.tags(forum, ['Looking into it', ...(byHand(key) ? [] : ['Crash'])]), message }))
+    body.set('payload_json', JSON.stringify({ name: topic(key, title, report.said), auto_archive_duration: 10080, applied_tags: await this.tags(forum, ['Looking into it']), message }))
     if (report.log) body.set('files[0]', new Blob([report.log], { type: 'text/plain' }), 'log.txt')
     const made = await this.discord(`${forum}/threads`, 'POST', body)
     if (!made.ok) return undefined

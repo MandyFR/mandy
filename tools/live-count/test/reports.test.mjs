@@ -438,7 +438,7 @@ test('a bug that is settled is told so in its thread, then marked; the answer is
 
 const PLAYERS = '1'.repeat(19)
 /** A desk with the players' forum too, as Discord keeps it: `forum` has its posts, `team` the messages of the team's threads. */
-function openDesk({ tags = ['Looking into it', 'In dev', 'Fixed', 'Answered', 'Crash'].map(name => ({ id: name, name })) } = {}) {
+function openDesk({ tags = ['Looking into it', 'In dev', 'Fixed', 'Answered'].map(name => ({ id: name, name })) } = {}) {
   const box = desk()
   box.reports.env = { ...ENV, CHANNEL_ANSWERS: PLAYERS }
   const forum = new Map()
@@ -510,12 +510,12 @@ test('a report is a post of the forum: its title, the words, the PC, the log, th
   assert.equal((await box.take()).number, 2)
   assert.equal((await box.take({ ...REPORT, said: 'driving at night' })).number, 3)
   const [, one, two] = posts()
-  assert.deepEqual([one.name, two.name, two.tags], ['#2 The game stopped by itself', '#3 driving at night', ['Looking into it', 'Crash']])
+  assert.deepEqual([one.name, two.name, two.tags], ['#2 The game stopped by itself', '#3 driving at night', ['Looking into it']])
   // Answered one by one, or all that wait at once.
   assert.deepEqual(await box.reports.done(`${REPORT.bug}#3`, 'Turn the overclock off.'), { status: 200 })
-  assert.deepEqual([one.posts.length, two.posts.length, two.name, two.tags], [1, 2, '#3 driving at night', ['Answered', 'Crash']])
+  assert.deepEqual([one.posts.length, two.posts.length, two.name, two.tags], [1, 2, '#3 driving at night', ['Answered']])
   assert.deepEqual(await box.reports.done(REPORT.bug, 'Fixed in 2.2.2.'), { status: 200 })
-  assert.deepEqual([one.posts.length, two.posts.length, one.tags], [2, 2, ['Fixed', 'Crash']])
+  assert.deepEqual([one.posts.length, two.posts.length, one.tags], [2, 2, ['Fixed']])
   assert.deepEqual(box.reports.followed([3, 2, 99]), [{ number: 2, state: 'fixed', answer: 'Fixed in 2.2.2.' }, { number: 3, state: 'answered', answer: 'Turn the overclock off.' }])
   // One deleted by hand is not in the way of the others.
   forum.delete([...forum.keys()][0])
