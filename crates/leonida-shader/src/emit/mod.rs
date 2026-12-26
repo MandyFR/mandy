@@ -115,6 +115,11 @@ pub mod hpairs;
 /// The 16-bit pairs kept packed, translated with each level.
 #[cfg(test)]
 mod hpairs_tests;
+// amd-only: begin
+/// Quads read behind a kill.
+#[cfg(test)]
+mod quad_kill_tests;
+// amd-only: end
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
 mod lower;
@@ -552,6 +557,21 @@ pub fn differs_by_diagnostics(container: &[u8]) -> bool {
     sites::counted() && Container::parse(container).is_ok_and(|c| sites::has_bodies(by_hash::hash(&c)))
 }
 
+// amd-only: begin
+/// Whether every lane of the pixel program `p` goes on past its kills on a host whose killed lanes
+/// do not ask their quad ([`amd::NO_LIVE_QUADS`]): where [`amd::KILLS_GO_ON`] is on, and on an Intel
+/// card in a program that reads its quad behind a kill ([`lower::reads_quad_behind_a_kill`]).
+///
+/// A lane that left at the kill has no value to give its quad there. The title's see-through
+/// surfaces take one corner of the light grid a lane, by its number, and add the quad's four up: on
+/// an Arc card the lanes that had left gave whatever their registers held, and glass showed bright
+/// points of every colour that changed each frame.
+fn kills_go_on(p: &ir::Program) -> bool {
+    let asked = amd::KILLS_GO_ON.asked().unwrap_or(amd::KILLS_GO_ON.on() || amd::host_intel() && lower::reads_quad_behind_a_kill(p));
+    asked && !structure::live_quad_sources(p).is_empty()
+}
+
+// amd-only: end
 /// [`translate`] of the program built. A pixel program whose killed lanes go on with their
 /// quad ([`structure::live_quad_sources`]) and does not translate so is translated with them
 /// leaving at the kill ([`structure::without_live_quads`]), as before they went on.
@@ -565,7 +585,7 @@ fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Re
     // Where killed lanes do not ask their quad ([`amd::NO_LIVE_QUADS`]): every lane goes on
     // past the kills ([`amd::KILLS_GO_ON`]), else they leave at them.
     if amd::NO_LIVE_QUADS.on() {
-        if amd::KILLS_GO_ON.on() && !structure::live_quad_sources(p).is_empty() {
+        if kills_go_on(p) {
             let at_entry = amd::HELPER_AT_ENTRY.on() && amd::HELPER_AT_ENTRY_PROGRAMS.contains(&by_hash::hash(c));
             let run = || {
                 if at_entry {

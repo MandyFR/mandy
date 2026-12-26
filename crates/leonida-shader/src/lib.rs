@@ -197,6 +197,9 @@ pub fn aux_sources() -> &'static [&'static str] {
         include_str!("emit/buffer_tests.rs"),
         include_str!("emit/host.rs"),
         include_str!("emit/hpairs_tests.rs"),
+        // amd-only: begin
+        include_str!("emit/quad_kill_tests.rs"),
+        // amd-only: end
         include_str!("emit/rect.rs"),
         include_str!("emit/validator.rs"),
         include_str!("ir/tests.rs"),

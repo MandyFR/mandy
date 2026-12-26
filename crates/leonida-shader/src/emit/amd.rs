@@ -296,7 +296,9 @@ pub static NO_LIVE_QUADS: AmdForm = AmdForm::and_intel("LEONIDA_NO_LIVE_QUADS");
 /// at the kill. The lanes that go on keep their quad partners, so what they sample past
 /// the kill keeps its derivatives (leaving at the kill, the lanes beside a killed one lose
 /// theirs: thin stepped outlines above tree tops). A program that does not translate so
-/// leaves at the kill. On by default on AMD cards but RX 6000 ones, where it was not run.
+/// leaves at the kill. On by default on AMD cards but RX 6000 ones, where it was not run; on
+/// an Intel card under Windows, in the programs that read their quad behind a kill
+/// (`super::kills_go_on`).
 pub static KILLS_GO_ON: AmdForm = AmdForm::beside_rdna2("LEONIDA_KILLS_GO_ON");
 
 /// `LEONIDA_SPLIT_JOINS`: in a compute program, a descriptor joined where lanes that took a
