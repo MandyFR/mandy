@@ -990,8 +990,8 @@ pub(crate) fn same_known(src: *const u8, ours: &[u8]) -> Option<usize> {
 /// ([`crate::watch::read_only_why`]) knows readable only what they made
 /// read-only themselves; memory nothing guards would go to the kernel. A
 /// view the runtime mapped and told of (`crate::titleviews::title_memory_view`) is
-/// committed (`xmem` commits a reserved section's pages before it tells;
-/// under Wine the section is committed whole) and read-write, or read-only
+/// committed (`xmem` commits a reserved section's pages before it tells)
+/// and read-write, or read-only
 /// by the guards' hand; it stays so until the runtime changes the mapping,
 /// which it does only under [`crate::watch::title_memory_remapping`] and
 /// after taking the view out of the table
