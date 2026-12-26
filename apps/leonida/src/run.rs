@@ -292,6 +292,7 @@ pub fn run(
     crate::gi_levels::install(&hash, image.base());
     crate::raw_reflections::install(&hash, image.base());
     crate::world_light::install(&hash, image.base());
+    crate::no_rays::install(&hash, image.base());
     crate::glass_under_water::install(&hash, image.base());
     crate::phone_exposure::install(&hash, image.base());
     crate::near_detail::install(&hash, image.base());

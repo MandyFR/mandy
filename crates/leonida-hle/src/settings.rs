@@ -81,7 +81,8 @@ struct Opt {
     /// and where the monitor is not known.
     auto: Option<f64>,
     /// What this run's picture preset gives the option while it is at
-    /// `default` ([`PS5_PRO`], [`take_preset`]).
+    /// `default` ([`PS5_PRO`], [`take_preset`]), or a run without ray tracing
+    /// ([`without_rays`]).
     preset: Option<f64>,
     /// The console's own value, where the title may have saved the preset's in
     /// its own settings file in an earlier run ([`PS5_PRO_KEPT_BY_TITLE`]).
@@ -126,6 +127,11 @@ impl Opt {
             .or(self.auto)
     }
 
+    /// Whether [`Opt::preset`] is what a run without ray tracing gives it ([`without_rays`]).
+    fn without_rays(&self) -> bool {
+        WITHOUT_RAYS.load(Ordering::Relaxed) && WITHOUT_RAYS_VALUES.iter().any(|(key, _)| *key == self.def.key)
+    }
+
     /// When a change takes effect in this run. One of the layer's own
     /// options does not go through the title's settings manager.
     fn when(&self, live: bool) -> When {
@@ -158,7 +164,10 @@ impl Opt {
     fn text(&self, pick: Pick) -> String {
         match pick {
             Some(i) => self.def.choices[i].text.to_owned(),
-            None if let Some(v) = self.preset => format!("default (PS5 Pro {})", self.number(v)),
+            None if let Some(v) = self.preset => {
+                let whose = if self.without_rays() { "ray tracing off:" } else { "PS5 Pro" };
+                format!("default ({whose} {})", self.number(v))
+            }
             None if let Some(v) = self.auto => format!("default (auto {})", self.number(v)),
             None if let Some(ours) = self.def.target.layer_default() => format!("default ({ours})"),
             None => match self.title {
@@ -1418,6 +1427,36 @@ fn take_preset(opts: &mut [Opt], series_x: bool, ran_before: bool) -> Preset {
         (true, false) => Preset::NotHere,
         (true, true) => Preset::Ps5Pro(given),
     }
+}
+
+/// What the options that size the work of the rays have while they are at `default` and ray tracing is off: their
+/// lowest. (None the title keeps in a file of its own, where it would stay behind once ray tracing is on again.)
+const WITHOUT_RAYS_VALUES: &[(&str, &str)] = &[("global_illumination_quality", "low"), ("reflection_quality", "low")];
+
+/// [`without_rays`] was called.
+static WITHOUT_RAYS: AtomicBool = AtomicBool::new(false);
+
+/// Ray tracing is off in this run: [`WITHOUT_RAYS_VALUES`], beneath the player's own values and above the picture
+/// preset's, which are for the rays. Called once, before the title runs; no file is written.
+pub fn without_rays() {
+    WITHOUT_RAYS.store(true, Ordering::Relaxed);
+    let Some(given) = state().as_mut().map(|s| take_without_rays(&mut s.opts)) else { return };
+    if !given.is_empty() {
+        println!("settings       ray tracing off: {} (those left at default)", given.join(", "));
+    }
+}
+
+/// Gives `opts` their values without rays; those that take them, for the log.
+fn take_without_rays(opts: &mut [Opt]) -> Vec<String> {
+    let mut given = Vec::new();
+    for o in opts {
+        let Some(v) = preset_value(o.def, WITHOUT_RAYS_VALUES) else { continue };
+        o.preset = Some(v);
+        if o.written() == Some(v) && o.env.is_none() && o.running.is_none() {
+            given.push(format!("{}={}", o.def.key, o.number(v)));
+        }
+    }
+    given
 }
 
 /// Alt+Enter switched the window, on the window's thread (`leonida_gpu::on_alt_enter`).
@@ -2783,6 +2822,33 @@ mod tests {
             title.iter().map(|(key, _)| get(block, s.opts[at(&s.opts, key)].def.target).expect("the title's")).collect()
         };
         (after, s)
+    }
+
+    /// Without ray tracing the two options that size its work go to their lowest, the player's own value first and the
+    /// picture preset's after; nothing else moves, and none of them is one the title keeps in its own file.
+    #[test]
+    fn without_rays_their_work_is_the_least_unless_the_player_says() {
+        use super::{WITHOUT_RAYS_VALUES, take_without_rays};
+        for (player, given) in [
+            (&[][..], &["global_illumination_quality=low", "reflection_quality=low"][..]),
+            (&[("reflection_quality", "high")], &["global_illumination_quality=low"]),
+            (&[(PICTURE_PRESET, "ps5-pro")], &["global_illumination_quality=low", "reflection_quality=low"]),
+        ] {
+            let (mut opts, mut before) = (options_with(player), options_with(player));
+            for opts in [&mut opts, &mut before] {
+                take_preset(opts, true, false);
+            }
+            assert_eq!(take_without_rays(&mut opts), given);
+            for (o, was) in opts.iter().zip(&before) {
+                match given.iter().any(|g| g.starts_with(o.def.key)) {
+                    true => assert_eq!((o.written(), o.wanted), (Some(0.0), None), "{}", o.def.key),
+                    false => assert_eq!(o.written(), was.written(), "{}", o.def.key),
+                }
+            }
+        }
+        for (key, _) in WITHOUT_RAYS_VALUES {
+            assert!(PS5_PRO_KEPT_BY_TITLE.iter().all(|(kept, _)| kept != key), "{key}");
+        }
     }
 
     /// The preset's value takes the title's place, where that one is higher too

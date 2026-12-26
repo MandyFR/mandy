@@ -39,3 +39,9 @@ const NOT_ON_A_RADEON: [&str; 4] = [
     "117143a278e9a631.compute",
     "191ecaed66eea3b1.compute",
 ];
+
+/// The folder of the builds a card without ray queries takes (below DirectX ray tracing 1.1), of every replacement that
+/// traces: the same sources with a `RayQuery` of ours in place of the card's, whose rays find nothing
+/// (`shaders/replace/no_rays.hlsli`). Such a card's driver refuses the others. Without the `fast` flag, as [`EXACT`], for
+/// the Radeons among them; its builds for the large view heap beside it. No card that traces takes one, or knows of them.
+const NO_RAYS: &str = "no-rays";

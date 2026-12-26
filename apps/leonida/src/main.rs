@@ -43,6 +43,7 @@ mod list_search;
 mod mips;
 mod mods;
 mod near_detail;
+mod no_rays;
 mod occlusion_stats;
 mod out;
 mod phasesample;
