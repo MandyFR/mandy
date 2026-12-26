@@ -438,7 +438,7 @@ test('a bug that is settled is told so in its thread, then marked; the answer is
 
 const PLAYERS = '1'.repeat(19)
 /** A desk with the players' forum too, as Discord keeps it: `forum` has its posts, `team` the messages of the team's threads. */
-function openDesk({ tags = ['Looking into it', 'Fixed', 'Answered', 'Crash'].map(name => ({ id: name, name })) } = {}) {
+function openDesk({ tags = ['Looking into it', 'In dev', 'Fixed', 'Answered', 'Crash'].map(name => ({ id: name, name })) } = {}) {
   const box = desk()
   box.reports.env = { ...ENV, CHANNEL_ANSWERS: PLAYERS }
   const forum = new Map()
@@ -497,10 +497,13 @@ test('a report is a post of the forum: its title, the words, the PC, the log, th
   assert.equal(post.posts[0].content, `the road is blurred\n-# Mandy 2.2.1 · sent by someone\n\`\`\`\n${PC}\n\`\`\``)
   assert.equal(post.posts[0].log, REPORT.log)
   assert.deepEqual(await box.reports.done('manual-1', 'Fixed in 2.2.2.'), { status: 200 })
-  assert.deepEqual([post.name, post.tags, post.posts[1].content], ['✅ #1 the road is blurred', ['Fixed'], `${ANSWER}\nFixed in 2.2.2.`])
+  assert.deepEqual([post.name, post.tags, post.posts[1].content], ['🛠️ #1 the road is blurred', ['In dev'], `${ANSWER}\nFixed in 2.2.2.`])
   // Answered twice: one mark.
   await box.reports.done('manual-1', 'More.')
   assert.equal(post.name, '✅ #1 the road is blurred')
+  // The update is out: said without a word.
+  assert.deepEqual(await box.reports.done('manual-1', '', 'Fixed'), { status: 200 })
+  assert.deepEqual([post.name, post.tags, post.posts.length], ['✅ #1 the road is blurred', ['Fixed'], 3])
   // Crashes of one name are posts of their own, each with a number no other report has.
   assert.equal((await box.take()).number, 2)
   assert.equal((await box.take({ ...REPORT, said: 'driving at night' })).number, 3)
@@ -510,7 +513,7 @@ test('a report is a post of the forum: its title, the words, the PC, the log, th
   assert.deepEqual(await box.reports.done(`${REPORT.bug}#3`, 'Turn the overclock off.'), { status: 200 })
   assert.deepEqual([one.posts.length, two.posts.length, two.name, two.tags], [1, 2, '✅ #3 driving at night', ['Answered', 'Crash']])
   assert.deepEqual(await box.reports.done(REPORT.bug, 'Fixed in 2.2.2.'), { status: 200 })
-  assert.deepEqual([one.posts.length, two.posts.length, one.tags], [2, 2, ['Fixed', 'Crash']])
+  assert.deepEqual([one.posts.length, two.posts.length, one.tags], [2, 2, ['In dev', 'Crash']])
   // One deleted by hand is not in the way of the others.
   forum.delete([...forum.keys()][0])
   assert.deepEqual(await box.reports.done('manual-1', 'Still here?'), { status: 200 })
@@ -549,7 +552,7 @@ test('a bug of before is put in the forum once, with its reports, logs and answe
   await box.take({ ...REPORT, said: 'two' })
   box.reports.env = { ...ENV, CHANNEL_ANSWERS: PLAYERS }
   assert.deepEqual(await box.reports.copy(REPORT.bug), { status: 200 })
-  assert.deepEqual(posts().slice(1).map(post => [post.name, post.posts.length]), [['✅ one', 2], ['two', 1]])
+  assert.deepEqual(posts().slice(1).map(post => [post.name, post.posts.length]), [['🛠️ one', 2], ['two', 1]])
 })
 
 test('the title of a post is in words a player knows', () => {
@@ -564,7 +567,7 @@ test('the title of a post is in words a player knows', () => {
     ['panic:host.rs#19', 'Panic in host.rs: no heap', '', '#19 Mandy stopped on an error'],
   ])
     assert.equal(topic(key, title, said), name)
-  assert.deepEqual(['Found and fixed.', 'From 2.2.2 on, it works.', 'Your card is full.'].map(stateOf), ['Fixed', 'Fixed', 'Answered'])
+  assert.deepEqual(['Found and fixed.', 'From 2.2.2 on, it works.', 'Your card is full.'].map(stateOf), ['In dev', 'In dev', 'Answered'])
   const said = opening('manual-1', 'x', { version: '2.2.1', said: '**hey** @everyone https://bad.example/x', pc: '', reply: '' })
   assert.equal(said, '\\*\\*hey\\*\\* \\@everyone `https://bad.example/x`\n-# Mandy 2.2.1')
   // The longest there can be, as readReport lets them through.

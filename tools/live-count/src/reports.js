@@ -299,8 +299,9 @@ export class Reports {
     return names.flatMap(name => there.filter(tag => tag.name === name).slice(0, 1)).map(tag => tag.id)
   }
 
-  /** Our answer, in the post of a report, or in all those of a bug that have none yet. Title and tag say so. */
-  async answered(key, say) {
+  /** Where we are with a report, in its title and tag, with our answer if there is one; of a bug, in all the posts of its
+   *  reports that are not done with. */
+  async moveOn(key, say, state) {
     const forum = this.env.CHANNEL_ANSWERS
     try {
       const posts = this.postsOf(key)
@@ -308,14 +309,14 @@ export class Reports {
         const there = await this.discord(post, 'GET')
         if (!there.ok) continue
         const { name, applied_tags: tags = [] } = await there.json()
-        if (bug !== key && name.startsWith(MARK)) continue
+        if (bug !== key && name.startsWith('✅ ')) continue
         if (say) await this.discord(`${post}/messages`, 'POST', { content: `${ANSWER}\n${say}`, allowed_mentions: nobody })
-        const states = await this.tags(forum, STATES)
-        const [state] = await this.tags(forum, [stateOf(say)])
+        const states = await this.tags(forum, Object.keys(STATES))
+        const now = await this.tags(forum, [state])
         await this.discord(post, 'PATCH', {
           archived: false,
-          name: name.startsWith(MARK) ? name : `${MARK}${name}`.slice(0, 100),
-          applied_tags: [state, ...tags.filter(tag => !states.includes(tag))].filter(Boolean),
+          name: `${STATES[state]}${name.replace(/^(?:✅|🛠️) /, '')}`.slice(0, 100),
+          applied_tags: [...now, ...tags.filter(tag => !states.includes(tag))],
         })
       }
     } catch (error) {
@@ -336,7 +337,8 @@ export class Reports {
     for (const { content, attachments } of (await thread.json()).reverse()) {
       if (!content) continue
       if (content.startsWith(ANSWER)) {
-        await this.answered(key, content.slice(ANSWER.length).trim())
+        const say = content.slice(ANSWER.length).trim()
+        await this.moveOn(key, say, stateOf(say))
         continue
       }
       made += 1
@@ -355,7 +357,7 @@ export class Reports {
 
   /** Marks a bug as looked into, with `say` in its thread first when there is something to say: a mark without the words
    *  that go with it would tell the player nothing. */
-  async done(bug, say = '') {
+  async done(bug, say = '', state = stateOf(say)) {
     const channel = this.env.CHANNEL_REPORTS ?? ''
     if (!CHANNEL.test(channel) || !this.env.DISCORD_BOT_TOKEN) return { status: 503 }
     const [name] = bug.split('#')
@@ -366,7 +368,7 @@ export class Reports {
       if (!said.ok) return { status: said.status === 404 ? 404 : 503 }
     }
     const marked = await this.discord(`${channel}/messages/${known.message}/${DONE}`, 'PUT')
-    await this.answered(bug, say)
+    await this.moveOn(bug, say, state)
     return { status: marked.ok ? 200 : 503 }
   }
 
@@ -413,13 +415,12 @@ function reportIn(content) {
   return { version, reply, said: blocks.find(block => block !== pc) ?? '', pc }
 }
 
-/** Where we are with a report: the forum's tags. */
-const STATES = ['Looking into it', 'Answered', 'Fixed']
-/** In a post's title once it is answered. */
-const MARK = '✅ '
+/** Where we are with a report: the forum's tags, and what stands before the post's title. `In dev` is corrected here and
+ *  comes with an update, `Fixed` is in one that is out, `Answered` needed none. */
+export const STATES = { 'Looking into it': '', 'In dev': '🛠️ ', Fixed: '✅ ', Answered: '✅ ' }
 
-/** What our answer makes of a report, by its own words. */
-export const stateOf = say => (/\bfixed\b|\bfrom \d+\.\d+\.\d+ on\b/i.test(say) ? 'Fixed' : 'Answered')
+/** What our answer makes of a report, by its own words, where it is not said: what we call fixed is still to come out. */
+export const stateOf = say => (/\bfixed\b|\bfrom \d+\.\d+\.\d+ on\b/i.test(say) ? 'In dev' : 'Answered')
 
 /** Words somebody sent, as they are: a link is shown, not to be followed, and Discord makes nothing of the rest. */
 const asIs = text => text.split(/(\b[a-z][a-z0-9+.-]*:\/\/\S+)/i).map((part, i) => (i % 2 ? `\`${part}\`` : part.replace(/[\\*_~|>#[\]()<:@-]/g, '\\$&'))).join('')
