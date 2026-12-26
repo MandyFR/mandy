@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering::*};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use leonida_native_online::sprites::{Picture, Placed, Source, Sprites};
 use leonida_native_online::{self as online, Host, Section};
@@ -74,6 +75,7 @@ pub(super) fn over([width, height]: [u32; 2]) -> Vec<Arc<Pane>> {
     }
     let Some(source) = lock(&SOURCE).clone() else { return Vec::new() };
     let mut placed = source(width, height);
+    says_what_is_shown(placed.len());
     // (What does not fit on the picture is not cut: it is left out. The rest is moved in where it would pass an edge.)
     placed.retain(|p| p.opacity > 0.004 && p.picture.width <= width && p.picture.height <= height);
     placed.truncate(MOST);
@@ -89,6 +91,21 @@ pub(super) fn over([width, height]: [u32; 2]) -> Vec<Arc<Pane>> {
     let panes = placed.iter().map(pane).collect();
     kept.retain(|_, (last, _)| *now - *last < KEEP);
     panes
+}
+
+/// Now and then, and only where it changed: how much lies over the game, and why no name does.
+fn says_what_is_shown(many: usize) {
+    const LOOKS: Duration = Duration::from_secs(5);
+    static LAST: Mutex<Option<(Instant, String)>> = Mutex::new(None);
+    let mut last = lock(&LAST);
+    if last.as_ref().is_some_and(|(at, _)| at.elapsed() < LOOKS) {
+        return;
+    }
+    let is = online::names_hidden_by().map_or_else(|| if many == 0 { "nothing".to_owned() } else { "names or marks".to_owned() }, |why| format!("no name: {why}"));
+    if last.as_ref().is_none_or(|(_, was)| *was != is) {
+        tracing::info!("online: over the picture: {is} ({many} small pictures)");
+    }
+    *last = Some((Instant::now(), is));
 }
 
 /// Whether the keys are to be looked at often: a session is on, or a text for one is typed.

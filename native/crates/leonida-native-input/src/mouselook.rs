@@ -907,7 +907,7 @@ fn raw_input(lparam: isize) {
     // SAFETY: a mouse's input.
     let mouse = unsafe { &raw.data.mouse };
     // Relative motion only (a tablet's absolute positions are left out).
-    if mouse.usFlags & MOUSE_MOVE_ABSOLUTE == 0 && !crate::held_out() {
+    if mouse.usFlags & MOUSE_MOVE_ABSOLUTE == 0 && !crate::held_out() && !crate::ways::pads_alone() {
         if mouse.lLastX != 0 || mouse.lLastY != 0 {
             crate::vehicle::note_mouse_motion();
             crate::frame::touched();
@@ -1205,7 +1205,7 @@ use crate::menumouse::{self as mm, UiMode};
 /// What the mouse is for now: the map, a menu, or the world (also with a
 /// panel of ours open, or without the hooks).
 pub fn ui_mode() -> UiMode {
-    if !MENUS_ON.load(Ordering::Relaxed) || crate::held_out() {
+    if !MENUS_ON.load(Ordering::Relaxed) || crate::held_out() || crate::ways::pads_alone() {
         return UiMode::None;
     }
     if map_active() {
