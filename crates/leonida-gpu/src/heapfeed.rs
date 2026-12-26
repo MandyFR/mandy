@@ -137,6 +137,10 @@ impl Event {
 /// How many [`Event`]s there are.
 const EVENTS: usize = 9;
 
+/// The [`Event`]s in short, in their order (`crate::fedsame`).
+const EVENT_NAMES: [&str; EVENTS] =
+    ["write-backs", "flip", "transient releases", "transient kicks", "transient retired", "material", "records", "instances", "ours"];
+
 /// Whether the title-side hooks are all in ([`hooked`]).
 static HOOKED: AtomicBool = AtomicBool::new(false);
 
@@ -318,6 +322,9 @@ struct Feed {
     /// [`Mode::wide`]: the sections' writes in place go in by the wide
     /// copy.
     wide: bool,
+    /// `LEONIDA_FED_CHANGED`: the title's long write-back goes up by what
+    /// changed (`crate::fedchanged`). `None`: not in force.
+    changed: Option<crate::fedchanged::Changed>,
     /// The heap's named parts ([`regions`]), for the check's report.
     #[cfg(feature = "diagnostics")]
     regions: Vec<Region>,
@@ -352,6 +359,7 @@ impl Feed {
             wrote: [0; 5],
             entered: None,
             wide: false,
+            changed: None,
             #[cfg(feature = "diagnostics")]
             regions: Vec::new(),
             #[cfg(feature = "diagnostics")]
@@ -2108,11 +2116,32 @@ impl Feed {
     /// `LEONIDA_FED_INPLACE`) the bytes are written there instead, in the
     /// same section of the lock: no upload memory is cut, nothing is queued
     /// and the answer is always `Ok`.
+    fn queue_timed(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
+        if self.changed.is_none() || !crate::fedchanged::timed(from, to) {
+            return self.queue(start, from, to, made);
+        }
+        // The long write-back with `LEONIDA_FED_CHANGED`: timed whole,
+        // whichever way it goes.
+        let began = std::time::Instant::now();
+        let answer = self.queue(start, from, to, made);
+        if let Some(changed) = &mut self.changed {
+            match answer {
+                Ok(()) => changed.took(began.elapsed()),
+                Err(_) => changed.stopped(began.elapsed()),
+            }
+        }
+        answer
+    }
+
+    /// [`Feed::queue_timed`], not timed.
     fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
         #[cfg(feature = "diagnostics")]
         self.note_rewrite(start, from, to);
         if self.inplace.is_some() {
             self.write_in_place(start, from, to);
+            return Ok(());
+        }
+        if self.changed.is_some() && self.queue_changed(start, from, to, made)? {
             return Ok(());
         }
         let len = (to - from) as u64;
@@ -2150,6 +2179,59 @@ impl Feed {
         take(from, data, to - from);
         self.push_queued(buffer, offset, arena, (from - start) as u64, len);
         Ok(())
+    }
+
+    /// `[from, to)` queued by what changed in it, where it is the title's
+    /// long write-back and what the card holds of it is known
+    /// (`crate::fedchanged`). `false`: nothing was queued that the whole
+    /// range, queued now as any other, does not cover. `Err` as
+    /// [`Feed::queue`], asked again from `from`: what was queued before it is
+    /// alike by then.
+    fn queue_changed(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<bool, Want> {
+        use crate::fedchanged::Way;
+        let Some(mut changed) = self.changed.take() else { return Ok(false) };
+        let answer = (|| match changed.announced(from, to, made.is_some()) {
+            Way::AsBefore => Ok(false),
+            Way::Whole => {
+                let Piece { buffer, offset, data, arena } = self.staging.cut_from((to - from) as u64, made)?;
+                let Some(bytes) = changed.whole() else {
+                    // The piece is cut: it takes the bytes as before.
+                    take(from, data, to - from);
+                    self.push_queued(buffer, offset, arena, (from - start) as u64, (to - from) as u64);
+                    return Ok(true);
+                };
+                // SAFETY: `data` is mapped upload memory of that many bytes,
+                // apart from the model.
+                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len()) };
+                self.push_queued(buffer, offset, arena, (from - start) as u64, (to - from) as u64);
+                changed.sent_whole();
+                Ok(true)
+            }
+            Way::Changed => {
+                let mut at = 0;
+                loop {
+                    let (a, b) = match changed.next(at) {
+                        Ok(Some(run)) => run,
+                        Ok(None) => break,
+                        Err(()) => return Ok(false),
+                    };
+                    let Piece { buffer, offset, data, arena } = self.staging.cut_from((b - a) as u64, made)?;
+                    let Some(bytes) = changed.take(a, b) else {
+                        take(from + a, data, b - a);
+                        self.push_queued(buffer, offset, arena, (from + a - start) as u64, (b - a) as u64);
+                        return Ok(false);
+                    };
+                    // SAFETY: as above.
+                    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len()) };
+                    self.push_queued(buffer, offset, arena, (from + a - start) as u64, (b - a) as u64);
+                    at = b;
+                }
+                changed.sent_changed();
+                Ok(true)
+            }
+        })();
+        self.changed = Some(changed);
+        answer
     }
 
     /// Upload memory for title bytes `[from, to)` of the heap, and their
@@ -2371,7 +2453,10 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         feed.inplace = shadow.inplace(&FirstFill(())).cloned();
         let in_place = feed.inplace.is_some();
         let filled = match feed.first_fill(start, end, &mut made) {
-            Ok(filled) => filled,
+            Ok(filled) => {
+                crate::fedsame::filled(start, end);
+                filled
+            }
             Err(want) => {
                 #[cfg(feature = "diagnostics")]
                 {
@@ -2419,6 +2504,17 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
             );
         }
         GATHERING.store(gather, Ordering::Release);
+        let changed = crate::perf_flags::fed_changed();
+        if changed != crate::perf_flags::FedChanged::Off {
+            if in_place || mode.stage_unlocked || gather || feed.checking() {
+                tracing::info!(
+                    "the fed graphics heap: its long write-back by what changed (LEONIDA_FED_CHANGED) only where it is fed by copies \
+                     under the feed's lock, without LEONIDA_FED_STAGE_UNLOCKED, LEONIDA_FED_GATHER and the heap check: not in force"
+                );
+            } else {
+                feed.changed = Some(crate::fedchanged::Changed::new(changed == crate::perf_flags::FedChanged::Look));
+            }
+        }
         STAGE_UNLOCKED.store(mode.stage_unlocked, Ordering::Release);
         IN_PLACE.store(in_place, Ordering::Release);
         WAIT.store(mode.wait, Ordering::Release);
@@ -2761,6 +2857,7 @@ fn written_into(
                             kept += b - a;
                             count(2 * event as usize, 1);
                             count(2 * event as usize + 1, (b - a) as u64);
+                            crate::fedsame::announced(start, stop, a, b, event as usize);
                         }
                         Err(want) => {
                             wanted = Some((want, a));
@@ -2769,11 +2866,12 @@ fn written_into(
                     }
                     continue;
                 }
-                match feed.queue(start, a, b, &mut made) {
+                match feed.queue_timed(start, a, b, &mut made) {
                     Ok(()) => {
                         kept += b - a;
                         count(2 * event as usize, 1);
                         count(2 * event as usize + 1, (b - a) as u64);
+                        crate::fedsame::announced(start, stop, a, b, event as usize);
                         // With the check: the differing runs this covers are stated.
                         #[cfg(feature = "diagnostics")]
                         if let Feed { follow, model: Some(model), .. } = &mut *feed {
@@ -4001,6 +4099,7 @@ pub(crate) fn line(frames: f64) {
         tracing::debug!("{}", said());
     }
     lie_line(frames);
+    crate::fedsame::line(frames, &EVENT_NAMES);
 }
 
 /// How the copies of the sends since the last line lie in the card buffer
@@ -4125,6 +4224,7 @@ fn drained<T>(
     }
     let old = unlocked.then(|| flight.flip());
     let queued = std::mem::take(&mut feed.queued);
+    crate::fedsame::taken();
     take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
     let with = with(&feed);
     drop(feed);
@@ -4149,7 +4249,9 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
     let (queued, buffer) = drained(&FEED, &IN_FLIGHT, unlocked, number, card_buffer_of)?;
     if crate::cardzones::times() {
         lie(&queued);
+        crate::fedsame::sent(queued.iter().map(|q| q.len).sum());
     }
+    crate::fedback::before_send(&buffer);
     Some((queued, buffer))
 }
 
@@ -4165,7 +4267,9 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
     let Some((queued, buffer)) = drained(&FEED, &IN_FLIGHT, unlocked, number, card_buffer_of) else { return };
     if crate::cardzones::times() {
         lie(&queued);
+        crate::fedsame::sent(queued.iter().map(|q| q.len).sum());
     }
+    crate::fedback::before_send(&buffer);
     // Borrow both destination (`&buffer`) and source (`&q.buffer`) via `CopyRef`
     // so `copy_send_refs` performs zero per-copy COM AddRef/Release traffic.
     let copies: Vec<CopyRef<'_>> = queued
@@ -5090,6 +5194,175 @@ mod tests {
         assert_eq!(as_queued(&feed.queued), [(10, 10, Some(0), 16, 1)]);
     }
 
+    /// The title's long write-back with `LEONIDA_FED_CHANGED`: whole once,
+    /// then by what changed; the card's bytes are the title's either way.
+    #[test]
+    fn a_long_write_back_goes_up_by_what_changed() {
+        let _turn = crate::fedchanged::turn();
+        const LEN: usize = 12_042_624;
+        static LOCK: Mutex<Feed> = Mutex::new(Feed::empty());
+        let arena = an_arena(&LOCK);
+        let title = leaked(LEN + 4096, |i| (i / 5) as u8);
+        let (start, at) = (title.as_ptr() as usize, title.as_ptr() as usize + 4096);
+        let mut feed = LOCK.lock().unwrap();
+        let mut changed = crate::fedchanged::Changed::new(false);
+        // It came twice already.
+        changed.announced(at, at + LEN, false);
+        changed.announced(at, at + LEN, false);
+        feed.changed = Some(changed);
+        let mut card = vec![0u8; LEN + 4096];
+        fn title_now(start: usize) -> &'static [u8] {
+            // SAFETY: the leaked bytes above, written by this thread alone.
+            unsafe { std::slice::from_raw_parts(start as *const u8, LEN + 4096) }
+        }
+        let write = |at: usize, v: u8| {
+            // SAFETY: as above.
+            unsafe { (at as *mut u8).write_volatile(v) }
+        };
+        // Its upload memory is one of its own, made with the lock let go.
+        assert!(feed.queue(start, at, at + LEN, &mut None).is_err());
+        let own = leaked(LEN, |_| UNWRITTEN);
+        let mut made = Some(Made::of_test(a_buffer(1), own.as_mut_ptr(), true, LEN as u64));
+        assert!(feed.queue(start, at, at + LEN, &mut made).is_ok());
+        assert!(feed.queued.iter().all(|q| q.arena.is_none()) && *own == title_now(start)[4096..]);
+        card[4096..].copy_from_slice(own);
+        assert_eq!(feed.queued.drain(..).map(|q| (q.at, q.len)).collect::<Vec<_>>(), [(4096, LEN as u64)], "whole");
+        let mut sent = |feed: &mut Feed| {
+            let copies = std::mem::take(&mut feed.queued);
+            for q in &copies {
+                let (to, from, len) = (q.at as usize, q.offset as usize, q.len as usize);
+                card[to..to + len].copy_from_slice(&arena[from..from + len]);
+            }
+            let same = card[4096..] == title_now(start)[4096..];
+            (copies.iter().map(|q| (q.at, q.len)).collect::<Vec<_>>(), same)
+        };
+        assert!(feed.queue(start, at, at + LEN, &mut None).is_ok());
+        assert_eq!(sent(&mut feed), (vec![], true), "nothing changed");
+        write(at + 100, 0xEE);
+        write(at + 1_000_000, 0xEE);
+        assert!(feed.queue(start, at, at + LEN, &mut None).is_ok());
+        assert_eq!(sent(&mut feed), (vec![(4096 + 64, 64), (4096 + 1_000_000, 64)], true));
+        // A short range over it goes as before, and then the whole does.
+        write(at + 5000, 0xEE);
+        assert!(feed.queue(start, at + 4992, at + 5056, &mut None).is_ok());
+        assert_eq!(sent(&mut feed).0, [(4096 + 4992, 64)]);
+    }
+
+    /// A feed that knows a long write-back of [`LONG`] bytes at `at`, all sent.
+    fn that_knows(lock: &'static Mutex<Feed>, at: usize) {
+        let mut changed = crate::fedchanged::Changed::new(false);
+        for _ in 0..3 {
+            changed.announced(at, at + LONG, false);
+        }
+        changed.whole().expect("readable");
+        changed.sent_whole();
+        lock.lock().unwrap().changed = Some(changed);
+    }
+
+    const LONG: usize = 12_042_624;
+
+    /// With `look` it goes up whole as when off, every time, and is timed.
+    #[test]
+    fn a_long_write_back_looked_at_goes_up_whole() {
+        let _turn = crate::fedchanged::turn();
+        static LOCK: Mutex<Feed> = Mutex::new(Feed::empty());
+        let _arena = an_arena(&LOCK);
+        let title = leaked(LONG + 64, |i| (i / 5) as u8);
+        let at = title.as_ptr() as usize;
+        let mut feed = LOCK.lock().unwrap();
+        feed.changed = Some(crate::fedchanged::Changed::new(true));
+        let own = leaked(LONG, |_| UNWRITTEN);
+        for turn in 0..5 {
+            assert!(feed.queue_timed(at, at, at + LONG, &mut None).is_err());
+            let mut made = Some(Made::of_test(a_buffer(1), own.as_mut_ptr(), true, LONG as u64));
+            assert!(feed.queue_timed(at, at, at + LONG, &mut made).is_ok());
+            assert_eq!(feed.queued.drain(..).map(|q| (q.at, q.len)).collect::<Vec<_>>(), [(0, LONG as u64)]);
+            assert!(*own == title[..LONG]);
+            title[turn] ^= 0xFF;
+        }
+        assert_eq!(feed.changed.as_ref().unwrap().timed_so_far(), 3, "from the third on");
+        assert!(feed.queue_timed(at, at + LONG, at + LONG + 64, &mut None).is_ok());
+        assert_eq!(feed.changed.as_ref().unwrap().timed_so_far(), 3, "another range is not");
+    }
+
+    /// No upload memory for a stretch in the middle: what was queued before
+    /// it stays, and asked anew only the rest goes.
+    #[test]
+    fn a_long_write_back_goes_on_with_the_upload_memory_made_for_it() {
+        let _turn = crate::fedchanged::turn();
+        static LOCK: Mutex<Feed> = Mutex::new(Feed::empty());
+        let arena = an_arena(&LOCK);
+        let title = leaked(LONG, |i| (i / 5) as u8);
+        let at = title.as_ptr() as usize;
+        that_knows(&LOCK, at);
+        // One short stretch, and one longer than an arena's pieces.
+        const FROM: usize = 1 << 20;
+        const WIDE: usize = 5 << 20;
+        title[64] ^= 0xFF;
+        title[FROM..FROM + WIDE].iter_mut().for_each(|b| *b ^= 0xFF);
+        let mut feed = LOCK.lock().unwrap();
+        let mut none = None;
+        assert!(feed.queue_timed(at, at, at + LONG, &mut none).is_err());
+        assert_eq!(as_queued(&feed.queued), [(64, 64, Some(0), 16, 1)]);
+        let own = leaked(WIDE, |_| UNWRITTEN);
+        let mut made = Some(Made::of_test(a_buffer(1), own.as_mut_ptr(), true, WIDE as u64));
+        assert!(feed.queue_timed(at, at, at + LONG, &mut made).is_ok());
+        assert_eq!(as_queued(&feed.queued), [(64, 64, Some(0), 16, 1), (FROM as u64, WIDE as u64, None, 0, 1)]);
+        assert_eq!((&arena[16..80], &*own), (&title[64..128], &title[FROM..FROM + WIDE]));
+        feed.queued.clear();
+        assert!(feed.queue_timed(at, at, at + LONG, &mut None).is_ok());
+        assert!(feed.queued.is_empty(), "all of it went");
+    }
+
+    /// Bytes not readable behind a stretch already queued: the whole range
+    /// goes up behind it, as without the switch.
+    #[test]
+    fn a_long_write_back_not_all_readable_goes_up_whole() {
+        let _turn = crate::fedchanged::turn();
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualProtect};
+        static LOCK: Mutex<Feed> = Mutex::new(Feed::empty());
+        let _arena = an_arena(&LOCK);
+        // SAFETY: fresh pages of the test's own, never freed.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), LONG, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(at, 0);
+        that_knows(&LOCK, at);
+        let mut old = 0;
+        // SAFETY: as above; one byte of the first page, and a later page shut.
+        unsafe {
+            (at as *mut u8).write_volatile(7);
+            assert_ne!(VirtualProtect((at + (8 << 20)) as *const _, 4096, PAGE_NOACCESS, &mut old), 0);
+        }
+        let mut feed = LOCK.lock().unwrap();
+        assert!(feed.queue_timed(at, at, at + LONG, &mut None).is_err(), "whole: upload memory of its own");
+        let own = leaked(LONG, |_| UNWRITTEN);
+        let mut made = Some(Made::of_test(a_buffer(1), own.as_mut_ptr(), true, LONG as u64));
+        assert!(feed.queue_timed(at, at, at + LONG, &mut made).is_ok());
+        let queued: Vec<_> = feed.queued.iter().map(|q| (q.at, q.len)).collect();
+        assert_eq!(queued, [(0, 64), (0, LONG as u64)], "behind the stretch");
+        // The bytes a feed without the switch sends for such a range.
+        static WITHOUT: Mutex<Feed> = Mutex::new(Feed::empty());
+        let _arena = an_arena(&WITHOUT);
+        let as_before = leaked(LONG, |_| UNWRITTEN);
+        let mut made = Some(Made::of_test(a_buffer(1), as_before.as_mut_ptr(), true, LONG as u64));
+        assert!(WITHOUT.lock().unwrap().queue_timed(at, at, at + LONG, &mut made).is_ok());
+        assert!(*own == *as_before && own[LONG - 1] != UNWRITTEN);
+        // SAFETY: as above.
+        assert_ne!(unsafe { VirtualProtect((at + (8 << 20)) as *const _, 4096, PAGE_READWRITE, &mut old) }, 0);
+        // Readable again: whole once it came three times running, then by
+        // what changed.
+        for want in [LONG as u64, LONG as u64] {
+            feed.queued.clear();
+            let mut made = Some(Made::of_test(a_buffer(1), own.as_mut_ptr(), true, LONG as u64));
+            assert!(feed.queue_timed(at, at, at + LONG, &mut None).is_err());
+            assert!(feed.queue_timed(at, at, at + LONG, &mut made).is_ok());
+            assert_eq!(feed.queued.iter().map(|q| q.len).collect::<Vec<_>>(), [want]);
+            assert_eq!((own[0], own[1]), (7, 0));
+        }
+        feed.queued.clear();
+        assert!(feed.queue_timed(at, at, at + LONG, &mut None).is_ok());
+        assert!(feed.queued.is_empty(), "nothing changed since");
+    }
+
     /// Each send queues what was gathered before it takes the queue, and
     /// the switch is read once, at the first fill.
     #[test]
@@ -5535,7 +5808,8 @@ mod tests {
         assert_eq!(drain.matches("flight.flip()").count(), 1, "{drain}");
         assert!(at("feed.queued.is_empty()") < at("flight.flip()"), "nothing queued: no flip");
         assert!(at("flight.flip()") < at("std::mem::take(&mut feed.queued)"), "flipped before the queue is taken");
-        assert!(at("std::mem::take(&mut feed.queued)") < at("drop(feed);"));
+        assert!(at("std::mem::take(&mut feed.queued)") < at("fedsame::taken()"), "what is announced later goes with the next send");
+        assert!(at("fedsame::taken()") < at("drop(feed);"), "told under the lock");
         assert!(at("drop(feed);") < at("flight.wait(old)"), "the wait is after the lock section");
         for send in ["\npub(crate) fn take_for_send(", "\npub(crate) fn send("] {
             let send = body(send);

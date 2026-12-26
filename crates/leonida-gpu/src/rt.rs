@@ -5244,6 +5244,7 @@ fn give_sizes(
             }
             copied = true;
             copy.refresh(l, dest, 8, Ask::sized(Who::RtRange, 8));
+            crate::fedsame::declared(dest, 8);
             copy.gpu_writes(l, dest, 8);
             // SAFETY: an open list; both buffers live while the list holds them (the copy is
             // kept by its refresh).

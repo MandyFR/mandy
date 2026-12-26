@@ -5442,6 +5442,7 @@ impl State {
             crate::rootsize::used(true, a, 0, len, s.left(a));
             s.refresh(list, a, len, Ask::sizeless(Who::RootUav));
             if writes {
+                crate::fedsame::declared(a, len);
                 s.gpu_writes(list, a, len);
             }
         };
@@ -10203,6 +10204,7 @@ fn readable(
             // A shader that cannot store to buffers leaves the range as
             // the title has it: nothing to find afterwards.
             if STORES.get() {
+                crate::fedsame::declared(address, len);
                 shadow.gpu_writes(list, address, len);
             } else {
                 #[cfg(feature = "diagnostics")]

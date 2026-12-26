@@ -355,6 +355,46 @@ std::arch::global_asm!(
     "mov eax, 1",
     "ret",
     ".seh_endproc",
+    // The wide comparison ([`same_known`]): a leaf, no stack use, loads
+    // only. `rcx` and `rdx` the ranges, `r8` their length, of whole turns.
+    ".p2align 5",
+    ".globl leonida_same_wide",
+    ".def leonida_same_wide; .scl 2; .type 32; .endef",
+    ".seh_proc leonida_same_wide",
+    "leonida_same_wide:",
+    ".seh_endprologue",
+    "xor eax, eax",
+    ".globl leonida_same_wide_at",
+    "leonida_same_wide_at:",
+    "72:",
+    "cmp rax, r8",
+    "jae 73f",
+    "vmovdqu ymm0, ymmword ptr [rcx + rax]",
+    "vmovdqu ymm1, ymmword ptr [rcx + rax + 32]",
+    "vmovdqu ymm2, ymmword ptr [rcx + rax + 64]",
+    "vmovdqu ymm3, ymmword ptr [rcx + rax + 96]",
+    "vpxor ymm0, ymm0, ymmword ptr [rdx + rax]",
+    "vpxor ymm1, ymm1, ymmword ptr [rdx + rax + 32]",
+    "vpxor ymm2, ymm2, ymmword ptr [rdx + rax + 64]",
+    "vpxor ymm3, ymm3, ymmword ptr [rdx + rax + 96]",
+    "vpor ymm0, ymm0, ymm1",
+    "vpor ymm2, ymm2, ymm3",
+    "vpor ymm0, ymm0, ymm2",
+    "vptest ymm0, ymm0",
+    "jnz 73f",
+    "add rax, 128",
+    "jmp 72b",
+    "73:",
+    ".globl leonida_same_wide_end",
+    "leonida_same_wide_end:",
+    "vzeroupper",
+    "ret",
+    ".globl leonida_same_wide_fault",
+    "leonida_same_wide_fault:",
+    "vzeroupper",
+    "mov rax, -1",
+    "ret",
+    ".seh_endproc",
 );
 
 #[cfg(target_arch = "x86_64")]
@@ -379,6 +419,15 @@ unsafe extern "C" {
     static leonida_copy_wide_at: u8;
     static leonida_copy_wide_end: u8;
     static leonida_copy_wide_fault: u8;
+    /// How many bytes, by turns of 128, are alike from the start of `a` and
+    /// `b` on, of `len`; `usize::MAX` if a page faulted. Needs AVX2; `len`
+    /// is a multiple of 128.
+    fn leonida_same_wide(a: *const u8, b: *const u8, len: usize) -> usize;
+    /// Its instructions that touch memory, `[at, end)`, and where a fault
+    /// in them goes on.
+    static leonida_same_wide_at: u8;
+    static leonida_same_wide_end: u8;
+    static leonida_same_wide_fault: u8;
     /// Where it goes on from a guard page.
     static leonida_read_in_place_guard: u8;
     /// The fast routine's copy instructions `[at, end)`, and where a fault
@@ -585,6 +634,14 @@ fn install() {
                     rearm_guard(r.ExceptionInformation[1]);
                 }
                 context.Rip = std::ptr::addr_of!(leonida_copy_wide_fault) as u64;
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            // The wide comparison, likewise.
+            if rip >= std::ptr::addr_of!(leonida_same_wide_at) as usize && rip < std::ptr::addr_of!(leonida_same_wide_end) as usize {
+                if guard && r.NumberParameters >= 2 {
+                    rearm_guard(r.ExceptionInformation[1]);
+                }
+                context.Rip = std::ptr::addr_of!(leonida_same_wide_fault) as u64;
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
             let fast_at = std::ptr::addr_of!(leonida_read_in_place_fast_at) as usize;
@@ -897,6 +954,29 @@ pub(crate) fn copy_known_wide(src: *const u8, dst: *mut u8, len: usize) -> bool 
         let _ = (src, dst, len);
         false
     }
+}
+
+/// The bytes one turn of [`same_known`] compares.
+pub(crate) const SAME_TURN: usize = 128;
+
+/// How many bytes from its start title memory at `src` holds as `ours`
+/// does, by whole turns of [`SAME_TURN`] (what is left of a turn at the end
+/// is not looked at): the turn behind them differs, or is not whole. `Some(0)`
+/// too where the processor has no AVX2: the caller compares by itself then.
+/// `None` if a page faulted. Nothing is copied: a caller that acts on the
+/// bytes takes them again.
+pub(crate) fn same_known(src: *const u8, ours: &[u8]) -> Option<usize> {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        install();
+        let len = ours.len() / SAME_TURN * SAME_TURN;
+        // SAFETY: AVX2 is there; it only loads, `ours` for `len` bytes and
+        // title memory, where a fault goes to its failure return.
+        let same = unsafe { leonida_same_wide(src, ours.as_ptr(), len) };
+        return (same != usize::MAX).then_some(same);
+    }
+    let _ = (src, ours);
+    Some(0)
 }
 
 /// Copies `len` bytes of title memory at `src` to `dst` in place; false if
@@ -1318,6 +1398,59 @@ mod wide_tests {
         }
         assert!(copy_known_wide(bytes.as_ptr(), ours.as_mut_ptr(), 300) && ours[..300] == bytes[..300]);
         assert!(!copy_known_wide(from.ending(300).wrapping_add(8), ours.as_mut_ptr(), 300), "a fault is the answer false");
+    }
+
+    /// The wide comparison against the plain one: each place of the first
+    /// byte that differs, starts on and off a line, and lengths not of whole
+    /// turns; a fault before the difference and one behind it.
+    #[test]
+    fn the_wide_comparison_stops_at_the_turn_that_differs() {
+        if !has_avx2() {
+            return;
+        }
+        let bytes = pattern(1200);
+        for (from, off) in [(0, 0), (1, 0), (0, 3), (17, 40)] {
+            for len in [0, 1, 127, 128, 129, 255, 256, 511, 640, 1000] {
+                let mut theirs = vec![0u8; 1200];
+                theirs[off..off + len].copy_from_slice(&bytes[from..from + len]);
+                let ours = &bytes[from..from + len];
+                let same = |theirs: &[u8]| same_known(theirs[off..].as_ptr(), ours);
+                let whole = len / SAME_TURN * SAME_TURN;
+                assert_eq!(same(&theirs), Some(whole), "alike, len {len}");
+                for at in 0..len {
+                    theirs[off + at] ^= 1 << (at % 8);
+                    assert_eq!(same(&theirs), Some((at / SAME_TURN * SAME_TURN).min(whole)), "at {at} of {len}");
+                    theirs[off + at] ^= 1 << (at % 8);
+                }
+            }
+        }
+        let mut fenced = Fenced::new(1);
+        fenced.open()[PAGE - 256..].copy_from_slice(&bytes[..256]);
+        let src = fenced.ending(256).cast_const();
+        assert_eq!(same_known(src, &bytes[..256]), Some(256), "up to the fence");
+        assert_eq!(same_known(src, &bytes[..383]), Some(256), "not a whole turn over it");
+        assert_eq!(same_known(src, &bytes[..384]), None, "over it");
+        fenced.open()[PAGE - 100] ^= 1;
+        assert_eq!(same_known(src, &bytes[..384]), Some(128), "the difference comes first");
+    }
+
+    /// A guard page met by the comparison: the answer is `None`, and the
+    /// guard is back on it.
+    #[test]
+    fn the_wide_comparison_puts_a_guard_back() {
+        use windows_sys::Win32::System::Memory::{PAGE_GUARD, PAGE_READWRITE, VirtualProtect};
+        if !has_avx2() {
+            return;
+        }
+        let fenced = Fenced::new(2);
+        let mut old = 0;
+        // SAFETY: the second page of ours.
+        assert_ne!(unsafe { VirtualProtect(fenced.base.add(PAGE).cast(), PAGE, PAGE_READWRITE | PAGE_GUARD, &mut old) }, 0);
+        let ours = vec![0u8; 2 * PAGE];
+        for turn in 0..2 {
+            assert_eq!(same_known(fenced.base, &ours), None, "met again, turn {turn}");
+        }
+        assert_eq!(same_known(fenced.base, &ours[..PAGE]), Some(PAGE));
     }
 
     /// The wide copy only stores into its destination (`rcx`): the
