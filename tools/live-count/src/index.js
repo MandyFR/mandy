@@ -23,6 +23,8 @@ const COUNTED = '/v1/counts'
 /** For the status page: the numbers the channels say, and those of the days before, for anybody. */
 const NOW = '/v1/now'
 const MAX_BODY = 128
+/** What is answered to a report, at most: a message of Discord's holds 2,000 characters. */
+const MAX_ANSWER = 1500
 /** The launcher's own interval, in minutes: what "now" covers. */
 export const EVERY = 10
 /** Messages are counted by slots of this long. "Now" is the slots of the last ten minutes and one more: a game sends again
@@ -114,9 +116,10 @@ export default {
     if (url.pathname === READ || url.pathname === COUNTED) {
       if (!(await holdsKey(request, env.READ_KEY))) return answer(404)
       if (url.pathname === READ && request.method === 'POST') {
-        const { done } = await request.json().catch(() => ({}))
-        if (typeof done !== 'string' || done.length > 80) return answer(400)
-        return env.COUNTS.get(env.COUNTS.idFromName('all')).fetch(`https://counts/done?bug=${encodeURIComponent(done)}`)
+        const { done, say = '' } = (await request.json().catch(() => null)) ?? {}
+        if (typeof done !== 'string' || done.length > 80 || typeof say !== 'string' || say.length > MAX_ANSWER) return answer(400)
+        const body = JSON.stringify({ bug: done, say: say.trim() })
+        return env.COUNTS.get(env.COUNTS.idFromName('all')).fetch('https://counts/done', { method: 'POST', body })
       }
       if (request.method !== 'GET') return answer(405)
       if (url.pathname === COUNTED) return env.COUNTS.get(env.COUNTS.idFromName('all')).fetch('https://counts/counted')
@@ -272,7 +275,8 @@ export class Counts {
     }
     if (url.pathname === '/done') {
       try {
-        return answer((await this.reports.done(url.searchParams.get('bug'))).status)
+        const { bug, say } = await request.json()
+        return answer((await this.reports.done(bug, say)).status)
       } catch (error) {
         console.error(`done: ${error?.name ?? 'error'}`)
         return answer(503)

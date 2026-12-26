@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 
 import worker from '../src/index.js'
-import { Reports, entry, headline, readReport } from '../src/reports.js'
+import { ANSWER, Reports, entry, headline, readReport } from '../src/reports.js'
 
 const CHANNEL = '100000000000000009'
 const ENV = { DISCORD_BOT_TOKEN: 'secret-token', CHANNEL_REPORTS: CHANNEL }
@@ -383,6 +383,57 @@ test('nobody reads the reports without the key, and without a key there is nothi
   assert.equal((await ask(key, `Bearer ${key}`, '?since=x')).status, 400)
   const read = await ask(key, `Bearer ${key}`, '?since=1782000000')
   assert.deepEqual([read.status, await read.json()], [200, { url: 'https://counts/read?since=1782000000' }])
+})
+
+test('an answer goes through the same door as the mark: with the key alone, words of a sane length', async () => {
+  const key = 'k'.repeat(40)
+  const passed = []
+  const env = { READ_KEY: key, COUNTS: { idFromName: name => name, get: () => ({ fetch: async (url, init) => (passed.push([url, init.method, JSON.parse(init.body)]), Response.json({})) }) } }
+  const ask = (body, authorization = `Bearer ${key}`) =>
+    worker.fetch(new Request('https://relay/v1/reports', { method: 'POST', headers: { authorization }, body: JSON.stringify(body) }), env)
+  assert.equal((await ask({ done: 'manual-13', say: 'Fixed.' }, 'Bearer wrong')).status, 404)
+  for (const body of [null, {}, { say: 'x' }, { done: 13 }, { done: 'x'.repeat(81) }, { done: 'manual-13', say: 5 }, { done: 'manual-13', say: 'x'.repeat(1501) }])
+    assert.equal((await ask(body)).status, 400, JSON.stringify(body))
+  assert.deepEqual(passed, [])
+  assert.equal((await ask({ done: 'manual-13', say: '  Fixed. ' })).status, 200)
+  assert.equal((await ask({ done: 'manual-13' })).status, 200)
+  assert.deepEqual(passed, [
+    ['https://counts/done', 'POST', { bug: 'manual-13', say: 'Fixed.' }],
+    ['https://counts/done', 'POST', { bug: 'manual-13', say: '' }],
+  ])
+})
+
+test('a bug that is settled is told so in its thread, then marked; the answer is not read back as a report', async () => {
+  const box = desk()
+  const asked = []
+  let refused = false
+  const send = box.send
+  box.reports.send = async (url, init) => {
+    const path = url.replace('https://discord.com/api/v10/channels/', '')
+    if (path.includes('/reactions/')) return asked.push([init.method, path.split('/').at(-3)]), new Response(null, { status: 204 })
+    if (init.method === 'POST' && typeof init.body === 'string' && init.body.includes(ANSWER)) {
+      asked.push([init.method, path, JSON.parse(init.body)])
+      return new Response('{}', { status: refused ? 403 : 200 })
+    }
+    return send(url, init)
+  }
+  assert.deepEqual(await box.take(), { status: 200, number: 1 })
+  assert.deepEqual(await box.reports.done('no:such-bug', 'Fixed.'), { status: 404 })
+  assert.deepEqual(asked, [])
+  assert.deepEqual(await box.reports.done(REPORT.bug, 'Fixed in the next version. @everyone'), { status: 200 })
+  assert.deepEqual(asked.map(([method]) => method), ['POST', 'PUT'], 'the words before the mark')
+  assert.match(asked[0][1], /^\d+\/messages$/)
+  assert.deepEqual(asked[0][2], { content: `${ANSWER}\nFixed in the next version. @everyone`, allowed_mentions: { parse: [] } })
+  // Not said: not marked either.
+  asked.length = 0
+  refused = true
+  assert.deepEqual(await box.reports.done(REPORT.bug, 'Fixed.'), { status: 503 })
+  assert.deepEqual(asked.map(([method]) => method), ['POST'])
+  // Read back: the player's words alone.
+  const at = new Date(box.reports.now()).toISOString()
+  box.reports.send = async () => Response.json([{ timestamp: at, content: `${ANSWER}\nFixed.` }, { timestamp: at, content: '**#1** · 2.2.1' }])
+  const { body } = await box.reports.read(0)
+  assert.deepEqual(body.bugs[0].entries.map(entry => entry.text), ['**#1** · 2.2.1'])
 })
 
 test('a bug looked into has its mark, which goes when it is reported again', async () => {

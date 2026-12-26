@@ -231,7 +231,7 @@ export class Reports {
       const entries = []
       for (const post of await answered.json()) {
         const sent = Math.floor(Date.parse(post.timestamp) / 1000)
-        if (!(sent > since)) continue
+        if (!(sent > since) || post.content?.startsWith(ANSWER)) continue
         const [file] = post.attachments ?? []
         let log = ''
         if (file && FILE.test(file.url)) {
@@ -245,12 +245,17 @@ export class Reports {
     return { status: 200, body: { bugs: said, more: Math.max(0, bugs.length - READ_BUGS) } }
   }
 
-  /** Marks a bug as looked into. */
-  async done(bug) {
+  /** Marks a bug as looked into, with `say` in its thread first when there is something to say: a mark without the words
+   *  that go with it would tell the player nothing. */
+  async done(bug, say = '') {
     const channel = this.env.CHANNEL_REPORTS ?? ''
     if (!CHANNEL.test(channel) || !this.env.DISCORD_BOT_TOKEN) return { status: 503 }
     const known = this.sql.exec('SELECT message FROM bugs WHERE bug = ?', bug).toArray()[0]
     if (!known) return { status: 404 }
+    if (say) {
+      const said = await this.discord(`${known.message}/messages`, 'POST', { content: `${ANSWER}\n${say}`, allowed_mentions: nobody })
+      if (!said.ok) return { status: said.status === 404 ? 404 : 503 }
+    }
     const marked = await this.discord(`${channel}/messages/${known.message}/${DONE}`, 'PUT')
     return { status: marked.ok ? 200 : 503 }
   }
@@ -270,6 +275,8 @@ export class Reports {
 }
 
 const nobody = { parse: [] }
+/** How an answer of ours starts in a bug's thread: it is no report, and is not read back as one. */
+export const ANSWER = '**From the team**'
 /** On a bug's message once somebody looked into it; gone when it is reported again. */
 const DONE = `reactions/${encodeURIComponent('✅')}/@me`
 

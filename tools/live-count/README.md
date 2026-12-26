@@ -85,8 +85,9 @@ The relay keeps, for a bug, its title, versions and number, and nothing of the r
 - `GET /v1/now`, open to all: `{ "playing": 31, "today": 185, "everyone": 185, "since": "2026-12-25", "days": [...] }`.
 - `GET /v1/counts` and `GET /v1/reports?since=<seconds>`, with `Authorization: Bearer <READ_KEY>`: what is behind the
   counts, with the refusals (`"refusals": { "refused": 12, "back": 3, "days": [["2026-12-26", 12, 3]] }`: in all, then
-  refused and back for each of the last sixty days that had any), and the last reports read back from Discord. `POST /v1/reports` with `{ "done": "<bug>" }` puts a mark on a bug
-  that was looked into; it goes when the bug is reported again. Without the secret `READ_KEY` (32 characters or more)
+  refused and back for each of the last sixty days that had any), and the last reports read back from Discord.
+  `POST /v1/reports` with `{ "done": "<bug>" }` puts a mark on a bug that was looked into; it goes when the bug is
+  reported again. With `"say": "<words>"` too (1,500 characters at most) the bot writes them in the bug's thread first. Without the secret `READ_KEY` (32 characters or more)
   nobody reads them.
 
 ## Watching pages
