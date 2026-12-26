@@ -28,6 +28,10 @@ fn rax(ctx: &mut CONTEXT) -> &mut u64 {
     &mut ctx.Rax
 }
 
+fn rcx(ctx: &mut CONTEXT) -> &mut u64 {
+    &mut ctx.Rcx
+}
+
 /// What is wrong at a place.
 enum Fault {
     /// A read through `register`, which holds `holds` (what the title made of nothing), at `field` behind it.
@@ -57,7 +61,7 @@ const fn reads(register: Register, field: u64) -> Fault {
     Fault::Reads { register, holds: 0, field }
 }
 
-static PLACES: [Place; 1] = [
+static PLACES: [Place; 4] = [
     // The kind of a streamed object: three tables are asked for its number, and only the first two answers are tested.
     // Met at the end of the loading, on some PCs at every start. The caller asks a table with the kind; 255 is the one
     // number that table answers "none" for, and the caller then leaves by its own way out.
@@ -71,6 +75,41 @@ static PLACES: [Place; 1] = [
             (0x55a_ec90, Code::new(26, 0xb9f7_aff8_2f48_a7e7)),
         ],
         what: "a streamed object is in none of the three tables that know its kind: it has none",
+    },
+    // The ground under a character: the list of what the character touches is gone while its count is not yet 0. The
+    // three searches in it answer as for a character that touches nothing.
+    Place {
+        name: "ground",
+        at: 0x33a_e9a0,
+        fault: reads(rcx, 0x8),
+        answer: Answer::At(0x33a_e9d9, Some(0)),
+        code: &[
+            (0x33a_e999, Code::new(13, 0x0b10_2c3a_6d1e_63f9)),
+            (0x33a_e9d3, Code::new(18, 0xe187_0399_b519_cbe2)),
+        ],
+        what: "a character's list of contacts was gone while its count was not: no ground",
+    },
+    Place {
+        name: "ground",
+        at: 0x33a_e356,
+        fault: reads(rcx, 0x8),
+        answer: Answer::At(0x33a_e309, Some(0)),
+        code: &[
+            (0x33a_e34f, Code::new(13, 0x0b10_2c3a_6d1e_63f9)),
+            (0x33a_e304, Code::new(9, 0xe4c8_61e2_cf55_d2f1)),
+        ],
+        what: "a character's list of contacts was gone while its count was not: no ground",
+    },
+    Place {
+        name: "ground",
+        at: 0x33a_db05,
+        fault: reads(rax, 0x30),
+        answer: Answer::At(0x33a_dee9, None),
+        code: &[
+            (0x33a_daf5, Code::new(22, 0xbcf2_3255_4b55_43e0)),
+            (0x33a_dee9, Code::new(11, 0x0949_e920_3832_50a2)),
+        ],
+        what: "a character's list of contacts was gone while its count was not: the first, as in an empty list",
     },
 ];
 
@@ -280,6 +319,14 @@ mod tests {
     #[test]
     fn an_object_of_no_known_kind_has_the_title_s_kind_for_none() {
         assert_eq!(goes_on(0x56_edab), (0x56_edae, 0xff));
+    }
+
+    /// The list of contacts is gone: the two that ask for the ground answer no, the search its first place.
+    #[test]
+    fn a_character_without_contacts_stands_on_nothing() {
+        for (at, on) in [(0x33a_e9a0, 0x33a_e9d9), (0x33a_e356, 0x33a_e309), (0x33a_db05, 0x33a_dee9)] {
+            assert_eq!(goes_on(at), (on, 0));
+        }
     }
 
     /// Every place: its own fault is answered, and no other.
