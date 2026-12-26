@@ -2,7 +2,7 @@
 # Builds Mandy's release files for Linux, with what make-release.ps1 puts in mandy-win64.zip (the launcher is Linux's):
 #   mandy-linux64.tar.gz         unpack it in a folder of its own and run Mandy, as with the zip
 #   mandy_<version>_amd64.deb    Debian, Ubuntu, Mint
-#   mandy-<version>-1.x86_64.rpm         Fedora (made where rpmbuild is)
+#   mandy-<version>-1.x86_64.rpm         Fedora, openSUSE (made where rpmbuild is)
 #   mandy-<version>-1-x86_64.pkg.tar.zst Arch and its like (made where makepkg is)
 #   SHA256SUMS.txt               their SHA-256
 # A package has the release files in /usr/share/mandy; the launcher offers to install them in ~/Mandy (selfinstall.rs).

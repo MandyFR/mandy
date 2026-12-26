@@ -43,12 +43,13 @@ The same again for each new version. It replaces `leonida.exe` and its files; th
 
 A release for Linux has what `mandy-win64.zip` has, with the Linux launcher in it, in four forms:
 
-| File                                   | For                    | Install                                               |
-| -------------------------------------- | ---------------------- | ----------------------------------------------------- |
-| `mandy_<version>_amd64.deb`            | Debian, Ubuntu, Mint   | `sudo apt install ./mandy_<version>_amd64.deb`        |
-| `mandy-<version>-1.x86_64.rpm`         | Fedora                 | `sudo dnf install ./mandy-<version>-1.x86_64.rpm`     |
-| `mandy-<version>-1-x86_64.pkg.tar.zst` | Arch, CachyOS, Manjaro | `sudo pacman -U mandy-<version>-1-x86_64.pkg.tar.zst` |
-| `mandy-linux64.tar.gz`                 | any other              | unpack it in a folder of its own and run `Mandy`      |
+| File                                   | For                    | Install                                                                   |
+| -------------------------------------- | ---------------------- | ------------------------------------------------------------------------- |
+| `mandy_<version>_amd64.deb`            | Debian, Ubuntu, Mint   | `sudo apt install ./mandy_<version>_amd64.deb`                            |
+| `mandy-<version>-1.x86_64.rpm`         | Fedora                 | `sudo dnf install ./mandy-<version>-1.x86_64.rpm`                         |
+| the same                               | openSUSE               | `sudo zypper install --allow-unsigned-rpm ./mandy-<version>-1.x86_64.rpm` |
+| `mandy-<version>-1-x86_64.pkg.tar.zst` | Arch, CachyOS, Manjaro | `sudo pacman -U mandy-<version>-1-x86_64.pkg.tar.zst`                     |
+| `mandy-linux64.tar.gz`                 | any other              | unpack it in a folder of its own and run `Mandy`                          |
 
 `SHA256SUMS.txt` lists their SHA-256: `sha256sum -c --ignore-missing SHA256SUMS.txt`.
 
