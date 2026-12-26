@@ -81,6 +81,7 @@ mod shows;
 pub mod tableslots;
 pub mod bvh;
 mod d3d12_runtime;
+mod driverthreads;
 pub mod dlss;
 pub mod dlssfg;
 /// DLSS Neural Rendering (DLSS 5) over the upscaled picture, where asked for.
@@ -248,6 +249,7 @@ pub use host::{
 };
 pub use output_mode::{set_default_present_cap, set_present_size};
 pub use hostmem::title_wc_heap;
+pub use driverthreads::go_to as driver_threads_go_to;
 pub use ram::on_ram_relief;
 pub use stall::held::{Lock as WatchedLock, is_free as lock_is_free, storage_reads_free};
 pub use titleviews::title_memory_view;

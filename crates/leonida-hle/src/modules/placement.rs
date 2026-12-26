@@ -291,6 +291,7 @@ fn parse_mode(value: Option<&std::ffi::OsStr>, hybrid: impl FnOnce() -> bool) ->
 /// bound to, and has the layer's frame threads bound as they start. Called
 /// once, before any title code runs.
 pub fn start() {
+    tell_of_the_drivers_cores();
     if bound_to().is_none() && preferred().is_some() {
         leonida_gpu::on_frame_thread(frame_thread);
     }
@@ -373,6 +374,27 @@ fn storage_sets() -> Option<&'static [u32]> {
 fn beside(cores: &[(u8, u64)], caches: &[(u64, u64)], allowed: u64) -> Option<u64> {
     let near = slower_cores(cores, allowed)? & !low_power(cores, caches);
     (near.count_ones() >= 4).then_some(near)
+}
+
+/// Where the card driver's background compiles go when they are kept aside (`leonida_gpu`,
+/// `LEONIDA_DRIVER_THREADS_ASIDE`): of `cores` within `allowed`, a hybrid processor's efficiency cores, those under its
+/// third-level cache where there are ([`beside`]). None on a processor with one kind of core.
+fn for_the_driver(cores: &[(u8, u64)], caches: &[(u64, u64)], allowed: u64) -> Option<u64> {
+    beside(cores, caches, allowed).or_else(|| slower_cores(cores, allowed))
+}
+
+/// Tells the layer of them.
+fn tell_of_the_drivers_cores() {
+    let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+    let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
+    let (mut allowed, mut system) = (0usize, 0usize);
+    if get(process, &mut allowed, &mut system) == 0 {
+        return;
+    }
+    let Ok(cores) = classed_cores() else { return };
+    if let Some(mask) = for_the_driver(&cores, &third_level(u64::MAX), allowed as u64) {
+        leonida_gpu::driver_threads_go_to(mask as usize);
+    }
 }
 
 /// Whether [`storage_worker`] does anything here.
@@ -1137,6 +1159,22 @@ mod tests {
         assert_eq!(beside(&ultra, &cache, 0xF_FC3F), Some(0x3C), "within the process's");
         assert_eq!(beside(&ultra, &cache, 0xF_FC1F), None, "three of them");
         assert_eq!(beside(&[(0, 0b11), (0, 0b1100)], &cache, u64::MAX), None, "cores all alike");
+    }
+
+    /// The driver's background compiles: those same cores, all of the slower ones where none is under the fast ones'
+    /// cache, and none of a processor whose cores are alike.
+    #[test]
+    fn the_drivers_background_compiles_go_to_the_efficiency_cores() {
+        use super::for_the_driver;
+        let pairs = [0b11u64].into_iter().chain((0..5).map(|i| 0b11u64 << (10 + 2 * i))).map(|mask| (2u8, mask));
+        let ones = (2..10).chain(20..22).map(|i| (1u8, 1u64 << i));
+        let ultra: Vec<_> = pairs.chain(ones).collect();
+        assert_eq!(for_the_driver(&ultra, &[(24 << 20, 0xF_FFFF)], u64::MAX), Some(0x3FC));
+        // Four performance cores, and four others that share no cache with them.
+        let lunar: Vec<_> = (0..8).map(|i| (u8::from(i < 4), 1u64 << i)).collect();
+        assert_eq!(for_the_driver(&lunar, &[(12 << 20, 0xF)], u64::MAX), Some(0xF0));
+        assert_eq!(for_the_driver(&lunar, &[(12 << 20, 0xF)], 0x1F), None, "one of them the process's");
+        assert_eq!(for_the_driver(&[(0, 0b11), (0, 0b1100)], &[], u64::MAX), None);
     }
 
     /// On this processor, where it has such cores: a worker is given their CPU sets and runs on one of them, and has
