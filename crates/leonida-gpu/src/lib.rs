@@ -108,6 +108,7 @@ mod fsrfg;
 mod fgcar;
 mod mvfg;
 pub mod capture;
+pub mod photo;
 pub mod console;
 pub mod copyback;
 #[cfg(feature = "diagnostics")]
