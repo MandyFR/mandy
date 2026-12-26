@@ -23,10 +23,11 @@ const table = [
   ['onLauncherStats', 'launcher-stats'],
   ['onPlaytimeChanged', 'playtime-changed'],
   ['onSelfInstallProgress', 'selfinstall-progress'],
+  ['onPcFixProgress', 'pcfix-progress'],
 ] as const
 
 describe('events', () => {
-  test('the nine names', () => {
+  test('the ten names', () => {
     expect([...EVENT_NAMES].sort()).toEqual(table.map((r) => r[1]).sort())
   })
 

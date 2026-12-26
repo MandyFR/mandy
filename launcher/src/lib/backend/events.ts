@@ -21,6 +21,7 @@ export const EVENT_NAMES = [
   'launcher-stats',
   'playtime-changed',
   'selfinstall-progress',
+  'pcfix-progress',
 ] as const
 
 export interface Events {
@@ -35,6 +36,8 @@ export interface Events {
   onPlaytimeChanged(h: () => void): Promise<Unlisten>
   /** The first start's install (copy or download), as the updater's progress. */
   onSelfInstallProgress(h: (p: UpdateProgress) => void): Promise<Unlisten>
+  /** What a PC Setup fix that downloads is doing (Linux); its id is the check's. */
+  onPcFixProgress(h: (p: RuntimeProgress) => void): Promise<Unlisten>
 }
 
 export function createEvents(listen: ListenFn): Events {
@@ -48,5 +51,6 @@ export function createEvents(listen: ListenFn): Events {
     onLauncherStats: (h) => listen<LauncherStats>('launcher-stats', h),
     onPlaytimeChanged: (h) => listen<void>('playtime-changed', h),
     onSelfInstallProgress: (h) => listen<UpdateProgress>('selfinstall-progress', h),
+    onPcFixProgress: (h) => listen<RuntimeProgress>('pcfix-progress', h),
   }
 }

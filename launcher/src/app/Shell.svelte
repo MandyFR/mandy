@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { getCurrentWebview } from '@tauri-apps/api/webview'
+  import { getCurrentWindow } from '@tauri-apps/api/window'
   import { untrack } from 'svelte'
   import type { SettingsTabId } from '../lib/settings/layout'
   import { provideNavigate, provideStores } from '../lib/state/context'
@@ -7,6 +9,7 @@
   import type { Stores } from '../lib/state/stores'
   import { zoomFor } from '../lib/state/zoom'
   import { dueNews, latestNews, type News } from '../lib/news'
+  import { onLinux } from '../lib/util'
   import { withViewTransition } from '../lib/ui/viewTransition'
   import Intro from './Intro.svelte'
   import GivenZipPrompt from './GivenZipPrompt.svelte'
@@ -37,13 +40,22 @@
   let uiin = $state(false)
 
   let size = $state({ width: window.innerWidth, height: window.innerHeight })
-  const zoom = $derived(zoomFor(size.width, size.height, stores.uiScale.setting))
+  let logicalSize = $state<{ width: number; height: number } | null>(null)
+  // Not the backend's answer, which takes a second or two there: the first pages would be laid out for Windows.
+  const isLinux = onLinux()
+  const zoom = $derived(
+    zoomFor(
+      isLinux && logicalSize ? logicalSize.width : size.width,
+      isLinux && logicalSize ? logicalSize.height : size.height,
+      stores.uiScale.setting,
+    ),
+  )
   const playing = $derived(stores.run.state.kind === 'playing')
 
   function navigate(next: Page, tab?: SettingsTabId): void {
     if (next === page || introing) return
     settingsTab = tab
-    if (stores.motion.animate) withViewTransition(() => (page = next)).catch(() => {})
+    if (stores.motion.animate && !isLinux) withViewTransition(() => (page = next)).catch(() => {})
     else page = next
   }
 
@@ -143,6 +155,50 @@
     window.addEventListener('resize', onResize)
     return () => window.removeEventListener('resize', onResize)
   })
+
+  // On Linux, native WebView zoom changes `window.innerWidth`, so read the real window size via Tauri instead.
+  $effect(() => {
+    if (!isLinux) return
+    let active = true
+    const refresh = () => {
+      try {
+        const win = getCurrentWindow()
+        Promise.all([win.innerSize(), win.scaleFactor()])
+          .then(([phys, scale]) => {
+            if (!active) return
+            const s = Math.max(0.5, scale)
+            logicalSize = { width: phys.width / s, height: phys.height / s }
+          })
+          .catch(() => {})
+      } catch {
+        // Non-Tauri environments (tests/mock backend) have no native window handle.
+      }
+    }
+    refresh()
+    let off: (() => void) | undefined
+    stores.window
+      .onResized(() => refresh())
+      .then((unlisten) => {
+        if (!active) unlisten()
+        else off = unlisten
+      })
+      .catch(() => {})
+    return () => {
+      active = false
+      off?.()
+    }
+  })
+
+  $effect(() => {
+    if (!isLinux) return
+    try {
+      void getCurrentWebview()
+        .setZoom(zoom)
+        .catch(() => {})
+    } catch {
+      // Non-Tauri environments have no native webview.
+    }
+  })
 </script>
 
 <!--
@@ -156,9 +212,9 @@
   class:uiin
   data-testid="app-frame"
   data-page={page}
-  style:zoom
-  style:width="{size.width / zoom}px"
-  style:height="{size.height / zoom}px"
+  style:zoom={isLinux ? undefined : zoom}
+  style:width={isLinux ? '100%' : `${size.width / zoom}px`}
+  style:height={isLinux ? '100%' : `${size.height / zoom}px`}
   onpointerdown={() => introing && endIntro()}
 >
   <Scene {page} animate={stores.motion.animate} dim={playing} {introing} />

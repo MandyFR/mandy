@@ -48,6 +48,8 @@
     switch (action.kind) {
       case 'fix':
         return action.label
+      case 'stop-fix':
+        return t('setup.stop')
       case 'compile':
         return t('setup.shaders.compile')
       case 'install-runtimes':
@@ -134,7 +136,9 @@
         </span>
       {/if}
       <Button
-        variant={action.kind === 'compile' || action.kind === 'import-runtime' ? 'ghost' : 'primary'}
+        variant={action.kind === 'compile' || action.kind === 'import-runtime' || action.kind === 'stop-fix'
+          ? 'ghost'
+          : 'primary'}
         small
         disabled={busy}
         onclick={() => onaction(action)}

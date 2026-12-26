@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import { BackendError } from '../backend/commands'
 import type { Commands } from '../backend/commands'
-import type { Hardware, SetupCheck, Values } from '../backend/types'
+import type { Hardware, RuntimeProgress, SetupCheck, Values } from '../backend/types'
 import { i18n, t } from '../i18n/index.svelte'
 import { testBoot, testConfig } from './fixtures/testConfig'
 import { NoticeStore } from './notices.svelte'
@@ -17,6 +17,7 @@ const HARDWARE: Hardware = { gpu: 'RTX 4070', vramBytes: 12 * 2 ** 30, logicalCo
 interface Options {
   checks?: SetupCheck[]
   pcFix?: Commands['pcFix']
+  cancelPcFix?: Commands['cancelPcFix']
   pcChecks?: Commands['pcChecks']
   hardware?: Hardware | null
   texture?: string
@@ -39,18 +40,39 @@ async function setup(options: Options = {}) {
   await settings.loadValues()
   const pcChecks = vi.fn(options.pcChecks ?? (() => Promise.resolve(options.checks ?? [])))
   const pcFix = vi.fn(options.pcFix ?? ((_config, id: string) => Promise.resolve(`fixed ${id}`)))
+  const cancelPcFix = vi.fn(options.cancelPcFix ?? (() => Promise.resolve()))
+  const progress = new Set<(p: RuntimeProgress) => void>()
+  const onPcFixProgress = vi.fn((h: (p: RuntimeProgress) => void) => {
+    progress.add(h)
+    return Promise.resolve(() => void progress.delete(h))
+  })
   const openLink = vi.fn(() => Promise.resolve())
   const copyInfo = vi.fn(() => Promise.resolve('INFO TEXT'))
   const saveLogs = vi.fn(() => Promise.resolve({ path: 'C:\\logs\\mandy-logs.zip', warning: null as string | null }))
   const openLogs = vi.fn(() => Promise.resolve())
   const notify = vi.fn()
   const store = new SetupStore({
-    commands: { pcChecks, pcFix, openLink, copyInfo, saveLogs, openLogs },
+    commands: { pcChecks, pcFix, cancelPcFix, openLink, copyInfo, saveLogs, openLogs },
+    events: { onPcFixProgress },
     settings,
     hardware: () => (options.hardware === undefined ? HARDWARE : options.hardware),
     notify,
   })
-  return { store, settings, settingsCommands, pcChecks, pcFix, openLink, copyInfo, saveLogs, openLogs, notify }
+  return {
+    store,
+    settings,
+    settingsCommands,
+    pcChecks,
+    pcFix,
+    cancelPcFix,
+    onPcFixProgress,
+    progress,
+    openLink,
+    copyInfo,
+    saveLogs,
+    openLogs,
+    notify,
+  }
 }
 
 const writeText = vi.fn<(text: string) => Promise<void>>()
@@ -170,17 +192,93 @@ describe('SetupStore counts', () => {
       commands: {
         pcChecks: vi.fn(),
         pcFix: vi.fn(),
+        cancelPcFix: vi.fn(),
         openLink: vi.fn(),
         copyInfo: vi.fn(),
         saveLogs: vi.fn(),
         openLogs: vi.fn(),
       },
+      events: { onPcFixProgress: vi.fn() },
       settings,
       hardware: () => null,
       notify: vi.fn(),
       pathErrors: () => ({ leonidaExe: 'not found' }),
     })
     expect(store.needsSetup).toBe(true)
+  })
+})
+
+describe('a fix that downloads (Proton, on Linux)', () => {
+  const RUNNER = check('runner', { status: 'warn', fix: 'Set up now' })
+  const COMPILER = check('d3dcompiler', { status: 'warn', fix: 'Set up now' })
+  const at = (id: string, bytes: number): RuntimeProgress => ({ id, message: 'Downloading', bytes, total: 100 })
+
+  /** A pcFix that waits, as the download does, until Stop ends it with the backend's words. */
+  function download() {
+    let end: (error: Error) => void = () => {}
+    return {
+      pcFix: () => new Promise<string>((_, reject) => (end = reject)),
+      cancelPcFix: () => {
+        end(new BackendError('pc_fix', 'Operation canceled'))
+        return Promise.resolve()
+      },
+    }
+  }
+
+  test('its progress is told while it runs, for its own check, and no longer', async () => {
+    let finish: (text: string) => void = () => {}
+    const { store, progress } = await setup({ pcFix: () => new Promise((resolve) => (finish = resolve)) })
+    const fixing = store.fix('runner')
+    await vi.waitFor(() => expect(progress.size).toBe(1))
+    for (const h of progress) h(at('runner', 40))
+    expect(store.fixProgress).toEqual(at('runner', 40))
+    for (const h of progress) h(at('other', 90))
+    expect(store.fixProgress).toEqual(at('runner', 40))
+    finish('GE-Proton is ready.')
+    await fixing
+    expect(store.fixProgress).toBeNull()
+    expect(progress.size).toBe(0)
+    expect(store.results['runner']).toEqual({ text: 'GE-Proton is ready.', failed: false })
+  })
+
+  test('Stop ends it, says nothing on its row, and the ones after it are not started', async () => {
+    const { store, pcFix, cancelPcFix, pcChecks, notify } = await setup({ checks: [RUNNER, COMPILER], ...download() })
+    await store.refresh()
+    const fixing = store.fixAll()
+    await vi.waitFor(() => expect(pcFix).toHaveBeenCalledTimes(1))
+    const stopping = store.stopFix()
+    expect(store.stopping).toBe(true)
+    await stopping
+    await fixing
+    expect(cancelPcFix).toHaveBeenCalledTimes(1)
+    expect(pcFix.mock.calls.map((c) => c[1])).toEqual(['runner'])
+    expect(store.results).toEqual({})
+    expect(store.stopping).toBe(false)
+    expect(notify).not.toHaveBeenCalled()
+    expect(pcChecks).toHaveBeenCalledTimes(2)
+    // It is offered again, and a failure is told again.
+    pcFix.mockRejectedValueOnce(new BackendError('pc_fix', 'no network'))
+    await store.fix('runner')
+    expect(store.results['runner']).toEqual({ text: 'no network', failed: true })
+  })
+
+  test('Stop does nothing with no fix under way, and can be pressed again when it could not be sent', async () => {
+    const { store, pcFix, cancelPcFix } = await setup({ pcFix: () => new Promise(() => {}) })
+    await store.stopFix()
+    expect(cancelPcFix).not.toHaveBeenCalled()
+    void store.fix('runner')
+    await vi.waitFor(() => expect(pcFix).toHaveBeenCalled())
+    cancelPcFix.mockRejectedValueOnce(new Error('gone'))
+    await store.stopFix()
+    expect(store.stopping).toBe(false)
+    await store.stopFix()
+    expect(cancelPcFix).toHaveBeenCalledTimes(2)
+  })
+
+  test('the other fixes listen to nothing', async () => {
+    const { store, onPcFixProgress } = await setup()
+    await store.fix('pagefile')
+    expect(onPcFixProgress).not.toHaveBeenCalled()
   })
 })
 

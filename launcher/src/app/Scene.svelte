@@ -5,6 +5,7 @@
   import poster from '../assets/img/05-beach-poster.jpg'
   import logo from '../assets/logo/mandy-logo-full.svg'
   import beachLoop from '../assets/video/05-beach-loop.mp4'
+  import { onLinux } from '../lib/util'
   import type { Page } from './routes'
 
   let {
@@ -31,6 +32,10 @@
     console: nightAvenue,
   }
 
+  // WebKitGTK shows the loop green or grey on some cards (seen on NVIDIA), whichever decoder it uses: on Linux PLAY has
+  // the loop's still. Read from the page's own user agent, so that no video starts before the hardware is known.
+  const still = onLinux()
+
   let video = $state<HTMLVideoElement>()
 
   $effect(() => {
@@ -46,19 +51,23 @@
 
 <div class="world" class:introing style:--logo-url="url({logo})">
   <div class="scene">
-    <video
-      bind:this={video}
-      class="bgv"
-      class:dim
-      class:away={page !== 'play'}
-      src={beachLoop}
-      {poster}
-      muted
-      loop
-      playsinline
-      preload="auto"
-      aria-hidden="true"
-    ></video>
+    {#if still}
+      <div class="bgv poster" class:dim class:away={page !== 'play'} style:background-image="url({poster})"></div>
+    {:else}
+      <video
+        bind:this={video}
+        class="bgv"
+        class:dim
+        class:away={page !== 'play'}
+        src={beachLoop}
+        {poster}
+        muted
+        loop
+        playsinline
+        preload="auto"
+        aria-hidden="true"
+      ></video>
+    {/if}
     {#if page !== 'play'}
       <div class="still {page}" style:background-image="url({STILLS[page]})"></div>
     {/if}
@@ -101,6 +110,10 @@
   }
   .bgv.away {
     display: none;
+  }
+  .bgv.poster {
+    background-size: cover;
+    background-position: 58% 50%;
   }
   .still {
     background-size: cover;
