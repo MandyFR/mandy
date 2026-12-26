@@ -148,6 +148,7 @@ struct Reader {
     hotkeys: Hotkeys,
     bound: Router,
     gate: Gate,
+    beside: crate::beside::Turn,
     buttons: Kept,
     keys: Kept,
     /// Something of ours had the input in the frame before.
@@ -176,6 +177,7 @@ impl Reader {
             hotkeys: Hotkeys::from_env(),
             bound: Router::default(),
             gate: Gate::default(),
+            beside: Default::default(),
             buttons: Kept::default(),
             keys: Kept::default(),
             out: false,
@@ -253,8 +255,9 @@ pub(crate) fn next() -> Keys {
     let now = reader.began.elapsed().as_micros() as u64;
     let Pads { all, used } = reader.pads(playstation::mode(), !pads::left_out(), now, playstation::pads_into);
     rumble::route(&reader.motors);
-    let (all, asked) = reader.asks(out, all, Instant::now());
+    let (mut all, asked) = reader.asks(out, all, Instant::now());
     *lock(&PADS_NOW) = all;
+    reader.beside.pads(out, &mut all, Instant::now());
     if let Some(input) = used
         && !out
     {
@@ -273,7 +276,7 @@ pub(crate) fn next() -> Keys {
         pad.buttons |= A;
     }
 
-    let down = if focused { keys::down() } else { Keys::default() };
+    let down = if focused { crate::beside::keys(keys::down()) } else { Keys::default() };
     // (Fingers only: the script's presses are not in `used`, and those a scene makes come as messages of the window's.)
     if used.is_some() || !down.is_empty() {
         touched_a_pad();
@@ -316,9 +319,11 @@ pub(crate) fn next() -> Keys {
     if !pad.pressed() && (!keyboard.is_empty() || typed.pressed()) {
         note_input(LastInput::KeyboardMouse);
     }
+    let given = with_keys(pad, &typed);
+    crate::beside::axes(&given, crate::paused);
     {
         let mut shown = lock(&SHOWN);
-        shown.next(with_keys(pad, &typed));
+        shown.next(given);
         shown.ours = ours;
     }
     drop(guard);

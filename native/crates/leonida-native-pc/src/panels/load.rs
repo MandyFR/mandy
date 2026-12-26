@@ -63,7 +63,6 @@ impl Load {
         figures.memory = memory();
         figures.card = render::card_busy();
         figures.card_memory = render::card_memory_used();
-        figures.card_later = render::figures::kept().later;
         figures.waiting = render::pipelines_waiting();
     }
 }
@@ -81,6 +80,14 @@ fn memory() -> Option<[u64; 2]> {
         all.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
         (GlobalMemoryStatusEx(&mut all) != 0).then_some([game.PrivateUsage as u64, all.ullAvailPhys])
     }
+}
+
+/// All of the PC's memory, in bytes.
+pub(super) fn all_memory() -> u64 {
+    let mut all = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    // SAFETY: a question with a structure that says how large it is.
+    unsafe { GlobalMemoryStatusEx(&mut all) };
+    all.ullTotalPhys
 }
 
 #[cfg(test)]

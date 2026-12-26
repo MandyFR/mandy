@@ -44,9 +44,7 @@ pub static ROWS: &[Row] = &[
     now("pipeline_release", "LEONIDA_NATIVE_PIPELINE_RELEASE", &["1", "0"]),
     now("audio_heap_lock", "LEONIDA_NATIVE_AUDIO_HEAP_LOCK", &["0", "1"]),
     now("skip_title_asserts", "LEONIDA_NATIVE_SKIP_TITLE_ASSERTS", &["0", "1"]),
-    now("what_limits_fps", "LEONIDA_NATIVE_WHAT_LIMITS_FPS", &["0", "1"]),
     now("advisor", "LEONIDA_NATIVE_ADVISOR", &["1", "0"]),
-    now("fps_line", "LEONIDA_NATIVE_FPS_LINE", &["1", "0"]),
     always("rebar", "The game writes straight into the card's memory. The renderer needs that and has no other way."),
     always("wc_no_back", "Only the few pictures the game itself reads are copied back."),
     always("inplace_view", "The card reads the game's memory where it is; nothing is copied for it first."),
@@ -70,11 +68,8 @@ pub static ROWS: &[Row] = &[
 /// Which of its values each row has.
 static AT: [AtomicUsize; 32] = [const { AtomicUsize::new(0) }; 32];
 const _: () = assert!(ROWS.len() <= AT.len());
-/// Whether the start's advice is wanted, and what limits the frames is shown.
+/// Whether the start's advice is wanted.
 static ADVICE: AtomicBool = AtomicBool::new(true);
-static LIMITS: AtomicBool = AtomicBool::new(false);
-/// Whether the frame rate is there while no panel says it.
-static FPS_LINE: AtomicBool = AtomicBool::new(true);
 
 /// What the driver's profile had for the game's programs at this start, in MiB; nought: no answer.
 pub(crate) static SHADER_HEAP: AtomicU32 = AtomicU32::new(0);
@@ -120,15 +115,7 @@ pub fn set(key: &str, value: &str) -> bool {
             let Some(&(base, bytes)) = TITLE.get() else { return false };
             leonida_native_loader::step_over_checks(base, bytes, on);
         }
-        "what_limits_fps" => {
-            LIMITS.store(on, Relaxed);
-            crate::panels::changed();
-        }
         "advisor" => ADVICE.store(on, Relaxed),
-        "fps_line" => {
-            FPS_LINE.store(on, Relaxed);
-            crate::panels::changed();
-        }
         _ => return false,
     }
     tracing::info!("the menu's {key} is {}", if value.is_empty() { "as Windows has it" } else { value });
@@ -137,24 +124,6 @@ pub fn set(key: &str, value: &str) -> bool {
 
 pub(crate) fn advice() -> bool {
     ADVICE.load(Relaxed)
-}
-
-pub(crate) fn limits() -> bool {
-    LIMITS.load(Relaxed)
-}
-
-pub(crate) fn fps_line() -> bool {
-    FPS_LINE.load(Relaxed)
-}
-
-/// F4: shows or hides the frame rate, until the next start.
-pub(crate) fn turn_fps_line() {
-    set("fps_line", if fps_line() { "0" } else { "1" });
-}
-
-/// F2: shows or hides what limits the frames.
-pub(crate) fn turn_limits() {
-    set("what_limits_fps", if limits() { "0" } else { "1" });
 }
 
 /// Before the card, the sound and the system: the rows as the environment has them, else as they are by themselves. The title's program is at `base`.
@@ -182,10 +151,9 @@ mod tests {
     #[test]
     fn a_row_takes_its_own_values_and_no_others() {
         // (One that no other test depends on.)
-        assert!(set("what_limits_fps", "1") && limits() && is("what_limits_fps") == Some("1"));
-        assert!(!set("what_limits_fps", "2") && limits());
-        turn_limits();
-        assert!(!limits() && is("what_limits_fps") == Some("0"));
+        assert!(set("advisor", "0") && !advice() && is("advisor") == Some("0"));
+        assert!(!set("advisor", "2") && !advice());
+        assert!(set("advisor", "1") && advice());
         assert!(!set("relay", "2") && is("relay").is_none() && !set("what", "1"));
     }
 

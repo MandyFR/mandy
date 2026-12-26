@@ -1,0 +1,71 @@
+//! F1 with this engine: the usual engine's settings menu, its pages and its words (`crates/leonida-menu`, `locales/`), with what each row does here
+//! ([`does`]). A row this engine has nothing for yet is there too, greyed, and says so: it takes no value.
+//!
+//! What is chosen goes to this engine at once ([`Engine`]) and into the player's own files, with the usual engine's keys and words: `settings.ini`,
+//! `menu_style.ini` and `controls.ini`. Nothing here knows a window or a card: the panels (`leonida-native-pc`) give it presses and lay its picture over the
+//! game's.
+pub use leonida_menu::{self as trainer, hud, settings as shown};
+
+mod choices;
+mod controls;
+pub mod does;
+/// `settings.ini` as the usual engine reads and writes it: that crate's own source.
+#[path = "../../../../crates/leonida-hle/src/settings/file.rs"]
+#[allow(dead_code, reason = "another crate's source")]
+mod file;
+mod files;
+mod menu;
+mod picture;
+mod rows;
+#[cfg(test)]
+mod tests;
+mod usual;
+mod view;
+
+pub use controls::Functions;
+pub use does::{given, has_trainer, variables};
+pub use menu::{Act, Menu, Mouse};
+pub use picture::{Painted, Painter, shade, trainer_picture};
+
+/// How large the picture is on the screen, where that is known: the menu and the counter take the same room there whatever the picture's own size is.
+pub fn shown_at(size: Option<[u32; 2]>) {
+    leonida_menu::shown::set(size.map(|[w, h]| (w, h)));
+}
+
+/// What is said of an option a key has just turned on or off, in the player's language.
+pub fn words_for_a_switch(key: &str, on: bool) -> String {
+    let name = leonida_core::i18n::text;
+    let label = format!("setting.{key}.label");
+    format!("{}: {}", name(&label), name(if on { "menu.choice.on" } else { "menu.choice.off" }))
+}
+
+/// What the menu asks of the engine around it.
+pub trait Engine: Send {
+    /// One of its settings has this value from now on, by its own key and word (`default`: as if none were chosen). An error says why not.
+    fn give(&self, key: &str, value: &str) -> Result<(), String>;
+    /// What the game has of its own for a field of its settings, once that is known.
+    fn own(&self, key: &str) -> Option<f64>;
+    /// The variable that fixes a setting, and what it says.
+    fn fixed(&self, key: &str) -> Option<(String, &'static str)>;
+    /// A row of its own by its name and word.
+    fn row(&self, key: &str, value: &str) -> bool;
+    fn pad(&self, what: does::Pad, value: &str) -> bool;
+    /// All the keys, as `controls.ini` would have them if it said every one.
+    fn controls(&self, whole: &str) -> Result<(), String>;
+    /// Which pictures the prompts have, from the next start on.
+    fn prompts(&self, value: &str) -> Result<(), String>;
+    /// The keys of the program itself are these.
+    fn functions(&self, keys: Functions);
+    /// The trainer (F4) is there, or not.
+    fn trainer(&self, on: bool);
+    /// How large the menu and the trainer are (1: as they are by themselves).
+    fn size(&self, of: f32);
+    /// The card has more than 8 GB.
+    fn large_card(&self) -> bool;
+    /// How many pixels the screen has.
+    fn screen(&self) -> Option<(u32, u32)>;
+    /// Whether DLSS is what this card gets while no upscaler is chosen.
+    fn has_dlss(&self) -> bool;
+    /// This run has the settings of the smaller console.
+    fn small_console(&self) -> bool;
+}

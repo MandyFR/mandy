@@ -15,19 +15,32 @@ use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
 /// The mouse's buttons, as virtual keys.
 pub(crate) const MOUSE: Keys = Keys([1 << 1 | 1 << 2 | 1 << 4 | 1 << 5 | 1 << 6, 0, 0, 0]);
-/// The keys the game may be given: of Shift, Ctrl and Alt the side, never the key without one. F1, F3, F7, F9 and F10 are not among them, which are
-/// the program's own (the settings, the figures' panel, first person, that panel's sizes, the settings again).
+/// The keys the game may be given: of Shift, Ctrl and Alt the side, never the key without one. (Nor those of the program itself: [`set_ours`].)
 const GAME_KEYS: Keys = {
     let mut keys = MOUSE;
     let mut vk = 0x08;
     while vk < 0xFF {
-        if !matches!(vk, 0x10..=0x12 | 0x70 | 0x72 | 0x76 | 0x78 | 0x79) {
+        if !matches!(vk, 0x10..=0x12) {
             keys.insert(vk);
         }
         vk += 1;
     }
     keys
 };
+
+/// The keys of the program itself, which the game never sees, by their bits from 0x40 on (all of them are function keys): the settings (F1), the figures
+/// (F3), the trainer (F4) and first person (F7), unless the player chose others.
+static OURS: AtomicU64 = AtomicU64::new(1 << (0x70 - 0x40) | 1 << (0x72 - 0x40) | 1 << (0x73 - 0x40) | 1 << (0x76 - 0x40));
+
+/// The program's own keys are these from now on (0: none).
+pub fn set_ours(keys: &[u8]) {
+    let bits = keys.iter().filter(|vk| (0x40..0x80).contains(*vk)).fold(0, |all, vk| all | 1u64 << (vk - 0x40));
+    OURS.store(bits, Relaxed);
+}
+
+fn games() -> Keys {
+    GAME_KEYS.without(Keys([0, OURS.load(Relaxed), 0, 0]))
+}
 
 /// Some of the virtual keys, a bit each.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -189,7 +202,7 @@ impl Asked {
         let mut ask = self.known;
         ask.0[usize::from(self.turn / 64)] |= 0xFFFF << (self.turn % 64);
         self.turn = self.turn.wrapping_add(16);
-        let down = ask.and(GAME_KEYS).iter().filter(|&vk| is_down(vk)).collect();
+        let down = ask.and(games()).iter().filter(|&vk| is_down(vk)).collect();
         self.known = self.known.or(down);
         down
     }
@@ -288,7 +301,7 @@ pub(crate) fn window_message(message: u32, wparam: usize, lparam: isize) {
     match message {
         wm::WM_KEYDOWN | wm::WM_SYSKEYDOWN => {
             let vk = key(wparam as u8, lparam);
-            if GAME_KEYS.has(vk) {
+            if games().has(vk) {
                 asked().known.insert(vk);
                 // Only a key that was up before: one held down repeats itself.
                 if lparam & 1 << 30 == 0 && !crate::held_out() {
@@ -514,11 +527,13 @@ mod tests {
             });
             assert!(count.get() <= 16 + 5);
         }
-        assert_eq!(seen.get(), GAME_KEYS);
-        for vk in [0, 3, 7, 0x10, 0x11, 0x12, 0x70, 0x72, 0x76, 0x78, 0x79, 0xFF] {
-            assert!(!GAME_KEYS.has(vk));
+        assert_eq!(seen.get(), games());
+        // (F1, F3, F4 and F7 are the program's own, unless the player chose others.)
+        for vk in [0, 3, 7, 0x10, 0x11, 0x12, 0x70, 0x72, 0x73, 0x76, 0xFF] {
+            assert!(!games().has(vk));
         }
-        assert_eq!(GAME_KEYS.iter().count(), 5 + 247 - 8);
+        assert_eq!(games().iter().count(), 5 + 247 - 7);
+        assert!(games().has(0x79) && games().has(0x71));
     }
 
     #[test]

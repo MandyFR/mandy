@@ -618,7 +618,7 @@ impl Sheet {
     /// another gets it.
     fn of(all: &mut Vec<Sheet>, device: &ID3D12Device, pane: &Arc<Pane>, done: u64) -> Result<u64, String> {
         // (The card reads as many as the size says, whether they are there or not.)
-        if pane.texels.len() != pane.size.iter().map(|&n| n as usize).product::<usize>() {
+        if pane.texels.len() != 1 && pane.texels.len() != pane.size.iter().map(|&n| n as usize).product::<usize>() {
             return Err(format!("{} texels for {:?}", pane.texels.len(), pane.size));
         }
         let i = match all.iter().position(|s| Arc::ptr_eq(&s.has, pane)) {
@@ -1142,7 +1142,8 @@ impl Pass {
     ) -> Result<(), String> {
         let pipeline = self.pipeline(device, format, true)?;
         let ([x, y], [width, height]) = (pane.at, pane.size);
-        let constants = [x, y, width, height, white.to_bits()];
+        // (One texel is the colour of all of it.)
+        let constants = [x, y, width, height, white.to_bits(), u32::from(pane.texels.len() == 1)];
         let room = RECT { left: x as i32, top: y as i32, right: (x + width) as i32, bottom: (y + height) as i32 };
         // SAFETY: the caller's.
         unsafe {
